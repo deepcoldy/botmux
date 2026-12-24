@@ -27,6 +27,7 @@ const net = vi.hoisted(() => ({
   chatModes: new Map<string, 'group' | 'topic'>(),
   unionLookup: vi.fn(async (_app: string, _openId: string): Promise<any> => ({ status: 'unavailable' })),
   siblingLookup: vi.fn(async (_app: string, _chatId: string, openId: string): Promise<any> => ({ ok: false, reason: `not_sibling:${openId}` })),
+  messageUnion: vi.fn(async (_app: string, _messageId: string): Promise<string | null> => null),
   outbound: vi.fn(async (..._args: any[]) => 'om_outbound'),
 }));
 
@@ -67,7 +68,7 @@ vi.mock('../src/im/lark/client.js', async (importOriginal) => {
     resolveUnionIdFromOpenIdStrict: (app: string, openId: string) => net.unionLookup(app, openId),
     resolveSiblingBotBySenderOpenId: (app: string, chatId: string, openId: string) => net.siblingLookup(app, chatId, openId),
     resolveUnionIdFromOpenId: async () => null,
-    resolveMessageSenderUnionId: async () => null,
+    resolveMessageSenderUnionId: (app: string, messageId: string) => net.messageUnion(app, messageId),
     getChatMode: async (_app: string, chatId: string) => net.chatModes.get(chatId) ?? 'group',
     getChatModeStrict: async (_app: string, chatId: string) => net.chatModes.get(chatId) ?? 'group',
     getCachedChatMode: (_app: string, chatId: string) => net.chatModes.get(chatId) ?? 'group',
@@ -100,6 +101,7 @@ import {
 } from '../src/im/lark/event-dispatcher.js';
 import { classifyIngressGapMessages, readIngressGapCheckpoint, writeIngressGapCheckpoint, planIngressGapWindow, INGRESS_GAP_MAX_WINDOW_MS, INGRESS_GAP_THRESHOLD_MS, ingressGapApplicationContext } from '../src/im/lark/ingress-gap-recovery.js';
 import { getLarkConnectionHealth, registerLarkConnectionHealth } from '../src/im/lark/transport/connection-health.js';
+import { isLarkFrequencyLimited } from '../src/im/lark/primary-recovery-pacer.js';
 import { deliverHostedLarkEnvelope, updateHostedLarkTunnelState } from '../src/im/lark/transport/hosted-connection.js';
 import { parseHostedLarkEnvelope } from '../src/im/lark/hosted/hosted-delivery.js';
 import { hostedTestEnvelope, hostedTestEvent, marshalHostedTestEnvelope } from './helpers/hosted-lark-delivery.js';
@@ -325,6 +327,7 @@ beforeEach(() => {
   net.chatModes.clear();
   net.unionLookup.mockReset().mockResolvedValue({ status: 'unavailable' });
   net.siblingLookup.mockReset().mockImplementation(async (_app, _chatId, openId) => ({ ok: false, reason: `not_sibling:${openId}` }));
+  net.messageUnion.mockReset().mockResolvedValue(null);
   net.outbound.mockClear();
   restartProcess();
 });
@@ -337,7 +340,7 @@ afterEach(() => {
 });
 
 describe('单机长断线补收', () => {
-  it('托管控制隧道重连驱动原入口补扫，首次在线快照不额外全量扫描', async () => {
+  it('托管控制隧道重连驱动原入口补扫，首次在线快照只补扫一遍', async () => {
     const bot = newBot({ hostedPlatformUrl: 'https://platform.test' });
     const chatId = 'oc_hosted_control_gap';
     net.chats.set(bot.appId, [{ chatId }]);
@@ -348,7 +351,7 @@ describe('单机长断线补收', () => {
 
     hostedTunnel(bot, { revision: 1 });
     await drain();
-    expect(net.historyCalls).toEqual([]);
+    expect(net.historyCalls).toHaveLength(1);
     vi.setSystemTime(T0 + 30_000);
     hostedTunnel(bot, { revision: 2, state: 'reconnecting' });
 
@@ -1851,7 +1854,7 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     expect(turnIds(bot)).toEqual(['om_gap_slow_1', 'om_gap_slow_2']);
   });
 
-  it('整遍已判失败后，其余 worker 不再拉还没开始的群', async () => {
+  it('一个群马上失败：其余群照样扫完，整遍仍按失败保留断点', async () => {
     const bot = newBot();
     const slow = ['oc_gap_s1', 'oc_gap_s2', 'oc_gap_s3', 'oc_gap_s4', 'oc_gap_s5'];
     const tail = ['oc_gap_tail1', 'oc_gap_tail2'];
@@ -1862,12 +1865,12 @@ describe('断线、重试、关闭与在途补收交叠', () => {
     const gate = deferred();
     for (const chatId of slow) net.historyGate.set(chatId, gate.promise);
     await reconnectPartly(bot, T0 + 7 * HOUR);
-    expect(net.historyCalls.map(call => call.chatId).sort()).toEqual(['oc_gap_bad', ...slow].sort());
 
     gate.resolve();
     for (const chatId of slow) net.historyGate.delete(chatId);
     await drain();
-    expect(net.historyCalls.map(call => call.chatId).filter(chatId => tail.includes(chatId))).toEqual([]);
+    expect(net.historyCalls.map(call => call.chatId).sort()).toEqual(['oc_gap_bad', ...slow, ...tail].sort());
+    expect(checkpoint(bot).outageFrom).toBe(T0 + 30_000);
   });
 
   it('关闭时 union 查询在途：关闭之后不交给原入口、不写去重认领', async () => {
@@ -2621,6 +2624,488 @@ describe('话题续聊没 @ 的补收', () => {
       ['om_unit_p2p', 'dispatch'], ['om_unit_at', 'dispatch'], ['om_unit_plain', 'dispatch'],
     ]);
     expect(asked).toEqual(['om_unit_plain', 'om_unit_plain']);
+  });
+});
+
+describe('重启后必补扫一遍', () => {
+  /** 旧进程在 T0 收到最后一帧、10 秒后退出；2 秒后新进程启动并连上。 */
+  const STOPPED = T0 + 10_000;
+  const BACK = STOPPED + 2_000;
+
+  function stoppedProcess(bot: Bot) {
+    const old = start(bot);
+    bot.link.lastInboundAt = T0;
+    lifecycle(bot).onReady();
+    return () => { vi.setSystemTime(STOPPED); old.close(); restartProcess(); bot.link.lastInboundAt = null; };
+  }
+
+  /** 新进程启动并首次连上，不等补扫跑完。 */
+  function restart(bot: Bot, at = BACK) {
+    vi.setSystemTime(at);
+    const runtime = start(bot);
+    lifecycle(bot).onReady();
+    return runtime;
+  }
+
+  it('只停 2 秒也补扫：空档里的消息按实时消息处理一次，飞书重推不重复；之后运行中的短断线不再扫', async () => {
+    const bot = newBot();
+    const chatId = 'oc_restart_short';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    const asked = STOPPED + 1_000;
+    net.history.set(chatId, [row({ id: 'om_restart_gap', chatId, at: asked, mentions: [bot.openId] })]);
+    restart(bot);
+    await drain();
+
+    expect(turnIds(bot)).toEqual(['om_restart_gap']);
+    expect(bot.turns[0]!.ctx.ingressGapDelivery).toBeUndefined();
+    // 从最后收信的水位往前留 2 分钟，不是回看 24 小时。
+    expect(net.historyCalls).toEqual([expect.objectContaining({ chatId, startTimeMs: T0 - 2 * MIN })]);
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+
+    await receive(bot, wsEvent({ id: 'om_restart_gap', chatId, at: asked, mentions: [bot.openId] }));
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_restart_gap']);
+
+    disconnect(bot, BACK + 5 * MIN, BACK + 5 * MIN + 10_000);
+    await reconnect(bot, BACK + 6 * MIN);
+    expect(net.historyCalls).toHaveLength(1);
+  });
+
+  it('旧进程已处理完的、刚认领还没处理完就退出的，都不再派发', async () => {
+    let release!: () => void;
+    const stuck = new Promise<void>(resolve => { release = resolve; });
+    const bot = newBot({ handle: async data => { if (data.message.message_id === 'om_restart_inflight') await stuck; } });
+    const chatId = 'oc_restart_claimed';
+    net.chats.set(bot.appId, [{ chatId }]);
+    const stop = stoppedProcess(bot);
+    const done = { id: 'om_restart_done', chatId, at: T0 + 1_000, mentions: [bot.openId] };
+    const inflight = { id: 'om_restart_inflight', chatId, at: T0 + 5_000, mentions: [bot.openId] };
+    await receive(bot, wsEvent(done));
+    await drain();
+    await receive(bot, wsEvent(inflight));
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_restart_done', 'om_restart_inflight']);
+    stop();
+
+    net.history.set(chatId, [row(done), row(inflight), row({ id: 'om_restart_new', chatId, at: STOPPED + 500, mentions: [bot.openId] })]);
+    restart(bot);
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_restart_done', 'om_restart_inflight', 'om_restart_new']);
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: { deduped: 2 } });
+    release();
+  });
+
+  it('补扫还在读历史时飞书重推先到、且正在处理中：不派第二次', async () => {
+    let release!: () => void;
+    const busy = new Promise<void>(resolve => { release = resolve; });
+    const bot = newBot({ handle: () => busy });
+    const chatId = 'oc_restart_race';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    const gate = deferred();
+    net.historyGate.set(chatId, gate.promise);
+    const message = { id: 'om_restart_race', chatId, at: STOPPED + 1_000, mentions: [bot.openId] };
+    net.history.set(chatId, [row(message)]);
+    restart(bot);
+    await drain(5);
+    expect(net.historyCalls).toHaveLength(1);
+    await receive(bot, wsEvent(message));
+    await drain();
+    gate.resolve();
+    await drain();
+    release();
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_restart_race']);
+  });
+
+  it('没有水位（首次安装或文件丢失）不扫；水位略晚于现在（时钟小幅回拨）照扫', async () => {
+    const fresh = newBot();
+    net.chats.set(fresh.appId, [{ chatId: 'oc_restart_no_mark' }]);
+    restart(fresh);
+    await drain();
+    expect(net.historyCalls).toEqual([]);
+
+    const bot = newBot();
+    const chatId = 'oc_restart_clock_back';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    const now = T0 - 15_000;
+    net.history.set(chatId, [row({ id: 'om_restart_clock_back', chatId, at: now - 1_000, mentions: [bot.openId] })]);
+    restart(bot, now);
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_restart_clock_back']);
+  });
+
+  it('一百五十个群：连接不等补扫，每群只读一次并限速，期间实时消息照常处理', async () => {
+    const bot = newBot();
+    const chats = Array.from({ length: 150 }, (_, index) => ({ chatId: `oc_restart_many_${index}` }));
+    net.chats.set(bot.appId, chats);
+    stoppedProcess(bot)();
+    const last = chats.at(-1)!.chatId;
+    net.history.set(last, [row({ id: 'om_restart_many', chatId: last, at: STOPPED + 1_000, mentions: [bot.openId] })]);
+    restart(bot);
+    await drain(5);
+    expect(net.historyCalls.length).toBeLessThan(25);
+    await receive(bot, wsEvent({ id: 'om_restart_live', chatId: chats[0]!.chatId, at: BACK, mentions: [bot.openId] }));
+    await drain(5);
+    expect(turnIds(bot)).toEqual(['om_restart_live']);
+
+    await vi.advanceTimersByTimeAsync(5_000);
+    expect(net.historyCalls.length).toBeLessThan(100);
+    await vi.advanceTimersByTimeAsync(7_000);
+    await drain();
+    expect(net.historyCalls.map(call => call.chatId).sort()).toEqual(chats.map(chat => chat.chatId).sort());
+    expect(turnIds(bot)).toEqual(['om_restart_live', 'om_restart_many']);
+  });
+
+  it('被限频时退避后重读，不算失败', async () => {
+    const bot = newBot();
+    const chatId = 'oc_restart_limited';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    net.history.set(chatId, [row({ id: 'om_restart_limited', chatId, at: STOPPED + 1_000, mentions: [bot.openId] })]);
+    net.historyFailure.set(chatId, Object.assign(new Error('frequency limited'), { response: { status: 429 } }));
+    restart(bot);
+    await drain();
+    expect(net.historyCalls).toHaveLength(1);
+    net.historyFailure.clear();
+    await vi.advanceTimersByTimeAsync(1_000);
+    await drain();
+    expect(net.historyCalls).toHaveLength(2);
+    expect(turnIds(bot)).toEqual(['om_restart_limited']);
+  });
+
+  it('部分群读失败：其余群先补上，60 秒后只重读失败的群', async () => {
+    const bot = newBot();
+    const [good, bad] = ['oc_restart_good', 'oc_restart_bad'];
+    net.chats.set(bot.appId, [{ chatId: bad }, { chatId: good }]);
+    stoppedProcess(bot)();
+    for (const chatId of [good, bad]) {
+      net.history.set(chatId, [row({ id: `om_${chatId}`, chatId, at: STOPPED + 1_000, mentions: [bot.openId] })]);
+    }
+    net.historyFailure.set(bad, new Error('ETIMEDOUT'));
+    restart(bot);
+    await drain();
+    expect(turnIds(bot)).toEqual([`om_${good}`]);
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+
+    net.historyFailure.clear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    await drain();
+    expect(turnIds(bot)).toEqual([`om_${good}`, `om_${bad}`]);
+    expect(net.historyCalls.map(call => call.chatId)).toEqual([bad, good, bad]);
+  });
+
+  it('启动补扫被短断线打断：重连后仍补扫，不因不足 2 分钟丢掉缺口', async () => {
+    const bot = newBot();
+    const chatId = 'oc_restart_interrupted';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    net.history.set(chatId, [row({ id: 'om_restart_interrupted', chatId, at: STOPPED + 1_000, mentions: [bot.openId] })]);
+    const gate = deferred();
+    net.historyGate.set(chatId, gate.promise);
+    restart(bot);
+    await drain(5);
+    disconnect(bot, BACK + 500, BACK + 1_000);
+    net.historyGate.clear();
+    gate.resolve();
+    await drain();
+    expect(turnIds(bot)).toEqual([]);
+    await reconnect(bot, BACK + 5_000);
+    expect(turnIds(bot)).toEqual(['om_restart_interrupted']);
+  });
+
+  it('刚发的消息照常走外部授权和输入捕获，停机期间的旧消息仍不触发', async () => {
+    const authorizeExternalActor = vi.fn(async () => 'pass' as const);
+    const captureHumanInput = vi.fn((_data: any) => false);
+    const bot = newBot({ extraHandlers: { authorizeExternalActor, captureHumanInput } as any });
+    const chatId = 'oc_restart_auth';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    const now = T0 + HOUR;
+    net.history.set(chatId, [
+      row({ id: 'om_restart_auth_old', chatId, at: now - 10 * MIN, mentions: [bot.openId] }),
+      row({ id: 'om_restart_auth_new', chatId, at: now - 1_000, mentions: [bot.openId] }),
+    ]);
+    restart(bot, now);
+    await drain();
+    expect(captureHumanInput.mock.calls.map(([data]) => data.message.message_id)).toEqual(['om_restart_auth_new']);
+    expect(authorizeExternalActor).toHaveBeenCalledTimes(1);
+    expect(turnIds(bot)).toEqual(['om_restart_auth_new']);
+  });
+
+  /** 真实的输入捕获：插件登记一个提问，发起人之后说的话就是回答。 */
+  async function captureBot(chatId: string) {
+    const { createInputCaptureRuntime } = await import('../src/core/plugins/input-capture/runtime.js');
+    const { createInputCaptureStore } = await import('../src/core/plugins/input-capture/store.js');
+    const { captureInboundText } = await import('../src/im/lark/input-capture.js');
+    cleanups.push(() => rmSync(join(config.session.dataDir, 'input-capture-v1'), { recursive: true, force: true }));
+    const answers: string[] = [];
+    let runtime: any;
+    const bot = newBot({ extraHandlers: { captureHumanInput: (data: any) => captureInboundText(data, runtime, () => false) } as any });
+    runtime = createInputCaptureRuntime({
+      larkAppId: bot.appId, store: createInputCaptureStore(config.session.dataDir, bot.appId),
+      session: (id: string) => ({ sessionId: id, larkAppId: bot.appId, chatId, anchor: chatId, ownerOpenId: USER, active: true, scope: 'chat', chatType: 'group' }),
+      pluginEnabled: () => true, canTalk: () => true,
+      deliver: async (_binding: any, input: any) => { answers.push(input.messageId); },
+    });
+    net.chats.set(bot.appId, [{ chatId }]);
+    return { bot, answers, ask: () => runtime.register('sess_restart', { pluginId: 'p', requestId: 'confirm-delete', providerRef: 'r' }) };
+  }
+
+  it('补扫已处理过的消息重推时，不当成那一轮里才登记的提问的回答', async () => {
+    const chatId = 'oc_restart_capture_repush';
+    const { bot, answers, ask } = await captureBot(chatId);
+    stoppedProcess(bot)();
+    const message = { id: 'om_restart_said_before', chatId, at: STOPPED + 1_000, mentions: [bot.openId], text: '好的，继续清理旧目录' };
+    net.history.set(chatId, [row(message)]);
+    restart(bot, STOPPED + 20_000);
+    await drain();
+    ask();
+    // 即使两台机器的时钟有差、消息看起来比提问新，已处理过的也不能再当回答。
+    vi.setSystemTime(message.at + 5 * MIN);
+    await receive(bot, wsEvent({ ...message, at: Date.now() }));
+    await drain();
+    expect(turnIds(bot)).toEqual([message.id]);
+    expect(answers).toEqual([]);
+  });
+
+  it('提问登记之前说的话不是它的回答，按普通消息处理；登记之后说的才是', async () => {
+    const chatId = 'oc_restart_capture_early';
+    const { bot, answers, ask } = await captureBot(chatId);
+    const stop = stoppedProcess(bot);
+    vi.setSystemTime(T0 + 8_000);
+    ask();
+    stop();
+    net.history.set(chatId, [
+      // 早于登记 6 秒，超出跨时钟 skew 裕量，仍算旧话；1~2 秒级偏差由 skew 用例覆盖。
+      row({ id: 'om_restart_early', chatId, at: T0 + 2_000, mentions: [bot.openId], text: '可以' }),
+      row({ id: 'om_restart_answer', chatId, at: STOPPED + 1_000, mentions: [bot.openId], text: '确认' }),
+    ]);
+    restart(bot);
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_restart_early']);
+    expect(answers).toEqual(['om_restart_answer']);
+  });
+
+  it('新鲜补收消息命中失效绑定的终态捕获拒绝：单条隔离，不钉住整群断点', async () => {
+    const chatId = 'oc_restart_terminal_capture';
+    const { createInputCaptureRuntime } = await import('../src/core/plugins/input-capture/runtime.js');
+    const { createInputCaptureStore } = await import('../src/core/plugins/input-capture/store.js');
+    const { captureInboundText } = await import('../src/im/lark/input-capture.js');
+    cleanups.push(() => rmSync(join(config.session.dataDir, 'input-capture-v1'), { recursive: true, force: true }));
+    let sessionAlive = true;
+    let runtime: any;
+    const bot = newBot({ extraHandlers: {
+      captureHumanInput: (data: any) => captureInboundText(data, runtime, () => false),
+    } as any });
+    runtime = createInputCaptureRuntime({
+      larkAppId: bot.appId, store: createInputCaptureStore(config.session.dataDir, bot.appId),
+      session: (id: string) => sessionAlive
+        ? { sessionId: id, larkAppId: bot.appId, chatId, anchor: chatId, ownerOpenId: USER, active: true, scope: 'chat', chatType: 'group' }
+        : undefined,
+      pluginEnabled: () => true, canTalk: () => true, deliver: async () => {},
+    });
+    net.chats.set(bot.appId, [{ chatId }]);
+    runtime.register('sess_dead', { pluginId: 'p', requestId: 'confirm-delete', providerRef: 'r' });
+    stoppedProcess(bot)();
+    // 重启后绑定对应的 CLI 会话没有恢复进 activeSessions：捕获按权威失效抛终态拒绝。
+    sessionAlive = false;
+    const message = { id: 'om_restart_terminal', chatId, at: STOPPED + 1_000, mentions: [bot.openId], text: '确认删除' };
+    net.history.set(chatId, [row(message)]);
+    restart(bot);
+    await drain();
+    // 终态拒绝被单条吞掉：这一遍正常收口，断点清除，不再每 60s 永久重试。
+    expect(checkpoint(bot).outageFrom).toBeUndefined();
+    // 终态消息不能回落成无关 Worker 提问。
+    expect(turnIds(bot)).toEqual([]);
+  });
+
+  it('新鲜补收消息的非终态捕获错误仍然失败整遍并保留断点，不被误吞', async () => {
+    const chatId = 'oc_restart_capture_transient';
+    const bot = newBot({ extraHandlers: { captureHumanInput: () => { throw new Error('transient capture boom'); } } as any });
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    const message = { id: 'om_restart_transient', chatId, at: STOPPED + 1_000, mentions: [bot.openId] };
+    net.history.set(chatId, [row(message)]);
+    restart(bot);
+    await drain();
+    expect(checkpoint(bot).outageFrom).toBe(T0);
+    expect(turnIds(bot)).toEqual([]);
+  });
+
+  it('慢扫描跨过 2 分钟边界：新鲜度锚定窗口规划时刻，外部授权与派发不被降级丢失', async () => {
+    const authorizeExternalActor = vi.fn(async () => 'pass' as const);
+    const captureHumanInput = vi.fn((_data: any) => false);
+    const bot = newBot({ extraHandlers: { authorizeExternalActor, captureHumanInput } as any });
+    const chatId = 'oc_restart_slow_fresh';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    // 重连规划时消息 111 秒旧，仍在 2 分钟新鲜窗内。
+    const at = BACK - 111_000;
+    net.history.set(chatId, [row({ id: 'om_slow_fresh', chatId, at, mentions: [bot.openId] })]);
+    const gate = deferred();
+    net.historyGate.set(chatId, gate.promise);
+    restart(bot);
+    await drain(5);
+    // 历史读取慢了 10 秒：按处理时刻算已 121 秒旧，但按窗口规划时刻仍新鲜。
+    await vi.advanceTimersByTimeAsync(10_000);
+    gate.resolve();
+    await drain();
+    expect(authorizeExternalActor).toHaveBeenCalledTimes(1);
+    expect(turnIds(bot)).toEqual(['om_slow_fresh']);
+  });
+
+  it('union 查询返回飞书频控码：抛出的错误保留结构化 code，可被识别为限频以停止整遍', async () => {
+    const bot = newBot();
+    const chatId = 'oc_gap_union_rate';
+    net.chats.set(bot.appId, [{ chatId }]);
+    net.unionLookup.mockResolvedValue({
+      status: 'retryable',
+      error: 'Lark union_id lookup failed: code=99991400',
+      code: 99991400,
+    });
+    net.history.set(chatId, [
+      row({ id: 'om_rate', chatId, at: T0 + HOUR, sender: UNION_ONLY_USER, mentions: [bot.openId] }),
+    ]);
+    vi.setSystemTime(T0 + 2 * HOUR);
+    let caught: unknown;
+    try {
+      await recoverIngressGapOnce({
+        larkAppId: bot.appId,
+        window: planIngressGapWindow(T0, Date.now())!,
+        dispatch: () => {},
+      });
+    } catch (error) {
+      caught = error;
+    }
+    expect(caught).toBeTruthy();
+    expect(isLarkFrequencyLimited(caught)).toBe(true);
+  });
+
+  it('union 限频被识别后停止整遍：被释放的 worker 不会再读后续群', async () => {
+    const bot = newBot();
+    const chats = ['oc_rl_bad', ...Array.from({ length: 6 }, (_, i) => `oc_rl_s${i + 1}`)];
+    net.chats.set(bot.appId, chats.map(chatId => ({ chatId })));
+    net.unionLookup.mockResolvedValue({
+      status: 'retryable',
+      error: 'Lark union_id lookup failed: code=99991400',
+      code: 99991400,
+    });
+    for (const chatId of chats) {
+      net.history.set(chatId, [
+        row({ id: `om_${chatId}`, chatId, at: T0 + HOUR, sender: UNION_ONLY_USER, mentions: [bot.openId] }),
+      ]);
+    }
+    // 除首个群外全部门闩占住，6 个 worker 中其余 5 个阻塞，第 7 个群等待被释放的 worker 领取。
+    const gate = deferred();
+    for (const chatId of chats.slice(1)) net.historyGate.set(chatId, gate.promise);
+    vi.setSystemTime(T0 + 2 * HOUR);
+    await expect(recoverIngressGapOnce({
+      larkAppId: bot.appId,
+      window: planIngressGapWindow(T0, Date.now())!,
+      dispatch: () => {},
+    })).rejects.toBeTruthy();
+    await drain(5);
+    const readChats = net.historyCalls.map(call => call.chatId);
+    expect(readChats).toContain('oc_rl_bad');
+    // 旧行为把限频当单群失败吞掉，bad 的 worker 会继续领取第 7 个群；修复后它随限频上抛。
+    expect(readChats).not.toContain('oc_rl_s6');
+    gate.resolve();
+    for (const chatId of chats.slice(1)) net.historyGate.delete(chatId);
+    await drain();
+  });
+
+  function unionOnlyMember(bot: Bot) {
+    getBot(bot.appId).resolvedAllowedUsers = [USER];
+    applyPlatformTeamSync(config.session.dataDir, {
+      rev: 'restart-union', teams: [{ teamId: 't', teamName: 't', groupChatIds: [], bots: [{ appId: bot.appId, name: 'b' }], memberUnionIds: [UNION] }],
+    } as any);
+    cleanups.push(() => { for (const file of ['platform-team-sync.json', 'team-groups.json']) rmSync(join(config.session.dataDir, file), { force: true }); });
+  }
+
+  it('只凭团队身份授权的人、又查不到身份：不认领，留给带完整身份的重推', async () => {
+    const bot = newBot();
+    unionOnlyMember(bot);
+    const chatId = 'oc_restart_union';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    const message = { id: 'om_restart_union', chatId, at: STOPPED + 1_000, sender: UNION_ONLY_USER, mentions: [bot.openId] };
+    net.history.set(chatId, [row(message), row({ id: 'om_restart_known', chatId, at: STOPPED + 1_100, mentions: [bot.openId] })]);
+    restart(bot);
+    await drain();
+    // 本来就有权限的人不受影响；查不到身份的那条没有认领，也没有发授权申请。
+    expect(turnIds(bot)).toEqual(['om_restart_known']);
+    expect(hasClaimedMessage(bot.appId, message.id)).toBe(false);
+    expect(net.outbound).not.toHaveBeenCalled();
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: { 'identity-unresolved': 1 } });
+
+    const repush: any = wsEvent(message);
+    repush.sender.sender_id.union_id = UNION;
+    await receive(bot, repush);
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_restart_known', message.id]);
+  });
+
+  it('通讯录查不到时从这条消息本身取身份，取到就直接处理', async () => {
+    const bot = newBot();
+    unionOnlyMember(bot);
+    const chatId = 'oc_restart_union_message';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    net.messageUnion.mockResolvedValue(UNION);
+    net.history.set(chatId, [row({ id: 'om_restart_union_message', chatId, at: STOPPED + 1_000, sender: UNION_ONLY_USER, mentions: [bot.openId] })]);
+    restart(bot);
+    await drain();
+    expect(net.messageUnion).toHaveBeenCalledWith(bot.appId, 'om_restart_union_message');
+    expect(turnIds(bot)).toEqual(['om_restart_union_message']);
+  });
+
+  it('等不到重推的老消息查不到身份：照原来交回入口判断', async () => {
+    const bot = newBot();
+    unionOnlyMember(bot);
+    const chatId = 'oc_restart_union_old';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    net.history.set(chatId, [row({ id: 'om_restart_union_old', chatId, at: STOPPED + 1_000, sender: UNION_ONLY_USER, mentions: [bot.openId] })]);
+    restart(bot, STOPPED + 7 * HOUR);
+    await drain();
+    expect(checkpoint(bot).lastScan).toMatchObject({ handedToEntry: 1, skipped: {} });
+    expect(turnIds(bot)).toEqual([]);
+  });
+
+  it('补到的真人新消息清零机器人互聊计数，更早的不清', async () => {
+    const { BotLoopBreaker } = await import('../src/services/bot-loop-breaker.js');
+    const reset = vi.spyOn(BotLoopBreaker.prototype, 'humanMessage');
+    try {
+      const bot = newBot();
+      net.chats.set(bot.appId, [{ chatId: 'oc_restart_loop_new' }, { chatId: 'oc_restart_loop_old' }]);
+      stoppedProcess(bot)();
+      const now = T0 + HOUR;
+      net.history.set('oc_restart_loop_new', [row({ id: 'om_restart_loop_new', chatId: 'oc_restart_loop_new', at: now - 1_000, mentions: [bot.openId] })]);
+      net.history.set('oc_restart_loop_old', [row({ id: 'om_restart_loop_old', chatId: 'oc_restart_loop_old', at: now - 10 * MIN, mentions: [bot.openId] })]);
+      restart(bot, now);
+      await drain();
+      expect(turnIds(bot).sort()).toEqual(['om_restart_loop_new', 'om_restart_loop_old']);
+      expect(reset.mock.calls.map(([chatId]) => chatId)).toEqual(['oc_restart_loop_new']);
+    } finally { reset.mockRestore(); }
+  });
+
+  it('同行 Bot 的消息不算实时，仍按补收限量处理', async () => {
+    const peer = 'ou_restart_peer_bot';
+    const bot = newBot({ allowedUsers: [USER, peer] });
+    const chatId = 'oc_restart_peer';
+    net.chats.set(bot.appId, [{ chatId }]);
+    stoppedProcess(bot)();
+    const asked = STOPPED + 1_000;
+    net.history.set(chatId, [row({
+      id: 'om_restart_peer', chatId, at: asked, bot: 'cli_restart_peer_bot', botOpenId: peer, mentions: [bot.openId],
+    })]);
+    restart(bot);
+    await drain();
+    expect(turnIds(bot)).toEqual(['om_restart_peer']);
+    expect(bot.turns[0]!.ctx.ingressGapDelivery).toEqual({ createdAt: asked });
   });
 });
 

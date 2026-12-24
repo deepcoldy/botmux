@@ -51,7 +51,7 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
-import { useClosedHistorySearch } from './closed-history-search.js';
+import { useClosedHistorySearch, useSessionContentSearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
   ICON,
@@ -112,7 +112,7 @@ import {
   type TextEdit,
   type TextRange,
 } from './create-session-composer.js';
-import { store } from './store.js';
+import { contentMatchesForQuery, store } from './store.js';
 import {
   botAvatarHtml,
   botDisplayName,
@@ -1219,7 +1219,19 @@ export function HistoryModal(props: {
                 ) : null}
               </div>
             ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length === 0 ? (
+            {props.state.accessError ? (
+              <div className="history-error" role="status">
+                {props.state.accessError.kind === 'forbidden' ? t('sessions.history.forbidden') : (
+                  <>
+                    <strong>{t('sessions.history.signIn')}</strong>
+                    {props.state.accessError.loginUrl
+                      ? <p><a className="auth-login-link primary" href={props.state.accessError.loginUrl} target="_top" rel="noopener">{t('sessions.history.openSignIn')}</a></p>
+                      : <p>{t('sessions.history.localSignIn')}</p>}
+                  </>
+                )}
+              </div>
+            ) : null}
+            {!props.state.loading && !props.state.error && !props.state.accessError && props.state.messages.length === 0 ? (
               <div className="history-error">
                 {props.state.hasMore && props.onLoadMore ? (
                   <div className="fh-load-more-bar">
@@ -1257,7 +1269,7 @@ export function HistoryModal(props: {
               />
             ) : null}
           </div>
-          {props.footer ? <div className="history-modal-footer">{props.footer}</div> : null}
+          {props.footer && !props.state.accessError ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
     </ModalDialog>
@@ -1547,7 +1559,8 @@ export function SessionDetailsDrawer(props: {
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
   const footActions = row ? drawerFootActions(row) : 'none';
-  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed && !!terminal;
+  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed
+    && (!!terminal || (row.nativeSessionWeb === true && shouldOpenWritableTerminal()));
   const usage = row ? formatSessionRowUsage(row) : null;
   const runtime = sessionRuntimeLabel(row);
   const [envOpen, setEnvOpen] = useState(false);
@@ -2417,6 +2430,8 @@ export function SessionsPage(): React.JSX.Element {
   // 已关闭行的任务态固定为 closed；任务筛选非空时，它们不可能进入结果。
   const mayShowClosed = filters.status === '' && (effectiveScope === 'closed' || effectiveScope === SESSION_SCOPE_ANY);
   useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
+  useSessionContentSearch(bootstrapped ? filters.q : '', 'sessions');
+  const contentMatches = useStoreSelector(snapshot => contentMatchesForQuery(snapshot.contentSearch, filters.q, 'sessions'));
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
@@ -2430,6 +2445,8 @@ export function SessionsPage(): React.JSX.Element {
   // `#/sessions?session=<id>`（⌘K 全局搜索等跨页入口）直接打开该会话的详情抽屉；
   // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
   const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
+  const [historyLinkId, setHistoryLinkId] = useState<string | null>(() => hashQueryParam('history'));
+  const [assistantLinkId, setAssistantLinkId] = useState<string | null>(null);
   const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
   const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
 
@@ -2443,13 +2460,18 @@ export function SessionsPage(): React.JSX.Element {
   const {
     historyState,
     openHistoryModal,
-    closeHistoryModal,
+    closeHistoryModal: resetHistoryModal,
     loadMoreSessionHistory,
     appendHistoryOptimisticMessage,
     updateHistoryReactions,
     refreshHistoryModal,
     preloadHistory,
   } = useSessionHistoryState();
+  const closeHistoryModal = useCallback(() => {
+    resetHistoryModal();
+    setAssistantLinkId(null);
+    clearHashQueryParam('history');
+  }, [resetHistoryModal]);
   const historyPreloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleHistoryPreload = useCallback((row: any): void => {
     if (historyPreloadTimerRef.current) clearTimeout(historyPreloadTimerRef.current);
@@ -2556,13 +2578,13 @@ export function SessionsPage(): React.JSX.Element {
 
   const rows = useMemo(() => (
     // 范围与任务状态取交集；默认看板含已关闭，默认表格只看未关闭。
-    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban' })
+    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban', contentMatches })
       .sort((a, b) => compareRows(a, b, sortKey, sortDir))
-  ), [filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
+  ), [contentMatches, filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
   // 统计忽略会话范围，但保留任务状态及其它条件，数量就是点击胶囊后的匹配数。
   const runtimeCounts = useMemo(() => sessionRuntimeCounts(
-    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true }),
-  ), [filters, revision, storeRows, titleMode]);
+    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true, contentMatches }),
+  ), [contentMatches, filters, revision, storeRows, titleMode]);
   const selectRuntimeScope = (scope: string): void => {
     setFilters(prev => ({
       ...prev,
@@ -2617,31 +2639,51 @@ export function SessionsPage(): React.JSX.Element {
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
   const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
-  const drawerResolved = drawerRow !== null;
+  const linkedSessionId = historyLinkId ?? drawerSessionId;
+  const linkedRow = linkedSessionId ? rowsById.get(linkedSessionId) : undefined;
   useEffect(() => {
-    if (!drawerSessionId || drawerResolved) {
+    if (!linkedSessionId) {
       setSessionLink(null);
       return;
     }
-    setSessionLink({ id: drawerSessionId, state: 'loading' });
+    if (linkedRow) {
+      if (historyLinkId && !sessionSupports(linkedRow, 'history')) {
+        setSessionLink({ id: linkedSessionId, state: 'unavailable' });
+        return;
+      }
+      setSessionLink(null);
+      if (historyLinkId) {
+        openHistoryModal(linkedRow);
+        setAssistantLinkId(historyLinkId);
+        setHistoryLinkId(null);
+      }
+      return;
+    }
+    setSessionLink({ id: linkedSessionId, state: 'loading' });
     if (!bootstrapped) return;
 
     let active = true;
-    void store.ensureSession(drawerSessionId).then(() => {
-      if (active && !store.sessions.has(drawerSessionId)) {
-        setSessionLink({ id: drawerSessionId, state: 'unavailable' });
+    void store.ensureSession(linkedSessionId).then(() => {
+      if (active && !store.sessions.has(linkedSessionId)) {
+        setSessionLink({ id: linkedSessionId, state: 'unavailable' });
       }
     }, () => {
-      if (active && !store.sessions.has(drawerSessionId)) {
-        setSessionLink({ id: drawerSessionId, state: 'failed' });
+      if (active && !store.sessions.has(linkedSessionId)) {
+        setSessionLink({ id: linkedSessionId, state: 'failed' });
       }
     });
     return () => { active = false; };
-  }, [bootstrapped, drawerResolved, drawerSessionId, sessionLinkAttempt, sessionSnapshotVersion]);
+  }, [bootstrapped, historyLinkId, linkedRow, linkedSessionId, openHistoryModal, sessionLinkAttempt, sessionSnapshotVersion]);
   const closeDetails = useCallback(() => {
     setDrawerSessionId(null);
     clearHashQueryParam('session');
   }, []);
+  const dismissSessionLink = () => {
+    if (historyLinkId) {
+      setHistoryLinkId(null);
+      clearHashQueryParam('history');
+    } else closeDetails();
+  };
   // 下面这几个派生集合原来都是裸表达式，每次渲染（含每条 SSE session.update）都要
   // 在数千行上重跑一遍 filter/every/some。全部收进 useMemo：只有真正的输入变了才重算。
   // 全选只作用于表格当前已渲染的行：没展开的行用户看不到，不能被一键批量关掉。
@@ -2650,12 +2692,14 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const isAssistantLink = historyState !== null && assistantLinkId === historyState.sessionId;
   // hostTerminal (legacy owner) is an authoritative fallback: if the
   // /api/workbench/capabilities probe transiently fails and leaves the parsed
   // capabilities all-false, the owner must not lose the private composer until
   // a reload. Platform co-managers still rely on canAppendPrivateHistory.
   const canAppendPrivateHistory = ui.hostTerminal === true || ui.workbenchCapabilities.canAppendPrivateHistory === true;
-  const assistantSession = canAppendPrivateHistory && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantSession = canAppendPrivateHistory && !historyState?.accessError && historyRow && supportsPrivateGuidance(historyRow)
+    ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
@@ -3345,7 +3389,7 @@ export function SessionsPage(): React.JSX.Element {
 
       <DocCommentFailures />
 
-      {sessionLink && sessionLink.id === drawerSessionId && !drawerResolved ? (
+      {sessionLink && sessionLink.id === linkedSessionId ? (
         <div className="sessions-link-feedback">
           <span role="status">{t(`sessions.link.${sessionLink.state}`)}</span>{' '}
           {sessionLink.state !== 'loading' ? (
@@ -3353,7 +3397,7 @@ export function SessionsPage(): React.JSX.Element {
               {t('sessions.link.retry')}
             </button>
           ) : null}
-          <button type="button" onClick={closeDetails}>{t('sessions.link.dismiss')}</button>
+          <button type="button" onClick={dismissSessionLink}>{t('sessions.link.dismiss')}</button>
         </div>
       ) : null}
 
@@ -3560,6 +3604,7 @@ export function SessionsPage(): React.JSX.Element {
             sessionId={historyState.sessionId}
             open={!!historyState}
             assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            preferAssistant={isAssistantLink && Boolean(assistantSession && historyRow?.status !== 'closed')}
             assistantOwnerActions={ui.hostTerminal}
             assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}

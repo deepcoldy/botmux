@@ -112,7 +112,7 @@ describe('session-store persistence & semantic-CAS for Antigravity newTopics: cr
           return { conversationId: cid, title: 'New Shared Topic' };
         },
       },
-      { model: 'gemini-helium-medium', reasoningEffort: 'high' },
+      { model: 'gemini-helium', reasoningEffort: 'high' },
     );
 
     expect(convId).toBe('77777777-8888-9999-aaaa-bbbbbbbbbbbb');
@@ -124,7 +124,7 @@ describe('session-store persistence & semantic-CAS for Antigravity newTopics: cr
     // Clear pendingDefaults (as prompt_ready ACK does) and ensure stale writer cannot resurrect it
     const snapshotWithDefaults = structuredClone(store.getOwnedSession(ordinary.sessionId)!);
     expect(snapshotWithDefaults.antigravitySharedOpening?.pendingDefaults).toEqual({
-      model: 'gemini-helium-medium',
+      model: 'gemini-helium',
       reasoningEffort: 'high',
     });
 

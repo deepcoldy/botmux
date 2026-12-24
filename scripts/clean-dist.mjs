@@ -11,6 +11,9 @@
 import { lstat, readFile, rm } from 'node:fs/promises';
 import { basename, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { assertSourceBuildAllowed } from './check-bun-version.mjs';
+
+assertSourceBuildAllowed();
 
 const repoRoot = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const packageJson = JSON.parse(await readFile(resolve(repoRoot, 'package.json'), 'utf8'));

@@ -633,8 +633,11 @@ function scheduleWorkingDirErrorText(code: unknown, tr: ReturnType<typeof useT>)
 function placementLabel(s: ScheduleRow, tr: ReturnType<typeof useT>): string {
   if (isSchedulePrivateDelivery(s.resultDelivery)) {
     const position = s.executionPosition ?? s.resultDelivery?.position ?? 'top-level';
-    return tr(position === 'new-topic' ? 'schedules.deliveryNewTopic'
+    const label = tr(position === 'new-topic' ? 'schedules.deliveryNewTopic'
       : position === 'task' ? 'schedules.form.personalTask' : 'schedules.form.personalDirect');
+    // Silent personal runs always publish the result as a direct DM; the
+    // configured topic position only isolates the execution conversation.
+    return s.silent ? `${label} · ${tr('schedules.personalSilentDirectSuffix')}` : label;
   }
   const placement = scheduleExecutionPlacement(s);
   if (placement === 'local') return tr('schedules.deliveryLocal');
@@ -3905,9 +3908,11 @@ export function ScheduleFormModal(props: {
         </label>
         {(executionPosition === 'new-topic' || executionPosition === 'task') && silent ? (
           <p className="schedule-form-help">
-            {tr(hasDynamicTopicTitle
-              ? 'schedules.form.silentDynamicTitleConflict'
-              : 'schedules.form.silentNewTopicConflict')}
+            {hasDynamicTopicTitle
+              ? tr('schedules.form.silentDynamicTitleConflict')
+              : personalDelivery
+                ? tr('schedules.form.personalSilentTopicHelp')
+                : tr('schedules.form.silentNewTopicConflict')}
           </p>
         ) : null}
 

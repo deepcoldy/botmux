@@ -78,6 +78,15 @@ export interface PtyHandle {
 export type SubmitRecheckResult = boolean | {
   submitted: boolean;
   cliSessionId?: string;
+  /** Byte offset in the matched transcript path immediately BEFORE this
+   *  submit's bytes were appended. Adapters whose log can contain rebuilt
+   *  history (e.g. NCA v1→v2 migration) use this as a deterministic attach
+   *  floor so a path switch never replays pre-live turns into the queue. */
+  transcriptFloorOffset?: number;
+  /** Transcript path and opened-file identity that produced the floor. Pending
+   * attachment must not apply the number to a different path or generation. */
+  transcriptFloorPath?: string;
+  transcriptFloorFileIdentity?: string;
   /** Positive native ownership of the matched record (see the Codex adapter).
    *  Absent means "submitted, but not proven to be THIS pane's conversation". */
   ownershipProven?: boolean;
@@ -88,6 +97,10 @@ export type SubmitRecheckResult = boolean | {
   /** See the writeInput result's `proveConsumed` / `settleConsumed`. */
   proveConsumed?: () => { cliSessionId?: string } | undefined;
   settleConsumed?: () => void;
+  /** With `submitted: false`: the CLI may still hold this input in its own
+   *  queue. Weak evidence, only good for postponing the verdict: it neither
+   *  confirms this submit nor says anything about resending it. */
+  maybeQueued?: boolean;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -131,6 +144,7 @@ export interface WriteInputContext {
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  codexAppReceiveSteer?: true;
   /** A recovered busy runner may only steer this input, never start it. */
   upgradeSteerToken?: string;
   /** Optional local image file paths for runner adapters that load and encode
@@ -266,6 +280,10 @@ export interface CliModelDetectionOptions {
 }
 
 export interface CliAdapter {
+  /** Tools execute in a separate host, outside the worker's isolation boundary. */
+  readonly executesOutsideWorker?: boolean;
+  /** Authenticated Dashboard navigation to an existing native session. */
+  buildSessionWebUrl?(opts: { cliSessionId?: string }): string | null;
   /** A local launcher can delegate execution to an off-host workspace without sharing its cwd. */
   readonly remoteWorkspace?: boolean;
   /** Unique identifier */
@@ -781,6 +799,12 @@ export interface CliAdapter {
   ): Promise<void | {
     submitted: boolean;
     cliSessionId?: string;
+    /** Byte offset in the matched transcript immediately before this submit's
+     *  bytes; lets a rebuilt-log path switch skip pre-live history. See
+     *  SubmitRecheckResult.transcriptFloorOffset. */
+    transcriptFloorOffset?: number;
+    transcriptFloorPath?: string;
+    transcriptFloorFileIdentity?: string;
     /** Positive native ownership of the submit evidence; see SubmitRecheckResult. */
     ownershipProven?: boolean;
     /** Not-yet-owned session id candidate; see SubmitRecheckResult. */
@@ -1448,6 +1472,7 @@ export interface CliAdapter {
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
 
+
   /** One read-only DIRECTORY whose canonical identity must be revalidated after
    *  realpath. Linux additionally opens that exact identity in the final launch
    *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
@@ -1671,6 +1696,9 @@ export interface StructuredBridgeDrainContext {
   /** Antigravity shared Server: multiple external writers require exact input
    *  matching, native user-turn identity, and fail-closed overlap handling. */
   sharedServerMode?: boolean;
+  /** Optional lower timestamp bound (ms) for arming shared-server overlap
+   *  blocking during `split-live` history replay. */
+  sharedTurnOverlapSinceMs?: number;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */
@@ -1740,6 +1768,10 @@ export interface StructuredBridgeSpec {
    *  - absent: the driver is stateless.
    */
   readonly stateCommit?: 'drain' | 'ingest';
+  /** A fresh attach of this path contains rebuilt history and therefore needs
+   *  a positive, admission-proven byte floor. Workers must leave it pending
+   *  rather than defaulting to zero when no such proof is available. */
+  readonly requiresPositiveFreshAttachFloor?: (path: string) => boolean;
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
     bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
@@ -1779,7 +1811,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'dsh-web' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。

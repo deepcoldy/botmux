@@ -14,8 +14,9 @@
  *   pendingRepo      等选仓 / 建 worktree，worker 未起（持久化镜像 Session.pendingRepoSetup）
  *   worktreeCreating pendingRepo 之上正在建 worktree 或提交选仓（会话内 /repo wt 在无 pendingRepo 时也会置位）
  *   queued           停起态（Session.queued，worker:null，等 dashboard「开始」/ 群里第一条消息激活）
- *   dormant          会话在、worker 不在（restore 后等 refork、开场 fork 尚未发生）——今天透传会被
- *                    deliverPassthroughToExistingSession 的"worker 不在线"分支拒绝，正文触发 refork
+ *   dormant          会话在、worker 不在（restore 后等 refork、开场 fork 尚未发生）——正文触发 refork；
+ *                    `/goal` 类 adapter-default 冷启动透传在可恢复会话上复用同一准入链并字面投递，
+ *                    其它透传仍由 deliverPassthroughToExistingSession 的"worker 不在线"分支拒绝
  *   spawning         worker 已起、CLI 提示符未就绪（!cliReady）
  *   ready            提示符就绪、首轮未发（Session.initialUserTurnPending）
  *   running          正常运行

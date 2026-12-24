@@ -34,6 +34,10 @@ import { admitSessionCommand } from '../src/services/session-command-gateway.js'
 import { createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import type { CliId } from '../src/adapters/cli/types.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
+import { shouldWriteNow } from '../src/utils/input-gate.js';
+import { pendingInputAllowsTypeAhead, visibleTurnInputAllowsTypeAhead } from '../src/utils/pending-input-queue.js';
+import { isTypeAheadBlockedByBypass, resolvePtyInputPolicy } from '../src/utils/pty-input-policy.js';
+import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
 import { BusyReadyFallbackGate } from '../src/utils/busy-ready-fallback.js';
 import type { WorkerToDaemon } from '../src/types.js';
@@ -1576,9 +1580,8 @@ describe('Hook review input hold', () => {
     expect(rawGate).toMatch(/refreshHookReviewInputHold\([\s\S]*\bhookReviewInputHold\b[\s\S]*\.enqueueRaw\(/);
   });
 
-  it('wires disableCliBypass into the runtime type-ahead policy', () => {
+  it('wires disableCliBypass and sharedServer.transport directly into resolvePtyInputPolicy', () => {
     for (const disableCliBypass of [true, false]) {
-      const bypassArgs: unknown[][] = [];
       const policyArgs: unknown[][] = [];
       const cliAdapter = { id: 'codex' };
       const runtimePtyInputPolicy = loadWorkerFunction<() => unknown>('runtimePtyInputPolicy', {
@@ -1587,12 +1590,11 @@ describe('Hook review input hold', () => {
         backendScreenEvidenceIsAuthoritativeForMutation: () => true,
         codexAppRuntimeTypeAheadReady: () => false,
         traexAutoModelInputHold: () => false,
-        isTypeAheadBlockedByBypass: (...args: unknown[]) => { bypassArgs.push(args); return `blocked:${String(args[1])}`; },
         resolvePtyInputPolicy: (...args: unknown[]) => { policyArgs.push(args); return 'policy'; },
       });
       expect(runtimePtyInputPolicy()).toBe('policy');
-      expect(bypassArgs).toEqual([[cliAdapter, disableCliBypass]]);
-      expect(policyArgs[0]?.[3]).toBe(`blocked:${disableCliBypass}`);
+      expect(policyArgs[0]?.[0]).toBe(cliAdapter);
+      expect(policyArgs[0]?.[3]).toEqual({ disableCliBypass, sharedServerTransport: undefined });
     }
   });
 
@@ -1603,12 +1605,694 @@ describe('Hook review input hold', () => {
       backendScreenEvidenceIsAuthoritativeForMutation: () => true,
       codexAppRuntimeTypeAheadReady: () => false,
       traexAutoModelInputHold: () => hold,
-      isTypeAheadBlockedByBypass: () => false,
       resolvePtyInputPolicy: () => ({ supportsTypeAhead: true, allowBackToBackWrites: true, preferPromptReady: true }),
     });
     expect(runtimePtyInputPolicy()).toEqual({
       supportsTypeAhead: !hold, allowBackToBackWrites: !hold, preferPromptReady: true,
     });
+  });
+
+  it.each([
+    { label: 'shared agy-connect', sharedServer: { transport: 'agy-connect' as const, serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json', home: '/tmp/agy' }, expectedTypeAhead: false, expectedBackToBack: false },
+    { label: 'standalone', sharedServer: undefined, expectedTypeAhead: true, expectedBackToBack: true },
+  ])('forces strict serial PTY delivery for Antigravity $label without affecting standalone', ({ sharedServer, expectedTypeAhead, expectedBackToBack }) => {
+    const runtimePtyInputPolicy = loadWorkerFunction<() => { supportsTypeAhead: boolean; allowBackToBackWrites: boolean }>('runtimePtyInputPolicy', {
+      cliAdapter: createCliAdapterSync('antigravity', '/bin/agy'),
+      lastInitConfig: { cliId: 'antigravity', disableCliBypass: false, ...(sharedServer ? { sharedServer } : {}) },
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      codexAppRuntimeTypeAheadReady: () => false,
+      traexAutoModelInputHold: () => false,
+      resolvePtyInputPolicy,
+    });
+    expect(runtimePtyInputPolicy()).toEqual({
+      supportsTypeAhead: expectedTypeAhead,
+      allowBackToBackWrites: expectedBackToBack,
+    });
+  });
+
+  it('queues incoming messages while Antigravity shared Server is busy instead of type-ahead flushing, while standalone still flushes', () => {
+    const runSendToPtyWhileBusy = (sharedServer?: { transport: 'agy-connect'; serverFile: string; home: string }) => {
+      const pendingMessages: Array<{ content: string; turnId?: string }> = [];
+      const flushPending = vi.fn();
+      const cliAdapter = createCliAdapterSync('antigravity', '/bin/agy');
+      const scope: Record<string, unknown> = {
+        fatalWorkerErrorPending: false,
+        rememberTurnLinkRefMode: () => {},
+        inputForcesSerialTurn: () => false,
+        parseScheduledTurnId: () => undefined,
+        cancelledQueuedTurnIds: new Set<string>(),
+        initPromptMaterialized: true,
+        traexAutoModelController: null,
+        commandLineWritesPending: 0,
+        backend: {},
+        cliAdapter,
+        lastInitConfig: { cliId: 'antigravity', disableCliBypass: false, ...(sharedServer ? { sharedServer } : {}) },
+        backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+        codexAppRuntimeTypeAheadReady: () => false,
+        traexAutoModelInputHold: () => false,
+        isTypeAheadBlockedByBypass,
+        resolvePtyInputPolicy,
+        pendingInputAllowsTypeAhead,
+        visibleTurnInputAllowsTypeAhead,
+        shouldWriteNow,
+        durableTurnInFlight: false,
+        directRpcTurnBlocksTypeAhead: () => false,
+        programStatusBlockedHoldsTypeAhead: () => false,
+        activeTurnBlocks: () => false,
+        visibleTurnClosed: () => false,
+        lastSpawnPersistentReattach: false,
+        traexAutoModelRuntimeEligible: () => false,
+        isPromptReady: false,
+        isFlushing: false,
+        awaitingFirstPrompt: false,
+        idleDetector: { isStartupComplete: () => true },
+        codexRunnerFreshness: 'fresh',
+        shouldHoldCodexRunnerInput: () => false,
+        piSubmitReadyGate: { shouldHold: () => false },
+        pendingMessages,
+        freshnessInputQueue: { enqueueNormal: (item: { content: string; turnId?: string }) => pendingMessages.push(item) },
+        coalescePendingScheduledInputs: () => {},
+        preemptActiveTurnForNewMessage: () => false,
+        tuiPromptBlocking: false,
+        effectiveBackendType: 'tmux',
+        pendingCodexUpgradeSteer: () => false,
+        recoverSessionRenameAfterPersistentReattach: () => false,
+        sessionRenameInFlight: () => false,
+        activeTurnAuthority: { snapshot: () => undefined },
+        flushPending,
+        cliName: () => 'Antigravity',
+        scheduleBusyPatternIdleProbe: () => {},
+        traexQuestionDraftWaiting: false,
+        hookReviewInputHold: null,
+        log: () => {},
+        send: () => {},
+      };
+      scope.runtimePtyInputPolicy = loadWorkerFunction('runtimePtyInputPolicy', scope);
+      const sendToPty = loadWorkerFunction<(content: string, turnId?: string, opts?: Record<string, unknown>) => boolean>('sendToPty', scope);
+      const accepted = sendToPty('queued turn 2', 'om_turn_2', {});
+      return { accepted, pendingMessages, flushCalls: flushPending.mock.calls.length };
+    };
+
+    const sharedResult = runSendToPtyWhileBusy({
+      transport: 'agy-connect',
+      serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+      home: '/tmp/agy',
+    });
+    expect(sharedResult.accepted).toBe(true);
+    expect(sharedResult.pendingMessages).toHaveLength(1);
+    expect(sharedResult.flushCalls).toBe(0);
+
+    const standaloneResult = runSendToPtyWhileBusy(undefined);
+    expect(standaloneResult.accepted).toBe(true);
+    expect(standaloneResult.pendingMessages).toHaveLength(1);
+    expect(standaloneResult.flushCalls).toBe(1);
+  });
+
+  it('drives real IdleDetector external working/idle before the first BotMux write on Antigravity shared Server while preserving boot filtering', () => {
+    const adapter = createCliAdapterSync('antigravity', '/bin/agy');
+    const sharedDetector = new IdleDetector(adapter, undefined, {
+      programStatusExternalTurnsAfterFirstReady: true,
+    });
+    const busyEvents: number[] = [];
+    const idleEvents: string[] = [];
+    sharedDetector.onBusy(() => busyEvents.push(Date.now()));
+    sharedDetector.onIdle(source => idleEvents.push(source));
+
+    // 1) Startup phase (before first valid ready): boot-time working/idle MUST still be ignored.
+    sharedDetector.observeProgramStatus({ state: 'working' });
+    expect(sharedDetector.programStatusHeldWorking()).toBe(false);
+    expect(busyEvents).toHaveLength(0);
+    sharedDetector.observeProgramStatus({ state: 'idle' });
+    expect(idleEvents).toEqual([]);
+
+    // 2) Screen confirms first valid ready — still NO BotMux write yet (`inputCycleStarted === false`).
+    sharedDetector.adoptPromptReady();
+    expect(sharedDetector.isIdleNow()).toBe(true);
+
+    // Child subtask working before first write does not engage root cycle.
+    sharedDetector.observeProgramStatus({ state: 'working', id: 'child-1' });
+    expect(sharedDetector.programStatusHeldWorking()).toBe(false);
+
+    // 3) External WebUI turn starts and reports top-level `working` -> engages authority and fires onBusy.
+    sharedDetector.observeProgramStatus({ state: 'working' });
+    expect(sharedDetector.programStatusActive()).toBe(true);
+    expect(sharedDetector.programStatusHeldWorking()).toBe(true);
+    expect(sharedDetector.programStatusHeldBusy()).toBe(true);
+    expect(busyEvents).toHaveLength(1);
+
+    // 4) External WebUI turn finishes -> reports top-level `idle` -> fires onIdle('program-status').
+    sharedDetector.observeProgramStatus({ state: 'idle' });
+    expect(sharedDetector.programStatusHeldWorking()).toBe(false);
+    expect(idleEvents).toEqual(['program-status']);
+
+    // Standalone Antigravity without shared-server opt-in keeps ignoring pre-write working.
+    const standaloneDetector = new IdleDetector(adapter);
+    standaloneDetector.adoptPromptReady();
+    standaloneDetector.observeProgramStatus({ state: 'working' });
+    expect(standaloneDetector.programStatusHeldWorking()).toBe(false);
+  });
+
+  it('retains a scheduled Antigravity shared-server write when external working arrives during async admission and flushes once after idle', async () => {
+    const sharedServer = {
+      transport: 'agy-connect' as const,
+      serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json',
+      home: '/tmp/agy',
+    };
+    const agyAdapter = createCliAdapterSync('antigravity', '/bin/agy');
+
+    for (const pauseOnCall of [1, 2] as const) {
+      const detector = new IdleDetector(agyAdapter, undefined, {
+        programStatusExternalTurnsAfterFirstReady: true,
+      });
+      detector.adoptPromptReady();
+
+      const h = workerSubmitHarness();
+      const scheduledItem = { turnId: `schedule:task-${pauseOnCall}`, content: `scheduled prompt ${pauseOnCall}` };
+      h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, scheduledItem);
+      const writeInput = vi.fn(async (_pty: unknown, _content: string, ctx?: { beforeSubmit?: () => boolean }) => {
+        if (ctx?.beforeSubmit?.() === false) {
+          return { submitted: false, submissionDisposition: 'untouched' as const };
+        }
+        return { submitted: true };
+      });
+      let admissionCalls = 0;
+      let resolvePausedAdmission: ((decision: 'allow' | 'retain' | 'reject') => void) | undefined;
+
+      Object.assign(h.scope, {
+        lastInitConfig: { cliId: 'antigravity', disableCliBypass: false, sharedServer },
+        cliAdapter: { ...agyAdapter, writeInput },
+        idleDetector: detector,
+        isPromptReady: true,
+        promptReadinessRevision: 0,
+        effectiveBackendType: 'tmux',
+        isRemoteBackendType: () => false,
+        resolveAntigravityProofTranscriptPath: () => undefined,
+        resolveAntigravityTranscriptPath: () => undefined,
+        armAntigravityCotForTurn: vi.fn(),
+        recordStructuredInput: vi.fn(),
+        acknowledgeTurnInputCommitted: vi.fn(),
+        structuredTurnsWithSubmitNotice: new Set<string>(),
+        parseScheduledTurnId: (id: string) => (id.startsWith('schedule:') ? { taskId: id.slice('schedule:'.length) } : undefined),
+        automaticScheduledInputTask: () => undefined,
+        scheduledAdmissionWasStopped: () => false,
+        scheduledAdmissionWasLiteralInvalidated: () => false,
+        cancelScheduledAdmissionRetry: vi.fn(),
+        scheduleScheduledAdmissionRetry: vi.fn(),
+        discardUnwrittenScheduledInput: vi.fn(),
+        settleScheduledCliInputHold: (_item: unknown, decision: 'reject' | 'retain', onHold: (d: 'reject' | 'retain') => void) => {
+          onHold(decision);
+        },
+        scheduledCliInputWriteHold: (item: unknown, isCurrent: () => boolean) => {
+          if (!isCurrent()) return 'retain';
+          return h.scope.cliSubmissionInFlight?.item !== item ? 'retain' : undefined;
+        },
+        requestScheduledWriteAdmission: vi.fn(async () => {
+          admissionCalls++;
+          // Pause either call 1 (pre-dequeue admission) or call 2 (write-edge
+          // admission inside runScheduledCliInputWrite after beginCliWriteCycle
+          // cleared isPromptReady) so an external `working` arrives mid-await.
+          if (admissionCalls === pauseOnCall) {
+            return new Promise<'allow' | 'retain' | 'reject'>(resolve => {
+              resolvePausedAdmission = resolve;
+            });
+          }
+          return 'allow';
+        }),
+        restoreSessionRenameReadiness: vi.fn(() => {
+          if (detector.programStatusHeldBusy() || h.scope.antigravitySharedServerBusy()) return;
+          h.scope.isPromptReady = true;
+        }),
+        beginCliWriteCycle: vi.fn(() => { h.scope.isPromptReady = false; }),
+        resolvePtyInputPolicy,
+        traexAutoModelInputHold: () => false,
+        codexAppRuntimeTypeAheadReady: () => false,
+        hasAntigravityPendingTasks: () => false,
+        antigravityFooterSubagents: 0,
+        structuredBridgeDriverState: {},
+      });
+      h.scope.antigravitySharedServerBusy = loadWorkerFunction('antigravitySharedServerBusy', h.scope);
+      h.scope.runtimePtyInputPolicy = loadWorkerFunction('runtimePtyInputPolicy', h.scope);
+      h.scope.runScheduledCliInputWrite = loadWorkerFunction('runScheduledCliInputWrite', h.scope);
+      h.scope.flushPending = loadWorkerFunction('flushPending', h.scope);
+
+      // 1) Start flush while ready -> enters async admission after beginCliWriteCycle().
+      const firstFlush = h.scope.flushPending();
+      await vi.waitFor(() => { expect(resolvePausedAdmission).toBeDefined(); });
+      expect(h.scope.isPromptReady).toBe(false);
+
+      // 2) External WebUI turn starts while admission is pending -> IdleDetector enters working!
+      detector.observeProgramStatus({ state: 'working' });
+      expect(detector.programStatusHeldWorking()).toBe(true);
+      expect(h.scope.antigravitySharedServerBusy()).toBe(true);
+
+      // 3) Daemon resolves admission with 'allow', but shared-server busy check vetoes before prepare/write!
+      resolvePausedAdmission!('allow');
+      await firstFlush;
+      expect(writeInput).not.toHaveBeenCalled();
+      expect(h.scope.pendingMessages).toEqual([scheduledItem]);
+      expect(h.scope.isPromptReady).toBe(false);
+
+      // 4) External WebUI turn finishes -> IdleDetector emits program-status idle ->
+      //    auto-redrives flushPending and writes ONCE!
+      let idleRedrive: Promise<void> | undefined;
+      detector.onIdle(source => {
+        if (source === 'program-status') {
+          h.scope.isPromptReady = true;
+          idleRedrive = h.scope.flushPending();
+        }
+      });
+      detector.observeProgramStatus({ state: 'idle' });
+      expect(h.scope.antigravitySharedServerBusy()).toBe(false);
+      expect(idleRedrive).toBeDefined();
+      await idleRedrive;
+      expect(writeInput).toHaveBeenCalledTimes(1);
+      expect(h.scope.pendingMessages).toEqual([]);
+    }
+  });
+
+  it('retains a real Antigravity adapter write when external working arrives during proactive-feedback await before submit and flushes once after idle', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'botmux-agy-presubmit-'));
+    tempDirs.push(stateDir);
+    const historyPath = join(stateDir, 'history.jsonl');
+    writeFileSync(historyPath, '', 'utf8');
+
+    const conversationId = '11111111-2222-4333-8444-555555555555';
+    const sharedServer = {
+      transport: 'agy-connect' as const,
+      serverFile: join(stateDir, 'cli-server.json'),
+      home: stateDir,
+    };
+    const agyAdapter = createCliAdapterSync('antigravity', '/bin/agy');
+    expect(agyAdapter.writeInputDefersPreparation).toBe(true);
+    agyAdapter.buildArgs({
+      sessionId: 'test-session',
+      resume: true,
+      resumeSessionId: conversationId,
+      cliVersion: '1.6.0',
+      antigravitySharedServer: true,
+      antigravityStateDir: stateDir,
+    });
+    agyAdapter.applySpawnOutcome?.({ reattach: false, cliVersion: '1.6.0' });
+
+    const surveyBanner = [
+      '────────────────────────────────────────────────────────────',
+      "How's the CLI experience so far? Help us improve:",
+      '  [1] Bad   [2] Fine   [3] Good   [0] Dismiss',
+      '────────────────────────────────────────────────────────────',
+      '>',
+      '────────────────────────────────────────────────────────────',
+      '? for shortcuts',
+    ].join('\n');
+    const idleScreen = '>\n? for shortcuts\n';
+    let currentScreen = surveyBanner;
+
+    const detector = new IdleDetector(agyAdapter, undefined, {
+      programStatusExternalTurnsAfterFirstReady: true,
+    });
+    detector.adoptPromptReady();
+
+    const pastedPayloads: string[] = [];
+    const specialKeys: string[] = [];
+    const ptyBackend = {
+      captureCurrentScreen: () => currentScreen,
+      sendSpecialKeys: (key: string) => {
+        specialKeys.push(key);
+        if (key === 'Escape') {
+          currentScreen = idleScreen;
+          // Simulate an external WebUI turn starting while writeInput awaits
+          // its post-Escape 50ms delay before submitting the paste frame.
+          detector.observeProgramStatus({ state: 'working' });
+        }
+        return true;
+      },
+      submitBracketedPaste: (text: string) => {
+        pastedPayloads.push(text);
+        appendFileSync(historyPath, `${JSON.stringify({
+          display: text,
+          timestamp: Date.now(),
+          workspace: stateDir,
+          conversationId,
+        })}\n`);
+        return true;
+      },
+      write: vi.fn(),
+    };
+
+    const h = workerSubmitHarness();
+    const queuedItem = { turnId: 'turn-feedback-race', dispatchAttempt: 1, content: 'feedback-race prompt' };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, queuedItem);
+    const submitFailureNotify = vi.fn();
+    Object.assign(h.scope, {
+      backend: ptyBackend,
+      lastInitConfig: {
+        cliId: 'antigravity',
+        cliSessionId: conversationId,
+        disableCliBypass: false,
+        sharedServer,
+      },
+      cliAdapter: agyAdapter,
+      idleDetector: detector,
+      isPromptReady: true,
+      promptReadinessRevision: 0,
+      effectiveBackendType: 'tmux',
+      isRemoteBackendType: () => false,
+      resolveAntigravityProofTranscriptPath: () => undefined,
+      resolveAntigravityTranscriptPath: () => undefined,
+      armAntigravityCotForTurn: vi.fn(),
+      recordStructuredInput: vi.fn(),
+      acknowledgeTurnInputCommitted: vi.fn(),
+      shouldPreserveAntigravitySubmittedTurn: () => false,
+      applyAuthoritativeAntigravitySessionId: vi.fn(),
+      structuredTurnsWithSubmitNotice: new Set<string>(),
+      scheduleBusyPatternIdleProbe: vi.fn(),
+      scheduleSubmitFailureNotify: submitFailureNotify,
+      beginCliWriteCycle: vi.fn(() => { h.scope.isPromptReady = false; }),
+      resolvePtyInputPolicy,
+      traexAutoModelInputHold: () => false,
+      codexAppRuntimeTypeAheadReady: () => false,
+      hasAntigravityPendingTasks: () => false,
+      antigravityFooterSubagents: 0,
+      structuredBridgeDriverState: {},
+    });
+    h.scope.antigravitySharedServerBusy = loadWorkerFunction('antigravitySharedServerBusy', h.scope);
+    h.scope.runtimePtyInputPolicy = loadWorkerFunction('runtimePtyInputPolicy', h.scope);
+    h.scope.flushPending = loadWorkerFunction('flushPending', h.scope);
+
+    // Wire real IdleDetector onIdle -> restores readiness and re-drives flushPending automatically.
+    let idleRedrivePromise: Promise<void> | undefined;
+    detector.onIdle(source => {
+      if (source === 'program-status') {
+        h.scope.isPromptReady = true;
+        idleRedrivePromise = h.scope.flushPending();
+      }
+    });
+
+    // 1) Initial flush hits real Antigravity writeInput -> dismisses survey with Escape
+    //    -> external working arrives during await delay(50) -> beforeSubmit vetoes!
+    await h.scope.flushPending();
+    expect(specialKeys).toEqual(['Escape']);
+    expect(pastedPayloads).toEqual([]);
+    expect(ptyBackend.write).not.toHaveBeenCalled();
+    expect(h.scope.noteCliInputWritten).not.toHaveBeenCalled();
+    expect(h.scope.markActiveTurnStarted).not.toHaveBeenCalled();
+    expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    expect(submitFailureNotify).not.toHaveBeenCalled();
+    expect(h.scope.pendingMessages).toEqual([queuedItem]);
+    expect(h.scope.isPromptReady).toBe(false);
+
+    // 2) External WebUI turn finishes -> IdleDetector emits program-status idle ->
+    //    auto-redrives flushPending and submits the exact payload ONCE.
+    detector.observeProgramStatus({ state: 'idle' });
+    expect(idleRedrivePromise).toBeDefined();
+    await idleRedrivePromise;
+    expect(pastedPayloads).toEqual(['feedback-race prompt']);
+    expect(h.scope.noteCliInputWritten).toHaveBeenCalledTimes(1);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(submitFailureNotify).not.toHaveBeenCalled();
+  });
+
+  it('refuses unverified legacy fallback on shared-server reattach, preserves queue and respawns thin client (and fails closed without loop on unverified fresh spawn)', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'botmux-agy-reattach-paste-'));
+    tempDirs.push(stateDir);
+    const conversationId = '22222222-3333-4444-8555-666666666666';
+    const sharedServer = {
+      transport: 'agy-connect' as const,
+      serverFile: join(stateDir, 'cli-server.json'),
+      home: stateDir,
+    };
+
+    // Case 1: reattach with missing persisted reattachCliVersion and a live PID
+    // whose executable does not match `/bin/agy` -> live-binary proof returns false.
+    {
+      const agyAdapter = createCliAdapterSync('antigravity', '/bin/agy');
+      agyAdapter.buildArgs({
+        sessionId: 'test-session',
+        resume: true,
+        resumeSessionId: conversationId,
+        reattach: true,
+        cliVersion: '1.6.0',
+        antigravitySharedServer: true,
+        antigravityStateDir: stateDir,
+      });
+      agyAdapter.applySpawnOutcome?.({
+        reattach: true,
+        cliVersion: '1.6.0',
+        reattachCliVersion: undefined,
+      });
+
+      const ptyBackend = {
+        cliPid: process.pid,
+        captureCurrentScreen: () => '>\n? for shortcuts\n',
+        sendSpecialKeys: vi.fn(() => true),
+        sendText: vi.fn(() => true),
+        sendLines: vi.fn(() => true),
+        submitBracketedPaste: vi.fn(() => true),
+        write: vi.fn(),
+      };
+
+      const h = workerSubmitHarness();
+      const queuedItem = { turnId: 'turn-reattach-unverified', dispatchAttempt: 1, content: 'line1\nline2' };
+      h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, queuedItem);
+      const restartCliProcess = vi.fn(async () => {});
+      const submitFailureNotify = vi.fn();
+      Object.assign(h.scope, {
+        backend: ptyBackend,
+        lastInitConfig: {
+          cliId: 'antigravity',
+          cliSessionId: conversationId,
+          disableCliBypass: false,
+          sharedServer,
+        },
+        cliAdapter: agyAdapter,
+        isPromptReady: true,
+        lastSpawnPersistentReattach: true,
+        effectiveBackendType: 'tmux',
+        isRemoteBackendType: () => false,
+        restartCliProcess,
+        scheduleSubmitFailureNotify: submitFailureNotify,
+        resolveAntigravityProofTranscriptPath: () => undefined,
+        resolveAntigravityTranscriptPath: () => undefined,
+        armAntigravityCotForTurn: vi.fn(),
+        recordStructuredInput: vi.fn(),
+        acknowledgeTurnInputCommitted: vi.fn(),
+        structuredTurnsWithSubmitNotice: new Set<string>(),
+        scheduleBusyPatternIdleProbe: vi.fn(),
+        beginCliWriteCycle: vi.fn(() => { h.scope.isPromptReady = false; }),
+        resolvePtyInputPolicy,
+        traexAutoModelInputHold: () => false,
+        codexAppRuntimeTypeAheadReady: () => false,
+        hasAntigravityPendingTasks: () => false,
+        antigravityFooterSubagents: 0,
+        structuredBridgeDriverState: {},
+      });
+      h.scope.antigravitySharedServerBusy = loadWorkerFunction('antigravitySharedServerBusy', h.scope);
+      h.scope.runtimePtyInputPolicy = loadWorkerFunction('runtimePtyInputPolicy', h.scope);
+      h.scope.flushPending = loadWorkerFunction('flushPending', h.scope);
+
+      await h.scope.flushPending();
+      expect(ptyBackend.submitBracketedPaste).not.toHaveBeenCalled();
+      expect(ptyBackend.sendLines).not.toHaveBeenCalled();
+      expect(ptyBackend.sendText).not.toHaveBeenCalled();
+      expect(ptyBackend.sendSpecialKeys).not.toHaveBeenCalled();
+      expect(ptyBackend.write).not.toHaveBeenCalled();
+      expect(h.scope.noteCliInputWritten).not.toHaveBeenCalled();
+      expect(h.scope.markActiveTurnStarted).not.toHaveBeenCalled();
+      expect(submitFailureNotify).not.toHaveBeenCalled();
+      expect(h.scope.pendingMessages).toEqual([queuedItem]);
+      expect(restartCliProcess).toHaveBeenCalledTimes(1);
+      expect(restartCliProcess).toHaveBeenCalledWith(
+        expect.stringContaining('bracketed paste'),
+        expect.objectContaining({
+          immediate: true,
+          preservePending: true,
+          restartSharedClient: true,
+        }),
+      );
+    }
+
+    // Case 2: fresh spawn with unverified cliVersion (undefined) must NOT loop
+    // restartCliProcess; it refuses without PTY writes, removes the queue head,
+    // and surfaces an explicit failure notification.
+    {
+      const agyAdapter = createCliAdapterSync('antigravity', '/bin/agy');
+      agyAdapter.buildArgs({
+        sessionId: 'test-session',
+        resume: true,
+        resumeSessionId: conversationId,
+        reattach: false,
+        cliVersion: undefined,
+        antigravitySharedServer: true,
+        antigravityStateDir: stateDir,
+      });
+      agyAdapter.applySpawnOutcome?.({
+        reattach: false,
+        cliVersion: undefined,
+        reattachCliVersion: undefined,
+      });
+
+      const ptyBackend = {
+        captureCurrentScreen: () => '>\n? for shortcuts\n',
+        sendSpecialKeys: vi.fn(() => true),
+        sendText: vi.fn(() => true),
+        sendLines: vi.fn(() => true),
+        submitBracketedPaste: vi.fn(() => true),
+        write: vi.fn(),
+      };
+
+      const h = workerSubmitHarness();
+      const queuedItem = { turnId: 'turn-fresh-unverified', dispatchAttempt: 1, content: 'line1\nline2' };
+      h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, queuedItem);
+      const restartCliProcess = vi.fn(async () => {});
+      const submitFailureNotify = vi.fn();
+      Object.assign(h.scope, {
+        backend: ptyBackend,
+        lastInitConfig: {
+          cliId: 'antigravity',
+          cliSessionId: conversationId,
+          disableCliBypass: false,
+          sharedServer,
+        },
+        cliAdapter: agyAdapter,
+        isPromptReady: true,
+        lastSpawnPersistentReattach: false,
+        effectiveBackendType: 'tmux',
+        isRemoteBackendType: () => false,
+        restartCliProcess,
+        scheduleSubmitFailureNotify: submitFailureNotify,
+        resolveAntigravityProofTranscriptPath: () => undefined,
+        resolveAntigravityTranscriptPath: () => undefined,
+        armAntigravityCotForTurn: vi.fn(),
+        recordStructuredInput: vi.fn(),
+        acknowledgeTurnInputCommitted: vi.fn(),
+        structuredTurnsWithSubmitNotice: new Set<string>(),
+        scheduleBusyPatternIdleProbe: vi.fn(),
+        beginCliWriteCycle: vi.fn(() => { h.scope.isPromptReady = false; }),
+        resolvePtyInputPolicy,
+        traexAutoModelInputHold: () => false,
+        codexAppRuntimeTypeAheadReady: () => false,
+        hasAntigravityPendingTasks: () => false,
+        antigravityFooterSubagents: 0,
+        structuredBridgeDriverState: {},
+      });
+      h.scope.antigravitySharedServerBusy = loadWorkerFunction('antigravitySharedServerBusy', h.scope);
+      h.scope.runtimePtyInputPolicy = loadWorkerFunction('runtimePtyInputPolicy', h.scope);
+      h.scope.flushPending = loadWorkerFunction('flushPending', h.scope);
+
+      await h.scope.flushPending();
+      expect(ptyBackend.submitBracketedPaste).not.toHaveBeenCalled();
+      expect(ptyBackend.sendLines).not.toHaveBeenCalled();
+      expect(ptyBackend.sendText).not.toHaveBeenCalled();
+      expect(ptyBackend.sendSpecialKeys).not.toHaveBeenCalled();
+      expect(ptyBackend.write).not.toHaveBeenCalled();
+      expect(h.scope.noteCliInputWritten).not.toHaveBeenCalled();
+      expect(restartCliProcess).not.toHaveBeenCalled();
+      expect(h.scope.pendingMessages).toEqual([]);
+      expect(submitFailureNotify).toHaveBeenCalledTimes(1);
+      expect(submitFailureNotify.mock.calls[0]?.[4]).toBe('antigravity_shared_server_paste_unverified');
+    }
+  });
+
+  it('does not resurrect, restart, or double-settle a queued item cancelled while shared-server reattach awaits live-binary proof', async () => {
+    const stateDir = mkdtempSync(join(tmpdir(), 'botmux-agy-reattach-cancel-'));
+    tempDirs.push(stateDir);
+    const conversationId = '33333333-4444-4555-8666-777777777777';
+    const sharedServer = {
+      transport: 'agy-connect' as const,
+      serverFile: join(stateDir, 'cli-server.json'),
+      home: stateDir,
+    };
+
+    const agyAdapter = createCliAdapterSync('antigravity', '/bin/agy');
+    agyAdapter.buildArgs({
+      sessionId: 'test-session',
+      resume: true,
+      resumeSessionId: conversationId,
+      reattach: true,
+      cliVersion: '1.6.0',
+      antigravitySharedServer: true,
+      antigravityStateDir: stateDir,
+    });
+    agyAdapter.applySpawnOutcome?.({
+      reattach: true,
+      cliVersion: '1.6.0',
+      reattachCliVersion: undefined,
+    });
+
+    const h = workerSubmitHarness();
+    const cancelledItem = { turnId: 'turn-cancelled-mid-proof', dispatchAttempt: 1, content: 'line1\nline2' };
+    h.scope.pendingMessages.splice(0, h.scope.pendingMessages.length, cancelledItem);
+    let cancelledDuringProof = false;
+    const ptyBackend = {
+      get cliPid() {
+        // Triggered right before `await antigravityLiveBinaryIsOnDiskReady(...)`:
+        // cancel/remove the queue-owned item while the async proof is suspended.
+        if (!cancelledDuringProof) {
+          cancelledDuringProof = true;
+          queueMicrotask(() => {
+            const idx = h.scope.pendingMessages.indexOf(cancelledItem);
+            if (idx >= 0) h.scope.pendingMessages.splice(idx, 1);
+          });
+        }
+        return process.pid;
+      },
+      captureCurrentScreen: () => '>\n? for shortcuts\n',
+      sendSpecialKeys: vi.fn(() => true),
+      sendText: vi.fn(() => true),
+      sendLines: vi.fn(() => true),
+      submitBracketedPaste: vi.fn(() => true),
+      write: vi.fn(),
+    };
+
+    const restartCliProcess = vi.fn(async () => {});
+    const submitFailureNotify = vi.fn();
+    Object.assign(h.scope, {
+      backend: ptyBackend,
+      lastInitConfig: {
+        cliId: 'antigravity',
+        cliSessionId: conversationId,
+        disableCliBypass: false,
+        sharedServer,
+      },
+      cliAdapter: agyAdapter,
+      isPromptReady: true,
+      lastSpawnPersistentReattach: true,
+      effectiveBackendType: 'tmux',
+      isRemoteBackendType: () => false,
+      restartCliProcess,
+      scheduleSubmitFailureNotify: submitFailureNotify,
+      resolveAntigravityProofTranscriptPath: () => undefined,
+      resolveAntigravityTranscriptPath: () => undefined,
+      armAntigravityCotForTurn: vi.fn(),
+      recordStructuredInput: vi.fn(),
+      acknowledgeTurnInputCommitted: vi.fn(),
+      structuredTurnsWithSubmitNotice: new Set<string>(),
+      scheduleBusyPatternIdleProbe: vi.fn(),
+      beginCliWriteCycle: vi.fn(() => { h.scope.isPromptReady = false; }),
+      resolvePtyInputPolicy,
+      traexAutoModelInputHold: () => false,
+      codexAppRuntimeTypeAheadReady: () => false,
+      hasAntigravityPendingTasks: () => false,
+      antigravityFooterSubagents: 0,
+      structuredBridgeDriverState: {},
+    });
+    h.scope.antigravitySharedServerBusy = loadWorkerFunction('antigravitySharedServerBusy', h.scope);
+    h.scope.runtimePtyInputPolicy = loadWorkerFunction('runtimePtyInputPolicy', h.scope);
+    h.scope.flushPending = loadWorkerFunction('flushPending', h.scope);
+
+    await h.scope.flushPending();
+    expect(cancelledDuringProof).toBe(true);
+    expect(h.scope.pendingMessages).toEqual([]);
+    expect(ptyBackend.submitBracketedPaste).not.toHaveBeenCalled();
+    expect(ptyBackend.sendLines).not.toHaveBeenCalled();
+    expect(ptyBackend.sendText).not.toHaveBeenCalled();
+    expect(ptyBackend.sendSpecialKeys).not.toHaveBeenCalled();
+    expect(ptyBackend.write).not.toHaveBeenCalled();
+    expect(h.scope.noteCliInputWritten).not.toHaveBeenCalled();
+    expect(h.scope.markActiveTurnStarted).not.toHaveBeenCalled();
+    expect(restartCliProcess).not.toHaveBeenCalled();
+    expect(submitFailureNotify).not.toHaveBeenCalled();
+    expect(h.scope.emitTurnTerminal).not.toHaveBeenCalled();
+    expect(h.scope.isPromptReady).toBe(true);
   });
 });
 

@@ -9,7 +9,7 @@ import { NATIVE_STANDALONE_ASK_ORIGIN, hasAskCardShell } from './ask-types.js';
 import { isHookPermissionAskWithAutoApprove } from './ask-hook/types.js';
 import type { DaemonSession } from './types.js';
 import { patchReplyCardWithAuditRedaction, replyCardSandboxBlocked, replyFooterHomeAnchorForRecord, stripReplyFooterSessionNameForRecord } from './turn-reply-card.js';
-import { TurnReplyCardStore, replyCardIsTerminal, type TurnReplyCardTransport } from '../services/turn-reply-card.js';
+import { TurnReplyCardStore, replyCardIsTerminal, replyCardTurnStartedAtMs, type TurnReplyCardTransport } from '../services/turn-reply-card.js';
 import { buildTurnReplyCard, replyCardPresentation } from '../im/lark/turn-reply-card.js';
 import { getSession } from '../services/session-store.js';
 import { supportsTaskSummary } from '../services/task-progress-activity.js';
@@ -139,6 +139,7 @@ export async function publishReplyCardAsk(ask: PendingAsk, result?: AskResult, c
         sessionId: record.sessionId,
         cliId,
         planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+        turnStartedAtMs: replyCardTurnStartedAtMs(record),
         cliSessionId: sess?.cliSessionId,
         cwd: sess?.workingDir,
       });

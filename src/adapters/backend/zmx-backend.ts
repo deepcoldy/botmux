@@ -1001,6 +1001,11 @@ export class ZmxBackend implements SessionBackend {
       this.lastOpts = frozenOpts;
     }
 
+    // Authoritative fresh branch: re-run strict launch validation. ZMX never
+    // downgrades a stale reattach to fresh (it throws above), so this is a true
+    // new process; a prediction-lenient early pass must still be re-checked.
+    if (!this.reattaching) opts.validateFreshLaunch?.({ bin, args });
+
     logger.debug(
       `[zmx:${this.sessionName}] spawn ${this.reattaching ? 'reattach' : 'fresh'} ` +
       `bin=${bin} args=${JSON.stringify(args)} cwd=${opts.cwd}`,

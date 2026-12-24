@@ -6,6 +6,7 @@ import {
   BOT_PROFILE_SHARED_PARTS,
   BotAgentSection,
   CardBehaviorSection,
+  DocCommentEditSection,
   LarkToolBindingSection,
   LocalAddressSection,
   OncallProfileChip,
@@ -706,5 +707,87 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallProfileChip', () => 
     });
     activeRenderers.push(oldDaemonRenderer);
     expect(oldDaemonRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
+  });
+});
+
+describe('DocCommentEditSection', () => {
+  it('renders all 4 options, saves selection to /doc-comment-edit-policy, and rolls back on failure', async () => {
+    let failNext = false;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (failNext) {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ ok: false, error: 'boom' }) };
+      }
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, docCommentEditPolicy: parsed.docCommentEditPolicy }) };
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const patchBot = vi.fn();
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(DocCommentEditSection, {
+        bot: { larkAppId: 'app_doc' } as BotDefaultsRow,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+
+    const radio = (opt: string) => renderer.root.findByProps({ 'data-action': `doc-comment-edit-policy-${opt}` });
+    expect(radio('owner').props['aria-checked']).toBe(true);
+    expect(radio('allowed-users').props['aria-checked']).toBe(false);
+    expect(radio('doc-editors').props['aria-checked']).toBe(false);
+    expect(radio('always').props['aria-checked']).toBe(false);
+
+    await act(async () => { radio('doc-editors').props.onClick(); });
+    expect(patchBot).toHaveBeenCalledWith('app_doc', { docCommentEditPolicy: 'doc-editors' });
+    expect(fetcher).toHaveBeenCalledWith('/api/bots/app_doc/doc-comment-edit-policy', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ docCommentEditPolicy: 'doc-editors' }),
+    }));
+
+    // Failed save rolls back to previous value.
+    failNext = true;
+    patchBot.mockClear();
+    await act(async () => { radio('always').props.onClick(); });
+    expect(patchBot).toHaveBeenNthCalledWith(1, 'app_doc', { docCommentEditPolicy: 'always' });
+    expect(patchBot).toHaveBeenNthCalledWith(2, 'app_doc', { docCommentEditPolicy: 'owner' });
+  });
+
+  it('toggles docCommentNotifyOwner via /doc-comment-notify-owner and rolls back on failure', async () => {
+    let failNext = false;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (failNext) {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ ok: false, error: 'boom' }) };
+      }
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, docCommentNotifyOwner: parsed.enabled }) };
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const patchBot = vi.fn();
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(DocCommentEditSection, {
+        bot: { larkAppId: 'app_doc_notify' } as BotDefaultsRow,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-doc-comment-notify-owner' });
+    expect(toggle().props.checked).toBe(true);
+
+    await act(async () => { toggle().props.onChange({ currentTarget: { checked: false } }); });
+    expect(patchBot).toHaveBeenCalledWith('app_doc_notify', { docCommentNotifyOwner: false });
+    expect(fetcher).toHaveBeenCalledWith('/api/bots/app_doc_notify/doc-comment-notify-owner', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ enabled: false }),
+    }));
+
+    failNext = true;
+    patchBot.mockClear();
+    await act(async () => { toggle().props.onChange({ currentTarget: { checked: false } }); });
+    expect(patchBot).toHaveBeenNthCalledWith(1, 'app_doc_notify', { docCommentNotifyOwner: false });
+    expect(patchBot).toHaveBeenNthCalledWith(2, 'app_doc_notify', { docCommentNotifyOwner: true });
   });
 });

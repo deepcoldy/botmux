@@ -8,6 +8,7 @@ import { ModalDialog } from './modal-dialog.js';
 import { isVersionedPluginCachePath } from '../../core/skills/cache-path.js';
 import { SkillPacksTab } from './skills/skill-packs-tab.js';
 import { detectSourceType, SkillLibraryTab } from './skills/skill-library-tab.js';
+import { SkillDetailDrawer } from './skills/skill-detail-drawer.js';
 import { BotAssignmentsTab } from './skills/bot-assignments-tab.js';
 import { DeliverySettingsTab } from './skills/delivery-settings-tab.js';
 import {
@@ -417,6 +418,8 @@ export function InstalledSkillsLibrary(props: {
   busySkill: string | null;
   removingNames: Set<string>;
   status: StatusMessage;
+  inspectingSkill?: string | null;
+  onInspect?(name: string): void;
   onUpdate(name: string): void;
   onRequestRemove(names: string[]): void;
   /** search prefill arriving from a cross-tab navigation */
@@ -708,14 +711,20 @@ export function InstalledSkillsLibrary(props: {
             {visibleSkills.map(skill => {
               const isSelected = selected.has(skill.name);
               const isRemoving = props.removingNames.has(skill.name);
+              const isInspecting = !selectionMode && props.inspectingSkill === skill.name;
+              const isInspectable = !selectionMode && !isRemoving && Boolean(props.onInspect);
               return (
                 <article
-                  className={`skills-row skills-installed-card${selectionMode ? ' is-selectable' : ''}${isSelected ? ' is-selected' : ''}${isRemoving ? ' is-removing' : ''}`}
+                  className={`skills-row skills-installed-card${selectionMode ? ' is-selectable' : ''}${isInspectable ? ' is-inspectable' : ''}${isInspecting ? ' is-inspecting' : ''}${isSelected ? ' is-selected' : ''}${isRemoving ? ' is-removing' : ''}`}
                   data-skill={skill.name}
                   data-selection-mode={selectionMode ? 'true' : undefined}
                   key={skill.name}
                   aria-busy={isRemoving || undefined}
-                  onClick={selectionMode ? () => toggleSelected(skill.name) : undefined}
+                  onClick={selectionMode
+                    ? () => toggleSelected(skill.name)
+                    : isInspectable
+                      ? () => props.onInspect?.(skill.name)
+                      : undefined}
                 >
                   <div className="skills-row-body">
                     <div className="skills-row-title">
@@ -770,10 +779,39 @@ export function InstalledSkillsLibrary(props: {
                   </div>
                   {selectionMode ? null : (
                     <div className="skills-card-actions">
-                      <button type="button" data-action="update-skill" disabled={props.busySkill === `${skill.name}:update` || isRemoving} onClick={() => props.onUpdate(skill.name)}>
+                      {props.onInspect ? (
+                        <button
+                          type="button"
+                          data-action="inspect-skill"
+                          disabled={isRemoving}
+                          onClick={event => {
+                            event?.stopPropagation?.();
+                            props.onInspect?.(skill.name);
+                          }}
+                        >
+                          {tr('skills.inspect')}
+                        </button>
+                      ) : null}
+                      <button
+                        type="button"
+                        data-action="update-skill"
+                        disabled={props.busySkill === `${skill.name}:update` || isRemoving}
+                        onClick={event => {
+                          event?.stopPropagation?.();
+                          props.onUpdate(skill.name);
+                        }}
+                      >
                         {tr('skills.update')}
                       </button>
-                      <button type="button" data-action="remove-skill" disabled={isRemoving} onClick={() => props.onRequestRemove([skill.name])}>
+                      <button
+                        type="button"
+                        data-action="remove-skill"
+                        disabled={isRemoving}
+                        onClick={event => {
+                          event?.stopPropagation?.();
+                          props.onRequestRemove([skill.name]);
+                        }}
+                      >
                         {tr('skills.remove')}
                       </button>
                     </div>
@@ -948,6 +986,22 @@ export function SkillsPage() {
 
   const [globalBusy, setGlobalBusy] = useState<'project' | 'delivery' | null>(null);
   const [skillBusy, setSkillBusy] = useState<string | null>(null);
+  const [inspectingSkillName, setInspectingSkillName] = useState<string | null>(null);
+
+  const inspectingSkill = useMemo(
+    () => (inspectingSkillName ? skills.find(skill => skill.name === inspectingSkillName) ?? null : null),
+    [inspectingSkillName, skills],
+  );
+
+  useEffect(() => {
+    if (inspectingSkillName && !loading && !skills.some(skill => skill.name === inspectingSkillName)) {
+      setInspectingSkillName(null);
+    }
+  }, [inspectingSkillName, loading, skills]);
+
+  const handleSkillContentUpdated = useCallback((updated: SkillRow) => {
+    setSkills(current => current.map(skill => (skill.name === updated.name ? { ...skill, ...updated } : skill)));
+  }, [setSkills]);
   const [busyBotIds, setBusyBotIds] = useState<Set<string>>(() => new Set());
   const [botStatuses, setBotStatuses] = useState<Record<string, StatusMessage>>({});
   const [installedStatus, setInstalledStatus] = useState<StatusMessage>(null);
@@ -1662,6 +1716,8 @@ export function SkillsPage() {
               removalError={removalError}
               skillBusy={skillBusy}
               installedStatus={installedStatus}
+              inspectingSkill={inspectingSkillName}
+              onInspectSkill={name => setInspectingSkillName(name)}
               onUpdateSkill={name => void updateSkill(name)}
               onRequestRemove={requestSkillRemoval}
               onCancelRemoval={cancelSkillRemoval}
@@ -1721,6 +1777,12 @@ export function SkillsPage() {
               SkillSegmented={SkillSegmented}
             />
           )}
+
+          <SkillDetailDrawer
+            skill={inspectingSkill}
+            onClose={() => setInspectingSkillName(null)}
+            onSkillUpdated={handleSkillContentUpdated}
+          />
 
           <ModalDialog
             className="skills-discovery-dialog"

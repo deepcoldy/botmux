@@ -18,12 +18,20 @@ No command needed. Open any Feishu doc the bot can access and `@the bot` in a co
 - **Each comment thread in the doc gets its own session**, so conversations don't mix.
 
 If the person mentioning the bot is not the bot owner, the bot still **replies right away**, but only after it manages to DM the owner a notice: who mentioned it, in which doc. If that notice can't be sent (or the bot has no owner configured), the bot doesn't reply and the auto-registration is undone. This is "notify, don't approve": the owner always knows, but replies don't wait for approval. To stop replying in a doc, the owner sends `/watch-comment off <doc link>`.
+To disable these owner DM notices, turn off **Notify bot owner via DM on non-owner @mentions** under **Dashboard → Bot Settings → Permissions & Security → Document Comments** (or set `"docCommentNotifyOwner": false` in `bots.json`), which takes effect immediately.
 
 > This zero-command path relies on Feishu pushing the comment event to the bot. If the first mention gets no response, check "One-time setup" below, or register explicitly with `/watch-comment`.
 
 ## Let the bot edit the document
 
-Share the document with the bot with edit permission, and install lark-cli in the bot's environment. When the bot owner mentions this bot in a comment and explicitly requests an edit, the bot edits the document directly and replies with a summary. It only answers ordinary questions and other people's comments; an owner comment without a mention of this bot does not authorize edits.
+Share the document with the bot with edit permission, and install lark-cli in the bot's environment. By default, only when the bot owner mentions this bot in a comment and explicitly requests an edit will the bot edit the document directly; ordinary questions and comments without a mention do not authorize edits.
+
+To configure who can trigger direct edits via comments, open **Dashboard → Bot Settings → Permissions & Security → Document Comments** (or set `docCommentEditPolicy` in `bots.json`), which takes effect immediately:
+
+- `owner` (**Owner**, default): only the bot owner mentioning this bot.
+- `allowed-users` (**Allowed Users**): members of this bot's `allowedUsers` list (including owner) mentioning this bot.
+- `doc-editors` (**Doc Editors**): commenters verified to hold Feishu edit permission on the document when mentioning this bot (fails closed when verification is unavailable or the commenter lacks edit access).
+- `always` (**Always Allow**): any commenter mentioning this bot (even with comment-only document access; use only in trusted environments).
 
 The bot makes local changes only in the requested part of this document, without deleting or resolving comments. Mention it again in the same comment thread to retain context, or bind the document to a topic with `/watch-comment` to share one session across the whole document.
 

@@ -11,7 +11,13 @@ export type DurableReplicaPoolRegistry = ReturnType<typeof createDurableReplicaP
 
 export interface ReplicaPoolLocalFallbackDeps {
   localReplicaId: string;
-  versionTag?: string;
+  /**
+   * Static tag or a lazy reader. The reader is invoked only when the local
+   * fallback snapshot is actually built (i.e. the route matched and primary
+   * registry is unavailable), so constructing deps for an unrelated request
+   * never runs the synchronous version derivation.
+   */
+  versionTag?: string | (() => string);
   startedAt: number;
   now?: () => number;
   listLocalBots(): Array<{
@@ -65,6 +71,9 @@ export async function handleReplicaPoolApi(
     if (deps.coordinationMode !== 'primary' || !deps.registry) {
       const now = deps.localFallback.now?.() ?? Date.now();
       const host = deps.localFallback.sampleHostMetrics?.();
+      const versionTag = typeof deps.localFallback.versionTag === 'function'
+        ? deps.localFallback.versionTag()
+        : deps.localFallback.versionTag;
       const nodes: DurableReplicaNodeState[] = deps.localFallback.listLocalBots().map(bot => ({
         version: 1,
         type: 'botmux.replica-pool.node',
@@ -75,7 +84,7 @@ export async function handleReplicaPoolApi(
         claimPausedReason: 'none',
         activeSessions: bot.activeSessions,
         activeTurns: bot.activeTurns,
-        ...(deps.localFallback.versionTag ? { versionTag: deps.localFallback.versionTag } : {}),
+        ...(versionTag ? { versionTag } : {}),
         startedAt: deps.localFallback.startedAt,
         heartbeatAt: now,
         expiresAt: now + 60_000,
@@ -93,7 +102,7 @@ export async function handleReplicaPoolApi(
         ...(host?.cpuPercent !== undefined ? { cpuPercent: host.cpuPercent } : {}),
         ...(host?.memoryUsedBytes !== undefined ? { memoryUsedBytes: host.memoryUsedBytes } : {}),
         ...(host?.memoryLimitBytes !== undefined ? { memoryLimitBytes: host.memoryLimitBytes } : {}),
-        ...(deps.localFallback.versionTag ? { versionTag: deps.localFallback.versionTag } : {}),
+        ...(versionTag ? { versionTag } : {}),
         startedAt: deps.localFallback.startedAt,
         heartbeatAt: now,
         expiresAt: now + 60_000,

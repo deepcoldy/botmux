@@ -124,6 +124,8 @@ export function resolveGatewayEnvironment(
     gatewayDataDir(env),
     env.BOTMUX_SESSION_ID?.trim() || undefined,
     startPid,
+    undefined,
+    env,
   )?.sessionId.trim();
   return sessionId ? { ...env, BOTMUX_SESSION_ID: sessionId } : env;
 }

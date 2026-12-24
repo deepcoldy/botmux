@@ -2,6 +2,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { join } from 'node:path';
 import { parseStopIfEmptyCliOutcome } from '../../core/desktop-host-leases.js';
 import { inspectSupervisorState } from '../../core/fleet-process-identity.js';
+import { persistentRuntimeSourceEntry } from '../../core/persistent-runtime-manifest.js';
+import { isPathInsideBoundary } from './path-boundary.js';
 import { readFleetState } from '../../core/fleet-state-store.js';
 import { pidAlive } from '../../core/fleet-supervisor.js';
 import type { DesktopRuntimeState } from './types.js';
@@ -137,7 +139,9 @@ export function isSupervisorOwnedByBundledRuntime(
   bundled: Pick<BundledRuntimeCandidate, 'root' | 'cliPath'> | undefined,
 ): boolean {
   if (!bundled || !live.supervisorEntry) return false;
-  return live.supervisorEntry === bundled.cliPath || live.supervisorEntry.startsWith(`${bundled.root}/`);
+  if (live.supervisorEntry === bundled.cliPath || isPathInsideBoundary(live.supervisorEntry, bundled.root)) return true;
+  const sourceEntry = persistentRuntimeSourceEntry(live.supervisorEntry);
+  return Boolean(sourceEntry && (sourceEntry === bundled.cliPath || isPathInsideBoundary(sourceEntry, bundled.root)));
 }
 
 function parseOwnershipRecord(raw: string): ZeroBotOwnershipRecord | null {

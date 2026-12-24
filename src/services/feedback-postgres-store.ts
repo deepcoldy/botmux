@@ -70,7 +70,7 @@ class PostgresFeedbackStore implements FeedbackStore {
     const result = (await client.query('SELECT content_hash,content_ref FROM responses WHERE response_id=$1', [row.response_id])).rows[0];
     const values: Row = {};
     for (const key of [
-      'delivery_id', 'response_id', 'bot_app_id', 'session_id', 'turn_id', 'native_session_id', 'platform',
+      'delivery_id', 'response_id', 'bot_app_id', 'session_id', 'turn_id', 'native_session_id', 'native_turn_id', 'platform',
       'platform_app_id', 'platform_message_id', 'dispatch_attempt', 'chat_id', 'topic_root_id', 'scope',
       'workflow_id', 'task_id', 'parent_task_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort',
       'skill_name', 'skill_version', 'card_mode', 'status', 'completed_at', 'level', 'requester_subject_id', 'created_at',
@@ -141,8 +141,9 @@ class PostgresFeedbackStore implements FeedbackStore {
         usage_json: json(input.usage), webhook_destinations_json: json(input.webhookDestinations),
         correlation_discriminator: input.correlationDiscriminator ?? '',
       };
-      for (const column of ['bot_app_id', 'session_id', 'turn_id', 'native_session_id', 'dispatch_attempt', 'chat_id', 'topic_root_id', 'scope', 'workflow_id', 'task_id', 'parent_task_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'card_mode', 'status', 'duration_ms', 'completed_at']) {
-        row[column] = (input as unknown as Row)[camel(column)] ?? null;
+      for (const column of ['bot_app_id', 'session_id', 'turn_id', 'native_session_id', 'native_turn_id', 'dispatch_attempt', 'chat_id', 'topic_root_id', 'scope', 'workflow_id', 'task_id', 'parent_task_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'card_mode', 'status', 'duration_ms', 'completed_at']) {
+        const value = (input as unknown as Row)[camel(column)];
+        row[column] = column === 'native_turn_id' && typeof value === 'string' ? (value.trim() || null) : (value ?? null);
       }
       await this.insert(client, 'deliveries', row);
       const winner = (await client.query('SELECT * FROM deliveries WHERE delivery_id=$1', [deliveryId])).rows[0];
@@ -187,7 +188,7 @@ class PostgresFeedbackStore implements FeedbackStore {
     const existing = (await client.query('SELECT payload_json FROM turn_completion_events WHERE delivery_id=$1', [deliveryId])).rows[0];
     if (existing) return decode(existing.payload_json);
     const payload: Row = { type: 'turn.completed', version: 1, eventId: stableId('evt', deliveryId, row.terminal_status), time: row.terminal_completed_at, status: row.terminal_status, deliveryId, contentHash: row.content_hash };
-    for (const column of ['platform', 'platform_message_id', 'platform_app_id', 'bot_app_id', 'session_id', 'turn_id', 'content_ref', 'native_session_id', 'chat_id', 'topic_root_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'workflow_id', 'task_id', 'parent_task_id']) {
+    for (const column of ['platform', 'platform_message_id', 'platform_app_id', 'bot_app_id', 'session_id', 'turn_id', 'content_ref', 'native_session_id', 'native_turn_id', 'chat_id', 'topic_root_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'workflow_id', 'task_id', 'parent_task_id']) {
       if (row[column]) payload[camel(column)] = row[column];
     }
     if (row.dispatch_attempt != null) payload.dispatchAttempt = row.dispatch_attempt;

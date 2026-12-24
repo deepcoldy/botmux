@@ -168,6 +168,15 @@ describe('tmux upgrade card — botmux\'s own prebuilt tmux', () => {
     expect(text(libs)).toContain('libjemalloc.so.2');
   });
 
+  it('prototype-key reasons fall back to the platform text', () => {
+    for (const reason of ['constructor', 'toString', '__proto__', 'hasOwnProperty']) {
+      const json = buildTmuxUpgradeCard(model('needs_upgrade', {
+        plan: { auto: false, reason: 'unmanaged_binary', prebuiltUnavailable: { reason } },
+      }), 'n', 'en');
+      expect(text(json)).not.toMatch(/tmux_upgrade\.|Function|object Object/);
+    }
+  });
+
   it('a modified botmux tmux directory is reported, never offered for overwrite', () => {
     const json = buildTmuxUpgradeCard(model('needs_upgrade', {
       plan: { auto: false, reason: 'managed_modified', tmuxPath: '/home/u/.botmux/tools/tmux' },

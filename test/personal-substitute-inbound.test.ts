@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
   admitPersonalSubstituteInboundMessage,
+  buildPersonalBridgeWorkflowPrompt,
   createPersonalSubstituteInboundDelivery,
   PersonalSubstituteInboundPoller,
   PersonalSubstituteMessageDedupLedger,
@@ -9,9 +10,15 @@ import {
 } from '../src/core/personal-substitute-inbound.js';
 import { composeEffectiveSubstituteMode, type EffectivePersonalSubstituteMode } from '../src/core/personal-substitute-runtime.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import {
+  parseImUserBridgeInboundMessage,
+  PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+} from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeInboundMessage } from '../src/core/plugins/im-user-bridge/protocol.js';
 import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import { parseEventMessage } from '../src/im/lark/message-parser.js';
+import { classifySlash } from '../src/core/command-router.js';
+import { parseWorkflowGrillTrigger } from '../src/im/lark/workflow-slash-command.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const legacy = {
@@ -252,9 +259,42 @@ describe('personal bridge admission without a Bot in chat', () => {
     await expect(delivery(message())).resolves.toBeUndefined();
     expect(handlerCalls).toBe(1);
   });
+  it('never admits a plugin message while the selected transport is platform', async () => {
+    const handleNewTopic = vi.fn(async () => {});
+    const handleThreadReply = vi.fn(async () => {});
+    const delivery = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode({ transport: 'platform' }),
+      ownsSession: () => false, handleThreadReply, handleNewTopic,
+    });
+    await delivery(message());
+    expect(handleNewTopic).not.toHaveBeenCalled();
+    expect(handleThreadReply).not.toHaveBeenCalled();
+  });
 });
 
 describe('PersonalSubstituteInboundPoller lifecycle', () => {
+  it('does not probe or poll bridge plugins in platform mode', async () => {
+    const gateway = { probeStatus: vi.fn(), pollInbound: vi.fn() } as unknown as ImUserBridgeGateway;
+    let sleeping = false;
+    const poller = new PersonalSubstituteInboundPoller({
+      larkAppId: 'cli_target',
+      readConfig: () => ({ enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets, transport: 'platform' }),
+      enabledPluginIds: () => ['generic'], gateway, deliver: vi.fn(async () => {}),
+      sleep: async (_ms, signal) => {
+        sleeping = true;
+        await new Promise<void>(resolve => {
+          if (signal.aborted) { resolve(); return; }
+          signal.addEventListener('abort', () => resolve(), { once: true });
+        });
+        return false;
+      },
+    });
+    poller.start();
+    await vi.waitFor(() => { expect(sleeping).toBe(true); });
+    expect(gateway.probeStatus).not.toHaveBeenCalled();
+    expect(gateway.pollInbound).not.toHaveBeenCalled();
+    await poller.stop();
+  });
   it('starts at now, follows cursors, and aborts a long poll when the target is disabled', async () => {
     let personal: PersonalSubstituteGlobalConfig | undefined = {
       enabled: true, targetBotAppId: 'cli_target', targets: legacy.targets,
@@ -833,5 +873,137 @@ describe('PersonalSubstituteInboundPoller lifecycle', () => {
     await new Promise(resolve => setTimeout(resolve, 10));
     await poller.stop();
     expect(gateway.probeStatus).not.toHaveBeenCalled();
+  });
+});
+
+describe('PR #6013 long inbound text keeps full text for safety classification', () => {
+  const CAP = PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH;
+  const SIG = '本条消息由AI回答';
+
+  function ownerDirectPatch(patch: Record<string, unknown> = {}) {
+    return {
+      eventId: 'owner-long',
+      chatType: 'p2p' as const,
+      chatMode: 'direct' as const,
+      mentions: [],
+      sender: { userId: 'owner-user', openId: 'ou_owner', senderType: 'user' as const, isSelf: true },
+      ...patch,
+    };
+  }
+
+  it('cross-channel fallback dedup still collapses a >cap bridge copy against full WS text', () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const full = 'D'.repeat(CAP + 5_000) + 'tail-marker';
+    const parsed = parseImUserBridgeInboundMessage(message(ownerDirectPatch({ text: full })));
+    const bridge = ledger.claimWithLease({
+      larkAppId: 'cli_target', source: 'user-bridge', chatId: 'oc_group', senderId: 'ou_owner',
+      text: parsed.text, createdAtMs: NOW, eventId: 'bridge-event', messageIds: ['om_bridge_only'],
+    }, NOW);
+    bridge.complete();
+    const ws = ledger.claimWithLease({
+      larkAppId: 'cli_target', source: 'bot-ws', chatId: 'oc_group', senderId: 'ou_owner',
+      text: full, createdAtMs: NOW, messageIds: ['om_ws_only'],
+    }, NOW);
+    expect(bridge.claimed).toBe(true);
+    expect(ws.claimed).toBe(false);
+  });
+
+  it('keeps a trailing owner signature on a long echo so it is suppressed', () => {
+    const full = 'B'.repeat(CAP + 2_000) + `\n${SIG}`;
+    const parsed = parseImUserBridgeInboundMessage(message(ownerDirectPatch({ text: full })));
+    expect(Array.from(parsed.text)).toHaveLength(Array.from(full).length);
+    const result = admit(parsed, { ownerSendSignature: SIG });
+    expect(result).toMatchObject({ ok: false, reason: 'signed_owner_message' });
+  });
+
+  it('does not mistake a signature at the truncation boundary for an echo when real text follows', () => {
+    const marker = `\n${SIG}`;
+    const prefix = 'P'.repeat(CAP - Array.from(marker).length);
+    const full = prefix + marker + '\nreal request after the boundary';
+    const parsed = parseImUserBridgeInboundMessage(message(ownerDirectPatch({ text: full })));
+    expect(Array.from(parsed.text)).toHaveLength(Array.from(full).length);
+    const result = admit(parsed, { ownerSendSignature: SIG });
+    expect(result.ok === false && result.reason).not.toBe('signed_owner_message');
+  });
+
+  it('does not turn padded overflow into the exact pause command', () => {
+    const setPaused = vi.fn();
+    const forged = '/hold' + ' '.repeat(CAP + 100) + 'continue';
+    const parsed = parseImUserBridgeInboundMessage(message(ownerDirectPatch({ text: forged })));
+    const result = admit(parsed, { pauseCommand: '/hold' }, { setPaused });
+    expect(result.ok).toBe(false);
+    expect(result.reason).not.toBe('paused');
+    expect(setPaused).not.toHaveBeenCalled();
+  });
+
+  it('caps only the model-facing prompt while admission uses the full text', async () => {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const captured: any[] = [];
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(), ownsSession: () => false,
+      handleThreadReply: vi.fn(async () => {}),
+      handleNewTopic: async (_data, ctx) => {
+        captured.push(ctx);
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: { dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false, isPaused: () => false },
+    });
+    const longText = '@本人 /botmux ' + 'L'.repeat(CAP + 500);
+    await deliver(message({ eventId: 'prompt-cap', text: longText }), {
+      pluginId: 'bridge', self: { userId: 'owner-user' },
+    });
+    expect(captured).toHaveLength(1);
+    const prompt = captured[0]!.substituteTrigger.promptText as string;
+    expect(Array.from(prompt)).toHaveLength(CAP);
+    expect(prompt).toMatch(/^L+$/u);
+  });
+
+  async function deliverLongCommand(text: string, modePatch: Record<string, unknown>) {
+    const ledger = new PersonalSubstituteMessageDedupLedger();
+    const events: Array<{ data: any; ctx: any }> = [];
+    const deliver = createPersonalSubstituteInboundDelivery({
+      larkAppId: 'cli_target', resolveMode: () => mode(modePatch), ownsSession: () => false,
+      handleThreadReply: vi.fn(async () => {}),
+      handleNewTopic: async (data, ctx) => {
+        events.push({ data, ctx });
+        ctx.ingressAdmission!.admitted = true;
+      },
+      admissionDeps: { dedup: ledger, now: () => NOW, isKnownOwnerEcho: () => false, isPaused: () => false },
+    });
+    const msg = message({
+      eventId: `long-cmd-${events.length}`,
+      chatType: 'p2p', chatMode: 'direct', mentions: [],
+      text,
+    });
+    await deliver(msg, { pluginId: 'bridge', self: { userId: 'owner-user' } });
+    expect(events).toHaveLength(1);
+    return {
+      content: parseEventMessage(events[0]!.data).parsed.content as string,
+      ctx: events[0]!.ctx,
+    };
+  }
+
+  it('classifies the full /workflow new goal before capping its model expansion', async () => {
+    const full = '/workflow new ' + 'W'.repeat(CAP + 6000);
+    const { content, ctx } = await deliverLongCommand(full, { dmRequirePrefix: false });
+    expect(content).toBe(full);
+    const trigger = parseWorkflowGrillTrigger(content);
+    expect(trigger?.kind).toBe('goal');
+    if (trigger?.kind === 'goal') {
+      expect(trigger.goal.length).toBeGreaterThan(CAP);
+      const prompt = buildPersonalBridgeWorkflowPrompt(ctx, trigger.goal);
+      expect(Array.from(prompt).length).toBeLessThanOrEqual(CAP);
+    }
+  });
+
+  it('keeps the full multiline /close text in the event used for classification', async () => {
+    const full = '/close ' + 'x'.repeat(CAP + 21) + '\n/do-not-close';
+    const { content } = await deliverLongCommand(full, { dmRequirePrefix: false });
+    expect(content).toBe(full);
+    expect(classifySlash({
+      text: content, context: 'new-topic', phase: 'none',
+      passthrough: new Set(), coldStartPassthrough: new Set(),
+      senderIsBot: false, acceptSlashFromBots: false, cliId: 'claude',
+    })).toEqual({ kind: 'forward', reason: 'discussion' });
   });
 });

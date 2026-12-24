@@ -89,6 +89,62 @@ export function lastAssistantStopReason(event) {
   return undefined;
 }
 
+function readSessionEntries(ctx) {
+  try {
+    const manager = ctx?.sessionManager;
+    const branch = typeof manager?.getBranch === 'function' ? manager.getBranch() : undefined;
+    if (Array.isArray(branch)) return branch;
+    const entries = typeof manager?.getEntries === 'function' ? manager.getEntries() : undefined;
+    return Array.isArray(entries) ? entries : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function snapshotEntryBaseline(ctx) {
+  const entries = readSessionEntries(ctx);
+  if (!entries) return { count: 0, lastId: undefined };
+  const last = entries[entries.length - 1];
+  const lastId = typeof last?.id === 'string' && last.id.trim() ? last.id.trim() : undefined;
+  return { count: entries.length, lastId };
+}
+
+function findTurnOpeningUserEntryId(ctx, baseline) {
+  const entries = readSessionEntries(ctx);
+  if (!entries || entries.length === 0) return undefined;
+  let lastBoundaryIdx = -1;
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry?.type === 'custom' && entry.customType === PI_TURN_BOUNDARY_CUSTOM_TYPE) {
+      lastBoundaryIdx = i;
+      break;
+    }
+  }
+  let baselineStart = 0;
+  if (baseline.lastId) {
+    let foundBaseline = false;
+    for (let i = entries.length - 1; i >= 0; i--) {
+      if (entries[i]?.id === baseline.lastId) {
+        baselineStart = i + 1;
+        foundBaseline = true;
+        break;
+      }
+    }
+    if (!foundBaseline) return undefined;
+  } else if (baseline.count > 0 && baseline.count <= entries.length) {
+    baselineStart = baseline.count;
+  } else if (baseline.count > entries.length) {
+    return undefined;
+  }
+  const startIdx = lastBoundaryIdx >= 0 ? Math.max(lastBoundaryIdx + 1, baselineStart) : baselineStart;
+  for (let i = startIdx; i < entries.length; i++) {
+    const entry = entries[i];
+    if (entry?.type !== 'message' || entry.message?.role !== 'user') continue;
+    if (typeof entry.id === 'string' && entry.id.trim()) return entry.id.trim();
+  }
+  return undefined;
+}
+
 function hasStructuredSystemPromptSections(opts) {
   if (opts === null || typeof opts !== 'object' || Array.isArray(opts)) return false;
   const sections = opts.sections;
@@ -108,7 +164,13 @@ function appendPromptToForcedSystemPrompt(forced, prompt) {
 }
 
 export default function registerBotmuxTurnBoundaryExtension(pi) {
+  let lastStopReason;
+  let turnOpeningUserEntryId;
+  let entryBaseline = { count: 0, lastId: undefined };
+
   pi.on('session_start', (event, ctx) => {
+    lastStopReason = undefined;
+    turnOpeningUserEntryId = undefined;
     emitSubmitReady();
     writeSessionState(event, ctx);
     const fallbackThinking = process.env.BOTMUX_PI_RESUME_FALLBACK_THINKING;
@@ -130,21 +192,32 @@ export default function registerBotmuxTurnBoundaryExtension(pi) {
     try {
       pi.appendEntry(PI_TURN_BOUNDARY_CUSTOM_TYPE, { lastStopReason: null });
     } catch { /* ignore */ }
+    entryBaseline = snapshotEntryBaseline(ctx);
   });
 
-  let lastStopReason;
-
-  pi.on('agent_end', (event) => {
+  pi.on('agent_end', (event, ctx) => {
     const stopReason = lastAssistantStopReason(event);
     if (stopReason !== undefined) lastStopReason = stopReason;
+    if (turnOpeningUserEntryId === undefined) {
+      turnOpeningUserEntryId = findTurnOpeningUserEntryId(ctx, entryBaseline);
+    }
   });
 
-  pi.on('agent_settled', () => {
-    const data = { lastStopReason: lastStopReason ?? null };
+  pi.on('agent_settled', (_event, ctx) => {
+    if (turnOpeningUserEntryId === undefined) {
+      turnOpeningUserEntryId = findTurnOpeningUserEntryId(ctx, entryBaseline);
+    }
+    const nativeTurnId = turnOpeningUserEntryId;
+    const data = {
+      lastStopReason: lastStopReason ?? null,
+      ...(nativeTurnId ? { nativeTurnId } : {}),
+    };
     lastStopReason = undefined;
+    turnOpeningUserEntryId = undefined;
     try {
       pi.appendEntry(PI_TURN_BOUNDARY_CUSTOM_TYPE, data);
     } catch { /* ignore */ }
+    entryBaseline = snapshotEntryBaseline(ctx);
   });
 
   try {

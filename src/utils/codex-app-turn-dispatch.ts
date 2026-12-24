@@ -135,6 +135,10 @@ export class CodexAppTurnDispatchQueue {
     return entry ? { ...entry } : undefined;
   }
 
+  head(): Readonly<CodexAppTurnDispatchReservation> | undefined {
+    return this.queue[0];
+  }
+
   /** Resolve a runner-owned reply id to its worker-owned delivery attempt. */
   findByTurnId(turnId: string): CodexAppTurnDispatchReservation | undefined {
     const matches = this.queue.filter(candidate => candidate.turnId === turnId);

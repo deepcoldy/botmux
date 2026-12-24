@@ -88,6 +88,7 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'deepseek-pro/deepseek-v4-pro',
   ],
   'dsh': DSH_MODEL_CHOICES,
+  'dsh-web': [],
   'dsh-tui': DSH_MODEL_CHOICES,
   'mojo': [
     'doubao-seed-2.0-dogfooding',

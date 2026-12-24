@@ -222,7 +222,7 @@ describe('敏感动作清单', () => {
     'cleanup_session_worktree', 'close', 'compact_session', 'disconnect', 'edit_failed_prompt', 'export_text', 'get_write_link', 'open_execution_details', 'open_local_cli', 'open_local_terminal',
     'pin_more_actions', 'purge_images_continue', 'quote_confirm', 'refresh_screenshot', 'reply_card_menu', 'reply_model_pick',
     'repo_manual_submit', 'repo_rebuild_worktree', 'repo_worktree_submit', 'restart', 'resume',
-    'retry_edited_prompt', 'retry_last_task', 'retry_turn', 'run_card_command', 'session_effort_apply', 'session_effort_pick', 'session_model_pick', 'session_model_unpin', 'set_claude_advisor', 'set_reasoning_effort', 'skip_repo', 'stop_turn', 'takeover', 'term_action',
+    'retry_edited_prompt', 'retry_last_task', 'retry_turn', 'run_card_command', 'session_effort_apply', 'session_effort_pick', 'session_model_pick', 'session_model_unpin', 'set_claude_advisor', 'set_codex_app_follow_up_mode', 'set_reasoning_effort', 'skip_repo', 'stop_turn', 'takeover', 'term_action',
     'toggle_display', 'toggle_idle_compact', 'toggle_keys_panel', 'toggle_kimi_expiry_compact', 'toggle_stream', 'toggle_substitute', 'tui_keys', 'tui_text_input', 'wf_approve', 'wf_cancel', 'wf_reject',
     'worktree_toggle_mode',
   ];
@@ -250,6 +250,7 @@ describe('敏感动作清单', () => {
       ['open_local_cli', 'card.action.local_cli_no_permission'],
       ['open_local_terminal', 'card.action.local_terminal_no_permission'],
       ['pin_more_actions', 'card.action.more_panel_denied'],
+      ['set_codex_app_follow_up_mode', 'card.follow_up.no_permission'],
       ['toggle_idle_compact', 'card.idle_compact.no_permission'],
       ['toggle_kimi_expiry_compact', 'card.kimi_expiry_compact.no_permission'],
       ['toggle_substitute', 'cmd.substitute.owner_only'],

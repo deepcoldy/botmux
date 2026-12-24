@@ -288,6 +288,8 @@ export type SecretaryOperation =
   | { kind: 'task_update'; targetNodeId: string; task: SecretaryTask; nextStatus?: TaskStatus }
   | { kind: 'task_reopen'; batch: ArchivedTaskItem }
   | { kind: 'read'; targetNodeId: string }
+  | { kind: 'read_chat'; chatId: string; topicId?: string }
+  | { kind: 'inbox' }
   | { kind: 'nudge'; targetNodeId: string; task: SecretaryTask; mentionOpenIds: string[]; secretaryBotOpenId?: string };
 
 /**
@@ -408,6 +410,35 @@ export function authorizeOperation(
         if (!host.verifyTopicInChat(node.chatId, node.topicId)) {
           throw new SecretaryV2Error('secretary_topic_provenance_unverified', `topic ${node.topicId} not verified in ${node.chatId}`);
         }
+      }
+      return { scope, principal: token.principalKind };
+    }
+
+    case 'read_chat': {
+      if (token.principalKind === 'executor_bot') {
+        throw new SecretaryV2Error('secretary_unauthorized', 'executor bot cannot run secretary read');
+      }
+      if (scope === 'group_main' && op.chatId !== token.inboundChatId) {
+        throw new SecretaryV2Error('secretary_out_of_scope', `chat ${op.chatId} is outside group_main scope`);
+      }
+      if (scope === 'exact_topic' && (op.chatId !== token.inboundChatId || op.topicId !== token.inboundTopicId)) {
+        throw new SecretaryV2Error('secretary_out_of_scope', `target is outside exact_topic scope`);
+      }
+      if (op.chatId !== binding.dmChatId && !host.hasChatAccess(op.chatId)) {
+        throw new SecretaryV2Error('secretary_membership_revoked', `lost access to target chat ${op.chatId}`);
+      }
+      if (op.topicId && host.verifyTopicInChat && !host.verifyTopicInChat(op.chatId, op.topicId)) {
+        throw new SecretaryV2Error('secretary_topic_provenance_unverified', `topic ${op.topicId} not verified in ${op.chatId}`);
+      }
+      return { scope, principal: token.principalKind };
+    }
+
+    case 'inbox': {
+      if (token.principalKind === 'executor_bot') {
+        throw new SecretaryV2Error('secretary_unauthorized', 'executor bot cannot run secretary inbox');
+      }
+      if (scope !== 'root_dm') {
+        throw new SecretaryV2Error('secretary_out_of_scope', `inbox is only allowed in root_dm scope (got ${scope})`);
       }
       return { scope, principal: token.principalKind };
     }

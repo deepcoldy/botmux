@@ -1,6 +1,8 @@
 import { createHash } from 'node:crypto';
 import type { CompatibleFeedbackStore } from './feedback-storage-types.js';
-import type { FeedbackExtensionConfig } from './feedback-extension-config.js';
+import { feedbackSubscriptionMatches, type FeedbackExtensionConfig } from './feedback-extension-config.js';
+import { hookAllowsChat } from './feedback-hook-config.js';
+import { HOOK_EVENT_MAX_BYTES, type HookEvent, type HookEventExecution, type HookEventFeedback } from './feedback-hook-runner.js';
 import { FeedbackExtensionStore, type ExtensionJobInput } from './feedback-extension-store.js';
 import { resolveFeedbackPresentation } from './feedback-presentation.js';
 import { buildFeedbackSurface } from './feedback-template.js';
@@ -10,6 +12,124 @@ import { feedbackRefreshBudget, refreshFeedbackMessage, type FeedbackRefreshBudg
 import type { FeedbackSubjectBinding } from './feedback-context.js';
 
 function identity(parts: unknown[]): string { return createHash('sha256').update(JSON.stringify(parts)).digest('hex'); }
+
+const HOOK_EXECUTION_FIELDS = [
+  'sessionId', 'turnId', 'nativeSessionId', 'nativeTurnId', 'topicRootId',
+  'cliId', 'cliVersion', 'model', 'reasoningEffort', 'skillName', 'skillVersion',
+  'workflowId', 'taskId', 'parentTaskId', 'status', 'durationMs', 'completedAt',
+] as const;
+
+function buildFeedbackHookExecution(
+  delivery: NonNullable<Awaited<ReturnType<CompatibleFeedbackStore['findDeliveryById']>>>,
+): HookEventExecution {
+  const execution: Record<string, string | number> = {};
+  for (const key of HOOK_EXECUTION_FIELDS) {
+    const value = delivery[key];
+    if (value === undefined || value === null) continue;
+    if (typeof value === 'string' && !value.trim()) continue;
+    execution[key] = value;
+  }
+  return execution as HookEventExecution;
+}
+
+/** Return the longest prefix of `text` (aligned on UTF-16 codepoint boundaries)
+ *  that makes `measure(prefix) <= maxBytes`. */
+function fitStringToByteBudget(text: string, maxBytes: number, measure: (candidate: string) => number): string {
+  let lo = 0;
+  let hi = text.length;
+  while (lo < hi) {
+    const mid = Math.ceil((lo + hi) / 2);
+    // Avoid splitting a surrogate pair.
+    const cut = mid < text.length && text.charCodeAt(mid - 1) >= 0xd800 && text.charCodeAt(mid - 1) <= 0xdbff
+      ? mid - 1
+      : mid;
+    if (cut === lo) {
+      if (measure(text.slice(0, mid + 1)) <= maxBytes) lo = mid + 1;
+      else break;
+    } else if (measure(text.slice(0, cut)) <= maxBytes) {
+      lo = cut;
+    } else {
+      hi = cut - 1;
+    }
+  }
+  return text.slice(0, lo);
+}
+
+function boundFeedbackRevisedHookEvent(hookEvent: HookEvent, maxBytes = HOOK_EVENT_MAX_BYTES): HookEvent | undefined {
+  if (Buffer.byteLength(JSON.stringify(hookEvent)) <= maxBytes) return hookEvent;
+  const bounded: HookEvent = {
+    ...hookEvent,
+    feedback: hookEvent.feedback ? { ...hookEvent.feedback } : hookEvent.feedback,
+    execution: hookEvent.execution ? { ...hookEvent.execution } : hookEvent.execution,
+  };
+  const tryFitComment = (rawComment: string): boolean => {
+    if (!bounded.feedback) return false;
+    const restoredFeedback: HookEventFeedback = { ...bounded.feedback, comment: rawComment };
+    delete restoredFeedback.commentTruncated;
+    if (Buffer.byteLength(JSON.stringify({ ...bounded, feedback: restoredFeedback })) <= maxBytes) {
+      bounded.feedback = restoredFeedback;
+      return true;
+    }
+    const baseWithoutComment: HookEventFeedback = { ...bounded.feedback, commentTruncated: true };
+    delete baseWithoutComment.comment;
+    if (Buffer.byteLength(JSON.stringify({ ...bounded, feedback: baseWithoutComment })) > maxBytes) {
+      bounded.feedback = baseWithoutComment;
+      return false;
+    }
+    const fitted = fitStringToByteBudget(
+      rawComment,
+      maxBytes,
+      candidate => Buffer.byteLength(JSON.stringify({
+        ...bounded,
+        feedback: { ...baseWithoutComment, ...(candidate ? { comment: candidate } : {}) },
+      })),
+    );
+    bounded.feedback = { ...baseWithoutComment, ...(fitted ? { comment: fitted } : {}) };
+    return true;
+  };
+  const originalComment = typeof bounded.feedback?.comment === 'string' ? bounded.feedback.comment : undefined;
+  if (originalComment !== undefined && tryFitComment(originalComment)) return bounded;
+  if (Buffer.byteLength(JSON.stringify(bounded)) > maxBytes && bounded.context !== null && bounded.context !== undefined) {
+    bounded.context = null;
+    if (originalComment !== undefined && tryFitComment(originalComment)) return bounded;
+    if (Buffer.byteLength(JSON.stringify(bounded)) <= maxBytes) return bounded;
+  }
+  if (Buffer.byteLength(JSON.stringify(bounded)) > maxBytes && bounded.execution) {
+    const execution = { ...bounded.execution } as Record<string, string | number>;
+    bounded.execution = execution as HookEventExecution;
+    while (Buffer.byteLength(JSON.stringify(bounded)) > maxBytes) {
+      let longestKey: string | undefined;
+      let longestLen = 0;
+      for (const [key, value] of Object.entries(execution)) {
+        if (typeof value !== 'string') continue;
+        const len = Buffer.byteLength(value);
+        if (len > longestLen) {
+          longestLen = len;
+          longestKey = key;
+        }
+      }
+      if (!longestKey) break;
+      const rawValue = execution[longestKey] as string;
+      delete execution[longestKey];
+      if (Buffer.byteLength(JSON.stringify(bounded)) <= maxBytes) {
+        const fitted = fitStringToByteBudget(
+          rawValue,
+          maxBytes,
+          candidate => Buffer.byteLength(JSON.stringify({
+            ...bounded,
+            execution: { ...execution, ...(candidate ? { [longestKey!]: candidate } : {}) },
+          })),
+        );
+        if (fitted) execution[longestKey] = fitted;
+        break;
+      }
+    }
+  }
+  // Never mutate authentication/identity fields (e.g. buttonKey, scope, actor)
+  // to make an oversized event fit; reject and audit upstream instead.
+  if (Buffer.byteLength(JSON.stringify(bounded)) > maxBytes) return undefined;
+  return bounded;
+}
 
 export async function reconcileFeedbackSurfaces(input: {
   appId: string; sourceKey: string; source: CompatibleFeedbackStore; extensions: FeedbackExtensionStore;
@@ -53,22 +173,55 @@ export async function reconcileFeedbackSurfaces(input: {
           if (surface.binding.mode === 'both') extensions.dirtySurface(input.appId, feedbackDelivery.platformMessageId, state);
         }
       }
+      const matchedHookIds = new Set<string>();
       for (const subscription of input.config.subscriptions ?? []) {
-        if (feedbackDelivery?.botAppId !== input.appId || subscription.appId !== input.appId
-          || subscription.chatId !== feedbackDelivery.chatId || subscription.buttonKey !== data.verdictKey) continue;
+        if (feedbackDelivery?.botAppId !== input.appId) continue;
+        if (!feedbackSubscriptionMatches(subscription, {
+          appId: input.appId,
+          chatId: feedbackDelivery.chatId,
+          buttonKey: typeof data.verdictKey === 'string' ? data.verdictKey : undefined,
+        })) continue;
         const hook = input.config.hooks.find(item => item.id === subscription.hookId);
         if (!hook?.enabled) continue;
+        if (Array.isArray(hook.allowedBotAppIds) && !hook.allowedBotAppIds.includes(input.appId)) continue;
+        if (Array.isArray(hook.allowedChatIds)) {
+          if (!hookAllowsChat(hook, feedbackDelivery.chatId!)) continue;
+          if (subscription.chatId === '*' && !hook.allowedChatIds.includes('*')) continue;
+        } else if (subscription.chatId === '*') {
+          continue;
+        }
+        if (matchedHookIds.has(hook.id)) continue;
+        matchedHookIds.add(hook.id);
         const binding = feedbackDelivery.context?.feedbackSubjectBinding as FeedbackSubjectBinding | null | undefined;
         const surfaceContext = extensions.surfaceContextForDelivery(input.appId, feedbackDelivery.deliveryId);
         const context = surfaceContext === undefined ? binding?.context ?? null : surfaceContext;
-        const executionId = identity(['feedback-hook', event.eventId, subscription.id]);
-        jobs.push({ id: executionId, kind: 'hook', payload: { appId: input.appId, hookId: hook.id, hookVersion: hook.version, event: {
+        const executionId = identity(['feedback-hook', event.eventId, hook.id]);
+        const feedbackPayload: HookEventFeedback = {
+          feedbackId: typeof data.feedbackId === 'string' ? data.feedbackId : undefined,
+          revision: typeof data.revision === 'number' ? data.revision : undefined,
+          buttonKey: typeof data.verdictKey === 'string' ? data.verdictKey : undefined,
+          semantic: typeof data.semantic === 'string' ? data.semantic : undefined,
+          ...(typeof data.supersedesFeedbackId === 'string' && data.supersedesFeedbackId
+            ? { supersedesFeedbackId: data.supersedesFeedbackId } : {}),
+          ...(typeof data.reasonKey === 'string' && data.reasonKey
+            ? { reasonKey: data.reasonKey } : {}),
+          ...(typeof data.comment === 'string' && data.comment
+            ? { comment: data.comment } : {}),
+        };
+        const hookEvent = boundFeedbackRevisedHookEvent({
           schemaVersion: 1, type: 'feedback.revised', eventId: event.eventId, executionId, idempotencyKey: executionId,
-          occurredAt: event.time, bot: { appId: input.appId }, scope: { chatId: feedbackDelivery.chatId }, action: null,
+          occurredAt: event.time, bot: { appId: input.appId }, scope: { chatId: feedbackDelivery.chatId! }, action: null,
           answer: { deliveryId: feedbackDelivery.deliveryId, messageIds: [feedbackDelivery.platformMessageId] },
-          feedback: { feedbackId: data.feedbackId, revision: data.revision, buttonKey: data.verdictKey, semantic: data.semantic },
+          feedback: feedbackPayload,
+          execution: buildFeedbackHookExecution(feedbackDelivery),
           actor: { subjectId: data.operatorSubjectId, appId: input.appId }, context, contextRef: null,
-        } } });
+        });
+        if (!hookEvent) {
+          logger.warn(`[feedback-extension] skipped hook=${hook.id} event=${event.eventId} reason=feedback_hook_event_too_large`);
+          extensions.audit(executionId, 'feedback_hook_event_too_large', input.now());
+          continue;
+        }
+        jobs.push({ id: executionId, kind: 'hook', payload: { appId: input.appId, hookId: hook.id, hookVersion: hook.version, event: hookEvent } });
       }
     }
     if (event.type === 'turn.completed' && data.botAppId === input.appId && data.status === 'completed'

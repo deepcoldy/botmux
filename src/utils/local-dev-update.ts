@@ -10,10 +10,9 @@
  *   #!/bin/sh
  *   exec "/abs/path/to/node-or-bun" "/path/to/checkout/dist/cli.js" "$@"
  *
- * Parsing the wrapper's `dist/cli.js` path (and walking up two levels) is the
- * most reliable way to find the checkout the user actually runs — more reliable
- * than the running process's own root, which under `bun run daemon:restart` /
- * `switch:here` can be a different worktree than the one the wrapper points at.
+ * Parsing the wrapper's `dist/cli.js` path (and walking up two levels) identifies
+ * the selected runtime. If that is a persistent release, its validated manifest
+ * maps back to the source checkout; direct checkout wrappers keep the old path.
  *
  * The pure helpers (string in, string out) resolve the checkout without
  * touching the filesystem, so they stay unit-testable; the thin I/O helpers
@@ -24,6 +23,7 @@ import { existsSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join, posix, win32 } from 'node:path';
 import { botmuxInstallRoot } from './install-info.js';
+import { readPersistentRuntimeManifest } from '../core/persistent-runtime-manifest.js';
 
 /**
  * Extract the botmux `dist/cli.js` path from a `~/.botmux/bin/botmux` wrapper's
@@ -101,20 +101,24 @@ export function isBotmuxCheckout(dir: string): boolean {
 }
 
 /**
- * Locate the local-dev checkout to update: prefer the checkout the global
- * `botmux` wrapper points at (that's what the user actually runs), validated as
- * a botmux git worktree; otherwise fall back to this process's own install
- * root. Does NOT require the target to be built — the update builds it. The
- * caller still validates the result before running git.
+ * Locate the local-dev checkout to update: prefer the global wrapper's direct
+ * checkout, or the validated sourceRoot of its persistent release. In both cases
+ * the target must independently pass isBotmuxCheckout; a deleted source therefore
+ * remains non-updatable and the immutable release is never sent to git/build.
  */
-export function resolveLocalDevCheckoutDir(): string {
+export function resolveLocalDevCheckoutDir(options: { wrapperPath?: string; installRoot?: string } = {}): string {
   try {
-    const dir = checkoutDirFromWrapperText(readFileSync(globalWrapperPath(), 'utf-8'));
-    if (dir && isBotmuxCheckout(dir)) return dir;
+    const dir = checkoutDirFromWrapperText(readFileSync(options.wrapperPath ?? globalWrapperPath(), 'utf-8'));
+    // A persistent release is immutable and has no .git. Only its validated
+    // manifest may lead back to a development checkout, which must independently
+    // pass the repo-identity check before any git/build operation is allowed.
+    const sourceDir = dir ? readPersistentRuntimeManifest(dir)?.sourceRoot : undefined;
+    const candidate = sourceDir ?? dir;
+    if (candidate && isBotmuxCheckout(candidate)) return candidate;
   } catch {
     // wrapper missing/unreadable → fall back to the running install root
   }
-  return botmuxInstallRoot();
+  return options.installRoot ?? botmuxInstallRoot();
 }
 
 /** A checkout+HEAD pinned by a successful local-dev `/api/update/run`. */

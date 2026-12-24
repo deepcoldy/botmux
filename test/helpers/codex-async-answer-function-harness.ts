@@ -3,6 +3,7 @@ import { join } from 'node:path';
 import ts from 'typescript';
 import { dutyStreamingCardSuppressed, isDutyTurn } from '../../src/utils/duty-turn.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { codexAppRootCanReceiveSteer } from '../../src/utils/codex-app-steerable.js';
 
 // Execute the production function/closure with controlled dependencies, as in
 // helpers/worker-function-harness. No assertions inspect source text.
@@ -37,6 +38,7 @@ function evaluate(text: string, scope: Record<string, any>): any {
       if (key === 'dutyStreamingCardSuppressed') return dutyStreamingCardSuppressed;
       // noteTurnReceived records Codex admission time via this predicate.
       if (key === 'isCodexAppCliId') return isCodexAppCliId;
+      if (key === 'codexAppRootCanReceiveSteer') return codexAppRootCanReceiveSteer;
       // PR #5370 routed the compact steering gate through a helper. These async
       // answer overlap probes do not exercise compact ownership; resolve it to
       // "no compact block" instead of calling an undefined global.

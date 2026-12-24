@@ -19,8 +19,8 @@
  * the outer block (CommonMark spec).
  */
 
-import { resolveReplyFooterPolicy } from '../../services/reply-footer.js';
-import { hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
+import { normalizeReplyFooterExtra, renderReplyFooterTemplate, resolveReplyFooterPolicy } from '../../services/reply-footer.js';
+import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
@@ -468,6 +468,7 @@ export interface CardUsageSnapshot {
    *  this snapshot for the same reason as `modelFallback`: every live-card call
    *  site already forwards it. Absent ⇒ unsupported here, toggle not rendered. */
   idleAutoCompact?: { enabled: boolean; minutes: number };
+  codexAppFollowUpMode?: { mode: 'steer' | 'queue'; revision: number; groupLocked: boolean };
   /** Per-session 缓存过期自动压缩 toggle (core/kimi-cache-expiry.ts), Kimi
    *  Code only. Absent ⇒ unsupported here, toggle not rendered. */
   kimiCacheExpiryAutoCompact?: { enabled: boolean };
@@ -866,13 +867,28 @@ function quotaPercent(value: unknown): number | undefined {
   return isNonNegativeFinite(value) ? Math.min(100, Math.round(value)) : undefined;
 }
 
-export function cardUsageFooterSegment(
+interface CardUsageFooterParts {
+  context?: string;
+  quota?: string;
+  credits?: string;
+  cost?: string;
+  extension?: string;
+  turn?: string;
+  tokens?: string;
+  tokensRaw?: string;
+  inputTokens?: string;
+  outputTokens?: string;
+  cacheHit?: string;
+  cacheHitPct?: string;
+}
+
+function cardUsageFooterParts(
   usage: CardUsageSnapshot,
   locale?: Locale,
   variant: 'footer' | 'streaming' = 'footer',
-  opts?: { compactHintThreshold?: number },
-): string | null {
-  const parts: string[] = [];
+  opts?: { compactHintThreshold?: number; includeTokens?: boolean },
+): CardUsageFooterParts {
+  const out: CardUsageFooterParts = {};
   const quota = usage.quota ?? undefined;
   const quotaUsedTokens = quota && isNonNegativeFinite(quota.contextUsedTokens) && quota.contextUsedTokens > 0
     ? quota.contextUsedTokens
@@ -896,10 +912,8 @@ export function cardUsageFooterSegment(
     } else {
       ctxText = `${t('card.usage.ctx', undefined, locale)} ${quotaPct}%`;
     }
-    parts.push(
-      ctxText
-      + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
-    );
+    out.context = ctxText
+      + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : '');
   } else if (usage.context && isNonNegativeFinite(usage.context.usedTokens)) {
     const window = usage.context.windowTokens;
     const hasWindow = isNonNegativeFinite(window) && window > 0;
@@ -913,10 +927,8 @@ export function cardUsageFooterSegment(
       // Ratio-only context measurement (e.g. Qoder hosted models that report
       // context_usage_ratio without exposing token counts): render `ctx 11%`
       // instead of a misleading `上下文 0 (11%)`.
-      parts.push(
-        `${t('card.usage.ctx', undefined, locale)} ${pct}%`
-        + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
-      );
+      out.context = `${t('card.usage.ctx', undefined, locale)} ${pct}%`
+        + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : '');
     } else {
       const used = compactTokenCount(usage.context.usedTokens);
       const windowSuffix = hasWindow
@@ -924,51 +936,53 @@ export function cardUsageFooterSegment(
         : '';
       const percentSuffix = pct !== undefined ? ` (${pct}%)` : '';
       const suffix = `${windowSuffix}${percentSuffix}`;
-      parts.push(
-        `${t('card.usage.context', undefined, locale)} ${used}${suffix}`
-        + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : ''),
-      );
+      out.context = `${t('card.usage.context', undefined, locale)} ${used}${suffix}`
+        + (overThreshold ? ` · ${t('card.context.compact_hint', undefined, locale)}` : '');
     }
   }
   // 账号级配额（statusline 独有）：5h / 7d 滚动窗口用量，footer 与 streaming 都渲染——
   // 它比 Token 累计更值得占 footer 的位置（用户关心的是「还能跑多久」）。
   // 窗口已滚动的桶在读取端已被丢弃（readStatuslineSnapshot），这里只看是否有值。
   if (quota) {
+    const quotaParts: string[] = [];
     const fiveHour = quotaPercent(quota.fiveHourPercent);
-    if (fiveHour !== undefined) parts.push(`${t('card.usage.quota_5h', undefined, locale)} ${fiveHour}%`);
+    if (fiveHour !== undefined) quotaParts.push(`${t('card.usage.quota_5h', undefined, locale)} ${fiveHour}%`);
     const sevenDay = quotaPercent(quota.sevenDayPercent);
-    if (sevenDay !== undefined) parts.push(`${t('card.usage.quota_7d', undefined, locale)} ${sevenDay}%`);
+    if (sevenDay !== undefined) quotaParts.push(`${t('card.usage.quota_7d', undefined, locale)} ${sevenDay}%`);
+    if (quotaParts.length > 0) out.quota = quotaParts.join(' · ');
   }
   if (isNonNegativeFinite(usage.credits) && usage.credits > 0) {
     const formattedCredits = usage.credits.toFixed(2);
     if (Number(formattedCredits) > 0) {
-      parts.push(`${formattedCredits} credits`);
+      out.credits = `${formattedCredits} credits`;
     }
   }
   const formattedCost = formatCardCost(usage.cost);
   if (formattedCost) {
-    parts.push(formattedCost);
+    out.cost = formattedCost;
   }
   // 自定义扩展段（cardFooterExtension）：footer 与 streaming 都渲染，排在账号配额之后。
+  const extParts: string[] = [];
   for (const segment of usage.extensionSegments ?? []) {
     const text = segment.trim();
-    if (text) parts.push(escapeCardPlainText(text));
+    if (text) extParts.push(escapeCardPlainText(text));
   }
-  // Footer variant is context-only (keeps the cramped reply-card footer clean);
-  // the token breakdown below is streaming-only.
-  if (variant !== 'streaming') {
-    return parts.length > 0 ? parts.join(' · ') : null;
+  if (extParts.length > 0) out.extension = extParts.join(' · ');
+
+  // Footer variant omits token breakdown by default to keep the reply-card
+  // footer compact; opt in via `opts.includeTokens` (replyFooterTokens or
+  // replyFooterTemplate) to include session cumulative tokens and cache hit rate.
+  if (variant !== 'streaming' && !opts?.includeTokens) {
+    return out;
   }
   // Per-turn delta (streaming only): small ↑↓ for the latest turn, labelled 本轮.
-  const turn = usage.turnTokens;
+  const turn = variant === 'streaming' ? usage.turnTokens : undefined;
   if (turn
     && isNonNegativeFinite(turn.in)
     && isNonNegativeFinite(turn.out)
     && (turn.in > 0 || turn.out > 0)) {
-    parts.push(
-      `${t('card.usage.turn', undefined, locale)} `
-      + `↑${compactTokenCount(turn.in)} ↓${compactTokenCount(turn.out)}`,
-    );
+    out.turn = `${t('card.usage.turn', undefined, locale)} `
+      + `↑${compactTokenCount(turn.in)} ↓${compactTokenCount(turn.out)}`;
   }
   if (usage.tokens
     && isNonNegativeFinite(usage.tokens.in)
@@ -978,10 +992,12 @@ export function cardUsageFooterSegment(
     // in=out=0, which would render a meaningless "↑0 ↓0". Omit it like any
     // other missing metric until there is real usage to show.
     && (usage.tokens.in > 0 || usage.tokens.out > 0)) {
-    parts.push(
-      `${t('card.usage.total', undefined, locale)} `
-      + `↑${compactTokenCount(usage.tokens.in)} ↓${compactTokenCount(usage.tokens.out)}`,
-    );
+    const inputText = compactTokenCount(usage.tokens.in);
+    const outputText = compactTokenCount(usage.tokens.out);
+    out.inputTokens = inputText;
+    out.outputTokens = outputText;
+    out.tokensRaw = `↑${inputText} ↓${outputText}`;
+    out.tokens = `${t('card.usage.total', undefined, locale)} ${out.tokensRaw}`;
     // Session cache hit rate: cache reads over the cache-inclusive prompt total.
     // Dialects without cache fields still fold to 0/0, which is "unknown", not
     // "0% hit" — so require one of the counters to be present and non-negative,
@@ -1000,13 +1016,36 @@ export function cardUsageFooterSegment(
       // floating point for exact integer percentages (290000 / 1e6 → 28).
       // Token counts are integers far below 2^53 / 100, so read * 100 is exact.
       const pct = Math.min(100, Math.floor((cacheRead ?? 0) * 100 / usage.tokens.in));
-      parts.push(`${t('card.usage.cache_hit', undefined, locale)} ${pct}%`);
+      out.cacheHitPct = `${pct}%`;
+      out.cacheHit = `${t('card.usage.cache_hit', undefined, locale)} ${pct}%`;
     }
   }
+  return out;
+}
+
+export function cardUsageFooterSegment(
+  usage: CardUsageSnapshot,
+  locale?: Locale,
+  variant: 'footer' | 'streaming' = 'footer',
+  opts?: { compactHintThreshold?: number; includeTokens?: boolean },
+): string | null {
+  const p = cardUsageFooterParts(usage, locale, variant, opts);
+  const parts = [
+    p.context,
+    p.quota,
+    p.credits,
+    p.cost,
+    p.extension,
+    p.turn,
+    p.tokens,
+    p.cacheHit,
+  ].filter((part): part is string => Boolean(part));
   // Runtime identity is formatted separately by cardUsageRuntimeSegment. Keep
   // this function metric-only so callers can also render identity without usage.
   return parts.length > 0 ? parts.join(' · ') : null;
 }
+
+const COMPACT_EFFORT_LABELS: Readonly<Record<string, string>> = { medium: 'med', minimal: 'min' };
 
 /** Format the effort token for the runtime identity segment and apply the
  *  provenance wording (`selected` vs `last-execution`) shared by the mapped and
@@ -1018,9 +1057,12 @@ function runtimeEffortLabel(
   locale: Locale | undefined,
   capitalize: boolean,
   showSource: boolean,
+  abbreviate = false,
 ): string {
-  const compact = compactRuntimeLabel(reasoningEffort, 10);
-  if (!compact) return '';
+  const raw = compactRuntimeLabel(reasoningEffort, 10);
+  if (!raw) return '';
+  // 紧凑页脚只缩写超过 4 个字母的档位（medium → med、minimal → min），其余本来就短，原样保留。
+  const compact = abbreviate ? (COMPACT_EFFORT_LABELS[raw.toLowerCase()] ?? raw) : raw;
   const effort = capitalize
     ? (compact === 'xhigh' ? 'XHigh' : compact.charAt(0).toUpperCase() + compact.slice(1))
     : compact;
@@ -1084,7 +1126,7 @@ function strongRuntimeLabel(label: string): string {
 export function cardUsageRuntimeSegment(
   usage: CardUsageSnapshot,
   locale?: Locale,
-  options: { showEffortSource?: boolean } = {},
+  options: { showEffortSource?: boolean; compact?: boolean } = {},
 ): string | null {
   // Strip a leading `provider/` routing prefix (e.g. `model_hub/es1_orange_o48`
   // \u2192 `es1_orange_o48`) so the card shows the bare model name, not the relay's
@@ -1097,7 +1139,7 @@ export function cardUsageRuntimeSegment(
   if (mappedName) {
     // Explicit labels own variant naming; the raw variant remains in the snapshot.
     // The effort-source qualifier is preserved exactly as on the raw-ID path.
-    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false);
+    const label = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, true, options.showEffortSource !== false, options.compact === true);
     return `${strongRuntimeLabel(model)}${label ? ` (${label})` : ''}`;
   }
   const variant = usage.modelBackendVariant === 'standard'
@@ -1105,7 +1147,7 @@ export function cardUsageRuntimeSegment(
     : usage.modelBackendVariant === 'max'
       ? 'Max'
       : '';
-  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false);
+  const effortLabel = runtimeEffortLabel(usage.reasoningEffort, usage.reasoningEffortSource, locale, false, options.showEffortSource !== false, options.compact === true);
   const tail = [variant, effortLabel].filter(Boolean);
   return `${strongRuntimeLabel(model)}${tail.length > 0 ? `\u00a0${tail.join(' · ')}` : ''}`;
 }
@@ -1191,16 +1233,6 @@ export function cardModelFallbackNotice(
   }, locale);
 }
 
-function compactReplyDuration(ms: number): string {
-  if (ms > 0 && ms < 1000) return '<1s';
-  const total = Math.round(ms / 1000);
-  const hours = Math.floor(total / 3600);
-  const minutes = Math.floor(total / 60) % 60;
-  const seconds = total % 60;
-  return (hours ? hours + 'h' : '') + (minutes ? minutes + 'm' : '')
-    + (seconds || !total ? seconds + 's' : '');
-}
-
 function formatReplyDuration(durationMs: number, locale?: Locale): string {
   // Round before splitting units so seconds never overflow into 60.0.
   const tenths = Math.round(durationMs / 100);
@@ -1246,47 +1278,98 @@ export function buildReplyCardFooter(opts: {
 }): ReplyCardFooter | null {
   const policy = resolveReplyFooterPolicy(opts.presentation?.footerPreferences);
   if (!policy.enabled) return null;
-  const parts: string[] = [];
-  const brandSeg = !policy.brand ? null : brandFooterSegment(opts.brand);
-  if (brandSeg) parts.push(policy.compact ? brandSeg.replace(/^(✨\s*)?Powered by\s+(?=\[)/i, '$1') : brandSeg);
+  const rawBrandSeg = !policy.brand ? null : brandFooterSegment(opts.brand);
+  const brandText = rawBrandSeg
+    ? (policy.compact ? rawBrandSeg.replace(/^(✨\s*)?Powered by\s+(?=\[)/i, '$1') : rawBrandSeg)
+    : null;
   const consoleUrl = normalizeReplyConsoleUrl(opts.presentation?.consoleUrl);
-  if (brandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(brandSeg, consoleUrl)) {
-    parts.push(`[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`);
-  }
-  let hasUsage = false;
-  if (opts.usage) {
-    const usageSeg = !policy.usage ? null : cardUsageFooterSegment(opts.usage, opts.locale);
-    if (usageSeg) { parts.push(usageSeg); hasUsage = true; }
-    const runtimeSeg = !policy.model ? null : cardUsageRuntimeSegment(opts.usage, opts.locale, { showEffortSource: policy.effortSource });
-    if (runtimeSeg) { parts.push(runtimeSeg); hasUsage = true; }
-  }
+  const consoleText = rawBrandSeg && policy.console && consoleUrl && !brandSegmentHasConsoleEntry(rawBrandSeg, consoleUrl)
+    ? `[${t('card.reply_console', undefined, opts.locale)}](${consoleUrl})`
+    : null;
+  const usageParts = opts.usage && policy.usage
+    ? cardUsageFooterParts(opts.usage, opts.locale, 'footer', { includeTokens: policy.tokens })
+    : undefined;
+  const usageSeg = opts.usage && policy.usage
+    ? cardUsageFooterSegment(opts.usage, opts.locale, 'footer', { includeTokens: policy.tokens })
+    : null;
+  const runtimeSeg = opts.usage && policy.model
+    ? cardUsageRuntimeSegment(opts.usage, opts.locale, { showEffortSource: policy.effortSource, compact: policy.compact })
+    : null;
   const durationMs = opts.presentation?.timing?.executionDurationMs ?? opts.executionDurationMs;
   const hasDuration = typeof durationMs === 'number' && Number.isFinite(durationMs) && durationMs >= 0;
   const waitingMs = opts.presentation?.timing?.waitingDurationMs ?? opts.waitingDurationMs;
   const hasWaiting = typeof waitingMs === 'number' && Number.isFinite(waitingMs) && waitingMs >= 0;
-  const duration = (ms: number) => policy.compact ? compactReplyDuration(ms) : formatReplyDuration(ms, opts.locale);
-  if (hasWaiting && (!policy.compact || waitingMs > 5000)) {
-    parts.push(t('card.waiting_duration', { duration: duration(waitingMs) }, opts.locale));
-  }
-  if (hasDuration) {
-    parts.push(policy.compact ? `⏱ ${duration(durationMs)}`
-      : t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration',
-        { duration: duration(durationMs) }, opts.locale));
-  }
+  const waitingText = hasWaiting && (!policy.compact || waitingMs > 5000)
+    ? (policy.compact
+        ? compactReplyTimingSegment('waiting', waitingMs)
+        : t('card.waiting_duration', { duration: formatReplyDuration(waitingMs, opts.locale) }, opts.locale))
+    : null;
+  const durationText = hasDuration
+    ? (policy.compact
+        ? compactReplyTimingSegment('execution', durationMs)
+        : t(opts.presentation?.timing?.executionInProgress ? 'card.execution_until_reply' : 'card.execution_duration',
+            { duration: formatReplyDuration(durationMs, opts.locale) }, opts.locale))
+    : null;
+  const timingSeg = [waitingText, durationText].filter((x): x is string => Boolean(x)).join(' · ') || null;
   const shortSessionId = policy.session && opts.presentation?.shortSessionId;
   // 有名字只显示名字，没有名字退回短 ID；发出本会话话题时由出口兜底换回短 ID。
   const sessionSeg = replyFooterSessionSegment(
     policy.session ? normalizeReplyFooterSessionName(opts.presentation?.sessionName) : undefined,
     shortSessionId || undefined);
-  if (sessionSeg) parts.push(sessionSeg);
+  const extraSeg = normalizeReplyFooterExtra(opts.presentation?.footerExtra) ?? null;
   // 收件人必须排最后，确保 Format A 中的 @ 位于签名标记之后，或独占整段。
   const recipientOpenIds = !policy.recipients ? [] : [...new Set((opts.recipientOpenIds ?? []).filter(Boolean))];
   const hasRecipient = recipientOpenIds.length > 0;
-  if (hasRecipient) {
-    parts.push(
-      (policy.compact ? '' : t('card.sent_to', undefined, opts.locale))
-      + recipientOpenIds.map(id => `<at id=${id}></at>`).join(' '),
+  const recipientSeg = hasRecipient
+    ? (policy.compact ? '' : t('card.sent_to', undefined, opts.locale))
+      + recipientOpenIds.map(id => `<at id=${id}></at>`).join(' ')
+    : null;
+
+  let parts: string[];
+  let signMarker: boolean;
+  if (policy.template) {
+    const rendered = renderReplyFooterTemplate(policy.template, {
+      brand: brandText,
+      console: consoleText,
+      model: runtimeSeg,
+      usage: usageSeg,
+      context: usageParts?.context,
+      quota: usageParts?.quota,
+      credits: usageParts?.credits,
+      cost: usageParts?.cost,
+      tokens: usageParts?.tokens,
+      tokensRaw: usageParts?.tokensRaw,
+      inputTokens: usageParts?.inputTokens,
+      outputTokens: usageParts?.outputTokens,
+      cacheHit: usageParts?.cacheHit,
+      cacheHitPct: usageParts?.cacheHitPct,
+      extension: usageParts?.extension,
+      timing: timingSeg,
+      waiting: waitingText,
+      duration: durationText,
+      session: sessionSeg || null,
+      extra: extraSeg,
+    });
+    parts = [rendered, recipientSeg].filter((s): s is string => Boolean(s));
+    const hasNonBrandContent = Boolean(
+      usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || extraSeg
+      || (rendered && rendered !== brandText && rendered !== [brandText, consoleText].filter(Boolean).join(' · ')),
     );
+    signMarker = hasNonBrandContent;
+  } else {
+    parts = [];
+    if (brandText) parts.push(brandText);
+    if (consoleText) parts.push(consoleText);
+    if (usageSeg) parts.push(usageSeg);
+    if (runtimeSeg) parts.push(runtimeSeg);
+    if (waitingText) parts.push(waitingText);
+    if (durationText) parts.push(durationText);
+    // 精简页脚把会话放在最前（#6008），一行放不下时最后才被挤掉；标准页脚仍排在计时之后。
+    if (sessionSeg && policy.compact) parts.unshift(sessionSeg);
+    else if (sessionSeg) parts.push(sessionSeg);
+    if (extraSeg) parts.push(extraSeg);
+    if (recipientSeg) parts.push(recipientSeg);
+    signMarker = Boolean(usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || extraSeg);
   }
   if (parts.length === 0) return null;
 
@@ -1302,17 +1385,17 @@ export function buildReplyCardFooter(opts: {
   // repo link as ordinary content, matching the long-standing "brand-only is
   // undecidable, keep it" contract). Any footer carrying usage, timing, or a recipient
   // is still signed.
-  const signMarker = hasUsage || hasDuration || hasWaiting || hasRecipient || !!sessionSeg;
   let signedContent: string;
   if (!signMarker) {
     signedContent = parts.join(' · '); // brand/console only — no marker
   } else if (parts.length > 1) {
     signedContent = `${parts[0]} ·${REPLY_CARD_FOOTER_MARKER} ${parts.slice(1).join(' · ')}`;
   } else {
-    // usage-only / recipient-only (brand disabled) — still marked for parsing.
-    // 只剩会话名一段时，名字右定界符（2 个 U+2063）与签名之间隔一个空格，
+    // usage-only / recipient-only / single-line template — still marked for parsing.
+    // 尾部紧挨会话名右定界符（2 个 U+2063）时与签名之间隔一个空格，
     // 否则连成 6 个，用途标记替换后长度错位、去名后又少 2 个，卡片用途会被认错。
-    signedContent = `${parts[0]}${parts[0] === sessionSeg && hasReplyFooterSessionName(sessionSeg) ? ' ' : ''}${REPLY_CARD_FOOTER_MARKER}`;
+    const endsWithSessionName = Boolean(sessionSeg && hasReplyFooterSessionName(sessionSeg) && parts[0].endsWith(sessionSeg));
+    signedContent = `${parts[0]}${endsWithSessionName ? ' ' : ''}${REPLY_CARD_FOOTER_MARKER}`;
   }
   const content = `<font color='grey'>${signedContent}</font>`;
   return {
@@ -1353,7 +1436,7 @@ export function buildReplyCardFooterElements(
       controls.push({ tag: 'markdown', text_size: 'notation', content: `<font color='grey'>${runtime}</font>` });
     }
     const effort = runtimeEffortLabel(opts.usage.reasoningEffort, opts.usage.reasoningEffortSource,
-      opts.locale, false, policy.effortSource);
+      opts.locale, false, policy.effortSource, policy.compact);
     controls.push({
       tag: 'select_static', type: 'text',
       placeholder: { tag: 'plain_text', content: effort || t('card.effort.select', undefined, opts.locale) },

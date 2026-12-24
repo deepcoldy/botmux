@@ -1,13 +1,1 @@
-[
-  "test/adopt-live-enrich-confirm.test.ts",
-  "test/api-only-mode-wiring.test.ts",
-  "test/card-prefs-auto-start.test.ts",
-  "test/dashboard-route-lifecycle.test.ts",
-  "test/hook-runner-cache.test.ts",
-  "test/lark-upload.test.ts",
-  "test/session-adopt.test.ts",
-  "test/setup-pickers.test.ts",
-  "test/web-external-host.test.ts",
-  "test/wecom-core-port-isolation.test.ts",
-  "test/workflow-host-executors.test.ts"
-]
+[]

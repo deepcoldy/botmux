@@ -152,6 +152,8 @@ export function __testOnly_resetGroupsSnapshotCache(): void {
   cachedNames = emptyGroupsSnapshot;
   cachedNamesAt = 0;
   namesInFlight = null;
+  namesRequestSeq = 0;
+  latestSuccessfulNamesRequestSeq = 0;
 }
 
 // ─── 名称/头像专用轻量缓存（与上面的完整矩阵缓存**完全分离**）──────────────
@@ -166,6 +168,8 @@ export function __testOnly_resetGroupsSnapshotCache(): void {
 let cachedNames: GroupsSnapshot = emptyGroupsSnapshot;
 let cachedNamesAt = 0;
 let namesInFlight: Promise<GroupsSnapshot> | null = null;
+let namesRequestSeq = 0;
+let latestSuccessfulNamesRequestSeq = 0;
 
 /**
  * 拉取「只含 bot 名称/头像 + 会话名称/头像」的轻量快照（`?view=names`）。
@@ -189,14 +193,16 @@ export async function fetchGroupsNamesSnapshot(
   if (!options.force && namesInFlight) return namesInFlight;
 
   const epoch = cacheEpoch;
+  const seq = ++namesRequestSeq;
   const request = (async () => {
-    const r = await fetch('/api/groups?view=names');
+    const r = await fetch(options.force ? '/api/groups?view=names&refresh=1' : '/api/groups?view=names');
     const body = await r.json().catch(() => ({}));
     if (!r.ok) throw new Error(`HTTP ${r.status}`);
     const snapshot = normalizeGroupsSnapshot(body);
-    if (epoch === cacheEpoch) {
+    if (epoch === cacheEpoch && seq > latestSuccessfulNamesRequestSeq) {
       cachedNames = snapshot;
       cachedNamesAt = Date.now();
+      latestSuccessfulNamesRequestSeq = seq;
     }
     return snapshot;
   })();

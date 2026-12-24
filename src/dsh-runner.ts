@@ -27,12 +27,16 @@
  * (the next runner restores the exact native session with session/resume).
  */
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { closeSync, existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { parse as parseYaml } from 'yaml';
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { larkToolPromptFromEnv } from './core/lark-tool-binding.js';
+import { resolveBotmuxDataDir } from './core/data-dir.js';
+import { dshWebUrl } from './services/dsh-web-gateway.js';
+import { DshWebSession } from './services/dsh-web-session.js';
 import { registerPromptOverrideResolver } from './skills/effective-builtins.js';
 import { t } from './i18n/index.js';
 import { JsonRpcStdioCore } from './utils/jsonrpc-stdio.js';
@@ -92,9 +96,12 @@ interface PendingTurn {
   /** Notifications buffered until the spliced receipt for messageId arrives. */
   pending: Array<{ method: string; params: Record<string, unknown> }>;
   receiptReceived: boolean;
+  webRequestId?: string;
+  webLifetime?: AbortController;
   /** Set from a turn/end event whose reason is an error, so a failed turn
    *  surfaces in the reply instead of completing with an empty final. */
   turnError?: string;
+  failureCode?: 'cancelled' | 'execution_failed';
 }
 
 interface DshUsage {
@@ -394,7 +401,7 @@ class DshRpcError extends Error {
   }
 }
 
-/** Minimal JSON-RPC client over the dsh runtime's stdio transport. */
+/** Minimal JSON-RPC client for the DSH SDK's stdio transport. */
 class DshJsonRpcClient {
   private child?: ChildProcessWithoutNullStreams;
   private attestationFd?: number;
@@ -456,7 +463,8 @@ class DshJsonRpcClient {
   }
 
   request<T>(method: string, params: unknown, timeoutMs: number): Promise<T> {
-    if (!this.child || this.exited) {
+    const writer = this.child?.stdin;
+    if (!writer || this.exited) {
       return Promise.reject(new Error('dsh child is not running'));
     }
     const id = this.rpc.nextId();
@@ -466,7 +474,7 @@ class DshJsonRpcClient {
       onTimeout: (m, ms) => new Error(`dsh request '${m}' timed out after ${ms}ms`),
     });
     try {
-      this.child.stdin.write(payload);
+      writer.write(payload);
     } catch (err) {
       this.rpc.abort(id, err as Error);
     }
@@ -506,9 +514,45 @@ const cwd = args.cwd ? resolve(args.cwd) : process.cwd();
 const dshSessionId = args.resume && args.resumeSessionId
   ? args.resumeSessionId : `session-${args.sessionId}`;
 let client: DshJsonRpcClient;
+let webSession: DshWebSession | undefined;
 let activeTurn: PendingTurn | undefined;
 let shuttingDown = false;
 let firstTurn = true;
+// The native session id is published once per runner process, independent of
+// whether the first preamble-bearing turn actually reached the model. The latch
+// is committed only AFTER both side effects succeed, so a failed marker write
+// or emit does not permanently swallow the thread on a later turn.
+let nativeThreadPublished = false;
+function publishNativeThread(): void {
+  if (nativeThreadPublished) return;
+  recordNativeSessionMayExist();
+  emitMarker('thread', { threadId: dshSessionId });
+  nativeThreadPublished = true;
+}
+// Durable evidence that the first preamble-bearing prompt was accepted by DSH
+// (a persistent user/message). It lives in the stable botmux session dir so a
+// resumed runner does not drop the identity preamble when the original first
+// turn was only queued and then canceled.
+let firstTurnAcceptedMarkerPath: string | undefined;
+const FIRST_TURN_ACCEPTED_MARKER = '.botmux-first-turn-accepted';
+function markFirstTurnAccepted(): void {
+  if (!firstTurnAcceptedMarkerPath) return;
+  try {
+    atomicWriteFileSync(firstTurnAcceptedMarkerPath, 'first-turn-accepted-v1\n',
+      { mode: 0o600, durable: true, followTargetSymlink: false });
+  } catch {
+    // Best-effort: keeping firstTurn true on this process is the safe fallback
+    // (the next turn resends the preamble).
+  }
+}
+function readFirstTurnAccepted(): boolean {
+  if (!firstTurnAcceptedMarkerPath) return false;
+  try {
+    return existsSync(firstTurnAcceptedMarkerPath);
+  } catch {
+    return false;
+  }
+}
 let unstartedMarker: string | undefined;
 const UNSTARTED_MARKER = '.botmux-before-first-prompt';
 const UNSTARTED_STATE = 'before-first-prompt-v1\n';
@@ -531,6 +575,7 @@ function recordNativeSessionMayExist(): void {
 type DshTestRpcOperation = () => Promise<unknown>;
 type DshQueuedInput = {
   content: string;
+  requestId?: string;
   startPromptAck?: (operation: DshTestRpcOperation) => Promise<unknown>;
 };
 
@@ -576,7 +621,7 @@ function buildPreamble(): string {
     // the prompt rule; address safety is enforced by deterministic sanitization.
     `- 工作目录：${cwd}。语言：${locale}。`,
     ...(() => {
-      const prompt = larkToolPromptFromEnv(locale);
+      const prompt = args.webGateway ? undefined : larkToolPromptFromEnv(locale);
       return prompt ? [`- ${prompt}`] : [];
     })(),
     '</botmux_identity>',
@@ -690,7 +735,8 @@ function handleSessionEvent(turn: PendingTurn, event: unknown): void {
 
 function processTurnNotification(turn: PendingTurn, method: string, p: Record<string, unknown>): void {
   if (method === 'session.event') {
-    const type = (p.event as { type?: unknown } | undefined)?.type;
+    const event = p.event as { type?: unknown; seq?: unknown } | undefined;
+    const type = event?.type;
     if (type === 'tool/call' || type === 'tool/result' || type === 'assistant/message') {
       refreshTurnIdleWatchdog(turn);
     }
@@ -698,12 +744,18 @@ function processTurnNotification(turn: PendingTurn, method: string, p: Record<st
     return;
   }
   if (method === 'session.status' && p.status === 'idle' && activeTurn === turn) {
+    if (turn.webRequestId) {
+      if (p.reason === 'canceled' || p.reason === 'aborted') {
+        turn.failureCode = 'cancelled';
+        turn.turnError = '本轮已在 DeepSeek Harness Web 取消。';
+      } else if (p.reason === 'error' || p.reason === 'interrupted' || p.reason === 'blocked') {
+        turn.failureCode = 'execution_failed';
+        turn.turnError ??= `DSH Web 未完成本轮（${p.reason}）。`;
+      }
+    }
     activeTurn = undefined;
     clearTimeout(turn.timer);
     clearTimeout(turn.hardTimer);
-    lastTurnText = turn.textBuffer;
-    lastTurnUsage = turn.usage;
-    lastTurnError = turn.turnError;
     turn.resolve();
   }
 }
@@ -739,18 +791,14 @@ function handleNotification(method: string, params: unknown): void {
   }
 }
 
-// The idle handler clears activeTurn; stash the completed turn's payload here
-// so runTurn can build the final marker after the promise resolves.
-let lastTurnText = '';
-let lastTurnUsage: DshUsage | undefined;
-let lastTurnError: string | undefined;
-
 function timeoutTurn(turn: PendingTurn, timeoutMs: number, hardLimit: boolean): void {
   if (activeTurn !== turn) return;
   activeTurn = undefined;
   clearTimeout(turn.timer);
   clearTimeout(turn.hardTimer);
-  turn.reject(new Error(`dsh turn timed out after ${timeoutMs}ms${hardLimit ? ' (hard limit)' : ''}`));
+  const error = new Error(`dsh turn timed out after ${timeoutMs}ms${hardLimit ? ' (hard limit)' : ''}`);
+  turn.webLifetime?.abort(error);
+  turn.reject(error);
 }
 
 function refreshTurnIdleWatchdog(turn: PendingTurn): void {
@@ -763,10 +811,78 @@ function refreshTurnIdleWatchdog(turn: PendingTurn): void {
   turn.timer = timer;
 }
 
-async function runTurn(content: string, startPromptAck?: DshQueuedInput['startPromptAck']): Promise<void> {
+async function deliverWebPrompt(turn: PendingTurn, content: string): Promise<void> {
+  // Consume the first-turn identity preamble only once DSH durably accepted the
+  // prompt (persistent user/message) or the model started emitting output. A
+  // queued removal before execution must leave firstTurn set so the next turn
+  // resends the preamble. Publishing the native thread is separate and happens
+  // for any attributable terminal, including a no-output canceled/error turn.
+  const acceptFirstTurn = () => {
+    publishNativeThread();
+    if (firstTurn) {
+      firstTurn = false;
+      markFirstTurnAccepted();
+    }
+  };
+  const reason = await webSession!.prompt({
+    requestId: turn.webRequestId!, content, signal: turn.webLifetime!.signal,
+    onAccept() {
+      if (activeTurn === turn) acceptFirstTurn();
+    },
+    event(event) {
+      if (activeTurn === turn) {
+        // A blank DSH session and an HTTP prompt receipt may still be in
+        // memory before DSH checkpoints its first step to disk.
+        if (event.type !== 'turn/end') acceptFirstTurn();
+        processTurnNotification(turn, 'session.event', { event });
+      }
+    },
+  });
+  // Terminal fallback: the DSH session exists for every attributable terminal.
+  // Publish identity only — do NOT consume firstTurn here, since a queued
+  // removal/error may never have run the preamble-bearing prompt.
+  publishNativeThread();
+  processTurnNotification(turn, 'session.status', { status: 'idle', reason });
+}
+
+async function deliverSdkPrompt(
+  turn: PendingTurn,
+  content: string,
+  completion: Promise<void>,
+  startPromptAck?: DshQueuedInput['startPromptAck'],
+): Promise<void> {
+  // The watchdog may fire (or the runtime exit) before the prompt is ACKed,
+  // e.g. on a loaded host. Awaiting only the request would leave that
+  // rejection unhandled — the runner dies with exit 1 and no final reply —
+  // and would keep a timed-out turn waiting for an ACK that may never come.
+  // Racing the turn is safe: it cannot resolve before the ACK, because its
+  // notifications stay buffered until the ACK's messageId claims the receipt.
+  const requestPrompt = () => Promise.race([
+    client.request<unknown>('session/prompt', {
+      sessionId: dshSessionId,
+      contentBlocks: [{ type: 'text', text: content }],
+    }, PROMPT_ACK_TIMEOUT_MS),
+    completion,
+  ]);
+  const ack = startPromptAck ? await startPromptAck(requestPrompt) : await requestPrompt();
+  const messageId = parsePromptMessageId(ack);
+  emitMarker('thread', { threadId: dshSessionId });
+  // The ACK's messageId correlates this turn's events: notifications may
+  // already be buffered (they can precede the response), and a late idle
+  // from the previous turn must not settle this one.
+  if (activeTurn === turn) {
+    turn.messageId = messageId;
+    tryClaimReceipt(turn);
+  }
+  // Commit firstTurn only after the prompt was accepted: a rejected first
+  // prompt must keep the identity preamble for the retry (double-send guard).
+  firstTurn = false;
+}
+
+async function runTurn({ content, requestId, startPromptAck }: DshQueuedInput): Promise<void> {
   // Persist before sending: the SDK can create history before returning the
   // prompt ACK that lets the daemon save its native session ID.
-  recordNativeSessionMayExist();
+  if (!webSession) recordNativeSessionMayExist();
   const startedAtMs = Date.now();
   writeLine();
   writeLine('[user]');
@@ -776,8 +892,9 @@ async function runTurn(content: string, startPromptAck?: DshQueuedInput['startPr
 
   const promptContent = firstTurn ? `${buildPreamble()}${content}` : content;
 
+  let turn!: PendingTurn;
   const turnPromise = new Promise<void>((resolve, reject) => {
-    const turn: PendingTurn = {
+    turn = {
       resolve,
       reject,
       startedAtMs,
@@ -785,6 +902,7 @@ async function runTurn(content: string, startPromptAck?: DshQueuedInput['startPr
       toolNames: new Map(),
       pending: [],
       receiptReceived: false,
+      ...(args.webGateway ? { webRequestId: requestId, webLifetime: new AbortController() } : {}),
     };
     activeTurn = turn;
     if (args.turnTimeoutMs !== undefined) {
@@ -796,36 +914,15 @@ async function runTurn(content: string, startPromptAck?: DshQueuedInput['startPr
   });
 
   try {
-    // The watchdog may fire (or the runtime exit) before the prompt is ACKed,
-    // e.g. on a loaded host. Awaiting only the request would leave that
-    // rejection unhandled — the runner dies with exit 1 and no final reply —
-    // and would keep a timed-out turn waiting for an ACK that may never come.
-    // Racing the turn is safe: it cannot resolve before the ACK, because its
-    // notifications stay buffered until the ACK's messageId claims the receipt.
-    const requestPrompt = () => Promise.race([
-      client.request<unknown>('session/prompt', {
-        sessionId: dshSessionId,
-        contentBlocks: [{ type: 'text', text: promptContent }],
-      }, PROMPT_ACK_TIMEOUT_MS),
-      turnPromise,
-    ]);
-    const ack = startPromptAck ? await startPromptAck(requestPrompt) : await requestPrompt();
-    const messageId = parsePromptMessageId(ack);
-    emitMarker('thread', { threadId: dshSessionId });
-    // The ACK's messageId correlates this turn's events: notifications may
-    // already be buffered (they can precede the response), and a late idle
-    // from the previous turn must not settle this one.
-    if (activeTurn) {
-      activeTurn.messageId = messageId;
-      tryClaimReceipt(activeTurn);
+    if (turn.webRequestId) {
+      await Promise.race([deliverWebPrompt(turn, promptContent), turnPromise]);
+    } else {
+      await deliverSdkPrompt(turn, promptContent, turnPromise, startPromptAck);
     }
-    // Commit firstTurn only after the prompt was accepted: a rejected first
-    // prompt must keep the identity preamble for the retry (double-send guard).
-    firstTurn = false;
   } catch (err) {
-    if (activeTurn) {
-      clearTimeout(activeTurn.timer);
-      clearTimeout(activeTurn.hardTimer);
+    if (activeTurn === turn) {
+      clearTimeout(turn.timer);
+      clearTimeout(turn.hardTimer);
       activeTurn = undefined;
     }
     throw err;
@@ -835,13 +932,14 @@ async function runTurn(content: string, startPromptAck?: DshQueuedInput['startPr
   if (shuttingDown) return;
 
   const completedAtMs = Date.now();
-  const finalText = lastTurnText.trim()
-    ? lastTurnText
-    : lastTurnError ? `dsh 执行出错：${lastTurnError}` : EMPTY_TURN_REPLY;
-  const finalUsage = lastTurnUsage;
+  const finalText = turn.failureCode && turn.turnError
+    ? turn.turnError
+    : turn.textBuffer.trim() ? turn.textBuffer
+      : turn.turnError ? `dsh 执行出错：${turn.turnError}` : EMPTY_TURN_REPLY;
   emitMarker('final', {
     content: finalText,
-    ...(finalUsage ? { usage: finalUsage } : {}),
+    ...(turn.failureCode ? { errorCode: turn.failureCode } : {}),
+    ...(turn.usage ? { usage: turn.usage } : {}),
     startedAtMs,
     completedAtMs,
   });
@@ -862,17 +960,23 @@ async function drainQueue(): Promise<void> {
     while (queue.length > 0 && !shuttingDown) {
       const next = queue.shift()!;
       try {
-        await runTurn(next.content, next.startPromptAck);
+        await runTurn(next);
       } catch (err) {
         if (shuttingDown) return;
         const now = Date.now();
         const message = `dsh runner error: ${errorMessage(err)}`;
         writeLine(message);
-        emitMarker('final', { content: message, startedAtMs: now, completedAtMs: now });
+        emitMarker('final', { content: message, startedAtMs: now, completedAtMs: now,
+          ...(args.webGateway ? { errorCode: 'execution_failed' } : {}) });
         if (isFatalRunnerError(err)) {
           // The child is wedged or gone: recycle the runner so botmux starts a
           // new runner that resumes the same native session for the next turn.
-          client.kill();
+          if (webSession) {
+            if (next.requestId && errorMessage(err).includes('timed out')) await webSession.cancelQueued(next.requestId);
+            webSession.close();
+          } else {
+            client.kill();
+          }
           setTimeout(() => process.exit(1), 100);
           return;
         }
@@ -912,7 +1016,8 @@ function enqueueLine(line: string): void {
         ).catch(err => writeLine(`[dsh] test barrier error: ${errorMessage(err)}`));
         return;
       }
-      queue.push({ content: decoded.content, startPromptAck: reserveDshTestPromptAck() });
+      queue.push({ content: decoded.content, startPromptAck: reserveDshTestPromptAck(),
+        requestId: args.webGateway ? (typeof decoded.replyTurnId === 'string' && decoded.replyTurnId ? decoded.replyTurnId : randomUUID()) : undefined });
       void drainQueue();
     }
   } catch (err) {
@@ -943,7 +1048,9 @@ async function main(): Promise<void> {
   const profileName = args.dshProfile?.trim() || DEFAULT_DSH_PROFILE;
   // Sessions live under the native dsh home (~/.dsh/sessions/botmux/<id>),
   // not ~/.botmux — the adapter binds ~/.dsh into the sandbox.
-  const sessionRoot = join(dshHomeDir(), 'sessions', 'botmux', args.sessionId);
+  const sessionRoot = args.webGateway
+    ? join(resolveBotmuxDataDir(), 'dsh-web', args.sessionId)
+    : join(dshHomeDir(), 'sessions', 'botmux', args.sessionId);
   const newRoot = mkdirSync(sessionRoot, { recursive: true });
   const markerPath = join(sessionRoot, UNSTARTED_MARKER);
   // Missing history for a legacy or previously attempted session is not
@@ -952,6 +1059,30 @@ async function main(): Promise<void> {
     atomicWriteFileSync(markerPath, UNSTARTED_STATE, { mode: 0o600, durable: true, followTargetSymlink: false });
   }
   if (hasUnstartedMarker(markerPath)) unstartedMarker = markerPath;
+  if (args.webGateway) {
+    firstTurnAcceptedMarkerPath = join(sessionRoot, FIRST_TURN_ACCEPTED_MARKER);
+  }
+  if (args.webGateway && args.webTokenFile) {
+    if (!/^session-[A-Za-z0-9_-]{1,160}$/.test(dshSessionId)) throw new Error('Invalid DSH Web session ID');
+    webSession = new DshWebSession({
+      base: dshWebUrl(args.webGateway, 'DSH Web API Gateway'), tokenFile: args.webTokenFile,
+      sessionId: dshSessionId, cwd, model: args.model?.trim(),
+      canCreate: !args.resume || Boolean(!args.resumeSessionId && unstartedMarker),
+    });
+    if (await webSession.initialize()) {
+      if (args.resumeSessionId) {
+        // Re-send the identity preamble after a restart only if the original
+        // first turn was never durably accepted (e.g. queued-then-canceled).
+        firstTurn = !readFirstTurnAccepted();
+        publishNativeThread();
+      }
+    }
+    if (!shuttingDown) {
+      writeLine('dsh connected (official Web API Gateway).');
+      listenForInput();
+    }
+    return;
+  }
   ensureProfileDir(profileName, args.dshBin);
 
   // Credentials from ~/.dsh/.credentials.yaml fill gaps; the ambient
@@ -1070,8 +1201,11 @@ async function main(): Promise<void> {
   }
   // A hint only: the worker discovers the exact runner/RPC child in procfs.
   // Emit before the visible prompt can release the first queued model input.
-  emitMarker('process_ready', {});
+  listenForInput();
+}
 
+function listenForInput(): void {
+  emitMarker('process_ready', {});
   if (process.stdin.isTTY) process.stdin.setRawMode(true);
   process.stdin.resume();
   process.stdin.on('data', handleInput);
@@ -1084,6 +1218,11 @@ async function stopRunner(code: number): Promise<void> {
   shuttingDown = true;
   queue.length = 0;
   process.stdin.pause();
+  activeTurn?.webLifetime?.abort();
+  if (webSession && code === 130 && activeTurn?.webRequestId && !await webSession.cancelQueued(activeTurn.webRequestId)) {
+    writeLine('Use DSH Web to stop a running turn. The Gateway only supports session-wide cancellation.');
+  }
+  webSession?.close();
   await client?.shutdown();
   process.exit(code);
 }

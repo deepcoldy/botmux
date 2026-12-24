@@ -223,6 +223,9 @@ export class ZellijBackend implements SessionBackend {
       );
     }
     if (opts.strictEnv && this.reattaching && !opts.strictEnvReattach) throw new Error('Refusing unverified strict zellij reattach');
+    // Authoritative fresh branch (including a predicted-reattach downgrade):
+    // re-run the worker's strict launch validation before committing the layout.
+    if (!this.reattaching) opts.validateFreshLaunch?.({ bin, args });
     logger.debug(
       `[zellij:${this.sessionName}] spawn ${this.reattaching ? 'reattach' : 'new'} ` +
       `bin=${bin} args=${JSON.stringify(args)} cwd=${opts.cwd} ${opts.cols}x${opts.rows}`,

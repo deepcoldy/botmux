@@ -59,6 +59,9 @@ export const SUPERAGENT_LIMITS = {
   externalResultTimeoutMs: 30 * 60_000,
   externalMaxDeliveryAttempts: 3,
   recoverySweepIntervalMs: 30_000,
+  /** finalOnly 内部完成事件注入失败后的后台重试上限与退避间隔。 */
+  internalCompletionMaxAttempts: 3,
+  internalCompletionRetryDelayMs: 30_000,
 } as const;
 
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
@@ -95,6 +98,12 @@ export interface SuperAgentConfig {
   globalChatIds?: string[];
   /** 显式排除的群列表（oc_...），即使在 `all_chats` 模式下也绝不进入全局 Router。 */
   excludedChatIds?: string[];
+  /**
+   * 只交付最终结果的来源会话列表（oc_...）：命中时不在该会话发送路由回执卡、
+   * 显式/自动/较早回合 relay 卡片或直通回执；Worker 完成结果改为向 Router 会话
+   * 注入结构化内部事件，由 Router 汇总后只交付最终结果或必要阻碍说明。
+   */
+  finalOnlyOriginChats?: string[];
   /** 私聊（p2p）是否作为全局 Router 入口；开启 superAgent 时默认 true。 */
   includeDm?: boolean;
   /** 新建子 Agent Thread 的默认承载群（oc_...）；未配时落在当前群或全局群子话题。 */
@@ -418,6 +427,14 @@ export function isGlobalRouterSurface(
   return false;
 }
 
+/** 当前来源会话是否启用「只交付最终结果」：抑制路由回执/relay 卡片并走内部完成事件。 */
+export function isFinalOnlyOrigin(config: SuperAgentConfig | undefined, chatId: string | undefined): boolean {
+  return config?.enabled === true
+    && typeof chatId === 'string'
+    && Array.isArray(config.finalOnlyOriginChats)
+    && config.finalOnlyOriginChats.includes(chatId);
+}
+
 /** 当前群是否属于 `all_chats` 泛化覆盖到的外部群（不在显式 `globalChatIds` 中且非私聊）。 */
 export function isExternalAllChatsGroup(
   config: SuperAgentConfig | undefined,
@@ -510,6 +527,24 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
   }
   if (routerHomeChatId && excludedChatIds?.includes(routerHomeChatId)) {
     return { ok: false, reason: 'routerHomeChatId 不能同时出现在 excludedChatIds 中' };
+  }
+
+  let finalOnlyOriginChats: string[] | undefined;
+  if (obj.finalOnlyOriginChats !== undefined) {
+    if (!Array.isArray(obj.finalOnlyOriginChats)) {
+      return { ok: false, reason: 'finalOnlyOriginChats 必须是群 ID 数组' };
+    }
+    const dedup = new Set<string>();
+    for (const item of obj.finalOnlyOriginChats) {
+      if (!isValidChatId(item)) {
+        return { ok: false, reason: `finalOnlyOriginChats 包含非法群 ID：${String(item)}` };
+      }
+      dedup.add(item.trim());
+    }
+    if (dedup.size > SUPERAGENT_LIMITS.maxGlobalChats) {
+      return { ok: false, reason: `finalOnlyOriginChats 最多配置 ${SUPERAGENT_LIMITS.maxGlobalChats} 个群` };
+    }
+    if (dedup.size > 0) finalOnlyOriginChats = [...dedup];
   }
 
   let includeDm = true;
@@ -609,6 +644,7 @@ export function normalizeSuperAgentConfig(raw: unknown): NormalizeSuperAgentConf
       globalScope,
       ...(globalChatIds ? { globalChatIds } : {}),
       ...(excludedChatIds ? { excludedChatIds } : {}),
+      ...(finalOnlyOriginChats ? { finalOnlyOriginChats } : {}),
       includeDm,
       ...(defaultWorkerChatId ? { defaultWorkerChatId } : {}),
       ...(defaultWorkerAppId ? { defaultWorkerAppId } : {}),
