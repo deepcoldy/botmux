@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDatabaseSync, type DatabaseSyncLike } from './sqlite-compat.js';
+import { FEEDBACK_SQLITE_SCHEMA_VERSION } from './feedback-tables.js';
 import { feedbackDeliveryContext } from './feedback-extension-store.js';
 import { normalizeFeedbackPolicy, type FeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination, type FrozenWebhookDestination } from './feedback-outbox.js';
@@ -52,6 +53,7 @@ export interface TurnDeliveryCorrelation {
   sessionId: string;
   turnId: string;
   nativeSessionId?: string;
+  nativeTurnId?: string;
   platform: string;
   platformMessageId: string;
   platformAppId: string;
@@ -93,6 +95,7 @@ export interface RecordTurnTerminalInput {
   sessionId: string;
   turnId: string;
   nativeSessionId?: string;
+  nativeTurnId?: string;
   dispatchAttempt?: number;
   status: Exclude<TurnDeliveryStatus, 'delivered'>;
   completedAt?: string;
@@ -119,7 +122,7 @@ export interface TurnCompletionEventPayload {
   contentHash: string; contentRef?: string;
   platform: string; platformMessageId: string; platformAppId: string;
   botAppId: string; sessionId: string; turnId: string;
-  nativeSessionId?: string; dispatchAttempt?: number; chatId?: string; topicRootId?: string;
+  nativeSessionId?: string; nativeTurnId?: string; dispatchAttempt?: number; chatId?: string; topicRootId?: string;
   durationMs?: number; usage?: Record<string, unknown>;
   cliId?: string; cliVersion?: string; model?: string; reasoningEffort?: string;
   skillName?: string; skillVersion?: string; workflowId?: string; taskId?: string; parentTaskId?: string;
@@ -150,6 +153,7 @@ interface DeliveryRow {
   session_id: string | null;
   turn_id: string | null;
   native_session_id: string | null;
+  native_turn_id: string | null;
   dispatch_attempt: number | null;
   chat_id: string | null;
   topic_root_id: string | null;
@@ -211,7 +215,13 @@ function feedbackCardTemplate(baseCard: Record<string, unknown> | undefined): Re
   return card as Record<string, unknown>;
 }
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = FEEDBACK_SQLITE_SCHEMA_VERSION;
+
+/** v9: additive nullable native CLI turn identifier on deliveries. Does not
+ *  participate in delivery_id hashing or deliveries_correlation_identity. */
+const DELIVERY_V9_SCHEMA = `
+  ALTER TABLE deliveries ADD COLUMN native_turn_id TEXT;
+`;
 
 /** v8: mark rows whose completed_at is the store's write time rather than a
  *  measured completion instant. Pre-v8 rows are all estimates (nothing upstream
@@ -313,12 +323,12 @@ const DELIVERY_V3_COLUMNS = `
     WHERE bot_app_id IS NOT NULL AND session_id IS NOT NULL AND turn_id IS NOT NULL;
 `;
 
-/** Fresh-build DDL for a brand-new DB (version 0 → 8). No BEGIN/COMMIT/PRAGMA:
+/** Fresh-build DDL for a brand-new DB (version 0 → 9). No BEGIN/COMMIT/PRAGMA:
  *  migrateStep() owns the transaction and the user_version bump. Base tables use
  *  IF NOT EXISTS so a loser that somehow re-enters is a no-op on them; the later
  *  ${...} fragments (bare ALTER/CREATE) are guarded by migrateStep re-reading
  *  user_version under the write lock, so the loser never reaches this SQL. */
-const FRESH_V8_SCHEMA = `
+const FRESH_V9_SCHEMA = `
   CREATE TABLE IF NOT EXISTS interactions (
     interaction_id TEXT PRIMARY KEY,
     context_json TEXT,
@@ -375,6 +385,7 @@ const FRESH_V8_SCHEMA = `
   ${ANALYTICS_V6_SCHEMA}
   ${DELIVERY_V7_SCHEMA}
   ${TERMINAL_V8_SCHEMA}
+  ${DELIVERY_V9_SCHEMA}
 `;
 
 /** Legacy v1→v2 columns (no BEGIN/COMMIT/PRAGMA — migrateStep owns those). */
@@ -441,7 +452,7 @@ export class SkillFeedbackStore {
     // still within [from,to]; the fresh-build step (from 0) creates the full v7
     // schema, later steps are incremental ALTER/CREATE for legacy DBs.
     const steps: Array<{ from: number; to: number; target: number; sql: string }> = [
-      { from: 0, to: 0, target: 8, sql: FRESH_V8_SCHEMA },
+      { from: 0, to: 0, target: 9, sql: FRESH_V9_SCHEMA },
       { from: 1, to: 1, target: 2, sql: MIGRATE_V1_TO_V2 },
       { from: 1, to: 2, target: 3, sql: DELIVERY_V3_COLUMNS },
       { from: 1, to: 3, target: 4, sql: COMPLETION_V4_SCHEMA },
@@ -449,6 +460,7 @@ export class SkillFeedbackStore {
       { from: 1, to: 5, target: 6, sql: ANALYTICS_V6_SCHEMA },
       { from: 1, to: 6, target: 7, sql: DELIVERY_V7_SCHEMA },
       { from: 1, to: 7, target: 8, sql: TERMINAL_V8_SCHEMA },
+      { from: 1, to: 8, target: 9, sql: DELIVERY_V9_SCHEMA },
     ];
     for (const step of steps) {
       // Stop as soon as the DB is fully migrated: a loser that lost every race
@@ -608,14 +620,14 @@ export class SkillFeedbackStore {
         VALUES(?,?,?,?,?,?)`).run(responseId, interactionId, null, hash, input.contentRef ?? null, createdAt);
       this.db.prepare(`INSERT OR IGNORE INTO deliveries(
         delivery_id,response_id,platform,platform_message_id,platform_app_id,level,policy_snapshot_json,base_card_json,
-        requester_subject_id,context_json,created_at,bot_app_id,session_id,turn_id,native_session_id,dispatch_attempt,
+        requester_subject_id,context_json,created_at,bot_app_id,session_id,turn_id,native_session_id,native_turn_id,dispatch_attempt,
         chat_id,topic_root_id,scope,workflow_id,task_id,parent_task_id,cli_id,cli_version,model,reasoning_effort,
         skill_name,skill_version,card_mode,status,duration_ms,usage_json,completed_at,webhook_destinations_json,correlation_discriminator
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         deliveryId, responseId, input.platform, input.platformMessageId, input.platformAppId, 'L1',
         input.policy ? JSON.stringify(input.policy) : null, baseCard ? JSON.stringify(baseCard) : null,
         input.requesterSubjectId ?? null, input.context ? JSON.stringify(input.context) : null, createdAt, input.botAppId, input.sessionId, input.turnId,
-        input.nativeSessionId ?? null, input.dispatchAttempt ?? null, input.chatId ?? null, input.topicRootId ?? null,
+        input.nativeSessionId ?? null, input.nativeTurnId?.trim() || null, input.dispatchAttempt ?? null, input.chatId ?? null, input.topicRootId ?? null,
         input.scope ?? null, input.workflowId ?? null, input.taskId ?? null, input.parentTaskId ?? null,
         input.cliId ?? null, input.cliVersion ?? null, input.model ?? null, input.reasoningEffort ?? null,
         input.skillName ?? null, input.skillVersion ?? null, input.cardMode, input.status, input.durationMs ?? null,
@@ -869,6 +881,7 @@ export class SkillFeedbackStore {
       ...(row.terminal_completed_at_estimated ? { completedAtEstimated: true as const } : {}),
       ...(row.content_ref ? { contentRef: row.content_ref } : {}),
       ...(row.native_session_id ? { nativeSessionId: row.native_session_id } : {}),
+      ...(row.native_turn_id ? { nativeTurnId: row.native_turn_id } : {}),
       ...(row.dispatch_attempt !== null ? { dispatchAttempt: row.dispatch_attempt } : {}),
       ...(row.chat_id ? { chatId: row.chat_id } : {}), ...(row.topic_root_id ? { topicRootId: row.topic_root_id } : {}),
       ...(row.terminal_duration_ms !== null || row.duration_ms !== null ? { durationMs: row.terminal_duration_ms ?? row.duration_ms } : {}),
@@ -938,7 +951,7 @@ export class SkillFeedbackStore {
       base_card_json: baseCard ? JSON.stringify(baseCard) : null,
       requester_subject_id: input.requesterSubjectId ?? null,
       context_json: input.context ? JSON.stringify(input.context) : null, created_at: new Date().toISOString(),
-      bot_app_id: null, session_id: null, turn_id: null, native_session_id: null, dispatch_attempt: null,
+      bot_app_id: null, session_id: null, turn_id: null, native_session_id: null, native_turn_id: null, dispatch_attempt: null,
       chat_id: null, topic_root_id: null, scope: null, workflow_id: null, task_id: null, parent_task_id: null,
       cli_id: null, cli_version: null, model: null, reasoning_effort: null, skill_name: null, skill_version: null,
       card_mode: null, status: null, duration_ms: null, usage_json: null, completed_at: null,
@@ -1068,7 +1081,7 @@ export class SkillFeedbackStore {
     return {
       deliveryId: row.delivery_id, responseId: row.response_id,
       botAppId: row.bot_app_id ?? undefined, sessionId: row.session_id ?? undefined, turnId: row.turn_id ?? undefined,
-      nativeSessionId: row.native_session_id ?? undefined, platform: row.platform, platformAppId: row.platform_app_id,
+      nativeSessionId: row.native_session_id ?? undefined, nativeTurnId: row.native_turn_id ?? undefined, platform: row.platform, platformAppId: row.platform_app_id,
       platformMessageId: row.platform_message_id, dispatchAttempt: row.dispatch_attempt ?? undefined,
       contentHash: response?.content_hash, contentRef: response?.content_ref ?? undefined,
       chatId: row.chat_id ?? undefined, topicRootId: row.topic_root_id ?? undefined,

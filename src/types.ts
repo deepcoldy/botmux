@@ -2384,6 +2384,9 @@ export type ScheduleDeferredTargetState =
  *  execution inputs live here — never mutable run state (lastStatus, nextRunAt,
  *  runStats, repeat, deferredRun itself). */
 export interface ScheduledTaskDeferredContext {
+  /** Frozen so a retry regenerates name-derived titles (e.g. the personal
+   *  topic seed) identically instead of drifting after a rename while parked. */
+  name?: string;
   prompt: string;
   workingDir: string;
   chatId: string;
@@ -3103,7 +3106,7 @@ type DaemonToWorkerBase =
    *  three-state contract (undefined = not carried → keep snapshot; null = launch
    *  with no model). It never affects the CLI already running. */
   | { type: 'request_next_step'; turnId: string; dispatchAttempt?: number; userPrompt?: string; answer: string }
-  | { type: 'message'; displayText?: string; scheduledRun?: Session['scheduledRun']; queueAfterActiveTurn?: true; foreignBotInput?: true; steeredBotInput?: true; content: string; nativeQuestionAnswer?: { requestId: string }; codexAppInput?: CodexAppTurnInput; localImages?: string[]; linkRefMode?: 'observe' | 'enabled'; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; turnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppReceiveSteer?: true; activeTurnSteer?: true; steerSenderOpenId?: string; queuedActivationToken?: string; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; rerouteEnvelope?: CrossPrincipalInterruptionMessage; atMostOnce?: true; mojoLivePatch?: MojoLivePatch; model?: string | null; reasoningEffort?: import('./services/codex-reasoning-effort.js').CodexReasoningEffort | null; qoderReasoningEffort?: import('./services/qoder-model-catalog.js').QoderReasoningEffort | null; codexAppResumePin?: 'model' | 'model-effort' | null; reasoningEffortOptional?: boolean; claudeAdvisor?: import('./services/claude-advisor-session.js').ClaudeAdvisorLaunch | null; larkToolBinding?: boolean | null; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | null; replyDelivery?: 'send' | 'transcript'; startupCommands?: string[] | null; launchShell?: string | null; qoderPermissionMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean; taskContinuation?: TaskContinuationDispatchMarker; turnCallerOpenId?: string; purgeUndersizedImages?: true; purgeToolImages?: true; failedTurnRewind?: FailedTurnRewindDirective ; enqueuedAt?: number ; queueHandoffId?: string }
+  | { type: 'message'; displayText?: string; scheduledRun?: Session['scheduledRun']; queueAfterActiveTurn?: true; foreignBotInput?: true; steeredBotInput?: true; content: string; nativeQuestionAnswer?: { requestId: string }; codexAppInput?: CodexAppTurnInput; localImages?: string[]; linkRefMode?: 'observe' | 'enabled'; nativeSessionTitle?: string; nativeSessionTitlePrompt?: string; turnId?: string; eligibilityRecoveryOriginTurnId?: string; replyTurnId?: string; dispatchAttempt?: number; durablePrimaryInbox?: true; codexAppDispatchId?: string; codexAppSteerable?: true; codexAppReceiveSteer?: true; activeTurnSteer?: true; steerSenderOpenId?: string; queuedActivationToken?: string; vcMeetingImTurnOrigin?: VcMeetingImTurnOrigin; trustedCaller?: TrustedCaller; trustedController?: TrustedCaller; rerouteEnvelope?: CrossPrincipalInterruptionMessage; atMostOnce?: true; mojoLivePatch?: MojoLivePatch; model?: string | null; reasoningEffort?: import('./services/codex-reasoning-effort.js').CodexReasoningEffort | null; qoderReasoningEffort?: import('./services/qoder-model-catalog.js').QoderReasoningEffort | null; codexAppResumePin?: 'model' | 'model-effort' | null; reasoningEffortOptional?: boolean; claudeAdvisor?: import('./services/claude-advisor-session.js').ClaudeAdvisorLaunch | null; larkToolBinding?: boolean | null; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | null; replyDelivery?: 'send' | 'transcript'; startupCommands?: string[] | null; launchShell?: string | null; qoderPermissionMode?: import('./services/qoder-permission-mode.js').QoderPermissionMode | null; disableCliBypass?: boolean; taskContinuation?: TaskContinuationDispatchMarker; turnCallerOpenId?: string; purgeUndersizedImages?: true; purgeToolImages?: true; failedTurnRewind?: FailedTurnRewindDirective ; enqueuedAt?: number ; queueHandoffId?: string }
   | { type: 'codex_app_dispatch_persisted'; requestId: string; ok: boolean; error?: string }
   /** Daemon applied (or explicitly refused) one exact managed-origin generation.
    *  Optional request ids on the corresponding publication keep old peers compatible. */
@@ -3155,7 +3158,7 @@ type DaemonToWorkerBase =
    *  /restart 真正生效（否则 live-worker restart 一直用 fork 时刻的旧快照）。
    *  三分态：undefined = 不携带（旧 daemon / 兜底，worker 保持快照不动）；
    *  null = 明确清空（dashboard 清除了 env，worker 移除快照）。 */
-  | { type: 'restart'; topicEffort?: import('./utils/traex-session-effort.js').TraexTopicEffortRestart; reason?: 'operator' | 'cli_crash' | 'account_rotation'; attemptId?: string; allowUnconfirmedActivationReplay?: true; launchSettingChange?: true; updateWorkingDir?: string; env?: Record<string, string> | null; envUnset?: string[] | null; envFingerprint?: string; mojoLivePatch?: MojoLivePatch; model?: string | null; reasoningEffort?: import('./services/codex-reasoning-effort.js').CodexReasoningEffort | null; qoderReasoningEffort?: import('./services/qoder-model-catalog.js').QoderReasoningEffort | null; codexAppResumePin?: 'model' | 'model-effort' | null; reasoningEffortOptional?: boolean; claudeAdvisor?: import('./services/claude-advisor-session.js').ClaudeAdvisorLaunch | null; larkToolBinding?: boolean | null; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | null; codexRpcInput?: boolean;
+  | { type: 'restart'; topicEffort?: import('./utils/traex-session-effort.js').TraexTopicEffortRestart; reason?: 'operator' | 'cli_crash' | 'account_rotation' | 'eligibility_recovery'; attemptId?: string; allowUnconfirmedActivationReplay?: true; launchSettingChange?: true; updateWorkingDir?: string; env?: Record<string, string> | null; envUnset?: string[] | null; envFingerprint?: string; mojoLivePatch?: MojoLivePatch; model?: string | null; reasoningEffort?: import('./services/codex-reasoning-effort.js').CodexReasoningEffort | null; qoderReasoningEffort?: import('./services/qoder-model-catalog.js').QoderReasoningEffort | null; codexAppResumePin?: 'model' | 'model-effort' | null; reasoningEffortOptional?: boolean; claudeAdvisor?: import('./services/claude-advisor-session.js').ClaudeAdvisorLaunch | null; larkToolBinding?: boolean | null; triggerUserAuth?: import('./services/trigger-user-auth.js').TriggerUserAuthConfig | null; codexRpcInput?: boolean;
       traexAutoModel?: import('./services/traex-auto-model.js').TraexAutoModelConfig | null;
       codexModelPinApply?: import('./services/codex-model-selection.js').CodexModelPinApply | null;
       /** Latest bot startupCommands / launchShell for the respawn (a frozen per-session
@@ -3240,6 +3243,9 @@ type DaemonToWorkerBase =
   /** Cancel an exact unsubmitted turn while init/backend startup is still
    *  pre-ready. Distinct from interrupt_turn: no active runtime is required. */
   | { type: 'cancel_queued_turn'; requestId: string; turnId: string }
+  /** Release a worker-local Antigravity eligibility restart hold after the
+   *  daemon cancelled the recovery. No CLI interrupt byte is sent. */
+  | { type: 'antigravity_eligibility_recovery_cancel'; turnId: string }
   | { type: 'refresh_screen' }
   // Claude-family SessionStart 信号：CLI hook 经 `botmux session-ready` 调到
   // daemon。requestId 让 daemon 等到 worker 已清掉启动选择器留下的旧 prompt
@@ -3385,6 +3391,9 @@ export interface WorkerFinalOutput {
   content: string;
   lastUuid: string;
   turnId: string;
+  /** Opaque native CLI turn identifier (e.g. Pi opening user entry id,
+   *  Claude Code opening user UUID, or Codex turn_id), when observed. */
+  nativeTurnId?: string;
   replyTurnId?: string;
   /** Opted-in gateway only. The final can survive a crash without its host terminal. */
   gatewayMergedTurnIds?: string[];
@@ -3514,6 +3523,26 @@ export type WorkerToDaemonBase =
        *  resolved, native session rotated); its in-flight turns continue. */
       continuesBindingId?: string }
   | { type: 'worker_ipc_ready' }
+  | {
+      type: 'antigravity_eligibility_recovery';
+      turnId?: string;
+      originTurnId?: string;
+      attempt: number;
+      maxAttempts: number;
+      delayMs: number;
+      category: import('./services/antigravity-eligibility-recovery.js').AntigravityEligibilityErrorCategory;
+      replayEligible: boolean;
+      /** Non-durable heal-only recovery: daemon announces only after admission. */
+      announceNoReplayRestart?: boolean;
+      /** Preserve managed-turn attempt fencing for the admission notice. */
+      dispatchAttempt?: number;
+    }
+  | {
+      type: 'antigravity_eligibility_recovery_cancel';
+      turnId: string;
+      originTurnId?: string;
+      evidence: 'start' | 'final' | 'terminal';
+    }
   | ({ type: 'link_ref_register'; requestId: string } & import('./core/link-ref-ipc.js').McpLinkRefRegistrationRequest)
   | ({ type: 'link_ref_resolve'; requestId: string } & import('./core/link-ref-ipc.js').McpHostDeliveryLinkRefRequest)
   | { type: 'link_ref_restore_mode'; requestId: string; sessionId: string; turnId: string; dispatchAttempt?: number }
@@ -3675,7 +3704,8 @@ export type WorkerToDaemonBase =
       | 'bridge_rate_limited'
       | 'submit_failed_bridge_mark_dropped'
       | 'submit_unconfirmed_candidate_retained'
-      | 'structured_pre_start_expired';
+      | 'structured_pre_start_expired'
+      | 'antigravity_eligibility_recovery';
     preStartDiagnostic?: import('./services/pre-start-diagnostic.js').PreStartDiagnostic;
     rememberTerminal?: boolean;
     /** Worker verified a precise same-turn `botmux send` final-delivery marker
@@ -3926,7 +3956,7 @@ export type WorkerToDaemonBase =
   /** A writable Web Terminal submitted input directly to the CLI. Carries no
    *  input bytes: only the attribution idle-compact needs to distinguish a
    *  person's turn from a local command's own repaint. */
-  | { type: 'terminal_input'; submitted: true; at: number; directSubmitId?: string }
+  | { type: 'terminal_input'; submitted: boolean; at: number; directSubmitId?: string }
   | { type: 'screen_update'; content: string; status: ScreenStatus; usageLimit?: CliUsageLimitState; structuredNativeGatewayLimit?: true; expiredAntigravityQuota?: CliUsageLimitState; antigravityQuotaCursor?: import('./services/antigravity-quota-state.js').AntigravityQuotaRecoveryCursor; turnId?: string; dispatchAttempt?: number; failureAfterFinalDelivered?: true;
       /** Prepared dispatch for a signed limit owned by a different member of the captured steer group. */
       codexAppSteerDispatchId?: string;

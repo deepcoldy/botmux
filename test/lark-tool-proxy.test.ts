@@ -168,6 +168,22 @@ describe('hosted native CLI proxy boundary', () => {
     expect(pkeyOpts).toContain('ec_paramgen_curve:P-256');
     expect(pkeyOpts).toContain('ec_param_enc:named_curve');
   });
+  it('preserves an outcome-unknown response status and structured body through the local proxy', async () => {
+    const envelope = { code: -1, error: 'owner_document_edit_upstream_ambiguous',
+      data: { outcome: 'unknown', retry: 'verify_revision_first' } };
+    const proxy = await startLarkToolProxy({
+      brand: 'feishu',
+      forward: async () => ({ status: 409, headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify(envelope)).toString('base64') }),
+    });
+    try {
+      const response = await getThroughProxy(proxy.env, readFileSync(proxy.env.LARKSUITE_CLI_CA_PATH!, 'utf8'));
+      expect(response.status).toBe(409);
+      expect(JSON.parse(response.body)).toEqual(envelope);
+    } finally {
+      await proxy.close();
+    }
+  });
   it('starts a real HTTPS CONNECT proxy with an RFC 5480 named-curve EC certificate and forwards requests', async () => {
     const forwarded: LarkToolProxyRequest[] = [];
     const proxy = await startLarkToolProxy({

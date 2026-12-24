@@ -36,7 +36,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { availableParallelism } from 'node:os';
 import { makeNativeEmbedPlugin } from './bun-native-embed-plugin.mjs';
-import { warnIfBunVersionDrifts } from './check-bun-version.mjs';
+import { assertSourceBuildAllowed, warnIfBunVersionDrifts } from './check-bun-version.mjs';
 import { resolveCanvasSkiaNative } from './resolve-canvas-native.mjs';
 import { resolveHcBuildAsset } from './hc-build-assets.mjs';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -384,6 +384,7 @@ async function main() {
     process.exit(1);
   }
   // 编译产物随 bun 版本走，是最该与 CI 对齐的一步（只告警，不拦截）。
+  assertSourceBuildAllowed();
   warnIfBunVersionDrifts();
   const args = parseArgs(process.argv.slice(2));
   reexecWithBoundedAotAffinity(args.aot);

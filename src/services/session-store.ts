@@ -7599,20 +7599,20 @@ export function findActiveChatScopeSessionsByChat(chatId: string): Session[] {
  * (e.g. `botmux skill` inside doubao's sbox shell) that never receive
  * BOTMUX_SESSION_ID but do carry the native conversation id.
  *
- * Fail-closed: the native id must match exactly ONE active row of the given
- * cliId. Zero matches (unknown id) or several (a native id misbound to two
- * botmux sessions) both return undefined, so the caller never acts on a
- * sibling session. Read errors propagate — the caller decides whether to fail
- * closed rather than have an unreadable peer store silently narrow the result.
+ * The plural form preserves zero / one / multiple matches so shared-service
+ * callers can distinguish an unknown id from an ambiguous binding. The singular
+ * wrapper below keeps the original contract: exactly ONE active row returns its
+ * session id; zero or several return undefined. Read errors propagate — callers
+ * decide whether to fail closed rather than silently narrowing the inventory.
  */
-export function findActiveSessionIdByCliSessionId(opts: {
+export function findActiveSessionIdsByCliSessionId(opts: {
   cliId: string;
   cliSessionId: string;
   dataDir?: string;
   requireSharedServerTransport?: string;
-}): string | undefined {
+}): string[] {
   const cliSessionId = opts.cliSessionId.trim();
-  if (!cliSessionId) return undefined;
+  if (!cliSessionId) return [];
   const caseInsensitive = opts.cliId === 'antigravity';
   const expectedCliSessionId = caseInsensitive ? cliSessionId.toLowerCase() : cliSessionId;
   const dataDir = opts.dataDir ?? config.session.dataDir;
@@ -7626,15 +7626,28 @@ export function findActiveSessionIdByCliSessionId(opts: {
       }
     }
   }
-  if (matches.length !== 1) return undefined;
+  // Preserve duplicate evidence, including duplicate rows for the same BotMux
+  // session id. Transport eligibility is applied only after uniqueness, exactly
+  // as in the legacy singular wrapper below.
+  if (matches.length !== 1) return matches.map(session => session.sessionId);
   const matched = matches[0]!;
   if (
     opts.requireSharedServerTransport !== undefined
     && matched.sharedServer?.transport !== opts.requireSharedServerTransport
   ) {
-    return undefined;
+    return [];
   }
-  return matched.sessionId;
+  return [matched.sessionId];
+}
+
+export function findActiveSessionIdByCliSessionId(opts: {
+  cliId: string;
+  cliSessionId: string;
+  dataDir?: string;
+  requireSharedServerTransport?: string;
+}): string | undefined {
+  const matches = findActiveSessionIdsByCliSessionId(opts);
+  return matches.length === 1 ? matches[0] : undefined;
 }
 
 /**

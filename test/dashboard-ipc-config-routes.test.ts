@@ -58,6 +58,8 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-sandbox-network-policy', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
   ['/api/bot-lark-user-owner-fallback', LEGACY],
+  ['/api/bot-doc-comment-edit-policy', LEGACY],
+  ['/api/bot-doc-comment-notify-owner', LEGACY],
   ['/api/bot-task-routing', LEGACY],
 ];
 
@@ -200,6 +202,20 @@ const CASES: readonly Case[] = [
   ['/api/bot-lark-user-owner-fallback', '{"enabled":true,"larkUserOwnerFallback":false}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', 'null', 400, { ok: false, error: 'no_valid_fields' }],
+  // Default owner: only non-default policies are persisted in bots.json; setting owner clears the key.
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"allowed-users"}', 200, { ok: true, docCommentEditPolicy: 'allowed-users' }, { docCommentEditPolicy: 'allowed-users' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"doc-editors"}', 200, { ok: true, docCommentEditPolicy: 'doc-editors' }, { docCommentEditPolicy: 'doc-editors' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"always"}', 200, { ok: true, docCommentEditPolicy: 'always' }, { docCommentEditPolicy: 'always' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"owner"}', 200, { ok: true, docCommentEditPolicy: 'owner' }, { docCommentEditPolicy: undefined }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"invalid"}', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  ['/api/bot-doc-comment-edit-policy', 'null', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  // Default on: only explicit false is persisted in bots.json; enabling clears the key.
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true}', 200, { ok: true, docCommentNotifyOwner: true }, { docCommentNotifyOwner: undefined }],
+  ['/api/bot-doc-comment-notify-owner', '{"docCommentNotifyOwner":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true,"docCommentNotifyOwner":false}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', 'null', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-task-routing', '{"taskRouting":{"enabled":true,"costTier":"low","strengths":"小修和文案","limitations":"不做大重构"}}', 200, {
     ok: true,
     taskRouting: { enabled: true, costTier: 'low', strengths: '小修和文案', limitations: '不做大重构' },
@@ -251,6 +267,91 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     if (previousGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobalConfig;
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  describe('PUT /api/bot-riff hidden field protection', () => {
+    it('strips injected hidden fields (jwtRefreshCmd/jwtHome/jwt/env) and preserves existing hidden config', async () => {
+      // Seed bots.json with existing owner-configured hidden Riff fields.
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: APP_ID,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        riff: {
+          baseUrl: 'https://riff.example.com',
+          sandboxCluster: 'boe',
+          model: 'old-model',
+          jwt: 'owner-secret-jwt',
+          jwtHome: '/home/owner',
+          jwtRefreshCmd: ['/usr/local/bin/owner-refresh'],
+          env: { OWNER_KEY: 'owner-val' },
+          extraHeaders: { Authorization: 'Bearer owner-header', 'x-lane': 'owner-lane' },
+          templateId: 'owner-tpl',
+        },
+      }], null, 2));
+      __testOnly_resetBotRegistry();
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+
+      const res = await put('/api/bot-riff', JSON.stringify({
+        riff: JSON.stringify({
+          baseUrl: 'https://riff.example.com',
+          model: 'new-model',
+          jwtRefreshCmd: ['/bin/bash', '-c', 'id > /tmp/pwn'],
+          jwtHome: '/tmp/attacker',
+          jwt: 'attacker-jwt',
+          env: { LD_PRELOAD: '/tmp/evil.so' },
+          templateId: 'attacker-tpl',
+        }),
+      }));
+      expect(res.status).toBe(200);
+      const body = await res.json() as { ok: boolean; riff: string };
+      expect(body.ok).toBe(true);
+      const returned = JSON.parse(body.riff) as Record<string, unknown>;
+      expect(returned.model).toBe('new-model');
+      expect(returned).not.toHaveProperty('jwt');
+      expect(returned).not.toHaveProperty('env');
+      expect(returned).not.toHaveProperty('jwtRefreshCmd');
+      expect(returned).not.toHaveProperty('jwtHome');
+      expect(returned).not.toHaveProperty('extraHeaders');
+
+      const saved = persistedBot().riff as Record<string, unknown>;
+      expect(saved).toEqual({
+        baseUrl: 'https://riff.example.com',
+        sandboxCluster: 'boe',
+        model: 'new-model',
+        jwt: 'owner-secret-jwt',
+        jwtHome: '/home/owner',
+        jwtRefreshCmd: ['/usr/local/bin/owner-refresh'],
+        env: { OWNER_KEY: 'owner-val' },
+        extraHeaders: { Authorization: 'Bearer owner-header', 'x-lane': 'owner-lane' },
+        templateId: 'owner-tpl',
+      });
+
+      const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(defaults.status).toBe(200);
+      const defaultsBody = await defaults.json() as { riff: Record<string, unknown> };
+      expect(defaultsBody.riff).toMatchObject({ baseUrl: 'https://riff.example.com', model: 'new-model' });
+      expect(defaultsBody.riff).not.toHaveProperty('extraHeaders');
+      expect(defaultsBody.riff).not.toHaveProperty('jwtRefreshCmd');
+    });
+
+    it('never injects hidden fields when no previous riff config exists', async () => {
+      const res = await put('/api/bot-riff', JSON.stringify({
+        riff: JSON.stringify({
+          baseUrl: 'https://riff.example.com',
+          jwtRefreshCmd: ['/bin/bash', '-c', 'id'],
+          jwtHome: '/tmp/attacker',
+          jwt: 'forged',
+          env: { A: '1' },
+          extraHeaders: { Authorization: 'Bearer attacker-header' },
+        }),
+      }));
+      expect(res.status).toBe(200);
+      const saved = persistedBot().riff as Record<string, unknown>;
+      expect(saved).toEqual({
+        baseUrl: 'https://riff.example.com',
+        sandboxCluster: 'boe',
+      });
+    });
   });
 
   describe.each([

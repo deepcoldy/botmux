@@ -154,6 +154,14 @@ describe('Claude transcript native input consumption receipt', () => {
     );
   });
 
+  it('forwards nativeTurnId as the native turn anchor for regular Claude Lark turns', () => {
+    const h = claudeTranscriptHarness();
+    h.notify({ turnId: 'om_turn', nativeTurnId: 'claude-u-123', dispatchAttempt: 1 }, { fullContentMatch: true, sourceJsonlPath: transcript });
+    expect(h.acknowledgeNativeInputConsumed).toHaveBeenCalledExactlyOnceWith(
+      'om_turn', 'claude_transcript_user_record', '0f3c1d2e-aaaa-bbbb-cccc-1234567890ab', 'claude-u-123', 1,
+    );
+  });
+
   it('never acknowledges partial matches, local or scheduled turns, adopted or non-Claude sessions', () => {
     const cases: Array<[Parameters<Notify>, Record<string, unknown>]> = [
       [[{ turnId: 'om_partial' }, { fullContentMatch: false, sourceJsonlPath: transcript }], {}],

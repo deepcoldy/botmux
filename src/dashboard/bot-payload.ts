@@ -7,6 +7,7 @@ function oncallImprovementConfig(raw: unknown): OncallSelfImprovementConfig | nu
 import { defaultSummaryRangePrefs, summaryRangeFromLegacyContentTriggers } from '../services/summary-range-store.js';
 import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
+import { normalizeDocCommentEditPolicy, parseDocCommentEditPolicy, type DocCommentEditPolicy } from '../core/doc-comment-edit-authority.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
 import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
@@ -181,7 +182,18 @@ export function botStatusPayload(bot: DashboardBotDescriptor & {
   };
 }
 
-export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?: string) {
+export interface BotPayloadAudience {
+  /** Only the local legacy Dashboard owner may read executable session-tag command lines. */
+  hostOwner: boolean;
+}
+
+/** Fail closed when no audience was supplied; owner projection keeps the validated config verbatim. */
+function sessionTagForPayload(raw: unknown, audience?: BotPayloadAudience) {
+  if (audience?.hostOwner !== true) return null;
+  return normalizeSessionTagConfig(raw) ?? null;
+}
+
+export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?: string, audience?: BotPayloadAudience) {
   const rpcOverride = typeof j?.codexRpcInput === 'boolean' ? j.codexRpcInput
     : j && Object.prototype.hasOwnProperty.call(j, 'codexRpcInput') ? undefined : bot.codexRpcInput;
   const rpcDefault = typeof j?.codexRpcInputDefault === 'boolean'
@@ -494,6 +506,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     larkBotDocumentDelivery: j?.larkBotDocumentDelivery === true,
     larkUserOwnerFallback: j?.larkUserOwnerFallback !== false,
     autoAvoidApproval: j?.autoAvoidApproval !== false,
+    docCommentEditPolicy: normalizeDocCommentEditPolicy(j?.docCommentEditPolicy),
+    docCommentNotifyOwner: j?.docCommentNotifyOwner !== false,
     sessionKeyProof: j?.sessionKeyProof === true,
     skillInjection: (j?.skillInjection === 'global' || j?.skillInjection === 'prompt' || j?.skillInjection === 'off') ? j.skillInjection : null,
     skillInjectionDefault: (j?.skillInjectionDefault === 'global' || j?.skillInjectionDefault === 'off') ? j.skillInjectionDefault : 'prompt',
@@ -507,7 +521,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       ? j.sessionOwnerReminder
       : null,
     longTaskReminder: normalizeLongTaskReminderConfig(j?.longTaskReminder) ?? null,
-    sessionTag: normalizeSessionTagConfig(j?.sessionTag) ?? null,
+    sessionTag: sessionTagForPayload(j?.sessionTag, audience),
     startupCommands: typeof j?.startupCommands === 'string' ? j.startupCommands : '',
     customPassthroughCommands: typeof j?.customPassthroughCommands === 'string' ? j.customPassthroughCommands : '',
     disabledPassthroughCommands: typeof j?.disabledPassthroughCommands === 'string' ? j.disabledPassthroughCommands : '',
@@ -540,7 +554,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
  * normalization. `larkToolBinding` in particular is default-on, so an explicit
  * `false` dropped here renders a disabled binding back as enabled.
  */
-export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPreferences & {
+export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPayloadAudience): ReplyFooterPreferences & {
   defaultWorkingDirAutoWorktreeNotify: boolean;
   quotaFallbackBot: any;
   autoInviteOwnerOnGroupAdd: any;
@@ -549,6 +563,8 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPrefe
   larkBotDocumentDelivery: boolean | undefined;
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
+  docCommentEditPolicy: DocCommentEditPolicy | undefined;
+  docCommentNotifyOwner: boolean | undefined;
   sessionKeyProof: boolean | undefined;
   allowArbitraryMention: boolean;
   autoApprovePermissionRequests: boolean | undefined;
@@ -593,6 +609,11 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPrefe
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
+    docCommentEditPolicy: (() => {
+      const p = parseDocCommentEditPolicy(rawEntry?.docCommentEditPolicy);
+      return p && p !== 'owner' ? p : undefined;
+    })(),
+    docCommentNotifyOwner: typeof rawEntry?.docCommentNotifyOwner === 'boolean' ? rawEntry.docCommentNotifyOwner : undefined,
     sessionKeyProof: typeof rawEntry?.sessionKeyProof === 'boolean' ? rawEntry.sessionKeyProof : undefined,
     allowArbitraryMention: rawEntry?.allowArbitraryMention === true,
     autoApprovePermissionRequests: typeof rawEntry?.autoApprovePermissionRequests === 'boolean'
@@ -655,7 +676,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any): ReplyFooterPrefe
     superAgent: rawEntry?.superAgent,
     // 离线 Bot 也带回已保存的主人提醒；缺省/非法值保持 null，由编辑器使用共享默认值。
     sessionOwnerReminder: normalizeSessionOwnerReminderConfig(rawEntry?.sessionOwnerReminder) ?? null,
-    sessionTag: normalizeSessionTagConfig(rawEntry?.sessionTag) ?? null,
+    sessionTag: sessionTagForPayload(rawEntry?.sessionTag, audience),
     compiledWiki: normalizeCompiledWikiConfig(rawEntry?.compiledWiki) ?? null,
     // herdr 放置块同样要在 daemon 离线时从 bots.json 带回（#4994）：否则离线恢复行
     // 会把已保存的放置配置显示成空草稿，用户再保存即覆盖。走与注册表解析同一个归一器，

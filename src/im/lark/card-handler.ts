@@ -1,6 +1,7 @@
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
+import { takeNamedPicker } from '../../services/codex-named-adopt.js';
 import { approveBotMemoryProposal, BotMemoryError, getBotMemoryProposal, rejectBotMemoryProposal } from '../../services/bot-memory.js';
 import { buildPlatformDashboardLoginUrl } from '../../core/dashboard-url.js';
 import { resolveDashboardOrigin } from '../../core/workbench-link.js';
@@ -175,6 +176,8 @@ import { activeSessionKey, sessionKey, sessionAnchorId, frozenDisplayMode, markR
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
+import { nativeSessionWebLink } from '../../core/native-session-web.js';
+import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
 import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
@@ -1790,6 +1793,12 @@ function menuNoticeCard(markdown: string): string {
   });
 }
 
+function privateTerminalCardUrl(ds: DaemonSession, native: ReturnType<typeof nativeSessionWebLink>): string | undefined {
+  if (native) return native.ok && sendableCardLink(native.url, ds.larkAppId) ? native.url : undefined;
+  if (ds.riffAccessUrl || (ds.workerPort && ds.workerToken)) return buildTerminalUrl(ds, { write: true });
+  return undefined;
+}
+
 /** Privately deliver a writable-terminal link card for the session.
  *  Returns true when the link card was handed off (caller may show a toast). */
 /** 'write-sent': private write-link card delivered (toast).
@@ -1803,7 +1812,8 @@ async function deliverMenuTerminalLink(
 ): Promise<'write-sent' | 'read-sent' | undefined> {
   const effectiveCliId = sessionCliId(ds);
   const loc = localeForBot(ds.larkAppId);
-  if (!sessionSupportsWebTerminal(ds)) {
+  const native = nativeSessionWebLink(ds);
+  if (!native && !sessionSupportsWebTerminal(ds)) {
     const card = menuNoticeCard(t('card.action.terminal_unsupported', undefined, loc));
     await deliverEphemeralOrReply(ds, operatorOpenId, card, 'interactive', () => sessionReply(rootId, card, 'interactive'));
     return undefined;
@@ -1816,7 +1826,7 @@ async function deliverMenuTerminalLink(
   // fallback, which clicks through get_write_link and its own canOperate gate.
   // Riff sessions are excluded: their AIO Sandbox URL is only produced on the
   // write path (their read URL falls back to the local log-view terminal).
-  if (platformTerminalReadEntryActive() && !ds.riffAccessUrl) {
+  if (!native && platformTerminalReadEntryActive() && !ds.riffAccessUrl) {
     const readUrl = readableTerminalUrlFor(ds);
     if (readUrl) {
       const cardJson = buildSessionCard(
@@ -1843,8 +1853,8 @@ async function deliverMenuTerminalLink(
       return 'read-sent';
     }
   }
-  if (ds.riffAccessUrl || (ds.workerPort && ds.workerToken)) {
-    const writeUrl = buildTerminalUrl(ds, { write: true });
+  const writeUrl = privateTerminalCardUrl(ds, native);
+  if (writeUrl) {
     const cardJson = buildSessionCard(
       ds.session.sessionId,
       sessionAnchorId(ds),
@@ -6151,7 +6161,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (actionType === 'get_write_link' && ds && operatorOpenId) {
       const effectiveCliId = sessionCliId(ds);
       const locDs = localeForBot(ds.larkAppId);
-      if (!sessionSupportsWebTerminal(ds)) {
+      const native = nativeSessionWebLink(ds);
+      if (!native && !sessionSupportsWebTerminal(ds)) {
         // Old cards can retain a get_write_link callback and stale port/token
         // fields after the session is restored onto ZMX. This is a permanent
         // backend capability boundary, not a transient startup delay.
@@ -6162,8 +6173,8 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         await deliverEphemeralOrReply(ds, operatorOpenId, unsupportedCard, 'interactive', () => sessionReply(rootId, unsupportedCard, 'interactive'));
         return;
       }
-      if (sessionSupportsWebTerminal(ds) && (ds.riffAccessUrl || (ds.workerPort && ds.workerToken))) {
-        const writeUrl = buildTerminalUrl(ds, { write: true });
+      const writeUrl = privateTerminalCardUrl(ds, native);
+      if (writeUrl) {
         const cardJson = buildSessionCard(
           ds.session.sessionId,
           sessionAnchorId(ds),
@@ -7597,13 +7608,19 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const { isCodexExistingAppServerConfig } = await import('../../core/existing-app-server.js');
     if (botCfg.cliId !== 'codex-app' && !isCodexExistingAppServerConfig(botCfg.existingAppServer)) return;
 
+    const pickerId = action.value.picker_id;
+    const picker = pickerId && operatorOpenId ? takeNamedPicker(sourceSession, operatorOpenId, pickerId, selected.threadId) : undefined;
+    if (pickerId && (!picker || ds.session.existingAppServerEndpoint || ds.adoptedFrom)) {
+      return { toast: { type: 'warning', content: t('cmd.codex_app_adopt.expired', undefined, localeForBot(ds.larkAppId)) } };
+    }
+
     const { listCodexAppThreads } = await import('../../services/codex-app-threads.js');
     let threads: Awaited<ReturnType<typeof listCodexAppThreads>>;
     try {
       threads = await listCodexAppThreads({
         codexBin: botCfg.cliPathOverride,
         cwd: getSessionWorkingDir(ds),
-        limit: 80,
+        ...(picker ? { projectCwd: picker.query.cwd, limit: 100 } : { limit: 80 }),
       });
     } catch (err: any) {
       await sessionReply(rootId, t('cmd.codex_app_adopt.list_failed', { error: err?.message ?? String(err) }, localeForBot(ds.larkAppId)));
@@ -7618,6 +7635,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       return { toast: { type: 'warning', content: t('cmd.session.transfer_in_progress', undefined, localeForBot(ds.larkAppId)) } };
     }
     const target = threads.find(t => t.threadId === selected.threadId);
+    if (picker && (picker.routeRevision !== (sourceSession.projectRouteRevision ?? 0)
+      || !target || target.cwd !== picker.query.cwd || target.name !== picker.titles.get(selected.threadId)
+      || ds.session.existingAppServerEndpoint || ds.adoptedFrom)) {
+      return { toast: { type: 'warning', content: t('cmd.codex_app_adopt.expired', undefined, localeForBot(ds.larkAppId)) } };
+    }
     if (!target) {
       await sessionReply(rootId, t('cmd.codex_app_adopt.thread_not_found', { threadId: selected.threadId }, localeForBot(ds.larkAppId)));
       if (cardMessageId && larkAppId) deleteMessage(larkAppId, cardMessageId);
@@ -7626,7 +7648,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
     const { startCodexAppThreadSession } = await import('../../core/command-handler.js');
     try {
-      await startCodexAppThreadSession(target, ds, { activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan }, larkAppId);
+      await startCodexAppThreadSession(target, ds, {
+        activeSessions, sessionReply: deps.sessionReply, getActiveCount: () => 0, lastRepoScan,
+      }, larkAppId, picker?.routeRevision);
     } catch (err) {
       // Surface the capability rejection as an error toast instead of letting
       // the card-action ack boundary log-and-empty-ack the click.

@@ -27,12 +27,16 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
   type IdentityRequest = { mode: string; policyOnly?: boolean; machineCredential?: boolean;
     ownerReadOnly?: boolean;
     ownerReadRequest?: { method: string; path: string; headers: Record<string, string>; body: string };
+    ownerDocumentEditOnly?: boolean;
+    ownerDocumentEditDocumentId?: string;
+    ownerDocumentEditRequest?: { method: string; path: string; headers: Record<string, string>; body: string };
     botRequest?: { method: string; path: string; headers: Record<string, string>; body: string } };
   let root: string, binding: LarkToolBinding, server: ReturnType<typeof createServer>, port: number, requests: IdentityRequest[];
   let credentialTypeOverride: string | undefined;
   let machineMode: boolean;
   let hostedMode: boolean;
   let ownerReadMode: boolean;
+  let ownerDocumentEditMode: boolean;
   beforeEach(async () => {
     verifyCli();
     // Canonicalize the temp root: a symlinked TMPDIR (e.g. the managed session
@@ -43,6 +47,7 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
     machineMode = false;
     hostedMode = false;
     ownerReadMode = false;
+    ownerDocumentEditMode = false;
     // Build the normal isolated binding without resolving the host's business wrapper.
     binding = prepareLarkToolEnv({ env: { PATH: process.env.PATH }, effectivePath: '', dataDir: root, sessionId: 'contract', appId: 'cli_contract' });
     binding.realBinary = realCli!;
@@ -69,6 +74,25 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
         res.end(JSON.stringify({ ok: true, mode, ownerReadDelegated: true, ownerReadResponse: {
           status: 200, headers: { 'content-type': 'application/json' },
           body: Buffer.from(JSON.stringify(body)).toString('base64') } }));
+        return;
+      }
+      if (ownerDocumentEditMode && mode === 'user' && parsed.ownerDocumentEditOnly === true) {
+        if (parsed.ownerDocumentEditDocumentId !== 'doc_owner_edit_1') {
+          res.end(JSON.stringify({ ok: false, error: 'owner_document_edit_document_mismatch' })); return;
+        }
+        res.end(JSON.stringify({ ok: true, mode, ownerDocumentEditDelegated: true,
+          documentId: 'doc_owner_edit_1', operations: ['docs +update'], appId: 'cli_managed', brand: 'feishu' }));
+        return;
+      }
+      if (ownerDocumentEditMode && mode === 'user' && parsed.ownerDocumentEditRequest) {
+        const request = parsed.ownerDocumentEditRequest;
+        const responseBody = request.path.includes('/open-apis/docx/v1/documents/doc_owner_edit_1/blocks')
+          ? { code: 0, data: { document: { document_id: 'doc_owner_edit_1', revision_id: 2,
+              new_blocks: [{ block_id: 'blk_new', block_type: 2 }] }, result: 'success', updated_blocks_count: 1, warnings: [], tips: '' } }
+          : { code: 0, data: { document: { document_id: 'doc_owner_edit_1', revision_id: 1, title: 'doc' } } };
+        res.end(JSON.stringify({ ok: true, mode, ownerDocumentEditDelegated: true, ownerDocumentEditResponse: {
+          status: 200, headers: { 'content-type': 'application/json' },
+          body: Buffer.from(JSON.stringify(responseBody)).toString('base64') } }));
         return;
       }
       if (hostedMode && mode === 'bot') {
@@ -155,6 +179,29 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
     expect(messages?.ownerReadRequest?.path).toContain('container_id=oc_fixture');
     expect(proxied.some(r => r.ownerReadRequest?.path.startsWith('/open-apis/authen/v1/user_info'))).toBe(true);
     expect(JSON.stringify(requests)).not.toContain('managed-owner-token');
+  });
+  it('proxies a real document edit --as user CLI call through Owner document edit delegation without a user token in the runner env', async () => {
+    ownerDocumentEditMode = true;
+    const result = await run(['docs', '+update', '--doc', 'doc_owner_edit_1', '--command', 'append', '--content', '<p>probe</p>', '--as', 'user']);
+    const descriptor = requests.filter(r => r.mode === 'user' && r.ownerDocumentEditOnly === true);
+    expect(descriptor).toEqual([{ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: 'doc_owner_edit_1' }]);
+    const proxied = requests.filter(r => r.mode === 'user' && r.ownerDocumentEditRequest);
+    expect(proxied.length).toBeGreaterThanOrEqual(1);
+    const documentRequests = proxied.filter(r => r.ownerDocumentEditRequest?.path.startsWith('/open-apis/docs_ai/v1/documents/doc_owner_edit_1')
+      || r.ownerDocumentEditRequest?.path.startsWith('/open-apis/docx/v1/documents/doc_owner_edit_1'));
+    expect(documentRequests.length).toBeGreaterThanOrEqual(1);
+    expect(documentRequests.some(r => r.ownerDocumentEditRequest?.method === 'PUT')).toBe(true);
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toMatchObject({ ok: true, identity: 'user' });
+    expect(JSON.stringify(requests)).not.toContain('managed-owner-token');
+    expect(result.err).toContain('Owner');
+  });
+  it('refuses a real document edit targeting a different document than the delegated one', async () => {
+    ownerDocumentEditMode = true;
+    const result = await run(['docs', '+update', '--doc', 'doc_other', '--command', 'append', '--content', '<p>probe</p>', '--as', 'user']);
+    expect(result.code).toBe(77);
+    expect(result.err).toContain('owner_document_edit_document_mismatch');
+    expect(requests.some(r => r.ownerDocumentEditRequest)).toBe(false);
   });
   it('uses the Owner proxy for raw api GET despite the real static Risk: write help', async () => {
     ownerReadMode = true;

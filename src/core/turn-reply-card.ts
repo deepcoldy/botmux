@@ -25,6 +25,11 @@ import { localeForBot, t as tr } from '../i18n/index.js';
 import { LocalAddressOutboundError, prepareLocalAddressContent, sanitizeLocalAddressText } from '../im/lark/local-address-policy.js';
 import { localAddressContextForBot, replayVettedBody } from '../im/lark/local-address-context.js';
 import { isLarkContentAuditError } from '../im/lark/content-audit.js';
+import {
+  cardAttemptFailureMayHaveCommitted,
+  isNonRetryableReplyCardContentError,
+  markErrorWithPriorUncertainCardAttempt,
+} from '../im/lark/card-text-fallback.js';
 import { sendWithContentAuditRedaction } from '../im/lark/content-audit-redaction.js';
 import { logger } from '../utils/logger.js';
 import { getAskSnapshot, invalidateReplyCardAsks } from './ask-broker.js';
@@ -35,6 +40,10 @@ import {
   computeLarkProgressRateLimitBackoffMs,
   isLarkRateLimitOrCooldownError,
 } from '../im/lark/api-gate.js';
+// Name/business-code predicate rather than the error class: many test suites
+// mock the lark client module with a hand-written factory that omits the class
+// export, and a value import would make Bun fail on the missing binding.
+import { isMessageUpdateExpiredError } from './streaming-card-post-slot.js';
 import { observeAcknowledgedGroupPublication, patchPublishedGroupCard, readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { appendFailedPromptActions } from '../im/lark/failed-prompt-card.js';
 import { hasProtectedSessionMutationOwnership } from './session-mutation-guard.js';
@@ -568,6 +577,12 @@ export async function updateTurnReplyCard(
       return messageId;
     },
   } satisfies import('../services/turn-reply-card.js').TurnReplyCardTransport;
+  // A persisted final PATCH is unresolved until a provider acknowledgement. Carry
+  // that uncertainty into a later process instead of letting a clean permanent
+  // refusal on retry erase an earlier possibly-committed answer.
+  const initialRecord = store.read(key);
+  let hadUncertainPriorAttempt = initialRecord?.pendingPatch?.final === true
+    || initialRecord?.finalPatchMayHaveCommitted === true;
   for (let attempt = 0; ; attempt++) {
     try {
       // A model card already accepted for this turn keeps its own link fields
@@ -598,9 +613,21 @@ export async function updateTurnReplyCard(
       if (liveProgress && isLarkRateLimitOrCooldownError(error)) throw error;
       publication({ status: 'unavailable', reason: 'delivery_unknown' },
         acknowledged.size ? 'partial' : 'unknown', 'delivery_unknown');
-      // 内容安全审计拒收和本机跳转地址拒发都是确定性的（打码重发已在 transport 里做过一次），原样重试无用。
-      if (attempt >= 2 || error instanceof MessageWithdrawnError || isLarkContentAuditError(error)
-        || error instanceof LocalAddressOutboundError || store.read(key)?.withdrawn) throw error;
+      // Re-read after the publication lock: another writer may have installed an
+      // unresolved final PATCH after our pre-lock snapshot. Re-rendering keeps that
+      // fact in finalPatchMayHaveCommitted even when the old body is discarded.
+      const persistedUncertain = store.read(key)?.finalPatchMayHaveCommitted === true;
+      if (cardAttemptFailureMayHaveCommitted(error)) {
+        hadUncertainPriorAttempt = true;
+      }
+      if (hadUncertainPriorAttempt || persistedUncertain) {
+        markErrorWithPriorUncertainCardAttempt(error);
+      }
+      // 内容安全审计、本机跳转地址、确定的卡片内容拒收，以及超过编辑期限的
+      // 230031 都不会因原样重试而恢复；若曾有不确定前次，上面的标记仍会阻止换通道。
+      if (attempt >= 2 || error instanceof MessageWithdrawnError || isMessageUpdateExpiredError(error)
+        || isLarkContentAuditError(error) || error instanceof LocalAddressOutboundError
+        || isNonRetryableReplyCardContentError(error) || store.read(key)?.withdrawn) throw error;
       await new Promise(resolve => setTimeout(resolve, attempt === 0 ? 800 : 2000));
       beforeEffect();
     }
@@ -1117,6 +1144,21 @@ export async function repaintAnsweredReplyCard(
     || !replyCardIsTerminal(record)) return;
   await updateTurnReplyCard(ds, msg.turnId, { kind: 'recover', finalDelivery: 'external' },
     async () => { throw new Error('Only an existing reply card may be corrected'); },
+    { dispatchAttempt: msg.dispatchAttempt, owns, settledEarlier: true });
+}
+
+/** The answer just went out as its own message: turn the card into its receipt. A
+ * running turn repaints it at its terminal; one that already ended needs it now. */
+export async function closeReplyCardForSeparateAnswer(
+  ds: DaemonSession, msg: { turnId: string; dispatchAttempt?: number }, answerMessageId: string, answerText: string | undefined, owns: () => boolean,
+): Promise<void> {
+  const store = new TurnReplyCardStore(config.session.dataDir);
+  const key = replyCardKey(ds, msg.turnId, msg.dispatchAttempt);
+  if (!await store.noteExternalFinal(key, ds.chatId, true, answerMessageId, answerText)) return;
+  const record = store.read(key);
+  if (!record?.messageId || !replyCardIsTerminal(record)) return;
+  await updateTurnReplyCard(ds, msg.turnId, { kind: 'recover', finalDelivery: 'external' },
+    async () => { throw new Error('Only an existing reply card may become a receipt'); },
     { dispatchAttempt: msg.dispatchAttempt, owns, settledEarlier: true });
 }
 

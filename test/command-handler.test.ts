@@ -866,7 +866,7 @@ vi.mock('../src/im/lark/cot-message.js', () => ({
 
 // ─── Imports (after mocks) ──────────────────────────────────────────────────
 
-import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
+import { DAEMON_COMMANDS, SESSIONLESS_DAEMON_COMMANDS, EXISTING_SESSION_ONLY_DAEMON_COMMANDS, PASSTHROUGH_COMMANDS, cliHasNoRawPassthroughSurface, resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveAdapterExcludedPassthroughCommands, resolveAdapterArgRequiredPassthroughCommands, classifyBlockedPassthroughCommand, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand, parseSlashCommandInvocation, startAdoptSession, startResumeImportSession, startCodexAppThreadSession, startAntigravitySharedConversationSession, startForkSubtopicSession, discoverResumableSessionsForBot, isIsolatedResumeImportTargetUnavailable } from '../src/core/command-handler.js';
 import { setCardMode } from '../src/services/card-mode-store.js';
 import { atomcodeResumeTargetExists } from '../src/services/atomcode-sessions.js';
 import { qoderProjectSlug } from '../src/services/qoder-sessions.js';
@@ -8489,6 +8489,18 @@ describe('handleCommand', () => {
           lastActivityAt: 1,
         }, ds, deps, LARK_APP_ID),
       },
+      {
+        label: 'switch_antigravity_shared',
+        expectedAction: '不能切换 Antigravity 共享对话',
+        invoke: (ds: DaemonSession, deps: CommandHandlerDeps) => startAntigravitySharedConversationSession({
+          conversationId: 'de944915-f46a-444e-a8e1-70afdd4fb7c4',
+          title: 'Shared Antigravity conversation',
+        }, ds, deps, LARK_APP_ID, {
+          transport: 'agy-connect',
+          serverFile: '/tmp/agy-server.json',
+          home: '/tmp/agy-home',
+        }),
+      },
     ])('uses owner-specific refusal wording on $label for non-Codex owners and Antigravity creating', async ({ expectedAction, invoke }) => {
       const queuedDs = makeDaemonSession({
         pendingRepo: false,
@@ -13872,6 +13884,106 @@ describe('handleCommand', () => {
       expect(replyArgs[1] as string).toContain('codex-app-thread-select');
     });
 
+    it.each([
+      ['搜索 (2) + filters', 'current'],
+      ['filters', 'current'],
+      ['搜索', 'picker'],
+      ['missing', 'none'],
+    ])('routes /adopt by project and title (%s) on an existing App Server', async (title, expected) => {
+      const endpoint = 'unix:///tmp/test-app-server.sock';
+      vi.mocked(getBot).mockImplementation(((id: string = 'app-1') => id === CODEX_APP_ID
+        ? { botName: 'Codex Remote', config: { larkAppId: id, cliId: 'codex', workingDir: '/tmp', existingAppServer: { endpoint } } }
+        : defaultGetBot(id)) as any);
+      const ds = makeDaemonSession({ larkAppId: CODEX_APP_ID, session: makeSession({ cliId: 'codex' }) });
+      const deps = makeDeps(ds);
+      const cwd = process.cwd();
+      vi.mocked(readFileSync).mockReturnValueOnce(JSON.stringify([{ name: 'demo', path: cwd }]));
+      vi.mocked(listCodexAppThreads).mockResolvedValueOnce([
+        { threadId: 'other-project', name: title, preview: '', cwd: '/not-the-same-project' },
+        { threadId: 'older', name: '搜索 (1)', preview: '', cwd },
+        { threadId: 'current', name: '搜索 (2) + filters', preview: '', cwd },
+      ]);
+      await handleCommand('/adopt', ROOT_ID, makeLarkMessage(`/adopt demo ${title}`), deps, CODEX_APP_ID);
+      expect(listCodexAppThreads).toHaveBeenCalledWith(expect.objectContaining({ projectCwd: cwd }));
+      if (expected === 'current') {
+        expect(ds.session.cliSessionId).toBe(expected);
+        expect(ds.session.existingAppServerEndpoint).toBe(endpoint);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      } else {
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+        const reply = vi.mocked(deps.sessionReply).mock.calls[0];
+        expect(reply[2] === 'interactive').toBe(expected === 'picker');
+      }
+    });
+
+    it('rechecks a named adoption inside the mutation gate after a competing switch', async () => {
+      mockCodexAppBot();
+      const ds = makeDaemonSession({ larkAppId: CODEX_APP_ID, session: makeSession({ cliId: 'codex-app' as any }) });
+      const deps = makeDeps(ds);
+      const cwd = process.cwd();
+      const row = { threadId: 'queried-thread', name: 'Search', preview: '', cwd };
+      vi.mocked(readFileSync).mockReturnValueOnce(JSON.stringify([{ name: 'demo', path: cwd }]));
+      vi.mocked(listCodexAppThreads).mockResolvedValueOnce([row]);
+
+      let release!: () => void;
+      const held = new Promise<void>(resolve => { release = resolve; });
+      let entered!: () => void;
+      const ready = new Promise<void>(resolve => { entered = resolve; });
+      const peer = withBotTurnMutation(CODEX_APP_ID, async () => {
+        entered();
+        await held;
+        await startCodexAppThreadSession({ ...row, threadId: 'newer-thread' }, ds, deps, CODEX_APP_ID);
+      });
+      await ready;
+      const pending = handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt demo Search'), deps, CODEX_APP_ID);
+      // Let the completed lookup drain its microtasks and queue behind the peer.
+      await new Promise<void>(resolve => setImmediate(resolve));
+      release();
+      await Promise.all([peer, pending]);
+
+      expect(listCodexAppThreads).toHaveBeenCalledTimes(1);
+      expect(ds.session.cliSessionId).toBe('newer-thread');
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+    });
+
+    it('keeps a newer Codex App adoption when a named lookup finishes late', async () => {
+      mockCodexAppBot();
+      const ds = makeDaemonSession({ larkAppId: CODEX_APP_ID, session: makeSession({ cliId: 'codex-app' as any }) });
+      const deps = makeDeps(ds);
+      const cwd = process.cwd();
+      vi.mocked(readFileSync).mockReturnValueOnce(JSON.stringify([{ name: 'demo', path: cwd }]));
+      const old = { threadId: 'queried-thread', name: 'Search', preview: '', cwd };
+      vi.mocked(listCodexAppThreads).mockImplementationOnce(async () => {
+        await startCodexAppThreadSession({ ...old, threadId: 'newer-thread' }, ds, deps, CODEX_APP_ID);
+        return [old];
+      });
+
+      await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt demo Search'), deps, CODEX_APP_ID);
+
+      expect(ds.session.cliSessionId).toBe('newer-thread');
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+    });
+
+    it.each([
+      { reason: 'missing sender', senderId: undefined, allowed: true },
+      { reason: 'non-operator', senderId: 'ou_stranger', allowed: false },
+    ])('refuses an unauthorized named adoption before discovery ($reason)', async ({ senderId, allowed }) => {
+      mockCodexAppBot();
+      const ds = makeDaemonSession({ larkAppId: CODEX_APP_ID, session: makeSession({ cliId: 'codex-app' as any }) });
+      const deps = makeDeps(ds);
+      const mapping = JSON.stringify([{ name: 'demo', path: process.cwd() }]);
+      await vi.mocked(readFileSync).withImplementation(() => mapping, async () => {
+        await vi.mocked(canOperate).withImplementation(() => allowed, async () => {
+          await handleCommand('/adopt', ROOT_ID, makeLarkMessage('/adopt demo 搜索', { senderId }), deps, CODEX_APP_ID);
+        });
+      });
+      expect(listCodexAppThreads).not.toHaveBeenCalled();
+      expect(forkWorker).not.toHaveBeenCalled();
+    });
+
     it('should resume a selected Codex App thread directly', async () => {
       mockCodexAppBot();
       vi.mocked(listCodexAppThreads).mockResolvedValueOnce([
@@ -14544,14 +14656,18 @@ describe('handleCommand', () => {
       expect(replies[0]![1]).toBe(t('cmd.oncall.lock_timeout', undefined, 'zh'));
     });
 
-    it('does not map an unrelated error into the oncall receipt (outer log-only catch keeps its semantics)', async () => {
+    it('does not map an unrelated error into the oncall receipt (outer catch sends generic internal error)', async () => {
       vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('boom'));
       const deps = makeDeps(makeDaemonSession());
 
       await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID);
-      // The structural guard must not swallow ordinary errors into a receipt;
-      // handleCommand's outer catch logs them without a chat reply.
-      expect(vi.mocked(deps.sessionReply)).not.toHaveBeenCalled();
+      // The structural guard must not swallow ordinary errors into the oncall lock-timeout receipt;
+      // handleCommand's outer catch logs the error and replies with a sanitized generic internal error.
+      const replies = vi.mocked(deps.sessionReply).mock.calls;
+      expect(replies).toHaveLength(1);
+      expect(replies[0]![1]).toBe(t('cmd.internal_error', { cmd: '/oncall' }, 'zh'));
+      expect(replies[0]![1]).not.toBe(t('cmd.oncall.lock_timeout', undefined, 'zh'));
+      expect(String(replies[0]![1])).not.toContain('boom');
     });
   });
 
@@ -17799,5 +17915,34 @@ describe('command guards — no-session / transfer-in-progress replies', () => {
       vi.mocked(isSessionTransferring).mockReturnValue(false);
     }
     expect(sessionTexts(deps)).toEqual([t('cmd.session.transfer_in_progress')]);
+  });
+});
+
+describe('handleCommand top-level error feedback', () => {
+  it('sends a sanitized cmd.internal_error reply when a command throws unexpectedly', async () => {
+    const ds = makeDaemonSession();
+    const deps = makeDeps(ds);
+    vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('secret_token=abc123\n    at /internal/secret/path.ts:42'));
+
+    await handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID);
+
+    const replies = vi.mocked(deps.sessionReply).mock.calls.map(c => String(c[1]));
+    expect(replies).toEqual([t('cmd.internal_error', { cmd: '/oncall' })]);
+    for (const reply of replies) {
+      expect(reply).not.toContain('secret_token');
+      expect(reply).not.toContain('/internal/secret/path.ts');
+    }
+  });
+
+  it('swallows secondary sessionReply failure cleanly when reporting cmd.internal_error', async () => {
+    const ds = makeDaemonSession();
+    const deps = makeDeps(ds);
+    vi.mocked(unbindOncall).mockRejectedValueOnce(new Error('unexpected crash'));
+    vi.mocked(deps.sessionReply).mockRejectedValueOnce(new Error('lark network down'));
+
+    await expect(
+      handleCommand('/oncall', ROOT_ID, makeLarkMessage('/oncall unbind'), deps, LARK_APP_ID),
+    ).resolves.toBeUndefined();
+    expect(deps.sessionReply).toHaveBeenCalledWith(ROOT_ID, t('cmd.internal_error', { cmd: '/oncall' }), undefined, LARK_APP_ID, 'msg_001');
   });
 });

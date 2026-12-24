@@ -1,0 +1,11 @@
+{
+  "name": "botmux-dsh-web-bridge",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "exports": { ".": "./host.mjs", "./client": "./client.js" },
+  "dsh": {
+    "bundle": { "patch": "./cordis.patch.yml" },
+    "client": { "platform": "web", "inject": ["@deepseek-ai/dsh-client-ui-workspace", "@deepseek-ai/dsh-client-ui-layout", "@deepseek-ai/dsh-api-session-controller", "@deepseek-ai/dsh-api-workspace-controller"], "immediately": true }
+  }
+}

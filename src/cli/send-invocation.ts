@@ -53,6 +53,7 @@ export const SEND_FLAG_SPECS: readonly SendFlagSpec[] = [
   { names: ['--expected-link'], kind: 'value' },
   { names: ['--layout'], kind: 'value' },
   { names: ['--response-kind'], kind: 'value' },
+  { names: ['--secretary-public'], kind: 'value' },
   { names: ['--image-mode'], kind: 'value' },
   { names: ['--chat-id'], kind: 'value' },
   { names: ['--into'], kind: 'value' },

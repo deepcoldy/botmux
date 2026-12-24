@@ -61,6 +61,8 @@ export interface ProxyRunOptions {
   /** 上游 daemon 的响应；缺省 `200 {"ok":true}`。传函数可抛错。 */
   upstream?: Response | ((call: ProxyCall) => Response | Promise<Response>);
   routes?: readonly ProxyRoute[];
+  /** Simulate local host owner (`legacyAuthed`). Defaults to `true` so existing route tests keep exercising forwarding. */
+  isLegacyOwner?: boolean;
 }
 
 export async function runProxyRoute(opts: ProxyRunOptions): Promise<ProxyRunResult> {
@@ -88,6 +90,7 @@ export async function runProxyRoute(opts: ProxyRunOptions): Promise<ProxyRunResu
     },
     readJsonBody: fakeReadJsonBody,
     isBodyTooLarge: err => err instanceof FakeBodyTooLarge,
+    isLegacyOwner: opts.isLegacyOwner ?? true,
   };
 
   try {

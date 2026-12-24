@@ -4408,6 +4408,7 @@ function hostedRoutingTurnSource(): Pick<RoutingContext, 'turnSourceRef'> {
  *  per message and hands it to the daemon's session handlers, so the
  *  daemon never has to re-derive it. */
 export interface RoutingContext {
+  secretaryOrigin?: import('../../secretary-v2/unified.js').SecretaryOrigin;
   chatId: string;
   /** message_id of the inbound message that triggered this routing. */
   messageId: string;
@@ -6432,6 +6433,10 @@ async function dispatchHumanMessageViaHandlersInner(
     if (!await authorizeExternalActor()) return;
     if (!claimTopicLeaseForDispatch(payload, appId)) return;
     const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
+    if (!preflight && await handlers.handleSecretaryInput?.(payload.data, payload.ctx)) {
+      completed = true;
+      return;
+    }
     if (!preflight && !payload.ctx.oncallPrivateIntake && handlers.handlePrincipalLaneMessage
         && await handlers.handlePrincipalLaneMessage(payload.data, payload.ctx, ownsSession())) {
       completed = true;
@@ -7058,6 +7063,7 @@ export interface EventHandlers {
     sender: { openId?: string; unionId?: string; appId?: string };
     content?: string;
   }) => boolean;
+  handleSecretaryInput?: (data: any, ctx: RoutingContext) => Promise<boolean>;
   /** Optional live principal-lane adapter. It runs after dispatcher trust and
    * message-shape gates but before the legacy chat-anchor serializer. Returning
    * false preserves the legacy path byte-for-byte. */
@@ -8033,6 +8039,14 @@ async function passesDocCommentAuditGate(
   const ownerOpenId = getOwnerOpenId(larkAppId);
   if (ownerOpenId && requesterOpenId && requesterOpenId === ownerOpenId) return true;
 
+  let notifyOwner = true;
+  try {
+    notifyOwner = getBot(larkAppId).config.docCommentNotifyOwner !== false;
+  } catch {
+    // Unregistered bot (e.g. isolated unit test) keeps default fail-closed audit gate.
+  }
+  if (!notifyOwner) return true;
+
   if (!ownerOpenId) {
     logger.warn(`[doc-comment] non-owner @mention but no ownerOpenId configured — rejecting (audit gate) file=${fileToken.slice(0, 12)} requester=${requesterOpenId?.slice(0, 12) || '?'}`);
     rollbackAutoSub();
@@ -8424,6 +8438,8 @@ export interface LarkEventDispatcherRuntime {
     ready: Promise<void>;
   };
   close(): void;
+  /** Test seam (#6123): number of seed-birth markers still settling. */
+  __testOnlySeedBirthSize(): number;
   processDurableMessage(
     message: DurableLarkMessageClaim,
     context: DurableLarkCanonicalHandlerContext,
@@ -8519,6 +8535,14 @@ interface PrimaryProcessContext {
   dispatchScreenedListener?: () => Promise<DurableLarkCanonicalHandlerResult>;
 }
 
+/**
+ * Max time a topic mention-free reply waits for a just-flushed forward seed's
+ * root session registration before settling with the ordinary @ gate. Bounds
+ * chat-ingress head-of-line blocking when a seed handler hangs; on timeout the
+ * reply keeps today's drop semantics rather than relaxing without ownership.
+ */
+const SEED_BIRTH_RECHECK_TIMEOUT_MS = 5_000;
+
 /** Build routing once. In primary mode every replica connects WS; the
  * application lease elects only the replica that performs history recovery. */
 export function createLarkEventDispatcherRuntime(
@@ -8571,10 +8595,34 @@ export function createLarkEventDispatcherRuntime(
     });
     return run;
   };
-  const dispatchPersistedForwardFollowup = async (
+  /**
+   * In-flight seed births keyed by canonical anchor (#6123). Every seed flush
+   * (grace-timer, startup restore, paired/stale rescue) is tracked from call
+   * start until its full canonical dispatch settles. The stored tail never
+   * rejects and removes itself on settlement, including failure, so a crashed
+   * or failed flush cannot leave a permanent marker. A topic reply in the
+   * delete-before-registration window waits on this tail and re-checks
+   * isSessionOwner before the @ gate decides.
+   */
+  const seedBirthTails = new Map<string, Promise<void>>();
+  const trackSeedBirth = (anchor: string, task: () => Promise<void>): Promise<void> => {
+    const previous = seedBirthTails.get(anchor) ?? Promise.resolve();
+    const run = previous.then(task);
+    const tail = run.then(() => undefined, () => undefined);
+    seedBirthTails.set(anchor, tail);
+    void tail.then(() => {
+      if (seedBirthTails.get(anchor) === tail) seedBirthTails.delete(anchor);
+    });
+    return run;
+  };
+  const dispatchPersistedForwardFollowup = (
     seedMessageId: string,
     payload: PendingForwardTopicPayload,
   ): Promise<void> => {
+    const anchor = payload.ctx.anchor;
+    // Track the whole birth under the canonical anchor synchronously so the
+    // marker exists by the time a same-root reply reaches the @ gate (#6123).
+    return trackSeedBirth(anchor, async () => {
     // Wait for activeSessions to be rehydrated before checking ownership, so a
     // thread reply isn't misrouted to handleNewTopic during daemon startup.
     const dispatch = async () => {
@@ -8602,10 +8650,11 @@ export function createLarkEventDispatcherRuntime(
     };
     // Register synchronously, before the first await. Join an existing tail even
     // when readiness was published while this message was crossing other awaits.
-    if (!sessionsRestored || startupDeferredAnchors.has(payload.ctx.anchor)) {
-      return queueStartupDeferredAnchor(payload.ctx.anchor, dispatch);
+    if (!sessionsRestored || startupDeferredAnchors.has(anchor)) {
+      return queueStartupDeferredAnchor(anchor, dispatch);
     }
     return dispatch();
+    });
   };
   // Load persisted seeds into the buffer immediately so root-linked
   // clarifications can pair with them while the WS is already receiving
@@ -8682,6 +8731,30 @@ export function createLarkEventDispatcherRuntime(
     };
     seedRoutingGates.set(messageId, gate);
     return gate;
+  };
+  /**
+   * #6123: bounded wait for a forwarded seed whose canonical flush is still
+   * settling (root session registration has not completed). The birth tail
+   * covers the whole dispatch, so once it resolves `isSessionOwner` reflects
+   * the seed's registration (or its failure). No in-flight birth → returns
+   * immediately; callers must still re-check ownership and must never relax a
+   * topic reply on this path alone.
+   */
+  const waitForInFlightSeedFlush = async (anchor: string): Promise<void> => {
+    const birth = seedBirthTails.get(anchor);
+    if (!birth) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        birth,
+        new Promise<void>(resolve => {
+          timer = setTimeout(resolve, SEED_BIRTH_RECHECK_TIMEOUT_MS);
+          timer.unref?.();
+        }),
+      ]);
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
   };
 
   const primaryResult = (
@@ -10639,18 +10712,43 @@ export function createLarkEventDispatcherRuntime(
             `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)} scope=${routing.scope}`,
           );
         } else {
-          // The clarification becomes the visible Lark topic root. The earlier
-          // forwarded seed is retained only as prompt context, so the bot never
-          // emits a reply under the forwarding bubble itself.
-          routing.scope = 'thread';
-          routing.anchor = messageId;
-          routingSource = 'topic-chat';
-          replyRootId = undefined;
-          ownsSession = false;
-          logger.info(
-            `[forward-followup] merged seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
-            `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
-          );
+          // Topic-group forward seed (non chat-forward). The seed is the
+          // top-level forwarding bubble; the clarification either is a genuine
+          // reply INSIDE the topic rooted at that bubble (root_id + thread_id)
+          // or a root-linked quote reply that lacks thread_id (the Lark
+          // main-timeline quote quirk), which is not a native-topic reply.
+          const mergedThreadReply = larkThreadReply(message);
+          if (mergedThreadReply) {
+            // Keep the real Lark topic root as the session anchor. Every later
+            // reply in the topic carries root_id=<seed root>; anchoring at the
+            // clarification messageId would mismatch those replies, so
+            // mentionMode=topic's mention-free continuation is rejected and an
+            // @-mention spawns a second session under the same thread (#6109).
+            // This mirrors decideRoutingWithSource's real-thread decision.
+            routing.scope = 'thread';
+            routing.anchor = mergedThreadReply.rootMessageId;
+            routingSource = 'real-thread';
+            replyRootId = undefined;
+            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+            logger.info(
+              `[forward-followup] merged in-topic reply seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
+              `into msg=${messageId.substring(0, 12)} root=${routing.anchor.substring(0, 12)} ` +
+              `chat=${chatId.substring(0, 12)} ownsSession=${ownsSession}`,
+            );
+          } else {
+            // The clarification becomes the visible Lark topic root. The earlier
+            // forwarded seed is retained only as prompt context, so the bot never
+            // emits a reply under the forwarding bubble itself.
+            routing.scope = 'thread';
+            routing.anchor = messageId;
+            routingSource = 'topic-chat';
+            replyRootId = undefined;
+            ownsSession = false;
+            logger.info(
+              `[forward-followup] merged seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
+              `into msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`,
+            );
+          }
         }
       }
 
@@ -10675,6 +10773,42 @@ export function createLarkEventDispatcherRuntime(
         // 群里——飞书允许 @ 群外的人,重查后仍是 1人1bot 就照常走末条 solo 放行。
         // 缓存已是多人/多 bot 时直接用缓存,多 bot 群里的 @ 不会多打 API。
         const mentionsOtherSyntactic = mentionsAnotherMember(larkAppId, message);
+        // #6123: a topic mention-free reply can arrive in the short window
+        // after a held forward seed's grace timer deleted its buffer entry but
+        // before the seed's handleNewTopic registered the root session. The
+        // early ownsSession snapshot is false then, so the topic relax clause
+        // below would drop the reply before the anchor serial queue could
+        // re-check ownership. When this exact real-thread anchor has a flush in
+        // flight, wait for its convergence and re-check ownership; only a
+        // confirmed registration flips ownsSession. Brand-new topics with no
+        // in-flight seed never enter this block and keep the @/autoStart gate.
+        if (
+          !ownsSession
+          && isAllowed
+          && !explicitlyMentionedThisBot
+          && !mentionsOtherSyntactic
+          && mentionMode === 'topic'
+          && routing.scope === 'thread'
+          && !!message.thread_id
+          && typeof message.root_id === 'string'
+          && message.root_id
+          && routing.anchor === message.root_id
+        ) {
+          await waitForInFlightSeedFlush(routing.anchor);
+          // Re-check talk access after the wait: a /revoke or block landing in
+          // the convergence window must not ride the stale pre-wait snapshot.
+          // On denial we leave ownsSession false so the ordinary access gate
+          // below runs its fresh check (grant card / block) instead.
+          const stillAllowed = canTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType);
+          isAllowed = stillAllowed;
+          if (stillAllowed && (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false)) {
+            ownsSession = true;
+            logger.info(
+              `[forward-followup] birth-window reply admitted after seed registration `
+              + `root=${routing.anchor.substring(0, 12)} msg=${messageId.substring(0, 12)}`,
+            );
+          }
+        }
         let stats: { userCount: number; botCount: number } | null = soloAliasGroupStats;
         if (!stats && soloGroupMentionBypass && ownsSession && !replyRootId && mentionMode !== 'never') {
           stats = await getGroupStats(larkAppId, chatId, { requireFresh: !!primary, revalidateSolo: mentionsOtherSyntactic });
@@ -12655,6 +12789,8 @@ export function createLarkEventDispatcherRuntime(
   return {
     connect,
     connectPrimary,
+    // Test seam (#6123): assert failed/settled seed births release their marker.
+    __testOnlySeedBirthSize: () => seedBirthTails.size,
     close: () => {
       primaryRecovery?.controller.abort(new Error('Lark event dispatcher closed'));
       primaryRecovery = undefined;

@@ -154,10 +154,12 @@ import {
   resolveApiTokensPath,
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { hasSchedulePreconditionMutation, isHostOwnerOnlyPluginManagementRoute } from './dashboard/host-owner-guards.js';
 import { handleBotMemoryProxy } from './dashboard/bot-memory-proxy.js';
 import { handleTriggerUserAuthProxy } from './dashboard/trigger-user-auth-api.js';
 import { handleSchedulePersonalRunAuthorizationProxy } from './dashboard/schedule-personal-run-authorization-api.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
+import { handleHostFilesystemListRoute } from './dashboard/host-filesystem-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
@@ -202,6 +204,7 @@ import {
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
 import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
+import { createLocalUsageCallerResolver } from './services/usage-caller-resolver.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
@@ -389,6 +392,7 @@ import { SourceReleaseInstall } from './core/source-release-install.js';
 import {
   applySettingsWrite,
   defaultSettingsWriteApplierDeps,
+  hasHostOwnerOnlySettingsKey,
   hasResolvedCodexNotifierRecipient,
   resolveCodexNotifierRecipientView,
   resolveGroupCreationSettings,
@@ -426,10 +430,14 @@ import {
   buildSkillInstallAuditSummary,
   installLocalSkillCopiesAsync,
   installLocalSkillLinks,
+  MAX_SKILL_CONTENT_BYTES,
+  MAX_SKILL_CONTENT_REQUEST_BYTES,
+  readInstalledSkillContent,
   readSkillRegistry,
   recoverLocalSkillCopyTransactions,
   removeInstalledSkill,
   removeInstalledSkills,
+  saveInstalledSkillContent,
   sweepStoreTrash,
   updateInstalledSkillAsync,
 } from './services/skill-registry-store.js';
@@ -501,9 +509,12 @@ import {
   readPlatformBindings,
   readPlatformBindingByUrl,
   addPendingPlatformRemoval,
+  addPendingPlatformRemovals,
   removePendingPlatformRemoval,
   readPendingPlatformRemovals,
   removePlatformBinding,
+  onPlatformBindingAuthScopeChange,
+  platformBindingAuthScopeOrigin,
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
@@ -664,7 +675,9 @@ const BOT_DEFAULTS_IPC_TIMEOUT_MS = 1_500;
 // holding the aggregate forever.
 const ROLE_PROFILE_IPC_TIMEOUT_MS = 5_000;
 const BOTS_JSON_PATH = resolveBotsConfigFile();
-const queryDashboardUsage = createUsageAnalytics();
+const queryDashboardUsage = createUsageAnalytics(undefined, {
+  resolveCaller: createLocalUsageCallerResolver(),
+});
 const REGISTRY_DIR = join(resolveBotmuxDataDir(), 'dashboard-daemons');
 // The dashboard probes upward if its configured port is busy (e.g. a second
 // botmux instance on this host). The actually-bound port is persisted here so
@@ -890,7 +903,7 @@ function dashboardRequestIdentity(
     actorHeader: req.headers['x-botmux-actor'],
     scopesHeader: req.headers['x-botmux-scopes'],
     platformMachineId: platformBinding?.machineId ?? null,
-    platformUrl: platformBinding?.platformUrl ?? null,
+    platformUrl: resolution.authScopePlatformUrl ?? platformBinding?.platformUrl ?? null,
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
@@ -3907,9 +3920,14 @@ async function handlePluginManagementApi(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
+  legacyAuthed: boolean,
 ): Promise<boolean> {
   if (req.method === 'GET' && url.pathname === '/api/plugins') {
     return pluginJson(res, 200, await listDashboardPluginsPayload());
+  }
+
+  if (!legacyAuthed && isHostOwnerOnlyPluginManagementRoute(req.method ?? 'GET', url.pathname)) {
+    return pluginJson(res, 403, { ok: false, error: 'legacy_owner_required' });
   }
 
   const settingsMatch = url.pathname.match(/^\/api\/plugins\/([^/]+)\/settings$/);
@@ -4258,7 +4276,8 @@ type RetiredCliStartupBlock = { reason: 'retired_cli'; cliId: string; replacemen
  * the unavailable daemon to proxy its own configuration. */
 async function configuredBotDefaultsRecoveryRows(
   onlineAppIds: ReadonlySet<string>,
-  snapshot?: { configs: readonly BotConfig[]; raw: any[] },
+  snapshot: { configs: readonly BotConfig[]; raw: any[] } | undefined,
+  audience: { hostOwner: boolean },
 ): Promise<any[]> {
   try {
     const configs = snapshot?.configs ?? loadBotConfigs();
@@ -4333,8 +4352,8 @@ async function configuredBotDefaultsRecoveryRows(
           blockedUsersConfigured: Boolean(bot.blockedUsers?.length),
           // 离线行也要带上磁盘里的保存值（如竖放排版、默认关的 larkToolBinding），
           // 否则 daemon 不在线时 Dashboard 会把已保存的非默认态显示回默认态。
-          ...sparseOverridesFromRawBotConfig(rawEntry),
-        });
+          ...sparseOverridesFromRawBotConfig(rawEntry, audience),
+        }, undefined, audience);
         return {
           ...payload,
           botIndex,
@@ -5826,6 +5845,20 @@ const server = createServer(async (req, res) => {
         return dashboardControlJson(res, 400, { ok: false, error: terminalControlMatch.error });
       }
       const sessionId = terminalControlMatch.sessionId;
+      const nativeTarget = url.searchParams.get('target') === 'native';
+      const nativeRow = aggregator.getSession(sessionId)?.nativeSessionWeb === true;
+      if (nativeTarget || nativeRow) {
+        if (req.method !== 'POST' || terminalControlMatch.action !== 'takeover') {
+          return dashboardControlJson(res, 409, { ok: false, error: 'terminal_external_only' });
+        }
+        if (requestIdentity.terminalCapability === 'readonly') {
+          return dashboardControlJson(res, 403, { ok: false, error: 'terminal_operation_forbidden' });
+        }
+        const owner = aggregator.ownerOf(sessionId);
+        if (!owner) return dashboardControlJson(res, 404, { ok: false, error: 'unknown_session' });
+        const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sessionId)}/write-link?target=native`, { method: 'GET' });
+        return dashboardControlJson(res, upstream.status, await upstream.json());
+      }
       const availability = terminalControlAvailability(sessionId);
       if (!availability.ok) {
         return dashboardControlJson(res, availability.status, { ok: false, error: availability.error });
@@ -6017,7 +6050,7 @@ const server = createServer(async (req, res) => {
     }
 
     if ((url.pathname === '/api/plugins' || url.pathname.startsWith('/api/plugins/'))
-      && await handlePluginManagementApi(req, res, url)) {
+      && await handlePluginManagementApi(req, res, url, legacyAuthed)) {
       return;
     }
 
@@ -6515,7 +6548,10 @@ const server = createServer(async (req, res) => {
       } catch {
         return jsonRes(res, 400, { ok: false, error: 'bad_json' });
       }
-      const result = await applySettingsWrite(parsed, settingsWriteApplierDeps);
+      if (!legacyAuthed && hasHostOwnerOnlySettingsKey(parsed)) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
+      }
+      const result = await applySettingsWrite(parsed, settingsWriteApplierDeps, { allowHostOwnerKeys: legacyAuthed });
       if (!result.ok) {
         const body: Record<string, unknown> = { ok: false, error: result.error };
         if ('feishuLoginQr' in result && result.feishuLoginQr) body.feishuLoginQr = result.feishuLoginQr;
@@ -7536,6 +7572,78 @@ const server = createServer(async (req, res) => {
       const job = skillJobs.get(decodeURIComponent(mSkillJob[1]));
       if (!job) return jsonRes(res, 404, { ok: false, error: 'job_not_found' });
       return jsonRes(res, 200, { ok: true, job: publicSkillJob(job) });
+    }
+
+    let mSkillContent: RegExpMatchArray | null;
+    if ((req.method === 'GET' || req.method === 'PUT')
+      && (mSkillContent = url.pathname.match(/^\/api\/skills\/([^/]+)\/content$/))) {
+      let name: string;
+      try {
+        name = decodeURIComponent(mSkillContent[1]);
+      } catch {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_skill_name' });
+      }
+      if (req.method === 'GET') {
+        const result = readInstalledSkillContent(name);
+        if (!result.ok) {
+          const status = result.error === 'skill_not_installed'
+            || result.error === 'skill_root_missing'
+            || result.error === 'skill_entrypoint_missing'
+            ? 404
+            : result.error === 'skill_content_too_large'
+              ? 413
+              : result.error === 'skill_entrypoint_outside_root'
+                ? 403
+                : 400;
+          return jsonRes(res, status, result);
+        }
+        return jsonRes(res, 200, {
+          ...result,
+          skill: sanitizeSkillForDashboard(result.skill),
+        });
+      }
+
+      let parsed: unknown;
+      try {
+        // Envelope cap accounts for JSON escaping overhead above the decoded
+        // 256 KiB content limit (see MAX_SKILL_CONTENT_REQUEST_BYTES).
+        parsed = await readJsonBody(req, MAX_SKILL_CONTENT_REQUEST_BYTES);
+      } catch (err) {
+        if (err instanceof DashboardJsonBodyTooLargeError) {
+          return jsonRes(res, 413, { ok: false, error: 'skill_content_too_large', maxBytes: MAX_SKILL_CONTENT_BYTES });
+        }
+        return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+      }
+      const body = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {};
+      const result = saveInstalledSkillContent(name, {
+        content: body.content,
+        expectedRevision: body.expectedRevision,
+      });
+      if (!result.ok) {
+        const status = result.error === 'skill_not_installed'
+          || result.error === 'skill_root_missing'
+          || result.error === 'skill_entrypoint_missing'
+          ? 404
+          : result.error === 'skill_content_conflict'
+            ? 409
+            : result.error === 'skill_content_too_large'
+              ? 413
+              : result.error === 'bundled_read_only'
+                || result.error === 'file_not_writable'
+                || result.error === 'skill_entrypoint_outside_root'
+                ? 403
+                : 400;
+        return jsonRes(res, status, {
+          ...result,
+          ...(result.skill ? { skill: sanitizeSkillForDashboard(result.skill) } : {}),
+        });
+      }
+      return jsonRes(res, 200, {
+        ...result,
+        skill: sanitizeSkillForDashboard(result.skill),
+      });
     }
 
     let mSkillUpdate: RegExpMatchArray | null;
@@ -8842,7 +8950,8 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
-      const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/write-link`, { method: 'GET' });
+      const target = url.searchParams.get('target') === 'preferred' ? '?target=preferred' : '';
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/write-link${target}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
       return;
@@ -8963,9 +9072,10 @@ const server = createServer(async (req, res) => {
     }
 
     // Test the current unsaved Bash precondition draft on the selected bot's
-    // daemon. This remains a management-only mutation route and intentionally
-    // has no schedule id, so testing cannot alter any task or dispatch a model.
+    // daemon. Executes arbitrary host Bash, so it is strictly local-owner-only
+    // (`legacyAuthed`) and intentionally has no schedule id.
     if (req.method === 'POST' && url.pathname === '/api/schedules/precondition/test') {
+      if (!legacyAuthed) return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       let body: unknown;
       try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -8994,6 +9104,9 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'body_must_be_object' });
       }
       const b = body as Record<string, unknown>;
+      if (!legacyAuthed && hasSchedulePreconditionMutation(b, 'create')) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
+      }
       const larkAppId = typeof b.larkAppId === 'string' ? b.larkAppId : '';
       if (!larkAppId) return jsonRes(res, 400, { ok: false, error: 'larkAppId_required' });
       const upstream = await proxyToDaemon(larkAppId, '/api/schedules', {
@@ -9017,6 +9130,9 @@ const server = createServer(async (req, res) => {
       try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       if (body === null || typeof body !== 'object') {
         return jsonRes(res, 400, { ok: false, error: 'body_must_be_object' });
+      }
+      if (!legacyAuthed && hasSchedulePreconditionMutation(body as Record<string, unknown>, 'update')) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       }
       const upstream = await proxyToDaemon(owner, `/api/schedules/${id}`, {
         method: 'PATCH',
@@ -9976,17 +10092,18 @@ const server = createServer(async (req, res) => {
             },
           );
           if (!result.ok) {
-            return { ...botDefaultsPayload(d, undefined, `http_${result.status}`), botIndex: d.botIndex };
+            return { ...botDefaultsPayload(d, undefined, `http_${result.status}`, { hostOwner: legacyAuthed }), botIndex: d.botIndex };
           }
           const j = result.json;
-          return { ...botDefaultsPayload(mergeBotOncallFields(d, j), j), botIndex: d.botIndex };
+          return { ...botDefaultsPayload(mergeBotOncallFields(d, j), j, undefined, { hostOwner: legacyAuthed }), botIndex: d.botIndex };
         } catch (e: any) {
-          return { ...botDefaultsPayload(d, undefined, e?.message ?? String(e)), botIndex: d.botIndex };
+          return { ...botDefaultsPayload(d, undefined, e?.message ?? String(e), { hostOwner: legacyAuthed }), botIndex: d.botIndex };
         }
       }));
       const recoveryRows = await configuredBotDefaultsRecoveryRows(
         new Set(onlineBots.map(bot => bot.larkAppId)),
         rawConfigs ? { configs, raw: rawConfigs } : undefined,
+        { hostOwner: legacyAuthed },
       );
       const out = [...onlineOut, ...recoveryRows]
         .sort((a, b) => Number(a.botIndex ?? Number.MAX_SAFE_INTEGER) - Number(b.botIndex ?? Number.MAX_SAFE_INTEGER));
@@ -10109,7 +10226,10 @@ const server = createServer(async (req, res) => {
     if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens,
       activeToken && parseCookie(req.headers.cookie) === activeToken ? process.env.BOTMUX_ONCALL_PERSONAL_APP_ID : undefined)) return;
     if (await handleBotMemoryProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
-    if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
+    if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, {
+      ...daemonProxyDeps,
+      isLegacyOwner: legacyAuthed,
+    })) return;
 
     // GET  /api/bots/:appId/slash-commands — native Lark slash-command catalog.
     // POST /api/bots/:appId/slash-commands/{sync,sync-one,delete} — writes go
@@ -10127,11 +10247,7 @@ const server = createServer(async (req, res) => {
     // tree picker. Not bot-specific (the filesystem is shared with this host's
     // daemons — the dashboard process runs on the SAME machine), so serve it
     // locally instead of proxying. Returns immediate child directories only.
-    if (req.method === 'GET' && url.pathname === '/api/fs/list') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(listDirLocally(url.searchParams.get('path') ?? '')));
-      return;
-    }
+    if (handleHostFilesystemListRoute(req, res, url, { legacyOwner: legacyAuthed, listDir: listDirLocally })) return;
 
     // GET /api/dsh/profiles — list available DSH profiles under ~/.dsh/profiles/
     if (req.method === 'GET' && url.pathname === '/api/dsh/profiles') {
@@ -10142,6 +10258,7 @@ const server = createServer(async (req, res) => {
 
     // POST /api/dsh/profiles — create a new DSH profile with default base plugins
     if (req.method === 'POST' && url.pathname === '/api/dsh/profiles') {
+      if (!legacyAuthed) return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(c as Buffer);
       const raw = Buffer.concat(chunks).toString('utf8') || '{}';
@@ -10928,12 +11045,15 @@ const platformTunnels = new PlatformTunnelSupervisor({
   pendingStore: {
     load: readPendingPlatformRemovals,
     add: addPendingPlatformRemoval,
+    addAll: addPendingPlatformRemovals,
     remove: removePendingPlatformRemoval,
   },
   onBindingRemoved: revokeRemovedPlatformBinding,
+  isPrimary: binding => readPlatformBinding()?.platformUrl === binding.platformUrl,
   signature: binding => JSON.stringify({
     machineId: binding.machineId,
     machineToken: binding.machineToken,
+    bindingGeneration: binding.bindingGeneration ?? 0,
     name: binding.name,
     primary: readPlatformBinding()?.platformUrl === binding.platformUrl,
   }),
@@ -10956,6 +11076,8 @@ const platformTunnels = new PlatformTunnelSupervisor({
     let secondaryTeamSyncRev = '';
     const handle = startPlatformTunnelClient({
       binding,
+      representedBindings: hooks.representedBindings,
+      onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,
@@ -10976,6 +11098,11 @@ const platformTunnels = new PlatformTunnelSupervisor({
     return handle;
   },
   log: (message, error) => logger.warn(`[platform-tunnel] ${message}: ${error instanceof Error ? error.message : String(error ?? '')}`),
+});
+onPlatformBindingAuthScopeChange(({ previous, next }) => {
+  if (platformBindingAuthScopeOrigin(previous) !== platformBindingAuthScopeOrigin(next)) {
+    revokeRemovedPlatformBinding(previous);
+  }
 });
 onPlatformClientDefaultsChange(() => {
   void broadcastOpenApiTransportReload();

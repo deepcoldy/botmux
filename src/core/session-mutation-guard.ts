@@ -1,3 +1,4 @@
+import type { Locale } from '../i18n/index.js';
 import type { Session } from '../types.js';
 import { hasUnsettledCodexAppDispatch } from '../utils/codex-app-dispatch-ledger.js';
 
@@ -111,7 +112,8 @@ export type SessionMutationBlockAction =
   | 'switch_repo'
   | 'switch_native_thread'
   | 'adopt_external'
-  | 'import_external';
+  | 'import_external'
+  | 'switch_antigravity_shared';
 
 const ACTION_CLAUSES: Record<SessionMutationBlockAction, { verb: string; close: string }> = {
   restart: { verb: '暂不能重启', close: '关闭会话' },
@@ -120,13 +122,48 @@ const ACTION_CLAUSES: Record<SessionMutationBlockAction, { verb: string; close: 
   switch_native_thread: { verb: '不能切换原生 thread', close: '先关闭会话' },
   adopt_external: { verb: '不能切换到外部会话', close: '先关闭会话' },
   import_external: { verb: '不能导入外部会话', close: '先关闭会话' },
+  switch_antigravity_shared: { verb: '不能切换 Antigravity 共享对话', close: '先关闭会话' },
+};
+
+const ACTION_CLAUSES_EN: Record<SessionMutationBlockAction, { verb: string; close: string }> = {
+  restart: { verb: 'cannot restart yet', close: 'close the session' },
+  switch_working_dir: { verb: 'cannot switch working directory yet', close: 'close the session' },
+  switch_repo: { verb: 'cannot switch repository yet', close: 'close the session' },
+  switch_native_thread: { verb: 'cannot switch native thread yet', close: 'close the session first' },
+  adopt_external: { verb: 'cannot switch to an external session yet', close: 'close the session first' },
+  import_external: { verb: 'cannot import an external session yet', close: 'close the session first' },
+  switch_antigravity_shared: { verb: 'cannot switch to an Antigravity shared conversation yet', close: 'close the session first' },
 };
 
 function formatBlockedMessage(
   reason: ProtectedSessionMutationReason | undefined,
   session: ProtectedSessionMutationState,
   action: SessionMutationBlockAction,
+  loc: Locale,
 ): string {
+  if (loc === 'en') {
+    const { verb, close } = ACTION_CLAUSES_EN[action];
+    const neutral = `This session still has an unsettled turn, so it ${verb}. Wait for the current turn to finish or ${close}.`;
+    if (!reason) return neutral;
+    if (reason === 'codex_app_dispatch') {
+      if (session.cliId !== 'codex-app') return neutral;
+      return `Codex App still has an unsettled turn, so it ${verb}. Wait for the current turn to finish or ${close}.`;
+    }
+    switch (reason) {
+      case 'queued_todo':
+        return `This session still has a queued backlog turn, so it ${verb}. Wait for it to finish or ${close}.`;
+      case 'activation_head':
+        return `This session still has a pending opening message, so it ${verb}. Wait for it to finish or ${close}.`;
+      case 'activation_tail':
+        return `This session still has queued opening messages, so it ${verb}. Wait for them to finish or ${close}.`;
+      case 'principal_lane_tail':
+        return `This session still has queued messages, so it ${verb}. Wait for them to finish or ${close}.`;
+      case 'repository_setup':
+        return `This session is waiting for repository selection, so it ${verb}. Complete repository selection or ${close}.`;
+      case 'initial_start':
+        return `This session is completing its initial startup, so it ${verb}. Wait for startup to finish or ${close}.`;
+    }
+  }
   const { verb, close } = ACTION_CLAUSES[action];
   const neutral = `当前会话仍有未结算消息，${verb}；请等待本轮完成或${close}。`;
   if (!reason) return neutral;
@@ -189,12 +226,22 @@ function pickBlockReason(
 export function sessionMutationBlockedMessage(
   value: ProtectedRuntimeMutationState | ProtectedSessionMutationState,
   action: SessionMutationBlockAction,
+  loc: Locale = 'zh',
 ): string {
   const session = 'session' in value ? value.session : value as ProtectedSessionMutationState;
   if (
-    (action === 'switch_native_thread' || action === 'adopt_external' || action === 'import_external')
+    (
+      action === 'switch_native_thread'
+      || action === 'adopt_external'
+      || action === 'import_external'
+      || action === 'switch_antigravity_shared'
+    )
     && session.antigravitySharedOpening?.phase === 'creating'
   ) {
+    if (loc === 'en') {
+      const { verb, close } = ACTION_CLAUSES_EN[action];
+      return `This session still has an unreconciled Antigravity shared conversation creation record, so it ${verb}. Reconcile it or ${close}.`;
+    }
     const { verb, close } = ACTION_CLAUSES[action];
     return `当前会话仍有待对账的 Antigravity 共享对话创建记录，${verb}；请先完成对账或${close}。`;
   }
@@ -202,12 +249,13 @@ export function sessionMutationBlockedMessage(
     ? restartBlockingReasons(value)
     : protectedSessionMutationReasons(value);
   const reason = pickBlockReason(reasons, session);
-  return formatBlockedMessage(reason, session, action);
+  return formatBlockedMessage(reason, session, action, loc);
 }
 
 /** Restart refusal wording for the first reason that actually blocks restart. */
 export function restartBlockedMessage(
   value: ProtectedRuntimeMutationState | ProtectedSessionMutationState,
+  loc: Locale = 'zh',
 ): string {
-  return sessionMutationBlockedMessage(value, 'restart');
+  return sessionMutationBlockedMessage(value, 'restart', loc);
 }

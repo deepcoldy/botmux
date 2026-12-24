@@ -1044,6 +1044,12 @@ export interface DaemonSession {
    *  the live card. Left undefined for sessions driven only by HTTP/async
    *  triggers, where an unknown-lineage turn stays trusted. In-memory only. */
   currentTurnId?: string;
+  /** In-memory dedup witness for consecutive rapid group-topic `@mention`
+   *  context hints. Tracks the turn that most recently emitted (or continued a
+   *  busy burst after) a topic-context hint so back-to-back `@mention`s before
+   *  the bot settles do not repeat the hint. Re-arms automatically once the
+   *  turn completes/idles or the worker exits. Never persisted. */
+  topicContextHintPending?: { turnId: string; at: number };
   /** Display only. The opening @ may be a reply inside an existing thread.
    * Unlike pendingTurnId this survives dequeue, without changing reply routing. */
   openingDisplayTurnId?: string;
@@ -1413,6 +1419,17 @@ export interface DaemonSession {
   antigravityAccountId?: string;
   /** In-flight and per-turn state for Antigravity quota-limit auto-rotation. */
   antigravityRotation?: import('./antigravity-rotation.js').AntigravitySessionRotationState;
+  /** Daemon-managed backoff + single-session restart + fresh-turn replay for Antigravity Eligibility Check failures. */
+  antigravityEligibilityRecovery?: import('../services/antigravity-eligibility-recovery.js').AntigravityEligibilityDaemonRecovery<{
+    readonly sourceTurnId?: string;
+    readonly cliInput: string;
+    readonly userPrompt: string;
+    readonly isFollowUp?: true;
+    readonly silent?: true;
+    readonly attachments?: NonNullable<import('../types.js').FailedTurnRecord['attachments']>;
+    readonly localImages?: readonly string[];
+    readonly caller?: import('../types.js').TrustedCaller;
+  }>;
   /** In-flight and per-turn confirmation state for Codex model-capacity downgrade. */
   codexCapacityFallback?: import('./codex-capacity-fallback.js').CodexCapacityFallbackState;
   /** Shared bounded interval for live-card usage and waiting-time PATCHes.
@@ -1564,6 +1581,9 @@ export interface DaemonSession {
    *  turn_terminal clears the entry; bounded in trigger-session for crash
    *  paths that never produce a terminal. */
   suppressedFinalOutputTurns?: Map<string, number>;
+  /** Bounded per-turn cache of opaque native CLI turn identifiers observed via
+   *  `native_input_consumed` (keyed by `turnId` or `turnId\0dispatchAttempt`). */
+  turnNativeTurnIds?: Map<string, string>;
   /** Worker-issued live turn registry used to authorize daemon-mediated exits
    * (ask/relay) that cannot trust a long-lived CLI's spawn-time env. */
   managedTurnOrigin?: {

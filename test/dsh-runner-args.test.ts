@@ -45,6 +45,14 @@ describe('dsh-runner parseArgs', () => {
 
   it('requires session id and dsh bin', () => {
     expect(() => parseArgs(['--dsh-bin', '/usr/bin/dsh'])).toThrow('--session-id is required');
-    expect(() => parseArgs(['--session-id', 's1'])).toThrow('--dsh-bin is required');
+    expect(() => parseArgs(['--session-id', 's1'])).toThrow('--dsh-bin or --web-gateway is required');
+  });
+
+  it('accepts the DSH Web Gateway as the only transport', () => {
+    const gateway = ['--web-gateway', 'http://127.0.0.1:3080/', '--web-token-file', '/tmp/dsh-token'];
+    expect(parseArgs(['--session-id', 's1', ...gateway])).toMatchObject({ webGateway: gateway[1], webTokenFile: gateway[3] });
+    expect(() => parseArgs([...REQUIRED, ...gateway])).toThrow('Choose one DSH transport');
+    expect(() => parseArgs(['--session-id', '../other', ...gateway])).toThrow('Invalid BotMux session ID');
+    expect(() => parseArgs(['--session-id', 's1', ...gateway.slice(0, 2)])).toThrow('must be used together');
   });
 });

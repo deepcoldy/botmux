@@ -317,6 +317,19 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.bytecloudExecution',
   ] },
   { id: 'lark-tool-binding', tab: 'security', titleKey: 'botDefaults.sectionLarkToolBinding', fieldKeys: ['botDefaults.larkToolBindingToggle', 'botDefaults.larkUserOwnerFallbackToggle', 'botDefaults.sessionKeyProofToggle'] },
+  {
+    id: 'doc-comment-edit',
+    tab: 'security',
+    titleKey: 'botDefaults.sectionDocCommentEdit',
+    fieldKeys: [
+      'botDefaults.docCommentEditPolicy',
+      'botDefaults.docCommentEditPolicy.owner',
+      'botDefaults.docCommentEditPolicy.allowedUsers',
+      'botDefaults.docCommentEditPolicy.docEditors',
+      'botDefaults.docCommentEditPolicy.always',
+      'botDefaults.docCommentNotifyOwnerToggle',
+    ],
+  },
   { id: 'approval-compat', tab: 'security', titleKey: 'botDefaults.sectionApprovalCompat', fieldKeys: ['botDefaults.autoAvoidApprovalToggle'] },
   {
     id: 'grant',
@@ -799,6 +812,10 @@ export type BotDefaultsRow = {
   sessionKeyProof?: boolean;
   /** 飞书开放平台预判卡审批时草稿态自动二分跳过需审权限（默认开启；设为 false 关闭）。 */
   autoAvoidApproval?: boolean;
+  /** 文档评论 @ 本 bot 时允许直接修改文档正文的授权策略（默认 'owner'）。 */
+  docCommentEditPolicy?: import('../../core/doc-comment-edit-authority.js').DocCommentEditPolicy;
+  /** 非 owner 在文档评论里 @ 本 bot 时是否私信通知 bot owner（默认开启；false 关闭）。 */
+  docCommentNotifyOwner?: boolean;
   /** Opt-in policy, configured for future sessions; absence retains legacy behavior. */
   sandboxNetworkPolicy?: import('../../core/sandbox-network-policy.js').SandboxNetworkPolicy | null;
   sandboxNetworkPolicyPlatform?: string | null;
@@ -1131,6 +1148,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['codex-auth', bot.codexAuthSync === 'isolated'],
     ['trigger-user-auth', bot.triggerUserAuth?.enabled || bot.larkBotDocumentDelivery],
     ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false || bot.sessionKeyProof === true],
+    ['doc-comment-edit', (bot.docCommentEditPolicy != null && bot.docCommentEditPolicy !== 'owner') || bot.docCommentNotifyOwner === false],
     ['approval-compat', bot.autoAvoidApproval === false],
     ['grant', bot.allowArbitraryMention || bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
       || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false

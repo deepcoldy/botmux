@@ -94,10 +94,13 @@ import { closeResidualClause, parseCloseResidual, type ParsedCloseResidual } fro
 import { resumeFailureMessage } from './cli/resume-error.js';
 import {
   advanceAncestorSessionTurn,
+  extractOpencodeSessionIdFromEnv,
   findAncestorSessionMarkerContext as findLiveAncestorSessionContext,
   findAuthenticatedAncestorSessionContext,
-  findLiveAntigravitySharedSessionMarkerContext,
+  findLiveSharedServerSessionMarkerContext,
   resolveSessionContext,
+  resolveAmbientSessionCliId,
+  resolveSharedServerActiveSessionId,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
 } from './core/session-marker.js';
@@ -125,7 +128,7 @@ import {
 } from './core/dispatch-lifecycle.js';
 import { withBotSteerDirective } from './core/bot-steer-directive.js';
 import { withBotSessionDirective } from './core/topic-session-continuity.js';
-import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, sendReachesTurnConversation, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
+import { isHumanInboundTurnId, pickTurnReplyRequester, pickTurnReplyTarget, replyTargetKey, sendReachesTurnConversation, collectTurnWindowParticipants, dedupeParticipants, voiceSummarySourceTurnId } from './core/reply-target.js';
 import {
   consumeAutostartUnitMarker,
   enableAutostart,
@@ -294,7 +297,7 @@ import {
 import { parseCardRuntimeStatusArgs } from './cli/card-runtime-status-dispatch.js';
 import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
-import { replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
+import { replyCardAnswerGoesApart, replyCardFinalTextHash, replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
 import { groupContextReadState } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
@@ -3732,6 +3735,7 @@ function applyCompanionOptions(argv: string[]): void {
 }
 
 let watchdogStart = false;
+let persistentAutostartEpoch: number | undefined;
 
 async function cmdStart(): Promise<void> {
   // Snapshot the macOS autostart launch-target epoch at the earliest possible
@@ -3740,7 +3744,7 @@ async function cmdStart(): Promise<void> {
   // the epoch in that window. The claim must predate that advancement, or the
   // stale-epoch guard reads the already-new epoch and cannot tell this in-flight
   // start apart from the newer writer (same-version/dev overlap regression).
-  const autostartClaimEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
+  const autostartClaimEpoch = persistentAutostartEpoch ?? readAutostartLaunchTargetEpoch(CONFIG_DIR);
   // FIRST STATEMENT, before any await or dependency probe: those run as child
   // processes and would inherit the marker. See consumeAutostartUnitMarker.
   const bootHookStart = consumeAutostartUnitMarker();
@@ -4270,7 +4274,7 @@ async function cmdRestart(): Promise<void> {
   // verification and the restart/health-gate below can outlast a newer
   // upgrade+refresh. A late read would observe the advanced epoch and disable
   // the stale-epoch guard for this in-flight same-version/dev restart.
-  const restartAutostartEpoch = readAutostartLaunchTargetEpoch(CONFIG_DIR);
+  const restartAutostartEpoch = persistentAutostartEpoch ?? readAutostartLaunchTargetEpoch(CONFIG_DIR);
   const allowEmpty = process.argv.includes('--allow-empty');
   applyCompanionOptions(process.argv.slice(3));
   const { refreshPersistedEnv, readFailureFallback } = prepareRestartDriverContext();
@@ -5099,6 +5103,19 @@ async function runFleetMutationCommand(command: FleetCommand, run: () => Promise
   }
 }
 
+async function runPersistentFleetCommand(run: () => Promise<void>): Promise<void> {
+  // Capture before copying or re-exec. A carried epoch can only make the
+  // autostart guard stricter; an injected future value cannot advance it.
+  const current = readAutostartLaunchTargetEpoch(CONFIG_DIR);
+  const carried = Number(process.env.BOTMUX_PERSISTENT_CLAIM_EPOCH);
+  delete process.env.BOTMUX_PERSISTENT_CLAIM_EPOCH;
+  persistentAutostartEpoch = Number.isSafeInteger(carried) && carried >= 0 ? Math.min(current, carried) : current;
+  const { runFromPersistentRuntime } = await import('./cli/deployment-command.js');
+  const code = await runFromPersistentRuntime(join(PKG_ROOT, 'dist', 'cli.js'), process.argv.slice(2), { claimEpoch: persistentAutostartEpoch });
+  if (code === null) await run();
+  else process.exitCode = code;
+}
+
 async function cmdStatus(): Promise<void> {
   const sandbox = detectSandboxContext();
   if (sandbox.hostProcessesHidden) {
@@ -5131,6 +5148,9 @@ async function cmdStatus(): Promise<void> {
     return;
   }
   console.log(formatSupervisorStatusHeader(status));
+  if (status.runtimeFiles?.status === 'missing') {
+    console.error('❌ 运行入口文件缺失，受管进程可能无法启动：' + status.runtimeFiles.paths.join(', '));
+  }
   if (status.rows.length === 0) {
     console.log('  （无已配置机器人）');
     if (sandbox.inSandbox) console.log(SANDBOX_STATUS_NOTE);
@@ -7959,11 +7979,18 @@ async function cmdMaintenance(args: string[]): Promise<void> {
 async function noteTurnFinalOutsideReplyCard(
   key: { larkAppId: string; sessionId: string; turnId: string; dispatchAttempt?: number },
   chatId: string, reachesTurn: boolean,
+  evidence?: { messageId: string; text: string; requestIdentity: string },
 ): Promise<boolean> {
   if (!reachesTurn) return false;
+  const store = new TurnReplyCardStore(resolveDataDir());
+  let answerApart = false;
   try {
-    const store = new TurnReplyCardStore(resolveDataDir());
-    if (!await store.noteExternalFinal(key, chatId)) return false;
+    const { getBot } = await import('./bot-registry.js');
+    answerApart = store.answerOverdue(key, getBot(key.larkAppId).config.replyCardFinalAsNewMessageAfterMs);
+  } catch { /* an early replay runs before bots are loaded; the plain mark is enough */ }
+  try {
+    const proof = answerApart ? evidence : undefined;
+    if (!await store.noteExternalFinal(key, chatId, answerApart, proof?.messageId, proof?.text, proof?.requestIdentity)) return false;
     const record = store.read(key);
     return !!record?.messageId && !!record.publishPending && replyCardIsTerminal(record);
   } catch (error) {
@@ -7989,7 +8016,7 @@ async function requestReplyCardCorrection(
 async function postSessionCliIpc(
   ipcPort: number,
   sessionId: string,
-  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
+  route: 'slash' | 'cd' | 'close' | 'preview' | 'chat-rename' | 'chat-manager' | 'rename' | 'project' | 'project-workstream' | 'decision-board' | 'steward' | 'superagent' | 'continuation' | 'self-continue' | 'dispatch-handoff' | 'oncall-trace' | 'durable-send' | 'turn-delivery' | 'duty-publication' | typeof RELAYED_TURN_REPLY_ROUTE | 'reply-card-ready' | 'reply-card-answered' | 'feedback-bind' | typeof DEFERRED_TOPIC_CLAIM_ROUTE | typeof FEEDBACK_SEND_LEASE_ROUTE | 'link-refs/register' | 'link-refs/resolve',
   payload: Record<string, unknown>,
   signal?: AbortSignal,
   opts?: { originClaim?: RelayedTurnReplyClientClaim | null; relayHeaders?: Record<string, string> },
@@ -8005,7 +8032,7 @@ async function postSessionCliIpc(
     // capability: the request/response HMACs use it strictly as local key material.
     if (!opts?.relayHeaders) throw new Error('Missing protected turn-reply envelope');
     Object.assign(headers, opts.relayHeaders);
-  } else if (!hostSecret || route === 'chat-manager' || route === 'project-workstream') {
+  } else if (!hostSecret || route === 'chat-manager' || route === 'project-workstream' || route === 'steward') {
     const resolvedClaim = opts && 'originClaim' in opts
       ? opts.originClaim ?? null
       : (() => {
@@ -8016,7 +8043,7 @@ async function postSessionCliIpc(
             process.env.BOTMUX_ORIGIN_CHANNEL_ID,
           );
           if (claim) return claim;
-          if ((route === 'chat-manager' || route === 'project-workstream')
+          if ((route === 'chat-manager' || route === 'project-workstream' || route === 'steward')
             && !process.env.BOTMUX_SEND_RELAY && !process.env.BOTMUX_ORIGIN_CHANNEL_ID) {
             try {
               const marker = findAuthenticatedAncestorSessionContext(resolveDataDir());
@@ -8788,6 +8815,25 @@ async function cmdBoard(argv: string[]): Promise<void> {
   }
   const { ok: _ok, ...result } = body;
   console.log(json ? JSON.stringify(result, null, 2) : formatBoardResult(action, result));
+}
+
+async function cmdSteward(argv: string[]): Promise<void> {
+  const { runStewardCommand } = await import('./cli/steward-command.js');
+  process.exitCode = await runStewardCommand(argv, {
+    resolveSession: async () => {
+      const sessionId = findAncestorSessionId();
+      if (!sessionId) throw new Error('missing_session_context');
+      const session = loadSessions().get(sessionId);
+      if (!session?.larkAppId) throw new Error('session_not_found');
+      const daemon = findDaemon(session.larkAppId);
+      const ipcPort = resolveDaemonIpcPort(daemon?.ipcPort, process.env.BOTMUX_DAEMON_IPC_PORT);
+      if (!ipcPort) throw new Error('daemon_offline');
+      return { sessionId: session.sessionId, ipcPort };
+    },
+    post: (ipcPort, sessionId, body, signal) => postSessionCliIpc(ipcPort, sessionId, 'steward', body, signal),
+    readFile: path => readFileSync(path, 'utf8'),
+    readStdin,
+  });
 }
 
 async function cmdSuperAgent(argv: string[]): Promise<void> {
@@ -10317,6 +10363,8 @@ ${ASK_HELP_BODY}
                                        普通群项目控制面与置顶进度卡（详见 \`botmux project --help\`）
   board guide|list|show|add|set|history|attach|pending [...]
                                        决策看板（仅管家 bot 的会话；详见 \`botmux board --help\`）
+  steward send-as-owner|sessions|session-messages [...]
+                                       管家 owner 代发与本机/跨机会话只读（详见 \`botmux steward --help\`）
 
 新建飞书群:
   create-group --bot <name> [--bot ...] [--name "群名"] [--chat-mode group|topic]
@@ -14168,32 +14216,97 @@ async function cmdSend(
   )
     ? trustedRelayCandidate
     : undefined;
-  // Shared Antigravity Server tool subprocesses run under antigravity-cli-daemon
-  // outside BotMux's tmux pane ancestry. Only when no ancestor marker exists AND
-  // no sandbox/relay/read-isolation gate or parent-verified host relay applies,
-  // resolve the unique live thin-client marker for the conversation's sole
-  // active `agy-connect` session so `originTurnId` / `originDispatchAttempt`
-  // and the turn-send ledger stay authoritative (never exposing `capability`,
-  // bypassing isolation, or letting an unverified `BOTMUX_HOST_RELAY_AUTHORIZED`
-  // env var skip ledger enforcement).
+  // Shared Server tool subprocesses (Antigravity `agy-connect` and OpenCode 2
+  // `opencode serve --service`) run outside BotMux's tmux pane ancestry. Only
+  // when no ancestor marker exists AND no sandbox/relay/read-isolation gate or
+  // parent-verified host relay applies, resolve the unique live thin-client
+  // marker for the native session's sole active Botmux session so
+  // `originTurnId` / `originDispatchAttempt` and the turn-send ledger stay
+  // authoritative (never exposing `capability`, bypassing isolation, or letting
+  // an unverified `BOTMUX_HOST_RELAY_AUTHORIZED` env var skip ledger
+  // enforcement).
+  const sharedServerFallbackEligible = !relayDir && !isolatedSendRequired
+    && !relayIsolationDetected && !isolatedCapabilityCtx && !trustedRelayCtx;
+  const sharedServerIdentity = sharedServerFallbackEligible
+    ? resolveSharedServerActiveSessionId(sendDataDir, process.env)
+    : undefined;
+  const opencodeNativeSessionId = extractOpencodeSessionIdFromEnv(process.env);
+  const ancestorOpencode2Session = opencodeNativeSessionId && ancestorCtx?.sessionId
+    ? sessionsForOrigin.get(ancestorCtx.sessionId)
+    : undefined;
+  const ancestorOpencode2Matches = ancestorOpencode2Session?.cliId === 'opencode2'
+    && ancestorOpencode2Session.cliSessionId === opencodeNativeSessionId;
+  const ambientIdentity = opencodeNativeSessionId && inheritedSessionId
+    && !sharedServerIdentity?.opencode2Matched
+    ? resolveAmbientSessionCliId(sendDataDir, inheritedSessionId)
+    : undefined;
+  const opencode2NativeDecisionRequired = !!opencodeNativeSessionId
+    && (sharedServerIdentity?.opencode2Detected === true
+      || sharedServerIdentity?.conflicted === true
+      || ancestorOpencode2Matches
+      || ambientIdentity?.conflicted
+      || ambientIdentity?.cliId === 'opencode2');
+  // If a binding changes between the early context lookup and this send-time
+  // lookup, never splice the two sessions together. A conflict has no ambient
+  // fallback; otherwise the latest unique hit (or the early matching hit) wins.
+  const nativeAuthoritativeSessionId = opencode2NativeDecisionRequired
+    && !sharedServerIdentity?.conflicted
+    && !ambientIdentity?.conflicted
+    ? sharedServerIdentity?.opencode2Matched
+      ? sharedServerIdentity.opencode2SessionId
+      : ancestorOpencode2Matches ? ancestorCtx?.sessionId : undefined
+    : undefined;
+  // A confirmed or ambiguous OpenCode 2 identity must never fall back to stale
+  // service-start BOTMUX_SESSION_ID for origin or destination. Other CLIs
+  // (including OpenCode v1 with no match or error) retain env fallback.
+  const fallbackEnvSessionId = opencode2NativeDecisionRequired
+    ? undefined
+    : process.env.BOTMUX_SESSION_ID;
   const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
     const ancestor = findLiveAncestorSessionContext(sendDataDir);
     if (ancestor) return ancestor;
-    if (relayDir || isolatedSendRequired || relayIsolationDetected || isolatedCapabilityCtx || trustedRelayCtx) {
-      return ancestor;
-    }
-    return findLiveAntigravitySharedSessionMarkerContext(
+    if (!sharedServerFallbackEligible) return ancestor;
+    return findLiveSharedServerSessionMarkerContext(
       sendDataDir,
       inheritedSessionId,
       process.env,
+      sharedServerIdentity,
     );
   };
-  if (!liveMarkerCtx && !relayDir && !isolatedSendRequired && !relayIsolationDetected && !isolatedCapabilityCtx && !trustedRelayCtx) {
-    liveMarkerCtx = findLiveAntigravitySharedSessionMarkerContext(
+  if (!liveMarkerCtx && sharedServerFallbackEligible) {
+    liveMarkerCtx = findLiveSharedServerSessionMarkerContext(
       sendDataDir,
       inheritedSessionId,
       process.env,
+      sharedServerIdentity,
     );
+  }
+  const expectedOpencode2LiveSessionId = sharedServerIdentity
+    && !sharedServerIdentity.lookupFailed
+    && sharedServerIdentity.opencode2Matched
+    ? sharedServerIdentity.opencode2SessionId
+    : !sharedServerIdentity?.conflicted && !ambientIdentity?.conflicted && ancestorOpencode2Matches
+      ? ancestorCtx?.sessionId
+      : undefined;
+  const nativeLiveMarkerSessionId = expectedOpencode2LiveSessionId
+    && liveMarkerCtx?.sessionId === expectedOpencode2LiveSessionId
+    ? expectedOpencode2LiveSessionId
+    : undefined;
+  const inferredSessionId = opencode2NativeDecisionRequired
+    ? (nativeLiveMarkerSessionId ?? nativeAuthoritativeSessionId)
+    : ancestorCtx?.sessionId;
+  if (opencode2NativeDecisionRequired && expectedOpencode2LiveSessionId
+    && liveMarkerCtx?.sessionId && liveMarkerCtx.sessionId !== expectedOpencode2LiveSessionId) {
+    console.error('botmux send refused: OpenCode native session and live marker session disagree');
+    process.exit(2);
+  }
+  if (opencode2NativeDecisionRequired
+    && argValue(rest, '--response-kind') === 'final'
+    && (!nativeLiveMarkerSessionId || !liveMarkerCtx?.turnId)) {
+    // A final must bind the expected native session's fresh live turn. Merely
+    // finding another session's marker cannot authorize a turn-less send.
+    console.error('botmux send refused: OpenCode shared session has no unique live turn marker');
+    process.exit(2);
   }
   // Keep origin authority independent from the requested destination.  In
   // particular, `--session-id <other>` may select where an ordinary Lark turn
@@ -14212,7 +14325,7 @@ async function cmdSend(
     ?? isolatedManagedOriginCtx?.sessionId
     ?? (liveMarkerUnreadable
       ? undefined
-      : ancestorCtx?.sessionId ?? process.env.BOTMUX_SESSION_ID);
+      : inferredSessionId ?? fallbackEnvSessionId);
   const authoritativeOriginTurnCtx = trustedRelayCtx
     ? (trustedRelayCtx.turnId ? trustedRelayCtx : undefined)
     : (liveMarkerCtx?.turnId
@@ -14556,7 +14669,7 @@ async function cmdSend(
     console.error(`botmux send refused for a managed VC turn: ${managedQuoteError}`);
     process.exit(2);
   }
-  const noQuote = rest.includes('--no-quote');
+  const noQuote = rest.includes('--no-quote') || !!originTurnId?.startsWith('secretary_');
   // @ hard-gate: every reply must explicitly choose one of these.
   const mentionBack = rest.includes('--mention-back');
   const noMention = rest.includes('--no-mention');
@@ -14649,16 +14762,28 @@ async function cmdSend(
 
   const sessionIdSource = sessionIdArg
     ? 'arg'
-    : ancestorCtx?.sessionId
+    : inferredSessionId
       ? 'ancestor'
-      : process.env.BOTMUX_SESSION_ID
+      : fallbackEnvSessionId
         ? 'env'
         : 'none';
-  const sid = sessionIdArg ?? ancestorCtx?.sessionId ?? process.env.BOTMUX_SESSION_ID ?? null;
+  const sid = sessionIdArg ?? inferredSessionId ?? fallbackEnvSessionId ?? null;
   if (!sid) {
     console.error('无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
     process.exit(1);
   }
+  // The resident service may also have frozen the starting client's app id.
+  // Pin lookup to the resolved target row's owner instead of that stale hint;
+  // explicit cross-session --session-id keeps its own target's app as well.
+  const sessionLookupEnv = opencode2NativeDecisionRequired
+    ? (() => {
+        const env = { ...process.env };
+        const ownerAppId = sessionsForOrigin.get(sid)?.larkAppId;
+        if (ownerAppId) env.BOTMUX_LARK_APP_ID = ownerAppId;
+        else delete env.BOTMUX_LARK_APP_ID;
+        return env;
+      })()
+    : process.env;
 
   let currentTurnId = originTurnId;
   let s: SessionData | undefined;
@@ -14688,7 +14813,7 @@ async function cmdSend(
 
   if (!s) {
     const cliVersion = resolveCurrentVersion();
-    const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir(), cliVersion });
+    const resolved = await resolveSessionById(sid, { dataDir: resolveDataDir(), cliVersion, env: sessionLookupEnv });
     if (resolved.ok) {
       s = resolved.session as unknown as SessionData;
     } else {
@@ -14713,6 +14838,41 @@ async function cmdSend(
     }
   }
   if (!s.larkAppId) { console.error(`session ${sid} 缺少 larkAppId`); process.exit(1); }
+  const secretaryRequest = originTurnId?.startsWith('secretary_') ? originTurnId.slice('secretary_'.length) : undefined;
+  const publicRequests = sendPlan.invocation.flags['--secretary-public'];
+  if (publicRequests && (!secretaryRequest || publicRequests.length !== 1 || publicRequests[0] !== secretaryRequest
+    || isSlashSend || asChoice || urgent.requested || attention.requested || durableCoordinationPrimary)) {
+    throw new Error('secretary_public_request_mismatch');
+  }
+  const secretaryRedirect = originSessionId !== sid || s.chatId !== originSession?.chatId || s.chatType !== 'p2p'
+    || overrideChatId || sendInto || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt;
+  // 个人助理模式保持会话隔离、不启用秘书共用会话：绑定私聊里的原有跨群 send
+  // 必须照旧放行，不能套用「秘书主会话禁止改投」。
+  const secretaryAppIdForGuard = originSession?.larkAppId ?? s.larkAppId;
+  // 个人助理模式的权威事实源是磁盘上的 live bots.json：普通无 send-cred 的 CLI
+  // 路径不会 registerBot，内存 getBot 会抛 "Bot not registered"。lookupCliLiveBotConfig
+  // 直接 loadBotConfigs()，在该路径也能读到 assistantMode；读不到才按非助理处理。
+  let secretaryAssistantMode = false;
+  try {
+    const liveLookup = lookupCliLiveBotConfig(secretaryAppIdForGuard);
+    secretaryAssistantMode = liveLookup.status === 'loaded' && liveLookup.live?.assistantMode === true;
+  } catch { secretaryAssistantMode = false; }
+  // 既有 secretary_ 请求一旦产生就始终保留来源绑定/改投约束，即使之后模式切到
+  // assistantMode；只有不带 secretary_ 的普通助理发送才豁免跨群改投限制。
+  const secretaryGuardNeeded = secretaryRequest !== undefined
+    || (originSession?.chatType === 'p2p' && secretaryRedirect && !secretaryAssistantMode);
+  if (secretaryGuardNeeded) {
+    const { getBinding } = await import('./secretary-v2/bindings.js');
+    const binding = getBinding(sendDataDir, secretaryAppIdForGuard);
+    if (secretaryRequest !== undefined || binding?.status === 'on' && binding.dmChatId === originSession?.chatId) {
+      if (binding?.status !== 'on' || secretaryRedirect || s.chatId !== binding.dmChatId
+        || secretaryRequest !== undefined && (effectiveResponseKind !== 'final' || !noMention || customCardRequested
+          || asVoice || images.length || videos.length || files.length || diff.requested || preview)) {
+        console.error('秘书主会话禁止改投。群请求请按本次来源说明发送纯文本 final，使用 --no-mention。');
+        process.exit(2);
+      }
+    }
+  }
   const privateIntakes = new OncallPrivateIntakeStore(resolveDataDir());
   const privateOncallIntake = s.chatType === 'p2p' ? privateIntakes.find(s.larkAppId, s.chatId, s.rootMessageId) : undefined;
   const privateOrigin = originSession?.chatType === 'p2p' && originSession.larkAppId
@@ -14904,6 +15064,9 @@ async function cmdSend(
   }
   const catchupAdvanced = preCatchupTurnId !== (originTurnId ?? currentTurnId)
     || preCatchupDispatchAttempt !== originDispatchAttempt;
+  if (catchupAdvanced && (secretaryRequest !== undefined || originTurnId?.startsWith('secretary_'))) {
+    throw new Error('secretary_origin_changed');
+  }
   // finalOnly 来源会话显式发送前校验：Router 旧回合/已关闭工单的完成事件不得再把结果发到 Owner 私聊。
   const finalOnlyGuardReason = checkFinalOnlyRouterDelivery({
     dataDir: resolveDataDir(),
@@ -15453,7 +15616,7 @@ async function cmdSend(
       suppressHook: true,
       beforeWrite: async () => {
         await revalidateIsolatedOrigin();
-        const current = await resolveSessionById(sid, { dataDir: resolveDataDir() });
+        const current = await resolveSessionById(sid, { dataDir: resolveDataDir(), env: sessionLookupEnv });
         const marker = liveMarkerCtx && readSendLiveMarker();
         if (!hasDutyPublishPermission(originTurnId)
           || (liveMarkerCtx && (marker?.turnId !== originTurnId || marker?.dispatchAttempt !== originDispatchAttempt))
@@ -15689,6 +15852,19 @@ async function cmdSend(
   } catch (error) {
     console.error('botmux send refused: ' + (error instanceof Error ? error.message : 'LOCAL_ADDRESS_OUTBOUND_REJECTED'));
     process.exit(2);
+  }
+  let publicOrigin: import('./secretary-v2/unified.js').SecretaryOrigin | undefined;
+  // 既有 secretary_ 请求始终走草稿/公开转换，不因当前 assistantMode 切换而豁免。
+  if (secretaryRequest !== undefined) {
+    const { SecretaryRequests } = await import('./secretary-v2/unified.js');
+    const { getBinding } = await import('./secretary-v2/bindings.js');
+    const binding = getBinding(sendDataDir, s.larkAppId);
+    if (binding?.status !== 'on' || binding.dmChatId !== s.chatId || originTurnId !== currentTurnId || preparedText !== undefined
+      || customCard || completionProposalVisible || /<at\b|```/i.test(content)) throw new Error('secretary_preview_requires_plain_text');
+    const requests = new SecretaryRequests(sendDataDir, binding);
+    content = stripTrailingOaiMemoryCitation(content);
+    if (publicRequests) publicOrigin = requests.publicTarget(secretaryRequest, content);
+    if (!publicOrigin) content = requests.preview(secretaryRequest, content);
   }
   const currentTurnCrossChatOrigin = currentTurnId
     ? crossChatOriginForSend({
@@ -16007,13 +16183,13 @@ async function cmdSend(
           mode: 'lark-im',
           larkAppId: appId,
           sessionId: sid,
-          chatId: overrideChatId ?? s.chatId,
+          chatId: publicOrigin?.chatId ?? overrideChatId ?? s.chatId,
           sessionRootMessageId: s.rootMessageId,
           sessionScope: s.scope,
           resultDelivery: scheduledResultTargets,
           topLevel: sendTopLevel,
           into: sendInto,
-          explicitQuote,
+          explicitQuote: publicOrigin?.messageId ?? explicitQuote,
           noQuote,
           quoteTargetId: explicitQuote
             ?? (selectedReplyContext ? turnBoundQuoteTarget : frozenTurnDispatch?.quoteTargetId)
@@ -16681,7 +16857,8 @@ async function cmdSend(
     let cardNeedsCorrection = false;
     if (effectiveResponseKind === 'final' && replayMarkerTurnId) {
       cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(replayCardKey,
-        overrideChatId ?? s.chatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId));
+        overrideChatId ?? s.chatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId),
+        { messageId: existingTurnPrimary.messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
     }
     await removeScheduleSelfAfterFinal();
     ensureLedgerFinalTransition({
@@ -17540,7 +17717,7 @@ async function cmdSend(
     return uploadLarkFile(...args);
   };
   // Effective target chat for top-level mode (defaults to session's chat)
-  const targetChatId = overrideChatId ?? s.chatId;
+  const targetChatId = publicOrigin?.chatId ?? overrideChatId ?? s.chatId;
   // Chat-scope sessions (普通群整群一会话) post to chatId without
   // reply_in_thread, otherwise Lark would force every reply into a fresh
   // topic — defeating the whole point of chat-scope routing.
@@ -17554,7 +17731,9 @@ async function cmdSend(
   const sendTarget = !sendInto && !sendTopLevel && !overrideChatId && frozenTurnReplyTarget
     ? frozenTurnReplyTarget
     : resolveSendTarget({ into: sendInto, topLevel: sendTopLevel, chatScope: isChatScope, chatId: targetChatId, rootMessageId: s.rootMessageId, replyTargetRootId: turnReplyTarget?.rootMessageId, replyTargetTurnId: turnReplyTarget?.turnId, replyTargetQuoteOnly: turnReplyTarget?.quoteOnly, currentTurnId });
-  resolveActualDeliveredTargetForLedger = () => deferredTopicRootMessageIdForOutput
+  resolveActualDeliveredTargetForLedger = () => publicOrigin
+    ? publicOrigin.topicId ? { mode: 'thread', rootMessageId: publicOrigin.topicId } : { mode: 'plain', chatId: publicOrigin.chatId }
+    : deferredTopicRootMessageIdForOutput
     ? { mode: 'thread', rootMessageId: deferredTopicRootMessageIdForOutput }
     : sendTarget;
 
@@ -17800,8 +17979,8 @@ async function cmdSend(
       replyCardResponseKind: unifiedReply ? effectiveResponseKind : undefined,
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
       terminalCarrier,
-      targetChatId,
-      targetRootMessageId: deferredTopicRootMessageIdForOutput
+      targetChatId: publicOrigin?.chatId ?? targetChatId,
+      targetRootMessageId: publicOrigin?.topicId ?? deferredTopicRootMessageIdForOutput
         ?? (sendTarget.mode === 'plain' ? undefined : sendTarget.rootMessageId),
       targetSessionId: sid,
       crossChatFollowThread,
@@ -17842,6 +18021,8 @@ async function cmdSend(
     || !!(originTurnId ?? currentTurnId)
     || crossChatFollowThread !== undefined;
   let unifiedReplyUsed = false;
+  /** The final is only visible as the reply card's Markdown attachment. */
+  let answerIsAttachment = false;
   let replyCardDeliveredTarget: ReturnType<typeof resolveSendTarget> | undefined;
 
   // Quote chain (普通群): the primary message replies to the turn's target so
@@ -17895,6 +18076,19 @@ async function cmdSend(
     // `dispatchPrimaryMessage` may call replyMessage directly for a quote, so
     // fence immediately before preparing/performing that primary effect too.
     revalidateVcMeetingManagedSend();
+    if (publicOrigin) {
+      if (msgType !== 'text' || currentTurnId !== `secretary_${publicOrigin.requestId}`) throw new Error('secretary_public_turn_invalid');
+      await fenceScheduledProviderWrite();
+      const { SECRETARY_V2_ROUTE } = await import('./secretary-v2/cli.js');
+      const response = await postCurrentSessionDaemonRoute({
+        path: SECRETARY_V2_ROUTE, sessionId: sid, larkAppId: appId, requireOriginClaim: true,
+        body: { action: 'reply.public', requestId: publicOrigin.requestId, text: content },
+      });
+      const receipt = await response.json() as { ok?: boolean; messageId?: string; error?: string };
+      if (!response.ok || !receipt.ok || !receipt.messageId) throw new Error(receipt.error ?? 'secretary_no_receipt');
+      primaryQuotedId = publicOrigin.messageId;
+      return receipt.messageId;
+    }
     const proposedOutput = {
       targetChatId,
       ...(effectiveQuoteTargetId ? { quoteTargetId: effectiveQuoteTargetId } : {}),
@@ -18584,7 +18778,9 @@ async function cmdSend(
       console.error(`botmux send: --layout 不作用于纯${pureFileSend ? '文件' : '视频'}消息，本次已忽略`);
       replyLayout = undefined;
     }
-    if (customCard && !customFinal) {
+    if (publicOrigin) {
+      messageId = await dispatchPrimary(content, 'text', false, undefined, content, 'non_patchable');
+    } else if (customCard && !customFinal) {
       messageId = await dispatchPrimary(JSON.stringify(customCard), 'interactive', false, undefined, text, 'non_patchable');
     } else if (isSlashSend) {
       // --slash: deliver the command as a single-line plain-`text` message so the
@@ -18865,8 +19061,57 @@ async function cmdSend(
         && effectiveResponseKind !== 'auxiliary' && onlyRequesterMentions && !containsLarkAtTag(text)
         && !containsLarkAtTag(customCardPayload)
         && (effectiveResponseKind === 'final' || (imageKeys.length === 0 && files.length === 0 && videoAttachments.length === 0));
-      const replyRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
-      if (replyRecord && replyKey) {
+      const turnRecord = canUseReplyCard ? replyStore.read(replyKey) : undefined;
+      const standaloneCard = responseKind === undefined ? replyCardJson
+        : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
+      // The daemon may already have delivered this answer as its own message
+      // (its wait threshold fired on the bridge final_output and the receipt
+      // close recorded that message id). Reuse it instead of posting a second
+      // answer when a background command in the same turn runs `send final`.
+      // The id alone proves delivery, not which text this request carries: reuse
+      // additionally requires the daemon's text hash and no unproven payload.
+      const recordedApartMessageId = effectiveResponseKind === 'final' && turnRecord?.externalFinalMessageId
+        ? turnRecord.externalFinalMessageId
+        : undefined;
+      const hasDeliveredApartFinal = effectiveResponseKind === 'final'
+        && turnRecord?.externalFinal === true && turnRecord.answerApart === true;
+      let priorApartMessageId: string | undefined;
+      if (hasDeliveredApartFinal && turnRecord) {
+        const hasUnprovenPayload = customCardRequested || imageKeys.length > 0 || files.length > 0
+          || videoAttachments.length > 0 || !!completionProposalRecord;
+        const sameText = turnRecord.externalFinalTextHash === replyCardFinalTextHash(text);
+        const sentAtMs = turnRecord.externalFinalSentAtMs;
+        const expectedTarget = turnRecord.deliveredTarget ?? (s.scope === 'thread'
+          ? { mode: 'thread' as const, rootMessageId: turnRecord.rootId }
+          : undefined);
+        // A daemon final has no original CLI request identity. Only a plain,
+        // default-addressed retry to the same visible target is provably reusable.
+        const defaultDaemonReplay = !turnRecord.externalFinalRequestHash
+          && noMention && mentionArgs.length === 0 && !mentionBack
+          && !customCardRequested && !asChoice && !asVoice && !isSlashSend
+          && !replyLayout && imageMode === 'fit_horizontal' && !completionProposalRecord
+          && !attention.requested && !urgent.requested && effectiveFollowThreadMode === undefined
+          && !pluginCardActionId && !routeOverridden && !scheduledOriginRun
+          && !!expectedTarget && replyTargetKey(expectedTarget) === replyTargetKey(sendTarget);
+        const exactCliRequest = !!turnRecord.externalFinalRequestHash
+          && turnRecord.externalFinalRequestHash === replyCardFinalTextHash(turnRequestIdentity);
+        if (!recordedApartMessageId || sentAtMs === undefined || turnRecord.chatId !== targetChatId
+          || hasUnprovenPayload || !sameText || (!exactCliRequest && !defaultDaemonReplay)) {
+          throw new Error('本轮 final 已另发，但无法证明本次请求是同一答复；如需补充消息，请使用 --response-kind auxiliary');
+        }
+        const restored = await turnSendLedger.restoreFinalReceipt(replayTurnKey!, turnRequestIdentity, {
+          messageId: recordedApartMessageId, sentAtMs, deliveredAtMs: sentAtMs,
+        });
+        priorApartMessageId = restored.messageId;
+        turnPrimaryReplayedSentAtMs ??= restored.sentAtMs;
+      }
+      const answerApart = !priorApartMessageId && effectiveResponseKind === 'final' && !!replyKey && replyCardAnswerGoesApart(
+        replyStore.answerOverdue(replyKey, getBot(appId).config.replyCardFinalAsNewMessageAfterMs), turnRecord, standaloneCard);
+      const replyRecord = answerApart ? undefined : turnRecord;
+      if (priorApartMessageId) {
+        messageId = priorApartMessageId;
+        turnPrimaryReplayed = true;
+      } else if (replyRecord && replyKey) {
         if (replyRecord.chatId !== targetChatId) throw new Error('Reply-card destination changed; send refused');
         // 本轮卡片（上一次 send 建的）只有在可证明仍落在本会话自己的话题时，才登记为
         // 本会话落点，之后 PATCH 保留会话名。它可能经 --reply-to/--into 被建到同群别的
@@ -18887,8 +19132,9 @@ async function cmdSend(
         let unifiedContentPublished = false;
         let undeliveredProgressHint = '进度已保存到本轮记录；请用 botmux send --response-kind final 发送完整答复。';
         resolveActualDeliveredTargetForLedger = () => replyCardDeliveredTarget;
+        let refusedByCard = false;
         const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
-          delivered = await replyStore.update(replyKey, effectiveResponseKind === 'final'
+          const updateCard = () => replyStore.update(replyKey, effectiveResponseKind === 'final'
             ? { kind: 'final', text, card: replyCardJson, source: 'explicit',
                 ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
                 // Durable owner evidence for crash-recovery attribution (R26 P2-2).
@@ -18961,6 +19207,31 @@ async function cmdSend(
               return dispatchAfterOriginGate(JSON.stringify({ file_key: fileKey }), 'file', uuid);
             },
           });
+          try {
+            delivered = await updateCard();
+          } catch (error) {
+            // Feishu refuses this PATCH for good. With the option on, the answer
+            // leaves the card and goes out alone instead of failing the send.
+            const { hasPriorUncertainCardAttempt, isLarkCardContentRejectionForTextFallback } = await import('./im/lark/card-text-fallback.js');
+            if (effectiveResponseKind !== 'final' || !replyRecord.messageId
+              || getBot(appId).config.replyCardFinalAsNewMessageAfterMs === undefined
+              || hasPriorUncertainCardAttempt(error)
+              || replyStore.read(replyKey)?.finalPatchMayHaveCommitted === true
+              || !(error instanceof MessageUpdateExpiredError || isLarkCardContentRejectionForTextFallback(error))) throw error;
+            const released = await replyStore.noteRejectedFinalDeliveredExternally(replyKey, targetChatId,
+              { delivered: false, source: 'explicit', apart: true });
+            if (!released.updated) throw error;
+            refusedByCard = true;
+            replyCardDeliveredTarget = createdReplyTarget;
+            // Too big for a card: the attachment already carries the whole answer.
+            if (released.attachmentMessageId) {
+              answerIsAttachment = true;
+              feedbackBaseCard = undefined;
+              return released.attachmentMessageId;
+            }
+            return dispatchPrimaryUnlocked(standaloneCard, 'interactive', undefined,
+              completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : providerUuid);
+          }
           // An existing card is PATCHed where it already lives. Never invent
           // that destination from the host turn: daemon-created and historical
           // records may predate deliveredTarget. Unknown means fail closed and
@@ -18972,12 +19243,12 @@ async function cmdSend(
             undeliveredProgressHint = '进度已记录到本轮：执行过程由原生思考区展示，进度会随最终答复卡一并归档。中间进度继续按默认方式发送即可；完成后再用 botmux send --response-kind final 发送完整答复。';
           }
           return delivered.messageId ?? '';
-        }, sentAtMs, () => primaryMarkerMetadata(text, 'standard_reply_card', true), legacyTurnRequestIdentity);
+        }, sentAtMs, () => primaryMarkerMetadata(text, answerIsAttachment ? 'non_patchable' : 'standard_reply_card', !refusedByCard), legacyTurnRequestIdentity);
         if (replyDelivery.replayed) {
           turnPrimaryReplayed = true;
           turnPrimaryReplayedSentAtMs ??= replyDelivery.sentAtMs;
         }
-        unifiedReplyUsed = true;
+        unifiedReplyUsed = !refusedByCard;
         if (!replyDelivery.messageId) {
           if (!codexAppReply) console.error(undeliveredProgressHint);
           console.log(JSON.stringify({ success: true, accepted: true, delivered: false, sessionId: sid, turnId: currentTurnId }));
@@ -19027,8 +19298,6 @@ async function cmdSend(
           } catch { /* absence fails closed at click */ }
         }
       } else {
-        const standaloneCard = responseKind === undefined ? replyCardJson
-          : markGroupContextCardPurpose(replyCardJson, responseKind === 'progress' ? 'runtime' : 'message');
         messageId = await dispatchPrimary(
           standaloneCard,
           'interactive',
@@ -19093,7 +19362,8 @@ async function cmdSend(
       let cardNeedsCorrection = false;
       if (effectiveResponseKind === 'final' && replayMarkerTurnId) {
         cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(replayCardKey,
-          targetChatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId));
+          targetChatId, reachesTurnConversation(resolveReplayPrimaryTarget(), replayMarkerTurnId),
+          { messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
       }
       await removeScheduleSelfAfterFinal();
       ensureLedgerFinalTransition({
@@ -19120,7 +19390,8 @@ async function cmdSend(
     let cardNeedsCorrection = false;
     if (effectiveResponseKind === 'final' && messageId && currentTurnId && !unifiedReplyUsed) {
       cardNeedsCorrection = await noteTurnFinalOutsideReplyCard(turnCardKey,
-        targetChatId, reachesTurnConversation(sendTarget));
+        targetChatId, reachesTurnConversation(sendTarget),
+        { messageId, text: turnRequestIdentityInput.content, requestIdentity: turnRequestIdentity });
     }
 
     if (oncallGroupCard && messageId) {
@@ -19142,6 +19413,13 @@ async function cmdSend(
       const carriesFeedbackControl = !!feedbackPolicy;
       const deliveryTurnId = currentTurnId ?? `send:${messageId}`;
       const correlationDiscriminator = currentTurnId ? messageId : undefined;
+      let directNativeTurnId: string | undefined;
+      if (currentTurnId && (originDispatchAttempt === undefined || originDispatchAttempt <= 1)) {
+        try {
+          const { readSessionTurnNativeAnchor } = await import('./services/session-turns.js');
+          directNativeTurnId = readSessionTurnNativeAnchor(resolveDataDir(), sid, currentTurnId)?.cliEntryId;
+        } catch { /* best-effort: missing or unreadable session-turns store must not fail delivery bookkeeping */ }
+      }
       let indexError: unknown;
       try {
         const { getSkillFeedbackStore } = await import('./services/skill-feedback-store.js');
@@ -19152,11 +19430,12 @@ async function cmdSend(
           turnId: deliveryTurnId,
           correlationDiscriminator,
           nativeSessionId: s.cliSessionId,
+          ...(directNativeTurnId ? { nativeTurnId: directNativeTurnId } : {}),
           platform: 'lark',
           platformAppId: appId,
           platformMessageId: messageId,
           chatId: targetChatId,
-          topicRootId: sendTarget.mode === 'thread' ? sendTarget.rootMessageId : s.rootMessageId,
+          topicRootId: publicOrigin ? publicOrigin.topicId ?? publicOrigin.messageId : sendTarget.mode === 'thread' ? sendTarget.rootMessageId : s.rootMessageId,
           dispatchAttempt: originDispatchAttempt,
           content: text,
           cliId: s.cliId,
@@ -19244,7 +19523,7 @@ async function cmdSend(
             sentAtMs,
             messageId,
             text,
-            (!customCard || customFinal) && !pureFileSend && !pureVideoSend
+            (!customCard || customFinal) && !pureFileSend && !pureVideoSend && !answerIsAttachment
               ? 'standard_reply_card'
               : 'non_patchable',
             { attachmentsExpected: Math.max(0, files.length + videoAttachments.length - (pureFileSend || pureVideoSend ? 1 : 0)) },
@@ -27496,7 +27775,7 @@ switch (command) {
     }
     break;
   }
-  case 'start':   await runFleetMutationCommand('start', cmdStart); break;
+  case 'start':   await runFleetMutationCommand('start', () => runPersistentFleetCommand(cmdStart)); break;
   case '__watchdog': await cmdWatchdog(); break;
   case 'serve':   await cmdServe(process.argv.slice(3)); break;
   case 'dingtalk':
@@ -27533,7 +27812,7 @@ switch (command) {
   case 'start-bot': await runFleetMutationCommand('start-bot', () => cmdStartBot(process.argv.slice(3))); break;
   case 'stop-bot': await runFleetMutationCommand('stop-bot', () => cmdStopBot(process.argv.slice(3))); break;
   case 'stop':    await runFleetMutationCommand('stop', cmdStop); break;
-  case 'restart': await runFleetMutationCommand('restart', cmdRestart); break;
+  case 'restart': await runFleetMutationCommand('restart', () => runPersistentFleetCommand(cmdRestart)); break;
   case 'logs':    await cmdLogs(); break;
   case 'bytedcli-audit': {
     const { runBytedcliAuditCommand } = await import('./cli/bytedcli-audit.js');
@@ -28151,6 +28430,7 @@ switch (command) {
   case 'manager':  await cmdChatManager(process.argv.slice(3)); break;
   case 'project':  await cmdProject(process.argv.slice(3)); break;
   case 'board':    await cmdBoard(process.argv.slice(3)); break;
+  case 'steward':  await cmdSteward(process.argv.slice(3)); break;
   case 'superagent': await cmdSuperAgent(process.argv.slice(3)); break;
   case 'owner-board': {
     const { runOwnerBoardCommand } = await import('./cli/owner-board-command.js');

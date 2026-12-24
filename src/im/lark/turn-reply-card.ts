@@ -337,7 +337,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
       : t('worker.turn_terminal_receipt.missing_final_no_output', undefined, en ? 'en' : 'zh');
     let content = '';
     if (!(record.displayRetired && record.progress.length === 0)) {
-      if (latest) {
+      if (latest && (!terminal || !record.answerApart || record.terminalNotice)) {
         content = stripCardMarkdownImages(prepareCardMarkdown(bounded(latest, 6000), presentation.workingDir, 'disabled'));
       } else if (!externallyDelivered && silentReceipt) {
         content = silentReceipt;

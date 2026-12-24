@@ -17,6 +17,8 @@ import {
   type HostedGenerationProvider,
 } from './hosted-credential.js';
 import { normalizeHostedPlatformUrl } from './transport-config.js';
+import { readPlatformBindingByUrl } from '../../../platform/binding.js';
+import { createPlatformOriginFailover } from '../../../platform/origin-failover.js';
 
 export { HOSTED_SYNTHETIC_ASSERTION, HOSTED_SYNTHETIC_OAUTH_BASE } from './hosted-axios-adapter.js';
 // Canonical transport parser/validator lives in transport-config.ts so the
@@ -118,6 +120,26 @@ export function createHostedLarkClient(options: CreateHostedLarkClientOptions): 
     ?? (options.credentialRef
       ? createHostedFileCredentialProvider(options.credentialRef)
       : missingCredentialProvider);
+  const binding = readPlatformBindingByUrl(platformUrl);
+  const selectorOptions = {
+    log: (event: Record<string, unknown>) => {
+      const line = `[platform-origin] ${JSON.stringify(event)}`;
+      if (options.logger) options.logger.warn(line);
+      else console.warn(line);
+    },
+  };
+  let originFailover = binding ? createPlatformOriginFailover(binding, selectorOptions) : undefined;
+  const originFailoverProvider = () => {
+    const latest = readPlatformBindingByUrl(platformUrl);
+    if (!latest) {
+      originFailover = undefined;
+    } else if (originFailover) {
+      originFailover.setCompanionOrigins(latest.companionOrigins ?? []);
+    } else {
+      originFailover = createPlatformOriginFailover(latest, selectorOptions);
+    }
+    return originFailover;
+  };
   const adapter = createHostedAxiosAdapter({
     platformUrl,
     appId: options.appId,
@@ -126,6 +148,8 @@ export function createHostedLarkClient(options: CreateHostedLarkClientOptions): 
     generationProvider: options.generationProvider,
     onRecord: options.onRecord,
     tokenTerminations: options.tokenTerminations,
+    originFailover,
+    originFailoverProvider,
   });
   const upload = options.purpose === 'upload';
   const timeoutMs = options.timeoutMs ?? (upload ? 120_000 : 15_000);

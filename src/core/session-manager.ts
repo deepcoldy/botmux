@@ -26,7 +26,8 @@ import { randomUUID } from 'node:crypto';
 import { resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, privateScheduleExecutionAnchor } from './schedule-result-targets.js';
 import { recordReceiverServiceBirthEvent } from '../services/run-birth-authorization.js';
 import { creatorFactsFromTrustedCaller } from '../services/creator-birth.js';
-import { recordScheduledSessionRun } from './scheduled-send.js';
+import { recordScheduledSessionRun, scheduledSessionRun } from './scheduled-send.js';
+import { readScheduleResultRoute } from '../services/schedule-result-route-store.js';
 import { scheduledAuthorityAdmissionKey } from './scheduled-turn-provenance.js';
 import { basename, dirname, join, isAbsolute } from 'node:path';
 import { expandHome, validateWorkingDir } from './working-dir.js';
@@ -177,6 +178,7 @@ import { runtimePluginActive } from './runtime-plugin-setting.js';
 import type { LinkRefMode, LinkRefSourceType } from '../services/link-ref-types.js';
 import { removePromptContextForTurn, writePromptContext } from '../services/prompt-context-store.js';
 import { fitRelatedTopicsHintToBudget, relatedTopicsHintForSession } from '../services/related-topics-hint.js';
+import { hookEnvelopeFits } from './hook-envelope-budget.js';
 import { listRelatedTopicsByTag } from '../services/topic-search/query.js';
 import { normalizeTopicTagPath } from '../services/topic-search/index-store.js';
 import { readTopicSessions } from '../services/topic-search/sources.js';
@@ -2524,8 +2526,8 @@ export function buildNewTopicCliInput(
       .filter((b) => !NEW_TOPIC_ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = buildHookEnvelope(blocks, NEW_TOPIC_ENVELOPE_KEYS);
-    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelope.length <= HOOK_ENVELOPE_MAX_CHARS) {
+    const hookEnvelope = buildHookEnvelope(blocks, NEW_TOPIC_ENVELOPE_KEYS, cliId);
+    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelopeFits(hookEnvelope, cliId)) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
         : 'written';
@@ -2544,12 +2546,12 @@ export function buildNewTopicCliInput(
         );
       }
       // A duplicate outstanding prompt or a failed sidecar write must never
-      // send stripped text: remove only this turn's stale file and fall through
-      // to the complete inline prompt below.
-      removePromptContextForTurn(sessionId, hookTurnId);
+      // send stripped text: fall through to the complete inline prompt below.
     }
     // 首字节 `!`/`/`、同指纹并发轮或超限（>8k）→ 回退 inline，保留 `<user_message>` 外壳。
   }
+  // 完整 inline 已含全部上下文；同一轮先前构建留下的 sidecar 会叠加注入一份旧的。
+  if (hookTurnId) removePromptContextForTurn(sessionId, hookTurnId);
   const content = buildNewTopicPrompt(
     userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
     availableBots, followUps, botIdentity, locale, sender, opts,
@@ -3115,21 +3117,20 @@ function buildServiceUserPrompt(
   ].join('\n');
 }
 
-/**
- * UserPromptSubmit hook 注入的单条 additionalContext 大小上限（#794）。
- * Claude Code 对超过 10k 字符的 additionalContext 会落文件传路径（模型需额外
- * 工具调用读取，行为分叉）；8k 留余量。超限的轮次回退 inline 模式。
- */
-const HOOK_ENVELOPE_MAX_CHARS = 8000;
-
-export function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text: string }>, keys: ReadonlySet<K>): string {
+/** 拼出 hook 信封；只有可选的 relatedTopics 会为该 CLI 的上限让位，其余块原样保留
+ *  （拼完仍超限由调用方按 hookEnvelopeFits 回退 inline）。 */
+export function buildHookEnvelope<K extends string>(
+  blocks: Array<{ key: K; text: string }>,
+  keys: ReadonlySet<K>,
+  cliId: string | undefined,
+): string {
   const selected = blocks.filter(block => keys.has(block.key));
   const core = selected.filter(block => block.key !== 'relatedTopics').map(block => block.text).join('\n\n');
   const related = selected.find(block => block.key === 'relatedTopics')?.text;
   if (!related) return core;
-  const available = HOOK_ENVELOPE_MAX_CHARS - core.length - (core ? 2 : 0);
-  const fitted = fitRelatedTopicsHintToBudget(related, available);
-  return fitted ? [core, fitted].filter(Boolean).join('\n\n') : core;
+  const withCore = (hint: string): string => [core, hint].filter(Boolean).join('\n\n');
+  const fitted = fitRelatedTopicsHintToBudget(related, hint => hookEnvelopeFits(withCore(hint), cliId));
+  return fitted ? withCore(fitted) : core;
 }
 
 /** Backends known to run the CLI on this host, where botmux's UserPromptSubmit
@@ -3149,7 +3150,7 @@ const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'h
  *  6. preflight：botmux 的 `UserPromptSubmit` hook 已装进 **CLI 实际读取的** settings
  *     （全局、`cliConfigDir`、per-bot `<BOT_HOME>/claude/settings.json` 或助理模式
  *     `<BOT_HOME>/users/<owner>/claude/settings.json`）；
- *  7. （在调用点）存在权威 `turnId` 且 envelope ≤ 8k。
+ *  7. （在调用点）存在权威 `turnId` 且 envelope 未超该 CLI 的上限（hook-envelope-budget.ts）。
  */
 /** Whether `text` begins with Claude Code's composer Bash-mode (`!`) or native
  *  slash-command (`/`) prefix once Claude-stripped invisible characters and
@@ -3701,8 +3702,8 @@ function buildFollowUpCliInputUnmarked(
       .filter((b) => !FOLLOW_UP_ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = buildHookEnvelope(blocks, FOLLOW_UP_ENVELOPE_KEYS);
-    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelope.length <= HOOK_ENVELOPE_MAX_CHARS) {
+    const hookEnvelope = buildHookEnvelope(blocks, FOLLOW_UP_ENVELOPE_KEYS, opts.cliId);
+    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelopeFits(hookEnvelope, opts.cliId)) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
         : 'written';
@@ -3718,10 +3719,11 @@ function buildFollowUpCliInputUnmarked(
           opts,
         );
       }
-      removePromptContextForTurn(sessionId, hookTurnId);
     }
     // 首字节 `!`/`/`、同指纹并发轮、写盘失败或超限（>8k）→ 回退完整 inline。
   }
+  // 同 buildNewTopicCliInput：不让本轮先前构建的 sidecar 叠加到完整 inline 上。
+  if (hookTurnId) removePromptContextForTurn(sessionId, hookTurnId);
   const legacyResult = buildFollowUpContentResult(content, sessionId, opts);
   const legacyContent = legacyResult.content;
   if ((opts?.cliId !== 'codex-app' && !codexRpcStructured) || opts.isAdoptMode) {
@@ -7319,8 +7321,17 @@ export async function executeScheduledTask(
     : rawTopicTitle;
 
   if (privateDelivery && resultDelivery) resultDelivery = { ...resultDelivery,
-    position: executionPosition as 'top-level' | 'new-topic' | 'task',
-    ...(topicTitle ? { topicTitle } : {}),
+    // Freeze the output shape with the run so late sends and recovery keep the
+    // same route. Silent personal runs publish only their result, while their
+    // execution conversation still follows the configured isolation position.
+    position: (silent ? 'top-level' : executionPosition) as 'top-level' | 'new-topic' | 'task',
+    ...(topicTitle ? { topicTitle } : !silent && createsOwnTopic ? {
+      topicTitle: resultDelivery.topicTitle
+        // Task names have no title-length limit; keep the generated snapshot
+        // within the result-route budget without splitting Unicode characters.
+        || Array.from(t('scheduler.task_started', { name: task.name }, localeForBot(larkAppId)))
+          .slice(0, 200).join(''),
+    } : {}),
   };
 
   // Decide where to route the "🕐 task started" notification and where the
@@ -7748,8 +7759,28 @@ export async function executeScheduledTask(
         if (runtime?.runId) {
           const authority = getScheduleAuthorityRecord(task.id, larkAppId);
           applyProgressPolicy(existing.session);
+          // A same-turn retry (parked/deferred or restart) must keep the route
+          // frozen at first admission. The derived title/position depends on
+          // the task name, live locale and hot-updatable copy, and an upgrade
+          // may newly add a default title; recomputing would disagree with the
+          // immutable route and make recordScheduleResultRoute reject the retry.
+          // Reuse the prior run's full delivery; fall back to the durable route
+          // when the bounded run cache was evicted.
+          const priorResultDelivery = scheduledSessionRun(existing.session, scheduledTurnId)?.resultDelivery;
+          let frozenResultDelivery = priorResultDelivery;
+          if (!frozenResultDelivery) {
+            try {
+              frozenResultDelivery = readScheduleResultRoute(config.session.dataDir, {
+                sessionId: existing.session.sessionId, larkAppId, turnId: scheduledTurnId,
+              }) ?? undefined;
+            } catch {
+              // Unreadable/unsafe route: keep the freshly derived delivery so
+              // the record call below re-validates and fails closed.
+            }
+          }
           recordScheduledSessionRun(existing.session, { taskId: task.id, runId: runtime.runId, turnId: scheduledTurnId,
-            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent, resultDelivery, trigger: runtime.trigger,
+            requesterSubjectId: scheduledTrustedCaller?.requestUserOpenId, silent,
+            resultDelivery: frozenResultDelivery ?? resultDelivery, trigger: runtime.trigger,
             ...(authority ? { replayAuthorityKey: scheduledAuthorityAdmissionKey(authority) } : {}) });
           sessionStore.updateSession(existing.session);
         }

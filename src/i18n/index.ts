@@ -130,3 +130,24 @@ export function t(key: string, params?: Record<string, string | number>, locale?
   preview?.onKey?.(key, rendered);
   return rendered;
 }
+
+/**
+ * Return only the user customization override for an exact key/locale, or
+ * undefined when the key has no override (master switch off, preview disabled,
+ * resolver missing/throwing). Call sites that generate a richer default string
+ * (e.g. owner-specific mutation refusals) use this to preserve the priority of
+ * a legacy keyed override instead of silently dropping it.
+ */
+export function promptOverride(key: string, locale?: Locale): string | undefined {
+  const loc = locale ?? defaultLocale;
+  const preview = currentPromptPreview();
+  if (preview) {
+    return preview.state.enabled ? preview.state.promptOverrides?.[loc]?.[key] : undefined;
+  }
+  if (!promptOverrideResolver) return undefined;
+  try {
+    return promptOverrideResolver(key, loc);
+  } catch {
+    return undefined;
+  }
+}

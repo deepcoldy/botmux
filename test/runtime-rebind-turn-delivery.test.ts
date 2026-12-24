@@ -23,6 +23,7 @@ import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { resolveDaemonCurrentActor } from '../src/core/current-actor-attestation.js';
 import { startIpcServer, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import { unsettledReplyHoldUntil } from '../src/core/idle-worker-sweeper.js';
+import { waitForFinalOutputDeliveryDrain } from '../src/core/final-output-delivery-drain.js';
 import { logger } from '../src/utils/logger.js';
 import { t } from '../src/i18n/index.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
@@ -36,6 +37,7 @@ const caller = (openId: string) => ({ requestUserOpenId: openId, requestLarkAppI
 let dir: string;
 let previousDataDir: string;
 let controller: ReturnType<typeof controllerForSession>;
+const sessions = new Set<DaemonSession>();
 
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'runtime-rebind-'));
@@ -48,7 +50,11 @@ beforeEach(() => {
   } as any);
 });
 
-afterEach(() => {
+afterEach(async () => {
+  for (const ds of sessions) {
+    expect(await waitForFinalOutputDeliveryDrain(ds, Date.now() + 10_000)).toBe(true);
+  }
+  sessions.clear();
   controller?.store.close(); controller = undefined;
   workerPool.__testOnly_resetOrdinaryImDeliveries();
   config.session.dataDir = previousDataDir;
@@ -77,6 +83,7 @@ async function startWorker({ opening = true, cliPid = process.ppid, restart = fa
     worker, workerGeneration: 1, workerPort: 0, workerToken: 'token',
     spawnedAt: Date.now(), cliVersion: '1', lastMessageAt: Date.now(), hasHistory: true,
   } as unknown as DaemonSession;
+  sessions.add(ds);
 
   // forkWorker's contract bootstrap: a cold start carries its opening turn on
   // init; a warm reattach gets every turn through ordinary IM delivery.

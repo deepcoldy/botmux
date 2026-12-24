@@ -1559,7 +1559,8 @@ export function SessionDetailsDrawer(props: {
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
   const footActions = row ? drawerFootActions(row) : 'none';
-  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed && !!terminal;
+  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed
+    && (!!terminal || (row.nativeSessionWeb === true && shouldOpenWritableTerminal()));
   const usage = row ? formatSessionRowUsage(row) : null;
   const runtime = sessionRuntimeLabel(row);
   const [envOpen, setEnvOpen] = useState(false);

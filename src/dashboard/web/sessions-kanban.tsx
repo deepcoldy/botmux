@@ -768,7 +768,7 @@ function KanbanCardBase(props: {
             title={sessionTaskStatusText(row, waitingNow)}
           />
         </span>
-        {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl) && callbacks.onOpenTerminal ? (
+        {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl || row.nativeSessionWeb) && callbacks.onOpenTerminal ? (
           <button
             type="button"
             className="kanban-card-term"

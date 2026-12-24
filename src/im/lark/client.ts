@@ -831,12 +831,14 @@ export async function replyMessage(
   replyInThread: boolean = false,
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: OutboundMessageOptions & { onAttemptStart?: () => void },
+  options?: OutboundMessageOptions & { onAttemptStart?: () => void; requireExactText?: boolean },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'replyMessage');
+  const approvedText = content;
   content = guardReplyFooterSessionName({ messageId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
+  if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
   const explicitUuid = Boolean(uuid && uuid.trim());
   let callbackFailure: { error: unknown } | undefined;

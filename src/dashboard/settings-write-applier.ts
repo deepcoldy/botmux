@@ -480,8 +480,41 @@ export type ApplySettingsWriteError =
   | 'local_dev_no_autoupdate'
   | 'unsupported_install_no_autoupdate'
   | 'autoupdate_required'
+  | 'legacy_owner_required'
   | 'empty_patch'
   | string;          // catch-all: parseMaintenancePatch error strings
+
+/**
+ * Settings keys that control host-level credentials, loopback owner auth,
+ * binary self-updates, or host hook installation. Platform co-managers
+ * (`dashboard:manage`, `!legacyAuthed`) may maintain operational settings but
+ * must never modify these keys.
+ */
+export const HOST_OWNER_ONLY_SETTINGS_KEYS: ReadonlySet<string> = new Set([
+  'larkOpenApiBaseUrls',
+  'trustLocalPeer',
+  'httpProxy',
+  'oauthRedirectBase',
+  'maintenance',
+  'codexNotifier',
+  'bypassCodexHookTrust',
+]);
+
+/** Returns all host-owner-only settings keys present on a raw `PUT /api/settings` payload. */
+export function findHostOwnerOnlySettingsKeys(body: unknown): string[] {
+  if (!body || typeof body !== 'object' || Array.isArray(body)) return [];
+  const obj = body as Record<string, unknown>;
+  const matched: string[] = [];
+  for (const key of HOST_OWNER_ONLY_SETTINGS_KEYS) {
+    if (Object.hasOwn(obj, key)) matched.push(key);
+  }
+  return matched;
+}
+
+/** True when a `PUT /api/settings` payload touches any host-owner-only key. */
+export function hasHostOwnerOnlySettingsKey(body: unknown): boolean {
+  return findHostOwnerOnlySettingsKeys(body).length > 0;
+}
 
 /**
  * 归一化 OAuth 回跳基址：只接受 http(s) 的 **origin**（协议 + 主机 + 可选端口），
@@ -646,14 +679,18 @@ async function persistValidatedBlock<T>(
 export async function applySettingsWrite(
   body: unknown,
   deps: SettingsWriteApplierDeps,
+  options?: { allowHostOwnerKeys?: boolean },
 ): Promise<ApplySettingsWriteResult> {
   if (deps.runConfigMutation) {
     const { runConfigMutation, ...innerDeps } = deps;
-    return runConfigMutation(() => applySettingsWrite(body, innerDeps));
+    return runConfigMutation(() => applySettingsWrite(body, innerDeps, options));
   }
   const obj = body && typeof body === 'object' && !Array.isArray(body)
     ? body as Record<string, unknown>
     : {};
+  if (options?.allowHostOwnerKeys === false && hasHostOwnerOnlySettingsKey(obj)) {
+    return { ok: false, error: 'legacy_owner_required' };
+  }
   if (
     Object.hasOwn(obj, 'codexNotifier')
     && Object.keys(obj).some(key => key !== 'codexNotifier')

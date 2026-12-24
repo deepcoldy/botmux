@@ -1341,7 +1341,7 @@ export interface DeferredRunParkInput {
 
 /** Execution inputs a deferred run freezes at admission time. */
 const DEFERRED_CONTEXT_KEYS: ReadonlyArray<keyof ScheduledTaskDeferredContext> = [
-  'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
+  'name', 'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
   'scope', 'executionPosition', 'topicTitle', 'larkAppId', 'creatorChatId',
   'creatorRootMessageId', 'creatorLarkAppId', 'ownerOpenId', 'ownerUnionId',
   'runAsClaim', 'model', 'reasoningEffort', 'silent', 'deliver', 'followActive', 'resultDelivery',
@@ -1364,8 +1364,13 @@ function overlayDeferredContext(task: ScheduledTask, context: ScheduledTaskDefer
   const next = { ...task };
   for (const key of DEFERRED_CONTEXT_KEYS) {
     const value = (context as any)[key];
-    if (value === undefined) delete (next as any)[key];
-    else (next as any)[key] = Array.isArray(value) ? [...value] : value;
+    if (value === undefined) {
+      // `name` is mandatory and was not frozen by older parked records. Keep
+      // the live value instead of deleting it (which would render the title
+      // from an undefined name); new records always carry the frozen name.
+      if (key === 'name') continue;
+      delete (next as any)[key];
+    } else (next as any)[key] = Array.isArray(value) ? [...value] : value;
   }
   return next;
 }

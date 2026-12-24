@@ -1242,6 +1242,25 @@ describe('Card integration: full event flow', () => {
   // ── Scenario 5: get_write_link delivers the write-link card privately ──
 
   describe('Scenario 5: get_write_link delivers the write-link card privately', () => {
+    it('privately delivers the native web session without a worker terminal', async () => {
+      try {
+        vi.stubEnv('BOTMUX_DSH_WEB_URL', 'https://dsh.example/');
+        const ds = makeDaemonSession({ workerPort: null, workerToken: null, chatType: 'group' });
+        ds.session.cliId = 'dsh-web';
+        ds.session.cliSessionId = 'session-native';
+        const sessions = new Map([[sessionKey(ROOT_ID, APP_ID), ds]]);
+        const result = await handleCardAction(makeGetWriteLinkEvent(ROOT_ID, 'ou_user'), makeDeps(sessions), APP_ID);
+        expect(result?.toast?.type).toBe('success');
+        await flush();
+        const { sendEphemeralCard } = await import('../src/im/lark/client.js');
+        expect(sendEphemeralCard).toHaveBeenCalledWith(APP_ID, ds.chatId, 'ou_user',
+          expect.stringContaining('https://dsh.example/botmux-session?botmuxSession=session-native'));
+        expect(fakeLark.dms).toHaveLength(0);
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
     it('sends an ephemeral "visible-to-you" card in a group chat, not a DM', async () => {
       const clientMod = await import('../src/im/lark/client.js');
       const ds = makeDaemonSession({
