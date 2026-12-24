@@ -236,6 +236,9 @@ function denied(
   return { ok: false, reason, explicitPrefix, dutyActive };
 }
 
+// Accept one or two full/half-width bangs. Reject longer runs even when spaced.
+const OWNER_COMMAND_PREFIX = /^[!！](?:\s*[!！])?(?!\s*[!！])/u;
+
 /** Only the sole platform owner can address their own read-only substitute
  * with a leading bang. Recheck the app-scoped sender and chat at admission. */
 export function matchesOwnerCommand(
@@ -247,7 +250,7 @@ export function matchesOwnerCommand(
     && config.ownerCommandChats?.includes(chatId) === true
     && senderType === 'user' && !!openId && mode.targets.length === 1
     && mode.targets[0].openId === openId && !mode.targets[0].appId
-    && /^[!！](?![!！])/u.test(text.trimStart());
+    && OWNER_COMMAND_PREFIX.test(text.trimStart());
 }
 
 /** Single runtime rule table shared by initial admission and the post-async
@@ -285,7 +288,7 @@ export function evaluatePersonalSubstituteGate(
   const ownerCommand = input.chatType === 'group' && !input.targetMentioned
     && matchesOwnerCommand(mode, input.chatId, sender.senderType, sender.openId, input.text);
   const prefix = ownerCommand
-    ? { prefix: input.text.trimStart()[0], text: input.text.trimStart().slice(1).trim() }
+    ? { text: input.text.trimStart().replace(OWNER_COMMAND_PREFIX, '').trim() }
     : matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);

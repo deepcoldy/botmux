@@ -235,12 +235,16 @@ it('limits owner commands to the configured human and chat even during presence 
     mode: current, sender: { openId: 'ou_owner', senderType: 'user' },
     targetMentioned: false, text: '！介绍自己', ownerSpokeAt: NOW,
   };
-  expect(gate(input)).toMatchObject({ ok: true, promptText: '介绍自己' });
+  for (const prefix of ['!', '！', '!!', '！！', '! !', '！ ！', '!！', '！ !']) {
+    const text = '  ' + prefix + '总结讨论！\n保留第二行!';
+    expect(gate({ ...input, text })).toMatchObject({ ok: true, promptText: '总结讨论！\n保留第二行!' });
+    expect(gate({ ...input, text, sender: { openId: 'ou_other', senderType: 'user' } }).ok).toBe(false);
+  }
   expect(gate({ ...input, text: '! hello' })).toMatchObject({ ok: true, promptText: 'hello' });
   for (const override of [
     { sender: { openId: 'ou_other', senderType: 'user' } },
     { sender: { openId: 'ou_owner', senderType: 'app' } },
     { manualPaused: true }, { knownOwnerEcho: true }, { chatId: 'oc_other' },
-    { text: '！！' }, { text: '!' }, { text: 'ordinary' }, { mode: mode({ transport: 'platform' }) },
+    { text: '！！' }, { text: '!' }, { text: '! ! ' }, { text: '!!!test' }, { text: '！ ! ！test' }, { text: 'ordinary' }, { mode: mode({ transport: 'platform' }) },
   ]) expect(gate({ ...input, ...override }).ok).toBe(false);
 });
