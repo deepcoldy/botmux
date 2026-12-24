@@ -16,7 +16,10 @@ export type SessionResumeEligibility =
 
 export type ClosedSessionResumeEligibility =
   | { resumable: true }
-  | { resumable: false; error: ClosedSessionNonResumableError };
+  | { resumable: false; error: ClosedSessionNonResumableError }
+  | { resumable: null; reason: 'deferred_binding_unobservable' };
+
+export type DeferredTopicBindingPresence = boolean | 'unknown';
 
 export type ResumeEligibilitySessionLike = LegacyTMatesSessionLike
   & {
@@ -69,12 +72,40 @@ export function evaluateSessionResumeEligibility(
   return { resumable: true };
 }
 
-/** Narrow wrapper for rows already known to have `status === 'closed'`. */
+/** Narrow wrapper for rows already known to have `status === 'closed'`.
+ *  Accepts tri-state deferred binding observation so sandboxed/unreadable CLI
+ *  probes report `resumable: null` instead of falsely declaring
+ *  `deferred_unmaterialized`. */
 export function evaluateClosedSessionResumeEligibility(
   session: ResumeEligibilitySessionLike,
-  deps: { hasDeferredTopicBinding: (sessionId: string) => boolean },
+  deps: { hasDeferredTopicBinding: (sessionId: string) => DeferredTopicBindingPresence },
 ): ClosedSessionResumeEligibility {
-  const result = evaluateSessionResumeEligibility({ ...session, status: 'closed' }, deps);
-  if (result.resumable) return result;
-  return { resumable: false, error: result.error as ClosedSessionNonResumableError };
+  if (session.workspaceRetirement) {
+    return { resumable: false, error: 'workspace_retired' };
+  }
+  if (sessionHasLegacyTMatesRetirement(session)) {
+    return { resumable: false, error: 'legacy_tmates_retirement' };
+  }
+  let deferredBindingUnknown = false;
+  if (session.deferredScheduleRun) {
+    const binding = deps.hasDeferredTopicBinding(session.sessionId);
+    if (binding === false) {
+      return { resumable: false, error: 'deferred_unmaterialized' };
+    }
+    if (binding === 'unknown') {
+      deferredBindingUnknown = true;
+    }
+  }
+  if (
+    session.title?.startsWith('Adopt:')
+    || isSharedAdoptPersistedSession(
+      session as Pick<Session, 'adoptedFrom' | 'existingAppServerEndpoint' | 'sharedServer'>,
+    )
+  ) {
+    return { resumable: false, error: 'adopt_unsupported' };
+  }
+  if (deferredBindingUnknown) {
+    return { resumable: null, reason: 'deferred_binding_unobservable' };
+  }
+  return { resumable: true };
 }

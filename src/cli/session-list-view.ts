@@ -1,9 +1,12 @@
-import { existsSync, readFileSync } from 'node:fs';
+import { readFileSync, statSync } from 'node:fs';
 import { isRemoteBackendId, isRemoteCliId } from '../core/remote-cli-ids.js';
 import { isProcessAlive } from '../core/session-liveness.js';
 import { isSharedAdoptPersistedSession } from '../core/shared-adopt.js';
 import { type ClosedSessionResumeEligibility } from '../core/session-resume-eligibility.js';
 import { expandHome } from '../core/working-dir.js';
+import { isWecomFleetMemberName } from '../im/wecom/config/fleet-member-name.js';
+import type { FleetStatus, FleetStatusRow } from '../core/fleet-runtime.js';
+import { isHeadlessChatId } from '../services/headless-session-store.js';
 import { closedSessionNonResumableShortTag, closedSessionNonResumableSummary } from './resume-error.js';
 import { isColdResumeDormant, isRealManagedSession, type SessionListMarkers } from './session-list-liveness.js';
 
@@ -12,10 +15,10 @@ export type ProcessLivenessObservation = 'alive' | 'dead' | 'unknown';
 export interface ProcessLivenessOptions {
   /** True inside a Linux PID-namespace sandbox where host PIDs are invisible. */
   hostProcessesHidden?: boolean;
+  /** True inside any sandbox (including macOS Seatbelt) where host paths may be masked or read-denied. */
+  hostFilesystemHidden?: boolean;
   /** Injectable process probe for unit tests (defaults to EPERM-aware shared `isProcessAlive`). */
   isAlive?: (pid: number) => boolean;
-  /** Current process pid (injectable for deterministic tests). */
-  selfPid?: number;
 }
 
 export type SessionDisplayStatus =
@@ -29,6 +32,7 @@ export type SessionDisplayStatus =
 
 export interface SessionViewLike extends SessionListMarkers {
   sessionId: string;
+  chatId?: string;
   title?: string;
   status: 'active' | 'closed';
   createdAt: string;
@@ -79,7 +83,9 @@ export function hasNonLocalWorkingDir(
 
 /**
  * Check whether a local session's recorded `workingDir` is missing on disk.
- * Remote backends and unobservable sandboxed hosts return `false` so they are
+ * Remote backends, sandboxed hosts (including macOS Seatbelt where host files
+ * may be read-denied even though host processes stay visible), and permission-
+ * denied probes (`EACCES`/`EPERM`) return `false` so unreadable host paths are
  * never mislabelled as `[missing-dir]`.
  */
 export function isSessionWorkingDirMissing(
@@ -89,8 +95,15 @@ export function isSessionWorkingDirMissing(
   if (opts?.hostFilesystemHidden) return false;
   if (!s.workingDir || !s.workingDir.trim()) return false;
   if (hasNonLocalWorkingDir(s)) return false;
-  const checkExists = opts?.exists ?? existsSync;
-  return !checkExists(expandHome(s.workingDir));
+  const target = expandHome(s.workingDir);
+  if (opts?.exists) return !opts.exists(target);
+  try {
+    statSync(target);
+    return false;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | null)?.code;
+    return code === 'ENOENT' || code === 'ENOTDIR';
+  }
 }
 
 function isAdoptedViewSession(s: Pick<SessionViewLike, 'adoptedFrom'>): boolean {
@@ -113,16 +126,17 @@ function adoptedOriginalPid(s: Pick<SessionViewLike, 'adoptedFrom'>): number | u
 /**
  * Observe whether a recorded PID is alive, dead, or unobservable (e.g. inside a
  * PID-isolated Linux sandbox where host PIDs are hidden).
+ *
+ * Inside a PID namespace, persisted host PIDs share no identity with the
+ * sandbox's namespace PIDs — even a numeric collision with `process.pid` must
+ * stay `unknown` without independent identity evidence.
  */
 export function observeProcessLiveness(
   pid: number | undefined,
   opts?: ProcessLivenessOptions,
 ): ProcessLivenessObservation {
   if (typeof pid !== 'number' || !Number.isInteger(pid) || pid <= 0) return 'dead';
-  const selfPid = opts?.selfPid ?? process.pid;
-  if (opts?.hostProcessesHidden) {
-    return pid === selfPid ? 'alive' : 'unknown';
-  }
+  if (opts?.hostProcessesHidden) return 'unknown';
   const probe = opts?.isAlive ?? isProcessAlive;
   return probe(pid) ? 'alive' : 'dead';
 }
@@ -206,8 +220,11 @@ export function formatClosedSessionTargetLabel(
   s: Pick<SessionViewLike, 'backendType'>,
   eligibility: ClosedSessionResumeEligibility,
 ): string {
-  if (eligibility.resumable) {
+  if (eligibility.resumable === true) {
     return s.backendType ? `${s.backendType} (closed)` : 'closed';
+  }
+  if (eligibility.resumable === null) {
+    return s.backendType ? `${s.backendType} (closed, 待确认)` : 'closed (待确认)';
   }
   const tag = closedSessionNonResumableShortTag(eligibility.error);
   return s.backendType
@@ -218,15 +235,23 @@ export function formatClosedSessionTargetLabel(
 export function formatClosedListFooter(
   totalClosed: number,
   resumableCount: number,
+  unknownCount = 0,
 ): string {
-  const nonResumableCount = totalClosed - resumableCount;
-  if (resumableCount === 0) {
+  const nonResumableCount = Math.max(0, totalClosed - resumableCount - unknownCount);
+  if (resumableCount === 0 && unknownCount === 0) {
     return `共 ${totalClosed} 个已关闭会话（均不可恢复）`;
   }
-  if (nonResumableCount === 0) {
-    return `共 ${totalClosed} 个已关闭会话（可用 botmux resume <id> 恢复）`;
+  if (unknownCount === 0) {
+    if (nonResumableCount === 0) {
+      return `共 ${totalClosed} 个已关闭会话（可用 botmux resume <id> 恢复）`;
+    }
+    return `共 ${totalClosed} 个已关闭会话（其中 ${resumableCount} 个可用 botmux resume <id> 恢复，${nonResumableCount} 个不可恢复）`;
   }
-  return `共 ${totalClosed} 个已关闭会话（其中 ${resumableCount} 个可用 botmux resume <id> 恢复，${nonResumableCount} 个不可恢复）`;
+  const parts: string[] = [];
+  if (resumableCount > 0) parts.push(`${resumableCount} 个可用 botmux resume <id> 恢复`);
+  parts.push(`${unknownCount} 个待确认可恢复性`);
+  if (nonResumableCount > 0) parts.push(`${nonResumableCount} 个不可恢复`);
+  return `共 ${totalClosed} 个已关闭会话（其中 ${parts.join('，')}）`;
 }
 
 export function formatAllListFooter(
@@ -235,10 +260,14 @@ export function formatAllListFooter(
   dormantCount: number,
   closedCount: number,
   nonResumableClosedCount: number,
+  unknownClosedCount = 0,
 ): string {
   const dormantNote = dormantCount > 0 ? `，含 ${dormantCount} 个休眠` : '';
-  const closedNote = nonResumableClosedCount > 0
-    ? `${closedCount} 个已关闭，其中 ${nonResumableClosedCount} 个不可恢复`
+  const closedSub: string[] = [];
+  if (nonResumableClosedCount > 0) closedSub.push(`${nonResumableClosedCount} 个不可恢复`);
+  if (unknownClosedCount > 0) closedSub.push(`${unknownClosedCount} 个待确认`);
+  const closedNote = closedSub.length > 0
+    ? `${closedCount} 个已关闭，其中 ${closedSub.join('，')}`
     : `${closedCount} 个已关闭`;
   return `共 ${total} 个会话（${activeCount} 个活跃${dormantNote}，${closedNote}）`;
 }
@@ -247,8 +276,11 @@ export function formatClosedSelectedFooter(
   sessionId: string,
   eligibility: ClosedSessionResumeEligibility,
 ): string {
-  if (eligibility.resumable) {
+  if (eligibility.resumable === true) {
     return `已关闭会话（运行 botmux resume ${sessionId.substring(0, 8)} 恢复）`;
+  }
+  if (eligibility.resumable === null) {
+    return `已关闭会话（沙盒/权限受限无法确认定时话题绑定，可尝试 botmux resume ${sessionId.substring(0, 8)} 或在宿主终端确认）`;
   }
   return `已关闭会话（不可恢复：${closedSessionNonResumableSummary(eligibility.error)}）`;
 }
@@ -257,10 +289,16 @@ export function formatClosedEnterFlash(
   sessionId: string,
   eligibility: ClosedSessionResumeEligibility,
 ): { style: 'dim' | 'warn'; text: string } {
-  if (eligibility.resumable) {
+  if (eligibility.resumable === true) {
     return {
       style: 'dim',
       text: `该会话已关闭，请运行 botmux resume ${sessionId.substring(0, 8)} 恢复`,
+    };
+  }
+  if (eligibility.resumable === null) {
+    return {
+      style: 'dim',
+      text: `该会话已关闭，当前环境无法确认定时话题绑定；可尝试 botmux resume ${sessionId.substring(0, 8)} 或在宿主终端确认`,
     };
   }
   return {
@@ -269,13 +307,17 @@ export function formatClosedEnterFlash(
   };
 }
 
+function isHeadlessViewSession(s: Pick<SessionViewLike, 'headless' | 'chatId'>): boolean {
+  return !!s.headless || isHeadlessChatId(s.chatId);
+}
+
 /**
  * Format accurate guidance when `botmux resume <prefix>` matches one or more
  * still-active sessions instead of a closed session.
  *
  * Adopted external sessions never get cold-woken by Botmux (their external CLI
- * process owns the lifecycle), so they must receive distinct guidance rather
- * than promising automatic wake-on-next-message.
+ * process owns the lifecycle), and headless sessions have no Feishu topic, so
+ * each receives accurate mode-specific guidance.
  */
 export function formatActiveResumeMatchGuidance(
   target: string,
@@ -298,6 +340,24 @@ export function formatActiveResumeMatchGuidance(
       return [
         `ℹ️  会话 ${id12} (${title}) 是接管的外部会话（adopt，status=active, ${statusLabel}），无需运行 botmux resume。`,
         '   该会话桥接的是外部 CLI 进程，不支持 Botmux 自动冷唤醒；外部进程仍在运行时可直接在原飞书话题发消息，若已退出请在原客户端恢复或重新创建/接管。',
+      ];
+    }
+    if (isHeadlessViewSession(s)) {
+      if (isDormantActiveSession(s, opts)) {
+        return [
+          `ℹ️  headless 会话 ${id12} (${title}) 当前处于休眠/挂起状态（status=active, ${statusLabel}），无需运行 botmux resume。`,
+          '   headless 会话没有飞书话题；请通过对应的 headless / API / 自动化入口（或 Dashboard）继续驱动该会话，或用 `botmux list` 查看状态。',
+        ];
+      }
+      if (statusLabel === 'unknown') {
+        return [
+          `ℹ️  headless 会话 ${id12} (${title}) 当前仍处于活跃路由（status=active, unknown），无需运行 botmux resume。`,
+          '   当前沙盒无法观测宿主进程存活；headless 会话没有飞书话题，请通过对应的 headless / API 入口继续交互（或在宿主终端执行 `botmux list` 确认状态）。',
+        ];
+      }
+      return [
+        `ℹ️  headless 会话 ${id12} (${title}) 当前仍处于活跃状态（status=active, ${statusLabel}），无需运行 botmux resume。`,
+        '   headless 会话没有飞书话题；请通过对应的 headless / API / 自动化入口（或 Dashboard）继续交互，用 `botmux list --closed` 查看已关闭会话。',
       ];
     }
     if (isDormantActiveSession(s, opts)) {
@@ -330,12 +390,19 @@ export function formatActiveResumeMatchGuidance(
   for (const s of activeMatches) {
     const statusLabel = computeSessionDisplayStatus(s, opts);
     const adopt = isAnyAdoptSession(s);
+    const headless = isHeadlessViewSession(s);
     const dormant = isDormantActiveSession(s, opts);
     let hint: string;
     if (adopt && statusLabel === 'stopped') {
       hint = '外部接管会话已退出，无法自动唤醒，请在原客户端恢复或重新创建/接管';
     } else if (adopt) {
       hint = '外部接管会话（不支持自动冷唤醒，外部进程运行时可直接对话）';
+    } else if (headless && dormant) {
+      hint = 'headless 休眠会话（无飞书话题，请通过 headless/API 入口继续）';
+    } else if (headless && statusLabel === 'unknown') {
+      hint = 'headless 会话（无飞书话题，宿主进程不可观测，请通过 headless/API 入口或在宿主终端确认）';
+    } else if (headless) {
+      hint = 'headless 活跃会话（无飞书话题，请通过 headless/API 入口继续）';
     } else if (dormant) {
       hint = '休眠中，下条飞书消息自动唤醒';
     } else if (statusLabel === 'unknown') {
@@ -348,4 +415,110 @@ export function formatActiveResumeMatchGuidance(
     lines.push(`   ${s.sessionId.substring(0, 12)}  [${statusLabel}]  ${s.title || '(untitled)'}  — ${hint}`);
   }
   return lines;
+}
+
+export type FleetStatusMemberKind = 'dashboard' | 'topic-indexer' | 'wecom' | 'plugin' | 'daemon';
+
+/**
+ * Classify a projected fleet member row using persisted `entry` / `external` /
+ * `configHash` metadata before falling back to well-known process names.
+ * External plugin services are classified as `'plugin'` so they never pollute
+ * the `daemons` list in `botmux status --json`.
+ */
+export function classifyFleetStatusMemberKind(
+  row: Pick<FleetStatusRow, 'name' | 'appId' | 'entry' | 'external' | 'configHash'>,
+  dashboardProcessName: string,
+): FleetStatusMemberKind {
+  if (isWecomFleetMemberName(row.name)) return 'wecom';
+  if (row.external === true) return 'plugin';
+  if (row.entry === 'dashboard') return 'dashboard';
+  if (row.entry === 'topic-indexer') return 'topic-indexer';
+  if (row.entry === 'daemon') return 'daemon';
+  if (row.name === dashboardProcessName) return 'dashboard';
+  if (row.name === 'topic-index') return 'topic-indexer';
+  if ((typeof row.configHash === 'string' && row.configHash.length > 0) || !row.appId) return 'plugin';
+  return 'daemon';
+}
+
+export interface FleetStatusJsonMember {
+  name: string;
+  kind: FleetStatusMemberKind;
+  appId: string | null;
+  pid: number | null;
+  status: string;
+  alive: boolean;
+  restarts: number;
+  lastExitCode: number | null;
+  startedAt: string | null;
+  version: string | null;
+  ipcPort: number | null;
+  larkWs: string | null;
+}
+
+export function buildFleetStatusJsonPayload(input: {
+  status: FleetStatus;
+  dashboardProcessName: string;
+  cliVersion: string;
+  dashboardPort: number | null;
+  members: FleetStatusJsonMember[];
+  legacyPm2Alive: boolean;
+  inSandbox: boolean;
+}) {
+  const { status, dashboardProcessName, cliVersion, dashboardPort, members, legacyPm2Alive, inSandbox } = input;
+  const dashRow = status.rows.find(r => r.entry === 'dashboard' || r.name === dashboardProcessName);
+  const supervisorUnknown = status.supervisorVerification === 'unverifiable';
+  const anyRowAlive = status.rows.some(r => r.alive);
+  const fleetRunning: boolean | null = status.supervisorAlive || anyRowAlive
+    ? true
+    : supervisorUnknown
+      ? null
+      : false;
+  const dashComingUp: boolean | null = dashRow
+    ? (dashRow.status === 'launching'
+      ? true
+      : dashRow.status === 'online'
+        ? dashRow.alive
+        : false)
+    : status.supervisorAlive || supervisorUnknown
+      ? null
+      : false;
+  const dashStatus = dashRow
+    ? (dashRow.status === 'online' && !dashRow.alive ? 'dead?' : dashRow.status)
+    : status.supervisorAlive
+      ? 'pending'
+      : supervisorUnknown
+        ? 'unknown'
+        : 'stopped';
+  const dashRunning: boolean | null = dashRow
+    ? (dashRow.status === 'online' && dashRow.alive)
+    : (status.supervisorAlive || supervisorUnknown ? null : false);
+
+  return {
+    ok: true as const,
+    running: fleetRunning,
+    cliVersion,
+    supervisor: {
+      pid: status.supervisorPid > 0 ? status.supervisorPid : null,
+      alive: supervisorUnknown ? null : status.supervisorAlive,
+      verification: status.supervisorVerification,
+      startedAt: status.supervisorStartedAt || null,
+    },
+    dashboard: {
+      name: dashboardProcessName,
+      running: dashRunning,
+      comingUp: dashComingUp,
+      status: dashStatus,
+      pid: dashRow && dashRow.pid > 0 ? dashRow.pid : null,
+      alive: dashRow ? dashRow.alive : (status.supervisorAlive || supervisorUnknown ? null : false),
+      restarts: dashRow?.restarts ?? 0,
+      lastExitCode: dashRow?.lastExitCode ?? null,
+      startedAt: dashRow?.startedAt ?? null,
+      port: dashboardPort,
+    },
+    daemons: members.filter(m => m.kind === 'daemon' || m.kind === 'wecom'),
+    members,
+    ...(status.runtimeFiles ? { runtimeFiles: status.runtimeFiles } : {}),
+    ...(legacyPm2Alive ? { legacyPm2Alive: true } : {}),
+    ...(inSandbox ? { sandbox: true } : {}),
+  };
 }

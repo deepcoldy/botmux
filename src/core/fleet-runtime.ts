@@ -665,6 +665,9 @@ export interface FleetStatusRow {
   restarts: number;
   lastExitCode: number | null;
   startedAt: string | null;
+  entry?: FleetProcState['entry'];
+  external?: boolean;
+  configHash?: string;
 }
 
 export interface FleetStatus {
@@ -702,6 +705,9 @@ export function projectFleetStatus(
       restarts: p.restarts,
       lastExitCode: p.lastExitCode,
       startedAt: p.startedAt,
+      ...(p.entry !== undefined ? { entry: p.entry } : {}),
+      ...(p.external !== undefined ? { external: p.external } : {}),
+      ...(p.configHash !== undefined ? { configHash: p.configHash } : {}),
     })),
   };
 }

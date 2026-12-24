@@ -1,12 +1,16 @@
 import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { spawn } from 'node:child_process';
 import { createServer, type Server } from 'node:http';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it } from 'vitest';
 import {
+  buildFleetStatusJsonPayload,
+  classifyFleetStatusMemberKind,
   computeSessionDisplayStatus,
   formatActiveResumeMatchGuidance,
+  formatAllListFooter,
   formatClosedEnterFlash,
   formatClosedListFooter,
   formatClosedSelectedFooter,
@@ -17,6 +21,7 @@ import {
   observeProcessLiveness,
   readDashboardPortFile,
 } from '../src/cli/session-list-view.js';
+import { observeDeferredTopicBinding, writeDeferredTopicBinding } from '../src/core/deferred-topic-binding.js';
 import { evaluateClosedSessionResumeEligibility } from '../src/core/session-resume-eligibility.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
@@ -106,10 +111,19 @@ describe('session-list-view & resume-eligibility pure helpers', () => {
       adoptedFrom: { originalCliPid: 4242 },
     }, { isAlive: () => true })).toBe('adopt');
 
-    // PID-hidden sandbox: unobservable host PIDs stay `unknown`, never `stopped` or `dormant`
-    const sandboxOpts = { hostProcessesHidden: true, selfPid: 100, isAlive: () => false };
+    // PID-hidden sandbox: EVERY recorded host PID stays `unknown`, including a
+    // numeric collision with the CLI's own namespace PID (e.g. PID 2).
+    const sandboxOpts = { hostProcessesHidden: true, isAlive: () => true };
     expect(observeProcessLiveness(9999, sandboxOpts)).toBe('unknown');
-    expect(observeProcessLiveness(100, sandboxOpts)).toBe('alive');
+    expect(observeProcessLiveness(process.pid, sandboxOpts)).toBe('unknown');
+    expect(observeProcessLiveness(2, sandboxOpts)).toBe('unknown');
+    expect(computeSessionDisplayStatus({
+      sessionId: 's-pid-collide',
+      status: 'active',
+      createdAt: '2026-12-20T00:00:00.000Z',
+      pid: process.pid,
+      cliId: 'claude-code',
+    }, sandboxOpts)).toBe('unknown');
 
     const activeWithPid = {
       sessionId: 's3',
@@ -239,11 +253,170 @@ describe('session-list-view & resume-eligibility pure helpers', () => {
       deferredScheduleRun: { scheduleId: 'sched-1' },
     }, hasBinding)).toEqual({ resumable: true });
 
+    // Unobservable deferred binding stays tri-state `null` instead of claiming permanent non-resumable
+    const unknownBinding = evaluateClosedSessionResumeEligibility({
+      sessionId: 'df-unk',
+      status: 'closed',
+      deferredScheduleRun: { scheduleId: 'sched-1' },
+    }, { hasDeferredTopicBinding: () => 'unknown' });
+    expect(unknownBinding).toEqual({ resumable: null, reason: 'deferred_binding_unobservable' });
+    expect(formatClosedSessionTargetLabel({ backendType: 'tmux' }, unknownBinding)).toBe('tmux (closed, 待确认)');
+    expect(formatClosedSelectedFooter('df-unk11111', unknownBinding)).toContain('无法确认');
+    expect(formatClosedSelectedFooter('df-unk11111', unknownBinding)).not.toContain('不可恢复');
+    expect(formatClosedEnterFlash('df-unk11111', unknownBinding).style).toBe('dim');
+    expect(formatClosedListFooter(1, 0, 1)).toContain('待确认');
+    expect(formatClosedListFooter(1, 0, 1)).not.toContain('均不可恢复');
+    expect(formatAllListFooter(2, 1, 0, 1, 0, 1)).toContain('1 个待确认');
+
     // Footer never recommends `botmux resume` when 0 closed sessions are resumable
     expect(formatClosedListFooter(2, 0)).toContain('均不可恢复');
     expect(formatClosedListFooter(2, 0)).not.toContain('botmux resume');
     expect(formatClosedListFooter(3, 1)).toContain('其中 1 个可用 botmux resume <id> 恢复，2 个不可恢复');
     expect(formatClosedListFooter(2, 2)).toContain('可用 botmux resume <id> 恢复');
+  });
+
+  it('gives headless-specific guidance without referring to nonexistent Feishu topics', () => {
+    const headlessRow = {
+      sessionId: 'hl111111-0000-0000-0000-000000000001',
+      chatId: 'headless_automation',
+      headless: true,
+      title: 'headless-job',
+      status: 'active' as const,
+      createdAt: '2026-12-20T00:00:00.000Z',
+      pid: 4242,
+      cliId: 'claude-code',
+    };
+    const single = formatActiveResumeMatchGuidance('hl111111', [headlessRow], { isAlive: () => true }).join('\n');
+    expect(single).toContain('headless');
+    expect(single).toContain('没有飞书话题');
+    expect(single).not.toContain('原飞书话题发消息');
+
+    const dormantSingle = formatActiveResumeMatchGuidance(
+      'hl111111',
+      [{ ...headlessRow, pid: undefined, suspendedColdResume: true }],
+      { isAlive: () => false },
+    ).join('\n');
+    expect(dormantSingle).toContain('headless');
+    expect(dormantSingle).not.toContain('原飞书话题发消息');
+
+    const multi = formatActiveResumeMatchGuidance('hl111111', [
+      headlessRow,
+      { ...headlessRow, sessionId: 'hl111111-0000-0000-0000-000000000002', title: 'headless-job-2' },
+    ], { isAlive: () => true }).join('\n');
+    expect(multi).toContain('无飞书话题');
+    expect(multi).not.toContain('在原话题继续对话');
+  });
+
+  it('keeps tri-state status --json for pending dashboard and unverifiable supervisor, and excludes external plugins from daemons', () => {
+    expect(classifyFleetStatusMemberKind({
+      name: 'botmux-plugin-demo',
+      appId: '',
+      external: true,
+    }, 'botmux-dashboard')).toBe('plugin');
+    expect(classifyFleetStatusMemberKind({
+      name: 'botmux-plugin-hash',
+      appId: '',
+      configHash: 'sha256:abc',
+    }, 'botmux-dashboard')).toBe('plugin');
+    expect(classifyFleetStatusMemberKind({
+      name: 'wecom-abcdef012345',
+      appId: '',
+      external: true,
+      configHash: 'sha256:wc',
+    }, 'botmux-dashboard')).toBe('wecom');
+    expect(classifyFleetStatusMemberKind({
+      name: 'botmux-main',
+      appId: APP_ID,
+      entry: 'daemon',
+    }, 'botmux-dashboard')).toBe('daemon');
+
+    // Supervisor exact alive, dashboard row not yet written -> dashboard pending / running null / comingUp null
+    const pendingDash = buildFleetStatusJsonPayload({
+      status: {
+        supervisorPid: 12345,
+        supervisorAlive: true,
+        supervisorVerification: 'exact',
+        supervisorStartedAt: '2026-12-20T00:00:00.000Z',
+        rows: [],
+      },
+      dashboardProcessName: 'botmux-dashboard',
+      cliVersion: '3.99.0',
+      dashboardPort: null,
+      members: [],
+      legacyPm2Alive: false,
+      inSandbox: false,
+    });
+    expect(pendingDash.running).toBe(true);
+    expect(pendingDash.supervisor.alive).toBe(true);
+    expect(pendingDash.dashboard.status).toBe('pending');
+    expect(pendingDash.dashboard.running).toBeNull();
+    expect(pendingDash.dashboard.comingUp).toBeNull();
+    expect(pendingDash.dashboard.alive).toBeNull();
+
+    // Supervisor unverifiable and no alive rows -> top-level running null, supervisor.alive null, dashboard unknown/null
+    const unverifiable = buildFleetStatusJsonPayload({
+      status: {
+        supervisorPid: 12345,
+        supervisorAlive: false,
+        supervisorVerification: 'unverifiable',
+        supervisorStartedAt: '2026-12-20T00:00:00.000Z',
+        rows: [],
+      },
+      dashboardProcessName: 'botmux-dashboard',
+      cliVersion: '3.99.0',
+      dashboardPort: null,
+      members: [],
+      legacyPm2Alive: false,
+      inSandbox: false,
+    });
+    expect(unverifiable.running).toBeNull();
+    expect(unverifiable.supervisor.alive).toBeNull();
+    expect(unverifiable.supervisor.verification).toBe('unverifiable');
+    expect(unverifiable.dashboard.status).toBe('unknown');
+    expect(unverifiable.dashboard.running).toBeNull();
+    expect(unverifiable.dashboard.comingUp).toBeNull();
+  });
+
+  it('distinguishes missing vs unobservable deferred bindings under sandbox masking or EACCES', () => {
+    const { dataDir } = createHermeticHome();
+    const sid = 'df-obs-1';
+    expect(observeDeferredTopicBinding(dataDir, sid)).toEqual({ status: 'missing' });
+    expect(observeDeferredTopicBinding(dataDir, sid, { hostFilesystemHidden: true }).status).toBe('unobservable');
+
+    writeDeferredTopicBinding(dataDir, {
+      sessionId: sid,
+      turnId: 'turn-1',
+      chatId: 'oc_1',
+      larkAppId: APP_ID,
+      routingAnchor: 'anchor-1',
+      rootMessageId: 'om_root_1',
+      createdAt: '2026-12-20T00:00:00.000Z',
+    });
+    expect(observeDeferredTopicBinding(dataDir, sid).status).toBe('present');
+    // Even in sandbox mode, if the file IS readable it reports present
+    expect(observeDeferredTopicBinding(dataDir, sid, { hostFilesystemHidden: true }).status).toBe('present');
+
+    // Unreadable deferred-topics directory (EACCES) reports unobservable rather than missing
+    if (process.getuid?.() !== 0) {
+      const bindingDir = join(dataDir, 'deferred-topics');
+      chmodSync(bindingDir, 0o000);
+      try {
+        expect(observeDeferredTopicBinding(dataDir, sid).status).toBe('unobservable');
+      } finally {
+        chmodSync(bindingDir, 0o700);
+      }
+
+      // Unreadable parent directory for workingDir (EACCES) must not be flagged as missing-dir
+      const sealedParent = join(dataDir, 'sealed-ws-parent');
+      const childDir = join(sealedParent, 'repo');
+      mkdirSync(childDir, { recursive: true });
+      chmodSync(sealedParent, 0o000);
+      try {
+        expect(isSessionWorkingDirMissing({ workingDir: childDir, backendType: 'tmux' })).toBe(false);
+      } finally {
+        chmodSync(sealedParent, 0o700);
+      }
+    }
   });
 
   it('gives distinct non-wake guidance for stopped adopt sessions and per-row guidance on multi-prefix matches', () => {
@@ -676,6 +849,190 @@ describe('botmux resume — helpful guidance for active/suspended/adopted sessio
     expect(res.stdout).toContain('ffff6666');
     expect(res.stdout).toContain('已恢复 closed-topic');
   }, 30_000);
+
+  it('enforces assistant owner isolation in botmux resume (active leakage, closed IPC, and fail-closed unknown self)', async () => {
+    const { home, configDir, dataDir, env } = createHermeticHome();
+    const ownerASelfId = 'aaaa1111-0000-0000-0000-000000000001';
+    const ownerAClosedId = 'aaaa2222-0000-0000-0000-000000000002';
+    const ownerBActiveId = 'bbbb1111-0000-0000-0000-000000000001';
+    const ownerBClosedId = 'bbbb2222-0000-0000-0000-000000000002';
+
+    seedPersistedSessionRows(dataDir, APP_ID, {
+      [ownerASelfId]: {
+        sessionId: ownerASelfId,
+        larkAppId: APP_ID,
+        chatId: 'oc_a',
+        rootMessageId: 'om_a1',
+        title: 'owner-A-self',
+        status: 'active',
+        assistantOwnerOpenId: 'ou_owner_A',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        workingDir: home,
+        cliId: 'claude-code',
+        backendType: 'tmux',
+        pid: process.pid,
+      },
+      [ownerAClosedId]: {
+        sessionId: ownerAClosedId,
+        larkAppId: APP_ID,
+        chatId: 'oc_a',
+        rootMessageId: 'om_a2',
+        title: 'owner-A-closed',
+        status: 'closed',
+        assistantOwnerOpenId: 'ou_owner_A',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        closedAt: '2026-12-20T02:00:00.000Z',
+        workingDir: home,
+        cliId: 'claude-code',
+        backendType: 'tmux',
+      },
+      [ownerBActiveId]: {
+        sessionId: ownerBActiveId,
+        larkAppId: APP_ID,
+        chatId: 'oc_b',
+        rootMessageId: 'om_b1',
+        title: 'SECRET-owner-B-active-title',
+        status: 'active',
+        assistantOwnerOpenId: 'ou_owner_B',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        workingDir: home,
+        cliId: 'claude-code',
+        backendType: 'tmux',
+        pid: process.pid,
+      },
+      [ownerBClosedId]: {
+        sessionId: ownerBClosedId,
+        larkAppId: APP_ID,
+        chatId: 'oc_b',
+        rootMessageId: 'om_b2',
+        title: 'SECRET-owner-B-closed-title',
+        status: 'closed',
+        assistantOwnerOpenId: 'ou_owner_B',
+        createdAt: '2026-12-20T01:00:00.000Z',
+        closedAt: '2026-12-20T02:00:00.000Z',
+        workingDir: home,
+        cliId: 'claude-code',
+        backendType: 'tmux',
+      },
+    });
+
+    const resumedIds: string[] = [];
+    const server = createServer((req, res) => {
+      const m = req.url?.match(/^\/api\/sessions\/([^/]+)\/resume$/);
+      if (req.method === 'POST' && m) {
+        resumedIds.push(decodeURIComponent(m[1]!));
+        res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({
+          ok: true,
+          workingDir: home,
+          resumeMessage: '✅ 已恢复',
+        }));
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    servers.push(server);
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+
+    const secretPath = join(configDir, '.dashboard-secret');
+    writeFileSync(secretPath, 'pr4-owner-secret');
+    chmodSync(secretPath, 0o600);
+    const registry = join(dataDir, 'dashboard-daemons');
+    mkdirSync(registry, { recursive: true });
+    writeFileSync(join(registry, `${APP_ID}.json`), JSON.stringify({
+      larkAppId: APP_ID,
+      ipcPort: (server.address() as { port: number }).port,
+      pid: process.pid,
+      lastHeartbeat: Date.now(),
+    }));
+
+    const ownerAEnv = { ...env, BOTMUX_SESSION_ID: ownerASelfId };
+
+    // 1. Owner A cannot probe Owner B's active session (no ID/title/status leak)
+    const crossActive = await runCli(ownerAEnv, ['resume', 'bbbb1111']);
+    expect(crossActive.status).toBe(1);
+    expect(crossActive.stderr).not.toContain('SECRET-owner-B-active-title');
+    expect(crossActive.stderr).not.toContain('bbbb1111-000');
+
+    // 2. Owner A cannot resume Owner B's closed session (no IPC triggered)
+    const crossClosed = await runCli(ownerAEnv, ['resume', 'bbbb2222']);
+    expect(crossClosed.status).toBe(1);
+    expect(crossClosed.stderr).not.toContain('SECRET-owner-B-closed-title');
+    expect(resumedIds).toEqual([]);
+
+    // 3. Unknown self session fails closed against owner-scoped targets
+    const unknownSelfEnv = { ...env, BOTMUX_SESSION_ID: 'unknown-self-session-id' };
+    const failClosedActive = await runCli(unknownSelfEnv, ['resume', 'bbbb1111']);
+    expect(failClosedActive.status).toBe(1);
+    expect(failClosedActive.stderr).not.toContain('SECRET-owner-B-active-title');
+    const failClosedClosed = await runCli(unknownSelfEnv, ['resume', 'bbbb2222']);
+    expect(failClosedClosed.status).toBe(1);
+    expect(resumedIds).toEqual([]);
+
+    // 4. Owner A CAN still resume their own closed session
+    const ownClosed = await runCli(ownerAEnv, ['resume', 'aaaa2222']);
+    expect(ownClosed.status, ownClosed.stderr).toBe(0);
+    expect(resumedIds).toEqual([ownerAClosedId]);
+  }, 60_000);
+
+  it('gives headless-specific active guidance in CLI without mentioning Feishu topics', async () => {
+    const { home, dataDir, env } = createHermeticHome();
+    const headlessId = 'hh112233-0000-0000-0000-000000000001';
+    seedPersistedSessionRows(dataDir, APP_ID, {
+      [headlessId]: {
+        sessionId: headlessId,
+        larkAppId: APP_ID,
+        chatId: 'headless_automation',
+        rootMessageId: 'om_h1',
+        title: 'nightly-headless',
+        status: 'active',
+        headless: true,
+        createdAt: '2026-12-20T02:00:00.000Z',
+        workingDir: home,
+        cliId: 'claude-code',
+        backendType: 'tmux',
+        pid: process.pid,
+      },
+    });
+
+    const res = await runCli(env, ['resume', 'hh112233']);
+    expect(res.status).toBe(1);
+    expect(res.stderr).toContain('headless');
+    expect(res.stderr).toContain('没有飞书话题');
+    expect(res.stderr).not.toContain('原飞书话题发消息');
+  }, 30_000);
+
+  it('keeps sandboxed macOS-style list --json free of false missingDir and false deferred_unmaterialized', async () => {
+    const { dataDir, env } = createHermeticHome();
+    const closedDeferredId = 'df990001-0000-0000-0000-000000000001';
+    seedPersistedSessionRows(dataDir, APP_ID, {
+      [closedDeferredId]: {
+        sessionId: closedDeferredId,
+        larkAppId: APP_ID,
+        chatId: 'oc_pr4',
+        rootMessageId: 'om_df99',
+        title: 'sandbox-deferred',
+        status: 'closed',
+        deferredScheduleRun: { scheduleId: 'sched-99' },
+        createdAt: '2026-12-20T01:00:00.000Z',
+        closedAt: '2026-12-20T02:00:00.000Z',
+        workingDir: '/nonexistent-seatbelt-denied-dir-pr4',
+        cliId: 'claude-code',
+        backendType: 'tmux',
+      },
+    });
+
+    // Simulate macOS Seatbelt sandbox: BOTMUX_SEND_RELAY sets inSandbox=true while hostProcessesHidden remains false
+    const sandboxEnv = { ...env, BOTMUX_SEND_RELAY: 'http://127.0.0.1:1/relay' };
+    const jsonRes = await runCli(sandboxEnv, ['list', '--closed', '--json']);
+    expect(jsonRes.status, jsonRes.stderr).toBe(0);
+    const parsed = JSON.parse(jsonRes.stdout);
+    const row = parsed.sessions.find((s: any) => s.sessionId === closedDeferredId);
+    expect(row).toBeDefined();
+    expect(row.missingDir).toBeUndefined();
+    expect(row.resumable).toBeNull();
+    expect(row.nonResumableReason).toBeUndefined();
+    expect(row.resumabilityUnknownReason).toBe('deferred_binding_unobservable');
+  }, 30_000);
 });
 
 describe('botmux status --json', () => {
@@ -836,6 +1193,71 @@ describe('botmux status --json', () => {
     const parsed = JSON.parse(jsonRes.stdout);
     expect(parsed.ok).toBe(true);
     expect(parsed.legacyPm2Alive).toBe(true);
+  }, 30_000);
+
+  it('excludes external plugin services from daemons and reports pending dashboard while supervisor is alive without dashboard row', async () => {
+    const { configDir, env } = createHermeticHome();
+    // Spawn a real dummy supervisor process whose argv includes `__supervisor` so identity verification returns `exact`
+    const fakeSup = spawn(process.execPath, ['-e', 'setInterval(() => {}, 10000)', '__supervisor'], {
+      stdio: 'ignore',
+    });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      writeFileSync(join(configDir, 'fleet-state.json'), JSON.stringify({
+        supervisorPid: fakeSup.pid,
+        supervisorStartedAt: '2026-12-20T00:00:00.000Z',
+        procs: [
+          {
+            name: 'botmux-main',
+            appId: APP_ID,
+            pid: process.pid,
+            status: 'online',
+            restarts: 0,
+            lastExitCode: null,
+            startedAt: '2026-12-20T00:00:01.000Z',
+          },
+          {
+            name: 'botmux-plugin-demo',
+            appId: '',
+            pid: process.pid,
+            status: 'online',
+            restarts: 0,
+            lastExitCode: null,
+            startedAt: '2026-12-20T00:00:02.000Z',
+            external: true,
+            configHash: 'sha256:plugin-demo',
+          },
+        ],
+      }));
+
+      const res = await runCli(env, ['status', '--json']);
+      expect(res.status, res.stderr).toBe(0);
+      const parsed = JSON.parse(res.stdout);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.running).toBe(true);
+      expect(parsed.supervisor).toMatchObject({
+        pid: fakeSup.pid,
+        alive: true,
+        verification: 'exact',
+      });
+      // Dashboard row not written yet while supervisor is alive -> tri-state pending/null, NOT stopped
+      expect(parsed.dashboard).toMatchObject({
+        name: 'botmux-dashboard',
+        status: 'pending',
+        running: null,
+        comingUp: null,
+        alive: null,
+      });
+      // Plugin service is classified as `plugin` and excluded from `daemons`
+      expect(parsed.daemons.map((d: any) => d.name)).toEqual(['botmux-main']);
+      const pluginMember = parsed.members.find((m: any) => m.name === 'botmux-plugin-demo');
+      expect(pluginMember).toMatchObject({
+        name: 'botmux-plugin-demo',
+        kind: 'plugin',
+      });
+    } finally {
+      fakeSup.kill('SIGKILL');
+    }
   }, 30_000);
 });
 
