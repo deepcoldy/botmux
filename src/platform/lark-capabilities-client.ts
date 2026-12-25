@@ -89,6 +89,23 @@ function sameOriginHttpsUrl(platformUrl: string, raw: unknown): string | undefin
   }
 }
 
+function platformCredentialsUrl(
+  platformUrl: string,
+  raw: unknown,
+  sendAsUserSupported: boolean,
+): string | undefined {
+  const explicit = sameOriginHttpsUrl(platformUrl, raw);
+  if (explicit || raw !== undefined || !sendAsUserSupported) return explicit;
+  // Older platform deployments omit the generic credentials link on unscoped
+  // probes. Derive only the fixed same-origin HTTPS route, never an upstream URL.
+  try {
+    const origin = new URL(platformUrl).origin;
+    return sameOriginHttpsUrl(platformUrl, `${origin}/credentials?scope=im%3Amessage.send_as_user`);
+  } catch {
+    return undefined;
+  }
+}
+
 function statusReason(status: number, json: unknown): LarkCapabilitiesFailureReason {
   const code = safeErrorCode((json as { error?: unknown } | null)?.error);
   if (status === 404) return 'not_deployed';
@@ -161,9 +178,12 @@ export async function probeLarkCapabilities(
     return unavailable({ bound: true, endpointDeployed: true }, 'invalid_response', response.status);
   }
   const rec = raw as Record<string, unknown>;
+  const personScoped = request.unionId !== undefined;
   if (typeof rec.larkUserScopesStatus !== 'string'
       || typeof rec.sendAsUserSupported !== 'boolean'
-      || typeof rec.userAuthorizedSendAsUser !== 'boolean') {
+      || (personScoped
+        ? typeof rec.userAuthorizedSendAsUser !== 'boolean'
+        : rec.userAuthorizedSendAsUser !== undefined && typeof rec.userAuthorizedSendAsUser !== 'boolean')) {
     return unavailable({ bound: true, endpointDeployed: true }, 'invalid_response', response.status);
   }
   if (rec.larkUserScopesStatus !== 'known') {
@@ -173,18 +193,19 @@ export async function probeLarkCapabilities(
       ...(safeScopeError(rec.larkUserScopesError) ? { larkUserScopesError: safeScopeError(rec.larkUserScopesError) } : {}),
     };
   }
+  const credentialsUrl = platformCredentialsUrl(stored.platformUrl, rec.platformCredentialsUrl, rec.sendAsUserSupported);
   return {
     bound: true,
     endpointDeployed: true,
     sendAsUserSupported: rec.sendAsUserSupported,
     larkUserScopesStatus: 'known',
     ...(safeScopeError(rec.larkUserScopesError) ? { larkUserScopesError: safeScopeError(rec.larkUserScopesError) } : {}),
-    userAuthorizedSendAsUser: rec.userAuthorizedSendAsUser,
+    // An unscoped response can describe application capability only. Even if an
+    // upstream build includes a user bit, it is not evidence for any owner.
+    userAuthorizedSendAsUser: personScoped ? rec.userAuthorizedSendAsUser as boolean : false,
     readGroupAsUserSupported: rec.readGroupAsUserSupported === true,
     readP2pAsUserSupported: rec.readP2pAsUserSupported === true,
-    ...(sameOriginHttpsUrl(stored.platformUrl, rec.platformCredentialsUrl)
-      ? { platformCredentialsUrl: sameOriginHttpsUrl(stored.platformUrl, rec.platformCredentialsUrl) }
-      : {}),
+    ...(credentialsUrl ? { platformCredentialsUrl: credentialsUrl } : {}),
     status: response.status,
   };
 }

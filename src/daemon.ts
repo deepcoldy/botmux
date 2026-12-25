@@ -36,7 +36,7 @@ import { InternalTaskRuntimeStore } from './core/internal-task-runtime-store.js'
 import { admitInternalTaskMessage, resolveInternalTaskSource, validInternalTaskIngressConfig } from './services/internal-task-protocol.js';
 import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
-import { codexAppSteerFields, computeCodexAppSteerable } from './utils/codex-app-steerable.js';
+import { codexAppAdmissionPolicy, codexAppSteerFields, computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { isDutyTurn } from './utils/duty-turn.js';
 import { streamingCardSession } from './core/session-history-link.js';
 import { settleGroupJoinStatusForTerminal } from './core/group-join-status-card.js';
@@ -81,6 +81,7 @@ import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bo
 import { DecisionBoardService } from './core/decision-board/service.js';
 import { readPlatformBinding, readPlatformBindingByUrl } from './platform/binding.js';
 import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
+import { createOwnerSendPlatformGate } from './core/owner-send-platform-capability.js';
 import { resolveStewardChat } from './core/decision-board/steward-chat.js';
 import { chatSessionRefFromSession, peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
 import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-board/model.js';
@@ -303,6 +304,7 @@ import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegular
 import { renameBotOnOpenPlatform, changeBotAvatarOnOpenPlatform, readBotDescriptionsOnOpenPlatform, updateBotDescriptionsOnOpenPlatform } from './services/open-platform-rename.js';
 import { createSerializedBotRenamer, persistRenamedBotName } from './services/bot-name-sync.js';
 import { migrateSandboxConfigAtStartup } from './services/sandbox-migration.js';
+import { migrateLegacyPtyConfigAtStartup } from './services/pty-migration.js';
 import * as sessionStore from './services/session-store.js';
 import { resubmitPendingSessionTagsAfterRestore } from './services/session-tag.js';
 import { coordinationModeIsPrimary, initializeDurableCoordinationRuntime, type DurableCoordinationMode } from './services/durable-coordination-runtime.js';
@@ -714,7 +716,7 @@ import { SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './core/pending-response
 import { startTurnReceivedReaction, streamingCardDisabledFor } from './core/turn-reaction-receipt.js';
 import { t as tr, localeForBot } from './i18n/index.js';
 import { createCliAdapterSync } from './adapters/cli/registry.js';
-import { syncAntigravityBoardSyncHooks } from './adapters/hook-installer.js';
+import { syncStewardBoardSyncHooks } from './adapters/hook-installer.js';
 import { antigravityTransport } from './services/antigravity-transport.js';
 import { doubaoTransport } from './services/doubao-transport.js';
 import {
@@ -27316,8 +27318,12 @@ function buildReservedInitialInput(
     },
   );
   // R5-B1-1: COPY the frozen new-topic steer authorization onto the opening
-  // payload — never inferred here. Only an explicit upstream `true` carries over.
-  Object.assign(built, codexAppSteerFields({ codexAppSteerable: ds.pendingCodexAppSteerable, codexAppReceiveSteer: ds.pendingCodexAppReceiveSteer }));
+  // payload — never infer the sender or substitute from prompt text.
+  Object.assign(built, codexAppSteerFields({
+    codexAppSteerable: ds.pendingCodexAppSteerable,
+    codexAppReceiveSteer: ds.pendingCodexAppReceiveSteer,
+    codexAppSubstituteKey: ds.pendingCodexAppSubstituteKey,
+  }));
   if (typeof ds.pendingPromptEnqueuedAt === 'number'
     && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0) {
     built.enqueuedAt = ds.pendingPromptEnqueuedAt;
@@ -27341,6 +27347,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingSender = undefined;
   ds.pendingCodexAppSteerable = undefined;
   ds.pendingCodexAppReceiveSteer = undefined;
+  ds.pendingCodexAppSubstituteKey = undefined;
   ds.pendingLinkRefMode = undefined;
   ds.pendingFollowUps = undefined;
   ds.pendingFollowUpTurnId = undefined;
@@ -33744,6 +33751,31 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
     && !session.substituteControlCardSent;
 
+  const openingSteer = codexAppAdmissionPolicy({
+    // R7-B1: positive real-human gate — senderType must be 'user' AND not a
+    // known peer bot (cross-ref fallback, matching the thread twin's foreign-bot
+    // definition; an anomalous/missing sender_type from a known peer must not
+    // be authorized). controlRewrite reflects the ACTUAL v3-grill trigger, not
+    // a hardcoded false — a rewritten /workflow prompt stays serial.
+    humanSender: parsed.senderType === 'user'
+      && !isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
+    adopted: false,
+    isForeignBot: isBotSenderType
+      || isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
+    isBotSenderType,
+    explicitBotSteer: botSteerDirective.requested,
+    // Operator switch OFF (per-bot override > global default-on): ordinary
+    // foreign-bot messages may steer the brand-new Codex App opening turn,
+    // mirroring the thread-reply twin; all safety gates below still apply.
+    allowForeignBotSteer: !resolveBotToBotSerialInput(botCfg, readGlobalConfig()),
+    substituteTrigger: !!substituteTrigger,
+    codexAppSubstituteSteer: botCfg.codexAppSubstituteSteer,
+    controlRewrite: !!newTopicGrill,
+    messageListener: !!messageListener,
+    vcMeetingReceiver: false,
+    vcMeetingImTurnOrigin: !!ctx.vcMeetingImTurnOrigin,
+    crossChatFollowUp: !!ctx.crossChatThreadFollowUp,
+  }, senderOpenId, substituteTrigger);
   const ds: DaemonSession = {
     session,
     worker: null,
@@ -33777,37 +33809,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     pendingSubstituteTrigger: substituteTrigger,
     pendingSubstituteControlCard: shouldSendSubstituteControlCard,
     pendingSender: newTopicSender,
-    // Freeze steer authorization into the NEW-TOPIC opening metadata from
-    // inbound source facts (the same helper the follow-up twin uses). The two
-    // allowed lanes are a plain human turn and a foreign bot carrying the
-    // explicit, language-neutral `@steer` directive; ordinary bot traffic is serial.
-    // A brand-new session has no VC receiver yet; foreign-bot maps to the bot-sender
-    // fact here. buildReservedInitialInput COPIES this onto the opening payload;
-    // forkReservedInitialSession never infers it.
-    ...(computeCodexAppSteerable({
-      // R7-B1: positive real-human gate — senderType must be 'user' AND not a
-      // known peer bot (cross-ref fallback, matching the thread twin's foreign-bot
-      // definition; an anomalous/missing sender_type from a known peer must not
-      // be authorized). controlRewrite reflects the ACTUAL v3-grill trigger, not
-      // a hardcoded false — a rewritten /workflow prompt stays serial.
-      humanSender: parsed.senderType === 'user'
-        && !isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
-      adopted: false,
-      isForeignBot: isBotSenderType
-        || isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
-      isBotSenderType,
-      explicitBotSteer: botSteerDirective.requested,
-      // Operator switch OFF (per-bot override > global default-on): ordinary
-      // foreign-bot messages may steer the brand-new Codex App opening turn,
-      // mirroring the thread-reply twin; all safety gates below still apply.
-      allowForeignBotSteer: !resolveBotToBotSerialInput(botCfg, readGlobalConfig()),
-      substituteTrigger: !!substituteTrigger,
-      controlRewrite: !!newTopicGrill,
-      messageListener: !!messageListener,
-      vcMeetingReceiver: false,
-      vcMeetingImTurnOrigin: !!ctx.vcMeetingImTurnOrigin,
-      crossChatFollowUp: !!ctx.crossChatThreadFollowUp,
-    }) ? { pendingCodexAppSteerable: true as const } : {}),
+    pendingCodexAppSteerable: openingSteer.codexAppSteerable,
+    pendingCodexAppSubstituteKey: openingSteer.codexAppSubstituteKey,
     ownerOpenId: ownerOpenIdForSession,
     currentTurnTitle: initialTurnTitle,
     workingDir: pinnedWorkingDir,
@@ -37295,12 +37298,13 @@ async function handleThreadReplyAdmittedInner(
     explicitBotSteer: botSteerRequested,
     allowForeignBotSteer: !botToBotSerialInputEnabled,
     substituteTrigger: !!substituteTrigger,
+    codexAppSubstituteSteer: getBot(larkAppId).config.codexAppSubstituteSteer,
     controlRewrite: !!threadGrill || !!ctx.completionProposalContinuation,
     messageListener: !!ctx.messageListener,
     vcMeetingReceiver: ds?.session.vcMeetingReceiver !== undefined,
     vcMeetingImTurnOrigin: !!ctx.vcMeetingImTurnOrigin,
     crossChatFollowUp: !!ctx.crossChatThreadFollowUp,
-  });
+  }, substituteTrigger);
 
   // A TRAE install-change reclaim in flight means the live worker is the CLI
   // being retired. Any input arriving now belongs to the replacement runtime:
@@ -37481,6 +37485,7 @@ async function handleThreadReplyAdmittedInner(
         // steer authorization so the repo-selected opening isn't forced-serial.
         ds.pendingCodexAppSteerable = steerPolicy.codexAppSteerable;
         ds.pendingCodexAppReceiveSteer = steerPolicy.codexAppReceiveSteer;
+        ds.pendingCodexAppSubstituteKey = steerPolicy.codexAppSubstituteKey;
         const existingSetup = ds.session.pendingRepoSetup;
         stagePendingRepoSetup(ds, {
           mode: existingSetup?.mode ?? 'picker',
@@ -37825,6 +37830,7 @@ async function handleThreadReplyAdmittedInner(
       // helper is also used by bot-added / scheduler / system bootstrap).
       pendingCodexAppSteerable: steerPolicy.codexAppSteerable,
       pendingCodexAppReceiveSteer: steerPolicy.codexAppReceiveSteer,
+      pendingCodexAppSubstituteKey: steerPolicy.codexAppSubstituteKey,
       ownerOpenId,
       currentTurnTitle: autoCreateTitle,
       workingDir: pinnedWorkingDir,
@@ -41214,6 +41220,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // host fleet config — its identity is a synthesized in-memory apiOnly bot.
   if (!isCoreOnlyProcess()) {
     await migrateSandboxConfigAtStartup();
+    await migrateLegacyPtyConfigAtStartup();
   }
 
   // Load the assigned bot (one daemon per bot)
@@ -41403,8 +41410,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             case 'bots': {
               const latest = reloadExactDaemonBotConfig(idx, cfg.larkAppId, loadBotConfigAtIndex);
               const changed = hotReloadBotConfigSnapshot(cfg.larkAppId, latest);
-              if (changed.changedKeys.includes('steward') || changed.changedKeys.includes('cliId')) {
-                syncAntigravityBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
+              if (changed.changedKeys.includes('steward') || changed.changedKeys.includes('cliId') || changed.changedKeys.includes('cliConfigDir')) {
+                syncStewardBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
               }
               if (changed.changedKeys.includes('allowedUsers') || changed.changedKeys.includes('blockedUsers')) {
                 const live = getBot(cfg.larkAppId);
@@ -46648,27 +46655,27 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return body.session && typeof body.session === 'object' ? body.session as Record<string, unknown> : undefined;
     },
   };
-  let ownerSendPlatformSupported = false;
-  let ownerSendPlatformCheckedAt = 0;
-  let ownerSendPlatformProbe: Promise<boolean> | undefined;
-  const refreshOwnerSendPlatform = (): Promise<boolean> => {
-    if (Date.now() - ownerSendPlatformCheckedAt < 60_000) return Promise.resolve(ownerSendPlatformSupported);
-    if (ownerSendPlatformProbe) return ownerSendPlatformProbe;
-    ownerSendPlatformProbe = (async () => {
+  const ownerSendPlatformGate = createOwnerSendPlatformGate({
+    readOwner: () => {
+      try {
+        const openId = getOwnerOpenId(cfg.larkAppId);
+        return openId ? { openId } : undefined;
+      } catch {
+        return undefined;
+      }
+    },
+    resolveUnionId: openId => resolveUnionIdFromOpenId(cfg.larkAppId, openId),
+    probe: async unionId => {
       try {
         const bot = getBot(cfg.larkAppId).config;
         const platformUrl = bot.larkTransport?.mode === 'hosted' ? bot.larkTransport.platformUrl : undefined;
         const binding = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
-        const probe = binding ? await probeLarkCapabilities({}, { binding, timeoutMs: 5_000 }) : undefined;
-        ownerSendPlatformSupported = probe?.sendAsUserSupported === true;
+        return binding ? await probeLarkCapabilities({ unionId }, { binding, timeoutMs: 5_000 }) : undefined;
       } catch {
-        ownerSendPlatformSupported = false;
+        return undefined;
       }
-      ownerSendPlatformCheckedAt = Date.now();
-      return ownerSendPlatformSupported;
-    })();
-    return ownerSendPlatformProbe.finally(() => { ownerSendPlatformProbe = undefined; });
-  };
+    },
+  });
   const decisionBoard = new DecisionBoardService({
     dataDir: config.session.dataDir,
     larkAppId: () => cfg.larkAppId,
@@ -46686,8 +46693,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       }
     },
     ownerSendPlatform: {
-      cached: () => ownerSendPlatformSupported,
-      refresh: refreshOwnerSendPlatform,
+      cached: ownerSendPlatformGate.cached,
+      refresh: ownerSendPlatformGate.refresh,
     },
     ownerName: async () => {
       const owner = getOwnerOpenId(cfg.larkAppId);

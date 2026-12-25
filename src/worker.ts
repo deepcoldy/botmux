@@ -1154,6 +1154,7 @@ import { hasAcceptedFrozenWriteEvidence, trackAcceptedPtyWrites } from './utils/
 import {
   BusyReadyDeferralTracker,
   BusyReadyLogThrottle,
+  IdleProbeSkipLogThrottle,
   shouldRearmBusyProbeAfterSettleAbort,
   type PromptReadySkipReason,
 } from './utils/busy-ready-deferral.js';
@@ -1267,8 +1268,10 @@ import * as sessionStore from './services/session-store.js';
 import { attentionSendSupported } from './core/attention-send-capability.js';
 import * as pty from './utils/pty.js';
 import {
+  anyStewardBoardSyncHookEnabled,
   hasInstalledSessionReadyHook,
   installHook,
+  syncCodexBoardSyncHooksAtPath,
   type HookInstallConfig,
 } from './adapters/hook-installer.js';
 import { hookCommandFor, nativeSubagentRuntimeHookCommand } from './adapters/hook-command.js';
@@ -5018,7 +5021,7 @@ function provisionIsolatedBotHome(
             configPath: isolatedSettingsPath,
             inheritClaudeEnvFrom: join(claudeProfileDir ?? join(homedir(), '.claude'), 'settings.json'),
             ...(claudeCredFromSource ? { inheritClaudeEnvExclude: CLAUDE_AUTH_OVERRIDE_ENV_KEYS } : {}),
-          }, hookCommandFor(cliId));
+          }, hookCommandFor(cliId), () => loadBotConfigs());
         } catch (e) {
           log(`[read-isolation] WARN per-bot settings/hook install failed: ${(e as Error).message}`);
         }
@@ -5097,6 +5100,17 @@ function provisionIsolatedBotHome(
           ...hookInstall,
           configPath: join(botHome, 'codex', 'hooks.json'),
         }, hookCommandFor(cliId));
+      }
+      if (isCodexFamilyCliId(cliId)) {
+        try {
+          syncCodexBoardSyncHooksAtPath(
+            join(botHome, 'codex', 'hooks.json'),
+            anyStewardBoardSyncHookEnabled(() => loadBotConfigs()),
+            'codex',
+          );
+        } catch (e) {
+          log(`[read-isolation] WARN per-bot codex board-sync hook install failed: ${(e as Error).message}`);
+        }
       }
     }
   } catch (e) {
@@ -5292,6 +5306,8 @@ let cursorIdleProbeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
 const busyReadyDeferral = new BusyReadyDeferralTracker();
 /** One WARN per skip reason+turn; distinct reasons are spaced 30s apart. */
 const busyReadyLogThrottle = new BusyReadyLogThrottle();
+/** State-change + 60s throttle for repetitive `idle probe skipped` INFO logs. */
+const idleProbeSkipLogThrottle = new IdleProbeSkipLogThrottle();
 /**
  * Narrow bypass used only by the `turn_terminal` recovery: the terminal has
  * already proven the exact attempt is over, so only the argv-turn-start
@@ -44962,7 +44978,7 @@ function pendingCodexUpgradeSteer(): string | undefined {
       || codexAppControlFatal || codexAppControlStopping || codexAppCompletionAwaitingFinal
       || !codexAppTurnLiveness.hasActiveTurn() || cap.socket !== codexAppControlActiveSocket || cap.socket.destroyed
       || !next.turnId?.startsWith('om_') || next.turnId === cap.turnId || !next.codexAppDispatchId
-      || !next.codexAppSteerable || next.queueAfterActiveTurn || next.dispatchAttempt !== undefined
+      || (!next.codexAppSteerable && !next.codexAppSubstituteKey) || next.queueAfterActiveTurn || next.dispatchAttempt !== undefined
       || next.scheduledRun || next.durablePrimaryInbox || next.vcMeetingImTurnOrigin || activeTurnBlocks(next)) return;
   const connection = codexAppControlConnections.get(cap.socket);
   if (!connection?.authenticated || connection.challenge !== cap.challenge) return;
@@ -44979,6 +44995,10 @@ function pendingCodexUpgradeSteer(): string | undefined {
       || !codexAppRootCanReceiveSteer(entry) || entry.requesterIsBot !== false
       || typeof entry.requesterOpenId !== 'string' || !entry.requesterOpenId.startsWith('ou_')
       || entry.requesterOpenId !== caller.requestUserOpenId) return;
+  // The recovered root keeps its scoped substitute key on the durable entry
+  // even though the reservation projects it to the generic steerable bit. The
+  // upgrade token must only release a follow-up from the same sender+target.
+  if (entry.codexAppSubstituteKey !== next.codexAppSubstituteKey) return;
   return cap.token;
 }
 
@@ -49070,6 +49090,7 @@ function sendToPty(
     codexAppDispatchId?: string;
     codexAppSteerable?: true;
     codexAppReceiveSteer?: true;
+    codexAppSubstituteKey?: string;
     activeTurnSteer?: true;
     steerSenderOpenId?: string;
     queuedActivationToken?: string;
@@ -50512,6 +50533,7 @@ function checkStaleProgramStatus(): void {
     if (isTraexNative) retryTraexStale({ bounded: !traexOwnedPostCloseAnchor });
     return;
   }
+  idleProbeSkipLogThrottle.reset();
   // The release marks idle on the detector; retire the TRAE OSC-only marker so
   // the worker does not keep suppressing idle behind a now-released hold.
   if (isTraexNative) traexNativeContinuation.notePromptReady();
@@ -50590,6 +50612,7 @@ function checkRunnerIdleRecovery(turnId?: string): void {
     return;
   }
   if (!detector.releaseStaleProgramStatus()) return;
+  idleProbeSkipLogThrottle.reset();
   log(`[program-status] ${cliId} runner final${turnId ? ` turn=${turnId.slice(0, 12)}` : ''} settled but no idle report arrived within ${RUNNER_PROGRAM_STATUS_RECOVERY_MS}ms and the prompt is rendered — bounded recovery released the held working`);
 }
 
@@ -50634,6 +50657,21 @@ function deferBusyReady(reason: 'busy-marker' | 'db-busy', source: string): void
 function warnPromptReadySkipped(reason: PromptReadySkipReason, detail?: string): void {
   if (!busyReadyLogThrottle.shouldLog(reason, currentBotmuxTurnId)) return;
   log(`WARN prompt-ready suppressed (reason=${reason}${detail ? `; ${detail}` : ''})`);
+}
+
+/** Log repetitive `idle probe skipped` messages on state/source/turn/generation
+ *  change or at most once every 60s while the same hold persists. First emission
+ *  stays verbatim; subsequent periodic emissions carry the suppressed repeat
+ *  count. Confirmed hold releases call reset() so the next episode logs fresh. */
+function logIdleProbeSkipped(source: string, reasonKey: string, message: string): void {
+  const episodeId = typeof idleDetector?.programStatusBusyEpisodeId === 'function'
+    ? idleDetector.programStatusBusyEpisodeId()
+    : 0;
+  const key = `${source}\u0000${reasonKey}\u0000${currentBotmuxTurnId ?? '-'}`
+    + `\u0000${currentBotmuxDispatchAttempt ?? 0}\u0000${cliSpawnGeneration}\u0000${episodeId}`;
+  const decision = idleProbeSkipLogThrottle.record(key);
+  if (!decision.emit) return;
+  log(decision.suppressed > 0 ? `${message} (suppressed ${decision.suppressed} repeats)` : message);
 }
 
 function deferPromptReadyWhileBusy(source: string, be: SessionBackend): boolean {
@@ -50728,7 +50766,11 @@ function probeBusyPatternIdle(
   // flush a queued successor into the still-running command.
   if (cliAdapter?.id === 'antigravity' && hasLiveAntigravityPendingTasks()) {
     deferBusyReady('db-busy', source);
-    log(`${source} idle probe skipped: Antigravity background task(s)/subagent(s) pending`);
+    logIdleProbeSkipped(
+      source,
+      'antigravity-pending-tasks',
+      `${source} idle probe skipped: Antigravity background task(s)/subagent(s) pending`,
+    );
     scheduleBusyPatternIdleProbe(source);
     return true;
   }
@@ -50807,6 +50849,7 @@ function probeBusyPatternIdle(
       if (releaseCheck.release) {
         if (!be.settleCurrentScreen) {
           if (detector?.releaseStaleProgramStatus?.() === true) {
+            idleProbeSkipLogThrottle.reset();
             log(`[program-status] ${source}: Antigravity working held ${Math.round(releaseCheck.quietMs / 1000)}s `
               + 'with silent OSC/PTY on a clean idle composer — treating lost terminal report as idle');
             // If `onIdle` → `markPromptReady` was synchronously vetoed (e.g.
@@ -50827,6 +50870,7 @@ function probeBusyPatternIdle(
             }
             const recheck = evaluateStaleAntigravityWorking(Date.now());
             if (recheck.release && detector?.releaseStaleProgramStatus?.() === true) {
+              idleProbeSkipLogThrottle.reset();
               log(`[program-status] ${source}: Antigravity working held ${Math.round(recheck.quietMs / 1000)}s `
                 + 'with silent OSC/PTY on a settled idle composer — treating lost terminal report as idle');
               // On snapshot-only backends `onIdle('external')` runs an async
@@ -50843,7 +50887,11 @@ function probeBusyPatternIdle(
         }
       }
     }
-    log(`${source} idle probe skipped: program status authoritatively reports ${programStatusHold}`);
+    logIdleProbeSkipped(
+      source,
+      `program-status:${programStatusHold}`,
+      `${source} idle probe skipped: program status authoritatively reports ${programStatusHold}`,
+    );
     if (opts.quietDeferTakeover) {
       scheduleBusyPatternIdleProbe(source);
       return true;
@@ -50857,13 +50905,19 @@ function probeBusyPatternIdle(
     getCurrentScreen: backendScreenEvidenceIsAuthoritativeForMutation()
       ? () => captureBackendScreen(be) : undefined,
   })) {
+    idleProbeSkipLogThrottle.reset();
     return false;
   }
   if (cliAdapter?.busyPattern) {
     if (!backendScreenEvidenceIsAuthoritativeForMutation()) {
-      log(`${source} idle probe skipped: backend screen geometry is not authoritative`);
+      logIdleProbeSkipped(
+        source,
+        'screen-geometry-unauthoritative',
+        `${source} idle probe skipped: backend screen geometry is not authoritative`,
+      );
       return false;
     }
+    idleProbeSkipLogThrottle.reset();
     try {
       const content = captureBackendScreen(be);
       if (!content) return false;
@@ -51064,7 +51118,11 @@ function probeBusyPatternIdle(
           programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
         });
         if (settleProgramStatusHold) {
-          log(`${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`);
+          logIdleProbeSkipped(
+            source,
+            `program-status-after-settle:${settleProgramStatusHold}`,
+            `${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`,
+          );
           scheduleBusyPatternIdleProbe(source);
           return;
         }
@@ -51113,7 +51171,11 @@ function probeBusyPatternIdle(
         programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
       });
       if (settleProgramStatusHold) {
-        log(`${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`);
+        logIdleProbeSkipped(
+          source,
+          `program-status-after-settle:${settleProgramStatusHold}`,
+          `${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`,
+        );
         scheduleBusyPatternIdleProbe(source);
         return;
       }
@@ -51170,7 +51232,16 @@ function scheduleBusyPatternIdleProbe(source: string): void {
   const continuing = busyPatternIdleProbeTimer !== null
     || (typeof cursorIdleProbeConfirmTimer !== 'undefined' && cursorIdleProbeConfirmTimer !== null);
   stopBusyPatternIdleProbe();
-  if (!continuing) busyReadyFallbackGate.reset();
+  if (!continuing) {
+    busyReadyFallbackGate.reset();
+  }
+  // The skip-log throttle must NOT reset here. The tick callback clears
+  // busyPatternIdleProbeTimer before running probeBusyPatternIdle, so a branch
+  // that self-rearms through this function (pending tasks, post-settle hold,
+  // quiet takeover) is misclassified as a fresh schedule; resetting on every
+  // such re-arm would make the throttle emit on every tick. Re-entry after the
+  // hold clears is covered by the reset() calls on the non-skip probe paths,
+  // while source/reason/turn changes are part of the throttle key.
   if ((!cliAdapter?.busyPattern && !cliAdapter?.isSessionBusy) || !backend) return;
   if (!cliAdapter?.isSessionBusy) {
     if (!canCaptureBusyPatternScreen(backend)) return;
@@ -62178,6 +62249,7 @@ function killCli(opts: {
   stopBusyPatternIdleProbe();
   cancelTurnTerminalReadyRecovery();
   busyReadyDeferral.reset();
+  idleProbeSkipLogThrottle.reset();
   if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   stopStructuredStartGraceRecheck();
   stopSpawnArgvTurnStartFailOpen();

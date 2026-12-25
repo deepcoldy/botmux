@@ -1,4 +1,5 @@
 import { DropdownField } from './field-controls.js';
+import { confirm } from './confirm-modal.js';
 import { Html } from './dashboard-components.js';
 import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
 import type { BotDefaultsRow } from './bot-defaults.js';
@@ -66,7 +67,7 @@ export function OncallSheet({ title, children, close }: { title: string; childre
   </ModalDialog>;
 }
 
-function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refreshBot?(): void }) {
+export function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refreshBot?(): void }) {
   const tr = useT();
   const [snapshot, setSnapshot] = useState<GroupsSnapshot>();
   const [limit, setLimit] = useState(8);
@@ -77,6 +78,19 @@ function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refreshBot?():
   const [error, setError] = useState('');
   const [revision, setRevision] = useState(0);
   const appId = bot.larkAppId;
+  const confirmAbortRef = useRef<AbortController | null>(null);
+  const scopeRef = useRef(0);
+
+  useEffect(() => {
+    scopeRef.current += 1;
+    confirmAbortRef.current?.abort();
+    confirmAbortRef.current = null;
+    return () => {
+      scopeRef.current += 1;
+      confirmAbortRef.current?.abort();
+      confirmAbortRef.current = null;
+    };
+  }, [appId, edit?.id]);
 
   useEffect(() => {
     let current = true;
@@ -139,7 +153,21 @@ function OncallGroups({ bot, refreshBot }: { bot: BotDefaultsRow; refreshBot?():
       {error && <p role="alert">{error}</p>}
       <div className="oc-actions">
         {edit.bound && <button type="button" className="btn-sm" disabled={saving} onClick={() => {
-          if (window.confirm(tr('oncallBoard.confirmRemove', { name: edit.name }))) void save(true);
+          void (async () => {
+            const scope = scopeRef.current;
+            confirmAbortRef.current?.abort();
+            const controller = new AbortController();
+            confirmAbortRef.current = controller;
+            const accepted = await confirm({
+              title: tr('oncallBoard.confirmRemoveTitle'),
+              message: tr('oncallBoard.confirmRemove', { name: edit.name }),
+              danger: true,
+              signal: controller.signal,
+            });
+            if (confirmAbortRef.current === controller) confirmAbortRef.current = null;
+            if (!accepted || controller.signal.aborted || scopeRef.current !== scope) return;
+            await save(true);
+          })();
         }}>{tr('oncallBoard.remove')}</button>}
         <button type="button" className="btn-sm btn-primary" disabled={saving || !edit.dir.trim()} onClick={() => void save(false)}>
           {tr(edit.bound ? 'oncallBoard.save' : 'oncallBoard.confirmBind')}

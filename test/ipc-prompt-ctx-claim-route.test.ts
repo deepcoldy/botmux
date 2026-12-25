@@ -208,7 +208,7 @@ describe('POST /api/sessions/:sessionId/prompt-ctx/claim', () => {
 
     // Web terminal has no managed turn id, so claim returns 404
     expect(res.status).toBe(404);
-    expect(await res.json()).toEqual({ ok: false, error: 'no_active_turn' });
+    expect(await res.json()).toEqual({ ok: false, error: 'no_active_turn', submissionReported: true });
     // Worker is notified with a callback to suppress asynchronous child error events
     expect(workerSend).toHaveBeenCalledWith({ type: 'prompt_submitted', at: expect.any(Number), fingerprint: 'a'.repeat(64), prefix: 'some-prefix' }, expect.any(Function));
   });
@@ -262,6 +262,29 @@ describe('POST /api/sessions/:sessionId/prompt-ctx/claim', () => {
     mockSession('s-no-prefix', { worker: { send: workerSend, killed: false, connected: true }, turnId: null });
     await postClaim('s-no-prefix', { fingerprint: 'b'.repeat(64) }, { auth: 'signed' });
     expect(workerSend).toHaveBeenCalledWith({ type: 'prompt_submitted', at: expect.any(Number), fingerprint: 'b'.repeat(64) }, expect.any(Function));
+  });
+
+  it('does not tell the worker again about a submission an earlier request reported', async () => {
+    const workerSend = vi.fn();
+    mockSession('s-again', { worker: { send: workerSend, killed: false, connected: true } });
+    claimMock.mockReturnValueOnce(undefined).mockReturnValueOnce({ turnId: 'turn-1', envelope: 'late' });
+    const again = { ...VALID_BODY, submissionReported: true };
+
+    // Still said to be reported, so that the hook keeps saying it.
+    expect(await (await postClaim('s-again', again)).json()).toEqual({ ok: false, error: 'not_found', submissionReported: true });
+    expect(await (await postClaim('s-again', again)).json()).toEqual({ ok: true, envelope: 'late' });
+    expect(workerSend).not.toHaveBeenCalled();
+  });
+
+  it('does not call a submission reported that no worker heard of', async () => {
+    for (const worker of [
+      undefined,
+      { send: vi.fn(), killed: false, connected: false },
+      { send: () => { throw new Error('IPC gone'); }, killed: false, connected: true },
+    ]) {
+      mockSession('s-unheard', { worker });
+      expect(await (await postClaim('s-unheard', VALID_BODY)).json()).toEqual({ ok: false, error: 'not_found' });
+    }
   });
 
   it('does not notify worker when worker is killed or disconnected', async () => {

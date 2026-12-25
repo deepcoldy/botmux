@@ -19365,6 +19365,9 @@ form.dashboard-toolbar > input[type="text"]:focus {
 .personal-substitute-platform-status {
   display: grid;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
   margin: 10px 0;
   padding: 12px;
   border: 1px solid var(--border-soft);
@@ -19373,62 +19376,164 @@ form.dashboard-toolbar > input[type="text"]:focus {
   font-size: 12px;
 }
 
+.personal-substitute-platform-status > strong,
 .personal-substitute-platform-status > p,
-.personal-substitute-platform-probe > p,
 .personal-substitute-owner-follow > p {
+  min-width: 0;
   margin: 0;
+  overflow-wrap: break-word;
 }
 
 .personal-substitute-platform-probe {
   display: grid;
   gap: 8px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .personal-substitute-platform-probe > div {
-  display: flex;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 7px 9px;
+  display: grid;
+  gap: 7px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 9px 10px;
   border-radius: 8px;
   background: var(--surface-muted, var(--surface));
 }
 
-.personal-substitute-platform-probe > div > span {
+.personal-substitute-platform-probe-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px 12px;
   min-width: 0;
-  overflow-wrap: anywhere;
+  max-width: 100%;
 }
 
-.personal-substitute-platform-probe > div > strong {
-  flex: none;
+.personal-substitute-platform-probe-header > span,
+.personal-substitute-platform-probe-header > code {
+  flex: 1 1 auto;
+  min-width: 0;
+  line-height: 1.45;
+  overflow-wrap: break-word;
 }
 
-.personal-substitute-platform-probe .is-ready > strong,
+.personal-substitute-platform-probe-header > code {
+  font-family: var(--font-mono, ui-monospace, SFMono-Regular, Consolas, monospace);
+  white-space: nowrap;
+  word-break: keep-all;
+}
+
+.personal-substitute-platform-badge {
+  flex: 0 0 auto;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding: 2px 7px;
+  border: 1px solid var(--border-soft);
+  border-radius: 999px;
+  background: var(--surface);
+  font-size: 11px;
+  line-height: 1.45;
+  white-space: nowrap;
+}
+
+.personal-substitute-platform-probe .is-ready .personal-substitute-platform-badge,
 .personal-substitute-owner-follow.is-ready > span {
   color: var(--success);
 }
 
-.personal-substitute-platform-probe .is-unavailable > strong,
+.personal-substitute-platform-probe .is-unavailable .personal-substitute-platform-badge,
 .personal-substitute-owner-follow.is-unavailable > span {
   color: var(--warning);
 }
 
-.personal-substitute-platform-authorize,
+.personal-substitute-platform-detail,
+.personal-substitute-owner-follow-detail {
+  min-width: 0;
+  margin: 0;
+  color: var(--muted);
+  line-height: 1.55;
+  overflow-wrap: break-word;
+}
+
+.personal-substitute-platform-probe .is-unavailable > .personal-substitute-platform-detail {
+  color: var(--warning);
+}
+
+.personal-substitute-platform-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.personal-substitute-platform-actions :is(button, .btn-link),
 .personal-substitute-owner-follow > a {
   width: fit-content;
-  font-weight: 700;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 32px;
+  box-sizing: border-box;
+  padding: 7px 10px;
+  line-height: 1.35;
+  text-align: center;
+  white-space: normal;
+  overflow-wrap: break-word;
+}
+
+.personal-substitute-platform-scope-error {
+  min-width: 0;
+  max-width: 100%;
+  color: var(--muted);
+  overflow-wrap: break-word;
 }
 
 .personal-substitute-owner-follow {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
-  gap: 6px 10px;
-  padding-top: 10px;
+  align-items: start;
+  gap: 8px 12px;
+  min-width: 0;
+  max-width: 100%;
+  box-sizing: border-box;
+  padding-top: 12px;
   border-top: 1px solid var(--border-soft);
+}
+
+.personal-substitute-owner-follow > strong {
+  min-width: 0;
+  line-height: 1.5;
+  overflow-wrap: break-word;
+}
+
+.personal-substitute-owner-follow > span {
+  justify-self: end;
+  font-weight: 700;
+  line-height: 1.5;
+  white-space: nowrap;
 }
 
 .personal-substitute-owner-follow > p,
 .personal-substitute-owner-follow > a {
   grid-column: 1 / -1;
+}
+
+.personal-substitute-owner-follow > a {
+  justify-self: start;
+}
+
+@media (max-width: 560px) {
+  .personal-substitute-owner-follow {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .personal-substitute-owner-follow > span {
+    justify-self: start;
+  }
 }
 
 .personal-substitute-plugin-list {

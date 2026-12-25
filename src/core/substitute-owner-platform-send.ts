@@ -13,8 +13,9 @@ export interface SubstituteOwnerPlatformSendInput {
   sessionId: string;
   chatId: string;
   target: FrozenSessionReplyTarget;
-  /** Already signed exactly once by the shared owner-send payload builder. */
+  /** Raw body; the shared platform sender applies the signature exactly once. */
   text: string;
+  ownerSendSignature?: string;
   attachments?: readonly unknown[];
   clientRequestId: string;
   signal?: AbortSignal;
@@ -51,6 +52,7 @@ export async function sendSubstituteOwnerPlatform(
       ...(input.target.mode === 'thread' ? { replyInThread: true } : {}),
     },
     text: input.text,
+    ...(input.ownerSendSignature !== undefined ? { ownerSendSignature: input.ownerSendSignature } : {}),
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     clientRequestId: input.clientRequestId,
     ...(input.signal ? { signal: input.signal } : {}),

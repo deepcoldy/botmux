@@ -130,7 +130,12 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         content,
         undefined,
         context?.turnId,
-        context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken }
+        context?.upgradeSteerToken
+          ? {
+              upgradeSteerToken: context.upgradeSteerToken,
+              ...(context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey } : {}),
+            }
+          : context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey }
           : context?.codexAppReceiveSteer ? { receiveOnly: true } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
@@ -146,7 +151,12 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         content,
         codexAppInput,
         context?.turnId,
-        context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken }
+        context?.upgradeSteerToken
+          ? {
+              upgradeSteerToken: context.upgradeSteerToken,
+              ...(context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey } : {}),
+            }
+          : context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey }
           : context?.codexAppReceiveSteer ? { receiveOnly: true } : context?.codexAppSteerable,
         context?.trustedCaller,
       );

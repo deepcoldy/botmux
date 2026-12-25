@@ -3150,6 +3150,29 @@ describe('Post message parsing', () => {
     expect(parsePostEvent(post)).toBe(expected);
   });
 
+  it('parses the real GET legacy projection of signed rich-post body, at and quote text', () => {
+    // Lark GET keeps original Markdown in content_v2 and supplies the compatible
+    // text/at projection in content. The sender below deliberately exercises the
+    // same visible shapes emitted by platform owner-send; no raw-Markdown
+    // reparsing is needed for its text body, at nodes and simple quote lines.
+    const post = {
+      zh_cn: {
+        content: [
+          [{ tag: 'at', user_id: '@_user_1', user_name: 'Target' }, { tag: 'text', text: ' first\nsecond' }],
+          [{ tag: 'text', text: '> signed\n> 第二行' }],
+        ],
+        content_v2: [
+          [{ tag: 'md', text: '<at user_id="on_target">Target</at> first\nsecond\n\n> signed\n> 第二行' }],
+        ],
+      },
+    };
+    const expected = '@Target first\nsecond\n> signed\n> 第二行';
+    const raw = JSON.stringify(post);
+    expect(parseApiMessage(makeMsg('post', post)).content).toBe(expected);
+    expect(parsePostEvent(post)).toBe(expected);
+    expect(extractAuthoredMessageText('post', raw)).toBe(expected);
+  });
+
   function parseMentionShape(msgType: string, payload: unknown, mentions?: unknown[]) {
     const message = {
       message_id: 'om_steer_shape', message_type: msgType, content: JSON.stringify(payload),

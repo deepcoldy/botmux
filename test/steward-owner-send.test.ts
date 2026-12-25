@@ -6,7 +6,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import { composeStewardGuide, renderStewardHintBlock } from '../src/core/decision-board/model.js';
-import { appendOwnerSendSignature } from '../src/core/owner-send-signature.js';
+import { appendOwnerSendSignature, splitOwnerSendSignature } from '../src/core/owner-send-signature.js';
 import { installLocalPlugin } from '../src/core/plugins/install.js';
 import { PluginMcpGateway } from '../src/core/plugins/mcp/gateway.js';
 import { resolveEnabledLarkOwnerSendMcpPluginIds, resolveOwnerSendSignature, resolveStrictLarkOwnerSendTarget, createLiveOwnerSendSignatureProvider } from '../src/core/plugins/owner-send.js';
@@ -223,6 +223,16 @@ describe('owner-send signature transport', () => {
     expect(appendOwnerSendSignature(`${signed}\n`, signature)).toBe(`${signed}\n`);
     expect(appendOwnerSendSignature('正文', '')).toBe('正文');
     expect(appendOwnerSendSignature('', signature)).toBe(signature);
+    expect(splitOwnerSendSignature('第一行\n第二行\n\n-- Owner\n第二行', signature))
+      .toEqual({ body: '第一行\n第二行', signature });
+    expect(splitOwnerSendSignature('第一行\n第二行  ', signature))
+      .toEqual({ body: '第一行\n第二行', signature });
+    expect(splitOwnerSendSignature('正文', '')).toEqual({ body: '正文', signature: '' });
+
+    const crlfSigned = '第一行\r\n第二行\r\n\r\n-- Owner\r\n第二行';
+    expect(appendOwnerSendSignature(crlfSigned, signature)).toBe(crlfSigned);
+    expect(splitOwnerSendSignature(crlfSigned, signature))
+      .toEqual({ body: '第一行\r\n第二行', signature });
   });
 
   it('rewrites the real open_lark_send_message route only, with live config changes and no caller mutation', async () => {

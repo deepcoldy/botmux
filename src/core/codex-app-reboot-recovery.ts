@@ -122,7 +122,7 @@ export function reconcilePreparedWorker(s: Session, controller: SessionControlle
   const previous = { codexAppDispatchLedger: ledger, ordinaryTurnRecovery: rec,
     turnReplyContexts: s.turnReplyContexts, replyTargets: s.replyTargets };
   s.codexAppDispatchLedger = [{ ...entry, sweptWorker: undefined, state: 'accepted', turnId: rid, dispatchId: randomUUID(),
-    replyTurnId: entry.replyTurnId ? rid : undefined, codexAppSteerable: undefined, codexAppReceiveSteer: undefined,
+    replyTurnId: entry.replyTurnId ? rid : undefined, codexAppSteerable: undefined, codexAppReceiveSteer: undefined, codexAppSubstituteKey: undefined,
     content: continuation, codexAppInput: { text: continuation, clientUserMessageId: rid } }];
   s.ordinaryTurnRecovery = { ...rec, currentTurnId: rid, continuationsStarted: 1, dispatchedAt: Date.now() };
   s.turnReplyContexts = { ...s.turnReplyContexts, [rid]: s.turnReplyContexts[id] };

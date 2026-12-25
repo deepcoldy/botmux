@@ -771,11 +771,18 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
     const backendType = input.backendType.trim();
     if (backendType === '-') {
       delete out.backendType;
+      // An explicit clear supersedes the legacy pty migration origin; otherwise
+      // the stale marker keeps redirecting OSC-CLI bots to tmux even though the
+      // operator chose to follow the daemon default.
+      delete out.backendTypeMigratedFrom;
     } else if (backendType) {
       if (backendType !== 'tmux' && backendType !== 'herdr' && backendType !== 'zellij' && backendType !== 'zmx' && backendType !== 'hc' && backendType !== 'riff' && backendType !== 'mojo' && backendType !== 'remote-runner') {
         throw new Error(`backendType must be "tmux", "hc", "herdr", "zellij", "zmx", "riff", "mojo", or "remote-runner": ${backendType}`);
       }
       out.backendType = backendType;
+      // Same explicit-choice precedence as updateBotBackendType in
+      // backend-type-store: a deliberate backend edit drops the pty origin.
+      delete out.backendTypeMigratedFrom;
     }
   }
 
