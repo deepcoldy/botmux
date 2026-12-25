@@ -24641,12 +24641,16 @@ async function cmdHook(cliId: string): Promise<void> {
     process.exit(0);
   }
 
-  if (cliId === 'antigravity' && payload && typeof payload === 'object'
-    && ['PostToolUse', 'Stop'].includes(String((payload as Record<string, unknown>).hookEventName))) {
+  const hookEv = payload && typeof payload === 'object'
+    ? String((payload as Record<string, unknown>).hookEventName ?? (payload as Record<string, unknown>).hook_event_name ?? '')
+    : '';
+  const { supportsBoardSyncHookCli } = await import('./core/decision-board/board-sync-clis.js');
+  if (supportsBoardSyncHookCli(cliId)
+    && ['PostToolUse', 'postToolUse', 'post_tool_use', 'afterShellExecution', 'Stop', 'stop'].includes(hookEv)) {
     let result: Record<string, unknown> = {};
     try {
       const { runStewardBoardSyncPayload } = await import('./services/steward-board-sync-command.js');
-      result = await runStewardBoardSyncPayload(payload);
+      result = await runStewardBoardSyncPayload(payload, cliId);
     } catch { /* Optional board synchronization never blocks the native CLI. */ }
     try { await writeAndFlush(process.stdout, JSON.stringify(result) + '\n'); } catch { /* passthrough */ }
     process.exit(0);
@@ -28170,9 +28174,9 @@ switch (command) {
       const { runLeadOnlyGuardHook } = await import('./skills/lead-only-guard.js');
       runLeadOnlyGuardHook();
     }
-    if (cliId === 'antigravity' && process.argv[4] === 'board-sync') {
+    if (cliId === 'board-sync' || (cliId && process.argv[4] === 'board-sync')) {
       const { runStewardBoardSyncCommand } = await import('./services/steward-board-sync-command.js');
-      await runStewardBoardSyncCommand();
+      await runStewardBoardSyncCommand(cliId === 'board-sync' ? undefined : cliId);
     } else {
       await cmdHook(cliId);
     }

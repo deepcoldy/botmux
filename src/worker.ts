@@ -1267,8 +1267,10 @@ import * as sessionStore from './services/session-store.js';
 import { attentionSendSupported } from './core/attention-send-capability.js';
 import * as pty from './utils/pty.js';
 import {
+  anyStewardBoardSyncHookEnabled,
   hasInstalledSessionReadyHook,
   installHook,
+  syncCodexBoardSyncHooksAtPath,
   type HookInstallConfig,
 } from './adapters/hook-installer.js';
 import { hookCommandFor, nativeSubagentRuntimeHookCommand } from './adapters/hook-command.js';
@@ -5018,7 +5020,7 @@ function provisionIsolatedBotHome(
             configPath: isolatedSettingsPath,
             inheritClaudeEnvFrom: join(claudeProfileDir ?? join(homedir(), '.claude'), 'settings.json'),
             ...(claudeCredFromSource ? { inheritClaudeEnvExclude: CLAUDE_AUTH_OVERRIDE_ENV_KEYS } : {}),
-          }, hookCommandFor(cliId));
+          }, hookCommandFor(cliId), () => loadBotConfigs());
         } catch (e) {
           log(`[read-isolation] WARN per-bot settings/hook install failed: ${(e as Error).message}`);
         }
@@ -5097,6 +5099,17 @@ function provisionIsolatedBotHome(
           ...hookInstall,
           configPath: join(botHome, 'codex', 'hooks.json'),
         }, hookCommandFor(cliId));
+      }
+      if (isCodexFamilyCliId(cliId)) {
+        try {
+          syncCodexBoardSyncHooksAtPath(
+            join(botHome, 'codex', 'hooks.json'),
+            anyStewardBoardSyncHookEnabled(() => loadBotConfigs()),
+            'codex',
+          );
+        } catch (e) {
+          log(`[read-isolation] WARN per-bot codex board-sync hook install failed: ${(e as Error).message}`);
+        }
       }
     }
   } catch (e) {

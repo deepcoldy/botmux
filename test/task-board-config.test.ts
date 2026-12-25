@@ -13,15 +13,45 @@ describe('task board steward configuration', () => {
   });
   it('defaults old configs to compact and derives table-only defaults without writing them', () => {
     expect(normalizeStewardConfig({ boardCard: {} })).toEqual({ ok: true, value: null });
-    expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', threadJumpMode: 'top', showStats: false });
+    expect(resolveBoardCardConfig()).toMatchObject({ layout: 'compact', groupBy: 'state', threadJumpMode: 'top', showStats: false });
+    expect(resolveBoardCardConfig()).not.toHaveProperty('collapseSubtasks');
+    expect(normalizeBoardCardConfig({ collapseSubtasks: false })).toEqual({ ok: true });
+    expect(normalizeBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: false })).toEqual({
+      ok: true, value: { groupBy: 'stateAndOriginThread' },
+    });
+    expect(normalizeBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).toEqual({
+      ok: true, value: { groupBy: 'stateAndOriginThread', collapseSubtasks: true },
+    });
+    expect(resolveBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).toMatchObject({ groupBy: 'stateAndOriginThread' });
+    expect(resolveBoardCardConfig({ groupBy: 'stateAndOriginThread', collapseSubtasks: true })).not.toHaveProperty('collapseSubtasks');
+    expect(normalizeStewardConfig({ enabled: true, boardCard: { groupBy: 'originThread', collapseSubtasks: false } })).toEqual({
+      ok: true, value: { enabled: true, boardCard: { groupBy: 'originThread' } },
+    });
+    const legacyTrue = { enabled: true, boardCard: { groupBy: 'originThread' as const, collapseSubtasks: true } };
+    expect(normalizeStewardConfig(legacyTrue)).toEqual({ ok: true, value: legacyTrue });
+    expect(stewardPayload(stewardFormFrom(legacyTrue))).toEqual(legacyTrue);
+    expect(stewardPayload(stewardFormFrom({ ...legacyTrue, boardCard: { ...legacyTrue.boardCard, collapseSubtasks: false } })))
+      .toEqual({ ...legacyTrue, boardCard: { ...legacyTrue.boardCard, collapseSubtasks: false } });
     expect(normalizeStewardConfig({ boardCard: { layout: 'table' } })).toEqual({
       ok: true, value: { enabled: false, boardCard: { layout: 'table' } },
     });
     expect(resolveBoardCardConfig({ layout: 'table' })).toMatchObject({
-      threadJumpMode: 'latest', collapsedStates: ['active', 'waiting'], sort: 'updatedDesc', showStats: true,
+      groupBy: 'state', threadJumpMode: 'latest', collapsedStates: ['active', 'waiting'], sort: 'updatedDesc', showStats: true,
     });
-    expect(resolveBoardCardConfig({ layout: 'table', collapsedStates: [], showStats: false, threadJumpMode: 'top' })).toMatchObject({
-      collapsedStates: [], showStats: false, threadJumpMode: 'top',
+    expect(resolveBoardCardConfig({ layout: 'table', groupBy: 'originThread', collapsedStates: [], showStats: false, threadJumpMode: 'top' })).toMatchObject({
+      groupBy: 'originThread', collapsedStates: [], showStats: false, threadJumpMode: 'top',
+    });
+    expect(normalizeBoardCardConfig({ layout: 'table', groupBy: 'originThread' })).toEqual({
+      ok: true, value: { layout: 'table', groupBy: 'originThread' },
+    });
+    expect(normalizeBoardCardConfig({ layout: 'table', groupBy: 'stateAndOriginThread' })).toEqual({
+      ok: true, value: { layout: 'table', groupBy: 'stateAndOriginThread' },
+    });
+    expect(resolveBoardCardConfig({ layout: 'table', groupBy: 'stateAndOriginThread' })).toMatchObject({
+      layout: 'table', groupBy: 'stateAndOriginThread',
+    });
+    expect(normalizeBoardCardConfig({ groupBy: 'state' })).toEqual({
+      ok: true, value: { groupBy: 'state' },
     });
   });
   it('trims tips and omits blank tips, including an otherwise empty card config', () => {
@@ -32,7 +62,9 @@ describe('task board steward configuration', () => {
   // 对象行：Bun 的 it.each 会把数组行展开成位置参数，空数组行会让回调收到零参并按 done 回调等待超时；
   // 用 { boardCard } 行既保留空数组覆盖，又对 Node/Bun 双引擎稳定。
   it.each([
-    { boardCard: true }, { boardCard: [] }, { boardCard: { columns: [] } }, { boardCard: { columns: ['task', 'task'] } }, { boardCard: { columns: ['cost'] } },
+    { boardCard: true }, { boardCard: [] }, { boardCard: { groupBy: 'chat' } }, { boardCard: { groupBy: 1 } },
+    { boardCard: { collapseSubtasks: 'true' } }, { boardCard: { collapseSubtasks: 1 } },
+    { boardCard: { columns: [] } }, { boardCard: { columns: ['task', 'task'] } }, { boardCard: { columns: ['cost'] } },
     { boardCard: { collapsedStates: ['done'] } }, { boardCard: { sort: 'priority' } }, { boardCard: { threadJumpMode: 0 } },
     { boardCard: { showAll: 'false' } }, { boardCard: { headerTip: '字'.repeat(BOARD_CARD_TIP_MAX_LENGTH + 1) } }, { boardCard: { extra: true } },
   ])('rejects invalid card settings %j', ({ boardCard }) => {
