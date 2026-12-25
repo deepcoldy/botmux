@@ -74,7 +74,7 @@ function topItem(items: PaletteItem[], query: string): PaletteItem | undefined {
 
 // 反向扫描读取的区块组件源码：配置项行写在这些组件里。
 const BOT_CONFIG_SOURCE_FILES = [
-  'bot-defaults-page.tsx', 'blocked-users-editor.tsx', 'session-env-editor.tsx', 'prompt-cache-editor.tsx',
+  'bot-defaults-page.tsx', 'mermaid-settings.tsx', 'blocked-users-editor.tsx', 'session-env-editor.tsx', 'prompt-cache-editor.tsx',
   'provider-recovery-editor.tsx', 'execution-concurrency-editor.tsx',
   'traex-auto-model-editor.tsx', 'quiet-preset-section.tsx',
   'wecom-bot-defaults-card.tsx', 'bot-profile-ui.tsx',
@@ -341,6 +341,9 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.ownerReminderStates', '主人提醒状态的小组标题；搜索落到已登记的主人提醒配置行'],
   ['botDefaults.oncallImproveCurrentBotCliHelp', '当前 Bot CLI 选项的资格说明；搜索入口是已登记的分析器区块'],
   ['botDefaults.oncallImproveUseFollow', '自我改进筛选模式下的复用开关；搜索入口是已登记的扫描范围'],
+  ['botDefaults.mermaidDistinct', 'Mermaid 图表上限输入下方的计数说明，不是独立配置项；输入行标签 botDefaults.mermaidCount 已登记'],
+  ['botDefaults.mermaidTotal', 'Mermaid 超时输入下方的范围说明，不是独立配置项；输入行标签 botDefaults.mermaidSeconds 已登记'],
+  ['botDefaults.mermaidZero', 'Mermaid 缓存输入下方的取值说明，不是独立配置项；输入行标签 botDefaults.mermaidHours 已登记'],
 ]);
 
 const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'executionConcurrency.', 'roles.', 'blocked.'];

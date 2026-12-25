@@ -12677,7 +12677,7 @@ export function CardBehaviorSection(props: {
           </div>
         </section>
 
-        {providerOf(bot) === 'lark' && !bot.apiOnly && supports('replyCardMermaid') && typeof bot.replyCardMermaid === 'boolean' &&
+        {providerOf(bot) === 'lark' && !bot.apiOnly && supports('replyCardMermaid') &&
           <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={botSandboxBlocksReplyCard(bot)}
             disabled={busy !== null} putCardPref={putCardPref} />}
 

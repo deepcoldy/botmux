@@ -9,11 +9,6 @@ import { sendJson, type DashboardJsonResponse } from './dashboard-api.js';
 import { ToggleRow } from './dashboard-components.js';
 import { useT } from './react-hooks.js';
 
-const labels = {
-  replyCardMermaidMaxDiagrams: 'botDefaults.mermaidCount',
-  replyCardMermaidTimeoutSeconds: 'botDefaults.mermaidSeconds',
-  replyCardMermaidCacheHours: 'botDefaults.mermaidHours',
-} as const;
 const results = {
   ready: 'botDefaults.mermaidReady', missing: 'botDefaults.mermaidMissing',
   unsupported: 'botDefaults.mermaidUnsupported', busy: 'botDefaults.mermaidBusy',
@@ -78,21 +73,45 @@ export function MermaidSettingsGroup({ bot, blocked, disabled, putCardPref }: {
       </span>
     </div>
     <div className="bd-mermaid-inputs">
-      {mermaidLimitKeys.map(key => {
-        const { min, max } = mermaidLimits[key];
-        return <label key={key}>
-          <span>{tr(labels[key])}</span>
-          <input type="number" min={min} max={max} step={1} required data-input={key}
-            disabled={saving || disabled} aria-invalid={invalid.has(key)}
-            value={draft[key] ?? saved[key]}
-            onChange={event => {
-              setDraft({ ...draft, [key]: event.currentTarget.value });
-              setStatus(null);
-            }} />
-          <small>{min}–{max} · {tr(key === 'replyCardMermaidMaxDiagrams' ? 'botDefaults.mermaidDistinct'
-            : key === 'replyCardMermaidTimeoutSeconds' ? 'botDefaults.mermaidTotal' : 'botDefaults.mermaidZero')}</small>
-        </label>;
-      })}
+      <label>
+        <span>{tr('botDefaults.mermaidCount')}</span>
+        <input type="number" min={mermaidLimits.replyCardMermaidMaxDiagrams.min}
+          max={mermaidLimits.replyCardMermaidMaxDiagrams.max} step={1} required
+          data-input="replyCardMermaidMaxDiagrams"
+          disabled={saving || disabled} aria-invalid={invalid.has('replyCardMermaidMaxDiagrams')}
+          value={draft.replyCardMermaidMaxDiagrams ?? saved.replyCardMermaidMaxDiagrams}
+          onChange={event => {
+            setDraft({ ...draft, replyCardMermaidMaxDiagrams: event.currentTarget.value });
+            setStatus(null);
+          }} />
+        <small>{mermaidLimits.replyCardMermaidMaxDiagrams.min}–{mermaidLimits.replyCardMermaidMaxDiagrams.max} · {tr('botDefaults.mermaidDistinct')}</small>
+      </label>
+      <label>
+        <span>{tr('botDefaults.mermaidSeconds')}</span>
+        <input type="number" min={mermaidLimits.replyCardMermaidTimeoutSeconds.min}
+          max={mermaidLimits.replyCardMermaidTimeoutSeconds.max} step={1} required
+          data-input="replyCardMermaidTimeoutSeconds"
+          disabled={saving || disabled} aria-invalid={invalid.has('replyCardMermaidTimeoutSeconds')}
+          value={draft.replyCardMermaidTimeoutSeconds ?? saved.replyCardMermaidTimeoutSeconds}
+          onChange={event => {
+            setDraft({ ...draft, replyCardMermaidTimeoutSeconds: event.currentTarget.value });
+            setStatus(null);
+          }} />
+        <small>{mermaidLimits.replyCardMermaidTimeoutSeconds.min}–{mermaidLimits.replyCardMermaidTimeoutSeconds.max} · {tr('botDefaults.mermaidTotal')}</small>
+      </label>
+      <label>
+        <span>{tr('botDefaults.mermaidHours')}</span>
+        <input type="number" min={mermaidLimits.replyCardMermaidCacheHours.min}
+          max={mermaidLimits.replyCardMermaidCacheHours.max} step={1} required
+          data-input="replyCardMermaidCacheHours"
+          disabled={saving || disabled} aria-invalid={invalid.has('replyCardMermaidCacheHours')}
+          value={draft.replyCardMermaidCacheHours ?? saved.replyCardMermaidCacheHours}
+          onChange={event => {
+            setDraft({ ...draft, replyCardMermaidCacheHours: event.currentTarget.value });
+            setStatus(null);
+          }} />
+        <small>{mermaidLimits.replyCardMermaidCacheHours.min}–{mermaidLimits.replyCardMermaidCacheHours.max} · {tr('botDefaults.mermaidZero')}</small>
+      </label>
     </div>
     <div className="bd-mermaid-actions">
       <button type="button" className="primary" data-action="save-mermaid"
