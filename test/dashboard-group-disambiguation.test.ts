@@ -3,15 +3,18 @@ import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   buildGroupLabelMap,
+  buildNameAwareLabelResolver,
   compactChatId,
   formatDisambiguatedGroupLabel,
   resolveGroupLabelParts,
 } from '../src/dashboard/web/group-disambiguation.js';
+import { renderGroupLabelList } from '../src/dashboard/web/group-label.js';
 import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
 import { ConnectorsPage } from '../src/dashboard/web/connectors-page.js';
 import { fetchGroupsSnapshot, __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
 import { renderGroupsPage } from '../src/dashboard/web/groups-page.js';
 import { createDashboardTranslator, registerDashboardDictionary } from '../src/dashboard/web/i18n.js';
+import { en } from '../src/dashboard/web/i18n-en.js';
 import { zh } from '../src/dashboard/web/i18n-zh.js';
 import { MessageListenersPage } from '../src/dashboard/web/message-listeners-page.js';
 import { renderRolesPage } from '../src/dashboard/web/roles-page.js';
@@ -35,6 +38,7 @@ vi.mock('../src/dashboard/web/toast.js', () => ({
 }));
 
 registerDashboardDictionary('zh', zh);
+registerDashboardDictionary('en', en);
 
 const APP_ID = 'cli_disambig_bot';
 const DUP_A = 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa111111';
@@ -398,6 +402,101 @@ describe('Dashboard Feishu group pickers & confirmed target displays', () => {
     };
     const presentation = scheduleChatPresentation(row as never, tr, resolveLabel);
     expect(presentation?.parts?.map(p => p.text)).toEqual(['主目标群', '发布群']);
+    expect(presentation?.summary).toBe('主目标群、发布群');
+  });
+
+  it('ignores whitespace preferred names, prefers roster over stale aliases, stays order-independent across aliases, and keeps short IDs whole', async () => {
+    // Whitespace preferred name must not block alias fallback to raw chatId.
+    const resolveWhitespace = buildNameAwareLabelResolver(
+      [{ chatId: DUP_A, name: '发布群' }],
+      new Map([[DUP_A, '   ']]),
+    );
+    expect(resolveWhitespace(DUP_A, null).text).toBe('发布群');
+
+    // Roster-absent secondary target colliding with another chat gets disambiguated,
+    // and multiple historical aliases pick deterministically regardless of row order.
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/groups')) {
+        return jsonRes({
+          bots: BOTS,
+          chats: [
+            { chatId: DUP_B, name: '主目标群' },
+            { chatId: UNIQUE_C, name: '发布群' },
+          ],
+        });
+      }
+      return jsonRes({ ok: true });
+    }));
+    await loadNameMaps({ force: true });
+    const tr = createDashboardTranslator('zh');
+    const resolveCollision = buildScheduleLabelResolver([
+      { chatId: DUP_A, name: '发布群' },
+      { chatId: DUP_B, name: '主目标群' },
+    ]);
+    const multiDup = scheduleChatPresentation(
+      { id: 'multi-dup', chatId: DUP_B, chatIds: [DUP_B, DUP_A], chatDisplayName: '主目标群' } as never,
+      tr,
+      resolveCollision,
+    );
+    expect(multiDup?.summary).toBe('主目标群、发布群 (oc_…111111)');
+
+    const evalOrder = (extras: Array<{ chatId: string; name: string }>) => {
+      const r = buildScheduleLabelResolver(extras);
+      return [
+        scheduleChatPresentation({ id: 'old', chatId: DUP_A, chatIds: [DUP_A], chatDisplayName: '发布群' } as never, tr, r)?.summary,
+        scheduleChatPresentation({ id: 'new', chatId: DUP_A, chatIds: [DUP_A], chatDisplayName: '其它群' } as never, tr, r)?.summary,
+        scheduleChatPresentation({ id: 'multi', chatId: DUP_B, chatIds: [DUP_B, DUP_A], chatDisplayName: '主目标群' } as never, tr, r)?.summary,
+      ];
+    };
+    const orderA = evalOrder([
+      { chatId: DUP_A, name: '发布群' },
+      { chatId: DUP_A, name: '其它群' },
+      { chatId: DUP_A, name: DUP_A },
+    ]);
+    const orderB = evalOrder([
+      { chatId: DUP_A, name: DUP_A },
+      { chatId: DUP_A, name: '其它群' },
+      { chatId: DUP_A, name: '发布群' },
+    ]);
+    expect(orderA[0]).toBe('发布群 (oc_…111111)');
+    expect(orderA[1]).toBe('其它群');
+    expect(orderA[2]).not.toContain(DUP_A);
+    expect(orderB).toEqual(orderA);
+
+    // Non-empty roster name beats stale row alias for secondary lookup, and short IDs stay verbatim.
+    const resolvePreferred = buildNameAwareLabelResolver(
+      [
+        { chatId: DUP_A, name: '旧历史别名' },
+        { chatId: 'oc_1', name: 'Launch' },
+        { chatId: 'oc_2', name: 'Launch' },
+      ],
+      new Map([[DUP_A, '当前名册群']]),
+    );
+    expect(resolvePreferred(DUP_A, null).text).toBe('当前名册群');
+    expect(resolvePreferred(DUP_A, '旧历史别名').text).toBe('旧历史别名');
+    expect(resolvePreferred('oc_1', 'Launch').text).toBe('Launch (oc_1)');
+    expect(resolvePreferred('oc_2', 'Launch').text).toBe('Launch (oc_2)');
+  });
+
+  it('wraps unique items in renderGroupLabelList for mixed-list truncation and keeps accessible locale separators', async () => {
+    const map = buildGroupLabelMap([
+      { chatId: DUP_A, name: '发布值班群' },
+      { chatId: DUP_B, name: '发布值班群' },
+      { chatId: UNIQUE_C, name: '运维告警群' },
+    ]);
+    const mixed = [map.get(UNIQUE_C)!, map.get(DUP_A)!];
+    await act(async () => {
+      renderer = TestRenderer.create(createElement('div', null, renderGroupLabelList(mixed, ', ')));
+    });
+    const items = renderer!.root.findAllByProps({ className: 'group-label-item' });
+    expect(items).toHaveLength(2);
+    // Unique item C must also be wrapped in .group-label-name so it shrinks in mixed flex lists.
+    expect(textOf(items[0]!.findByProps({ className: 'group-label-name' }))).toBe('运维告警群');
+    // Separator is preserved without aria-hidden so screen readers keep item boundaries.
+    const sep = items[0]!.findByProps({ className: 'group-label-sep' });
+    expect(textOf(sep)).toBe(', ');
+    expect(sep.props['aria-hidden']).toBeUndefined();
+    expect(textOf(renderer!.root)).toBe('运维告警群, 发布值班群 (oc_…111111)');
   });
 
   it('distinguishes duplicate-name fixed targets in ConnectorsPage picker and saved list', async () => {

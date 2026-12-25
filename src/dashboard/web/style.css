@@ -14373,12 +14373,31 @@ tbody tr[data-chat]:hover {
   justify-content: flex-start;
 }
 
+.schedule-chip-strip > span.schedule-chat-chip.has-multi-disambiguator {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: var(--radius-md);
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 2px;
+  white-space: normal;
+  text-overflow: clip;
+  line-height: 1.45;
+}
+
 .schedule-chip-strip > span.schedule-chat-chip > span.schedule-chat-chip-prefix {
   flex: none;
   color: inherit;
   font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
   white-space: pre;
   overflow: visible;
+  text-overflow: clip;
 }
 
 .schedule-chip-strip > span.schedule-precondition-chip {
@@ -30807,6 +30826,12 @@ button.schedule-run-log-row:focus-visible {
   white-space: nowrap;
 }
 
+.schedule-chat-picker-summary.is-multi-disambiguated {
+  white-space: normal;
+  text-overflow: clip;
+  line-height: 1.4;
+}
+
 .schedule-chat-picker-trigger small {
   flex: none;
   color: var(--muted);
@@ -45287,33 +45312,62 @@ span.group-label-disambiguated > span.group-label-id {
   white-space: pre;
 }
 
-/* 多目标标签行：每个名称各自截断，ID 后缀保持可见 */
+/* 多目标标签行：窄容器自动折行，每个名称（含无后缀唯一群）各自截断，ID 后缀保持可见 */
 span.group-label-list {
   display: inline-flex;
+  flex-wrap: wrap;
   align-items: baseline;
+  row-gap: 2px;
+  flex: 0 1 auto;
   min-width: 0;
   max-width: 100%;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
 }
 
-span.group-label-list > .group-label-item {
+span.group-label-list > span.group-label-item {
   display: inline-flex;
   align-items: baseline;
   min-width: 0;
   flex: 0 1 auto;
   max-width: 100%;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
 }
 
-span.group-label-list .group-label-disambiguated {
+span.group-label-list > span.group-label-item > span.group-label-disambiguated {
   min-width: 0;
   max-width: 100%;
 }
 
-span.group-label-list .group-label-sep {
+span.group-label-list > span.group-label-item > span.group-label-sep {
   flex: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
   white-space: pre;
 }
 
-.schedule-chip-strip > span.schedule-chat-chip > .schedule-chat-chip-more {
+.schedule-chip-strip > span.schedule-chat-chip > span.schedule-chat-chip-more {
   flex: none;
-  white-space: nowrap;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre;
 }

@@ -18,11 +18,12 @@ export function renderGroupLabel(parts: GroupLabelParts): React.ReactNode {
 }
 
 /**
- * Render several target labels in one truncating flex line. Every item is
- * wrapped so even a unique-name label (no ID suffix) is a shrinkable flex item;
- * otherwise a long plain-text item pushes sibling disambiguators past the
- * clip edge in mixed lists. When no label carries a disambiguator the historical
- * joined text is used unchanged.
+ * Render several target labels with per-item truncation and wrapping. Every
+ * item is wrapped so even a unique-name label (no ID suffix) is a shrinkable
+ * flex item; wrapping onto additional lines in narrow containers prevents
+ * sibling disambiguators from colliding or being clipped when a single line
+ * cannot fit multiple ID suffixes. When no label carries a disambiguator the
+ * historical joined text is used unchanged.
  */
 export function renderGroupLabelList(
   parts: ReadonlyArray<GroupLabelParts>,
@@ -38,13 +39,13 @@ export function renderGroupLabelList(
         const name = part.name || part.text;
         return (
           <span className="group-label-item" key={index}>
-            {index > 0 ? <span className="group-label-sep" aria-hidden="true">{separator}</span> : null}
             <span className="group-label-disambiguated">
               <span className="group-label-name">{name}</span>
               {part.disambiguator
                 ? <span className="group-label-id">{` (${part.disambiguator})`}</span>
                 : null}
             </span>
+            {index < parts.length - 1 ? <span className="group-label-sep">{separator}</span> : null}
           </span>
         );
       })}

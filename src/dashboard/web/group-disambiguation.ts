@@ -60,6 +60,10 @@ export function compactChatId(chatId: string): string {
 function distinguishingTokenById(ids: ReadonlyArray<string>): Map<string, string> {
   const tokens = new Map<string, string>();
   for (const id of ids) {
+    if (id.length < COMPACT_MIN_LEN) {
+      tokens.set(id, id);
+      continue;
+    }
     let suffixLen = COMPACT_SUFFIX_LEN;
     while (suffixLen < id.length) {
       const suffix = id.slice(-suffixLen);
@@ -205,16 +209,29 @@ export interface NameAwareLabelResolver {
   (chatId: string, fallbackName?: string | null): GroupLabelParts;
 }
 
+function compareCodeUnits(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+function pickDeterministicAlias(id: string, candidates: ReadonlySet<string>): string {
+  const list = [...candidates];
+  const friendly = list.filter(alias => alias !== id);
+  const pool = friendly.length > 0 ? friendly : list;
+  pool.sort(compareCodeUnits);
+  return pool[0] ?? '';
+}
+
 export function buildNameAwareLabelResolver(
   occurrences: ReadonlyArray<GroupDisambiguationInput>,
   preferredNames?: ReadonlyMap<string, string>,
 ): NameAwareLabelResolver {
   const idsByName = new Map<string, Set<string>>();
   const namesById = new Map<string, Set<string>>();
-  for (const occurrence of occurrences) {
-    const id = String(occurrence.chatId ?? '').trim();
-    const name = typeof occurrence.name === 'string' ? occurrence.name.trim() : '';
-    if (!id || !name) continue;
+
+  const recordOccurrence = (chatIdRaw: string, nameRaw: string | null | undefined): void => {
+    const id = String(chatIdRaw ?? '').trim();
+    const name = typeof nameRaw === 'string' ? nameRaw.trim() : '';
+    if (!id || !name || isSyntheticGroupSentinel(id)) return;
     let ids = idsByName.get(name);
     if (!ids) {
       ids = new Set<string>();
@@ -227,6 +244,26 @@ export function buildNameAwareLabelResolver(
       namesById.set(id, names);
     }
     names.add(name);
+  };
+
+  for (const occurrence of occurrences) {
+    recordOccurrence(occurrence.chatId, occurrence.name);
+  }
+  if (preferredNames) {
+    for (const [chatId, preferred] of preferredNames) {
+      recordOccurrence(chatId, preferred);
+    }
+  }
+
+  const fallbackNameById = new Map<string, string>();
+  for (const [id, names] of namesById) {
+    const preferred = preferredNames?.get(id)?.trim() ?? '';
+    if (preferred && preferred !== id) {
+      fallbackNameById.set(id, preferred);
+      continue;
+    }
+    const alias = pickDeterministicAlias(id, names);
+    if (alias) fallbackNameById.set(id, alias);
   }
 
   const tokensByName = new Map<string, Map<string, string>>();
@@ -237,14 +274,10 @@ export function buildNameAwareLabelResolver(
 
   return (chatId, fallbackName) => {
     const id = String(chatId ?? '').trim();
-    let name = typeof fallbackName === 'string' ? fallbackName.trim() : '';
-    if (!name && id) {
-      // Secondary targets carry no row-specific name. Prefer the roster name,
-      // otherwise pick one known alias deterministically (never by row order).
-      name = preferredNames?.get(id)?.trim()
-        ?? [...(namesById.get(id) ?? [])].sort()[0]
-        ?? '';
-    }
+    const explicit = typeof fallbackName === 'string' ? fallbackName.trim() : '';
+    // Secondary targets carry no row-specific name. Prefer a non-empty roster
+    // name, otherwise pick one known alias deterministically (never by row order).
+    const name = explicit || (id ? fallbackNameById.get(id) ?? '' : '');
     if (name) {
       const disambiguator = tokensByName.get(name)?.get(id);
       return {

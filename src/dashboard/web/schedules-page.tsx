@@ -1380,6 +1380,11 @@ function scheduleRunHistoryLabel(
   });
 }
 
+function scheduleChatListSeparator(tr: ReturnType<typeof useT>): string {
+  const sep = tr('schedules.chatSummaryTwo', { first: '', second: '' });
+  return sep && sep !== 'schedules.chatSummaryTwo' ? sep : '、';
+}
+
 export function scheduleChatPresentation(
   schedule: ScheduleRow,
   tr: ReturnType<typeof useT>,
@@ -1598,18 +1603,22 @@ function ScheduleRowCard(props: {
           {chatPresentation ? (
             (() => {
               const parts = chatPresentation.parts ?? [];
-              const structured = parts.some(part => part.disambiguator);
-              const prefixLabel = tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat');
               const visibleParts = parts.length > 2 ? parts.slice(0, 2) : parts;
+              const structured = visibleParts.some(part => Boolean(part.disambiguator));
+              const isMultiStructured = structured && visibleParts.length > 1;
+              const prefixLabel = tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat');
+              const separator = scheduleChatListSeparator(tr);
               return (
                 <span
-                  className={`schedule-chat-chip${structured ? ' has-disambiguator' : ''}`}
+                  className={`schedule-chat-chip${structured ? ' has-disambiguator' : ''}${isMultiStructured ? ' has-multi-disambiguator' : ''}`}
                   title={chatPresentation.title}
                 >
                   {structured ? (
                     <>
                       <span className="schedule-chat-chip-prefix">{`${prefixLabel}: `}</span>
-                      {renderGroupLabelList(visibleParts)}
+                      {visibleParts.length === 1
+                        ? renderGroupLabel(visibleParts[0]!)
+                        : renderGroupLabelList(visibleParts, separator)}
                       {parts.length > 2 ? (
                         <span className="schedule-chat-chip-more">
                           {tr('schedules.chatSummaryTail', { count: parts.length, remaining: parts.length - 2 })}
@@ -3722,15 +3731,24 @@ export function ScheduleFormModal(props: {
                 title={selectedChatTitle}
                 onClick={() => setChatPickerOpen(value => !value)}
               >
-                <span className="schedule-chat-picker-summary">
-                  {selectedChatParts.length === 0
-                    ? tr('schedules.form.chatSelectPlaceholder')
-                    : selectedChatParts.length === 1
-                      ? renderGroupLabel(selectedChatParts[0]!)
-                      : selectedChatParts.some(part => part.disambiguator)
-                        ? renderGroupLabelList(selectedChatParts)
-                        : selectedChatParts.map(parts => parts.text).join('、')}
-                </span>
+                {(() => {
+                  const listSep = scheduleChatListSeparator(tr);
+                  const isMultiDisambiguated = selectedChatParts.length > 1
+                    && selectedChatParts.some(part => Boolean(part.disambiguator));
+                  return (
+                    <span
+                      className={`schedule-chat-picker-summary${isMultiDisambiguated ? ' is-multi-disambiguated' : ''}`}
+                    >
+                      {selectedChatParts.length === 0
+                        ? tr('schedules.form.chatSelectPlaceholder')
+                        : selectedChatParts.length === 1
+                          ? renderGroupLabel(selectedChatParts[0]!)
+                          : isMultiDisambiguated
+                            ? renderGroupLabelList(selectedChatParts, listSep)
+                            : selectedChatParts.map(parts => parts.text).join(listSep)}
+                    </span>
+                  );
+                })()}
                 {chatIds.length > 0 ? (
                   <small>{tr('schedules.form.chatSelectedCount', { count: chatIds.length })}</small>
                 ) : null}
