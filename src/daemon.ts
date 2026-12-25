@@ -27259,6 +27259,10 @@ function buildReservedInitialInput(
   const selfBot = getBot(ds.larkAppId);
   const botCfg = selfBot.config;
   const openingTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+  // The dispatch ID can be a reply anchor distinct from the inbound message.
+  const openingReplyContext = openingTurnId && !ds.pendingRawInput
+    ? ds.session.turnReplyContexts?.[openingTurnId]
+    : undefined;
   if (openingTurnId && ds.pendingStructuredOpeningTurnId && ds.pendingFollowUpTurnIds?.length) {
     try {
       mergeStagedSessionTurnInputs(config.session.dataDir, ds.session.sessionId, openingTurnId,
@@ -27283,6 +27287,15 @@ function buildReservedInitialInput(
     {
       larkAppId: ds.larkAppId,
       chatId: ds.chatId,
+      messageLocation: openingReplyContext?.sourceMessageId
+        ? buildInboundMessageLocation({
+          messageId: openingReplyContext.sourceMessageId,
+          sessionTopicRootId: openingReplyContext.target.mode === 'thread'
+            ? openingReplyContext.target.rootMessageId : undefined,
+          opensTopic: openingReplyContext.target.mode === 'plain' && openingReplyContext.inThread === true,
+          crossChatOrigin: openingReplyContext.crossChatOrigin,
+        })
+        : undefined,
       whiteboardId: ds.session.whiteboardId,
       substituteTrigger: ds.pendingSubstituteTrigger,
       displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
@@ -27301,9 +27314,7 @@ function buildReservedInitialInput(
       // 权威 turnId 一致（= 最终 managedTurnOrigin.turnId），sidecar 才能被 claim。
       // raw 命令冷启动（pendingRawInput）的 buffered follow-up 走 raw_input IPC
       // 延迟发送，turnId 权威流不同，暂不启用 hook，保持 inline。
-      turnId: ds.pendingRawInput
-        ? undefined
-        : (ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId),
+      turnId: ds.pendingRawInput ? undefined : openingTurnId,
       sessionBackendType: plannedOpeningBackendType(ds, openingCliId, botCfg),
       promptInjection: sessionPromptInjection(ds),
       linkRefMode: ds.pendingLinkRefMode,

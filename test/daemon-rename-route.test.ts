@@ -3429,6 +3429,42 @@ describe('/rename production routing — must not pre-create a session (review P
     }
   });
 
+  it.each([
+    ['codex', 'thread', undefined],
+    ['codex', 'chat', undefined],
+    ['claude-code', 'thread', undefined],
+    ['codex-app', 'thread', 'om_reply_anchor'],
+  ] as const)('new topic: includes the original Lark message location in the %s %s opening', async (cliId, scope, replyAnchorMessageId) => {
+    const bot = registerBot({
+      larkAppId: APP,
+      larkAppSecret: 's',
+      cliId,
+      allowedUsers: [OWNER],
+      defaultWorkingDir: '/tmp',
+      replyDelivery: 'send',
+    });
+    bot.resolvedAllowedUsers = [OWNER];
+    const messageId = 'om_first_question';
+    const anchor = scope === 'thread' ? messageId : CHAT;
+
+    await handleNewTopic(makeEventData(messageId, '第一条问题'), {
+      ...makeCtx(anchor, messageId), scope, replyAnchorMessageId,
+    });
+
+    expect(mocks.forkWorker).toHaveBeenCalledOnce();
+    const [, opening, admission] = mocks.forkWorker.mock.calls[0]!;
+    expect(admission).toMatchObject({ turnId: replyAnchorMessageId ?? messageId });
+    const root = scope === 'thread' ? ` root_message_id="${messageId}"` : '';
+    const location = `<message_location message_id="${messageId}" placement="${scope}"${root} />`;
+    expect(opening.content.split('<user_message>')[0].match(/<message_location[^>]+>/)?.[0]).toBe(location);
+    if (cliId === 'codex-app') {
+      expect(opening.codexAppInput?.text).toBe('第一条问题');
+      expect(opening.codexAppInput?.additionalContext?.botmux_messageLocation).toEqual({
+        kind: 'untrusted', value: location,
+      });
+    }
+  });
+
   it('R6-B1: a plain-human Codex App NEW TOPIC freezes steer authorization onto the opening fork payload', async () => {
     // Production wiring: the MAIN new-topic entry (handleNewTopicAdmitted), NOT
     // the handleThreadReply safety-net. A pinned-workingDir codex-app bot forks
