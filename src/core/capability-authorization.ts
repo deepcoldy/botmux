@@ -957,7 +957,8 @@ export async function deliverUnattendedLapse(args: {
   // A host-side Meego save failure invalidates the whole compound notice; the
   // caller turns this into the dedicated not-saved notice.
   if (args.meegoLinkCurrent?.() === false) {
-    for (const e of currentRest) rollback(e);
+    // Confirmed-undelivered entries were already rolled back above; unknown
+    // writes retain their claim so a possibly-accepted card is not duplicated.
     return 'undelivered';
   }
   if (delivered.some(e => e.provider === 'meego' && !!e.url)) args.onMeegoLinkDelivered?.();

@@ -363,6 +363,15 @@ describe('authLinkButtonCard', () => {
 });
 
 describe('directOrEphemeral', () => {
+  it('forwards the current fence to the ephemeral fallback', async () => {
+    const ephemeral = vi.fn(async () => 'om_ephemeral');
+    const guard = () => true;
+    const sender = directOrEphemeral(vi.fn(async () => { throw new Error('response lost'); }), ephemeral);
+    await expect(sender('ou_a', LINK, guard)).resolves.toBe('om_ephemeral');
+    expect(ephemeral).toHaveBeenCalledWith('ou_a', expect.any(String), guard);
+  });
+
+
   it('sends a direct message when it can be delivered', async () => {
     const direct = vi.fn(async () => 'om_dm');
     const card = vi.fn(async () => 'om_card');

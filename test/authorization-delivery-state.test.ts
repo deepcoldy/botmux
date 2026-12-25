@@ -85,6 +85,29 @@ describe('authorization delivery state', () => {
     expect(direct).toHaveBeenCalledTimes(1);
   });
 
+  it('keeps unknown claims when the post-delivery Meego fence invalidates the notice', async () => {
+    let meegoCurrent = true;
+    direct.mockImplementationOnce(async () => {
+      meegoCurrent = false;
+      throw new Error('DM accepted; response lost');
+    });
+    const sendDirect = privateNoticeSender(
+      'cli_auth_state', { chatId: 'oc_auth_state', chatType: 'group' }, () => true,
+    );
+    const request = () => deliverUnattendedLapse({
+      appId: 'cli_auth_state', taskId: 'task_meego_fence', taskName: 'nightly', openId: 'ou_auth_state',
+      locale: 'zh', botConfig, entries: [entry], sendDirect, chatId: 'oc_auth_state',
+      isCurrent: () => true, meegoLinkCurrent: () => meegoCurrent,
+    });
+
+    expect(await request()).toBe('undelivered');
+    expect(direct).toHaveBeenCalledTimes(1);
+    // The invalidated fence must not roll back the uncertain write's claim.
+    meegoCurrent = true;
+    expect(await request()).toBe('undelivered');
+    expect(direct).toHaveBeenCalledTimes(1);
+  });
+
   it('releases a definite availability refusal after the fallback is cancelled', async () => {
     let current = true;
     direct.mockRejectedValueOnce(new LarkApiError('out of availability', 230013));

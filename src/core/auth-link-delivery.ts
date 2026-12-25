@@ -233,7 +233,9 @@ export function directOrEphemeral(
         throw error;
       }
       try {
-        return await sendEphemeral(openId, authLinkCard(text));
+        return current
+          ? await sendEphemeral(openId, authLinkCard(text), current)
+          : await sendEphemeral(openId, authLinkCard(text));
       } catch (fallbackError) {
         // A later pre-write cancellation must not erase an earlier uncertain DM.
         if (authorizationAttemptMayHaveCommitted(error)) markErrorWithPriorUncertainCardAttempt(fallbackError);
