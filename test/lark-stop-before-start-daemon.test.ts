@@ -86,8 +86,31 @@ import * as sessionStore from '../src/services/session-store.js';
 import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import {
   commitPendingOpeningCancellation,
+  pendingOpeningTurnId,
+  persistedCancelledCardTurnId,
   settleCancelledPendingOpeningInCommit,
+  shouldSettleCancelledOpeningInCommit,
 } from '../src/core/pending-opening-stop.js';
+import { restorePendingRepoRuntime } from '../src/core/pending-repo-journal.js';
+import {
+  registerActiveIdentityTurn,
+  activeIdentityTurns,
+  clearActiveIdentityTurns,
+} from '../src/core/active-identity-turns.js';
+import {
+  writeSessionIdentity,
+  readSessionIdentityBodyForInvalidation,
+} from '../src/core/cli-identity.js';
+import {
+  rememberLarkToolDelegation,
+  getLarkToolDelegation,
+} from '../src/core/lark-tool-delegation.js';
+import {
+  writePromptContext,
+  claimPromptContext,
+  fingerprintPromptText,
+} from '../src/services/prompt-context-store.js';
+import { sessionCloseBusyState } from '../src/core/session-close-busy.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as daemonActiveSessions,
@@ -1316,5 +1339,231 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     expect(dsSilent.pendingRepo).toBe(false);
     expect(dsSilent.session.initialUserTurnPending).toBe(true);
     expect(notifySilent).not.toHaveBeenCalled();
+  });
+
+  it('clears staged pendingFollowUpInput on cancellation without affecting SQLITE_BUSY rollback or queued tail', async () => {
+    const rootId = 'om_root_raw_followup_cancel';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-raw-followup-cancel',
+      turnId: 'om_raw_open_m1',
+      worktreeCreating: true,
+    });
+    ds.pendingRawInput = '/status';
+    ds.pendingRawTurnId = 'om_raw_open_m1';
+    ds.pendingFollowUpInput = {
+      userPrompt: 'stale raw follow-up',
+      cliInput: '<user_message>stale raw follow-up</user_message>',
+      turnId: 'om_raw_fu_1',
+    };
+    ds.session.queuedActivationTail = [{
+      id: 'tail-after-raw',
+      order: 1,
+      turnId: 'om_after_raw_m2',
+      userPrompt: 'legitimate queued M2',
+      enqueuedAt: Date.now(),
+      cliInput: { content: '<followup>legitimate queued M2</followup>', isFollowUp: true },
+      openingSource: { sender: { openId: OWNER, type: 'user' } },
+    }];
+    sessionStore.updateSession(ds.session);
+
+    // Negative control: persistence failure rolls back without clearing pendingFollowUpInput.
+    const updateSpy = vi.spyOn(sessionStore, 'updateSession').mockImplementationOnce(() => {
+      throw new Error('SQLITE_BUSY');
+    });
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(false);
+    updateSpy.mockRestore();
+    expect(ds.pendingFollowUpInput?.userPrompt).toBe('stale raw follow-up');
+    expect(sessionCloseBusyState(ds)?.queuedInput).toBe(true);
+
+    // Successful cancellation atomically clears pendingRawInput AND pendingFollowUpInput
+    // while keeping queuedActivationTail intact and unblocked.
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingFollowUpInput).toBeUndefined();
+    expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['om_after_raw_m2']);
+
+    // Next commit launches M2 with zero stale pendingFollowUpInput residue.
+    workerPoolMocks.forkWorker.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+    await commitRepoSelection(
+      {
+        ds, rootId, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/repos/alpha',
+      'alpha',
+      { suppressConfirmReply: true },
+    );
+    expect(ds.pendingFollowUpInput).toBeUndefined();
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[2]?.turnId).toBe('om_after_raw_m2');
+  });
+
+  it('releases active identity turn, snapshots, delegation, and prompt sidecar on pre-start cancellation without touching another turn or SQLITE_BUSY rollback', async () => {
+    const dir = tempDirs[tempDirs.length - 1]!;
+    const rootId = 'om_root_identity_cleanup';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-identity-cleanup',
+      turnId: 'om_prep_cancel_m1',
+      pendingRepoCommitInFlight: true,
+    });
+    const sid = ds.session.sessionId;
+    ds.session.queuedActivationTail = [{
+      id: 'tail-keep-identity-m2',
+      order: 1,
+      turnId: 'om_prep_keep_m2',
+      userPrompt: 'M2 must keep its own prepared materials',
+      enqueuedAt: Date.now(),
+      cliInput: { content: '<followup>M2 must keep its own prepared materials</followup>', isFollowUp: true },
+      openingSource: { sender: { openId: OWNER, type: 'user' } },
+    }];
+    sessionStore.updateSession(ds.session);
+
+    // Seed purely synthetic local identity + sidecar state for BOTH cancelled M1 and surviving M2
+    registerActiveIdentityTurn(dir, sid, 'om_prep_cancel_m1');
+    registerActiveIdentityTurn(dir, sid, 'om_prep_keep_m2');
+    writeSessionIdentity(dir, sid, {
+      tool: 'lark-cli', turnId: 'om_prep_cancel_m1', mode: 'denied', message: 'synthetic-m1',
+    } as any, 'proven');
+    writeSessionIdentity(dir, sid, {
+      tool: 'lark-cli', turnId: 'om_prep_keep_m2', mode: 'denied', message: 'synthetic-m2',
+    } as any, 'proven');
+    // Single-snapshot file stamped with M2 MUST NOT be clobbered when cancelling M1
+    writeSessionIdentity(dir, sid, {
+      tool: 'lark-cli', turnId: 'om_prep_keep_m2', mode: 'denied', message: 'synthetic-single-m2',
+    } as any, 'single');
+    // Single-snapshot file for bytedcli stamped with M1 MUST be cleared when cancelling M1
+    writeSessionIdentity(dir, sid, {
+      tool: 'bytedcli', turnId: 'om_prep_cancel_m1', mode: 'denied', message: 'synthetic-single-m1',
+    } as any, 'single');
+    rememberLarkToolDelegation(dir, sid, 'om_prep_cancel_m1', {
+      credentialOpenId: OWNER, unionId: 'on_synth_m1', tools: ['lark-cli'], dispatchRoot: rootId,
+    });
+    rememberLarkToolDelegation(dir, sid, 'om_prep_keep_m2', {
+      credentialOpenId: OWNER, unionId: 'on_synth_m2', tools: ['lark-cli'], dispatchRoot: rootId,
+    });
+    writePromptContext(sid, 'om_prep_cancel_m1', 'initial request', '<sender open_id="ou_owner_daemon" />', { dataDir: dir });
+    writePromptContext(sid, 'om_prep_keep_m2', 'M2 text', '<sender open_id="ou_owner_daemon" />', { dataDir: dir });
+
+    try {
+      // Simulate pre-admission /stop arriving while prepareTurn runs inside commitRepoSelection
+      const prepareGate = deferred<void>();
+      const prepareTurn = vi.fn(async (_session: DaemonSession, turnId: string) => {
+        if (turnId === 'om_prep_cancel_m1') await prepareGate.promise;
+      });
+      workerPoolMocks.forkWorker.mockImplementationOnce((target: DaemonSession) => {
+        target.worker = { killed: false, send: vi.fn() } as any;
+        return true;
+      });
+
+      const commit = commitRepoSelection(
+        {
+          ds, rootId, larkAppId: APP_ID, operatorOpenId: OWNER,
+          activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+          prepareTurn,
+        },
+        '/worktrees/wt-identity-clean',
+        'wt-identity-clean',
+        { suppressConfirmReply: true },
+      );
+      await vi.waitFor(() => expect(prepareTurn).toHaveBeenCalledWith(ds, 'om_prep_cancel_m1'));
+
+      const stopM1 = daemonHandleThreadReply(
+        makeTextEvent(rootId, 'om_stop_after_prepare', OWNER, '/stop'),
+        makeCtx(rootId, 'om_stop_after_prepare'),
+      );
+      await vi.waitFor(() => expect(ds.pendingOpeningStop?.cancelledByMessageIds).toContain('om_stop_after_prepare'));
+
+      prepareGate.resolve();
+      await Promise.all([commit, stopM1]);
+
+      // M1's active identity, proven & single snapshots, delegation, and sidecar are ALL retired.
+      expect(activeIdentityTurns(dir, sid)).toEqual(['om_prep_keep_m2']);
+      expect(readSessionIdentityBodyForInvalidation(dir, sid, 'lark-cli', 'om_prep_cancel_m1', 'proven')).toBeUndefined();
+      expect(readSessionIdentityBodyForInvalidation(dir, sid, 'bytedcli', 'om_prep_cancel_m1', 'single')).toBeUndefined();
+      expect(getLarkToolDelegation(dir, sid, 'om_prep_cancel_m1')).toBeUndefined();
+      expect(claimPromptContext(sid, 'om_prep_cancel_m1', fingerprintPromptText('initial request'))).toBeUndefined();
+
+      // Negative control: M2's identity, single-model snapshot, and delegation were NOT clobbered.
+      expect(readSessionIdentityBodyForInvalidation(dir, sid, 'lark-cli', 'om_prep_keep_m2', 'proven')).toContain('om_prep_keep_m2');
+      expect(readSessionIdentityBodyForInvalidation(dir, sid, 'lark-cli', 'om_prep_keep_m2', 'single')).toContain('om_prep_keep_m2');
+      expect(getLarkToolDelegation(dir, sid, 'om_prep_keep_m2')?.unionId).toBe('on_synth_m2');
+    } finally {
+      clearActiveIdentityTurns(dir, sid);
+    }
+  });
+
+  it('settles a cancelled preparation card after daemon restart using display-only cancelledCardTurnId without turning display metadata into execution authority', async () => {
+    const dir = tempDirs[tempDirs.length - 1]!;
+    const rootId = 'om_root_restart_card_settle';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-restart-card-settle',
+      turnId: 'om_restart_card_m1',
+      worktreeCreating: true,
+    });
+    const sid = ds.session.sessionId;
+    const store = new TurnReplyCardStore(dir);
+
+    // 1) Publish preparation card for M1, then durably cancel M1 and simulate crash before PATCH.
+    clientMocks.replyMessage.mockResolvedValueOnce('om_prep_card_restart_1');
+    await updateTurnReplyPreparationStage(ds, 'om_restart_card_m1', 'worktree_preparing', rootId);
+    expect(store.read({ larkAppId: APP_ID, sessionId: sid, turnId: 'om_restart_card_m1' })?.phase).toBe('working');
+
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    expect(ds.session.pendingRepoSetup?.turnId).toBeUndefined();
+    expect(ds.session.pendingRepoSetup?.cancelledCardTurnId).toBe('om_restart_card_m1');
+
+    // Simulate daemon restart from SQLite (in-memory pendingOpeningStop is gone).
+    sessionStore.init(APP_ID);
+    const reloaded = sessionStore.getSession(sid)!;
+    const restoredDs: DaemonSession = {
+      session: reloaded, worker: null, workerPort: null, workerToken: null,
+      larkAppId: APP_ID, chatId: CHAT_ID, chatType: 'group', scope: 'thread',
+      spawnedAt: Date.now(), cliVersion: '1.0.0', lastMessageAt: Date.now(),
+      hasHistory: false, pendingRepo: false, workingDir: '/repos/alpha', ownerOpenId: OWNER,
+    } as DaemonSession;
+    expect(restorePendingRepoRuntime(restoredDs)).toBe(true);
+
+    // Security invariant: display-only cancelledCardTurnId MUST NOT populate execution/auth turn IDs.
+    expect(restoredDs.pendingTurnId).toBeUndefined();
+    expect(restoredDs.pendingRawTurnId).toBeUndefined();
+    expect(restoredDs.openingDisplayTurnId).toBeUndefined();
+    expect(pendingOpeningTurnId(restoredDs)).toBeUndefined();
+    expect(persistedCancelledCardTurnId(restoredDs.session)).toBe('om_restart_card_m1');
+
+    // Negative control: a forged cancelledCardTurnId NOT in cancelledActivationTurnIds is rejected.
+    expect(persistedCancelledCardTurnId({
+      pendingRepoSetup: { mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: 'om_forged_active' },
+      cancelledActivationTurnIds: ['om_restart_card_m1'],
+    })).toBeUndefined();
+    expect(shouldSettleCancelledOpeningInCommit(
+      {
+        ...restoredDs,
+        session: {
+          ...restoredDs.session,
+          pendingRepoSetup: { mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: 'om_forged_active' },
+          cancelledActivationTurnIds: ['om_restart_card_m1'],
+          queuedActivationTail: undefined,
+        },
+      } as DaemonSession,
+      false,
+      undefined,
+    )).toBe(false);
+
+    // Restored auto-worktree commit settles M1's preparation card to 'cancelled' and stays idle.
+    const activeMap = new Map([[sessionKey(rootId, APP_ID), restoredDs]]);
+    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockResolvedValueOnce({ dir: '/worktrees/wt-restart-card' });
+    await runAutoWorktreeCommit({
+      ds: restoredDs, anchor: rootId, larkAppId: APP_ID, baseDir: '/repos/alpha',
+      title: 'initial request', prompt: '', operatorOpenId: OWNER,
+      activeSessions: activeMap, notify: vi.fn(async () => undefined), force: false,
+    });
+
+    expect(workerPoolMocks.forkWorker).not.toHaveBeenCalled();
+    expect(restoredDs.pendingRepo).toBe(false);
+    expect(restoredDs.session.initialUserTurnPending).toBe(true);
+    expect(store.read({ larkAppId: APP_ID, sessionId: sid, turnId: 'om_restart_card_m1' })?.phase).toBe('cancelled');
   });
 });

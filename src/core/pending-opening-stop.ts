@@ -1,6 +1,17 @@
 import type { DaemonSession } from './types.js';
 import type { CliTurnPayload, PendingRepoSetup, QueuedActivationTailEntry, Session } from '../types.js';
+import { config } from '../config.js';
 import * as sessionStore from '../services/session-store.js';
+import { removePromptContextForTurn } from '../services/prompt-context-store.js';
+import { TRIGGER_USER_AUTH_TOOLS } from '../services/trigger-user-auth.js';
+import { releaseActiveIdentityTurn } from './active-identity-turns.js';
+import {
+  clearSessionIdentity,
+  clearSessionIdentityIfUnchanged,
+  readSessionIdentityBodyForInvalidation,
+} from './cli-identity.js';
+import { rememberLarkToolDelegation } from './lark-tool-delegation.js';
+import { hostedTurnProvenance } from './hosted-turn-provenance.js';
 
 export type PendingRepoSetupMeta = Pick<
   PendingRepoSetup,
@@ -47,6 +58,7 @@ export function hasBufferedPendingOpening(ds: DaemonSession): boolean {
     || ds.pendingCodexAppText !== undefined
     || (ds.pendingAttachments?.length ?? 0) > 0
     || !!ds.pendingRawInput
+    || !!ds.pendingFollowUpInput
     || (ds.pendingFollowUps?.length ?? 0) > 0
     || ds.pendingChatContext !== undefined
     || ds.pendingGroupJoinContext !== undefined;
@@ -82,7 +94,21 @@ function nextPendingQueuedActivationHead(
 }
 
 export function pendingOpeningTurnId(ds: DaemonSession): string | undefined {
-  return ds.pendingRawTurnId ?? ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+  return ds.pendingRawTurnId
+    ?? ds.pendingTurnId
+    ?? ds.pendingFollowUpInput?.turnId
+    ?? ds.session.pendingRepoSetup?.turnId;
+}
+
+/** Display-only cancelled preparation-card turnId carried across restart.
+ *  Verified against `cancelledActivationTurnIds` so display metadata can never
+ *  target an active or uncancelled turn, and never used for execution/auth. */
+export function persistedCancelledCardTurnId(
+  session: Pick<Session, 'pendingRepoSetup' | 'cancelledActivationTurnIds'>,
+): string | undefined {
+  const candidate = session.pendingRepoSetup?.cancelledCardTurnId;
+  if (!candidate) return undefined;
+  return (session.cancelledActivationTurnIds ?? []).includes(candidate) ? candidate : undefined;
 }
 
 function extractPendingRepoSetupMeta(setup: PendingRepoSetup | undefined): PendingRepoSetupMeta | undefined {
@@ -240,12 +266,81 @@ export function shouldSettleCancelledOpeningInCommit(
   if (ds.pendingOpeningStop !== undefined) return true;
   if (hasPendingQueuedActivationTail(ds.session)) return true;
   if (
-    ds.session.pendingRepoSetup?.mode === 'auto_worktree'
+    ds.session.pendingRepoSetup
+    && (ds.session.pendingRepoSetup.mode === 'auto_worktree'
+      || persistedCancelledCardTurnId(ds.session) !== undefined)
     && (ds.session.cancelledActivationTurnIds?.length ?? 0) > 0
   ) {
     return true;
   }
   return false;
+}
+
+function collectPendingOpeningTurnIds(
+  ds: DaemonSession,
+  targetTurnId: string | undefined,
+): string[] {
+  return [...new Set([
+    targetTurnId,
+    ds.pendingRawTurnId,
+    ds.pendingTurnId,
+    ds.pendingFollowUpInput?.turnId,
+    ds.pendingFollowUpTurnId,
+    ...(ds.pendingFollowUpTurnIds ?? []),
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0))];
+}
+
+function singleIdentityMatchesTurn(body: string, turnId: string): boolean {
+  const expectedLine = `BOTMUX_IDENTITY_TURN='${turnId.replaceAll("'", "'\\''")}'`;
+  return body.split('\n').includes(expectedLine);
+}
+
+/**
+ * Release daemon-side prepared identity material, delegation, provenance, and
+ * prompt-context sidecars strictly scoped to the cancelled opening turn(s).
+ * Never touches a promoted successor, queued tail entry, or live worker turn.
+ */
+function retireCancelledOpeningTurnArtifacts(
+  ds: DaemonSession,
+  turnIds: readonly string[],
+): void {
+  if (turnIds.length === 0) return;
+  if (ds.worker && !ds.worker.killed) return;
+  const sessionId = ds.session.sessionId;
+  const dataDir = config.session.dataDir;
+  const cancelledSet = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  const liveTailTurns = new Set(
+    (ds.session.queuedActivationTail ?? [])
+      .filter(entry => !cancelledSet.has(entry.turnId))
+      .map(entry => entry.turnId),
+  );
+  const protectedPromotedTurn = ds.session.queuedActivationPending
+    ? ds.session.queuedActivationTurnId
+    : undefined;
+
+  let retiredAny = false;
+  for (const turnId of turnIds) {
+    if (!turnId || liveTailTurns.has(turnId) || turnId === protectedPromotedTurn) continue;
+    retiredAny = true;
+    removePromptContextForTurn(sessionId, turnId, dataDir);
+    releaseActiveIdentityTurn(dataDir, sessionId, turnId);
+    rememberLarkToolDelegation(dataDir, sessionId, turnId, undefined);
+    for (const tool of TRIGGER_USER_AUTH_TOOLS) {
+      clearSessionIdentity(dataDir, sessionId, tool, turnId, 'proven');
+      const singleBody = readSessionIdentityBodyForInvalidation(dataDir, sessionId, tool, turnId, 'single');
+      if (singleBody !== undefined && singleIdentityMatchesTurn(singleBody, turnId)) {
+        clearSessionIdentityIfUnchanged(dataDir, sessionId, tool, turnId, 'single', singleBody);
+      }
+    }
+    const released = hostedTurnProvenance.releaseTurn(ds.larkAppId, sessionId, turnId);
+    if (released || !hostedTurnProvenance.boundSourceRefForTurn(ds.larkAppId, sessionId, turnId)) {
+      ds.hostedTurnSourceRefs?.delete(turnId);
+      if (ds.hostedTurnSourceRefs?.size === 0) ds.hostedTurnSourceRefs = undefined;
+    }
+  }
+  if (retiredAny) {
+    ds.lastPublishedIdentityModel = undefined;
+  }
 }
 
 function clearBufferedPendingOpeningFields(
@@ -265,6 +360,7 @@ function clearBufferedPendingOpeningFields(
   ds.pendingRawInputEnqueuedAt = undefined;
   ds.pendingRawTurnId = undefined;
   ds.pendingRawDurablePrimary = undefined;
+  ds.pendingFollowUpInput = undefined;
   ds.pendingCodexAppText = undefined;
   ds.pendingAcceptedInput = undefined;
   ds.pendingCodexAppApplicationContext = undefined;
@@ -348,7 +444,11 @@ export function commitPendingOpeningCancellation(
   if (keepSetupForRecovery) {
     ds.session.queued = true;
     ds.session.pendingRepoSetup = setupMeta
-      ? { ...setupMeta, prompt: '' }
+      ? {
+          ...setupMeta,
+          prompt: '',
+          ...(targetTurnId ? { cancelledCardTurnId: targetTurnId } : {}),
+        }
       : undefined;
     if (!hasTail) {
       ds.session.initialUserTurnPending = true;
@@ -359,6 +459,7 @@ export function commitPendingOpeningCancellation(
     ds.session.initialUserTurnPending = true;
   }
 
+  const openingTurnIds = collectPendingOpeningTurnIds(ds, targetTurnId);
   try {
     sessionStore.updateSession(ds.session);
   } catch {
@@ -376,6 +477,7 @@ export function commitPendingOpeningCancellation(
   }
 
   clearBufferedPendingOpeningFields(ds, targetTurnId);
+  retireCancelledOpeningTurnArtifacts(ds, openingTurnIds);
 
   ds.pendingOpeningStop = {
     ...(ds.pendingOpeningStop ?? {}),
@@ -697,7 +799,9 @@ export async function settleCancelledPendingOpeningInCommit(
     return { kind: 'promoted_tail', cancelledTurnId, forkAccepted };
   };
 
+  const restoredCardTurnId = persistedCancelledCardTurnId(ds.session);
   let cancelledTurnId = ds.pendingOpeningStop?.turnId ?? opts.expectedTurnId;
+  const resolvedCancelledCardTurnId = (): string | undefined => cancelledTurnId ?? restoredCardTurnId;
   const needsCancel = (ds.pendingOpeningStop !== undefined && !ds.pendingOpeningStop.committed)
     || hasBufferedPendingOpening(ds);
 
@@ -725,7 +829,7 @@ export async function settleCancelledPendingOpeningInCommit(
       || !hasRecoverablePromotedActivation(ds.session)) {
       return { kind: 'aborted' };
     }
-    return forkPromotedJournal(cancelledTurnId);
+    return forkPromotedJournal(resolvedCancelledCardTurnId());
   }
 
   const hasTail = hasPendingQueuedActivationTail(ds.session);
@@ -751,6 +855,9 @@ export async function settleCancelledPendingOpeningInCommit(
       if (targetTurnId) cancelledTurnId = targetTurnId;
     }
 
+    const openingTurnIds = needsCancel
+      ? collectPendingOpeningTurnIds(ds, targetTurnId)
+      : (cancelledTurnId ? [cancelledTurnId] : []);
     const priorWorkingDir = ds.workingDir;
     const priorSession = {
       workingDir: ds.session.workingDir,
@@ -809,12 +916,13 @@ export async function settleCancelledPendingOpeningInCommit(
         committed: true,
       };
     }
+    retireCancelledOpeningTurnArtifacts(ds, openingTurnIds);
     transferPendingOpeningStopReceipt(ds);
     opts.markInitialUserTurnPending(ds);
     ds.pendingRepo = false;
     ds.initialStartPending = false;
     opts.publishAttentionPatch(ds);
-    return { kind: 'cancelled_idle', cancelledTurnId };
+    return { kind: 'cancelled_idle', cancelledTurnId: resolvedCancelledCardTurnId() };
   }
 
   // Path 3: Queued tail exists — commit M1 cancellation (retaining stripped
@@ -827,6 +935,8 @@ export async function settleCancelledPendingOpeningInCommit(
     );
     if (!res.cancelled) return { kind: 'aborted' };
     if (res.turnId) cancelledTurnId = res.turnId;
+  } else if (cancelledTurnId) {
+    retireCancelledOpeningTurnArtifacts(ds, [cancelledTurnId]);
   }
 
   opts.pinWorkingDir();
@@ -844,7 +954,7 @@ export async function settleCancelledPendingOpeningInCommit(
       sessionStore.updateSession(ds.session);
     }
     opts.publishAttentionPatch(ds);
-    return { kind: 'cancelled_idle', cancelledTurnId };
+    return { kind: 'cancelled_idle', cancelledTurnId: resolvedCancelledCardTurnId() };
   };
 
   // Prepare the exact next head BEFORE consuming it. A rejection therefore
@@ -921,5 +1031,5 @@ export async function settleCancelledPendingOpeningInCommit(
     return { kind: 'aborted' };
   }
 
-  return forkPromotedJournal(cancelledTurnId);
+  return forkPromotedJournal(resolvedCancelledCardTurnId());
 }

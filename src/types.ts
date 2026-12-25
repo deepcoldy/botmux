@@ -2999,6 +2999,11 @@ export interface PendingRepoSetup {
   prompt: string;
   rawInput?: string;
   turnId?: string;
+  /** Display-only turn id of a pre-worker opening cancelled before its
+   *  preparation card could be settled (e.g. daemon restart after Stop).
+   *  Used ONLY to terminalize an existing preparation card as `cancelled`
+   *  (`existingOnly: true`); never read as an execution, dispatch, or auth id. */
+  cancelledCardTurnId?: string;
   baseDir?: string;
   force?: boolean;
   worktreePath?: string;

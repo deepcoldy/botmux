@@ -171,6 +171,7 @@ import {
   isPendingOpeningStopEligible,
   markPendingOpeningStopBeforeAdmission,
   pendingOpeningTurnId,
+  persistedCancelledCardTurnId,
   settleCancelledPendingOpeningInCommit,
   shouldSettleCancelledOpeningInCommit,
   transferPendingOpeningStopReceipt,
@@ -1538,6 +1539,10 @@ export async function runAutoWorktreeCommit(deps: {
   const notifyForAudience = async (message: string, ...literalPaths: Array<string | undefined>): Promise<unknown> =>
     notify(scrubForAudience(message, ...literalPaths));
   const preparationTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+  // Display-only: if this auto-worktree was restored after a daemon restart
+  // following Stop, capture the cancelled opening's card turnId solely to
+  // terminalize its existing preparation card as `cancelled` (`existingOnly`).
+  const cancelledPreparationCardTurnId = persistedCancelledCardTurnId(ds.session);
   const publishPreparationStage = async (
     stage: 'worktree_preparing' | 'session_starting',
     targetTurnId: string | undefined = preparationTurnId,
@@ -1573,6 +1578,18 @@ export async function runAutoWorktreeCommit(deps: {
   // Hoisted so the fail-closed catch can terminalize the stage card it created.
   let worktreeStageVisible = false;
   try {
+    if (!preparationTurnId && cancelledPreparationCardTurnId) {
+      try {
+        const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+        await settleTurnReplyPreparationStage(
+          ds,
+          cancelledPreparationCardTurnId,
+          anchor,
+          t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
+          { phase: 'cancelled', existingOnly: true },
+        );
+      } catch { /* best-effort card settle */ }
+    }
     const { maybeCreateDefaultWorktree } = await import('../../services/default-worktree.js');
     // The worktree stage is the unified-card replacement for the ordinary
     // "creating worktree" notice, so the explicit notify=false opt-out must
@@ -1708,12 +1725,15 @@ export async function runAutoWorktreeCommit(deps: {
             ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
             : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
       logger.warn(`[${tag(ds)}] auto-worktree fail-closed (${e.cause}, stage=${e.stage}, reason=${e.reasonCode}, session refused): ${e.reason}`);
-      if (cancelledPreparation && worktreeStageVisible && preparationTurnId) {
+      const failClosedCancelledCardTurnId = (worktreeStageVisible && preparationTurnId)
+        ? preparationTurnId
+        : cancelledPreparationCardTurnId;
+      if (cancelledPreparation && failClosedCancelledCardTurnId) {
         try {
           const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
           await settleTurnReplyPreparationStage(
             ds,
-            preparationTurnId,
+            failClosedCancelledCardTurnId,
             anchor,
             t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
             { phase: 'cancelled', existingOnly: true },
@@ -1798,13 +1818,16 @@ export async function runAutoWorktreeCommit(deps: {
     // when the forced /tw flow never had a repo picker card.
     const error = e instanceof Error ? e.message : String(e);
     logger.error(`[${tag(ds)}] auto-worktree commit failed (session recoverable on next message): ${error}`);
+    const genericCancelledCardTurnId = (worktreeStageVisible && preparationTurnId)
+      ? preparationTurnId
+      : cancelledPreparationCardTurnId;
     if (cancelledOnly && ds.pendingRepo) {
-      if (worktreeStageVisible && preparationTurnId) {
+      if (genericCancelledCardTurnId) {
         try {
           const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
           await settleTurnReplyPreparationStage(
             ds,
-            preparationTurnId,
+            genericCancelledCardTurnId,
             anchor,
             t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
             { phase: 'cancelled', existingOnly: true },
@@ -1854,12 +1877,12 @@ export async function runAutoWorktreeCommit(deps: {
           { phase: 'ambiguous', owns: () => ds.pendingRepo === true },
         );
       } catch { preparationSettled = false; }
-    } else if (cancelledPreparation && !cancelledOnly && worktreeStageVisible && preparationTurnId && ds.pendingRepo) {
+    } else if (cancelledPreparation && !cancelledOnly && genericCancelledCardTurnId && ds.pendingRepo) {
       try {
         const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
         await settleTurnReplyPreparationStage(
           ds,
-          preparationTurnId,
+          genericCancelledCardTurnId,
           anchor,
           t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
           { phase: 'cancelled', existingOnly: true },

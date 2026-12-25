@@ -269,12 +269,28 @@ async function resumeRestoredPendingRepoSetup(
   // identity, not that the Lark message still exists. Persist the replacement
   // before best-effort withdrawal so exactly one card remains authoritative.
   const oldCardMessageId = setup.repoCardMessageId;
+  const settleRestoredCancelledCard = async (turnId: string | undefined): Promise<void> => {
+    if (!turnId) return;
+    try {
+      const { settleTurnReplyPreparationStage } = await import('./turn-reply-card.js');
+      await settleTurnReplyPreparationStage(
+        ds,
+        turnId,
+        anchor,
+        t('cmd.stop.stopped', undefined, localeForBot(ds.larkAppId)),
+        { phase: 'cancelled', existingOnly: true },
+      );
+    } catch { /* best-effort card settle */ }
+  };
+  const pendingOpeningStop = await import('./pending-opening-stop.js');
+  const restoredCancelledCardTurnId = pendingOpeningStop.persistedCancelledCardTurnId(ds.session);
   // The directory this opening would start in without a pick is missing: the
   // picker in its missing-directory form, as on the first attempt (daemon's
   // publishMissingStartDirPicker); the no-project start below would be refused.
   const { missingStartDir, publishWorkingDirRecovery } = await import('./working-dir-recovery.js');
   const missingDir = missingStartDir(ds);
   if (missingDir) {
+    await settleRestoredCancelledCard(restoredCancelledCardTurnId);
     const { sendMessage, replyMessage, deleteMessage } = await import('../im/lark/client.js');
     const messageId = await publishWorkingDirRecovery(ds, missingDir, {
       sessionReply: (_rootId, content, msgType = 'text') => ds.scope === 'thread'
@@ -294,6 +310,7 @@ async function resumeRestoredPendingRepoSetup(
     ? scanMultipleProjects(scanDirs, 3, globalConfigModule.repoPickerScanOptions())
     : [];
   if (projects.length > 0) {
+    await settleRestoredCancelledCard(restoredCancelledCardTurnId);
     const bot = getBot(ds.larkAppId);
     const card = buildRepoSelectCard(
       projects,
@@ -314,6 +331,54 @@ async function resumeRestoredPendingRepoSetup(
     }
     announcePendingRepoSession(ds);
     logger.info(`[${ds.session.sessionId.substring(0, 8)}] Re-posted durable pending repo picker`);
+    return;
+  }
+
+  // Before running the normal no-project opening fallback, settle any cancelled
+  // pre-worker opening (promoting its queued tail with full opening context or
+  // leaving the session idle) instead of forking an empty cancelled opening.
+  const openingTurnIdAtRestore = pendingOpeningStop.pendingOpeningTurnId(ds);
+  const hadOpeningAtRestore = pendingOpeningStop.hasBufferedPendingOpening(ds);
+  if (pendingOpeningStop.shouldSettleCancelledOpeningInCommit(ds, hadOpeningAtRestore, openingTurnIdAtRestore)) {
+    const bot = getBot(ds.larkAppId);
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? bot.config.cliId;
+    const [workerPool, { markInitialUserTurnPending }, sessionActivity] = await Promise.all([
+      import('./worker-pool.js'),
+      import('./initial-user-turn.js'),
+      import('./session-activity.js'),
+    ]);
+    const canPrepareTurn = typeof workerPool.canPrepareQueuedActivationTailTurn === 'function'
+      ? workerPool.canPrepareQueuedActivationTailTurn
+      : () => false;
+    const publishPatch = typeof sessionActivity.publishAttentionPatch === 'function'
+      ? sessionActivity.publishAttentionPatch
+      : () => {};
+    const outcome = await pendingOpeningStop.settleCancelledPendingOpeningInCommit(ds, {
+      expectedTurnId: openingTurnIdAtRestore,
+      pinWorkingDir: () => {},
+      ensureSessionWhiteboard,
+      prepareTurn,
+      canPrepareTurn,
+      isStillCurrent: () => ds.session.status === 'active'
+        && activeSessions.get(activeSessionKey(ds)) === ds,
+      isCodexApp: cliId === 'codex-app',
+      promoteQueuedActivationTail,
+      forkWorker,
+      markInitialUserTurnPending,
+      publishAttentionPatch: publishPatch,
+    });
+    if (outcome.kind === 'cancelled_idle' || outcome.kind === 'promoted_tail') {
+      if (oldCardMessageId) {
+        const { deleteMessage } = await import('../im/lark/client.js');
+        void deleteMessage(ds.larkAppId, oldCardMessageId).catch(() => {});
+      }
+      ds.repoCardMessageId = undefined;
+      await settleRestoredCancelledCard(outcome.cancelledTurnId);
+      logger.info(
+        `[${ds.session.sessionId.substring(0, 8)}] Settled cancelled pending repo opening without selectable projects`
+        + `${outcome.kind === 'promoted_tail' && outcome.forkAccepted ? '; promoted queued follow-up' : ' (session kept idle)'}`,
+      );
+    }
     return;
   }
 
