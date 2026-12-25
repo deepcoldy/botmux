@@ -225,6 +225,11 @@ const mockResolveCurrentChatBotOpenIds = vi.fn(async (_recv: string, _chat: stri
 const mockResolveSiblingBot = vi.fn(async () => ({ ok: false, reason: 'default_no_sibling' } as
   { ok: true; larkAppId: string; botName: string; senderOpenId: string } | { ok: false; reason: string }));
 const mockGetChatMode = vi.fn(async () => 'topic' as 'group' | 'topic' | 'p2p');
+const defaultChatModeWithFallback = async (...args: any[]) => ({
+  mode: await mockGetChatMode(...args),
+  fallback: false,
+});
+const mockGetChatModeWithFallback = vi.fn(defaultChatModeWithFallback);
 const mockGetCachedChatMode = vi.fn(() => undefined as 'group' | 'topic' | 'p2p' | undefined);
 const mockGetChatModeStrict = vi.fn(async () => 'group' as 'group' | 'topic' | 'p2p' | 'unknown');
 const mockGetCachedChatModeStrict = vi.fn(() => 'group' as 'group' | 'topic' | 'p2p' | undefined);
@@ -259,6 +264,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   getChatContext: (...args: any[]) => mockSignedChatContext(...args),
   getChatInfo: (...args: any[]) => mockGetChatInfo(...args),
   getChatMode: (...args: any[]) => mockGetChatMode(...args),
+  getChatModeWithFallback: (...args: any[]) => mockGetChatModeWithFallback(...args),
   getCachedChatMode: (...args: any[]) => mockGetCachedChatMode(...args),
   getChatModeStrict: (...args: any[]) => mockGetChatModeStrict(...args),
   getCachedChatModeStrict: (...args: any[]) => mockGetCachedChatModeStrict(...args),
@@ -7662,6 +7668,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     mockGetOwnerOpenId.mockReturnValue(undefined);
     mockGetCachedChatMode.mockReset();
     mockGetCachedChatMode.mockReturnValue(undefined);
+    mockGetChatModeWithFallback.mockReset().mockImplementation(defaultChatModeWithFallback);
     mockRecordObservedBots.mockClear();
     mockApplyDelegatedGrants.mockClear();
     setupBotState();
@@ -10579,6 +10586,545 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
       substituteTrigger: undefined,
     }));
+  });
+
+  it('personalSubstitute: empty prefixes with mention disabled hard-silence rejected ordinary candidates', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [], keywords: ['urgent'],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: empty prefixes with mention disabled route admitted text without stripping a token', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({
+        personalSubstitute: true,
+        promptText: 'ordinary question',
+        target: expect.objectContaining({ openId: 'ou_sub' }),
+      }),
+    }));
+  });
+
+  it.each([false, true])('personalSubstitute: direct Bot mention keeps the ordinary route with empty mentionless prefixes (isolation=%s)', async substituteTopicSessions => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never', substituteTopicSessions });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      rootId: 'om_owned',
+      content: JSON.stringify({ text: '@_bot_a ordinary question' }),
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: direct Bot plus an explicit target remains a substitute hand-off with empty prefixes', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never', substituteTopicSessions: false });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      rootId: 'om_owned',
+      content: JSON.stringify({ text: '@_bot_a @_sub explicit hand-off' }),
+      mentions: [
+        { key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } },
+        { key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } },
+      ],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({
+        personalSubstitute: true,
+        target: expect.objectContaining({ openId: 'ou_sub' }),
+      }),
+    }));
+  });
+
+  it.each([
+    { label: 'empty', chats: [] as string[], ordinaryRoute: true },
+    { label: 'outside', chats: ['oc_other'], ordinaryRoute: true },
+    { label: 'inside', chats: ['chat-001'], ordinaryRoute: false },
+  ])('personalSubstitute: empty prefixes respect the $label allowlist before hard-silencing', async ({ chats, ordinaryRoute }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [], keywords: ['urgent'], chatScope: 'allowlist', chats,
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    if (ordinaryRoute) {
+      expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+        substituteTrigger: undefined,
+      }));
+    } else {
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([
+    { label: 'otherwise admitted', keywords: [] as string[] },
+    { label: 'keyword-rejected', keywords: ['urgent'] },
+  ])('personalSubstitute: unconfirmed chat-mode fallback keeps the $label message on ordinary Bot routing', async ({ keywords }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [], keywords,
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatModeWithFallback.mockResolvedValue({ mode: 'group', fallback: true });
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: app-only targets do not hard-silence ordinary Bot messages', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ appId: 'app_peer' }],
+      requireMention: false, triggerPrefixes: [],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: mixed app and human targets retain the human unprefixed route', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ appId: 'app_peer' }, { openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({
+        personalSubstitute: true,
+        target: expect.objectContaining({ openId: 'ou_sub' }),
+      }),
+    }));
+  });
+
+  it.each(['ws-first', 'bridge-first'] as const)('personalSubstitute: direct Bot mention is delivered once across WS and bridge (%s)', async order => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    const personal = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [] as string[],
+    };
+    personalRuntimeFixture.global = personal;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const suffix = order === 'ws-first' ? 'ws' : 'bridge';
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: `om_direct_${suffix}`, rootId: `om_owned_${suffix}`,
+      content: JSON.stringify({ text: '@_bot_a ordinary question' }),
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    event.header = { event_id: `evt_direct_${suffix}` };
+    event.message.create_time = String(Date.now());
+    const bridgeMessage = {
+      eventId: event.header.event_id, providerMessageId: `provider_${suffix}`,
+      openMessageId: event.message.message_id, chatId: event.message.chat_id,
+      providerChatId: `provider_chat_${suffix}`, openChatId: event.message.chat_id,
+      chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
+      rootMessageId: event.message.root_id,
+      sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
+      mentions: [{ openId: MY_OPEN_ID, name: 'BotA', isSelf: false }],
+      text: '@BotA ordinary question', hasAttachments: false,
+      createdAtMs: Number(event.message.create_time),
+    };
+    const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+    const bridgeNew = vi.fn(async () => {});
+    const bridgeReply = vi.fn(async () => {});
+    const deliverBridge = createPersonalSubstituteInboundDelivery({
+      larkAppId: MY_APP_ID,
+      resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+      ownsSession: () => false, handleNewTopic: bridgeNew, handleThreadReply: bridgeReply,
+    });
+    const runWs = async () => {
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    if (order === 'ws-first') {
+      await runWs();
+      await deliverBridge(bridgeMessage);
+    } else {
+      await deliverBridge(bridgeMessage);
+      await runWs();
+    }
+    const wsCalls = handlers.handleThreadReply.mock.calls.filter(([data]) => data.message.message_id === event.message.message_id);
+    const bridgeCalls = [...bridgeNew.mock.calls, ...bridgeReply.mock.calls];
+    expect(wsCalls).toHaveLength(1);
+    expect(wsCalls[0][1].substituteTrigger).toBeUndefined();
+    expect(bridgeCalls).toHaveLength(0);
+  });
+
+  it.each(['ws-first', 'bridge-first'] as const)('personalSubstitute: unconfirmed WS chat mode does not double-deliver with a confirmed bridge copy (%s)', async order => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    const personal = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [] as string[],
+    };
+    personalRuntimeFixture.global = personal;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatModeWithFallback.mockResolvedValue({ mode: 'group', fallback: true });
+    const suffix = order === 'ws-first' ? 'fallback_ws' : 'fallback_bridge';
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: `om_${suffix}`, rootId: `om_owned_${suffix}`,
+      content: JSON.stringify({ text: 'ordinary question' }), mentions: [],
+    });
+    event.header = { event_id: `evt_${suffix}` };
+    event.message.create_time = String(Date.now());
+    const bridgeMessage = {
+      eventId: event.header.event_id, providerMessageId: `provider_${suffix}`,
+      openMessageId: event.message.message_id, chatId: event.message.chat_id,
+      providerChatId: `provider_chat_${suffix}`, openChatId: event.message.chat_id,
+      chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
+      rootMessageId: event.message.root_id,
+      sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
+      mentions: [], text: 'ordinary question', hasAttachments: false,
+      createdAtMs: Number(event.message.create_time),
+    };
+    const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+    const bridgeNew = vi.fn(async () => {});
+    const bridgeReply = vi.fn(async () => {});
+    const deliverBridge = createPersonalSubstituteInboundDelivery({
+      larkAppId: MY_APP_ID,
+      resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+      ownsSession: () => false, handleNewTopic: bridgeNew, handleThreadReply: bridgeReply,
+    });
+    const runWs = async () => {
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    if (order === 'ws-first') {
+      await runWs();
+      await deliverBridge(bridgeMessage);
+    } else {
+      await deliverBridge(bridgeMessage);
+      await runWs();
+    }
+    const wsCalls = handlers.handleThreadReply.mock.calls.filter(([data]) => data.message.message_id === event.message.message_id);
+    const bridgeCalls = [...bridgeNew.mock.calls, ...bridgeReply.mock.calls];
+    if (order === 'ws-first') {
+      expect(wsCalls).toHaveLength(1);
+      expect(wsCalls[0][1].substituteTrigger).toBeUndefined();
+      expect(bridgeCalls).toHaveLength(0);
+    } else {
+      expect(bridgeCalls).toHaveLength(1);
+      expect(wsCalls).toHaveLength(0);
+    }
+    expect(wsCalls.length + bridgeCalls.length).toBe(1);
+  });
+
+  it('personalSubstitute: fallback ordinary routing survives a bridge-only gate denial', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    const personal = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [] as string[], keywords: ['urgent'],
+    };
+    personalRuntimeFixture.global = personal;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatModeWithFallback.mockResolvedValue({ mode: 'group', fallback: true });
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_fallback_bridge_denied', rootId: 'om_owned_bridge_denied',
+      content: JSON.stringify({ text: 'ordinary answer' }), mentions: [],
+    });
+    event.header = { event_id: 'evt_fallback_bridge_denied' };
+    event.message.create_time = String(Date.now());
+    const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+    const bridgeNew = vi.fn(async () => {});
+    const deliverBridge = createPersonalSubstituteInboundDelivery({
+      larkAppId: MY_APP_ID,
+      resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+      ownsSession: () => false, handleNewTopic: bridgeNew, handleThreadReply: vi.fn(async () => {}),
+    });
+    await deliverBridge({
+      eventId: event.header.event_id, providerMessageId: 'provider_bridge_denied',
+      openMessageId: event.message.message_id, chatId: event.message.chat_id,
+      providerChatId: 'provider_chat_bridge_denied', openChatId: event.message.chat_id,
+      chatType: 'group', chatMode: 'group', isExternal: false,
+      sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
+      mentions: [], text: 'ordinary answer', hasAttachments: false,
+      createdAtMs: Number(event.message.create_time),
+    });
+    expect(bridgeNew).not.toHaveBeenCalled();
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it.each([
+    { reason: 'topic disabled', order: 'ws-first', personalPatch: { topicGroups: false }, bridgePatch: { chatMode: 'topic' as const }, ownsSession: false },
+    { reason: 'topic disabled', order: 'bridge-first', personalPatch: { topicGroups: false }, bridgePatch: { chatMode: 'topic' as const }, ownsSession: false },
+    { reason: 'external blocked', order: 'ws-first', personalPatch: {}, bridgePatch: { isExternal: true }, ownsSession: false },
+    { reason: 'external blocked', order: 'bridge-first', personalPatch: {}, bridgePatch: { isExternal: true }, ownsSession: false },
+    { reason: 'active topic backoff', order: 'ws-first', personalPatch: { topicActiveSessionTrigger: false }, bridgePatch: { chatMode: 'topic' as const }, ownsSession: true },
+    { reason: 'active topic backoff', order: 'bridge-first', personalPatch: { topicActiveSessionTrigger: false }, bridgePatch: { chatMode: 'topic' as const }, ownsSession: true },
+  ] as const)('personalSubstitute: $reason bridge copy still permits exactly one fallback ordinary route ($order)', async ({ order, personalPatch, bridgePatch, ownsSession }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    const personal = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [] as string[], ...personalPatch,
+    };
+    personalRuntimeFixture.global = personal;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatModeWithFallback.mockResolvedValue({ mode: 'group', fallback: true });
+    const suffix = `${order.replace('-', '_')}_${ownsSession ? 'owned' : 'plain'}_${('isExternal' in bridgePatch && bridgePatch.isExternal) ? 'external' : 'topic'}`;
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: `om_${suffix}`, rootId: `om_owned_${suffix}`,
+      content: JSON.stringify({ text: 'ordinary question' }), mentions: [],
+    });
+    event.header = { event_id: `evt_${suffix}` };
+    event.message.create_time = String(Date.now());
+    const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+    const bridgeNew = vi.fn(async () => {});
+    const bridgeReply = vi.fn(async () => {});
+    const deliverBridge = createPersonalSubstituteInboundDelivery({
+      larkAppId: MY_APP_ID,
+      resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+      ownsSession: () => ownsSession, handleNewTopic: bridgeNew, handleThreadReply: bridgeReply,
+    });
+    const bridgeMessage = {
+      eventId: event.header.event_id, providerMessageId: `provider_${suffix}`,
+      openMessageId: event.message.message_id, chatId: event.message.chat_id,
+      providerChatId: `provider_chat_${suffix}`, openChatId: event.message.chat_id,
+      chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
+      rootMessageId: event.message.root_id,
+      sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
+      mentions: [], text: 'ordinary question', hasAttachments: false,
+      createdAtMs: Number(event.message.create_time), ...bridgePatch,
+    };
+    const runWs = async () => {
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    if (order === 'ws-first') {
+      await runWs();
+      await deliverBridge(bridgeMessage);
+    } else {
+      await deliverBridge(bridgeMessage);
+      await runWs();
+    }
+    const wsCalls = handlers.handleThreadReply.mock.calls.filter(([data]) => data.message.message_id === event.message.message_id);
+    const bridgeCalls = [...bridgeNew.mock.calls, ...bridgeReply.mock.calls];
+    expect(bridgeCalls).toHaveLength(0);
+    expect(wsCalls).toHaveLength(1);
+    expect(wsCalls[0][1].substituteTrigger).toBeUndefined();
+  });
+
+  it.each([
+    { route: 'fallback', echo: 'signed', order: 'ws-first' },
+    { route: 'fallback', echo: 'signed', order: 'bridge-first' },
+    { route: 'fallback', echo: 'known', order: 'ws-first' },
+    { route: 'fallback', echo: 'known', order: 'bridge-first' },
+    { route: 'direct', echo: 'signed', order: 'ws-first' },
+    { route: 'direct', echo: 'signed', order: 'bridge-first' },
+    { route: 'direct', echo: 'known', order: 'ws-first' },
+    { route: 'direct', echo: 'known', order: 'bridge-first' },
+    { route: 'direct-target', echo: 'signed', order: 'ws-first' },
+    { route: 'direct-target', echo: 'signed', order: 'bridge-first' },
+    { route: 'direct-target', echo: 'known', order: 'ws-first' },
+    { route: 'direct-target', echo: 'known', order: 'bridge-first' },
+  ] as const)('personalSubstitute: $echo owner echo is never replayed through $route ordinary routing ($order)', async ({ route, echo, order }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    const personal = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [] as string[],
+    };
+    personalRuntimeFixture.global = personal;
+    personalRuntimeFixture.echo = echo === 'known';
+    handlers.isSessionOwner.mockReturnValue(true);
+    if (route === 'fallback') mockGetChatModeWithFallback.mockResolvedValue({ mode: 'group', fallback: true });
+    else mockGetChatMode.mockResolvedValue('group');
+    const senderOpenId = echo === 'signed' ? 'ou_sub' : USER_OPEN_ID;
+    const text = echo === 'signed' ? 'answer\n\n本条消息由AI回答' : 'ordinary answer';
+    const mentions = route === 'fallback' ? [] : [
+      { key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } },
+      ...(route === 'direct-target' ? [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }] : []),
+    ];
+    const suffix = `${route}_${echo}_${order.replace('-', '_')}`;
+    const event = makeUserMessageEvent({
+      senderOpenId, messageId: `om_echo_${suffix}`, rootId: `om_owned_${suffix}`,
+      content: JSON.stringify({ text }), mentions,
+    });
+    event.header = { event_id: `evt_echo_${suffix}` };
+    event.message.create_time = String(Date.now());
+    const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+    const bridgeNew = vi.fn(async () => {});
+    const bridgeReply = vi.fn(async () => {});
+    const deliverBridge = createPersonalSubstituteInboundDelivery({
+      larkAppId: MY_APP_ID,
+      resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+      ownsSession: () => false, handleNewTopic: bridgeNew, handleThreadReply: bridgeReply,
+    });
+    const bridgeMessage = {
+      eventId: event.header.event_id, providerMessageId: `provider_${suffix}`,
+      openMessageId: event.message.message_id, chatId: event.message.chat_id,
+      providerChatId: `provider_chat_${suffix}`, openChatId: event.message.chat_id,
+      chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
+      rootMessageId: event.message.root_id,
+      sender: { openId: senderOpenId, senderType: 'user', isSelf: echo === 'signed' },
+      mentions: route === 'fallback' ? [] : [
+        { openId: MY_OPEN_ID, name: 'BotA', isSelf: false },
+        ...(route === 'direct-target' ? [{ openId: 'ou_sub', name: 'Owner', isSelf: echo === 'signed' }] : []),
+      ],
+      text, hasAttachments: false, createdAtMs: Number(event.message.create_time),
+    };
+    const runWs = async () => {
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    if (order === 'ws-first') {
+      await runWs();
+      await deliverBridge(bridgeMessage);
+    } else {
+      await deliverBridge(bridgeMessage);
+      await runWs();
+    }
+    const wsCalls = handlers.handleThreadReply.mock.calls.filter(([data]) => data.message.message_id === event.message.message_id);
+    expect(wsCalls).toHaveLength(0);
+    expect(bridgeNew).not.toHaveBeenCalled();
+    expect(bridgeReply).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: empty prefixes still keep the normal Bot route when mention is required', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: true, triggerPrefixes: [],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary chat' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: empty prefixes in a per-chat-disabled group keep the normal Bot route', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [],
+    };
+    mockIsSubstituteEnabledForChat.mockReturnValue(false);
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary chat' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: empty prefixes in an excluded chat keep the normal Bot route', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [], excludedChats: ['chat-001'],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary chat' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: empty prefixes back off in an owned topic when active-topic trigger is off', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [], topicActiveSessionTrigger: false,
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('topic');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_topic_root', threadId: 'om_topic_root',
+      content: JSON.stringify({ text: 'ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
   });
 
   it('personalSubstitute: prefix without the required mention keeps its normal Bot route', async () => {
