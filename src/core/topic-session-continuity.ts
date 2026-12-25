@@ -23,7 +23,8 @@
  *    over" instead of guessing.
  */
 import type { Session } from '../types.js';
-import { storedSessionAnchorId } from './types.js';
+import { storedRuntimeSessionAnchorId } from './types.js';
+import { sessionHasLegacyTMatesRetirement } from './legacy-tmates.js';
 
 export type TopicSessionMode = 'resume' | 'fresh';
 
@@ -70,6 +71,7 @@ export function withBotSessionDirective(content: string, mode: TopicSessionMode)
 export function topicResumeBlockReason(session: Session): string | undefined {
   if (session.status !== 'closed') return 'not_closed';
   if (session.userClosedAt) return 'user_closed';
+  if (sessionHasLegacyTMatesRetirement(session)) return 'legacy_tmates_retirement';
   if (session.workspaceRetirement) return 'workspace_retired';
   if (session.title?.startsWith('Adopt:') || session.adoptedFrom) return 'adopt_unsupported';
   return undefined;
@@ -90,7 +92,7 @@ export function findLatestClosedTopicSession(
   for (const s of sessions) {
     if (s.status !== 'closed' || s.scope === 'chat') continue;
     if ((s.larkAppId ?? '') !== target.larkAppId || s.chatId !== target.chatId) continue;
-    if (storedSessionAnchorId(s) !== target.anchor) continue;
+    if (storedRuntimeSessionAnchorId(s) !== target.anchor) continue;
     if (!(s.cliSessionId || s.lastCliInput || s.lastUserPrompt)) continue;
     const at = s.closedAt ? Date.parse(s.closedAt) : NaN;
     const rank = Number.isFinite(at) ? at : 0;

@@ -205,7 +205,7 @@ export async function runDeviceCommand(
     }
     const binding = (dependencies.readBinding ?? readPlatformBinding)();
     if (!binding) {
-      stderr('本机尚未绑定平台。请先从平台网页复制并执行 `botmux bind <凭证>`。');
+      stderr('本机尚未绑定平台。请执行 `botmux bind <https://平台地址>`；旧版平台也可使用网页生成的绑定凭证。');
       return 1;
     }
 

@@ -174,10 +174,11 @@ describe('Riff worker session environment', () => {
   }, 25_000);
 
   it.each([
-    { rootMessageId: 'om_riff_env', withTag: true },
-    { rootMessageId: 'ml:om_riff_env', withTag: true },
-    { rootMessageId: 'om_riff_env_no_tag', withTag: false },
-  ])('forwards reply-card usage and frozen session policies into the remote sandbox ($rootMessageId, tag=$withTag)', async ({ rootMessageId, withTag }) => {
+    { chatId: 'oc_riff_env', rootMessageId: 'om_riff_env', withTag: true },
+    { chatId: 'oc_riff_env', rootMessageId: 'ml:om_riff_env', withTag: true },
+    { chatId: 'oc_riff_env', rootMessageId: 'om_riff_env_no_tag', withTag: false },
+    { chatId: 'schedule-private:abcdef12:run', rootMessageId: 'schedule-private:abcdef12:run', withTag: false },
+  ])('forwards reply-card usage and frozen session policies into the remote sandbox ($rootMessageId, tag=$withTag)', async ({ chatId, rootMessageId, withTag }) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-riff-env-'));
     const sockets = new Set<Socket>();
     let child: ChildProcess | undefined;
@@ -242,6 +243,7 @@ describe('Riff worker session environment', () => {
         larkAppSecret: 'secret',
         cliId: 'riff',
         backendType: 'riff',
+        env: { TMATES_BOT_PROFILE: '/retired/per-bot.json', SAFE_RIFF_SENTINEL: 'per-bot' },
         riff: { baseUrl: `http://127.0.0.1:${port}` },
         usageDisplay: 'footer',
       }]));
@@ -276,7 +278,7 @@ describe('Riff worker session environment', () => {
       const init: DaemonToWorker = {
         type: 'init',
         sessionId: 'sid-riff-env',
-        chatId: 'oc_riff_env',
+        chatId,
         rootMessageId,
         workingDir: root,
         cliId: 'riff',
@@ -285,6 +287,7 @@ describe('Riff worker session environment', () => {
           baseUrl: `http://127.0.0.1:${port}`,
           injectStatusLines: false,
           env: {
+            TMATES_BOT_PROFILE: '/retired/backend.json',
             BOTMUX_OWNER_OPEN_ID: 'ou_stale_config_owner',
             __OWNER_OPEN_ID: 'ou_stale_config_owner',
             // A stale / attacker-shaped backend env trying to flip the workflow
@@ -305,6 +308,7 @@ describe('Riff worker session environment', () => {
             ...(rootMessageId.startsWith('ml:') ? { BOTMUX_ROOT_MESSAGE_ID: 'om_wrong', BOTMUX_CHAT_ID: 'oc_wrong', BOTMUX_SESSION_SCOPE: 'chat' } : {}),
           },
         },
+        env: { TMATES_BOT_PROFILE: '/retired/per-bot.json', SAFE_RIFF_SENTINEL: 'per-bot' },
         prompt: 'verify remote session environment',
         larkAppId: appId,
         larkAppSecret: 'secret',
@@ -352,13 +356,17 @@ describe('Riff worker session environment', () => {
         }),
       ]);
       expect(request.config?.env?.BOTMUX_USAGE_DISPLAY).toBe('footer');
+      expect(request.config?.env?.TMATES_BOT_PROFILE).toBeUndefined();
+      expect(request.config?.env?.SAFE_RIFF_SENTINEL).toBe('per-bot');
       // The remote `botmux send` cannot read bots.json; it keeps this bot's
       // local-address policy from the worker's snapshot. The stale
       // backendConfig.env '0' above must not survive the host re-freeze.
       expect(request.config?.env?.BOTMUX_HIDE_LOCAL_ADDRESSES).toBe('1');
-      expect(request.config?.env?.BOTMUX_ROOT_MESSAGE_ID).toBe(rootMessageId);
-      expect(request.config?.env?.BOTMUX_CHAT_ID).toBe('oc_riff_env');
-      expect(request.config?.env?.BOTMUX_SESSION_SCOPE).toBe('thread');
+      expect(request.config?.env?.BOTMUX_ROOT_MESSAGE_ID).toBe(chatId.startsWith('schedule-private:') ? undefined : rootMessageId);
+      expect(request.config?.env?.BOTMUX_CHAT_ID).toBe(chatId);
+      expect(request.config?.env?.BOTMUX_SESSION_SCOPE).toBe(chatId.startsWith('schedule-private:') ? 'chat' : 'thread');
+      expect(request.config?.env?.BOTMUX_API_ONLY).toBeUndefined();
+      expect(request.config?.env?.BOTMUX_RIFF_HOST_TOOLS).toBe('1');
       expect(request.config?.userPrompt).not.toContain('<botmux_host_tools>');
       expect(request.config?.env?.BOTMUX_OWNER_OPEN_ID).toBe('ou_authenticated_owner');
       expect(request.config?.env?.__OWNER_OPEN_ID).toBe('ou_authenticated_owner');

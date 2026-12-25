@@ -57,6 +57,20 @@ import video_v3_adopt_relay from '../../static/img/video-v3-adopt-relay.mp4';
 
 > 卡片上旧的「🔄 接管」按钮已停用：新卡片不再显示，历史卡片上点了也没有效果。当前 adopt 只有「共享桥接」这一种形态。
 
+## 查看当前 Bot 的连接
+
+Bot 所有者可以在与该 Bot 的**私聊**中发送 `/connections`，无需先接入会话。列表涵盖该 Bot 在各个聊天和话题中的终端桥接和 Codex App 共享连接，包括休眠中的连接。Bot 检测到话题有已启用的定时任务时，会在列表中标记该话题。
+
+每次查询都用当前根消息定位话题。解析失败时只提供「打开聊天」，不会使用迁移前缓存的话题 ID。读取调度数据失败时，连接列表仍可查看，每张卡片会提示「定时任务状态未知」。此时即使没有时钟标记，也请先核实任务再断开。
+
+点击「打开话题」只会跳转。已恢复的连接（包括正常休眠的连接）可以在原聊天或话题发送 `/detach` 断开。断开可能影响依赖该连接的定时任务。仅有存储记录、尚未恢复的连接标为「未恢复，暂不可断开」，仅供查看。
+
+多副本 `primary` 模式暂不支持 `/connections`，不会返回单个副本的局部列表。
+
+![共享连接列表中标出了有定时任务的话题](/img/adopt-connections.png)
+
+![定时任务状态未知时仍可查看共享连接](/img/adopt-connections-unknown.png)
+
 ## 恢复历史会话
 
 在卡片里选「🕘 历史」，或者 `/adopt <会话 ID>`，Botmux 会在原工作目录用 `--resume` 重新启动 CLI，回到那段对话。和桥接不同，**这时 CLI 由 Botmux 启动和管理**，跟平时新开的会话一样（可以重启、关闭会结束进程）。
@@ -73,6 +87,28 @@ import video_v3_adopt_relay from '../../static/img/video-v3-adopt-relay.mp4';
 **Codex 用共享后台时**，Botmux 仍然往原 tmux pane 输入。建议在 Codex 的 `/statusline` 里打开 `thread-id`（旧名 `session-id`）并保证完整 ID 可见，Botmux 能借此确认消息落在哪条会话上，也能跟上你在终端里 `/new`、`/resume` 切换会话。
 
 **Codex App 对话。** 如果 Bot 的 CLI 是 `codex-app`，`/adopt` 会改为列出 Codex App 的已有对话（「📱 选择要继续的 Codex App 对话」），选中后在话题里继续这条 thread；也可以 `/adopt <threadId>`（写 ID 前缀也行）。
+
+**按项目和对话名选择**
+
+在飞书发送 `/adopt 项目名 对话名`。项目名含空格时使用双引号，对话名可以包含空格。
+
+```text
+/adopt demo 搜索
+/adopt "mobile team" Checkout review
+```
+
+![在 demo 项目中查找“搜索”时的卡片与两个候选项](/img/codex-adopt-by-project.png)
+
+项目名对应开发机上的完整工作目录。在 `~/.botmux/codex-projects.json` 中维护映射，修改后下次查询生效。新建项目、重命名或移动目录后需要同步这份文件。
+
+```json
+[
+  { "name": "demo", "path": "/absolute/path/to/demo" },
+  { "name": "mobile team", "path": "/absolute/path/to/mobile" }
+]
+```
+
+项目名必须唯一。只查该目录下未归档的 Codex 对话，按对话标题匹配，忽略大小写。完整标题优先，找不到时再按连续文字匹配。匹配唯一时直接接入，重名时用下拉卡片选择，超过 50 个候选时需补充标题。卡片仅供发起人使用，重启后请重新查询。群内的其他成员可能看到候选标题和接入后的新对话，建议先用私聊。
 
 **共享接入开发机上的 Codex App（实验性）。** 想让飞书和桌面 Codex App 同时连着开发机上**同一个** App Server、同一条 thread，可以给 `cliId` 为 `codex` 或 `codex-app` 的 Bot 配上：
 

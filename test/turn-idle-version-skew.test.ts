@@ -279,6 +279,10 @@ async function runPlugin(opts: {
     BOTMUX_DAEMON_IPC_PORT: String(opts.port),
     BOTMUX_TURN_IDLE_COMMAND: `${pluginCommandFor(rotate, '')} ; exec ${pluginCommandFor(V1_CLI, opts.v1Subcommand)}`,
   };
+  // This recorder is exclusively for the turn-idle channel. An ambient ready
+  // hook from the Botmux session running the tests would add an unrelated
+  // session-ready request to both the fail-closed case and its control.
+  delete env.BOTMUX_READY_COMMAND;
   // No BOTMUX_TURN_ID / BOTMUX_DISPATCH_ATTEMPT: the live identity below must be
   // resolved from the CLI-pid marker, like any in-session subcommand.
   delete env.BOTMUX_TURN_ID;
@@ -448,13 +452,16 @@ describe('turn-idle version skew (v2 plugin → v1 CLI)', () => {
       // Proves the wiring above is live (the plugin really execs the command and
       // the snapshot really posts): only the subcommand name separates "no
       // request" from "claim the live generation".
-      expect(received.map(r => r.body)).toEqual([expect.objectContaining({
-        sessionId: SESSION_ID,
-        originCapability: LIVE_TOKEN,
-        originTurnId: LIVE_TURN,
-        originDispatchAttempt: LIVE_ATTEMPT,
-        seq: 1,
-      })]);
+      expect(received).toEqual([{
+        url: '/api/turn-idle',
+        body: expect.objectContaining({
+          sessionId: SESSION_ID,
+          originCapability: LIVE_TOKEN,
+          originTurnId: LIVE_TURN,
+          originDispatchAttempt: LIVE_ATTEMPT,
+          seq: 1,
+        }),
+      }]);
     });
   }, 30_000);
 

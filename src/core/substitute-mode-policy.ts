@@ -23,18 +23,24 @@ export interface SubstituteReadOnlySessionMarker extends SubstituteReadOnlyTurnP
 export function freezeSubstituteSessionPolicy(
   session: {
     substituteReadOnly?: SubstituteReadOnlySessionMarker;
+    personalSubstituteSessionLane?: import('./personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
     substituteTranscriptDelivery?: boolean;
     substituteOwnerSession?: boolean;
     substitutePersonalBridge?: true;
   },
   trigger: {
     readOnly?: SubstituteReadOnlyTurnPolicy;
+    personalSubstitute?: true;
+    sessionLane?: import('./personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
     replyAsOwner?: boolean;
     personalEvidence?: { bridge?: unknown };
   } | undefined,
 ): void {
   if (!trigger) return;
   if (trigger.readOnly) session.substituteReadOnly = { schemaVersion: 1, ...trigger.readOnly };
+  if (trigger.personalSubstitute && trigger.sessionLane) {
+    session.personalSubstituteSessionLane = trigger.sessionLane;
+  }
   if (trigger.replyAsOwner || trigger.readOnly) session.substituteTranscriptDelivery = true;
   if (trigger.replyAsOwner) session.substituteOwnerSession = true;
   if (trigger.personalEvidence?.bridge) session.substitutePersonalBridge = true;
@@ -57,7 +63,7 @@ export function substituteReadOnlySupportReason(
   if (bot.cliId !== 'claude-code') return 'cli_unsupported';
   if (bot.sandbox === 'scratch') return 'sandbox_unsupported';
   if (bot.wrapperCli || bot.cliLaunchMode) return 'launcher_unsupported';
-  if (bot.backendType && bot.backendType !== 'pty' && bot.backendType !== 'tmux') return 'backend_unsupported';
+  if (bot.backendType && bot.backendType !== 'hc' && bot.backendType !== 'tmux') return 'backend_unsupported';
   return undefined;
 }
 

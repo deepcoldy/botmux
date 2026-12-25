@@ -45,6 +45,7 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { jwtClaims } from '../utils/bytecloud-jwt-claims.js';
 import type { BytedcliGrantRegion, BytedcliPublishedRegionState, BytedcliPublishedRegionStates } from '../platform/bytedcli-grant-regions.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
+import { clearOwnerReadTurnDelegations } from './owner-read-delegation.js';
 import { GIT_CONFIG_PAIR_ENV_KEY, isCliIdentityPath, ONCALL_BYTEDCLI_TRACE_BIN_ENV } from '../utils/child-env.js';
 import { resolveEntrySpawn, isStandaloneBinary } from './self-spawn.js';
 import type { IdentityStorageModel } from './lark-tool-binding.js';
@@ -54,6 +55,7 @@ import { readCliAuthEpoch, captureCliAuthEpochFile, CLI_AUTH_EPOCH_ROOT } from '
 import { personOf } from '../services/person-directory.js';
 import { logger } from '../utils/logger.js';
 import { ensureSessionTempLayout, sessionTempDir, sessionTempDirWithoutAlias } from './session-temp.js';
+import { ensureMeegoFileStoreStandIn, meegoFileStoreFn } from '../services/meego-file-store.js';
 import { ensureBackgroundJobHome, ensureMeegoStore, MEEGO_ENV_CREDENTIALS, MEEGO_STORE_DIR } from '../services/bytedcli-home.js';
 import { sharedLoginConsented } from '../services/shared-login-consent.js';
 import { isRunAsTurnId, isUnattendedIdentityTurnId, isWebhookCredentialTurn, WEBHOOK_CREDENTIAL_TURN_PREFIX } from './workflow-event-turn.js';
@@ -1568,6 +1570,7 @@ export function clearSessionIdentityIfUnchanged(
 export function clearAllSessionIdentities(sessionDataDir: string, sessionId: string): void {
   forgetBytedcliSessionPolicyReader(sessionDataDir, sessionId);
   clearLarkToolDelegations(sessionDataDir, sessionId);
+  clearOwnerReadTurnDelegations(sessionDataDir, sessionId);
   forgetProvenIdentityContent(sessionDataDir, sessionId);
   for (const tool of Object.keys(IDENTITY_ENV_KEYS) as TriggerUserAuthTool[]) {
     try { rmSync(join(sessionIdentityDataDir(sessionDataDir, sessionId), `${tool}.env`), { force: true }); }
@@ -1794,6 +1797,9 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     // Inherited from the host, these are the operator's Meego credentials,
     // and bytedcli would use them ahead of this person's login.
     `    unset ${MEEGO_ENV_CREDENTIALS.join(' ')}`,
+    // Before anything below runs the real CLI: where the daemon saved the login
+    // as a file, this exec must read and refresh that file too.
+    `    if [ "$__botmux_sc_w1" = meego ]; then __botmux_meego_file_store "$${MEEGO_HOME_VAR}" || exit ${IDENTITY_DENIED_EXIT_CODE}; fi`,
     `    __botmux_mg_store="$${MEEGO_HOME_VAR}/${MEEGO_STORE_DIR}"`,
     '    __botmux_mg_sub=$(__botmux_meego_sub) || __botmux_mg_sub=',
     '    __botmux_mg_access=$(__botmux_meego_access) || __botmux_mg_access=',
@@ -1896,7 +1902,7 @@ function bytedcliMeegoBlock(realBinaryPath: string): string[] {
     `      printf '%s\\n' ${shellSingleQuote(MEEGO_SANDBOX_LOGIN_MSG)} >&2`,
     `      exit ${IDENTITY_DENIED_EXIT_CODE}`,
     '    fi',
-    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_access __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_detached __botmux_mg_f __botmux_ar_out',
+    '    unset __botmux_mg_store __botmux_mg_sub __botmux_mg_access __botmux_mg_link __botmux_mg_tok __botmux_mg_has __botmux_mg_shared __botmux_mg_detached __botmux_mg_f __botmux_mg_k __botmux_ar_out',
     '  fi',
   ];
 }
@@ -1936,12 +1942,62 @@ function bytedcliNativePassthrough(realBinaryPath: string, native: NativeBytedcl
   return [`if ${condition}; then ${refuseBotmuxAs('exit')}; ${native.auditObserved ? '__botmux_audit_mode=machine; __botmux_audit_open=; __botmux_audit_turn=; ' : ''}exec ${shellSingleQuote(realBinaryPath)} "$@"; fi`];
 }
 
+/** Recognize pure help forms before looking up a caller. Do not
+ * search argv for a flag: it could be data, an option value or after `--`.
+ * Shifts inside the shell function never change the real invocation. */
+function isolatedHelp(tool: IdentityTool, realBinaryPath: string): string[] {
+  return [
+    '__botmux_help_only() {',
+    ...(tool === 'lark-cli' ? [] : [
+      '  case "$#:$1" in 0:|1:-h|1:--help|1:-V|1:--version) return 0 ;; esac',
+      // Preserve the existing login help rules, including Meego's own handling.
+      '  if [ -n "$__botmux_sc_login" ] && [ -n "$__botmux_sc_help" ] && [ "$__botmux_sc_w1" != meego ]; then return 0; fi',
+    ]),
+    ...(tool === 'bytedcli' || tool === 'lark-cli' ? [
+      '  __botmux_help_first=',
+      // Meego keeps its own login/store routing and help passthrough; routing
+      // `meego ... --help` through the scratch HOME would bypass the shared
+      // person store and change the established exec path.
+      ...(tool === 'bytedcli' ? ['  if [ "$__botmux_sc_w1" = meego ]; then return 1; fi'] : []),
+      '  while [ "$#" -gt 0 ]; do',
+      '    case "$1" in',
+      '      -h|--help) [ "$#" -eq 1 ]; return ;;',
+      '      --as) shift; case "$1" in bot|user|app|auto) ;; *) return 1 ;; esac ;;',
+      '      --as=bot|--as=user|--as=app|--as=auto) ;;',
+      ...(tool === 'bytedcli' ? [
+        '      --no-auto-upgrade|-j|--json) [ -z "$__botmux_help_first" ] || return 1 ;;',
+        '      --site|--site=*)',
+        '        [ -z "$__botmux_help_first" ] || return 1',
+        '        if [ "$1" = --site ]; then shift; __botmux_site_arg=$1; else __botmux_site_arg=${1#--site=}; fi',
+        '        case "$__botmux_site_arg" in ""|-*|*[!a-z0-9-]*) return 1 ;; esac ;;',
+      ] : []),
+      '      ""|-*|*[!a-zA-Z0-9_+-]*) return 1 ;;',
+      '      *) [ -n "$__botmux_help_first" ] || __botmux_help_first=$1 ;;',
+      '    esac',
+      '    shift',
+      '  done',
+      '  [ "$__botmux_help_first" = help ] && return 0',
+    ] : []),
+    '  return 1',
+    '}',
+    'if __botmux_help_only "$@"; then',
+    '  __botmux_h=$(mktemp -d 2>/dev/null) || { printf \'%s\\n\' \'botmux: 无法创建临时目录，命令未执行。\' >&2; exit 77; }',
+    '  trap \'rm -rf "${__botmux_h:?}"\' EXIT',
+    `  __botmux_run_clean "$__botmux_h" "" run ${shellSingleQuote(realBinaryPath)} "$@"`,
+    '  exit $?',
+    'fi',
+  ];
+}
+
 export function renderIdentityWrapper(
   tool: IdentityTool,
   realBinaryPath: string,
   model: IdentityStorageModel,
   identityResolver?: readonly string[],
   nativeCapabilities: NativeBytedcliCapabilities = {},
+  /** Host wrapper directory whose absolute path may be embedded for the Meego
+   * file-store stand-in. Never derived from session environment at exec time. */
+  meegoWrapperBinDir?: string,
 ): string {
   if (nativeCapabilities.brokerClient && tool !== 'lark-cli') {
     return ['#!/bin/sh', IDENTITY_WRAPPER_MARKER, refuseBotmuxAs('exit'),
@@ -2059,9 +2115,10 @@ export function renderIdentityWrapper(
       '  exec "$@"',
       '}',
     ] : []),
-    ...(isBytecloudFamily ? [...BYTEDCLI_SCAN_FN, ...BYTECLOUD_CLEAN_RUN_FN] : []),
+    ...BYTECLOUD_CLEAN_RUN_FN,
+    ...(isBytecloudFamily ? BYTEDCLI_SCAN_FN : []),
     ...(tool === 'bytedcli' ? ['__botmux_requested_region=', '__botmux_codebase=', '__botmux_followup_region=', ...BYTEDCLI_REGION_FREE_FN] : []),
-    ...(governsMeego ? BYTEDCLI_MEEGO_FN : []),
+    ...(governsMeego ? [...BYTEDCLI_MEEGO_FN, ...meegoFileStoreFn(meegoWrapperBinDir)] : []),
     ...(model !== 'proven' ? [
       '__botmux_epoch_current() {',
       `  case "$2" in ''|*[!0-9]*) return 1 ;; esac`,
@@ -2103,6 +2160,7 @@ export function renderIdentityWrapper(
       `  __botmux_audit_mode=$${MODE_VAR}; __botmux_audit_open=$${OPEN_ID_VAR}; __botmux_audit_turn=$${TURN_VAR}`,
     ] : []),
     '}',
+    ...(tool === 'lark-cli' ? isolatedHelp(tool, realBinaryPath) : []),
     ...(isBytecloudFamily ? [
       '__botmux_scan "$@"',
       '__botmux_needs_codebase=',
@@ -2111,21 +2169,7 @@ export function renderIdentityWrapper(
         : tool === BITSCLI_COMPANION_TOOL
           ? ['if [ "$__botmux_sc_w1" = codebase ]; then __botmux_needs_codebase=1; fi'] : []),
       ...(tool === 'bytedcli' ? bytedcliNativePassthrough(realBinaryPath, nativeCapabilities) : []),
-      // Bare invocation or exactly one help/version flag needs no credential:
-      // it runs in a private throwaway HOME with a clean environment. Any other
-      // use of those flags goes the normal way, so a help flag cannot hide a login.
-      ...(governsByteCloud ? [
-        '__botmux_hp=',
-        'case "$#:$1" in 0:|1:-h|1:--help|1:-V|1:--version) __botmux_hp=1 ;; esac',
-        // `auth login --help` only prints help too; a Meego login with a help flag is the Meego block's.
-        '[ -z "$__botmux_sc_login" ] || [ -z "$__botmux_sc_help" ] || [ "$__botmux_sc_w1" = meego ] || __botmux_hp=1',
-        'if [ -n "$__botmux_hp" ]; then',
-        '  __botmux_h=$(mktemp -d 2>/dev/null) || { printf \'%s\\n\' \'botmux: 无法创建临时目录，命令未执行。\' >&2; exit 77; }',
-        '  trap \'rm -rf "${__botmux_h:?}"\' EXIT',
-        `  __botmux_run_clean "$__botmux_h" "" run ${shellSingleQuote(realBinaryPath)} "$@"`,
-        '  exit $?',
-        'fi',
-      ] : []),
+      ...(governsByteCloud ? isolatedHelp(tool, realBinaryPath) : []),
       ...(governsByteCloud || governsMeego ? [
         // The browser-session login (the Feishu web session Meego GoAPI needs) is no
         // ByteCloud login: attended, the real command runs below under the person's
@@ -2977,9 +3021,20 @@ export function installIdentityWrapper(
 ): string | null {
   if (!realBinaryPath) return null;
   mkdirSync(binDir, { recursive: true });
+  const materializeMeegoStandIn = tool === 'bytedcli' && !nativeCapabilities?.meego && !nativeCapabilities?.brokerClient
+    && process.platform === 'darwin' && process.getuid?.() !== 0;
+  if (materializeMeegoStandIn) {
+    // Host-only materialization. The rendered wrapper never creates or trusts a
+    // stand-in in the CLI-writable scratch HOME; fs-policy exposes this per-
+    // session wrapper directory (or the exact file for broker sessions) read-only.
+    ensureMeegoFileStoreStandIn(binDir);
+  }
   if (model !== 'proven') mkdirSync(CLI_AUTH_EPOCH_ROOT, { recursive: true, mode: 0o700 });
   const path = join(binDir, commandName);
-  atomicWriteFileSync(path, renderIdentityWrapper(tool, realBinaryPath, model, identityResolver, nativeCapabilities), { mode: 0o755 });
+  atomicWriteFileSync(path, renderIdentityWrapper(
+    tool, realBinaryPath, model, identityResolver, nativeCapabilities,
+    materializeMeegoStandIn ? binDir : undefined,
+  ), { mode: 0o755 });
   return path;
 }
 

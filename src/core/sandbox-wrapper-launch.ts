@@ -119,7 +119,7 @@ export function buildsSandboxWrapperLaunch(input: {
   reattach: boolean;
 }): boolean {
   return input.wrapperConfigured && input.sandboxRequested && !input.reattach
-    && (input.backendType === 'pty' || input.backendType === 'tmux' || input.backendType === 'hc');
+    && (input.backendType === 'tmux' || input.backendType === 'hc');
 }
 
 /**

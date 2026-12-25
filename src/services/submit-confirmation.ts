@@ -181,6 +181,10 @@ export interface CurrentDeferredSubmitConfirmationSettlement {
   stale: false;
   action: SubmitConfirmationAction;
   cliSessionId?: string;
+  /** Admission-proven attach floor returned by rebuilt-log adapters. */
+  transcriptFloorOffset?: number;
+  transcriptFloorPath?: string;
+  transcriptFloorFileIdentity?: string;
   /** Positive native ownership reported by the recheck, when the adapter can prove it. */
   ownershipProven?: boolean;
   /** Not-yet-owned session id candidate reported by the recheck (see SubmitRecheckResult). */
@@ -188,6 +192,8 @@ export interface CurrentDeferredSubmitConfirmationSettlement {
   /** Deferred consumption probe reported by the recheck (see SubmitRecheckResult). */
   proveConsumed?: () => { cliSessionId?: string } | undefined;
   settleConsumed?: () => void;
+  /** The CLI may still hold the input in its own queue (see SubmitRecheckResult). */
+  maybeQueued?: boolean;
   recheckError?: unknown;
   lifecycle: 'confirmed' | 'verification-finished' | 'unchanged';
 }
@@ -273,10 +279,14 @@ export async function settleDeferredSubmitConfirmation(
 
   let recheckSubmitted = false;
   let cliSessionId: string | undefined;
+  let transcriptFloorOffset: number | undefined;
+  let transcriptFloorPath: string | undefined;
+  let transcriptFloorFileIdentity: string | undefined;
   let unprovenCliSessionId: string | undefined;
   let ownershipProven = false;
   let proveConsumed: (() => { cliSessionId?: string } | undefined) | undefined;
   let settleConsumed: (() => void) | undefined;
+  let maybeQueued = false;
   let recheckError: unknown;
   if (input.recheck) {
     try {
@@ -286,6 +296,15 @@ export async function settleDeferredSubmitConfirmation(
       cliSessionId = typeof result === 'object' && result && typeof result.cliSessionId === 'string'
         ? result.cliSessionId
         : undefined;
+      transcriptFloorOffset = typeof result === 'object' && result
+        && typeof result.transcriptFloorOffset === 'number'
+        && Number.isSafeInteger(result.transcriptFloorOffset) && result.transcriptFloorOffset >= 0
+        ? result.transcriptFloorOffset
+        : undefined;
+      transcriptFloorPath = typeof result === 'object' && result && typeof result.transcriptFloorPath === 'string'
+        ? result.transcriptFloorPath : undefined;
+      transcriptFloorFileIdentity = typeof result === 'object' && result
+        && typeof result.transcriptFloorFileIdentity === 'string' ? result.transcriptFloorFileIdentity : undefined;
       unprovenCliSessionId = typeof result === 'object' && result && typeof result.unprovenCliSessionId === 'string'
         ? result.unprovenCliSessionId
         : undefined;
@@ -295,6 +314,7 @@ export async function settleDeferredSubmitConfirmation(
       settleConsumed = proveConsumed && typeof result === 'object' && typeof result.settleConsumed === 'function'
         ? result.settleConsumed
         : undefined;
+      maybeQueued = !recheckSubmitted && typeof result === 'object' && result?.maybeQueued === true;
     } catch (err) {
       recheckError = err;
     }
@@ -331,10 +351,14 @@ export async function settleDeferredSubmitConfirmation(
     stale: false,
     action,
     ...(cliSessionId ? { cliSessionId } : {}),
+    ...(transcriptFloorOffset !== undefined ? { transcriptFloorOffset } : {}),
+    ...(transcriptFloorPath !== undefined ? { transcriptFloorPath } : {}),
+    ...(transcriptFloorFileIdentity !== undefined ? { transcriptFloorFileIdentity } : {}),
     ...(ownershipProven ? { ownershipProven: true } : {}),
     ...(unprovenCliSessionId ? { unprovenCliSessionId } : {}),
     ...(proveConsumed ? { proveConsumed } : {}),
     ...(settleConsumed ? { settleConsumed } : {}),
+    ...(maybeQueued ? { maybeQueued: true } : {}),
     ...(recheckError !== undefined ? { recheckError } : {}),
     lifecycle,
   };

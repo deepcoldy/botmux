@@ -42,7 +42,7 @@ export type BotmuxEntry =
   // the same reason — see RUNNER_ENTRIES below.
   | 'codex-app-runner' | 'dsh-runner' | 'mira-runner' | 'mir-runner'
   | 'minimax-runner' | 'atomcode-runner' | 'qoder-runner' | 'antigravity-runner' | 'onlyloops-runner' | 'linbo-runner' | 'doubao-runner' | 'lark-tool-runner' | 'cli-identity-runner'
-  | 'bytedcli-exec-runner' | 'bytedcli-audit-runner' | 'oncall-trace-bytedcli-runner' | 'trae-login-runner';
+  | 'bytedcli-exec-runner' | 'bytedcli-audit-runner' | 'bytedcli-process-supervisor' | 'oncall-trace-bytedcli-runner' | 'trae-login-runner';
 
 /** Hidden CLI subcommand that runs a given entry inline (see cli.ts dispatch). */
 const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
@@ -76,12 +76,13 @@ const ENTRY_SUBCOMMAND: Record<BotmuxEntry, string> = {
   'cli-identity-runner': '__cli-identity-runner',
   'bytedcli-exec-runner': '__bytedcli-exec-runner',
   'bytedcli-audit-runner': '__bytedcli-audit-runner',
+  'bytedcli-process-supervisor': '__bytedcli-process-supervisor',
   'oncall-trace-bytedcli-runner': '__oncall-trace-bytedcli-runner',
   'trae-login-runner': '__trae-login-runner',
 };
 
 /** dist/<entry>.js filename for the Node path. */
-const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
+export const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'core-only': 'index-core-only.js',
   'daemon': 'index-daemon.js',
   'worker': 'worker.js',
@@ -112,9 +113,14 @@ const ENTRY_SCRIPT: Record<BotmuxEntry, string> = {
   'cli-identity-runner': 'cli-identity-runner.js',
   'bytedcli-exec-runner': 'bytedcli-exec-runner.js',
   'bytedcli-audit-runner': 'bytedcli-audit-runner.js',
+  'bytedcli-process-supervisor': 'services/bytedcli-process-supervisor.js',
   'oncall-trace-bytedcli-runner': 'oncall-trace-bytedcli-runner.js',
   'trae-login-runner': 'trae-login-runner.js',
 };
+
+/** Every internal entry that a supervisor or adapter can launch. Runtime health
+ * uses the same registry so a newly-added entry cannot silently escape checks. */
+export const RUNTIME_ENTRY_SCRIPTS: readonly string[] = Object.values(ENTRY_SCRIPT);
 
 /**
  * The CLI-adapter runners, i.e. the entries a `createXAdapter()` launches as the

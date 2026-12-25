@@ -69,9 +69,44 @@ describe('personalSubstitute config', () => {
 
   it('accepts dashboard comma/whitespace prefix syntax without fuzzy command matches', () => {
     expect(parsePersonalSubstitutePrefixText('/ai, !ai，/Assist  /ai')).toEqual(['/ai', '!ai', '/assist']);
+  });
+
+  it('persists an explicit empty prefix list in strict mode even when prefix switches stay on', () => {
+    for (const switches of [
+      { groupRequirePrefix: true, dmRequirePrefix: true },
+      { groupRequirePrefix: false, dmRequirePrefix: false },
+      {},
+    ]) {
+      const normalized = normalizePersonalSubstituteConfig({
+        enabled: true,
+        targetBotAppId: 'cli_target',
+        triggerPrefixes: [],
+        ...switches,
+      }, { strict: true });
+      expect(normalized?.triggerPrefixes).toEqual([]);
+    }
+    // An omitted field is not projected: runtime falls back to the defaults.
+    const omitted = normalizePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+    }, { strict: true });
+    expect(omitted?.triggerPrefixes).toBeUndefined();
+  });
+
+  it('still rejects reserved pause/resume tokens when the prefix list is empty', () => {
     expect(() => normalizePersonalSubstituteConfig({
-      enabled: true, targetBotAppId: 'cli_target', triggerPrefixes: [],
-    }, { strict: true })).toThrow('personalSubstitute_prefix_required');
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      triggerPrefixes: [],
+      pauseCommand: '/stop',
+    }, { strict: true })).toThrow('personalSubstitute_pauseCommand_conflict');
+    expect(() => normalizePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      triggerPrefixes: [],
+      pauseCommand: '/ai',
+      resumeCommand: '/ai',
+    }, { strict: true })).toThrow('personalSubstitute_resumeCommand_conflict');
   });
 
   it('bounds custom prompts and rejects hidden controls while allowing multiline text', () => {
@@ -86,6 +121,19 @@ describe('personalSubstitute config', () => {
     expect(() => normalizePersonalSubstituteConfig({
       enabled: false, customPrompt: 'x'.repeat(PERSONAL_SUBSTITUTE_PROMPT_MAX + 1),
     }, { strict: true })).toThrow('invalid_personalSubstitute_customPrompt');
+  });
+
+  it('keeps the legacy plugin default and validates the explicit transport fail-closed', () => {
+    expect(normalizePersonalSubstituteConfig({ enabled: false }, { strict: true }))
+      .toEqual({ enabled: false });
+    expect(normalizePersonalSubstituteConfig({ enabled: false, transport: 'platform' }, { strict: true }))
+      .toEqual({ enabled: false, transport: 'platform' });
+    expect(normalizePersonalSubstituteConfig({ enabled: false, transport: 'plugin' }, { strict: true }))
+      .toEqual({ enabled: false, transport: 'plugin' });
+    for (const transport of [null, '', 'auto', 'both', 1]) {
+      expect(() => normalizePersonalSubstituteConfig({ enabled: false, transport }))
+        .toThrow('invalid_personalSubstitute_transport');
+    }
   });
 
   it('refuses a malformed authority block instead of treating it as absent', () => {

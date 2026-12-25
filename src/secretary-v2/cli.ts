@@ -17,7 +17,8 @@ export const SECRETARY_V2_USAGE = [
   '  botmux secretary task new --title <标题> --assignee <cli_appId> [--chat <oc_id>] [--topic <om_id>] [--node <nodeId>] [--note … | --note-file -]',
   '  botmux secretary task <ref> [--status doing|waiting_you|delivered|done|failed|cancelled] [--title …] [--note … | --note-file -] [--artifact repo|branch|commit|deployed|url=<值>]',
   '  botmux secretary task <ref> --reopen [--note …]',
-  '  botmux secretary read <ref|nodeId> [--limit N]',
+  '  botmux secretary inbox [--chat <oc_id>] [--only-unread] [--limit N]',
+  '  botmux secretary read (<ref|nodeId> | --chat <oc_id> [--topic <om_id>]) [--limit N] [--page-token <token>]',
   '  botmux secretary nudge <ref> [--mention <ou_id>]… (--text … | --text-file -)',
   '  botmux secretary find <关键词> [--week YYYY-Www] [--limit N]',
   '所有写命令可加 --request-id <id>：同一回合内用同一个 id 重试不会重复记账或重复发送。',
@@ -25,9 +26,9 @@ export const SECRETARY_V2_USAGE = [
 
 const VALUE_FLAGS = new Set([
   '--text', '--text-file', '--name', '--parent', '--title', '--assignee', '--chat', '--topic', '--node',
-  '--note', '--note-file', '--status', '--artifact', '--limit', '--mention', '--week', '--request-id',
+  '--note', '--note-file', '--status', '--artifact', '--limit', '--mention', '--week', '--request-id', '--page-token',
 ]);
-const BOOL_FLAGS = new Set(['--reopen']);
+const BOOL_FLAGS = new Set(['--reopen', '--only-unread']);
 const REPEATABLE = new Set(['--artifact', '--mention']);
 
 interface ParsedArgs {
@@ -154,12 +155,42 @@ export function parseSecretaryV2Args(argv: string[], readStdin: () => string): S
     };
   }
   const p = parseArgs(rest);
+  if (group === 'inbox') {
+    noExtra(p, 0);
+    if (one(p, '--topic')) throw new Error('inbox 不支持 --topic；请用 --chat <oc_id> 查看该群话题');
+    const chat = one(p, '--chat');
+    if (chat !== undefined && !/^oc_[A-Za-z0-9_-]+$/.test(chat)) throw new Error('--chat 必须是 oc_ 开头的群 ID');
+    const limit = limitOf(p);
+    const onlyUnread = p.bools.has('--only-unread');
+    return {
+      action: 'inbox',
+      ...(chat ? { chat } : {}),
+      ...(onlyUnread ? { onlyUnread: true } : {}),
+      ...(limit ? { limit } : {}),
+    };
+  }
   if (group === 'read') {
     const target = p.positionals[0];
     noExtra(p, 1);
-    if (!target) throw new Error('read 需要 <ref|nodeId>');
+    const chat = one(p, '--chat');
+    const topic = one(p, '--topic');
+    const pageTokenRaw = one(p, '--page-token');
+    const pageToken = pageTokenRaw?.trim();
+    if (target && (chat || topic)) throw new Error('read 的 <ref|nodeId> 不能与 --chat/--topic 同时使用');
+    if (topic && !chat) throw new Error('read 的 --topic 需要同时指定 --chat');
+    if (!target && !chat) throw new Error('read 需要 <ref|nodeId> 或 --chat <oc_id>');
+    if (chat !== undefined && !/^oc_[A-Za-z0-9_-]+$/.test(chat)) throw new Error('--chat 必须是 oc_ 开头的群 ID');
+    if (topic !== undefined && !/^om_[A-Za-z0-9_-]+$/.test(topic)) throw new Error('--topic 必须是 om_ 开头的话题根消息 ID');
+    if (pageTokenRaw !== undefined && (!pageToken || pageToken.length > 8192)) throw new Error('--page-token 无效');
     const limit = limitOf(p);
-    return { action: 'read', target, ...(limit ? { limit } : {}) };
+    return {
+      action: 'read',
+      ...(target ? { target } : {}),
+      ...(chat ? { chat } : {}),
+      ...(topic ? { topic } : {}),
+      ...(limit ? { limit } : {}),
+      ...(pageToken ? { pageToken } : {}),
+    };
   }
   if (group === 'nudge') {
     const ref = p.positionals[0];
@@ -201,6 +232,12 @@ export function normalizeSecretaryV2Action(raw: unknown): SecretaryV2Action {
     if (typeof v !== 'number' || !Number.isInteger(v) || v < 1) throw new Error(`invalid_secretary_field:${k}`);
     return v;
   };
+  const bool = (k: string): boolean | undefined => {
+    const v = r[k];
+    if (v === undefined) return undefined;
+    if (typeof v !== 'boolean') throw new Error(`invalid_secretary_field:${k}`);
+    return v;
+  };
   const strList = (k: string): string[] | undefined => {
     const v = r[k];
     if (v === undefined) return undefined;
@@ -230,7 +267,24 @@ export function normalizeSecretaryV2Action(raw: unknown): SecretaryV2Action {
       });
     }
     case 'task.reopen': return opt({ action: 'task.reopen', ref: need('ref', 40), note: str('note') });
-    case 'read': return opt({ action: 'read', target: need('target', 200), limit: num('limit') });
+    case 'inbox': {
+      const chat = str('chat', 100);
+      if (chat !== undefined && !/^oc_[A-Za-z0-9_-]+$/.test(chat)) throw new Error('invalid_secretary_field:chat');
+      return opt({ action: 'inbox', chat, onlyUnread: bool('onlyUnread'), limit: num('limit') });
+    }
+    case 'read': {
+      const target = str('target', 200);
+      const chat = str('chat', 100);
+      const topic = str('topic', 100);
+      const pageToken = str('pageToken', 8192);
+      if ((target && (chat || topic)) || (!target && !chat) || (topic && !chat)) {
+        throw new Error('invalid_secretary_field:target');
+      }
+      if (chat !== undefined && !/^oc_[A-Za-z0-9_-]+$/.test(chat)) throw new Error('invalid_secretary_field:chat');
+      if (topic !== undefined && !/^om_[A-Za-z0-9_-]+$/.test(topic)) throw new Error('invalid_secretary_field:topic');
+      if (pageToken !== undefined && !pageToken.trim()) throw new Error('invalid_secretary_field:pageToken');
+      return opt({ action: 'read', target, chat, topic, limit: num('limit'), pageToken });
+    }
     case 'nudge': return opt({ action: 'nudge', ref: need('ref', 40), text: need('text'), mentions: strList('mentions'), requestId: str('requestId', 80) });
     case 'find': return opt({ action: 'find', keyword: need('keyword', 200), week: str('week', 10), limit: num('limit') });
     default: throw new Error('invalid_secretary_action');

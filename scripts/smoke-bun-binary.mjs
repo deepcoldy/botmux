@@ -332,7 +332,29 @@ try {
   fail('selfcheck', err instanceof Error ? err.message : String(err));
 }
 
-// ── 1d. A real plugin service, entirely outside the source tree ──────────────
+// ── 1d. Native terminal + embedded herdr-core ─────────────────────────────────
+// Unlike an empty-fleet daemon boot, these entries reach the two runtime paths
+// this change must prove in compiled form: Bun.Terminal allocates a real PTY,
+// and the pinned herdr-core file asset releases atomically and answers --version.
+try {
+  const terminal = JSON.parse(execFileSync(binary, ['__terminal-smoke'], {
+    cwd: home, env: childEnv, encoding: 'utf-8', timeout: 30_000,
+  }).trim());
+  if (!terminal.ok || !(terminal.pid > 0)) fail('terminal-smoke', JSON.stringify(terminal));
+  const hc = JSON.parse(execFileSync(binary, ['__hc-smoke'], {
+    cwd: home, env: childEnv, encoding: 'utf-8', timeout: 30_000,
+  }).trim());
+  if (!hc.ok || !/^hc \d+\.\d+\.\d+$/.test(hc.version)) fail('hc-smoke', JSON.stringify(hc));
+  if (!existsSync(join(home, '.botmux', 'bin', 'herdr-core.LICENSE'))
+    || !existsSync(join(home, '.botmux', 'bin', 'herdr-core.THIRD-PARTY-NOTICES'))) {
+    fail('hc-smoke', 'embedded herdr-core license notices were not released');
+  }
+  console.log(`smoke: ✅ terminal — Bun.Terminal spawned pid ${terminal.pid}; embedded ${hc.version} released and executed`);
+} catch (err) {
+  fail('terminal/hc-smoke', err instanceof Error ? err.message : String(err));
+}
+
+// ── 1e. A real plugin service, entirely outside the source tree ──────────────
 // Removing Node/Bun/PM2 from PATH proves both the supervisor and the installed
 // JS service re-exec the compiled binary. HTTP readiness catches a child that
 // merely prints CLI help and exits, which a successful spawn cannot detect.
@@ -681,6 +703,19 @@ if (head.startsWith('#!')) {
   );
 }
 console.log(`smoke: ✅ self-destruct guard — binary intact at the wrapper path (${sizeAfter} bytes)`);
+
+// Real bytedcli supervision: the hidden entry must not degrade into help/empty
+// success, the parent must return provider stdout, and timeout must kill the
+// group even after the real CLI has already exited. Runs in the same scratch
+// HOME, with a stub bytedcli rather than a real account or provider.
+try {
+  execFileSync(process.execPath, [new URL('./smoke-bun-bytedcli-supervisor.mjs', import.meta.url).pathname, binary], {
+    cwd: home, env: childEnv, encoding: 'utf8', timeout: 90_000,
+  });
+  console.log('smoke: ✅ bytedcli supervisor — real output, AOT parent, timeout process-group cleanup');
+} catch (error) {
+  fail('bytedcli-supervisor', error instanceof Error ? error.message : String(error));
+}
 
 console.log('smoke: all checks passed');
 cleanup();

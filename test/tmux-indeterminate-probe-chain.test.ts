@@ -209,15 +209,29 @@ describe('resolveTmuxBackendGate', () => {
     expect(decideBackendGate({ requested: 'tmux', ...resolved }).action).toBe('spawn');
   });
 
-  it('turns unknown into missing when the binary is not on PATH, so the install card still shows', () => {
+  it('turns unknown into missing only when a process census proves a cold machine without a client', () => {
     const probeFunctional = vi.fn(() => ({ ok: false as const, reason: 'tmux -V 启动/探测失败：spawnSync tmux ENOENT' }));
     const resolved = resolveTmuxBackendGate({
       probeSession: () => 'unknown',
       binaryOnPath: () => false,
+      coldWithoutClient: () => true,
       probeFunctional,
     });
     expect(resolved.probe).toBe('missing');
     expect(probeFunctional).toHaveBeenCalledTimes(1);
+    expect(decideBackendGate({ requested: 'tmux', ...resolved }).action).toBe('gate');
+  });
+
+  it('keeps unknown and skips the functional probe when an old server may survive the missing client', () => {
+    const probeFunctional = vi.fn(() => ({ ok: false as const, reason: 'not reached' }));
+    const resolved = resolveTmuxBackendGate({
+      probeSession: () => 'unknown',
+      binaryOnPath: () => false,
+      coldWithoutClient: () => false,
+      probeFunctional,
+    });
+    expect(resolved).toMatchObject({ probe: 'unknown', available: false, hcFallbackAllowed: false });
+    expect(probeFunctional).not.toHaveBeenCalled();
     expect(decideBackendGate({ requested: 'tmux', ...resolved }).action).toBe('gate');
   });
 

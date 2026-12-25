@@ -78,6 +78,15 @@ export interface PtyHandle {
 export type SubmitRecheckResult = boolean | {
   submitted: boolean;
   cliSessionId?: string;
+  /** Byte offset in the matched transcript path immediately BEFORE this
+   *  submit's bytes were appended. Adapters whose log can contain rebuilt
+   *  history (e.g. NCA v1→v2 migration) use this as a deterministic attach
+   *  floor so a path switch never replays pre-live turns into the queue. */
+  transcriptFloorOffset?: number;
+  /** Transcript path and opened-file identity that produced the floor. Pending
+   * attachment must not apply the number to a different path or generation. */
+  transcriptFloorPath?: string;
+  transcriptFloorFileIdentity?: string;
   /** Positive native ownership of the matched record (see the Codex adapter).
    *  Absent means "submitted, but not proven to be THIS pane's conversation". */
   ownershipProven?: boolean;
@@ -88,6 +97,10 @@ export type SubmitRecheckResult = boolean | {
   /** See the writeInput result's `proveConsumed` / `settleConsumed`. */
   proveConsumed?: () => { cliSessionId?: string } | undefined;
   settleConsumed?: () => void;
+  /** With `submitted: false`: the CLI may still hold this input in its own
+   *  queue. Weak evidence, only good for postponing the verdict: it neither
+   *  confirms this submit nor says anything about resending it. */
+  maybeQueued?: boolean;
 };
 
 /** See {@link CliAdapter.sessionRenameSurface}. */
@@ -128,9 +141,15 @@ export interface WriteInputContext {
    * An exact post-write history match then proves ownership even when the OS
    * sandbox prevents reading the CLI's open rollout file descriptors. */
   correlateTranscript?: true;
+  /** Codex: this input's hook delivers the fixed declarations of the named
+   *  botmux session. Their record in the rollout proves ownership instead of a
+   *  marker typed into the user's message. */
+  hookedSessionId?: string;
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
+  codexAppReceiveSteer?: true;
+  codexAppSubstituteKey?: string;
   /** A recovered busy runner may only steer this input, never start it. */
   upgradeSteerToken?: string;
   /** Optional local image file paths for runner adapters that load and encode
@@ -188,7 +207,9 @@ export interface SkillDeliveryCapability {
 }
 
 export interface McpGatewayInstallSpec {
-  /** Stable CLI-global config file that receives the single `botmux` entry. */
+  /** 默认写入 CLI 全局配置，session-flag 只在启动参数中投递。 */
+  readonly delivery?: 'global-config' | 'session-flag';
+  /** 全局配置路径。会话投递时仅用于定位待清理的旧条目。 */
   readonly configPath: string;
   readonly format: 'codex-toml' | 'claude-json' | 'antigravity-json' | 'atomcode-json' | 'qoder-json' | 'onlyloops-json';
 }
@@ -264,6 +285,10 @@ export interface CliModelDetectionOptions {
 }
 
 export interface CliAdapter {
+  /** Tools execute in a separate host, outside the worker's isolation boundary. */
+  readonly executesOutsideWorker?: boolean;
+  /** Authenticated Dashboard navigation to an existing native session. */
+  buildSessionWebUrl?(opts: { cliSessionId?: string }): string | null;
   /** A local launcher can delegate execution to an off-host workspace without sharing its cwd. */
   readonly remoteWorkspace?: boolean;
   /** Unique identifier */
@@ -377,12 +402,11 @@ export interface CliAdapter {
     /** Claude Code only: prompt-cache lifetime written into the process-level
      *  `--settings` as `promptCacheTtl` (global ⊕ bot `promptCache`). */
     promptCacheTtl?: import('../../services/prompt-cache-policy.js').PromptCacheTtl;
-    /** Claude Code only: opt-in MCP isolation from the bot's `claudeCode`
-     *  block. When strict, the adapter emits `--strict-mcp-config` and an
-     *  `--mcp-config` allowlist. Absent = today's launch, unchanged. */
+    /** 当前受管进程已有可用的 MCP Gateway host。 */
+    mcpGatewayActive?: boolean;
+    /** Claude Code 的 strict 模式通过 --strict-mcp-config 和 --mcp-config 限制可用 server。 */
     claudeCodeIsolation?: import('../../services/claude-mcp-isolation-policy.js').ClaudeCodeMcpIsolationConfig;
-    /** Effective Claude Code .claude.json used for strict MCP config. Existing
-     * BOT_HOME redirects point at their own gateway, not the previous global copy. */
+    /** strict MCP 读取白名单定义的实际 .claude.json，包含 BOT_HOME 重定向。 */
     claudeStateJsonPath?: string;
     /** transcript-only: this session is a solo chat (owner + this bot). Drops
      *  the identity routing_rules (no other bot to route to). Ignored for
@@ -780,6 +804,12 @@ export interface CliAdapter {
   ): Promise<void | {
     submitted: boolean;
     cliSessionId?: string;
+    /** Byte offset in the matched transcript immediately before this submit's
+     *  bytes; lets a rebuilt-log path switch skip pre-live history. See
+     *  SubmitRecheckResult.transcriptFloorOffset. */
+    transcriptFloorOffset?: number;
+    transcriptFloorPath?: string;
+    transcriptFloorFileIdentity?: string;
     /** Positive native ownership of the submit evidence; see SubmitRecheckResult. */
     ownershipProven?: boolean;
     /** Not-yet-owned session id candidate; see SubmitRecheckResult. */
@@ -1447,6 +1477,7 @@ export interface CliAdapter {
    *  exposed. Return ONLY paths safe to reveal read-only (never credentials). */
   sandboxReadonlyPaths?(env?: NodeJS.ProcessEnv): readonly string[];
 
+
   /** One read-only DIRECTORY whose canonical identity must be revalidated after
    *  realpath. Linux additionally opens that exact identity in the final launch
    *  helper with O_DIRECTORY/O_NOFOLLOW/O_NONBLOCK and gives bwrap `--ro-bind-fd`, closing the check→exec replacement
@@ -1670,6 +1701,9 @@ export interface StructuredBridgeDrainContext {
   /** Antigravity shared Server: multiple external writers require exact input
    *  matching, native user-turn identity, and fail-closed overlap handling. */
   sharedServerMode?: boolean;
+  /** Optional lower timestamp bound (ms) for arming shared-server overlap
+   *  blocking during `split-live` history replay. */
+  sharedTurnOverlapSinceMs?: number;
   /** Effective backend used to submit the session's input. */
   backendType?: BackendType;
   /** The worker may have tagged managed raw-PTY Cursor inputs. */
@@ -1690,7 +1724,8 @@ export interface StructuredBridgeDrainContext {
    *  Drivers whose user and final records live in SEPARATE files (doubao:
    *  assignment.md appends at submit, trajectory.jsonl at completion) use this
    *  to decide how many finals in the window close previously-started turns
-   *  versus pairing with prompts inside the window. A driver must NOT derive
+   *  versus pairing with prompts inside the window. Cursor uses it to tell
+   *  whether an error footer can still end a turn. A driver must NOT derive
    *  this balance from its own file increments: a turn can be retired without
    *  any transcript record (Esc interrupt), which a file-derived counter can
    *  never observe and would then over-count forever. */
@@ -1739,6 +1774,10 @@ export interface StructuredBridgeSpec {
    *  - absent: the driver is stateless.
    */
   readonly stateCommit?: 'drain' | 'ingest';
+  /** A fresh attach of this path contains rebuilt history and therefore needs
+   *  a positive, admission-proven byte floor. Workers must leave it pending
+   *  rather than defaulting to zero when no such proof is available. */
+  readonly requiresPositiveFreshAttachFloor?: (path: string) => boolean;
   /** Transcript discovery. Lookups by session id are tried before pid. */
   readonly locate: {
     bySessionId(sessionId: string, cwd?: string, nativeSessionDir?: string, adapterSessionId?: string): string | undefined;
@@ -1778,7 +1817,7 @@ export interface StructuredBridgeSpec {
   };
 }
 
-export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo';
+export type CliId = 'claude-code' | 'seed' | 'relay' | 'aiden' | 'coco' | 'codex' | 'codex-app' | 'cursor' | 'genius' | 'opencode' | 'opencode2' | 'mimocode' | 'antigravity' | 'mtr' | 'hermes' | 'mira' | 'mir' | 'traex' | 'pi' | 'copilot' | 'oh-my-pi' | 'ebsd' | 'kimi' | 'grok' | 'kiro-cli' | 'riff' | 'reasonix' | 'dsh' | 'dsh-tui' | 'dsh-web' | 'mojo' | 'minimax' | 'remote-runner' | 'codem' | 'zcode' | 'doubao' | 'nca' | 'atomcode' | 'codebuddy' | 'qodercli' | 'onlyloops' | 'linbo';
 
 /**
  * "这个 CLI 是不是 Codex App" 的唯一字面量出口（CliId 级判定）。
@@ -1794,4 +1833,8 @@ export function isCodexAppCliId(cliId: string | null | undefined): cliId is 'cod
 /** Codex 家族（官方 codex TUI 与 Codex App runner 共用同一份 rollout / CODEX_HOME / service tier 语义）。 */
 export function isCodexFamilyCliId(cliId: string | null | undefined): cliId is 'codex' | 'codex-app' {
   return cliId === 'codex' || cliId === 'codex-app';
+}
+/** Claude Code 家族（claude-code 及其共用 Claude JSONL / claudeDataDir 桥的变体）。 */
+export function isClaudeFamilyCliId(cliId: string | null | undefined): cliId is 'claude-code' | 'seed' | 'relay' | 'genius' {
+  return cliId === 'claude-code' || cliId === 'seed' || cliId === 'relay' || cliId === 'genius';
 }

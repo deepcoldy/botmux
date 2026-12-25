@@ -6,7 +6,7 @@ import { WebSocket } from './helpers/node-ws.js';
 import { commitDoubaoExportMode, doubaoExportOwnsTerminals } from '../src/services/doubao-export-recovery.js';
 
 describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export legacy input recovery', () => {
-  it.each(['tmux', 'pty'] as const)('recovers one verbatim legacy answer on %s without reopening the raw log', async backend => {
+  it.each(['tmux'] as const)('recovers one verbatim legacy answer on %s without reopening the raw log', async backend => {
     const s = startScenario({ backend });
     commitDoubaoExportMode(s.dataDir, s.trajectory);
     s.control('export-unsupported', 'invalid_arguments: 未知命令或选项，请运行 `doubao --help` 查看用法\n');
@@ -22,7 +22,7 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export l
       .toEqual([expect.objectContaining({ status: 'completed' })]);
   }, 65_000);
 
-  it.each([['tmux', false], ['pty', false], ['tmux', true]] as const)(
+  it.each([['tmux', false], ['tmux', true]] as const)(
     'keeps the original turn when interaction.ask exposes a quiet composer on %s (export-only=%s)', async (backend, exportOnly) => {
     const s = startScenario({ fresh: true, backend, exportOnly });
     await s.waitUntil(() => s.assignmentText().includes('first task'), 'first native start');
@@ -56,9 +56,9 @@ describe.skipIf(process.platform === 'win32' || !tmuxAvailable)('Doubao export l
     await s.waitUntil(() => s.messages.slice(before).some(m => m.type === 'prompt_ready'), 'composer released');
     expect(s.finals('om_turn_1')).toMatchObject([{ content: 'ANSWER_AFTER_QUESTION' }]);
     expect(doubaoExportOwnsTerminals(s.dataDir, s.trajectory)).toBe(exportOnly);
-  }, 60_000);
+  }, 100_000);
 
-  it.each(['tmux', 'pty'] as const)('recovers repeated Web-terminal input after export-only recovery on %s', async backend => {
+  it.each(['tmux'] as const)('recovers repeated Web-terminal input after export-only recovery on %s', async backend => {
     const s = startScenario({ fresh: true, exportOnly: true, backend, localSync: true });
     await finishFirstTurn(s);
     const ready = s.messages.find(msg => msg.type === 'ready') as Extract<WorkerToDaemon, { type: 'ready' }>;

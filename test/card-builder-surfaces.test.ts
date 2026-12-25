@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   buildQuotePickerCard,
+  buildCodexAppThreadSelectCard,
+  buildAntigravitySharedConvSelectCard,
   buildRepoSelectCard,
   buildStreamingCard,
   buildTurnTerminalFooterPatch,
@@ -292,7 +294,7 @@ describe('streaming execution activity', () => {
     expect(card.header.template).toBe('blue');
   });
 
-  it.each(['codex-app', 'codex'] as const)('shows the quiet hint on the original %s card at 90 seconds since progress', cli => {
+  it.each(['codex-app', 'codex', 'claude-code'] as const)('shows the quiet hint on the original %s card at 90 seconds since progress', cli => {
     const render = (age: number) => buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
       undefined, undefined, false, false, 'zh', undefined, undefined, false, undefined, undefined, undefined,
       { activity: 'tool', elapsedSeconds: 180, progressAgeSeconds: age });
@@ -302,7 +304,7 @@ describe('streaming execution activity', () => {
     expect(render(0)).not.toContain(hint);
   });
 
-  it.each(['codex-app', 'codex'] as const)('uses a compact elapsed time and only reports observed %s progress', cli => {
+  it.each(['codex-app', 'codex', 'claude-code'] as const)('uses a compact elapsed time and only reports observed %s progress', cli => {
     const line = (age?: number, locale: 'zh' | 'en' = 'zh', elapsedSeconds = 222) => {
       const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
         undefined, undefined, false, false, locale, undefined, undefined, false, undefined, undefined, undefined,
@@ -343,6 +345,30 @@ describe('streaming execution activity', () => {
     expect(JSON.stringify(render('working', 'pi'))).not.toContain('botmux_delivery');
   });
 
+  it.each(['zh', 'en'] as const)('shows the selected follow-up mode on the live Codex App card (%s)', locale => {
+    const modeButton = (mode: 'queue' | 'steer', groupLocked = false, cli: 'codex-app' | 'codex' = 'codex-app', nonce?: string) => {
+      const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+        nonce, undefined, false, false, locale, undefined, undefined, false,
+        { context: null, tokens: null, codexAppFollowUpMode: { mode, revision: 7, groupLocked } }));
+      return card.elements
+        .filter((element: any) => element.tag === 'collapsible_panel')
+        .flatMap((element: any) => element.elements)
+        .flatMap((row: any) => row.columns ?? [])
+        .flatMap((column: any) => column.elements)
+        .find((element: any) => element.value?.action === 'set_codex_app_follow_up_mode');
+    };
+    expect(modeButton('steer', false, 'codex-app', 'nonce')).toMatchObject({
+      text: { content: t('card.follow_up.switch_from_steer', undefined, locale) },
+      value: { desired: 'queue', revision: 7, card_nonce: 'nonce', session_id: 's' },
+    });
+    expect(modeButton('queue', false, 'codex-app', 'nonce')).toMatchObject({ value: { desired: 'steer' } });
+    expect(modeButton('queue', true, 'codex-app', 'nonce')).toMatchObject({
+      text: { content: t('card.follow_up.group_locked', undefined, locale) }, disabled: true,
+    });
+    expect(modeButton('steer', false, 'codex', 'nonce')).toBeUndefined();
+    expect(modeButton('steer')).toBeUndefined();
+  });
+
   it('renders delivery rows alongside a background task label', () => {
     const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', 'codex-app', 'hidden',
       undefined, undefined, false, false, 'zh', undefined, undefined, false, undefined, undefined, undefined,
@@ -372,6 +398,22 @@ describe('streaming execution activity', () => {
     expect(waiting.header.title.content).toContain(t('card.status.model_queue', undefined, locale));
     expect(card({ ...activity, activity: 'working' }).header.title.content).toContain(t('card.status.working', undefined, locale));
     expect(card(activity, 'idle').elements.some((element: any) => element.element_id === 'botmux_stream_activity')).toBe(false);
+  });
+});
+
+describe('shared-session selector source identity', () => {
+  it('pins the Codex App thread selector to its source session', () => {
+    const card = JSON.parse(buildCodexAppThreadSelectCard([], 'om_root', 'en', undefined, 'sess-codex-lane'));
+    expect(card.elements[1].actions[0].value).toMatchObject({
+      key: 'codex_app_thread_select', root_id: 'om_root', source_session_id: 'sess-codex-lane',
+    });
+  });
+
+  it('pins the Antigravity shared conversation selector to its source session', () => {
+    const card = JSON.parse(buildAntigravitySharedConvSelectCard([], 'om_root', 'en', 'sess-agy-lane'));
+    expect(card.elements[1].actions[0].value).toMatchObject({
+      key: 'antigravity_shared_conv_select', root_id: 'om_root', source_session_id: 'sess-agy-lane',
+    });
   });
 });
 
@@ -427,6 +469,15 @@ describe('buildQuotePickerCard & quotePickerFilter', () => {
     ));
     expect(allValues(card).every(v => v.follow_up === 'qtok1')).toBe(true);
     expect(JSON.stringify(card)).toContain('读取并执行我的指令');
+  });
+
+  it('pins every callback to the exact source session when one is supplied', () => {
+    const card = parse(buildQuotePickerCard(
+      entries, 'oc_1', 'om_root', 'ou_me', 'zh', { selectedContainerId: 'omt_a' }, '', 'public', '', 'sess-lane',
+    ));
+    const values = allValues(card);
+    expect(values.length).toBeGreaterThan(0);
+    expect(values.every(v => v.session_id === 'sess-lane')).toBe(true);
   });
 
   it('carries the exclusion list through re-render actions', () => {

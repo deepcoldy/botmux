@@ -3,6 +3,7 @@ import { mkdtempSync, writeFileSync, appendFileSync, rmSync, unlinkSync } from '
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE,
   ANTIGRAVITY_TRUNCATED_REPLY_NOTICE,
   ANTIGRAVITY_TURN_SUPERSEDED_ERROR_CODE,
   recoverAntigravityFinal,
@@ -2782,9 +2783,12 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
       plannerRec(197, { content: '等待构建完成...' }, 7),
     ];
 
-    // Before task-184 finishes, BOTH task-184 and task-196 must stay pending.
+    // Before task-184 finishes, task-184 stays turn-blocking while the one-shot
+    // timer is tracked separately as a non-blocking scheduled timer.
     const before = drainIncrementally(path, waitingPrefix, { flushAtEnd: true });
-    expect(before.state.pendingTaskIds).toEqual([cmdId, timerId]);
+    expect(before.state.pendingTaskIds).toEqual([cmdId]);
+    expect(before.state.oneShotScheduleTaskIds).toEqual([timerId]);
+    expect(before.state.activeDaemonTaskIds).toEqual([timerId]);
     expect(hasAntigravityPendingTasks(before.state)).toBe(true);
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
     expect(before.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
@@ -2800,9 +2804,12 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
       plannerRec(199, { content: finalReply }, 13),
     ];
 
-    // Path 1: working state closes cleanly (no leftover pendingTaskIds).
+    // Path 1: working state closes cleanly and retires the preempted one-shot timer.
     const settled = drainIncrementally(path, fullTurn, { flushAtEnd: true });
     expect(settled.state.pendingTaskIds).toBeUndefined();
+    expect(settled.state.oneShotScheduleTaskIds).toBeUndefined();
+    expect(settled.state.activeDaemonTaskIds).toBeUndefined();
+    expect(settled.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timerId)).toBe(true);
     expect(hasAntigravityPendingTasks(settled.state)).toBe(false);
     expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
     expect(settled.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([finalReply]);
@@ -2831,13 +2838,23 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
 
     const settled = drainIncrementally(path, records, { flushAtEnd: true });
     expect(settled.state.pendingTaskIds).toBeUndefined();
+    expect(settled.state.oneShotScheduleTaskIds).toBeUndefined();
+    expect(settled.state.activeDaemonTaskIds).toBeUndefined();
     expect(hasAntigravityPendingTasks(settled.state)).toBe(false);
-    expect(settled.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['定时检查已完成。']);
+    expect(settled.events.some(e => e.kind === 'scheduled_turn_start' && e.scheduledTaskId === timerId)).toBe(true);
+    expect(settled.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timerId)).toBe(true);
+    expect(settled.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([
+      '等待定时检查...',
+      '定时检查已完成。',
+    ]);
 
     const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
     expect(scan.hasUnclosedTailActivity).toBe(false);
     expect(scan.flushedTrailingFinal).toBeDefined();
-    expect(scan.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['定时检查已完成。']);
+    expect(scan.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([
+      '等待定时检查...',
+      '定时检查已完成。',
+    ]);
     expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
   });
 
@@ -2972,53 +2989,63 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
       label: 'TimerCondition="all"',
       args: { DurationSeconds: 20, Prompt: 'Wait all', TimerCondition: 'all' },
       desc: 'Timer: 20s, Prompt: Wait all',
+      oneShot: true,
     },
     {
       label: 'TimerCondition="never"',
       args: { DurationSeconds: 20, Prompt: 'Wait never', TimerCondition: 'never' },
       desc: 'Timer: 20s, Prompt: Wait never',
+      oneShot: true,
     },
     {
       label: 'omitted TimerCondition (defaults to never)',
       args: { DurationSeconds: 20, Prompt: 'Wait default' },
       desc: 'Timer: 20s, Prompt: Wait default',
+      oneShot: true,
     },
     {
       label: 'recurring CronExpression schedule (non-daemon)',
       args: { CronExpression: '*/5 * * * *', Prompt: 'Periodic poll' },
       desc: 'Cron: */5 * * * *, Prompt: Periodic poll',
+      oneShot: false,
     },
     {
       label: 'recurring CronExpression even if TimerCondition="any" is passed',
       args: { CronExpression: '*/5 * * * *', Prompt: 'Periodic poll', TimerCondition: 'any' },
       desc: 'Cron: */5 * * * *, Prompt: Periodic poll',
+      oneShot: false,
     },
     {
       label: 'MaxIterations recurring schedule parameter',
       args: { DurationSeconds: 20, MaxIterations: 3, Prompt: 'Repeat 3x', TimerCondition: 'any' },
       desc: 'Timer: 20s, Prompt: Repeat 3x',
+      oneShot: false,
     },
     {
       label: 'ExactTiming cron-only flag',
       args: { DurationSeconds: 20, ExactTiming: true, Prompt: 'Exact', TimerCondition: 'any' },
       desc: 'Timer: 20s, Prompt: Exact',
+      oneShot: true,
     },
     {
       label: 'Recurring/Repeat/IntervalSeconds flags',
       args: { DurationSeconds: 20, Recurring: true, Repeat: true, IntervalSeconds: 60, Prompt: 'Loop', TimerCondition: 'any' },
       desc: 'Timer: 20s, Prompt: Loop',
+      oneShot: false,
     },
     {
       label: 'bare short task-184 TimerCondition without conv prefix',
       args: { DurationSeconds: 20, Prompt: 'Check short id', TimerCondition: 'task-184' },
       desc: 'Timer: 20s, Prompt: Check short id',
+      oneShot: true,
     },
     {
       label: 'specific sender TimerCondition pointing at a DIFFERENT task',
       args: { DurationSeconds: 20, Prompt: 'Wait task-999', TimerCondition: `${convId}/task-999` },
       desc: 'Timer: 20s, Prompt: Wait task-999',
+      oneShot: true,
     },
-  ])('does NOT clear non-preemptible or mismatched schedule task when task-184 finishes ($label)', ({ args, desc }) => {
+  ])('does NOT clear non-preemptible or mismatched schedule task when task-184 finishes ($label)', ({ args, desc, oneShot }) => {
     const cmdId = `${convId}/task-184`;
     const timerId = `${convId}/task-196`;
     const records = [
@@ -3033,20 +3060,32 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     ];
 
     const res = drainIncrementally(path, records, { flushAtEnd: true });
-    expect(res.state.pendingTaskIds).toEqual([timerId]);
-    expect(hasAntigravityPendingTasks(res.state)).toBe(true);
-    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
-    expect(res.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+    if (oneShot) {
+      // One-shot sleeping timers do not block the turn once the real command finishes,
+      // yet they remain active in oneShotScheduleTaskIds / activeDaemonTaskIds (NOT
+      // prematurely retired by an unrelated or mismatched waking message).
+      expect(res.state.pendingTaskIds).toBeUndefined();
+      expect(hasAntigravityPendingTasks(res.state)).toBe(false);
+      expect(res.state.oneShotScheduleTaskIds).toEqual([timerId]);
+      expect(res.state.activeDaemonTaskIds).toEqual([timerId]);
+      expect(res.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timerId)).toBe(false);
+      expect(res.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['命令已结束，但该定时任务仍有效。']);
+    } else {
+      expect(res.state.pendingTaskIds).toEqual([timerId]);
+      expect(hasAntigravityPendingTasks(res.state)).toBe(true);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+      expect(res.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
 
-    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
-    expect(scan.hasUnclosedTailActivity).toBe(true);
-    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(true);
+      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(scan.hasUnclosedTailActivity).toBe(true);
+      expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(true);
+    }
   });
 
   it('does NOT clear schedule(any) on reminders, low-priority notices, stale lower-step messages, or bare idle/final text', () => {
     const timerId = `${convId}/task-196`;
     const records = [
-      userRec(182, '无抢先唤醒事件时保持 pending', 0),
+      userRec(182, '无抢先唤醒事件时保持 active', 0),
       plannerRec(195, {
         toolCalls: [scheduleCall({ DurationSeconds: 30, Prompt: 'Check CI', TimerCondition: 'any' })],
       }, 5),
@@ -3074,14 +3113,11 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     ];
 
     const res = drainIncrementally(path, records, { flushAtEnd: true });
-    expect(res.state.pendingTaskIds).toEqual([timerId]);
-    expect(hasAntigravityPendingTasks(res.state)).toBe(true);
-    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
-    expect(res.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
-
-    const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
-    expect(scan.hasUnclosedTailActivity).toBe(true);
-    expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(true);
+    expect(res.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(res.state)).toBe(false);
+    expect(res.state.oneShotScheduleTaskIds).toEqual([timerId]);
+    expect(res.state.activeDaemonTaskIds).toEqual([timerId]);
+    expect(res.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timerId)).toBe(false);
   });
 
   it('settles exact sender-bound TimerCondition (task ID and subagent UUID) when that exact sender reports', () => {
@@ -3172,7 +3208,7 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
   });
 
-  it('retires cross-turn schedule(any) in openCrossTurnTasks only after a post-launch waking SYSTEM_MESSAGE, not on USER_INPUT alone', () => {
+  it('retires cross-turn schedule(any) only after a post-launch waking SYSTEM_MESSAGE, not on USER_INPUT alone', () => {
     const timerId = `${convId}/task-954`;
     const nextCmdId = `${convId}/task-960`;
 
@@ -3183,17 +3219,19 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
       }, 2),
       bgRunningRec(954, timerId, 'Timer: 60s, Prompt: Check CI', 3),
       plannerRec(955, { content: '等待 CI...' }, 4),
-      // Folded follow-up USER_INPUT does NOT cancel timer-954 in agy.
+      // Follow-up USER_INPUT does NOT cancel timer-954 in agy: it stays active
+      // across the turn boundary without blocking the follow-up turn.
       userRec(956, '先同步一下状态', 8),
       plannerRec(957, { content: '当前仍在等待中。' }, 9),
     ];
-    writeFileSync(path, beforeWakeup.map(line).join(''));
-    const scanBefore = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
-    expect(scanBefore.hasUnclosedTailActivity).toBe(true);
-    expect(antigravityRestartTurnOpen(scanBefore, BEFORE_MS)).toBe(true);
+    const drainedBefore = drainIncrementally(path, beforeWakeup, { flushAtEnd: true });
+    expect(hasAntigravityPendingTasks(drainedBefore.state)).toBe(false);
+    expect(drainedBefore.state.oneShotScheduleTaskIds).toEqual([timerId]);
+    expect(drainedBefore.state.activeDaemonTaskIds).toEqual([timerId]);
+    expect(drainedBefore.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timerId)).toBe(false);
 
     // Once a subsequent task completes and delivers [Message], agy silently cancels
-    // timer-954 even across the folded USER_INPUT boundary.
+    // timer-954 even across the USER_INPUT boundary.
     const afterWakeup = [
       ...beforeWakeup,
       plannerRec(959, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'gh run view' } }] }, 12),
@@ -3201,7 +3239,10 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
       sysMsgRec(963, nextCmdId, `Task id "${nextCmdId}" finished with result: code 0`, { offsetSec: 18 }),
       plannerRec(968, { content: 'CI 已全部通过。' }, 20),
     ];
-    writeFileSync(path, afterWakeup.map(line).join(''));
+    const drainedAfter = drainIncrementally(path, afterWakeup, { flushAtEnd: true });
+    expect(drainedAfter.state.oneShotScheduleTaskIds).toBeUndefined();
+    expect(drainedAfter.state.activeDaemonTaskIds).toBeUndefined();
+    expect(drainedAfter.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timerId)).toBe(true);
     const scanAfter = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
     expect(scanAfter.hasUnclosedTailActivity).toBe(false);
     expect(scanAfter.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toContain('CI 已全部通过。');
@@ -3424,10 +3465,12 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
         stepless(plannerRec(0, { content: 'Should remain pending.' }, 9)),
       ];
       const drained = drainIncrementally(path, records, { flushAtEnd: true });
-      expect(drained.state.pendingTaskIds, scenario.label).toEqual([timerId]);
-      expect(hasAntigravityPendingTasks(drained.state), scenario.label).toBe(true);
-      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
-      expect(scan.hasUnclosedTailActivity, scenario.label).toBe(true);
+      // Colliding stepless timer hints must not attach TimerCondition='any': the
+      // timer stays active in oneShotScheduleTaskIds / activeDaemonTaskIds and
+      // is NOT prematurely retired when cmdId completes.
+      expect(drained.state.oneShotScheduleTaskIds, scenario.label).toEqual([timerId]);
+      expect(drained.state.activeDaemonTaskIds, scenario.label).toEqual([timerId]);
+      expect(drained.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timerId), scenario.label).toBe(false);
     }
   });
 
@@ -3484,6 +3527,236 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     expect(drained.state.hasPendingAnonymousTask).toBe(true);
     expect(hasAntigravityPendingTasks(drained.state)).toBe(true);
     expect(drained.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it('unblocks one-shot schedule(DurationSeconds) timers cleanly across turn settle, shared-server follow-up, natural wakeup, and manage_task(kill)', () => {
+    const timer1 = `${convId}/task-501`;
+    const timer2 = `${convId}/task-505`;
+
+    // Turn 1 sets a 360s one-shot timer and replies -> flushes cleanly without blocking.
+    const turn1 = [
+      userRec(500, 'Trigger deploy and check later', 0),
+      plannerRec(500, {
+        toolCalls: [scheduleCall({ DurationSeconds: 360, Prompt: 'Check pipeline completion and report final status.' })],
+      }, 1),
+      bgRunningRec(501, timer1, 'Timer: 6m, Prompt: Check pipeline completion and report final status.', 2),
+      plannerRec(502, { content: 'Deployment pushed; will check status in 6 minutes.' }, 3),
+    ];
+    writeFileSync(path, turn1.map(line).join(''));
+    const drained1 = drainAntigravityTranscript(path, 0, {}, { sharedServerMode: true, flushTrailingFinal: true });
+    expect(hasAntigravityPendingTasks(drained1.state)).toBe(false);
+    expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+    expect(drained1.state.pendingTaskIds).toBeUndefined();
+    expect(drained1.state.activeDaemonTaskIds).toEqual([timer1]);
+    expect(drained1.state.scheduleDaemonTaskIds).toEqual([timer1]);
+    expect(drained1.state.oneShotScheduleTaskIds).toEqual([timer1]);
+    expect(drained1.events.some(e => e.kind === 'scheduled_task_created' && e.scheduledTaskId === timer1)).toBe(true);
+    expect(drained1.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([
+      'Deployment pushed; will check status in 6 minutes.',
+    ]);
+    expect(drained1.state.hasOpenTurn).toBeUndefined();
+
+    // Turn 2 arrives in shared-server mode while timer1 is still sleeping ->
+    // NO antigravity_shared_turn_overlap; model cancels timer1 via manage_task(kill).
+    const turn2 = [
+      userRec(503, 'Cancel the wait and check config now', 10),
+      plannerRec(504, {
+        toolCalls: [
+          { name: 'manage_task', args: { Action: 'kill', TaskId: timer1 } },
+          scheduleCall({ DurationSeconds: 120, Prompt: 'Check build status again.' }),
+        ],
+      }, 11),
+      {
+        step_index: 505,
+        source: 'MODEL',
+        type: 'GENERIC',
+        status: 'DONE',
+        created_at: ts(12),
+        content: `Created At: ${ts(12)}\nCompleted At: ${ts(12)}\nTask "${timer1}" cancelled.`,
+      },
+      bgRunningRec(506, timer2, 'Timer: 2m, Prompt: Check build status again.', 12),
+      plannerRec(507, { content: 'Cancelled the old timer and scheduled a 2-minute check.' }, 13),
+    ];
+    appendFileSync(path, turn2.map(line).join(''));
+    const drained2 = drainAntigravityTranscript(path, drained1.newOffset, drained1.state, {
+      sharedServerMode: true,
+      flushTrailingFinal: true,
+    });
+    expect(drained2.events.some(e => e.terminalErrorCode === ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE)).toBe(false);
+    expect(drained2.state.sharedTurnAttributionBlocked).toBeUndefined();
+    expect(drained2.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timer1)).toBe(true);
+    expect(drained2.events.some(e => e.kind === 'scheduled_task_created' && e.scheduledTaskId === timer2)).toBe(true);
+    expect(drained2.state.activeDaemonTaskIds).toEqual([timer2]);
+    expect(drained2.state.scheduleDaemonTaskIds).toEqual([timer2]);
+    expect(drained2.state.oneShotScheduleTaskIds).toEqual([timer2]);
+    expect(hasAntigravityPendingTasks(drained2.state)).toBe(false);
+
+    // Timer2 naturally expires -> opens scheduled_turn_start FIRST, then retires timer2
+    // so it no longer consumes footer credit once fired.
+    const wakeup = [
+      sysMsgRec(508, timer2, 'Check build status again.', { offsetSec: 132 }),
+      plannerRec(509, { content: 'Build succeeded.' }, 134),
+    ];
+    appendFileSync(path, wakeup.map(line).join(''));
+    const drained3 = drainAntigravityTranscript(path, drained2.newOffset, drained2.state, {
+      sharedServerMode: true,
+      flushTrailingFinal: true,
+    });
+    const startIdx = drained3.events.findIndex(e => e.kind === 'scheduled_turn_start' && e.scheduledTaskId === timer2);
+    const retireIdx = drained3.events.findIndex(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timer2);
+    expect(startIdx).toBeGreaterThanOrEqual(0);
+    expect(retireIdx).toBeGreaterThan(startIdx);
+    expect(drained3.state.activeDaemonTaskIds).toBeUndefined();
+    expect(drained3.state.scheduleDaemonTaskIds).toBeUndefined();
+    expect(drained3.state.oneShotScheduleTaskIds).toBeUndefined();
+    expect(drained3.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Build succeeded.']);
+  });
+
+  it('keeps real background command blocking in a mixed [run_command, schedule(DurationSeconds)] batch while tracking the one-shot timer separately', () => {
+    const cmdId = `${convId}/task-602`;
+    const timerId = `${convId}/task-603`;
+    const records = [
+      userRec(600, 'Run tests and schedule follow-up', 0),
+      plannerRec(601, {
+        toolCalls: [
+          { name: 'run_command', args: { CommandLine: 'bun test' } },
+          scheduleCall({ DurationSeconds: 180, Prompt: 'Verify pipeline status.' }),
+        ],
+      }, 1),
+      bgRunningRec(602, cmdId, 'bun test', 2),
+      bgRunningRec(603, timerId, 'Timer: 3m, Prompt: Verify pipeline status.', 2),
+      plannerRec(604, { content: 'Tests running; scheduled a 3-minute check.' }, 3),
+    ];
+    const during = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(during.state.pendingTaskIds).toEqual([cmdId]);
+    expect(during.state.oneShotScheduleTaskIds).toEqual([timerId]);
+    expect(during.state.activeDaemonTaskIds).toEqual([timerId]);
+    expect(hasAntigravityPendingTasks(during.state)).toBe(true);
+    expect(during.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+
+    // Once the real command finishes, the sleeping timer alone no longer blocks.
+    const afterCmd = [
+      ...records,
+      sysMsgRec(605, cmdId, `Task id "${cmdId}" finished with result: code 0`, { offsetSec: 10 }),
+      plannerRec(606, { content: 'Tests passed; waiting on 3-minute check.' }, 11),
+    ];
+    const settled = drainIncrementally(path, afterCmd, { flushAtEnd: true });
+    expect(settled.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(settled.state)).toBe(false);
+    expect(settled.state.oneShotScheduleTaskIds).toEqual([timerId]);
+    expect(settled.state.activeDaemonTaskIds).toEqual([timerId]);
+    expect(settled.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual([
+      'Tests passed; waiting on 3-minute check.',
+    ]);
+  });
+
+  it('retires one-shot timer scheduled anchors on global SYSTEM_CANCEL_RE so late wakeups never open a bogus scheduled turn across drains or restart', () => {
+    const timerId = `${convId}/task-701`;
+    const cronId = `${convId}/task-702`;
+    const queue = new CodexBridgeQueue(Date.now);
+    queue.mark('turn-700', 'Start timer and cron', Date.now());
+
+    // Drain 1: launch both a one-shot timer and a standing IsDaemon cron.
+    const launch = [
+      userRec(700, 'Start timer and cron', 0),
+      plannerRec(700, {
+        toolCalls: [
+          scheduleCall({ DurationSeconds: 360, Prompt: 'Check deploy later' }),
+          scheduleCall({ CronExpression: '*/30 * * * *', IsDaemon: true, Prompt: 'Standing check' }),
+        ],
+      }, 1),
+      bgRunningRec(701, timerId, 'Timer: 6m, Prompt: Check deploy later', 2),
+      bgRunningRec(702, cronId, 'Cron: */30 * * * *, Prompt: Standing check', 2),
+      plannerRec(703, { content: 'Both scheduled.' }, 3),
+    ];
+    writeFileSync(path, launch.map(line).join(''));
+    const d1 = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    queue.ingest(d1.events);
+    expect(queue.scheduledTaskIds().has(timerId)).toBe(true);
+    expect(queue.scheduledTaskIds().has(cronId)).toBe(true);
+
+    // Drain 2: global user cancellation -> retires one-shot timer anchor while keeping standing cron anchor.
+    const cancelRec = {
+      step_index: 704,
+      source: 'SYSTEM',
+      type: 'SYSTEM_MESSAGE',
+      status: 'DONE',
+      created_at: ts(10),
+      content: '<SYSTEM_MESSAGE>\nThe user cancelled the request.\n</SYSTEM_MESSAGE>',
+    };
+    appendFileSync(path, line(cancelRec));
+    const d2 = drainAntigravityTranscript(path, d1.newOffset, d1.state, {
+      knownScheduledTaskIds: queue.scheduledTaskIds(),
+    });
+    expect(d2.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === timerId)).toBe(true);
+    expect(d2.events.some(e => e.kind === 'scheduled_task_retired' && e.scheduledTaskId === cronId)).toBe(false);
+    queue.ingest(d2.events);
+    expect(queue.scheduledTaskIds().has(timerId)).toBe(false);
+    expect(queue.scheduledTaskIds().has(cronId)).toBe(true);
+    expect(d2.state.activeDaemonTaskIds).toBeUndefined();
+    expect(d2.state.oneShotScheduleTaskIds).toBeUndefined();
+
+    // Drain 3 (and simulated restart with persisted anchors): a late message from the
+    // cancelled one-shot timer must NOT reopen a scheduled_turn_start, while the standing cron still can.
+    appendFileSync(path, line(sysMsgRec(705, timerId, 'Check deploy later', { offsetSec: 20 })));
+    const d3CrossDrain = drainAntigravityTranscript(path, d2.newOffset, d2.state, {
+      knownScheduledTaskIds: queue.scheduledTaskIds(),
+    });
+    expect(d3CrossDrain.events.some(e => e.kind === 'scheduled_turn_start' && e.scheduledTaskId === timerId)).toBe(false);
+
+    // Restart simulation: empty driver state seeded only with the persisted anchors (timerId already removed).
+    const d3Restart = drainAntigravityTranscript(path, d2.newOffset, {}, {
+      knownScheduledTaskIds: queue.scheduledTaskIds(),
+    });
+    expect(d3Restart.events.some(e => e.kind === 'scheduled_turn_start' && e.scheduledTaskId === timerId)).toBe(false);
+  });
+
+  it.each([
+    { label: 'PLANNER(10) -> SYSTEM_MESSAGE(12) -> RUNNING(11)', order: 'planner-msg-running' as const },
+    { label: 'SYSTEM_MESSAGE(12) -> PLANNER(10) -> RUNNING(11)', order: 'msg-planner-running' as const },
+    { label: 'SYSTEM_MESSAGE(12) -> RUNNING(11) -> PLANNER(10)', order: 'msg-running-planner' as const },
+  ])('does not register a phantom active one-shot timer when self-wakeup lands physically before GENERIC RUNNING ($label)', ({ order }) => {
+    const timerId = `${convId}/task-11`;
+    const cmdId = `${convId}/task-15`;
+    const plannerTimer = plannerRec(10, {
+      toolCalls: [scheduleCall({ DurationSeconds: 60, Prompt: 'Check pipeline' })],
+    }, 1);
+    const runningTimer = bgRunningRec(11, timerId, 'Timer: 1m, Prompt: Check pipeline', 2);
+    const selfWake = sysMsgRec(12, timerId, 'Check pipeline', { offsetSec: 62 });
+    const reordered = order === 'planner-msg-running'
+      ? [plannerTimer, selfWake, runningTimer]
+      : order === 'msg-planner-running'
+        ? [selfWake, plannerTimer, runningTimer]
+        : [selfWake, runningTimer, plannerTimer];
+
+    const records = [
+      userRec(9, 'Schedule and check later', 0),
+      ...reordered,
+      plannerRec(13, { content: 'Wakeup handled.' }, 65),
+    ];
+    const drained = drainIncrementally(path, records, { flushAtEnd: true });
+    expect(drained.state.activeDaemonTaskIds).toBeUndefined();
+    expect(drained.state.scheduleDaemonTaskIds).toBeUndefined();
+    expect(drained.state.oneShotScheduleTaskIds).toBeUndefined();
+    expect(drained.state.pendingTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(drained.state)).toBe(false);
+    expect(drained.events.some(e => e.kind === 'scheduled_task_created' && e.scheduledTaskId === timerId)).toBe(false);
+    expect(drained.events.some(e => e.kind === 'scheduled_turn_start' && e.scheduledTaskId === timerId)).toBe(false);
+
+    // A subsequent real background command must still block normally (zero phantom timer credit).
+    const withRealCmd = [
+      ...records,
+      userRec(14, 'Run real build now', 70),
+      plannerRec(14, { toolCalls: [{ name: 'run_command', args: { CommandLine: 'bun run build' } }] }, 71),
+      bgRunningRec(15, cmdId, 'bun run build', 72),
+      plannerRec(16, { content: 'Build running.' }, 73),
+    ];
+    const afterCmd = drainIncrementally(path, withRealCmd, { flushAtEnd: true });
+    expect(afterCmd.state.pendingTaskIds).toEqual([cmdId]);
+    expect(afterCmd.state.activeDaemonTaskIds).toBeUndefined();
+    expect(afterCmd.state.oneShotScheduleTaskIds).toBeUndefined();
+    expect(hasAntigravityPendingTasks(afterCmd.state)).toBe(true);
+    expect(afterCmd.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).not.toContain('Build running.');
   });
 
   it('emits scheduled_task_created, scheduled_turn_start, and scheduled_task_retired across recurring IsDaemon schedule lifecycles', () => {

@@ -2,7 +2,8 @@ import { existsSync, readFileSync, openSync, closeSync, fstatSync, constants } f
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { FeedbackExtensionStore } from './feedback-extension-store.js';
-import { readFeedbackExtensionConfig, type FeedbackExtensionConfig } from './feedback-extension-config.js';
+import { feedbackSubscriptionMatches, readFeedbackExtensionConfig, type FeedbackExtensionConfig } from './feedback-extension-config.js';
+import { hookAllowsChat } from './feedback-hook-config.js';
 import { readFeedbackStorageConfig } from './feedback-storage-config.js';
 import { getSkillFeedbackStore } from './skill-feedback-store.js';
 import { reconcileFeedbackSurfaces } from './feedback-extension-runtime.js';
@@ -42,10 +43,29 @@ export function pendingFeedbackHookAuthorized(config: FeedbackExtensionConfig, h
   type: string; bot: { appId: string }; scope: { chatId: string; subjectId?: unknown };
   feedback?: { buttonKey?: string }; action: { id: string } | null; answer?: { round?: number };
 }): boolean {
-  if (event.type === 'feedback.revised') return !!config.subscriptions?.some(subscription =>
-    subscription.appId === event.bot.appId && subscription.chatId === event.scope.chatId
-    && subscription.hookId === hookId && subscription.buttonKey === event.feedback?.buttonKey);
+  if (event.type === 'feedback.revised') {
+    if (event.action !== null) return false;
+    if (typeof event.scope.chatId !== 'string' || !event.scope.chatId || event.scope.chatId === '*') return false;
+    if (typeof event.feedback?.buttonKey !== 'string' || !event.feedback.buttonKey || event.feedback.buttonKey === '*') return false;
+    const hook = config.hooks.find(item => item.id === hookId);
+    if (hook && (!hook.allowedBotAppIds.includes(event.bot.appId) || !hookAllowsChat(hook, event.scope.chatId))) {
+      return false;
+    }
+    return !!config.subscriptions?.some(subscription =>
+      feedbackSubscriptionMatches(subscription, {
+        appId: event.bot.appId,
+        chatId: event.scope.chatId,
+        buttonKey: event.feedback?.buttonKey,
+        hookId,
+      }) && (subscription.chatId !== '*' || (!!hook && Array.isArray(hook.allowedChatIds) && hook.allowedChatIds.includes('*'))));
+  }
   if (!event.action || !config.actions.some(action => action.id === event.action!.id && action.hookId === hookId)) return false;
+  const hook = config.hooks.find(item => item.id === hookId);
+  if (hook && (!hook.allowedBotAppIds.includes(event.bot.appId)
+    || !hookAllowsChat(hook, event.scope.chatId)
+    || !hook.allowedActionIds.includes(event.action.id))) {
+    return false;
+  }
   const presentation = config.presentations[event.bot.appId];
   if (!presentation) return false;
   const effective = resolveFeedbackPresentation(presentation, { botAppId: event.bot.appId, chatId: event.scope.chatId,
@@ -236,7 +256,7 @@ export async function handleFeedbackExtensionCard(input: unknown, appId: string,
     const config = await readFeedbackExtensionConfig(dataDir);
     const hook = config.hooks.find(item => item.id === action?.hookId);
     if (!action || !hook || !hook.allowedBotAppIds.includes(appId)
-      || !hook.allowedChatIds.includes(String(binding.chatId)) || !hook.allowedActionIds.includes(action.id)) {
+      || !hookAllowsChat(hook, String(binding.chatId)) || !hook.allowedActionIds.includes(action.id)) {
       return { toast: { type: 'error', content: '动作未启用或已撤销' } };
     }
     const jobId = createHash('sha256').update(JSON.stringify([appId, binding.chatId, binding.subjectId, action.id])).digest('hex');

@@ -363,6 +363,10 @@ export interface CodexBridgeEvent {
   /** Rollout file that owns {@link rolloutOffset}. Byte offsets from different
    *  generations have different origins and must never be ordered directly. */
   rolloutPath?: string;
+  /** Committed commit-group start that makes this user admission a safe live
+   * attach floor. NCA v2 sets it only while projecting a committed group, so a
+   * rebuilt log can be attached here without replaying pre-admission history. */
+  transcriptFloorOffset?: number;
   /** Physical tool-progress position for drivers without native timestamps.
    * Compared only with the same file's submit cursor; never final evidence. */
   progressCursor?: { jsonlPath: string; offset: number };
@@ -436,6 +440,12 @@ export interface CodexBridgeEvent {
   publicCommentary?: string;
   /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
   antigravityBackgroundProgress?: true;
+  /** Clean supersession linkage: the successor user record points at the abort
+   * record, which points back with antigravityFoldedTo. The queue uses the pair
+   * to persist fold lineage without guessing from neighbouring array slots. */
+  antigravityFoldedFrom?: string;
+  /** On a superseded-host abort, the exact successor user UUID. */
+  antigravityFoldedTo?: string;
   /** Antigravity planner text accompanying tool calls; progress, never a terminal. */
   antigravityProgress?: true;
   /** For kind 'cot' (Codex): the model called a tool here, but the call's
@@ -453,6 +463,10 @@ export interface CodexBridgeEvent {
    *  default. */
   terminalStatus?: 'completed' | 'failed' | 'ambiguous';
   terminalErrorCode?: string;
+  /** Explicit provider retryability for a failed terminal (e.g. Antigravity
+   *  native executor error). Undefined preserves the historical single-source
+   *  semantics for CLIs without a retryability classifier. */
+  terminalRetryable?: boolean;
   /** Safe, bounded user-facing detail extracted from a structured failure.
    *  Raw provider payloads stay in the rollout/Web terminal. */
   terminalErrorSummary?: string;
@@ -462,6 +476,9 @@ export interface CodexBridgeEvent {
    *  empty or redacted summary cannot flip a quota failure back to `rate`. */
   terminalLimitKind?: 'usage' | 'rate';
   sourceSessionId?: string;
+  /** Opaque native turn identifier carried as additive metadata (never used
+   *  for CodexBridgeQueue routing/steer decisions). */
+  nativeTurnId?: string;
   /** Native provider turn id when the transcript format exposes one. Bridges
    *  can use it to bind cosmetic/terminal events to the exact started turn
    *  instead of relying solely on whichever turn is currently collecting. */
@@ -1210,16 +1227,18 @@ export function drainCodexSubagentLimits(
  *  from. CoCo events share the same shape (uuid/timestampMs/kind/text),
  *  so this works for both bridges.
  *
- *  Algorithm: scan tail-first for the most recent `assistant_final`, then
- *  pair it with the most recent `user` event that precedes it. Returns
- *  undefined when either side is missing — typically a fresh session whose
- *  user typed something but the model hasn't replied yet. */
+ *  Algorithm: scan tail-first for the most recent `assistant_final` that has
+ *  something to show (a failed turn without text is skipped), then pair it
+ *  with the most recent `user` event that precedes it. Returns undefined when
+ *  either side is missing — typically a fresh session whose user typed
+ *  something but the model hasn't replied yet. */
 export function extractLastCodexTurn(
-  events: readonly Pick<CodexBridgeEvent, 'kind' | 'text'>[],
+  events: readonly Pick<CodexBridgeEvent, 'kind' | 'text' | 'terminalStatus'>[],
 ): { userText: string; assistantText: string } | undefined {
   let assistantIdx = -1;
   for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].kind === 'assistant_final') { assistantIdx = i; break; }
+    const event = events[i];
+    if (event.kind === 'assistant_final' && (event.text || event.terminalStatus !== 'failed')) { assistantIdx = i; break; }
   }
   if (assistantIdx < 0) return undefined;
   let userIdx = -1;
@@ -1415,7 +1434,11 @@ const SESSION_META_HEADER_MAX_BYTES = 1024 * 1024;
  *    written, larger than the cap, symlink refusal, IO/parse error). Callers
  *    that need positive identification must treat unverified as untrusted. */
 type RolloutHeaderCheck =
-  | { verified: true; sid: string | null; internal: boolean }
+  | {
+    verified: true; sid: string | null; internal: boolean;
+    /** A native fork: the thread whose records before `endOffset` it continues. */
+    historyBase?: { threadId: string; endOffset?: number };
+  }
   | { verified: false };
 
 export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeaderCheck {
@@ -1456,6 +1479,13 @@ export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeade
         ? row.payload.id
         : null,
       internal: isMeta && isInternalCodexSessionMeta(row.payload),
+      ...(isMeta && typeof row.payload.history_base?.thread_id === 'string' ? {
+        historyBase: {
+          threadId: row.payload.history_base.thread_id,
+          ...(Number.isInteger(row.payload.history_base.end_byte_offset)
+            ? { endOffset: row.payload.history_base.end_byte_offset } : {}),
+        },
+      } : {}),
     };
   } catch { return { verified: false }; }
   finally { if (fd !== undefined) closeSync(fd); }
@@ -2146,6 +2176,38 @@ function terminalExecFallbacks(
   });
 }
 
+function codexTaskComplete(obj: any): { turnId: string; text: string } | undefined {
+  const p = obj?.payload;
+  if (obj?.type !== 'event_msg' || p?.type !== 'task_complete'
+    || typeof p.turn_id !== 'string' || !p.turn_id) return undefined;
+  return { turnId: p.turn_id, text: typeof p.last_agent_message === 'string' ? p.last_agent_message : '' };
+}
+
+/** The app-server's turn/completed notification omits last_agent_message.
+ * Read only the matching terminal, even when another turn has already started. */
+export function readCodexTurnFinal(path: string, turnId: string): string | undefined {
+  let answer: string | undefined;
+  try {
+    const endOffset = statSync(path).size;
+    scanJsonlBackward(path, {
+      endOffset,
+      floor: Math.max(0, endOffset - CODEX_RUNTIME_SCAN_MAX_BYTES),
+      dropPartialAtFloor: true,
+      onLine: (line, start) => {
+        // Match the CLI drainer: a record is complete only after its newline.
+        if (start + line.length === endOffset || !line.includes('"task_complete"')) return false;
+        let obj: any;
+        try { obj = JSON.parse(line.toString('utf8')); } catch { return false; }
+        const terminal = codexTaskComplete(obj);
+        if (terminal?.turnId !== turnId) return false;
+        if (obj.payload.error == null) answer = terminal.text;
+        return true;
+      },
+    });
+  } catch { return undefined; }
+  return answer;
+}
+
 /** Increment-read the rollout from `fromOffset`. Mirrors the byte-offset
  *  contract of claude-transcript.drainTranscript so callers can swap them
  *  out and reuse the existing fs.watch / poll wakeup machinery. */
@@ -2381,10 +2443,8 @@ export function drainCodexRollout(
     // task_complete also dedups codex's triple representation of one answer
     // (event_msg agent_message / response_item message / event_msg
     // task_complete). Mirrors the traex reader. See file header.
-    if (obj.type === 'event_msg'
-      && p.type === 'task_complete'
-      && typeof p.turn_id === 'string'
-      && p.turn_id.length > 0) {
+    const terminal = codexTaskComplete(obj);
+    if (terminal) {
       const failed = p.error !== null && p.error !== undefined;
       const replyRuntime = activeTurnRuntime?.turnId === p.turn_id ? activeTurnRuntime : undefined;
       const failureLimitKind = failed ? codexRolloutLimitKind(p.error) : undefined;
@@ -2402,7 +2462,7 @@ export function drainCodexRollout(
         rawId: lineId,
         timestampMs,
         kind: 'assistant_final',
-        text: typeof p.last_agent_message === 'string' ? p.last_agent_message : '',
+        text: terminal.text,
         ...(replyRuntime?.model ? { replyModel: replyRuntime.model } : {}),
         ...(replyRuntime?.reasoningEffort ? { replyReasoningEffort: replyRuntime.reasoningEffort } : {}),
         ...(failed ? {
@@ -2411,7 +2471,7 @@ export function drainCodexRollout(
           terminalErrorSummary: safeFailureSummary(p.error),
           ...(failureLimitKind ? { terminalLimitKind: failureLimitKind } : {}),
         } : {}),
-        sourceTurnId: p.turn_id,
+        sourceTurnId: terminal.turnId,
         ...(sourceSessionId ? { sourceSessionId } : {}),
       });
       activeNativeTurnId = undefined;

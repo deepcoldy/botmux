@@ -88,6 +88,17 @@ export interface AutoCompactEligibilitySnapshot {
   cliReady: boolean;
   idle: boolean;
   streamCardSettled: boolean;
+  /** A turn was delivered and the screen has not gone busy for it yet. Optional
+   *  for older producers. */
+  turnStarting?: boolean;
+  /** The idle sweep has claimed and delivered a compact whose terminal/idle
+   *  settlement is still pending. The threshold path must not replace it. */
+  idleCompactInFlight?: boolean;
+  /** Someone has yet to answer an ask card this session sent. Optional for
+   *  older producers, like the next one. */
+  pendingAsk?: boolean;
+  /** Someone has yet to complete an authorization this session asked for. */
+  awaitingAuthorization?: boolean;
   transferring: boolean;
   protectedMutation: boolean;
   pendingTurns: boolean;
@@ -113,7 +124,7 @@ export interface AutoCompactEligibilitySnapshot {
 /** One reason the fire-time gate says no, as it is logged. */
 export type AutoCompactBlocker =
   | 'session_inactive' | 'no_worker' | 'worker_not_ready' | 'cli_not_ready' | 'not_idle'
-  | 'stream_card_pending' | 'transferring' | 'protected_mutation' | 'pending_turns'
+  | 'stream_card_pending' | 'turn_starting' | 'idle_compact_in_flight' | 'pending_ask' | 'awaiting_authorization' | 'transferring' | 'protected_mutation' | 'pending_turns'
   | 'pending_prompt' | 'pending_raw_input' | 'pending_follow_up_input' | 'queued_activation'
   | 'cascade_in_flight' | 'usage_limited' | 'agent_attention' | 'final_delivery_in_flight'
   | 'background_tasks' | 'away_summary_pending' | 'adopted' | 'headless' | 'vc_meeting_receiver' | 'remote_runner'
@@ -126,6 +137,10 @@ const AUTO_COMPACT_GATE: ReadonlyArray<readonly [AutoCompactBlocker, (s: AutoCom
   ['cli_not_ready', s => !s.cliReady],
   ['not_idle', s => !s.idle],
   ['stream_card_pending', s => !s.streamCardSettled],
+  ['turn_starting', s => s.turnStarting === true],
+  ['idle_compact_in_flight', s => s.idleCompactInFlight === true],
+  ['pending_ask', s => s.pendingAsk === true],
+  ['awaiting_authorization', s => s.awaitingAuthorization === true],
   ['transferring', s => s.transferring],
   ['protected_mutation', s => s.protectedMutation],
   ['pending_turns', s => s.pendingTurns],
@@ -175,6 +190,10 @@ const TRANSIENT_AUTO_COMPACT_BLOCKERS: ReadonlySet<AutoCompactBlocker> = new Set
   // The streaming card has not settled; the passthrough cascade is running.
   'stream_card_pending',
   'cascade_in_flight',
+  // A delivered turn is about to show up on the screen.
+  'turn_starting',
+  // The other automatic compact path owns an unsettled native /compact.
+  'idle_compact_in_flight',
   // A routing transfer or protected mutation (activation journal, Codex App
   // dispatch ledger) is finishing.
   'transferring',

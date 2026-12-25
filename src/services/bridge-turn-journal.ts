@@ -36,6 +36,7 @@ import { dirname } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { isJsonObject, readJsonFileSoft } from '../utils/json-file.js';
 import { canHandoffFinalOutput, type FinalOutputSnapshot } from './final-output-handoff.js';
+import type { AntigravityTimerCondition } from './antigravity-transcript.js';
 
 export interface DoubaoExportJournalCall {
   id: string;
@@ -89,6 +90,15 @@ export interface BridgeTurnJournalEntry {
   scheduledFrontier?: {
     activeDaemonTaskIds?: string[];
     scheduleDaemonTaskIds?: string[];
+    oneShotScheduleTaskIds?: string[];
+    /** Launch-step and early-termination metadata needed to keep silent
+     *  `TimerCondition` preemption working when recovery starts at a quiet
+     *  frontier instead of replaying full daemon history. */
+    oneShotScheduleTimers?: {
+      taskId: string;
+      runningStep?: number;
+      timerCondition?: AntigravityTimerCondition;
+    }[];
     ignoredDaemonTaskIds?: string[];
   };
   /** Exact native user record already attributed before a persistent reattach. */
@@ -364,9 +374,22 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         && (scheduledFire.taskId === undefined || typeof scheduledFire.taskId === 'string')
         && (scheduledFire.replyAnchorTurnId === undefined || typeof scheduledFire.replyAnchorTurnId === 'string')
         && (scheduledFire.replyContextTurnId === undefined || typeof scheduledFire.replyContextTurnId === 'string'));
+      const validOneShotScheduleTimers = scheduledFrontier?.oneShotScheduleTimers === undefined
+        || (Array.isArray(scheduledFrontier.oneShotScheduleTimers)
+          && scheduledFrontier.oneShotScheduleTimers.every((timer: any) => isJsonObject(timer)
+            && typeof timer.taskId === 'string' && timer.taskId.length > 0
+            && (timer.runningStep === undefined
+              || (Number.isSafeInteger(timer.runningStep) && timer.runningStep >= 0))
+            && (timer.timerCondition === undefined || (isJsonObject(timer.timerCondition)
+              && (timer.timerCondition.kind === 'any'
+                || (timer.timerCondition.kind === 'sender'
+                  && typeof timer.timerCondition.senderId === 'string'
+                  && timer.timerCondition.senderId.length > 0))))));
       const validScheduledFrontier = scheduledFrontier === undefined || (isJsonObject(scheduledFrontier)
         && validStringArray(scheduledFrontier.activeDaemonTaskIds)
         && validStringArray(scheduledFrontier.scheduleDaemonTaskIds)
+        && validStringArray(scheduledFrontier.oneShotScheduleTaskIds)
+        && validOneShotScheduleTimers
         && validStringArray(scheduledFrontier.ignoredDaemonTaskIds));
       const scheduled = {
         ...(validScheduledFire && isJsonObject(scheduledFire) ? { scheduledFire: {
@@ -378,6 +401,18 @@ export function readBridgeTurnJournal(path: string): BridgeTurnJournalEntry[] {
         ...(validScheduledFrontier && isJsonObject(scheduledFrontier) ? { scheduledFrontier: {
           ...(Array.isArray(scheduledFrontier.activeDaemonTaskIds) ? { activeDaemonTaskIds: [...new Set(scheduledFrontier.activeDaemonTaskIds as string[])] } : {}),
           ...(Array.isArray(scheduledFrontier.scheduleDaemonTaskIds) ? { scheduleDaemonTaskIds: [...new Set(scheduledFrontier.scheduleDaemonTaskIds as string[])] } : {}),
+          ...(Array.isArray(scheduledFrontier.oneShotScheduleTaskIds) ? { oneShotScheduleTaskIds: [...new Set(scheduledFrontier.oneShotScheduleTaskIds as string[])] } : {}),
+          ...(Array.isArray(scheduledFrontier.oneShotScheduleTimers) ? {
+            oneShotScheduleTimers: [...new Map((scheduledFrontier.oneShotScheduleTimers as any[]).map(timer => [timer.taskId, {
+              taskId: timer.taskId as string,
+              ...(typeof timer.runningStep === 'number' ? { runningStep: timer.runningStep as number } : {}),
+              ...(isJsonObject(timer.timerCondition) ? {
+                timerCondition: timer.timerCondition.kind === 'any'
+                  ? { kind: 'any' as const }
+                  : { kind: 'sender' as const, senderId: timer.timerCondition.senderId as string },
+              } : {}),
+            }])).values()],
+          } : {}),
           ...(Array.isArray(scheduledFrontier.ignoredDaemonTaskIds) ? { ignoredDaemonTaskIds: [...new Set(scheduledFrontier.ignoredDaemonTaskIds as string[])] } : {}),
         } } : {}),
       };

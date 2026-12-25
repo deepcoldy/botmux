@@ -235,7 +235,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
     const bridge = makeFakeWorker();
     const ds = makeDs(sid, bridge);
     ds.session.cliId = 'dsh';
-    ds.session.backendType = 'pty';
+    ds.session.backendType = 'tmux';
     ds.suppressRecoveryCard = true;
     __testOnly_setupWorkerHandlers(ds, bridge);
 
@@ -279,7 +279,7 @@ describe("crash-loop diagnostic terminal (daemon 'claude_exit' handler)", () => 
       child.send({
         type: 'init', sessionId: sid, chatId: ds.chatId, rootMessageId: ds.session.rootMessageId!,
         workingDir: resolve('.'), cliId: 'dsh', cliPathOverride: resolve('test/fixtures/fake-dsh-server.mjs'),
-        backendType: 'pty', prompt, turnId, larkAppId: 'app_test', larkAppSecret: 'secret',
+        backendType: 'tmux', prompt, turnId, larkAppId: 'app_test', larkAppSecret: 'secret',
       } satisfies DaemonToWorker);
       await vi.waitFor(() => {
         expect(events.find(event => event.type === 'claude_exit'), diagnostics.join('')).toMatchObject({

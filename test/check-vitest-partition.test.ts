@@ -45,11 +45,10 @@ describe('check-vitest-partition checker', () => {
     expect(result.counts.vitestGlob).toBe(
       result.counts.bunCollected + result.counts.registeredFixtures,
     );
-    // 合并 resolution：计数与签入名单一致（本 PR 的边界登记不改变该关系），
-    // 并保留非零下限防止名单意外塌缩；真实 deferral 集合与名单必须逐项相等，
-    // 而不是靠一个会阻止迁移的历史文件数下限证明分区健康。
+    // The migration is complete: zero is now the expected steady state; the
+    // exact deferred-set comparison remains the scanner-drift guard.
     expect(result.counts.allowlist).toBe(loadVitestOnlyAllowlist().length);
-    expect(result.counts.allowlist).toBeGreaterThan(0);
+    expect(result.counts.allowlist).toBe(0);
     expect(REGISTERED_CHILD_PROCESS_FIXTURES.map((entry) => entry.file)).toContain(
       'test/fixtures/bridge-marker-upsert-lock-race.test.ts',
     );
@@ -62,12 +61,16 @@ describe('check-vitest-partition checker', () => {
     expect(violations).toHaveLength(1);
     expect(violations[0]).toContain('3 files exceeds the 2-file cap');
     expect(violations[0]).toContain('migrate tests to Bun');
+    expect(checkAllowlistRatchet([], 0)).toEqual([]);
+    expect(checkAllowlistRatchet(['test/a.test.ts'], 0)).toHaveLength(1);
     expect(() => checkAllowlistRatchet([], -1)).toThrow('non-negative integer');
   });
 
   it('enforces the ratchet through the full checker rather than only its pure helper', () => {
-    const currentSize = loadVitestOnlyAllowlist().length;
-    const result = checkPartitionCompleteness({ maxAllowlistFiles: currentSize - 1 });
+    const result = checkPartitionCompleteness({
+      allowlist: ['test/synthetic-vitest-only.test.ts'],
+      maxAllowlistFiles: 0,
+    });
     expect(result.ok).toBe(false);
     expect(result.violations.some(violation => violation.includes('Vitest-only allowlist ratchet'))).toBe(true);
   });
@@ -168,14 +171,21 @@ describe('deferred-set vs allowlist equality gate (R3 guard-eligibility hole)', 
     expect(diff.extraDeferred).toEqual([]);
   });
 
-  it('runs the real selector subprocess and classifies the guard as runnable while allowlisted files are deferred', () => {
-    const allowlist = loadVitestOnlyAllowlist();
+  it('runs the real selector subprocess and distinguishes deferred fixtures from runnable suites', () => {
+    const allowlistedSample = loadVitestOnlyAllowlist().slice(0, 1);
+    const fixtureRoot = makeRoot({
+      'deferred-probe.ts': "vi.doMock('./dep.js', () => ({}));\n",
+    });
+    const deferredFixture = join(fixtureRoot, 'deferred-probe.ts');
     const deferredSample = scanDeferredFilesWithBun(ROOT, [
       'test/vitest-only-allowlist.test.ts',
-      allowlist[0]!,
+      deferredFixture,
+      ...allowlistedSample,
       'test/check-vitest-partition.test.ts',
     ]);
-    expect(deferredSample).toContain(allowlist[0]);
+    // Keep a positive real-subprocess fixture after the checked-in allowlist
+    // reaches zero; any future allowlisted file must still be detected too.
+    expect(new Set(deferredSample)).toEqual(new Set([deferredFixture, ...allowlistedSample]));
     expect(deferredSample).not.toContain('test/vitest-only-allowlist.test.ts');
     expect(deferredSample).not.toContain('test/check-vitest-partition.test.ts');
   }, 60_000);

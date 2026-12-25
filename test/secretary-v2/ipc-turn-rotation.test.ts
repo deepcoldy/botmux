@@ -1,9 +1,11 @@
 /** 秘书 IPC：血缘核验（异步）期间回合轮换，旧请求不得按新回合身份执行。
  * 真实 HTTP IPC 路由与鉴权；只替换进程血缘核验与动作执行。 */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { seedPersistedSessionRows } from '../helpers/session-store-disk.js';
+import { spawnTsScript } from '../helpers/ts-runner.js';
 
 const mocks = vi.hoisted(() => {
   const dataDir = `${process.env.TMPDIR ?? '/tmp'}/secretary-ipc-import-${process.pid}`;
@@ -12,10 +14,21 @@ const mocks = vi.hoisted(() => {
   return {
     duringLineage: vi.fn(),
     attest: vi.fn(),
+    reply: vi.fn(),
+    detail: vi.fn(),
     execute: vi.fn(async (..._args: unknown[]) => ({ executed: true })),
   };
 });
 vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {} }));
+vi.mock('../../src/im/lark/client.js', async () => ({
+  ...await vi.importActual<any>('../../src/im/lark/client.js'),
+  getMessageDetail: mocks.detail,
+  replyMessage: mocks.reply,
+}));
+vi.mock('../../src/secretary-v2/daemon-wiring.js', async () => ({
+  ...await vi.importActual<any>('../../src/secretary-v2/daemon-wiring.js'),
+  createSecretaryV2Deps: () => ({ isBotInChat: async () => true, isUserInChat: async () => true, canOperate: () => true }),
+}));
 vi.mock('../../src/core/current-actor-attestation.js', async () => ({
   ...await vi.importActual<any>('../../src/core/current-actor-attestation.js'),
   resolveLoopbackPeerProcesses: async () => {
@@ -36,6 +49,9 @@ import { activeSessionKey, type DaemonSession } from '../../src/core/types.js';
 import { config } from '../../src/config.js';
 import { SECRETARY_V2_ROUTE } from '../../src/secretary-v2/cli.js';
 import { daemonIpcAuthHeaders } from '../../src/core/daemon-ipc-auth.js';
+import { enableBinding } from '../../src/secretary-v2/bindings.js';
+import { SecretaryRequests } from '../../src/secretary-v2/unified.js';
+import { __resetSecretaryInboundForTest, rememberSecretaryInbound } from '../../src/secretary-v2/host.js';
 
 const APP = 'cli_secretary_ipc';
 const EXECUTOR_TURN = { capability: 'e'.repeat(64), turnId: 'turn-executor', dispatchAttempt: 1 };
@@ -71,6 +87,7 @@ beforeEach(async () => {
   server = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
 });
 afterEach(async () => {
+  vi.unstubAllEnvs(); __resetSecretaryInboundForTest();
   await server?.close(); setApp(undefined); setIpcAuthSecret(null);
   sessions.clear(); setActiveSessionsRegistry(undefined); config.session.dataDir = originalDataDir;
   rmSync(sandbox, { recursive: true, force: true });
@@ -88,6 +105,44 @@ async function secretary() {
 }
 
 describe('secretary v2 IPC lineage proof', () => {
+  it.each([false, true])('routes a public CLI final to its original message (thread=%s)', async inThread => {
+    const dataDir = config.session.dataDir;
+    const binding = enableBinding(dataDir, { secretaryAppId: APP, ownerUnionId: 'on_owner', ownerOpenId: 'ou_owner', dmChatId: ds.chatId });
+    const origin = { requestId: 'a'.repeat(24), revision: binding.revision, chatId: 'oc_group', messageId: 'om_question',
+      createdAt: Date.now(), allowPublicReply: true as const, ...(inThread ? { topicId: 'om_topic', threadId: 'omt_topic' } : {}) };
+    const turnId = `secretary_${origin.requestId}`;
+    const requests = new SecretaryRequests(dataDir, binding);
+    requests.open(origin); requests.admit(origin.requestId);
+    sessions.clear();
+    ds.chatType = 'p2p'; ds.scope = 'chat';
+    Object.assign(ds.session, { scope: 'chat', chatType: 'p2p', rootMessageId: undefined, cliId: 'claude-code', workingDir: sandbox });
+    ds.managedTurnOrigin = { ...OWNER_TURN, turnId };
+    sessions.set(activeSessionKey(ds), ds);
+    rememberSecretaryInbound(APP, turnId, { chatId: origin.chatId, topicId: origin.topicId, openId: 'ou_owner', unionId: 'on_owner', senderType: 'user' });
+    mocks.detail.mockImplementation(async (_app, messageId) => ({ items: [{ chat_id: 'oc_group', deleted: false, message_id: messageId,
+      thread_id: origin.threadId, root_id: messageId === origin.messageId ? origin.topicId : undefined }] }));
+    mocks.reply.mockReset().mockImplementation(async (...args) => { await args[7].beforeWrite(); return 'om_result'; });
+    mkdirSync(join(sandbox, '.botmux'), { recursive: true, mode: 0o700 });
+    writeFileSync(join(sandbox, '.botmux', '.dashboard-secret'), 'test-ipc-secret', { mode: 0o600 });
+    mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+    writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: 'source', turnId }));
+    writeFileSync(join(sandbox, 'bots.json'), JSON.stringify([{ larkAppId: APP, larkAppSecret: 'test', cliId: 'claude-code' }]));
+    seedPersistedSessionRows(dataDir, APP, { source: { ...ds.session, turnReplyContexts: { [turnId]: { target: null, inThread: false } } } });
+    const child = spawnTsScript(join(import.meta.dirname, '../../src/cli.ts'), ['send', '--response-kind', 'final', '--no-mention',
+      '--secretary-public', origin.requestId, '测试成功'], { stdio: ['ignore', 'pipe', 'pipe'], env: {
+      PATH: process.env.PATH, HOME: sandbox, BOTS_CONFIG: join(sandbox, 'bots.json'), SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'source', BOTMUX_LARK_APP_ID: APP, BOTMUX_TURN_ID: turnId, BOTMUX_DAEMON_IPC_PORT: String(server.port),
+    } });
+    let output = '';
+    child.stdout.on('data', chunk => { output += String(chunk); });
+    child.stderr.on('data', chunk => { output += String(chunk); });
+    const code = await new Promise((resolve, reject) => { child.once('error', reject); child.once('close', resolve); });
+    expect(code, output).toBe(0);
+    expect(mocks.reply).toHaveBeenCalledTimes(1);
+    expect(mocks.reply).toHaveBeenCalledWith(APP, 'om_question', '测试成功', 'text', inThread, `reply-${origin.requestId}`,
+      { chatId: 'oc_group' }, expect.objectContaining({ singleAttempt: true, requireExactText: true }));
+  }, 30000);
+
   it('executes when the turn stays put during lineage verification', async () => {
     expect(await secretary()).toMatchObject({ status: 200, body: { ok: true, executed: true } });
     expect(mocks.execute).toHaveBeenCalledTimes(1);

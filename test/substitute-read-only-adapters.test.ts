@@ -1,8 +1,9 @@
 import { describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { botmuxGatewayServerConfig } from '../src/core/plugins/mcp/gateway-installer.js';
 
 const BASE = { sessionId: 'substitute-read-only', resume: false, workingDir: '/tmp' } as const;
 
@@ -27,18 +28,26 @@ describe('substitute read-only CLI enforcement', () => {
     expect(Object.keys(config.mcpServers)).toEqual(['botmux']);
   });
 
-  it('reads strict MCP gateway config from the redirected Claude home', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-mcp-home-'));
+  it.each([
+    { redirected: false, mcpGatewayActive: true },
+    { redirected: false, mcpGatewayActive: false },
+    { redirected: true, mcpGatewayActive: true },
+    { redirected: true, mcpGatewayActive: false },
+  ])('only loads the managed gateway (redirected $redirected, host $mcpGatewayActive)', ({ redirected, mcpGatewayActive }) => {
+    const statePath = join(homedir(), redirected ? 'redirected.json' : '.claude.json');
+    const original = JSON.stringify({ mcpServers: { botmux: { command: 'custom' }, other: { command: 'other' } } });
+    writeFileSync(statePath, original);
     try {
-      const statePath = join(dir, '.claude.json');
-      writeFileSync(statePath, JSON.stringify({ mcpServers: { botmux: { command: 'fixture-gateway', args: [] } } }));
       const args = createClaudeCodeAdapter('/usr/bin/claude').buildArgs({
-        ...BASE, substituteReadOnly: true, claudeStateJsonPath: statePath,
+        ...BASE, substituteReadOnly: true, mcpGatewayActive, claudeStateJsonPath: redirected ? statePath : undefined,
+        claudeCodeIsolation: { strictMcpConfig: true, allowedMcpServers: ['other'] },
       });
-      const config = JSON.parse(flag(args, '--mcp-config')!);
-      expect(config.mcpServers.botmux.command).toBe('fixture-gateway');
+      expect(args).toContain('--strict-mcp-config');
+      expect(args.filter(arg => arg === '--mcp-config')).toHaveLength(1);
+      expect(JSON.parse(flag(args, '--mcp-config')!).mcpServers).toEqual({ botmux: botmuxGatewayServerConfig() });
+      expect(readFileSync(statePath, 'utf8')).toBe(original);
     } finally {
-      rmSync(dir, { recursive: true, force: true });
+      rmSync(statePath, { force: true });
     }
   });
 
@@ -54,6 +63,32 @@ describe('substitute read-only CLI enforcement', () => {
       'PermissionRequest', 'PreCompact', 'PreToolUse', 'SessionStart', 'StopFailure', 'UserPromptSubmit',
     ]);
     expect(settings).not.toHaveProperty('env');
+    const guard = settings.hooks.PreToolUse.find((group: any) => group.matcher === 'Read|Grep|Glob|NotebookRead');
+    expect(guard).toBeDefined();
+    expect(guard.hooks[0].onFailure).toBe('block');
+    expect(guard.hooks[0].command).toContain('substitute-read-only-guard');
     expect(args.join('\n')).not.toContain('fixture-secret');
+  });
+
+  it('advertises the host read tools instead of loading shell-command built-in skills', () => {
+    const adapter = createClaudeCodeAdapter('/usr/bin/claude');
+    const ordinary = adapter.buildArgs({ ...BASE });
+    const substitute = adapter.buildArgs({ ...BASE, substituteReadOnly: true });
+    const ordinaryPrompt = flag(ordinary, '--append-system-prompt')!;
+    const substitutePrompt = flag(substitute, '--append-system-prompt')!;
+    expect(substitutePrompt).not.toBe(ordinaryPrompt);
+    for (const tool of ['mcp__botmux__botmux_history', 'mcp__botmux__botmux_quoted', 'mcp__botmux__botmux_chat_info']) {
+      expect(substitutePrompt).toContain(tool);
+    }
+    const pluginDirs = (args: string[]) => args.flatMap((arg, index) => arg === '--plugin-dir' ? [args[index + 1]!] : []);
+    expect(pluginDirs(ordinary)).not.toEqual(pluginDirs(substitute));
+    expect(pluginDirs(substitute)).toEqual([]);
+  });
+
+  it('keeps the path guard active when prompt injection is disabled', () => {
+    const args = createClaudeCodeAdapter('/usr/bin/claude').buildArgs({ ...BASE, substituteReadOnly: true, promptInjection: 'none' });
+    expect(args).not.toContain('--append-system-prompt');
+    const settings = JSON.parse(flag(args, '--settings')!);
+    expect(settings.hooks.PreToolUse.some((group: any) => group.matcher === 'Read|Grep|Glob|NotebookRead')).toBe(true);
   });
 });

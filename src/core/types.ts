@@ -1,4 +1,5 @@
 import type { TurnSpeaker } from './turn-speakers.js';
+import { personalSubstituteSessionRoutingAnchor } from './personal-substitute-session-lane.js';
 import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -270,10 +271,11 @@ export interface DaemonSession {
   larkAppId: string;
   chatId: string;
   /**
-   * Daemon-internal routing identity for one validated principal lane.
+   * Daemon-internal routing identity for a validated principal lane or a
+   * privilege-separated personal-substitute lane.
    *
-   * This is deliberately in-memory and is populated only after the durable
-   * principal-lane binding has passed the authority/materialization checks.
+   * Principal-lane values are populated only after durable authority checks;
+   * personal values follow the authenticated admission's frozen launch policy.
    * It may be a virtual value, so it must never be handed to a Lark send API.
    * `sessionAnchorId()` remains the visible delivery anchor; registry/lock/
    * worker-liveness ownership uses `runtimeSessionAnchorId()` instead.
@@ -314,6 +316,9 @@ export interface DaemonSession {
   cliLaunchNoticeLatest?: import('../services/cli-launch-notice-delivery.js').CliLaunchNoticeSessionState['cliLaunchNoticeLatest'];
   workingDir?: string;
   initConfig?: Extract<DaemonToWorker, { type: 'init' }>;   // stored for restart
+  /** Native identity whose daemon persistence last failed. The worker may already
+   * have advanced even when the store rolled session/init back to the old id. */
+  nativeCliSessionIdPersistenceFailed?: string;
   /** Actual turn-terminal capability reported by a correlated, successful
    *  in-place restart. Scoped to that worker generation: a refork invalidates
    *  the report automatically, while an in-place respawn keeps the generation.
@@ -533,6 +538,28 @@ export interface DaemonSession {
    *  human turn authority; the worker rotates this turn immediately before
    *  the command is written to the CLI. */
   pendingRawTurnId?: string;
+  /** The pending literal command belongs to a durable-primary ingress attempt.
+   *  Used only to retain same-turn IPC acceptance evidence after the one-shot
+   *  buffer dequeues; never projected as native/provider submission proof. */
+  pendingRawDurablePrimary?: true;
+  /** The fork owning this exact pending raw turn reached terminal `accepted`.
+   *  A same-turn durable retry may cold-resume an orphaned buffer only when this
+   *  is set; a deferred or still-preparing fork retains ownership and must not
+   *  be raced by a second fork. In-memory only, like the raw buffer itself. */
+  pendingRawInputForkAccepted?: true;
+  /** A durable raw command dequeued by prompt_ready but not yet accepted by
+   *  worker IPC. Published before the first preparation await so a same-turn
+   *  Inbox retry waits instead of falling through to live delivery. This is
+   *  in-flight identity only, never accepted/native/provider commit evidence. */
+  durableRawInputPreparation?: {
+    turnId: string;
+    workerGeneration: number;
+    durablePrimary: true;
+  };
+  /** Bounded in-memory turn → worker-generation history for durable raw IPC
+   *  accepts. Unlike pendingRawInput, this survives prompt_ready dequeue so an
+   *  Inbox retry cannot type the same command into the same live worker twice. */
+  durableRawInputDispatches?: Map<string, number>;
   /** Wrapped prompt for messages buffered while a pendingRawInput session
    *  waited for repo selection (pendingFollowUps / attachments). Built at the
    *  fork site (where prompt-building context lives) and delivered right
@@ -566,6 +593,8 @@ export interface DaemonSession {
    * the opening CliTurnPayload. Only `true`; forkReservedInitialSession (shared by
    * bot-added / scheduler / system bootstrap) never infers it. */
   pendingCodexAppSteerable?: true;
+  pendingCodexAppReceiveSteer?: true;
+  pendingCodexAppSubstituteKey?: string;
   /** LinkRef mode frozen when a pending-repository opening was admitted. */
   pendingLinkRefMode?: import('../services/link-ref-types.js').LinkRefMode;
   pendingFollowUps?: string[];         // buffered follow-up messages (enriched) sent while waiting for repo selection
@@ -611,6 +640,10 @@ export interface DaemonSession {
   streamCardTurnGeneration?: number;
   /** Exact newest turn awaiting its own streaming card. In-memory only. */
   streamCardPendingTurnId?: string;
+  /** Stable bot/chat card-off configuration captured by advancePendingStreamingCardTurn
+   *  for this same pending turn. Prevents a later config toggle from reviving a
+   *  cardless past turn; an actual card POST sentinel still closes the gate. */
+  streamCardPendingConfigSuppressed?: boolean;
   /** In-memory proof of the last streaming card this daemon itself published
    * (successful POST behind the publication fence, or a verified PATCH of the
    * persisted current card). Recorded only by worker-pool publication paths —
@@ -732,6 +765,9 @@ export interface DaemonSession {
   /** Native write observations, scoped to the worker generation and exact attempt. */
   replyExecutionStarts?: Map<string, {
     startedAtMs: number; workerGeneration: number;
+    /** Earliest start seen for this exact turn. A replayed start moves the clock above,
+     *  but steps finished before it still belong to the turn. */
+    firstStartedAtMs?: number;
     /** Execution retired (terminal, superseded, or screen-idle on non-terminal CLI);
      *  retain timing for reply rendering, suppress reminders. */
     completed?: boolean;
@@ -1011,6 +1047,12 @@ export interface DaemonSession {
    *  the live card. Left undefined for sessions driven only by HTTP/async
    *  triggers, where an unknown-lineage turn stays trusted. In-memory only. */
   currentTurnId?: string;
+  /** In-memory dedup witness for consecutive rapid group-topic `@mention`
+   *  context hints. Tracks the turn that most recently emitted (or continued a
+   *  busy burst after) a topic-context hint so back-to-back `@mention`s before
+   *  the bot settles do not repeat the hint. Re-arms automatically once the
+   *  turn completes/idles or the worker exits. Never persisted. */
+  topicContextHintPending?: { turnId: string; at: number };
   /** Display only. The opening @ may be a reply inside an existing thread.
    * Unlike pendingTurnId this survives dequeue, without changing reply routing. */
   openingDisplayTurnId?: string;
@@ -1380,6 +1422,17 @@ export interface DaemonSession {
   antigravityAccountId?: string;
   /** In-flight and per-turn state for Antigravity quota-limit auto-rotation. */
   antigravityRotation?: import('./antigravity-rotation.js').AntigravitySessionRotationState;
+  /** Daemon-managed backoff + single-session restart + fresh-turn replay for Antigravity Eligibility Check failures. */
+  antigravityEligibilityRecovery?: import('../services/antigravity-eligibility-recovery.js').AntigravityEligibilityDaemonRecovery<{
+    readonly sourceTurnId?: string;
+    readonly cliInput: string;
+    readonly userPrompt: string;
+    readonly isFollowUp?: true;
+    readonly silent?: true;
+    readonly attachments?: NonNullable<import('../types.js').FailedTurnRecord['attachments']>;
+    readonly localImages?: readonly string[];
+    readonly caller?: import('../types.js').TrustedCaller;
+  }>;
   /** In-flight and per-turn confirmation state for Codex model-capacity downgrade. */
   codexCapacityFallback?: import('./codex-capacity-fallback.js').CodexCapacityFallbackState;
   /** Shared bounded interval for live-card usage and waiting-time PATCHes.
@@ -1531,6 +1584,9 @@ export interface DaemonSession {
    *  turn_terminal clears the entry; bounded in trigger-session for crash
    *  paths that never produce a terminal. */
   suppressedFinalOutputTurns?: Map<string, number>;
+  /** Bounded per-turn cache of opaque native CLI turn identifiers observed via
+   *  `native_input_consumed` (keyed by `turnId` or `turnId\0dispatchAttempt`). */
+  turnNativeTurnIds?: Map<string, string>;
   /** Worker-issued live turn registry used to authorize daemon-mediated exits
    * (ask/relay) that cannot trust a long-lived CLI's spawn-time env. */
   managedTurnOrigin?: {
@@ -1857,6 +1913,20 @@ export function storedSessionAnchorId(
     ?? (session.scope === 'chat' ? session.chatId : session.rootMessageId);
 }
 
+/** Resolve a persisted personal-substitute session's internal routing identity
+ * without constructing a DaemonSession. Principal lanes deliberately keep the
+ * legacy stored anchor here: their virtual runtime authority must be hydrated
+ * and validated before it can be installed on DaemonSession.
+ * This function never returns a visible Lark destination for a personal lane. */
+export function storedRuntimeSessionAnchorId(
+  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane'>,
+): string {
+  const visibleAnchor = storedSessionAnchorId(session);
+  return session.personalSubstituteSessionLane
+    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, session.personalSubstituteSessionLane)
+    : visibleAnchor;
+}
+
 /** Principal-lane-only routing identity. Do not use this as a Lark send target:
  * the value may be virtual and has no corresponding message/chat in Lark. */
 export function principalLaneRoutingAnchorId(
@@ -1867,12 +1937,16 @@ export function principalLaneRoutingAnchorId(
 
 /** Resolve the daemon's live ownership anchor. Principal-lane sessions receive
  * an explicit virtual anchor only after their durable authority is validated;
- * every legacy/non-lane session falls back byte-for-byte to sessionAnchorId().
+ * personal-substitute lanes derive theirs from the persisted privilege marker.
+ * Every other session falls back byte-for-byte to sessionAnchorId().
  * Never use this return value as a Lark reply/send target. */
 export function runtimeSessionAnchorId(
   ds: Pick<DaemonSession, 'runtimeRoutingAnchor' | 'session' | 'scope' | 'chatId'>,
 ): string {
-  return ds.runtimeRoutingAnchor ?? sessionAnchorId(ds);
+  const visibleAnchor = sessionAnchorId(ds);
+  return ds.runtimeRoutingAnchor ?? (ds.session.personalSubstituteSessionLane
+    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
+    : visibleAnchor);
 }
 
 /** Storage key for the daemon-owned activeSessions map. A validated principal
@@ -1911,13 +1985,19 @@ export function isHttpVirtualSession(chatId: string | undefined | null): boolean
     || isHeadlessSessionChatId(chatId);
 }
 
+/** Scheduler execution addresses never identify a Feishu chat. */
+export function isSchedulePrivateSessionChatId(chatId: string | undefined | null): boolean {
+  return chatId === 'schedule-private' || !!chatId?.startsWith('schedule-private:');
+}
+
 /** Central Lark-transport capability gate for a live session. Returns false —
- * meaning "no Feishu side effects are permitted for this session" — when either
+ * meaning "no Feishu chat UI is available for this session" — when either
  * the owning bot is core-only (`apiOnly`, never connected to Feishu) OR the
- * session's surface is a synthetic HTTP virtual chat. Every auxiliary-UI /
+ * session's surface is a synthetic HTTP or private scheduler chat. Every auxiliary-UI /
  * reply / card / roster seam should fail-closed on `!larkTransportEnabled(...)`
  * instead of re-deriving the condition, so a new no-Feishu surface is covered
- * everywhere by construction. `doc:` sessions keep their own dedicated routing
+ * everywhere by construction. Private scheduled results use their explicit
+ * recipient route and retain managed tool identity. `doc:` sessions keep their own dedicated routing
  * (comment API), so they are intentionally NOT folded in here.
  *
  * `chatId` is REQUIRED-but-nullable on purpose: a caller holding an optional
@@ -1931,5 +2011,6 @@ export function larkTransportEnabled(
 ): boolean {
   if (ds.apiOnly === true) return false;
   if (isHttpVirtualSession(ds.chatId)) return false;
+  if (isSchedulePrivateSessionChatId(ds.chatId)) return false;
   return true;
 }

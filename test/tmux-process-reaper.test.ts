@@ -11,6 +11,7 @@ import {
   reconcileSocketInspection,
   registerSandboxScriptForCleanup,
   registerTmuxServer,
+  resolveTmuxBinary,
   socketProbeState,
   testProcessIdentity,
 } from '../scripts/test-process-reaper.mjs';
@@ -22,6 +23,7 @@ import {
   tmuxFenceShimScript,
   TMUX_SERVER_LOG_BASENAME,
 } from './helpers/tmux-fence.js';
+import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
 
 const roots: string[] = [];
 const children = new Set<ReturnType<typeof spawn>>();
@@ -70,6 +72,34 @@ function alive(pid: number): boolean {
   return identity !== null && !identity.startsWith('zombie|');
 }
 
+/**
+ * The process is gone (ENOENT) or an unreaped zombie (Z). A zombie has already
+ * closed its fds and can no longer hold a socket, but kill(pid, 0) keeps
+ * succeeding for it; the root-sweep cases also force `ps` to fail, so read the
+ * kernel state directly. Other read errors are not proof of exit.
+ */
+function processExited(pid: number): boolean {
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    throw error;
+  }
+  const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+  return state === 'Z';
+}
+
+/** Bounded wait for a kill-server target to actually exit. */
+function waitForProcessExit(pid: number, timeoutMs: number): void {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (processExited(pid)) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  expect(processExited(pid), `process pid ${pid} did not exit within ${timeoutMs}ms`).toBe(true);
+}
+
 describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
   it('reaps the original server pid when kill-server fails', () => {
     const dir = root('/tmp/bmx-reaper-kill-failure-');
@@ -89,6 +119,33 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     rmSync(dir, { recursive: true, force: true });
     expect(existsSync(dir)).toBe(false);
   });
+
+  it.skipIf(process.getuid?.() !== 0)('ignores other-uid tmux servers instead of turning their inaccessible fds into private inspection_unknown', () => {
+    const dir = root('/tmp/bmx-reaper-cross-uid-');
+    chmodSync(dir, 0o755);
+    const foreignSocket = join(dir, 'foreign-root-server');
+    const foreignPid = startServer(foreignSocket);
+    const registry = join(dir, 'registry');
+    mkdirSync(registry, { mode: 0o755 });
+    const missingSocket = join(registry, 'missing-private-socket');
+    writeFileSync(join(registry, TMUX_SERVER_LOG_BASENAME), `pending\t${missingSocket}\t99999999\n`);
+    try {
+      const probe = spawnSyncTsEvalWithRepoImports(`
+        import { reapRegisteredTestProcesses } from ${JSON.stringify(join(process.cwd(), 'scripts/test-process-reaper.mjs'))};
+        console.log(JSON.stringify(reapRegisteredTestProcesses(${JSON.stringify(registry)})));
+      `, {
+        uid: 65534,
+        gid: 65534,
+        encoding: 'utf8',
+        env: { ...process.env, HOME: '/tmp', TMPDIR: '/tmp', TMP: '/tmp', TEMP: '/tmp' },
+      });
+      expect(probe.status, probe.stderr).toBe(0);
+      expect(JSON.parse(probe.stdout).tmuxFailed, probe.stdout).toEqual([]);
+      expect(alive(foreignPid), 'the unrelated root-owned server must remain untouched').toBe(true);
+    } finally {
+      killPrivateTmuxServer(realTmux!, foreignSocket);
+    }
+  }, 30_000);
 
   it('settles immediately when the query pass found and reaped the server despite other pending clients', () => {
     // Kimi R4 P2-1: the first kill pass finds the server via the pre-kill
@@ -224,6 +281,196 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(result.tmuxFailed).toEqual([]);
     expect(result.ok).toBe(true);
     expect(alive(pid)).toBe(false);
+  });
+
+  it('corroborates inspection_unknown in the root sweep before keeping the fence', () => {
+    // The in-child tmux fence teardown and the Bun runner call
+    // reapRegisteredTestProcesses(root), which previously returned the
+    // inspection_unknown record without the socket-probe reconciliation used
+    // by killPrivateTmuxServerSettled. Under load that pid-0 record failed
+    // fully-passing integration files (#6134 worker-pi-sandbox/atomcode).
+    const dir = root('/tmp/bmx-reaper-root-sweep-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const pid = startServer(socket);
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    // A pending intent with a dead announcing client so the startup wait loop
+    // exits immediately; only the unknown discovery is under test.
+    writeFileSync(serverLog, `pending\t${socket}\t999999\n`);
+    const fakeBin = join(dir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+
+    const previousPath = process.env.PATH;
+    process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+    try {
+      // Server still alive: a responding probe must keep the failure (no
+      // false green, no signalling an unproven pid). The short budget keeps
+      // the fail-closed wait bounded for this unit test.
+      const live = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 1_500 });
+      expect(live.tmuxFailed.map(ref => ref.identity)).toContain('inspection_unknown');
+
+      // Kill the real server outside the reaper, then sweep again: discovery
+      // no longer finds a server (ok=true) and the socket is gone, so the root
+      // result must be clean instead of keeping the fence.
+      spawnSync(realTmux!, ['-S', socket, 'kill-server'], { stdio: 'ignore' });
+      // The client returns before the server process is gone, and a sweep in
+      // between rightly keeps the failure. `ps` is broken here, so ask the kernel.
+      const gone = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
+      for (let i = 0; i < 400 && !gone(); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      expect(gone()).toBe(true);
+      const dead = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 1_500 });
+      expect(dead.tmuxFailed).toEqual([]);
+    } finally {
+      process.env.PATH = previousPath;
+      try { process.kill(pid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+  }, 20_000);
+
+  it('root sweep clears a dead socket but retains an unlinked live holder when identity inspection fails', () => {
+    // A missing socket pathname is not proof of process death: Linux can keep
+    // the original /proc/net/unix path and the server fd after unlink. Force ps
+    // to fail so discovery sees the live holder but cannot establish its start
+    // identity. The dead target has no holder and two real absence answers, so
+    // only that target may be reconciled; the unlinked live target must retain
+    // inspection_unknown and its cleanup evidence.
+    const dir = root('/tmp/bmx-reaper-root-sweep-prove-');
+    const deadSocket = join(dir, 'tmux-0', 'dead');
+    const liveSocket = join(dir, 'tmux-0', 'live-unlinked');
+    const deadPid = startServer(deadSocket);
+    const livePid = startServer(liveSocket);
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME),
+      `pending\t${deadSocket}\t999999\npending\t${liveSocket}\t999999\n`);
+    const fakeBin = join(dir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+
+    const killed = spawnSync(realTmux!, ['-S', deadSocket, 'kill-server'], { stdio: 'ignore' });
+    expect(killed.status).toBe(0);
+    // The client can return before the server process exits; sweeping in that
+    // window would still see the dead socket's holder.
+    waitForProcessExit(deadPid, 10_000);
+    rmSync(liveSocket, { force: true });
+
+    const previousPath = process.env.PATH;
+    let result: ReturnType<typeof reapRegisteredTestProcesses>;
+    try {
+      process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+      result = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 5_000 });
+    } finally {
+      process.env.PATH = previousPath;
+    }
+    const liveAliveAfterSweep = alive(livePid);
+    const liveIdentity = serverIdentities.get(livePid);
+    if (liveIdentity && testProcessIdentity(livePid) === liveIdentity) {
+      try { process.kill(livePid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+
+    expect(result.tmuxFailed).toEqual([{ pid: 0, identity: 'inspection_unknown', socket: liveSocket }]);
+    expect(liveAliveAfterSweep).toBe(true);
+    expect(alive(deadPid)).toBe(false);
+  }, 20_000);
+
+  it('treats an unreaped zombie as exited in the kill-server wait', () => {
+    // A daemonized tmux server can be reparented to a subreaper that never
+    // reaps adopted orphans. kill(pid, 0) still succeeds for a Z process even
+    // though its fds are closed, so the exit wait must read /proc/<pid>/stat.
+    // Python deliberately does not waitpid(): the JS child watcher reaps a
+    // zombie spawned through shell->exec before the test can observe Z.
+    const dir = root('/tmp/bmx-reaper-zombie-exit-');
+    const receipt = join(dir, 'zombie.pid');
+    const parent = spawn('python3', ['-u', '-c', `import os, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+with open(${JSON.stringify(receipt)}, 'w') as f:
+    f.write(str(pid))
+time.sleep(60)
+`], { detached: true, stdio: 'ignore' });
+    children.add(parent);
+    let zombiePid = 0;
+    let state = '';
+    try {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        try {
+          zombiePid = Number(readFileSync(receipt, 'utf8').trim());
+        } catch { /* pid file not written yet */ }
+        if (zombiePid > 0) {
+          try {
+            const stat = readFileSync(`/proc/${zombiePid}/stat`, 'utf8');
+            state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+          if (state === 'Z') break;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      expect(zombiePid).toBeGreaterThan(1);
+      // Positive control: the fixture really is an unreaped zombie, not a
+      // process that was reaped before the assertion.
+      expect(state).toBe('Z');
+      // Returns immediately for a zombie; a kill(pid, 0)-based wait would
+      // instead burn the full timeout and fail inside the helper.
+      waitForProcessExit(zombiePid, 2_000);
+    } finally {
+      try { process.kill(-parent.pid!, 'SIGKILL'); } catch { /* group already gone */ }
+    }
+  }, 15_000);
+
+  it('root sweep retains an unidentified old holder beside a recognized replacement on the same socket', () => {
+    // Unlink does not kill the old server, so a replacement can bind the same
+    // pathname with a second inode. The recognized replacement must not hide
+    // the old holder's identity failure: both are discovered under one socket,
+    // but only the replacement has a reapable ref.
+    const dir = root('/tmp/bmx-reaper-replacement-holder-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const oldPid = startServer(socket);
+    rmSync(socket, { force: true });
+    const replacementPid = startServer(socket);
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), `pending\t${socket}\t999999\n`);
+
+    const previousPath = process.env.PATH;
+    const fakeBin = join(dir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    writeFileSync(join(fakeBin, 'ps'), `#!/bin/sh
+if [ "\$2" = "${oldPid}" ]; then
+  exit 2
+fi
+PATH=${JSON.stringify(previousPath ?? '')}
+export PATH
+exec ps "\$@"
+`, { mode: 0o755 });
+
+    let result: ReturnType<typeof reapRegisteredTestProcesses>;
+    try {
+      process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+      result = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 5_000 });
+    } finally {
+      process.env.PATH = previousPath;
+    }
+    const oldAliveAfterSweep = alive(oldPid);
+    const replacementAliveAfterSweep = alive(replacementPid);
+    const oldIdentity = serverIdentities.get(oldPid);
+    if (oldIdentity && testProcessIdentity(oldPid) === oldIdentity) {
+      try { process.kill(oldPid, 'SIGKILL'); } catch { /* already gone */ }
+    }
+
+    expect(result.tmuxFailed).toEqual([{ pid: 0, identity: 'inspection_unknown', socket }]);
+    expect(oldAliveAfterSweep).toBe(true);
+    expect(replacementAliveAfterSweep).toBe(false);
+  }, 20_000);
+
+  it('resolveTmuxBinary skips the fence shim and finds the real binary', () => {
+    const dir = root('/tmp/bmx-resolve-tmux-');
+    const shimDir = join(dir, 'shim');
+    mkdirSync(shimDir, { recursive: true });
+    writeFileSync(join(shimDir, 'tmux'), '#!/bin/sh\necho refusing host tmux socket\n', { mode: 0o755 });
+    // Only the refusing shim is reachable: the runner must fail closed (null)
+    // rather than probe through a binary that cannot answer private sockets.
+    expect(resolveTmuxBinary({ PATH: `${shimDir}:${dir}/does-not-exist` })).toBeNull();
+    // The real binary later on PATH is selected once the marker shim is skipped.
+    expect(resolveTmuxBinary({ PATH: `${shimDir}:${dirname(realTmux!)}` })).toBe(realTmux);
   });
 
   it('waits out slow loaded probes when corroborating death (wide reconcile window)', () => {

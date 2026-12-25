@@ -16,16 +16,11 @@
 // bundles the runtime + all JS + native addons, so distribution becomes "download
 // one file, run it" with no Node on the machine.
 //
-// THE HARD PART — native addons: `bun --compile` only auto-embeds a `.node` that
-// is *statically* `require()`d. botmux's native deps load theirs via dynamic /
-// relative paths that don't survive compilation, so we rewrite their loaders at
-// build time via a Bun plugin (bun-native-embed-plugin.mjs):
-//   • node-pty — VERIFIED end-to-end on linux-x64: the compiled binary spawns a
-//     real PTY when run from a directory with no node_modules. On macOS node-pty
-//     also needs a `spawn-helper` sidecar; linux uses forkpty() and does not.
-//   • @napi-rs/canvas (card PNG rendering, required in release binaries) — honors
-//     NAPI_RS_NATIVE_LIBRARY_PATH; handled by the runtime bootstrap the plugin
-//     injects. Missing target natives fail the build instead of losing screenshots.
+// Native PTY code is no longer shipped: local attach clients use Bun.Terminal.
+// The remaining native addon is @napi-rs/canvas (card PNG rendering), whose
+// target binding is embedded by bun-native-embed-plugin.mjs. Each target also
+// embeds the pinned, SHA256-verified herdr-core binary as a file asset; the
+// runtime atomically releases it into botmux's data-root bin directory.
 //
 // PREREQ: `bun run build` first — this bundles from dist/ (the same artifact npm
 // ships); it does NOT recompile TypeScript.
@@ -33,19 +28,17 @@
 // MATRIX: --all cross-compiles darwin/linux × arm64/x64. Only the host-arch
 // binary is smoke-tested locally; the rest are verified by CI on native runners
 // (.github/workflows/release.yml `bun-binaries`). Windows is excluded — the
-// daemon is Unix-only (PTY/tmux/pm2).
+// daemon is Unix-only (Bun.Terminal/tmux/pm2).
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { createRequire } from 'node:module';
 import { availableParallelism } from 'node:os';
 import { makeNativeEmbedPlugin } from './bun-native-embed-plugin.mjs';
-import { warnIfBunVersionDrifts } from './check-bun-version.mjs';
+import { assertSourceBuildAllowed, warnIfBunVersionDrifts } from './check-bun-version.mjs';
 import { resolveCanvasSkiaNative } from './resolve-canvas-native.mjs';
-
-const require = createRequire(import.meta.url);
+import { resolveHcBuildAsset } from './hc-build-assets.mjs';
 const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 
 // Compile targets for the botmux fleet. Kept in sync with release.yml.
@@ -56,13 +49,11 @@ const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 // own: each platform subpackage declares `libc: ["musl"] | ["glibc"]` (undocumented
 // in `npm help package-json` but live in the wild, e.g. @napi-rs/canvas ships both).
 //
-// ⚠️ A musl binary MUST be compiled on musl: `pty.node` is embedded at build time,
-// node-pty's linux prebuilds are glibc-only, and a from-source compile links against
-// whatever libc the builder runs on (verified: glibc box → `NEEDED libc.so.6`, Alpine
-// container → `NEEDED libc.musl-x86_64.so.1`). release.yml therefore runs the musl
-// legs inside an Alpine container with `npm_config_build_from_source=true`. A glibc
-// native in a musl binary passes the smoke and SIGSEGVs at the first PTY spawn, so
-// `resolveNodePtyNative()` refuses a native whose libc does not match the target.
+// ⚠️ A musl binary MUST be compiled on musl: Bun itself and @napi-rs/canvas
+// link against the builder's libc. herdr-core is different: its official Linux
+// artifacts are fully static, so the same verified x64/arm64 asset is embedded
+// in both the glibc and musl Botmux targets. release.yml still builds the musl
+// legs inside Alpine because Bun/canvas must match musl.
 const RELEASE_TARGETS = [
   'bun-linux-x64',
   'bun-linux-arm64',
@@ -145,48 +136,13 @@ function versionToBake() {
   return '0.0.0';
 }
 
-/** Which libc a linux `pty.node` links against, read from the NEEDED names in its
- *  dynamic string table (`libc.musl-<arch>.so.1` vs `libc.so.6`). */
+/** Which libc an ELF links against, read from the NEEDED names in its dynamic
+ *  string table (`libc.musl-<arch>.so.1` vs `libc.so.6`). Used for Bun/canvas. */
 function nativeLibc(file) {
   const bytes = readFileSync(file);
   if (bytes.includes('libc.musl-')) return 'musl';
   if (bytes.includes('libc.so.6')) return 'glibc';
   return null;
-}
-
-/** Resolve node-pty's `pty.node` (+ macOS spawn-helper) for a target.
- *  `prebuilds/<plat>-<arch>/` wins when present (darwin always; linux unless
- *  installed with `npm_config_build_from_source=true`, which deletes them), else
- *  the local `build/Release/pty.node`. For an explicit linux target the native's
- *  libc must match (`libc` = 'musl' | 'glibc'), since a mismatch only fails at
- *  PTY spawn on the user's machine. */
-function resolveNodePtyNative(platform, arch, libc) {
-  const ptyRoot = dirname(require.resolve('node-pty/package.json'));
-  const prebuilt = join(ptyRoot, 'prebuilds', `${platform}-${arch}`, 'pty.node');
-  const localBuild = join(ptyRoot, 'build', 'Release', 'pty.node');
-  const ptyNode = existsSync(prebuilt) ? prebuilt : localBuild;
-  if (!existsSync(ptyNode)) {
-    throw new Error(
-      `node-pty native not found for ${platform}-${arch}: checked ${prebuilt} and ${localBuild}. ` +
-      `Cross-compiling a target whose prebuild isn't present fails closed — build that target on its ` +
-      `own runner (where \`bun install\` compiles build/Release/pty.node), as CI does.`,
-    );
-  }
-  if (libc) {
-    const linked = nativeLibc(ptyNode);
-    if (linked !== libc) {
-      throw new Error(
-        `node-pty native ${ptyNode} links ${linked ?? 'an unknown libc'}, but the ${platform}-${arch} ` +
-        `${libc} target needs a ${libc}-linked one. node-pty's linux prebuilds are glibc-only: build a ` +
-        `musl target ON musl after \`npm_config_build_from_source=true bun install\` (with node-pty ` +
-        `freshly installed), as CI does.`,
-      );
-    }
-  }
-  const spawnHelper = platform === 'darwin'
-    ? join(ptyRoot, 'prebuilds', `${platform}-${arch}`, 'spawn-helper')
-    : null; // linux uses forkpty(), no helper sidecar
-  return { ptyNode, spawnHelper: spawnHelper && existsSync(spawnHelper) ? spawnHelper : null };
 }
 
 /** Run a tool, returning exit code + stderr instead of throwing on ENOENT. */
@@ -309,11 +265,12 @@ async function buildOne({ target, out, nativeStatusRelayPath, splitting, aot, tr
   }
 
   const libc = platform === 'linux' && target ? (target.includes('-musl') ? 'musl' : 'glibc') : null;
-  const { ptyNode, spawnHelper } = resolveNodePtyNative(platform, arch, libc);
+  const hostLibc = platform === 'linux' ? (libc ?? nativeLibc(process.execPath)) : null;
+  const hcAsset = await resolveHcBuildAsset(platform, arch, join(REPO_ROOT, 'dist-bin', '.prebuilt-cache'));
   let nativeStatusRelay;
   if (nativeStatusRelayPath) {
     if (platform !== 'linux' || process.platform !== 'linux' || arch !== process.arch
-      || !['x64', 'arm64'].includes(arch) || (libc ?? nativeLibc(ptyNode)) !== 'glibc') {
+      || !['x64', 'arm64'].includes(arch) || hostLibc !== 'glibc') {
       throw new Error('Native relay experiments require a matching Linux/glibc host and target');
     }
     const image = readFileSync(nativeStatusRelayPath);
@@ -323,7 +280,7 @@ async function buildOne({ target, out, nativeStatusRelayPath, splitting, aot, tr
     }
     nativeStatusRelay = { path: nativeStatusRelayPath, sha256: createHash('sha256').update(image).digest('hex') };
   }
-  const skiaNode = await resolveCanvasSkiaNative(platform, arch, libc ?? (platform === 'linux' ? nativeLibc(ptyNode) : null));
+  const skiaNode = await resolveCanvasSkiaNative(platform, arch, hostLibc);
 
   const outDir = join(REPO_ROOT, 'dist-bin', splitting ? 'split' : '');
   const outfile = out ?? join(outDir, target ? target.replace(/^bun-/, 'botmux-') : 'botmux');
@@ -378,7 +335,7 @@ async function buildOne({ target, out, nativeStatusRelayPath, splitting, aot, tr
     define: { 'process.env.BOTMUX_BAKED_VERSION': JSON.stringify(baked),
       '__BOTMUX_RUNTIME_BUILD_ID__': JSON.stringify(runtimeBuildId),
       '__BOTMUX_AOT__': JSON.stringify(aot) },
-    plugins: [makeNativeEmbedPlugin({ ptyNode, spawnHelper, skiaNode, nativeStatusRelay }), makeLazyLarkSdkPlugin()],
+    plugins: [makeNativeEmbedPlugin({ hcAsset, skiaNode, nativeStatusRelay }), makeLazyLarkSdkPlugin()],
   });
   if (!result.success) {
     for (const log of result.logs) console.error(log);
@@ -388,7 +345,7 @@ async function buildOne({ target, out, nativeStatusRelayPath, splitting, aot, tr
     for (const log of result.logs) console.error(log);
   }
   if (platform === 'darwin') adhocResignDarwin(outfile);
-  console.log(`✅ built ${outfile} (${target ?? 'host'}; version=${baked}; aot=${aot}; trim=${trim}; pty.node=${ptyNode}${spawnHelper ? `, spawn-helper=${spawnHelper}` : ''}${skiaNode ? `, skia=${skiaNode}` : ''})`);
+  console.log(`✅ built ${outfile} (${target ?? 'host'}; version=${baked}; aot=${aot}; trim=${trim}; herdr-core=${hcAsset.sha256}${skiaNode ? `, skia=${skiaNode}` : ''})`);
   return outfile;
 }
 
@@ -407,8 +364,8 @@ function reexecWithBoundedAotAffinity(aot) {
     );
     process.exit(result.exitCode ?? 1);
   } catch {
-    // Alpine's base image has no taskset, but the musl builder already installs
-    // python3 for node-gyp. Use the same one-CPU affinity without adding a package.
+    // Alpine's base image has no taskset, so the musl builder installs python3
+    // explicitly for this one-CPU affinity fallback (not for node-gyp).
     try {
       const result = Bun.spawnSync(
         ['python3', '-c', 'import os,sys; os.sched_setaffinity(0,{0}); os.execvp(sys.argv[1],sys.argv[1:])', process.execPath, ...process.argv.slice(1)],
@@ -427,6 +384,7 @@ async function main() {
     process.exit(1);
   }
   // 编译产物随 bun 版本走，是最该与 CI 对齐的一步（只告警，不拦截）。
+  assertSourceBuildAllowed();
   warnIfBunVersionDrifts();
   const args = parseArgs(process.argv.slice(2));
   reexecWithBoundedAotAffinity(args.aot);

@@ -37,6 +37,9 @@ export interface PendingCliInput {
    * receives `content`. */
   logicalContent?: string;
   turnId?: string;
+  /** Original logical turn ID preserved across Antigravity Eligibility Check
+   *  recovery retries so per-turn restart caps hold across fresh turn IDs. */
+  eligibilityRecoveryOriginTurnId?: string;
   structuredSourceTurnIds?: string[];
   replyTurnId?: string;
   dispatchAttempt?: number;
@@ -52,6 +55,8 @@ export interface PendingCliInput {
   /** Explicit positive steer authorization copied from the daemon ledger entry
    * (plain-human-interactive turns only). Missing/false ⇒ forced serial. */
   codexAppSteerable?: true;
+  codexAppReceiveSteer?: true;
+  codexAppSubstituteKey?: string;
   /** Explicit Remote Runner in-turn steer authorization. */
   activeTurnSteer?: true;
   /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
@@ -63,6 +68,10 @@ export interface PendingCliInput {
   trustedController?: TrustedCaller;
   codexAppInput?: CodexAppTurnInput;
   localImages?: string[];
+  /** Codex opening: the hook envelope holding the session's fixed declarations,
+   *  kept from the first time this item was typed. If that CLI dies after its hook
+   *  claimed them, `content` alone would start the replacement without any. */
+  sessionRulesEnvelope?: string;
   /** Best-effort CLI-native title to apply after this exact user input has
    * reached the CLI. Used by terminal Codex-family CLIs so their resume picker
    * does not fall back to Botmux's injected routing envelope. */
@@ -583,7 +592,7 @@ function isTransparentBoardHint(item: PendingCliInput): boolean {
   return item.trustedCaller === undefined
     && !!item.turnId && parseHintTurnId(item.turnId) !== null
     && !item.queueAfterActiveTurn && !item.foreignBotInput
-    && !item.activeTurnSteer && !item.codexAppSteerable && !item.steerSenderOpenId
+    && !item.activeTurnSteer && !item.codexAppSteerable && !item.codexAppReceiveSteer && !item.codexAppSubstituteKey && !item.steerSenderOpenId
     && !item.steeredBotInput
     && !item.turnCallerOpenId && !item.scheduledRun && !item.traexAutoModelPreflightDone
     // Per-turn credential snapshots make order semantically visible: an older

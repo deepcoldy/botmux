@@ -55,6 +55,15 @@ export function hostedIngressTurnSourceRef(): string | undefined {
   return ingressObservation.getStore()?.turnSourceRef;
 }
 
+/**
+ * Run work that is not part of the current hosted delivery. An approver's grant
+ * card click replays the requester's held message; that message must not
+ * inherit the click's platform turn, which belongs to the approver.
+ */
+export function runOutsideHostedIngress<T>(work: () => T): T {
+  return ingressObservation.exit(work);
+}
+
 export interface HostedConnectionOptions {
   appId: string;
   /** Exact hosted platform origin; snapshots for siblings are ignored. */

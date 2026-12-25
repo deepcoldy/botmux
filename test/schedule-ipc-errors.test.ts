@@ -6,6 +6,8 @@ describe('schedule IPC error text for sandboxed sessions', () => {
   it.each([
     'schedule_working_dir_forbidden',
     'schedule_mutation_scope_forbidden',
+    'schedule_mutation_operator_denied',
+    'schedule_mutation_current_human_required',
     'schedule_direct_task_limit',
     'schedule_run_as_invalid',
     'schedule_run_as_unresolved',
@@ -53,6 +55,7 @@ describe('schedule IPC error text for sandboxed sessions', () => {
     const childPolicy = readFileSync('src/core/schedule-child-one-shot.ts', 'utf8');
     const followUpPolicy = readFileSync('src/core/schedule-bot-turn-follow-up.ts', 'utf8');
     for (const code of ['schedule_working_dir_forbidden', 'schedule_mutation_scope_forbidden',
+      'schedule_mutation_operator_denied', 'schedule_mutation_current_human_required',
       'schedule_direct_task_limit', 'schedule_run_as_invalid', 'schedule_run_as_unresolved',
       'schedule_run_as_not_allowed', 'schedule_child_one_shot_disabled',
       'schedule_child_one_shot_parent_ineligible', 'schedule_child_one_shot_descendant_denied',

@@ -9,6 +9,7 @@ import {
   botPersonalSubstituteOwnerTarget,
   deploymentPersonalSubstituteOwnerTarget,
 } from '../src/dashboard/personal-substitute-owner-defaults.js';
+import { mergeVerifiedPersonalSubstituteOwnerUnionId } from '../src/dashboard/personal-substitute-owner-identity.js';
 
 describe('personal substitute owner defaults', () => {
   it('uses the deployment union ID and display name without inventing app-scoped fields', () => {
@@ -17,6 +18,33 @@ describe('personal substitute owner defaults', () => {
     })).toEqual({ unionId: 'on_dashboard_owner', name: 'Dashboard Owner' });
     expect(deploymentPersonalSubstituteOwnerTarget({ ownerUnionId: 'ou_not_union', ownerName: 'Wrong scope' })).toBeNull();
     expect(deploymentPersonalSubstituteOwnerTarget({})).toBeNull();
+  });
+
+  it('fills a Union ID only from the exact same target-Bot Open ID resolution', () => {
+    expect(mergeVerifiedPersonalSubstituteOwnerUnionId(
+      { openId: 'ou_alice', name: 'Alice' },
+      { openId: 'ou_alice', unionId: 'on_alice' },
+    )).toEqual({ openId: 'ou_alice', unionId: 'on_alice', name: 'Alice' });
+    // Re-resolving the same person is idempotent and retains the portable ID.
+    expect(mergeVerifiedPersonalSubstituteOwnerUnionId(
+      { openId: 'ou_alice', unionId: 'on_alice' },
+      { openId: 'ou_alice', unionId: 'on_alice' },
+    )).toEqual({ openId: 'ou_alice', unionId: 'on_alice' });
+  });
+
+  it('refuses cross-person, conflicting, or malformed Union ID completion', () => {
+    for (const resolution of [
+      { openId: 'ou_bob', unionId: 'on_bob' },
+      { openId: 'ou_alice', unionId: 'not-a-union' },
+      { unionId: 'on_unverified' },
+    ]) {
+      expect(mergeVerifiedPersonalSubstituteOwnerUnionId({ openId: 'ou_alice' }, resolution))
+        .toEqual({ openId: 'ou_alice' });
+    }
+    expect(mergeVerifiedPersonalSubstituteOwnerUnionId(
+      { openId: 'ou_alice', unionId: 'on_declared_other' },
+      { openId: 'ou_alice', unionId: 'on_alice' },
+    )).toEqual({ openId: 'ou_alice', unionId: 'on_declared_other' });
   });
 
   it('keeps an explicit openId only while the resolved allowlist still contains that owner', () => {

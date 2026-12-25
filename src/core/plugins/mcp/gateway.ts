@@ -104,7 +104,11 @@ import {
 import { ProtectedSecretClientTransport } from './protected-secret-transport.js';
 import { PROTECTED_HTTP_EGRESS_SOCKET_ENV } from '../../protected-http-egress-host.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, assertHostReadOnlyMcpRuntimeTree, readOnlyMcpTurnKey, type HostReadOnlyMcpTools } from './read-only-policy.js';
+import { HOST_SESSION_READ_TOOL_NAMES, HOST_SESSION_READ_TOOL_SCHEMAS, isHostSessionReadToolName, type HostSessionReadToolName } from './session-read-tools.js';
 import { appendOwnerSendSignature } from '../../owner-send-signature.js';
+import { isAotBinary, isStandaloneBinary } from '../../self-spawn.js';
+import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from '../external-service-entry.js';
+import { ensurePluginServicePreload } from '../supervisor-store.js';
 
 const GATEWAY_VERSION = '1.0.0';
 const DOWNSTREAM_INITIALIZE_TIMEOUT_MS = 10_000;
@@ -121,6 +125,8 @@ export function resolveGatewayEnvironment(
     gatewayDataDir(env),
     env.BOTMUX_SESSION_ID?.trim() || undefined,
     startPid,
+    undefined,
+    env,
   )?.sessionId.trim();
   return sessionId ? { ...env, BOTMUX_SESSION_ID: sessionId } : env;
 }
@@ -195,6 +201,16 @@ export interface GatewayResultStatus {
 export type GatewayTrustedResultStatusHandler = (input: {
   identity: GatewayTrustedTurnIdentity; pluginId: string; deliveryId: string;
 }) => Promise<GatewayResultStatus>;
+export interface GatewaySubstituteSessionReadCapability {
+  /** Substitute-only live execution check; never consults a plugin grant. */
+  authorize: (identity: GatewayTrustedTurnIdentity) => boolean;
+  handle: (input: {
+    tool: HostSessionReadToolName;
+    arguments: unknown;
+    identity: GatewayTrustedTurnIdentity;
+    assertCurrent: () => void;
+  }) => Promise<{ text: string; isError?: boolean }>;
+}
 export type GatewayLinkRefRegistrationHandler = (input: {
   pluginId: string;
   identity: GatewayTrustedTurnIdentity;
@@ -348,7 +364,54 @@ function writeDiagnostics(file: McpGatewayDiagnosticsFile, dataDir: string): voi
   pruneFilesByAge({ dir: dirname(path), suffix: '.json', maxAgeMs: 7 * 24 * 60 * 60_000, retainMin: 50 });
 }
 
-function resolveStdioCommand(descriptor: GatewayDescriptor): { command: string; args: string[] } {
+export interface McpBunHostRuntime {
+  standalone: boolean;
+  aot: boolean;
+  bun: boolean;
+  executable: string;
+  /** Preload script that strips the bootstrap-only BUN_BE_BUN switch before
+   * plugin code runs. Required on the JIT standalone path, mirroring the
+   * plugin service runtime; absent in hermetic resolver tests. */
+  preloadPath?: string;
+}
+
+export interface ResolvedMcpStdioCommand {
+  command: string;
+  args: string[];
+  env?: Record<string, string>;
+}
+
+/** A literal "bun" descriptor uses the current Bun host when one exists. JIT
+ * standalone binaries expose their embedded Bun CLI through BUN_BE_BUN; AOT has
+ * no CLI and enters the same disk-module loader used by external services. On a
+ * Node host, preserve PATH resolution so an installed Bun remains sufficient.
+ *
+ * The JIT standalone switch is bootstrap-only: `--preload` removes it from the
+ * plugin process environment, otherwise a nested host command spawned by the
+ * MCP server inherits BUN_BE_BUN and the compiled executable is re-entered as
+ * Bun CLI instead of botmux. */
+export function resolveBunMcpCommand(
+  command: string,
+  args: string[],
+  runtime: McpBunHostRuntime = {
+    standalone: isStandaloneBinary(),
+    aot: isAotBinary(),
+    bun: typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined',
+    executable: process.execPath,
+  },
+): ResolvedMcpStdioCommand {
+  if (command !== 'bun') return { command, args };
+  if (runtime.standalone && runtime.aot) {
+    return { command: runtime.executable, args: [AOT_EXTERNAL_SERVICE_SUBCOMMAND, '--no-dotenv', ...args] };
+  }
+  if (runtime.standalone) {
+    const preloadArgs = runtime.preloadPath ? ['--preload', runtime.preloadPath] : [];
+    return { command: runtime.executable, args: [...preloadArgs, ...args], env: { BUN_BE_BUN: '1' } };
+  }
+  return runtime.bun ? { command: runtime.executable, args } : { command, args };
+}
+
+function resolveStdioCommand(descriptor: GatewayDescriptor): ResolvedMcpStdioCommand {
   if (descriptor.server.transport !== 'stdio') throw new Error('not_stdio_server');
   const command = descriptor.server.command.map((part) => {
     if (!part.startsWith('./')) return part;
@@ -356,7 +419,16 @@ function resolveStdioCommand(descriptor: GatewayDescriptor): { command: string; 
     if (!existsSync(target)) throw new Error(`plugin_mcp_command_path_not_found:${descriptor.server.name}:${part}`);
     return target;
   });
-  return { command: command[0], args: command.slice(1) };
+  // Provision the bootstrap-stripping preload only on the JIT standalone path
+  // that actually injects BUN_BE_BUN; node/PATH-bun/AOT do not need it.
+  const runtime: McpBunHostRuntime = {
+    standalone: isStandaloneBinary(),
+    aot: isAotBinary(),
+    bun: typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined',
+    executable: process.execPath,
+  };
+  if (runtime.standalone && !runtime.aot) runtime.preloadPath = ensurePluginServicePreload();
+  return resolveBunMcpCommand(command[0], command.slice(1), runtime);
 }
 
 function uriPrefix(key: string): string {
@@ -426,6 +498,7 @@ export class PluginMcpGateway {
   private readonly protectedEgressSocketPath?: string;
   private readonly ownerSendSignature?: GatewayOwnerSendSignatureProvider;
   private readonly readOnly?: GatewayReadOnlyPolicy;
+  private readonly substituteSessionRead?: GatewaySubstituteSessionReadCapability;
   private readonly pluginIds: string[];
   private readonly descriptors: GatewayDescriptor[];
   private readonly diagnostics: McpGatewayDiagnostic[] = [];
@@ -465,10 +538,12 @@ export class PluginMcpGateway {
       protectedEgressSocketPath?: string;
       ownerSendSignature?: GatewayOwnerSendSignatureProvider;
       readOnly?: GatewayReadOnlyPolicy;
+      substituteSessionRead?: GatewaySubstituteSessionReadCapability;
     } = {},
   ) {
     this.env = env;
     this.readOnly = opts.readOnly;
+    this.substituteSessionRead = opts.readOnly ? opts.substituteSessionRead : undefined;
     this.resultEgressPolicy = snapshotResultEgressPolicy(opts.resultEgressPolicy);
     this.trustedTurnIdentity = opts.trustedTurnIdentity;
     this.refreshTrustedTurnIdentity = opts.refreshTrustedTurnIdentity;
@@ -570,6 +645,7 @@ export class PluginMcpGateway {
           BOTMUX_PLUGIN_ID: descriptor.pluginId,
           BOTMUX_PLUGIN_DIR: descriptor.pluginDir,
           BOTMUX_PLUGIN_HOME: pluginHome(descriptor.pluginId),
+          ...(resolved.env ?? {}),
           ...(this.env.BOTMUX_SESSION_ID ? { BOTMUX_SESSION_ID: this.env.BOTMUX_SESSION_ID } : {}),
           ...(descriptor.server.protectedEgressPolicy
             && this.protectedEgressSocketPath
@@ -959,7 +1035,10 @@ export class PluginMcpGateway {
     }
     const counts = new Map<string, number>();
     for (const { tool } of entries) counts.set(tool.name, (counts.get(tool.name) ?? 0) + 1);
-    const used = new Set<string>(this.trustedResultStatus ? [HOST_RESULT_STATUS_TOOL] : []);
+    const used = new Set<string>([
+      ...(this.trustedResultStatus ? [HOST_RESULT_STATUS_TOOL] : []),
+      ...(this.substituteSessionRead ? HOST_SESSION_READ_TOOL_NAMES : []),
+    ]);
     this.toolRoutes.clear();
     const exposed = entries.map(({ connection, tool }) => {
       const candidate = counts.get(tool.name) === 1 ? tool.name : `${connection.routeName}__${tool.name}`;
@@ -976,6 +1055,7 @@ export class PluginMcpGateway {
         delivery_id: { type: 'string', minLength: 8, maxLength: 128 },
       }, required: ['plugin_id', 'delivery_id'], additionalProperties: false },
     });
+    if (this.substituteSessionRead) exposed.push(...HOST_SESSION_READ_TOOL_SCHEMAS);
     return exposed;
   }
 
@@ -1086,6 +1166,17 @@ export class PluginMcpGateway {
     return turn;
   }
 
+  private assertSubstituteSessionReadCall(identity: GatewayTrustedTurnIdentity | undefined, expectedTurn?: string): string {
+    const turn = readOnlyMcpTurnKey(identity);
+    const current = readOnlyMcpTurnKey(this.trustedTurnIdentity?.());
+    if (!this.substituteSessionRead || !turn || turn !== current
+      || expectedTurn !== undefined && expectedTurn !== turn
+      || !this.substituteSessionRead.authorize(identity!)) {
+      throw new Error('substitute session read requires a current authorized execution turn');
+    }
+    return turn;
+  }
+
   private assertProtectedCall(route: NamedRoute, identity: GatewayTrustedTurnIdentity | undefined, expectedTurn?: string): string | undefined {
     if (!this.readOnly || route.connection.readOnlyTools) return undefined;
     const turn = readOnlyMcpTurnKey(identity);
@@ -1127,6 +1218,26 @@ export class PluginMcpGateway {
       const currentIdentity = await this.refreshRequestIdentity();
       const identity = currentIdentity ? structuredClone(currentIdentity) : undefined;
       const authorityScope = resultAuthorityScope(identity);
+      if (isHostSessionReadToolName(request.params.name) && this.substituteSessionRead) {
+        const tool = request.params.name;
+        const turn = this.assertSubstituteSessionReadCall(identity);
+        const result = await this.substituteSessionRead.handle({
+          tool,
+          arguments: request.params.arguments ?? {},
+          identity: identity!,
+          assertCurrent: () => { this.assertSubstituteSessionReadCall(identity, turn); },
+        });
+        this.assertSubstituteSessionReadCall(identity, turn);
+        if (!isRecord(result) || typeof result.text !== 'string'
+          || Buffer.byteLength(result.text, 'utf8') > 8 * 1024 * 1024
+          || result.isError !== undefined && typeof result.isError !== 'boolean') {
+          throw new Error('substitute session read returned an invalid result');
+        }
+        return {
+          content: [{ type: 'text', text: result.text }],
+          ...(result.isError === true ? { isError: true } : {}),
+        };
+      }
       if (request.params.name === HOST_RESULT_STATUS_TOOL && this.trustedResultStatus) {
         const args = request.params.arguments;
         const isolatedStatus = isRecord(args) && typeof args.plugin_id === 'string'

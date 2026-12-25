@@ -607,6 +607,8 @@ describe('V3 setCaptureIdentity (single identity writer)', () => {
       const writeCliPidMarker = () => {}, publishSandboxRelayCapability = () => {}, cancelAntigravityFoldedReconcilePending = () => {}, log = () => {};
       // Restart bookkeeping (restored-input settle) is short-circuited here; it is
       // covered by unsent-input-journal.test.ts and the restart integration tests.
+      // No adapter rewrites the typed text here (flush-local in production).
+      const preparedText = undefined;
       const noteCliInputWritten = () => {};
       const ordinaryImTurnDedupe = { commit: () => {} };
       let normalWritePrepared = false, item, durableWrite = false, durableTurnInFlight = false;

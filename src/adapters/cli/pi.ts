@@ -1,12 +1,13 @@
-import { existsSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, type Stats } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { resolveCommand } from './registry.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { wrapBracketedPaste } from './tui-input.js';
-import { preparePiInitialPromptArg } from './pi-initial-prompt.js';
+import { PI_INITIAL_PROMPT_EXTENSION_BASENAME, preparePiInitialPromptArg } from './pi-initial-prompt.js';
 import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from './pi-turn-boundary-extension-data.js';
 import { resolvePiModel } from './pi-model.js';
 import { discoverPiLocalModels } from './pi-local-models.js';
@@ -17,6 +18,8 @@ import { clearBotmuxPromptEnv } from '../../skills/zero-injection.js';
 
 import { delay } from '../../utils/timing.js';
 import { logger } from '../../utils/logger.js';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
+import { isStandaloneBinary } from '../../core/self-spawn.js';
 import { drainPiTranscript, findPiTranscriptBySessionId, findPiTranscriptByPid, piSessionUsesBotmuxDir } from '../../services/pi-transcript.js';
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered, nativeGatewayAskHintBlock } from '../../skills/injection-mode.js';
@@ -34,22 +37,783 @@ export const PI_BUILTIN_SKILLS_DIR = join(PI_PLUGIN_DIR, 'skills');
 const piThinkingLevels = new Set<string>(PI_REASONING_EFFORTS);
 
 /** Absolute path to the turn-boundary extension handed to Pi via `--extension`,
- *  or `undefined` when no readable copy exists on disk.
+ *  or `undefined` when no verified copy can be produced on disk.
  *
- *  Returning `undefined` matters more than it looks: Pi treats an unloadable
- *  `--extension` as FATAL (`Failed to load extension … Extension path does not
- *  exist` → exit 1), so handing it a path that is not really there would take
- *  down every Pi session rather than merely lose the boundary marker. The
- *  caller therefore omits the flag entirely in that case and the reader falls
- *  back to its timeout backstop — degraded, not broken.
+ *  Pi treats an unloadable `--extension` as FATAL (`Failed to load extension …
+ *  Extension path does not exist` → exit 1), so handing it a path that is not
+ *  really there would take down every Pi session. The Pi/OMP adapter's buildArgs
+ *  therefore treats `undefined` as a hard failure and THROWS (the session refuses
+ *  to start) rather than launching without the extension: the extension also
+ *  carries the system-prompt injection, and starting without it is not the
+ *  supported degraded mode. The pure `buildPiArgs` helper alone omits the flag
+ *  when its `turnBoundaryExtension` option is explicitly `undefined` (test/raw
+ *  argv path), where the transcript reader's timeout backstop applies.
  *
  *  Inside a `bun build --compile` binary the module graph lives in the virtual
  *  `/$bunfs/` root, so `__dirname`-derived candidates resolve to paths that exist
  *  only inside this process. To ensure external `pi` processes and sandboxes can
  *  load the extension in compiled form, we materialize the embedded JS source to
- *  a real path on disk inside `PI_PLUGIN_DIR/extensions/` (which is whitelisted
- *  as read-only in fs-policy). */
+ *  a verified real path on disk inside `<botmuxHome>/pi-skills/extensions/` (the
+ *  same `pi-skills` tree fs-policy grants read-only). */
 export function piTurnBoundaryExtensionPath(): string | undefined {
+  // Inside a `bun build --compile` binary the module graph lives in the virtual
+  // `/$bunfs/` root: `existsSync` succeeds there, but the path exists ONLY in
+  // this process, so an external `pi` child fails to load it (exit 1). Skip the
+  // sibling probes entirely in compiled form and materialize the embedded
+  // source to a real file on disk instead.
+  const bundled = bundledSourceTurnBoundaryPath();
+  if (bundled) return bundled;
+
+  // Inside a compiled binary (or a layout with no sibling source), materialize
+  // the embedded extension source to a real path the child can load and the
+  // file-sandbox permits.
+  return materializePiTurnBoundaryExtension();
+}
+
+/** The botmux home whose `pi-skills` tree the sandbox policy grants read-only.
+ *  This mirrors the worker's `configuredBotmuxHome` EXACTLY: it is
+ *  `dirname(SESSION_DATA_DIR)` on the RAW env value (no trim, resolve or
+ *  normalise before dirname), or `~/.botmux` when unset/empty. The worker then
+ *  canonicalises that with `canonicalPathNearest` for the policy root;
+ *  `canonicalPiHomeDir()` applies the same nearest-realpath step here. We must
+ *  NOT trim/resolve here: a leading/trailing whitespace in the env value is part
+ *  of the path the worker derives, and normalising only on our side would point
+ *  the extension at a home the policy does not grant. Read at call time because
+ *  the data dir can be set after import. */
+export function piBotmuxHomeDir(env: NodeJS.ProcessEnv = process.env): string {
+  const dataDir = env.SESSION_DATA_DIR;
+  if (!dataDir) return join(homedir(), '.botmux');
+  return dirname(dataDir);
+}
+
+/** Resolve a path to the real path of its deepest existing ancestor, re-appending
+ *  the missing tail. Equivalent to the worker's `canonicalPathNearest` (kept
+ *  local so the adapter does not pull in the heavy identity module): a symlinked
+ *  data/home root must be named by its real path, which is the namespace the
+ *  sandbox binds. */
+function nearestRealPath(p: string): string {
+  let cur = resolve(p);
+  const missing: string[] = [];
+  for (;;) {
+    try {
+      return join(realpathSync(cur), ...missing);
+    } catch {
+      const parent = dirname(cur);
+      if (parent === cur) return p;
+      missing.unshift(basename(cur));
+      cur = parent;
+    }
+  }
+}
+
+/** Canonical botmux home for the PRIMARY materialized tree. The home root is
+ *  realpath'd (symlinked data roots / HOME), while the `pi-skills/...` suffix
+ *  stays lexical: the sandbox policy grants and binds `<canonicalHome>/pi-skills`. */
+function canonicalPiHomeDir(): string {
+  return nearestRealPath(piBotmuxHomeDir());
+}
+
+/** Canonical absolute session data dir — the FALLBACK materialization root for
+ *  degenerate layouts where the home root is not writable (e.g.
+ *  SESSION_DATA_DIR=/data makes dirname → `/`, so `/pi-skills` cannot be
+ *  created by an unprivileged botmux). The data dir itself is writable by
+ *  construction and fs-policy grants `${sessionDataDir}/pi-skills` read-only.
+ *  Exported for parity tests: like the worker's policy `sessionDataDir`, the raw
+ *  env value is used (no trim) so surrounding whitespace stays consistent. */
+export function canonicalSessionDataDir(): string {
+  // Raw env parity with the worker's policy `sessionDataDir` (canonicalPolicyPath
+  // does not trim either); do not trim here or the fallback grant could miss a
+  // trailing-whitespace path the policy still uses.
+  const raw = process.env.SESSION_DATA_DIR;
+  return nearestRealPath(raw && raw.length > 0 ? raw : join(homedir(), '.botmux', 'data'));
+}
+
+/** Content-addressed materialized file name. A hash suffix lets botmux versions
+ *  sharing one home (an upgrade overlap, or multiple checkouts) keep their own
+ *  extension file instead of truncating the same fixed path for each other. */
+export function piTurnBoundaryExtensionFileName(source: string = PI_TURN_BOUNDARY_EXTENSION_SOURCE): string {
+  const hash = createHash('sha256').update(source).digest('hex').slice(0, 16);
+  return `pi-turn-boundary-extension.${hash}.js`;
+}
+
+/** Ownership trust shared by directory-chain and leaf checks: the entry must be
+ *  owned by this effective uid OR by the trusted superuser (root). A root-owned
+ *  read-only extension is safe to load even when the loader runs as another uid
+ *  (e.g. a root-materialized 0444 file read by an unprivileged process). */
+export function ownerIsTrusted(ownerUid: number, uid: number | undefined): boolean {
+  return uid === undefined || ownerUid === uid || ownerUid === 0;
+}
+
+/** Whether the materialized leaf is a trusted real file holding exactly the
+ *  embedded source. It must be a non-symlink regular file with no group/other
+ *  write bit, owned by this effective uid or root. A correct-content leaf owned
+ *  by another non-root user (or world-writable) can be rewritten after we return
+ *  and before pi loads it, so content alone is insufficient. Fail closed. */
+function isVerifiedExtensionLeaf(extPath: string, lstatImpl: (path: string) => Stats = lstatSync): boolean {
+  try {
+    const st = lstatImpl(extPath); // lstat: never follow a symlink at the leaf
+    if (!st.isFile() || st.isSymbolicLink()) return false;
+    if (readFileSync(extPath, 'utf8') !== PI_TURN_BOUNDARY_EXTENSION_SOURCE) return false;
+    if (!ownerIsTrusted(st.uid, effectiveProcessUid())) return false;
+    if ((st.mode & 0o022) !== 0) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Effective uid: ownership of files/dirs we create and the write identity that
+ *  chmod/rename run under is the EFFECTIVE uid, not the real uid (they differ in
+ *  setuid/setgid launches). Trust checks must compare against this so a file
+ *  owned by the real uid but not the effective uid is not treated as ours. */
+export function effectiveProcessUid(): number | undefined {
+  try {
+    if (typeof process.geteuid === 'function') return process.geteuid();
+    if (typeof process.getuid === 'function') return process.getuid();
+  } catch {
+    // ignore
+  }
+  return undefined;
+}
+
+/** Trust verdict for one directory entry.
+ *  - `ok`: a real directory owned by this euid (or the trusted root) whose
+ *    group/other write is absent, or present only under sticky with a trusted owner.
+ *  - `untrusted`: symlink/non-directory; foreign owner (the owner can chmod/rename
+ *    entries regardless of the group/other bits — a foreign-owned 0755 dir is
+ *    still writable by its owner); or group/other-writable without sticky; or a
+ *    sticky writable dir owned by a foreign uid. */
+function directoryTrust(st: Stats, uid: number | undefined): 'ok' | 'untrusted' {
+  if (!st.isDirectory() || st.isSymbolicLink()) return 'untrusted';
+  // Ownership first: a foreign owner can always rename/chmod entries in its own
+  // directory, so mode bits alone cannot make it safe. Root is the trusted superuser.
+  if (!ownerIsTrusted(st.uid, uid)) return 'untrusted';
+  const groupOtherWritable = (st.mode & 0o022) !== 0;
+  if (!groupOtherWritable) return 'ok';
+  // Group/other write is acceptable only for a sticky directory (rename/delete
+  // restricted to the entry owner / directory owner / root), e.g. /tmp.
+  return (st.mode & 0o1000) !== 0 ? 'ok' : 'untrusted';
+}
+
+/** The user boundary has no sticky-writable exception: HOME and every managed
+ *  descendant must be non-writable by group/other. The final extensions dir can
+ *  still enter the existing owner-only chmod repair below when this rejects it. */
+function strictUserDirectoryTrust(st: Stats, uid: number | undefined): 'ok' | 'untrusted' {
+  if (directoryTrust(st, uid) === 'untrusted') return 'untrusted';
+  return (st.mode & 0o022) === 0 ? 'ok' : 'untrusted';
+}
+
+/** Above the user's home/data boundaries, a mounted system ancestor may belong
+ *  to a provisioning uid rather than root or the login user. Such an ancestor is
+ *  acceptable only when group/other cannot write it. Writable ancestors retain
+ *  the original rule: trusted owner AND sticky; a foreign-owned writable sticky
+ *  directory is still rejected. Symlinks and non-directories always fail closed. */
+function systemAncestorTrust(st: Stats, uid: number | undefined): 'ok' | 'untrusted' {
+  if (!st.isDirectory() || st.isSymbolicLink()) return 'untrusted';
+  if ((st.mode & 0o022) === 0) return 'ok';
+  return directoryTrust(st, uid);
+}
+
+/** A shared sticky directory is an ownership boundary even when it sits above
+ *  the user's home: another user can create a foreign-owned 0755 child there.
+ *  Every descendant must therefore use directoryTrust, not systemAncestorTrust. */
+function isStickySharedDirectory(st: Stats): boolean {
+  return (st.mode & 0o1000) !== 0 && (st.mode & 0o022) !== 0;
+}
+
+function isAtOrBelow(path: string, root: string): boolean {
+  const rel = relative(root, path);
+  return rel === '' || (rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel));
+}
+
+/** User-owned boundaries whose whole subtree keeps strict euid/root ownership.
+ *  The OS home matters in addition to the configured roots: with the default
+ *  layout, canonicalPiHomeDir is ~/.botmux and HOME itself must not be relaxed. */
+function extensionStrictRoots(primaryHome: string, dataRoot: string): string[] {
+  return [nearestRealPath(homedir()), primaryHome, dataRoot];
+}
+
+interface PrivateExtensionRoot {
+  /** The botmux-owned boundary that must be exactly 0700 and euid-owned. */
+  base: string;
+  dir: string;
+}
+
+/** Candidate extension roots outside a replaceable mounted HOME. XDG runtime is
+ * preferred; deterministic per-euid names under canonical system temp dirs are
+ * fallbacks. No directory is created here: the full chain is verified below. */
+function privateExtensionRootCandidates(): PrivateExtensionRoot[] {
+  const uid = effectiveProcessUid();
+  if (uid === undefined || process.platform === 'win32') return [];
+  const bases: string[] = [];
+  const xdgRuntime = process.env.XDG_RUNTIME_DIR;
+  if (xdgRuntime && isAbsolute(xdgRuntime)) {
+    // Canonicalize the PARENT only. Resolving the final botmux component here
+    // would follow a pre-planted symlink before lstat and could chmod its target.
+    bases.push(join(nearestRealPath(xdgRuntime), 'botmux'));
+  }
+  for (const tempRoot of ['/tmp', '/var/tmp']) {
+    bases.push(join(nearestRealPath(tempRoot), `botmux-pi-${uid}`));
+  }
+  return [...new Set(bases)].map(base => ({
+    base,
+    dir: join(base, 'pi-skills', 'extensions'),
+  }));
+}
+
+/** Result of preparing a materialization directory. `ok` means the whole chain
+ * is trusted without relaxation; `ok-relaxed` is usable ONLY as a signal to
+ * relocate because a foreign system ancestor can replace the verified subtree;
+ * `untrusted` means a security boundary was violated (caller must refuse, not
+ * relocate around it); `unwritable` means a safe chain could not be
+ * created/written (availability only, caller may try another root). */
+type ChainResult = 'ok' | 'ok-relaxed' | 'untrusted' | 'unwritable';
+
+/** Maximum audited path depth. Real paths are far shallower; a chain deeper than
+ *  this is treated as untrusted rather than silently skipping unaudited ancestors. */
+const MAX_CHAIN_DEPTH = 1024;
+
+/**
+ * Verify/create the FULL absolute chain from `/` down to `extDir`, TOP-DOWN.
+ * Every existing component — including the filesystem root and every ancestor
+ * above the botmux home — is lstat-checked before we descend or create the next
+ * one. This closes two gaps: a symlinked `pi-skills` can no longer cause us to
+ * create `extensions` inside its target (the old recursive mkdir did), and an
+ * unaudited world-writable ancestor far up the chain cannot let another user move
+ * the subtree. We always reach the final component (the path string is enumerated,
+ * not walked with a stop-at-N loop); exceeding MAX_CHAIN_DEPTH fails closed.
+ *
+ * Ownership is layered. HOME, the configured botmux/data roots and their whole
+ * subtrees keep strict euid/root ownership. Only system ancestors ABOVE those
+ * boundaries may have a foreign provisioning uid, and only when group/other
+ * write is absent. Once a shared sticky directory (for example /tmp) is crossed,
+ * strict ownership resumes for every descendant so an attacker-created 0755
+ * child cannot impersonate a system mount ancestor.
+ *
+ * Permission repair is limited to botmux-owned directories: the final
+ * `extensions` directory and, when relocation is active, the euid-owned private
+ * runtime boundary (forced to 0700 and re-lstat'd). Every other ancestor
+ * (HOME, custom root, `pi-skills`, OS dirs) is validate-only: an untrusted
+ * ancestor makes us refuse without chmod'ing user/system directories.
+ */
+function ensureTrustedExtensionDir(
+  extDir: string,
+  mkdirImpl: typeof mkdirSync = mkdirSync,
+  lstatImpl: (path: string) => Stats = lstatSync,
+  strictRoots: readonly string[] = extensionStrictRoots(canonicalPiHomeDir(), canonicalSessionDataDir()),
+  privateRoot?: string,
+): ChainResult {
+  const uid = effectiveProcessUid();
+  const abs = resolve(extDir);
+  if (!abs.startsWith(sep)) return 'untrusted';
+  const segments = abs.split(sep).filter(Boolean);
+  if (segments.length > MAX_CHAIN_DEPTH) return 'untrusted';
+  const resolvedPrivateRoot = privateRoot ? resolve(privateRoot) : undefined;
+  if (resolvedPrivateRoot && !isAtOrBelow(abs, resolvedPrivateRoot)) return 'untrusted';
+  const resolvedStrictRoots = strictRoots.map(root => resolve(root));
+  if (resolvedPrivateRoot) resolvedStrictRoots.push(resolvedPrivateRoot);
+  let usedRelaxedSystemAncestor = false;
+
+  // Audit the filesystem root itself (the comment above claims the whole chain is
+  // checked; the segment loop below starts at /<first>).
+  let rootSt: Stats;
+  try {
+    rootSt = lstatImpl(sep);
+  } catch {
+    return 'untrusted';
+  }
+  if (directoryTrust(rootSt, uid) === 'untrusted') return 'untrusted';
+  let belowStickySharedDir = isStickySharedDirectory(rootSt);
+
+  let cur: string = sep;
+  for (let i = 0; i < segments.length; i++) {
+    cur = i === 0 ? join(sep, segments[0]) : join(cur, segments[i]);
+    const isFinal = i === segments.length - 1;
+    const isPrivateRoot = resolvedPrivateRoot === cur;
+    let st: Stats;
+    try {
+      st = lstatImpl(cur);
+    } catch {
+      // Once a foreign ancestor has made the original subtree replaceable, do
+      // not create anything below it. A missing tail has no existing descendant
+      // left to audit, so relocation is safe and avoids symlink-swap side effects.
+      if (usedRelaxedSystemAncestor) return 'ok-relaxed';
+      // Missing component: every ancestor already verified → create just this one.
+      // A private root is born 0700; all other components retain the old mode.
+      try {
+        mkdirImpl(cur, { mode: isPrivateRoot ? 0o700 : 0o755 });
+      } catch (err) {
+        // A concurrent creator may have won the race between lstat and mkdir
+        // (EEXIST). That is not an unwritable root: re-stat and run the same
+        // trust check on the entry the other creator produced.
+        if ((err as NodeJS.ErrnoException | null)?.code !== 'EEXIST') return 'unwritable';
+      }
+      try {
+        st = lstatImpl(cur);
+      } catch {
+        return 'unwritable';
+      }
+    }
+    // The private boundary belongs to THIS euid, not merely root. Tighten only
+    // this botmux-named directory, then re-lstat so a racer cannot substitute a
+    // symlink or foreign directory between chmod and acceptance.
+    if (isPrivateRoot) {
+      const validPrivateRoot = (candidate: Stats): boolean =>
+        uid !== undefined && candidate.uid === uid
+        && candidate.isDirectory() && !candidate.isSymbolicLink()
+        && (candidate.mode & 0o7777) === 0o700;
+      if (!st.isDirectory() || st.isSymbolicLink() || uid === undefined || st.uid !== uid) {
+        return 'untrusted';
+      }
+      if ((st.mode & 0o7777) !== 0o700) {
+        if (usedRelaxedSystemAncestor) return 'ok-relaxed';
+        try {
+          chmodSync(cur, 0o700);
+          st = lstatImpl(cur);
+        } catch {
+          return 'unwritable';
+        }
+      }
+      if (!validPrivateRoot(st)) return 'untrusted';
+    }
+    const strictOwnership = belowStickySharedDir
+      || resolvedStrictRoots.some(root => isAtOrBelow(cur, root));
+    const trust = strictOwnership ? strictUserDirectoryTrust(st, uid) : systemAncestorTrust(st, uid);
+    if (trust === 'ok') {
+      if (!strictOwnership && !ownerIsTrusted(st.uid, uid)) usedRelaxedSystemAncestor = true;
+      belowStickySharedDir ||= isStickySharedDirectory(st);
+      continue;
+    }
+    // The botmux-self-built final extensions DIRECTORY may be tightened when it is
+    // a real directory we own. A regular file/socket (or a symlink — lstat reports
+    // isDirectory() false) is never chmod'd: doing so would mutate a non-directory
+    // entry the caller must instead reject as untrusted.
+    if (isFinal && st.isDirectory() && uid !== undefined && st.uid === uid) {
+      // Do not chmod through a replaceable foreign ancestor either. The final
+      // euid-owned directory needs no repair because it will not be loaded.
+      if (usedRelaxedSystemAncestor) return 'ok-relaxed';
+      try {
+        chmodSync(cur, st.mode & ~0o022);
+      } catch {
+        return 'unwritable';
+      }
+      continue;
+    }
+    return 'untrusted';
+  }
+  return usedRelaxedSystemAncestor ? 'ok-relaxed' : 'ok';
+}
+
+/** Writer seam (defaults to the atomic temp+rename helper) so fault injection can
+ *  force a failed commit without relying on root-bypassed permission bits. */
+type ExtensionWriter = typeof atomicWriteFileSync;
+
+/** Write the hash-named leaf and accept it only after strict verification. */
+function writeAndVerifyExtension(
+  extDir: string,
+  fileName: string,
+  writeExtension: ExtensionWriter,
+  lstatImpl: (path: string) => Stats,
+): string | undefined {
+  const extPath = join(extDir, fileName);
+  try {
+    if (!isVerifiedExtensionLeaf(extPath, lstatImpl)) {
+      // followTargetSymlink:false → the rename replaces a symlink leaf instead
+      // of writing through it to an arbitrary victim target.
+      writeExtension(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644, followTargetSymlink: false });
+    }
+  } catch {
+    // Write failed (read-only mount / ENOSPC): fall through to strict verify so a
+    // partial/wrong file is never returned.
+  }
+  return isVerifiedExtensionLeaf(extPath, lstatImpl) ? extPath : undefined;
+}
+
+/** Materialize only on a fully trusted chain whose botmux-owned private root is
+ * exactly 0700 and owned by this euid. A candidate that itself depends on the
+ * mounted-home relaxation is skipped rather than reintroducing the same race. */
+function materializePrivateExtension(
+  fileName: string,
+  writeExtension: ExtensionWriter,
+  mkdirImpl: typeof mkdirSync,
+  lstatImpl: (path: string) => Stats,
+  strictRoots: readonly string[],
+): string | undefined {
+  for (const candidate of privateExtensionRootCandidates()) {
+    const trust = ensureTrustedExtensionDir(
+      candidate.dir, mkdirImpl, lstatImpl, strictRoots, candidate.base,
+    );
+    if (trust !== 'ok') continue;
+    const result = writeAndVerifyExtension(candidate.dir, fileName, writeExtension, lstatImpl);
+    if (result) return result;
+  }
+  return undefined;
+}
+
+/** Materializes the embedded turn-boundary extension JS file.
+ *
+ *  Primary root is the policy-granted `<canonicalBotmuxHome>/pi-skills/extensions`.
+ *  If that chain is security-untrusted we fail closed (return undefined; the Pi/OMP
+ *  adapter then THROWS and refuses to start) rather than relocating around a
+ *  poisoned user-controlled path. If it is merely unwritable (degenerate layout
+ *  such as SESSION_DATA_DIR=/data → home `/`), we fall back to
+ *  `<sessionDataDir>/pi-skills/extensions`, writable by construction and granted
+ *  read-only by fs-policy (`${sessionDataDir}/pi-skills`).
+ *
+ *  If an otherwise-valid chain relies on a foreign system ancestor, neither
+ *  primary nor fallback is safe to load: its owner can replace the whole subtree
+ *  after verification. Relocate to a fully trusted per-euid 0700 runtime root.
+ *  A genuinely untrusted user boundary remains fatal and is never bypassed.
+ *
+ *  Returns undefined when no verified file can be produced; the adapter's
+ *  buildArgs then THROWS and the session refuses to start (fail-closed security
+ *  boundary, not a degraded timeout-backstop path). */
+export function materializePiTurnBoundaryExtension(
+  writeExtension: ExtensionWriter = atomicWriteFileSync,
+  deps?: { mkdir?: typeof mkdirSync; lstat?: (path: string) => Stats },
+): string | undefined {
+  const mkdirImpl = deps?.mkdir ?? mkdirSync;
+  const lstatImpl = deps?.lstat ?? lstatSync;
+  const fileName = piTurnBoundaryExtensionFileName();
+
+  const primaryHome = canonicalPiHomeDir();
+  const dataRoot = canonicalSessionDataDir();
+  const strictRoots = extensionStrictRoots(primaryHome, dataRoot);
+  const primaryDir = join(primaryHome, 'pi-skills', 'extensions');
+  const primaryTrust = ensureTrustedExtensionDir(primaryDir, mkdirImpl, lstatImpl, strictRoots);
+  if (primaryTrust === 'ok-relaxed') {
+    return materializePrivateExtension(fileName, writeExtension, mkdirImpl, lstatImpl, strictRoots);
+  }
+  if (primaryTrust === 'ok') {
+    const primary = writeAndVerifyExtension(primaryDir, fileName, writeExtension, lstatImpl);
+    if (primary) return primary;
+  } else if (primaryTrust === 'untrusted') {
+    return undefined;
+  }
+
+  // Availability fallback: a botmux-managed pi-skills tree under the data root.
+  const fallbackDir = join(dataRoot, 'pi-skills', 'extensions');
+  const fallbackTrust = ensureTrustedExtensionDir(fallbackDir, mkdirImpl, lstatImpl, strictRoots);
+  if (fallbackTrust === 'ok-relaxed') {
+    return materializePrivateExtension(fileName, writeExtension, mkdirImpl, lstatImpl, strictRoots);
+  }
+  if (fallbackTrust === 'ok') {
+    const fallback = writeAndVerifyExtension(fallbackDir, fileName, writeExtension, lstatImpl);
+    if (fallback) return fallback;
+  }
+  return undefined;
+}
+
+/** Long Pi/OMP options that consume the NEXT token as their value (mirrors
+ *  `pi --help`). The scanner must skip that value even when it looks like an
+ *  option (e.g. `--name '--extension=/tmp/title.js'` is a title, not a flag).
+ *  `--extension`/`-e` are handled separately because they are the flags we
+ *  extract. Boolean flags and optional-value flags (`--list-models [search]`)
+ *  are intentionally absent: their next token is a real option/positional. */
+const PI_VALUE_OPTIONS = new Set([
+  'provider', 'model', 'api-key', 'system-prompt', 'append-system-prompt', 'mode',
+  'session', 'session-id', 'fork', 'session-dir', 'agent-dir', 'name', 'models',
+  'tools', 'exclude-tools', 'thinking', 'skill', 'prompt-template', 'theme',
+  'use-theme', 'export', 'tui-mode',
+]);
+
+/** Short Pi/OMP options that consume a separate value token (`-n <name>`,
+ *  `-t <tools>`, `-xt <tools>`). `-e` is handled separately. Exact-token match
+ *  only, so boolean clusters like `-nt`/`-ne` are not mistaken for `-n`. */
+const PI_SHORT_VALUE_OPTIONS = new Set(['n', 't', 'xt']);
+
+/** oh-my-pi's REQUIRED-value long options. This mirrors the authoritative
+ *  `STRING_SETTERS` keys in @oh-my-pi/pi-coding-agent v18.10.1
+ *  `src/cli/flag-tables.ts` (whose parseArgs consumes the separate successor
+ *  unconditionally, even if flag-looking) PLUS the hardcoded `--profile` /
+ *  `--alias` branches in args.ts. `--extension`/`--hook` are code-loaders and
+ *  are extracted first; they are omitted here. `--plan` is a plain STRING_SETTER
+ *  in the launch parser (consumes a flag-looking successor too); the
+ *  EXTENSION_SHADOWABLE special case only affects the bootstrap/subcommand
+ *  helper, not parseArgs. Keep this set in sync when OMP is upgraded. */
+const OMP_VALUE_OPTIONS = new Set([
+  '--cwd', '--config', '--add-dir', '--mode', '--fork', '--provider', '--model',
+  '--smol', '--slow', '--goal', '--plan', '--prewalk-into', '--plan-yolo-into',
+  '--max-time', '--service-tier', '--api-key', '--system-prompt',
+  '--system-prompt-template', '--append-system-prompt', '--provider-session-id',
+  '--prompt-cache-key', '--session-dir', '--models', '--tools', '--thinking',
+  '--export', '--trusted-extension', '--plugin-dir', '--skills', '--approval-mode',
+  // Hardcoded unconditional value branches in parseArgs:
+  '--profile', '--alias',
+].map((f) => f.slice(2)));
+
+/** OMP options whose value is OPTIONAL. `--resume`/`-r`/`--session` take an
+ *  id/path but with no value mean "open the picker"; the real parser does NOT
+ *  consume a following flag-looking token (it sets the value to undefined and
+ *  continues). Per flag-tables OPTIONAL_FLAGS. */
+const OMP_OPTIONAL_VALUE_LONG = new Set(['resume', 'session']);
+const OMP_OPTIONAL_VALUE_SHORT = new Set(['r']);
+/** OMP has no REQUIRED short value options: `-e` is a code-loader (handled
+ *  separately) and `-r` is optional-value (above). */
+const OMP_SHORT_VALUE_OPTIONS = new Set<string>();
+
+/** Code-loading long flags that must be extracted (not merely arity-skipped).
+ *  `--extension` is common to Pi and OMP; OMP additionally loads `--hook`
+ *  files through its module loader. Botmux never injects `--hook`, so any such
+ *  path is an untrusted user code-loader candidate. */
+const CODE_LOAD_LONG: Record<'pi' | 'omp', Set<string>> = {
+  pi: new Set(['extension']),
+  omp: new Set(['extension', 'hook']),
+};
+
+/** A separate token that looks like an option must not be consumed as the value
+ *  of an OPTIONAL-value option (OMP `--resume`). */
+const isFlagLookingToken = (token: string | undefined): boolean =>
+  token !== undefined && token.startsWith('-') && token !== '-';
+
+/** Extract EVERY `--extension <path>` / `--extension=<path>` / `-e <path>` /
+ *  `-e<path>` value from the FINAL argv. The argv is the single source of truth
+ *  for what Pi/OMP will actually open, so policy/Darwin grants must be derived
+ *  from it rather than re-resolving (which could diverge for an injected/
+ *  non-deterministic resolver).
+ *
+ * Syntax matched against the real Pi/OMP help and launch probes:
+ *  - Pi: `--extension, -e <path>` (separate value, repeatable); OMP:
+ *    `-e, --extension=<value>`.
+ *  - The separated value is consumed VERBATIM even when it starts with `-`
+ *    (`--extension -unverified.js` is a real load); skipping dash-prefixed
+ *    values let an untrusted extension bypass the guard.
+ *  - Other value-taking options (`--name`, `--model`, `-n`, …) have their value
+ *    skipped arity-aware, so a value that itself looks like `--extension=…` is
+ *    not misread as an extension flag.
+ *  - A standalone `--` ends option parsing: tokens after it are positional
+ *    (message / @file), so a later `--extension` is text, not a flag. */
+export function extractAllPiExtensionArgvPaths(
+  args: readonly string[],
+  options: { flavor?: 'pi' | 'omp' } = {},
+): string[] {
+  const flavor = options.flavor === 'omp' ? 'omp' : 'pi';
+  const valueLongOptions = flavor === 'omp' ? OMP_VALUE_OPTIONS : PI_VALUE_OPTIONS;
+  const valueShortOptions = flavor === 'omp' ? OMP_SHORT_VALUE_OPTIONS : PI_SHORT_VALUE_OPTIONS;
+  const optionalLong = flavor === 'omp' ? OMP_OPTIONAL_VALUE_LONG : new Set<string>();
+  const optionalShort = flavor === 'omp' ? OMP_OPTIONAL_VALUE_SHORT : new Set<string>();
+  const codeLoadNames = CODE_LOAD_LONG[flavor];
+  const out: string[] = [];
+  let optionsEnded = false;
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i]!;
+    if (optionsEnded) break;
+    if (arg === '--') {
+      optionsEnded = true;
+      continue;
+    }
+    if (arg.startsWith('--')) {
+      const eq = arg.indexOf('=');
+      const name = eq === -1 ? arg.slice(2) : arg.slice(2, eq);
+      if (codeLoadNames.has(name)) {
+        // Code-loading flag (--extension, OMP --hook): extract its path so the
+        // trust resolver validates it. Equals form is attached; separate form
+        // consumes the next token verbatim (even if dash-prefixed).
+        if (eq !== -1) {
+          out.push(arg.slice(eq + 1));
+        } else {
+          const value = args[i + 1];
+          if (value !== undefined) { out.push(value); i++; }
+        }
+        continue;
+      }
+      if (eq === -1) {
+        const next = args[i + 1];
+        if (optionalLong.has(name)) {
+          // Optional value: only consume a non-flag-looking token; otherwise the
+          // option is valueless and the next token is parsed on its own.
+          if (next !== undefined && !isFlagLookingToken(next)) { i++; }
+        } else if (valueLongOptions.has(name) && next !== undefined) {
+          // Required value: consume unconditionally (a value may look like an
+          // option, e.g. --cwd --extension=assets).
+          i++;
+        }
+      }
+      continue;
+    }
+    if (arg.startsWith('-') && arg.length > 1) {
+      // `-e` separate / `-e<path>` / `-e=<path>` attached (both Pi and OMP).
+      if (arg === '-e') {
+        const value = args[i + 1];
+        if (value !== undefined) { out.push(value); i++; }
+        continue;
+      }
+      if (arg.startsWith('-e') && arg.length > 2) {
+        let value = arg.slice(2);
+        if (value.startsWith('=')) value = value.slice(1);
+        if (value) out.push(value);
+        continue;
+      }
+      const shortName = arg.slice(1);
+      if (optionalShort.has(shortName)) {
+        // OMP `-r` optional value: consume only a non-flag-looking next token.
+        const next = args[i + 1];
+        if (next !== undefined && !isFlagLookingToken(next)) { i++; }
+        continue;
+      }
+      // Exact separate-value required short options for this flavor
+      // (`-n/-t/-xt` on Pi). Exact-token match so boolean clusters are untouched.
+      if (valueShortOptions.has(shortName) && i + 1 < args.length) {
+        i++;
+      }
+      // Other short flags / boolean clusters (`-nt`, `-ne`, `-h`, `-v`): no
+      // separate value to skip.
+      continue;
+    }
+    // Positional argument.
+  }
+  return out;
+}
+
+const HASHED_EXTENSION_RE = /^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/;
+
+/**
+ * Return the read-only root that may be granted through the no-transport / Darwin
+ * verified channel for an extension path taken from argv — but ONLY when that path
+ * is the actual content-hashed materialized file under a botmux-managed
+ * `pi-skills/extensions` root AND it passes the same full chain + leaf trust
+ * checks materialization uses. Source-tree sibling files and arbitrary injected
+ * paths (e.g. a custom resolver pointing at ~/.ssh/pi-ext.js) return undefined and
+ * stay on the ordinary channel / existing install-root grant.
+ */
+export function classifyVerifiedExtensionDir(
+  extPath: string | undefined,
+  deps?: { mkdir?: typeof mkdirSync; lstat?: (path: string) => Stats },
+): string | undefined {
+  if (!extPath || !isAbsolute(extPath)) return undefined;
+  const dir = dirname(extPath);
+  if (!HASHED_EXTENSION_RE.test(basename(extPath))) return undefined;
+  const mkdirImpl = deps?.mkdir ?? mkdirSync;
+  const lstatImpl = deps?.lstat ?? lstatSync;
+  const primaryHome = canonicalPiHomeDir();
+  const dataRoot = canonicalSessionDataDir();
+  const privateRoots = privateExtensionRootCandidates();
+  const managedRoots: { dir: string; privateRoot?: string }[] = [
+    { dir: join(primaryHome, 'pi-skills', 'extensions') },
+    { dir: join(dataRoot, 'pi-skills', 'extensions') },
+    ...privateRoots.map(candidate => ({ dir: candidate.dir, privateRoot: candidate.base })),
+  ];
+  const matched = managedRoots.find(root => resolve(dir) === resolve(root.dir));
+  if (!matched) return undefined;
+  // A relaxed original tree is deliberately NOT an authorized load root. Private
+  // candidates additionally enforce their exact euid-owned 0700 boundary.
+  if (ensureTrustedExtensionDir(
+    matched.dir, mkdirImpl, lstatImpl, extensionStrictRoots(primaryHome, dataRoot), matched.privateRoot,
+  ) !== 'ok') return undefined;
+  if (!isVerifiedExtensionLeaf(extPath, lstatImpl)) return undefined;
+  return dir;
+}
+
+/**
+ * Resolve the per-spawn verified extension roots from the FINAL argv. This is the
+ * single authorization source the worker feeds to fs-policy and the Darwin carve.
+ * Repeated identical `--extension` values are deduped.
+ *
+ * Two kinds of distinct paths are legitimate:
+ *  - the botmux turn-boundary extension: content-hashed + trust-verified under a
+ *    managed root → returned as a verified root;
+ *  - the daemon-generated per-session long initial-prompt extension
+ *    (`pi-initial-prompt-extension.mjs`) living inside one of the worker's
+ *    session-owned `daemonOwnedExtensionRoots` → allowed but NOT returned, because
+ *    that root is authorized through the separate session-owned channel
+ *    (`sessionOwnedReadonlyRoots`).
+ * Any OTHER distinct path is a genuine user-supplied extra `--extension` and is a
+ * fail-closed error: botmux cannot verify what it loads, and Pi loads every
+ * `--extension`.
+ */
+export interface ResolvePiExtensionRootsOptions {
+  /** Session-owned directories that may contain the daemon-generated auxiliary
+   *  extension (Pi long initial-prompt channel). Paths must sit directly in one. */
+  daemonOwnedExtensionRoots?: readonly string[];
+  /** Fail closed on an unrecognized `--extension`. Defaults to true for fresh
+   *  launches. Set false for a persistent reattach: no new Pi process loads the
+   *  rebuilt argv (the live pane keeps its own extension/profile), so an
+   *  unrecognized extra must not block re-wiring recovery. Verified roots are
+   *  still returned best-effort. NOTE: a predicted reattach can still downgrade
+   *  to a real fresh spawn, so the actual fresh-launch boundary must re-run a
+   *  strict validation (see validateFreshLaunch in SpawnOpts); this flag only
+   *  governs the early root-derivation pass. */
+  strict?: boolean;
+  /** Which Pi-family CLI's option syntax to parse for arity-aware value
+   *  skipping. `pi` (default) and `oh-my-pi` have different value options. */
+  flavor?: 'pi' | 'omp';
+  /** Require at least one botmux turn-boundary extension (trust-verified hash
+   *  dir or the absolute bundled source) in argv. Used by the authoritative
+   *  fresh-spawn gate so a predicted-reattach that skipped materialization and
+   *  then downgrades to a real fresh launch fails closed instead of starting
+   *  without the boundary extension. The daemon initial-prompt extension alone
+   *  does not satisfy this. */
+  requireBoundary?: boolean;
+}
+
+export function resolveVerifiedPiExtensionRoots(
+  args: readonly string[],
+  options: ResolvePiExtensionRootsOptions = {},
+): string[] {
+  const strict = options.strict !== false;
+  const distinct = [...new Set(extractAllPiExtensionArgvPaths(args, { flavor: options.flavor }))];
+  const roots: string[] = [];
+  const unsupported: string[] = [];
+  let boundarySeen = false;
+  const bundledSource = bundledSourceTurnBoundaryPath();
+  for (const extPath of distinct) {
+    const verifiedDir = classifyVerifiedExtensionDir(extPath);
+    if (verifiedDir) {
+      roots.push(verifiedDir);
+      boundarySeen = true;
+      continue;
+    }
+    if (isDaemonOwnedInitialPromptExtension(extPath, options.daemonOwnedExtensionRoots ?? [])) {
+      continue;
+    }
+    // Dev/source runs load the botmux-bundled source boundary directly (the
+    // compiled build materializes a verified hash copy above). It is owned by
+    // botmux and already covered by the install-root grant, so it is allowed but
+    // yields no verified root. Only an ABSOLUTE path may match: a relative path
+    // is resolved against the WORKER cwd here, but the child resolves it against
+    // cfg.workingDir (or the scratch clone cwd), which can be a different file.
+    // Botmux's own injected path is always absolute (import.meta.url-derived).
+    if (isAbsolute(extPath) && bundledSource && resolve(extPath) === resolve(bundledSource)) {
+      boundarySeen = true;
+      continue;
+    }
+    unsupported.push(extPath);
+  }
+  // Every --extension Pi loads must be botmux-owned: either the trust-verified
+  // turn-boundary extension or the daemon-generated session initial-prompt
+  // extension. A user-supplied extra path cannot be authorized or trusted here,
+  // so a FRESH launch fails closed rather than start with an unvetted extension.
+  // A persistent reattach launches no new process, so it must not be blocked.
+  if (strict && unsupported.length > 0) {
+    throw new Error(
+      `Unsupported --extension/--hook code-loader path(s) for Pi/OMP: ${unsupported.join(', ')}. `
+      + 'Botmux authorizes only its trust-verified turn-boundary extension and the '
+      + 'session-owned initial-prompt extension; remove the extra --extension/--hook from CLI_EXTRA_ARGS.',
+    );
+  }
+  // Authoritative fresh gate: a real fresh Pi/OMP launch always carries the
+  // boundary extension. If a predicted reattach skipped materialization and the
+  // backend downgraded to fresh, fail closed here rather than launch unprotected.
+  if (options.requireBoundary && !boundarySeen) {
+    throw new Error(
+      'Pi/OMP fresh launch is missing the botmux turn-boundary extension; '
+      + 'refusing to start without it (reattach materialization was skipped and the '
+      + 'launch downgraded to fresh).',
+    );
+  }
+  return [...new Set(roots)];
+}
+
+/**
+ * The botmux-bundled SOURCE turn-boundary extension used in dev/source runs
+ * (not the compiled binary, which materializes a hash-named copy). This is the
+ * single sibling-candidate resolution shared by piTurnBoundaryExtensionPath and
+ * the argv guard, so the guard recognizes exactly the path the adapter injects.
+ * It grants NO verified root — the source tree is already covered by the
+ * botmux install-root read-only rules. Returns undefined in compiled form.
+ */
+function bundledSourceTurnBoundaryPath(): string | undefined {
+  if (isStandaloneBinary()) return undefined;
   const here = dirname(fileURLToPath(import.meta.url));
   for (const candidate of [
     resolve(here, 'pi-turn-boundary-extension.js'),
@@ -58,35 +822,26 @@ export function piTurnBoundaryExtensionPath(): string | undefined {
   ]) {
     if (existsSync(candidate)) return candidate;
   }
-
-  // Inside a compiled binary, materialize the embedded extension source
-  // to a real path on disk that the child process can load and the file-sandbox permits.
-  return materializePiTurnBoundaryExtension();
+  return undefined;
 }
 
-/** Materializes the embedded turn-boundary extension JS file into
- *  `PI_PLUGIN_DIR/extensions/pi-turn-boundary-extension.js`. */
-export function materializePiTurnBoundaryExtension(): string | undefined {
-  const extDir = join(PI_PLUGIN_DIR, 'extensions');
-  const extPath = join(extDir, 'pi-turn-boundary-extension.js');
-  try {
-    if (!existsSync(extPath) || readFileSync(extPath, 'utf8') !== PI_TURN_BOUNDARY_EXTENSION_SOURCE) {
-      mkdirSync(extDir, { recursive: true, mode: 0o755 });
-      writeFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { encoding: 'utf8', mode: 0o644 });
-    }
-    return extPath;
-  } catch {
-    // If writing fails (e.g. read-only mount) but a readable copy is already present on disk, use it
-    if (existsSync(extPath)) {
-      try {
-        readFileSync(extPath, 'utf8');
-        return extPath;
-      } catch {
-        // unreadable
-      }
-    }
-    return undefined;
-  }
+/**
+ * Recognize the daemon-owned long initial-prompt extension: exact basename AND a
+ * path directly inside one of the worker's session-owned initial-prompt roots.
+ * The root list is computed from SESSION_DATA_DIR + the current session id, so a
+ * same-named file elsewhere (including another session's dir) is not accepted.
+ */
+export function isDaemonOwnedInitialPromptExtension(
+  extPath: string | undefined,
+  daemonOwnedRoots: readonly string[],
+): boolean {
+  if (!extPath || !isAbsolute(extPath)) return false;
+  if (basename(extPath) !== PI_INITIAL_PROMPT_EXTENSION_BASENAME) return false;
+  const extDir = resolve(dirname(extPath));
+  return daemonOwnedRoots.some((root) => {
+    if (!root) return false;
+    return extDir === resolve(root);
+  });
 }
 
 /**
@@ -382,6 +1137,7 @@ export function createPiAdapter(
       projectTrusted,
       promptInjection,
       sandboxSessionDir,
+      reattach,
     }) {
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
       const botmuxAppendPrompt = promptInjection === 'none' ? '' : buildBotmuxSystemPromptText({
@@ -409,12 +1165,23 @@ export function createPiAdapter(
       // cannot predict runtime project trust decisions. Appending via the extension
       // after native discovery completes preserves 100% faithful native project trust
       // resolution while cleanly injecting Botmux rules.
-      const turnBoundaryExt = resolveExtensionPath();
+      let turnBoundaryExt = resolveExtensionPath();
       if (!turnBoundaryExt) {
-        throw new Error(
-          'Failed to resolve or materialize Pi turn-boundary extension; ' +
-          'refusing to start without extension to avoid suppressing native APPEND_SYSTEM.md discovery',
-        );
+        // A predicted pure reattach does not launch a new Pi process (the live
+        // pane keeps its own extension), so a transient materialization/trust
+        // failure must not block recovery re-wiring. Omit the flag for the
+        // rebuilt argv; if the backend authoritatively downgrades to a fresh
+        // spawn, the worker's validateFreshLaunch hook re-checks and fails closed.
+        if (reattach) {
+          logger.warn('pi: turn-boundary extension unavailable during predicted reattach; '
+            + 'omitting from rebuilt argv (live pane unaffected; fresh downgrade is gated)');
+          turnBoundaryExt = undefined;
+        } else {
+          throw new Error(
+            'Failed to resolve or materialize Pi turn-boundary extension; '
+            + 'refusing to start without extension to avoid suppressing native APPEND_SYSTEM.md discovery',
+          );
+        }
       }
 
       if (env && promptInjection === 'none') clearBotmuxPromptEnv(env);

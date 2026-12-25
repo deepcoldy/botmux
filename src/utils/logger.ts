@@ -73,6 +73,12 @@ export const logger = {
   isDebug(): boolean {
     return DEBUG_ON;
   },
+  /** True when the logger is in quiet CLI mode (`setSilent(true)`). Callers
+   *  emitting noisy deprecation notices can check this to keep JSON/quiet CLI
+   *  commands clean on stderr unless `DEBUG=1` is set. */
+  isSilent(): boolean {
+    return silent;
+  },
   /** Switch the logger into CLI mode:
    *   - info/debug become no-ops by default (silent stdout for JSON output).
    *   - DEBUG=1 re-enables info/debug *but routes them to stderr* so that

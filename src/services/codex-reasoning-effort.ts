@@ -18,9 +18,28 @@ export function isAntigravityThinkingModel(model: string | undefined): boolean {
 export function isAntigravityParenthesizedTierModel(model: string | undefined): boolean {
   return /\((?:low|medium|high|xhigh|max|ultra)\)\s*$/i.test(model?.trim() ?? '');
 }
+/** Antigravity catalog slugs ending in a hyphenated tier token such as
+ *  `gemini-4-neon-high`, `gemini-4-neon-xhigh`, or `claude-opus-5-5-medium`
+ *  encode the tier in the model id itself; agy hard-rejects any disagreeing
+ *  `--effort` and ignores a matching one as redundant. */
+export function isAntigravityHyphenatedTierModel(model: string | undefined): boolean {
+  return /-(?:low|medium|high|xhigh|max|ultra)$/i.test(model?.trim() ?? '');
+}
+/** Antigravity orchestrator models (`gemini-pro-orchestrator`,
+ *  `gemini-pro-orchestrator-neon`, `Orchestrator (Carbon)`, and native display
+ *  labels such as `Gemini Orchestrator` / `Native Orchestrator`) do not accept
+ *  a standalone `--effort` flag (`--effort is not supported for model %q`). The
+ *  left boundary accepts whitespace because display labels separate the family
+ *  word with a space rather than a hyphen. */
+export function isAntigravityOrchestratorModel(model: string | undefined): boolean {
+  return /(?:^|[\s\-/])orchestrator(?:$|[-(\s])/i.test(model?.trim() ?? '');
+}
 /** Whether `agy` rejects or drops a standalone `--effort` flag for `model`. */
 export function antigravityModelDisallowsEffortFlag(model: string | undefined): boolean {
-  return isAntigravityThinkingModel(model) || isAntigravityParenthesizedTierModel(model);
+  return isAntigravityThinkingModel(model)
+    || isAntigravityParenthesizedTierModel(model)
+    || isAntigravityHyphenatedTierModel(model)
+    || isAntigravityOrchestratorModel(model);
 }
 /** Doubao's model-independent CLI flag accepts these BotMux levels; the
  * selected provider decides how to honour them. `ultra` is rejected by the CLI. */
@@ -115,8 +134,10 @@ const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoning
   ['gpt-6.2-sol', CODEX_COMMON_REASONING_EFFORTS],
   ['gpt-6.2-astra', CODEX_COMMON_REASONING_EFFORTS],
   ['seed-evolving', []],
+  ['doubao-seed-evolving', []],
   ['seed-2.1-pro', []],
   ['seed-2.1-turbo', []],
+  ['doubao-seed-2.1-lite', []],
   ['openrouter-3o', CODEX_REASONING_EFFORTS.slice(0, 5)],
   ['openrouter-2o', CODEX_REASONING_EFFORTS.slice(0, 5)],
   ['gpt-5.6-sol', ['low', 'medium', 'high', 'xhigh', 'ultra']],
@@ -130,8 +151,14 @@ const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoning
   ['codex-auto-review', CODEX_COMMON_REASONING_EFFORTS],
   ['deepseek-v4-pro', TRAEX_COMMON_REASONING_EFFORTS],
   ['deepseek-v4-flash', TRAEX_COMMON_REASONING_EFFORTS],
+  ['deepseek-v4.1-flash', ['low', 'medium', 'high', 'max']],
+  // The current 0.221 catalog lists the dated revision slug; the bare slug is
+  // the 2026-12 catalog name and may appear in saved configs. Same levels.
+  ['deepseek-v4.1-flash-1214', ['low', 'medium', 'high', 'max']],
+  ['glm-5.4', ['low', 'medium', 'high', 'max']],
   ['seed-dogfooding-2.0', TRAEX_COMMON_REASONING_EFFORTS],
   ['seed-code', []],
+  ['seed-code-ultrafast', []],
   ['openrouter-1o', ['low', 'medium', 'high', 'max']],
   ['openrouter-1', ['low', 'medium', 'high', 'max']],
   ['gemini-3.1-pro-preview', TRAEX_COMMON_REASONING_EFFORTS],

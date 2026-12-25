@@ -663,6 +663,24 @@ describe('deferred scheduled run lifecycle', () => {
     });
   });
 
+  it('freezes the task name so a rename while parked does not drift the retry title', async () => {
+    const task = addTwoTargetTask();
+    const { callback } = makeDaemonCallback({ action: () => 'defer' });
+    scheduler.setExecuteCallback(callback);
+    scheduler.runNow(task.id);
+    await flush();
+    const runId = scheduler.getRuntimeTask(task.id, APP)!.deferredRun!.runId;
+    // A pure rename while parked must not change the inputs the retry re-runs.
+    store.updateTask(APP, task.id, current => ({ ...current, name: 'renamed while parked' }));
+
+    const claim = scheduler.claimDeferredRunForDispatch(task.id, runId, APP);
+    expect(claim.ok).toBe(true);
+    if (!claim.ok) return;
+    expect(claim.task.name).toBe('two targets');
+    // The live persisted row still carries the human's rename.
+    expect(store.getRecord(APP, task.id)!.task.name).toBe('renamed while parked');
+  });
+
   it('rejects dispatching and claiming after terminal settlement', async () => {
     const task = addTwoTargetTask();
     const { callback } = makeDaemonCallback({ action: () => 'defer' });

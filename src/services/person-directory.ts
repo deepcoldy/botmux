@@ -21,6 +21,19 @@ import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 
 const DIRECTORY_ROOT = join(homedir(), '.botmux', 'data', 'person-directory');
+
+/**
+ * The host-wide person-directory root. Deliberately home-derived rather than
+ * `config.session.dataDir`: this directory is the cross-bot shared identity map
+ * and `recordPerson` has always written here even when `SESSION_DATA_DIR`
+ * redirects the per-instance data dir. Read-only consumers (e.g. usage
+ * clustering) must resolve the same root the writer uses, otherwise a custom
+ * `SESSION_DATA_DIR` silently disables cross-bot clustering.
+ */
+export function personDirectoryRoot(): string {
+  return DIRECTORY_ROOT;
+}
+
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{4,128}$/;
 const UNION_ID_RE = /^on_[A-Za-z0-9_-]{4,128}$/;
 const APP_ID_RE = /^cli_[A-Za-z0-9_-]{1,128}$/;

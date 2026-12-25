@@ -1225,3 +1225,198 @@ export async function removeCommentReaction(
     }
   }
 }
+
+export interface DocEditorMetadata {
+  permissionPublic?: {
+    lock_switch?: boolean;
+    link_share_entity?: string;
+    external_access_entity?: string;
+  } | null;
+  members?: ReadonlyArray<{
+    member_type?: string;
+    member_id?: string;
+    perm?: string;
+  }> | null;
+  ownerId?: string | null;
+}
+
+/**
+ * Pure decision helper for `doc-editors` tenant-only metadata checks.
+ *
+ * 注意 v2 `permission_public.lock_switch` 的含义是「知识库子页面是否限制继承父级
+ * 权限」，不是「文档被锁定只读」：企业知识库大量页面为 true，但其显式协作者仍可
+ * 编辑。因此不能把它当作编辑锁一票否决，否则会把正常的 wiki 协作者误拒。
+ *
+ * `anyone_editable` 仅在 `external_access_entity === 'open'` 时真正生效；
+ * `tenant_editable` 本身已是租户内链接权限，这里仍按调用方的保守约定要求
+ * external 为 closed。判定只认真实权限信号（链接分享 / 显式协作者 / owner）。
+ */
+export function hasDocEditPermissionFromMetadata(authorOpenId: string, meta: DocEditorMetadata): boolean {
+  if (!authorOpenId) return false;
+  const pp = meta.permissionPublic;
+  if (pp?.link_share_entity === 'anyone_editable' && pp?.external_access_entity === 'open') return true;
+  if (pp?.link_share_entity === 'tenant_editable' && pp?.external_access_entity === 'closed') return true;
+  if (Array.isArray(meta.members)) {
+    const matched = meta.members.some(
+      item => item?.member_type === 'openid'
+        && item?.member_id === authorOpenId
+        && (item?.perm === 'edit' || item?.perm === 'full_access'),
+    );
+    if (matched) return true;
+  }
+  if (typeof meta.ownerId === 'string' && meta.ownerId === authorOpenId) return true;
+  return false;
+}
+
+/**
+ * Check whether the bot's own tenant identity holds Feishu `edit` permission on `file`.
+ *
+ * Three-state result:
+ *  - `true`/`false`: Feishu answered authoritatively (`auth_result` boolean).
+ *  - `null`: inconclusive — missing scope, permission error, network error, or an
+ *    unexpected response. The caller must NOT turn this into a hard deny: this is
+ *    an advisory pre-check, and the real write is still enforced by Feishu. Failing
+ *    closed here would block pre-existing owner edits on apps that merely lack the
+ *    separate `members/auth` scope (the doc-comment scope bundle only covers comment
+ *    read/create).
+ */
+export async function canBotEditDoc(
+  larkAppId: string,
+  file: ResolvedDocFile,
+): Promise<boolean | null> {
+  try {
+    assertLarkTransport(larkAppId, 'canBotEditDoc');
+    const res = await driveApiCall(larkAppId, {
+      method: 'GET',
+      path: `/open-apis/drive/v1/permissions/${encodeURIComponent(file.fileToken)}/members/auth`,
+      params: { type: file.fileType, action: 'edit' },
+      tenantOnly: true,
+    });
+    if (res?.code === 0 && typeof res?.data?.auth_result === 'boolean') {
+      return res.data.auth_result;
+    }
+    logger.warn(`[doc-comment] canBotEditDoc inconclusive on ${file.fileToken.slice(0, 12)} (code=${res?.code}, msg=${res?.msg ?? 'unknown'}); not denying on uncertainty`);
+    return null;
+  } catch (err) {
+    logger.warn(`[doc-comment] canBotEditDoc inconclusive on ${file.fileToken.slice(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    return null;
+  }
+}
+
+/**
+ * Check whether `authorOpenId` holds Feishu `edit` permission via their own user OAuth token.
+ * Returns `true`/`false` when Feishu answers authoritatively, or `null` when no usable user token
+ * or authoritative response is available.
+ */
+async function probeUserTokenDocEditAuth(
+  larkAppId: string,
+  file: ResolvedDocFile,
+  authorOpenId: string,
+): Promise<boolean | null> {
+  const bot = getBot(larkAppId);
+  const brand = normalizeBrand(bot.config.brand);
+  const userToken = await resolveUserToken(
+    bot.config.larkAppId,
+    bot.config.larkAppSecret,
+    brand,
+    authorOpenId,
+    undefined,
+    bot.config.openApiBaseUrl,
+  ).catch(() => null);
+  if (!userToken) return null;
+  try {
+    const authRes = await fetchWithUserToken(brand, userToken, {
+      method: 'GET',
+      path: `/open-apis/drive/v1/permissions/${encodeURIComponent(file.fileToken)}/members/auth`,
+      params: { type: file.fileType, action: 'edit' },
+    }, bot.config.openApiBaseUrl);
+    if (authRes?.code === 0 && typeof authRes?.data?.auth_result === 'boolean') {
+      return authRes.data.auth_result;
+    }
+    return null;
+  } catch (err) {
+    logger.debug(`[doc-comment] user-token edit auth check failed for ${authorOpenId.slice(0, 12)} on ${file.fileToken.slice(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    return null;
+  }
+}
+
+/**
+ * Strict actor-mode check: returns `true` only when `authorOpenId`'s own Feishu user token
+ * proves `action=edit` on `file`. Never falls back to bot tenant metadata.
+ *
+ * This is an opt-in identity mode (`triggerUserAuth` + `lark-user`), so uncertainty
+ * (no token / scope / network) is treated as "not proven" and fails closed. The default
+ * bot-tenant pre-check uses the three-state {@link canBotEditDoc} instead, because that
+ * path runs for every existing bot and must not introduce new false denials.
+ */
+export async function canUserEditDocAsActor(
+  larkAppId: string,
+  file: ResolvedDocFile,
+  authorOpenId: string | undefined,
+): Promise<boolean> {
+  if (!authorOpenId) return false;
+  try {
+    assertLarkTransport(larkAppId, 'canUserEditDocAsActor');
+    return (await probeUserTokenDocEditAuth(larkAppId, file, authorOpenId)) === true;
+  } catch (err) {
+    logger.warn(`[doc-comment] canUserEditDocAsActor failed closed for ${authorOpenId.slice(0, 12)} on ${file.fileToken.slice(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    return false;
+  }
+}
+
+/**
+ * Verify whether `authorOpenId` holds Feishu edit permission on `file`.
+ *
+ * 1. If the commenter has a stored user OAuth token for this bot, ask Feishu's
+ *    authoritative `drive/v1/permissions/{token}/members/auth?action=edit` API
+ *    directly (covers owner, direct collaborator, chat/department/wiki inheritance,
+ *    public link, lock_switch, and tenant isolation).
+ * 2. Otherwise fall back to bot tenant-only metadata reads (`permission/public`,
+ *    `permission/members`, and `metas/batch_query`). Any error or missing scope
+ *    fails closed (`false`) so comment replies are never blocked and unauthorized
+ *    commenters never gain edit authority.
+ */
+export async function canUserEditDoc(
+  larkAppId: string,
+  file: ResolvedDocFile,
+  authorOpenId: string | undefined,
+): Promise<boolean> {
+  if (!authorOpenId) return false;
+  try {
+    assertLarkTransport(larkAppId, 'canUserEditDoc');
+    const actorAuth = await probeUserTokenDocEditAuth(larkAppId, file, authorOpenId);
+    if (actorAuth !== null) return actorAuth;
+
+    const [pubRes, membersRes, metaRes] = await Promise.all([
+      driveApiCall(larkAppId, {
+        method: 'GET',
+        path: `/open-apis/drive/v2/permissions/${encodeURIComponent(file.fileToken)}/public`,
+        params: { type: file.fileType },
+        tenantOnly: true,
+      }).catch(() => null),
+      driveApiCall(larkAppId, {
+        method: 'GET',
+        path: `/open-apis/drive/v1/permissions/${encodeURIComponent(file.fileToken)}/members`,
+        params: { type: file.fileType },
+        tenantOnly: true,
+      }).catch(() => null),
+      driveApiCall(larkAppId, {
+        method: 'POST',
+        path: '/open-apis/drive/v1/metas/batch_query',
+        data: { request_docs: [{ doc_token: file.fileToken, doc_type: file.fileType }] },
+        tenantOnly: true,
+      }).catch(() => null),
+    ]);
+
+    const permissionPublic = pubRes?.code === 0 ? (pubRes.data?.permission_public ?? null) : null;
+    const members = membersRes?.code === 0 && Array.isArray(membersRes.data?.items) ? membersRes.data.items : null;
+    const ownerId = metaRes?.code === 0 && Array.isArray(metaRes.data?.metas)
+      ? (typeof metaRes.data.metas[0]?.owner_id === 'string' ? metaRes.data.metas[0].owner_id : null)
+      : null;
+
+    return hasDocEditPermissionFromMetadata(authorOpenId, { permissionPublic, members, ownerId });
+  } catch (err) {
+    logger.warn(`[doc-comment] canUserEditDoc failed closed for ${authorOpenId.slice(0, 12)} on ${file.fileToken.slice(0, 12)}: ${err instanceof Error ? err.message : err}`);
+    return false;
+  }
+}

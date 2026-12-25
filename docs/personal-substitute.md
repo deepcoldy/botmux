@@ -62,9 +62,9 @@
 交给模型的正文为 `这个问题怎么回答？`，不包含 `/ai`。前缀按完整首 token 匹配，`/ai` 不会匹配 `/aix` 或 `/ai-pause`。剥离只发生在模型输入车道；`/ai /stop` 不会变成管理命令。
 
 - `requireMention`：群聊是否必须 @本人，默认 `true`。设为 `false` 后可由前缀单独触发。
-- `triggerPrefixes`：默认 `['/ai', '!ai']`；Dashboard 支持逗号或空格分隔。不得与内置管理命令、`/substitute`、暂停/恢复口令冲突。
+- `triggerPrefixes`：默认 `['/ai', '!ai']`；Dashboard 支持逗号或空格分隔。不得与内置管理命令、`/substitute`、暂停/恢复口令冲突。**显式保存为空数组 `[]` 表示不要求触发前缀**：此时 `groupRequirePrefix` / `dmRequirePrefix` 暂不生效（偏好仍保留，重新填入前缀后自动恢复），群聊的 `requireMention`、白/黑名单、发送人过滤、关键词与在场暂停等门禁依旧生效；配置中完全省略该字段时沿用默认前缀。
 - `groupRequirePrefix`：群聊是否必须有前缀，默认 `true`。
-- `dmRequirePrefix`：私聊是否必须有前缀，默认 `false`。
+- `dmRequirePrefix`：私聊是否必须有前缀，默认 `true`。
 - `keywords`：可选的大小写不敏感关键词子串过滤，语义与既有替身关键词一致。
 - `trustedSenderOpenIds`：可信发送者可免前缀；若 `requireMention=true`，仍必须 @本人。它不绕过权限、只读、黑名单或外群边界。
 - `ignoredSenderOpenIds`：始终忽略这些发送者。

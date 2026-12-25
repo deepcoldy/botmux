@@ -135,6 +135,29 @@ export class FinalOutputHandoffStore {
       return record.transport;
     });
   }
+  /** Replace a frozen interactive card transport after Lark deterministically
+   *  refused it with no side effect (e.g. 230099), or downgrade an unaccepted
+   *  text fallback with an invalid user mention to mentionless text. Once a
+   *  fallback transport is already frozen under the same target variant,
+   *  subsequent retries keep that exact transport and UUID. */
+  replaceRejectedTransport(
+    id: string,
+    claim: string,
+    next: NonNullable<StoredFinalOutput['transport']>,
+    allowedPreviousMsgTypes: readonly string[] = ['interactive'],
+    now = Date.now(),
+  ): NonNullable<StoredFinalOutput['transport']> {
+    return this.transaction(() => {
+      if (!this.owns(id, claim, now)) throw new Error('final_output_attempt_stale');
+      const record = this.read(id)!;
+      if (record.transport && !allowedPreviousMsgTypes.includes(record.transport.msgType)) {
+        return record.transport;
+      }
+      record.transport = { ...next };
+      this.db.prepare('UPDATE final_outputs SET value=? WHERE id=? AND claim=?').run(JSON.stringify(record), id, claim);
+      return record.transport;
+    });
+  }
   attempting(id: string, claim: string, now = Date.now()): void {
     this.transaction(() => {
       if (!this.owns(id, claim, now)) throw new Error('final_output_attempt_stale');

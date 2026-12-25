@@ -225,15 +225,15 @@ describe('disabled bots.json entries', () => {
       { larkAppId: 'healthy_default' },
       { larkAppId: 'off_tmux', disabled: true, backendType: 'tmux' },
     ];
-    const backends = selectStartupBotBackends(entries, 'pty');
-    expect(backends).toEqual(['hc', 'pty']);
+    const backends = selectStartupBotBackends(entries, 'hc');
+    expect(backends).toEqual(['hc', 'hc']);
     // No active session stamped tmux → tmux is not required.
     expect(resolveTmuxRequired(backends, [])).toBe(false);
     expect(shouldHardFailStartupForMissingTmux({
       tmuxInstalled: false,
       tmuxBinaryPresent: false,
       anyBotWantsTmux: resolveTmuxRequired(backends, []),
-      ptyOptIn: false,
+      hcAvailable: false,
     })).toBe(false);
   });
 

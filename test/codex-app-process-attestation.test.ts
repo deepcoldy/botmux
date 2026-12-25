@@ -1,7 +1,7 @@
 // Must stay the first import: this file fakes node:fs, so refuse to run outside
 // the data-dir fence instead of touching live botmux data (see the helper).
 import './helpers/require-fenced-data-dir.js';
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -10,7 +10,7 @@ import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js'
 
 vi.mock('node:fs', () => {
   const actual = require('node:fs') as typeof import('node:fs');
-  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+  return { ...actual, statSync: vi.fn(actual.statSync), readFileSync: vi.fn(actual.readFileSync) };
 });
 
 const roots: string[] = [];
@@ -88,6 +88,27 @@ describe('Codex App signed runtime process identity', () => {
     expect(captureAttachedCodexAppProcessIdentity(40, 's1', '/another/botmux', root)).toBeUndefined();
     proc(root, 51, 40, '/bin/botmux', ['botmux', '__codex-app-runner', '--session-id', 's1']);
     expect(captureAttachedCodexAppProcessIdentity(40, 's1', '/bin/botmux', root)).toBeUndefined();
+  });
+
+  it('recovers the same running engine after an upgrade only for an unlinked executable', () => {
+    const { root, identity } = fixture();
+    const exe = join(root, '70', 'exe');
+    unlinkSync(exe);
+    const literal = join(root, 'codex (deleted)');
+    writeFileSync(literal, '');
+    symlinkSync(literal, exe);
+    const attach = () => captureAttachedCodexAppProcessIdentity(40, 's1', '/bin/botmux', root);
+    expect(attach()).toBeUndefined();
+    const realStat = require('node:fs').statSync as typeof statSync;
+    const mock = vi.mocked(statSync);
+    try {
+      mock.mockImplementation(((path: string) => path === exe ? { nlink: 0 } : realStat(path)) as typeof statSync);
+      expect(attach()).toEqual(identity);
+      expect(verifyCodexAppProcessIdentity({ ...identity, engineProcStart: '699' }, 40, root)).toBeUndefined();
+      unlinkSync(exe);
+      symlinkSync('/bin/other (deleted)', exe);
+      expect(attach()).toBeUndefined();
+    } finally { mock.mockImplementation(realStat); }
   });
 
   it('rejects another session even when its process metadata is otherwise valid', () => {

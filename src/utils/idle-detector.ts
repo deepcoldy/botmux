@@ -169,6 +169,11 @@ export class IdleDetector {
   private rootClearedAwaitingChildren = false;
   /** Wall clock of the last accepted OSC 7501 report (0 = none yet). */
   private programStatusLastAtMs = 0;
+  /** Monotonic id of the current/last program-status busy episode. Increments
+   *  when an accepted working/blocked report starts a held-busy interval after
+   *  any terminal/clear/stale release. Survives reset() so a reused detector
+   *  never reuses an episode id. */
+  private programStatusBusyEpisode = 0;
   /** Exact transcript completion in the current input cycle. Screen idle is
    * not sufficient to retire a native question that has not drawn yet. */
   private transcriptTerminalObservedAtMs: number | undefined;
@@ -182,6 +187,10 @@ export class IdleDetector {
   private readonly programStatusStartupIdleUntrusted: boolean;
   /** See CliAdapter.programStatusFollowsInputCycle. */
   private readonly followsInputCycle: boolean;
+  /** Shared-server opt-in: once startup first ready is confirmed, allow a
+   *  top-level external `working` report to engage the cycle before BotMux's
+   *  first write so external WebUI/SSH turns still revoke prompt readiness. */
+  private readonly externalTurnsAfterFirstReady: boolean;
   /** See CliAdapter.programStatusYieldsToTranscriptTerminal. */
   private readonly yieldsToTranscriptTerminal: boolean;
   /** followsInputCycle: a botmux write cycle has begun on this process
@@ -220,9 +229,14 @@ export class IdleDetector {
   private pendingPredecessorInheritance?: PredecessorHold;
   private predecessorHoldTimer: ReturnType<typeof setTimeout> | null = null;
 
-  constructor(cli: CliAdapter, private readonly captureStartupScreen?: () => string) {
+  constructor(
+    cli: CliAdapter,
+    private readonly captureStartupScreen?: () => string,
+    options?: { programStatusExternalTurnsAfterFirstReady?: boolean },
+  ) {
     this.submitAwaitsBusy = cli.programStatusSubmitAwaitsBusy === true;
     this.followsInputCycle = cli.programStatusFollowsInputCycle === true;
+    this.externalTurnsAfterFirstReady = options?.programStatusExternalTurnsAfterFirstReady === true;
     this.yieldsToTranscriptTerminal = cli.programStatusYieldsToTranscriptTerminal === true;
     this.completionPattern = cli.completionPattern;
     this.idleToBusyPattern = cli.idleToBusyPattern;
@@ -668,13 +682,27 @@ export class IdleDetector {
       // idle on its provisional composer (#3289), both CLIs report working
       // while MCP servers boot although input is accepted, and a resumed
       // TraeX reports idle in the very burst that draws its session-lock page.
-      if (!this.inputCycleStarted) return;
+      // Shared-server opt-in (`externalTurnsAfterFirstReady`): once startup
+      // first ready has been published, accept a top-level `working`/`blocked`
+      // report from an external WebUI/SSH turn before BotMux's first write so
+      // busy authority and the matching `idle` edge engage normally.
+      if (!this.inputCycleStarted) {
+        if (!(this.externalTurnsAfterFirstReady && this.firstIdlePublished
+          && event.id === undefined && busyReport)) {
+          return;
+        }
+        this.inputCycleStarted = true;
+        this.awaitingCycleBusy = false;
+      }
       if (this.awaitingCycleBusy) {
         if (!busyReport) return;
         this.awaitingCycleBusy = false;
       }
     }
     this.programStatusLastAtMs = Date.now();
+    if (busyReport && !this.programStatusHeldBusy()) {
+      this.programStatusBusyEpisode += 1;
+    }
     if (event.state === 'working' || event.state === 'blocked') {
       this.transcriptTerminalObservedAtMs = undefined;
     }
@@ -761,6 +789,11 @@ export class IdleDetector {
 
   programStatusActive(): boolean {
     return this.programStatusAuthority;
+  }
+
+  /** Monotonic busy-episode id (see `programStatusBusyEpisode`). */
+  programStatusBusyEpisodeId(): number {
+    return this.programStatusBusyEpisode;
   }
 
   /** Called at the literal write of a managed Claude PTY turn. A root done

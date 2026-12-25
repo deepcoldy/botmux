@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import type { ChildProcess } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { appendFileSync, copyFileSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
@@ -54,8 +55,7 @@ function observeSql(evidence: string, ack: any) {
     // mode=ro copy includes the WAL; immutable=1 would omit committed receipts.
     const db=openDatabaseSyncOrThrow(join(dest,'sessions.db'),{readOnly:true});
     try {
-      const row=db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as {value:string}|undefined;
-      databases[name]={files,quickCheck:db.prepare('PRAGMA quick_check').all(),ledger:row?JSON.parse(row.value):undefined};
+      databases[name]={files,quickCheck:db.prepare('PRAGMA quick_check').all(),ledger:readIndependentCapacityLedger(db)};
     } finally { db.close(); }
   }
   writeFileSync(join(evidence,'sql-observer.json'),JSON.stringify(databases,null,2));

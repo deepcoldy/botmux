@@ -12,12 +12,15 @@ export interface LarkToolInvocation {
   /** Index of the actual flag terminator, excluding '--' used as a value. */
   literalIndex: number;
   passthroughProfile?: string;
+  /** lark-cli's declared command risk (`read` / `write` / `high-risk-write`), when shown in help. */
+  risk?: string;
 }
 
 interface CommandHelp {
   flags: Map<string, { name: string; takesValue: boolean }>;
   commands: Set<string>;
   usage: string;
+  risk?: string;
 }
 
 /** Hidden flags omitted from Cobra `--help` that legitimate CLI workflows invoke. */
@@ -61,7 +64,8 @@ function parseHelp(text: string): CommandHelp {
   }
   const usage = /(?:^|\n)Usage:\s*\n\s+([^\n]+)/.exec(text)?.[1]?.trim();
   if (!usage || !flags.has('--help')) throw new Error('Cannot read lark-cli command metadata; command not executed');
-  return { flags, commands, usage };
+  const risk = /(?:^|\n)Risk:\s*(read|write|high-risk-write)\b/.exec(text)?.[1];
+  return { flags, commands, usage, ...(risk ? { risk } : {}) };
 }
 
 /** Resolve commands through help only. Business arguments never enter a help
@@ -146,6 +150,12 @@ export function parseLarkToolInvocation(
     output.push(arg);
   }
   const root = command[0], sub = command[1];
+  // Raw `api` help has one conservative static Risk: write because it accepts every
+  // method. The parsed HTTP method is authoritative for this invocation instead.
+  if (root === 'api' && positional.length > 0) {
+    const method = positional[0].toUpperCase();
+    metadata = { ...metadata, risk: method === 'GET' || method === 'HEAD' ? 'read' : 'write' };
+  }
   if (!sawAs && root === 'apps' && sub === 'git-credential-helper') {
     // Miaoda apps git credentials belong to the user identity (`--as user`),
     // while git invokes the helper without `--as` and Cobra does not accept it.
@@ -164,7 +174,7 @@ export function parseLarkToolInvocation(
     && !(root === 'auth' && ['status', 'scopes', 'check'].includes(sub))) {
     throw new Error('Managed lark-cli cannot change accounts. For this application authorization use botmux auth request --scope "<required scopes>" --json');
   }
-  return { args: output, command, usage: metadata.usage, flags, positional, mode, sawAs, offline, supportsAs, showHelp, literalIndex, passthroughProfile };
+  return { args: output, command, usage: metadata.usage, flags, positional, mode, sawAs, offline, supportsAs, showHelp, literalIndex, passthroughProfile, ...(metadata.risk ? { risk: metadata.risk } : {}) };
 }
 
 export function larkToolExecutionArgs(invocation: LarkToolInvocation): string[] {

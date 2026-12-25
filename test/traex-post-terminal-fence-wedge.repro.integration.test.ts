@@ -228,7 +228,7 @@ setInterval(() => {
       cliPathOverride: fakeTraex,
       cliSessionId: nativeSessionId,
       resume: true,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',

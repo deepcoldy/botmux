@@ -47,9 +47,9 @@ async function fixture() {
   const mints: string[] = [], runs: Array<{ account: string; at: number; signal: AbortSignal }> = [];
   const recorded: BytedcliAuditRecord[] = [];
   const session: any = {
-    session: { sessionId: 'adversarial', status: 'active', backendType: 'pty' }, larkAppId: 'cli_adversarial', chatId: 'oc_adversarial', workerGeneration: 1,
+    session: { sessionId: 'adversarial', status: 'active', backendType: 'tmux' }, larkAppId: 'cli_adversarial', chatId: 'oc_adversarial', workerGeneration: 1,
     worker: { pid: process.pid, killed: false },
-    localProcessAttestation: { backendType: 'pty', workerGeneration: 1, cliPid: process.pid, cliProcStart: start },
+    localProcessAttestation: { backendType: 'tmux', workerGeneration: 1, cliPid: process.pid, cliProcStart: start },
     managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'turn', identityTurnId: 'identity',
       trustedCaller: { senderType: 'user', requestUserOpenId: 'ou_adversarial' }, preexistingProcessIdentities: [`${process.pid}:${start}`] },
   };

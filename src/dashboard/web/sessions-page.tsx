@@ -30,6 +30,7 @@ import {
   type IdleCleanupHours,
 } from '../session-cleanup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
+import { formatDashboardActionError } from './dashboard-action-error.js';
 import { DocCommentFailures } from './doc-comment-failures.js';
 import { useStoreSelector, useT } from './react-hooks.js';
 import { copyText } from './clipboard.js';
@@ -51,7 +52,7 @@ import {
 } from './preferences.js';
 import { OPEN_CREATE_SESSION_EVENT, consumePendingCreateSession } from './create-session-entry.js';
 import { clearHashQueryParam, hashQueryParam } from './dashboard-routes.js';
-import { useClosedHistorySearch } from './closed-history-search.js';
+import { useClosedHistorySearch, useSessionContentSearch } from './closed-history-search.js';
 import {
   CLI_FILTER_OPTIONS,
   ICON,
@@ -99,7 +100,7 @@ import { selectHistoryPreloadCandidates, SESSION_HISTORY_IDLE_PRELOAD_LIMIT } fr
 import type { HistoryReaction, HistoryState } from './session-history/types.js';
 export { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
-import { LoadFailureNotice, type LoadFailure } from './load-failure.js';
+import { LoadFailureNotice, loadFailureText, readActionJson, workbenchScopeDenialText, type LoadFailure } from './load-failure.js';
 import {
   filterMentionBots,
   findMentionTrigger,
@@ -112,7 +113,7 @@ import {
   type TextEdit,
   type TextRange,
 } from './create-session-composer.js';
-import { store } from './store.js';
+import { contentMatchesForQuery, store } from './store.js';
 import {
   botAvatarHtml,
   botDisplayName,
@@ -544,6 +545,56 @@ function CopyButton(props: { value: string }): React.JSX.Element {
       {copied ? t('sessions.copied') : t('sessions.copy')}
     </button>
   );
+}
+
+export type SessionLocateResult =
+  | { ok: true }
+  | { ok: false; failure: 'network' }
+  | {
+    ok: false;
+    failure: 'http';
+    status: number;
+    body: unknown;
+    /** 401 + x-botmux-auth-scope: workbench 时的窄身份引导文案；普通 Dashboard 401 为 undefined。 */
+    workbenchDenial?: string;
+  };
+
+/**
+ * POST /locate 并分类结果。响应体下载断流（HTTP 头已到、body 中断）归为
+ * network，避免调用方用 `.json().catch(() => ({}))` 把它误报成 HTTP 200。
+ * workbench 窄身份 401 单独保留文案：全局 fetch 守卫对该 scope 返回 ignore，
+ * 不会弹登录浮层，调用方的 toast 是唯一反馈来源。
+ */
+export async function requestSessionLocate(
+  sessionId: string,
+  headers: Record<string, string>,
+): Promise<SessionLocateResult> {
+  const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/locate`, { method: 'POST', headers });
+  const workbenchDenial = workbenchScopeDenialText(r);
+  // 401 的分类只依赖状态码与响应头；即使响应体下载断流（json() reject），也不能
+  // 提前归为 network：workbench 窄身份会丢失管理登录指引，普通 Dashboard 401 还会
+  // 与全局登录浮层重复提示。
+  if (r.status === 401) {
+    const read = await readActionJson(r);
+    return {
+      ok: false,
+      failure: 'http',
+      status: 401,
+      body: read.kind === 'json' ? read.body : undefined,
+      workbenchDenial,
+    };
+  }
+  const read = await readActionJson(r);
+  if (read.kind === 'network') return { ok: false, failure: 'network' };
+  const body = read.body as any;
+  if (r.ok && body?.ok) return { ok: true };
+  return {
+    ok: false,
+    failure: 'http',
+    status: r.status,
+    body,
+    workbenchDenial,
+  };
 }
 
 function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
@@ -1202,7 +1253,7 @@ export function HistoryModal(props: {
             <span className="term-modal-title">
               <span dangerouslySetInnerHTML={rawHtml(botAvatarHtml({ name: botDisplayName(row), larkAppId: row.larkAppId, size: 'sm' }))} />
               <strong title={sessionTitleTooltip(row)}>{sessionDisplayTitle(row).slice(0, 60)}</strong>
-              <span className="history-scope-tag">{t('sessions.history.title')}</span>
+              <span className="history-scope-tag">{t(props.state.source === 'local' ? 'sessions.history.localTitle' : 'sessions.history.title')}</span>
             </span>
             <span className="term-modal-actions">
               <IconActionButton id="history-close" icon={ICON.close} label={t('sessions.dismiss')} onClick={handleClose} />
@@ -1219,7 +1270,19 @@ export function HistoryModal(props: {
                 ) : null}
               </div>
             ) : null}
-            {!props.state.loading && !props.state.error && props.state.messages.length === 0 ? (
+            {props.state.accessError ? (
+              <div className="history-error" role="status">
+                {props.state.accessError.kind === 'forbidden' ? t('sessions.history.forbidden') : (
+                  <>
+                    <strong>{t('sessions.history.signIn')}</strong>
+                    {props.state.accessError.loginUrl
+                      ? <p><a className="auth-login-link primary" href={props.state.accessError.loginUrl} target="_top" rel="noopener">{t('sessions.history.openSignIn')}</a></p>
+                      : <p>{t('sessions.history.localSignIn')}</p>}
+                  </>
+                )}
+              </div>
+            ) : null}
+            {!props.state.loading && !props.state.error && !props.state.accessError && props.state.messages.length === 0 ? (
               <div className="history-error">
                 {props.state.hasMore && props.onLoadMore ? (
                   <div className="fh-load-more-bar">
@@ -1233,7 +1296,7 @@ export function HistoryModal(props: {
                     </button>
                   </div>
                 ) : null}
-                <div>{t('sessions.history.empty')}</div>
+                <div>{t(props.state.hint === 'local_history_unavailable' ? 'sessions.history.localUnavailable' : 'sessions.history.empty')}</div>
               </div>
             ) : null}
             {!props.state.loading && props.state.messages.length > 0 ? (
@@ -1257,7 +1320,7 @@ export function HistoryModal(props: {
               />
             ) : null}
           </div>
-          {props.footer ? <div className="history-modal-footer">{props.footer}</div> : null}
+          {props.footer && !props.state.accessError ? <div className="history-modal-footer">{props.footer}</div> : null}
         </>
       ) : null}
     </ModalDialog>
@@ -1547,7 +1610,8 @@ export function SessionDetailsDrawer(props: {
   const terminal = row ? terminalHref(row) : null;
   const closed = !!row && row.status === 'closed';
   const footActions = row ? drawerFootActions(row) : 'none';
-  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed && !!terminal;
+  const canTakeover = !!row && sessionSupports(row, 'takeover') && !closed
+    && (!!terminal || (row.nativeSessionWeb === true && shouldOpenWritableTerminal()));
   const usage = row ? formatSessionRowUsage(row) : null;
   const runtime = sessionRuntimeLabel(row);
   const [envOpen, setEnvOpen] = useState(false);
@@ -2150,9 +2214,9 @@ export function CreateSessionDialog(props: {
         } else {
           props.onSuccess(body);
         }
-      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`), { kind: 'error' });
+      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${formatDashboardActionError(t, body, r.status)}`), { kind: 'error' });
     } catch (e) {
-      toast(feedback(`${t('sessions.create.failed')}: ${e}`), { kind: 'error' });
+      toast(feedback(`${t('sessions.create.failed')}: ${formatDashboardActionError(t, e)}`), { kind: 'error' });
     } finally {
       if (opening.current === submittedOpening) setSubmitting(false);
     }
@@ -2417,6 +2481,8 @@ export function SessionsPage(): React.JSX.Element {
   // 已关闭行的任务态固定为 closed；任务筛选非空时，它们不可能进入结果。
   const mayShowClosed = filters.status === '' && (effectiveScope === 'closed' || effectiveScope === SESSION_SCOPE_ANY);
   useClosedHistorySearch(bootstrapped && closedCursor !== null && mayShowClosed ? filters.q : '', undefined, null);
+  useSessionContentSearch(bootstrapped ? filters.q : '', 'sessions');
+  const contentMatches = useStoreSelector(snapshot => contentMatchesForQuery(snapshot.contentSearch, filters.q, 'sessions'));
   const [tableLimit, setTableLimit] = useState(TABLE_PAGE_SIZE);
   const viewStageInitialRef = useRef(true);
   const viewStageRef = useRef<HTMLDivElement | null>(null);
@@ -2430,6 +2496,8 @@ export function SessionsPage(): React.JSX.Element {
   // `#/sessions?session=<id>`（⌘K 全局搜索等跨页入口）直接打开该会话的详情抽屉；
   // 会话还没进 store 时抽屉先不出，快照到了 rowsById 命中后自然弹出。
   const [drawerSessionId, setDrawerSessionId] = useState<string | null>(() => hashQueryParam('session'));
+  const [historyLinkId, setHistoryLinkId] = useState<string | null>(() => hashQueryParam('history'));
+  const [assistantLinkId, setAssistantLinkId] = useState<string | null>(null);
   const [sessionLink, setSessionLink] = useState<SessionLinkState | null>(null);
   const [sessionLinkAttempt, setSessionLinkAttempt] = useState(0);
 
@@ -2443,13 +2511,18 @@ export function SessionsPage(): React.JSX.Element {
   const {
     historyState,
     openHistoryModal,
-    closeHistoryModal,
+    closeHistoryModal: resetHistoryModal,
     loadMoreSessionHistory,
     appendHistoryOptimisticMessage,
     updateHistoryReactions,
     refreshHistoryModal,
     preloadHistory,
   } = useSessionHistoryState();
+  const closeHistoryModal = useCallback(() => {
+    resetHistoryModal();
+    setAssistantLinkId(null);
+    clearHashQueryParam('history');
+  }, [resetHistoryModal]);
   const historyPreloadTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const scheduleHistoryPreload = useCallback((row: any): void => {
     if (historyPreloadTimerRef.current) clearTimeout(historyPreloadTimerRef.current);
@@ -2556,13 +2629,13 @@ export function SessionsPage(): React.JSX.Element {
 
   const rows = useMemo(() => (
     // 范围与任务状态取交集；默认看板含已关闭，默认表格只看未关闭。
-    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban' })
+    filterSessionRows(storeRows, filters, { keepClosed: viewMode === 'kanban', contentMatches })
       .sort((a, b) => compareRows(a, b, sortKey, sortDir))
-  ), [filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
+  ), [contentMatches, filters, revision, sortDir, sortKey, storeRows, viewMode, titleMode]);
   // 统计忽略会话范围，但保留任务状态及其它条件，数量就是点击胶囊后的匹配数。
   const runtimeCounts = useMemo(() => sessionRuntimeCounts(
-    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true }),
-  ), [filters, revision, storeRows, titleMode]);
+    filterSessionRows(storeRows, { ...filters, scope: SESSION_SCOPE_OPEN }, { keepClosed: true, contentMatches }),
+  ), [contentMatches, filters, revision, storeRows, titleMode]);
   const selectRuntimeScope = (scope: string): void => {
     setFilters(prev => ({
       ...prev,
@@ -2617,31 +2690,51 @@ export function SessionsPage(): React.JSX.Element {
 
   const rowsById = useMemo(() => new Map(storeRows.map(row => [row.sessionId, row])), [storeRows, revision]);
   const drawerRow = drawerSessionId ? rowsById.get(drawerSessionId) ?? null : null;
-  const drawerResolved = drawerRow !== null;
+  const linkedSessionId = historyLinkId ?? drawerSessionId;
+  const linkedRow = linkedSessionId ? rowsById.get(linkedSessionId) : undefined;
   useEffect(() => {
-    if (!drawerSessionId || drawerResolved) {
+    if (!linkedSessionId) {
       setSessionLink(null);
       return;
     }
-    setSessionLink({ id: drawerSessionId, state: 'loading' });
+    if (linkedRow) {
+      if (historyLinkId && !sessionSupports(linkedRow, 'history')) {
+        setSessionLink({ id: linkedSessionId, state: 'unavailable' });
+        return;
+      }
+      setSessionLink(null);
+      if (historyLinkId) {
+        openHistoryModal(linkedRow);
+        setAssistantLinkId(historyLinkId);
+        setHistoryLinkId(null);
+      }
+      return;
+    }
+    setSessionLink({ id: linkedSessionId, state: 'loading' });
     if (!bootstrapped) return;
 
     let active = true;
-    void store.ensureSession(drawerSessionId).then(() => {
-      if (active && !store.sessions.has(drawerSessionId)) {
-        setSessionLink({ id: drawerSessionId, state: 'unavailable' });
+    void store.ensureSession(linkedSessionId).then(() => {
+      if (active && !store.sessions.has(linkedSessionId)) {
+        setSessionLink({ id: linkedSessionId, state: 'unavailable' });
       }
     }, () => {
-      if (active && !store.sessions.has(drawerSessionId)) {
-        setSessionLink({ id: drawerSessionId, state: 'failed' });
+      if (active && !store.sessions.has(linkedSessionId)) {
+        setSessionLink({ id: linkedSessionId, state: 'failed' });
       }
     });
     return () => { active = false; };
-  }, [bootstrapped, drawerResolved, drawerSessionId, sessionLinkAttempt, sessionSnapshotVersion]);
+  }, [bootstrapped, historyLinkId, linkedRow, linkedSessionId, openHistoryModal, sessionLinkAttempt, sessionSnapshotVersion]);
   const closeDetails = useCallback(() => {
     setDrawerSessionId(null);
     clearHashQueryParam('session');
   }, []);
+  const dismissSessionLink = () => {
+    if (historyLinkId) {
+      setHistoryLinkId(null);
+      clearHashQueryParam('history');
+    } else closeDetails();
+  };
   // 下面这几个派生集合原来都是裸表达式，每次渲染（含每条 SSE session.update）都要
   // 在数千行上重跑一遍 filter/every/some。全部收进 useMemo：只有真正的输入变了才重算。
   // 全选只作用于表格当前已渲染的行：没展开的行用户看不到，不能被一键批量关掉。
@@ -2650,12 +2743,14 @@ export function SessionsPage(): React.JSX.Element {
     [rows, tableLimit],
   );
   const historyRow = historyState && rowsById.get(historyState.sessionId);
+  const isAssistantLink = historyState !== null && assistantLinkId === historyState.sessionId;
   // hostTerminal (legacy owner) is an authoritative fallback: if the
   // /api/workbench/capabilities probe transiently fails and leaves the parsed
   // capabilities all-false, the owner must not lose the private composer until
   // a reload. Platform co-managers still rely on canAppendPrivateHistory.
   const canAppendPrivateHistory = ui.hostTerminal === true || ui.workbenchCapabilities.canAppendPrivateHistory === true;
-  const assistantSession = canAppendPrivateHistory && historyRow && supportsPrivateGuidance(historyRow) ? historyRow.sessionId : undefined;
+  const assistantSession = canAppendPrivateHistory && !historyState?.accessError && historyRow && supportsPrivateGuidance(historyRow)
+    ? historyRow.sessionId : undefined;
   const assistantNotes = useAssistantNotes(ui.hostTerminal ? assistantSession : undefined, refreshHistoryModal);
   const privateHistory = usePrivateHistory(assistantSession);
   const historyNotes = [...(assistantNotes?.notes ?? []), ...privateHistory.notes];
@@ -2717,14 +2812,14 @@ export function SessionsPage(): React.JSX.Element {
         row.kanbanColumnAt = prev.columnAt;
         row.kanbanPosition = prev.position;
         refresh();
-        if (r.status !== 401) toast(`${t('sessions.kanban.moveFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.kanban.moveFail')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
       }
     } catch (e) {
       row.kanbanColumn = prev.column;
       row.kanbanColumnAt = prev.columnAt;
       row.kanbanPosition = prev.position;
       refresh();
-      toast(`${t('sessions.kanban.moveFail')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.kanban.moveFail')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
     }
   }, [refresh]);
 
@@ -2764,13 +2859,13 @@ export function SessionsPage(): React.JSX.Element {
         row.title = prevTitle;
         row.titleSource = prevSource;
         refresh();
-        if (r.status !== 401) toast(`${t('sessions.kanban.renameFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.kanban.renameFail')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
       }
     } catch (e) {
       row.title = prevTitle;
       row.titleSource = prevSource;
       refresh();
-      toast(`${t('sessions.kanban.renameFail')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.kanban.renameFail')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
     }
   }, [refresh]);
 
@@ -2780,20 +2875,31 @@ export function SessionsPage(): React.JSX.Element {
     // do NOT imperatively mutate the button here — the board's locate button renders
     // its icon via dangerouslySetInnerHTML and a textContent write permanently wipes it.
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/locate`, { method: 'POST', headers: controlCsrfHeaders() });
-      const body = await r.json();
-      if (body.ok) return true;
-      toast(`Locate failed: ${body.error ?? r.status}`, { kind: 'error' });
+      const result = await requestSessionLocate(row.sessionId, controlCsrfHeaders());
+      if (result.ok) return true;
+      if (result.failure === 'network') {
+        toast(`${t('sessions.locateFailed')}: ${loadFailureText({ kind: 'network' })}`, { kind: 'error' });
+        return false;
+      }
+      if (result.status === 401) {
+        // 普通 Dashboard 401 由全局 fetch 守卫弹登录浮层，这里不重复提示；
+        // Workbench 窄身份 401 被全局守卫 ignore，必须在此给出换管理登录的指引。
+        if (result.workbenchDenial) {
+          toast(`${t('sessions.locateFailed')}: ${result.workbenchDenial}`, { kind: 'error' });
+        }
+        return false;
+      }
+      toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, result.body, result.status)}`, { kind: 'error' });
       return false;
     } catch (e) {
-      toast(`Locate error: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     }
   }, []);
 
   const closeSession = useCallback(async (row: any, closeBtn?: HTMLButtonElement): Promise<boolean> => {
     if (!sessionSupports(row, 'close')) return false;
-    if (!await confirm({ title: '关闭会话', message: t('sessions.closeConfirm'), danger: true })) return false;
+    if (!await confirm({ title: t('sessions.close'), message: t('sessions.closeConfirm'), danger: true })) return false;
     if (closeBtn) closeBtn.disabled = true;
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
@@ -2802,7 +2908,7 @@ export function SessionsPage(): React.JSX.Element {
         if (body?.error === 'close_admission_busy' && typeof body.message === 'string') {
           toast(body.message, { kind: 'warning' });
         } else if (r.status !== 401) {
-          toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+          toast(`${t('sessions.closeFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
         }
         return false;
       }
@@ -2817,11 +2923,10 @@ export function SessionsPage(): React.JSX.Element {
       // moment the operator can be told.
       const residual = parseCloseResidual(body);
       if (residual) {
+        const detail = describeCloseResidual(residual);
         toast(closeResidualIsLocal(residual)
-          ? `⚠️ Closed locally, but a credentialed host subtree could NOT be proven terminated: `
-            + `${describeCloseResidual(residual)}. The remote session WAS cancelled — inspect the local host process.`
-          : `⚠️ Closed locally, but the remote session was NOT cancelled: `
-            + `${describeCloseResidual(residual)} — manual cleanup required.`, { kind: 'warning' });
+          ? t('sessions.closeResidualLocal', { detail })
+          : t('sessions.closeResidualRemote', { detail }), { kind: 'warning' });
       }
       setSelected(prev => {
         const next = new Set(prev);
@@ -2831,7 +2936,7 @@ export function SessionsPage(): React.JSX.Element {
       refresh();
       return true;
     } catch (e) {
-      toast(`Close error: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.closeFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (closeBtn) closeBtn.disabled = false;
@@ -2855,7 +2960,7 @@ export function SessionsPage(): React.JSX.Element {
       if (!r.ok || body?.ok === false) {
         row.locked = prev;
         refresh();
-        if (r.status !== 401) toast(`${t('sessions.lockFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.lockFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
         return false;
       }
       row.locked = !!body.locked;
@@ -2864,7 +2969,7 @@ export function SessionsPage(): React.JSX.Element {
     } catch (e) {
       row.locked = prev;
       refresh();
-      toast(`${t('sessions.lockFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.lockFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (btn) btn.disabled = false;
@@ -2874,7 +2979,7 @@ export function SessionsPage(): React.JSX.Element {
   const restartSession = useCallback(async (row: any, restartBtn?: HTMLButtonElement): Promise<boolean> => {
     if (!sessionSupports(row, 'restart')) return false;
     if (restartCooldownIds.current.has(row.sessionId)) return false;
-    if (!await confirm({ title: '重启会话', message: restartConfirmMessage(row), danger: true })) return false;
+    if (!await confirm({ title: t('sessions.restartConfirmTitle'), message: restartConfirmMessage(row), danger: true })) return false;
     if (restartBtn) restartBtn.disabled = true;
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/restart`, { method: 'POST', ...providerMutationOptions(row) });
@@ -2887,7 +2992,7 @@ export function SessionsPage(): React.JSX.Element {
       window.setTimeout(() => restartCooldownIds.current.delete(row.sessionId), 5000);
       return true;
     } catch (e) {
-      toast(`${t('sessions.restartFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.restartFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (restartBtn) restartBtn.disabled = false;
@@ -2906,7 +3011,7 @@ export function SessionsPage(): React.JSX.Element {
       }
       return true;
     } catch (e) {
-      toast(`${t('sessions.resumeFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.resumeFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (button) button.disabled = false;
@@ -2920,12 +3025,12 @@ export function SessionsPage(): React.JSX.Element {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/start`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body.ok === false) {
-        if (r.status !== 401) toast(`${t('sessions.create.startFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.create.startFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
         return false;
       }
       return true;
     } catch (e) {
-      toast(`${t('sessions.create.startFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.create.startFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (button) button.disabled = false;
@@ -2998,7 +3103,7 @@ export function SessionsPage(): React.JSX.Element {
     const targets = selectedRows.filter(row => sessionSupports(row, 'close'));
     const ids = targets.map(row => row.sessionId);
     if (ids.length === 0) return;
-    if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
+    if (!await confirm({ title: t('sessions.close'), message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
     const confirmed = new Set<string>();
@@ -3069,8 +3174,11 @@ export function SessionsPage(): React.JSX.Element {
       // entirely silent and the operator believes everything is gone. Kind-neutral
       // (a batch can mix a surviving remote session and a local host subtree); each
       // label already states which.
-      toast(`⚠️ ${residualIds.length}/${ids.length} closed locally but left a residual `
-        + `requiring manual cleanup: ${residualIds.join(', ')}`, { kind: 'warning' });
+      toast(t('sessions.closeBulkResidual', {
+        count: residualIds.length,
+        total: ids.length,
+        detail: residualIds.join(', '),
+      }), { kind: 'warning' });
     }
   }, [refresh, selectedRows]);
 
@@ -3141,7 +3249,7 @@ export function SessionsPage(): React.JSX.Element {
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok) {
-        if (r.status !== 401) toast(`${t('sessions.idleCleanupFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.idleCleanupFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
         setIdleCleanupStatus('');
         return;
       }
@@ -3168,12 +3276,14 @@ export function SessionsPage(): React.JSX.Element {
         // while some rows left a residual (a remote session still running, or a
         // local host subtree not proven terminated) needing manual cleanup.
         // Kind-neutral: a batch can mix both, and each label already says which.
-        toast(`⚠️ ${idleResiduals.length} session(s) closed locally but left a residual `
-          + `requiring manual cleanup: ${idleResiduals.join(', ')}`, { kind: 'warning' });
+        toast(t('sessions.idleCleanupResidual', {
+          count: idleResiduals.length,
+          detail: idleResiduals.join(', '),
+        }), { kind: 'warning' });
       }
       refresh();
     } catch (e) {
-      toast(`${t('sessions.idleCleanupFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.idleCleanupFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       setIdleCleanupStatus('');
     } finally {
       setIdleCleanupBusy(false);
@@ -3345,7 +3455,7 @@ export function SessionsPage(): React.JSX.Element {
 
       <DocCommentFailures />
 
-      {sessionLink && sessionLink.id === drawerSessionId && !drawerResolved ? (
+      {sessionLink && sessionLink.id === linkedSessionId ? (
         <div className="sessions-link-feedback">
           <span role="status">{t(`sessions.link.${sessionLink.state}`)}</span>{' '}
           {sessionLink.state !== 'loading' ? (
@@ -3353,7 +3463,7 @@ export function SessionsPage(): React.JSX.Element {
               {t('sessions.link.retry')}
             </button>
           ) : null}
-          <button type="button" onClick={closeDetails}>{t('sessions.link.dismiss')}</button>
+          <button type="button" onClick={dismissSessionLink}>{t('sessions.link.dismiss')}</button>
         </div>
       ) : null}
 
@@ -3560,6 +3670,7 @@ export function SessionsPage(): React.JSX.Element {
             sessionId={historyState.sessionId}
             open={!!historyState}
             assistantEnabled={Boolean(assistantSession && historyRow?.status !== 'closed')}
+            preferAssistant={isAssistantLink && Boolean(assistantSession && historyRow?.status !== 'closed')}
             assistantOwnerActions={ui.hostTerminal}
             assistantHistory={privateHistory}
             onNavigatePlugin={closeHistoryModal}

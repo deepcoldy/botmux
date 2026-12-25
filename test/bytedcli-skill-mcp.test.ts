@@ -7,6 +7,43 @@ import { BytedcliExecutor } from '../src/core/bytedcli-executor.js';
 import { parseBytedcliOperation } from '../src/core/bytedcli-operation-policy.js';
 import { copyTrustedNodeExecutable } from './helpers/ts-runner.js';
 const roots:string[]=[];afterEach(()=>roots.splice(0).forEach(root=>rmSync(root,{recursive:true,force:true})));
+it.each(['stderr', 'protocol', 'retrieval', 'retrieval-no-log'])('records MCP failure metadata from %s through the actual executor', async mode => {
+ const root=mkdtempSync(join(tmpdir(),'skill-mcp-diagnostics-'));roots.push(root);
+ const pkg=join(root,'proxy');mkdirSync(join(pkg,'dist'),{recursive:true});
+ writeFileSync(join(pkg,'package.json'),JSON.stringify({name:'@byted/mcp-proxy',version:'1.3.21',type:'module',bin:{'mcp-proxy':'dist/index.js'}}));
+ writeFileSync(join(pkg,'dist/index.js'), mode==='stderr'
+  ? `process.stderr.write('Authorization: Bearer private-secret\\nHTTP Error Response: 403 Forbidden logId=20261224INIT\\n');process.exitCode=1;`
+  : mode==='protocol' ? `import{createInterface}from'node:readline';createInterface({input:process.stdin}).on('line',()=>console.log(JSON.stringify({jsonrpc:'2.0',id:1,error:{code:-32000,message:'private-secret',data:{log_id:'20261224INIT'}}})));`
+  : `import{createInterface}from'node:readline';createInterface({input:process.stdin}).on('line',line=>{const q=JSON.parse(line);if(q.id===1){process.stderr.write('logId=INITIALIZATION_REQUEST\\n');setTimeout(()=>console.log(JSON.stringify({jsonrpc:'2.0',id:1,result:{protocolVersion:'2024-11-05'}})),20);}if(q.id===2)console.log(JSON.stringify({jsonrpc:'2.0',id:2,result:{isError:true,content:[{type:'text',text:${JSON.stringify(mode==='retrieval'?'logId=20261224INIT private-secret':'private-secret')}}]}}));});`);
+ const runtime=discoverSkillMcpRuntime(pkg,copyTrustedNodeExecutable(root));
+ const lease:any={jwt:'private-secret',kind:'machine',region:'cn',source:'machine',expiresAt:Date.now()+120000,accountFingerprint:'sha256:machine',stillCurrent:async()=>undefined};
+ const records:any[]=[];
+ const executor=new BytedcliExecutor({privateRoot:join(root,'private'),trustedCli:async()=>{throw new Error('native not used');},leases:{actor:async()=>lease,machine:async()=>lease},audit:{append:async row=>{records.push(row);}},hostApi:createSkillMcpRunner(runtime,{})});
+ try {
+  const operation=parseBytedcliOperation(['--json','skill-api','oncall.knowledge.search','--request','{"query":"q","directory":69}']);
+  const response=await executor.execute({requestId:'diagnostics',operation,authority:{daemonBootId:'b',botAppId:'a',sessionId:'s',turnId:'t',workerGeneration:1,dispatchAttempt:1,policyFingerprint:'p',executionIdentity:'machine',recheck:async()=>undefined}} as any);
+  const retrieval=mode.startsWith('retrieval');
+  expect(response).toMatchObject({outcome:'rejected',errorCode:'upstream_failed',upstream:{stage:retrieval?'retrieval':'proxy_initialize',...(mode==='retrieval-no-log'?{}:{logId:'20261224INIT'}),...(mode==='stderr'?{httpStatus:403,proxyExitCode:1}:mode==='protocol'?{businessCode:'-32000'}:{})}});
+  if(mode==='retrieval-no-log')expect(response.upstream?.logId).toBeUndefined();
+  expect(records.at(-1)).toMatchObject({dispatched:retrieval,upstream:response.upstream});
+  expect(JSON.stringify(response)+JSON.stringify(records)).not.toContain('private-secret');
+ } finally {await executor.close();}
+});
+it('bounds and streams a match-dense JSON-RPC error message through the executor', async () => {
+ const root=mkdtempSync(join(tmpdir(),'skill-mcp-dense-'));roots.push(root);
+ const pkg=join(root,'proxy');mkdirSync(join(pkg,'dist'),{recursive:true});
+ writeFileSync(join(pkg,'package.json'),JSON.stringify({name:'@byted/mcp-proxy',version:'1.3.21',type:'module',bin:{'mcp-proxy':'dist/index.js'}}));
+ // ~2.6 MiB / 200k matches plus a distinct final id at the tail.
+ writeFileSync(join(pkg,'dist/index.js'), `import{createInterface}from'node:readline';createInterface({input:process.stdin}).on('line',()=>console.log(JSON.stringify({jsonrpc:'2.0',id:1,error:{code:-32000,message:'logId=DENSE '.repeat(200000)+' logId=DENSEFINAL'}})));`);
+ const runtime=discoverSkillMcpRuntime(pkg,copyTrustedNodeExecutable(root));
+ const lease:any={jwt:'dense-secret',kind:'machine',region:'cn',source:'machine',expiresAt:Date.now()+120000,accountFingerprint:'sha256:machine',stillCurrent:async()=>undefined};
+ const executor=new BytedcliExecutor({privateRoot:join(root,'private'),trustedCli:async()=>{throw new Error('native not used');},leases:{actor:async()=>lease,machine:async()=>lease},audit:{append:async()=>{}},hostApi:createSkillMcpRunner(runtime,{})});
+ try {
+  const operation=parseBytedcliOperation(['--json','skill-api','oncall.knowledge.search','--request','{"query":"q","directory":69}']);
+  const response=await executor.execute({requestId:'dense',operation,authority:{daemonBootId:'b',botAppId:'a',sessionId:'s',turnId:'t',workerGeneration:1,dispatchAttempt:1,policyFingerprint:'p',executionIdentity:'machine',recheck:async()=>undefined}} as any);
+  expect(response).toMatchObject({outcome:'rejected',errorCode:'upstream_failed',upstream:{stage:'proxy_initialize',logId:'DENSEFINAL'}});
+ } finally {await executor.close();}
+});
 it('fixed MCP fake runs under native isolation through actual executor with selected lease only',async()=>{
  const root=mkdtempSync(join(tmpdir(),'skill-mcp-'));roots.push(root);
  const pkg=join(root,'proxy'),entry=join(pkg,'dist/index.js');mkdirSync(join(pkg,'dist'),{recursive:true});

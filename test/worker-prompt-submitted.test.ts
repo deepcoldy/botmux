@@ -120,7 +120,7 @@ function startWorker(): Harness {
     workingDir: root,
     cliId: 'dsh-tui',
     cliPathOverride: fakeCli,
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     turnId: 'turn-init',
     larkAppId: 'app_prompt_sub',

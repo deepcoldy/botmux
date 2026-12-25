@@ -1,6 +1,7 @@
 // 匿名 Dashboard 外壳中的生产页面：所有数据均由浏览器测试拦截，不连接真实 daemon。
 import React from 'react';
 import { createRoot } from 'react-dom/client';
+import '../helpers/dashboard-i18n-register.js';
 import { AgentsPage } from '../../src/dashboard/web/agents-page.js';
 import { BotDefaultsPage } from '../../src/dashboard/web/bot-defaults-page.js';
 import { ConfirmModalRoot } from '../../src/dashboard/web/confirm-modal.js';
@@ -10,7 +11,6 @@ import { ui } from '../../src/dashboard/web/ui.js';
 ui.setLocale('zh');
 publishProviderRoster('lark', 2);
 publishProviderRoster('wecom', 0);
-publishProviderRoster('dingtalk', 0);
 
 function NavIcon() {
   return <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" strokeWidth="1.4" aria-hidden="true">

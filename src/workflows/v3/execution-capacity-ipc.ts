@@ -6,7 +6,7 @@ import { readFileSync, realpathSync } from 'node:fs';
 import { join, resolve, relative, isAbsolute } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { loopbackFetchImpl } from '../../core/loopback-fetch.js';
-import { freezeOwnedExecutionCreatorBirth, consumeOwnedRunBirthAuthorization, executionCapacityOwnedBotId, readExecutionCapacityState } from '../../services/session-store.js';
+import { freezeOwnedExecutionCreatorBirth, consumeOwnedRunBirthAuthorization, executionCapacityOwnedBotId, readExecutionCapacityRecord } from '../../services/session-store.js';
 import { createBotmuxExecutionCapacityPort, executionCapacityLeaseIdentity, v3ExecutionCapacityEnabled } from './botmux-execution-capacity.js';
 import { createBotmuxAttemptLeaseProvider } from './botmux-attempt-lease.js';
 import { loadAuthorizedV3Run } from './run-envelope.js';
@@ -67,7 +67,7 @@ export function createExecutionCapacityIpcHandler(authority: CapacityIpcAuthorit
   function exactGrant(raw: unknown, sourceBot: unknown, allowSettled = false, allowRollback = false) {
     const grant = raw as ExecutionCapacityGrant;
     if (!grant || grant.receiverBot !== authority.receiverBot || typeof grant.subjectId !== 'string') throw new Error('capacity grant receiver mismatch');
-    const row = readExecutionCapacityState(authority.receiverBot)?.records[grant.subjectId];
+    const row = readExecutionCapacityRecord(authority.receiverBot, grant.subjectId);
     if (!row?.subject?.runId) throw new Error('capacity grant missing');
     authorizedRun(row.subject.runId, sourceBot);
     if (allowRollback && (readExecutionCapacityRollback(grant)?.status === 'released'
@@ -160,7 +160,7 @@ export function createExecutionCapacityIpcHandler(authority: CapacityIpcAuthorit
           return reply(200, { ok: true, settled, rollbacks, requestId: id, subjectId: prepared.subject.subjectId });
         }
         if (operation === 'recover') {
-          const row = readExecutionCapacityState(authority.receiverBot)?.records[prepared.subject.subjectId];
+          const row = readExecutionCapacityRecord(authority.receiverBot, prepared.subject.subjectId);
           if (!row) throw new Error('capacity recovery subject missing');
           if (!row.token && row.terminalProof) {
             const finished = finishReleasedSettlement(row);

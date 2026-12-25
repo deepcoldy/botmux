@@ -64,6 +64,15 @@ function commit(id = 'a1b2c3d4') {
   });
 }
 
+it('distinguishes a failed authority from a valid empty inventory for read-only callers', () => {
+  expect(scheduler.getRuntimeTasksStrict()).toEqual([]);
+  commit();
+  expect(scheduler.getRuntimeTasksStrict()).toContainEqual(expect.objectContaining({ id: 'a1b2c3d4', enabled: true }));
+  scheduler.setScheduleAuthorityUnavailable(new Error('unavailable'));
+  expect(scheduler.getRuntimeTasks()).toEqual([]);
+  expect(() => scheduler.getRuntimeTasksStrict()).toThrow(/schedule_authority_store_unavailable/);
+});
+
 describe('creation observer', () => {
   afterEach(() => scheduler.setScheduleCreatedObserver(undefined));
 
@@ -511,6 +520,7 @@ describe('scheduler host authority integration', () => {
       expect(store.getRecord(APP, 'wf3_poll')?.state).toBe('active');
       expect(scheduler.getNextRun('wf3_poll')).not.toBeNull();
 
+      // Fixture already has the initialized marker, so this only covers the post-marker projection overwrite; legacy first-boot migration is out of scope.
       store.initializeApp(APP, scheduleStore.listTasks(APP));
       scheduleStore.replaceAuthoritativeProjection(store.listTasks(APP), APP);
       expect(scheduleStore.getTask('wf3_poll', APP)?.name).toBe('wf poll');
@@ -521,6 +531,17 @@ describe('scheduler host authority integration', () => {
         .resolves.toMatchObject({ found: true, externalRefs: { taskId: 'wf3_poll' } });
       await expect(botmuxScheduleReconciler.readOnlyLookup!('wf3_poll', { ...input, prompt: 'other' }))
         .rejects.toThrow(/IdempotencyConflict/);
+    });
+
+    it('fails closed when authority is unavailable', async () => {
+      const input = frozen();
+      scheduler.setScheduleAuthorityUnavailable(new Error('corrupt authority row'));
+      await expect(botmuxScheduleExecutor.invoke(input, 'wf3_unavail'))
+        .rejects.toThrow('schedule_authority_store_unavailable');
+      expect(scheduleStore.getTask('wf3_unavail', APP)).toBeUndefined();
+      const lookupErr = await botmuxScheduleReconciler.readOnlyLookup!('wf3_unavail', input).catch((e) => e);
+      expect(lookupErr).toBeInstanceOf(Error);
+      expect(botmuxScheduleExecutor.classifyError!(lookupErr)).toMatchObject({ errorClass: 'retryable' });
     });
 
     it('recovers the receipt from authority when the projection write failed', async () => {

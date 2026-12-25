@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { evaluateVcMeetingConsumerIsolation } from '../src/services/vc-meeting-consumer-isolation.js';
 
 describe('VC meeting consumer managed side-effect isolation (plan B: operator owns sandbox)', () => {
-  it.each(['pty', 'tmux', 'hc'] as const)(
+  it.each(['tmux', 'hc'] as const)(
     'reports a real boundary for a Linux sandbox on the %s backend',
     (backendType) => {
       expect(evaluateVcMeetingConsumerIsolation({
@@ -29,7 +29,7 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: undefined,
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toEqual({ ok: true, isolated: false });
   });
 
@@ -37,27 +37,37 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
     'FAILS CLOSED when sandbox is requested but the %s backend cannot deliver it',
     (backendType) => {
       // An explicit isolation request must never be silently downgraded.
-      expect(evaluateVcMeetingConsumerIsolation({
+      const res = evaluateVcMeetingConsumerIsolation({
         sandbox: true,
         platform: 'linux',
         backendType,
-      })).toMatchObject({ ok: false, reason: 'backend_unsupported' });
+      });
+      expect(res).toMatchObject({ ok: false, reason: 'backend_unsupported' });
+      if (!res.ok) {
+        expect(res.error).toContain('tmux/hc');
+        expect(res.error).not.toContain('pty');
+      }
     },
   );
 
   it('FAILS CLOSED when sandbox is requested on macOS (Seatbelt exposes the credential, no host relay)', () => {
-    expect(evaluateVcMeetingConsumerIsolation({
+    const res = evaluateVcMeetingConsumerIsolation({
       sandbox: true,
       platform: 'darwin',
-      backendType: 'pty',
-    })).toMatchObject({ ok: false, reason: 'platform_unsupported' });
+      backendType: 'tmux',
+    });
+    expect(res).toMatchObject({ ok: false, reason: 'platform_unsupported' });
+    if (!res.ok) {
+      expect(res.error).toContain('tmux/hc');
+      expect(res.error).not.toContain('pty');
+    }
   });
 
   it('allows an unsandboxed receiver on macOS (no isolation requested → no downgrade to refuse)', () => {
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: false,
       platform: 'darwin',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toEqual({ ok: true, isolated: false });
   });
 
@@ -67,12 +77,12 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: 'scratch',
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toEqual({ ok: true, isolated: false });
     expect(evaluateVcMeetingConsumerIsolation({
       sandbox: 'oncall',
       platform: 'linux',
-      backendType: 'pty',
+      backendType: 'tmux',
     })).toEqual(expect.objectContaining({ ok: true, isolated: true }));
   });
 });

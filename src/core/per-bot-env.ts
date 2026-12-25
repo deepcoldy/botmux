@@ -30,6 +30,9 @@
 /** Valid POSIX-ish env var name: letter/underscore start, then word chars. */
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
 
+/** Removed TMates integration's private JWT-file locator; never forward it to another CLI. */
+export const LEGACY_TMATES_PROFILE_ENV_KEY = 'TMATES_BOT_PROFILE';
+
 /**
  * Names botmux owns to route the session, locate the daemon, and carry bot
  * creds — a per-bot `env` must never set these, or user config could hijack
@@ -42,6 +45,7 @@ const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
  */
 const RESERVED_ENV_PREFIXES = ['BOTMUX', 'LARK_APP_'] as const;
 const RESERVED_ENV_KEYS = new Set<string>([
+  LEGACY_TMATES_PROFILE_ENV_KEY,
   '__OWNER_OPEN_ID',
   'SESSION_DATA_DIR',
   // Scratch is owned by the logical session. A bot-wide override would merge

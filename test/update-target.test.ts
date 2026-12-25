@@ -186,6 +186,38 @@ describe('decideUpgradeArgs', () => {
     expect(decideUpgradeArgs(['help'], true)).toEqual({ kind: 'help' });
     expect(decideUpgradeArgs(['help', 'canary'], false)).toMatchObject({ kind: 'reject', exitCode: 2 });
   });
+
+  it('accepts --restart with or without a target in any order', () => {
+    expect(decideUpgradeArgs(['--restart'], false)).toEqual({
+      kind: 'proceed',
+      target: parseUpdateTarget(),
+      restart: true,
+    });
+    expect(decideUpgradeArgs(['--restart'], true)).toEqual({
+      kind: 'proceed',
+      target: parseUpdateTarget(),
+      restart: true,
+    });
+    expect(decideUpgradeArgs(['canary', '--restart'], false)).toEqual({
+      kind: 'proceed',
+      target: parseUpdateTarget('canary'),
+      restart: true,
+    });
+    expect(decideUpgradeArgs(['--restart', '3.28.0'], false)).toEqual({
+      kind: 'proceed',
+      target: parseUpdateTarget('3.28.0'),
+      restart: true,
+    });
+    expect(decideUpgradeArgs(['canary', '--restart'], true)).toMatchObject({
+      kind: 'reject',
+      exitCode: 1,
+    });
+    expect(decideUpgradeArgs(['--restart', 'canary', 'beta'], false)).toEqual({
+      kind: 'reject',
+      exitCode: 2,
+      message: multipleUpgradeTargetsMessage(['canary', 'beta']),
+    });
+  });
 });
 
 describe('registryDistTagUrl', () => {

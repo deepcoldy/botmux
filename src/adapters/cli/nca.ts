@@ -3,6 +3,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { shellQuote } from '../../core/cli-launch-mode.js';
 import { snapshotChildPids } from '../../core/session-discovery.js';
+import { hasRebuiltHeader } from '../../services/nca-session-v2.js';
 import { drainNcaTranscript } from '../../services/nca-transcript.js';
 import { listProcessOpenFiles } from '../../utils/process-open-files.js';
 import { delay } from '../../utils/timing.js';
@@ -119,6 +120,13 @@ function ncaInstallLayout(bin: string): NcaInstallLayout {
   return { readonlyRoots, executables };
 }
 
+function transcriptAt(dir: string, id: string): string | undefined {
+  const legacy = join(dir, 'session.jsonl');
+  const native = join(dir, 'session.v2.jsonl');
+  if (!existsSync(native)) return legacy; // A newly opened writer may not have appended yet.
+  return !existsSync(legacy) || hasRebuiltHeader(native, id) ? native : undefined;
+}
+
 function isThreadId(id: string | undefined): id is string {
   return id !== undefined && THREAD_ID.test(id);
 }
@@ -140,7 +148,8 @@ function findOwnedNcaTranscripts(pid: number): Array<{ id: string; path: string 
       for (const file of listProcessOpenFiles(processId, { skipDeleted: true }) ?? []) {
         const id = WRITER_LOCK.exec(file)?.[1];
         if (isThreadId(id)) {
-          const path = join(dirname(file), 'session.jsonl');
+          const path = transcriptAt(dirname(file), id);
+          if (!path) return []; // Ambiguous writer; do not substitute another thread.
           owned.set(path, { id, path });
         }
       }
@@ -177,11 +186,39 @@ async function writeNcaInput(pty: PtyHandle, content: string): ReturnType<CliAda
   if (!pid) return;
   // NCA keeps the previous writer open after /new. Only a newly admitted
   // copy of this input identifies the writer that actually received it.
-  const recheck = (): false | { submitted: true; cliSessionId: string } => {
-    const matches = findOwnedNcaTranscripts(pid).filter(({ path }) =>
-      drainNcaTranscript(path, offsets.get(path) ?? 0).events.some(event =>
-        event.kind === 'user' && event.timestampMs >= submittedAt && event.text.trim() === submittedText));
-    return matches.length === 1 ? { submitted: true, cliSessionId: matches[0].id } : false;
+  const recheck = (): false | { submitted: true; cliSessionId: string; transcriptFloorOffset?: number;
+    transcriptFloorPath?: string; transcriptFloorFileIdentity?: string } => {
+    const matches = findOwnedNcaTranscripts(pid).flatMap(({ id, path }) => {
+      const before = statSync(path, { throwIfNoEntry: false });
+      const drained = drainNcaTranscript(path, offsets.get(path) ?? 0);
+      // A rebuild may re-stamp copied rows to rebuild time. File order, not the
+      // first timestamp-eligible row, identifies this submit's latest admission.
+      const admission = drained.events.filter(event =>
+        event.kind === 'user' && event.timestampMs >= submittedAt && event.text.trim() === submittedText).at(-1);
+      if (!admission) return [];
+      // A v2 admission carries its committed group's first byte. Unlike a
+      // pre-write stat, this remains valid when the rebuilt file appeared (or
+      // became committed) only after Enter. v1 keeps the pre-write byte floor.
+      const transcriptFloorOffset = admission.transcriptFloorOffset
+        ?? (basename(path) === 'session.v2.jsonl' ? undefined : offsets.get(path) ?? 0);
+      const after = statSync(path, { throwIfNoEntry: false });
+      const transcriptFloorFileIdentity = before && after
+        && before.dev === after.dev && before.ino === after.ino
+        ? `${after.dev}:${after.ino}` : undefined;
+      return [{ id,
+        ...(transcriptFloorOffset !== undefined ? { transcriptFloorOffset } : {}),
+        ...(transcriptFloorFileIdentity !== undefined
+          ? { transcriptFloorPath: path, transcriptFloorFileIdentity } : {}) }];
+    });
+    if (matches.length !== 1) return false;
+    const { id, transcriptFloorOffset, transcriptFloorPath, transcriptFloorFileIdentity } = matches[0];
+    return {
+      submitted: true,
+      cliSessionId: id,
+      ...(transcriptFloorOffset !== undefined ? { transcriptFloorOffset } : {}),
+      ...(transcriptFloorPath !== undefined && transcriptFloorFileIdentity !== undefined
+        ? { transcriptFloorPath, transcriptFloorFileIdentity } : {}),
+    };
   };
   for (let attempt = 0; attempt < 5; attempt++) {
     const result = recheck();
@@ -196,14 +233,22 @@ export const ncaBridgeSpec: StructuredBridgeSpec = {
     path, offset, context.state as Parameters<typeof drainNcaTranscript>[2],
   ),
   stateCommit: 'drain',
+  requiresPositiveFreshAttachFloor(path) {
+    if (basename(path) !== 'session.v2.jsonl') return false;
+    const dir = dirname(path);
+    // Coexistence is sufficient to require proof even if the header is
+    // transiently unreadable again between locate and attach. Native-only logs
+    // are covered when their committed rebuilt header identifies old history.
+    return existsSync(join(dir, 'session.jsonl')) || hasRebuiltHeader(path, basename(dir));
+  },
   locate: {
     bySessionId(id) {
       if (!isThreadId(id)) return undefined;
       // The npm TUI keeps the owned app server under ~/.nca/harness.
       const home = ncaHarnessHome();
       if (!isAbsolute(home)) return undefined;
-      const path = join(home, 'v3', 'sessions', id, 'session.jsonl');
-      return existsSync(path) ? path : undefined;
+      const path = transcriptAt(join(home, 'v3', 'sessions', id), id);
+      return path && existsSync(path) ? path : undefined;
     },
     byPid(pid) {
       const owned = findOwnedNcaTranscripts(pid);

@@ -9,6 +9,7 @@ import { resolveLarkTestCli } from './helpers/lark-test-cli.js';
 import { larkToolBindingPath, larkToolChildEnv, prepareLarkToolEnv, type LarkToolBinding } from '../src/core/lark-tool-binding.js';
 import { readRequestBodyJson } from './helpers/read-request-body.js';
 import { parseLarkToolInvocation, larkToolExecutionArgs } from '../src/core/lark-tool-command.js';
+import { isReadOnlyOwnerReadRequest } from '../src/core/owner-read-delegation.js';
 import { spawnTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { machineLarkFixture } from './helpers/lark-machine-fixture.js';
 import { resolveMachineLarkUserCredential } from '../src/services/lark-machine-user-credential.js';
@@ -24,11 +25,18 @@ if (process.env.BOTMUX_TEST_REQUIRE_LARK_CLI === '1' && !canIsolateNetwork) {
 }
 describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials)', () => {
   type IdentityRequest = { mode: string; policyOnly?: boolean; machineCredential?: boolean;
+    ownerReadOnly?: boolean;
+    ownerReadRequest?: { method: string; path: string; headers: Record<string, string>; body: string };
+    ownerDocumentEditOnly?: boolean;
+    ownerDocumentEditDocumentId?: string;
+    ownerDocumentEditRequest?: { method: string; path: string; headers: Record<string, string>; body: string };
     botRequest?: { method: string; path: string; headers: Record<string, string>; body: string } };
   let root: string, binding: LarkToolBinding, server: ReturnType<typeof createServer>, port: number, requests: IdentityRequest[];
   let credentialTypeOverride: string | undefined;
   let machineMode: boolean;
   let hostedMode: boolean;
+  let ownerReadMode: boolean;
+  let ownerDocumentEditMode: boolean;
   beforeEach(async () => {
     verifyCli();
     // Canonicalize the temp root: a symlinked TMPDIR (e.g. the managed session
@@ -38,6 +46,8 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
     credentialTypeOverride = undefined;
     machineMode = false;
     hostedMode = false;
+    ownerReadMode = false;
+    ownerDocumentEditMode = false;
     // Build the normal isolated binding without resolving the host's business wrapper.
     binding = prepareLarkToolEnv({ env: { PATH: process.env.PATH }, effectivePath: '', dataDir: root, sessionId: 'contract', appId: 'cli_contract' });
     binding.realBinary = realCli!;
@@ -51,6 +61,40 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
         return;
       }
       const { mode } = parsed;
+      if (ownerReadMode && mode === 'user' && parsed.ownerReadOnly === true) {
+        res.end(JSON.stringify({ ok: true, mode, ownerReadDelegated: true, appId: 'cli_managed',
+          brand: 'feishu', actingAs: 'owner' }));
+        return;
+      }
+      if (ownerReadMode && mode === 'user' && parsed.ownerReadRequest) {
+        const path = parsed.ownerReadRequest.path;
+        const body = path.startsWith('/open-apis/im/v1/messages')
+          ? { code: 0, data: { items: [{ message_id: 'om_owner_read' }] } }
+          : { code: 0, data: {} };
+        res.end(JSON.stringify({ ok: true, mode, ownerReadDelegated: true, ownerReadResponse: {
+          status: 200, headers: { 'content-type': 'application/json' },
+          body: Buffer.from(JSON.stringify(body)).toString('base64') } }));
+        return;
+      }
+      if (ownerDocumentEditMode && mode === 'user' && parsed.ownerDocumentEditOnly === true) {
+        if (parsed.ownerDocumentEditDocumentId !== 'doc_owner_edit_1') {
+          res.end(JSON.stringify({ ok: false, error: 'owner_document_edit_document_mismatch' })); return;
+        }
+        res.end(JSON.stringify({ ok: true, mode, ownerDocumentEditDelegated: true,
+          documentId: 'doc_owner_edit_1', operations: ['docs +update'], appId: 'cli_managed', brand: 'feishu' }));
+        return;
+      }
+      if (ownerDocumentEditMode && mode === 'user' && parsed.ownerDocumentEditRequest) {
+        const request = parsed.ownerDocumentEditRequest;
+        const responseBody = request.path.includes('/open-apis/docx/v1/documents/doc_owner_edit_1/blocks')
+          ? { code: 0, data: { document: { document_id: 'doc_owner_edit_1', revision_id: 2,
+              new_blocks: [{ block_id: 'blk_new', block_type: 2 }] }, result: 'success', updated_blocks_count: 1, warnings: [], tips: '' } }
+          : { code: 0, data: { document: { document_id: 'doc_owner_edit_1', revision_id: 1, title: 'doc' } } };
+        res.end(JSON.stringify({ ok: true, mode, ownerDocumentEditDelegated: true, ownerDocumentEditResponse: {
+          status: 200, headers: { 'content-type': 'application/json' },
+          body: Buffer.from(JSON.stringify(responseBody)).toString('base64') } }));
+        return;
+      }
       if (hostedMode && mode === 'bot') {
         res.end(JSON.stringify({ ok: true, appId: binding.appId, mode, hosted: true,
           ...(parsed.botRequest ? { botResponse: { status: 200, headers: { 'content-type': 'application/json' },
@@ -120,6 +164,67 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
     expect(requests[1]?.botRequest?.path).toContain('container_id=oc_chat');
     expect(JSON.stringify(requests)).not.toMatch(/tenant_access_token|fake-not-a-live-credential/);
   });
+  it('proxies a real read-only --as user CLI call through the Owner read delegation without a user token in the runner env', async () => {
+    ownerReadMode = true;
+    const result = await run(['im', '+chat-messages-list', '--chat-id', 'oc_fixture', '--as', 'user']);
+    expect(result.code, result.out + result.err).toBe(0);
+    expect(result.out).toContain('om_owner_read');
+    expect(result.err).toContain('Owner');
+    const descriptors = requests.filter(r => r.mode === 'user' && r.ownerReadOnly === true);
+    expect(descriptors).toHaveLength(1);
+    const proxied = requests.filter(r => r.mode === 'user' && r.ownerReadRequest);
+    expect(proxied.length).toBeGreaterThanOrEqual(2);
+    expect(proxied.every(r => r.ownerReadRequest && isReadOnlyOwnerReadRequest(r.ownerReadRequest))).toBe(true);
+    const messages = proxied.find(r => r.ownerReadRequest?.path.includes('/open-apis/im/v1/messages?') || r.ownerReadRequest?.path.endsWith('/open-apis/im/v1/messages'));
+    expect(messages?.ownerReadRequest?.path).toContain('container_id=oc_fixture');
+    expect(proxied.some(r => r.ownerReadRequest?.path.startsWith('/open-apis/authen/v1/user_info'))).toBe(true);
+    expect(JSON.stringify(requests)).not.toContain('managed-owner-token');
+  });
+  it('proxies a real document edit --as user CLI call through Owner document edit delegation without a user token in the runner env', async () => {
+    ownerDocumentEditMode = true;
+    const result = await run(['docs', '+update', '--doc', 'doc_owner_edit_1', '--command', 'append', '--content', '<p>probe</p>', '--as', 'user']);
+    const descriptor = requests.filter(r => r.mode === 'user' && r.ownerDocumentEditOnly === true);
+    expect(descriptor).toEqual([{ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: 'doc_owner_edit_1' }]);
+    const proxied = requests.filter(r => r.mode === 'user' && r.ownerDocumentEditRequest);
+    expect(proxied.length).toBeGreaterThanOrEqual(1);
+    const documentRequests = proxied.filter(r => r.ownerDocumentEditRequest?.path.startsWith('/open-apis/docs_ai/v1/documents/doc_owner_edit_1')
+      || r.ownerDocumentEditRequest?.path.startsWith('/open-apis/docx/v1/documents/doc_owner_edit_1'));
+    expect(documentRequests.length).toBeGreaterThanOrEqual(1);
+    expect(documentRequests.some(r => r.ownerDocumentEditRequest?.method === 'PUT')).toBe(true);
+    expect(result.code, result.err).toBe(0);
+    expect(JSON.parse(result.out)).toMatchObject({ ok: true, identity: 'user' });
+    expect(JSON.stringify(requests)).not.toContain('managed-owner-token');
+    expect(result.err).toContain('Owner');
+  });
+  it('refuses a real document edit targeting a different document than the delegated one', async () => {
+    ownerDocumentEditMode = true;
+    const result = await run(['docs', '+update', '--doc', 'doc_other', '--command', 'append', '--content', '<p>probe</p>', '--as', 'user']);
+    expect(result.code).toBe(77);
+    expect(result.err).toContain('owner_document_edit_document_mismatch');
+    expect(requests.some(r => r.ownerDocumentEditRequest)).toBe(false);
+  });
+  it('uses the Owner proxy for raw api GET despite the real static Risk: write help', async () => {
+    ownerReadMode = true;
+    const result = await run(['api', 'GET', '/open-apis/im/v1/chats', '--as', 'user']);
+    expect(result.code, result.out + result.err).toBe(0);
+    expect(requests[0]).toEqual({ mode: 'user', ownerReadOnly: true });
+    const proxied = requests.find(request => request.ownerReadRequest?.path.includes('/open-apis/im/v1/chats'));
+    expect(proxied?.ownerReadRequest?.method).toBe('GET');
+  });
+  it.each([
+    { name: 'message read status', args: ['im', '+messages-read-status', '--message-ids', 'om_fixture', '--as', 'user'],
+      path: '/open-apis/im/v1/messages/read_status' },
+    { name: 'chat search', args: ['im', '+chat-search', '--query', 'project', '--as', 'user'],
+      path: '/open-apis/im/v2/chats/search' },
+  ])('proxies the real read-only $name POST through Owner delegation', async ({ args, path }) => {
+    ownerReadMode = true;
+    const result = await run(args);
+    expect(result.code, result.out + result.err).toBe(0);
+    expect(requests[0]).toEqual({ mode: 'user', ownerReadOnly: true });
+    const proxied = requests.find(request => request.ownerReadRequest?.path.includes(path));
+    expect(proxied?.ownerReadRequest?.method).toBe('POST');
+    expect(proxied?.ownerReadRequest && isReadOnlyOwnerReadRequest(proxied.ownerReadRequest)).toBe(true);
+  });
   it('preserves a hosted bot write body and sends it once through the native CLI', async () => {
     hostedMode = true;
     const data = { receive_id: 'oc_chat', msg_type: 'text', content: JSON.stringify({ text: '原样保留 --as=user' }) };
@@ -143,7 +248,7 @@ describe.skipIf(!realCli)('installed lark-cli command contract (fake credentials
       data: { context: { app_id: 'cli_machine1234' } } });
     expect(result.err).not.toMatch(/permission denied|not configured/);
     expect(result.out + result.err).not.toMatch(/machine-access-fixture|machine-refresh-fixture|machine-app-secret-fixture/);
-    expect(requests).toEqual([{ mode: 'user' }, { mode: 'user', machineCredential: true }]);
+    expect(requests).toEqual([{ mode: 'user', ownerReadOnly: true }, { mode: 'user', machineCredential: true }]);
   });
   it.skipIf(!canIsolateNetwork)('resolves the injected bot token for a real API command before the isolated network rejects it', () => {
     const env = larkToolChildEnv({ ...process.env, HOME: join(root, 'home') }, binding,

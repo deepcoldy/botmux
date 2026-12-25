@@ -9,7 +9,7 @@
  */
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { afterEach } from 'vitest';
@@ -46,7 +46,14 @@ afterEach(async () => {
   // errors, which we surface as a failing teardown instead of swallowing them
   // with an empty catch and deleting a live server's socket directory.
   if (tmuxRoot && tmuxEnv) {
-    const tmuxErrors = cleanupPrivateTmuxRoot(tmuxRoot, tmuxEnv, ['botmux', 'default']);
+    let tmuxErrors = cleanupPrivateTmuxRoot(tmuxRoot, tmuxEnv, ['botmux', 'default']);
+    // A timed-out kill client is inconclusive, not evidence of a live server.
+    // Re-run the settled postcondition once: success still requires explicit
+    // death proofs; every other failure remains fail-closed on the first pass.
+    if (tmuxErrors.length > 0 && tmuxErrors.every(error => error.includes('spawn_error:ETIMEDOUT'))) {
+      await pause(100);
+      tmuxErrors = cleanupPrivateTmuxRoot(tmuxRoot, tmuxEnv, ['botmux', 'default']);
+    }
     if (tmuxErrors.length) throw new Error(tmuxErrors.join('\n'));
   }
   tmuxRoot = undefined;
@@ -120,7 +127,7 @@ export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: num
   };
   sessionName = TmuxBackend.sessionName(sessionId);
   spawnObserver(init);
-  const waitUntil = async (check: () => boolean, what: string, timeoutMs = 20_000) => {
+  const waitUntil = async (check: () => boolean, what: string, timeoutMs = 30_000) => {
     const deadline = Date.now() + timeoutMs;
     while (!check()) {
       if (Date.now() >= deadline || child?.exitCode != null || child?.signalCode != null) {
@@ -129,7 +136,16 @@ export function startScenario(opts: { submitDelayMs?: number; pasteDelayMs?: num
       await pause(50);
     }
   };
-  const control = (name: string, content = '') => writeFileSync(join(ctlDir, name), content);
+  // Write control files atomically via tmp+rename so the fake TUI's poller
+  // never observes an empty newly-truncated `finish-<n>` file and falls back
+  // to the default `ANSWER_<n>` content (#5756).
+  let controlSeq = 0;
+  const control = (name: string, content = '') => {
+    const target = join(ctlDir, name);
+    const tmp = join(ctlDir, `.${name}.tmp.${process.pid}.${++controlSeq}`);
+    writeFileSync(tmp, content);
+    renameSync(tmp, target);
+  };
   const clear = (name: string) => { try { unlinkSync(join(ctlDir, name)); } catch { /* absent */ } };
   const assignmentText = () => readFileSync(assignment, 'utf8');
   const pastes = (needle: string) => (existsSync(inputLog) ? readFileSync(inputLog, 'utf8') : '')

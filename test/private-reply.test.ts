@@ -11,7 +11,9 @@ vi.mock('../src/im/lark/client.js', () => ({
 }));
 
 import { config } from '../src/config.js';
-import { sendUserMessage, replyMessage } from '../src/im/lark/client.js';
+import { sendUserMessage, sendMessage, replyMessage } from '../src/im/lark/client.js';
+import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { privateReplyEnabled, sendPrivateReply } from '../src/core/private-reply.js';
 import { readRoleReplyPrivately, writeRoleReplyPrivately, readRolePrivateReplyNotice,
   writeRolePrivateReplyNotice, writeRoleInjectMode, readRoleInjectMode } from '../src/core/role-resolver.js';
@@ -221,5 +223,31 @@ describe('durable private output', () => {
     expect(await sendPrivateReply(session(), 'turn_a', 'answer', 'text', 'sc_t_dedup_token')).toBeUndefined();
     expect(sendUserMessage).toHaveBeenCalledTimes(1);
     expect(replyMessage).not.toHaveBeenCalled();
+  });
+});
+
+describe("outbound session-name backstop", () => {
+  const named = (): string => buildCanonicalFinalReplyCard({ brand: "", markdown: "答复",
+    presentation: replyFooterPresentation({ replyFooterSession: true }, "session_group", "接口改造") });
+
+  it("drops the footer session name before a private reply to the asker", async () => {
+    writeRoleReplyPrivately(APP, GROUP, true);
+    await sendPrivateReply(session(), "turn_a", named(), "interactive", "uuid_card");
+    const sent = String(vi.mocked(sendUserMessage).mock.calls[0][2]);
+    expect(sent).toContain("sid: session_");
+    expect(sent).not.toContain("接口改造");
+  });
+
+  it("drops the footer session name before a scheduled result goes to its targets", async () => {
+    const turnId = "schedule:abcdef12:00000000-0000-4000-8000-000000000001";
+    const s = { ...session(), scheduledRun: { taskId: "abcdef12", runId: "r", turnId,
+      resultDelivery: { users: [], chats: ["oc_public_other"] } } } as Session;
+    await sendPrivateReply(s, turnId, named(), "interactive", "uuid_result");
+    const calls = [...vi.mocked(sendMessage).mock.calls, ...vi.mocked(sendUserMessage).mock.calls];
+    expect(calls.length).toBeGreaterThan(0);
+    for (const call of calls) {
+      expect(String(call[2])).toContain("sid: session_");
+      expect(String(call[2])).not.toContain("接口改造");
+    }
   });
 });

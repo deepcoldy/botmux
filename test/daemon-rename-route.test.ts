@@ -116,7 +116,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -237,6 +237,7 @@ import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionAnchorId, sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import { __testOnly_setCascadeTiming } from '../src/core/cli-idle-wait.js';
 import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 import {
@@ -2750,6 +2751,108 @@ describe('/rename production routing — must not pre-create a session (review P
     ]);
     expect(mocks.sendMessage).not.toHaveBeenCalled();
     expect(mocks.sendEphemeralCard).not.toHaveBeenCalled();
+  });
+
+  it('command precreate keeps a selected runtime lane when no active session exists', async () => {
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const topicRoot = 'om_personal_lane_precreate_topic';
+    const messageId = 'om_personal_lane_precreate_command';
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(topicRoot, 'unrestricted');
+    const event = makeEventData(messageId, '/status', topicRoot);
+    event.message.thread_id = 'omt_personal_lane_precreate';
+
+    await handleThreadReply(event, {
+      ...makeCtx(topicRoot, messageId),
+      runtimeRoutingAnchor,
+      personalSubstituteSessionLane: 'unrestricted',
+      replyRootId: topicRoot,
+    });
+
+    const created = activeSessions.get(sessionKey(runtimeRoutingAnchor, APP));
+    expect(created).toBeDefined();
+    expect(created?.session.personalSubstituteSessionLane).toBe('unrestricted');
+    expect(activeSessions.has(sessionKey(topicRoot, APP))).toBe(false);
+    expect(created?.runtimeRoutingAnchor).toBe(runtimeRoutingAnchor);
+    const statusReply = mocks.replyMessage.mock.calls.find(call =>
+      typeof call[2] === 'string' && call[2].includes('Session:'))!;
+    expect(statusReply).toBeDefined();
+    expect(statusReply.slice(0, 2)).toEqual([APP, topicRoot]);
+    expect(statusReply[2]).toContain(`Session: ${created!.session.sessionId}`);
+    expect(statusReply[2]).not.toContain('personal-substitute:');
+  });
+
+  it('personal-substitute `/status` selects the lane session but replies at the visible topic', async () => {
+    const topicRoot = 'om_personal_lane_status_topic';
+    const messageId = 'om_personal_lane_status_command';
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(topicRoot, 'unrestricted');
+    const lane = seedThreadSession(topicRoot, 'owner lane');
+    activeSessions.delete(sessionKey(topicRoot, APP));
+    lane.session.sessionId = 'sess-owner-lane';
+    lane.session.personalSubstituteSessionLane = 'unrestricted';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    activeSessions.set(sessionKey(runtimeRoutingAnchor, APP), lane);
+    const legacy = seedThreadSession(topicRoot, 'legacy visible session');
+    legacy.session.sessionId = 'sess-legacy-visible';
+    const event = makeEventData(messageId, '/status', topicRoot);
+    event.message.thread_id = 'omt_personal_lane_status';
+
+    await handleThreadReply(event, {
+      ...makeCtx(topicRoot, messageId),
+      runtimeRoutingAnchor,
+      replyRootId: topicRoot,
+    });
+
+    const statusReply = mocks.replyMessage.mock.calls.find(call =>
+      typeof call[2] === 'string' && call[2].includes('Session:'))!;
+    expect(statusReply.slice(0, 5)).toEqual([
+      APP,
+      topicRoot,
+      expect.stringContaining('Session: sess-owner-lane'),
+      'text',
+      true,
+    ]);
+    expect(statusReply[2]).not.toContain('sess-legacy-visible');
+    expect(statusReply[2]).not.toContain('personal-substitute:');
+  });
+
+  it('personal-substitute `/close` closes only the selected lane and keeps its reply visible', async () => {
+    const topicRoot = 'om_personal_lane_close_topic';
+    const messageId = 'om_personal_lane_close_command';
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(topicRoot, 'read-only');
+    const lane = seedThreadSession(topicRoot, 'read only lane');
+    activeSessions.delete(sessionKey(topicRoot, APP));
+    lane.session.sessionId = 'sess-read-only-lane';
+    lane.session.personalSubstituteSessionLane = 'read-only';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    activeSessions.set(sessionKey(runtimeRoutingAnchor, APP), lane);
+    const legacy = seedThreadSession(topicRoot, 'legacy visible session');
+    legacy.session.sessionId = 'sess-legacy-close-survivor';
+    const event = makeEventData(messageId, '/close', topicRoot);
+    event.message.thread_id = 'omt_personal_lane_close';
+
+    await handleThreadReply(event, {
+      ...makeCtx(topicRoot, messageId),
+      runtimeRoutingAnchor,
+      replyRootId: topicRoot,
+    });
+
+    expect(mocks.closeWorkerPoolSession).toHaveBeenCalledWith(
+      'sess-read-only-lane',
+      expect.objectContaining({ explicitClose: true, onArchiveError: expect.any(Function) }),
+    );
+    expect(mocks.closeWorkerPoolSession).not.toHaveBeenCalledWith(
+      'sess-legacy-close-survivor',
+      expect.anything(),
+    );
+    expect(activeSessions.has(sessionKey(runtimeRoutingAnchor, APP))).toBe(false);
+    expect(activeSessions.get(sessionKey(topicRoot, APP))).toBe(legacy);
+    expect(mocks.replyMessage.mock.calls[0]?.slice(0, 5)).toEqual([
+      APP,
+      topicRoot,
+      expect.any(String),
+      'interactive',
+      true,
+    ]);
   });
 
   it('thread-scope `/close` keeps its existing in-thread confirmation route', async () => {
@@ -5550,6 +5653,51 @@ describe('document comment canonical ownership and single-flight delivery', () =
     expect(activeSessions.has(sessionKey(`doc:${fileToken}:comment-rebound`, APP))).toBe(false);
     removeDocSubscription(config.session.dataDir, APP, fileToken);
   });
+
+  it.each([true, null] as const)(
+    'rechecks routing after bot edit-auth resolves %s even when the subscription rebinds mid-await',
+    async authResult => {
+      const fileToken = `doc-auth-rebind-${String(authResult)}-${Date.now()}`;
+      const sub = docSub(fileToken);
+      const oldDs = seedThreadSession(sub.sessionAnchor, 'auth rebind old');
+      const oldSend = vi.fn();
+      oldDs.worker = { killed: false, send: oldSend } as any;
+      bindSubToSession(sub, oldDs);
+
+      const docCommentMod = await import('../src/im/lark/doc-comment.js');
+      let resolveAuth!: (value: boolean | null) => void;
+      const authGate = new Promise<boolean | null>(resolve => { resolveAuth = resolve; });
+      const authSpy = vi.spyOn(docCommentMod, 'canBotEditDoc').mockReturnValue(authGate);
+
+      const suffix = `authrebind-${String(authResult)}`;
+      const turnId = `reply-${suffix}`;
+      const delivery = handleDocComment({ ...docCtx(sub, suffix), authorOpenId: OWNER, mentionsSelf: true });
+      try {
+        await vi.waitFor(() => expect(authSpy).toHaveBeenCalled());
+
+        // Rebind the subscription to a fresh session while the auth probe is in flight.
+        const newDs = seedThreadSession(`om_auth_rebound_${fileToken}`, 'auth rebind new');
+        const newSend = vi.fn();
+        newDs.worker = { killed: false, send: newSend } as any;
+        bindSubToSession(sub, newDs);
+
+        resolveAuth(authResult);
+
+        await expect(delivery).resolves.toBe(true);
+        // The stale session must not have persisted this turn's CLI input before the
+        // rebound route was detected (the routing/subscription re-check must run
+        // unconditionally after the auth await, not only on authoritative false).
+        expect(oldDs.session.lastCliInputTurnId).not.toBe(turnId);
+        expect(oldDs.session.lastUserPrompt).toBeUndefined();
+        expect(oldSend).not.toHaveBeenCalled();
+        // The retried turn is delivered on the new session.
+        await vi.waitFor(() => expect(newSend).toHaveBeenCalled());
+      } finally {
+        authSpy.mockRestore();
+        removeDocSubscription(config.session.dataDir, APP, fileToken);
+      }
+    },
+  );
 
   it('keeps a live-worker comment accepted when post-send projection fails', async () => {
     const fileToken = `doc-live-projection-${Date.now()}`;

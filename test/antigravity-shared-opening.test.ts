@@ -222,7 +222,7 @@ describe('openAntigravitySharedConversation three-checkpoint durability', () => 
 
   it('runs all three checkpoints, passes only title to CreateConversation, snapshots model/effort, and clears shell overrides', async () => {
     let session = makePreparedSession(home, {
-      model: 'gemini-helium-medium',
+      model: 'gemini-helium',
       reasoningEffort: 'high',
       wrapperCli: undefined,
       agentFrozen: true,
@@ -252,7 +252,7 @@ describe('openAntigravitySharedConversation three-checkpoint durability', () => 
     };
 
     const id = await openAntigravitySharedConversation(mutate, remote, {
-      model: 'gemini-helium-medium',
+      model: 'gemini-helium',
       reasoningEffort: 'high',
     });
 
@@ -266,7 +266,7 @@ describe('openAntigravitySharedConversation three-checkpoint durability', () => 
       home,
     });
     expect(session.antigravitySharedOpening?.pendingDefaults).toEqual({
-      model: 'gemini-helium-medium',
+      model: 'gemini-helium',
       reasoningEffort: 'high',
     });
     expect(session.model).toBeUndefined();
@@ -737,14 +737,20 @@ describe('openAntigravitySharedConversation three-checkpoint durability', () => 
     expect(acpArgs).not.toContain('--effort');
   });
 
-  it('omits reasoningEffort for parenthesized-tier labels and -thinking models while rejecting non-default serverFile', async () => {
+  it('omits reasoningEffort for parenthesized-tier labels, hyphenated-tier slugs, orchestrator and -thinking models while rejecting non-default serverFile', async () => {
     expect(isAntigravityParenthesizedTierModel('Gemini 4 Hydrogen (Low)')).toBe(true);
     expect(isAntigravityParenthesizedTierModel('Gemini Neon (High)')).toBe(true);
     expect(isAntigravityParenthesizedTierModel('gemini-helium-medium')).toBe(false);
     expect(antigravityModelDisallowsEffortFlag('Gemini 4 Hydrogen (Low)')).toBe(true);
     expect(antigravityModelDisallowsEffortFlag('gemini-3.1-pro-low-thinking')).toBe(true);
+    expect(antigravityModelDisallowsEffortFlag('gemini-helium-medium')).toBe(true);
+    expect(antigravityModelDisallowsEffortFlag('gemini-pro-orchestrator')).toBe(true);
+    expect(antigravityModelDisallowsEffortFlag('gemini-pro-orchestrator-neon')).toBe(true);
+    expect(antigravityModelDisallowsEffortFlag('gemini-helium')).toBe(false);
     expect(reasoningEffortsForCliModel('antigravity', 'Gemini 4 Hydrogen (Low)')).toEqual([]);
-    expect(reasoningEffortsForCliModel('antigravity', 'gemini-helium-medium')).toEqual(['low', 'medium', 'high']);
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-helium-medium')).toEqual([]);
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-pro-orchestrator')).toEqual([]);
+    expect(reasoningEffortsForCliModel('antigravity', 'gemini-helium')).toEqual(['low', 'medium', 'high']);
 
     let session = makePreparedSession(home);
     const remote: AntigravitySharedOpeningRemote = {
@@ -787,9 +793,9 @@ describe('openAntigravitySharedConversation three-checkpoint durability', () => 
     expect(argsTier[argsTier.indexOf('--model') + 1]).toBe('Gemini 4 Hydrogen (Low)');
     expect(argsTier).not.toContain('--effort');
 
-    // Regular slug keeps both --model and --effort from sharedThreadDefaults
-    const argsSlug = adapter.buildArgs({
-      sessionId: 'sess-slug',
+    // Hyphenated tier slug omits --effort on sharedThreadDefaults too
+    const argsHyphenTier = adapter.buildArgs({
+      sessionId: 'sess-hyphen-tier',
       resume: true,
       resumeSessionId: '22222222-3333-4444-5555-666666666666',
       workingDir: home,
@@ -797,8 +803,22 @@ describe('openAntigravitySharedConversation three-checkpoint durability', () => 
       antigravitySharedServer: true,
       sharedThreadDefaults: { model: 'gemini-helium-medium', reasoningEffort: 'high' },
     });
+    expect(argsHyphenTier).toContain('--model');
+    expect(argsHyphenTier[argsHyphenTier.indexOf('--model') + 1]).toBe('gemini-helium-medium');
+    expect(argsHyphenTier).not.toContain('--effort');
+
+    // Unsuffixed base family slug keeps both --model and --effort from sharedThreadDefaults
+    const argsSlug = adapter.buildArgs({
+      sessionId: 'sess-slug',
+      resume: true,
+      resumeSessionId: '22222222-3333-4444-5555-666666666666',
+      workingDir: home,
+      cliVersion: '1.6.1',
+      antigravitySharedServer: true,
+      sharedThreadDefaults: { model: 'gemini-helium', reasoningEffort: 'high' },
+    });
     expect(argsSlug).toContain('--model');
-    expect(argsSlug[argsSlug.indexOf('--model') + 1]).toBe('gemini-helium-medium');
+    expect(argsSlug[argsSlug.indexOf('--model') + 1]).toBe('gemini-helium');
     expect(argsSlug).toContain('--effort');
     expect(argsSlug[argsSlug.indexOf('--effort') + 1]).toBe('high');
 

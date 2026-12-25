@@ -13,7 +13,7 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
 for (const mode of ['banner', 'resume', 'resumed-context', 'slow-resume', 'tmux-resume', 'coloured-resume']) {
-  const backendType = process.env.BOTMUX_TEST_WORKER_BINARY || mode === 'tmux-resume' || mode === 'coloured-resume' ? 'tmux' : 'pty';
+  const backendType = 'tmux';
   it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
     `holds input during loading, submits once after ${mode}, and commits only after confirmation`,
     () => runStartupScenario(mode, backendType),
@@ -21,7 +21,7 @@ for (const mode of ['banner', 'resume', 'resumed-context', 'slow-resume', 'tmux-
   );
 }
 
-async function runStartupScenario(mode: string, backendType: 'tmux' | 'pty'): Promise<void> {
+async function runStartupScenario(mode: string, backendType: 'tmux'): Promise<void> {
   // Linux systemd scopes are host-wide, even with an isolated HOME/TMPDIR.
   const sessionId = randomUUID();
   // The unit runner owns this disposable home. Linux devboxes can have umask

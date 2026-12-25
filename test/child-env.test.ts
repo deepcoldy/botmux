@@ -15,6 +15,7 @@ import {
   redactChildEnv,
   REDACTED_CHILD_ENV_KEYS,
   scrubClaudeSessionMarkerEnv,
+  isBotmuxManagedTmuxServerGlobalEnvKey,
   scrubInvokerTerminalEnv,
   scrubSessionCliHomeEnv,
   scrubSessionTurnMarkerEnv,
@@ -270,28 +271,8 @@ describe('redactChildEnv()', () => {
   });
 
   // Two REAL-CHILD guards for the same leak vector, split by transport.
-  //
-  // The plain-spawn one runs everywhere. The node-pty one is Node-only, because
-  // node-pty's fork/exec is broken under Bun when cores are scarce — MEASURED
-  // here with `taskset` (node-pty 1.1.0, bun 1.4.2, `/bin/sh -c`):
-  //
-  //     node, 1 core .......... 25/25 child ran
-  //     bun,  1 core ..........  1/25
-  //     bun,  2 cores .........  24/25   <- the ~4% red on the 2-core CI runner
-  //
-  // It is NOT a lost read, which is what this test used to claim. Point the child
-  // at a file instead of the pty stream and it still fails 1/25 under bun; have
-  // the shell announce itself first (`exec >>log; echo ENTERED`) and a failing run
-  // leaves exitCode 1 with no log file at all — /bin/sh never starts. So no
-  // amount of draining, waiting or retrying on the JS side can fix it: retrying
-  // four times inside one process recovered 0/20 on one core, because the failure
-  // is per-process, not per-attempt. A retry loop would look like a fix and only
-  // be one on a fast runner.
-  //
-  // Skipping under Bun keeps the pty leg honest on Node instead of trading a real
-  // guard for a flaky one. `redactChildEnv` is transport-agnostic, and the
-  // plain-spawn case below exercises the same env marshalling on BOTH runtimes,
-  // so nothing about the leak vector goes unguarded here.
+  // Plain spawn runs on both runtimes; the terminal leg runs under Bun, whose
+  // native Bun.Terminal is the only supported local PTY transport.
   const isBun = typeof (globalThis as { Bun?: unknown }).Bun !== 'undefined';
 
   const leakProbeScript = (sentinel: string) =>
@@ -343,12 +324,9 @@ describe('redactChildEnv()', () => {
     expectNoLeak(out);
   });
 
-  it.skipIf(isBun)('real node-pty child does NOT inherit a redacted var (not the string "undefined")', async () => {
-    // Same guard across the PTY transport, which marshals env into raw K=V pairs
-    // in native code rather than reusing libuv's spawn path — a distinct code
-    // path worth covering. Node-only for the reason documented above. Spawned
-    // through the production wrapper, which delivers everything the child wrote
-    // before onExit; raw node-pty under Node can drop the tail (src/utils/pty.ts).
+  it.skipIf(!isBun)('real Bun.Terminal child does NOT inherit a redacted var (not the string "undefined")', async () => {
+    // Same guard across the PTY transport. The production wrapper uses a
+    // streaming UTF-8 decoder and delivers the child's output tail before exit.
     const pty = await import('../src/utils/pty.js');
     const out = await withLeakyParentEnv((env) => new Promise<string>((resolve, reject) => {
       const p = pty.spawn('/bin/sh', ['-c', leakProbeScript(PM2_GRACEFUL_EXIT_CODE_ENV)], {
@@ -525,6 +503,16 @@ describe('scrubInvokerTerminalEnv()', () => {
     // TERMINFO_DIRS is machine-level terminfo search-path config on
     // NixOS/custom-ncurses hosts, not an invoker fingerprint — never scrub it.
     expect(INVOKER_TERMINAL_ENV_KEYS).not.toContain('TERMINFO_DIRS');
+  });
+
+  it('does not pass on the thread of a Codex whose shell restarted the daemon', () => {
+    // The hooks of a session's own Codex would take it for one nested in that thread.
+    const env: NodeJS.ProcessEnv = { CODEX_THREAD_ID: '019dd80d-d922-7a11-8339-0208d8c5b4e0', CODEX_API_KEY: 'k' };
+    scrubInvokerTerminalEnv(env);
+    expect(env).toEqual({ CODEX_API_KEY: 'k' });
+    // Nor does a tmux server that an earlier daemon started with it.
+    expect(isBotmuxManagedTmuxServerGlobalEnvKey('CODEX_THREAD_ID')).toBe(true);
+    expect(isBotmuxManagedTmuxServerGlobalEnvKey('CODEX_API_KEY')).toBe(false);
   });
 
   it('removes stale Orca relay pointers without removing the bridge location', () => {

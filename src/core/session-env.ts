@@ -33,14 +33,11 @@ export function isSessionEnvName(key: unknown): key is string {
 }
 /**
  * Byte budget for one layer — `KEY=VAL` per set entry plus `-u KEY` per
- * removal. tmux / zellij / zmx put the composed overlay into the pane start
- * command, which tmux refuses past ~16 KiB ("command too long", a
- * deterministic launch failure, measured between 16.3 and 16.5 KiB). Two full
- * layers (8 KiB) plus the wrapper script (~2.6 KiB) and botmux's own per-session
- * values + CLI argv leave ~1.5 KiB measured headroom; see the real-tmux fit
- * test in session-env-backends.test.ts. tmux panes now read that command from
- * a private launch file (backend/pane-launch.ts), so tmux no longer binds it;
- * the budget is unchanged.
+ * removal. It was sized when the whole overlay sat inside the tmux start
+ * command, which tmux refuses past 16,364 bytes. tmux panes now read that
+ * command from a private launch file (backend/pane-launch.ts), so tmux no
+ * longer binds it; the budget is unchanged. tmux-pane-launch.test.ts starts
+ * real panes whose command is over the tmux limit.
  */
 export const MAX_SESSION_ENV_LAYER_BYTES = 4 * 1024;
 /** One value can never exceed the whole layer budget, counted in UTF-8 bytes

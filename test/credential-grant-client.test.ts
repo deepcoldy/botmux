@@ -578,3 +578,43 @@ describe('optional actual Lark grant scope metadata',()=>{
   expect(await requestCredentialGrant(REQ,{binding:BINDING,http})).toMatchObject({ok:false,reason:'invalid_response'});
  });
 });
+
+describe('explicit high-sensitivity scope grants', () => {
+  const scopedRequest = { ...REQ, requiredScopes: ['im:message.send_as_user'] };
+  it('sends the exact required scope and accepts only a token whose actual grant covers it', async () => {
+    const { calls, http } = fakeHttp([{ status: 200, json: {
+      ok: true, tool: 'lark-cli', unionId: 'on_alice', expiresAt: future(),
+      grantedScopes: ['im:message.send_as_user'],
+      variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'u-scoped' },
+    } }]);
+    const result = await requestCredentialGrant(scopedRequest, { binding: BINDING, http });
+    expect(result).toMatchObject({ ok: true, value: { grantedScopes: ['im:message.send_as_user'] } });
+    expect(calls[0]!.body).toMatchObject({ requiredScopes: ['im:message.send_as_user'] });
+    expect(calls[0]!.body).not.toHaveProperty('cloudJwtRegions');
+  });
+
+  it.each([
+    [undefined],
+    [[]],
+    [['im:message:readonly']],
+  ])('withholds a default or narrower token when actual scopes are %j', async grantedScopes => {
+    const { calls, http } = fakeHttp([{ status: 200, json: {
+      ok: true, tool: 'lark-cli', unionId: 'on_alice', expiresAt: future(),
+      ...(grantedScopes !== undefined ? { grantedScopes } : {}),
+      variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'must-not-be-used' },
+    } }]);
+    const result = await requestCredentialGrant(scopedRequest, { binding: BINDING, http });
+    expect(result).toEqual({ ok: false, reason: 'not_authorized', error: 'required_scopes_not_granted' });
+    expect(JSON.stringify(result)).not.toContain('must-not-be-used');
+    expect(calls).toHaveLength(1);
+  });
+
+  it('rejects malformed or non-Lark required scope requests before any HTTP call', async () => {
+    const { calls, http } = fakeHttp([]);
+    expect(await requestCredentialGrant({ ...REQ, requiredScopes: ['bad scope'] }, { binding: BINDING, http }))
+      .toMatchObject({ ok: false, reason: 'client', error: 'invalid_required_scopes' });
+    expect(await requestCredentialGrant({ tool: 'bytedcli', unionId: 'on_alice', appId: 'cli_bot', sessionId: 'sess-1', requiredScopes: ['im:message.send_as_user'] }, { binding: BINDING, http }))
+      .toMatchObject({ ok: false, reason: 'client', error: 'invalid_required_scopes' });
+    expect(calls).toHaveLength(0);
+  });
+});

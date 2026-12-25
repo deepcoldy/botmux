@@ -14,7 +14,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -103,7 +103,7 @@ describe('canRunDaemonCommand gate', () => {
     expect(canRunDaemonCommand('ct1', 'oc_other', 'ou_stranger', undefined, '/status')).toBe(false);
   });
 
-  it.each(['/resume', '/btw'])('schema talk-level command (%s) needs only canTalk, without any downgrade list', cmd => {
+  it.each(['/resume', '/btw', '/queue'])('schema talk-level command (%s) needs only canTalk, without any downgrade list', cmd => {
     getBot('ct1').config.canTalkDaemonCommands = undefined;
     expect(canOperate('ct1', 'oc_1', 'ou_guest')).toBe(false);
     expect(canRunDaemonCommand('ct1', 'oc_1', 'ou_guest', undefined, cmd)).toBe(true);

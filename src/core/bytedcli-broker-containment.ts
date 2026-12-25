@@ -49,7 +49,7 @@ export function bytedcliContainmentAvailable(ds: DaemonSession, requiredRoots: r
   const report = reports.get(ds);
   if (process.platform !== 'linux' || !report || ds.worker?.killed || ds.session.status !== 'active'
     || readProcessStartIdentity(report.workerPid) !== report.workerProcStart
-    || !ds.session.backendType || !['pty', 'tmux'].includes(ds.session.backendType) || ds.session.adoptedFrom
+    || !ds.session.backendType || !['tmux', 'hc'].includes(ds.session.backendType) || ds.session.adoptedFrom
     || report.workerGeneration !== ds.workerGeneration || report.workerPid !== ds.worker?.pid
     || report.cliPid !== ds.localProcessAttestation?.cliPid
     || report.cliProcStart !== ds.localProcessAttestation?.cliProcStart

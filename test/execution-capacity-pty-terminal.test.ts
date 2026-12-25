@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Session } from '../src/types.js';
-import type { DaemonSession } from '../src/core/types.js';
+import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
 let dataDir: string;
 vi.mock('../src/config.js', async original => {
   const actual = await original<typeof import('../src/config.js')>();
@@ -22,7 +22,8 @@ import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { proveClaudePtyTerminal } from '../src/services/claude-pty-capacity-recovery.js';
 import { claudeJsonlPathForSession } from '../src/adapters/cli/claude-code.js';
 import { registerBot } from '../src/bot-registry.js';
-import { initWorkerPool, reconcileExecutionCapacityBeforeRestore, setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { initWorkerPool, reconcileExecutionCapacityBeforeRestore, setActiveSessionsRegistry, drainExecutionCapacityQueue, resumeExecutionCapacityQueue } from '../src/core/worker-pool.js';
+import * as persistentBackend from '../src/core/persistent-backend.js';
 import { sessionWorkerProcessRuntime } from '../src/core/session-worker-identity.js';
 import { resolveExecutionConcurrencyPolicy } from '../src/core/execution-capacity-policy.js';
 import { restoreActiveSessions } from '../src/core/session-manager.js';
@@ -58,7 +59,10 @@ beforeEach(() => {
     throw Object.assign(new Error('gone'), { code: 'ESRCH' });
   });
   row = store.createSession('oc_pty', 'om_pty', 'test', 'group', 'thread');
-  Object.assign(row, { larkAppId: APP, creatorOpenId: 'ou_fixture', backendType: 'pty', cliId: 'claude-code',
+  // A pre-migration direct-PTY row reads back as hc after restart. Keep the
+  // persistent target absent: that absence is what proves this is the legacy
+  // direct-terminal recovery path, not a real hc terminal.
+  Object.assign(row, { larkAppId: APP, creatorOpenId: 'ou_fixture', backendType: 'hc', backendTypeMigratedFrom: 'pty', cliId: 'claude-code',
     agentFrozen: true, workerGeneration: 3, workingDir: dataDir, cliConfigDir: join(dataDir, 'claude-profile'),
     cliSessionId: row.sessionId, lastMessageAt: time(0), lastCliInputTurnId: 'turn',
     lastTurn: { turnId: 'turn', outcome: 'delivered', at: BASE + 1000, startedAt: BASE },
@@ -109,6 +113,43 @@ describe('owned PTY terminal proof recovery', () => {
       policy: resolveExecutionConcurrencyPolicy({ enabled: true, totalPerBot: 1 }),
       request: { id: 'wait', kind: 'fork', turnId: 'wait', payload: { content: 'next' }, state: 'prepared', admittedAt: Date.now() } });
     expect(admitted.kind).toBe('dispatch');
+  });
+
+  it.each([
+    { migratedDirect: true, expected: 'waiting' },
+    { migratedDirect: false, expected: 'dispatch' },
+  ] as const)('periodic reprobe preserves the correct legacy-direct/hc distinction: migratedDirect=$migratedDirect', ({ migratedDirect, expected }) => {
+    // Force the probe to answer missing without any real core. Removing the
+    // legacy-direct guard must turn the migratedDirect case into an early release.
+    vi.spyOn(persistentBackend, 'probePersistentBackendTarget').mockReturnValue('missing');
+    if (!migratedDirect) delete row.backendTypeMigratedFrom;
+    events.pop(); // One background task is provably unsettled: direct proof must stay fenced.
+    save();
+    const ds = {
+      session: row, larkAppId: APP, chatId: row.chatId, chatType: 'group', scope: 'thread',
+      worker: null, workerGeneration: 3, hasHistory: true, lastScreenStatus: 'idle',
+      initConfig: { backendType: 'hc', cliId: 'claude-code' },
+    } as DaemonSession;
+    setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+    const originalToken = current().token;
+    reconcile();
+    if (migratedDirect) expect(current().token).toBe(originalToken);
+
+    resumeExecutionCapacityQueue();
+    drainExecutionCapacityQueue();
+    vi.setSystemTime(BASE + 40_000);
+    drainExecutionCapacityQueue();
+    if (migratedDirect) expect(current().token).toBe(originalToken);
+
+    const contender = store.createSession('oc_periodic_next', 'om_periodic_next', 'next', 'group', 'thread');
+    contender.larkAppId = APP;
+    store.updateSession(contender);
+    const admitted = capacity.admitExecutionCapacity({
+      botId: APP, sessionId: contender.sessionId, bootId: 'new',
+      policy: resolveExecutionConcurrencyPolicy({ enabled: true, totalPerBot: 1 }),
+      request: { id: 'periodic-next', kind: 'fork', turnId: 'periodic-next', payload: { content: 'next' }, state: 'prepared', admittedAt: Date.now() },
+    });
+    expect(admitted.kind).toBe(expected);
   });
 
   it.each(['gap-input', 'folded-input', 'duplicate-id', 'second-root', 'missing-stop', 'wrong-task-id', 'resumed-task', 'new-input', 'unfinished-main', 'missing-parent', 'foreign-session', 'partial-json', 'stop-hook-continuation', 'monitor-expiry'])(
@@ -185,8 +226,8 @@ describe('independent PTY recovery adversarial sequences', () => {
   it('ADV-HALF-WRITE: a committed recovery fence followed by failed release remains retryable and idempotent', () => {
     const db = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
     const beforeToken = current().token!;
-    db.exec(`CREATE TRIGGER adversarial_release_fault BEFORE UPDATE ON executing_session_capacity
-      WHEN instr(OLD.value, '${beforeToken}') > 0 AND instr(NEW.value, '${beforeToken}') = 0
+    db.exec(`CREATE TRIGGER adversarial_release_fault BEFORE UPDATE ON execution_capacity_records
+      WHEN OLD.token = '${beforeToken}' AND NEW.token IS NULL
       BEGIN SELECT RAISE(ABORT, 'ADVERSARIAL_RELEASE_FAULT'); END`);
     try {
       expect(() => reconcile()).toThrow('ADVERSARIAL_RELEASE_FAULT');

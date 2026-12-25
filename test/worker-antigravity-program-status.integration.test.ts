@@ -3,7 +3,7 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFile
 import { join, resolve } from 'node:path';
 import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
 import { describe, expect, it } from 'vitest';
-import { spawnNodeTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
+import { spawnBunScript, spawnNodeTsScript, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
@@ -11,6 +11,8 @@ import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/back
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const tmuxAvailable = probeTmuxFunctional().ok;
+const realHc = process.env.BOTMUX_HC_TEST_BIN;
+const backendCases: Array<'tmux' | 'hc'> = realHc ? ['tmux', 'hc'] : ['tmux'];
 const CONVERSATION_ID = '44444444-5555-6666-7777-888888888888';
 // Cold worker startup has its own budget: on a starved runner it must not
 // consume the shorter deadlines for individual behavioural signals.
@@ -38,7 +40,7 @@ interface RunHandle {
 }
 
 interface WorkerFixtureOptions {
-  backendType: 'pty' | 'tmux';
+  backendType: 'tmux' | 'hc';
   cliVersion: string;
   mode:
     | 'approval'
@@ -294,7 +296,9 @@ setInterval(() => {
     };
     child = process.env.BOTMUX_TEST_WORKER_BINARY
       ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], spawnOptions)
-      : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
+      : opts.backendType === 'hc'
+        ? spawnBunScript(resolve('src/worker.ts'), [], spawnOptions)
+        : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
     child.on('message', m => messages.push(m as WorkerToDaemon));
     child.stdout?.on('data', b => logs.push(b.toString()));
     child.stderr?.on('data', b => logs.push(b.toString()));
@@ -346,7 +350,7 @@ setInterval(() => {
 }
 
 describe('Antigravity OSC 7501 worker integration', () => {
-  for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
+  for (const backendType of backendCases) {
     it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
       `antigravity ${backendType}: injects OSC 7501 env on >=1.5.10, holds blocked permission dialog off queued input, and completes on done`,
       async () => {
@@ -394,7 +398,7 @@ describe('Antigravity OSC 7501 worker integration', () => {
 
   it('antigravity pty: OSC 7501 working refreshes pre-start lease across >20s cold-start transcript delay and delivers first-turn final_output', async () => {
     await withAntigravityWorker({
-      backendType: 'pty',
+      backendType: 'tmux',
       cliVersion: '1.5.18',
       mode: 'cold-start-delayed-transcript',
       delayedTranscriptMs: 22_500,
@@ -417,7 +421,7 @@ describe('Antigravity OSC 7501 worker integration', () => {
 
   it('antigravity pty: falls back cleanly below 1.5.10 and when AGY_CLI_OSC7501=off is configured', async () => {
     // Below minimum version (1.5.9): neither env var injected, screen fallback completes turn
-    await withAntigravityWorker({ backendType: 'pty', cliVersion: '1.5.9', mode: 'simple' }, async h => {
+    await withAntigravityWorker({ backendType: 'tmux', cliVersion: '1.5.9', mode: 'simple' }, async h => {
       await h.waitFor(() => h.pastesAt('turn-1-done') !== undefined, 'turn completed on 1.5.9', 15_000);
       expect(h.capturedEnv()).toEqual({
         AGY_CLI_OSC7501: null,
@@ -429,7 +433,7 @@ describe('Antigravity OSC 7501 worker integration', () => {
 
     // Explicit AGY_CLI_OSC7501=off in bot env on 1.5.18: respects user env and disables parser
     await withAntigravityWorker({
-      backendType: 'pty',
+      backendType: 'tmux',
       cliVersion: '1.5.18',
       mode: 'simple',
       botEnv: { AGY_CLI_OSC7501: 'off' },
@@ -444,7 +448,7 @@ describe('Antigravity OSC 7501 worker integration', () => {
     });
   }, 45_000);
 
-  for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
+  for (const backendType of backendCases) {
     it.skipIf(backendType === 'tmux' && !tmuxAvailable)(
       `antigravity ${backendType}: normalizes non-modal Approve plan blocked status to clear so artifact-review turns deliver final_output and accept follow-up turns`,
       async () => {

@@ -1316,6 +1316,8 @@ describe('AutoCompactCoordinator generation-aware teardown and cooldown retentio
 describe('auto-compact blocker transient classification', () => {
   const transient: AutoCompactBlocker[] = [
     'stream_card_pending',
+    'turn_starting',
+    'idle_compact_in_flight',
     'transferring',
     'protected_mutation',
     'pending_turns',
@@ -1334,6 +1336,8 @@ describe('auto-compact blocker transient classification', () => {
     'worker_not_ready',
     'cli_not_ready',
     'not_idle',
+    'pending_ask',
+    'awaiting_authorization',
     'usage_limited',
     'agent_attention',
     'adopted',
@@ -1359,6 +1363,10 @@ describe('auto-compact blocker transient classification', () => {
       cliReady: false,
       idle: false,
       streamCardSettled: false,
+      turnStarting: true,
+      idleCompactInFlight: true,
+      pendingAsk: true,
+      awaitingAuthorization: true,
       transferring: true,
       protectedMutation: true,
       pendingTurns: true,
@@ -1424,6 +1432,10 @@ describe('isAutoCompactEligible', () => {
     ['cliReady', false],
     ['idle', false],
     ['streamCardSettled', false],
+    ['turnStarting', true],
+    ['idleCompactInFlight', true],
+    ['pendingAsk', true],
+    ['awaitingAuthorization', true],
     ['transferring', true],
     ['protectedMutation', true],
     ['pendingTurns', true],
@@ -1765,7 +1777,10 @@ describe('auto-compact unattended worker write gate', () => {
     expect(worker).toContain("reason: `cli_restart:${reason}`, episode: restartEpisode");
     expect(worker).toContain("reason: 'codex_auto_upgrade', episode: upgradeEpisode");
     expect(worker).toContain("reason: `codex_auto_upgrade_restore_pass_${pass}`, episode: upgradeEpisode");
-    expect(worker.split('episode: activeRestartEpisode').length - 1).toBe(4); // includes rejection of a native compact request
+    // Five stable-episode stamps: the three prompt_ready emit sites, the
+    // native-compact rejection/settled payload, and the claude_exit predecessor
+    // tag (shared-client restart race, R16 follow-up).
+    expect(worker.split('episode: activeRestartEpisode').length - 1).toBe(5);
     // cliGeneration (spawn counter) is still stamped on every ready for fences.
     expect(worker).toContain('cliGeneration: cliSpawnGeneration');
     expect(types).toContain('episode?: number;');

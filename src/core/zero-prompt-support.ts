@@ -78,7 +78,7 @@ export function isScratchSandbox(opts?: {
  * (backendScreenEvidenceIsAuthoritativeForMutation) — the final would then be
  * held until the next user turn at best. cursor is unaffected (it emits the
  * final immediately rather than through that gate). */
-const ZERO_PROMPT_LOCAL_BACKENDS = ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const;
+const ZERO_PROMPT_LOCAL_BACKENDS = ['tmux', 'herdr', 'zellij', 'zmx', 'hc'] as const;
 
 export type ZeroPromptUnsupportedReason =
   | 'cli_unsupported'
@@ -220,7 +220,7 @@ export function supportsTranscriptReplyDeliveryForBot(
  * into the sandbox's private tmpfs. An allowlist makes a newly added transcript
  * CLI without host-state mounts fall back to `send` by default. */
 export const ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli', 'opencode', 'opencode2',
+  'claude-code', 'atomcode', 'codex', 'traex', 'coco', 'mtr', 'pi', 'oh-my-pi', 'ebsd', 'grok', 'cursor', 'doubao', 'nca', 'codebuddy', 'qodercli', 'onlyloops', 'opencode', 'opencode2',
 ]);
 
 /** Zero-injection has one extra transcript-capable CLI: antigravity only
@@ -243,7 +243,7 @@ const ZERO_PROMPT_ONCALL_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new
  *  so a newly added transcript CLI starts out falling back to `send` under
  *  scratch instead of silently. */
 export const SCRATCH_HOST_VIEW_TRANSCRIPT_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'atomcode', 'codex', 'traex', 'qodercli',
+  'claude-code', 'atomcode', 'codex', 'traex', 'qodercli', 'onlyloops',
 ]);
 
 /** Config-write gate (bot-config-invariants): explicit `transcript` + scratch is

@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -29,7 +30,7 @@ for (const cut of ['create', 'reserve', 'failure'] as const) for (const disabled
     const request = join(runDir, 'work#001/attempts/001/execution-capacity-request.json'), digest = createHash('sha256').update(readFileSync(request)).digest('hex');
     const writer = cut === 'failure' ? openDatabaseSyncOrThrow(prefix.sqlite) : undefined;
     try {
-      writer?.exec(`CREATE TRIGGER cold_release_fault BEFORE UPDATE ON executing_session_capacity WHEN instr(OLD.value, '${prefix.grant.token}') > 0 AND instr(NEW.value, '${prefix.grant.token}') = 0 BEGIN SELECT RAISE(ABORT, 'COLD_RELEASE_FAULT'); END`);
+      writer?.exec(`CREATE TRIGGER cold_release_fault BEFORE UPDATE ON execution_capacity_records WHEN OLD.token = '${prefix.grant.token}' AND NEW.token IS NULL BEGIN SELECT RAISE(ABORT, 'COLD_RELEASE_FAULT'); END`);
       appendEventDurable(journal, { type: 'runCancelRequested', cancelRequestId: 'cold-recovery-cancel', by: 'fixture-controller' });
       if (cut === 'failure') {
         const fault = new Promise<any>((resolve, reject) => { const timer = setTimeout(() => reject(new Error('real cold fault cut not reached')), 5000); seed.child.on('message', (m: any) => { if (m?.kind === 'rollback-fault') { clearTimeout(timer); resolve(m); } }); });
@@ -42,7 +43,7 @@ for (const cut of ['create', 'reserve', 'failure'] as const) for (const disabled
       seed.child.send({ kind: 'owned-exit' }); expect(await seed.done).toBe(0);
     } finally { writer?.exec('DROP TRIGGER IF EXISTS cold_release_fault'); writer?.close(); }
     const sql = openDatabaseSyncOrThrow(prefix.sqlite, { readOnly: true });
-    try { expect(JSON.parse((sql.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as any).value).records[prefix.grant.subjectId].token).toBe(prefix.grant.token); } finally { sql.close(); }
+    try { expect(readIndependentCapacityLedger(sql).records[prefix.grant.subjectId].token).toBe(prefix.grant.token); } finally { sql.close(); }
     const cold = launch('recover', disabled); expect(await Promise.race([cold.done, sleep(10000).then(() => cold.stderr() || 'timeout')])).toBe(0);
     const result = JSON.parse(readFileSync(cold.output, 'utf8'));
     expect(result.outcome).toMatchObject({ reason: 'terminal', runStatus: 'cancelled' }); expect(result.calls).toBe(0);

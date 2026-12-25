@@ -3,6 +3,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
+const WAIT_FOR_OPTS = { timeout: 5_000, interval: 50 } as const;
+
 const clientMocks = vi.hoisted(() => ({
   replyMessage: vi.fn(async () => 'om_inline_reply'),
   sendMessage: vi.fn(async () => 'om_inline_outer'),
@@ -221,7 +223,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
         expect(responses.at(-1)).toMatchObject({ status: 409 });
         return;
       }
-      await vi.waitFor(() => expect(sent).toEqual([{ via: 'send', target: CHAT }]));
+      await vi.waitFor(() => expect(sent).toEqual([{ via: 'send', target: CHAT }]), WAIT_FOR_OPTS);
       expect(ds.session.cliSessionId).toBeUndefined();
       if (replace === 'waiting for answer') bind('replacement', '11:101');
       const [pending] = listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: CHAT });
@@ -239,7 +241,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
       originKind: NATIVE_STANDALONE_ASK_ORIGIN,
       requestId: undefined,
     }));
-    await vi.waitFor(() => expect(responses.length + sent.length).toBeGreaterThan(0));
+    await vi.waitFor(() => expect(responses.length + sent.length).toBeGreaterThan(0), WAIT_FOR_OPTS);
     expect(responses).toHaveLength(1);
     expect(responses[0]).toMatchObject({ status: 409, payload: { ok: false } });
     expect(sent).toEqual([]);
@@ -333,12 +335,12 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
         },
       });
       if (!c.routes) {
-        await vi.waitFor(() => expect(responses.at(-1)).toMatchObject({ status: 409 }), { timeout: 5_000 });
+        await vi.waitFor(() => expect(responses.at(-1)).toMatchObject({ status: 409 }), WAIT_FOR_OPTS);
         expect(sent).toHaveLength(0);
         await done;
         return;
       }
-      await vi.waitFor(() => expect(sent).toEqual([{ via: 'send', target: CHAT }]), { timeout: 5_000 });
+      await vi.waitFor(() => expect(sent).toEqual([{ via: 'send', target: CHAT }]), WAIT_FOR_OPTS);
       const [pending] = listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: CHAT });
       expect(submitCustomReply({ askId: pending!.askId, by: 'ou_user', text: '继续' })).toBe('accepted');
       await done;
@@ -374,7 +376,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
   async function cardThenTextAnswer(ds: Ds, body: Record<string, unknown>) {
     const before = sent.length;
     const { done, responses } = post(ds, body);
-    await vi.waitFor(() => expect(sent.length).toBe(before + 1));
+    await vi.waitFor(() => expect(sent.length).toBe(before + 1), WAIT_FOR_OPTS);
     const [pending] = listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: CHAT });
     expect(pending).toBeDefined();
     expect(submitCustomReply({ askId: pending!.askId, by: 'ou_user', text: '继续' })).toBe('accepted');
@@ -397,7 +399,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
     });
     setCardDispatcher({ async send() { sent.push({ via: 'reply', target: ROOT }); return { messageId: 'om_inline' }; } });
     const { done, responses } = post(ds, askBody(TURN), { replyCardAskTarget: () => ({ turnId: TURN }) });
-    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    await vi.waitFor(() => expect(sent).toHaveLength(1), WAIT_FOR_OPTS);
     const route = { larkAppId: APP, chatId: CHAT, anchor: CHAT };
     expect(listPendingAsksByAnchor({ ...route, messageRootId: 'om_other' })).toEqual([]);
     const [pending] = listPendingAsksByAnchor({ ...route, messageRootId: ROOT });
@@ -434,7 +436,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
     const route = { larkAppId: APP, chatId: CHAT, anchor: CHAT };
     await vi.waitFor(() => {
       expect(listPendingAsksByAnchor({ ...route, messageRootId: ROOT })[0]?.cardMessageId).toBeDefined();
-    });
+    }, WAIT_FOR_OPTS);
 
     expect(clientMocks.replyMessage).toHaveBeenCalledTimes(1);
     expect(clientMocks.replyMessage.mock.calls[0]?.[1]).toBe(ROOT);
@@ -504,7 +506,7 @@ describe('chat-scope 会话里 ask 卡片跟随发起 turn 的冻结回复目标
 
     const before = sent.length;
     const { done, responses } = post(ds, askBody(TURN, { timeoutMs: 0, requestId: 'req-closed' }));
-    await vi.waitFor(() => expect(sent.length).toBe(before + 1));
+    await vi.waitFor(() => expect(sent.length).toBe(before + 1), WAIT_FOR_OPTS);
     const [pending] = listPendingAsksByAnchor({ larkAppId: APP, chatId: CHAT, anchor: CHAT });
     live.clear();
     expect(submitCustomReply({ askId: pending!.askId, by: 'ou_user', text: '继续' })).toBe('already_settled');

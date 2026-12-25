@@ -636,6 +636,17 @@ function lastInteractiveCardSelectOption(label: string): { value: Record<string,
   throw new Error(`card select option not found: ${label}`);
 }
 
+async function waitForAsyncCondition(predicate: () => boolean, timeoutMs = 5_000): Promise<void> {
+  if (predicate()) return;
+  await Promise.resolve();
+  if (predicate()) return;
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 5));
+    if (predicate()) return;
+  }
+}
+
 async function waitForNewPatchedCard(afterIndex = patchedMessages.length): Promise<any | undefined> {
   for (let i = 0; i < 20; i += 1) {
     if (patchedMessages.length > afterIndex) {
@@ -1172,7 +1183,7 @@ describe('VC meeting daemon session lifecycle', () => {
       expect(submitted).toMatchObject({ ok: true, status: 'pending' });
       await __vcMeetingAgentTest.handleCardAction({ operator: { open_id: inviter },
         action: { value: lastInteractiveCardButton('同意语音') } }, APP_ID);
-      await new Promise(resolve => setTimeout(resolve, 2));
+      await waitForAsyncCondition(() => realtimeVoiceEvents.includes('speak:inviter approved voice'));
       expect(realtimeVoiceEvents).toContain('speak:inviter approved voice');
       const handled = await __vcMeetingAgentTest.handleTemporaryAuthCommand({
         larkAppId: APP_ID, chatId: 'oc_listener_1', commandContent: '/vc-auth @Guest',
@@ -3307,7 +3318,7 @@ describe('VC meeting daemon session lifecycle', () => {
       sandbox: true,
       protectedResults: true,
       protectedResultTools: { 'report-plugin': ['report'] },
-      backendType: 'pty',
+      backendType: 'hc',
       vcMeetingReceiver: {
         listenerAppId: APP_ID,
         meetingId: 'm_joined_222222224',
@@ -10845,7 +10856,11 @@ describe('VC meeting daemon session lifecycle', () => {
     }, APP_ID);
 
     expect(approved.header.title.content).toBe('语音播报处理中');
-    await new Promise(resolve => setTimeout(resolve, 2));
+    await waitForAsyncCondition(() =>
+      realtimeVoiceEvents.includes('speak:大家好，我来补充一个风险。')
+      && patchedMessages.length > 0
+      && JSON.parse(patchedMessages.at(-1)!.content).header.title.content === '已同意语音发言'
+      && triggerSessionCalls.at(-1)?.req.envelope.format === 'botmux.vc-meeting.output-result.v1');
     expect(realtimeVoiceEvents).toContain('speak:大家好，我来补充一个风险。');
     expect(JSON.parse(patchedMessages.at(-1)!.content).header.title.content).toBe('已同意语音发言');
     expect(triggerSessionCalls.at(-1)?.req.envelope.format).toBe('botmux.vc-meeting.output-result.v1');
@@ -11203,8 +11218,11 @@ describe('VC meeting daemon session lifecycle', () => {
     expect((second as { ok: false; error: string }).error).toContain('正在执行');
     expect(patchedMessages.map(msg => JSON.parse(msg.content).header.title.content)).not.toContain('输出请求已被新请求取代');
 
+    const patchCountBeforeRelease = patchedMessages.length;
     realtimeVoiceSpeakHolds.resolvers.splice(0).forEach(resolve => resolve());
-    await new Promise(resolve => setTimeout(resolve, 2));
+    await waitForAsyncCondition(() =>
+      patchedMessages.length > patchCountBeforeRelease
+      && JSON.parse(patchedMessages.at(-1)!.content).header.title.content === '已同意语音发言');
     expect(JSON.parse(patchedMessages.at(-1)!.content).header.title.content).toBe('已同意语音发言');
   });
 
@@ -11257,7 +11275,9 @@ describe('VC meeting daemon session lifecycle', () => {
     }, APP_ID);
 
     expect(allowed.header.title.content).toBe('语音播报处理中');
-    await new Promise(resolve => setTimeout(resolve, 2));
+    await waitForAsyncCondition(() =>
+      realtimeVoiceEvents.includes('speak:第一条语音需要审批。')
+      && runtimeStoreRecords.find(record => record.meeting.id === 'm_joined_343434343')?.voiceOutputPolicy === 'allow');
     expect(realtimeVoiceEvents).toContain('speak:第一条语音需要审批。');
     expect(runtimeStoreRecords.find(record => record.meeting.id === 'm_joined_343434343')?.voiceOutputPolicy).toBe('allow');
 
@@ -11852,7 +11872,7 @@ describe('VC meeting daemon session lifecycle', () => {
     }, APP_ID);
 
     expect(approved.header.title.content).toBe('语音播报处理中');
-    await new Promise(resolve => setTimeout(resolve, 2));
+    await waitForAsyncCondition(() => realtimeVoiceEvents.includes('speak:大家同意吗？那就继续推进！'));
     expect(realtimeVoiceEvents).toContain('speak:大家同意吗？那就继续推进！');
   });
 

@@ -1,4 +1,5 @@
-import type { TrustedCaller } from '../types.js';
+import { codexAppAdmissionPolicy, computeCodexAppSteerable, codexAppSteerFields } from '../utils/codex-app-steerable.js';
+import type { SubstituteTrigger, TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { getBot } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -13,6 +14,38 @@ export function isSerialGroupInput(ds: DaemonSession, caller?: TrustedCaller): b
     || caller.source === 'schedule_creator' || ds.adoptedFrom
     || ds.chatType !== 'group') return false;
   return getBot(ds.larkAppId).config.groupSerialInput?.[ds.chatId] === true;
+}
+
+export function codexAppFollowUpModeState(ds: DaemonSession, effectiveCliId?: string):
+  { mode: 'steer' | 'queue'; revision: number; groupLocked: boolean } | undefined {
+  if (ds.adoptedFrom || ds.session.adoptedFrom || ds.initConfig?.adoptMode
+    || ds.session.headless || ds.session.vcMeetingReceiver || ds.session.workflowNode
+    || ds.session.messageListenerRun || ds.initConfig?.existingAppServerEndpoint
+    || ds.session.existingAppServerEndpoint || ds.session.sharedThreadOpening
+    || ds.initConfig?.backendType === 'remote-runner' || ds.session.backendType === 'remote-runner'
+    || (ds.chatType !== 'group' && ds.chatType !== 'p2p')) return;
+  const cliId = effectiveCliId ?? ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId;
+  let bot;
+  try { bot = getBot(ds.larkAppId).config; } catch { return; }
+  if (bot.apiOnly || !isCodexAppCliId(cliId ?? bot.cliId)) return;
+  const groupLocked = ds.chatType === 'group' && bot.groupSerialInput?.[ds.chatId] === true;
+  const preference = ds.session.codexAppFollowUpMode;
+  return { mode: groupLocked || preference?.mode === 'queue' ? 'queue' : 'steer', revision: preference?.revision ?? 0, groupLocked };
+}
+
+/** Preserve the root's ability to receive steer independently of this input's
+ * default delivery. Group policy still overrides even explicit steer. */
+export function resolveThreadReplyCodexAppSteerPolicy(
+  ds: DaemonSession | undefined,
+  caller: TrustedCaller | undefined,
+  facts: Parameters<typeof computeCodexAppSteerable>[0],
+  trigger?: SubstituteTrigger,
+): ReturnType<typeof codexAppSteerFields> {
+  if (ds && isSerialGroupInput(ds, caller)) return {};
+  const policy = codexAppAdmissionPolicy(facts, caller?.requestUserOpenId, trigger);
+  if (!ds || codexAppFollowUpModeState(ds)?.mode !== 'queue') return policy;
+  if (facts.isForeignBot && facts.explicitBotSteer) return policy;
+  return policy.codexAppSteerable ? { codexAppReceiveSteer: true } : {};
 }
 
 /** Bot→bot input goes to the Queue: an inbound IM message from a foreign bot

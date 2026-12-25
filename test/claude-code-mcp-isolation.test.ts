@@ -2,7 +2,7 @@ import { describe, it, expect, vi, afterEach } from 'vitest';
 import { partialOriginalModule } from './helpers/partial-original-module.js';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 
 vi.mock('../src/adapters/cli/registry.js', function () {
   type Registry = typeof import('../src/adapters/cli/registry.js');
@@ -14,6 +14,7 @@ vi.mock('../src/adapters/cli/registry.js', function () {
 });
 
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
+import { botmuxGatewayServerConfig } from '../src/core/plugins/mcp/gateway-installer.js';
 
 const BASE = { sessionId: 's1', resume: false } as const;
 const STATE_PATH = () => join(homedir(), '.claude.json');
@@ -33,7 +34,49 @@ function mcpConfigOf(args: string[]): Record<string, unknown> {
 }
 
 describe('claude-code buildArgs MCP isolation', () => {
-  it('emits nothing extra when isolation is unset', () => {
+  const active = { mcpGatewayActive: true };
+  it.each([
+    { resume: false, forkSession: false },
+    { resume: true, forkSession: false },
+    { resume: true, forkSession: true },
+  ])('injects only the live gateway before another flag ($resume, $forkSession)', launch => {
+    writeStateFile({ user: { command: 'user' } });
+    const adapter = createClaudeCodeAdapter('/usr/bin/claude');
+    const args = adapter.buildArgs({ ...BASE, ...launch, ...active, promptInjection: 'none' });
+    expect(args).not.toContain('--strict-mcp-config');
+    expect(args.filter(arg => arg === '--mcp-config')).toHaveLength(1);
+    expect(args[args.indexOf('--mcp-config') + 2]).toBe('--disallowed-tools');
+    const servers = mcpConfigOf(args).mcpServers as Record<string, unknown>;
+    expect(Object.keys(servers)).toEqual(['botmux']);
+    expect(servers.botmux).toMatchObject({
+      type: 'stdio', args: ['mcp', 'serve'],
+      env: {
+        BOTMUX_MCP_GATEWAY: '1',
+        BOTMUX_SESSION_ID: '${BOTMUX_SESSION_ID:-}',
+        SESSION_DATA_DIR: '${SESSION_DATA_DIR:-}',
+        BOTMUX_MCP_GATEWAY_SOCKET: '${BOTMUX_MCP_GATEWAY_SOCKET:-}',
+        BOTMUX_MCP_GATEWAY_REQUIRED: '${BOTMUX_MCP_GATEWAY_REQUIRED:-}',
+      },
+    });
+  });
+
+  it('omits the gateway when the worker has no host', () => {
+    const inactive = { ...BASE, mcpGatewayActive: false };
+    expect(createClaudeCodeAdapter().buildArgs(inactive)).not.toContain('--mcp-config');
+  });
+
+  it.each([true, false])('keeps a single strict config with a live gateway (read-only %s)', substituteReadOnly => {
+    const args = createClaudeCodeAdapter().buildArgs({
+      ...BASE, ...active, substituteReadOnly, promptInjection: 'none',
+      claudeCodeIsolation: { strictMcpConfig: !substituteReadOnly },
+    });
+    expect(args).toContain('--strict-mcp-config');
+    expect(args.filter(arg => arg === '--mcp-config')).toHaveLength(1);
+    expect(args[args.indexOf('--mcp-config') + 2]).toBe('--disallowed-tools');
+    expect(mcpConfigOf(args).mcpServers).toMatchObject({ botmux: { args: ['mcp', 'serve'] } });
+  });
+
+  it('emits nothing extra when isolation and host status are unset', () => {
     const args = createClaudeCodeAdapter('/usr/bin/claude').buildArgs({ ...BASE });
     expect(args).not.toContain('--strict-mcp-config');
     expect(args).not.toContain('--mcp-config');
@@ -71,13 +114,21 @@ describe('claude-code buildArgs MCP isolation', () => {
     expect(servers.other).toBeUndefined();
   });
 
-  it('prefers the installed botmux entry over a synthesized one', () => {
-    const installed = { type: 'stdio', command: '/opt/botmux', args: ['mcp', 'serve'] };
-    writeStateFile({ botmux: installed });
-    const args = createClaudeCodeAdapter('/usr/bin/claude')
-      .buildArgs({ ...BASE, claudeCodeIsolation: { strictMcpConfig: true } });
-    const servers = mcpConfigOf(args).mcpServers as Record<string, unknown>;
-    expect(servers.botmux).toEqual(installed);
+  it.each([false, true])('reserves botmux but reads other allowed servers from state (redirected %s)', redirected => {
+    const statePath = redirected ? join(homedir(), 'redirected.json') : STATE_PATH();
+    const allowed = { command: 'profile-tool' };
+    const original = JSON.stringify({ mcpServers: { botmux: { command: 'custom' }, allowed } });
+    writeFileSync(statePath, original);
+    try {
+      const args = createClaudeCodeAdapter('/usr/bin/claude').buildArgs({
+        ...BASE, ...active, claudeStateJsonPath: redirected ? statePath : undefined,
+        claudeCodeIsolation: { strictMcpConfig: true, allowedMcpServers: ['botmux', 'allowed'] },
+      });
+      expect(mcpConfigOf(args).mcpServers).toEqual({ botmux: botmuxGatewayServerConfig(), allowed });
+      expect(readFileSync(statePath, 'utf8')).toBe(original);
+    } finally {
+      rmSync(statePath, { force: true });
+    }
   });
 
   it('fails closed when an allowed server has no definition', () => {

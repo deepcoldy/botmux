@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, rmSync, unlinkSync } from 'node:fs';
 import { basename, dirname, join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { FileLockTimeoutError, withFileLock, withFileLockSync } from '../utils/file-lock.js';
+import { FileLockTimeoutError, acquireFileLockSync, withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
 import { PROVIDER_TTL_MS } from '../workflows/shared/provider-reconciler.js';
 import { buildBridgeSendMarkerContent } from './bridge-fallback-gate.js';
@@ -49,7 +49,11 @@ export interface TurnSendLedgerRecord extends TurnSendLedgerKey {
   version: 1;
   /** A provider call may have committed before its response/receipt was saved.
    * Shared by explicit sends and the opted-in ordinary bridge publisher. */
-  publication?: { fingerprint: string; providerUuid: string; startedAtMs: number };
+  publication?: { fingerprint: string; providerUuid: string; startedAtMs: number; scheduleResultEventAtMs?: number };
+  /** Definite no-side-effect rejection of one scheduled per-target publication.
+   * Unlike the aggregate failure sidecar, this survives beside older completed
+   * content keys and orders exactly against their deliveredAtMs event times. */
+  scheduleResultRejected?: { rejectedAtMs: number };
   nonIdempotentSequence?: {
     fingerprint: string;
     target: string;
@@ -63,6 +67,9 @@ export interface TurnSendLedgerRecord extends TurnSendLedgerKey {
     fingerprint: string;
     messageId: string;
     deliveredAtMs: number;
+    /** When a durable card receipt rebuilt this pruned row. Retention starts at
+     * this revalidation time, not at the original delivery time. */
+    restoredAtMs?: number;
     /** Exact pre-dispatch send timestamp used for structured reply event_key
      *  deduplication and for restoring bridge-marker windows after replay. */
     sentAtMs?: number;
@@ -108,6 +115,10 @@ export type TurnSendLedgerInspection = Pick<TurnSendLedgerKey, 'larkAppId' | 'se
       deliveredAtMs: number;
     }
   | {
+      state: 'rejected';
+      rejectedAtMs: number;
+    }
+  | {
       state: 'incomplete' | 'in_flight';
       target: string;
       stepCount: number;
@@ -121,6 +132,7 @@ export const TURN_SEND_LEDGER_COMPLETED_RETENTION_MS = 30 * 24 * 60 * 60_000;
 const TURN_SEND_LEDGER_PRUNE_INTERVAL_MS = 24 * 60 * 60_000;
 const TURN_SEND_LEDGER_PRUNE_MARKER = '.completed-prune';
 const TURN_SEND_LEDGER_RECORD_RE = /^[a-f0-9]{32}\.json$/;
+const SCHEDULE_RESULT_RESERVATION_RE = /^\.schedule-result-event-[a-f0-9]{32}\.json$/;
 // Session ids become a directory name. The leading alphanumeric rules out `.`,
 // `..` and the dot-prefixed prune marker/lock files at the ledger root.
 const TURN_SEND_LEDGER_SESSION_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
@@ -235,6 +247,96 @@ export class TurnSendLedger {
     }
   }
 
+  /** Serialize a multi-record publication group under a synthetic key. The
+   * inner execute still takes its own per-content receipt lock. */
+  async withReceiptLock<T>(key: TurnSendLedgerKey, write: () => Promise<T>): Promise<T> {
+    this.ensureSessionDirectory(key);
+    return withFileLock(this.recordPath(key), write, { maxWaitMs: 60_000 });
+  }
+
+  /** Enter an uncontended publication without an async fsp.open round-trip.
+   * The lease remains held across provider dispatch exactly as withFileLock;
+   * contention falls back to the existing asynchronous stale-break/wait path. */
+  private async withExecutionLock<T>(key: TurnSendLedgerKey, write: () => Promise<T>): Promise<T> {
+    let lease: ReturnType<typeof acquireFileLockSync> | undefined;
+    try {
+      lease = acquireFileLockSync(this.recordPath(key), { maxWaitMs: 0 });
+    } catch (error) {
+      if (!(error instanceof FileLockTimeoutError)) throw error;
+    }
+    if (!lease) return withFileLock(this.recordPath(key), write, { maxWaitMs: 60_000 });
+    try { return await write(); }
+    finally { lease.release(); }
+  }
+
+  private scheduleResultEventReservationPath(key: TurnSendLedgerKey): string {
+    return join(this.sessionDirectory(key.sessionId), `.schedule-result-event-${this.id(key)}.json`);
+  }
+
+  private scheduleResultReservationPathForRecord(record: TurnSendLedgerRecord): string | undefined {
+    if (!record.turnId.startsWith('schedule-result:')) return undefined;
+    const separator = record.turnId.lastIndexOf(':');
+    if (separator <= 'schedule-result:'.length) return undefined;
+    const targetPrefix = record.turnId.slice(0, separator);
+    return this.scheduleResultEventReservationPath({
+      larkAppId: record.larkAppId,
+      sessionId: record.sessionId,
+      turnId: `${targetPrefix}:serialization`,
+    });
+  }
+
+  private scheduleResultReservationPaths(): string[] {
+    const paths: string[] = [];
+    for (const name of readdirSync(this.directory).sort()) {
+      if (!TURN_SEND_LEDGER_SESSION_RE.test(name)) continue;
+      const sessionDirectory = join(this.directory, name);
+      const stat = lstatSync(sessionDirectory);
+      if (stat.isSymbolicLink() || !stat.isDirectory()) continue;
+      for (const file of readdirSync(sessionDirectory)
+        .filter(entry => SCHEDULE_RESULT_RESERVATION_RE.test(entry)).sort()) {
+        paths.push(join(sessionDirectory, file));
+      }
+    }
+    return paths;
+  }
+
+  /** Reserve a durable per-target event order in a short critical section. This
+   * lock is deliberately separate from the publication lock held during provider
+   * I/O, so a local no-send outcome can be ordered without waiting for that I/O. */
+  async reserveScheduleResultEventAtMs(key: TurnSendLedgerKey): Promise<number> {
+    if (!key.turnId.endsWith(':serialization')) throw new Error('Invalid scheduled-result event reservation key');
+    this.ensureSessionDirectory(key);
+    const path = this.scheduleResultEventReservationPath(key);
+    return withFileLock(path, async () => {
+      let reserved = 0;
+      if (existsSync(path)) {
+        const stat = lstatSync(path);
+        if (!stat.isFile() || stat.isSymbolicLink()) throw new Error('Unsafe scheduled-result event reservation');
+        const value = JSON.parse(readFileSync(path, 'utf8')) as { version?: unknown; lastEventMs?: unknown };
+        if (value.version !== 1 || !Number.isSafeInteger(value.lastEventMs) || (value.lastEventMs as number) <= 0) {
+          throw new Error('Invalid scheduled-result event reservation');
+        }
+        reserved = value.lastEventMs as number;
+      }
+      let observed = 0;
+      const prefix = key.turnId.slice(0, -':serialization'.length);
+      for (const recordPath of this.recordPaths()) {
+        const record = this.readPath(recordPath);
+        if (!record.turnId.startsWith(`${prefix}:`)) continue;
+        if (record.final) observed = Math.max(observed, record.final.deliveredAtMs);
+        if (record.scheduleResultRejected) observed = Math.max(observed, record.scheduleResultRejected.rejectedAtMs);
+        if (record.publication) {
+          observed = Math.max(observed, record.publication.scheduleResultEventAtMs ?? record.publication.startedAtMs);
+        }
+      }
+      const eventAtMs = Math.max(Date.now(), reserved + 1, observed + 1);
+      atomicWriteFileSync(path, JSON.stringify({ version: 1, lastEventMs: eventAtMs }), {
+        mode: 0o600, durable: true, followTargetSymlink: false,
+      });
+      return eventAtMs;
+    }, { maxWaitMs: 60_000 });
+  }
+
   requiresOriginalImReply(key: TurnSendLedgerKey): boolean {
     return this.handoffFenced(key) && readFileSync(this.handoffFencePath(key), 'utf8') === 'v1-im\n';
   }
@@ -296,6 +398,8 @@ export class TurnSendLedger {
     }
     if (record.final && (!record.final.fingerprint || !record.final.messageId
       || !Number.isFinite(record.final.deliveredAtMs)
+      || (record.final.restoredAtMs !== undefined
+        && (!Number.isSafeInteger(record.final.restoredAtMs) || record.final.restoredAtMs <= 0))
       || (record.final.sentAtMs !== undefined
         && (!Number.isSafeInteger(record.final.sentAtMs) || record.final.sentAtMs <= 0)))) {
       throw new Error('Invalid turn-send final record');
@@ -303,8 +407,15 @@ export class TurnSendLedger {
     const sequence = record.nonIdempotentSequence;
     if (record.publication && (!/^[a-f0-9]{64}$/.test(record.publication.fingerprint)
       || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.providerUuid)
-      || !Number.isFinite(record.publication.startedAtMs))) {
+      || !Number.isFinite(record.publication.startedAtMs)
+      || (record.publication.scheduleResultEventAtMs !== undefined
+        && (!Number.isSafeInteger(record.publication.scheduleResultEventAtMs)
+          || record.publication.scheduleResultEventAtMs <= 0)))) {
       throw new Error('Invalid turn-send publication record');
+    }
+    if (record.scheduleResultRejected && (!Number.isSafeInteger(record.scheduleResultRejected.rejectedAtMs)
+      || record.scheduleResultRejected.rejectedAtMs <= 0 || record.final || sequence)) {
+      throw new Error('Invalid scheduled-result rejection record');
     }
     if (sequence && (
       !sequence.fingerprint
@@ -325,6 +436,15 @@ export class TurnSendLedger {
       throw new Error('Invalid turn-send non-idempotent sequence record');
     }
     return record;
+  }
+
+  /** Like readPath, but a record that vanished after the directory snapshot yields undefined. */
+  private readPathIfPresent(path: string): TurnSendLedgerRecord | undefined {
+    try { return this.readPath(path); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return undefined;
+      throw error;
+    }
   }
 
   private readPath(path: string): TurnSendLedgerRecord {
@@ -364,6 +484,34 @@ export class TurnSendLedger {
   readFinalForAttempt(key: TurnSendLedgerKey): TurnSendLedgerRecord['final'] {
     const record = this.read(key);
     return record?.dispatchAttempt === key.dispatchAttempt ? record?.final : undefined;
+  }
+
+  /** Completed finals recorded for one session. Terminal receipts use this to
+   *  detect a final that already answered the same visible position after a
+   *  queued duplicate turn's inbound message arrived, so that turn cannot
+   *  later post a contradictory "no reply needed" receipt. */
+  listFinalsForSession(filter: { larkAppId: string; sessionId: string }): TurnSendLedgerRecord[] {
+    const records: TurnSendLedgerRecord[] = [];
+    const collect = (directory: string): void => {
+      let directoryStat;
+      try { directoryStat = lstatSync(directory); } catch { return; }
+      if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) return;
+      for (const file of readdirSync(directory).filter(entry => TURN_SEND_LEDGER_RECORD_RE.test(entry)).sort()) {
+        try {
+          const record = this.readPath(join(directory, file));
+          if (record.larkAppId !== filter.larkAppId || record.sessionId !== filter.sessionId || !record.final) continue;
+          records.push(record);
+        } catch {
+          // A torn or foreign record must not hide a valid final for another turn.
+        }
+      }
+    };
+    // Current per-session layout.
+    try { collect(this.sessionDirectory(filter.sessionId)); } catch { /* unsafe path */ }
+    // Legacy flat layout (<ledger-root>/<hash>.json): readFinalForAttempt still
+    // reads it via legacyPath, so the cross-turn matcher must see it too.
+    collect(this.directory);
+    return records;
   }
 
   private write(key: TurnSendLedgerKey, record: TurnSendLedgerRecord): void {
@@ -415,6 +563,9 @@ export class TurnSendLedger {
       ...identity, state: 'in_flight', target: record.publication.providerUuid,
       stepCount: 1, completedSteps: 0, inFlightStep: 1,
     };
+    if (!sequence && record.scheduleResultRejected) return {
+      ...identity, state: 'rejected', rejectedAtMs: record.scheduleResultRejected.rejectedAtMs,
+    };
     if (!sequence) throw new Error('Invalid empty turn-send ledger record');
     return {
       ...identity,
@@ -427,7 +578,10 @@ export class TurnSendLedger {
   }
 
   /** Resolve hashed filenames back to operator-facing session/turn identities. */
-  inspect(filter: { larkAppId?: string; sessionId?: string; turnId?: string } = {}): TurnSendLedgerInspection[] {
+  inspect(
+    filter: { larkAppId?: string; sessionId?: string; turnId?: string } = {},
+    options: { tolerateMissing?: boolean } = {},
+  ): TurnSendLedgerInspection[] {
     if (!existsSync(this.directory)) return [];
     const directoryStat = lstatSync(this.directory);
     if (directoryStat.isSymbolicLink() || !directoryStat.isDirectory()) {
@@ -435,7 +589,10 @@ export class TurnSendLedger {
     }
     const records: TurnSendLedgerInspection[] = [];
     for (const path of this.recordPaths()) {
-      const record = this.readPath(path);
+      // A sweep running inside prune must not abort the whole round when a
+      // record is migrated or deleted after this enumeration snapshot.
+      const record = options.tolerateMissing ? this.readPathIfPresent(path) : this.readPath(path);
+      if (!record) continue;
       if (filter.larkAppId && record.larkAppId !== filter.larkAppId) continue;
       if (filter.sessionId && record.sessionId !== filter.sessionId) continue;
       if (filter.turnId && record.turnId !== filter.turnId) continue;
@@ -482,13 +639,25 @@ export class TurnSendLedger {
     const cutoffMs = nowMs - TURN_SEND_LEDGER_COMPLETED_RETENTION_MS;
     let removed = 0;
     let retained = 0;
-    for (const path of this.recordPaths()) {
+    const paths = this.recordPaths();
+    const rejectedPaths = new Set<string>();
+    for (const path of paths) {
+      // The record may vanish between the snapshot and this read.
+      const record = this.readPathIfPresent(path);
+      if (!record) continue;
+      if (record.scheduleResultRejected && !record.final && !record.publication) rejectedPaths.add(path);
+    }
+    // Completed bodies are pruned before rejection tombstones. A newer rejection
+    // therefore never disappears while an older completed body remains visible.
+    for (const path of paths) {
+      if (rejectedPaths.has(path)) continue;
       try {
         await withFileLock(path, async () => {
-          if (!existsSync(path)) return;
-          const record = this.readPath(path);
+          const record = this.readPathIfPresent(path);
+          if (!record) return;
+          if (record.scheduleResultRejected && !record.final && !record.publication) return;
           if (existsSync(this.retainedFinalPath(record))) { retained++; return; }
-          if (record.final && record.final.deliveredAtMs <= cutoffMs) {
+          if (record.final && (record.final.restoredAtMs ?? record.final.deliveredAtMs) <= cutoffMs) {
             // Only a scheduled turn's still-uncertain protected arm needs the
             // ordinary final to preserve delivered precedence. Human turns never
             // consult scheduled settlement, and a completed protected primary is
@@ -516,7 +685,89 @@ export class TurnSendLedger {
         retained++;
       }
     }
+    for (const path of rejectedPaths) {
+      try {
+        const snapshot = this.readPathIfPresent(path);
+        if (!snapshot) continue;
+        const separator = snapshot.turnId.lastIndexOf(':');
+        if (separator < 0) throw new Error('Invalid scheduled-result rejection key');
+        const targetPrefix = snapshot.turnId.slice(0, separator);
+        const serializationKey = { larkAppId: snapshot.larkAppId, sessionId: snapshot.sessionId,
+          turnId: `${targetPrefix}:serialization` };
+        await withFileLock(this.recordPath(serializationKey), async () => {
+          const record = this.readPathIfPresent(path);
+          if (!record) return;
+          const rejected = record.scheduleResultRejected;
+          if (!rejected || record.final || record.publication || record.nonIdempotentSequence) return;
+          if (existsSync(this.retainedFinalPath(record)) || rejected.rejectedAtMs > cutoffMs) {
+            retained++;
+            return;
+          }
+          // Do not delete the newer rejection while an older completed body is
+          // still visible (including a busy record retained by the first pass).
+          // The target lock also prevents an older in-flight publication from
+          // recovering into that empty window before this tombstone is removed.
+          const hasOlderCompleted = this.inspect({ larkAppId: record.larkAppId, sessionId: record.sessionId },
+            { tolerateMissing: true })
+            .some(candidate => candidate.state === 'completed'
+              && candidate.turnId.startsWith(`${targetPrefix}:`)
+              && candidate.deliveredAtMs <= rejected.rejectedAtMs);
+          if (hasOlderCompleted) {
+            retained++;
+            return;
+          }
+          await withFileLock(path, async () => {
+            const current = this.readPathIfPresent(path);
+            if (!current) return;
+            if (current.final || current.publication || current.nonIdempotentSequence
+              || current.scheduleResultRejected?.rejectedAtMs !== rejected.rejectedAtMs) return;
+            unlinkSync(path);
+            rmSync(this.handoffFencePath(current), { force: true });
+            rmSync(this.scheduleFailurePath(current), { force: true });
+            removed++;
+          }, { maxWaitMs: 0 });
+        }, { maxWaitMs: 0 });
+      } catch (error) {
+        if (!(error instanceof FileLockTimeoutError)) throw error;
+        retained++;
+      }
+    }
+    await this.pruneScheduleResultReservations(cutoffMs);
     return { removed, retained };
+  }
+
+  private async pruneScheduleResultReservations(cutoffMs: number): Promise<void> {
+    const reservationPaths = this.scheduleResultReservationPaths();
+    if (reservationPaths.length === 0) return;
+
+    const liveReservationPaths = new Set<string>();
+    for (const path of this.recordPaths()) {
+      const record = this.readPathIfPresent(path);
+      if (!record) continue;
+      const reservationPath = this.scheduleResultReservationPathForRecord(record);
+      if (reservationPath) liveReservationPaths.add(reservationPath);
+    }
+
+    for (const path of reservationPaths) {
+      if (liveReservationPaths.has(path)) continue;
+      try {
+        await withFileLock(path, async () => {
+          if (!existsSync(path) || liveReservationPaths.has(path)) return;
+          const stat = lstatSync(path);
+          if (!stat.isFile() || stat.isSymbolicLink()) {
+            throw new Error('Unsafe scheduled-result event reservation');
+          }
+          // A new reservation atomically refreshes mtime while holding this same
+          // lock. Recent files stay even when their publication record has not
+          // appeared yet; an old file can safely rebuild from current records.
+          if (stat.mtimeMs > cutoffMs) return;
+          unlinkSync(path);
+        }, { maxWaitMs: 0 });
+      } catch (error) {
+        if (!(error instanceof FileLockTimeoutError)) throw error;
+        // A live reservation is publishing; the next daily sweep can retry.
+      }
+    }
   }
 
   /**
@@ -621,15 +872,58 @@ export class TurnSendLedger {
     }, { maxWaitMs: 60_000 });
   }
 
+  /** Rebuild a pruned final receipt from separately verified durable delivery
+   * evidence. This performs no provider I/O. A conflicting ledger state fails
+   * closed; a crash after this write is recoverable by the ordinary replay path. */
+  async restoreFinalReceipt(
+    key: TurnSendLedgerKey,
+    renderedContent: string,
+    receipt: { messageId: string; sentAtMs: number; deliveredAtMs?: number },
+  ): Promise<TurnSendLedgerResult> {
+    if (!receipt.messageId.trim()) throw new Error('Cannot restore a final receipt without its message id');
+    this.ensureSessionDirectory(key);
+    return withFileLock(this.recordPath(key), async () => {
+      const record = this.read(key) ?? { ...key, version: 1 as const };
+      const fingerprint = this.fingerprint(renderedContent);
+      if (record.final) {
+        if (record.final.fingerprint !== fingerprint) {
+          throw new Error('本轮 final 已投递，但本次请求与已投递记录不同；如需补充消息，请使用 --response-kind auxiliary');
+        }
+        return {
+          messageId: record.final.messageId,
+          replayed: true,
+          ...(record.final.sentAtMs !== undefined ? { sentAtMs: record.final.sentAtMs } : {}),
+        };
+      }
+      if (record.publication && record.publication.fingerprint !== fingerprint) {
+        throw new Error('本轮 final 投递结果未知，不能恢复另一份请求；请先核对 turn-send-ledger');
+      }
+      if (record.nonIdempotentSequence) {
+        throw new Error('本轮存在未完成的分块投递，不能从卡片回执覆盖；请先核对 turn-send-ledger');
+      }
+      const sentAtMs = normalizeSentAtMs(receipt.sentAtMs);
+      if (sentAtMs === undefined) throw new Error('Cannot restore a final receipt without its original receipt time');
+      const deliveredAtMs = normalizeSentAtMs(receipt.deliveredAtMs) ?? sentAtMs;
+      record.final = { fingerprint, messageId: receipt.messageId, deliveredAtMs, sentAtMs, restoredAtMs: Date.now() };
+      delete record.publication;
+      this.write(key, record);
+      return { messageId: receipt.messageId, replayed: false, sentAtMs };
+    }, { maxWaitMs: 60_000 });
+  }
+
   async execute(
     key: TurnSendLedgerKey,
     kind: TurnSendKind,
     renderedContent: string,
-    dispatch: (providerUuid?: string) => Promise<string>,
-    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput } = {},
+    dispatch: (providerUuid?: string, context?: { reusedPublication: boolean }) => Promise<string>,
+    options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput; scheduleResultEventAtMs?: number } = {},
   ): Promise<TurnSendLedgerResult> {
+    if (options.scheduleResultEventAtMs !== undefined
+      && (!Number.isSafeInteger(options.scheduleResultEventAtMs) || options.scheduleResultEventAtMs <= 0)) {
+      throw new Error('Invalid scheduled-result publication event time');
+    }
     this.ensureSessionDirectory(key);
-    return withFileLock(this.recordPath(key), async () => {
+    return this.withExecutionLock(key, async () => {
       const record = this.read(key) ?? { ...key, version: 1 as const };
       if (kind === 'final' && (record.final || record.publication)
         && record.dispatchAttempt !== key.dispatchAttempt && this.requiresOriginalImReply(key)) {
@@ -672,6 +966,8 @@ export class TurnSendLedger {
         ? this.fingerprint(options.legacyRenderedContent)
         : undefined;
       const publication = record.publication;
+      const scheduleResultEventAtMs = options.scheduleResultEventAtMs === undefined ? undefined
+        : publication?.scheduleResultEventAtMs ?? publication?.startedAtMs ?? options.scheduleResultEventAtMs;
       // True when the recovery is grounded in a pre-identity-schema-v2
       // publication fingerprint (upgrade-era in-flight send retried with the
       // new identity). The recovered message is the OLD delivery; callers must
@@ -777,19 +1073,26 @@ export class TurnSendLedger {
       options.beforeDispatch?.();
       if (kind === 'final' && (publication || options.fenced || this.handoffFenced(key))) {
         if (!providerUuid || !/^[A-Za-z0-9_-]{1,50}$/.test(providerUuid)) throw new Error('Invalid final provider UUID');
-        record.publication ??= { fingerprint, providerUuid, startedAtMs: Date.now() };
+        record.publication ??= { fingerprint, providerUuid, startedAtMs: Date.now(),
+          ...(options.scheduleResultEventAtMs === undefined
+            ? {} : { scheduleResultEventAtMs: options.scheduleResultEventAtMs }) };
         this.write(key, record);
       }
       const sentAtMs = record.publication?.startedAtMs ?? Date.now();
       let messageId: string;
-      try { messageId = await dispatch(providerUuid); }
+      try { messageId = await dispatch(providerUuid, { reusedPublication: !!publication }); }
       catch (error) {
         if (record.publication && options.noSideEffect?.(error)) {
           // A rejection proves this call had no effect, not that an earlier
           // timed-out call was rejected. Preserve the earlier uncertainty.
           if (publication) throw new FinalPublicationUnknownError();
           delete record.publication;
-          if (!record.final && !record.nonIdempotentSequence) rmSync(this.recordPath(key), { force: true });
+          if (kind === 'final' && options.scheduleResultEventAtMs !== undefined) {
+            // Keep a per-publication tombstone. Removing this content key would
+            // leave only an older completed body and falsely settle delivered.
+            record.scheduleResultRejected = { rejectedAtMs: scheduleResultEventAtMs ?? options.scheduleResultEventAtMs };
+            this.write(key, record);
+          } else if (!record.final && !record.nonIdempotentSequence) rmSync(this.recordPath(key), { force: true });
           else this.write(key, record);
         }
         throw error;
@@ -812,7 +1115,7 @@ export class TurnSendLedger {
         record.final = {
           fingerprint: finalFingerprint,
           messageId,
-          deliveredAtMs: Date.now(),
+          deliveredAtMs: scheduleResultEventAtMs ?? Date.now(),
           ...(normalizedSentAtMs !== undefined ? { sentAtMs: normalizedSentAtMs } : {}),
           ...(options.sentAtMs === undefined && normalizedSentAtMs !== undefined
             ? { sentAtMsDerived: true as const }
@@ -825,6 +1128,7 @@ export class TurnSendLedger {
             ? { absorbedSettlementIneligible: true as const }
             : {}),
         };
+        delete record.scheduleResultRejected;
         delete record.publication;
         this.write(key, record);
       }
@@ -836,7 +1140,7 @@ export class TurnSendLedger {
           : {}),
         ...(legacyGrounding ? { matchedLegacy: true as const } : {}),
       };
-    }, { maxWaitMs: 60_000 });
+    });
   }
 
   private assertPublicationRetry(publication: NonNullable<TurnSendLedgerRecord['publication']>): void {

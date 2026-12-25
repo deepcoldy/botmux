@@ -6,7 +6,7 @@ import {
 } from '../src/adapters/cli/antigravity.js';
 import { createAntigravityAcpAdapter } from '../src/adapters/cli/antigravity-acp.js';
 import { buildBotmuxEnvAssignments } from '../src/adapters/backend/tmux-backend.js';
-import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
+import { sessionChildEnvWithInject } from '../src/core/session-env.js';
 import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
 import { buildHerdrFinalCommand } from '../src/adapters/backend/herdr-backend.js';
 import { createKimiAdapter } from '../src/adapters/cli/kimi.js';
@@ -201,7 +201,7 @@ describe('Antigravity OSC 7501 launch gating and env handling', () => {
     expect(unsetEnv).toEqual(['OTHER_VAR']);
 
     // PTY backend retains adapter-injected defaults while still unsetting OTHER_VAR
-    const ptyEnv = ptyChildEnv({ env: childEnv as Record<string, string>, unsetEnv });
+    const ptyEnv = sessionChildEnvWithInject({ env: childEnv as Record<string, string>, unsetEnv });
     expect(ptyEnv.AGY_CLI_OSC7501).toBe('on');
     expect(ptyEnv.AGY_CLI_OSC7501_MESSAGES).toBe('brief');
     expect(ptyEnv.OTHER_VAR).toBeUndefined();
@@ -717,7 +717,7 @@ describe('Non-Antigravity spawnEnv stays removable by envUnset (cross-CLI regres
       expect(filteredUnset).toEqual([c.key]);
 
       // PTY: applySessionEnvUnset deletes the default.
-      const ptyEnv = ptyChildEnv({ env: childEnv as Record<string, string>, unsetEnv: filteredUnset });
+      const ptyEnv = sessionChildEnvWithInject({ env: childEnv as Record<string, string>, unsetEnv: filteredUnset });
       expect(ptyEnv[c.key]).toBeUndefined();
 
       // strict: the key is absent from the `env -i` assignments.
@@ -737,7 +737,7 @@ describe('Non-Antigravity spawnEnv stays removable by envUnset (cross-CLI regres
       const adapter = c.make();
       const childEnv: NodeJS.ProcessEnv = { PATH: '/usr/bin' };
       applyAdapterSpawnEnv(childEnv, adapter, { programStatusEnabled: false });
-      const ptyEnv = ptyChildEnv({ env: childEnv as Record<string, string> });
+      const ptyEnv = sessionChildEnvWithInject({ env: childEnv as Record<string, string> });
       expect(ptyEnv[c.key]).toBe('1');
     });
   }
@@ -794,6 +794,29 @@ describe('Antigravity quiet-flush fireIdle decision (flushedCandidateFinal guard
     expect(shouldFireIdleAfterAntigravityQuietFlush({
       ...flushBase,
       heldWorking: false,
+    })).toBe(false);
+  });
+
+  it('fires idle without heldWorking for the consumed-early-idle shared-predecessor redrive', () => {
+    // Early OSC idle was consumed by the blocked write cycle; the transcript
+    // final is the only remaining release signal.
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+    })).toBe(true);
+    // The redrive exception still cannot override live work or an empty flush.
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+      hasPendingTasks: true,
+    })).toBe(false);
+    expect(shouldFireIdleAfterAntigravityQuietFlush({
+      ...flushBase,
+      heldWorking: false,
+      sharedPredecessorRedrive: true,
+      flushedCandidateFinal: false,
     })).toBe(false);
   });
 
@@ -1194,5 +1217,16 @@ describe('Antigravity OSC 7501 busy-probe hold and lost-idle backstop', () => {
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, hasPendingBackgroundWork: true })).toBe(false);
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, ownerSettled: false })).toBe(false);
     expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({ ...ok, heldWorking: false })).toBe(false);
+    // Consumed/lost early idle + armed shared-predecessor redrive releases even
+    // without heldWorking, but every successor/background veto still applies.
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true,
+    })).toBe(true);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true, hasUnresolvedBridgeTurn: true,
+    })).toBe(false);
+    expect(shouldReleaseHeldWorkingAfterAntigravityInterrupted({
+      ...ok, heldWorking: false, sharedPredecessorRedrive: true, hasSuccessorIdentity: true,
+    })).toBe(false);
   });
 });
