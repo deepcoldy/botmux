@@ -26887,8 +26887,9 @@ function structuredBridgeIngestPath(
       // files alone cannot see turns retired without a record (Esc interrupt)
       // or pre-attach history the queue no longer owns. Measured BEFORE this
       // drain so the boundary describes prior turns, not the events being
-      // ingested now. Other drivers ignore the field.
-      openTurns: structuredBridgeIs('doubao')
+      // ingested now. Cursor uses it to drop the late error footer of a turn
+      // the queue already retired. Other drivers ignore the field.
+      openTurns: structuredBridgeIs('doubao') || structuredBridgeIs('cursor')
         ? codexBridgeQueue.peek().filter(turn => turn.started && turn.finalText === undefined).length
         : undefined,
       ownsNativeInput: structuredBridgeIs('doubao') && lastInitConfig?.adoptMode !== true

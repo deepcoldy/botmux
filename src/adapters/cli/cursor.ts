@@ -128,7 +128,7 @@ export function cursorOpeningBridgeMarkInput(opts: {
   };
 }
 
-type CursorDrainState = Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> & { turnClosed?: boolean };
+type CursorDrainState = Pick<CodexBridgeEvent, 'softNewlineInput' | 'cursorInputMarker'> & { turnOpen?: boolean };
 
 /** Cursor agent-transcripts JSONL. Always-on structured fallback (adopt,
  *  ordinary spawns and zero-prompt spawns share the same send-marker-gated
@@ -144,18 +144,19 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
     const result = drainCursorTranscript(path, offset, { adoptMode: ctx.adoptMode === true, identity: ctx.cursorTranscriptIdentity });
     const prior = ctx.state as CursorDrainState | undefined;
     // An error footer is re-read on every poll until the next turn truncates
-    // it. It may fail only a turn still open; the footer found at attach ends
-    // a turn behind the baseline.
-    let turnClosed = prior?.turnClosed;
+    // it. It fails a turn only after a user line read since attach, and only
+    // while the queue still holds that turn open (it retires turns no record
+    // ends) or the line arrived in this same read, ahead of its mark.
+    let turnOpen = prior?.turnOpen === true;
+    let userInRead = false;
     const events = result.events.filter(event => {
-      if (event.kind === 'user') turnClosed = false;
+      if (event.kind === 'user') turnOpen = userInRead = true;
       if (event.kind !== 'assistant_final') return true;
-      const endsClosedTurn = event.terminalStatus === 'failed'
-        && (turnClosed === true || (prior === undefined && event.rolloutOffset === offset));
-      turnClosed = true;
-      return !endsClosedTurn;
+      const ownsFailure = turnOpen && (userInRead || (ctx.openTurns ?? 0) > 0);
+      turnOpen = userInRead = false;
+      return event.terminalStatus !== 'failed' || ownsFailure;
     });
-    if (ctx.backendType !== 'hc' || ctx.adoptMode) return { ...result, events, state: { turnClosed } };
+    if (ctx.backendType !== 'hc' || ctx.adoptMode) return { ...result, events, state: { turnOpen } };
     let { softNewlineInput, cursorInputMarker } = prior ?? {};
     if (!ctx.cursorInputMarkers) cursorInputMarker = undefined;
     for (const event of events) {
@@ -175,7 +176,7 @@ export const cursorBridgeSpec: StructuredBridgeSpec = {
         // record. Keep their route even if the first row was unclaimed.
       }
     }
-    return { ...result, events, state: { softNewlineInput, cursorInputMarker, turnClosed } };
+    return { ...result, events, state: { softNewlineInput, cursorInputMarker, turnOpen } };
   },
   stateCommit: 'ingest',
   locate: {

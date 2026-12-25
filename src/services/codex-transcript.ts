@@ -1227,16 +1227,18 @@ export function drainCodexSubagentLimits(
  *  from. CoCo events share the same shape (uuid/timestampMs/kind/text),
  *  so this works for both bridges.
  *
- *  Algorithm: scan tail-first for the most recent `assistant_final`, then
- *  pair it with the most recent `user` event that precedes it. Returns
- *  undefined when either side is missing — typically a fresh session whose
- *  user typed something but the model hasn't replied yet. */
+ *  Algorithm: scan tail-first for the most recent `assistant_final` that has
+ *  something to show (a failed turn without text is skipped), then pair it
+ *  with the most recent `user` event that precedes it. Returns undefined when
+ *  either side is missing — typically a fresh session whose user typed
+ *  something but the model hasn't replied yet. */
 export function extractLastCodexTurn(
-  events: readonly Pick<CodexBridgeEvent, 'kind' | 'text'>[],
+  events: readonly Pick<CodexBridgeEvent, 'kind' | 'text' | 'terminalStatus'>[],
 ): { userText: string; assistantText: string } | undefined {
   let assistantIdx = -1;
   for (let i = events.length - 1; i >= 0; i--) {
-    if (events[i].kind === 'assistant_final') { assistantIdx = i; break; }
+    const event = events[i];
+    if (event.kind === 'assistant_final' && (event.text || event.terminalStatus !== 'failed')) { assistantIdx = i; break; }
   }
   if (assistantIdx < 0) return undefined;
   let userIdx = -1;

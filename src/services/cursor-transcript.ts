@@ -53,8 +53,9 @@
  *     ("Let me read…", "Now I'll check…") are deliberately not relayed to Lark.
  *   - An interrupted turn (process killed / Esc mid-tool, leaving no text-only
  *     line) emits NOTHING rather than a half-answer — the safe failure mode.
- *   - A turn whose first footer reports `status: "error"` before any text-only
- *     line closes as a failed final carrying Cursor's error text.
+ *   - A turn whose first `turn_ended` footer reports `status: "error"` before
+ *     any text-only line closes as a failed final carrying Cursor's error text.
+ *     Other role-less records in the footer run carry no outcome.
  *
  * Cursor's JSONL carries no per-event timestamp, so the worker baselines this
  * transcript by byte offset at adopt time (history is behind the offset and
@@ -642,6 +643,10 @@ function eventFromLine(path: string, lineStart: number, obj: any, timestampMs: n
   return undefined;
 }
 
+function isTurnEndedFooter(obj: unknown): boolean {
+  return isStatusFooterObject(obj) && (obj as { type?: unknown }).type === 'turn_ended';
+}
+
 function failedTurnFromFooter(
   path: string,
   runStart: number,
@@ -683,6 +688,8 @@ interface CursorWindowScan {
   /** Absolute start of the trailing run of complete status-footer lines, if
    *  the complete lines end with one. Blank lines don't break the run. */
   footerRunStart: number | undefined;
+  /** That trailing run already holds a `turn_ended` record. */
+  footerRunEndedTurn: boolean;
   /** Raw bytes after the last '\n' (a line written without its '\n' yet). */
   tail: Buffer;
 }
@@ -698,12 +705,12 @@ interface CursorWindowScan {
 function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolean, adoptMode = false): CursorWindowScan {
   const events: CodexBridgeEvent[] = [];
   const footerRun = new CursorFooterRunTracker();
+  let footerRunEndedTurn = false;
   let segStart = 0;
   for (let nl = data.indexOf(0x0a); nl >= 0; nl = data.indexOf(0x0a, segStart)) {
     if (nl > segStart) {
       const lineStart = base + segStart;
       const obj = parseJsonBytes(data.subarray(segStart, nl));
-      const opensFooterRun = footerRun.start === undefined;
       footerRun.observeParsed(lineStart, obj);
       if (obj !== PARSE_FAILED && emit) {
         // No per-event timestamp in Cursor's JSONL — stamp with the drain
@@ -711,14 +718,21 @@ function scanCursorWindow(path: string, data: Buffer, base: number, emit: boolea
         // keeps the CodexBridgeQueue freshness gates happy without a real
         // timestamp.
         const ev = isStatusFooterObject(obj)
-          ? (opensFooterRun ? failedTurnFromFooter(path, lineStart, obj, events) : undefined)
+          ? (footerRunEndedTurn ? undefined : failedTurnFromFooter(path, footerRun.start!, obj, events))
           : eventFromLine(path, lineStart, obj, Date.now(), adoptMode);
         if (ev) events.push(ev);
       }
+      footerRunEndedTurn = footerRun.start !== undefined && (footerRunEndedTurn || isTurnEndedFooter(obj));
     }
     segStart = nl + 1;
   }
-  return { events, completeEnd: base + segStart, footerRunStart: footerRun.start, tail: data.subarray(segStart) };
+  return {
+    events,
+    completeEnd: base + segStart,
+    footerRunStart: footerRun.start,
+    footerRunEndedTurn,
+    tail: data.subarray(segStart),
+  };
 }
 
 /** Open `path` read-only without ever blocking, and only if it is a regular
@@ -799,9 +813,9 @@ export function drainCursorTranscript(
     if (obj === PARSE_FAILED) {
       pendingTail = scan.tail.toString('utf8');
     } else if (isStatusFooterObject(obj)) {
-      const ev = footerRunStart === undefined ? failedTurnFromFooter(path, scan.completeEnd, obj, events) : undefined;
-      if (ev) events.push(ev);
       footerRunStart ??= scan.completeEnd;
+      const ev = scan.footerRunEndedTurn ? undefined : failedTurnFromFooter(path, footerRunStart, obj, events);
+      if (ev) events.push(ev);
     } else {
       const ev = eventFromLine(path, scan.completeEnd, obj, Date.now(), adoptMode);
       if (!opts.recovery || ev?.kind === 'assistant_final') {
