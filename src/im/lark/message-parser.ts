@@ -744,10 +744,7 @@ export function extractResources(msgType: string, rawContent: string, numberer?:
 
     if (msgType === 'interactive') {
       const resources: MessageResource[] = [];
-      // v2 cards nest elements under `body`; fall back to legacy top-level.
-      const rootElements = Array.isArray(parsed.body?.elements)
-        ? parsed.body.elements
-        : Array.isArray(parsed.elements) ? parsed.elements : null;
+      const rootElements = resolveCardRootElements(parsed);
       if (rootElements) {
         const isApiFormat = rootElements.length > 0 && Array.isArray(rootElements[0]);
         if (isApiFormat) {
@@ -1856,7 +1853,7 @@ const WORKFLOW_SIDEBAR_ENTRY_LABELS: ReadonlySet<string> = new Set(Object.values
  */
 function isWorkflowSidebarEntryButton(el: any): boolean {
   if (el?.element_id === WORKFLOW_SIDEBAR_ENTRY_ELEMENT_ID) return true;
-  const label = typeof el?.text === 'string' ? el.text : el?.text?.content;
+  const label = typeof el?.text === 'string' ? el.text : nestedCardText(el?.text);
   if (typeof label !== 'string' || !WORKFLOW_SIDEBAR_ENTRY_LABELS.has(label.trim())) return false;
   const url = buttonOpenUrl(el);
   return url === undefined || isWorkflowSidebarEntryUrl(url);
@@ -2134,7 +2131,7 @@ function extractRenderedCardContent(rawContent: string): string | undefined {
  */
 export function extractCardContent(rawContent: string, numberer?: ImgNumberer, mentions?: RawEventData['message']['mentions'], onMentionName?: (name: string) => void): string {
   const rendered = extractRenderedCardContent(rawContent);
-  if (rendered !== undefined) return resolveMentions(rendered, mentions, onMentionName);
+  if (rendered !== undefined) return resolveCardMentions(rendered, mentions, onMentionName);
 
   try {
     const card = JSON.parse(rawContent);
@@ -2153,7 +2150,8 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
           if (mergedText.includes(`@${name}`)) onMentionName?.(name);
         }
       }
-      return resolveMentions(mergedText, mentions, onMentionName);
+      if (card[RESOLVED_MENTIONS_APPLIED_KEY] === true) return mergedText;
+      return resolveCardMentions(mergedText, mentions, onMentionName);
     }
 
     // Template-based card — no inline content to extract
@@ -2169,18 +2167,16 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
     // 卡片的 outgoing 消息）让 elements 内容自己说话，避免在正文前堆一行
     // 多余的 `[卡片]`。整张卡片真的没内容时下方 `parts.join('\n') || '[卡片]'`
     // 会兜底返回占位。
-    const title = nestedCardText(card.title) ?? nestedCardText(card.header?.title);
+    const header = resolveCardHeader(card);
+    const title = nestedCardText(card.title) ?? nestedCardText(header?.title);
     if (title) parts.push(`[卡片: ${title}]`);
-    for (const tagText of extractCardHeaderTagTexts(card.header)) {
+    for (const tagText of extractCardHeaderTagTexts(header)) {
       parts.push(`[标签: ${tagText}]`);
     }
     const linkUrl = cardLinkUrl(card.card_link);
     if (linkUrl) parts.push(`[卡片链接: ${linkUrl}]`);
 
-    // v2 cards nest elements under `body`; fall back to legacy top-level.
-    const rootElements = Array.isArray(card.body?.elements)
-      ? card.body.elements
-      : Array.isArray(card.elements) ? card.elements : null;
+    const rootElements = resolveCardRootElements(card);
 
     const imgLabel = (key: string) => numberer ? `[图片 ${numberer.assign(`image:${key}`).num}]` : '[图片]';
 
@@ -2232,17 +2228,12 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
                 inSignedFooter = true;
                 continue;
               }
-              // Keep the href so links survive — Format A separates text/href,
-              // and dropping href loses real content (规则配置/详情/Trace 链接).
-              // Bare long URLs (e.g. Argos Kibana 处理建议) come back with
-              // text === href, both cut at the same offset, and the remainder
-              // spilling into the FOLLOWING text nodes of the same paragraph.
-              // Emitting `text(href)` would double the truncated URL and
-              // corrupt the line; a single copy lets join('') below reconnect
-              // the full URL from those remainder nodes.
-              const t = node.text ?? '';
-              if (t && t === node.href) textNodes.push(t);
-              else textNodes.push(node.href && t ? `${t}(${node.href})` : (t || node.href || ''));
+              // Keep compliant href targets while avoiding duplicate URLs
+              // (including whitespace-padded labels and Argos split bare URLs)
+              // and dropping blank/malformed/non-HTTP(S) targets without losing
+              // visible anchor text.
+              const formatted = formatInlineCardLink(node.text, node.href);
+              if (formatted) textNodes.push(formatted);
             }
             else if (node.tag === 'at') {
               if (typeof node.user_name === 'string' && node.user_name.trim()) onMentionName?.(node.user_name);
@@ -2258,23 +2249,21 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
               // the URL here would lose button links on that main path.
               if (isBotmuxCallbackButton(node)) continue;
               if (isWorkflowSidebarEntryButton(node)) continue;
-              const btnText = typeof node.text === 'string' ? node.text : node.text?.content;
-              if (btnText) {
-                const url = buttonOpenUrl(node);
-                buttons.push(url ? `[${btnText}](${url})` : `[${btnText}]`);
-              }
+              const btnText = typeof node.text === 'string' ? node.text : nestedCardText(node.text);
+              const renderedBtn = formatCardButton(btnText, buttonOpenUrl(node));
+              if (renderedBtn) buttons.push(renderedBtn);
             }
             else if (node.tag === 'input') {
-              const ph = typeof node.placeholder === 'string' ? node.placeholder : node.placeholder?.content;
+              const ph = typeof node.placeholder === 'string' ? node.placeholder : nestedCardText(node.placeholder);
               if (ph) buttons.push(`[输入框: ${ph}]`);
             }
             else if (node.tag === 'select_static' || node.tag === 'multi_select_static' || node.tag === 'overflow') {
               // botmux's own callback controls (reply-card menu/model picker,
               // effort/config selects) are pure UI chrome — drop them.
               if (isBotmuxCallbackButton(node)) continue;
-              const ph = typeof node.placeholder === 'string' ? node.placeholder : node.placeholder?.content;
+              const ph = typeof node.placeholder === 'string' ? node.placeholder : nestedCardText(node.placeholder);
               const opts = Array.isArray(node.options)
-                ? node.options.map((o: any) => (typeof o.text === 'string' ? o.text : o.text?.content)).filter(Boolean)
+                ? node.options.map((o: any) => formatCardSelectOption(o, node.tag === 'overflow')).filter(Boolean)
                 : [];
               const head = ph ? `[下拉: ${ph}` : '[下拉';
               buttons.push(opts.length ? `${head} | 选项: ${opts.join(' / ')}]` : `${head}]`);
@@ -2335,7 +2324,7 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
       }
     }
     const cleaned = visibleParts.join('\n');
-    return resolveMentions(cleaned || '[卡片]', mentions, onMentionName);
+    return resolveCardMentions(cleaned || '[卡片]', mentions, onMentionName);
   } catch {
     return '[卡片]';
   }
@@ -2347,6 +2336,9 @@ export function extractCardContent(rawContent: string, numberer?: ImgNumberer, m
 const RESOLVED_TEXT_KEY = '__botmux_card_text__';
 /** Renderer-produced names surviving beside the merged card text. */
 const RESOLVED_MENTION_NAMES_KEY = '__botmux_card_mention_names__';
+/** Marks that event mentions were already applied once during card merging so
+ *  parseEventMessage does not re-run mention substitution on display names. */
+const RESOLVED_MENTIONS_APPLIED_KEY = '__botmux_card_mentions_applied__';
 
 export function hasResolvedCardText(content: unknown): boolean {
   if (typeof content !== 'string' || !content.includes(RESOLVED_TEXT_KEY)) return false;
@@ -2545,6 +2537,7 @@ export function mergeCardText(textA: string, textB: string): string {
 export async function resolveMergedCardContent(
   larkAppId: string, messageId: string, numberer?: ImgNumberer, requestOptions?: LarkRequestOptions,
   readDetail: typeof getMessageDetail = getMessageDetail,
+  mentions?: RawEventData['message']['mentions'],
 ): Promise<{ text: string; structuredContent: string; resources: MessageResource[]; renderedMentionNames: string[]; updateTime?: number } | null> {
   const [aRes, bRes] = await Promise.all([
     readDetail(larkAppId, messageId, { userCardContent: false, ...requestOptions }).catch(() => null),
@@ -2563,8 +2556,8 @@ export async function resolveMergedCardContent(
   const resources = extractResources('interactive', structuredContent, numberer);
   const namesA: string[] = [];
   const namesB: string[] = [];
-  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer, undefined, name => { namesA.push(name); }) : '';
-  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer, undefined, name => { namesB.push(name); }) : '';
+  const textA = aContent ? extractCardContent(normalizeApiMessageContent('interactive', aContent), numberer, mentions, name => { namesA.push(name); }) : '';
+  const textB = bContent ? extractCardContent(normalizeApiMessageContent('interactive', bContent), numberer, mentions, name => { namesB.push(name); }) : '';
   const merged = mergeCardText(textA, textB);
   if (!merged) return null;
   // mergeCardText uses B as the base whenever B has meaningful content. A-only
@@ -2592,15 +2585,19 @@ export async function resolveEventCard(
   larkAppId: string,
   readDetail: typeof getMessageDetail = getMessageDetail,
 ): Promise<void> {
+  const eventMentions = Array.isArray(data.message.mentions) && data.message.mentions.length > 0
+    ? data.message.mentions
+    : undefined;
   let resolved: Awaited<ReturnType<typeof resolveMergedCardContent>> = null;
   try {
-    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id, undefined, undefined, readDetail);
+    resolved = await resolveMergedCardContent(larkAppId, data.message.message_id, undefined, undefined, readDetail, eventMentions);
   } catch { /* fall through to local unwrap */ }
   if (resolved) {
     const structured = (() => { try { return JSON.parse(resolved!.structuredContent); } catch { return {}; } })();
     data.message.content = JSON.stringify({ ...structured,
       [RESOLVED_TEXT_KEY]: resolved.text,
       [RESOLVED_MENTION_NAMES_KEY]: resolved.renderedMentionNames,
+      ...(eventMentions ? { [RESOLVED_MENTIONS_APPLIED_KEY]: true } : {}),
     });
     if (resolved.updateTime !== undefined) data.message.update_time = String(resolved.updateTime);
     return;
@@ -2682,23 +2679,436 @@ function isBotmuxCallbackButton(el: any): boolean {
   return typeof action === 'string' && BOTMUX_INTERNAL_CARD_ACTIONS.has(action);
 }
 
-/** Resolve a card button's jump target across schema generations: v1 `url` /
- *  `multi_url`, v2 `behaviors: [{type:'open_url', default_url, pc_url, …}]`.
- *  Returns undefined for callback-only buttons (they have no followable URL). */
-function buttonOpenUrl(el: any): string | undefined {
-  const direct = firstNonEmptyString(
-    el.url,
-    el.multi_url?.url, el.multi_url?.pc_url, el.multi_url?.android_url, el.multi_url?.ios_url,
-  );
-  if (direct) return direct;
-  if (Array.isArray(el.behaviors)) {
-    for (const b of el.behaviors) {
-      if (b?.type !== 'open_url') continue;
-      const u = firstNonEmptyString(b.default_url, b.pc_url, b.url, b.android_url, b.ios_url);
-      if (u) return u;
+/** Validate a user-visible card link destination under botmux's HTTP(S) link
+ *  policy. Returns the exact trimmed URL (preserving original query/origin
+ *  spelling) only when it is a well-formed, credential-free http/https URL
+ *  without whitespace or control characters; blank, malformed, or disallowed
+ *  values return undefined so multi-endpoint objects can fall through cleanly. */
+function normalizeCardLinkUrl(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || /[\s\u0000-\u001f\u007f]/.test(trimmed)) return undefined;
+  if (!/^https?:\/\/[^/?#]/i.test(trimmed)) return undefined;
+  try {
+    const parsed = new URL(trimmed);
+    if (
+      (parsed.protocol !== 'http:' && parsed.protocol !== 'https:')
+      || !parsed.hostname
+      || parsed.username
+      || parsed.password
+    ) {
+      return undefined;
     }
+    return trimmed;
+  } catch {
+    return undefined;
+  }
+}
+
+function firstValidCardLinkUrl(...candidates: unknown[]): string | undefined {
+  for (const c of candidates) {
+    const url = normalizeCardLinkUrl(c);
+    if (url) return url;
   }
   return undefined;
+}
+
+function cardMultiUrl(value: unknown): string | undefined {
+  if (typeof value === 'string') return normalizeCardLinkUrl(value);
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
+  const link = value as Record<string, unknown>;
+  return firstValidCardLinkUrl(link.default_url, link.url, link.pc_url, link.android_url, link.ios_url);
+}
+
+/** Resolve an `open_url` target from a Schema 2.0 `behaviors` array. Strictly
+ *  ignores `callback` and any other behavior types so callback payloads never
+ *  leak as link targets. */
+function openUrlFromBehaviors(behaviors: unknown): string | undefined {
+  if (!Array.isArray(behaviors)) return undefined;
+  for (const b of behaviors) {
+    if (!b || typeof b !== 'object' || (b as any).type !== 'open_url') continue;
+    const item = b as Record<string, unknown>;
+    const u = firstValidCardLinkUrl(item.default_url, item.pc_url, item.url, item.android_url, item.ios_url)
+      ?? cardMultiUrl(item.multi_url);
+    if (u) return u;
+  }
+  return undefined;
+}
+
+/** Resolve a card button's jump target across schema generations: v1 `url` /
+ *  `multi_url`, v2 `behaviors: [{type:'open_url', default_url, pc_url, …}]`.
+ *  Returns undefined for callback-only buttons or non-compliant URLs. */
+function buttonOpenUrl(el: any): string | undefined {
+  if (!el || typeof el !== 'object') return undefined;
+  return firstValidCardLinkUrl(el.url)
+    ?? cardMultiUrl(el.multi_url)
+    ?? openUrlFromBehaviors(el.behaviors);
+}
+
+/** Format an inline visible anchor (`a` / CardKit `link`) as `label(url)` while
+ *  skipping duplicate URL labels (including whitespace-padded labels and Argos
+ *  split bare URLs) and dropping blank/malformed/non-HTTP(S) destinations
+ *  without losing visible anchor text. */
+function formatInlineCardLink(rawLabel: unknown, rawUrl: unknown): string {
+  const label = typeof rawLabel === 'string' ? rawLabel : '';
+  const url = normalizeCardLinkUrl(rawUrl);
+  const trimmed = label.trim();
+  if (!trimmed) return url ?? '';
+  if (!url || trimmed === url) return label;
+  const match = /^(\s*)([\s\S]*?)(\s*)$/.exec(label)!;
+  return `${match[1]}${match[2]}(${url})${match[3]}`;
+}
+
+/** Format a visible card button with its compliant navigation target. Buttons
+ *  whose label already equals the URL stay single-copy (`[url]`), icon-only
+ *  link buttons keep `[url]`, and label-less callback buttons are omitted. */
+function formatCardButton(rawLabel: unknown, url: string | undefined): string | undefined {
+  const label = typeof rawLabel === 'string' ? rawLabel.trim() : '';
+  if (label) {
+    return url && label !== url ? `[${label}](${url})` : `[${label}]`;
+  }
+  return url ? `[${url}]` : undefined;
+}
+
+/** Format a select/overflow option label. Only `overflow` options carry
+ *  documented navigation URLs (`url`/`multi_url`); callback `value` fields and
+ *  non-overflow controls are never inspected for links. */
+function formatCardSelectOption(option: any, allowUrl: boolean): string | undefined {
+  if (!option || typeof option !== 'object') return undefined;
+  const label = (typeof option.text === 'string' ? option.text : nestedCardText(option.text))?.trim() ?? '';
+  const url = allowUrl ? (firstValidCardLinkUrl(option.url) ?? cardMultiUrl(option.multi_url)) : undefined;
+  if (label && url && label !== url) return `${label}(${url})`;
+  return label || url || undefined;
+}
+
+/** Locale keys Lark card i18n maps may use. Keep this aligned with the
+ *  Dashboard's card locale list so non-translation keys such as `metadata`
+ *  are never selected as card body text. */
+const CARD_LOCALES = ['en_us', 'zh_cn', 'zh_hk', 'zh_tw', 'ja_jp', 'id_id', 'vi_vn', 'th_th',
+  'pt_br', 'es_es', 'ko_kr', 'de_de', 'fr_fr', 'it_it', 'ru_ru', 'ms_my'];
+
+const CARD_LOCALIZED_PREFERENCE = [
+  'zh_cn', 'zh_hk', 'zh_tw', 'en_us',
+  ...CARD_LOCALES.filter(locale => locale !== 'zh_cn' && locale !== 'zh_hk' && locale !== 'zh_tw' && locale !== 'en_us'),
+];
+
+function isNonEmptyLocalizedValue(value: unknown): boolean {
+  if (typeof value === 'string') return value.trim().length > 0;
+  if (Array.isArray(value)) return value.length > 0;
+  if (value && typeof value === 'object') return Object.keys(value).length > 0;
+  return value !== undefined && value !== null;
+}
+
+function firstLocalizedValue(i18n: unknown, requireNonEmpty = true): unknown {
+  if (!i18n || typeof i18n !== 'object' || Array.isArray(i18n)) return undefined;
+  const record = i18n as Record<string, unknown>;
+  for (const key of CARD_LOCALIZED_PREFERENCE) {
+    const candidate = record[key];
+    if (candidate === undefined || candidate === null) continue;
+    if (requireNonEmpty && !isNonEmptyLocalizedValue(candidate)) continue;
+    return candidate;
+  }
+  return undefined;
+}
+
+const CARD_INVISIBLE_CHARS_RE = /\p{Default_Ignorable_Code_Point}/gu;
+
+function localizedElementsAreReadable(elements: unknown, numberer: ImgNumberer): elements is any[] {
+  if (!Array.isArray(elements) || elements.length === 0) return false;
+  const synthetic = JSON.stringify({ elements });
+  const resources = extractResources('interactive', synthetic, numberer);
+  if (resources.length > 0) return true;
+  const rendered = extractCardContent(synthetic, numberer)
+    .replace(CARD_INVISIBLE_CHARS_RE, '')
+    .trim();
+  return rendered.length > 0 && !isPlaceholderOnlyText(rendered);
+}
+
+function resolveCardHeader(card: any): Record<string, any> | undefined {
+  if (card?.header && typeof card.header === 'object' && !Array.isArray(card.header)) return card.header;
+  const localized = firstLocalizedValue(card?.i18n_header);
+  return localized && typeof localized === 'object' && !Array.isArray(localized)
+    ? localized as Record<string, any>
+    : undefined;
+}
+
+function resolveCardRootElements(card: any): any[] | null {
+  if (Array.isArray(card?.body?.elements)) return card.body.elements;
+  if (Array.isArray(card?.elements)) return card.elements;
+  const i18nElements = card?.i18n_elements;
+  if (!i18nElements || typeof i18nElements !== 'object' || Array.isArray(i18nElements)) return null;
+  const record = i18nElements as Record<string, unknown>;
+  const numberer = createImgNumberer();
+  for (const key of CARD_LOCALIZED_PREFERENCE) {
+    const candidate = record[key];
+    if (localizedElementsAreReadable(candidate, numberer)) return candidate;
+  }
+  return null;
+}
+
+/** True when a Format A (simplified API list view) interactive card carries a
+ *  non-botmux button or overflow option whose navigation URL is absent.
+ *  `im.v1.messages` returns Format A and strips Schema 2.0 `behaviors`
+ *  (`open_url`) / `multi_url`; `botmux history --view full` uses this narrow
+ *  signal to hydrate only those cards via `resolveMergedCardContent` without
+ *  adding detail fetches for plain text cards or botmux callback controls. */
+export function formatACardMayOmitLinks(rawContent: string): boolean {
+  if (typeof rawContent !== 'string' || !rawContent.trimStart().startsWith('{')) return false;
+  let card: any;
+  try {
+    card = JSON.parse(rawContent);
+  } catch {
+    return false;
+  }
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return false;
+  if (typeof card[RESOLVED_TEXT_KEY] === 'string' || typeof card.user_dsl === 'string' || card.type === 'template') {
+    return false;
+  }
+  if (!Array.isArray(card.elements) || card.elements.length === 0 || !Array.isArray(card.elements[0])) {
+    return false;
+  }
+  for (const paragraph of card.elements) {
+    if (!Array.isArray(paragraph)) continue;
+    for (const node of paragraph) {
+      if (!node || typeof node !== 'object') continue;
+      if (node.tag === 'button') {
+        if (isBotmuxCallbackButton(node) || isWorkflowSidebarEntryButton(node)) continue;
+        if (!buttonOpenUrl(node)) return true;
+      } else if (node.tag === 'overflow') {
+        if (isBotmuxCallbackButton(node)) continue;
+        if (
+          Array.isArray(node.options)
+          && node.options.some((o: any) => o && typeof o === 'object' && !firstValidCardLinkUrl(o.url) && !cardMultiUrl(o.multi_url))
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function isEscapedChar(text: string, index: number): boolean {
+  let backslashes = 0;
+  for (let i = index - 1; i >= 0 && text[i] === '\\'; i--) backslashes++;
+  return backslashes % 2 === 1;
+}
+
+const CARD_MD_FENCE_RE = /^ {0,3}(`{3,}|~{3,})/;
+const CARD_MD_HREF_VAR_RE = /^\s*\$([A-Za-z0-9_.-]+)\s*\)/;
+
+/** Resolve Feishu card Markdown differential-link variables (`[label]($key)`
+ *  backed by the element's documented `href` map) in a single linear pass.
+ *  Fenced code blocks, inline code spans, escaped brackets, image syntax, and
+ *  unreferenced `href` keys are left untouched; declared keys with blank or
+ *  non-compliant targets fall back to the visible label without leaking raw
+ *  `$key` placeholders or unsafe URLs. */
+function resolveCardMarkdownHrefVars(text: string, hrefMap: unknown): string {
+  if (!text || !text.includes('($') || !hrefMap || typeof hrefMap !== 'object' || Array.isArray(hrefMap)) {
+    return text;
+  }
+  const map = hrefMap as Record<string, unknown>;
+  const len = text.length;
+  const replacements: Array<{ start: number; end: number; value: string }> = [];
+  const openBrackets: number[] = [];
+  const failedTickLens = new Set<number>();
+  let fence: { char: string; length: number } | undefined;
+  let i = 0;
+  let atLineStart = true;
+
+  while (i < len) {
+    if (atLineStart) {
+      const lineEnd = text.indexOf('\n', i);
+      const end = lineEnd < 0 ? len : lineEnd;
+      const line = text.slice(i, end);
+      if (fence) {
+        const m = CARD_MD_FENCE_RE.exec(line);
+        const marker = m?.[1];
+        const rest = m ? line.slice(m[0].length) : '';
+        if (marker && marker[0] === fence.char && marker.length >= fence.length && !rest.trim()) {
+          fence = undefined;
+        }
+        i = lineEnd < 0 ? len : lineEnd + 1;
+        continue;
+      }
+      const m = CARD_MD_FENCE_RE.exec(line);
+      const marker = m?.[1];
+      const rest = m ? line.slice(m[0].length) : '';
+      if (marker && !(marker[0] === '`' && rest.includes('`'))) {
+        fence = { char: marker[0]!, length: marker.length };
+        openBrackets.length = 0;
+        failedTickLens.clear();
+        i = lineEnd < 0 ? len : lineEnd + 1;
+        continue;
+      }
+      if (!line.trim()) {
+        openBrackets.length = 0;
+        failedTickLens.clear();
+      }
+      atLineStart = false;
+    }
+
+    const ch = text[i]!;
+    if (ch === '\n') {
+      openBrackets.length = 0;
+      atLineStart = true;
+      i++;
+      continue;
+    }
+    if (ch === '\\' && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+    if (ch === '`') {
+      let runEnd = i + 1;
+      while (runEnd < len && text[runEnd] === '`') runEnd++;
+      const tickLen = runEnd - i;
+      if (!failedTickLens.has(tickLen)) {
+        let j = runEnd;
+        let closed = -1;
+        while (j < len) {
+          if (text[j] === '\n') {
+            let next = j + 1;
+            while (next < len && (text[next] === ' ' || text[next] === '\t')) next++;
+            if (next < len && text[next] === '\n') break;
+          }
+          if (text[j] === '`') {
+            let end = j + 1;
+            while (end < len && text[end] === '`') end++;
+            if (end - j === tickLen) {
+              closed = end;
+              break;
+            }
+            j = end;
+            continue;
+          }
+          j++;
+        }
+        if (closed >= 0) {
+          i = closed;
+          continue;
+        }
+        failedTickLens.add(tickLen);
+      }
+      i = runEnd;
+      continue;
+    }
+    if (ch === '[') {
+      openBrackets.push(i);
+      i++;
+      continue;
+    }
+    if (ch === ']' && openBrackets.length > 0) {
+      const openPos = openBrackets.pop()!;
+      const isImage = openPos > 0 && text[openPos - 1] === '!' && !isEscapedChar(text, openPos - 1);
+      if (!isImage && text[i + 1] === '(') {
+        const varMatch = CARD_MD_HREF_VAR_RE.exec(text.slice(i + 2));
+        if (varMatch && Object.hasOwn(map, varMatch[1]!)) {
+          const prevEnd = replacements.length > 0 ? replacements[replacements.length - 1]!.end : -1;
+          const prevStart = replacements.length > 0 ? replacements[replacements.length - 1]!.start : -1;
+          if (prevStart < openPos && prevEnd <= openPos) {
+            const label = text.slice(openPos + 1, i);
+            const trimmedLabel = label.trim();
+            const url = cardMultiUrl(map[varMatch[1]!]);
+            const value = url
+              ? (!trimmedLabel || trimmedLabel === url ? url : `[${label}](${url})`)
+              : label;
+            const endPos = i + 2 + varMatch[0].length;
+            replacements.push({ start: openPos, end: endPos, value });
+            i = endPos;
+            continue;
+          }
+        }
+      }
+      i++;
+      continue;
+    }
+    i++;
+  }
+
+  if (replacements.length === 0) return text;
+  const out: string[] = [];
+  let cursor = 0;
+  for (const rep of replacements) {
+    out.push(text.slice(cursor, rep.start), rep.value);
+    cursor = rep.end;
+  }
+  out.push(text.slice(cursor));
+  return out.join('');
+}
+
+const MENTION_MASK_URL_STOP_RE = /[\s\u0000-\u001f\u007f<>"'`，。、；：！？【】《》〈〉「」『』“”‘’]/u;
+
+function findHttpUrlSpansForMentionMask(text: string): Array<{ start: number; end: number }> {
+  const spans: Array<{ start: number; end: number }> = [];
+  const re = /https?:\/\//gi;
+  let match: RegExpExecArray | null;
+  while ((match = re.exec(text)) !== null) {
+    const start = match.index;
+    let i = re.lastIndex;
+    let parenDepth = 0;
+    let bracketDepth = 0;
+    while (i < text.length) {
+      const ch = text[i]!;
+      if (MENTION_MASK_URL_STOP_RE.test(ch)) break;
+      if (ch === '(') parenDepth++;
+      else if (ch === ')') {
+        if (parenDepth === 0) break;
+        parenDepth--;
+      } else if (ch === '[') bracketDepth++;
+      else if (ch === ']') {
+        if (bracketDepth === 0) break;
+        bracketDepth--;
+      }
+      i++;
+    }
+    if (i > re.lastIndex) {
+      spans.push({ start, end: i });
+      re.lastIndex = i;
+    }
+  }
+  return spans;
+}
+
+/** Resolve card mentions in visible text/labels while keeping extracted HTTP(S)
+ *  link targets verbatim (a mention key like `@_user_1` appearing inside a URL
+ *  path or query must never be rewritten into `@DisplayName`). */
+function resolveCardMentions(
+  text: string,
+  mentions?: Array<any>,
+  onMentionName?: (name: string) => void,
+): string {
+  if (!text || (!text.includes('http://') && !text.includes('https://') && !/https?:\/\//i.test(text))) {
+    return resolveMentions(text, mentions, onMentionName);
+  }
+  const spans = findHttpUrlSpansForMentionMask(text);
+  if (spans.length === 0) return resolveMentions(text, mentions, onMentionName);
+
+  const mentionNames = (mentions ?? [])
+    .map((m: any) => (typeof m?.name === 'string' ? m.name : ''))
+    .filter(Boolean);
+  let prefix = '\uE000BMURL';
+  while (text.includes(prefix) || mentionNames.some(name => name.includes(prefix))) {
+    prefix += '_';
+  }
+  const tokens: Array<{ token: string; url: string }> = [];
+  const chunks: string[] = [];
+  let cursor = 0;
+  for (let idx = 0; idx < spans.length; idx++) {
+    const span = spans[idx]!;
+    const url = text.slice(span.start, span.end);
+    const token = `${prefix}${idx}\uE001`;
+    tokens.push({ token, url });
+    chunks.push(text.slice(cursor, span.start), token);
+    cursor = span.end;
+  }
+  chunks.push(text.slice(cursor));
+
+  let resolved = resolveMentions(chunks.join(''), mentions, onMentionName);
+  for (const { token, url } of tokens) {
+    resolved = resolved.split(token).join(url);
+  }
+  return resolved;
 }
 
 /** Fold an image's alt text into its placeholder: `[图片 2]` + alt →
@@ -2709,25 +3119,64 @@ function withImgAlt(label: string, alt: string): string {
 }
 
 /** Read visible text from a CardKit value. Lark message reads often replace
- *  the builder JSON with a rendered tree (`property.elements[].property.content`).
- *  Header titles/tags and native table labels/cells all use this same normalizer
- *  so quoted/history does not depend on the original send shape. */
-function nestedCardText(value: unknown): string | undefined {
+ *  the builder JSON with a rendered tree (`property.elements[].property.content`),
+ *  including normalized `a` / `link` / `list` nodes and Schema 1.0 `i18n` maps.
+ *  Header titles/tags, buttons, markdown blocks, and native table cells share
+ *  this normalizer so quoted/history/live parsing does not depend on send shape. */
+function nestedCardText(value: unknown, depth = 0): string | undefined {
+  if (depth > 20) return undefined;
   if (typeof value === 'string' || typeof value === 'number' || typeof value === 'boolean') {
     return String(value);
   }
   if (Array.isArray(value)) {
-    const parts = value.map(nestedCardText).filter((part): part is string => Boolean(part));
+    const parts: string[] = [];
+    for (const item of value) {
+      const rendered = nestedCardText(item, depth + 1);
+      if (!rendered) continue;
+      const isBlockList = item && typeof item === 'object' && (item as any).tag === 'list';
+      if (isBlockList && parts.length > 0 && !parts[parts.length - 1]!.endsWith('\n')) {
+        parts.push('\n', rendered);
+      } else {
+        parts.push(rendered);
+      }
+    }
     return parts.length > 0 ? parts.join('') : undefined;
   }
   if (!value || typeof value !== 'object') return undefined;
 
   const record = value as Record<string, any>;
+  if (record.tag === 'br') return '\n';
+
+  if (record.tag === 'a' || record.tag === 'link') {
+    const label = firstNonEmptyString(
+      record.text?.content,
+      record.content,
+      record.property?.content,
+      typeof record.text === 'string' ? record.text : undefined,
+      firstLocalizedValue(record.i18n),
+      firstLocalizedValue(record.text?.i18n),
+    ) ?? nestedCardText(record.property?.elements ?? record.elements, depth + 1) ?? '';
+    const url = record.tag === 'link'
+      ? (cardMultiUrl(record.property?.url) ?? cardMultiUrl(record.url) ?? normalizeCardLinkUrl(record.property?.href ?? record.href))
+      : (normalizeCardLinkUrl(record.href ?? record.property?.href) ?? cardMultiUrl(record.url ?? record.property?.url));
+    const formatted = formatInlineCardLink(label, url);
+    return formatted || undefined;
+  }
+
+  if (record.tag === 'list' && Array.isArray(record.property?.items)) {
+    const items = record.property.items
+      .map((item: any) => nestedCardText(item?.elements ?? item, depth + 1)?.trim())
+      .filter((item: string | undefined): item is string => Boolean(item));
+    return items.length > 0 ? items.join('\n') : undefined;
+  }
+
   const direct = firstNonEmptyString(
     record.text?.content,
     record.content,
     record.property?.content,
     typeof record.text === 'string' ? record.text : undefined,
+    firstLocalizedValue(record.i18n),
+    firstLocalizedValue(record.text?.i18n),
   );
   if (direct) return direct;
 
@@ -2742,7 +3191,7 @@ function nestedCardText(value: unknown): string | undefined {
   ];
   for (const children of childGroups) {
     if (!Array.isArray(children) || children.length === 0) continue;
-    const nested = nestedCardText(children);
+    const nested = nestedCardText(children, depth + 1);
     if (nested) return nested;
   }
   return undefined;
@@ -2771,14 +3220,14 @@ function extractCardHeaderTagTexts(header: unknown): string[] {
 
 /** Exact card_link URL (Lark's share/article card root field). Reads only the
  *  documented four-endpoint object — never scans arbitrary element JSON — and
- *  returns the first non-empty platform value, so a card whose default `url`
- *  is empty still keeps a usable link with its original query string intact.
- *  Exported so merge-forward's recovery pass uses the same four-endpoint rule
- *  instead of duplicating it. */
+ *  returns the first compliant platform value, so a card whose default `url`
+ *  is empty, whitespace, or malformed still keeps a usable fallback link with
+ *  its original query string intact. Exported so merge-forward's recovery pass
+ *  uses the same four-endpoint rule instead of duplicating it. */
 export function cardLinkUrl(value: unknown): string | undefined {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return undefined;
   const link = value as Record<string, unknown>;
-  return firstNonEmptyString(link.url, link.pc_url, link.android_url, link.ios_url);
+  return firstValidCardLinkUrl(link.url, link.pc_url, link.android_url, link.ios_url);
 }
 
 /** Newlines become `<br>` so a single value cannot split the reconstructed
@@ -2904,12 +3353,35 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
     }
   }
 
-  // div / markdown / plain_text blocks
-  if (tag === 'div' || tag === 'markdown' || tag === 'plain_text') {
-    const text = el.text?.content ?? el.content;
+  // Schema 2.0 interactive_container: surface child elements and any compliant
+  // `open_url` navigation behavior without duplicating an exact URL already
+  // rendered inside the container or leaking `callback` payloads.
+  if (tag === 'interactive_container') {
+    const childParts: string[] = [];
+    if (Array.isArray(el.elements)) {
+      for (const child of el.elements) extractElementText(child, childParts, imgLabel);
+    }
+    if (childParts.length > 0) parts.push(...childParts);
+    const url = openUrlFromBehaviors(el.behaviors);
+    if (url) {
+      const childText = childParts.join('\n');
+      const childUrls = new Set(findHttpUrlSpansForMentionMask(childText).map(s => childText.slice(s.start, s.end)));
+      if (!childUrls.has(url)) parts.push(`[链接: ${url}]`);
+    }
+    return;
+  }
+
+  // div / markdown / plain_text / lark_md / md blocks
+  if (tag === 'div' || tag === 'markdown' || tag === 'plain_text' || tag === 'lark_md' || tag === 'md') {
+    const text = el.text?.content ?? el.content
+      ?? (el.text !== undefined ? nestedCardText(el.text) : undefined)
+      ?? (el.i18n !== undefined || el.property !== undefined ? nestedCardText(el) : undefined);
     if (text) {
+      const isPlainText = tag === 'plain_text' || el.text?.tag === 'plain_text';
       const visibleText = typeof text === 'string'
-        ? stripTrailingGroupContextCardPurposeMarker(text)
+        ? (isPlainText
+          ? stripTrailingGroupContextCardPurposeMarker(text)
+          : resolveCardMarkdownHrefVars(stripTrailingGroupContextCardPurposeMarker(text), el.text?.href ?? el.href))
         : text;
       if (visibleText) parts.push(visibleText);
     }
@@ -2927,42 +3399,50 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // additive rather than an else-branch.
   if (Array.isArray(el.fields)) {
     for (const f of el.fields) {
-      const t = f?.text?.content ?? f?.content;
-      if (t) parts.push(t);
+      const rawField = f?.text?.content ?? f?.content
+        ?? (f?.text !== undefined ? nestedCardText(f.text) : undefined)
+        ?? (f?.i18n !== undefined || f?.property !== undefined ? nestedCardText(f) : undefined);
+      if (typeof rawField === 'string' && rawField) {
+        const isPlainField = f?.tag === 'plain_text' || f?.text?.tag === 'plain_text';
+        const strippedField = stripTrailingGroupContextCardPurposeMarker(rawField);
+        const visibleField = isPlainField
+          ? strippedField
+          : resolveCardMarkdownHrefVars(strippedField, f?.text?.href ?? f?.href ?? el.href);
+        if (visibleField) parts.push(visibleField);
+      }
     }
   }
 
-  // button — text may be a plain_text object (v2) or a string (v1 simplified).
-  // Jump buttons carry their target as v1 `url`/`multi_url` or v2 `behaviors`
-  // open_url; keep it so the reader can actually follow the link (e.g. Argos
-  // [分析报告] → the report URL). Callback buttons have no URL and stay bare.
+  // button — text may be a plain_text object (v2), i18n/CardKit tree, or a
+  // string (v1 simplified). Jump buttons carry their target as v1
+  // `url`/`multi_url` or v2 `behaviors` open_url; keep compliant targets so
+  // the reader can follow the link. Callback buttons have no URL and stay bare.
   // botmux's own callback buttons (🔊 语音总结 …) are dropped entirely.
   if (tag === 'button') {
     if (isBotmuxCallbackButton(el)) return;
     // The workflow sidebar entry is signature-row navigation, like the footer.
     if (isWorkflowSidebarEntryButton(el)) return;
-    const btnText = typeof el.text === 'string' ? el.text : el.text?.content;
-    if (btnText) {
-      const url = buttonOpenUrl(el);
-      parts.push(url ? `[${btnText}](${url})` : `[${btnText}]`);
-    }
+    const btnText = typeof el.text === 'string' ? el.text : nestedCardText(el.text);
+    const renderedBtn = formatCardButton(btnText, buttonOpenUrl(el));
+    if (renderedBtn) parts.push(renderedBtn);
   }
 
   // input — surface the placeholder so the reader knows the field is there.
   if (tag === 'input') {
-    const ph = el.placeholder?.content;
+    const ph = typeof el.placeholder === 'string' ? el.placeholder : nestedCardText(el.placeholder);
     if (ph) parts.push(`[输入框: ${ph}]`);
   }
 
   // select / multi-select / overflow — surface placeholder + selectable
-  // options so the choices the card offers aren't lost. botmux's own callback
+  // options so the choices the card offers aren't lost. Overflow options may
+  // also carry navigation URLs (`url`/`multi_url`). botmux's own callback
   // controls (reply card menu/model picker, effort/config selects) are dropped.
   if ((tag === 'select_static' || tag === 'multi_select_static' || tag === 'overflow')
     && isBotmuxCallbackButton(el)) return;
   if (tag === 'select_static' || tag === 'multi_select_static' || tag === 'overflow') {
-    const ph = el.placeholder?.content;
+    const ph = typeof el.placeholder === 'string' ? el.placeholder : nestedCardText(el.placeholder);
     const opts = Array.isArray(el.options)
-      ? el.options.map((o: any) => o.text?.content).filter(Boolean)
+      ? el.options.map((o: any) => formatCardSelectOption(o, tag === 'overflow')).filter(Boolean)
       : [];
     const head = ph ? `[下拉: ${ph}` : '[下拉';
     parts.push(opts.length ? `${head} | 选项: ${opts.join(' / ')}]` : `${head}]`);
@@ -2973,7 +3453,7 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // alt is often the only machine-readable description of what the image shows.
   if (tag === 'img' || tag === 'image') {
     const k = el.image_key ?? el.img_key;
-    const rawAlt = typeof el.alt === 'string' ? el.alt : el.alt?.content;
+    const rawAlt = typeof el.alt === 'string' ? el.alt : nestedCardText(el.alt);
     const alt = typeof rawAlt === 'string' ? stripTrailingGroupContextCardPurposeMarker(rawAlt).trim() : undefined;
     if (k) parts.push(alt ? withImgAlt(imgLabel(k), alt) : imgLabel(k));
   }
@@ -2981,7 +3461,14 @@ function extractElementText(el: any, parts: string[], imgLabel: (key: string) =>
   // note blocks (v1 only — v2 removed the tag but we still parse v1 cards)
   if (tag === 'note' && Array.isArray(el.elements)) {
     const noteTexts = el.elements
-      .map((n: any) => n.content ?? n.text?.content ?? '')
+      .map((n: any) => {
+        const rawNote = n?.content ?? n?.text?.content
+          ?? (n?.text !== undefined ? nestedCardText(n.text) : undefined)
+          ?? (n?.i18n !== undefined || n?.property !== undefined ? nestedCardText(n) : undefined);
+        if (typeof rawNote !== 'string' || !rawNote) return '';
+        if (n?.tag === 'plain_text' || n?.text?.tag === 'plain_text') return rawNote;
+        return resolveCardMarkdownHrefVars(rawNote, n?.href ?? n?.text?.href ?? el.href);
+      })
       .filter(Boolean);
     if (noteTexts.length) parts.push(noteTexts.join(' '));
   }

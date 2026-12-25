@@ -1,6 +1,7 @@
 /**
  * `botmux superagent` CLI 参数解析与人类可读输出（纯函数，无 I/O）。
  */
+import { larkDocumentId } from '../core/lark-document-command.js';
 import {
   isSuperAgentSubscriptionKind,
   type SuperAgentCliAction,
@@ -12,9 +13,10 @@ import {
 } from '../core/superagent/model.js';
 
 export const SUPERAGENT_CLI_USAGE = `用法:
-  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>] [--external-chat <id> --external-ref <id> --external-request <id>]
-  botmux superagent route --adopt-session <sessionId> [--worker-app <cli_...>] [--title "<短标题>"] --brief "<排查背景与任务>" [--origin-chat <oc_...>] [--external-chat <id> --external-ref <id> --external-request <id>]
-  botmux superagent route --ticket <T-N> --message "<追问内容>" [--origin-chat <oc_...>] [--external-chat <id> --external-ref <id> --external-request <id>]
+  botmux superagent route --new --title "<短标题>" --brief "<任务目标>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>] [--owner-edit-doc <docId>] [--external-chat <id> --external-ref <id> --external-request <id>]
+  botmux superagent route --adopt-session <sessionId> [--worker-app <cli_...>] [--title "<短标题>"] --brief "<排查背景与任务>" [--origin-chat <oc_...>] [--owner-edit-doc <docId>] [--external-chat <id> --external-ref <id> --external-request <id>]
+  botmux superagent route --ticket <T-N> --message "<追问内容>" [--origin-chat <oc_...>] [--owner-edit-doc <docId>] [--external-chat <id> --external-ref <id> --external-request <id>]
+  （--owner-edit-doc 仅在 Owner 当前回合明确授权编辑该文档时使用；支持文档 token 或 /docx/ 链接，/wiki/ 链接需先解析为底层 docx token；只签发给允许的 Worker，用于 docs +update 局部编辑，不扩大飞书 scope。）
   botmux superagent sessions [--query "<关键词>"] [--worker-app <cli_...>] [--all] [--limit <N>]
   botmux superagent relay [--ticket <T-N>] [--status in_progress|blocked|completed|failed] "<回传正文>"
   botmux superagent handback [--ticket <T-N>] --reason "<退回原因>" --message "<原用户消息>" [--source-message-id <om_...>] [--unsubscribe]
@@ -214,6 +216,15 @@ export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArg
       i = r.next;
       continue;
     }
+    if (arg === '--owner-edit-doc') {
+      const r = takeValue(i, arg);
+      if (!r.ok) return r;
+      const docId = larkDocumentId(r.val);
+      if (!docId) return { ok: false, error: `--owner-edit-doc 需要合法文档 token 或 /docx/ 链接（/wiki/ 链接请先解析为底层 docx token），收到：${r.val}` };
+      req.ownerEditDocumentId = docId;
+      i = r.next;
+      continue;
+    }
     if (arg === '--repo' || arg === '--cwd') {
       const r = takeValue(i, arg);
       if (!r.ok) return r;
@@ -283,6 +294,9 @@ export function parseSuperAgentArgs(argv: readonly string[]): ParseSuperAgentArg
     positional.push(arg);
   }
 
+  if (req.ownerEditDocumentId && rawAction !== 'route') {
+    return { ok: false, error: '--owner-edit-doc 仅用于 route' };
+  }
   if ((rawAction === 'show' || rawAction === 'close') && !req.ticketId && positional[0]) {
     req.ticketId = positional[0];
   }

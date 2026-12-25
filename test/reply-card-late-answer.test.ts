@@ -211,6 +211,53 @@ describe('answer sent after its card had settled', () => {
     expect(progressLine()).not.toContain('step4');
   });
 
+  it('preserves the newest failed-PATCH checklist when background tools are absorbed before recovery', async () => {
+    await settled('completed', 'pending', 'pending');
+    expect(progressLine()).toContain('1/3');
+    expect(await store.noteExternalFinal(key(), 'oc_source')).toBe(true);
+    await repaintAnsweredReplyCard(ds, { turnId: TURN }, () => true);
+    expect(store.read(key())?.publishPending).toBeUndefined();
+
+    const sendCard = (body: string, type: 'interactive', uuid: string, beforeWrite: () => void,
+      sendOpts?: { maxRateLimitRetries?: number }) =>
+      sessionReply('om_source', body, type, APP, TURN, { uuid, beforeWrite, ...sendOpts });
+    ds.cotHeldForBackground = { turnId: TURN };
+    write(plan('completed', 'completed', 'completed'));
+    const limited = Object.assign(new Error('rate limited'), {
+      name: 'AxiosError', isAxiosError: true, config: { method: 'patch' },
+      response: { status: 429, data: { code: 99991400 }, headers: { 'retry-after': '20' } },
+    });
+    mocks.patch.mockRejectedValueOnce(limited);
+    await expect(updateTurnReplyCard(ds, TURN, {
+      kind: 'tools', tools: [], activity: [], allowWhileTerminal: true,
+    }, sendCard)).rejects.toBe(limited);
+    expect(store.read(key())?.pendingPatch?.content).toContain('3/3');
+    expect(progressLine()).toContain('1/3');
+
+    expect(await store.absorbPendingTools(key(), {
+      tools: [{ id: 'new-bg', name: 'Bash', subject: 'NEW_BG_AFTER_FAILED_PATCH' }],
+      activity: [{ kind: 'tool', id: 'new-bg' }], allowWhileTerminal: true,
+    })).toBe(true);
+    expect(store.read(key())?.pendingPatch).toBeUndefined();
+    expect(store.read(key())?.publishPending).toBe(true);
+
+    mocks.patch.mockResolvedValue({ code: 0 });
+    ds.currentTurnId = 'om_next';
+    write({ type: 'user', message: { role: 'user', content: 'next question' } },
+      plan('pending', 'pending', 'pending', 'pending'));
+    await repaintAnsweredReplyCard(ds, { turnId: TURN }, () => true);
+
+    expect(progressLine()).toContain('3/3');
+    expect(progressLine()).not.toContain('step4');
+    const recoveredPatch = mocks.patch.mock.calls.at(-1)?.[0].data.content;
+    expect(recoveredPatch).toContain('3/3');
+    expect(recoveredPatch).toContain('NEW_BG_AFTER_FAILED_PATCH');
+    expect(recoveredPatch).not.toContain('step4');
+    expect(store.read(key())?.lastCard).toContain('NEW_BG_AFTER_FAILED_PATCH');
+    expect(store.read(key())?.publishPending).toBeUndefined();
+    expect(store.read(key())?.taskProgressSourceCard).toBeUndefined();
+  });
+
   it.each(['ipc', 'sweep'] as const)('does not borrow a newer dispatch attempt checklist for the same turn id (%s)', async mode => {
     const first = { ...key(), dispatchAttempt: 1 };
     const firstProgress = () => JSON.stringify(JSON.parse(store.read(first)!.lastCard!).body.elements

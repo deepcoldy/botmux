@@ -36,6 +36,7 @@ const {
   removePromptContextForTurn,
   rekeyPromptContext,
   rekeyPromptContextWithFallback,
+  sessionRulesEnvelopeForTurn,
 } = await import('../src/services/prompt-context-store.js');
 
 /** 测试辅助：模拟 hook 客户端——构造 raw + 一层 unwrapped 键候选，按 turnId
@@ -472,4 +473,13 @@ describe('prompt-context-store', () => {
     expect(rekeyPromptContext('sess-rebuild', 'turn-same', second, `${second} tail`)).toBe(true);
     expect(claimByPrompt('sess-rebuild', 'turn-same', `${second} tail`)).toBe('NEW_ENV');
   });
+});
+
+it('只有首轮的 sidecar 被认作带固定声明', () => {
+  const rules = '<botmux_routing>规则</botmux_routing>\n\n<session_id>sess-1</session_id>';
+  writePromptContext('sess-1', 'opening', '首轮', rules);
+  writePromptContext('sess-1', 'turn-2', '第二轮', '<botmux_reminder>提醒</botmux_reminder>');
+  expect(sessionRulesEnvelopeForTurn('sess-1', 'opening', '首轮')).toBe(rules);
+  expect(sessionRulesEnvelopeForTurn('sess-1', 'turn-2', '第二轮')).toBeUndefined();
+  expect(sessionRulesEnvelopeForTurn('sess-1', 'absent', '首轮')).toBeUndefined();
 });

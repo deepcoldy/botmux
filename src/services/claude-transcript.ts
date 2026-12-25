@@ -14,7 +14,8 @@
 import { existsSync, openSync, readSync, closeSync, statSync, readdirSync, readFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { compareClaudeTranscriptActivity, type ClaudeTranscriptActivity } from './claude-transcript-activity.js';
+import { basename, dirname, join } from 'node:path';
 import { baselineJsonlCursor, beginJsonlDrain, scanJsonlBackward, scanJsonlFromOffset } from './jsonl-cursor.js';
 import type { ModelFallbackState } from '../types.js';
 // cot-subject 只用语言内建、不引任何仓库模块，等价于内联，不违反本文件的
@@ -3051,6 +3052,11 @@ export interface JsonlFingerprintSearchOptions {
    *  path as the new bridge target must leave this off: a subagent jsonl must
    *  never replace the session jsonl as the watched transcript. */
   includeSubagentTranscripts?: boolean;
+  /** After the primary bucket misses, search sibling buckets under the same
+   *  Claude `projects/` root. Used only for fingerprint recovery: the same
+   *  session id can survive as a frozen copy in one bucket while Claude writes
+   *  the pending turn in another. Ignored outside that directory layout. */
+  searchAcrossProjects?: boolean;
   /** Also match `attachment(queued_command)` records (text in
    *  `attachment.prompt`), except task notifications. A prompt handed to a
    *  RUNNING subagent is only ever written this way, once the agent takes its
@@ -3256,6 +3262,59 @@ function jsonlTailMatchFingerprint(
   return opts.acceptCandidate && !opts.acceptCandidate(path) ? 'veto' : 'match';
 }
 
+function claudeSiblingProjectDirs(dir: string): string[] {
+  const projectsRoot = dirname(dir);
+  // Test fixtures and non-Claude callers sometimes pass an arbitrary directory.
+  // Never fan that out into its unrelated parent (for example, all of /tmp).
+  if (basename(projectsRoot) !== 'projects') return [];
+  let entries: string[];
+  try { entries = readdirSync(projectsRoot); } catch { return []; }
+  return entries.sort()
+    .map(name => join(projectsRoot, name))
+    .filter(path => path !== dir);
+}
+
+function pathsByTranscriptActivity(paths: readonly string[]): Array<ClaudeTranscriptActivity & { path: string }> {
+  const withActivity: Array<ClaudeTranscriptActivity & { path: string }> = [];
+  for (const path of paths) {
+    try {
+      const stat = statSync(path);
+      if (stat.isFile()) withActivity.push({ path, mtimeMs: stat.mtimeMs, size: stat.size });
+    } catch { /* the candidate disappeared after the content match */ }
+  }
+  return withActivity.sort((a, b) => compareClaudeTranscriptActivity(b, a) || a.path.localeCompare(b.path));
+}
+
+/** One content match per project bucket, newest/most active first. The bridge
+ *  needs the complete set to reject ambiguous same-sid copies; boolean submit
+ *  confirmation can instead use the single-path helper below. */
+export function findJsonlsContainingFingerprintAcrossProjects(
+  dir: string,
+  fingerprint: string,
+  options: JsonlFingerprintSearchOptions = {},
+): string[] {
+  if (fingerprint.length === 0) return [];
+  const matches: string[] = [];
+  for (const projectDir of [dir, ...claudeSiblingProjectDirs(dir)]) {
+    const matched = findJsonlContainingFingerprint(projectDir, fingerprint, {
+      ...options,
+      searchAcrossProjects: false,
+    });
+    if (matched) matches.push(matched);
+  }
+  return pathsByTranscriptActivity(matches).map(candidate => candidate.path);
+}
+
+function uniqueMostActiveJsonl(paths: readonly string[]): string | null {
+  const candidates = pathsByTranscriptActivity(paths);
+  if (candidates.length === 0) return null;
+  // A boolean submit probe cannot express path ambiguity. Fail closed instead
+  // of pinning the lexicographically first equal-activity duplicate.
+  if (candidates.length > 1
+    && compareClaudeTranscriptActivity(candidates[0]!, candidates[1]!) === 0) return null;
+  return candidates[0]!.path;
+}
+
 export function findJsonlContainingFingerprint(
   dir: string,
   fingerprint: string,
@@ -3317,6 +3376,17 @@ export function findJsonlContainingFingerprint(
     // A veto moves on to the next-older candidate instead of returning null
     // after the first fingerprint hit (sibling-pane hijack guard).
     if (jsonlTailMatchFingerprint(path, fingerprint, opts, subagent) === 'match') return path;
+  }
+  if (opts.searchAcrossProjects) {
+    const matches: string[] = [];
+    for (const sibling of claudeSiblingProjectDirs(dir)) {
+      const matched = findJsonlContainingFingerprint(sibling, fingerprint, {
+        ...opts,
+        searchAcrossProjects: false,
+      });
+      if (matched) matches.push(matched);
+    }
+    return uniqueMostActiveJsonl(matches);
   }
   return null;
 }

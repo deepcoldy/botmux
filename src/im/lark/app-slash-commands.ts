@@ -3,9 +3,10 @@
  * 清单推导、远端 diff、逐条同步/删除。只服务 Dashboard 的「飞书原生命令面板」，
  * **不参与**运行时斜杠命令路由（路由判定只在 command-router / command-schema）。
  *
- * 候选清单**只从 `core/command-schema.ts` 的 COMMANDS 推导**（名字/别名/help 键）：
+ * 候选清单从 `core/command-schema.ts` 的 `COMMANDS` 与 curated
+ * `NATIVE_MENU_PRE_ROUTING_COMMANDS` 推导（名字/别名/help 键）：
  * - 不手写命令集合；新增/删除命令时清单自动跟随，`test/app-slash-commands.test.ts`
- *   与 doc-sync 守卫兜底。
+ *   与 doc-sync 守卫兜底。pre-routing 命令排在内置命令之后、插件命令之前，同名内置优先。
  * - CLI 透传类命令（PASSTHROUGH_COMMANDS / adapter 默认 / customPassthroughCommands）
  *   **暂不进入候选**：全局透传白名单是 best-effort，不代表具体 CLI × 输入后端真的支持
  *   （见 issue #839）。等透传能力按 CLI × backend 声明落地后再基于那份声明扩展。
@@ -15,7 +16,12 @@
  * {@link classifyAppSlashCommandUnavailable} 把错误归为「不可用」，面板降级而不是报错。
  */
 import { formatLarkError, getBotClient } from '../../bot-registry.js';
-import { COMMANDS, commandCliIdMatches, type CommandSpec } from '../../core/command-schema.js';
+import {
+  COMMANDS,
+  NATIVE_MENU_PRE_ROUTING_COMMANDS,
+  commandCliIdMatches,
+  type CommandSpec,
+} from '../../core/command-schema.js';
 import { messages as enMessages } from '../../i18n/en.js';
 import { messages as zhMessages } from '../../i18n/zh.js';
 import type { Locale } from '../../i18n/types.js';
@@ -197,6 +203,7 @@ export interface BuildAppSlashCommandCatalogOptions {
 /**
  * 从 command-schema 推导应用级候选清单：
  * - 只收 botmux 自有命令（COMMANDS）及其别名；`cliId` 限定项仅在 Bot 的 CLI 匹配时收；
+ * - 额外收 curated `NATIVE_MENU_PRE_ROUTING_COMMANDS`，排在 COMMANDS 之后、插件之前，同名内置优先；
  * - 与 `DAEMON_COMMANDS`（= GLOBAL_COMMANDS）口径一致，排除 `claimWithoutSessionOnly`
  *   的元命令（如 `/resume`：仅无会话时回收已关闭会话，有会话时透传给 CLI 自带的
  *   `/resume`——属 #839 的 CLI × 后端透传能力，不进应用级面板）；
@@ -235,6 +242,22 @@ export function buildAppSlashCommandCatalog(
       });
       if (byName.size >= APP_SLASH_COMMAND_LIMIT) return [...byName.values()];
     }
+  }
+  for (const spec of NATIVE_MENU_PRE_ROUTING_COMMANDS) {
+    const command = spec.name.replace(/^\/+/, '').toLowerCase();
+    if (!LARK_COMMAND_NAME.test(command) || byName.has(command)) continue;
+    const zh = summarizeHelpLine(HELP_DICTIONARIES.zh[spec.helpKey]);
+    const en = summarizeHelpLine(HELP_DICTIONARIES.en[spec.helpKey]);
+    if (!zh || !en) continue;
+    byName.set(command, {
+      command,
+      source: 'botmux',
+      description: {
+        default_value: locale === 'en' ? en : zh,
+        i18n: { zh_cn: zh, en_us: en },
+      },
+    });
+    if (byName.size >= APP_SLASH_COMMAND_LIMIT) return [...byName.values()];
   }
   for (const entry of options.pluginCommands ?? []) {
     const command = entry.name.replace(/^\/+/, '').toLowerCase();

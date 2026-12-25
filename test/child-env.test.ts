@@ -15,6 +15,7 @@ import {
   redactChildEnv,
   REDACTED_CHILD_ENV_KEYS,
   scrubClaudeSessionMarkerEnv,
+  isBotmuxManagedTmuxServerGlobalEnvKey,
   scrubInvokerTerminalEnv,
   scrubSessionCliHomeEnv,
   scrubSessionTurnMarkerEnv,
@@ -502,6 +503,16 @@ describe('scrubInvokerTerminalEnv()', () => {
     // TERMINFO_DIRS is machine-level terminfo search-path config on
     // NixOS/custom-ncurses hosts, not an invoker fingerprint — never scrub it.
     expect(INVOKER_TERMINAL_ENV_KEYS).not.toContain('TERMINFO_DIRS');
+  });
+
+  it('does not pass on the thread of a Codex whose shell restarted the daemon', () => {
+    // The hooks of a session's own Codex would take it for one nested in that thread.
+    const env: NodeJS.ProcessEnv = { CODEX_THREAD_ID: '019dd80d-d922-7a11-8339-0208d8c5b4e0', CODEX_API_KEY: 'k' };
+    scrubInvokerTerminalEnv(env);
+    expect(env).toEqual({ CODEX_API_KEY: 'k' });
+    // Nor does a tmux server that an earlier daemon started with it.
+    expect(isBotmuxManagedTmuxServerGlobalEnvKey('CODEX_THREAD_ID')).toBe(true);
+    expect(isBotmuxManagedTmuxServerGlobalEnvKey('CODEX_API_KEY')).toBe(false);
   });
 
   it('removes stale Orca relay pointers without removing the bridge location', () => {

@@ -178,5 +178,11 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(result).toEqual({ ok: false, code: 'reply_target_missing', providerAttempted: false });
     expect(beforeSend).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();
+
+    expect(await sendSubstituteOwnerPlatform(input({
+      target: { mode: 'quote' } as SubstituteOwnerPlatformSendInput['target'],
+    }), { requestGrant: vi.fn(async () => grantResult()), post }))
+      .toEqual({ ok: false, code: 'reply_target_missing', providerAttempted: false });
+    expect(post).not.toHaveBeenCalled();
   });
 });

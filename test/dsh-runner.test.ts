@@ -137,6 +137,18 @@ const PROFILE_MODEL = `
     apiKey: config-secret-must-not-be-logged
 `;
 
+function profileModelWithEffort(effort: string): string {
+  return PROFILE_MODEL.replace(
+    '    model: deepseek-v4-1-flash-1017',
+    `    model: deepseek-v4-1-flash-1017\n    reasoningEffort: ${effort}`,
+  );
+}
+
+const SUPER_RELAY_SETTINGS_WITH_EFFORT = SUPER_RELAY_SETTINGS.replace(
+  '  model: model_hub/es1_orange_o48\n',
+  '  model: model_hub/es1_orange_o48\n  reasoningEffort: medium\n',
+);
+
 describe('dsh-runner', () => {
   let h: Harness | undefined;
 
@@ -1016,6 +1028,97 @@ agent-default-model:
     });
   });
 
+  it.each(['high', 'low'])('passes the composed reasoningEffort %s to initialize and completes a turn', async effort => {
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: profileModelWithEffort(effort) });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    const initialize = readLog(h).find((r: any) => r.initialize)!.initialize;
+    expect(initialize).toMatchObject({
+      provider: 'flatkey', model: 'deepseek-v4-1-flash-1017', reasoningEffort: effort,
+    });
+
+    // Old SDK releases only read the legacy initialize fields and ignore unknown
+    // params, so the lenient fake server (same wire behavior) must still finish
+    // the handshake and accept a prompt.
+    h!.child.stdin.write(makeFrame('你好'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'final marker' });
+  });
+
+  it('omits reasoningEffort from initialize when the composed config does not set it', async () => {
+    h = spawnRunner('happy');
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    const initialize = readLog(h).find((r: any) => r.initialize)!.initialize;
+    expect(Object.keys(initialize).sort()).toEqual(['cwd', 'maxTokens', 'model', 'provider']);
+    expect(initialize).not.toHaveProperty('reasoningEffort');
+  });
+
+  it('drops the profile reasoningEffort when --model overrides the route', async () => {
+    h = spawnRunner('happy', ['--model', 'custom-model'], { FAKE_DSH_CONFIG: profileModelWithEffort('high') });
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    const initialize = readLog(h).find((r: any) => r.initialize)!.initialize;
+    expect(initialize.model).toBe('custom-model');
+    expect(initialize).not.toHaveProperty('reasoningEffort');
+  });
+
+  it('drops the composed effort when pending settings.yaml overrides provider/model without its own effort', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS);
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: profileModelWithEffort('high') }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    const initialize = readLog(h).find((r: any) => r.initialize)!.initialize;
+    expect(initialize).toMatchObject({
+      provider: 'super-relay', model: 'model_hub/es1_orange_o48',
+    });
+    expect(initialize).not.toHaveProperty('reasoningEffort');
+  });
+
+  it('uses settings.yaml reasoningEffort when it overrides the route and states one', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
+    writeNativeDshConfig(home, SUPER_RELAY_SETTINGS_WITH_EFFORT);
+    h = spawnRunner('happy', [], { FAKE_DSH_CONFIG: profileModelWithEffort('high') }, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'ready marker' });
+
+    const initialize = readLog(h).find((r: any) => r.initialize)!.initialize;
+    expect(initialize).toMatchObject({
+      provider: 'super-relay', model: 'model_hub/es1_orange_o48', reasoningEffort: 'medium',
+    });
+    const diagnostic = h!.stderr.split('\n').find(line => line.startsWith('[botmux:dsh] {'))!;
+    expect(JSON.parse(diagnostic.slice('[botmux:dsh] '.length))).toMatchObject({
+      reasoningEffort: 'medium', reasoningEffortSource: 'settings.yaml',
+    });
+  });
+
+  it('keeps the effort on initialize across a resume restart and never sends it on session/resume', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'dsh-runner-resume-effort-'));
+    const env = { FAKE_DSH_STORE: join(home, 'native-store'), FAKE_DSH_CONFIG: profileModelWithEffort('high') };
+    const first = spawnRunner('happy', [], env, home);
+    await waitFor(() => first.stdout.includes('›'), { label: 'first ready' });
+    first.child.stdin.write(makeFrame('MEMORY_TOPIC_A'));
+    await waitFor(() => parseMarkers(first.stdout).some(m => m.kind === 'final'), { label: 'first final' });
+    const nativeId = parseMarkers(first.stdout).find(m => m.kind === 'thread')!.payload.threadId;
+    first.child.stdin.end();
+    await waitFor(() => first.child.exitCode !== null, { label: 'first exit' });
+    const firstLogLength = readLog(first).length;
+
+    h = spawnRunner('happy', ['--resume', '--resume-session-id', nativeId], env, home);
+    await waitFor(() => h!.stdout.includes('›'), { label: 'resumed ready' });
+
+    const secondLog = readLog(h).slice(firstLogLength);
+    const initialize = secondLog.find((r: any) => r.initialize)!.initialize;
+    expect(initialize).toMatchObject({
+      provider: 'flatkey', model: 'deepseek-v4-1-flash-1017', reasoningEffort: 'high',
+    });
+    const resume = secondLog.find((r: any) => r.resume)!.resume;
+    expect(resume).toEqual({ sessionId: nativeId });
+    expect(resume).not.toHaveProperty('reasoningEffort');
+
+    h!.child.stdin.write(makeFrame('recall'));
+    await waitFor(() => parseMarkers(h!.stdout).some(m => m.kind === 'final'), { label: 'resumed final' });
+  });
+
   it('queries and launches the same profile, patch, cwd and environment', async () => {
     const home = mkdtempSync(join(tmpdir(), 'dsh-runner-profile-'));
     h = spawnRunner('happy', [
@@ -1118,6 +1221,8 @@ ${PROFILE_MODEL.trim().split('\n').map(line => `    ${line}`).join('\n')}
     [{ FAKE_DSH_CONFIG: '- config: [yaml-secret-must-not-be-logged' }, 'invalid YAML'],
     [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('provider: flatkey', 'provider: !!js process.env.PROVIDER') }, 'agent-default-model.provider must be'],
     [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('model: deepseek-v4-1-flash-1017', 'model: !!js process.env.MODEL') }, 'agent-default-model.model must be'],
+    [{ FAKE_DSH_CONFIG: profileModelWithEffort('!!js process.env.EFFORT') }, 'agent-default-model.reasoningEffort must be a literal string'],
+    [{ FAKE_DSH_CONFIG: profileModelWithEffort('42') }, 'agent-default-model.reasoningEffort must be a literal string'],
     [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('provider: flatkey', 'provider: ""') }, 'agent-default-model.provider must be'],
     [{ FAKE_DSH_CONFIG: PROFILE_MODEL.replace('provider: flatkey', 'provider: 42') }, 'agent-default-model.provider must be'],
     [{ FAKE_DSH_CONFIG: '- id: agent-default-model\n  config: !!js process.env.MODEL_CONFIG' }, 'agent-default-model.config must be a literal mapping'],

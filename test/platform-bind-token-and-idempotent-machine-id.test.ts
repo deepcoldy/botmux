@@ -199,6 +199,7 @@ describe('botmux bind --token-file & --token-stdin', () => {
       const out = vi.mocked(console.log).mock.calls.map(c => String(c[0])).join('\n');
       expect(out).toContain('--token-file');
       expect(out).toContain('--token-stdin');
+      expect(out).toContain('--fresh');
     }
     expect(serverA.requests).toHaveLength(0);
   });
@@ -1018,7 +1019,7 @@ describe('R5 identity variants and production retry', () => {
     expect(hooks).toHaveLength(1);
 
     // Remote unbound while pending cleanup is blocked by the 0644 mode.
-    hooks[0]!.onUnbound({ platformUrl: serverA.url, machineId: 'old-id', machineToken: 'tok-old' });
+    hooks[0]!.onUnbound(readPlatformBindings()[0]!);
     expect(readPlatformBindings()).toEqual([]);
     // The durable removal intent must survive the failed pending cleanup.
     expect(readPendingPlatformRemovals()).toHaveLength(1);
