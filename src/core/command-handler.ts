@@ -48,7 +48,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
-import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getStrictOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
@@ -249,6 +249,7 @@ import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflig
 export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
+import { buildConnectionCards } from './connections-command.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import {
   configuredRuntimeDisplayName,
@@ -4941,6 +4942,32 @@ export async function handleCommand(
         break;
       }
 
+
+      case '/connections': {
+        // Cross-chat titles and links belong only in the owner's private chat.
+        if (!larkAppId || chatType !== 'p2p' || (message.chatType && message.chatType !== 'p2p')
+          || message.senderType !== 'user' || !message.senderId || message.senderId !== getStrictOwnerOpenId(larkAppId)
+          || isKnownPeerBot(config.session.dataDir, larkAppId, message.senderId)) {
+          await replyHere(t('cmd.connections.denied', undefined, loc));
+          break;
+        }
+        // A primary replica has only its own inventory and cannot handle /detach.
+        if (coordinationModeIsPrimary()) {
+          await replyHere(t('cmd.connections.primary_unsupported', undefined, loc));
+          break;
+        }
+        let cards: string[];
+        try {
+          cards = await buildConnectionCards(larkAppId, activeSessions, normalizeBrand(getBot(larkAppId).config.brand), loc);
+        } catch {
+          logger.warn('[/connections] failed to load shared connections');
+          await replyHere(t('cmd.connections.unavailable', undefined, loc));
+          break;
+        }
+        if (!cards.length) await replyHere(t('cmd.connections.empty', undefined, loc));
+        for (const card of cards) await sessionReply(rootId, card, 'interactive');
+        break;
+      }
 
       case '/detach':
       case '/disconnect': {
@@ -10048,6 +10075,7 @@ export async function handleCommand(
           t('help.tabs', undefined, loc),
           t('help.quote', undefined, loc),
           t('help.sessions', undefined, loc),
+          t('help.connections', undefined, loc),
           t('help.dashboard', undefined, loc),
           t('help.dash', undefined, loc),
           t('help.issue', undefined, loc),
