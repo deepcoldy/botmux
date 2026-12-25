@@ -236,7 +236,7 @@ function closeUnclosedInlineCode(text: string): string {
   let openLength = 0;
   for (let i = 0; i < text.length;) {
     const char = text[i]!;
-    if (char === '\\' && i + 1 < text.length) {
+    if (char === '\\' && openLength === 0 && i + 1 < text.length) {
       i += 2;
       continue;
     }

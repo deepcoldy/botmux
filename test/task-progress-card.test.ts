@@ -1372,6 +1372,29 @@ describe('long & out-of-order task list presentation and 30KB budget preservatio
     expect(codeSpans.some(token => token.content.includes('FAIL_ROW'))).toBe(false);
   });
 
+  it.each([false, true])('preserves Windows paths inside code spans in normal and compact rendering (compact=%s)', (compact) => {
+    for (const delimiter of ['`', '``']) {
+      const plan = buildTodoSnapshot(Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        ...(i === 12 ? { failed: true as const } : {}),
+        text: i === 11 ? `${delimiter}C:\\${delimiter}`
+          : i === 12 ? 'FAIL_ROW `x` END'
+            : `PathStep-${i + 1}`,
+      })));
+      const md = (buildTaskProgressElements(plan, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+        locale: 'en',
+        ...(compact ? { compact: true } : {}),
+      })[0] as { content: string }).content;
+      const body = md.split('\n').slice(1).join('\n');
+      const inline = new MarkdownIt().parse(body, {}).find(token => token.type === 'inline');
+      const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+      expect(codeSpans.some(token => token.content === 'C:\\')).toBe(true);
+      expect(codeSpans.every(token => !token.content.includes('FAIL_ROW'))).toBe(true);
+    }
+  });
+
   it('reserves a compact child slot for a running child even when two failed children exist', () => {
     const progress: SessionTaskProgressSnapshot = {
       todos: buildTodoSnapshot([]).todos,
