@@ -62,6 +62,9 @@ import {
 import { keepSessionRules } from '../src/services/codex-session-rules.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
+import type { DaemonToWorker } from '../src/types.js';
+import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli.ts');
@@ -358,6 +361,50 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       writeFileSync(transcript_path, readFileSync(codexRollout()));
       expect(await startBoth({ hook_event_name: 'UserPromptSubmit', prompt: '继续' }))
         .toEqual([declarations(sessionId), declarations(sessionId)]);
+    });
+  });
+
+  describe('a hook that has to ask more than once still reports one submission', () => {
+    const sessionId = 'e2e-asks-again';
+    const prompt = '帮我查下登录报错';
+    /** What the worker tells the daemon about the prompt, given what it wrote itself. */
+    async function submit(written: string[], onReport?: (ds: { typeAheadPromptTurnIds: string[] }) => void) {
+      const events: Array<{ type: string; turnId?: string }> = [];
+      const ledger = new WrittenInputLedger();
+      for (const turnId of written) ledger.noteWritten(turnId, prompt);
+      const onPromptSubmitted = loadWorkerMessageHandler('prompt_submitted', {
+        isPromptReady: false, revokePromptReadiness: () => {}, idleDetector: undefined, log: () => {},
+        writtenInputs: ledger, inFlightKeepaliveFingerprints: new Map(), KEEPALIVE_HOOK_CLAIM_MS: 30_000,
+        send: ({ type, turnId }: { type: string; turnId?: string }) => { events.push({ type, ...(turnId ? { turnId } : {}) }); },
+      });
+      const ds = {
+        session: { sessionId, status: 'active', cliId: 'claude-code' },
+        managedTurnOrigin: { turnId: 'om_running', capability: CAPABILITY },
+        typeAheadPromptTurnIds: [] as string[],
+        worker: { killed: false, connected: true, send: (message: DaemonToWorker) => {
+          void onPromptSubmitted(message);
+          onReport?.(ds);
+        } },
+      };
+      vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as DaemonSession);
+      const hook = await runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt });
+      expect(hook.status, hook.stderr).toBe(0);
+      return { events, stdout: hook.stdout };
+    }
+
+    it('for a turn whose context went inline', async () => {
+      expect(await submit(['om_inline'])).toEqual({ events: [{ type: 'prompt_submitted_input', turnId: 'om_inline' }], stdout: '' });
+    });
+
+    it('for a queued message the daemon learns about only after the first request', async () => {
+      writePromptContext(sessionId, 'om_queued', prompt, '<sender name="A" />');
+      const { events, stdout } = await submit(['om_queued'], ds => { setTimeout(() => { ds.typeAheadPromptTurnIds = ['om_queued']; }, 100); });
+      expect(events).toEqual([{ type: 'prompt_submitted_input', turnId: 'om_queued' }]);
+      expect(JSON.parse(stdout).hookSpecificOutput.additionalContext).toBe('<sender name="A" />');
+    });
+
+    it('for a message typed in the terminal', async () => {
+      expect((await submit([])).events).toEqual([{ type: 'direct_submit_started' }]);
     });
   });
 

@@ -123,6 +123,25 @@ export function isPersonalSubstituteOwnerSender(
     && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
 }
 
+function escapeSignatureRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Match the legacy plain suffix and the blockquote projection emitted by
+ * post messages. The routing extractor joins paragraphs without separators, so
+ * the quote marker itself can be the only boundary before the signature. */
+export function hasOwnerSendSignatureSuffix(text: string, signature: string): boolean {
+  const normalized = normalizeOwnerSendSignature(signature);
+  if (!normalized) return false;
+  const trimmed = text.trimEnd();
+  if (trimmed === normalized || trimmed.endsWith(`\n${normalized}`)) return true;
+  const lines = normalized.split('\n').map(line => escapeSignatureRegExp(line));
+  const quoted = lines
+    .map((line, index) => `${index === 0 ? '(?:^|\\r?\\n)?' : '(?:\\r?\\n)?'}>\\s*${line}`)
+    .join('');
+  return new RegExp(`${quoted}$`).test(trimmed);
+}
+
 /** Owner-bridge output is observed again as a user message on Lark. A configured
  * trailing signature is transport evidence for this exact output shape; never
  * count it as owner presence or let its body start another owner turn. */
@@ -136,8 +155,7 @@ export function isSignedPersonalSubstituteMessage(
   const signature = normalizeOwnerSendSignature(
     mode?.personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
-  return !!signature
-    && (text.trimEnd() === signature || text.trimEnd().endsWith(`\n${signature}`));
+  return hasOwnerSendSignatureSuffix(text, signature);
 }
 
 export interface PersonalSubstitutePrefixMatch {
@@ -207,6 +225,8 @@ export interface PersonalSubstituteGateInput {
   targetMentioned: boolean;
   /** Original body used by the legacy case-insensitive substring keyword rule. */
   keywordText?: string;
+  /** Rich-text projection used only to recognize a quote-block signature. */
+  signatureText?: string;
   /** Lark-aware caller projection; takes precedence over keywordText. */
   keywordMatched?: boolean;
   manualPaused: boolean;
@@ -248,7 +268,7 @@ export function evaluatePersonalSubstituteGate(
   // signed AI answer must never become owner-presence evidence merely because
   // the operator disabled the scene or changed a filter before it arrived.
   if (input.knownOwnerEcho
-      || isSignedPersonalSubstituteMessage(mode, sender, input.text, input.stewardSignature)) {
+      || isSignedPersonalSubstituteMessage(mode, sender, input.signatureText ?? input.text, input.stewardSignature)) {
     return denied('signed_owner_message');
   }
   if (input.chatType === 'group' ? config.enableGroup === false : config.enableDm === false) {
