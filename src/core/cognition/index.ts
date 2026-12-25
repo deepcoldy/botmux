@@ -42,3 +42,25 @@ export {
   type PluginObservationState,
   type TrustLevel,
 } from './types.js';
+
+export {
+  COGNITION_BLACKBOARD_DEFAULT_MAX_BYTES,
+  COGNITION_BLACKBOARD_HARD_MAX_BYTES,
+  COGNITION_BLACKBOARD_MIN_MAX_BYTES,
+  COGNITION_BLACKBOARD_MAX_RECENT_SIGNALS,
+  renderHotBlackboard,
+  type BlackboardSignal,
+  type BlackboardSnapshot,
+  type RenderBlackboardInput,
+} from './blackboard.js';
+
+export {
+  DEFAULT_ATTENTION_BUDGET_POLICY,
+  isUtcQuietHour,
+  evaluateAttentionBudget,
+  ProactiveCognitionEngine,
+  type EvaluateAttentionBudgetInput,
+  type ProactiveCognitionEngineOptions,
+  type IngestObservationOutcome,
+  type ApplyMicroFeedbackOutcome,
+} from './runtime.js';
