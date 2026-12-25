@@ -24901,6 +24901,8 @@ export async function transferSession(
   //                 the same anchor.
   ds.session.chatId = targetChatId;
   ds.session.rootMessageId = targetRootMessageId;
+  // The native topic ID belongs to the old routing anchor, even within the same chat.
+  delete ds.session.larkThreadId;
   ds.session.scope = targetScope;
   ds.session.chatType = targetChatType;
   ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;

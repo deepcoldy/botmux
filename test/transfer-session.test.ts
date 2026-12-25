@@ -459,11 +459,13 @@ describe('transferSession', () => {
 
   it('allows same-chat cross-topic move (thread source → a different thread anchor)', async () => {
     const ds = makeDs();  // thread-scope anchored at om_source_root in oc_source
+    ds.session.larkThreadId = 'omt_source';
     registry.set(sessionKey('om_source_root', 'cli_app_test'), ds);
     const r = await callTransfer(ds.session.sessionId, 'oc_source', 'om_other_root', 'group', 'thread');
     expect(r.ok).toBe(true);
     expect(ds.session.scope).toBe('thread');
     expect(ds.session.rootMessageId).toBe('om_other_root');
+    expect(ds.session.larkThreadId).toBeUndefined();
     expect(ds.chatId).toBe('oc_source');
     expect(registry.has(sessionKey('om_other_root', 'cli_app_test'))).toBe(true);
     expect(registry.has(sessionKey('om_source_root', 'cli_app_test'))).toBe(false);
