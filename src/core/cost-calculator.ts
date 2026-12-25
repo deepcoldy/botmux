@@ -1271,11 +1271,13 @@ function readCodexTokenAggregateCached(
   // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
   // latch (mixed-model history no bounded window can reconstruct) is carried
   // across. Oversized tail/widen windows cannot reach older history: inherit
-  // the prior final determination as well, including its derived flag.
+  // the prior final determination as well, including its derived flag — but
+  // only when the new window does not already cover every prior source line
+  // (the scan below decides that from the final window start).
   const priorAggregateAttributionIncomplete = inheritPriorAttribution
     && previousAgg?.modelAttributionIncomplete === true;
-  const priorAttributionIncomplete = priorAggregateAttributionIncomplete
-    || (inheritPriorAttribution && cached?.result?.modelAttributionIncomplete === true);
+  const priorDerivedAttributionIncomplete = inheritPriorAttribution
+    && cached?.result?.modelAttributionIncomplete === true;
   const oversized = fdStat.size > MAX_USAGE_TRANSCRIPT_BYTES;
   const candidateReplayBaseOffset = canConsiderReplay
     ? earliestCodexReplaySourceOffset(previousAgg)
@@ -1353,6 +1355,10 @@ function readCodexTokenAggregateCached(
   // Set when the tail is kept after a failed model back-scan: the cached entry
   // must carry modelRecoveryIncomplete so the next read retries the widen.
   let cacheModelRecoveryIncomplete = false;
+  // Raw incompleteness produced by the current scan before inherited flags
+  // are forced onto it; prevents an inherited derived flag from being promoted
+  // into the durable confirmed bit.
+  let freshScanRawIncomplete = false;
 
   if (reuseTrackedReplay && !modelRecoveryPending) {
     baseOffset = replayBaseOffset;
@@ -1363,6 +1369,7 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    freshScanRawIncomplete = state.modelAttributionIncomplete === true;
     if (priorAggregateAttributionIncomplete) {
       // The tracked window intentionally starts near the latest source lines;
       // it cannot rederive older mixed-model history. Preserve a prior positive
@@ -1435,7 +1442,17 @@ function readCodexTokenAggregateCached(
     // the transcript stays oversized, cost remains withheld until a full
     // rebuild is possible (the small-file path). The confirmed bit survives
     // a pending-recovery read even when result inheritance is gated off.
-    if (carriedConfirmedAttributionIncomplete || priorAttributionIncomplete) {
+    // A finalize-derived mismatch is only inherited when the window starts
+    // after the earliest governing source line: if the window covers it, the
+    // fresh scan can rederive the attribution (e.g. model switched back).
+    freshScanRawIncomplete = win.state.modelAttributionIncomplete === true;
+    const windowCoversPriorSources = candidateReplayBaseOffset !== null
+      && baseOffset <= candidateReplayBaseOffset;
+    const inheritDerivedAttribution = priorDerivedAttributionIncomplete
+      && !windowCoversPriorSources;
+    if (carriedConfirmedAttributionIncomplete
+      || priorAggregateAttributionIncomplete
+      || inheritDerivedAttribution) {
       win.state.modelAttributionIncomplete = true;
       win.previewAgg.modelAttributionIncomplete = true;
     }
@@ -1444,8 +1461,12 @@ function readCodexTokenAggregateCached(
 
   // Latch the confirmed (non-preventive) attribution state for the next read.
   // A full scan from offset 0 is authoritative and resets the latch; a
-  // degraded widen must not promote its preventive missing-model tail flag.
-  const scanConfirmedAttribution = state.modelAttributionIncomplete === true;
+  // degraded widen must not promote its preventive missing-model tail flag,
+  // and an inherited derived flag forced onto the aggregate is not fresh
+  // evidence, so it is excluded via freshScanRawIncomplete.
+  const scanConfirmedAttribution = !oversized && !reuseTrackedReplay
+    ? state.modelAttributionIncomplete === true
+    : freshScanRawIncomplete;
   const nextConfirmedAttributionIncomplete = !oversized && !reuseTrackedReplay
     ? scanConfirmedAttribution
     : cacheModelRecoveryIncomplete

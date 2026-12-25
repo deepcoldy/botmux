@@ -919,6 +919,36 @@ describe('readSessionTokenUsageFile caching', () => {
     }
   });
 
+  it('rederives derived attribution when the oversized widen covers the earliest source lines', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-oversized-derived-window-covered.jsonl');
+    const startSize = MAX_USAGE_TRANSCRIPT_BYTES - 2 * MiB;
+    // Place the zero-delta model-switch events near the end of a just-under
+    // 64MiB file, so the full scan establishes a finalize-derived mismatch.
+    writeFileSync(p, '');
+    truncateSync(p, startSize - 6 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(1_000_000, 0, 0)}\n`);
+    appendFileSync(p, `${codexModelLine('gpt-5-mini')}\n`);
+    appendFileSync(p, `${codexCountLine(1_000_000, 0, 0)}\n`);
+    appendFileSync(p, Buffer.alloc(startSize - fileSize(p), 0x20));
+    const before = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(before.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(before, resolveCardPricingConfig())).toBeNull();
+
+    // Append ignorable data, switch back to the usage model and add a larger
+    // cumulative snapshot. The 32MiB widen still covers every source line.
+    appendFileSync(p, Buffer.alloc(5 * MiB, 0x20));
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(2_000_000, 0, 0)}\n`);
+
+    const after = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(after.model).toBe('gpt-5');
+    expect(after.inputTokens).toBe(2_000_000);
+    expect(after.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(after, resolveCardPricingConfig())).toBe(2.5);
+  });
+
   it('does not inherit attribution from a same-inode truncate rewrite smaller than the cached frontier', () => {
     const MiB = 1024 * 1024;
     const p = join(dir, 'codex-oversized-truncate-rewrite.jsonl');
