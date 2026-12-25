@@ -193,7 +193,10 @@ export function buildCodexCompletionCard(
   let best = assembleCompletionCard(meta, prefixElements, [], suffixElements, messageUuid).serialized;
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
-    const truncated = mid > 0 ? `${chars.slice(0, mid).join('').trimEnd()}…` : '';
+    // Blank line separates the marker from a table's final row (or an unclosed
+    // fence/list item), otherwise the renderer absorbs it into the last cell
+    // or code block and the truncation notice disappears from the card.
+    const truncated = mid > 0 ? `${chars.slice(0, mid).join('').trimEnd()}\n\n…` : '';
     const attempt = assembleCompletionCard(
       meta,
       prefixElements,

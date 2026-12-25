@@ -479,15 +479,28 @@ describe('buildCodexCompletionCard', () => {
     expect(card.body.elements.some((el: any) => el.tag === 'img')).toBe(false);
   });
 
-  it('fits oversized markdown tables within Feishu 30KB card request budget', () => {
-    const rows = Array.from({ length: 180 }, (_, idx) => `| row_${idx} | ${'x'.repeat(16)} | ${'y'.repeat(16)} |`);
-    const tableMarkdown = ['| col_a | col_b | col_c |', '| --- | --- | --- |', ...rows].join('\n');
+  it('shrinks oversized tables to the 30KB budget while keeping the truncation notice and actions', () => {
+    // Wide tables expand into one object per row/column and can exceed the
+    // wire budget even with the 6500-char preview cap; narrow tables do not
+    // reach the truncation branch.
+    const columns = Array.from({ length: 70 }, (_, index) => `column_${index}_name`);
+    const rows = Array.from({ length: 300 }, () => `|${columns.map(() => 'x').join('|')}|`);
+    const tableMarkdown = [
+      `|${columns.join('|')}|`,
+      `|${columns.map(() => '---').join('|')}|`,
+      ...rows,
+    ].join('\n');
     const event = { ...validEvent('oversized-table'), finalPreview: tableMarkdown.slice(0, 6500) };
     const serialized = buildCodexCompletionCard(event, { platform: 'darwin' });
     const bytes = turnReplyCardRequestBytes(serialized, 'ou_'.padEnd(35, '0'), codexNotifierMessageUuid(event.eventId));
     expect(bytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
     const card = JSON.parse(serialized);
+    expect(card.body.elements.some((el: any) => el.tag === 'table')).toBe(true);
     expect(card.body.elements.some((el: any) => el.tag === 'column_set')).toBe(true);
+    const markdownContents = card.body.elements
+      .filter((el: any) => el.tag === 'markdown')
+      .map((el: any) => String(el.content));
+    expect(markdownContents.some((content: string) => content.includes('…'))).toBe(true);
   });
 });
 
