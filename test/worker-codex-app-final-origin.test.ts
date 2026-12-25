@@ -159,6 +159,16 @@ function harness(reattached: boolean | 'native-recovery' = false, ordinary = fal
     drainBindings: async () => { while (bindingTasks.length) await Promise.all(bindingTasks.splice(0)); } };
 }
 describe('signed Codex App final execution origin', () => {
+  it('settles a sentinel-only final without delivering a card', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    await h.final({ content: 'BOTMUX_NOTHING_TO_SEND' });
+    expect(h.wire.filter(m => m.type === 'final_output')).toMatchObject([
+      { content: '', suppressDelivery: true },
+    ]);
+    expect(h.queue.findByTurnId('turnA')).toBeUndefined();
+  });
+
   it('delivers and settles a submitted turn after the startup socket survives a semantic rebind', async () => {
     vi.useFakeTimers(); const h = harness();
     const result = h.final(); await vi.advanceTimersByTimeAsync(0);
