@@ -2783,7 +2783,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    *  even when {@link cotEnabled} is on. Written by `/cot off|on`. */
   noCotChats?: string[];
   /**
-   * When true, suppress GoGoGo → DONE reactions in card-off sessions and Codex
+   * When true, suppress GoGoGo → DONE reactions in card-off sessions, document comments, and Codex
    * App steer acknowledgement messages in any card mode. Missing/false preserves
    * both kinds of feedback.
    */
@@ -2795,13 +2795,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Hide terminal resume commands in closed cards; Resume remains available. Default off. */
   hideClosedCardResumeCommand?: boolean;
   /**
-   * Feishu emoji_type for the "received" turn reaction in card-off sessions.
+   * Feishu emoji_type for the "received" turn reaction in card-off sessions and document comments.
    * Undefined → default GoGoGo (冲!). Free-form string; a bad emoji_type just
    * silently fails to attach (addReaction is best-effort).
    */
   receivedReactionEmoji?: string;
   /**
-   * Feishu emoji_type for the "done" turn reaction. Undefined → default DONE (✅).
+   * Feishu emoji_type for the "done" turn reaction in card-off sessions and document comments. Undefined → default DONE (✅).
    * Set this EQUAL to receivedReactionEmoji to keep the marker visually
    * unchanged on turn-end — useful for CLIs whose idle detection can fire early
    * (e.g. Pi during model-thinking gaps), where a premature ✅ would mislead.

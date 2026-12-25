@@ -1110,13 +1110,14 @@ export function chunkCommentText(text: string, max = DOC_COMMENT_MAX_CHARS): str
   return chunks;
 }
 
-// ─── Reaction（"Typing" 指示器）────────────────────────────────────────────
+// ─── Reaction（文档评论状态指示器）──────────────────────────────────────────
 
 /**
- * 给评论回复加 reaction（"Typing" 处理中指示器）。
+ * 给评论回复加 reaction（如收到时的 GoGoGo / 自定义 receivedReactionEmoji、
+ * 完成时的 DONE / 自定义 doneReactionEmoji、或丢弃时的 ERROR）。
  *
- * 用户在文档评论里 @bot 后，bot 立即给那条回复加一个 "Typing" emoji，让用户
- * 知道 bot 收到了、正在处理。bot 回复发出后再删掉。
+ * 用户在文档评论里 @bot 后，bot 立即给那条回复加「已收到」emoji，让用户知道
+ * bot 收到了、正在处理；bot 回复发出后撤掉它并贴回「已完成」emoji。
  *
  * 端点：`POST drive/v2/files/{token}/comments/reaction`（v2，评论 reaction 专用）。
  * 默认优先应用身份、失败回退 user（reaction 尽量显示为 bot 加的，但保证落地）。

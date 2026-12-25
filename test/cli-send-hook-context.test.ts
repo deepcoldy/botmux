@@ -1117,6 +1117,7 @@ describe('cmdSend hook context wiring', () => {
     expect(checkpoint).toBeGreaterThan(-1);
     expect(docSend.indexOf('replyToDocComment(')).toBeGreaterThan(checkpoint);
     expect(docSend.indexOf('removeCommentReaction(')).toBeGreaterThan(checkpoint);
+    expect(docSend.indexOf('addCommentReactionChecked(')).toBeGreaterThan(checkpoint);
 
     const primarySend = cmdSend.indexOf('messageId = await dispatchPrimary');
     const replayReturn = cmdSend.indexOf('if (turnPrimaryReplayed) {', primarySend);

@@ -132,6 +132,9 @@ describe('real CLI document-comment reply routing', () => {
     }, {
       method: 'POST', path: '/open-apis/drive/v2/files/doc_test/comments/reaction',
       body: { action: 'delete', reply_id: 'reply_user', reaction_type: 'Typing' },
+    }, {
+      method: 'POST', path: '/open-apis/drive/v2/files/doc_test/comments/reaction',
+      body: { action: 'add', comment_id: 'comment_test', reply_id: 'reply_user', reaction_type: 'DONE' },
     }]);
     expect(result.sends).toEqual([expect.objectContaining({
       messageId: 'doc:comment_test', turnId: 'reply_user', responseKind: 'final',
@@ -164,7 +167,7 @@ describe('real CLI document-comment reply routing', () => {
   it('treats an omitted response kind as the one final document reply', () => {
     const result = runSend({ responseKind: undefined });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.requests).toHaveLength(2);
+    expect(result.requests).toHaveLength(3);
     expect(result.sends).toEqual([expect.objectContaining({
       turnId: target.turnId,
       responseKind: 'final',
@@ -177,11 +180,51 @@ describe('real CLI document-comment reply routing', () => {
       session: { docCommentTargets: { [target.turnId]: legacyTargetWithoutReactionId } },
     });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.requests.at(-1)).toEqual({
+    expect(result.requests.slice(-2)).toEqual([{
       method: 'POST',
       path: '/open-apis/drive/v2/files/doc_test/comments/reaction',
       body: { action: 'delete', reply_id: 'reply_user', reaction_type: 'Typing' },
+    }, {
+      method: 'POST',
+      path: '/open-apis/drive/v2/files/doc_test/comments/reaction',
+      body: { action: 'add', comment_id: 'comment_test', reply_id: 'reply_user', reaction_type: 'DONE' },
+    }]);
+  }, 35_000);
+
+  it('follows custom doneReactionEmoji on document replies', () => {
+    const result = runSend({
+      bot: { doneReactionEmoji: 'THANKS' },
+      session: { docCommentTargets: { [target.turnId]: { ...target, reactionType: 'GoGoGo' } } },
     });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests.slice(-2)).toEqual([{
+      method: 'POST',
+      path: '/open-apis/drive/v2/files/doc_test/comments/reaction',
+      body: { action: 'delete', reply_id: 'reply_user', reaction_type: 'GoGoGo' },
+    }, {
+      method: 'POST',
+      path: '/open-apis/drive/v2/files/doc_test/comments/reaction',
+      body: { action: 'add', comment_id: 'comment_test', reply_id: 'reply_user', reaction_type: 'THANKS' },
+    }]);
+  }, 35_000);
+
+  it('skips comment reactions on document replies when silentTurnReactions is enabled', () => {
+    const result = runSend({
+      bot: { silentTurnReactions: true },
+      session: { docCommentTargets: { [target.turnId]: { ...target, reactionType: '' } } },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
+    expect(result.requests[0]?.path).toBe('/open-apis/drive/v1/files/doc_test/comments/comment_test/replies');
+  }, 35_000);
+
+  it('keeps an identical tenant-owned received and done emoji unchanged on document replies', () => {
+    const result = runSend({
+      bot: { receivedReactionEmoji: 'GoGoGo', doneReactionEmoji: 'GoGoGo' },
+      session: { docCommentTargets: { [target.turnId]: { ...target, reactionType: 'GoGoGo', reactionIdentity: 'tenant' } } },
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(result.requests).toHaveLength(1);
   }, 35_000);
 
   it.each(['progress', 'auxiliary'] as const)(
@@ -208,7 +251,7 @@ describe('real CLI document-comment reply routing', () => {
       expect(result.previous?.status).toBe(1);
       expect(String(result.previous?.stderr)).toContain('User Token');
       expect(result.status, result.stderr).toBe(0);
-      expect(result.requests).toHaveLength(2);
+      expect(result.requests).toHaveLength(3);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }
@@ -235,6 +278,9 @@ describe('real CLI document-comment reply routing', () => {
     }), expect.objectContaining({
       path: '/open-apis/drive/v2/files/doc_test/comments/reaction',
       body: { action: 'delete', reply_id: 'reply_user', reaction_type: 'Typing' },
+    }), expect.objectContaining({
+      path: '/open-apis/drive/v2/files/doc_test/comments/reaction',
+      body: { action: 'add', comment_id: 'comment_test', reply_id: 'reply_user', reaction_type: 'DONE' },
     })]);
     expect(result.sends.map(({ turnId, responseKind }) => ({ turnId, responseKind }))).toEqual([
       { turnId: 'reply_user', responseKind: 'final' },
@@ -280,7 +326,7 @@ describe('real CLI document-comment reply routing', () => {
   it('delivers the permission notice through Drive even when no mention was requested', () => {
     const result = runSend({ mentionBack: false });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.requests).toHaveLength(2);
+    expect(result.requests).toHaveLength(3);
     expect(result.requests[0]?.path).toBe('/open-apis/drive/v1/files/doc_test/comments/comment_test/replies');
     expect(result.requests[0]?.body.content.elements).toEqual([
       { type: 'text_run', text_run: { text: expect.stringContaining('缺少电子表格读取权限') } },
@@ -296,7 +342,7 @@ describe('real CLI document-comment reply routing', () => {
   it('recovers the fixed comment destination while its worker is stopped and the PID marker is absent', () => {
     const result = runSend({ marker: false, mentionBack: false });
     expect(result.status, result.stderr).toBe(0);
-    expect(result.requests).toHaveLength(2);
+    expect(result.requests).toHaveLength(3);
     expect(result.requests[0]?.path).toBe('/open-apis/drive/v1/files/doc_test/comments/comment_test/replies');
     expect(result.sends[0]?.turnId).toBe('reply_user');
   }, 35_000);

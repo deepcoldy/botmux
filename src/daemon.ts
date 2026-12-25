@@ -1566,6 +1566,7 @@ import { learnFromMentions, getIdentity, resolveSender, resolveVerifiedUserIdent
 import { normalizeActorEmail } from './cli/current-actor.js';
 import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
+import { resolveDocCommentReactionConfigForApp } from './core/doc-comment-reaction.js';
 import { decideDocCommentEdit, normalizeDocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
@@ -40196,7 +40197,7 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         );
       } catch (reactionErr) {
         logger.debug(
-          `[doc-comment] failed to remove Typing after aborted delivery ` +
+          `[doc-comment] failed to remove ${reactionType} after aborted delivery ` +
           `file=${sub.fileToken.slice(0, 12)} turn=${turnId.slice(0, 12)}: ` +
           `${reactionErr instanceof Error ? reactionErr.message : String(reactionErr)}`,
         );
@@ -40264,15 +40265,26 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
 
       sub = currentDocSubscriptionForDelivery(larkAppId, sub);
 
-      // 给用户的回复加 "Typing" reaction，让评论者知道 bot 正在处理。
+      // 沿用 IM 表情配置给用户评论加「已收到」reaction（默认 GoGoGo），让评论者知道 bot 正在处理。
+      // 若开启 silentTurnReactions 或添加失败，显式记录 reactionType = '' 以区分升级前未落盘的旧 Typing 目标。
       if (userReplyId) {
-        const reaction = await addCommentReactionChecked(larkAppId,
-          { fileToken: sub.fileToken, fileType: sub.fileType },
-          commentId, userReplyId, 'Typing');
-        if (reaction.ok) {
-          reactionId = reaction.reactionId;
-          reactionType = 'Typing';
-          reactionIdentity = reaction.identity;
+        const { silent: silentDocReactions, receivedEmoji } = resolveDocCommentReactionConfigForApp(
+          larkAppId,
+          { forceSilent: isSilentMessageListenerSession(ds.session) },
+        );
+        if (silentDocReactions) {
+          reactionType = '';
+        } else {
+          const reaction = await addCommentReactionChecked(larkAppId,
+            { fileToken: sub.fileToken, fileType: sub.fileType },
+            commentId, userReplyId, receivedEmoji);
+          if (reaction.ok) {
+            reactionId = reaction.reactionId;
+            reactionType = receivedEmoji;
+            reactionIdentity = reaction.identity;
+          } else {
+            reactionType = '';
+          }
         }
       }
       ensureCurrentRoutingGeneration(generation, 'comment:reaction');

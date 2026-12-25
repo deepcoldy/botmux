@@ -50,6 +50,7 @@ vi.mock('../src/im/lark/doc-comment.js', () => ({
   replyToDocComment: (...args: any[]) => replyToDocCommentMock(...args),
   chunkCommentText: vi.fn((content: string) => [content]),
   unsubscribeDocFile: vi.fn(async () => {}),
+  addCommentReactionChecked: vi.fn(async () => ({ ok: true, identity: 'tenant' as const })),
   removeCommentReaction: vi.fn(async () => {}),
 }));
 
