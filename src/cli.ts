@@ -300,7 +300,7 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { replyCardAnswerGoesApart, replyCardFinalTextHash, replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
-import { combinedGroupContextReadState } from './services/group-context-settings-store.js';
+import { combinedGroupContextReadState, groupContextConfiguredAppIds } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
@@ -12535,14 +12535,17 @@ async function authorizeContextLookup(sid: string, appId: string, chatId: string
   // The policy belongs to one bot in one chat. A `--session-id` override can
   // point at another bot's session, so both the calling bot and the target bot
   // must allow the read; otherwise a strict bot could borrow a peer's policy.
-  const appIds = [appId, ...(source?.larkAppId ? [source.larkAppId] : [])];
-  // The guard keeps the target
-  // chat's first read as the revocation baseline and only adds a baseline for a
-  // genuinely cross-chat source (see context-lookup-guard).
+  // An unidentified caller may be any local bot: apply the strictest policy set
+  // in that chat.
+  const callerApps = (id: string) => origin
+    ? (source?.larkAppId ? [source.larkAppId] : [])
+    : groupContextConfiguredAppIds(id, dataDir);
+  // The guard keeps the target chat's first read as the revocation baseline and
+  // only adds a baseline for a genuinely cross-chat source (see context-lookup-guard).
   const guard = createContextLookupGuard({
     chatId,
     sourceChatId: source?.chatId,
-    readState: id => combinedGroupContextReadState(appIds, id, dataDir),
+    readState: id => combinedGroupContextReadState([appId, ...callerApps(id)], id, dataDir),
   });
   if (guard.denied) {
     console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
@@ -18787,6 +18790,8 @@ async function cmdSend(
       || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
     // 上下文共享状态按「机器人 + 群」算，发到别的群或私聊时不能带着本群的状态。
     const footerLeavesSessionChat = () => (overrideChatId !== undefined && overrideChatId !== s.chatId)
+      // --quote 会落到被引用消息所在的群，这里证明不了它就在本群。
+      || explicitQuote !== undefined
       || sendInto !== undefined || scheduledResultTargets !== undefined
       || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
     const readReplyRenderSnapshot = async () => {

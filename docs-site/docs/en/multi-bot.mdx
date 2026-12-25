@@ -78,7 +78,7 @@ The owner or a human in `allowedUsers` @-mentions the bot to configure in the gr
 
 ![History and quoted reads in on-demand and strict modes with simulated Feishu data](/img/group-context-progress-cli.png)
 
-**Upgrading**: Existing group-wide settings stay in effect. Every bot in the group follows them until its own setting is changed. Groups previously receiving full history (no `mode` or `mode: "history"`) now receive counts and can look up messages on demand. No history or attachments are injected. Existing restricted progress groups stay restricted until an administrator sends `on`. Changing permissions resets the count baseline. Disabled groups stay off. Old caches and files are not removed. Upgrade replicas together; old processes still apply their previous rules.
+**Upgrading**: Existing group-wide settings stay in effect. Every bot in the group follows them until its own setting is changed. Older versions ignore per-bot settings, so after a rollback or mixed-version run, resend `strict` / `off` to the bots that need it. Groups previously receiving full history (no `mode` or `mode: "history"`) now receive counts and can look up messages on demand. No history or attachments are injected. Existing restricted progress groups stay restricted until an administrator sends `on`. Changing permissions resets the count baseline. Disabled groups stay off. Old caches and files are not removed. Upgrade replicas together; old processes still apply their previous rules.
 
 ## Team scope: finding bots on other people's machines
 

@@ -197,10 +197,11 @@ describe('protected host relay through the real session-tool CLI', () => {
       larkAppId: PEER, chatId: CHAT, rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
     await setGroupContextSettings(APP, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
     await setGroupContextSettings(PEER, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: false }, dataDir);
-    for (const args of [['history'], ['quoted', 'om_protected', '--no-download']]) {
+    // The last caller hides its session, so only the group's configured bots can be consulted.
+    for (const [args, caller] of [[['history'], source], [['quoted', 'om_protected', '--no-download'], source], [['history'], '']] as const) {
       const child = spawnTsScript(fixture, [...args, '--session-id', SID], {
         env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
-          BOTMUX_SESSION_ID: source, BOTMUX_LARK_APP_ID: '', BOTMUX_TEST_CAPTURE_HTTP: '1' }, timeout: 15_000,
+          BOTMUX_SESSION_ID: caller, BOTMUX_LARK_APP_ID: '', BOTMUX_TEST_CAPTURE_HTTP: '1' }, timeout: 15_000,
       });
       let output = '';
       child.stdout.on('data', chunk => { output += String(chunk); });
@@ -210,6 +211,10 @@ describe('protected host relay through the real session-tool CLI', () => {
       expect(output).toContain('当前查阅策略不允许');
       expect(output).not.toContain('CAPTURE_PROVIDER=');
     }
+    // A strict peer must not restrict a bot reading through its own session.
+    const own = completed(await run({ tool: 'history', limit: 20, scope: 'thread' }));
+    expect(own.exitCode, own.stderr).toBe(0);
+    expect(own.stdout).toContain(SECRET);
   }, 40_000);
 
   it('does not expand a foreign merge-forward child during on-demand history reads', async () => {

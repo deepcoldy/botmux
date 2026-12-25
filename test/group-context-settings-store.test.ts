@@ -13,6 +13,7 @@ import { join } from 'node:path';
 import {
   GROUP_CONTEXT_SETTINGS_FILE_ENV,
   combinedGroupContextReadState,
+  groupContextConfiguredAppIds,
   getGroupContextSettings,
   groupContextReadPolicy,
   groupContextSharingStatus,
@@ -116,6 +117,21 @@ describe('group context settings store', () => {
     expect(groupContextSharingStatus('app_two', 'oc_group', dir)).toBe('strict');
     expect(groupContextSharingStatus('app_three', 'oc_group', dir)).toBe('off');
     expect(groupContextSharingStatus('app_one', 'api:virtual', dir)).toBeUndefined();
+  });
+
+  it('shows no status while unreadable settings block lookups', () => {
+    const dir = dataDir();
+    writeFileSync(join(dir, 'group-context-settings.json'), '{not-json');
+    expect(groupContextReadPolicy('app_one', 'oc_group', dir)).toBe('strict');
+    expect(groupContextSharingStatus('app_one', 'oc_group', dir)).toBeUndefined();
+    expect(groupContextConfiguredAppIds('oc_group', dir)).toEqual([]);
+  });
+
+  it('lists only bots with their own setting in that group', async () => {
+    const dir = dataDir();
+    await setGroupContextSettings('app_one', 'oc_group', { enabled: true }, dir);
+    await setGroupContextSettings('app_two', 'oc_other', { enabled: true }, dir);
+    expect(groupContextConfiguredAppIds('oc_group', dir)).toEqual(['app_one']);
   });
 
   it('lets no bot borrow a more permissive peer policy, and notices either side changing', async () => {

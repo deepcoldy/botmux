@@ -209,8 +209,30 @@ export function groupContextSharingStatus(
   appId: string, chatId: string, dataDir: string = config.session.dataDir,
 ): GroupContextSharingStatus | undefined {
   if (!GROUP_CHAT_ID_PATTERN.test(chatId)) return undefined;
-  const settings = getGroupContextSettings(appId, chatId, dataDir);
-  return !settings.enabled ? 'off' : settings.allowHistoryLookup === true ? 'on' : 'strict';
+  try {
+    const path = groupContextSettingsStorePath(dataDir);
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    const settings = effectiveSettings(resolveStoredSettings(registry, appId, chatId));
+    return !settings.enabled ? 'off' : settings.allowHistoryLookup === true ? 'on' : 'strict';
+  } catch {
+    // 设置读不出来时查阅按 strict 处理，卡片不能写成「关」，干脆不显示。
+    return undefined;
+  }
+}
+
+/** 在这个群里有自己设置的机器人。无法确认是谁在查历史时，用它们一起取最严策略。 */
+export function groupContextConfiguredAppIds(
+  chatId: string, dataDir: string = config.session.dataDir,
+): string[] {
+  try {
+    const path = groupContextSettingsStorePath(dataDir);
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    return Object.entries(registry.botConfigs ?? {})
+      .filter(([, chats]) => Object.hasOwn(chats, chatId)).map(([appId]) => appId);
+  } catch {
+    // 读不出来时 groupContextReadState 已按 strict 处理。
+    return [];
+  }
 }
 
 export interface GroupContextReadState {
