@@ -751,6 +751,13 @@ export async function settleCancelledPendingOpeningInCommit(
   opts: {
     expectedTurnId?: string;
     pinWorkingDir: () => void;
+    /** Optional atomic launch-selection commit (e.g. topic-start directory +
+     *  validated modelPin write) invoked synchronously only right before
+     *  promoting/forking a surviving tail head after every async check and
+     *  `isStillCurrent()` have passed. Must return a rollback callback invoked
+     *  if promotion or fork fails/aborts. Never called on cancelled-idle or
+     *  aborted paths. */
+    commitLaunchSelection?: () => () => void;
     ensureSessionWhiteboard: (ds: DaemonSession) => void;
     prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined;
     canPrepareTurn: (ds: DaemonSession, turnId: string) => boolean;
@@ -822,23 +829,6 @@ export async function settleCancelledPendingOpeningInCommit(
   // activation journal, then forkWorker threw before clearing pendingRepo.
   // Replay that exact promoted journal without re-promoting or re-wrapping.
   if (!needsCancel && hasRecoverablePromotedActivation(ds.session)) {
-    const priorWorkingDir = ds.workingDir;
-    const priorSessionWorkingDir = ds.session.workingDir;
-    const priorRiffRepoDirs = ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined;
-    const priorCancelledPreparationTurnIds = ds.session.cancelledPreparationTurnIds
-      ? [...ds.session.cancelledPreparationTurnIds]
-      : undefined;
-    recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
-    opts.pinWorkingDir();
-    try {
-      sessionStore.updateSession(ds.session);
-    } catch (err) {
-      ds.workingDir = priorWorkingDir;
-      ds.session.workingDir = priorSessionWorkingDir;
-      ds.session.riffRepoDirs = priorRiffRepoDirs;
-      ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
-      throw err;
-    }
     transferPendingOpeningStopReceipt(ds);
     const promotedTurnId = ds.session.queuedActivationTurnId;
     opts.ensureSessionWhiteboard(ds);
@@ -847,7 +837,43 @@ export async function settleCancelledPendingOpeningInCommit(
       || !hasRecoverablePromotedActivation(ds.session)) {
       return { kind: 'aborted' };
     }
-    return forkPromotedJournal(resolvedCancelledCardTurnId());
+    const priorWorkingDir = ds.workingDir;
+    const priorSessionWorkingDir = ds.session.workingDir;
+    const priorRiffRepoDirs = ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined;
+    const priorCancelledPreparationTurnIds = ds.session.cancelledPreparationTurnIds
+      ? [...ds.session.cancelledPreparationTurnIds]
+      : undefined;
+    recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
+    let rollbackLaunch: (() => void) | undefined;
+    if (opts.commitLaunchSelection) {
+      try {
+        rollbackLaunch = opts.commitLaunchSelection();
+      } catch (err) {
+        ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
+        throw err;
+      }
+    } else {
+      opts.pinWorkingDir();
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        ds.workingDir = priorWorkingDir;
+        ds.session.workingDir = priorSessionWorkingDir;
+        ds.session.riffRepoDirs = priorRiffRepoDirs;
+        ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
+        throw err;
+      }
+    }
+    try {
+      const result = forkPromotedJournal(resolvedCancelledCardTurnId());
+      if (result.kind === 'promoted_tail' && !result.forkAccepted && rollbackLaunch) {
+        rollbackLaunch();
+      }
+      return result;
+    } catch (err) {
+      rollbackLaunch?.();
+      throw err;
+    }
   }
 
   const hasTail = hasPendingQueuedActivationTail(ds.session);
@@ -965,7 +991,6 @@ export async function settleCancelledPendingOpeningInCommit(
     retireCancelledOpeningTurnArtifacts(ds, [cancelledTurnId]);
   }
 
-  opts.pinWorkingDir();
   transferPendingOpeningStopReceipt(ds);
 
   const finishPromotionRefused = (): CancelledPendingOpeningCommitOutcome => {
@@ -989,6 +1014,7 @@ export async function settleCancelledPendingOpeningInCommit(
   const preparedHead = nextPendingQueuedActivationHead(ds.session);
   const preparedTurnId = preparedHead?.turnId;
   if (preparedTurnId && !opts.canPrepareTurn(ds, preparedTurnId)) {
+    opts.pinWorkingDir();
     return finishPromotionRefused();
   }
   opts.ensureSessionWhiteboard(ds);
@@ -1022,6 +1048,29 @@ export async function settleCancelledPendingOpeningInCommit(
     liveHead.cliInput = upgradedInput;
   }
 
+  // Apply directory (and optional validated topic-start modelPin) ONLY after
+  // all async checks and `isStillCurrent()` have passed, with rollback on any
+  // promotion or fork failure.
+  const priorWorkingDir = ds.workingDir;
+  const priorSessionWorkingDir = ds.session.workingDir;
+  const priorRiffRepoDirs = ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined;
+  let rollbackLaunch: (() => void) | undefined;
+  if (opts.commitLaunchSelection) {
+    try {
+      rollbackLaunch = opts.commitLaunchSelection();
+    } catch (err) {
+      if (upgradedHead && priorHeadCliInput) upgradedHead.cliInput = priorHeadCliInput;
+      throw err;
+    }
+  } else {
+    opts.pinWorkingDir();
+    rollbackLaunch = () => {
+      ds.workingDir = priorWorkingDir;
+      ds.session.workingDir = priorSessionWorkingDir;
+      ds.session.riffRepoDirs = priorRiffRepoDirs;
+    };
+  }
+
   // The promoter persists setup removal together with the tokened head. Keeping
   // a separate write here would leave a crash window with neither a setup owner
   // nor a promoted journal for the durable tail.
@@ -1041,6 +1090,7 @@ export async function settleCancelledPendingOpeningInCommit(
     ds.session.pendingRepoSetup = priorPendingRepoSetup;
     ds.session.initialUserTurnPending = priorInitialUserTurnPending;
     ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
+    rollbackLaunch();
     throw err;
   }
   if (!promoted || !ds.session.queuedActivationPending || !ds.session.queuedActivationInput) {
@@ -1048,6 +1098,7 @@ export async function settleCancelledPendingOpeningInCommit(
     ds.session.pendingRepoSetup = priorPendingRepoSetup;
     ds.session.initialUserTurnPending = priorInitialUserTurnPending;
     ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
+    if (opts.commitLaunchSelection) rollbackLaunch();
     return finishPromotionRefused();
   }
 
@@ -1059,9 +1110,19 @@ export async function settleCancelledPendingOpeningInCommit(
     ds.pendingPromptEnqueuedAt = undefined;
     ds.pendingRepo = false;
     ds.initialStartPending = true;
+    if (opts.commitLaunchSelection) rollbackLaunch();
     opts.publishAttentionPatch(ds);
     return { kind: 'aborted' };
   }
 
-  return forkPromotedJournal(resolvedCancelledCardTurnId());
+  try {
+    const result = forkPromotedJournal(resolvedCancelledCardTurnId());
+    if (result.kind === 'promoted_tail' && !result.forkAccepted && opts.commitLaunchSelection) {
+      rollbackLaunch();
+    }
+    return result;
+  } catch (err) {
+    rollbackLaunch();
+    throw err;
+  }
 }

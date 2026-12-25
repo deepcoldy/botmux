@@ -1339,11 +1339,19 @@ export async function commitRepoSelection(
       const wasAutoWorktree = ds.session.pendingRepoSetup?.mode === 'auto_worktree'
         || ds.pendingOpeningStop?.setupMeta?.mode === 'auto_worktree';
 
+      const topicStartStillValid = (): boolean => !topicStart || (
+        sessionStillActive()
+        && ds.pendingRepo === true
+        && ds.session.sessionId === commitGenSessionId
+        && isActiveRepoCard(ds, cardMessageId)
+        && topicStartCanConfirm(ds, operatorOpenId)
+        && topicStart.modelStillAllowed()
+        && (pinWorkingDir || resolvePath(getSessionWorkingDir(ds)) === dirPath)
+        && validateWorkingDir(dirPath, locTarget).ok
+      );
+
       const finishCancelledOpening = async (expectedTurnId?: string) => {
-        if (topicStart && (!sessionStillActive() || !ds.pendingRepo || ds.session.sessionId !== commitGenSessionId
-          || !isActiveRepoCard(ds, cardMessageId) || !topicStartCanConfirm(ds, operatorOpenId)
-          || (!pinWorkingDir && resolvePath(getSessionWorkingDir(ds)) !== dirPath)
-          || !validateWorkingDir(dirPath, locTarget).ok)) {
+        if (!topicStartStillValid()) {
           return { kind: 'not_started' as const };
         }
         const workerPool = hasPendingQueuedActivationTail(ds.session)
@@ -1353,11 +1361,47 @@ export async function commitRepoSelection(
         const outcome = await settleCancelledPendingOpeningInCommit(ds, {
           expectedTurnId,
           pinWorkingDir: applyDirectory,
+          commitLaunchSelection: topicStart ? () => {
+            const prior = {
+              runtimeDir: ds.workingDir,
+              workingDir: ds.session.workingDir,
+              riffRepoDirs: ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined,
+              modelPin: ds.session.modelPin,
+            };
+            const writeOptions = topicStart.model ? { modelPinWrite: true as const } : undefined;
+            let saved = false;
+            try {
+              applyDirectory();
+              if (topicStart.model) {
+                const pin: ModelPin = {
+                  model: topicStart.model, source: 'card', setBy: operatorOpenId!, setAt: new Date().toISOString(),
+                };
+                ds.session.modelPin = retainPinEffort(pin, prior.modelPin, effectiveCliId);
+              }
+              sessionStore.updateSession(ds.session, writeOptions);
+              saved = true;
+            } catch (err) {
+              ds.workingDir = prior.runtimeDir;
+              ds.session.workingDir = prior.workingDir;
+              ds.session.riffRepoDirs = prior.riffRepoDirs;
+              ds.session.modelPin = prior.modelPin;
+              throw err;
+            }
+            return () => {
+              ds.workingDir = prior.runtimeDir;
+              ds.session.workingDir = prior.workingDir;
+              ds.session.riffRepoDirs = prior.riffRepoDirs;
+              ds.session.modelPin = prior.modelPin;
+              if (saved) sessionStore.updateSession(ds.session, writeOptions);
+            };
+          } : undefined,
           ensureSessionWhiteboard,
           prepareTurn,
           canPrepareTurn: (target, turnId) =>
             workerPool?.canPrepareQueuedActivationTailTurn(target, turnId) ?? false,
-          isStillCurrent: () => sessionStillActive() && ds.session.sessionId === commitGenSessionId,
+          isStillCurrent: () => sessionStillActive()
+            && ds.session.sessionId === commitGenSessionId
+            && topicStartStillValid(),
           isCodexApp: effectiveCliId === 'codex-app',
           wasAutoWorktree,
           promoteQueuedActivationTail: (target, promoteOpts) =>
@@ -1501,11 +1545,7 @@ export async function commitRepoSelection(
       if (!emptyStart && isPendingOpeningCancelled(ds, postPrepareTurnId)) {
         return finishCancelledOpening(postPrepareTurnId);
       }
-      if (topicStart && (!sessionStillActive() || !ds.pendingRepo || ds.session.sessionId !== commitGenSessionId
-        || !isActiveRepoCard(ds, cardMessageId) || !topicStartCanConfirm(ds, operatorOpenId)
-        || !topicStart.modelStillAllowed()
-        || (!pinWorkingDir && resolvePath(getSessionWorkingDir(ds)) !== dirPath)
-        || !validateWorkingDir(dirPath, locTarget).ok)) {
+      if (!topicStartStillValid()) {
         return { kind: 'not_started' as const };
       }
       const priorPendingFollowUpInput = ds.pendingFollowUpInput;

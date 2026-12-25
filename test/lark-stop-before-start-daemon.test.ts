@@ -1857,4 +1857,221 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     expect(cardRes?.toast?.type).toBe('info');
     expect(cardRes?.toast?.content).toBe(t('cmd.stop.stopped', undefined, localeForBot(APP_ID)));
   });
+
+  it('enforces topic-start modelStillAllowed and card/operator boundaries at entry and across prepareTurn during cancelled-opening promotion, preserving FIFO tail for exact retry without persisting invalid modelPin', async () => {
+    const dir = tempDirs[tempDirs.length - 1]!;
+    const selectedDir = mkdtempSync(join(tmpdir(), 'botmux-ts-model-selected-'));
+    tempDirs.push(selectedDir);
+    const userB = 'ou_user_b_ts_model_check';
+    const userC = 'ou_user_c_ts_model_check';
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER, userB, userC],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      replyCardMode: 'unified',
+    } as any);
+
+    const makeTopicStartCancelledSession = (rootId: string, cardId: string, prefix: string) => {
+      const ds = createPendingDaemonSession(rootId, {
+        sessionId: `sess-${prefix}`,
+        turnId: `${prefix}_m1`,
+        worktreeCreating: true,
+      });
+      ds.workingDir = dir;
+      ds.session.workingDir = dir;
+      ds.repoCardMessageId = cardId;
+      ds.session.pendingRepoSetup = {
+        mode: 'picker',
+        requiresConfirmation: true,
+        repoCardMessageId: cardId,
+        linkRefMode: 'disabled',
+        prompt: 'cancelled M1',
+        turnId: `${prefix}_m1`,
+      };
+      ds.session.queuedActivationTail = [
+        {
+          id: `${prefix}-tail-m2`,
+          order: 1,
+          turnId: `${prefix}_m2`,
+          userPrompt: `M2 exact text (${prefix})`,
+          enqueuedAt: Date.now(),
+          cliInput: {
+            content: `<followup>M2 exact text (${prefix})</followup>`,
+            isFollowUp: true,
+            trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: userB, senderType: 'user' },
+          },
+          openingSource: { sender: { openId: userB, type: 'user' } },
+        },
+        {
+          id: `${prefix}-tail-m3`,
+          order: 2,
+          turnId: `${prefix}_m3`,
+          userPrompt: `M3 FIFO follower (${prefix})`,
+          enqueuedAt: Date.now() + 1,
+          cliInput: {
+            content: `<followup>M3 FIFO follower (${prefix})</followup>`,
+            isFollowUp: true,
+            trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: userC, senderType: 'user' },
+          },
+          openingSource: { sender: { openId: userC, type: 'user' } },
+        },
+      ];
+      sessionStore.updateSession(ds.session);
+      expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+      return ds;
+    };
+
+    // Case A: modelStillAllowed is already false at entry -> refuses launch, persists no invalid
+    // modelPin/workingDir, preserves [M2, M3] and active card, then retries cleanly once valid.
+    const rootEntry = 'om_root_ts_model_entry_invalid';
+    const dsEntry = makeTopicStartCancelledSession(rootEntry, 'om_card_ts_entry', 'ts_entry');
+    workerPoolMocks.forkWorker.mockImplementation((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+
+    const entryRes = await commitRepoSelection(
+      {
+        ds: dsEntry, rootId: rootEntry, cardMessageId: 'om_card_ts_entry',
+        larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      selectedDir,
+      'selected-entry',
+      { topicStart: { model: 'claude-revoked-model', modelStillAllowed: () => false } },
+    );
+    expect(entryRes).toBe(false);
+    expect(workerPoolMocks.forkWorker).not.toHaveBeenCalled();
+    expect(dsEntry.pendingRepo).toBe(true);
+    expect(dsEntry.repoCardMessageId).toBe('om_card_ts_entry');
+    expect(dsEntry.workingDir).toBe(dir);
+    expect(dsEntry.session.workingDir).toBe(dir);
+    expect(dsEntry.session.modelPin).toBeUndefined();
+    expect(sessionStore.getSession(dsEntry.session.sessionId)?.modelPin).toBeUndefined();
+    expect(dsEntry.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(dsEntry.session.queuedActivationTail?.map(e => ({ turnId: e.turnId, prompt: e.userPrompt }))).toEqual([
+      { turnId: 'ts_entry_m2', prompt: 'M2 exact text (ts_entry)' },
+      { turnId: 'ts_entry_m3', prompt: 'M3 FIFO follower (ts_entry)' },
+    ]);
+
+    const entryRetry = await commitRepoSelection(
+      {
+        ds: dsEntry, rootId: rootEntry, cardMessageId: 'om_card_ts_entry',
+        larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      selectedDir,
+      'selected-entry',
+      { topicStart: { model: 'claude-sonnet-4-6', modelStillAllowed: () => true } },
+    );
+    expect(entryRetry).toBe(true);
+    expect(dsEntry.pendingRepo).toBe(false);
+    expect(dsEntry.workingDir).toBe(selectedDir);
+    expect(dsEntry.session.workingDir).toBe(selectedDir);
+    expect(dsEntry.session.modelPin?.model).toBe('claude-sonnet-4-6');
+    expect(sessionStore.getSession(dsEntry.session.sessionId)?.modelPin?.model).toBe('claude-sonnet-4-6');
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[1]?.isFollowUp).not.toBe(true);
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[1]?.content).toContain('M2 exact text (ts_entry)');
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[2]?.turnId).toBe('ts_entry_m2');
+    expect(dsEntry.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['ts_entry_m3']);
+
+    // Case B: modelStillAllowed flips true -> false during async prepareTurn -> aborts before
+    // promotion/fork, does not mutate workingDir or persist invalid modelPin, preserves [M2, M3]
+    // and active card, then retries cleanly once valid.
+    const rootMid = 'om_root_ts_model_mid_prepare';
+    const dsMid = makeTopicStartCancelledSession(rootMid, 'om_card_ts_mid', 'ts_mid');
+    let midAllowed = true;
+    const midRes = await commitRepoSelection(
+      {
+        ds: dsMid, rootId: rootMid, cardMessageId: 'om_card_ts_mid',
+        larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+        prepareTurn: async (_target, turnId) => {
+          if (turnId === 'ts_mid_m2') midAllowed = false;
+        },
+      },
+      selectedDir,
+      'selected-mid',
+      { topicStart: { model: 'claude-revoked-mid', modelStillAllowed: () => midAllowed } },
+    );
+    expect(midRes).toBe(false);
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1); // unchanged from Case A
+    expect(dsMid.pendingRepo).toBe(true);
+    expect(dsMid.repoCardMessageId).toBe('om_card_ts_mid');
+    expect(dsMid.workingDir).toBe(dir);
+    expect(dsMid.session.workingDir).toBe(dir);
+    expect(dsMid.session.modelPin).toBeUndefined();
+    expect(sessionStore.getSession(dsMid.session.sessionId)?.modelPin).toBeUndefined();
+    expect(dsMid.session.queuedActivationPending).toBeUndefined();
+    expect(dsMid.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(dsMid.session.queuedActivationTail?.map(e => ({ turnId: e.turnId, prompt: e.userPrompt }))).toEqual([
+      { turnId: 'ts_mid_m2', prompt: 'M2 exact text (ts_mid)' },
+      { turnId: 'ts_mid_m3', prompt: 'M3 FIFO follower (ts_mid)' },
+    ]);
+
+    midAllowed = true;
+    const midRetry = await commitRepoSelection(
+      {
+        ds: dsMid, rootId: rootMid, cardMessageId: 'om_card_ts_mid',
+        larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      selectedDir,
+      'selected-mid',
+      { topicStart: { model: 'claude-opus-4-6', modelStillAllowed: () => midAllowed } },
+    );
+    expect(midRetry).toBe(true);
+    expect(dsMid.pendingRepo).toBe(false);
+    expect(dsMid.workingDir).toBe(selectedDir);
+    expect(dsMid.session.modelPin?.model).toBe('claude-opus-4-6');
+    expect(sessionStore.getSession(dsMid.session.sessionId)?.modelPin?.model).toBe('claude-opus-4-6');
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[1]?.isFollowUp).not.toBe(true);
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[1]?.content).toContain('M2 exact text (ts_mid)');
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[2]?.turnId).toBe('ts_mid_m2');
+    expect(dsMid.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['ts_mid_m3']);
+
+    // Case C: Negative control — card replaced mid-prepareTurn or unauthorized stranger operator
+    // also aborts cleanly without forking or writing modelPin.
+    const rootAuth = 'om_root_ts_model_auth_guard';
+    const dsAuth = makeTopicStartCancelledSession(rootAuth, 'om_card_ts_auth', 'ts_auth');
+    const strangerRes = await commitRepoSelection(
+      {
+        ds: dsAuth, rootId: rootAuth, cardMessageId: 'om_card_ts_auth',
+        larkAppId: APP_ID, operatorOpenId: STRANGER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      selectedDir,
+      'selected-auth',
+      { topicStart: { model: 'claude-sonnet-4-6', modelStillAllowed: () => true } },
+    );
+    expect(strangerRes).toBe(false);
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    expect(dsAuth.pendingRepo).toBe(true);
+    expect(dsAuth.session.modelPin).toBeUndefined();
+
+    const replacedCardRes = await commitRepoSelection(
+      {
+        ds: dsAuth, rootId: rootAuth, cardMessageId: 'om_card_ts_auth',
+        larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+        prepareTurn: async () => {
+          dsAuth.repoCardMessageId = 'om_card_ts_auth_newer';
+        },
+      },
+      selectedDir,
+      'selected-auth',
+      { topicStart: { model: 'claude-sonnet-4-6', modelStillAllowed: () => true } },
+    );
+    expect(replacedCardRes).toBe(false);
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    expect(dsAuth.pendingRepo).toBe(true);
+    expect(dsAuth.session.modelPin).toBeUndefined();
+    expect(dsAuth.workingDir).toBe(dir);
+    expect(dsAuth.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['ts_auth_m2', 'ts_auth_m3']);
+  });
 });
