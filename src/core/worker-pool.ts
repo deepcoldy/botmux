@@ -463,6 +463,7 @@ import {
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
+import { renderReplyMermaid } from '../im/lark/reply-mermaid.js';
 import { normalizeDoubaoReplyImages } from '../services/doubao-rich-media.js';
 import { doubaoWorkspaceForSession } from '../services/doubao-transcript.js';
 import { getSessionUsageSnapshot, getSessionUsageWithContext } from './cost-calculator.js';
@@ -49314,7 +49315,23 @@ function deliverFinalOutput(
       const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && !managedReceiver && !imOrigin
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
-      const renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
+      let renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
+      // Only the assistant body goes through this step. Local App turns keep
+      // their quoted prompt, and history/receipts keep safeAssistantText.
+      if (!imageFallback.omitImages && !managedReceiver && !scheduledOutput && !msg.turnFailed
+        && (!msg.kind || msg.kind === 'bridge' || msg.kind === 'local-turn')
+        && ds.chatId.startsWith('oc_') && /mermaid/i.test(renderedAssistantText)
+        && getBot(ds.larkAppId).config.replyCardMermaid === true && !replyCardSandboxBlocked(ds)) {
+        // Apply the same egress policy as explicit sends *before* a cache
+        // lookup or rendering. The card scrubber cannot inspect PNG pixels.
+        const displayText = sanitizeLocalAddressText(renderedAssistantText,
+          localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
+        renderedAssistantText = await renderReplyMermaid(displayText, {
+          appId: ds.larkAppId, dataDir: config.session.dataDir,
+          owns: () => isStillOwned() && ds.session.status !== 'closed',
+          upload: (png, signal) => uploadImage(ds.larkAppId, png, { sensitive: true, signal }),
+        });
+      }
       if (!isStillOwned()) { onComplete?.(false); return; }
       const zeroPromptDispatchRoot = frozenReplyTarget?.mode === 'thread' ? frozenReplyTarget.rootMessageId
         : ds.scope === 'chat' ? ds.session.replyTargets?.[msg.turnId]?.rootMessageId

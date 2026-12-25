@@ -394,6 +394,21 @@ Choose `result`, `progress`, `risk` (needs confirmation), `blocked` or `handoff`
 
 In the Dashboard under "Bot config → Reply Style" you can set whether the five writing recipes are injected for the agent, whether `--layout` may add headers, the theme (default / minimal / vivid), and each header's color and tag. Running sessions pick up the new settings after a restart.
 
+### Mermaid diagrams in final replies (Linux) {#reply-mermaid}
+
+Set `"replyCardMermaid": true` on the target bot in `bots.json` and restart Botmux. The default is off. A top-level `mermaid` fence becomes an inline PNG at the same position in the final Feishu reply. This covers ordinary `botmux send --response-kind final` replies, automatic forwarding and assistant answers synced from the Codex App. The original conversation, quoted question, progress messages and ordinary code stay intact. Custom cards and sessions with file sandboxing or read isolation are excluded.
+
+Install a dedicated renderer under the account running Botmux. The host needs unprivileged Linux user namespaces, bubblewrap at `/usr/bin/bwrap`, Node at `/usr/bin/node`, Chrome runtime libraries and fonts. This example uses Node 22.
+
+```bash
+mkdir -p "$HOME/.local/share/mermaid-cli"
+cd "$HOME/.local/share/mermaid-cli"
+PUPPETEER_CACHE_DIR="$PWD/browser" PUPPETEER_SKIP_CHROME_DOWNLOAD=true \
+  npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
+```
+
+The renderer runs without external networking, with only the system runtime, fonts, Node and dedicated installation mounted. Chrome sandboxing stays enabled. Keep credentials and projects out of the renderer directory. If sandboxing is unavailable, the source stays visible. PNGs use a white background and 2× scale. Each answer can render up to four unique diagrams of 16 KiB each, with two concurrent renders per data directory. Nested or unfinished fences, configuration directives and external resource references stay as code. Rendering failures, upload failures and the 10-second overall deadline preserve the affected source. The separate `mermaid-images/` cache stores only a digest, expiry and Feishu image key, scoped by app and diagram for up to seven days. Dry runs skip rendering and uploads.
+
 ### Charts in messages (vega-lite)
 
 A ` ```vega-lite ` block in the body renders as a native Lark chart:

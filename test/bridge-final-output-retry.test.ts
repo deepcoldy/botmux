@@ -25,7 +25,7 @@ import { pathToFileURL } from 'node:url';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { OutputDeliveryJournal, outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 import { OutputDeliveryCoordinator } from '../src/services/output-delivery-coordinator.js';
-import { LocalAddressOutboundError, prepareLocalAddressContent } from '../src/im/lark/local-address-policy.js';
+import { LocalAddressOutboundError, prepareLocalAddressContent, sanitizeLocalAddressText } from '../src/im/lark/local-address-policy.js';
 import { localAddressContextForBot } from '../src/im/lark/local-address-context.js';
 import { localHttpOrigin } from '../src/core/dashboard-url.js';
 import { finalOutputSnapshot } from '../src/services/final-output-handoff.js';
@@ -976,6 +976,34 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const markdown = card.body.elements.filter((e: any) => e.tag === 'markdown').map((e: any) => e.content).join('\n');
     expect(new MarkdownIt().parse(markdown, {}).find(token => token.type === 'fence')!.content).toBe('123 update\n');
     expect(markdown).toContain('**请选择：**');
+  });
+
+  it.each(['bridge', 'local-turn'] as const)('renders only the assistant diagram in %s finals', async kind => {
+    if (process.platform !== 'linux') return;
+    const { renderReplyMermaid } = await import('../src/im/lark/reply-mermaid.js');
+    const content = '~~~mermaid\ngraph LR\nA["/home/demo/private"] --> B\n~~~';
+    const ds = makeDs();
+    ds.session.cliId = 'codex';
+    const bot = getBot(ds.larkAppId);
+    vi.mocked(getBot).mockReturnValue({ ...bot, config: { ...bot.config, replyCardMermaid: true } });
+    const sanitized = sanitizeLocalAddressText(content, localAddressContextForBot(ds.larkAppId));
+    expect(sanitized).not.toContain('/home/demo/private');
+    await renderReplyMermaid(sanitized, {
+      dataDir: config.session.dataDir, appId: ds.larkAppId, owns: () => true,
+      render: async () => Buffer.from('89504e470d0a1a0a', 'hex'), upload: async () => 'img_v3_diagram',
+    });
+    const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const msg = { ...finalOutputMsg(), kind, content, userText: content };
+    deliver(ds, msg, 'tag', 0);
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledOnce());
+    const card = sessionReply.mock.calls[0][1];
+    expect(card).toContain('img_v3_diagram');
+    expect(card).not.toContain('/home/demo/private');
+    expect(card.includes('graph LR')).toBe(kind === 'local-turn');
+    expect(msg.content).toBe(content);
+    expect(uploadImageMock).not.toHaveBeenCalled();
   });
 
   it.each(['bridge', 'local-turn', 'local-turn-headless'] as const)('uploads an adopted session screenshot before delivering the %s card', async kind => {

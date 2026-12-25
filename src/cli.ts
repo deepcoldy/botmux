@@ -12978,6 +12978,7 @@ import {
   type ReplyCardV2,
   type LocalHomeLinkMode,
 } from './im/lark/md-card.js';
+import { renderReplyMermaid } from './im/lark/reply-mermaid.js';
 import { repairReplyMarkdown } from './services/reply-markdown.js';
 import {
   buildReplyLayoutHeader,
@@ -18989,7 +18990,22 @@ async function cmdSend(
     } else {
       // 回复一律卡片（纯文本 post 路径已删）。
       const customReplyCard = customCard as unknown as ReplyCardV2 | undefined;
-      const cardText = repairReplyMarkdown(text);
+      const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
+        || sandboxEnabled();
+      // Keep text unchanged for the turn ledger, replay identity and text fallbacks.
+      const cardText = repairReplyMarkdown(
+        effectiveResponseKind === 'final' && !customReplyCard && !preview && !replyCardSandboxed
+        && !vcMeetingManagedSendOrigin && !scheduledResultTargets && !sendInto && !overrideChatId
+        && !sendTopLevel && targetChatId.startsWith('oc_') && /mermaid/i.test(text)
+        && getBot(appId).config.replyCardMermaid === true
+          ? await renderReplyMermaid(text, {
+              appId, dataDir: resolveDataDir(), owns: () => true,
+              upload: async (png, signal) => {
+                await revalidateIsolatedOriginBeforeEffect();
+                return uploadImage(appId, png, { sensitive: true, signal });
+              },
+            })
+          : text);
       // Inline `@Name` → `<at id=…>` at the exact spot it's written (CJK-name
       // aware, see applyInlineMentions); any --mention not inlined here is
       // rendered on the footer `发送给：` line below, not the body.
@@ -19159,10 +19175,6 @@ async function cmdSend(
       const onlyRequesterMentions = !explicitKnownBotMention && mentions.every(mention =>
         mention.open_id === defaultFinalRecipient
         || (mention.open_id === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
-      // A restored record can remain readable (for example via the Linux host
-      // relay). Match the daemon's sandbox exclusion instead of reviving it.
-      const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
-        || sandboxEnabled();
       const canUseReplyCard = replyKey && !durableCoordinationPrimary
         && !privateReplyEnabled(s, currentTurnId) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
         && !vcMeetingManagedSendOrigin && !attention.requested && !explicitQuote && !noQuote

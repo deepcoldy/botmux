@@ -2779,6 +2779,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyCardFinalAsNewMessageAfterMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
+  /** Opt-in Linux sandbox for Mermaid diagrams in final Feishu reply bodies. */
+  replyCardMermaid?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
    *  even when {@link cotEnabled} is on. Written by `/cot off|on`. */
   noCotChats?: string[];
@@ -6061,6 +6063,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
       replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
+      replyCardMermaid: entry.replyCardMermaid === true || undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
       streamingCardCommandButtons: normalizeStreamingCardCommandButtons(entry.streamingCardCommandButtons),

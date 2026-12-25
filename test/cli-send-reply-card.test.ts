@@ -40,6 +40,49 @@ async function pruneCompletedFinalForTest(dataDir: string, key: { larkAppId: str
 }
 
 describe('real CLI send into a running reply card', () => {
+  it.each([true, false])('keeps the original final text and renders only opted-in Mermaid cards (enabled=%s)', async enabled => {
+    if (process.platform !== 'linux') return;
+    const root = mkdtempSync(join(tmpdir(), 'reply-mermaid-'));
+    const dataDir = join(root, 'data');
+    const content = '~~~mermaid\ngraph LR\nA --> B\n~~~';
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified',
+        ...(enabled ? { replyCardMermaid: true } : {}),
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      store.prepareSync(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      const { renderReplyMermaid } = await import('../src/im/lark/reply-mermaid.js');
+      await renderReplyMermaid(content, {
+        appId: key.larkAppId, dataDir, owns: () => true,
+        render: async () => Buffer.from('89504e470d0a1a0a', 'hex'), upload: async () => 'img_v3_diagram',
+      });
+      for (const kind of ['progress', 'final']) {
+        const result = await runCaptureCli(['send', '--no-mention', '--response-kind', kind, content], {
+          cwd: fileURLToPath(new URL('..', import.meta.url)),
+          env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+            BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+          timeout: 30_000,
+        });
+        expect(result.status, String(result.stderr)).toBe(0);
+        const record = store.read(key)!;
+        if (kind === 'progress') {
+          expect(record.progress).toContain(content);
+          expect(record.finalCard).toBeUndefined();
+        } else {
+          expect(record.finalText).toBe(content);
+          expect(record.finalCard?.includes('img_v3_diagram')).toBe(enabled);
+        }
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([true, false])('returns one remote progress and final receipt with cotEnabled=%s', async cotEnabled => {
     const root = mkdtempSync(join(tmpdir(), 'remote-reply-'));
     const dataDir = join(root, 'data');

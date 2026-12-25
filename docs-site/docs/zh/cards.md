@@ -394,6 +394,33 @@ botmux send --layout result --mention-back "构建通过，已发布到测试环
 
 Dashboard「Bot 配置 → 回复风格」可以调整：是否给 agent 注入这五种写作配方、是否允许 `--layout` 生成卡头、主题（默认 / 极简 / 鲜明），以及每种卡头的颜色和标签。已在跑的会话要重启后才用新设置。
 
+### 在最终答复中显示 Mermaid 图（Linux） {#reply-mermaid}
+
+在 `bots.json` 的目标机器人条目中设置 `"replyCardMermaid": true`，重启后生效。默认关闭。启用后，飞书最终答复里的顶层 `mermaid` 代码块会在原位置显示为可预览的 PNG。适用于普通话题的 `botmux send --response-kind final`、自动转发的答复和 Codex App 共享对话中的助手正文。保留会话原文、引用的提问、进度消息和普通代码块。自定义卡、文件沙盒与只读隔离会话不启用此转换。
+
+````markdown
+```mermaid
+flowchart LR
+  A[提交任务] --> B{测试通过？}
+  B -->|通过| C[发布]
+  B -->|失败| D[修改代码]
+  D --> B
+```
+````
+
+![使用示例源码实际渲染的 PNG](/img/reply-mermaid.png)
+
+在运行 Botmux 的 Linux 账户下准备独立的渲染环境。需要支持非特权用户命名空间、`/usr/bin/bwrap`（bubblewrap）、`/usr/bin/node`、Chrome 运行库和所需字体。以下示例使用 Node 22。
+
+```bash
+mkdir -p "$HOME/.local/share/mermaid-cli"
+cd "$HOME/.local/share/mermaid-cli"
+PUPPETEER_CACHE_DIR="$PWD/browser" PUPPETEER_SKIP_CHROME_DOWNLOAD=true \
+  npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
+```
+
+渲染器使用独立网络和文件系统，仅挂载系统运行库、字体、Node 与专用渲染环境，保留 Chrome 沙箱。不要在渲染目录放凭据或项目数据。没有可用沙箱时保留源码。使用白底、2 倍缩放，每轮答复最多渲染 4 个不同的图，每图上限 16 KiB，同一数据目录最多并行渲染 2 个。包含外部资源、配置指令、未闭合或嵌套的代码块保持原样。渲染或上传失败、超出 10 秒总等待时间时保留对应源码。独立缓存 `mermaid-images/` 按应用与图内容区分，最多复用 7 天，仅保存摘要、到期时间与飞书图片键。`--dry-run` 不执行渲染或上传。
+
 ### 在消息里画图表（vega-lite）
 
 正文里的 ` ```vega-lite ` 代码块会渲染成飞书原生图表：
