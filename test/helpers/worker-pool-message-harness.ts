@@ -24,6 +24,7 @@ import { sessionAnchorId } from '../../src/core/types.js';
 import { shouldEmitAntigravityBackgroundReply } from '../../src/services/antigravity-background-reply.js';
 import { sessionPromptInjection } from '../../src/core/prompt-injection.js';
 import { effectiveReplyDelivery } from '../../src/core/reply-delivery.js';
+import { getBotBrand } from '../../src/bot-registry.js';
 import {
   confirmDeliveryAdmission,
   deliveryAttemptCurrent,
@@ -59,6 +60,12 @@ export function loadWorkerPoolMessageHandlers(names: string[], scope: Record<str
   if (!('sessionPromptInjection' in scope)) scope.sessionPromptInjection = sessionPromptInjection;
   if (!('effectiveReplyDelivery' in scope)) scope.effectiveReplyDelivery = effectiveReplyDelivery;
   if (!('auxiliaryReplyPresentation' in scope)) scope.auxiliaryReplyPresentation = loadWorkerPoolFunction('auxiliaryReplyPresentation', scope);
+  // Card/reply builders resolve the sending bot's Lark/Feishu platform brand via
+  // getBotBrand (sidebar AppLink host). Sliced clauses cannot see the module
+  // import; use the test mock when present and a feishu default otherwise.
+  if (!('getBotBrand' in scope)) {
+    scope.getBotBrand = typeof getBotBrand === 'function' ? getBotBrand : () => 'feishu';
+  }
   if (!('deliverAntigravityBackgroundCarriers' in scope)) scope.deliverAntigravityBackgroundCarriers = loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (!('settleScheduledSessionRun' in scope)) scope.settleScheduledSessionRun = settleScheduledSessionRun;
   // The sliced branches run under a raw `with (scope)`: module-level imports in

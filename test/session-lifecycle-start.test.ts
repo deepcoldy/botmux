@@ -155,6 +155,7 @@ vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', re
     botName: 'TestBot',
   })),
   resolveBrandLabel: vi.fn(() => 'TestBot'),
+  getBotBrand: vi.fn(() => 'feishu'),
   getAllBots: vi.fn(() => []),
   getLoadedConfigPath: vi.fn(() => '/home/u/.botmux/bots.json'),
   // Provenance travels with the path (see core/config-dir.ts): 'loaded' = the
