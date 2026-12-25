@@ -4,8 +4,9 @@
  *   - terminal option → private writable-link card delivery
  *   - close option → two-step confirm card; confirm button rides the native
  *     `close` action and re-checks the toggle
- *   - model option → model picker card; reply_model_pick injects
- *     `/model <slug>` with whitelist + idle gating
+ *   - model option → model picker card; reply_model_pick applies the pin via
+ *     managed restart for Codex/OnlyLoops/TraeX and injects `/model <slug>`
+ *     for the remaining raw-passthrough CLIs, with whitelist + idle gating
  *
  * Mock surface follows card-handler-stop-compact.test.ts.
  */
@@ -73,6 +74,7 @@ const setTopicReasoningEffortMock = vi.fn((..._a: any[]) => 'saved');
 const sessionReasoningControlMock = vi.fn<(ds: DaemonSession) => any>(() => undefined);
 const setSessionReasoningEffortMock = vi.fn((..._a: any[]) => 'saved');
 const isSessionRestartInFlightMock = vi.fn((..._a: any[]) => false);
+const effectiveRpcInputMock = vi.fn((..._a: any[]) => false);
 const requestSessionRestartMock = vi.fn((..._a: any[]) => ({ attemptId: 'topic-restart', joined: false }));
 const isSessionTransferringMock = vi.fn(() => false);
 const sessionAcceptsDirectCommandMock = vi.fn(() => true);
@@ -93,6 +95,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
     && !isSessionTransferringMock() && sessionAcceptsDirectCommandMock(),
   sessionReasoningControl: (ds: DaemonSession) => sessionReasoningControlMock(ds),
   isSessionRestartInFlight: (...a: any[]) => isSessionRestartInFlightMock(...a),
+  isEffectiveCodexRpcInputForRestart: (...a: any[]) => effectiveRpcInputMock(...a),
   setSessionReasoningEffort: (...a: any[]) => setSessionReasoningEffortMock(...a),
   forkWorker: vi.fn(),
   sendWorkerInput: vi.fn(),
@@ -324,6 +327,7 @@ beforeEach(() => {
   sessionReasoningControlMock.mockReset().mockReturnValue(undefined);
   setSessionReasoningEffortMock.mockReset().mockReturnValue('saved');
   isSessionRestartInFlightMock.mockReset().mockReturnValue(false);
+  effectiveRpcInputMock.mockReset().mockReturnValue(false);
   requestSessionRestartMock.mockClear();
 
   vi.mocked(canOperate).mockReset().mockReturnValue(true);
@@ -601,20 +605,23 @@ describe('reply_model_pick action', () => {
     expect(deliver).not.toHaveBeenCalled();
   });
 
-  it('refuses the reply-card model pick before pin/delivery/restart when /model is disabled (R2 blocker 2)', async () => {
-    enableMenu('antigravity');
+  it.each(['antigravity', 'traex'] as const)(
+    'refuses the %s reply-card model pick before pin/delivery/restart when /model is disabled (R2 blocker 2)',
+    async cliId => {
+    enableMenu(cliId);
     vi.mocked(getBot).mockReturnValue({
       config: {
-        larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'antigravity', replyCardActions: true,
+        larkAppId: 'app_test', larkAppSecret: 'secret', cliId, replyCardActions: true,
         disabledPassthroughCommands: ['/model'],
       },
       resolvedAllowedUsers: [],
       botName: 'testbot',
       botOpenId: 'ou_bot',
     } as any);
-    const ds = makeDs({ sessionOverrides: { cliId: 'antigravity' } });
+    const ds = makeDs({ sessionOverrides: { cliId } });
     // The delivery seam would itself reject (R1 fix); the card handler must
-    // not reach it or write the pin / request the restart either.
+    // not reach it or write the pin / request the restart either — including
+    // restart-only CLIs whose delivery seam is never called.
     const deliver = vi.fn(async () => false);
     const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
     expect(result.toast.type).toBe('warning');
@@ -636,6 +643,109 @@ describe('reply_model_pick action', () => {
     expect(deps.sessionReply).toHaveBeenCalledTimes(1);
     expect(ds.session.modelPin?.model).toBe('sonnet');
     expect(deps.deliverPassthroughCommand).not.toHaveBeenCalled();
+  });
+
+  it.each(['session_model_pick', 'reply_model_pick'] as const)(
+    'traex %s applies the pin through the managed restart with no raw /model write',
+    async origin => {
+      enableMenu('traex');
+      const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+      const deliver = vi.fn();
+      const deps = depsWith(ds, deliver);
+      const result = await handleCardAction(pickData('sonnet', undefined, origin), deps, LARK_APP_ID);
+      expect(result.toast.type).toBe('success');
+      expect(ds.session.modelPin).toMatchObject({ model: 'sonnet', source: 'card', setBy: OWNER });
+      // The raw write into the generation being torn down is the source of
+      // the false raw_input_write_failed notice; it must never be attempted.
+      expect(deliver).not.toHaveBeenCalled();
+      expect(deps.sessionReply).not.toHaveBeenCalled();
+      expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+      expect(requestSessionRestartMock).toHaveBeenCalledWith(
+        ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true },
+      );
+      // Pin persistence precedes the restart request.
+      expect(writeSessionModelPinMock.mock.invocationCallOrder[0])
+        .toBeLessThan(requestSessionRestartMock.mock.invocationCallOrder[0]);
+    },
+  );
+
+  it('traex reports a restart start failure while retaining the pin and skipping delivery', async () => {
+    enableMenu('traex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+    requestSessionRestartMock.mockReturnValueOnce({ startFailure: { error: new Error('ipc closed') } } as any);
+    const deliver = vi.fn();
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(result.toast.content).toContain('CLI 应用失败');
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(deliver).not.toHaveBeenCalled();
+  });
+
+  it.each(['failed', 'timed_out'] as const)(
+    'traex notifies a %s restart after saving the pin without sending /model',
+    async status => {
+      enableMenu('traex');
+      const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+      const deps = depsWith(ds, vi.fn());
+      const result = await handleCardAction(pickData('sonnet'), deps, LARK_APP_ID);
+      expect(result.toast.type).toBe('success');
+      const observer = requestSessionRestartMock.mock.calls[0][1];
+      await observer.notify(status);
+      expect(deps.sessionReply).toHaveBeenCalledTimes(1);
+      expect(String(deps.sessionReply.mock.calls[0][1])).toContain('/restart');
+      expect(ds.session.modelPin?.model).toBe('sonnet');
+      expect(deps.deliverPassthroughCommand).not.toHaveBeenCalled();
+    },
+  );
+
+  it('traex hybrid RPC sessions keep the native /model write because remote resume omits --model', async () => {
+    enableMenu('traex');
+    effectiveRpcInputMock.mockReturnValue(true);
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+    const deliver = vi.fn(() => true);
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(effectiveRpcInputMock).toHaveBeenCalledWith(ds);
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0][1]).toBe('/model sonnet');
+    // Legacy path: no applyModelPinNow intent (the restart argv cannot carry it).
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+    expect(requestSessionRestartMock.mock.calls[0][2]).toBeUndefined();
+  });
+
+  it('re-resolves RPC mode after model discovery so a mid-discovery toggle is honored', async () => {
+    enableMenu('traex');
+    // Guard resolves terminal (no seam needed), but the bot toggles RPC on while
+    // model discovery is awaited; the branch must re-resolve and keep the write.
+    effectiveRpcInputMock
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+    const deliver = vi.fn(() => true);
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0][1]).toBe('/model sonnet');
+    expect(requestSessionRestartMock.mock.calls[0][2]).toBeUndefined();
+  });
+
+  it('does not require the raw passthrough seam for a terminal traex restart', async () => {
+    enableMenu('traex');
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(ds.session.modelPin?.model).toBe('sonnet');
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a hybrid RPC traex pick without the passthrough seam before any side effect', async () => {
+    enableMenu('traex');
+    effectiveRpcInputMock.mockReturnValue(true);
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
   });
 
   it.each(['permission', 'busy', 'replacement', 'dead', 'transfer', 'generation'])(
@@ -914,8 +1024,15 @@ describe('/models shortcut', () => {
     const deliver = vi.fn();
     const data = pickData(models[1]);
     data.action.value.action = 'session_model_pick';
-    await handleCardAction(data, depsWith(ds, deliver), LARK_APP_ID);
-    expect(deliver.mock.calls[0][1]).toBe('/model GPT-6.1-Sol');
+    const result = await handleCardAction(data, depsWith(ds, deliver), LARK_APP_ID);
+    // TraeX applies the pin through the managed restart's --model launch arg;
+    // the pre-restart raw `/model` write is removed to avoid the teardown race.
+    expect(result.toast.type).toBe('success');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(
+      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true },
+    );
   });
 
   it.each(['null', 'error'])('keeps all models selectable when the load query returns %s', async failure => {
@@ -1153,9 +1270,11 @@ describe('/models shortcut', () => {
     expect(writeSessionModelPinMock).toHaveBeenCalledTimes(1);
   });
 
-  it('gives legacy non-Codex selections from the same card distinct turn identifiers', async () => {
-    enableMenu('traex');
-    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+  it('gives legacy passthrough selections from the same card distinct turn identifiers', async () => {
+    // TraeX/Codex/OnlyLoops use the restart-only path; a CLI that still relies
+    // on the native `/model` write keeps per-click turn ids on the raw IPC.
+    enableMenu('antigravity');
+    const ds = makeDs({ sessionOverrides: { cliId: 'antigravity' } });
     const deliver = vi.fn(() => true);
     const deps = depsWith(ds, deliver);
     await handleCardAction(shortcutPick('sonnet'), deps, LARK_APP_ID);

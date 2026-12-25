@@ -13671,6 +13671,29 @@ function latestCodexRpcInputForRespawn(ds: DaemonSession): boolean | undefined {
 }
 
 /**
+ * Effective hybrid-RPC mode the next model-pin restart will engage, aligned
+ * with the tri-state `codexRpcInput` field carried on the restart IPC. The bot
+ * preference can be hot-toggled after spawn (it applies on the next restart),
+ * so the frozen `initConfig` snapshot alone can disagree with what the worker
+ * folds into `lastInitConfig` and re-engages. When the live resolver returns
+ * undefined (lookup failure / blocked catalog), the IPC field is omitted and
+ * the worker keeps the frozen snapshot — fall back to that same value.
+ *
+ * Card model selection must use this answer: in hybrid RPC the `--remote resume`
+ * argv deliberately omits `--model` and TraeX has no one-shot settings/update
+ * pin channel yet, so the native `/model` write is still required there.
+ */
+export function isEffectiveCodexRpcInputForRestart(ds: DaemonSession): boolean {
+  let live: boolean | undefined;
+  try {
+    live = latestCodexRpcInputForRespawn(ds);
+  } catch {
+    live = undefined;
+  }
+  return live ?? ds.initConfig?.codexRpcInput === true;
+}
+
+/**
  * Live-worker /restart 或崩溃恢复携带的最新 larkToolBinding 开关。
  * 三分态返回：true = 开启/默认（未配置视为开启）；null = 明确关闭；undefined = 异常保持快照不动。
  */
@@ -14035,7 +14058,11 @@ export function latestLaunchCommandsForRespawn(ds: DaemonSession): {
 }
 
 export interface SessionRestartOptions {
-  /** Apply an explicit Codex pin to the existing native thread; ordinary resumes restore its settings. */
+  /** The restart must apply the just-written model pin on this generation.
+   *  Codex additionally turns it into a one-shot native-thread pin-apply intent
+   *  (thread/settings/update for RPC app-server sessions); launch-arg CLIs such
+   *  as TraeX consume the same pin through the resolved restart launch model.
+   *  Ordinary restarts otherwise restore the session's persisted settings. */
   applyModelPinNow?: boolean;
   topicEffort?: import('../utils/traex-session-effort.js').TraexTopicEffortRestart;
   /** Explicit general restart only: authorize one generation-scoped replay of
@@ -14431,7 +14458,7 @@ export function requestSessionRestart(
         // old CLI's quota/statusline.
         return;
       }
-      if (opts.applyModelPinNow) throw new Error('Codex model pin worker changed before restart');
+      if (opts.applyModelPinNow) throw new Error('model-pin restart requires a live worker before restart');
       if (opts.preserveClaudeAdvisor) {
         // A single-setting reload must preserve the running Advisor launch, but
         // there is no live worker to receive the explicit tri-state. The workerless
