@@ -23,12 +23,6 @@ export interface OwnerSendPlatformCapabilityDeps {
  * authorized it. Missing identity, lookup failures and probe failures all fail
  * closed without turning into prompt capability.
  */
-/**
- * A positive guide verdict requires a resolved current owner and two independent
- * positives: the platform application supports send_as_user AND this owner has
- * authorized it. Missing identity, lookup failures and probe failures all fail
- * closed without turning into prompt capability.
- */
 export async function probeOwnerSendPlatformAuthorization(
   identity: OwnerSendPlatformIdentity | undefined,
   deps: OwnerSendPlatformCapabilityDeps,
@@ -71,7 +65,7 @@ export function createOwnerSendPlatformGate(deps: OwnerSendPlatformGateDeps): Ow
   let activeKey: string | undefined;
   let epoch = 0;
   let verdict: { key: string; value: boolean; at: number } | undefined;
-  const inFlight = new Map<string, Promise<boolean>>();
+  const inFlight = new Map<string, { epoch: number; promise: Promise<boolean> }>();
   const now = (): number => deps.now?.() ?? Date.now();
   const readOwner = (): OwnerSendPlatformIdentity | undefined => {
     try { return deps.readOwner(); } catch { return undefined; }
@@ -94,7 +88,7 @@ export function createOwnerSendPlatformGate(deps: OwnerSendPlatformGateDeps): Ow
       const requestEpoch = epoch;
       if (verdict?.key === key && now() - verdict.at < 60_000) return Promise.resolve(verdict.value);
       const existing = inFlight.get(key);
-      if (existing) return existing;
+      if (existing?.epoch === requestEpoch) return existing.promise;
       const pending = (async (): Promise<boolean> => {
         const value = await probeOwnerSendPlatformAuthorization(identity, deps);
         const current = requestEpoch === epoch && key === readKey();
@@ -102,9 +96,9 @@ export function createOwnerSendPlatformGate(deps: OwnerSendPlatformGateDeps): Ow
         return current ? value : false;
       })();
       const tracked = pending.finally(() => {
-        if (inFlight.get(key) === tracked) inFlight.delete(key);
+        if (inFlight.get(key)?.promise === tracked) inFlight.delete(key);
       });
-      inFlight.set(key, tracked);
+      inFlight.set(key, { epoch: requestEpoch, promise: tracked });
       return tracked;
     },
   };

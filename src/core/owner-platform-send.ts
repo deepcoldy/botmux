@@ -8,7 +8,11 @@ import {
 } from '../platform/credential-grant-client.js';
 import { postJson } from '../platform/platform-http.js';
 import { SEND_AS_USER_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
-import { splitOwnerSendSignature } from './owner-send-signature.js';
+import {
+  appendOwnerSendSignature,
+  splitOwnerSendSignature,
+  type OwnerSendSignatureParts,
+} from './owner-send-signature.js';
 
 export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
 
@@ -107,6 +111,7 @@ const UNION_ID_RE = /^on_[A-Za-z0-9_-]{1,125}$/;
 const USER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const INLINE_AT_RE = /<at\b[^>]*\buser_id\s*=\s*(?:"(all|[A-Za-z0-9_-]{1,128})"|'(all|[A-Za-z0-9_-]{1,128})')[^>]*>/gi;
 const POST_REQUEST_MAX_BYTES = 30 * 1024;
+const TEXT_REQUEST_MAX_BYTES = 150 * 1024;
 
 interface ResolvedMention {
   id: string;
@@ -214,30 +219,66 @@ function encodeMentionName(value: string): string {
     .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
+interface PostNode {
+  tag: 'text' | 'at' | 'md';
+  text?: string;
+  user_id?: string;
+  un_escape?: boolean;
+}
+
+function renderTextBody(
+  body: string,
+  mentions: readonly ResolvedMention[],
+  inlineMentions: readonly InlineMention[],
+): string {
+  const mentionText = mentions
+    .map(mention => `<at user_id="${mention.id}">${encodeMentionName(mention.name)}</at>`)
+    .join(' ');
+  let rendered = mentionText ? `${mentionText} ` : '';
+  let cursor = 0;
+  for (const mention of inlineMentions) {
+    rendered += body.slice(cursor, mention.start);
+    rendered += `<at user_id="${mention.id}">${encodeMentionName(mention.name)}</at>`;
+    cursor = mention.end;
+  }
+  rendered += body.slice(cursor);
+  return rendered;
+}
+
+function ownerPlatformTextPayload(
+  parts: OwnerSendSignatureParts,
+  mentions: readonly ResolvedMention[],
+  inlineMentions: readonly InlineMention[],
+): { msg_type: 'text'; content: string } {
+  const body = renderTextBody(parts.body, mentions, inlineMentions);
+  return {
+    msg_type: 'text',
+    content: JSON.stringify({
+      text: parts.signature ? appendOwnerSendSignature(body, parts.signature) : body,
+    }),
+  };
+}
+
 /** Build the single atomic Lark payload. A signature is rendered as its own
  * Markdown paragraph because md nodes cannot share a paragraph with text/at
  * nodes. The ordinary body keeps text/at nodes, preserving literal newlines and
  * preventing body prose from being reinterpreted as Markdown. */
 function ownerPlatformContent(
   input: OwnerPlatformSendInput,
+  parts: OwnerSendSignatureParts,
   mentions: readonly ResolvedMention[],
   inlineMentions: readonly InlineMention[],
 ): { msg_type: 'text' | 'post'; content: string } {
-  const parts = splitOwnerSendSignature(input.text, input.ownerSendSignature);
-  if (!parts.signature) {
-    const mentionText = mentions
-      .map(mention => `<at user_id="${mention.id}">${encodeMentionName(mention.name)}</at>`)
-      .join(' ');
-    return {
-      msg_type: 'text',
-      content: JSON.stringify({ text: `${mentionText ? `${mentionText} ` : ''}${parts.body}` }),
-    };
-  }
-  const bodyNodes: Array<Record<string, string>> = mentions.map(mention => ({ tag: 'at', user_id: mention.id }));
+  if (!parts.signature) return ownerPlatformTextPayload(parts, mentions, inlineMentions);
+  const bodyNodes: PostNode[] = [];
+  mentions.forEach((mention, index) => {
+    if (index > 0) bodyNodes.push({ tag: 'text', text: ' ', un_escape: true });
+    bodyNodes.push({ tag: 'at', user_id: mention.id });
+  });
   let cursor = 0;
   let prefix = parts.body && mentions.length ? ' ' : '';
   const pushText = (text: string): void => {
-    if (text) bodyNodes.push({ tag: 'text', text });
+    if (text) bodyNodes.push({ tag: 'text', text, un_escape: true });
   };
   for (const mention of inlineMentions) {
     pushText(`${prefix}${parts.body.slice(cursor, mention.start)}`);
@@ -246,7 +287,7 @@ function ownerPlatformContent(
     cursor = mention.end;
   }
   pushText(`${prefix}${parts.body.slice(cursor)}`);
-  const content: Array<Array<Record<string, string>>> = [];
+  const content: Array<PostNode[]> = [];
   if (bodyNodes.length) content.push(bodyNodes);
   content.push([{ tag: 'md', text: parts.signature.split('\n').map(line => `> ${line}`).join('\n') }]);
   return { msg_type: 'post', content: JSON.stringify({ zh_cn: { content } }) };
@@ -298,19 +339,27 @@ export async function sendOwnerTextViaPlatform(
   const url = replying
     ? `${origin}/open-apis/im/v1/messages/${encodeURIComponent(input.target.replyToMessageId!)}/reply`
     : `${origin}/open-apis/im/v1/messages?receive_id_type=chat_id`;
-  const payload = ownerPlatformContent(input, mentions, inlineMentions.value);
-  const body = replying
+  let payload = ownerPlatformContent(input, signatureParts, mentions, inlineMentions.value);
+  const buildRequestBody = (payloadValue: { msg_type: 'text' | 'post'; content: string }) => replying
     ? {
-        ...payload,
+        ...payloadValue,
         reply_in_thread: input.target.replyInThread === true,
         uuid,
       }
     : {
         receive_id: input.target.chatId,
-        ...payload,
+        ...payloadValue,
         uuid,
       };
-  if (payload.msg_type === 'post' && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
+  let body = buildRequestBody(payload);
+  if (payload.msg_type === 'post'
+      && Buffer.byteLength(JSON.stringify(body), 'utf8') > POST_REQUEST_MAX_BYTES) {
+    // Feishu caps post requests at 30 KB while text requests allow 150 KB. Keep
+    // delivery for long bodies by using the plain-text signature form.
+    payload = ownerPlatformTextPayload(signatureParts, mentions, inlineMentions.value);
+    body = buildRequestBody(payload);
+  }
+  if (Buffer.byteLength(JSON.stringify(body), 'utf8') > TEXT_REQUEST_MAX_BYTES) {
     return { ok: false, code: 'text_too_large', providerAttempted: false };
   }
 

@@ -85,7 +85,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(JSON.parse(body.content)).toEqual({
       zh_cn: {
         content: [
-          [{ tag: 'text', text: 'first\nsecond' }],
+          [{ tag: 'text', text: 'first\nsecond', un_escape: true }],
           [{ tag: 'md', text: '> -- signed\n> 第二行' }],
         ],
       },
@@ -100,7 +100,7 @@ describe('substitute owner platform OpenAPI transport', () => {
     }), { requestGrant: vi.fn(async () => grantResult()), post });
     const content = JSON.parse(post.mock.calls[0][1].content).zh_cn.content;
     expect(content).toEqual([
-      [{ tag: 'text', text: 'signed answer' }],
+      [{ tag: 'text', text: 'signed answer', un_escape: true }],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
     expect(JSON.stringify(content).split('-- signed')).toHaveLength(2);
@@ -113,7 +113,7 @@ describe('substitute owner platform OpenAPI transport', () => {
       ownerSendSignature: '-- signed\n第二行',
     }), { requestGrant: vi.fn(async () => grantResult()), post });
     expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content).toEqual([
-      [{ tag: 'text', text: 'answer' }],
+      [{ tag: 'text', text: 'answer', un_escape: true }],
       [{ tag: 'md', text: '> -- signed\n> 第二行' }],
     ]);
   });
@@ -127,9 +127,9 @@ describe('substitute owner platform OpenAPI transport', () => {
     }), { requestGrant: vi.fn(async () => grantResult()), resolveUnionId, post });
     expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content).toEqual([
       [
-        { tag: 'text', text: 'before ' },
+        { tag: 'text', text: 'before ', un_escape: true },
         { tag: 'at', user_id: 'on_target' },
-        { tag: 'text', text: ' after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;' },
+        { tag: 'text', text: ' after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;', un_escape: true },
       ],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
@@ -146,11 +146,23 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(JSON.parse(post.mock.calls[0][1].content)).toEqual({ text });
   });
 
-  it('rejects an oversized rich-post request before grant or provider effects', async () => {
+  it('falls back to text when a signed rich-post request exceeds 30 KB', async () => {
+    const requestGrant = vi.fn(async () => grantResult());
+    const post = successPost();
+    const result = await sendSubstituteOwnerPlatform(input({
+      text: 'x'.repeat(31 * 1024), ownerSendSignature: '-- signed',
+    }), { requestGrant, post });
+    expect(result.ok).toBe(true);
+    const body = post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('text');
+    expect(JSON.parse(body.content).text.endsWith('\n\n-- signed')).toBe(true);
+  });
+
+  it('rejects a text request above 150 KB before grant or provider effects', async () => {
     const requestGrant = vi.fn(async () => grantResult());
     const post = successPost();
     expect(await sendSubstituteOwnerPlatform(input({
-      text: 'x'.repeat(31 * 1024), ownerSendSignature: '-- signed',
+      text: 'x'.repeat(151 * 1024), ownerSendSignature: '-- signed',
     }), { requestGrant, post })).toEqual({ ok: false, code: 'text_too_large', providerAttempted: false });
     expect(requestGrant).not.toHaveBeenCalled();
     expect(post).not.toHaveBeenCalled();

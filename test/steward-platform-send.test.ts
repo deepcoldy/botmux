@@ -66,7 +66,7 @@ describe('Steward platform owner send', () => {
     expect(post.content).toEqual([
       [
         { tag: 'at', user_id: 'on_target' },
-        { tag: 'text', text: ' hello &lt;at user_id="ou_not_explicit">not-a-mention&lt;/at&gt;' },
+        { tag: 'text', text: ' hello &lt;at user_id="ou_not_explicit">not-a-mention&lt;/at&gt;', un_escape: true },
       ],
       [{ tag: 'md', text: '> -- signed' }],
     ]);
@@ -75,6 +75,24 @@ describe('Steward platform owner send', () => {
     expect(Buffer.byteLength((body as any).uuid)).toBe(50);
     expect(options).toMatchObject({ headers: { authorization: 'Bearer user-token-fixture' }, freshConnection: true });
     expect(f.ctx.assertCurrent.mock.calls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('separates multiple explicit mention nodes in the rich-post paragraph', async () => {
+    const f = fixture();
+    await f.service.handle(sendBody({
+      text: 'hello',
+      mentions: [
+        { userId: 'tenant_user_1', name: 'One' },
+        { unionId: 'on_other', name: 'Two' },
+      ],
+    }), f.ctx);
+    const body = f.post.mock.calls[0]![1] as any;
+    expect(JSON.parse(body.content).zh_cn.content[0]).toEqual([
+      { tag: 'at', user_id: 'tenant_user_1' },
+      { tag: 'text', text: ' ', un_escape: true },
+      { tag: 'at', user_id: 'on_other' },
+      { tag: 'text', text: ' hello', un_escape: true },
+    ]);
   });
 
   it('keeps the legacy text payload without a signature and accepts stable user_id/union_id mentions', async () => {
@@ -100,7 +118,7 @@ describe('Steward platform owner send', () => {
     const body = f.post.mock.calls[0]![1] as any;
     expect(body.msg_type).toBe('post');
     expect(JSON.parse(body.content).zh_cn.content).toEqual([
-      [{ tag: 'text', text: 'first\nsecond' }],
+      [{ tag: 'text', text: 'first\nsecond', un_escape: true }],
       [{ tag: 'md', text: '> -- signed\n> 第二行' }],
     ]);
   });
@@ -114,12 +132,15 @@ describe('Steward platform owner send', () => {
     expect(f.post).not.toHaveBeenCalled();
   });
 
-  it('rejects an oversized rich-post request before grant or provider effects', async () => {
+  it('falls back to the larger text envelope when a rich-post request exceeds 30 KB', async () => {
     const f = fixture();
-    await expect(f.service.handle(sendBody({ text: 'x'.repeat(31 * 1024) }), f.ctx))
-      .rejects.toMatchObject({ code: 'text_too_large', status: 413 });
-    expect(f.requestGrant).not.toHaveBeenCalled();
-    expect(f.post).not.toHaveBeenCalled();
+    await f.service.handle(sendBody({ text: 'x'.repeat(31 * 1024) }), f.ctx);
+    const [, body] = f.post.mock.calls[0]!;
+    expect((body as any).msg_type).toBe('text');
+    const content = JSON.parse((body as any).content);
+    expect(content.text.endsWith('\n\n-- signed')).toBe(true);
+    expect(Buffer.byteLength((body as any).content, 'utf8')).toBeLessThan(150 * 1024);
+    expect(f.requestGrant).toHaveBeenCalledTimes(1);
   });
 
   it('rechecks authority after mention mapping and before requesting a credential', async () => {

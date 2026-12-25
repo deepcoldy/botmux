@@ -134,8 +134,36 @@ describe('owner-scoped capability cache and in-flight probes', () => {
     pending.get('on_a')!.resolve({ sendAsUserSupported: true, userAuthorizedSendAsUser: true });
     await expect(old).resolves.toBe(false);
     expect(gate.refresh()).toBe(current);
-    pending.get('on_b')!.resolve({ sendAsUserSupported: true, userAuthorizedSendAsUser: true });
-    await expect(current).resolves.toBe(true);
+  });
+
+  it('does not reuse an in-flight probe from an older owner generation when the owner returns', async () => {
+    let owner = { openId: 'ou_a' };
+    const pending = new Map<string, Array<ReturnType<typeof deferred<OwnerSendPlatformCapabilityVerdict>>>>();
+    const probe = vi.fn((unionId: string) => {
+      const next = deferred<OwnerSendPlatformCapabilityVerdict>();
+      const entries = pending.get(unionId) ?? [];
+      entries.push(next);
+      pending.set(unionId, entries);
+      return next.promise;
+    });
+    const gate = createOwnerSendPlatformGate({
+      readOwner: () => owner,
+      resolveUnionId: async openId => `on_${openId.slice(3)}`,
+      probe,
+    });
+    const first = gate.refresh();
+    owner = { openId: 'ou_b' };
+    const second = gate.refresh();
+    owner = { openId: 'ou_a' };
+    const third = gate.refresh();
+    await vi.waitFor(() => expect(probe).toHaveBeenCalledTimes(3));
+
+    pending.get('on_b')![0]!.resolve({ sendAsUserSupported: true, userAuthorizedSendAsUser: true });
+    await expect(second).resolves.toBe(false);
+    pending.get('on_a')![1]!.resolve({ sendAsUserSupported: true, userAuthorizedSendAsUser: true });
+    await expect(third).resolves.toBe(true);
+    pending.get('on_a')![0]!.resolve({ sendAsUserSupported: true, userAuthorizedSendAsUser: true });
+    await expect(first).resolves.toBe(false);
     expect(gate.cached()).toBe(true);
   });
 });
