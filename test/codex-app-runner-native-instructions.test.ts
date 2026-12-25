@@ -178,6 +178,8 @@ describe('codex-app runner instructions in a native gateway core', () => {
     expect(native).not.toMatch(/botmux (history|quoted|bots)/);
     expect(unconditionalSendBans(native)).toEqual([]);
     expect(native).toContain('request_user_input');
+    expect(native).toContain('--no-custom');
+    expect(native).toContain('--quick');
     expect(native).not.toContain('open_id');
     expect(native).not.toContain(APP);
     // Same runner, same identity, without the flag: the existing instructions
@@ -185,6 +187,8 @@ describe('codex-app runner instructions in a native gateway core', () => {
     const bare = await developerInstructions(adapterArgv('bare-core', locale));
     expect(bare).not.toBe(native);
     expect(bare).toMatch(/Lark/);
+    expect(bare).toContain('--no-custom');
+    expect(bare).toContain('--quick');
     expect(bare).toContain('BOTMUX_NOTHING_TO_SEND');
     expect(bare).toContain('botmux report');
     expect(native).not.toContain('BOTMUX_NOTHING_TO_SEND');

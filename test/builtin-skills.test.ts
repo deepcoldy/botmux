@@ -386,6 +386,12 @@ describe('botmux-ask skill 条件兜底（hook 优先 + 非 hook CLI 保留）',
     expect(ASK_SKILL).toContain('choice=$(...)');
   });
 
+  it('默认保留自定义回复输入框，只有明确点选才关闭', () => {
+    expect(ASK_SKILL).toContain('--no-custom');
+    expect(ASK_SKILL).toContain('--quick');
+    expect(ASK_SKILL).toContain('自定义回复输入框');
+  });
+
   it('说明 mention-back @ 的是会话触发者，@ 点选者要用 --json by + 显式 --mention', () => {
     expect(ASK_SKILL).toContain('不一定是点按钮的人');
     expect(ASK_SKILL).toContain('botmux send --mention <open_id>');

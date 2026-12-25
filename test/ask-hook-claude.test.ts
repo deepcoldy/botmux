@@ -4,6 +4,8 @@ import { fileURLToPath } from 'url';
 import { join, dirname } from 'path';
 import { readFileSync } from 'fs';
 import claude from '../src/core/ask-hook/claude-code.js';
+import { supportsAskCustomInput } from '../src/core/ask-custom-input.js';
+import { askPresentation } from '../src/im/lark/ask-card-look.js';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
@@ -108,6 +110,15 @@ describe('Claude Code hook adapter', () => {
       const payload = loadFixture('claude-ask-single.json');
       const parsed = claude.parseQuestions(payload)!;
       expect(parsed.raw).toBe(payload);
+    });
+
+    it('AskUserQuestion 默认保留自定义回复输入框（不变成 quick 点击卡）', () => {
+      const payload = { ...(loadFixture('claude-ask-single.json') as any), hook_event_name: 'PreToolUse' };
+      const parsed = claude.parseQuestions(payload)!;
+      const ask = { originKind: 'hook', questions: parsed.questions };
+      expect(parsed.questions.every(q => q.allowCustom === undefined)).toBe(true);
+      expect(supportsAskCustomInput(ask)).toBe(true);
+      expect(askPresentation(ask)).toBe('form');
     });
   });
 
