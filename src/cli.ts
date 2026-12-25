@@ -300,7 +300,7 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { replyCardAnswerGoesApart, replyCardFinalTextHash, replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
-import { combinedGroupContextReadState, groupContextConfiguredAppIds } from './services/group-context-settings-store.js';
+import { combinedGroupContextReadState, groupContextConfiguredAppIds, groupContextSharingStatus } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
@@ -9378,8 +9378,11 @@ async function readReplyCardRenderSnapshotForSend(
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
+  const contextSharing = session.chatType === 'group'
+    ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
     resolveNamedSessionTitle(session)),
+    ...(contextSharing ? { contextSharing } : {}),
     ...(consoleUrl ? { consoleUrl } : {}) };
 }
 
@@ -12545,7 +12548,8 @@ async function authorizeContextLookup(sid: string, appId: string, chatId: string
   const guard = createContextLookupGuard({
     chatId,
     sourceChatId: source?.chatId,
-    readState: id => combinedGroupContextReadState([appId, ...callerApps(id)], id, dataDir),
+    readState: id => combinedGroupContextReadState([appId, ...callerApps(id)], id, dataDir,
+      { includeLegacy: !origin }),
   });
   if (guard.denied) {
     console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');

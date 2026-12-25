@@ -240,6 +240,16 @@ export interface GroupContextReadState {
   generation?: string;
 }
 
+function readStateFromRegistry(
+  registry: GroupContextSettingsRegistry, appId: string | undefined, chatId: string,
+): GroupContextReadState {
+  const settings = effectiveSettings(appId === undefined
+    ? (Object.hasOwn(registry.configs, chatId) ? registry.configs[chatId]! : DEFAULT_GROUP_CONTEXT_SETTINGS)
+    : resolveStoredSettings(registry, appId, chatId));
+  const policy = !settings.enabled ? 'normal' : settings.allowHistoryLookup === true ? 'on-demand' : 'strict';
+  return { policy, generation: settings.progressGeneration };
+}
+
 export function groupContextReadState(
   appId: string, chatId: string, dataDir: string = config.session.dataDir,
 ): GroupContextReadState {
@@ -247,9 +257,16 @@ export function groupContextReadState(
   try {
     const path = groupContextSettingsStorePath(dataDir);
     const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
-    const settings = effectiveSettings(resolveStoredSettings(registry, appId, chatId));
-    const policy = !settings.enabled ? 'normal' : settings.allowHistoryLookup === true ? 'on-demand' : 'strict';
-    return { policy, generation: settings.progressGeneration };
+    return readStateFromRegistry(registry, appId, chatId);
+  } catch { return { policy: 'strict' }; }
+}
+
+function legacyGroupContextReadState(chatId: string, dataDir: string): GroupContextReadState {
+  if (!GROUP_CHAT_ID_PATTERN.test(chatId)) return { policy: 'normal' };
+  try {
+    const path = groupContextSettingsStorePath(dataDir);
+    const registry = registrySnapshot?.path === path ? registrySnapshot.read() : readRegistry(path);
+    return readStateFromRegistry(registry, undefined, chatId);
   } catch { return { policy: 'strict' }; }
 }
 
@@ -258,11 +275,15 @@ export function groupContextReadPolicy(appId: string, chatId: string, dataDir: s
 }
 
 /** 多个机器人共同参与一次读取时（如借同群另一个机器人的会话查历史）取最严的策略。
- *  任何一方的代次变化都会改变合并后的代次，撤权复核照常生效。 */
+ *  任何一方的代次变化都会改变合并后的代次，撤权复核照常生效。
+ *  includeLegacy 只用于无法识别调用方的场景：把旧版按群设置作为未单独设置
+ *  机器人的继承策略一并合并；已知调用方只按其实际生效设置解析。 */
 export function combinedGroupContextReadState(
   appIds: readonly string[], chatId: string, dataDir: string = config.session.dataDir,
+  options: { includeLegacy?: boolean } = {},
 ): GroupContextReadState {
   const states = [...new Set(appIds)].map(appId => groupContextReadState(appId, chatId, dataDir));
+  if (options.includeLegacy) states.push(legacyGroupContextReadState(chatId, dataDir));
   if (states.length === 1) return states[0]!;
   const policy = (['strict', 'on-demand'] as const).find(p => states.some(state => state.policy === p)) ?? 'normal';
   return { policy, generation: JSON.stringify(states.map(state => [state.policy, state.generation ?? null])) };

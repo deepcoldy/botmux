@@ -16,6 +16,7 @@ import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { bindGroupContextDelivery, confirmGroupContextDelivery, getDeliveredGroupContextSeqs, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { groupContextEpoch } from '../src/services/group-context-prompt.js';
 import { DEFAULT_BRAND_LABEL } from '../src/im/lark/md-card.js';
+import { t } from '../src/i18n/index.js';
 import { REPLY_CARD_MENU_ACTION } from '../src/im/lark/reply-card-actions.js';
 import {
   shouldEmitEmptyCompletedBridgeFallback,
@@ -1117,9 +1118,15 @@ describe('real CLI send into a running reply card', () => {
         expect(requests[0].body.content).toContain(purposeMarker);
         const sentCard = JSON.parse(requests[0].body.content);
         if (responseKind === 'progress' || responseKind === 'auxiliary') {
-          expect(sentCard.body.elements.some((element: any) =>
+          // The carrier can end an authored body row or sit inside a signed
+          // footer before its closing </font>. Both forms must reuse a visible
+          // Markdown row; neither may allocate a marker-only blank line.
+          const carriers = sentCard.body.elements.filter((element: any) =>
             element.tag === 'markdown' && typeof element.content === 'string'
-            && element.content.endsWith(purposeMarker))).toBe(true);
+            && element.content.includes(purposeMarker));
+          expect(carriers).toHaveLength(1);
+          expect(carriers[0].content.replace(purposeMarker, '')
+            .replace(/<[^>]+>/g, '').replace(/\u2063/g, '').trim()).not.toBe('');
         }
         expect(sentCard.body.elements.filter((element: any) =>
           element.tag === 'markdown' && typeof element.content === 'string'
@@ -1653,7 +1660,7 @@ describe('normal CLI send reply rendering snapshot', () => {
       const output = `${String(result.stdout)}${String(result.stderr)}`;
       expect(result.status, output).toBe(0);
       expect(output).toContain('SHARING BODY');
-      expect(output.includes('上下文共享：开')).toBe(shown);
+      expect(output.includes(t('card.context_sharing.on', undefined, 'zh'))).toBe(shown);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
 
@@ -1731,6 +1738,7 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
         sessionId: key.sessionId, status: 'active', cliId: 'codex', larkAppId: key.larkAppId,
         chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
       } });
+      await setGroupContextSettings(key.larkAppId, 'oc_test', { enabled: true, allowHistoryLookup: true }, dataDir);
       const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'LOCAL FALLBACK BODY'], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
@@ -1746,6 +1754,7 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
       const card = captured[0].body.content as string;
       expect(card).toContain('LOCAL FALLBACK BODY');
       expect(card).toContain(DEFAULT_BRAND_LABEL);
+      expect(card).toContain(t('card.context_sharing.on', undefined, 'zh'));
       expect(card.includes(`](${consoleEntry})`)).toBe(linked);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 35_000);

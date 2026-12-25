@@ -301,6 +301,11 @@ vi.mock('../src/core/project-group-command.js', async importOriginal => {
   return { ...actual, runProjectGroupSlashCommand: vi.fn(actual.runProjectGroupSlashCommand) };
 });
 
+vi.mock('../src/core/group-context-command.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/core/group-context-command.js')>();
+  return { ...actual, runGroupContextSlashCommand: vi.fn(actual.runGroupContextSlashCommand) };
+});
+
 vi.mock('../src/services/project-scanner.js', () => ({
   scanProjects: vi.fn(() => []),
   scanMultipleProjects: vi.fn(() => []),
@@ -488,6 +493,7 @@ vi.mock('../src/utils/logger.js', () => ({
 vi.mock('../src/core/worker-pool.js', () => ({
   resetSessionCodexModelSelection: vi.fn(() => true),
   scheduleStreamingCardTitlePatch: vi.fn(() => false),
+  scheduleActiveRuntimePatch: vi.fn(() => true),
   killWorker: vi.fn(),
   teardownAuthoritativePersistentBackingBeforeClose: vi.fn(),
   suspendWorker: vi.fn(() => false),
@@ -946,6 +952,7 @@ import { createHash } from 'node:crypto';
 import { codexHome } from '../src/services/codex-paths.js';
 import { scanMultipleProjects, describeProjectDir } from '../src/services/project-scanner.js';
 import { runProjectGroupSlashCommand } from '../src/core/project-group-command.js';
+import { runGroupContextSlashCommand } from '../src/core/group-context-command.js';
 import { readGlobalConfig, repoPickerScanOptions } from '../src/global-config.js';
 import { createRepoWorktree, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../src/services/git-worktree.js';
 import { discoverAdoptableSessions, validateAdoptTarget } from '../src/core/session-discovery.js';
@@ -1847,6 +1854,45 @@ describe('/project status', () => {
     const reply = String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]);
     expect(reply).toContain(body + ' · executing');
     expect(reply).not.toContain('[task:');
+  });
+});
+
+describe('/context-sharing live card refresh', () => {
+  it('repaints every active session for the updated bot and chat only', async () => {
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id), resolvedAllowedUsers: ['ou_sender'],
+    })) as any);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as any); });
+    vi.mocked(runGroupContextSlashCommand).mockResolvedValueOnce({
+      kind: 'updated', enabled: true, changed: true,
+      settings: { enabled: true, allowHistoryLookup: true },
+    } as any);
+    onTestFinished(() => { vi.mocked(runGroupContextSlashCommand).mockReset(); });
+
+    const target = makeDaemonSession();
+    const sameGroup = makeDaemonSession({
+      session: makeSession({ sessionId: 'sess-same-group', rootMessageId: 'om_same_group' }),
+    });
+    const otherBot = makeDaemonSession({
+      larkAppId: 'app-2',
+      session: makeSession({ sessionId: 'sess-other-bot', rootMessageId: 'om_other_bot' }),
+    });
+    const otherChat = makeDaemonSession({
+      chatId: 'oc_other_chat',
+      session: makeSession({ sessionId: 'sess-other-chat', rootMessageId: 'om_other_chat', chatId: 'oc_other_chat' }),
+    });
+    const deps = makeDeps(target);
+    deps.activeSessions.set(sessionKey('om_same_group', LARK_APP_ID), sameGroup);
+    deps.activeSessions.set(sessionKey('om_other_bot', 'app-2'), otherBot);
+    deps.activeSessions.set(sessionKey('om_other_chat', LARK_APP_ID), otherChat);
+    const { scheduleActiveRuntimePatch } = await import('../src/core/worker-pool.js');
+    vi.mocked(scheduleActiveRuntimePatch).mockClear();
+    onTestFinished(() => { vi.mocked(scheduleActiveRuntimePatch).mockClear(); });
+
+    await handleCommand('/context-sharing', ROOT_ID,
+      makeLarkMessage('/context-sharing on', { chatId: CHAT_ID }), deps, LARK_APP_ID);
+
+    expect(vi.mocked(scheduleActiveRuntimePatch).mock.calls.map(call => call[0])).toEqual([target, sameGroup]);
   });
 });
 
