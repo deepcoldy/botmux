@@ -10763,6 +10763,160 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     }));
   });
 
+  it.each(['ws-first', 'bridge-first'] as const)('personalSubstitute: direct Bot mention is delivered once across WS and bridge (%s)', async order => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    const personal = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [] as string[],
+    };
+    personalRuntimeFixture.global = personal;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const suffix = order === 'ws-first' ? 'ws' : 'bridge';
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: `om_direct_${suffix}`, rootId: `om_owned_${suffix}`,
+      content: JSON.stringify({ text: '@_bot_a ordinary question' }),
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    event.header = { event_id: `evt_direct_${suffix}` };
+    event.message.create_time = String(Date.now());
+    const bridgeMessage = {
+      eventId: event.header.event_id, providerMessageId: `provider_${suffix}`,
+      openMessageId: event.message.message_id, chatId: event.message.chat_id,
+      providerChatId: `provider_chat_${suffix}`, openChatId: event.message.chat_id,
+      chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
+      rootMessageId: event.message.root_id,
+      sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
+      mentions: [{ openId: MY_OPEN_ID, name: 'BotA', isSelf: false }],
+      text: '@BotA ordinary question', hasAttachments: false,
+      createdAtMs: Number(event.message.create_time),
+    };
+    const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+    const bridgeNew = vi.fn(async () => {});
+    const bridgeReply = vi.fn(async () => {});
+    const deliverBridge = createPersonalSubstituteInboundDelivery({
+      larkAppId: MY_APP_ID,
+      resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+      ownsSession: () => false, handleNewTopic: bridgeNew, handleThreadReply: bridgeReply,
+    });
+    const runWs = async () => {
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    if (order === 'ws-first') {
+      await runWs();
+      await deliverBridge(bridgeMessage);
+    } else {
+      await deliverBridge(bridgeMessage);
+      await runWs();
+    }
+    const wsCalls = handlers.handleThreadReply.mock.calls.filter(([data]) => data.message.message_id === event.message.message_id);
+    const bridgeCalls = [...bridgeNew.mock.calls, ...bridgeReply.mock.calls];
+    expect(wsCalls).toHaveLength(1);
+    expect(wsCalls[0][1].substituteTrigger).toBeUndefined();
+    expect(bridgeCalls).toHaveLength(0);
+  });
+
+  it.each(['ws-first', 'bridge-first'] as const)('personalSubstitute: unconfirmed WS chat mode does not double-deliver with a confirmed bridge copy (%s)', async order => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    const personal = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [] as string[],
+    };
+    personalRuntimeFixture.global = personal;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatModeWithFallback.mockResolvedValue({ mode: 'group', fallback: true });
+    const suffix = order === 'ws-first' ? 'fallback_ws' : 'fallback_bridge';
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: `om_${suffix}`, rootId: `om_owned_${suffix}`,
+      content: JSON.stringify({ text: 'ordinary question' }), mentions: [],
+    });
+    event.header = { event_id: `evt_${suffix}` };
+    event.message.create_time = String(Date.now());
+    const bridgeMessage = {
+      eventId: event.header.event_id, providerMessageId: `provider_${suffix}`,
+      openMessageId: event.message.message_id, chatId: event.message.chat_id,
+      providerChatId: `provider_chat_${suffix}`, openChatId: event.message.chat_id,
+      chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
+      rootMessageId: event.message.root_id,
+      sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
+      mentions: [], text: 'ordinary question', hasAttachments: false,
+      createdAtMs: Number(event.message.create_time),
+    };
+    const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+    const bridgeNew = vi.fn(async () => {});
+    const bridgeReply = vi.fn(async () => {});
+    const deliverBridge = createPersonalSubstituteInboundDelivery({
+      larkAppId: MY_APP_ID,
+      resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+      ownsSession: () => false, handleNewTopic: bridgeNew, handleThreadReply: bridgeReply,
+    });
+    const runWs = async () => {
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    if (order === 'ws-first') {
+      await runWs();
+      await deliverBridge(bridgeMessage);
+    } else {
+      await deliverBridge(bridgeMessage);
+      await runWs();
+    }
+    const wsCalls = handlers.handleThreadReply.mock.calls.filter(([data]) => data.message.message_id === event.message.message_id);
+    const bridgeCalls = [...bridgeNew.mock.calls, ...bridgeReply.mock.calls];
+    if (order === 'ws-first') {
+      expect(wsCalls).toHaveLength(1);
+      expect(wsCalls[0][1].substituteTrigger).toBeUndefined();
+      expect(bridgeCalls).toHaveLength(0);
+    } else {
+      expect(bridgeCalls).toHaveLength(1);
+      expect(wsCalls).toHaveLength(0);
+    }
+    expect(wsCalls.length + bridgeCalls.length).toBe(1);
+  });
+
+  it('personalSubstitute: fallback ordinary routing survives a bridge-only gate denial', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    const personal = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [] as string[], keywords: ['urgent'],
+    };
+    personalRuntimeFixture.global = personal;
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatModeWithFallback.mockResolvedValue({ mode: 'group', fallback: true });
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, messageId: 'om_fallback_bridge_denied', rootId: 'om_owned_bridge_denied',
+      content: JSON.stringify({ text: 'ordinary answer' }), mentions: [],
+    });
+    event.header = { event_id: 'evt_fallback_bridge_denied' };
+    event.message.create_time = String(Date.now());
+    const { createPersonalSubstituteInboundDelivery } = await import('../src/core/personal-substitute-inbound.js');
+    const { composeEffectiveSubstituteMode } = await import('../src/core/personal-substitute-runtime.js');
+    const bridgeNew = vi.fn(async () => {});
+    const deliverBridge = createPersonalSubstituteInboundDelivery({
+      larkAppId: MY_APP_ID,
+      resolveMode: () => composeEffectiveSubstituteMode(MY_APP_ID, { enabled: false, targets: [] }, personal),
+      ownsSession: () => false, handleNewTopic: bridgeNew, handleThreadReply: vi.fn(async () => {}),
+    });
+    await deliverBridge({
+      eventId: event.header.event_id, providerMessageId: 'provider_bridge_denied',
+      openMessageId: event.message.message_id, chatId: event.message.chat_id,
+      providerChatId: 'provider_chat_bridge_denied', openChatId: event.message.chat_id,
+      chatType: 'group', chatMode: 'group', isExternal: false,
+      sender: { openId: USER_OPEN_ID, senderType: 'user', isSelf: false },
+      mentions: [], text: 'ordinary answer', hasAttachments: false,
+      createdAtMs: Number(event.message.create_time),
+    });
+    expect(bridgeNew).not.toHaveBeenCalled();
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
   it('personalSubstitute: empty prefixes still keep the normal Bot route when mention is required', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {

@@ -10168,6 +10168,7 @@ export function createLarkEventDispatcherRuntime(
         recordSubstituteRoute(config.session.dataDir, larkAppId, { messageId, chatId, reason, ignored });
       };
       let substituteChatMode: 'group' | 'topic' | undefined;
+      let personalOrdinaryRouteNeedsDedup = false;
       // Personal DM substitution belongs exclusively to authenticated human↔human
       // imUserBridge ingress. A human→Bot WS DM must always retain the Bot's own
       // private-chat / p2pMode=group route, even when personal DM prefixes are on.
@@ -10185,6 +10186,7 @@ export function createLarkEventDispatcherRuntime(
         // new all-message candidate fails OPEN to ordinary Bot routing; explicit
         // prefix / @target candidates keep their previous fallback behavior.
         const unconfirmedUnprefixedCandidate = personalMentionlessUnprefixedCandidate && chatModeResolution.fallback;
+        if (unconfirmedUnprefixedCandidate) personalOrdinaryRouteNeedsDedup = true;
         if (modeSupported && !unconfirmedUnprefixedCandidate && isSubstituteEnabledForChat(larkAppId, chatId)) {
           substituteChatMode = chatMode as 'group' | 'topic';
         }
@@ -10242,6 +10244,7 @@ export function createLarkEventDispatcherRuntime(
       // substitute hand-off. Clear before creating the personal dedup claim.
       if (explicitlyMentionedThisBot && personalMentionlessUnprefixedCandidate) {
         substituteTrigger = undefined;
+        personalOrdinaryRouteNeedsDedup = true;
       }
       if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
         const evidence = substituteTrigger.personalEvidence;
@@ -11415,6 +11418,26 @@ export function createLarkEventDispatcherRuntime(
         ...(autoTopicSeed ? { autoTopicSeed: true } : {}),
         ...(shouldDelayChatForwardSeed ? { forwardKind: 'chat-forward' as const } : {}),
       } satisfies PendingForwardTopicPayload;
+      if (!substituteTrigger && personalOrdinaryRouteNeedsDedup && !personalDedupClaim) {
+        const gateText = stripLeadingMentions(
+          (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
+        ).trim();
+        const claim = personalSubstituteMessageDedup(larkAppId).claimOrdinaryWithLease({
+          larkAppId,
+          source: 'bot-ws',
+          chatId,
+          senderId: senderOpenId ?? sender?.sender_id?.user_id ?? sender?.sender_id?.union_id ?? 'unknown',
+          text: gateText,
+          createdAtMs: Number(message.create_time) || Date.now(),
+          eventId: typeof data?.header?.event_id === 'string' ? data.header.event_id : undefined,
+          messageIds: [message.message_id],
+        });
+        if (!claim.claimed) {
+          logger.info(`[personal-substitute:${larkAppId}] ordinary route yielded to bridge copy msg=${messageId} pending=${claim.duplicatePending}`);
+          return;
+        }
+        personalDedupClaim = claim;
+      }
       if (personalDedupClaim) {
         personalSubstituteDispatchClaims.set(ctx, personalDedupClaim);
         personalDedupClaimHandedOff = true;
