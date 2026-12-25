@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { historyReadFilterArgs } from '../core/history-read-options.js';
+import { historyReadFilterArgs, EXCLUDE_DASHBOARD_HISTORY_ENV } from '../core/history-read-options.js';
 import {
   closeSync,
   constants as fsConstants,
@@ -12,8 +12,8 @@ import {
   realpathSync,
 } from 'node:fs';
 import { PROTECTED_SESSION_TOOL_READ_ENV, type ProtectedSessionToolReadAuthority } from './protected-session-tool-read.js';
-import { attachmentsRoot } from '../core/attachment-path.js';
-import { basename, relative, sep } from 'node:path';
+import { attachmentsRoot, ATTACHMENTS_ROOT_ENV, STRICT_ATTACHMENTS_ROOT_ENV } from '../core/attachment-path.js';
+import { basename, isAbsolute, relative, resolve, sep } from 'node:path';
 import {
   botmuxCliInvocation,
   buildRelayHostEnv,
@@ -63,6 +63,10 @@ export interface RemoteRunnerSessionToolHostContext {
   maxAttachmentBytes?: number;
   /** Defaults to `inline` (base64 inside the result line). */
   attachmentTransfer?: RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'];
+  /** Host-frozen substitute policy; never part of the model-visible request. */
+  excludeDashboardHistory?: boolean;
+  /** Per-session download root for substitute quoted attachments. */
+  attachmentsRoot?: string;
   protectedRead?: ProtectedSessionToolReadAuthority;
 }
 
@@ -342,6 +346,17 @@ export async function runRemoteRunnerSessionTool(
   env.BOTMUX_SESSION_ID = context.sessionId;
   env.BOTMUX_TURN_ID = context.turnId;
   env.BOTMUX_CHAT_ID = context.chatId;
+  if (context.excludeDashboardHistory) env[EXCLUDE_DASHBOARD_HISTORY_ENV] = '1';
+  else delete env[EXCLUDE_DASHBOARD_HISTORY_ENV];
+  if (context.attachmentsRoot !== undefined) {
+    if (!isAbsolute(context.attachmentsRoot) || resolve(context.attachmentsRoot) !== context.attachmentsRoot) {
+      return { outcome: 'rejected', code: 'session_tool_attachment_root_invalid', message: 'The session attachment root is not an absolute normalized path.' };
+    }
+    env[ATTACHMENTS_ROOT_ENV] = context.attachmentsRoot;
+    env[STRICT_ATTACHMENTS_ROOT_ENV] = '1';
+  } else {
+    delete env[STRICT_ATTACHMENTS_ROOT_ENV];
+  }
   if (context.protectedRead) {
     env[PROTECTED_SESSION_TOOL_READ_ENV.enabled] = '1';
     env[PROTECTED_SESSION_TOOL_READ_ENV.callerOpenId] = context.protectedRead.callerOpenId;

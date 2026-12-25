@@ -1,3 +1,6 @@
+/** Trusted host-relay switch: substitute sessions never merge Dashboard-private guidance. */
+export const EXCLUDE_DASHBOARD_HISTORY_ENV = 'BOTMUX_HOST_RELAY_EXCLUDE_DASHBOARD';
+
 /** Shared history read grammar for the local CLI and structured host relays. */
 export interface HistoryReadOptions {
   view: 'full' | 'index';
