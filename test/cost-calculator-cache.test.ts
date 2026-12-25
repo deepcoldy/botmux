@@ -2130,4 +2130,49 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(lines.some(r => r.model === '<synthetic>')).toBe(false);
     expect(lines.flatMap(r => r.modelTotals ?? []).some(m => m.model === '<synthetic>')).toBe(false);
   });
+
+  for (const order of ['real-first', 'synthetic-first'] as const) {
+    it(`does not label the ledger delta with the real model when positive-usage <synthetic> is mixed in (${order})`, () => {
+      const path = join(dir, `claude-syn-positive-${order}.jsonl`);
+      const ledgerDir = join(dir, `ledger-syn-positive-${order}`);
+      const t0 = new Date('2026-09-01T12:00:00Z');
+      const t1 = new Date('2026-09-01T12:01:00Z');
+      const real = claudeModelLine('msg_real', 'claude-sonnet-4-20250514', 100, 20);
+      const syn = claudeModelLine('msg_syn_pos', '<synthetic>', 50, 10);
+      writeFileSync(path, `${(order === 'real-first' ? [real, syn] : [syn, real]).join('\n')}\n`);
+      setUsageLedgerPricingResolver(() => ({ usdCny: 7.2 }));
+      vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path, kind: 'claude' });
+      const session = {
+        larkAppId: 'app_synth_pos',
+        session: { sessionId: `synth-pos-${order}`, cliSessionId: `cli-synth-pos-${order}`, cliId: 'claude-code' },
+      } as DaemonSession;
+
+      // The card-facing snapshot keeps the known model for display, but marks
+      // attribution incomplete because 50 tokens have no real model bucket.
+      const snapshot = readSessionTokenUsageFile(path, 'claude', { fresh: true });
+      expect(snapshot).toMatchObject({
+        inputTokens: 150,
+        model: 'claude-sonnet-4-20250514',
+        modelAttributionIncomplete: true,
+      });
+
+      const rec1 = recordUsageForDaemonSession(session, { ledgerDir, now: t0 });
+      expect(rec1).toMatchObject({ model: '', inputTokens: 150, outputTokens: 30 });
+      expect(rec1?.costCny).toBeUndefined();
+      expect(rec1?.modelTotals).toBeUndefined();
+
+      // The incomplete determination is sticky for the aggregate, so a later
+      // clean increment stays unlabeled and unpriced rather than claiming the
+      // whole session's tokens for the real model.
+      appendFileSync(path, `${claudeModelLine('msg_real_2', 'claude-sonnet-4-20250514', 30, 10)}\n`);
+      const rec2 = recordUsageForDaemonSession(session, { ledgerDir, now: t1 });
+      expect(rec2).toMatchObject({ model: '', inputTokens: 30, outputTokens: 10 });
+      expect(rec2?.costCny).toBeUndefined();
+
+      const lines = readLedgerRecords(ledgerDir);
+      expect(lines).toHaveLength(2);
+      expect(lines.map(r => r.model)).toEqual(['', '']);
+      expect(lines.flatMap(r => r.modelTotals ?? []).some(m => m.model === '<synthetic>')).toBe(false);
+    });
+  }
 });
