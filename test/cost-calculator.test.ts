@@ -711,6 +711,12 @@ describe('getSessionTokenUsage', () => {
     }
   });
 
+  it('reads genius usage through the Claude dialect under its adapter data dir', () => {
+    setupJsonl(assistantLine({ input: 100, output: 50 }));
+    const usage = getSessionTokenUsage({ cliId: 'genius', sessionId: 's1', cwd: '/tmp', fresh: true });
+    expect(usage).toMatchObject({ inputTokens: 100, outputTokens: 50, turns: 1 });
+  });
+
   it('reports Codex token_count totals without double-counting cached input', () => {
     vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');

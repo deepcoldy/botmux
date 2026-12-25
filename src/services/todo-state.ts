@@ -675,6 +675,7 @@ export function todoKindForCli(cliId: CliId | 'unknown' | undefined): TodoDialec
     case 'claude-code':
     case 'seed':
     case 'relay':
+    case 'genius':
     case 'aiden':
     case 'cursor':
     case 'coco':

@@ -1833,3 +1833,7 @@ export function isCodexAppCliId(cliId: string | null | undefined): cliId is 'cod
 export function isCodexFamilyCliId(cliId: string | null | undefined): cliId is 'codex' | 'codex-app' {
   return cliId === 'codex' || cliId === 'codex-app';
 }
+/** Claude Code 家族（claude-code 及其共用 Claude JSONL / claudeDataDir 桥的变体）。 */
+export function isClaudeFamilyCliId(cliId: string | null | undefined): cliId is 'claude-code' | 'seed' | 'relay' | 'genius' {
+  return cliId === 'claude-code' || cliId === 'seed' || cliId === 'relay' || cliId === 'genius';
+}
