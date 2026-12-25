@@ -749,6 +749,59 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     ]);
   });
 
+  it('aborts opening rebuild when roster lookup fails and retries the exact tail head', async () => {
+    const rootId = 'om_root_roster_down';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-roster-down',
+      turnId: 'om_open_m1_roster',
+      worktreeCreating: true,
+      queuedActivationTail: [{
+        id: 'tail-roster-m2', order: 1, turnId: 'om_m2_roster',
+        userPrompt: 'M2 must keep its opening context',
+        enqueuedAt: Date.now(),
+        cliInput: { content: '<followup>M2 must keep its opening context</followup>', isFollowUp: true },
+        openingSource: { sender: { openId: OWNER, type: 'user' } },
+      }] as any,
+    });
+    ds.session.cliId = 'codex';
+    let rosterCalls = 0;
+    sessionManagerMocks.getAvailableBots.mockImplementation(async () => {
+      rosterCalls += 1;
+      if (rosterCalls === 1) throw new Error('roster unavailable');
+      return [{ name: 'PeerBot', displayName: 'PeerBot', openId: 'ou_peer_roster' }];
+    });
+
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    workerPoolMocks.forkWorker.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+
+    const commitDeps = {
+      ds, rootId, larkAppId: APP_ID, operatorOpenId: OWNER,
+      activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+    };
+    const commitOpts = { suppressConfirmReply: true };
+
+    // Roster failure aborts before promotion: tail and stripped setup survive, no fork.
+    await expect(commitRepoSelection(commitDeps, '/worktrees/wt-roster', 'wt-roster', commitOpts))
+      .rejects.toThrow('roster unavailable');
+    expect(workerPoolMocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['om_m2_roster']);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.session.pendingRepoSetup).toBeTruthy();
+
+    // Exact retry rebuilds the opening and forks the same tail turn id.
+    const retried = await commitRepoSelection(commitDeps, '/worktrees/wt-roster', 'wt-roster', commitOpts);
+    expect(retried).toBe(true);
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    const [, forkedInput, forkedOpts] = workerPoolMocks.forkWorker.mock.calls[0]!;
+    expect(forkedInput.isFollowUp).not.toBe(true);
+    expect(forkedInput.content).toContain('<botmux_routing>');
+    expect(forkedOpts?.turnId).toBe('om_m2_roster');
+    expect(ds.session.queuedActivationTail).toBeUndefined();
+  });
+
   it('rebuilds Codex App clean opening sidecar & preserves substitute key and attachments across SQLite reload', async () => {
     const bob = 'ou_bob_codex_app_upgrade';
     const targetOwner = 'ou_target_codex_app_upgrade';

@@ -490,26 +490,23 @@ function shouldUpgradeTailHeadToOpening(
 async function fetchAvailableBotsForPromotedOpening(
   ds: DaemonSession,
 ): Promise<Array<{ name: string; displayName: string; openId: string }>> {
-  try {
-    const { getAvailableBots } = await import('./session-manager.js');
-    return await getAvailableBots(ds.larkAppId, ds.chatId);
-  } catch {
-    return [];
-  }
+  // Fail closed: a roster error must abort the opening rebuild (and preserve
+  // the tail for retry) rather than start the first turn without peer-bot
+  // routing context.
+  const { getAvailableBots } = await import('./session-manager.js');
+  return getAvailableBots(ds.larkAppId, ds.chatId);
 }
 
 async function buildPromotedOpeningCliInput(
   ds: DaemonSession,
   head: QueuedActivationTailEntry,
   availableBots: Array<{ name: string; displayName: string; openId: string }>,
-): Promise<CliTurnPayload | undefined> {
+): Promise<CliTurnPayload> {
   const { getBot } = await import('../bot-registry.js');
-  let selfBot: ReturnType<typeof getBot>;
-  try {
-    selfBot = getBot(ds.larkAppId);
-  } catch {
-    return undefined;
-  }
+  // Fail closed: without the bot config we cannot build the real opening
+  // envelope. Throw so the caller preserves the durable tail for an exact
+  // retry instead of silently promoting a follow-up-shaped first turn.
+  const selfBot = getBot(ds.larkAppId);
   const botCfg = selfBot.config;
   const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
   const [
@@ -879,11 +876,14 @@ export async function settleCancelledPendingOpeningInCommit(
     if (!opts.isStillCurrent() || (ds.worker && !ds.worker.killed)) {
       return { kind: 'aborted' };
     }
-    if (upgradedInput) {
-      upgradedHead = liveHead;
-      priorHeadCliInput = liveHead.cliInput;
-      liveHead.cliInput = upgradedInput;
+    if (!upgradedInput) {
+      // Defensive fail-closed guard: the builder either returns a real opening
+      // or throws; never fall through to promoting a follow-up-shaped payload.
+      return { kind: 'aborted' };
     }
+    upgradedHead = liveHead;
+    priorHeadCliInput = liveHead.cliInput;
+    liveHead.cliInput = upgradedInput;
   }
 
   // The promoter persists setup removal together with the tokened head. Keeping
