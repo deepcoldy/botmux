@@ -1174,6 +1174,7 @@ function escalateUnauthorized(
       rootMessageId: typeof ask.cardRootMessageId === 'string' && ask.cardRootMessageId.startsWith('om_')
         ? ask.cardRootMessageId
         : ask.rootMessageId,
+      chatType: ask.chatType,
     },
     clickerOpenId,
   );

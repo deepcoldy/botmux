@@ -265,6 +265,7 @@ export function renderSuperAgentRouterContextBlock(input: {
       ? '3. 新的独立任务（开发/排查/调研/长操作） → 默认执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"`，落进兜底话题承载群；当前入口只发整理后的关键状态和结果，宿主不会在私聊发路由回执卡或原始回传。'
       : '3. 新的独立任务（开发/排查/调研/长操作） → 默认执行 `botmux superagent route --new --title "<短标题>" --brief "<自包含任务简报>"`，落进兜底话题承载群（避免群列表膨胀）；宿主会自动登记订阅并在当前入口回贴带锚点的任务回执。',
     '   - **按语义决定是否新建专属跟进群**：绝大多数日常任务走上述默认兜底话题群即可；仅当用户语义明确表达要单独建群/拉群跟进（例如「开个群跟进」「拉个新群处理」「建个新群专门聊这个」），或任务明确需要独立群空间协同跟进时，加上 `--new-group`（可附 `--group-name "<群名>"`、`--group-mode group|topic`）：`botmux superagent route --new --new-group --title "<短标题>" --brief "<自包含任务简报>"`。若建群失败宿主会自动回退到兜底话题群并在返回中附带 warning，届时如实告知用户即可。',
+    '   - **文档编辑任务授权**：仅当用户当前回合明确交代修改某一份已有飞书文档（例如给出文档链接/token 并要求改某处）时，在 `route --new` / `route --ticket` / `route --adopt-session` 上加 `--owner-edit-doc <文档链接或token>`，把用户已明确给该任务的文档编辑范围转为受管签名授权；支持文档 token 或 `/docx/` 链接，`/wiki/` 链接需先解析为底层 docx token；只读任务或未明确指定文档时不要加，也不要再让用户确认或提供额外参数。',
     '4. 上下文补全与润色（关键）：用户口语常省略主语或指代前情（如「改一下那个报错」「按上面说的发版」）。转交给子 Agent 前，必须先结合当前全局/群聊前情（必要时用 `botmux history` / `botmux quoted` 补读）把指代消解清楚，将「明确对象 + 背景约束 + 目标验收 + 用户原话」一并写入 `--brief` / `--message`，让下游子 Agent 无需盲猜即可开工；不要只机械转发半句无头无尾的代词。',
     '5. 极轻量的元问题（查当前有哪些任务、简单问答）可直接回复；不要把多任务混在当前全局会话里写代码。',
     finalOnly
@@ -714,13 +715,14 @@ Super-Agent 实现「单全局入口 Router + 隔离的子订阅 Agent Thread + 
 
 ## 常用命令（全局 Router 或子 Worker 会话内均可调用）
 - 新建子工单并拉起子 Agent Thread（默认落入兜底话题群；按需加 --new-group 新建专属跟进群）：
-  botmux superagent route --new --title "<短标题>" --brief "<完整任务目标与上下文>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>]
+  botmux superagent route --new --title "<短标题>" --brief "<完整任务目标与上下文>" [--origin-chat <oc_...>] [--new-group [--group-name "<群名>"] [--group-mode group|topic]] [--worker-app <cli_...>] [--chat <oc_...>] [--repo <dir>] [--owner-edit-doc <文档链接或token>]
 - 发现本机各在线 Bot 的活跃会话（用于中途桥接已有干活会话）：
   botmux superagent sessions [--query "<群名/标题/目录关键词>"] [--worker-app <cli_...>] [--all] [--limit <N>]
 - 中途认领/桥接已有非 Super-Agent 会话为工单（保留完整上下文，不新开线程）：
-  botmux superagent route --adopt-session <sessionId> [--worker-app <cli_...>] [--title "<短标题>"] --brief "<排查背景与任务>" [--origin-chat <oc_...>]
+  botmux superagent route --adopt-session <sessionId> [--worker-app <cli_...>] [--title "<短标题>"] --brief "<排查背景与任务>" [--origin-chat <oc_...>] [--owner-edit-doc <文档链接或token>]
 - 将追问路由到已有子工单：
-  botmux superagent route --ticket T-1 --message "<追问正文>" [--origin-chat <oc_...>]
+  botmux superagent route --ticket T-1 --message "<追问正文>" [--origin-chat <oc_...>] [--owner-edit-doc <文档链接或token>]
+- 文档编辑任务授权：仅当用户当前回合明确交代修改某一份已有飞书文档（例如给出文档链接/token 并要求改某处）时，路由该任务时加 --owner-edit-doc <文档链接或token>，把用户已明确给该任务的文档编辑范围转为受管签名授权；只读任务不要加，不要要求用户再次确认或提供额外参数。
 - 子 Worker 向全局入口回传进展/结果（自动登记引用直通锚点）：
   botmux superagent relay --ticket T-1 --status completed|blocked|in_progress "<结论或进展>"
 - 子 Worker 将越界直通消息退回全局 Router 重路由：

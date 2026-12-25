@@ -1,5 +1,7 @@
 import { CLI_OPTIONS } from '../../setup/bot-config-editor.js';
 import type { PromptStage } from '../../skills/prompt-fragments.js';
+import { useT } from './react-hooks.js';
+import { t as defaultT } from './ui.js';
 
 export type PreviewChatMode = 'group-multi-bot' | 'group-solo' | 'dm-solo';
 export interface CustomizationScenario {
@@ -33,10 +35,14 @@ export const DEFAULT_CUSTOMIZATION_SCENARIO: CustomizationScenario = {
   promptInjection: 'default', envelopeMode: 'auto', sendKind: 'final', unifiedReply: false,
 };
 
-export function zeroInjectionPreviewNotice(stage: PromptStage, scope: 'feishu' | 'wecom'): string {
-  if (stage === 'send') return '零注入仅抑制核心会话提示；send 成功后的终端反馈仍按实际回复模式保留。';
-  if (scope === 'wecom') return '零注入仅抑制专用 core 的通用会话提示；企业微信网关的可信任务说明仍保留。';
-  return '零注入模式：核心会话框架提示词已抑制，仅保留用户原文与必要附件元数据。';
+export function zeroInjectionPreviewNotice(
+  stage: PromptStage,
+  scope: 'feishu' | 'wecom',
+  tr: typeof defaultT = defaultT,
+): string {
+  if (stage === 'send') return tr('customization.scenario.zeroNoticeSend');
+  if (scope === 'wecom') return tr('customization.scenario.zeroNoticeWecom');
+  return tr('customization.scenario.zeroNoticeDefault');
 }
 
 export interface CustomizationBotOption {
@@ -130,20 +136,20 @@ function scenarioCliLabel(id: string, label: string): string {
   return label;
 }
 
-const FEATURE_LABELS: Array<{ key: keyof Pick<CustomizationScenario,
+export const FEATURE_LABELS: Array<{ key: keyof Pick<CustomizationScenario,
   'attentionSend' | 'triggerUserAuth' | 'larkTool' | 'whiteboard' | 'chatContext' | 'attachments'
-  | 'summaryMemory' | 'workflowHint' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'personalSubstitute'>; label: string }> = [
-  { key: 'attentionSend', label: '--attention 举手' },
-  { key: 'triggerUserAuth', label: '按触发人鉴权' },
-  { key: 'larkTool', label: '托管 lark-cli 工具' },
-  { key: 'whiteboard', label: '绑定白板' },
-  { key: 'chatContext', label: '群名 / 群描述' },
-  { key: 'attachments', label: '本轮含附件' },
-  { key: 'summaryMemory', label: '/summary 记忆' },
-  { key: 'workflowHint', label: 'Workflow 提示' },
-  { key: 'noVisibleOutputHint', label: '无可见输出防重发' },
-  { key: 'crossPrincipalInterruption', label: '跨主体 XPI' },
-  { key: 'personalSubstitute', label: '个人替身触发回合（含 customPrompt）' },
+  | 'summaryMemory' | 'workflowHint' | 'noVisibleOutputHint' | 'crossPrincipalInterruption' | 'personalSubstitute'>; labelKey: string }> = [
+  { key: 'attentionSend', labelKey: 'customization.scenario.feature.attentionSend' },
+  { key: 'triggerUserAuth', labelKey: 'customization.scenario.feature.triggerUserAuth' },
+  { key: 'larkTool', labelKey: 'customization.scenario.feature.larkTool' },
+  { key: 'whiteboard', labelKey: 'customization.scenario.feature.whiteboard' },
+  { key: 'chatContext', labelKey: 'customization.scenario.feature.chatContext' },
+  { key: 'attachments', labelKey: 'customization.scenario.feature.attachments' },
+  { key: 'summaryMemory', labelKey: 'customization.scenario.feature.summaryMemory' },
+  { key: 'workflowHint', labelKey: 'customization.scenario.feature.workflowHint' },
+  { key: 'noVisibleOutputHint', labelKey: 'customization.scenario.feature.noVisibleOutputHint' },
+  { key: 'crossPrincipalInterruption', labelKey: 'customization.scenario.feature.crossPrincipalInterruption' },
+  { key: 'personalSubstitute', labelKey: 'customization.scenario.feature.personalSubstitute' },
 ];
 
 export function CustomizationScenarioSelector(props: {
@@ -158,6 +164,7 @@ export function CustomizationScenarioSelector(props: {
   loading?: boolean;
 }) {
   const { value } = props;
+  const tr = useT();
   const update = <K extends keyof CustomizationScenario>(key: K, next: CustomizationScenario[K]) => props.onChange({
     ...value,
     [key]: next,
@@ -166,68 +173,68 @@ export function CustomizationScenarioSelector(props: {
   const optionalCount = FEATURE_LABELS.filter(feature => value[feature.key]).length + (value.envelopeMode === 'inline' ? 1 : 0);
   return (
     <div className="cz-scenario" data-testid="customization-scenario">
-      <div className="cz-scenario-title"><b>按 Bot / 运行场景预览</b><span>选择某个本机 Bot，或组合 CLI 与聊天场景，仅用于筛选当前会注入的提示词并实时预览最终效果（不改动任何 Bot 配置）。</span></div>
+      <div className="cz-scenario-title"><b>{tr('customization.scenario.title')}</b><span>{tr('customization.scenario.subtitle')}</span></div>
       {props.scope === 'feishu' ? <div className="cz-bot-primary">
-        <div><b>按本机 Bot 查看</b><span>自动代入它的真实 CLI、回复模式、鉴权等配置</span></div>
-        <select aria-label="按本机 Bot 查看" value={props.selectedBot} onChange={e => {
+        <div><b>{tr('customization.scenario.botPrimaryTitle')}</b><span>{tr('customization.scenario.botPrimaryDesc')}</span></div>
+        <select aria-label={tr('customization.scenario.botPrimaryTitle')} value={props.selectedBot} onChange={e => {
           const bot = props.bots.find(item => item.larkAppId === e.target.value);
           if (bot) props.onBot(bot);
         }}>
-          <option value="">选择本机 Bot…</option>
+          <option value="">{tr('customization.scenario.botSelectPlaceholder')}</option>
           {props.bots.map(bot => <option key={bot.larkAppId} value={bot.larkAppId}>{bot.displayName || bot.botName || bot.larkAppId} · {bot.cliId ?? 'unknown'}</option>)}
         </select>
       </div> : null}
       <div className="cz-scenario-grid">
-        <label>目标 CLI
-          <select aria-label="目标 CLI" value={value.cliId} onChange={e => update('cliId', e.target.value)}>
+        <label>{tr('customization.scenario.targetCli')}
+          <select aria-label={tr('customization.scenario.targetCli')} value={value.cliId} onChange={e => update('cliId', e.target.value)}>
             {!CLI_OPTIONS.some(option => option.id === value.cliId) ? <option value={value.cliId}>{value.cliId}</option> : null}
             {CLI_OPTIONS.map(option => <option key={option.id} value={option.id}>{scenarioCliLabel(option.id, option.label)} · {option.id}</option>)}
           </select>
         </label>
-        <label>回复模式
-          <select aria-label="回复模式" value={value.replyDelivery} onChange={e => update('replyDelivery', e.target.value as 'send' | 'transcript')}>
-            <option value="send">标准 botmux send</option><option value="transcript">自动转发最终回复</option>
+        <label>{tr('customization.scenario.replyDelivery')}
+          <select aria-label={tr('customization.scenario.replyDelivery')} value={value.replyDelivery} onChange={e => update('replyDelivery', e.target.value as 'send' | 'transcript')}>
+            <option value="send">{tr('customization.scenario.replyDeliverySend')}</option><option value="transcript">{tr('customization.scenario.replyDeliveryTranscript')}</option>
           </select>
         </label>
-        <label>聊天场景
-          <select aria-label="聊天场景" value={value.chatMode} onChange={e => update('chatMode', e.target.value as PreviewChatMode)}>
-            <option value="group-multi-bot">群聊 · 多 Bot</option><option value="group-solo">群聊 · 单 Bot</option><option value="dm-solo">私聊</option>
+        <label>{tr('customization.scenario.chatMode')}
+          <select aria-label={tr('customization.scenario.chatMode')} value={value.chatMode} onChange={e => update('chatMode', e.target.value as PreviewChatMode)}>
+            <option value="group-multi-bot">{tr('customization.scenario.chatModeGroupMulti')}</option><option value="group-solo">{tr('customization.scenario.chatModeGroupSolo')}</option><option value="dm-solo">{tr('customization.scenario.chatModeDm')}</option>
           </select>
         </label>
       </div>
       <details className="cz-feature-details">
-        <summary>更多场景条件（可选）{optionalCount ? ` · 已选 ${optionalCount}` : ''}</summary>
+        <summary>{tr('customization.scenario.moreConditions')}{optionalCount ? tr('customization.scenario.moreConditionsSelected', { count: optionalCount }) : ''}</summary>
         <div className="cz-feature-grid">
           {FEATURE_LABELS.filter(feature => props.scope === 'feishu' || feature.key !== 'personalSubstitute').map(feature => <label key={feature.key} className="cz-feature-check">
             <input type="checkbox" checked={value[feature.key]} onChange={e => update(feature.key, e.target.checked)} />
-            <span>{feature.label}</span>
+            <span>{tr(feature.labelKey)}</span>
           </label>)}
           <label className="cz-feature-check">
             <input type="checkbox" checked={value.envelopeMode === 'inline'} onChange={e => update('envelopeMode', e.target.checked ? 'inline' : 'auto')} />
-            <span>模拟 Hook 降级为 PTY 内联</span>
+            <span>{tr('customization.scenario.simulateInline')}</span>
           </label>
         </div>
         <div className="cz-feature-selects">
-          <label>Prompt 注入
+          <label>{tr('customization.scenario.promptInjection')}
             <select value={value.promptInjection} onChange={e => update('promptInjection', e.target.value as 'default' | 'none')}>
-              <option value="default">默认注入</option><option value="none">零注入（抑制核心会话提示）</option>
+              <option value="default">{tr('customization.scenario.promptInjectionDefault')}</option><option value="none">{tr('customization.scenario.promptInjectionNone')}</option>
             </select>
           </label>
           {props.stage === 'send' ? <>
-            <label>send 类型
+            <label>{tr('customization.scenario.sendKind')}
               <select value={value.sendKind} onChange={e => update('sendKind', e.target.value as CustomizationScenario['sendKind'])}>
-                <option value="final">final 最终答复</option><option value="progress">progress 进度</option><option value="auxiliary">auxiliary 补充</option>
+                <option value="final">{tr('customization.scenario.sendKindFinal')}</option><option value="progress">{tr('customization.scenario.sendKindProgress')}</option><option value="auxiliary">{tr('customization.scenario.sendKindAuxiliary')}</option>
               </select>
             </label>
-            <label className="cz-feature-check"><input type="checkbox" checked={value.unifiedReply} onChange={e => update('unifiedReply', e.target.checked)} />统一回复卡片</label>
+            <label className="cz-feature-check"><input type="checkbox" checked={value.unifiedReply} onChange={e => update('unifiedReply', e.target.checked)} />{tr('customization.scenario.unifiedReply')}</label>
           </> : null}
         </div>
       </details>
-      <div className="cz-path-summary"><b>真实注入路径</b><span>{props.pathSummary ?? '正在按生产拼装器计算…'}</span>{props.loading ? <i>更新中…</i> : null}</div>
-      {value.promptInjection === 'none' ? <div className="cz-zero-banner">{zeroInjectionPreviewNotice(props.stage, props.scope)}</div> : null}
+      <div className="cz-path-summary"><b>{tr('customization.scenario.pathLabel')}</b><span>{props.pathSummary ?? tr('customization.scenario.pathComputing')}</span>{props.loading ? <i>{tr('customization.preview.updating')}</i> : null}</div>
+      {value.promptInjection === 'none' ? <div className="cz-zero-banner">{zeroInjectionPreviewNotice(props.stage, props.scope, tr)}</div> : null}
       <div className="cz-scenario-note">{value.envelopeMode === 'inline'
-        ? '正在模拟 Hook 不可用时的 PTY 内联降级；取消勾选即恢复按 CLI 能力自动展示。'
-        : 'Hook / PTY 内联按 CLI 能力自动展示；真实会话仍按 Hook 安装、后端与沙盒条件安全降级。'}</div>
+        ? tr('customization.scenario.noteInline')
+        : tr('customization.scenario.noteAuto')}</div>
     </div>
   );
 }

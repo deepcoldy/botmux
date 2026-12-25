@@ -72,7 +72,8 @@ function isNonCardRefusalErrorType(error: unknown): boolean {
   if (isLarkContentAuditError(error)) return true;
   if (error && typeof error === 'object') {
     const name = (error as { name?: unknown }).name;
-    if (name === 'MessageWithdrawnError' || name === 'ReplyCardWithdrawnError' || name === 'TopicSendError') {
+    if (name === 'MessageWithdrawnError' || name === 'MessageUpdateExpiredError'
+      || name === 'ReplyCardWithdrawnError' || name === 'TopicSendError') {
       return true;
     }
   }
@@ -153,8 +154,9 @@ function isDefinitePreCommitThrottle(error: unknown): boolean {
  * fallback UUID and risk duplicating an already-committed card.
  *
  * Definite pre-commit rejections (`429` / `230020` / `99991400` / circuit open
- * with no prior uncertain attempts, deterministic `230099` / `230025`,
- * content-audit, local-address policy, withdrawn/topic guards) return `false`.
+ * with no prior uncertain attempts, deterministic `230099` / `230025`, the
+ * expired-edit-window `230031`, content-audit, local-address policy,
+ * withdrawn/topic guards) return `false`.
  */
 export function cardAttemptFailureMayHaveCommitted(error: unknown): boolean {
   if (hasPriorUncertainCardAttempt(error)) return true;

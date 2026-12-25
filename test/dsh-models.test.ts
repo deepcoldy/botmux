@@ -39,6 +39,40 @@ cat "$DSH_HOME/$2.yml"
   }
 });
 
+it('keeps the live model catalog when reasoningEffort is dynamic or non-literal', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'dsh-models-effort-'));
+  try {
+    const bin = join(root, 'dsh');
+    writeFileSync(bin, `#!/bin/sh
+[ "$1" = --profile ] && [ "$3" = --dump-config ] || exit 1
+cat "$DSH_HOME/$2.yml"
+`, { mode: 0o755 });
+    for (const effort of ['!!js process.env.EFFORT', '42', 'true']) {
+      writeFileSync(join(root, 'sdk.yml'), [
+        '- id: agent-default-model',
+        '  config:',
+        '    provider: local',
+        '    model: m1',
+        `    reasoningEffort: ${effort}`,
+        '- id: llm-pi-ai',
+        '  config:',
+        '    providers:',
+        '      local:',
+        '        models:',
+        '          - id: custom-model',
+        '',
+      ].join('\n'));
+      const models = await createDshAdapter(bin).detectModels!({
+        env: { ...process.env, DSH_HOME: root, HOME: root },
+        dshProfile: 'sdk',
+      });
+      expect(models).toEqual(['custom-model']);
+    }
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
 it('resolves a bare dsh name through the same rc-shell entry as launch', async () => {
   const root = mkdtempSync(join(tmpdir(), 'dsh-rc-'));
   const savedShell = process.env.SHELL;

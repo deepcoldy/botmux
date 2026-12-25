@@ -5,7 +5,8 @@ import { fileURLToPath } from 'node:url';
 import { describe, expect, it, vi } from 'vitest';
 import { createCliCaptureRunner } from './helpers/cli-capture-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
-import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { replyCardFinalTextHash, TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { TURN_SEND_LEDGER_COMPLETED_RETENTION_MS, TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { OncallGroupStore } from '../src/services/oncall-group-store.js';
 import { attachOncallGroupButton } from '../src/im/lark/oncall-group.js';
@@ -26,6 +27,17 @@ const fixture = fileURLToPath(new URL('./fixtures/send-reply-card-capture.ts', i
 const runCaptureCli = createCliCaptureRunner({ fixturePath: fixture });
 const key = { larkAppId: 'cli_test', sessionId: 'sid_reply', turnId: 'om_turn' };
 const presentation = { showProcess: true, showToolResults: true, canStop: true };
+
+async function pruneCompletedFinalForTest(dataDir: string, key: { larkAppId: string; sessionId: string; turnId: string }): Promise<void> {
+  const ledger = new TurnSendLedger(dataDir);
+  try {
+    const path = ledger.recordPath(key);
+    const record = JSON.parse(readFileSync(path, 'utf8'));
+    record.final.deliveredAtMs = Date.now() - TURN_SEND_LEDGER_COMPLETED_RETENTION_MS - 1;
+    writeFileSync(path, JSON.stringify(record));
+    expect(await ledger.pruneCompleted(Date.now())).toMatchObject({ removed: 1 });
+  } finally { ledger.close(); }
+}
 
 describe('real CLI send into a running reply card', () => {
   it.each([true, false])('returns one remote progress and final receipt with cotEnabled=%s', async cotEnabled => {
@@ -556,6 +568,386 @@ describe('real CLI send into a running reply card', () => {
       expect(voiceValues[0].source_turn_id).toBe(stamp);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 60_000);
+
+  it.each([
+    { after: 0, shown: true, apart: true },
+    { after: undefined, shown: true, apart: false },
+    // Asked 10 minutes ago.
+    { after: 300_000, shown: true, apart: true },
+    { after: 3_600_000, shown: true, apart: false },
+    // Nothing on screen yet: the answer card itself is the new message.
+    { after: 0, shown: false, apart: false },
+    // Too big for one card: the attachment route of the card itself.
+    { after: 0, shown: true, apart: false, answer: '长'.repeat(20_000) },
+  ])('sends the final apart only when the question has waited long enough and a card is already on screen ($after/$shown)', async ({ after, shown, apart, answer = 'The answer' }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-apart-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: after,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      if (shown) await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      const recordPath = join(store.directory, `${store.id(key)}.json`);
+      writeFileSync(recordPath, JSON.stringify({ ...store.read(key), createdAtMs: Date.now() - 600_000 }));
+      const send = (kind: string, text: string) => runCaptureCli(['send', '--no-mention', '--response-kind', kind, text], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 60_000,
+      });
+      if (shown) {
+        // Progress keeps updating the card either way.
+        const progress = await send('progress', 'Still working');
+        expect(progress.status, String(progress.stderr)).toBe(0);
+        expect(store.read(key)!.lastCard).toContain('Still working');
+      }
+      const result = await send('final', answer);
+      expect(result.status, String(result.stderr)).toBe(0);
+      const sent = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+      const attached = answer !== 'The answer';
+      expect(sent).toHaveLength(attached ? 2 : 1);
+      if (attached) expect(sent[0]).toContain('"msg_type":"file"');
+      expect(sent.at(-1)!.includes('"method":"PATCH"')).toBe(shown && !apart);
+      const record = store.read(key)!;
+      if (apart) {
+        expect(sent[0]).toContain('The answer');
+        expect(record).toMatchObject({ messageId: 'om_shown', externalFinal: true, answerApart: true });
+        expect(record.finalCard).toBeUndefined();
+        expect(record.lastCard).not.toContain('The answer');
+      } else {
+        expect(record).toMatchObject({ finalDelivered: true, finalText: answer });
+        expect(record.externalFinal).toBeUndefined();
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 150_000);
+
+  it.each([
+    { after: 3_600_000, refused: 230031 },
+    { after: 3_600_000, refused: 230099 },
+    // Too big for a card: only its attachment goes out.
+    { after: 3_600_000, refused: 230031, answer: '长'.repeat(20_000) },
+    { after: 3_600_000, refused: 230099, answer: '长'.repeat(20_000) },
+    // Not a verdict on this card: the send still fails, and may be retried.
+    { after: 3_600_000, refused: 230002 },
+    { after: undefined, refused: 230031 },
+  ])('sends the final apart when Feishu refuses its card update for good ($after/$refused)', async ({ after, refused, answer }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-refused-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: after,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      if (!answer) {
+        // An attachment left by an earlier, different answer of this turn is not this one.
+        writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify({
+          ...store.read(key), finalText: 'an earlier, longer answer', overflowMessageId: 'om_earlier_file' }));
+      }
+      const send = (text = 'The answer') => runCaptureCli(['send', '--no-mention', '--response-kind', 'final', text], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_TEST_REFUSE_PATCH_CODE: String(refused), BOTMUX_TEST_DISTINCT_MESSAGE_IDS: '1', BOTMUX_TEST_CARD_SIZE_LIMIT: '1' },
+        timeout: 60_000,
+      });
+      const messages = (result: Awaited<ReturnType<typeof send>>) => String(result.stdout).split('\n')
+        .filter(line => line.startsWith('CAPTURE_REPLY=')).map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)))
+        .map(({ method, body }) => body.msg_type ? `${method} ${body.msg_type}` : method);
+      const result = await send(answer);
+      if (after === undefined || refused === 230002) {
+        expect(result.status).toBe(1);
+        expect(messages(result)).toEqual(['PATCH']);
+        return;
+      }
+      expect(result.status, String(result.stderr)).toBe(0);
+      expect(messages(result)).toEqual(answer ? ['POST file', 'PATCH'] : ['PATCH', 'POST interactive']);
+      if (answer) expect(String(result.stdout)).toContain('"messageId":"om_sent_1"');
+      const record = store.read(key)!;
+      expect(record.overflowMessageId).toBeUndefined();
+      expect(record).toMatchObject({ messageId: 'om_shown', externalFinal: true });
+      expect(record.finalCard).toBeUndefined();
+      // The same send again reuses the message that went out.
+      const again = await send(answer);
+      expect(again.status, String(again.stderr)).toBe(0);
+      expect(messages(again)).toEqual([]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 200_000);
+
+  it('does not post a second answer when the daemon already sent the final apart and recorded its message id', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-daemon-apart-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code',
+        replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      // The daemon's apart delivery closed the receipt and persisted the answer id.
+      await store.noteExternalFinal(key, 'oc_test', true, 'om_daemon_answer', 'The answer');
+
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'The answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+        timeout: 60_000,
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      const httpCalls = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+      expect(httpCalls).toEqual([]);
+      expect(`${result.stdout}\n${result.stderr}`).toContain('om_daemon_answer');
+      expect(store.read(key)?.externalFinalMessageId).toBe('om_daemon_answer');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 120_000);
+
+  it('rejects a late final with different text, no legacy proof, an extra attachment, or changed mention', async () => {
+    const requester = `ou_${'d'.repeat(32)}`;
+    for (const { daemonText, attemptedText, withAttachment, changedMention } of [
+      { daemonText: 'The answer', attemptedText: 'A different late answer', withAttachment: false, changedMention: false },
+      { daemonText: undefined, attemptedText: 'The answer', withAttachment: false, changedMention: false },
+      { daemonText: 'The answer', attemptedText: 'The answer', withAttachment: true, changedMention: false },
+      { daemonText: 'The answer', attemptedText: 'The answer', withAttachment: false, changedMention: true },
+    ]) {
+      const root = mkdtempSync(join(tmpdir(), 'botmux-final-apart-proof-'));
+      const dataDir = join(root, 'data');
+      try {
+        mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+        writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+        writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+          larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code',
+          replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0,
+        }]));
+        seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+          ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+          scope: 'thread', chatType: 'group', workingDir: root,
+          quoteTargetSenderOpenId: requester, quoteTargetSenderIsBot: false,
+          turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
+            sourceMessageId: key.turnId, replyTargetSenderOpenId: requester, replyTargetSenderIsBot: false } },
+        } });
+        const store = new TurnReplyCardStore(dataDir);
+        await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+        await store.update(key, { kind: 'start' }, {
+          beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+          render: record => buildTurnReplyCard(record, presentation),
+        });
+        await store.noteExternalFinal(key, 'oc_test', true, 'om_daemon_answer', daemonText);
+        const attachmentArgs = withAttachment ? ['--files', join(root, 'extra.md')] : [];
+        if (withAttachment) writeFileSync(join(root, 'extra.md'), 'additional attachment');
+        const result = await runCaptureCli(['send', ...(changedMention ? ['--mention', requester] : ['--no-mention']), '--response-kind', 'final', ...attachmentArgs, attemptedText], {
+          cwd: fileURLToPath(new URL('..', import.meta.url)),
+          env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+            BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId },
+          timeout: 60_000,
+        });
+        expect(result.status, String(result.stderr)).not.toBe(0);
+        expect(String(result.stdout)).not.toContain('CAPTURE_REPLY=');
+        expect(String(result.stderr)).toContain('--response-kind auxiliary');
+        expect(store.read(key)?.externalFinalMessageId).toBe('om_daemon_answer');
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    }
+  }, 120_000);
+
+  it('keeps an uncertain final on the original card when a retry says it is expired', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-final-uncertain-expired-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code',
+        replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 3_600_000,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'The answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_LARK_GATE_RETRY_BASE_MS: '1', BOTMUX_LARK_QPS: '100000',
+          BOTMUX_TEST_DROP_FIRST_PATCH: '1', BOTMUX_TEST_REFUSE_PATCH_CODE: '230031' },
+        timeout: 60_000,
+      });
+      expect(result.status, String(result.stderr)).not.toBe(0);
+      const calls = String(result.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+      expect(calls).toHaveLength(2);
+      expect(calls.every(line => line.includes('"method":"PATCH"') && line.includes('The answer'))).toBe(true);
+      expect(store.read(key)).toMatchObject({
+        finalText: 'The answer', finalSource: 'explicit',
+        pendingPatch: { final: true }, publishPending: true,
+      });
+      expect(store.read(key)?.externalFinal).toBeUndefined();
+      expect(store.read(key)?.answerApart).toBeUndefined();
+
+      // A new process no longer has the first error's in-memory marker. The
+      // persisted final PATCH must still prevent a clean 230031 from duplicating it.
+      const retry = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'The answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_LARK_GATE_RETRY_BASE_MS: '1', BOTMUX_LARK_QPS: '100000', BOTMUX_TEST_REFUSE_PATCH_CODE: '230031' },
+        timeout: 60_000,
+      });
+      expect(retry.status, String(retry.stderr)).not.toBe(0);
+      const retryCalls = String(retry.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='));
+      expect(retryCalls).toHaveLength(1);
+      expect(retryCalls[0]).toContain('"method":"PATCH"');
+      expect(store.read(key)).toMatchObject({ finalText: 'The answer', pendingPatch: { final: true } });
+      expect(store.read(key)?.answerApart).toBeUndefined();
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 120_000);
+
+  it('keeps a CLI-apart final fenced after the completed ledger is pruned', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-cli-apart-retention-'));
+    const dataDir = join(root, 'data');
+    const requester = `ou_${'m'.repeat(32)}`;
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code',
+        replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+        quoteTargetSenderOpenId: requester, quoteTargetSenderIsBot: false,
+        turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
+          sourceMessageId: key.turnId, replyTargetSenderOpenId: requester, replyTargetSenderIsBot: false } },
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      const run = (text: string, extra: string[] = [], addressing = ['--mention', requester]) => runCaptureCli([
+        'send', ...addressing, '--response-kind', 'final', ...extra, text,
+      ], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_TEST_DISTINCT_MESSAGE_IDS: '1' },
+        timeout: 60_000,
+      });
+      const first = await run('The answer');
+      expect(first.status, String(first.stderr)).toBe(0);
+      expect(String(first.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))).toHaveLength(1);
+      const receipt = store.read(key)!;
+      expect(receipt).toMatchObject({
+        externalFinal: true, answerApart: true,
+        externalFinalTextHash: replyCardFinalTextHash('The answer'),
+      });
+      expect(receipt.externalFinalMessageId).toBeTruthy();
+      expect(receipt.externalFinalSentAtMs).toBeTruthy();
+      expect(receipt.externalFinalRequestHash).toMatch(/^[a-f0-9]{64}$/);
+
+      await pruneCompletedFinalForTest(dataDir, key);
+      const replay = await run('The answer');
+      expect(replay.status, String(replay.stderr)).toBe(0);
+      expect(String(replay.stdout)).not.toContain('CAPTURE_REPLY=');
+      expect(new TurnSendLedger(dataDir).read(key)?.final?.messageId).toBe(receipt.externalFinalMessageId);
+
+      const different = await run('A different late answer');
+      expect(different.status, String(different.stderr)).not.toBe(0);
+      expect(String(different.stdout)).not.toContain('CAPTURE_REPLY=');
+      const withoutMention = await run('The answer', [], ['--no-mention']);
+      expect(withoutMention.status, String(withoutMention.stderr)).not.toBe(0);
+      expect(String(withoutMention.stdout)).not.toContain('CAPTURE_REPLY=');
+      const attachment = join(root, 'extra.md');
+      writeFileSync(attachment, 'additional attachment');
+      const withAttachment = await run('The answer', ['--files', attachment]);
+      expect(withAttachment.status, String(withAttachment.stderr)).not.toBe(0);
+      expect(String(withAttachment.stdout)).not.toContain('CAPTURE_REPLY=');
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 120_000);
+
+  it('restores a pruned apart ledger and completes queued-turn handoff on repeated replay', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-apart-replay-transition-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      const markerPath = join(dataDir, '.botmux-cli-pids', String(process.pid));
+      writeFileSync(markerPath, JSON.stringify({ ...key, queuedTurns: [{ turnId: 'om_turn_2' }] }));
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+        larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'claude-code',
+        replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0,
+      }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'claude-code', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const store = new TurnReplyCardStore(dataDir);
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_test', rootId: 'om_root' });
+      await store.update(key, { kind: 'start' }, {
+        beforeEffect: () => {}, isWithdrawn: () => false, send: async () => 'om_shown', patch: async () => {},
+        render: record => buildTurnReplyCard(record, presentation),
+      });
+      await store.noteExternalFinal(key, 'oc_test', true, 'om_daemon_answer', 'The answer');
+      const receiptPath = join(store.directory, `${store.id(key)}.json`);
+      writeFileSync(receiptPath, JSON.stringify({ ...store.read(key),
+        externalFinalSentAtMs: Date.now() - TURN_SEND_LEDGER_COMPLETED_RETENTION_MS - 1 }));
+      const ledger = new TurnSendLedger(dataDir);
+      await ledger.execute(key, 'final', 'daemon native output identity', async () => 'om_daemon_answer');
+      await pruneCompletedFinalForTest(dataDir, key);
+
+      const retry = () => runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'The answer'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_TEST_PRUNE_AFTER_RESTORE: '1' },
+        timeout: 60_000,
+      });
+      for (let attempt = 0; attempt < 2; attempt++) {
+        const result = await retry();
+        expect(result.status, String(result.stderr)).toBe(0);
+        expect(String(result.stdout)).not.toContain('CAPTURE_REPLY=');
+        expect(JSON.parse(readFileSync(markerPath, 'utf8')).turnId).toBe('om_turn_2');
+        const restored = new TurnSendLedger(dataDir).read(key)?.final;
+        expect(restored?.messageId).toBe('om_daemon_answer');
+        expect(restored?.restoredAtMs).toBeGreaterThan(restored?.sentAtMs ?? 0);
+      }
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 120_000);
 
   it('sends a Claude answer card with only the steps of its own turn', async () => {
     const root = mkdtempSync(join(tmpdir(), 'claude-send-progress-'));
