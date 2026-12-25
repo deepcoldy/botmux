@@ -2,7 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { once } from 'node:events';
-import { afterAll, describe, expect, it } from 'vitest';
+import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   killPrivateTmuxServer,
   killPrivateTmuxServerSettled,
@@ -474,6 +474,39 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
 
     expect(result.tmuxFailed).toEqual([{ pid: 0, identity: 'inspection_unknown', socket }]);
     expect(scanCount).toBeGreaterThan(2);
+  });
+
+  it('surfaces structured scan errors once in the result and stderr', () => {
+    const dir = root('/tmp/bmx-reaper-scan-errors-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), completedIntent(socket, 999999));
+    const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+    try {
+      const result = reapRegisteredTestProcesses(dir, {
+        tmux: realTmux!,
+        reconcileDeadlineMs: 50,
+        discoverTmuxServers: () => ({
+          ok: false,
+          refs: [],
+          scanComplete: false,
+          holderSockets: new Set<string>(),
+          unknownHolderSockets: new Set<string>(),
+          scanErrors: [{
+            op: 'readProcFd', code: 'EACCES', message: 'permission denied', pid: 12345,
+          }],
+        }),
+      });
+      expect(result.scanErrors).toEqual([
+        expect.objectContaining({ op: 'readProcFd', code: 'EACCES', pid: 12345 }),
+      ]);
+      const writes = stderr.mock.calls.map(call => String(call[0])).join('\n');
+      expect(writes).toContain('readProcFd');
+      expect(writes).toContain('EACCES');
+      // Deduplicated across the repeated settle sweeps.
+      expect(stderr.mock.calls.filter(call => String(call[0]).includes('readProcFd'))).toHaveLength(1);
+    } finally {
+      stderr.mockRestore();
+    }
   });
 
   it("keeps a failure when a late server follows an unterminated intent's snapshot", () => {

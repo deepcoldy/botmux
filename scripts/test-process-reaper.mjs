@@ -272,7 +272,15 @@ function discoverLsofTmuxServers(sockets) {
     encoding: 'utf8', timeout: 3_000,
   });
   if (result.error || result.status !== 0) {
-    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+    return {
+      ok: false, refs: [], scanComplete: false,
+      holderSockets: new Set(), unknownHolderSockets: new Set(),
+      scanErrors: [{
+        op: 'lsof',
+        code: result.error?.code ?? (result.status === 0 ? 'UNKNOWN' : `exit:${result.status}`),
+        message: result.error?.message ?? `lsof exited ${result.status}`,
+      }],
+    };
   }
   return inspectLsofTmuxServers(String(result.stdout ?? ''), sockets);
 }
@@ -288,9 +296,24 @@ function discoverTmuxServers(sockets) {
     return { ok: true, refs: [], scanComplete: true, holderSockets: new Set(), unknownHolderSockets: new Set() };
   }
   if (process.platform !== 'linux') return discoverLsofTmuxServers(sockets);
+  /** Structured evidence for why a scan was incomplete, so CI logs can tell
+   * EACCES/EMFILE/EAGAIN/non-dumpable apart instead of only "scan failed". */
+  const scanErrors = [];
+  const scanError = (op, error, extra = {}) => {
+    scanErrors.push({
+      op,
+      code: error?.code ?? 'UNKNOWN',
+      message: error?.message ?? String(error),
+      ...extra,
+    });
+  };
+  const incompleteScan = (op, error, extra = {}) => {
+    scanError(op, error, extra);
+    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set(), scanErrors };
+  };
   let table;
-  try { table = readFileSync('/proc/net/unix', 'utf8'); } catch {
-    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  try { table = readFileSync('/proc/net/unix', 'utf8'); } catch (error) {
+    return incompleteScan('readProcNetUnix', error);
   }
   const inodeToSocket = new Map();
   for (const line of table.split('\n')) {
@@ -310,8 +333,8 @@ function discoverTmuxServers(sockets) {
   // sockets in this scan because a holder could have been missed.
   let scanComplete = true;
   let entries = [];
-  try { entries = readdirSync('/proc'); } catch {
-    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  try { entries = readdirSync('/proc'); } catch (error) {
+    return incompleteScan('readProc', error);
   }
   const reaperUid = typeof process.geteuid === 'function' ? process.geteuid() : null;
   for (const entry of entries) {
@@ -324,6 +347,7 @@ function discoverTmuxServers(sockets) {
         if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
           ok = false;
           scanComplete = false;
+          scanError('statProcUid', error, { pid: Number(entry) });
         }
         continue;
       }
@@ -338,6 +362,7 @@ function discoverTmuxServers(sockets) {
       if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
         ok = false;
         scanComplete = false;
+        scanError('readComm', error, { pid });
       }
       continue;
     }
@@ -347,6 +372,7 @@ function discoverTmuxServers(sockets) {
       if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
         ok = false;
         scanComplete = false;
+        scanError('readProcFd', error, { pid });
       }
       continue;
     }
@@ -356,6 +382,7 @@ function discoverTmuxServers(sockets) {
         if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
           ok = false;
           scanComplete = false;
+          scanError('readlinkProcFd', error, { pid, fd });
         }
         continue;
       }
@@ -371,7 +398,7 @@ function discoverTmuxServers(sockets) {
       refs.set(`${pid}\t${socket}`, { pid, identity, socket });
     }
   }
-  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets };
+  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors };
 }
 
 function reapingCandidates(registered, intents, discover = discoverTmuxServers) {
@@ -413,6 +440,7 @@ function reapingCandidates(registered, intents, discover = discoverTmuxServers) 
     unresolved,
     holderSockets: discovered.holderSockets,
     noHolderSockets,
+    scanErrors: discovered.scanErrors ?? [],
   };
 }
 
@@ -689,6 +717,8 @@ export function reapRegisteredTestProcesses(root, options = {}) {
   // sweep on an unrelated socket and the root is reported clean while a live
   // pending client can still bind late.
   const startupFailures = new Map();
+  const scanErrorKeys = new Set();
+  const scanErrors = [];
   const sweep = () => {
     // Refresh both logs and the process snapshot together. In particular, done
     // is ordered after real client exit: if a late bind races the log refresh,
@@ -698,6 +728,17 @@ export function reapRegisteredTestProcesses(root, options = {}) {
     candidates = reapingCandidates(registered, intents, options.discoverTmuxServers);
     for (const ref of candidates.discoveredRefs) settled.add(ref.socket);
     tmuxFailed = [...candidates.unresolved, ...candidates.refs.filter(ref => !reapServer(ref))];
+    // Surface the concrete errno/op once per signature so CI logs can diagnose
+    // why a scan was incomplete instead of only seeing inspection_unknown.
+    for (const error of candidates.scanErrors ?? []) {
+      const key = `${error.op}:${error.code}:${error.pid ?? ''}:${error.socket ?? ''}:${error.fd ?? ''}`;
+      if (scanErrorKeys.has(key)) continue;
+      scanErrorKeys.add(key);
+      scanErrors.push(error);
+      try {
+        process.stderr.write(`[test-process-reaper] incomplete scan ${JSON.stringify(error)}\n`);
+      } catch { /* stderr closed; the returned array still carries the evidence */ }
+    }
   };
   const recordStartupFailures = (sockets) => {
     const rows = sockets.map(socket => ({ pid: 0, identity: 'startup_unsettled', socket }));
@@ -804,5 +845,5 @@ export function reapRegisteredTestProcesses(root, options = {}) {
       if (!failedSockets.has(socket)) tmuxFailed.push(row);
     }
   }
-  return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining };
+  return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining, scanErrors };
 }

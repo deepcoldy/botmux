@@ -14,6 +14,16 @@ export interface TmuxServerDiscovery {
   scanComplete: boolean;
   holderSockets: Set<string>;
   unknownHolderSockets: Set<string>;
+  scanErrors?: TmuxScanError[];
+}
+
+export interface TmuxScanError {
+  op: string;
+  code: string;
+  message: string;
+  pid?: number;
+  socket?: string;
+  fd?: string;
 }
 
 export interface TmuxRegistrationOptions {
@@ -28,6 +38,7 @@ export interface ReapTestProcessesResult {
   tmuxFailed: RegisteredTmuxServer[];
   sandboxPids: number[];
   sandboxFailed: number[];
+  scanErrors?: TmuxScanError[];
 }
 
 export declare function testProcessIdentity(pid: number): string | null;
