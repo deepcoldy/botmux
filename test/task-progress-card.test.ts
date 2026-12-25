@@ -1105,6 +1105,10 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       .toBe('任务总结\n⚠ 阻碍 · 测试失败\n✓ 结果 · 测试超时没再出现');
     expect(codexProgressSummary(null, ['开始。', '测试失败，但测试超时。测试没再失败。'], false))
       .toBe('任务总结\n⚠ 阻碍 · 测试超时\n✓ 结果 · 测试没再失败');
+    expect(codexProgressSummary(null, ['开始。', '测试失败，但测试超时。测试超时已解决。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试失败\n✓ 结果 · 测试超时已解决');
+    expect(codexProgressSummary(null, ['开始。', '测试失败，但测试超时。测试已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试已通过');
   });
 
   it.each([
@@ -1125,6 +1129,8 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
   it('resolves coalesced current activities independently', () => {
     expect(codexProgressSummary(null, ['开始。', '正在测试，正在部署。测试通过。'], false))
       .toBe('任务总结\n▶ 当前 · 部署\n✓ 结果 · 测试通过');
+    expect(codexProgressSummary(null, ['开始。', '正在测试。正在部署。测试通过。'], false))
+      .toBe('任务总结\n▶ 当前 · 部署\n✓ 结果 · 测试通过');
     expect(codexProgressSummary(null, ['开始。', '正在测试，正在部署。部署成功。'], false))
       .toBe('任务总结\n▶ 当前 · 测试\n✓ 结果 · 部署成功');
     expect(codexProgressSummary(null, ['开始。', '正在测试，正在部署。测试通过，部署成功。'], false))
@@ -1134,6 +1140,8 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
   it('preserves observed outcomes before an English future coordination', () => {
     expect(codexProgressSummary(null, ['started', 'Build passed and deployment will start.'], true))
       .toBe('Task summary\n✓ Results · Build passed');
+    expect(codexProgressSummary(null, ['started', 'Tests failed. Build passed and deployment will start.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed\n✓ Results · Build passed');
     expect(codexProgressSummary(null, ['started', 'Tests failed and deployment will retry.'], true))
       .toBe('Task summary\n⚠ Blocked · Tests failed');
   });
@@ -1195,10 +1203,14 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(codexProgressSummary(null, ['started',
       'Tests failed. Deployment will start and build passed.'], true))
       .toBe('Task summary\n⚠ Blocked · Tests failed\n✓ Results · build passed');
+    expect(codexProgressSummary(null, ['started', 'Deployment will start and build passed.'], true))
+      .toBe('Task summary\n✓ Results · build passed');
   });
 
   it.each([
     'We are testing the build. Build passed.',
+    "We're testing the build. Build passed.",
+    'I have been testing the build. Build passed.',
     'Testing the build. Build passed.',
   ])('extracts English activity subjects through pronouns and bare gerunds: %s', update => {
     expect(codexProgressSummary(null, ['started', update], true))
