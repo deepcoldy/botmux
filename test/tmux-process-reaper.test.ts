@@ -5,7 +5,11 @@ import { once } from 'node:events';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   absenceEligibleSockets,
+  beginRegistryClosing,
+  beginSocketClosing,
   classifyPresentInodes,
+  drainRegistryWriters,
+  drainSocketWriters,
   killPrivateTmuxServer,
   killPrivateTmuxServerSettled,
   parseLsofTmuxServers,
@@ -262,6 +266,23 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       env: { ...process.env, TMUX: undefined, TMUX_PANE: undefined },
     });
     children.add(liveClient);
+
+    // Barrier: the closing protocol rejects a writer that reaches the shim
+    // after cleanup creates the marker. Wait until this client's pending intent
+    // is recorded (before its 0.4s delayed start) so the test exercises the
+    // outstanding-client wait rather than post-closing rejection.
+    const pendingDeadline = Date.now() + 5_000;
+    let pendingReady = false;
+    while (Date.now() < pendingDeadline) {
+      try {
+        if (readFileSync(serverLog, 'utf8').includes(`pending\t${socket}\t${liveClient.pid}\t`)) {
+          pendingReady = true;
+          break;
+        }
+      } catch { /* log not written yet */ }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+    expect(pendingReady).toBe(true);
 
     const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog, TMUX: undefined, TMUX_PANE: undefined };
     const startedAt = Date.now();
@@ -608,6 +629,78 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(result.ok).toBe(false);
     expect(result.tmuxFailed.map(row => row.identity)).toContain('startup_unsettled');
     expect(calls).toBeGreaterThanOrEqual(3);
+  });
+
+  it('registry closing marker rejects later shim writers and root sweep records evidence', () => {
+    // Kimi review 6510986202: the outer root sweep must close the shared
+    // registry so a client completing after the final holder snapshot cannot
+    // start a replacement server. The next sweep surfaces closing_rejected.
+    const dir = root('/tmp/bmx-reaper-registry-closing-');
+    const socket = join(dir, 'tmux-0', 'default');
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(serverLog, '');
+    const shim = join(dir, 'tmux-shim');
+    writeFileSync(
+      shim,
+      tmuxFenceShimScript(realTmux!, [], join(dir, 'denied.log'), serverLog),
+      { mode: 0o755 },
+    );
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog, TMUX: undefined, TMUX_PANE: undefined };
+
+    const first = reapRegisteredTestProcesses(dir, { tmux: realTmux! });
+    expect(first.tmuxFailed).toEqual([]);
+
+    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'true'], {
+      encoding: 'utf8',
+      env,
+      timeout: 15_000,
+    });
+    expect(run.status, run.stderr).not.toBe(0);
+    expect(String(run.stderr)).toContain('refusing a late tmux start');
+    const query = spawnSync(realTmux!, ['-S', socket, 'display-message', '-p', '#{pid}'], {
+      encoding: 'utf8', env, timeout: 3_000,
+    });
+    expect(query.status).not.toBe(0);
+
+    const second = reapRegisteredTestProcesses(dir, { tmux: realTmux! });
+    expect(second.tmuxFailed.map(row => row.identity)).toContain('closing_rejected');
+    const drained = drainRegistryWriters(dir);
+    expect(drained.rejections.length).toBeGreaterThan(0);
+  });
+
+  it('durable per-socket closing marker survives socket-root deletion and rejects writers', () => {
+    // Targeted cleanup stores the marker in the registry root, so deleting the
+    // per-test socket root (the caller's rm) cannot reopen the writer race.
+    const registry = root('/tmp/bmx-reaper-socket-closing-reg-');
+    const socketRoot = root('/tmp/bmx-reaper-socket-closing-root-');
+    const socket = join(socketRoot, 'tmux-0', 'default');
+    const serverLog = join(registry, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(serverLog, '');
+    const shim = join(registry, 'tmux-shim');
+    writeFileSync(
+      shim,
+      tmuxFenceShimScript(realTmux!, [], join(registry, 'denied.log'), serverLog),
+      { mode: 0o755 },
+    );
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog, TMUX: undefined, TMUX_PANE: undefined };
+
+    const begun = beginSocketClosing(registry, socket);
+    expect(begun.ok).toBe(true);
+    rmSync(socketRoot, { recursive: true, force: true });
+
+    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'true'], {
+      encoding: 'utf8',
+      env,
+      timeout: 15_000,
+    });
+    expect(run.status, run.stderr).not.toBe(0);
+    const drained = drainSocketWriters(registry, socket);
+    expect(drained.ok).toBe(true);
+    expect(drained.rejections.length).toBeGreaterThan(0);
+
+    // The registry-wide marker primitive is independently usable by the sweep.
+    const registryClosing = beginRegistryClosing(registry);
+    expect(registryClosing.ok).toBe(true);
   });
 
   it('corroborates inspection_unknown in the root sweep before keeping the fence', () => {

@@ -12,7 +12,7 @@
  * been deleted; no broad process-name, tmux-socket or host-fleet scan is used.
  */
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const TMUX_SERVER_LOG_BASENAME = 'tmux-servers.tsv';
@@ -290,6 +290,141 @@ function registrySignature(root) {
     }
   }
   return parts.join('\n');
+}
+
+/**
+ * Writer/cleanup closing protocol. Two scopes share one registry-wide mkdir
+ * mutex (the fence shim serializes its marker check + pending append with it):
+ *
+ *  - registry closing marker `<root>/tmux-servers.tsv.closing` is set by the
+ *    outer root sweep (`reapRegisteredTestProcesses`) and rejects EVERY writer
+ *    sharing that registry;
+ *  - a durable per-socket marker `<root>/closing/s-<sanitized-socket>` is set
+ *    by targeted `killPrivateTmuxServerSettled` cleanup. It lives in the
+ *    registry root, NOT in the socket root, so it survives the caller's root
+ *    deletion and keeps rejecting late writers for that unique socket.
+ *
+ * Rejection evidence is appended to the matching `.closing-rejected` log and
+ * the cleanup fails closed instead of deleting the root. The shim and this
+ * module derive identical paths from the SERVER_LOG the shim was given.
+ */
+export const TMUX_CLOSING_DIRNAME = 'closing';
+export const TMUX_WRITER_LOCK_BASENAME = `${TMUX_SERVER_LOG_BASENAME}.writer-lock`;
+export const TMUX_REGISTRY_CLOSING_BASENAME = `${TMUX_SERVER_LOG_BASENAME}.closing`;
+export const TMUX_REGISTRY_REJECT_BASENAME = `${TMUX_SERVER_LOG_BASENAME}.closing-rejected`;
+const WRITER_LOCK_TIMEOUT_MS = 10_000;
+
+/**
+ * EACCES/EPERM means the registry is owned by another uid (the cross-uid
+ * read-only sweep test, or a foreign fixture). The closing protocol cannot be
+ * enforced there; the ordinary scan ownership filter already skips foreign
+ * processes, so this degrades to the legacy best-effort sweep instead of
+ * turning a permission boundary into a cleanup failure.
+ */
+function closingPermissionDenied(reason) {
+  return /(?:lock|closing)-error:(?:EACCES|EPERM)\b/.test(String(reason ?? ''));
+}
+
+function registryWriterLockPath(root) {
+  return join(root, TMUX_WRITER_LOCK_BASENAME);
+}
+function registryClosingMarkerPath(root) {
+  return join(root, TMUX_REGISTRY_CLOSING_BASENAME);
+}
+function registryRejectLogPath(root) {
+  return join(root, TMUX_REGISTRY_REJECT_BASENAME);
+}
+/** Socket paths are short (~sockaddr limit) and ASCII; sanitize to one filename. */
+function socketClosingMarkerPath(root, socket) {
+  const key = String(socket).replace(/[^A-Za-z0-9]/g, '_');
+  return join(root, TMUX_CLOSING_DIRNAME, `s-${key}`);
+}
+function socketRejectLogPath(root, socket) {
+  return `${socketClosingMarkerPath(root, socket)}.rejected`;
+}
+
+function acquireRegistryWriterLock(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
+  try { mkdirSync(root, { recursive: true, mode: 0o700 }); } catch { /* root may vanish */ }
+  const lock = registryWriterLockPath(root);
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  for (;;) {
+    try {
+      mkdirSync(lock);
+      return { ok: true, lock };
+    } catch (error) {
+      if (error?.code !== 'EEXIST') return { ok: false, reason: `lock-error:${error?.code ?? 'UNKNOWN'}`, lock };
+      if (Date.now() >= deadline) return { ok: false, reason: 'writer_lock_timeout', lock };
+      sleep(25);
+    }
+  }
+}
+
+function releaseRegistryWriterLock(lock) {
+  if (!lock) return;
+  try { rmSync(lock, { recursive: true, force: true }); } catch { /* already gone */ }
+}
+
+/** Atomically set the registry-wide closing marker while holding the mutex. */
+export function beginRegistryClosing(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
+  const acquired = acquireRegistryWriterLock(root, timeoutMs);
+  if (!acquired.ok) return acquired;
+  try {
+    mkdirSync(registryClosingMarkerPath(root));
+  } catch (error) {
+    releaseRegistryWriterLock(acquired.lock);
+    if (error?.code !== 'EEXIST') return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}`, lock: acquired.lock };
+  }
+  releaseRegistryWriterLock(acquired.lock);
+  return { ok: true, lock: acquired.lock };
+}
+
+/** Atomically set a durable per-socket closing marker while holding the mutex. */
+export function beginSocketClosing(root, socket, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
+  const acquired = acquireRegistryWriterLock(root, timeoutMs);
+  if (!acquired.ok) return acquired;
+  try {
+    mkdirSync(join(root, TMUX_CLOSING_DIRNAME), { recursive: true });
+    mkdirSync(socketClosingMarkerPath(root, socket));
+  } catch (error) {
+    releaseRegistryWriterLock(acquired.lock);
+    if (error?.code !== 'EEXIST') return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}`, lock: acquired.lock };
+  }
+  releaseRegistryWriterLock(acquired.lock);
+  return { ok: true, lock: acquired.lock };
+}
+
+/** Read registry-wide rejection evidence. */
+export function readRegistryRejections(root) {
+  try {
+    return readFileSync(registryRejectLogPath(root), 'utf8')
+      .split('\n').map(line => line.trim()).filter(Boolean);
+  } catch { return []; }
+}
+
+/** Read per-socket rejection evidence. */
+export function readSocketRejections(root, socket) {
+  try {
+    return readFileSync(socketRejectLogPath(root, socket), 'utf8')
+      .split('\n').map(line => line.trim()).filter(Boolean);
+  } catch { return []; }
+}
+
+/** Drain the writer critical section and read registry rejection evidence. */
+export function drainRegistryWriters(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
+  const acquired = acquireRegistryWriterLock(root, timeoutMs);
+  if (!acquired.ok) return { ok: false, reason: acquired.reason, rejections: [] };
+  const rejections = readRegistryRejections(root);
+  releaseRegistryWriterLock(acquired.lock);
+  return { ok: true, rejections };
+}
+
+/** Drain the writer critical section and read one socket's rejection evidence. */
+export function drainSocketWriters(root, socket, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
+  const acquired = acquireRegistryWriterLock(root, timeoutMs);
+  if (!acquired.ok) return { ok: false, reason: acquired.reason, rejections: [] };
+  const rejections = readSocketRejections(root, socket);
+  releaseRegistryWriterLock(acquired.lock);
+  return { ok: true, rejections };
 }
 
 function inspectLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
@@ -688,10 +823,23 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   const settleBudgetMs = Number.isSafeInteger(parsedSettle) && parsedSettle > 0
     ? parsedSettle
     : RECONCILE_NOT_RUNNING_DEADLINE_MS;
+  if (!registryRoot) return killSocketOnce(tmux, socket, options, registryRoot).result;
+  // Atomically close this socket to new fence writers and drain any writer
+  // already inside its check-and-record critical section BEFORE killing. The
+  // durable marker lives in the registry root, so it survives the caller's
+  // later deletion of the socket root and keeps rejecting late writers.
+  const closing = beginSocketClosing(registryRoot, socket, options.writerLockTimeoutMs);
+  if (!closing.ok) {
+    return {
+      ok: false,
+      killServerStatus: null,
+      killServerError: undefined,
+      tmuxFailed: [{ pid: 0, identity: `closing_${closing.reason}`, socket }],
+    };
+  }
   let pass = killSocketOnce(tmux, socket, options, registryRoot);
   let result = pass.result;
   let lastDetail = pass.detail;
-  if (!registryRoot) return result;
   const start = Date.now();
   let settled = pass.handled;
   let waitedForOutstanding = false;
@@ -810,6 +958,19 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
     const code = result.killServerError?.code || 'spawn_failed';
     tmuxFailed.push({ pid: 0, identity: `spawn_error:${code}`, socket });
   }
+  // Drain the writer mutex one last time and surface any start attempt the
+  // closing marker rejected. The caller preserves the root on such evidence.
+  const drained = drainSocketWriters(registryRoot, socket, options.writerLockTimeoutMs);
+  if (!drained.ok) {
+    tmuxFailed.push({ pid: 0, identity: `closing_${drained.reason}`, socket });
+  } else {
+    for (const line of drained.rejections) {
+      tmuxFailed.push({ pid: 0, identity: 'closing_rejected', socket });
+      try {
+        process.stderr.write(`[test-process-reaper] late tmux writer rejected for ${socket}: ${line}\n`);
+      } catch { /* stderr closed */ }
+    }
+  }
   if (tmuxFailed.some(row => row.identity === 'inspection_unknown')) {
     // One structured snapshot per failed settlement so CI logs can tell
     // listener evidence / scan incompleteness / uninspectable holders apart.
@@ -900,6 +1061,15 @@ export function reapRegisteredTestProcesses(root, options = {}) {
   // A socket whose server was found and reaped is settled even before its client
   // exits. Pid-less legacy records retain the short grace, then fail closed.
   // The runner invokes this BEFORE killTree too.
+  // Close the whole registry to new fence writers BEFORE the first sweep. The
+  // marker is durable in this root and survives the caller's later root
+  // deletion; shim starts after it are rejected and leave evidence. Writers
+  // already inside the mutex are drained by the existing pending wait below.
+  const registryClosing = beginRegistryClosing(root, options.writerLockTimeoutMs);
+  const closingUnsupported = !registryClosing.ok && closingPermissionDenied(registryClosing.reason);
+  const closingFailures = registryClosing.ok || closingUnsupported
+    ? []
+    : [{ pid: 0, identity: `closing_${registryClosing.reason}`, socket: root }];
   const start = Date.now();
   const settled = new Set();
   let candidates;
@@ -1039,5 +1209,20 @@ export function reapRegisteredTestProcesses(root, options = {}) {
       if (!failedSockets.has(socket)) tmuxFailed.push(row);
     }
   }
+  // Drain registry writer evidence one last time. A writer that raced the final
+  // holder snapshot saw the closing marker and never exec'd tmux; surface the
+  // rejection as fail-closed evidence so the caller preserves the root.
+  const registryDrained = drainRegistryWriters(root, options.writerLockTimeoutMs);
+  if (!registryDrained.ok && !closingPermissionDenied(registryDrained.reason)) {
+    tmuxFailed.push({ pid: 0, identity: `closing_${registryDrained.reason}`, socket: root });
+  } else if (registryDrained.ok && registryDrained.rejections.length > 0) {
+    tmuxFailed.push({ pid: 0, identity: 'closing_rejected', socket: root });
+    try {
+      process.stderr.write(
+        `[test-process-reaper] late tmux writer rejected during root sweep ${root}: ${registryDrained.rejections.join(' | ')}\n`,
+      );
+    } catch { /* stderr closed */ }
+  }
+  for (const row of closingFailures) tmuxFailed.push(row);
   return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining, scanErrors };
 }

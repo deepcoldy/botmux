@@ -4,7 +4,11 @@ import { delimiter, join } from 'node:path';
 import {
   reapRegisteredTestProcesses,
   SANDBOX_SCRIPT_LOG_BASENAME,
+  TMUX_CLOSING_DIRNAME,
+  TMUX_REGISTRY_CLOSING_BASENAME,
+  TMUX_REGISTRY_REJECT_BASENAME,
   TMUX_SERVER_LOG_BASENAME,
+  TMUX_WRITER_LOCK_BASENAME,
 } from '../../scripts/test-process-reaper.mjs';
 
 export { TMUX_SERVER_LOG_BASENAME } from '../../scripts/test-process-reaper.mjs';
@@ -175,6 +179,10 @@ set -f
 REAL=${shellSingleQuote(realTmux)}
 DENY_LOG=${shellSingleQuote(denyLog)}
 SERVER_LOG=${shellSingleQuote(serverLog)}
+CLOSING_DIRNAME=${shellSingleQuote(TMUX_CLOSING_DIRNAME)}
+WRITER_LOCK_BASENAME=${shellSingleQuote(TMUX_WRITER_LOCK_BASENAME)}
+REGISTRY_CLOSING_BASENAME=${shellSingleQuote(TMUX_REGISTRY_CLOSING_BASENAME)}
+REGISTRY_REJECT_BASENAME=${shellSingleQuote(TMUX_REGISTRY_REJECT_BASENAME)}
 HOST_DIRS=${shellSingleQuote(hostDirs.join('\n'))}
 # Per-namespace fixtures must not register namespace-local pids in the host
 # reaper's log. Honour the override ONLY with the explicit namespace marker;
@@ -295,8 +303,44 @@ start_monitored_client() {
   intent_file=$(mktemp "\${TMPDIR:-/tmp}/bmxt-intent.XXXXXX") || exit 1
   rm -f "$intent_file"
   intent_token=\${intent_file##*/}
+  # Closing protocol shared with the reaper/cleanup. One registry-wide mutex
+  # serializes the marker check and pending append with cleanup. A registry
+  # closing marker (outer root sweep) or this socket's durable marker
+  # (targeted cleanup) rejects a late start without exec'ing the real server.
+  registry_dir=$(dirname "$SERVER_LOG")
+  writer_lock="$registry_dir/$WRITER_LOCK_BASENAME"
+  registry_closing="$registry_dir/$REGISTRY_CLOSING_BASENAME"
+  registry_reject="$registry_dir/$REGISTRY_REJECT_BASENAME"
+  socket_key=$(printf '%s' "$socket" | tr -c 'A-Za-z0-9' '_')
+  socket_closing="$registry_dir/$CLOSING_DIRNAME/s-$socket_key"
+  socket_reject="$socket_closing.rejected"
+  reject_late_writer() {
+    reject_log=$1
+    reason=\${2:-closing}
+    mkdir -p "$(dirname "$reject_log")" 2>/dev/null || true
+    printf 'rejected\t%s\t%s\t%s\n' "$socket" "$$" "$reason" >> "$reject_log" 2>/dev/null || true
+    echo "botmux test tmux fence: cleanup closed socket $socket; refusing a late tmux start" >&2
+    exit 1
+  }
+  lock_waited=0
+  while ! mkdir "$writer_lock" 2>/dev/null; do
+    [ -e "$registry_closing" ] && reject_late_writer "$registry_reject" registry-closing
+    [ -e "$socket_closing" ] && reject_late_writer "$socket_reject" socket-closing
+    sleep 0.05
+    lock_waited=$((lock_waited + 1))
+    [ "$lock_waited" -ge 200 ] && reject_late_writer "$registry_reject" lock-timeout
+  done
+  if [ -e "$registry_closing" ]; then
+    rmdir "$writer_lock" 2>/dev/null || true
+    reject_late_writer "$registry_reject" registry-closing
+  fi
+  if [ -e "$socket_closing" ]; then
+    rmdir "$writer_lock" 2>/dev/null || true
+    reject_late_writer "$socket_reject" socket-closing
+  fi
   client_start=$(client_start_token "$$" 2>/dev/null) || client_start=''
   record_server_intent "$intent_token"
+  rmdir "$writer_lock" 2>/dev/null || true
   monitor_client "$$" "$client_start" "$intent_token" &
   exec "$REAL" "$@"
 }

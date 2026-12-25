@@ -37,6 +37,8 @@ export interface TmuxRegistrationOptions {
   startupCapMs?: number;
   /** Shared post-kill inspection settlement budget (default 30000ms). */
   reconcileDeadlineMs?: number;
+  /** Bound the writer mutex drain during closing (default 10000ms). */
+  writerLockTimeoutMs?: number;
   /** Deterministic scan-failure injection for regression tests. */
   discoverTmuxServers?: (sockets: ReadonlySet<string>) => TmuxServerDiscovery;
 }
@@ -127,6 +129,30 @@ export declare function classifyPresentInodes(
   mappedInodes: Set<string>,
   unknownHolderSockets: Set<string>,
 ): void;
+export declare const TMUX_CLOSING_DIRNAME: string;
+export declare const TMUX_WRITER_LOCK_BASENAME: string;
+export declare const TMUX_REGISTRY_CLOSING_BASENAME: string;
+export declare const TMUX_REGISTRY_REJECT_BASENAME: string;
+export declare function beginRegistryClosing(
+  root: string,
+  timeoutMs?: number,
+): { ok: boolean; reason?: string; lock?: string };
+export declare function beginSocketClosing(
+  root: string,
+  socket: string,
+  timeoutMs?: number,
+): { ok: boolean; reason?: string; lock?: string };
+export declare function readRegistryRejections(root: string): string[];
+export declare function readSocketRejections(root: string, socket: string): string[];
+export declare function drainRegistryWriters(
+  root: string,
+  timeoutMs?: number,
+): { ok: boolean; reason?: string; rejections: string[] };
+export declare function drainSocketWriters(
+  root: string,
+  socket: string,
+  timeoutMs?: number,
+): { ok: boolean; reason?: string; rejections: string[] };
 export declare function absenceEligibleSockets(
   intentSockets: Iterable<string>,
   scanComplete: boolean,
