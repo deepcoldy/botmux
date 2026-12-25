@@ -5970,7 +5970,7 @@ function notifyNativeTranscriptConsumedLarkTurn(
     absorbedIntoTurnId?: string;
     absorbedIntoDispatchAttempt?: number;
   },
-  evidence: { fullContentMatch: boolean; sourceJsonlPath?: string },
+  evidence: BridgeTurnStartEvidence,
 ): void {
   if (!evidence.fullContentMatch || turn.isLocal || turn.isScheduled) return;
   if (!cliAdapter?.claudeDataDir || lastInitConfig?.adoptMode) return;
@@ -5988,6 +5988,18 @@ function notifyNativeTranscriptConsumedLarkTurn(
     }
     : undefined;
   const nativeTurnId = turn.nativeTurnId ?? turn.userUuid;
+  if (evidence.claudeTranscriptFoldedIntoRunningTurn) {
+    acknowledgeNativeInputConsumed(
+      turn.turnId,
+      'claude_transcript_user_record',
+      resolvedSessionId,
+      nativeTurnId,
+      turn.dispatchAttempt,
+      absorbedHost,
+      true,
+    );
+    return;
+  }
   if (absorbedHost) {
     acknowledgeNativeInputConsumed(
       turn.turnId,
@@ -67049,6 +67061,7 @@ function acknowledgeNativeInputConsumed(
   nativeTurnId?: string,
   dispatchAttempt?: number,
   absorbedHost?: { hostTurnId: string; hostDispatchAttempt?: number },
+  claudeTranscriptFoldedIntoRunningTurn?: true,
 ): void {
   if (!turnId) return;
   const parkBinding = workerSessionEventScope?.contextBinding();
@@ -67093,6 +67106,7 @@ function acknowledgeNativeInputConsumed(
     ...(ordinary && activation ? { queuedActivationToken: activation } : {}),
     ...(nativeSessionId ? { nativeSessionId } : {}),
     ...(nativeTurnId ? { nativeTurnId } : {}),
+    ...(claudeTranscriptFoldedIntoRunningTurn ? { claudeTranscriptFoldedIntoRunningTurn: true as const } : {}),
     ...(absorbedHost?.hostTurnId && absorbedHost.hostTurnId !== turnId ? {
       absorbedIntoTurnId: absorbedHost.hostTurnId,
       ...(absorbedHost.hostDispatchAttempt !== undefined
