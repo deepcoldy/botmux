@@ -410,6 +410,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     cotShowThinking: j?.cotShowThinking !== false,
     replyCardShowTools: j?.replyCardShowTools !== false,
     replyCardNativeCot: j?.replyCardNativeCot === true,
+    replyCardMermaid: j?.replyCardMermaid === true,
     senderTag: j?.senderTag !== false,
     senderTagHideEmail: j?.senderTagHideEmail === true,
     hideLocalAddresses: j?.hideLocalAddresses === true,

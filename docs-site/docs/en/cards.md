@@ -398,7 +398,7 @@ In the Dashboard under "Bot config → Reply Style" you can set whether the five
 
 Set `"replyCardMermaid": true` on the target bot in `bots.json` and restart Botmux. The default is off. A top-level `mermaid` fence becomes an inline PNG at the same position in the final Feishu reply. This covers ordinary `botmux send --response-kind final` replies, automatic forwarding and assistant answers synced from the Codex App. The original conversation, quoted question, progress messages and ordinary code stay intact. Custom cards and sessions with file sandboxing or read isolation are excluded.
 
-Install a dedicated renderer under the account running Botmux. The host needs unprivileged Linux user namespaces, bubblewrap at `/usr/bin/bwrap`, Node at `/usr/bin/node`, Chrome runtime libraries and fonts. This example uses Node 22.
+Install a dedicated renderer under the account running Botmux. The host needs unprivileged Linux user namespaces, bubblewrap at `/usr/bin/bwrap`, Node at `/usr/bin/node` ≥ 22.13 (the renderer executes that exact path; another Node on PATH is not used), Chrome runtime libraries and fonts. This example uses Node 22. Running Botmux as root is supported: the renderer runs as an unprivileged uid inside the namespace while Chrome sandboxing stays enabled.
 
 ```bash
 mkdir -p "$HOME/.local/share/mermaid-cli"

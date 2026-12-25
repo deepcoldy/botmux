@@ -410,7 +410,7 @@ flowchart LR
 
 ![使用示例源码实际渲染的 PNG](/img/reply-mermaid.png)
 
-在运行 Botmux 的 Linux 账户下准备独立的渲染环境。需要支持非特权用户命名空间、`/usr/bin/bwrap`（bubblewrap）、`/usr/bin/node`、Chrome 运行库和所需字体。以下示例使用 Node 22。
+在运行 Botmux 的 Linux 账户下准备独立的渲染环境。需要支持非特权用户命名空间、`/usr/bin/bwrap`（bubblewrap）、`/usr/bin/node` ≥ 22.13（渲染器固定执行该路径，PATH 里的其他 Node 不会被使用）、Chrome 运行库和所需字体。以下示例使用 Node 22；以 root 运行 Botmux 也支持，渲染进程在命名空间内以非 root 身份运行，Chrome 沙箱保持启用。
 
 ```bash
 mkdir -p "$HOME/.local/share/mermaid-cli"

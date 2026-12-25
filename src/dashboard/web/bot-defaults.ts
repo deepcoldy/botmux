@@ -913,6 +913,8 @@ export type BotDefaultsRow = {
    *  only meaningful for replyCardMode 'unified'. */
   replyCardShowTools?: boolean;
   replyCardNativeCot?: boolean;
+  /** Render Mermaid fences as inline PNGs in final Feishu replies (Linux renderer). Default off. */
+  replyCardMermaid?: boolean;
   /** Whether each turn carries the `<sender>` speaker tag. Default ON — only an
    *  explicit false means the tag is suppressed. */
   senderTag?: boolean;
@@ -1163,7 +1165,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
       || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
-      || bot.replyCardShowTools === false || bot.replyCardNativeCot
+      || bot.replyCardShowTools === false || bot.replyCardNativeCot || bot.replyCardMermaid
       || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])
       || Boolean(bot.replyFooterTemplate)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled

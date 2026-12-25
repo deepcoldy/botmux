@@ -287,6 +287,39 @@ describe('independent native CoT preference', () => {
   });
 });
 
+describe('replyCardMermaid preference', () => {
+  const fixture = () => createBotsFixture('mermaid-store-', [
+    { larkAppId: 'cli_mermaid_one', larkAppSecret: 'fixture', cliId: 'codex' },
+    { larkAppId: 'cli_mermaid_two', larkAppSecret: 'fixture', cliId: 'claude-code' },
+  ]);
+
+  it('defaults off, persists only true, surfaces in the dashboard payload and isolates bots', async () => {
+    const f = fixture();
+    expect(getBotCardPrefs('cli_mermaid_one').replyCardMermaid).toBe(false);
+    expect(botDefaultsPayload(getBot('cli_mermaid_one'), getBotCardPrefs('cli_mermaid_one')).replyCardMermaid).toBe(false);
+    expect((await updateBotCardPrefs('cli_mermaid_one', { replyCardMermaid: true })).ok).toBe(true);
+    expect(getBot('cli_mermaid_one').config.replyCardMermaid).toBe(true);
+    expect(f.read()[0].replyCardMermaid).toBe(true);
+    expect(botDefaultsPayload(getBot('cli_mermaid_one'), getBotCardPrefs('cli_mermaid_one')).replyCardMermaid).toBe(true);
+    expect(getBotCardPrefs('cli_mermaid_two').replyCardMermaid).toBe(false);
+    loadBotConfigs().forEach(registerBot);
+    expect(getBotCardPrefs('cli_mermaid_one').replyCardMermaid).toBe(true);
+    await updateBotCardPrefs('cli_mermaid_one', { replyCardMermaid: false });
+    expect(f.read()[0]).not.toHaveProperty('replyCardMermaid');
+    expect(getBot('cli_mermaid_one').config.replyCardMermaid).toBeUndefined();
+  });
+
+  it('supports the /botconfig field spec round trip', async () => {
+    fixture();
+    const field = findConfigField('replyCardMermaid');
+    expect(field?.kind).toBe('boolean');
+    expect((await applyConfigField('cli_mermaid_one', field!, true)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_mermaid_one').replyCardMermaid).toBe(true);
+    expect((await applyConfigField('cli_mermaid_one', field!, false)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_mermaid_one').replyCardMermaid).toBe(false);
+  });
+});
+
 describe('cotShowThinking card preference', () => {
   const fixture = () => createBotsFixture('cot-show-thinking-store-', [
     { larkAppId: 'cli_think_one', larkAppSecret: 'fixture', cliId: 'claude-code' },

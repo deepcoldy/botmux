@@ -169,6 +169,9 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   replyCardShowTools: boolean;
   /** Native CoT alongside unified replies; default false, independent of cotEnabled. */
   replyCardNativeCot: boolean;
+  /** Render top-level mermaid fences to inline PNGs in final Feishu replies.
+   *  Default false; requires the Linux sandboxed renderer installation. */
+  replyCardMermaid: boolean;
   /** Whether each forwarded turn carries a `<sender …/>` tag naming the speaker.
    *  Default TRUE (absent = on; only an explicit false persists), same
    *  convention as cotEnabled. Off also drops the cursor anti-echo note (it is
@@ -257,6 +260,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       cotShowThinking: c.cotShowThinking !== false,
       replyCardShowTools: c.replyCardShowTools !== false,
       replyCardNativeCot: c.replyCardNativeCot === true,
+      replyCardMermaid: c.replyCardMermaid === true,
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
       sessionHistoryLinkInCard: c.sessionHistoryLinkInCard === true,
       goalStatusCard: c.goalStatusCard === true,
@@ -328,6 +332,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       cotShowThinking: true,
       replyCardShowTools: true,
       replyCardNativeCot: false,
+      replyCardMermaid: false,
       writableTerminalLinkInCard: false,
       sessionHistoryLinkInCard: false,
       goalStatusCard: false,
@@ -533,6 +538,7 @@ async function updateBotCardPrefsInternal(
     applyDefaultTrue(entry, 'cotShowThinking', patch.cotShowThinking);
     applyDefaultTrue(entry, 'replyCardShowTools', patch.replyCardShowTools);
     apply(entry, 'replyCardNativeCot', patch.replyCardNativeCot);
+    apply(entry, 'replyCardMermaid', patch.replyCardMermaid);
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
     apply(entry, 'sessionHistoryLinkInCard', patch.sessionHistoryLinkInCard);
     apply(entry, 'goalStatusCard', patch.goalStatusCard);
@@ -637,6 +643,7 @@ async function updateBotCardPrefsInternal(
         cotShowThinking: entry.cotShowThinking !== false,
         replyCardShowTools: entry.replyCardShowTools !== false,
         replyCardNativeCot: entry.replyCardNativeCot === true,
+        replyCardMermaid: entry.replyCardMermaid === true,
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
         sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true,
         goalStatusCard: entry.goalStatusCard === true,
@@ -818,6 +825,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.replyCardNativeCot !== undefined) {
     bot.config.replyCardNativeCot = patch.replyCardNativeCot || undefined;
+  }
+  if (patch.replyCardMermaid !== undefined) {
+    bot.config.replyCardMermaid = patch.replyCardMermaid || undefined;
   }
   if (patch.replyCardShowTools !== undefined) {
     // Default true: store false explicitly, clear (→ default show) when true.

@@ -31,9 +31,12 @@ export function renderMermaidPng(source: string, signal: AbortSignal): Promise<B
   const bwrap = existsSync('/usr/bin/bwrap') ? '/usr/bin/bwrap' : join(root, 'bin', 'bwrap');
   const args = [
     '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
+    // Chrome refuses to start as root even inside a namespace; run as an
+    // unprivileged uid (maps to the caller outside the user namespace).
+    '--uid', '1000', '--gid', '1000',
     '--ro-bind', '/usr/bin/node', '/usr/bin/node',
     ...['/usr/lib', '/usr/lib64', '/lib', '/lib64', '/usr/share/fonts', '/etc/fonts',
-      '/usr/share/fontconfig', '/etc/ld.so.cache'].flatMap(path => ['--ro-bind-try', path, path]),
+      '/usr/share/fontconfig', '/etc/ld.so.cache', '/usr/share/nodejs'].flatMap(path => ['--ro-bind-try', path, path]),
     '--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp',
     '--ro-bind', join(root, 'node_modules'), '/app/node_modules',
     '--ro-bind', join(root, 'browser'), '/app/browser',

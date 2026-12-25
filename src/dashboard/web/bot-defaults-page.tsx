@@ -1021,6 +1021,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     cotShowThinking: body.cotShowThinking,
     replyCardShowTools: body.replyCardShowTools,
     replyCardNativeCot: body.replyCardNativeCot,
+    replyCardMermaid: body.replyCardMermaid,
     senderTag: body.senderTag,
     senderTagHideEmail: body.senderTagHideEmail,
     hideLocalAddresses: body.hideLocalAddresses,
@@ -11934,6 +11935,7 @@ export function CardBehaviorSection(props: {
   const [cotShowThinking, setCotShowThinking] = useState(bot.cotShowThinking !== false);
   const [showTools, setShowTools] = useState(bot.replyCardShowTools !== false);
   const [nativeCot, setNativeCot] = useState(bot.replyCardNativeCot === true);
+  const [mermaidDiagrams, setMermaidDiagrams] = useState(bot.replyCardMermaid === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [localBusy, setBusy] = useState<string | null>(null);
   const busy = localBusy ?? (props.visibilitySave?.pending ? 'visibility' : null);
@@ -11966,7 +11968,8 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+    setMermaidDiagrams(bot.replyCardMermaid === true);
+  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.replyCardMermaid, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -12301,6 +12304,19 @@ export function CardBehaviorSection(props: {
               void savePatch({ replyCardNativeCot: checked }, 'native-cot', () => setNativeCot(previous));
             }}
           />}
+          <ToggleRow
+            checked={mermaidDiagrams}
+            disabled={busy !== null}
+            supported={supports('replyCardMermaid')} dataAction="toggle-reply-card-mermaid"
+            title={tr('botDefaults.replyCardMermaid')}
+            description={tr('botDefaults.replyCardMermaidDescription')}
+            help={tr('botDefaults.replyCardMermaidHelp')}
+            onChange={checked => {
+              const previous = mermaidDiagrams;
+              setMermaidDiagrams(checked);
+              void savePatch({ replyCardMermaid: checked }, 'reply-card-mermaid', () => setMermaidDiagrams(previous));
+            }}
+          />
           {supports('pinStreamingCard')&&replyMode === 'legacy' && pinToggle}
           {quietPreset !== null ? <QuietPresetSection
             provider={providerOf(bot)} replyCardShowTools={showTools}

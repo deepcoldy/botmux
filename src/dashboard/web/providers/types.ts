@@ -42,7 +42,7 @@ export interface ProviderDeploymentCapabilities {
  */
 export type CardBehaviorField =
   | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
-  | 'cotEnabled' | 'cotShowThinking' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
+  | 'cotEnabled' | 'cotShowThinking' | 'replyCardShowTools' | 'replyCardNativeCot' | 'replyCardMermaid' | 'pinStreamingCard'
   | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage' | 'replyFooterTokens' | 'replyFooterTemplate'
   | 'replyFooterRecipients' | 'replyFooterSession' | 'replyFooterCompact' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
   | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';

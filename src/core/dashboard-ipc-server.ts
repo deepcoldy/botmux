@@ -17328,6 +17328,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     cotShowThinking: cardPrefs.cotShowThinking,
     replyCardShowTools: cardPrefs.replyCardShowTools,
     replyCardNativeCot: cardPrefs.replyCardNativeCot,
+    replyCardMermaid: cardPrefs.replyCardMermaid,
     senderTag: cardPrefs.senderTag,
     senderTagHideEmail: cardPrefs.senderTagHideEmail,
     hideLocalAddresses: cardPrefs.hideLocalAddresses,
@@ -17585,6 +17586,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     cotShowThinking?: unknown;
     replyCardShowTools?: unknown;
     replyCardNativeCot?: unknown;
+    replyCardMermaid?: unknown;
     usageDisplay?: unknown;
     showUsageQuota?: unknown;
     costDisplay?: unknown;
@@ -17615,6 +17617,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     cotShowThinking?: boolean;
     replyCardShowTools?: boolean;
     replyCardNativeCot?: boolean;
+    replyCardMermaid?: boolean;
     usageDisplay?: UsageDisplayMode;
     showUsageQuota?: boolean;
     costDisplay?: CostDisplayMode;
@@ -17749,6 +17752,10 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   if (body.replyCardNativeCot !== undefined) {
     if (typeof body.replyCardNativeCot !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'replyCardNativeCot must be boolean' });
     patch.replyCardNativeCot = body.replyCardNativeCot;
+  }
+  if (body.replyCardMermaid !== undefined) {
+    if (typeof body.replyCardMermaid !== 'boolean') return jsonRes(res, 400, { ok: false, error: 'replyCardMermaid must be boolean' });
+    patch.replyCardMermaid = body.replyCardMermaid;
   }
   if (typeof body.replyCardShowTools === 'boolean') patch.replyCardShowTools = body.replyCardShowTools;
   if (typeof body.writableTerminalLinkInCard === 'boolean') patch.writableTerminalLinkInCard = body.writableTerminalLinkInCard;
