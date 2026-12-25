@@ -434,6 +434,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   const [authorizationReturnPending, setAuthorizationReturnPending] = useState(false);
   const autoUnionResolutionAttempts = useRef(new Set<string>());
   const autoUnionResolutionTarget = useRef<string | null>(null);
+  const autoUnionResolutionOnline = useRef(false);
   const [migration, setMigration] = useState<MigrationStatus>(null);
   const [migrationPolicyEdited, setMigrationPolicyEdited] = useState(false);
   const [advancedOpen, setAdvancedOpen] = useState(false);
@@ -814,9 +815,15 @@ export function PersonalSubstituteSettingsEditor(props: {
         // A display-name edit is independent of person resolution. Preserve it
         // when the late response arrives instead of restoring the request name.
         const name = current.name !== row.name ? current.name : entry.name ?? current.name;
+        const identityFieldEdited = current.persisted[current.idField]?.trim() !== idValue
+          || (current.originalIdField !== undefined && current.originalIdField !== current.idField);
+        const preservedUnionId = !identityFieldEdited && current.idField !== 'unionId'
+          ? current.persisted.unionId
+          : undefined;
         const persisted = mergeVerifiedPersonalSubstituteOwnerUnionId({
           openId: entry.openId,
           [current.idField]: idValue,
+          ...(preservedUnionId ? { unionId: preservedUnionId } : {}),
         }, entry);
         if (name.trim()) persisted.name = name.trim();
         if (entry.avatarUrl) persisted.avatarUrl = entry.avatarUrl;
@@ -841,11 +848,17 @@ export function PersonalSubstituteSettingsEditor(props: {
 
   useEffect(() => {
     const targetBotAppId = draft.targetBotAppId;
-    if (draft.transport !== 'platform' || !targetBotAppId || selectedBot?.online !== true || controlsDisabled) return;
+    if (draft.transport !== 'platform' || !targetBotAppId) return;
+    const online = selectedBot?.online === true;
     if (autoUnionResolutionTarget.current !== targetBotAppId) {
       autoUnionResolutionAttempts.current.clear();
       autoUnionResolutionTarget.current = targetBotAppId;
+      autoUnionResolutionOnline.current = online;
+    } else if (online && !autoUnionResolutionOnline.current) {
+      autoUnionResolutionAttempts.current.clear();
     }
+    autoUnionResolutionOnline.current = online;
+    if (!online || controlsDisabled) return;
     const timer = globalThis.setTimeout(() => {
       for (const row of targetRowsRef.current) {
         const target = targetForRow(row);
@@ -886,6 +899,9 @@ export function PersonalSubstituteSettingsEditor(props: {
       const owner = defaultOwnerFor(fresh, targetBotAppId);
       if (!owner) throw new Error(tr('settings.personalSubstituteOwnerUnavailable'));
       if (selectedTargetRef.current !== targetBotAppId || ownerRefreshEpoch.current !== epoch) return;
+      for (const attempt of autoUnionResolutionAttempts.current) {
+        if (attempt.startsWith(`${targetBotAppId}\0`)) autoUnionResolutionAttempts.current.delete(attempt);
+      }
       for (const key of invalidAutoOwners.current) {
         if (key.startsWith(`${targetBotAppId}\0`)) invalidAutoOwners.current.delete(key);
       }

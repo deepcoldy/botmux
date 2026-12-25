@@ -582,6 +582,97 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave.mock.calls[0][0].targets).toEqual([{ openId: 'ou_owner', unionId: 'on_owner', name: 'Manual name' }]);
   });
 
+  it.each([
+    ['conflicting', { unionId: 'on_new' }],
+    ['missing', {}],
+  ])('keeps the existing Union ID when same Open ID resolution is %s', async (_label, resolutionExtra) => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        return platformResponse();
+      }
+      if (url.endsWith('/substitute-targets/resolve')) {
+        return Response.json({ ok: true, resolution: {
+          input: 'ou_owner', ok: true, openId: 'ou_owner', name: 'Server name', ...resolutionExtra,
+        } });
+      }
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      transport: 'platform',
+      targets: [{ openId: 'ou_owner', unionId: 'on_old', name: 'Owner' }],
+    }));
+    openAdvanced(renderer);
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolve-0' }).props.onClick();
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(false);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave.mock.calls[0][0].targets).toEqual([
+      { openId: 'ou_owner', unionId: 'on_old', name: 'Server name' },
+    ]);
+  });
+
+  it('retries automatic Union ID resolution after owner refresh and after the Bot returns online', async () => {
+    const resolveCalls: unknown[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/substitute-targets/resolve')) {
+        resolveCalls.push(url);
+        return Response.json({ ok: true, resolution: {
+          input: 'ou_owner', ok: false, reason: 'resolve_failed',
+        } });
+      }
+      if (url === '/api/settings') {
+        return Response.json({ settings: { personalSubstitute: automaticOwnerValue('ou_owner') } });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        return platformResponse({ userAuthorizedSendAsUser: false }, false);
+      }
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      transport: 'platform',
+      targets: [],
+      defaultOwnerTarget: null,
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_owner' },
+      }],
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(resolveCalls).toHaveLength(1);
+
+    openAdvanced(renderer);
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick();
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(resolveCalls).toHaveLength(2);
+
+    const offlineValue = { ...automaticOwnerValue('ou_owner', false), transport: 'platform' as const };
+    await act(async () => {
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: offlineValue, disabled: false, saving: false, onSave: vi.fn(), onMigrationComplete: vi.fn(),
+      }));
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    const onlineValue = { ...automaticOwnerValue('ou_owner', true), transport: 'platform' as const };
+    await act(async () => {
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: onlineValue, disabled: false, saving: false, onSave: vi.fn(), onMigrationComplete: vi.fn(),
+      }));
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(resolveCalls).toHaveLength(3);
+  });
+
   it('reports a failed probe as unknown rather than unsupported and retries to readiness', async () => {
     let attempts = 0;
     const fetcher = vi.fn(async () => {
