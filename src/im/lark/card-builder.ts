@@ -1,5 +1,5 @@
 import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
-import type { DeliveryCardRow } from '../../core/message-delivery.js';
+import { messageDeliveryCliSupported, type DeliveryCardRow } from '../../core/message-delivery.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
@@ -1592,7 +1592,7 @@ function pushStreamBody(
       elements.push(...planElements);
     }
   }
-  if (status === 'working' && (cliId === 'codex-app' || cliId === 'codex' || cliId === 'traex')
+  if (status === 'working' && messageDeliveryCliSupported(cliId)
     && activity && typeof activity === 'object' && 'deliveries' in activity && activity.deliveries) {
     pushDeliveryRows(elements, activity.deliveries, locale);
   }

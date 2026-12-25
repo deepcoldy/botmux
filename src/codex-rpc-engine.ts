@@ -1226,7 +1226,14 @@ export class CodexRpcEngine {
           // Only an explicit 200 proves readiness; a 404 here can be an
           // unrelated server that reused the port after findFreePort() closed,
           // and accepting it would surface as a WS upgrade 404 race.
-          if (res.statusCode === 200) return resolve();
+          if (res.statusCode === 200) {
+            const stopped = startupStoppedError();
+            if (stopped) return reject(stopped);
+            if (Date.now() > deadline) {
+              return reject(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
+            }
+            return resolve();
+          }
           retry();
         });
         req.once('error', retry);
