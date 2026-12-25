@@ -691,7 +691,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   }
 
   async function deleteConnector(connector: Connector): Promise<void> {
-    if (!await confirm({ title: '删除连接器', message: tr('connectors.delConfirm'), danger: true })) return;
+    if (!await confirm({ title: tr('connectors.deleteTitle'), message: tr('connectors.delConfirm'), danger: true })) return;
     setEditMsg({ id: connector.id, text: tr('connectors.deleting') });
     const r = await jsend('DELETE', `/api/connectors/${encodeURIComponent(connector.id)}`);
     if (!mountedRef.current) return;
