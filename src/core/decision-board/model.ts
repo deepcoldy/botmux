@@ -931,9 +931,9 @@ function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | u
     : platformOwnerSend
       ? locale === 'en'
         ? `- Direct replies to the owner in the steward chat remain ordinary bot replies.
-- To post to another chat or thread as the owner without a user-bridge plugin, use \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`. Use \`--reply-to <om_...>\` for a quoted reply and add \`--thread\` for a thread reply; \`--mention <union_id|user_id:name>\` adds an explicit mention (tenant user_id is stable across apps; union_id is stable within one developer). Reuse \`--client-request-id\` when retrying an uncertain send. Never use \`botmux send\` as a substitute for owner identity.`
+- To post to another chat or thread as the owner without a user-bridge plugin, use \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`. Use \`--reply-to <om_...>\` for a quoted reply and add \`--thread\` for a thread reply. Mention people with \`--mention <union_id|user_id:name>\` (tenant user_id is stable across apps; union_id is stable within one developer), or any same-tenant Feishu app bot in the chat—not only botmux bots—with \`--mention "bot:<exact bot display name>"\`. Missing or duplicate bot names fail closed. Bot mentions require top-level \`--chat-id\` sending and cannot be combined with \`--reply-to\`. Reuse \`--client-request-id\` when retrying an uncertain send. Never use \`botmux send\` as a substitute for owner identity.`
         : `- 在管家群里直接回复 owner 仍然是普通 bot 回复。
-- 不装用户桥插件、要以 owner 身份发往其他群或话题时，用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`；引用回复加 \`--reply-to <om_...>\`，话题内回复再加 \`--thread\`，显式 @ 用 \`--mention <union_id|user_id:名字>\`（user_id 在同租户跨应用稳定，union_id 在同一开发商内稳定）。发送结果不确定的重试必须沿用同一个 \`--client-request-id\`。不要用 \`botmux send\` 代替 owner 身份。`
+- 不装用户桥插件、要以 owner 身份发往其他群或话题时，用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`；引用回复加 \`--reply-to <om_...>\`，话题内回复再加 \`--thread\`。显式 @ 真人用 \`--mention <union_id|user_id:名字>\`（user_id 在同租户跨应用稳定，union_id 在同一开发商内稳定）；@ 群内任意同租户飞书应用机器人（不限于 botmux 机器人）用 \`--mention "bot:<完整机器人显示名>"\`，找不到或重名都会拒绝发送。Bot 提及仅支持带 \`--chat-id\` 的顶层发消息，不能与 \`--reply-to\` 同用。发送结果不确定的重试必须沿用同一个 \`--client-request-id\`。不要用 \`botmux send\` 代替 owner 身份。`
       : '';
   const readRule = platformOwnerSend
     ? locale === 'en'

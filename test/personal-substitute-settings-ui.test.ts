@@ -1049,6 +1049,93 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave.mock.calls[0][0]).toMatchObject({ chatScope: 'blocklist', customPrompt: 'Advanced draft' });
   });
 
+  it('preserves an explicit empty prefix list while still defaulting a missing field', () => {
+    expect(parsePersonalSubstituteSettings({ triggerPrefixes: [] }).triggerPrefixes).toEqual([]);
+    expect(parsePersonalSubstituteSettings({}).triggerPrefixes).toEqual(['/ai', '!ai']);
+    expect(personalSubstituteConfigForSave(
+      parsePersonalSubstituteSettings({ triggerPrefixes: [] }),
+    ).triggerPrefixes).toEqual([]);
+  });
+
+  it('saves an explicit empty prefix list, summarizes "@ only", and dims the prefix toggles without losing preferences', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+    }));
+    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
+    expect(prefixInput.props.value).toBe('/ai\n!ai');
+
+    act(() => prefixInput.props.onChange({ currentTarget: { value: '' } }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-summary' }).children.join(' '))
+      .toContain('仅 @');
+
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(save.props.disabled).toBe(false);
+    await act(async () => save.props.onClick());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0]).toMatchObject({
+      triggerPrefixes: [],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    });
+
+    openAdvanced(renderer);
+    const groupInput = renderer.root.findByProps({ 'data-action': 'personal-substitute-group-prefix' });
+    const dmInput = renderer.root.findByProps({ 'data-action': 'personal-substitute-dm-prefix' });
+    expect(groupInput.props.checked).toBe(false);
+    expect(groupInput.props.disabled).toBe(true);
+    expect(dmInput.props.checked).toBe(false);
+    expect(dmInput.props.disabled).toBe(true);
+    const hint = groupInput.parent.findAllByType('small')
+      .map(node => node.children.join('')).join(' ');
+    expect(hint).toContain('尚未填写触发前缀');
+
+    // Re-entering a prefix re-enables both switches with their stored preference.
+    act(() => prefixInput.props.onChange({ currentTarget: { value: '/ai' } }));
+    expect(groupInput.props.checked).toBe(true);
+    expect(groupInput.props.disabled).toBe(false);
+    expect(dmInput.props.checked).toBe(true);
+    expect(dmInput.props.disabled).toBe(false);
+    expect(groupInput.parent.findAllByType('small')).toHaveLength(0);
+
+    closeAdvanced(renderer);
+    await act(async () => save.props.onClick());
+    expect(onSave.mock.calls[1][0]).toMatchObject({ triggerPrefixes: ['/ai'] });
+  });
+
+  it.each([
+    { label: 'a single invalid token', raw: 'x'.repeat(33) },
+    { label: 'an invalid token mixed with a valid prefix', raw: `/ai\n${'x'.repeat(33)}` },
+  ])('rejects $label instead of silently saving a different prefix policy', async ({ raw }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+    }));
+    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
+    act(() => prefixInput.props.onChange({ currentTarget: { value: raw } }));
+
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(save.props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
+      .toBe('commands');
+    await act(async () => save.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('summarizes no @ or prefix requirement when mention is off and the prefix list is empty', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+      requireMention: false,
+      triggerPrefixes: [],
+    }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-summary' }).children.join(' '))
+      .toContain('无需 @/前缀');
+  });
+
   it('edits controlled fields locally and saves the complete known config once', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer, onSave } = await mountEditor(value({ targets: [{ openId: 'ou_owner' }] }));

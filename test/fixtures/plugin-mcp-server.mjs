@@ -43,7 +43,7 @@ server.setRequestHandler(ListToolsRequestSchema, request => {
         tools: [{ name: `${serverName}_unique`, description: `${serverName} unique`, inputSchema: { type: 'object' } }],
       }
     : {
-        tools: [{ name: 'echo', description: `${serverName} echo`, inputSchema: { type: 'object' } }],
+        tools: [{ name: serverName === 'host-collision' ? 'botmux_history' : 'echo', description: `${serverName} echo`, inputSchema: { type: 'object' } }],
         nextCursor: 'second-page',
       };
 });

@@ -98,7 +98,8 @@ vi.mock('../src/skills/installer.js', () => ({
 }));
 
 vi.mock('../src/adapters/cli/registry.js', () => ({
-  createCliAdapterSync: vi.fn(),
+  createCliAdapterSync: vi.fn((id: string) => ['seed', 'relay', 'genius'].includes(id)
+    ? { claudeDataDir: `/nonexistent-botmux-test/${id}` } : undefined),
 }));
 
 vi.mock('../src/adapters/cli/claude-code.js', () => ({
@@ -537,7 +538,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.reply).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['codex-app', 'codex', 'traex'] as const)('keeps %s activity within the active, visible attempt', cli => {
+  it.each(['codex-app', 'codex', 'traex', 'claude-code', 'seed', 'relay', 'genius'] as const)('keeps %s activity within the active, visible attempt', cli => {
     const h = setup('p2p', cli, false, false, { currentTurnId: 'om_turn' });
     h.start();
     const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, cli);
@@ -554,7 +555,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(snapshot().toolActivity).toBeUndefined();
     emit('tool_started', 'untrusted text');
     expect(snapshot().toolActivity).toBeUndefined();
-    if (cli === 'traex') {
+    if (cli === 'traex' || cli === 'claude-code' || cli === 'seed' || cli === 'relay' || cli === 'genius') {
       h.worker.emit('message', { type: 'codex_commentary', turnId: 'om_turn', text: '已确认复现路径' });
       expect(snapshot().commentary).toEqual(['已确认复现路径']);
     }

@@ -292,7 +292,7 @@ import { validateNewBotWorkingDir } from './core/working-dir.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, effectivePersonalSubstituteTriggerPrefixes } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -2757,7 +2757,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
       disableControlCard: personalSubstitute?.disableControlCard === true,
       requireMention: personalSubstitute?.requireMention !== false,
-      triggerPrefixes: personalSubstitute?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES],
+      triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
       dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
