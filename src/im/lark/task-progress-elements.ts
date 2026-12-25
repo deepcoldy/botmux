@@ -257,8 +257,11 @@ function escapeCardInline(raw: string, maxChars?: number): string {
   const cleaned = stripCardMarkdownImages(raw.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
     .replace(/\r?\n+/g, ' ')
     .trim();
-  const bounded = maxChars !== undefined ? clipInlineChars(cleaned, maxChars) : cleaned;
-  return closeUnclosedInlineCode(bounded)
+  const clipped = maxChars !== undefined ? clipInlineChars(cleaned, maxChars) : cleaned;
+  // Only truncation can leave a delimiter unclosed; leave valid mixed backtick
+  // runs untouched so markdown-it's own pairing remains authoritative.
+  const bounded = clipped === cleaned ? clipped : closeUnclosedInlineCode(clipped);
+  return bounded
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/~~/g, '\\~\\~')
