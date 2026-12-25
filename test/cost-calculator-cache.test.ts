@@ -867,6 +867,58 @@ describe('readSessionTokenUsageFile caching', () => {
     }
   });
 
+  it('preserves confirmed mixed-model history across an EIO degradation and a successful widen retry', () => {
+    // A confirmed mixed history must survive the preventive EIO degradation:
+    // the successful retry recovers the current model but must not re-price
+    // the cumulative total while the older model history is outside the window.
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-oversized-eio-confirmed-latch.jsonl');
+    writeFileSync(p, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n');
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    const prefixEnd = fileSize(p);
+    truncateSync(p, prefixEnd + 48 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n`);
+    const afterModel = fileSize(p);
+    truncateSync(p, afterModel + 24 * MiB);
+    appendFileSync(p, `\n${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+
+    const tailBase = fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+    const fsReadSync = vi.mocked(readSync);
+    const originalReadSync = fsReadSync.getMockImplementation() as unknown as (
+      fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+    ) => number;
+    let eioRemaining = 1;
+    fsReadSync.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+      if (eioRemaining > 0 && length > 1 && typeof position === 'number' && position < tailBase) {
+        eioRemaining -= 1;
+        const error = new Error('simulated one-shot EIO in back-scan region') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+      return originalReadSync(fd, buffer, offset, length, position);
+    }) as typeof readSync);
+    try {
+      const degraded = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(degraded.tokens?.model).toBeFalsy();
+      expect(degraded.tokens?.modelRecoveryIncomplete).toBe(true);
+
+      const recovered = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(recovered.tokens?.model).toBe('gpt-5-mini');
+      expect(recovered.tokens?.modelAttributionIncomplete).toBe(true);
+      expect(estimateCostUsd(recovered.tokens as any, resolveCardPricingConfig())).toBeNull();
+    } finally {
+      fsReadSync.mockImplementation(originalReadSync as typeof readSync);
+    }
+  });
+
   it('does not inherit attribution from a same-inode truncate rewrite smaller than the cached frontier', () => {
     const MiB = 1024 * 1024;
     const p = join(dir, 'codex-oversized-truncate-rewrite.jsonl');

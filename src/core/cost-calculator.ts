@@ -1024,6 +1024,10 @@ interface UsageFileCacheEntry {
    *  next read must retry the bounded widen instead of serving this degraded
    *  entry as a complete parse; cleared once a read completes the recovery. */
   modelRecoveryIncomplete?: boolean;
+  /** Mixed-model attribution was confirmed by a complete/enough scan and must
+   *  survive a later EIO recovery degradation. Unlike the preventive
+   *  `modelRecoveryIncomplete` flag, a successful widen must not clear it. */
+  confirmedAttributionIncomplete?: boolean;
 }
 
 const usageFileCache = new Map<string, UsageFileCacheEntry>();
@@ -1257,8 +1261,12 @@ function readCodexTokenAggregateCached(
   // past the durable frontier: a same-inode truncate/rewrite (smaller than the
   // frontier) invalidates it. A pending recovery entry holds a preventive
   // missing-model flag from the failed widen, so a successful retry is
-  // authoritative and must be allowed to clear it.
-  const inheritPriorAttribution = canConsiderReplay && !modelRecoveryPending;
+  // authoritative and must be allowed to clear that preventive state. The
+  // separate confirmed bit below survives the recovery degradation itself.
+  const frontierValid = canConsiderReplay;
+  const carriedConfirmedAttributionIncomplete = frontierValid
+    && cached?.confirmedAttributionIncomplete === true;
+  const inheritPriorAttribution = frontierValid && !modelRecoveryPending;
   // Tracked replay windows include the source lines needed to rederive the
   // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
   // latch (mixed-model history no bounded window can reconstruct) is carried
@@ -1425,13 +1433,24 @@ function readCodexTokenAggregateCached(
     // history older than the back-scan window. A fresh window aggregate must
     // not clear a determination already confirmed by the warm cache; while
     // the transcript stays oversized, cost remains withheld until a full
-    // rebuild is possible (the small-file path).
-    if (priorAttributionIncomplete) {
+    // rebuild is possible (the small-file path). The confirmed bit survives
+    // a pending-recovery read even when result inheritance is gated off.
+    if (carriedConfirmedAttributionIncomplete || priorAttributionIncomplete) {
       win.state.modelAttributionIncomplete = true;
       win.previewAgg.modelAttributionIncomplete = true;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
   }
+
+  // Latch the confirmed (non-preventive) attribution state for the next read.
+  // A full scan from offset 0 is authoritative and resets the latch; a
+  // degraded widen must not promote its preventive missing-model tail flag.
+  const scanConfirmedAttribution = state.modelAttributionIncomplete === true;
+  const nextConfirmedAttributionIncomplete = !oversized && !reuseTrackedReplay
+    ? scanConfirmedAttribution
+    : cacheModelRecoveryIncomplete
+      ? carriedConfirmedAttributionIncomplete
+      : carriedConfirmedAttributionIncomplete || scanConfirmedAttribution;
 
   const nextOffset = pendingTailIsInitialResidualLine ? baseOffset : baseOffset + completeBytes;
   let endStat: Stats;
@@ -1494,6 +1513,7 @@ function readCodexTokenAggregateCached(
       result,
       parsedAtMs: now,
       canReadIncrementally: false,
+      confirmedAttributionIncomplete: nextConfirmedAttributionIncomplete,
     });
     closeSync(fd);
     return { agg: previewAgg, result };
@@ -1510,6 +1530,7 @@ function readCodexTokenAggregateCached(
     parsedAtMs: now,
     canReadIncrementally,
     modelRecoveryIncomplete: cacheModelRecoveryIncomplete,
+    confirmedAttributionIncomplete: nextConfirmedAttributionIncomplete,
   });
   closeSync(fd);
   return { agg: previewAgg, result };
