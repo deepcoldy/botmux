@@ -140,6 +140,7 @@ import {
   sessionKey,
   sessionAnchorId,
   storedSessionAnchorId,
+  storedRuntimeSessionAnchorId,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
@@ -4956,6 +4957,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
         continue;
       }
       restoredRuntimeRoutingAnchor = hydrated.runtimeRoutingAnchor;
+    } else if (session.personalSubstituteSessionLane) {
+      // Personal-substitute lanes need no external hydration: their durable
+      // privilege lane and visible session anchor fully determine the same
+      // virtual registry key that authenticated admission selected.
+      restoredRuntimeRoutingAnchor = storedRuntimeSessionAnchorId(session);
     }
     // New worker generation ⇒ no registered preview port. Runs before every
     // branch below (adopt / queued / ordinary / close / quarantine — including
@@ -6322,7 +6328,7 @@ export async function takeOverDurableActiveRemoteSession(
   if (unsupported) return { ok: false, error: 'unsupported_session', detail: unsupported };
   const expectedAppId = canonical.larkAppId!;
   const expectedSessionId = canonical.sessionId;
-  const expectedAnchor = storedSessionAnchorId(canonical);
+  const expectedAnchor = storedRuntimeSessionAnchorId(canonical);
   const key = sessionKey(expectedAnchor, expectedAppId);
 
   return withActiveSessionKeyLock(activeSessions, key, async () => {
@@ -6360,7 +6366,7 @@ export async function takeOverDurableActiveRemoteSession(
       && (!session.larkAppId || session.larkAppId === expectedAppId)
       && (session.scope === 'chat' ? 'chat' : 'thread')
         === (canonical.scope === 'chat' ? 'chat' : 'thread')
-      && storedSessionAnchorId(session) === expectedAnchor,
+      && storedRuntimeSessionAnchorId(session) === expectedAnchor,
     );
     if (localConflict) {
       return {
@@ -6391,7 +6397,7 @@ export async function takeOverDurableActiveRemoteSession(
     const persisted = sessionStore.getOwnedSession(expectedSessionId);
     if (!persisted || persisted.status !== 'active'
         || persisted.larkAppId !== expectedAppId
-        || storedSessionAnchorId(persisted) !== expectedAnchor) {
+        || storedRuntimeSessionAnchorId(persisted) !== expectedAnchor) {
       return {
         ok: false,
         error: 'materialization_failed',
@@ -6433,6 +6439,7 @@ export async function takeOverDurableActiveRemoteSession(
       lastCodexAppInput: persisted.lastCodexAppInput,
       replyThreadAliases: persisted.replyThreadAliases,
       currentReplyTarget: persisted.currentReplyTarget,
+      ...(persisted.personalSubstituteSessionLane ? { runtimeRoutingAnchor: expectedAnchor } : {}),
       suppressRecoveryCard: true,
     };
     messageQueue.ensureQueue(expectedAnchor);
@@ -6542,7 +6549,7 @@ export async function resumeSession(
 
   const scope: 'thread' | 'chat' = session.scope === 'chat' ? 'chat' : 'thread';
   const larkAppId = session.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '';
-  const anchor = storedSessionAnchorId(session);
+  const anchor = storedRuntimeSessionAnchorId(session);
   const key = sessionKey(anchor, larkAppId);
 
   return withActiveSessionKeyLock(activeSessions, key, async () => {
@@ -6630,7 +6637,7 @@ export async function resumeSession(
     // otherwise a disk-only legacy anchor can be ghosted by the resumed row.
     && (!s.larkAppId || s.larkAppId === larkAppId)
     && (s.scope === 'chat' ? 'chat' : 'thread') === scope
-    && storedSessionAnchorId(s) === anchor,
+    && storedRuntimeSessionAnchorId(s) === anchor,
   );
   const realConflict = conflicts.find(s =>
     hasProtectedSessionMutationOwnership(s)
@@ -6734,6 +6741,7 @@ export async function resumeSession(
     lastCodexAppInput: session.lastCodexAppInput,
     replyThreadAliases: session.replyThreadAliases,
     currentReplyTarget: session.currentReplyTarget,
+    ...(session.personalSubstituteSessionLane ? { runtimeRoutingAnchor: anchor } : {}),
     // A Remote Runner resume is only provisionally active until its rebuilt
     // provider generation publishes a durable remoteSessionId. Do not let the
     // worker's ready/screen events overwrite the still-canonical closed card;

@@ -234,7 +234,15 @@ export function recordPending(sessionId: string, triggerId: string, createdAt: n
     withFileLockSync(getFilePath(sessionId), () => {
       const file = loadStrict(sessionId);
       if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) return;
-      if (file.results[triggerId] !== undefined) return;
+      if (file.results[triggerId] !== undefined) {
+        // Ownerless legacy file with an existing trigger: backfill ownership
+        // without overwriting the existing result or moving latestTriggerId.
+        if (!file.ownerLarkAppId && ownerLarkAppId) {
+          file.ownerLarkAppId = ownerLarkAppId;
+          save(sessionId, file);
+        }
+        return;
+      }
       if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
       file.results[triggerId] = { status: 'pending', createdAt };
       file.latestTriggerId = triggerId;
@@ -296,38 +304,46 @@ export function recordCompleted(
   // A completed proof can replace an ambiguous dispatch_unknown outcome.
   // An explicit worker failure or caller interrupt is already terminal; a
   // late transcript/fallback must not promote either to a successful result.
-  ensureDir();
+  // Best-effort (never throws on disk/corrupt/lock fault, aligned with
+  // recordPending), yet fail-closed on owner mismatch and corrupt/unreadable
+  // files via loadStrict so cross-owner or corrupt data is never clobbered.
   let transition: AsyncTriggerSettledTransition | undefined;
-  withFileLockSync(getFilePath(sessionId), () => {
-    const file = load(sessionId);
-    if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
-    const prev = file.results[triggerId];
-    // An acknowledged explicit interrupt is the caller-selected terminal
-    // boundary. A late transcript final may have been emitted concurrently
-    // with Ctrl+C, but must not rewrite the externally observed cancellation.
-    if (prev?.status === 'interrupted'
-      || (prev?.status === 'failed' && prev.reason === 'turn_terminal')) return;
-    const wasTerminal = isTerminalStatus(prev?.status);
-    file.results[triggerId] = {
-      status: 'completed',
-      createdAt: prev?.createdAt ?? completedAt,
-      completedAt,
-      content,
-      ...(usage ? { usage } : {}),
-    };
-    if (!file.latestTriggerId) file.latestTriggerId = triggerId;
-    save(sessionId, file);
-    if (!wasTerminal && file.ownerLarkAppId) {
-      transition = {
-        ownerLarkAppId: file.ownerLarkAppId,
-        sessionId,
-        triggerId,
+  try {
+    ensureDir();
+    withFileLockSync(getFilePath(sessionId), () => {
+      const file = loadStrict(sessionId);
+      if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) return;
+      const prev = file.results[triggerId];
+      // An acknowledged explicit interrupt is the caller-selected terminal
+      // boundary. A late transcript final may have been emitted concurrently
+      // with Ctrl+C, but must not rewrite the externally observed cancellation.
+      if (prev?.status === 'interrupted'
+        || (prev?.status === 'failed' && prev.reason === 'turn_terminal')) return;
+      if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
+      const wasTerminal = isTerminalStatus(prev?.status);
+      file.results[triggerId] = {
         status: 'completed',
-        settledAtMs: completedAt,
+        createdAt: prev?.createdAt ?? completedAt,
+        completedAt,
         content,
+        ...(usage ? { usage } : {}),
       };
-    }
-  });
+      if (!file.latestTriggerId) file.latestTriggerId = triggerId;
+      save(sessionId, file);
+      if (!wasTerminal && file.ownerLarkAppId) {
+        transition = {
+          ownerLarkAppId: file.ownerLarkAppId,
+          sessionId,
+          triggerId,
+          status: 'completed',
+          settledAtMs: completedAt,
+          content,
+        };
+      }
+    });
+  } catch (err) {
+    logger.debug(`Failed to persist completed async trigger ${triggerId} for ${sessionId}: ${err}`);
+  }
   notifyAsyncTriggerSettlement(transition);
 }
 
@@ -518,19 +534,24 @@ export function recordSteerParked(
   now: number,
   ownerLarkAppId: string,
 ): void {
-  ensureDir();
-  withFileLockSync(getFilePath(sessionId), () => {
-    const file = load(sessionId);
-    const prev = file.results[triggerId];
-    if (prev && prev.status !== 'pending') return;
-    if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
-    file.results[triggerId] = {
-      status: 'pending',
-      createdAt: prev?.createdAt ?? now,
-      steerParkedBy: successorTurnId,
-    };
-    save(sessionId, file);
-  });
+  try {
+    ensureDir();
+    withFileLockSync(getFilePath(sessionId), () => {
+      const file = loadStrict(sessionId);
+      if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) return;
+      const prev = file.results[triggerId];
+      if (prev && prev.status !== 'pending') return;
+      if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
+      file.results[triggerId] = {
+        status: 'pending',
+        createdAt: prev?.createdAt ?? now,
+        steerParkedBy: successorTurnId,
+      };
+      save(sessionId, file);
+    });
+  } catch (err) {
+    logger.debug(`Failed to persist steer-parked async trigger ${triggerId} for ${sessionId}: ${err}`);
+  }
 }
 
 export type SupersedePendingTriggerOutcome =
