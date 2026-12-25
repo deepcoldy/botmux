@@ -5707,7 +5707,7 @@ export async function handleCommand(
                 markInitialUserTurnPending,
                 publishAttentionPatch,
               });
-              if (outcome.kind === 'aborted') {
+              if (outcome.kind === 'aborted' || outcome.kind === 'retry_pending') {
                 return { kind: 'not_started' as const };
               }
               if (outcome.kind === 'promoted_tail' && outcome.forkAccepted) {

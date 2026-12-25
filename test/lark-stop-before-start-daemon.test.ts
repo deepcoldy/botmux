@@ -2074,4 +2074,338 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     expect(dsAuth.workingDir).toBe(dir);
     expect(dsAuth.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['ts_auth_m2', 'ts_auth_m3']);
   });
+
+  it('keeps the original topic-start card retryable via real handleCardAction when promoted-tail forkWorker returns false, re-checking auth/model and guaranteeing single exact delivery without re-wrapping', async () => {
+    const dir = tempDirs[tempDirs.length - 1]!;
+    const selectedDir = mkdtempSync(join(tmpdir(), 'botmux-ts-retry-false-'));
+    tempDirs.push(selectedDir);
+    const userB = 'ou_user_b_retry_false';
+    const userC = 'ou_user_c_retry_false';
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER, userB, userC],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      customModels: ['choose-me'],
+      customModelsOnly: true,
+      replyCardMode: 'unified',
+    } as any);
+
+    const rootId = 'om_root_ts_card_retry_false';
+    const cardId = 'om_card_ts_retry_false';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-ts-card-retry-false',
+      turnId: 'ts_rf_m1',
+      worktreeCreating: true,
+    });
+    ds.workingDir = dir;
+    ds.session.workingDir = dir;
+    ds.repoCardMessageId = cardId;
+    ds.session.pendingRepoSetup = {
+      mode: 'picker',
+      requiresConfirmation: true,
+      repoCardMessageId: cardId,
+      linkRefMode: 'disabled',
+      prompt: 'cancelled M1',
+      turnId: 'ts_rf_m1',
+    };
+    ds.session.queuedActivationTail = [
+      {
+        id: 'rf-tail-m2',
+        order: 1,
+        turnId: 'ts_rf_m2',
+        userPrompt: 'M2 exact retry on false',
+        enqueuedAt: Date.now(),
+        cliInput: {
+          content: '<followup>M2 exact retry on false</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: userB, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: userB, type: 'user' } },
+      },
+      {
+        id: 'rf-tail-m3',
+        order: 2,
+        turnId: 'ts_rf_m3',
+        userPrompt: 'M3 FIFO stays behind M2',
+        enqueuedAt: Date.now() + 1,
+        cliInput: {
+          content: '<followup>M3 FIFO stays behind M2</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: userC, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: userC, type: 'user' } },
+      },
+    ];
+    sessionStore.updateSession(ds.session);
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    ds.worktreeCreating = false;
+
+    const submitSameCard = (operatorOpenId = OWNER, model = 'choose-me') => handleCardAction(
+      {
+        context: { open_message_id: cardId },
+        operator: { open_id: operatorOpenId },
+        action: {
+          value: { action: 'topic_start_submit', root_id: rootId, session_id: ds.session.sessionId },
+          form_value: { topic_start_repo: selectedDir, topic_start_model: model },
+        },
+      },
+      {
+        activeSessions: daemonActiveSessions,
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getActiveCount: () => daemonActiveSessions.size,
+        lastRepoScan: new Map(),
+      },
+      APP_ID,
+    );
+
+    // 1st attempt: forkWorker declines (returns false) -> card NOT consumed/withdrawn,
+    // pendingRepo & requiresConfirmation retained, workingDir & modelPin rolled back.
+    workerPoolMocks.forkWorker
+      .mockReturnValueOnce(false)
+      .mockImplementationOnce((target: DaemonSession) => {
+        target.worker = { killed: false, send: vi.fn() } as any;
+        return true;
+      });
+    const loc = localeForBot(APP_ID);
+    const firstRes = await submitSameCard();
+    expect(firstRes?.toast?.type).toBe('error');
+    expect(firstRes?.toast?.content).toBe(t('card.topic_start.failed', undefined, loc));
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    const firstPayload = workerPoolMocks.forkWorker.mock.calls[0]?.[1];
+    expect(firstPayload?.content).toContain('M2 exact retry on false');
+    expect(firstPayload?.isFollowUp).not.toBe(true);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.repoCardMessageId).toBe(cardId);
+    expect(ds.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(ds.session.pendingRepoSetup?.prompt).toBe('');
+    expect(sessionStore.getSession(ds.session.sessionId)?.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(sessionStore.getSession(ds.session.sessionId)?.pendingRepoSetup?.prompt).toBe('');
+    expect(ds.workingDir).toBe(dir);
+    expect(ds.session.workingDir).toBe(dir);
+    expect(ds.session.modelPin).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.modelPin).toBeUndefined();
+    expect(ds.session.queuedActivationPending).toBe(true);
+    expect(ds.session.queuedActivationTurnId).toBe('ts_rf_m2');
+    expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['ts_rf_m3']);
+    expect(clientMocks.deleteMessage).not.toHaveBeenCalled();
+
+    // Negative control A: stranger cannot trigger retry on the retained card.
+    const strangerRes = await submitSameCard(STRANGER);
+    expect(strangerRes).toBeUndefined();
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.repoCardMessageId).toBe(cardId);
+
+    // Negative control B: revoking the selected model blocks retry without writing modelPin.
+    getBot(APP_ID).config.customModels = ['other-model'];
+    const revokedRes = await submitSameCard(OWNER, 'choose-me');
+    expect(revokedRes?.toast?.type).toBe('warning');
+    expect(revokedRes?.toast?.content).toBe(t('card.topic_start.model_changed', undefined, loc));
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds.session.modelPin).toBeUndefined();
+
+    // Restore valid model -> exact same-card retry succeeds with identical M2 payload & modelPin.
+    getBot(APP_ID).config.customModels = ['choose-me'];
+    const retryRes = await submitSameCard(OWNER, 'choose-me');
+    expect(retryRes).toBeUndefined();
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    const secondPayload = workerPoolMocks.forkWorker.mock.calls[1]?.[1];
+    const secondOpts = workerPoolMocks.forkWorker.mock.calls[1]?.[2];
+    expect(secondPayload?.content).toBe(firstPayload?.content);
+    expect(secondPayload?.content).not.toContain('cancelled M1');
+    expect(secondPayload?.content).not.toContain('<followup>');
+    expect(secondOpts?.turnId).toBe('ts_rf_m2');
+    expect(secondOpts?.trustedCaller?.requestUserOpenId).toBe(userB);
+    expect(ds.pendingRepo).toBe(false);
+    expect(ds.workingDir).toBe(selectedDir);
+    expect(ds.session.workingDir).toBe(selectedDir);
+    expect(ds.session.modelPin?.model).toBe('choose-me');
+    expect(sessionStore.getSession(ds.session.sessionId)?.modelPin?.model).toBe('choose-me');
+    expect(ds.session.pendingRepoSetup).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.pendingRepoSetup).toBeUndefined();
+    expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['ts_rf_m3']);
+
+    // Negative control C: 3rd click on the same card after successful start is rejected (single delivery).
+    const replayRes = await submitSameCard(OWNER, 'choose-me');
+    expect(replayRes?.toast?.type).toBe('warning');
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+  });
+
+  it('keeps the original topic-start card retryable via real handleCardAction when promoted-tail forkWorker throws, while leaving non-topic-start false-fork semantics unchanged', async () => {
+    const dir = tempDirs[tempDirs.length - 1]!;
+    const selectedDir = mkdtempSync(join(tmpdir(), 'botmux-ts-retry-throw-'));
+    tempDirs.push(selectedDir);
+    const userB = 'ou_user_b_retry_throw';
+    const userC = 'ou_user_c_retry_throw';
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER, userB, userC],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      customModels: ['choose-me'],
+      customModelsOnly: true,
+      replyCardMode: 'unified',
+    } as any);
+
+    const rootId = 'om_root_ts_card_retry_throw';
+    const cardId = 'om_card_ts_retry_throw';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-ts-card-retry-throw',
+      turnId: 'ts_rt_m1',
+      worktreeCreating: true,
+    });
+    ds.workingDir = dir;
+    ds.session.workingDir = dir;
+    ds.repoCardMessageId = cardId;
+    ds.session.pendingRepoSetup = {
+      mode: 'picker',
+      requiresConfirmation: true,
+      repoCardMessageId: cardId,
+      linkRefMode: 'disabled',
+      prompt: 'cancelled M1',
+      turnId: 'ts_rt_m1',
+    };
+    ds.session.queuedActivationTail = [
+      {
+        id: 'rt-tail-m2',
+        order: 1,
+        turnId: 'ts_rt_m2',
+        userPrompt: 'M2 exact retry on throw',
+        enqueuedAt: Date.now(),
+        cliInput: {
+          content: '<followup>M2 exact retry on throw</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: userB, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: userB, type: 'user' } },
+      },
+      {
+        id: 'rt-tail-m3',
+        order: 2,
+        turnId: 'ts_rt_m3',
+        userPrompt: 'M3 FIFO stays behind M2 on throw',
+        enqueuedAt: Date.now() + 1,
+        cliInput: {
+          content: '<followup>M3 FIFO stays behind M2 on throw</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: userC, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: userC, type: 'user' } },
+      },
+    ];
+    sessionStore.updateSession(ds.session);
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    ds.worktreeCreating = false;
+
+    const submitSameCard = () => handleCardAction(
+      {
+        context: { open_message_id: cardId },
+        operator: { open_id: OWNER },
+        action: {
+          value: { action: 'topic_start_submit', root_id: rootId, session_id: ds.session.sessionId },
+          form_value: { topic_start_repo: selectedDir, topic_start_model: 'choose-me' },
+        },
+      },
+      {
+        activeSessions: daemonActiveSessions,
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getActiveCount: () => daemonActiveSessions.size,
+        lastRepoScan: new Map(),
+      },
+      APP_ID,
+    );
+
+    workerPoolMocks.forkWorker
+      .mockImplementationOnce(() => { throw new Error('forced fork throw'); })
+      .mockImplementationOnce((target: DaemonSession) => {
+        target.worker = { killed: false, send: vi.fn() } as any;
+        return true;
+      });
+    const loc = localeForBot(APP_ID);
+    const firstRes = await submitSameCard();
+    expect(firstRes?.toast?.type).toBe('error');
+    expect(firstRes?.toast?.content).toBe(t('card.topic_start.failed', undefined, loc));
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    const firstPayload = workerPoolMocks.forkWorker.mock.calls[0]?.[1];
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.repoCardMessageId).toBe(cardId);
+    expect(ds.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(ds.session.pendingRepoSetup?.prompt).toBe('');
+    expect(sessionStore.getSession(ds.session.sessionId)?.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(sessionStore.getSession(ds.session.sessionId)?.pendingRepoSetup?.prompt).toBe('');
+    expect(ds.workingDir).toBe(dir);
+    expect(ds.session.workingDir).toBe(dir);
+    expect(ds.session.modelPin).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.modelPin).toBeUndefined();
+    expect(ds.session.queuedActivationPending).toBe(true);
+    expect(ds.session.queuedActivationTurnId).toBe('ts_rt_m2');
+    expect(clientMocks.deleteMessage).not.toHaveBeenCalled();
+
+    // Exact same-card retry succeeds with identical M2 payload, valid modelPin, and single delivery.
+    const retryRes = await submitSameCard();
+    expect(retryRes).toBeUndefined();
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[1]?.content).toBe(firstPayload?.content);
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[1]?.content).toContain('M2 exact retry on throw');
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[1]?.content).not.toContain('cancelled M1');
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[1]?.content).not.toContain('<followup>');
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[2]?.turnId).toBe('ts_rt_m2');
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[2]?.trustedCaller?.requestUserOpenId).toBe(userB);
+    expect(ds.pendingRepo).toBe(false);
+    expect(ds.workingDir).toBe(selectedDir);
+    expect(ds.session.modelPin?.model).toBe('choose-me');
+    expect(sessionStore.getSession(ds.session.sessionId)?.modelPin?.model).toBe('choose-me');
+    expect(ds.session.pendingRepoSetup).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.pendingRepoSetup).toBeUndefined();
+    expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['ts_rt_m3']);
+
+    const replayRes = await submitSameCard();
+    expect(replayRes?.toast?.type).toBe('warning');
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+
+    // Negative control: non-topic-start picker with forkWorker=false keeps original semantics.
+    const rootPlain = 'om_root_plain_picker_false';
+    const dsPlain = createPendingDaemonSession(rootPlain, {
+      sessionId: 'sess-plain-picker-false',
+      turnId: 'plain_m1',
+      worktreeCreating: true,
+    });
+    dsPlain.workingDir = dir;
+    dsPlain.session.workingDir = dir;
+    dsPlain.repoCardMessageId = 'om_plain_card';
+    dsPlain.session.pendingRepoSetup = {
+      mode: 'picker',
+      linkRefMode: 'disabled',
+      prompt: 'cancelled M1',
+      turnId: 'plain_m1',
+    };
+    dsPlain.session.queuedActivationTail = [{
+      id: 'plain-m2', order: 1, turnId: 'plain_m2',
+      userPrompt: 'M2 plain picker', enqueuedAt: Date.now(),
+      cliInput: { content: '<followup>M2 plain picker</followup>', isFollowUp: true },
+      openingSource: { sender: { openId: userB, type: 'user' } },
+    }];
+    sessionStore.updateSession(dsPlain.session);
+    expect(commitPendingOpeningCancellation(dsPlain).cancelled).toBe(true);
+    dsPlain.worktreeCreating = false;
+
+    workerPoolMocks.forkWorker.mockReturnValueOnce(false);
+    const plainRes = await commitRepoSelection(
+      {
+        ds: dsPlain, rootId: rootPlain, cardMessageId: 'om_plain_card',
+        larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      selectedDir,
+      'plain-selected',
+    );
+    expect(plainRes).toBe(false);
+    expect(dsPlain.pendingRepo).toBe(false);
+    expect(dsPlain.repoCardMessageId).toBeUndefined();
+  });
 });

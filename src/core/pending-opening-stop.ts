@@ -734,6 +734,7 @@ async function buildPromotedOpeningCliInput(
 export type CancelledPendingOpeningCommitOutcome =
   | { kind: 'cancelled_idle'; cancelledTurnId?: string }
   | { kind: 'promoted_tail'; cancelledTurnId?: string; forkAccepted: boolean }
+  | { kind: 'retry_pending' }
   | { kind: 'aborted' };
 
 /**
@@ -758,6 +759,12 @@ export async function settleCancelledPendingOpeningInCommit(
      *  if promotion or fork fails/aborts. Never called on cancelled-idle or
      *  aborted paths. */
     commitLaunchSelection?: () => () => void;
+    /** When true (topic-start confirmation form), a rejected or throwing
+     *  promoted-tail fork preserves `pendingRepo` and stripped confirmation-form
+     *  metadata (`requiresConfirmation`, card id, `preparedWorktree`, empty
+     *  prompt) so the user can retry from the exact same card without consuming
+     *  it or re-wrapping the already-promoted activation journal. */
+    retainTopicStartRetry?: boolean;
     ensureSessionWhiteboard: (ds: DaemonSession) => void;
     prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined;
     canPrepareTurn: (ds: DaemonSession, turnId: string) => boolean;
@@ -776,7 +783,19 @@ export async function settleCancelledPendingOpeningInCommit(
     publishAttentionPatch: (ds: DaemonSession) => void;
   },
 ): Promise<CancelledPendingOpeningCommitOutcome> {
-  const forkPromotedJournal = (cancelledTurnId: string | undefined): CancelledPendingOpeningCommitOutcome => {
+  const buildStrippedTopicStartRetrySetup = (
+    setup: PendingRepoSetup | undefined,
+  ): PendingRepoSetup | undefined => {
+    if (!opts.retainTopicStartRetry) return undefined;
+    const meta = extractPendingRepoSetupMeta(setup) ?? ds.pendingOpeningStop?.setupMeta;
+    if (!meta?.requiresConfirmation) return undefined;
+    return { ...meta, prompt: '' };
+  };
+
+  const forkPromotedJournal = (
+    cancelledTurnId: string | undefined,
+    onForkFailure?: () => void,
+  ): CancelledPendingOpeningCommitOutcome => {
     const promotedInput = ds.session.queuedActivationInput!;
     const promotedTurnId = ds.session.queuedActivationTurnId;
     const sourceMessageId = opts.wasAutoWorktree && promotedTurnId
@@ -808,11 +827,23 @@ export async function settleCancelledPendingOpeningInCommit(
       ds.pendingPrompt = undefined;
       ds.pendingPromptEnqueuedAt = undefined;
       ds.initialStartPending = false;
+      onForkFailure?.();
       opts.publishAttentionPatch(ds);
       throw err;
     }
     ds.pendingPrompt = undefined;
     ds.pendingPromptEnqueuedAt = undefined;
+    if (!forkAccepted && opts.retainTopicStartRetry) {
+      // Keep the topic-start confirmation card retryable instead of consuming
+      // it or clearing pendingRepo when forkWorker declines the launch.
+      ds.initialStartPending = false;
+      onForkFailure?.();
+      opts.publishAttentionPatch(ds);
+      return { kind: 'retry_pending' };
+    }
+    if (!forkAccepted && opts.commitLaunchSelection) {
+      onForkFailure?.();
+    }
     ds.pendingRepo = false;
     ds.initialStartPending = forkAccepted ? ds.session.queuedActivationPending === true : false;
     opts.publishAttentionPatch(ds);
@@ -826,8 +857,8 @@ export async function settleCancelledPendingOpeningInCommit(
     || hasBufferedPendingOpening(ds);
 
   // Path 1: A prior attempt already promoted the tail head into the durable
-  // activation journal, then forkWorker threw before clearing pendingRepo.
-  // Replay that exact promoted journal without re-promoting or re-wrapping.
+  // activation journal, then forkWorker returned false or threw before clearing
+  // pendingRepo. Replay that exact promoted journal without re-promoting or re-wrapping.
   if (!needsCancel && hasRecoverablePromotedActivation(ds.session)) {
     transferPendingOpeningStopReceipt(ds);
     const promotedTurnId = ds.session.queuedActivationTurnId;
@@ -840,15 +871,22 @@ export async function settleCancelledPendingOpeningInCommit(
     const priorWorkingDir = ds.workingDir;
     const priorSessionWorkingDir = ds.session.workingDir;
     const priorRiffRepoDirs = ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined;
+    const priorPendingRepoSetup = ds.session.pendingRepoSetup;
+    const retrySetup = buildStrippedTopicStartRetrySetup(priorPendingRepoSetup);
     const priorCancelledPreparationTurnIds = ds.session.cancelledPreparationTurnIds
       ? [...ds.session.cancelledPreparationTurnIds]
       : undefined;
     recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
+    // Clear stripped retry metadata before commit/fork so worker-pool's empty
+    // pending-repo guard never mistakes a Codex App empty forkInput for a bare
+    // /repo launch; restore it only if fork fails/rejects.
+    if (retrySetup) ds.session.pendingRepoSetup = undefined;
     let rollbackLaunch: (() => void) | undefined;
     if (opts.commitLaunchSelection) {
       try {
         rollbackLaunch = opts.commitLaunchSelection();
       } catch (err) {
+        ds.session.pendingRepoSetup = priorPendingRepoSetup;
         ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
         throw err;
       }
@@ -860,20 +898,15 @@ export async function settleCancelledPendingOpeningInCommit(
         ds.workingDir = priorWorkingDir;
         ds.session.workingDir = priorSessionWorkingDir;
         ds.session.riffRepoDirs = priorRiffRepoDirs;
+        ds.session.pendingRepoSetup = priorPendingRepoSetup;
         ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
         throw err;
       }
     }
-    try {
-      const result = forkPromotedJournal(resolvedCancelledCardTurnId());
-      if (result.kind === 'promoted_tail' && !result.forkAccepted && rollbackLaunch) {
-        rollbackLaunch();
-      }
-      return result;
-    } catch (err) {
+    return forkPromotedJournal(resolvedCancelledCardTurnId(), () => {
+      if (retrySetup) ds.session.pendingRepoSetup = retrySetup;
       rollbackLaunch?.();
-      throw err;
-    }
+    });
   }
 
   const hasTail = hasPendingQueuedActivationTail(ds.session);
@@ -1075,6 +1108,7 @@ export async function settleCancelledPendingOpeningInCommit(
   // a separate write here would leave a crash window with neither a setup owner
   // nor a promoted journal for the durable tail.
   const priorPendingRepoSetup = ds.session.pendingRepoSetup;
+  const retrySetup = buildStrippedTopicStartRetrySetup(priorPendingRepoSetup);
   const priorInitialUserTurnPending = ds.session.initialUserTurnPending;
   const priorCancelledPreparationTurnIds = ds.session.cancelledPreparationTurnIds
     ? [...ds.session.cancelledPreparationTurnIds]
@@ -1115,14 +1149,8 @@ export async function settleCancelledPendingOpeningInCommit(
     return { kind: 'aborted' };
   }
 
-  try {
-    const result = forkPromotedJournal(resolvedCancelledCardTurnId());
-    if (result.kind === 'promoted_tail' && !result.forkAccepted && opts.commitLaunchSelection) {
-      rollbackLaunch();
-    }
-    return result;
-  } catch (err) {
+  return forkPromotedJournal(resolvedCancelledCardTurnId(), () => {
+    if (retrySetup) ds.session.pendingRepoSetup = retrySetup;
     rollbackLaunch();
-    throw err;
-  }
+  });
 }
