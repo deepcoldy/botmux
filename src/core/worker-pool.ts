@@ -46309,6 +46309,14 @@ function setupWorkerHandlers(
     // turn_input_committed, session_ready_ack): dropping them silently strands
     // workerReady or parks deferred scheduled runs until timeout.
     const logRejected = (reason: string) => {
+      if (msg.type === 'managed_turn_origin' && msg.requestId && ds.worker === worker && worker.connected) {
+        try {
+          worker.send({ type: 'managed_turn_origin_applied', sessionId: msg.sessionId,
+            requestId: msg.requestId, workerGeneration: msg.workerGeneration ?? 0,
+            turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, capability: msg.capability,
+            ok: false, error: reason } satisfies DaemonToWorker);
+        } catch { /* A disconnected worker retains its bounded fail-closed timeout. */ }
+      }
       if (msg.type === 'plugin_result_delivery' && ds.worker === worker) {
         const delivery = /^host_[a-f0-9]{64}$/.test(msg.deliveryId) ? msg.deliveryId.slice(0, 24) : '-';
         logger.warn(`[${t}] Plugin result scope rejected reason=${reason} delivery=${delivery}`);
@@ -46528,7 +46536,11 @@ function setupWorkerHandlers(
     if (ingestedNativeDelivery) {
       completeWorkerOrdinaryImDelivery(worker, ingestedNativeDelivery.turnId, ingestedNativeDelivery.context);
     }
-    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
+    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg),
+      sessionController.preparedOriginFor(
+        msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
+        admission.context,
+      ));
     if (admission.kind === 'reject') {
       logRejected(admission.reason);
       applyLiveWorkerRevokeBackstop(admission.reason);
