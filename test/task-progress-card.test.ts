@@ -844,16 +844,74 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
   });
 
   it.each([
+    ['部署失败且测试失败。部署没再失败。', false, '测试失败', '部署没再失败'],
+    ['部署超时且测试超时。部署没再超时。', false, '测试超时', '部署没再超时'],
+    ['Tests failed and deployment timed out. Tests had no more failures.', true, 'deployment timed out', 'Tests had no more failures'],
+  ])('only clears the named subject and failure type when one stops recurring: %s', (update, en, blocker, result) => {
+    const title = en ? 'Task summary' : '任务总结';
+    expect(codexProgressSummary(null, ['started', update], en))
+      .toBe(`${title}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+  });
+
+  it.each([
     ['测试正在运行。测试全部通过。', false, '✓ 结果 · 测试全部通过'],
     ['测试正在运行。测试失败。', false, '⚠ 阻碍 · 测试失败'],
     ['The tests are running. Tests failed.', true, '⚠ Blocked · Tests failed'],
+    ['部署已开始。部署成功。', false, '✓ 结果 · 部署成功'],
+    ['部署已开始。部署失败。', false, '⚠ 阻碍 · 部署失败'],
+    ['正在运行测试。测试失败。', false, '⚠ 阻碍 · 测试失败'],
+    ['The tests are running. The tests are not passing.', true, '⚠ Blocked · The tests are not passing'],
   ])('clears the same-subject current row after a terminal update: %s', (update, en, row) => {
     const summary = codexProgressSummary(null, ['started', update], en)!;
     expect(summary.split('\n').slice(1)).toEqual([row]);
   });
 
   it.each([
+    ['我会将说明文档更新。', '将说明文档更新'],
+    ['我会解释失败原因并修复问题。', '解释失败原因并修复问题'],
+  ])('keeps a real engineering action after reporting-like wording: %s', (update, next) => {
+    expect(codexProgressSummary(null, ['开始。', update], false))
+      .toBe(`任务总结\n○ 下一步 · ${next}`);
+  });
+
+  it.each([
+    ['部署失败。Checklist 已保存。', false, '部署失败', 'Checklist 已保存'],
+    ['测试失败。文档已更新。', false, '测试失败', '文档已更新'],
+    ['部署失败。我已提交代码。', false, '部署失败', '已提交代码'],
+  ])('keeps a blocker when an unrelated ordinary result has no terminal subject: %s', (update, en, blocker, result) => {
+    expect(codexProgressSummary(null, ['开始。', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+  });
+
+  it.each([
+    ['正在排查失败原因。', false, '排查失败原因'],
+    ['正在修复部署失败。', false, '修复部署失败'],
+    ['I am testing the fixed build.', true, 'testing the fixed build'],
+  ])('treats explicit ongoing activity with failure or result nouns as current: %s', (update, en, current) => {
+    expect(codexProgressSummary(null, ['开始。', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '▶ Now' : '▶ 当前'} · ${current}`);
+  });
+
+  it.each([
+    ['部署失败，但测试也失败。', '部署失败，但测试也失败'],
+    ['Deployment failed, but tests also failed.', 'Deployment failed, but tests also failed'],
+    ['Deployment failed but tests also failed.', 'Deployment failed but tests also failed'],
+  ])('keeps independent blockers joined by contrastive connectors: %s', (update, blocker) => {
+    const en = update.startsWith('Deployment');
+    expect(codexProgressSummary(null, ['开始。', update], en))
+      .toBe(`${en ? 'Task summary\n⚠ Blocked' : '任务总结\n⚠ 阻碍'} · ${blocker}`);
+  });
+
+  it('resolves one of two contrastive blockers without dropping the other', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署失败，但测试也失败。测试已通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署失败\n✓ 结果 · 测试已通过');
+    expect(codexProgressSummary(null, ['开始。', '部署失败，但测试也失败。部署完成。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试也失败\n✓ 结果 · 部署完成');
+  });
+
+  it.each([
     ['部署失败。部署完成。', false, '部署完成'],
+    ['部署失败。已成功。', false, '已成功'],
     ['Build failed. The build is now complete.', true, 'The build is now complete'],
     ['Tests failed. No more failures occurred.', true, 'No more failures occurred'],
   ])('resolves a blocker from completion or non-recurrence: %s', (update, en, result) => {
@@ -864,9 +922,17 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(summary).not.toContain(en ? 'Blocked' : '阻碍');
   });
 
-  it('clears a waiting dependency when the dependency ends', () => {
-    expect(codexProgressSummary(null, ['开始。', '等待测试。测试结束了。'], false))
-      .toBe('任务总结\n✓ 结果 · 测试结束了');
+  it.each([
+    ['等待测试。测试结束了。', false, '测试结束了'],
+    ['Waiting for the build. The build is complete.', true, 'The build is complete'],
+    ['Waiting for the build. The build is finished.', true, 'The build is finished'],
+    ['Waiting for the build. The build ended.', true, 'The build ended'],
+    ['Waiting for the build. The build is now complete.', true, 'The build is now complete'],
+    ['Waiting for CI. CI is now complete.', true, 'CI is now complete'],
+  ])('clears a waiting dependency when the dependency ends: %s', (update, en, result) => {
+    const summary = codexProgressSummary(null, ['started', update], en)!;
+    expect(summary).toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+    expect(summary).not.toMatch(/等待|Waiting/);
   });
 
   it('keeps an explicit success result when a start marker is in the same clause', () => {
@@ -904,77 +970,13 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
   it('still extracts a real engineering action containing a reporting noun', () => {
     expect(codexProgressSummary(null, ['开始。', '我会更新测试说明文档。'], false))
       .toBe('任务总结\n○ 下一步 · 更新测试说明文档');
+    expect(codexProgressSummary(null, ['started', 'I will explain and fix it.'], true))
+      .toBe('Task summary\n○ Next · explain and fix it');
   });
 
   it('does not split thousands separators into clauses', () => {
     expect(codexProgressSummary(null, ['started', '1,000 tests passed.'], true))
       .toBe('Task summary\n✓ Results · 1,000 tests passed');
-  });
-
-  it('distinguishes unrecognized outcomes from an explicit subjectless recovery', () => {
-    for (const update of ['部署失败。Checklist 已保存。', '测试失败。文档已更新。', '部署失败。我已提交代码。']) {
-      const summary = codexProgressSummary(null, ['开始。', update], false)!;
-      expect(summary).toContain('⚠ 阻碍');
-      expect(summary).toContain('✓ 结果');
-    }
-    expect(codexProgressSummary(null, ['开始。', '部署失败。已成功。'], false))
-      .toBe('任务总结\n✓ 结果 · 已成功');
-  });
-
-  it.each([
-    ['正在排查失败原因。', false, '▶ 当前 · 排查失败原因'],
-    ['正在修复部署失败。', false, '▶ 当前 · 修复部署失败'],
-    ['I am testing the fixed build.', true, '▶ Now · testing the fixed build'],
-  ])('keeps explicit ongoing aspect ahead of outcome words in its object: %s', (update, en, row) => {
-    const summary = codexProgressSummary(null, [en ? 'started' : '开始。', update], en)!;
-    expect(summary.split('\n').slice(1)).toEqual([row]);
-  });
-
-  it('resolves non-recurrence only for the matching subject and failure type', () => {
-    expect(codexProgressSummary(null, ['开始。', '部署失败且测试失败。部署没再失败。'], false))
-      .toBe('任务总结\n⚠ 阻碍 · 测试失败\n✓ 结果 · 部署没再失败');
-    expect(codexProgressSummary(null, ['开始。', '部署超时且测试超时。部署没再超时。'], false))
-      .toBe('任务总结\n⚠ 阻碍 · 测试超时\n✓ 结果 · 部署没再超时');
-    expect(codexProgressSummary(null, ['started',
-      'Tests failed and deployment timed out. Tests had no more failures.'], true))
-      .toBe('Task summary\n⚠ Blocked · deployment timed out\n✓ Results · Tests had no more failures');
-  });
-
-  it.each([
-    ['部署已开始。部署成功。', false, '✓ 结果 · 部署成功'],
-    ['正在运行测试。测试失败。', false, '⚠ 阻碍 · 测试失败'],
-    ['The tests are running. The tests are not passing.', true, '⚠ Blocked · The tests are not passing'],
-  ])('clears current for every recognized activity and terminal shape: %s', (update, en, row) => {
-    const summary = codexProgressSummary(null, [en ? 'started' : '开始。', update], en)!;
-    expect(summary.split('\n').slice(1)).toEqual([row]);
-  });
-
-  it.each([
-    'Waiting for the build. The build is complete.',
-    'Waiting for CI. CI is now complete.',
-    'Waiting for the build. The build ended.',
-  ])('clears an English waiting dependency at a terminal outcome: %s', update => {
-    const summary = codexProgressSummary(null, ['started', update], true)!;
-    expect(summary).toContain('✓ Results');
-    expect(summary).not.toContain('○ Waiting');
-  });
-
-  it('retains engineering actions that follow or accompany reporting language', () => {
-    expect(codexProgressSummary(null, ['开始。', '我会将说明文档更新。'], false))
-      .toBe('任务总结\n○ 下一步 · 将说明文档更新');
-    expect(codexProgressSummary(null, ['开始。', '我会解释失败原因并修复问题。'], false))
-      .toBe('任务总结\n○ 下一步 · 解释失败原因并修复问题');
-    expect(codexProgressSummary(null, ['started', 'I will explain and fix it.'], true))
-      .toBe('Task summary\n○ Next · explain and fix it');
-  });
-
-  it('accumulates independent contrastive blockers and resolves them by subject', () => {
-    expect(codexProgressSummary(null, ['开始。', '部署失败，但测试也失败。'], false))
-      .toBe('任务总结\n⚠ 阻碍 · 部署失败，测试也失败');
-    expect(codexProgressSummary(null, ['开始。', '部署失败，但测试也失败。部署完成。'], false))
-      .toBe('任务总结\n⚠ 阻碍 · 测试也失败\n✓ 结果 · 部署完成');
-    expect(codexProgressSummary(null, ['started', 'Deployment failed, but tests failed too.'], true))
-      .toBe('Task summary\n⚠ Blocked · Deployment failed, tests failed too');
   });
 
   it('retains completed rows in the expanded long plan and flags failed subtasks in its header', () => {
