@@ -289,10 +289,16 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
     const serverLog = join(root, TMUX_SERVER_LOG_BASENAME);
     const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog };
 
-    // Announcing client pid that stays alive through the settle window,
-    // mirroring the fence's `pending\t<socket>\t<clientPid>` record.
-    const client = spawn('sleep', ['2'], { stdio: 'ignore' });
-    writeFileSync(serverLog, `pending\t${socket}\t${client.pid}\n`);
+    // Announcing client that stays alive through the late bind (~0.3s) and, like
+    // the fence shim monitor, appends a matching `done` once it exits. Without
+    // the completion record the new protocol treats the pending intent as
+    // outstanding until the startup cap (fail-closed).
+    const intentToken = 'fixture-token';
+    const client = spawn('bash', ['-c', [
+      'sleep 1',
+      `printf 'done\\t%s\\t%s\\t%s\\n' ${JSON.stringify(socket)} $$ ${JSON.stringify(intentToken)} >> ${JSON.stringify(serverLog)}`,
+    ].join('; ')], { stdio: 'ignore' });
+    writeFileSync(serverLog, `pending\t${socket}\t${client.pid}\t${intentToken}\n`);
 
     // The late binder runs in a SEPARATE process (cleanupPrivateTmuxRoot is
     // synchronous and blocks the event loop between settle polls). It recreates

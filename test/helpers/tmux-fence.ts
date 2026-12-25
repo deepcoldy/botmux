@@ -289,6 +289,9 @@ monitor_client() {
   printf 'done\t%s\t%s\t%s\n' "$socket" "$client_pid" "$intent_token" >> "$SERVER_LOG" 2>/dev/null || true
 }
 start_monitored_client() {
+  # Explicit PID-namespace fixtures suppress every registry write, including
+  # the completion record the monitor would append.
+  [ "\${BOTMUX_TMUX_FENCE_NAMESPACE_PID:-}" = 1 ] && exec "$REAL" "$@"
   intent_file=$(mktemp "\${TMPDIR:-/tmp}/bmxt-intent.XXXXXX") || exit 1
   rm -f "$intent_file"
   intent_token=\${intent_file##*/}
