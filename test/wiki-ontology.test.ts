@@ -13,6 +13,7 @@ import {
   buildWikiL1IndexMarkdown,
   initCompiledWiki,
   lintCompiledWiki,
+  projectOntologyEntityForPrincipal,
   queryWikiGraph,
   queryWikiOntology,
   traceWikiProvenance,
@@ -812,5 +813,211 @@ describe('Compiled Wiki Relational Ontology (Phase 1)', () => {
       expect(rendered).toContain('ERROR:');
       expect(rendered).toContain('botmux wiki lint');
     }
+  });
+
+  it('keeps Gate 4/5 YAML scanning active when no top-level schema enables Gate 6', () => {
+    const dir = makeTempDir('wiki-onto-scan-without-schema-');
+    initCompiledWiki(dir, { template: 'personal' });
+    mkdirSync(join(dir, 'ledger/nested'), { recursive: true });
+    const yamlPaths = ['ledger/notes.YAML', 'ledger/nested/schema.yaml'];
+    for (const relPath of yamlPaths) {
+      writeFileSync(
+        join(dir, relPath),
+        'note: "sk-proj-1234567890abcdef1234567890"\nchat: "oc_1234567890abcdef1234"\n',
+        'utf8',
+      );
+    }
+
+    const lint = lintCompiledWiki(dir);
+    expect(lint.ok).toBe(false);
+    for (const relPath of yamlPaths) {
+      expect(lint.errors.some((error) => error.startsWith('Gate 4:') && error.includes(relPath))).toBe(true);
+      expect(lint.errors.some((error) => error.startsWith('Gate 5:') && error.includes(relPath))).toBe(true);
+    }
+    expect(lint.errors.some((error) => error.startsWith('Gate 6:'))).toBe(false);
+    expect(lint.stats.ledgerEntities).toBeUndefined();
+    expect(lint.stats.ledgerRelations).toBeUndefined();
+    expect(queryWikiOntology(dir).present).toBe(false);
+  });
+
+  it('preflights Gate 4/5 on the candidate index before replacing a valid index', () => {
+    const dir = makeTempDir('wiki-onto-candidate-secret-preflight-');
+    writeWikiWithOntology(dir);
+    const originalIndex = readFileSync(join(dir, 'index.md'), 'utf8');
+    writeFileSync(
+      join(dir, 'ledger/entities.yaml'),
+      [
+        '',
+        '  - id: decision:candidate-secret',
+        '    type: decision',
+        '    title: "Candidate Secret"',
+        '    fact: "sk-proj-1234567890abcdef1234567890 oc_1234567890abcdef1234"',
+        '    security:',
+        '      classification: internal',
+        '',
+      ].join('\n'),
+      { encoding: 'utf8', flag: 'a' },
+    );
+
+    const result = buildWikiL1IndexMarkdown(dir, { write: true });
+    expect(result.written).toBe(false);
+    expect(result.errors?.some((error) => error.startsWith('Gate 4:') && error.includes('index.md'))).toBe(true);
+    expect(result.errors?.some((error) => error.startsWith('Gate 5:') && error.includes('index.md'))).toBe(true);
+    expect(result.lint?.ok).toBe(false);
+    expect(readFileSync(join(dir, 'index.md'), 'utf8')).toBe(originalIndex);
+  });
+
+  it('fails closed for hidden supersession targets when a restricted projection lacks a visibility set', () => {
+    const entity = {
+      id: 'service:old-public',
+      type: 'service',
+      title: 'Old Public Service',
+      aliases: [],
+      status: 'superseded' as const,
+      supersededBy: 'service:secret-successor',
+      sources: [],
+      props: {},
+      security: { classification: 'public' as const, aclScopes: [], fieldOverrides: {}, valid: true },
+      sourceFile: 'ledger/entities.yaml',
+    };
+    const principal = { maxClassification: 'public' as const, scopes: [] as string[] };
+
+    const withoutVisibilitySet = projectOntologyEntityForPrincipal(entity, principal);
+    expect(withoutVisibilitySet?.supersededBy).toBeUndefined();
+    const withVisibleTarget = projectOntologyEntityForPrincipal(entity, principal, new Set(['service:secret-successor']));
+    expect(withVisibleTarget?.supersededBy).toBe('service:secret-successor');
+  });
+
+  it('round-trips URI-significant formal-page filenames through the generated index and Gate 2/3', () => {
+    const dir = makeTempDir('wiki-onto-uri-filenames-');
+    initCompiledWiki(dir, { template: 'personal' });
+    const relPaths = ['decisions/100%25.md', 'decisions/a#b.md', 'decisions/a b(c).md'];
+    for (const relPath of relPaths) {
+      writeFileSync(
+        join(dir, relPath),
+        [
+          '---',
+          `title: "${relPath}"`,
+          'type: decision',
+          'updated: 2026-12-25',
+          'summary: "URI filename round-trip"',
+          '---',
+          '',
+          '# URI filename',
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+    }
+
+    const result = buildWikiL1IndexMarkdown(dir, { write: true });
+    expect(result.written).toBe(true);
+    expect(result.lint?.ok).toBe(true);
+    expect(lintCompiledWiki(dir).ok).toBe(true);
+  });
+
+  it('marks graph output truncated when non-exact seed resolution drops matching entities', () => {
+    const dir = makeTempDir('wiki-onto-seed-truncation-');
+    writeWikiWithOntology(dir);
+    writeFileSync(
+      join(dir, 'ledger/entities.yaml'),
+      [
+        'entities:',
+        '  - id: service:foo-a',
+        '    type: service',
+        '    title: "Foo A"',
+        '  - id: service:foo-b',
+        '    type: service',
+        '    title: "Foo B"',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(join(dir, 'ledger/relations.yaml'), 'relations: []\n', 'utf8');
+
+    const graph = queryWikiGraph(dir, 'foo', { maxNodes: 1 });
+    expect(graph.seeds).toHaveLength(1);
+    expect(graph.nodes).toHaveLength(1);
+    expect(graph.truncated).toBe(true);
+  });
+
+  it('continues BFS from retained seeds when only seed selection is truncated', () => {
+    const dir = makeTempDir('wiki-onto-seed-bfs-truncation-');
+    writeWikiWithOntology(dir);
+    writeFileSync(
+      join(dir, 'ledger/entities.yaml'),
+      [
+        'entities:',
+        ...Array.from({ length: 6 }, (_, i) => `  - { id: service:foo-${i}, type: service, title: "Foo ${i}" }`),
+        ...Array.from({ length: 3 }, (_, i) => `  - { id: service:neighbor-${i}, type: service, title: "Neighbor ${i}" }`),
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'ledger/relations.yaml'),
+      [
+        'relations:',
+        ...Array.from({ length: 3 }, (_, i) => `  - { s: service:foo-${i}, r: owns, t: service:neighbor-${i} }`),
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+
+    const graph = queryWikiGraph(dir, 'foo', { hops: 1, maxNodes: 9, maxEdges: 20 });
+    expect(graph.seeds).toHaveLength(5);
+    expect(graph.nodes).toHaveLength(8);
+    expect(graph.edges).toHaveLength(3);
+    expect(graph.nodes.map((node) => node.id)).toEqual(expect.arrayContaining([
+      'service:neighbor-0',
+      'service:neighbor-1',
+      'service:neighbor-2',
+    ]));
+    expect(graph.truncated).toBe(true);
+  });
+
+  it('distinguishes an existing but oversized formal page from a missing trace target', () => {
+    const dir = makeTempDir('wiki-onto-large-trace-page-');
+    writeWikiWithOntology(dir);
+    writeFileSync(
+      join(dir, 'decisions/large.md'),
+      [
+        '---',
+        'title: "Large Decision"',
+        'type: decision',
+        'updated: 2026-12-25',
+        'summary: "Existing page over the bounded trace read budget"',
+        '---',
+        '',
+        'x'.repeat(256 * 1024),
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'ledger/entities.yaml'),
+      [
+        '',
+        '  - id: decision:large',
+        '    type: decision',
+        '    title: "Large Decision"',
+        '    page: decisions/large.md',
+        '',
+      ].join('\n'),
+      { encoding: 'utf8', flag: 'a' },
+    );
+
+    const direct = traceWikiProvenance(dir, 'decisions/large.md');
+    expect(direct.resolvedKind).toBe('page');
+    expect(direct.page?.exists).toBe(true);
+    expect(direct.page?.readError).toBeDefined();
+    expect(direct.errors.length).toBeGreaterThan(0);
+
+    const viaEntity = traceWikiProvenance(dir, 'decision:large');
+    expect(viaEntity.resolvedKind).toBe('entity');
+    expect(viaEntity.page?.exists).toBe(true);
+    expect(viaEntity.page?.readError).toBeDefined();
+    expect(viaEntity.errors.length).toBeGreaterThan(0);
+
+    expect(traceWikiProvenance(dir, 'decisions/missing.md').resolvedKind).toBe('not_found');
   });
 });

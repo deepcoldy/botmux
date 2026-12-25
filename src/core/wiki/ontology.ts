@@ -8,6 +8,7 @@ import {
   readSync,
   realpathSync,
   statSync,
+  type Dirent,
 } from 'node:fs';
 import { isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { parse as parseYaml } from 'yaml';
@@ -245,6 +246,8 @@ export interface WikiOntologyTracePageProvenance {
   supersededBy?: string;
   sources: string[];
   exists: boolean;
+  /** Present when the regular page exists but its bounded content read failed. */
+  readError?: string;
 }
 
 export interface WikiOntologyTraceResult {
@@ -600,7 +603,9 @@ function parseYamlSafe(content: string): { ok: true; data: unknown } | { ok: fal
  * relational ontology directory (Gate 6).
  *
  * When `<wikiDir>/ledger` does not exist, returns `{ present: false, ... }`
- * with zero errors so existing wikis remain 100% opt-in and unaffected.
+ * with zero errors. A ledger without a top-level schema also has
+ * `present: false` (Gate 6 remains disabled), but its regular YAML files are
+ * still returned for Gate 4/5 content scanning; scan failures use Gate 4.
  */
 export function inspectWikiOntologyLedger(
   canonicalRoot: string,
@@ -665,10 +670,10 @@ export function inspectWikiOntologyLedger(
     return { present: true, entities, relations, yamlFiles, errors, warnings };
   }
 
-  // Opt-in boundary (compatibility guard): only activate Gate 6 when `ledger/schema.yaml`
-  // (or a case/extension variant such as `SCHEMA.YAML` / `schema.yml`) is present at the
-  // top level of `ledger/`. Unrelated `ledger/` directories without a schema manifest are
-  // ignored so existing wikis and bot-memory flows remain 100% unaffected.
+  // Gate 6 opt-in boundary: only a top-level schema (or a case/extension
+  // variant rejected below) enables ontology structure validation. This flag
+  // deliberately does NOT control the YAML content walk: Gate 4/5 must scan
+  // every regular YAML file even when the ontology itself is disabled.
   let topLedgerEntries;
   try {
     topLedgerEntries = readdirSync(canonicalLedger, { withFileTypes: true });
@@ -681,30 +686,51 @@ export function inspectWikiOntologyLedger(
   const variantSchemaEntries = topLedgerEntries.filter(
     (entry) => entry.name !== 'schema.yaml' && SCHEMA_FILENAME_VARIANT_RE.test(entry.name),
   );
-  if (!exactSchemaEntry && variantSchemaEntries.length === 0) {
-    return { present: false, entities, relations, yamlFiles, errors, warnings };
-  }
+  const ontologyEnabled = Boolean(exactSchemaEntry || variantSchemaEntries.length > 0);
+  const directorySnapshots = new Map<string, string>();
+  const snapshotDirectoryEntries = (entries: readonly Dirent[]): string => {
+    return [...entries]
+      .sort((a, b) => compareAscii(a.name, b.name))
+      .filter((entry) =>
+        ontologyEnabled
+        || entry.isDirectory()
+        || (entry.isFile() && (YAML_EXT_RE.test(entry.name) || SCHEMA_FILENAME_VARIANT_RE.test(entry.name))))
+      .map((entry) => {
+        const kind = entry.isDirectory() ? 'dir' : entry.isFile() ? 'file' : entry.isSymbolicLink() ? 'link' : 'other';
+        return `${entry.name}\0${kind}`;
+      })
+      .join('\n');
+  };
 
   // Walk ALL files under ledger/ recursively so symlinks/non-regular files are caught
   // and EVERY .yaml/.yml (case-insensitive) file is collected for Gate 4 (secret) & Gate 5 (privacy) scans.
   const discoveredYamlByRel = new Map<string, WikiOntologyYamlFile>();
   const unreadableYamlRels = new Set<string>();
 
-  const walkLedgerDir = (dirAbs: string): void => {
-    let entries;
-    try {
-      entries = readdirSync(dirAbs, { withFileTypes: true });
-    } catch {
-      const relDir = toPosix(relative(canonicalRoot, dirAbs));
-      pushError(`Gate 6: unable to read ledger directory: ${relDir}`, 'gate_6', relDir);
-      return;
+  const walkLedgerDir = (dirAbs: string, entriesSnapshot?: Dirent[]): void => {
+    let entries = entriesSnapshot;
+    if (entries === undefined) {
+      try {
+        entries = readdirSync(dirAbs, { withFileTypes: true });
+      } catch {
+        const relDir = toPosix(relative(canonicalRoot, dirAbs));
+        if (ontologyEnabled) {
+          pushError(`Gate 6: unable to read ledger directory: ${relDir}`, 'gate_6', relDir);
+        } else {
+          pushError(`Gate 4: unable to scan ledger directory for YAML content: ${relDir}`, 'gate_4', relDir);
+        }
+        return;
+      }
     }
     entries.sort((a, b) => compareAscii(a.name, b.name));
+    directorySnapshots.set(dirAbs, snapshotDirectoryEntries(entries));
     for (const entry of entries) {
       const absPath = join(dirAbs, entry.name);
       const relPath = toPosix(relative(canonicalRoot, absPath));
       if (entry.isSymbolicLink()) {
-        pushError(`Gate 6: symlink is forbidden inside wiki ledger: ${relPath}`, 'gate_6', relPath);
+        if (ontologyEnabled) {
+          pushError(`Gate 6: symlink is forbidden inside wiki ledger: ${relPath}`, 'gate_6', relPath);
+        }
         continue;
       }
       if (entry.isDirectory()) {
@@ -712,32 +738,50 @@ export function inspectWikiOntologyLedger(
         try {
           realChild = realpathSync(absPath);
         } catch {
-          pushError(`Gate 6: unable to resolve ledger subdirectory: ${relPath}`, 'gate_6', relPath);
+          if (ontologyEnabled) {
+            pushError(`Gate 6: unable to resolve ledger subdirectory: ${relPath}`, 'gate_6', relPath);
+          } else {
+            pushError(`Gate 4: unable to resolve ledger directory for YAML scanning: ${relPath}`, 'gate_4', relPath);
+          }
           continue;
         }
         if (!isPathInsideRoot(realChild, canonicalLedger)) {
-          pushError(`Gate 6: ledger subdirectory escapes ledger root: ${relPath}`, 'gate_6', relPath);
+          if (ontologyEnabled) {
+            pushError(`Gate 6: ledger subdirectory escapes ledger root: ${relPath}`, 'gate_6', relPath);
+          }
           continue;
         }
         walkLedgerDir(absPath);
         continue;
       }
       if (!entry.isFile()) {
-        pushError(`Gate 6: non-regular file is forbidden inside wiki ledger: ${relPath}`, 'gate_6', relPath);
+        if (ontologyEnabled) {
+          pushError(`Gate 6: non-regular file is forbidden inside wiki ledger: ${relPath}`, 'gate_6', relPath);
+        }
         continue;
       }
       if (YAML_EXT_RE.test(entry.name)) {
         const bounded = readRegularFileNoFollowBounded(absPath, maxFileBytes);
         if (!bounded.ok) {
           unreadableYamlRels.add(relPath);
-          if (bounded.reason === 'too_large') {
+          if (ontologyEnabled) {
+            if (bounded.reason === 'too_large') {
+              pushError(
+                `Gate 6: ${relPath} exceeds ${maxFileBytes}-byte file size limit`,
+                'gate_6',
+                relPath,
+              );
+            } else {
+              pushError(`Gate 6: ${relPath}: unable to read regular YAML file`, 'gate_6', relPath);
+            }
+          } else if (bounded.reason === 'too_large') {
             pushError(
-              `Gate 6: ${relPath} exceeds ${maxFileBytes}-byte file size limit`,
-              'gate_6',
+              `Gate 4: ${relPath} exceeds ${maxFileBytes}-byte file size limit; YAML content was not scanned`,
+              'gate_4',
               relPath,
             );
           } else {
-            pushError(`Gate 6: ${relPath}: unable to read regular YAML file`, 'gate_6', relPath);
+            pushError(`Gate 4: ${relPath}: unable to read regular YAML file for content scanning`, 'gate_4', relPath);
           }
           continue;
         }
@@ -748,7 +792,47 @@ export function inspectWikiOntologyLedger(
     }
   };
 
-  walkLedgerDir(canonicalLedger);
+  walkLedgerDir(canonicalLedger, topLedgerEntries);
+
+  // The opt-in decision and the walk must use one directory generation. If a
+  // schema or YAML file appears/disappears during traversal, fail this run
+  // instead of returning a clean report from a snapshot that no longer exists.
+  let currentTopEntries: Dirent[] | undefined;
+  let directoryChanged = false;
+  // Require two consecutive matching generations: a writer may publish a new
+  // entry immediately after the first verification readdir returns.
+  for (let pass = 0; pass < 2 && !directoryChanged; pass += 1) {
+    for (const [dirAbs, before] of directorySnapshots) {
+      try {
+        const currentEntries = readdirSync(dirAbs, { withFileTypes: true });
+        currentEntries.sort((a, b) => compareAscii(a.name, b.name));
+        if (dirAbs === canonicalLedger) currentTopEntries = currentEntries;
+        if (snapshotDirectoryEntries(currentEntries) !== before) {
+          directoryChanged = true;
+          break;
+        }
+      } catch {
+        directoryChanged = true;
+        break;
+      }
+    }
+  }
+  if (directoryChanged) {
+    const schemaAppeared = currentTopEntries?.some(
+      (entry) => entry.name === 'schema.yaml' || SCHEMA_FILENAME_VARIANT_RE.test(entry.name),
+    ) === true;
+    const present = ontologyEnabled || schemaAppeared;
+    pushError(
+      `${present ? 'Gate 6' : 'Gate 4'}: ledger directory changed during inspection; retry wiki lint`,
+      present ? 'gate_6' : 'gate_4',
+      'ledger',
+    );
+    return { present, entities: [], relations: [], yamlFiles, errors, warnings: [] };
+  }
+
+  if (!ontologyEnabled) {
+    return { present: false, entities, relations, yamlFiles, errors, warnings };
+  }
 
   // Enforce exact lowercase `ledger/schema.yaml` schema filename policy across case-sensitive & case-insensitive FS.
   const schemaRel = 'ledger/schema.yaml';
@@ -1555,7 +1639,7 @@ export function projectOntologyEntityForPrincipal(
 
   const visibleSupersededBy =
     entity.supersededBy !== undefined &&
-    (!principal || !visibleEntityIds || visibleEntityIds.has(entity.supersededBy))
+    (!principal || visibleEntityIds?.has(entity.supersededBy) === true)
       ? entity.supersededBy
       : undefined;
 
@@ -1861,6 +1945,7 @@ export function queryWikiGraph(
   // Resolve seed entities: exact ID match takes sole precedence; otherwise top ranked matches (up to 5).
   const exactSeed = visibleEntitiesById.get(cleanedSeed);
   let seedIds: string[];
+  let seedTruncated = false;
   if (exactSeed) {
     seedIds = [exactSeed.id];
   } else {
@@ -1878,6 +1963,7 @@ export function queryWikiGraph(
       return compareAscii(a.id, b.id);
     });
     seedIds = scored.slice(0, Math.min(5, maxNodes)).map((entry) => entry.id);
+    seedTruncated = scored.length > seedIds.length;
   }
 
   if (seedIds.length === 0) {
@@ -1924,6 +2010,8 @@ export function queryWikiGraph(
 
   const visitedNodes = new Set<string>(seedIds);
   let frontier = [...seedIds];
+  // Seed selection and BFS/edge limits are independent truncation sources.
+  // A dropped seed must not stop traversal of the seeds that were retained.
   let truncated = false;
 
   for (let depth = 0; depth < hops; depth += 1) {
@@ -1976,7 +2064,7 @@ export function queryWikiGraph(
     seeds: seedIds,
     nodes,
     edges: inducedEdges,
-    truncated,
+    truncated: seedTruncated || truncated,
     hiddenByPrincipal,
     errors: sanitizedErrors,
   };
@@ -2011,7 +2099,14 @@ function readFormalPageProvenance(
   }
   const bounded = readRegularFileNoFollowBounded(realAbs, maxFileBytes);
   if (!bounded.ok) {
-    return { relPath, sources: [], exists: false };
+    return {
+      relPath,
+      sources: [],
+      exists: true,
+      readError: bounded.reason === 'too_large'
+        ? `formal page exceeds the ${maxFileBytes}-byte bounded read limit`
+        : 'formal page exists but could not be read',
+    };
   }
 
   // Extract frontmatter safely without circular import on linter.ts
@@ -2145,6 +2240,9 @@ export function traceWikiProvenance(
     const page = projected.page
       ? readFormalPageProvenance(canonicalRoot, projected.page, maxFileBytes)
       : undefined;
+    if (page?.readError) {
+      errors.push(`Trace provenance: ${page.relPath}: ${page.readError}`);
+    }
 
     const relations: WikiOntologyProjectedRelation[] = [];
     for (const rel of inspected.relations) {
@@ -2192,6 +2290,10 @@ export function traceWikiProvenance(
         allSources: [],
         errors,
       };
+    }
+
+    if (page.readError) {
+      errors.push(`Trace provenance: ${page.relPath}: ${page.readError}`);
     }
 
     const linkedEntities = [...visibleEntityById.values()]

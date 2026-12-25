@@ -20,6 +20,7 @@ import {
   type Stats,
 } from 'node:fs';
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
+import { withFileLockSync } from '../../utils/file-lock.js';
 import { formatWikiInboxMarkdown, sanitizeWikiSingleLine } from './inbox-format.js';
 import { lintCompiledWiki, parseWikiFrontmatter } from './linter.js';
 import {
@@ -229,6 +230,7 @@ function writeFileAtomicallyNoFollow(
   relPosixPath: string,
   content: string,
   overwrite: boolean,
+  beforeRename?: () => void,
 ): void {
   const parentRel = toPosix(dirname(relPosixPath));
   const parentAbs =
@@ -267,29 +269,31 @@ function writeFileAtomicallyNoFollow(
     constants.O_CREAT | constants.O_EXCL | constants.O_WRONLY | noFollowFlag,
     0o644,
   );
+  let closeNeeded = true;
+  let published = false;
   try {
     writeFileSync(fd, content, 'utf8');
-  } catch (err) {
     closeSync(fd);
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Best-effort cleanup.
-    }
-    throw err;
-  }
-  closeSync(fd);
-
-  try {
+    closeNeeded = false;
     assertSafeTargetFile(canonicalRoot, relPosixPath, true);
+    beforeRename?.();
     renameSync(tmpPath, targetPath);
-  } catch (err) {
-    try {
-      unlinkSync(tmpPath);
-    } catch {
-      // Best-effort cleanup.
+    published = true;
+  } finally {
+    if (closeNeeded) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Preserve the original write/close failure.
+      }
     }
-    throw err;
+    if (!published) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Best-effort cleanup, including a close that reported failure after closing.
+      }
+    }
   }
 }
 
@@ -1079,6 +1083,121 @@ function parseOptionalAliasesRaw(raw: unknown): string[] {
   return out;
 }
 
+/** Encode each literal path segment for Gate 2/3's single decodeURIComponent
+ * pass. Parentheses need an explicit replacement because encodeURIComponent
+ * leaves them intact and bare Markdown destinations cannot safely contain them. */
+function encodeWikiIndexLinkPath(relPath: string): string {
+  return relPath
+    .split('/')
+    .map((segment) => encodeURIComponent(segment).replace(/\(/g, '%28').replace(/\)/g, '%29'))
+    .join('/');
+}
+
+interface BuildWikiL1IndexOptions {
+  maxLines?: number;
+  maxBytes?: number;
+  maxFileBytes?: number;
+  title?: string;
+  write?: boolean;
+}
+
+class WikiBuildIndexConflictError extends Error {}
+
+interface WikiIndexGuard {
+  indexPath: string;
+  fd?: number;
+  before?: Buffer;
+  dev?: number;
+  ino?: number;
+}
+
+function readRegularFdFromStart(fd: number): Buffer {
+  const chunks: Buffer[] = [];
+  const scratch = Buffer.allocUnsafe(64 * 1024);
+  let offset = 0;
+  for (;;) {
+    const read = readSync(fd, scratch, 0, scratch.length, offset);
+    if (read <= 0) break;
+    chunks.push(Buffer.from(scratch.subarray(0, read)));
+    offset += read;
+  }
+  return Buffer.concat(chunks);
+}
+
+function captureWikiIndexGuard(canonicalRoot: string): WikiIndexGuard {
+  const indexPath = join(canonicalRoot, 'index.md');
+  let fd: number;
+  try {
+    fd = openSync(indexPath, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return { indexPath };
+    throw error;
+  }
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile()) throw new Error('Refusing to update non-regular wiki index.md');
+    return { indexPath, fd, before: readRegularFdFromStart(fd), dev: st.dev, ino: st.ino };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+function closeWikiIndexGuard(guard: WikiIndexGuard): void {
+  if (guard.fd === undefined) return;
+  closeSync(guard.fd);
+  guard.fd = undefined;
+}
+
+function assertWikiIndexGuardUnchanged(guard: WikiIndexGuard): void {
+  if (guard.fd === undefined) {
+    if (tryLstat(guard.indexPath)) {
+      throw new WikiBuildIndexConflictError('index.md was created during build; refusing to overwrite it');
+    }
+    return;
+  }
+
+  let currentFd: number;
+  try {
+    currentFd = openSync(
+      guard.indexPath,
+      constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0) | (constants.O_NONBLOCK ?? 0),
+    );
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') {
+      throw new WikiBuildIndexConflictError('index.md was removed during build; refusing to overwrite it');
+    }
+    throw error;
+  }
+  try {
+    const st = fstatSync(currentFd);
+    const changed = st.dev !== guard.dev
+      || st.ino !== guard.ino
+      || !readRegularFdFromStart(currentFd).equals(guard.before!);
+    if (changed) {
+      throw new WikiBuildIndexConflictError('index.md changed during build; refusing to overwrite it');
+    }
+  } finally {
+    closeSync(currentFd);
+  }
+}
+
+/** Detect an in-place edit to the old inode even if it happened after the
+ * beforeRename path check but immediately before the actual rename. */
+function readWikiIndexInPlaceConflict(guard: WikiIndexGuard): Buffer | undefined {
+  if (guard.fd === undefined) return undefined;
+  const current = readRegularFdFromStart(guard.fd);
+  return current.equals(guard.before!) ? undefined : current;
+}
+
+function mergeBuildIndexErrors(...groups: ReadonlyArray<readonly string[] | undefined>): string[] {
+  const out = new Set<string>();
+  for (const group of groups) {
+    for (const error of group ?? []) out.add(error);
+  }
+  return [...out];
+}
+
 /**
  * Deterministically compiles a three-section high-SNR `index.md` (Compiled Wiki v2 PR-3):
  * 1. Private Aliases & Grounding (backtick refs; never creates duplicate Markdown links)
@@ -1089,21 +1208,10 @@ function parseOptionalAliasesRaw(raw: unknown): string[] {
  * Ledger entities with `classification > internal` or non-empty `acl_scopes` are NEVER
  * materialized into the shared `index.md`.
  */
-export function buildWikiL1IndexMarkdown(
-  wikiDir: string,
-  opts?: {
-    maxLines?: number;
-    maxBytes?: number;
-    maxFileBytes?: number;
-    title?: string;
-    write?: boolean;
-  },
+function compileWikiL1IndexCandidate(
+  canonicalRoot: string,
+  opts: BuildWikiL1IndexOptions,
 ): WikiBuildIndexResult {
-  const canonicalRoot = ensureSafeWikiRootDir(wikiDir, false);
-  if (!canonicalRoot) {
-    throw new Error(`Wiki directory does not exist: ${resolve(wikiDir)}`);
-  }
-
   const maxLines = resolveFiniteLimit(
     opts?.maxLines,
     WIKI_L1_DEFAULT_MAX_LINES,
@@ -1193,7 +1301,7 @@ export function buildWikiL1IndexMarkdown(
       const statusPrefix = formatWikiStatusPrefix(page.status, page.supersededBy);
       const safeTitle = escapeMarkdownLinkLabel(page.title);
       const safeSummary = sanitizeNonLinkText(`${statusPrefix}${page.summary}`);
-      const linkTarget = /[\s()<>]/.test(page.relPath) ? `<${page.relPath}>` : page.relPath;
+      const linkTarget = encodeWikiIndexLinkPath(page.relPath);
       section3Lines.push(`- [${safeTitle}](${linkTarget}) — ${safeSummary}`);
     }
   }
@@ -1318,21 +1426,26 @@ export function buildWikiL1IndexMarkdown(
   }
 
   const indexPath = join(canonicalRoot, 'index.md');
-  let written = false;
-  let lint;
-  if (opts?.write === true) {
+  let lint: ReturnType<typeof lintCompiledWiki> | undefined;
+  if (opts.write === true) {
     if (!section3Fits) {
       errors.push(
         `L1 index capacity exceeded: ${formalPages.length} formal page(s) require ${baseLines.length} lines and ${baseBytes} bytes for Section 3 (budget: ${maxLines} lines / ${maxBytes} bytes). Existing index.md was preserved to protect Gate 2 bijection.`,
       );
     }
-    if (errors.length === 0) {
-      writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', markdown, true);
-      written = true;
-      lint = lintCompiledWiki(
-        canonicalRoot,
-        maxFileBytes !== undefined ? { maxFileBytes } : undefined,
-      );
+
+    // Validate the exact in-memory candidate before publication. This covers
+    // Gate 4/5 on the new Markdown itself as well as every existing Markdown
+    // and ledger YAML file, so a rejected candidate never reaches index.md.
+    lint = lintCompiledWiki(canonicalRoot, {
+      ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
+      indexContentOverride: markdown,
+    });
+    const seenErrors = new Set(errors);
+    for (const error of lint.errors) {
+      if (seenErrors.has(error)) continue;
+      seenErrors.add(error);
+      errors.push(error);
     }
   }
 
@@ -1347,8 +1460,129 @@ export function buildWikiL1IndexMarkdown(
     commitmentEntries: chosenCommitments.length,
     ledgerEntities: sharedLedgerEntities.length,
     truncated,
-    written,
+    written: false,
     ...(errors.length > 0 ? { errors } : {}),
     ...(lint ? { lint } : {}),
   };
+}
+
+export function buildWikiL1IndexMarkdown(
+  wikiDir: string,
+  opts?: BuildWikiL1IndexOptions,
+): WikiBuildIndexResult {
+  const canonicalRoot = ensureSafeWikiRootDir(wikiDir, false);
+  if (!canonicalRoot) {
+    throw new Error(`Wiki directory does not exist: ${resolve(wikiDir)}`);
+  }
+  if (opts?.write !== true) {
+    return compileWikiL1IndexCandidate(canonicalRoot, opts ?? {});
+  }
+
+  const lintActualIndex = (): ReturnType<typeof lintCompiledWiki> => lintCompiledWiki(
+    canonicalRoot,
+    opts?.maxFileBytes !== undefined ? { maxFileBytes: opts.maxFileBytes } : undefined,
+  );
+
+  // Serialize cooperating writers, then re-check everything after publication.
+  // A failed post-write lint triggers one fresh collect/preflight attempt rather
+  // than returning a stale candidate with a false success report.
+  return withFileLockSync(join(canonicalRoot, '.botmux-build-index'), () => {
+    let originalIndex: WikiIndexGuard | undefined;
+    let lastPublished: Buffer | undefined;
+    let lastFailure: WikiBuildIndexResult | undefined;
+
+    const failureResult = (
+      candidate: WikiBuildIndexResult,
+      lint: ReturnType<typeof lintCompiledWiki>,
+      errors: readonly string[] = [],
+    ): WikiBuildIndexResult => ({
+      ...candidate,
+      written: false,
+      errors: mergeBuildIndexErrors(candidate.errors, errors, lint.errors),
+      lint,
+    });
+
+    const rollbackPublishedCandidate = (failure: WikiBuildIndexResult): WikiBuildIndexResult => {
+      const currentGuard = captureWikiIndexGuard(canonicalRoot);
+      let current: Buffer | undefined;
+      try {
+        current = currentGuard.before;
+      } finally {
+        closeWikiIndexGuard(currentGuard);
+      }
+
+      const rollbackErrors: string[] = [];
+      if (lastPublished !== undefined && current?.equals(lastPublished) === true) {
+        if (originalIndex?.before !== undefined) {
+          writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', originalIndex.before.toString('utf8'), true);
+        } else {
+          unlinkSync(join(canonicalRoot, 'index.md'));
+        }
+      } else {
+        rollbackErrors.push('index.md changed externally during build; left the newer version untouched');
+      }
+      const finalLint = lintActualIndex();
+      return failureResult(failure, finalLint, rollbackErrors);
+    };
+
+    for (let attempt = 0; attempt < 2; attempt += 1) {
+      const candidate = compileWikiL1IndexCandidate(canonicalRoot, opts ?? {});
+      if ((candidate.errors?.length ?? 0) > 0 || candidate.lint?.ok !== true) {
+        return lastFailure ? rollbackPublishedCandidate(candidate) : candidate;
+      }
+
+      const guard = captureWikiIndexGuard(canonicalRoot);
+      if (!originalIndex) {
+        originalIndex = {
+          indexPath: guard.indexPath,
+          before: guard.before,
+          dev: guard.dev,
+          ino: guard.ino,
+        };
+      }
+      try {
+        writeFileAtomicallyNoFollow(
+          canonicalRoot,
+          'index.md',
+          candidate.markdown,
+          true,
+          () => assertWikiIndexGuardUnchanged(guard),
+        );
+        const inPlaceConflict = readWikiIndexInPlaceConflict(guard);
+        if (inPlaceConflict !== undefined) {
+          // The old inode changed after the path check but before rename. Keep
+          // the human version rather than silently overwriting it.
+          writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', inPlaceConflict.toString('utf8'), true);
+          const lint = lintActualIndex();
+          return failureResult(
+            candidate,
+            lint,
+            ['index.md changed during publication; preserved the externally edited version'],
+          );
+        }
+      } catch (error) {
+        if (error instanceof WikiBuildIndexConflictError) {
+          return failureResult(candidate, lintActualIndex(), [error.message]);
+        }
+        throw error;
+      } finally {
+        closeWikiIndexGuard(guard);
+      }
+
+      lastPublished = Buffer.from(candidate.markdown, 'utf8');
+      const finalLint = lintActualIndex();
+      if (finalLint.ok) {
+        const success = { ...candidate, written: true, lint: finalLint };
+        delete success.errors;
+        return success;
+      }
+      lastFailure = failureResult(
+        candidate,
+        finalLint,
+        ['index inputs changed during publication; retrying with freshly collected inputs'],
+      );
+    }
+
+    return rollbackPublishedCandidate(lastFailure!);
+  });
 }

@@ -1570,6 +1570,9 @@ export function lintCompiledWiki(
      *  staging directories (e.g. proposal pre-checks containing only planned
      *  writes) pass false and rely on canonical-root lint on apply. */
     crossPage?: boolean;
+    /** Validate this in-memory index candidate instead of the on-disk index.md.
+     * Used by build-index preflight so a rejected candidate is never published. */
+    indexContentOverride?: string;
   },
 ): DetailedWikiLintReport {
   const strictPrivacy = opts?.strictPrivacy !== false;
@@ -1636,8 +1639,16 @@ export function lintCompiledWiki(
   const contentByRel = new Map<string, string>();
   const absByRel = new Map<string, string>();
   const unreadableRels = new Set<string>();
+  if (opts?.indexContentOverride !== undefined && !allMdFiles.some((file) => file.relPath === 'index.md')) {
+    allMdFiles.push({ relPath: 'index.md', absPath: join(canonicalRoot, 'index.md') });
+    allMdFiles.sort((a, b) => compareAscii(a.relPath, b.relPath));
+  }
   for (const file of allMdFiles) {
     absByRel.set(file.relPath, file.absPath);
+    if (file.relPath === 'index.md' && opts?.indexContentOverride !== undefined) {
+      contentByRel.set(file.relPath, opts.indexContentOverride);
+      continue;
+    }
     if (maxFileBytes !== undefined) {
       const bounded = readWikiFileWithLimit(file.absPath, maxFileBytes);
       if (!bounded.ok) {
@@ -1912,10 +1923,10 @@ export function lintCompiledWiki(
     ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
     ...(opts?.crossPage !== undefined ? { crossPage: opts.crossPage } : {}),
   });
+  for (const issue of ledgerInspection.errors) {
+    pushError(issue.message, issue.code, issue.file);
+  }
   if (ledgerInspection.present) {
-    for (const issue of ledgerInspection.errors) {
-      pushError(issue.message, issue.code, issue.file);
-    }
     warnings.push(...ledgerInspection.warnings);
   }
 
