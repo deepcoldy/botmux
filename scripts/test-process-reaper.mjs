@@ -439,13 +439,15 @@ function discoverTmuxServers(sockets) {
       refs.set(`${pid}\t${socket}`, { pid, identity, socket });
     }
   }
-  // A LISTEN row whose inode no readable tmux:server fd maps to can be:
-  // an EACCES/non-dumpable/foreign holder (cross-job shared pool), an old
-  // unlinked listener masked by a readable replacement, or a listener whose
-  // process is in teardown lag. Per-inode mapping keeps the uncertainty
-  // socket-local: an unrelated uninspectable tmux pid and connected (state 03)
-  // rows do not veto a healthy target path.
-  classifyListenerInodes(listenerInodes, mappedInodes, inodeToSocket, unknownHolderSockets);
+  // Any table row for a target path whose inode no readable tmux:server fd
+  // maps to is holder evidence: a LISTEN (St=01) row is the bound socket; a
+  // connected (St=03) row is the server-side accepted socket and can remain
+  // after the listener closes while the server is still alive (e.g. fd scan
+  // EACCES for a foreign/non-dumpable pid). Teardown lag makes such rows
+  // transient; the settled wrapper rescans within its budget. Per-inode mapping
+  // keeps the uncertainty socket-local: an unrelated uninspectable tmux pid
+  // with no row for this path does not veto it.
+  classifyPresentInodes(inodeToSocket, mappedInodes, unknownHolderSockets);
   return {
     ok,
     refs: [...refs.values()],
@@ -460,16 +462,14 @@ function discoverTmuxServers(sockets) {
 }
 
 /**
- * Flag listener inodes without a readable tmux:server fd mapping. Exported for
- * deterministic unit tests without a real EACCES / non-dumpable process.
- * `inodeToSocket` maps every observed row; `mappedInodes` are socket inodes
- * reachable through a scanned tmux server fd.
+ * Flag every present socket inode without a readable tmux:server fd mapping.
+ * Exported for deterministic unit tests without a real EACCES / non-dumpable
+ * process. `inodeToSocket` maps every observed row (any unix socket state);
+ * `mappedInodes` are socket inodes reachable through a scanned tmux server fd.
  */
-export function classifyListenerInodes(listenerInodes, mappedInodes, inodeToSocket, unknownHolderSockets) {
-  for (const inode of listenerInodes) {
-    if (mappedInodes.has(inode)) continue;
-    const socket = inodeToSocket.get(inode);
-    if (socket) unknownHolderSockets.add(socket);
+export function classifyPresentInodes(inodeToSocket, mappedInodes, unknownHolderSockets) {
+  for (const [inode, socket] of inodeToSocket) {
+    if (!mappedInodes.has(inode)) unknownHolderSockets.add(socket);
   }
 }
 
@@ -709,11 +709,21 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
       // loaded pool can make the ps identity probe or the unix table lag. The
       // first scan can therefore leave inspection_unknown even when the server
       // is already dying; keep rescanning within the shared budget instead of
-      // failing the afterEach immediately. Listener evidence that persists
-      // (foreign/uninspectable/orphan holder) stays ineligible for pathname
-      // probes and is retained at the deadline.
+      // failing the afterEach immediately. Listener/connected socket evidence
+      // that persists (foreign/uninspectable/orphan holder) stays ineligible for
+      // pathname probes and is retained at the deadline.
       const settleDeadline = Date.now() + settleBudgetMs;
       const isUnknown = row => row.identity === 'inspection_unknown';
+      // The registry is append-only and a delayed client can write a new
+      // pending intent after the snapshot above. Every rescan must re-read it:
+      // an outstanding late client means the outer wait loop owns the cap.
+      const intentOutstanding = () => {
+        const fresh = registeredServerIntents(registryRoot).get(socket);
+        if (!fresh) return false;
+        return fresh.clients.length > 0
+          || (fresh.legacy && Date.now() - start < LEGACY_INTENT_GRACE_MS);
+      };
+      let lateIntent = false;
       while (result.tmuxFailed.some(isUnknown) && Date.now() < settleDeadline) {
         sleep(HOLDER_SETTLE_POLL_MS);
         const settlePass = killSocketOnce(tmux, socket, options, registryRoot);
@@ -723,6 +733,14 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
           tmux, socket, env, settleDeadline - Date.now(), settlePass.eligibleSockets,
         );
         if (settlePass.handled) settled = true;
+        if (intentOutstanding()) { lateIntent = true; break; }
+      }
+      // Also honor an intent that arrived after the last rescan while the
+      // result was already clean (the while body then never ran).
+      if (!lateIntent && intentOutstanding()) lateIntent = true;
+      if (lateIntent) {
+        waitedForOutstanding = true;
+        continue;
       }
       if (intent?.legacy && elapsed >= LEGACY_INTENT_GRACE_MS) {
         result.tmuxFailed.push({ pid: 0, identity: 'startup_unsettled', socket });

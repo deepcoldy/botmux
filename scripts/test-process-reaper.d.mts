@@ -122,10 +122,9 @@ export declare function parseUnixSocketTable(
   inodeToSocket: Map<string, string>;
   listenerInodes: Set<string>;
 };
-export declare function classifyListenerInodes(
-  listenerInodes: Set<string>,
-  mappedInodes: Set<string>,
+export declare function classifyPresentInodes(
   inodeToSocket: Map<string, string>,
+  mappedInodes: Set<string>,
   unknownHolderSockets: Set<string>,
 ): void;
 export declare function absenceEligibleSockets(

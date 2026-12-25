@@ -1,11 +1,11 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { once } from 'node:events';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   absenceEligibleSockets,
-  classifyListenerInodes,
+  classifyPresentInodes,
   killPrivateTmuxServer,
   killPrivateTmuxServerSettled,
   parseLsofTmuxServers,
@@ -394,6 +394,91 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
 
     expect(result.ok).toBe(false);
     expect(result.tmuxFailed.map(row => row.identity)).toContain('inspection_unknown');
+  });
+
+  it('honors a pending intent that arrives during the settle rescan', () => {
+    // Kimi review 6510791523 P2: the settle loop must re-read the registry;
+    // a delayed client can publish pending after the earlier snapshot.
+    const dir = root('/tmp/bmx-reaper-late-intent-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const logPath = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(logPath, '');
+    const clientPid = 999998;
+    const token = 'late-token';
+    let calls = 0;
+    const discovery = () => {
+      calls += 1;
+      if (calls === 2) {
+        appendFileSync(logPath, `pending\t${socket}\t${clientPid}\t${token}\n`);
+      }
+      if (calls >= 4) {
+        appendFileSync(logPath, `done\t${socket}\t${clientPid}\t${token}\n`);
+      }
+      const unknown = calls < 3;
+      return {
+        ok: !unknown,
+        refs: [],
+        scanComplete: true,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: unknown ? new Set([socket]) : new Set<string>(),
+        scanErrors: [],
+        uninspectableHolderPids: [],
+        listenerSockets: [],
+        presentSockets: [],
+      };
+    };
+
+    const result = killPrivateTmuxServerSettled('/bin/true', socket, {
+      env: process.env,
+      registryRoot: dir,
+      reconcileDeadlineMs: 10_000,
+      discoverTmuxServers: discovery,
+    });
+
+    expect(result.tmuxFailed).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(calls).toBeGreaterThanOrEqual(4);
+  });
+
+  it('honors a pending intent written after the result is already clean', () => {
+    // Mirrors the real-shim repro: the call was about to return ok:true when a
+    // delayed client announced its start; the post-settle registry re-read must
+    // send the wrapper back to the outstanding-intent wait instead of deleting
+    // the root while a late server can bind.
+    const dir = root('/tmp/bmx-reaper-clean-late-intent-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const logPath = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(logPath, '');
+    const clientPid = 999997;
+    const token = 'clean-late-token';
+    let calls = 0;
+    const discovery = () => {
+      calls += 1;
+      if (calls === 2) appendFileSync(logPath, `pending\t${socket}\t${clientPid}\t${token}\n`);
+      if (calls === 3) appendFileSync(logPath, `done\t${socket}\t${clientPid}\t${token}\n`);
+      return {
+        ok: true,
+        refs: [],
+        scanComplete: true,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: new Set<string>(),
+        scanErrors: [],
+        uninspectableHolderPids: [],
+        listenerSockets: [],
+        presentSockets: [],
+      };
+    };
+
+    const result = killPrivateTmuxServerSettled('/bin/true', socket, {
+      env: process.env,
+      registryRoot: dir,
+      reconcileDeadlineMs: 10_000,
+      discoverTmuxServers: discovery,
+    });
+
+    expect(result.tmuxFailed).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(calls).toBeGreaterThanOrEqual(4);
   });
 
   it('corroborates inspection_unknown in the root sweep before keeping the fence', () => {
@@ -1322,7 +1407,7 @@ describe('test-process-reaper declaration drift', () => {
   });
 });
 
-describe('unix table listener classification', () => {
+describe('unix table socket classification', () => {
   it('parses listener state separately from connected rows and strips deleted suffix', () => {
     // AF_UNIX listeners stay in SS_UNCONNECTED (St=01); accepted/client
     // connected sockets are St=03 but carry the same pathname in /proc/net/unix.
@@ -1346,31 +1431,44 @@ describe('unix table listener classification', () => {
     const socket = '/tmp/bmx-sock';
     const inodeToSocket = new Map([['100', socket], ['101', socket]]);
     const unknown = new Set<string>();
-    classifyListenerInodes(
-      new Set(['100', '101']),
-      new Set(['101']),
+    classifyPresentInodes(
       inodeToSocket,
+      new Set(['101']),
       unknown,
     );
     expect([...unknown]).toEqual([socket]);
   });
 
-  it('does not flag fully mapped listener inodes', () => {
-    const socket = '/tmp/bmx-sock';
-    const inodeToSocket = new Map([['100', socket]]);
+  it('flags an unmapped connected (accepted) inode held by an uninspectable process', () => {
+    // Kimi review 6510791523 P2: an accepted St=03 row can belong to a live
+    // server whose fd scan is EACCES (the listener row may already be gone).
+    // "No listener row" is not proof of death, so the unmapped inode blocks.
+    const socket = '/tmp/bmx-accepted';
+    const inodeToSocket = new Map([['222', socket]]);
     const unknown = new Set<string>();
-    classifyListenerInodes(new Set(['100']), new Set(['100']), inodeToSocket, unknown);
+    classifyPresentInodes(inodeToSocket, new Set(), unknown);
+    expect([...unknown]).toEqual([socket]);
+  });
+
+  it('does not flag present inodes mapped to a readable tmux server fd', () => {
+    const socket = '/tmp/bmx-sock';
+    const inodeToSocket = new Map([['100', socket], ['222', socket]]);
+    const unknown = new Set<string>();
+    classifyPresentInodes(
+      inodeToSocket,
+      new Set(['100', '222']),
+      unknown,
+    );
     expect(unknown.size).toBe(0);
   });
 
-  it('ignores connected-only rows because they are not listener evidence', () => {
-    // A lingering St=03 row after the listener closed must not veto pathname
-    // absence proof (the test worker's accepted/client socket can lag).
-    const socket = '/tmp/bmx-sock';
-    const inodeToSocket = new Map([['222', socket]]);
+  it('does not veto a path with no table rows despite an unrelated uninspectable pid', () => {
+    const socket = '/tmp/bmx-absent';
+    const inodeToSocket = new Map<string, string>();
     const unknown = new Set<string>();
-    classifyListenerInodes(new Set(), new Set(), inodeToSocket, unknown);
+    classifyPresentInodes(inodeToSocket, new Set(), unknown);
     expect(unknown.size).toBe(0);
+    expect(absenceEligibleSockets([socket], true, unknown).has(socket)).toBe(true);
   });
 });
 
@@ -1402,11 +1500,11 @@ describe('absence probe eligibility', () => {
     expect(eligible.has(socket)).toBe(false);
   });
 
-  it('blocks a path whose listener inode has no readable holder', () => {
+  it('blocks a path whose present inode has no readable holder', () => {
     const socket = '/tmp/bmx-replacement';
     const inodeToSocket = new Map([['7', socket]]);
     const unknown = new Set<string>();
-    classifyListenerInodes(new Set(['7']), new Set(), inodeToSocket, unknown);
+    classifyPresentInodes(inodeToSocket, new Set(), unknown);
     const eligible = absenceEligibleSockets([socket], true, unknown);
     expect(eligible.has(socket)).toBe(false);
   });
