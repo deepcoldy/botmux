@@ -374,23 +374,26 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     // A daemonized tmux server can be reparented to a subreaper that never
     // reaps adopted orphans. kill(pid, 0) still succeeds for a Z process even
     // though its fds are closed, so the exit wait must read /proc/<pid>/stat.
+    // Python deliberately does not waitpid(): the JS child watcher reaps a
+    // zombie spawned through shell->exec before the test can observe Z.
     const dir = root('/tmp/bmx-reaper-zombie-exit-');
-    const relay = join(dir, 'zombie-relay.js');
-    writeFileSync(relay, 'setTimeout(() => {}, 30_000);\n');
-    const pidFile = join(dir, 'zombie.pid');
-    const parent = join(dir, 'zombie-parent.sh');
-    writeFileSync(parent,
-      `#!/bin/sh\ntrue &\necho $! > ${JSON.stringify(pidFile)}\nexec "$@"\n`,
-      { mode: 0o755 });
-    const pane = spawn(parent, [process.execPath, relay], { detached: true, stdio: 'ignore' });
-    children.add(pane);
+    const receipt = join(dir, 'zombie.pid');
+    const parent = spawn('python3', ['-u', '-c', `import os, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+with open(${JSON.stringify(receipt)}, 'w') as f:
+    f.write(str(pid))
+time.sleep(60)
+`], { detached: true, stdio: 'ignore' });
+    children.add(parent);
+    let zombiePid = 0;
+    let state = '';
     try {
-      const deadline = Date.now() + 5_000;
-      let zombiePid = 0;
-      let state = '';
+      const deadline = Date.now() + 10_000;
       while (Date.now() < deadline) {
         try {
-          zombiePid = Number(readFileSync(pidFile, 'utf8').trim());
+          zombiePid = Number(readFileSync(receipt, 'utf8').trim());
         } catch { /* pid file not written yet */ }
         if (zombiePid > 0) {
           try {
@@ -411,9 +414,9 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       // instead burn the full timeout and fail inside the helper.
       waitForProcessExit(zombiePid, 2_000);
     } finally {
-      try { process.kill(-pane.pid!, 'SIGKILL'); } catch { /* group already gone */ }
+      try { process.kill(-parent.pid!, 'SIGKILL'); } catch { /* group already gone */ }
     }
-  }, 10_000);
+  }, 15_000);
 
   it('root sweep retains an unidentified old holder beside a recognized replacement on the same socket', () => {
     // Unlink does not kill the old server, so a replacement can bind the same
