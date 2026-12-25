@@ -247,6 +247,34 @@ describe('requestProviderAuth — Meego', () => {
     expect(__providerAuthTrackedForTest()).toBe(1);
   });
 
+  it('approved but not saved here: its own status, nothing sent', async () => {
+    meego = { state: 'not_saved' };
+    expect((await ask('meego')).status).toBe('not_saved');
+    expect(deps.deliver).not.toHaveBeenCalled();
+  });
+
+  it('rejects an invalidated generation before any private write', async () => {
+    meego = { state: 'link', authUrl: MEEGO_URL, deliveryId: 'delivery-proof-1' };
+    deps.meegoLinkCurrent = vi.fn(() => false);
+    expect((await ask('meego')).status).toBe('not_saved');
+    expect(deps.deliver).not.toHaveBeenCalled();
+    expect(deps.meegoLinkDelivered).not.toHaveBeenCalled();
+  });
+
+  it('rechecks the generation with the per-write guard when delivery was queued', async () => {
+    meego = { state: 'link', authUrl: MEEGO_URL, deliveryId: 'delivery-proof-1' };
+    let current = true;
+    deps.meegoLinkCurrent = vi.fn(() => current);
+    deps.deliver.mockImplementation(async (_text: string, _command: string, guard?: () => boolean) => {
+      current = false;
+      return guard?.() === false ? 'cancelled_before_write' : 'dm';
+    });
+    expect((await ask('meego')).status).toBe('not_saved');
+    expect(deps.deliver).toHaveBeenCalledOnce();
+    expect(deps.deliver.mock.calls[0][2]).toEqual(expect.any(Function));
+    expect(deps.meegoLinkDelivered).not.toHaveBeenCalled();
+  });
+
   it('provider down: unavailable, nothing sent', async () => {
     meego = { state: 'unavailable', detail: 'Meego status could not be read; retry shortly.' };
     expect((await ask('meego')).status).toBe('unavailable');

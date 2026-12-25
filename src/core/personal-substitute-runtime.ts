@@ -204,13 +204,19 @@ export function isPersonalSubstituteDutyActive(
 }
 
 /** External evidence is deliberately independent of the optional internal
- * read-only preset: allowing external chats never unlocks cross-session reads. */
+ * read-only preset: allowing external chats never unlocks cross-session reads.
+ * Only authenticated owner identity can exempt an internal turn; callers must
+ * pass ownerSender:false when that evidence is unavailable. */
 export function personalSubstituteTrustAdmission(
   config: PersonalSubstituteGlobalConfig,
   trust: { external: boolean },
+  options: { ownerSender: boolean },
 ): { allow: false } | { allow: true; readOnly: boolean } {
   if (config.allowExternal !== true && trust.external) return { allow: false };
-  return { allow: true, readOnly: config.readOnlyTools !== false || trust.external };
+  return {
+    allow: true,
+    readOnly: trust.external || (!options.ownerSender && config.readOnlyTools !== false),
+  };
 }
 
 export type PersonalSubstituteGateReason =

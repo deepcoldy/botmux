@@ -368,11 +368,16 @@ function completeTurn(request) {
     const answer = finalText ?? (request.params.outputSchema
       ? JSON.stringify({ title: '排查图片安全错误码' })
       : `fake answer ${turnAttempt}`);
-    if (behavior === 'lost-terminal-after-answer' || behavior === 'lost-terminal'
-        || behavior.startsWith('lost-final') || behavior === 'foreign-final') {
+    if (behavior === 'unphased') {
+      for (const text of ['Checking logs.', 'Checking results.']) {
+        const item = { type: 'agentMessage', id: text, phase: null, text };
+        notify('item/agentMessage/delta', { threadId, turnId, itemId: item.id, delta: text });
+        notify('item/completed', { threadId, turnId, item });
+      }
+    } else if (behavior.startsWith('lost-terminal') || behavior.startsWith('lost-final') || behavior === 'foreign-final') {
       const items = [
         { type: 'userMessage', clientId: request.params.clientUserMessageId },
-        { type: 'agentMessage', phase: 'final_answer', text: 'verified reply',
+        { type: 'agentMessage', phase: behavior === 'lost-terminal-unphased' ? null : 'final_answer', text: 'verified reply',
           ...(behavior === 'foreign-final' ? { delivery: 'async' } : {}) },
       ];
       if (behavior === 'lost-final-multiple-users') {
@@ -398,7 +403,7 @@ function completeTurn(request) {
       notify('item/completed', { threadId, turnId, item: { id: 'verified', ...reconciledTurn.items[1] } });
       return;
     }
-    if (behavior === 'lost-terminal') return;
+    if (behavior.startsWith('lost-terminal')) return;
     if (behavior.startsWith('history-')) {
       reconciledTurn = {
         id: turnId,
@@ -577,6 +582,18 @@ function emitTurnCompletion(threadId, turnId, outputSchema) {
   notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
 }
 
+// Ordered-steer group variant: the terminal agent message has NO phase (older
+// Codex shape) and the completion is thin (no full items). The real answer is
+// only recoverable from the matching task_complete rollout record.
+function emitUnphasedCompletion(threadId, turnId) {
+  const text = process.env.FAKE_STEER_UNPHASED_TEXT || 'unphased group answer';
+  const item = { id: `message-unphased-${turnAttempt}`, type: 'agentMessage', phase: null, text };
+  notify('item/agentMessage/delta', { threadId, turnId, itemId: item.id, delta: text });
+  notify('item/completed', { threadId, turnId, item });
+  maybeEmitTokenUsage(threadId, turnId);
+  notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+}
+
 function handle(request) {
   // Sample the tool's identity synchronously at the native start boundary.
   const markerDir = process.env.FAKE_CODEX_MARKER_DIR;
@@ -742,7 +759,7 @@ function handle(request) {
     return;
   }
   if (request.method === 'thread/start') {
-    respond(request.id, { thread: { id: 'thread-fake' }, model: 'gpt-6-astra' });
+    respond(request.id, { thread: { id: 'thread-fake', path: process.env.FAKE_CODEX_THREAD_PATH }, model: 'gpt-6-astra' });
     return;
   }
   if (behavior === 'side-question') {
@@ -1006,6 +1023,91 @@ function handle(request) {
         }
         activeTurn = undefined;
       }
+      return;
+    }
+    if (behavior === 'steer-unphased') {
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expectedTurnId does not match active turn');
+        return;
+      }
+      steerCount += 1;
+      respond(request.id, { turnId: activeTurn.turnId });
+      if (steerCount >= 2) {
+        emitUnphasedCompletion(activeTurn.threadId, activeTurn.turnId);
+        activeTurn = undefined;
+      }
+      return;
+    }
+    if (behavior === 'steer-id-mismatch') {
+      // Outer params.turnId stays the proven canonical id, but the inner
+      // turn.id is a different native turn. The runner must query the rollout
+      // by the canonical id / fail closed, never read the inner turn's text.
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expectedTurnId does not match active turn');
+        return;
+      }
+      steerCount += 1;
+      respond(request.id, { turnId: activeTurn.turnId });
+      if (steerCount >= 2) {
+        const threadId = activeTurn.threadId;
+        const canonicalId = activeTurn.turnId;
+        const item = { id: 'message-unphased-mismatch', type: 'agentMessage', phase: null, text: 'unphased group answer' };
+        notify('item/agentMessage/delta', { threadId, turnId: canonicalId, itemId: item.id, delta: item.text });
+        notify('item/completed', { threadId, turnId: canonicalId, item });
+        notify('turn/completed', {
+          threadId,
+          turnId: canonicalId,
+          turn: { id: 'turn-fake-2', status: 'completed' },
+        });
+        activeTurn = undefined;
+      }
+      return;
+    }
+    if (behavior === 'steer-commentary-buffered') {
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expectedTurnId does not match active turn');
+        return;
+      }
+      steerCount += 1;
+      respond(request.id, { turnId: activeTurn.turnId });
+      if (steerCount >= 2) {
+        const threadId = activeTurn.threadId;
+        const turnId = activeTurn.turnId;
+        const phase = process.env.FAKE_STEER_BUFFERED_PHASE === 'final_answer' ? 'final_answer' : 'commentary';
+        const text = process.env.FAKE_STEER_STREAMED_TEXT
+          || (phase === 'commentary' ? 'buffered commentary note' : 'buffered streamed answer');
+        const item = { id: 'message-buffered-terminal', type: 'agentMessage', phase, text };
+        notify('item/agentMessage/delta', { threadId, turnId, itemId: item.id, delta: text });
+        notify('item/completed', { threadId, turnId, item });
+        notify('turn/completed', { threadId, turn: { id: turnId, status: 'completed' } });
+        if (process.env.FAKE_CODEX_COMPLETION_MARKER) {
+          try { writeFileSync(process.env.FAKE_CODEX_COMPLETION_MARKER, '1'); } catch { /* best effort */ }
+        }
+        activeTurn = undefined;
+      }
+      return;
+    }
+    if (behavior === 'steer-reject-commentary-pending') {
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expectedTurnId does not match active turn');
+        return;
+      }
+      const { threadId, turnId } = activeTurn;
+      const text = 'buffered commentary note';
+      const item = { id: 'message-reject-commentary', type: 'agentMessage', phase: 'commentary', text };
+      const completeId = process.env.FAKE_STEER_NONCANON === '1' ? 'turn-foreign-nc' : turnId;
+      // Commentary + thin completion then a DEFINITE steer rejection, in one
+      // chunk, while the root start response is still held (startResponsePending).
+      writeBatch([
+        { method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: item.id, delta: text } },
+        { method: 'item/completed', params: { threadId, turnId, item } },
+        { method: 'turn/completed', params: { threadId, turn: { id: completeId, status: 'completed' } } },
+        { id: request.id, error: { code: -32601, message: 'active turn not steerable' } },
+      ]);
+      if (process.env.FAKE_CODEX_REJECT_MARKER) {
+        try { writeFileSync(process.env.FAKE_CODEX_REJECT_MARKER, '1'); } catch { /* best effort */ }
+      }
+      activeTurn = undefined;
       return;
     }
     if (behavior === 'steer-admit-reject-buffered' || behavior === 'steer-admit-reject-noncanon') {
@@ -1303,7 +1405,7 @@ function handle(request) {
     notify('item/started', { threadId, turnId, item: { id: 'answer', type: 'agentMessage', phase: 'final_answer' } });
     return;
   }
-  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-429' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
+  if (behavior.startsWith('effort-') || behavior === 'steer' || behavior === 'steer-unphased' || behavior === 'steer-id-mismatch' || behavior === 'steer-429' || behavior === 'steer-capacity' || behavior === 'steer-capacity-history' || behavior === 'steer-failed-no-error' || behavior === 'steer-group-mismatch' || behavior === 'steer-noncanonical' || behavior === 'steer-group-history-match' || behavior === 'steer-group-history-multi') {
     const threadId = request.params.threadId;
     const turnId = `turn-fake-${turnAttempt}`;
     activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };
@@ -1342,6 +1444,77 @@ function handle(request) {
     });
     // Small delay before the response so the runner observes turn/started (and
     // can steer) strictly before the start response returns.
+    if (startReleasePath) {
+      const release = setInterval(() => {
+        if (!existsSync(startReleasePath)) return;
+        clearInterval(release);
+        respond(request.id, { turn: { id: turnId } });
+      }, 10);
+      release.unref();
+    } else {
+      setTimeout(() => respond(request.id, { turn: { id: turnId } }), 120);
+    }
+    return;
+  }
+  if (behavior === 'steer-reject-commentary-pending') {
+    // Hold the root start response until release. The first pre-response steer
+    // gets commentary + thin completion + a definite -32601 rejection; the
+    // runner must NOT settle that buffered completion until the held response
+    // returns and the buffered commentary is replayed (lastNonFinalMessage guard).
+    const threadId = request.params.threadId;
+    const turnId = `turn-fake-${turnAttempt}`;
+    activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };
+    notify('turn/started', {
+      threadId,
+      turn: {
+        id: turnId,
+        status: 'inProgress',
+        itemsView: 'full',
+        items: [{
+          id: `user-${turnAttempt}`,
+          type: 'userMessage',
+          clientId: request.params.clientUserMessageId ?? null,
+          content: request.params.input,
+        }],
+      },
+    });
+    if (startReleasePath) {
+      const release = setInterval(() => {
+        if (!existsSync(startReleasePath)) return;
+        clearInterval(release);
+        respond(request.id, { turn: { id: turnId } });
+      }, 10);
+      release.unref();
+    } else {
+      setTimeout(() => respond(request.id, { turn: { id: turnId } }), 120);
+    }
+    return;
+  }
+  if (behavior === 'steer-commentary-buffered') {
+    // Hold the start response until FAKE_CODEX_START_RELEASE exists. The two
+    // steers still reach the open active turn; after the 2nd steer the fixture
+    // emits a commentary item + thin completion and signals
+    // FAKE_CODEX_COMPLETION_MARKER. All of it is buffered in the runner until
+    // the response is released, reproducing the settle-before-replay ordering.
+    const threadId = request.params.threadId;
+    const turnId = `turn-fake-${turnAttempt}`;
+    activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };
+    // Full-items started with the root client id proves the canonical id before
+    // the response, so the two pre-final steers are admitted while held.
+    notify('turn/started', {
+      threadId,
+      turn: {
+        id: turnId,
+        status: 'inProgress',
+        itemsView: 'full',
+        items: [{
+          id: `user-${turnAttempt}`,
+          type: 'userMessage',
+          clientId: request.params.clientUserMessageId ?? null,
+          content: request.params.input,
+        }],
+      },
+    });
     if (startReleasePath) {
       const release = setInterval(() => {
         if (!existsSync(startReleasePath)) return;

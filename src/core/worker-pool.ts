@@ -1815,7 +1815,7 @@ import {
   activeSessionKey,
   sessionKey,
   sessionAnchorId,
-  storedSessionAnchorId,
+  storedRuntimeSessionAnchorId,
   isDocNativeSession,
   isHttpVirtualSession,
   isHeadlessSessionChatId,
@@ -21284,7 +21284,7 @@ function persistedActiveSessionKey(
   // normal chat anchor — this must stay in lockstep with activeSessionKey()
   // (core/types.ts) so a restored meeting row re-registers at the SAME slot the
   // live path uses. The vcMeetingReceiver marker is delivery metadata only.
-  return sessionKey(storedSessionAnchorId(session), larkAppId);
+  return sessionKey(storedRuntimeSessionAnchorId(session), larkAppId);
 }
 
 /**
@@ -24901,6 +24901,8 @@ export async function transferSession(
   //                 the same anchor.
   ds.session.chatId = targetChatId;
   ds.session.rootMessageId = targetRootMessageId;
+  // The native topic ID belongs to the old routing anchor, even within the same chat.
+  delete ds.session.larkThreadId;
   ds.session.scope = targetScope;
   ds.session.chatType = targetChatType;
   ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
@@ -24928,6 +24930,13 @@ export async function transferSession(
   forgetPublishedStreamingCardIdentity(ds);
   forgetStreamCardDisplayTarget(ds);
   rehomeReplyTargetState(ds);
+  // Personal lanes derive their process-isolation key from the visible route.
+  // Relay changed that route, so retaining the old explicit anchor would leave
+  // the live worker registered at the source while destination turns spawn a
+  // second process. Principal-lane virtual anchors keep their existing rules.
+  if (ds.session.personalSubstituteSessionLane) {
+    ds.runtimeRoutingAnchor = storedRuntimeSessionAnchorId(ds.session);
+  }
 
   sessionStore.updateSession(ds.session);
 
