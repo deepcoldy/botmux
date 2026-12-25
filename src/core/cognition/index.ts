@@ -64,3 +64,14 @@ export {
   type IngestObservationOutcome,
   type ApplyMicroFeedbackOutcome,
 } from './runtime.js';
+
+export {
+  TRAJECTORY_ATTRIBUTION_CATEGORIES,
+  aggregateTrajectoryAttributions,
+  stageOntologyEvolutionProposals,
+  type TrajectoryAttributionCategory,
+  type TrajectoryAttributionEvent,
+  type OntologyEvolutionProposalKind,
+  type OntologyEvolutionProposal,
+  type AggregateTrajectoryAttributionResult,
+} from './attribution.js';

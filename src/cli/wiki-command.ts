@@ -9,6 +9,8 @@ import {
   WIKI_ONTOLOGY_MAX_HOPS,
   WIKI_PAGE_STATUSES,
   WIKI_TEMPLATES,
+  atomicForgetWikiEntity,
+  auditCompiledWiki,
   buildWikiL1IndexMarkdown,
   initCompiledWiki,
   lintCompiledWiki,
@@ -20,6 +22,7 @@ import {
   traceWikiOverlayProvenance,
   traceWikiProvenance,
   writeWikiInboxNote,
+  type WikiAuditReport,
   type WikiBuildIndexResult,
   type WikiInboxKind,
   type WikiInboxNoteInput,
@@ -37,6 +40,7 @@ import {
   type WikiOverlayTraceResult,
   type WikiPageStatus,
   type WikiTemplateId,
+  type WikiTombstoneReceipt,
 } from '../core/wiki/index.js';
 
 export const WIKI_SESSION_BLOCKED_ERROR = '沙箱/会话内禁止修改宿主 Compiled Wiki 目录';
@@ -68,6 +72,8 @@ const WIKI_USAGE = [
   '         [--max-classification public|internal|confidential|secret] [--scope <scope>] [--max-nodes <n>] [--max-edges <n>] [--json]',
   '       botmux wiki trace <dir> <entity-id-or-page-path> [--overlay <baseDir>]',
   '         [--max-classification public|internal|confidential|secret] [--scope <scope>] [--json]',
+  '       botmux wiki audit <dir> [--max-page-lines <n>] [--stale-days <n>] [--no-strict-privacy] [--json]',
+  '       botmux wiki forget <dir> <entity-id> --reason <text> [--delete-page] [--dry-run] [--json]',
   '       botmux wiki --help',
 ].join('\n');
 
@@ -145,6 +151,23 @@ export type WikiCommand =
       target: string;
       principal?: WikiOntologyReadPrincipal;
       json: boolean;
+    }
+  | {
+      action: 'audit';
+      wikiDir: string;
+      maxPageLines?: number;
+      staleDays?: number;
+      strictPrivacy: boolean;
+      json: boolean;
+    }
+  | {
+      action: 'forget';
+      wikiDir: string;
+      targetId: string;
+      reason: string;
+      deletePage: boolean;
+      dryRun: boolean;
+      json: boolean;
     };
 
 export interface WikiCommandExecutionResult {
@@ -183,6 +206,9 @@ const VALUE_FLAGS = new Set([
   '--max-nodes',
   '--max-edges',
   '--overlay',
+  '--max-page-lines',
+  '--stale-days',
+  '--reason',
 ]);
 
 const FREE_TEXT_VALUE_FLAGS = new Set([
@@ -190,6 +216,7 @@ const FREE_TEXT_VALUE_FLAGS = new Set([
   '--title',
   '--ref',
   '--q',
+  '--reason',
 ]);
 
 function splitFlagToken(
@@ -280,7 +307,8 @@ function isMutatingWikiCommand(command: WikiCommand): boolean {
   return (
     command.action === 'init' ||
     command.action === 'inbox' ||
-    (command.action === 'build-index' && command.write)
+    (command.action === 'build-index' && command.write) ||
+    (command.action === 'forget' && !command.dryRun)
   );
 }
 
@@ -288,6 +316,7 @@ function isMutatingWikiArgs(args: readonly string[]): boolean {
   const action = args[0];
   if (action === 'init' || action === 'inbox') return true;
   if (action === 'build-index' && args.includes('--write')) return true;
+  if (action === 'forget' && !args.includes('--dry-run')) return true;
   return false;
 }
 
@@ -300,6 +329,8 @@ const KNOWN_WIKI_ACTIONS = new Set([
   'query',
   'graph',
   'trace',
+  'audit',
+  'forget',
 ]);
 
 export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
@@ -341,6 +372,11 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
   const overlays: string[] = [];
   let maxNodes: number | undefined;
   let maxEdges: number | undefined;
+  let maxPageLines: number | undefined;
+  let staleDays: number | undefined;
+  let reason: string | undefined;
+  let deletePage = false;
+  let dryRun = false;
   const positional: string[] = [];
   let endOfOptions = false;
 
@@ -372,8 +408,20 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
       continue;
     }
     if (raw === '--no-strict-privacy') {
-      if (action !== 'lint') throw new Error('--no-strict-privacy is only valid for lint');
+      if (action !== 'lint' && action !== 'audit') {
+        throw new Error('--no-strict-privacy is only valid for lint or audit');
+      }
       strictPrivacy = false;
+      continue;
+    }
+    if (raw === '--delete-page') {
+      if (action !== 'forget') throw new Error('--delete-page is only valid for forget');
+      deletePage = true;
+      continue;
+    }
+    if (raw === '--dry-run') {
+      if (action !== 'forget') throw new Error('--dry-run is only valid for forget');
+      dryRun = true;
       continue;
     }
 
@@ -541,6 +589,21 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
           overlays.push(validateSingleLine(value, '--overlay', MAX_DIR_CHARS));
           break;
         }
+        case '--max-page-lines': {
+          if (action !== 'audit') throw new Error('--max-page-lines is only valid for audit');
+          maxPageLines = parsePositiveInt(value, '--max-page-lines', 20, 2000);
+          break;
+        }
+        case '--stale-days': {
+          if (action !== 'audit') throw new Error('--stale-days is only valid for audit');
+          staleDays = parsePositiveInt(value, '--stale-days', 1, 3650);
+          break;
+        }
+        case '--reason': {
+          if (action !== 'forget') throw new Error('--reason is only valid for forget');
+          reason = validateSingleLine(value, '--reason', MAX_TITLE_CHARS);
+          break;
+        }
       }
       continue;
     }
@@ -548,7 +611,7 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     positional.push(raw);
   }
 
-  const expectsSecondPositional = action === 'graph' || action === 'trace';
+  const expectsSecondPositional = action === 'graph' || action === 'trace' || action === 'forget';
   if (positional.length === 0) {
     throw new Error(`${action} requires <dir>`);
   }
@@ -557,7 +620,9 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
       throw new Error(
         action === 'graph'
           ? 'graph requires <dir> <id-or-keyword>'
-          : 'trace requires <dir> <entity-id-or-page-path>',
+          : action === 'forget'
+            ? 'forget requires <dir> <entity-id>'
+            : 'trace requires <dir> <entity-id-or-page-path>',
       );
     }
     if (positional.length > 2) {
@@ -663,6 +728,31 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
       ...(principal ? { principal } : {}),
       ...(maxNodes !== undefined ? { maxNodes } : {}),
       ...(maxEdges !== undefined ? { maxEdges } : {}),
+      json,
+    };
+  }
+
+  if (action === 'audit') {
+    return {
+      action: 'audit',
+      wikiDir,
+      ...(maxPageLines !== undefined ? { maxPageLines } : {}),
+      ...(staleDays !== undefined ? { staleDays } : {}),
+      strictPrivacy,
+      json,
+    };
+  }
+
+  if (action === 'forget') {
+    if (!reason) throw new Error('forget requires --reason <text>');
+    const targetId = validateSingleLine(positional[1]!, '<entity-id>', MAX_TAG_CHARS);
+    return {
+      action: 'forget',
+      wikiDir,
+      targetId,
+      reason,
+      deletePage,
+      dryRun,
       json,
     };
   }
@@ -866,6 +956,27 @@ function formatTraceOutput(result: WikiOntologyTraceResult | WikiOverlayTraceRes
   return lines.join('\n');
 }
 
+function formatAuditOutput(report: WikiAuditReport): string {
+  const s = report.summary;
+  const lines = [
+    `Wiki audit: ${report.ok ? 'PASS' : 'FAIL'} (healthScore=${report.healthScore}/100; pages=${s.formalPages}, bloated=${s.bloatedPages}, stale=${s.stalePages}, index=${s.indexLines}/${WIKI_L1_HARD_MAX_LINES} lines${s.ledgerPresent ? `, ledger=${s.ledgerEntities}e/${s.ledgerRelations}r, isolated=${s.isolatedEntities}` : ''})`,
+  ];
+  for (const finding of report.findings) {
+    lines.push(`  [${finding.severity.toUpperCase()}] ${finding.code}: ${finding.message}`);
+  }
+  return lines.join('\n');
+}
+
+function formatForgetOutput(receipt: WikiTombstoneReceipt): string {
+  const mode = receipt.dryRun ? 'DRY-RUN' : 'PURGED';
+  return [
+    `Atomic forget (${mode}): ${receipt.targetId} (found=${receipt.found}, reason=${receipt.reason})`,
+    `  Stores: ${receipt.purgedStores.length > 0 ? receipt.purgedStores.join(', ') : '(none)'}`,
+    `  Removed: entities=${receipt.removedEntities}, relations=${receipt.removedRelations}, inbox=${receipt.removedInboxFiles.length}${receipt.removedPage ? `, page=${receipt.removedPage}` : ''}, rebuiltIndex=${receipt.rebuiltIndex}`,
+    `  Post-lint: ${receipt.lintOk ? 'PASS' : 'FAIL'} (${receipt.lintErrors.length} errors)`,
+  ].join('\n');
+}
+
 export function executeWikiCommand(
   command: WikiCommand,
   opts?: Pick<WikiCommandRunOptions, 'isBlockedInSession' | 'now'>,
@@ -1011,6 +1122,39 @@ export function executeWikiCommand(
       exitCode: result.errors.length === 0 ? 0 : 1,
       data,
       output: command.json ? JSON.stringify(data) : formatGraphOutput(result),
+      stream: 'stdout',
+    };
+  }
+
+  if (command.action === 'audit') {
+    const report = auditCompiledWiki(wikiDir, {
+      ...(command.maxPageLines !== undefined ? { maxPageLines: command.maxPageLines } : {}),
+      ...(command.staleDays !== undefined ? { staleDays: command.staleDays } : {}),
+      strictPrivacy: command.strictPrivacy,
+      ...(opts?.now ? { now: opts.now() } : {}),
+    });
+    const data = { ...report };
+    return {
+      exitCode: report.ok ? 0 : 1,
+      data,
+      output: command.json ? JSON.stringify(data) : formatAuditOutput(report),
+      stream: 'stdout',
+    };
+  }
+
+  if (command.action === 'forget') {
+    const receipt = atomicForgetWikiEntity(wikiDir, command.targetId, {
+      reason: command.reason,
+      dryRun: command.dryRun,
+      deleteLinkedPage: command.deletePage,
+      ...(opts?.now ? { now: opts.now() } : {}),
+    });
+    const ok = receipt.lintOk;
+    const data = { ok, ...receipt };
+    return {
+      exitCode: ok ? 0 : 1,
+      data,
+      output: command.json ? JSON.stringify(data) : formatForgetOutput(receipt),
       stream: 'stdout',
     };
   }

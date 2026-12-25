@@ -670,6 +670,47 @@ export class ProactiveCognitionEngine {
     };
   }
 
+  /**
+   * Atomically purges all references to a forgotten entity from hot OpenLoops,
+   * recent signals, and grounded ontology anchors on the L3 Hot World Blackboard.
+   */
+  purgeEntity(entityId: string): {
+    removedLoops: number;
+    scrubbedSignals: number;
+    removedAnchors: number;
+  } {
+    const target = sanitizeWikiSingleLine(entityId);
+    if (!target) {
+      return { removedLoops: 0, scrubbedSignals: 0, removedAnchors: 0 };
+    }
+    let removedLoops = 0;
+    for (const [id, loop] of this.loopsById.entries()) {
+      if (loop.entities.includes(target) || loop.title.includes(target)) {
+        this.loopsById.delete(id);
+        removedLoops += 1;
+      }
+    }
+    let scrubbedSignals = 0;
+    for (let i = this.recentSignals.length - 1; i >= 0; i -= 1) {
+      const sig = this.recentSignals[i]!;
+      if (sig.groundedEntities.includes(target) || sig.summary.includes(target)) {
+        this.recentSignals.splice(i, 1);
+        scrubbedSignals += 1;
+      }
+    }
+    let removedAnchors = 0;
+    for (const anchor of [...this.groundedAnchors]) {
+      if (anchor.includes(target)) {
+        this.groundedAnchors.delete(anchor);
+        removedAnchors += 1;
+      }
+    }
+    if (removedLoops > 0 || scrubbedSignals > 0 || removedAnchors > 0) {
+      this.blackboardRevision += 1;
+    }
+    return { removedLoops, scrubbedSignals, removedAnchors };
+  }
+
   /** Renders the L3 Hot World Blackboard strictly bounded to `<= 6 KiB`. */
   readBlackboard(maxBytes?: number): BlackboardSnapshot {
     return renderHotBlackboard({

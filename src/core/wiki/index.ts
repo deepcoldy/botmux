@@ -76,6 +76,19 @@ export {
 } from './overlay.js';
 
 export {
+  WIKI_AUDIT_DEFAULT_MAX_PAGE_LINES,
+  WIKI_AUDIT_DEFAULT_STALE_DAYS,
+  auditCompiledWiki,
+  atomicForgetWikiEntity,
+  type WikiAuditSeverity,
+  type WikiAuditFinding,
+  type WikiAuditSummary,
+  type WikiAuditReport,
+  type WikiForgetPurgedStore,
+  type WikiTombstoneReceipt,
+} from './governance.js';
+
+export {
   WIKI_ONTOLOGY_SCHEMA_VERSION,
   WIKI_ONTOLOGY_CLASSIFICATIONS,
   WIKI_ONTOLOGY_DEFAULT_CLASSIFICATION,
