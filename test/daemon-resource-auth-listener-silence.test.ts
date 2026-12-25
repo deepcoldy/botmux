@@ -1,0 +1,82 @@
+import { describe, expect, it, vi } from 'vitest';
+import { loadDaemonFunction } from './helpers/daemon-function-harness.js';
+import {
+  isMessageListenerTaskAnchor,
+  isSilentMessageListenerSession,
+} from '../src/core/message-listener-silence.js';
+import { sessionKey } from '../src/core/types.js';
+
+const APP = 'cli_listener_resource';
+
+function loadWrapper(activeSessions: Map<string, unknown>) {
+  const suppressed = loadDaemonFunction<(appId: string, anchor: string) => boolean>(
+    'resourceAuthReplySuppressed',
+    {
+      isMessageListenerTaskAnchor,
+      isSilentMessageListenerSession,
+      activeSessions,
+      sessionKey,
+    },
+  );
+  const offer = vi.fn(async () => 'delivered' as const);
+  const sessionReply = vi.fn(async () => 'om_reply');
+  const wrapper = loadDaemonFunction<
+    (input: {
+      appId: string;
+      senderOpenId?: string;
+      chatId: string;
+      privateChat: boolean;
+      anchor: string;
+      kind: 'attachment' | 'audio';
+    }) => Promise<string>
+  >('offerDaemonResourceDownloadAuthorization', {
+    resourceAuthReplySuppressed: suppressed,
+    offerResourceDownloadAuthorization: offer,
+    sessionReply,
+  });
+  return { wrapper, offer, sessionReply };
+}
+
+const baseInput = {
+  appId: APP,
+  senderOpenId: 'ou_sender',
+  chatId: 'oc_group',
+  privateChat: false,
+  kind: 'attachment' as const,
+};
+
+describe('offerDaemonResourceDownloadAuthorization listener silence', () => {
+  it('does not issue or DM an authorization card for a message-listener anchor', async () => {
+    const { wrapper, offer } = loadWrapper(new Map());
+    const result = await wrapper({ ...baseInput, anchor: `ml:om_source_1` });
+    expect(result).toBe('unavailable');
+    expect(offer).not.toHaveBeenCalled();
+  });
+
+  it('does not issue for a silent listener session bound to a normal anchor', async () => {
+    const anchor = 'om_normal_root';
+    const sessions = new Map([
+      [sessionKey(anchor, APP), { session: { messageListenerRun: { sourceMessageId: 'om_x', replyMode: 'none' } } }],
+    ]);
+    const { wrapper, offer } = loadWrapper(sessions);
+    const result = await wrapper({ ...baseInput, anchor });
+    expect(result).toBe('unavailable');
+    expect(offer).not.toHaveBeenCalled();
+  });
+
+  it('keeps the private card flow for an ordinary group session', async () => {
+    const anchor = 'om_normal_root';
+    const sessions = new Map([
+      [sessionKey(anchor, APP), { session: { chatType: 'group' } }],
+    ]);
+    const { wrapper, offer } = loadWrapper(sessions);
+    const result = await wrapper({ ...baseInput, anchor });
+    expect(result).toBe('delivered');
+    expect(offer).toHaveBeenCalledOnce();
+    expect(offer.mock.calls[0]?.[0]).toMatchObject({
+      appId: APP,
+      chatId: 'oc_group',
+      privateChat: false,
+    });
+  });
+});

@@ -832,6 +832,15 @@ import { createChatWithUuid, transferChatOwner } from './services/groups-store.j
 
 let activeSuperAgentService: SuperAgentService | null = null;
 
+/** Silent message-listener runs suppress all notices, including the private DM
+ * fallback inside the card delivery layer. Mirrors sessionReply's suppression so
+ * the authorization card cannot bypass the listener's silence contract. */
+function resourceAuthReplySuppressed(appId: string, anchor: string): boolean {
+  if (isMessageListenerTaskAnchor(anchor)) return true;
+  const ds = activeSessions.get(sessionKey(anchor, appId));
+  return !!ds && isSilentMessageListenerSession(ds.session);
+}
+
 /** Cancellation is terminal for this turn: no legacy text may follow it. */
 async function offerDaemonResourceDownloadAuthorization(input: {
   appId: string;
@@ -842,6 +851,7 @@ async function offerDaemonResourceDownloadAuthorization(input: {
   kind: ResourceDownloadAuthorizationKind;
   isCurrent?: () => boolean;
 }): Promise<ResourceDownloadAuthorizationStatus> {
+  if (resourceAuthReplySuppressed(input.appId, input.anchor)) return 'unavailable';
   try {
     return await offerResourceDownloadAuthorization({
       appId: input.appId,
