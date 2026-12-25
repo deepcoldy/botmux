@@ -2,6 +2,10 @@ import type { CodexTaskCompletedEvent, CodexTaskStatus } from './types.js';
 import { canOpenCodexAppThread, isCodexAppThreadId } from './app-opener.js';
 import { codexNotifierMessageUuid } from './event.js';
 import {
+  CODEX_COMPLETION_TRUNCATION_MARKER,
+  prepareCodexCompletionPreview,
+} from './completion-preview.js';
+import {
   buildCardBodyElements,
   fitChartsToCardBudget,
   stripCardMarkdownImages,
@@ -22,36 +26,9 @@ function safeSingleLine(value: string, maxLength: number): string {
   return chars.length > maxLength ? `${chars.slice(0, maxLength - 1).join('')}…` : normalized;
 }
 
-/** Legacy `div/plain_text lines: 30` preview ceiling; the Markdown widget has
- * no client-side line clamp, so keep a bounded height for long replies. */
+/** Legacy `div/plain_text lines: 30` preview ceiling for textual elements.
+ * Native tables and charts bound their own height and must stay structurally whole. */
 const PREVIEW_MAX_LINES = 30;
-
-function withTruncationMarker(text: string): string {
-  // Blank line keeps the marker outside a table row / code fence / list item;
-  // otherwise the renderer absorbs it into a cell or block and hides it.
-  return `${text.trimEnd()}\n\n…`;
-}
-
-function safeMultiline(value: string, maxLength: number): string {
-  let normalized = value
-    .replace(/\r\n?/g, '\n')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  let truncated = false;
-  const chars = Array.from(normalized);
-  if (chars.length > maxLength) {
-    // Reserve code points for the "\n\n…" marker.
-    normalized = chars.slice(0, Math.max(0, maxLength - 3)).join('');
-    truncated = true;
-  }
-  const lines = normalized.split('\n');
-  if (lines.length > PREVIEW_MAX_LINES) {
-    normalized = lines.slice(0, PREVIEW_MAX_LINES).join('\n');
-    truncated = true;
-  }
-  return truncated ? withTruncationMarker(normalized) : normalized;
-}
 
 function escapeMarkdownText(value: string): string {
   return value.replace(/[\\`*_\[\]\(\)<>@~]/g, '\\$&');
@@ -66,11 +43,82 @@ function sanitizeCompletionPreviewMarkdown(value: string): string {
   return stripCardMarkdownImages(withoutMentions).trim();
 }
 
-function buildCompletionBodyElements(markdown: string): Array<Record<string, unknown>> {
-  if (!markdown) return [];
+interface OpenMarkdownFence {
+  indent: string;
+  marker: string;
+}
+
+function openMarkdownFenceAtEnd(content: string): OpenMarkdownFence | undefined {
+  let open: OpenMarkdownFence | undefined;
+  for (const line of content.split('\n')) {
+    if (open) {
+      const close = /^ {0,3}(`{3,}|~{3,})[\t ]*$/.exec(line);
+      if (close && close[1][0] === open.marker[0] && close[1].length >= open.marker.length) {
+        open = undefined;
+      }
+      continue;
+    }
+    const candidate = /^( {0,3})(`{3,}|~{3,})(.*)$/.exec(line);
+    if (!candidate || (candidate[2][0] === '`' && candidate[3].includes('`'))) continue;
+    open = { indent: candidate[1], marker: candidate[2] };
+  }
+  return open;
+}
+
+function truncateMarkdownLines(content: string, maxLines: number): string {
+  const kept = content.split('\n').slice(0, maxLines).join('\n').trimEnd();
+  const open = openMarkdownFenceAtEnd(kept);
+  return open ? `${kept}\n${open.indent}${open.marker}` : kept;
+}
+
+/** Bound textual height after Markdown parsing so native tables/charts stay whole. */
+function limitCompletionPreviewElements(
+  elements: Array<Record<string, unknown>>,
+): { elements: Array<Record<string, unknown>>; truncated: boolean } {
+  const limited: Array<Record<string, unknown>> = [];
+  let remainingLines = PREVIEW_MAX_LINES;
+  for (const element of elements) {
+    if (element.tag === 'markdown' && typeof element.content === 'string') {
+      const lines = element.content.split('\n');
+      if (lines.length <= remainingLines) {
+        limited.push(element);
+        remainingLines -= lines.length;
+        continue;
+      }
+      const content = truncateMarkdownLines(element.content, remainingLines);
+      if (content) limited.push({ ...element, content });
+      return { elements: limited, truncated: true };
+    }
+    const text = element.text as { tag?: unknown; content?: unknown } | undefined;
+    if (element.tag === 'div' && text?.tag === 'plain_text' && typeof text.content === 'string') {
+      const lines = text.content.split('\n');
+      if (lines.length <= remainingLines) {
+        limited.push(element);
+        remainingLines -= lines.length;
+        continue;
+      }
+      const content = lines.slice(0, remainingLines).join('\n').trimEnd();
+      if (content) limited.push({ ...element, text: { ...text, content } });
+      return { elements: limited, truncated: true };
+    }
+    // Native tables paginate and charts have their own sizing/degradation path.
+    limited.push(element);
+  }
+  return { elements: limited, truncated: false };
+}
+
+function buildCompletionBodyElements(
+  markdown: string,
+  truncated = false,
+): Array<Record<string, unknown>> {
   const rendered = buildCardBodyElements(markdown, undefined, 'disabled') as Array<Record<string, unknown>>;
-  if (rendered.length === 0) return [];
-  const [first, ...rest] = rendered;
+  const limited = limitCompletionPreviewElements(rendered);
+  const elements = [...limited.elements];
+  if (truncated || limited.truncated) {
+    elements.push({ tag: 'markdown', content: CODEX_COMPLETION_TRUNCATION_MARKER });
+  }
+  if (elements.length === 0) return [];
+  const [first, ...rest] = elements;
   const styledFirst: Record<string, unknown> = {
     ...first,
     ...(!first.element_id ? { element_id: 'main_content' } : {}),
@@ -134,7 +182,8 @@ export function buildCodexCompletionCard(
     : nativeTitle && nativeTitle !== project
     ? `${project} · ${nativeTitle}`
     : nativeTitle || project;
-  const finalPreview = sanitizeCompletionPreviewMarkdown(safeMultiline(event.finalPreview ?? '', 6500));
+  const preview = prepareCodexCompletionPreview(event.finalPreview ?? '', 6500);
+  const finalPreview = sanitizeCompletionPreviewMarkdown(preview.content);
   const prefixElements: Array<Record<string, unknown>> = [
     {
       tag: 'markdown',
@@ -200,7 +249,7 @@ export function buildCodexCompletionCard(
     });
 
   const messageUuid = codexNotifierMessageUuid(event.eventId);
-  const fullBody = buildCompletionBodyElements(finalPreview);
+  const fullBody = buildCompletionBodyElements(finalPreview, preview.truncated);
   const fullAttempt = assembleCompletionCard(meta, prefixElements, fullBody, suffixElements, messageUuid);
   if (fullAttempt.fits || !finalPreview) {
     return fullAttempt.serialized;
@@ -208,23 +257,20 @@ export function buildCodexCompletionCard(
 
   // Rendered tables/structures can expand beyond Feishu's 30KB card request limit;
   // shrink the preview markdown to the longest prefix that fits the wire budget.
-  // The length/line cap may already append the "\n\n…" marker; search the content
-  // without it so every attempt appends exactly one marker.
-  const searchPreview = finalPreview.replace(/\n\n…$/, '');
-  const chars = Array.from(searchPreview);
+  // Search the unmarked source so every attempt adds at most one display marker.
+  const chars = Array.from(finalPreview);
   let lo = 0;
   let hi = chars.length - 1;
   let best = assembleCompletionCard(meta, prefixElements, [], suffixElements, messageUuid).serialized;
   while (lo <= hi) {
     const mid = Math.floor((lo + hi) / 2);
-    // Blank line separates the marker from a table's final row (or an unclosed
-    // fence/list item), otherwise the renderer absorbs it into the last cell
-    // or code block and the truncation notice disappears from the card.
-    const truncated = mid > 0 ? `${chars.slice(0, mid).join('').trimEnd()}\n\n…` : '';
+    // The body builder closes any open ordinary fence and appends one separate
+    // marker element; tables/charts remain structurally intact while text is capped.
+    const truncated = mid > 0 ? chars.slice(0, mid).join('').trimEnd() : '';
     const attempt = assembleCompletionCard(
       meta,
       prefixElements,
-      buildCompletionBodyElements(truncated),
+      buildCompletionBodyElements(truncated, mid > 0),
       suffixElements,
       messageUuid,
     );
