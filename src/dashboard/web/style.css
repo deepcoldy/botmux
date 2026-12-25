@@ -14336,7 +14336,7 @@ tbody tr[data-chat]:hover {
   min-width: 0;
 }
 
-.schedule-chip-strip span,
+.schedule-chip-strip > span,
 .schedule-state {
   display: inline-flex;
   align-items: center;
@@ -14357,7 +14357,7 @@ tbody tr[data-chat]:hover {
   white-space: nowrap;
 }
 
-.schedule-chip-strip span.schedule-chat-chip {
+.schedule-chip-strip > span.schedule-chat-chip {
   display: inline-block;
   max-width: min(320px, 100%);
   overflow: hidden;
@@ -14367,7 +14367,21 @@ tbody tr[data-chat]:hover {
   text-align: left;
 }
 
-.schedule-chip-strip span.schedule-precondition-chip {
+.schedule-chip-strip > span.schedule-chat-chip.has-disambiguator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.schedule-chip-strip > span.schedule-chat-chip > span.schedule-chat-chip-prefix {
+  flex: none;
+  color: inherit;
+  font-size: inherit;
+  white-space: pre;
+  overflow: visible;
+}
+
+.schedule-chip-strip > span.schedule-precondition-chip {
   gap: 5px;
 }
 
@@ -14375,7 +14389,7 @@ tbody tr[data-chat]:hover {
   font-style: normal;
 }
 
-.schedule-chip-strip span.schedule-precondition-chip.is-paused {
+.schedule-chip-strip > span.schedule-precondition-chip.is-paused {
   border-color: color-mix(in srgb, var(--warning) 35%, var(--border-soft));
   background: color-mix(in srgb, var(--warning) 8%, var(--surface));
   color: var(--warning);
@@ -45236,4 +45250,39 @@ dialog.skills-detail-drawer::backdrop {
     padding-left: 14px;
     padding-right: 14px;
   }
+}
+
+/* 同名飞书群消歧标识：长群名溢出时优先截断群名正文，保留尾部 (oc_…xxxxxx) 可见。 */
+span.group-label-disambiguated {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  min-width: 0;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  vertical-align: bottom;
+}
+
+span.group-label-disambiguated > span.group-label-name {
+  min-width: 0;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+span.group-label-disambiguated > span.group-label-id {
+  flex: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre;
 }

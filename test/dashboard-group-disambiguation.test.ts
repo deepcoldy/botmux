@@ -1,0 +1,466 @@
+import React, { createElement } from 'react';
+import TestRenderer, { act } from 'react-test-renderer';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  buildGroupLabelMap,
+  compactChatId,
+  formatDisambiguatedGroupLabel,
+  resolveGroupLabelParts,
+} from '../src/dashboard/web/group-disambiguation.js';
+import { DropdownMenu } from '../src/dashboard/web/dashboard-components.js';
+import { ConnectorsPage } from '../src/dashboard/web/connectors-page.js';
+import { fetchGroupsSnapshot, __testOnly_resetGroupsSnapshotCache } from '../src/dashboard/web/groups-api.js';
+import { renderGroupsPage } from '../src/dashboard/web/groups-page.js';
+import { createDashboardTranslator, registerDashboardDictionary } from '../src/dashboard/web/i18n.js';
+import { zh } from '../src/dashboard/web/i18n-zh.js';
+import { MessageListenersPage } from '../src/dashboard/web/message-listeners-page.js';
+import { renderRolesPage } from '../src/dashboard/web/roles-page.js';
+import { ScheduleFormModal, scheduleChatPresentation } from '../src/dashboard/web/schedules-page.js';
+import { SearchableGroupPicker } from '../src/dashboard/web/searchable-group-picker.js';
+import { __testOnly_resetNameMaps, loadNameMaps } from '../src/dashboard/web/ui.js';
+import { confirm } from '../src/dashboard/web/confirm-modal.js';
+
+const mountedPage = { node: null as React.ReactNode };
+vi.mock('../src/dashboard/web/react-mount.js', () => ({
+  mountReactPage: (_root: HTMLElement, node: React.ReactNode) => {
+    mountedPage.node = node;
+    return () => {};
+  },
+}));
+vi.mock('../src/dashboard/web/confirm-modal.js', () => ({
+  confirm: vi.fn(async () => false),
+}));
+vi.mock('../src/dashboard/web/toast.js', () => ({
+  toast: vi.fn(),
+}));
+
+registerDashboardDictionary('zh', zh);
+
+const APP_ID = 'cli_disambig_bot';
+const DUP_A = 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa111111';
+const DUP_B = 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa222222';
+const UNIQUE_C = 'oc_bbbbbbbbbbbbbbbbbbbbbbbbbb333333';
+
+const BOTS = [{ larkAppId: APP_ID, botName: 'Release Bot' }];
+const CHATS = [
+  { chatId: DUP_A, name: '发布值班群', memberBots: [{ larkAppId: APP_ID, botName: 'Release Bot', inChat: true }] },
+  { chatId: DUP_B, name: '发布值班群 ', memberBots: [{ larkAppId: APP_ID, botName: 'Release Bot', inChat: true }] },
+  { chatId: UNIQUE_C, name: '运维告警群', memberBots: [{ larkAppId: APP_ID, botName: 'Release Bot', inChat: true }] },
+];
+
+type Instance = TestRenderer.ReactTestInstance;
+
+function textOf(node: Instance): string {
+  return node.children.map(child => (typeof child === 'string' ? child : textOf(child))).join('');
+}
+
+function jsonRes(body: unknown, status = 200): Response {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    json: async () => body,
+  } as Response;
+}
+
+describe('group-disambiguation helpers', () => {
+  it('appends compact Chat IDs only to groups whose trimmed name collides', () => {
+    const map = buildGroupLabelMap([
+      { chatId: DUP_A, name: '发布值班群' },
+      { chatId: DUP_B, name: '  发布值班群  ' },
+      { chatId: UNIQUE_C, name: '运维告警群' },
+      { chatId: 'oc_unnamed_only', name: '   ' },
+    ]);
+
+    expect(formatDisambiguatedGroupLabel(map, DUP_A)).toBe('发布值班群 (oc_…111111)');
+    expect(formatDisambiguatedGroupLabel(map, DUP_B)).toBe('发布值班群 (oc_…222222)');
+    expect(formatDisambiguatedGroupLabel(map, UNIQUE_C)).toBe('运维告警群');
+    expect(formatDisambiguatedGroupLabel(map, 'oc_unnamed_only')).toBe('oc_unnamed_only');
+    expect(resolveGroupLabelParts(map, DUP_A).disambiguator).toBe('oc_…111111');
+    expect(resolveGroupLabelParts(map, UNIQUE_C).disambiguator).toBeUndefined();
+  });
+
+  it('does not collide a chatId with itself, keeps short IDs whole, and falls back to full IDs on compact collision', () => {
+    const dupSameId = buildGroupLabelMap([
+      { chatId: DUP_A, name: '发布值班群' },
+      { chatId: DUP_A, name: '发布值班群' },
+    ]);
+    expect(formatDisambiguatedGroupLabel(dupSameId, DUP_A)).toBe('发布值班群');
+
+    const shortIds = buildGroupLabelMap([
+      { chatId: 'oc_1', name: 'Launch' },
+      { chatId: 'oc_2', name: 'Launch' },
+    ]);
+    expect(compactChatId('oc_1')).toBe('oc_1');
+    expect(formatDisambiguatedGroupLabel(shortIds, 'oc_1')).toBe('Launch (oc_1)');
+    expect(formatDisambiguatedGroupLabel(shortIds, 'oc_2')).toBe('Launch (oc_2)');
+
+    const sameSuffixA = 'oc_111111111111111111111111abcdef';
+    const sameSuffixB = 'oc_222222222222222222222222abcdef';
+    const suffixCollision = buildGroupLabelMap([
+      { chatId: sameSuffixA, name: 'Launch' },
+      { chatId: sameSuffixB, name: 'Launch' },
+    ]);
+    expect(formatDisambiguatedGroupLabel(suffixCollision, sameSuffixA)).toBe(`Launch (${sameSuffixA})`);
+    expect(formatDisambiguatedGroupLabel(suffixCollision, sameSuffixB)).toBe(`Launch (${sameSuffixB})`);
+  });
+
+  it('excludes synthetic sentinel options from duplicate-name collisions', () => {
+    const map = buildGroupLabelMap([
+      { chatId: '__steward_default__', name: '默认任务群' },
+      { chatId: DUP_A, name: '默认任务群' },
+    ]);
+    expect(formatDisambiguatedGroupLabel(map, '__steward_default__')).toBe('默认任务群');
+    expect(formatDisambiguatedGroupLabel(map, DUP_A)).toBe('默认任务群');
+  });
+});
+
+describe('Dashboard Feishu group pickers & confirmed target displays', () => {
+  let renderer: TestRenderer.ReactTestRenderer | undefined;
+
+  beforeEach(() => {
+    vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true);
+    __testOnly_resetGroupsSnapshotCache();
+    __testOnly_resetNameMaps();
+    mountedPage.node = null;
+  });
+
+  afterEach(async () => {
+    if (renderer) {
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+    __testOnly_resetGroupsSnapshotCache();
+    __testOnly_resetNameMaps();
+    vi.unstubAllGlobals();
+    vi.clearAllMocks();
+  });
+
+  it('distinguishes duplicate-name groups in ScheduleFormModal before selection, during ID search, after selection, and in saved schedule cards', async () => {
+    const listeners = new Map<string, Set<EventListener>>();
+    vi.stubGlobal('document', {
+      addEventListener: vi.fn((type: string, fn: EventListener) => {
+        if (!listeners.has(type)) listeners.set(type, new Set());
+        listeners.get(type)!.add(fn);
+      }),
+      removeEventListener: vi.fn((type: string, fn: EventListener) => {
+        listeners.get(type)?.delete(fn);
+      }),
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/groups?view=names')) {
+        return jsonRes({ bots: BOTS, chats: CHATS.map(({ chatId, name }) => ({ chatId, name })) });
+      }
+      if (url.startsWith('/api/groups')) return jsonRes({ bots: BOTS, chats: CHATS });
+      return jsonRes({ ok: true });
+    }));
+
+    const tr = createDashboardTranslator('zh');
+    const onSubmit = vi.fn();
+    const dialogNode = { open: false, showModal: vi.fn(), close: vi.fn(), querySelector: vi.fn(() => null) };
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(ScheduleFormModal, {
+        open: true,
+        editing: {
+          id: 'sched_dup',
+          name: '每日发布确认',
+          schedule: '0 9 * * *',
+          prompt: '确认发布状态',
+          larkAppId: APP_ID,
+          chatIds: [DUP_A],
+        },
+        error: null,
+        bots: BOTS,
+        scheduleTimeZone: 'Asia/Shanghai',
+        tr,
+        onClose: vi.fn(),
+        onSubmit,
+      }), {
+        createNodeMock(el) {
+          if (el.props.className === 'schedule-form-dialog') return dialogNode;
+          if (el.props.className === 'schedule-chat-search') return { focus: vi.fn() };
+          if (el.props.className === 'schedule-chat-picker-trigger') return { focus: vi.fn() };
+          return null;
+        },
+      });
+    });
+
+    const root = renderer!.root;
+    const trigger = () => root.findByProps({ className: 'schedule-chat-picker-trigger' });
+    const summary = () => textOf(root.findByProps({ className: 'schedule-chat-picker-summary' }));
+
+    // Initial confirmed trigger distinguishes DUP_A even before opening.
+    expect(summary()).toBe('发布值班群 (oc_…111111)');
+    expect(trigger().props.title).toContain(DUP_A);
+
+    // Open picker: before selection, both duplicate rows have distinct labels while unique control stays plain.
+    act(() => trigger().props.onClick());
+    const optionTitles = () => root.findAllByProps({ className: 'schedule-chat-option' })
+      .map(label => textOf(label.findByType('strong')));
+    expect(optionTitles()).toEqual([
+      '发布值班群 (oc_…111111)',
+      '发布值班群 (oc_…222222)',
+      '运维告警群',
+    ]);
+
+    // Search matching only the second duplicate by ID still keeps its disambiguated label.
+    const search = root.findByProps({ className: 'schedule-chat-search' });
+    act(() => search.props.onChange({ currentTarget: { value: '222222' } }));
+    expect(optionTitles()).toEqual(['发布值班群 (oc_…222222)']);
+
+    // Switch selection to DUP_B (uncheck DUP_A after clearing search, check DUP_B) and submit.
+    act(() => root.findAllByProps({ className: 'schedule-chat-option' })[0]!.findByType('input').props.onChange({ currentTarget: { checked: true } }));
+    act(() => search.props.onChange({ currentTarget: { value: '' } }));
+    const firstCheckbox = root.findAllByProps({ className: 'schedule-chat-option' })[0]!.findByType('input');
+    act(() => firstCheckbox.props.onChange({ currentTarget: { checked: false } }));
+    act(() => trigger().props.onClick());
+
+    expect(summary()).toBe('发布值班群 (oc_…222222)');
+    expect(trigger().props.title).toBe(`发布值班群 · ${DUP_B}`);
+
+    // Submitting still writes the raw chatId unchanged (no identifier leakage or boundary drift).
+    act(() => root.findByType('form').props.onSubmit({ preventDefault() {} }));
+    expect(onSubmit).toHaveBeenCalledWith(expect.objectContaining({ chatIds: [DUP_B] }));
+
+    // Saved schedule list cards distinguish duplicate-name targets while keeping unique names plain.
+    await loadNameMaps({ force: true });
+    const presA = scheduleChatPresentation({ id: 'a', chatId: DUP_A, chatIds: [DUP_A] }, tr);
+    const presB = scheduleChatPresentation({ id: 'b', chatId: DUP_B, chatIds: [DUP_B] }, tr);
+    const presC = scheduleChatPresentation({ id: 'c', chatId: UNIQUE_C, chatIds: [UNIQUE_C] }, tr);
+    expect(presA?.summary).toBe('发布值班群 (oc_…111111)');
+    expect(presB?.summary).toBe('发布值班群 (oc_…222222)');
+    expect(presC?.summary).toBe('运维告警群');
+  });
+
+  it('distinguishes duplicate-name fixed targets in ConnectorsPage picker and saved list', async () => {
+    vi.stubGlobal('location', { origin: 'https://dashboard.example' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/bots') return jsonRes({ bots: BOTS });
+      if (url === '/api/groups') return jsonRes({ bots: BOTS, chats: CHATS });
+      if (url === '/api/connectors') {
+        return jsonRes({
+          connectors: [
+            {
+              id: 'conn_a',
+              name: 'Hook A',
+              enabled: true,
+              verify: { type: 'token' },
+              target: { mode: 'fixed', kind: 'turn', botId: APP_ID, chatId: DUP_A },
+              promptEnvelope: { sourceName: 'a' },
+            },
+            {
+              id: 'conn_b',
+              name: 'Hook B',
+              enabled: true,
+              verify: { type: 'token' },
+              target: { mode: 'fixed', kind: 'turn', botId: APP_ID, chatId: DUP_B },
+              promptEnvelope: { sourceName: 'b' },
+            },
+            {
+              id: 'conn_c',
+              name: 'Hook C',
+              enabled: true,
+              verify: { type: 'token' },
+              target: { mode: 'fixed', kind: 'turn', botId: APP_ID, chatId: UNIQUE_C },
+              promptEnvelope: { sourceName: 'c' },
+            },
+          ],
+        });
+      }
+      if (url === '/api/agents') return jsonRes({ agents: [] });
+      return jsonRes({ options: [] });
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(ConnectorsPage, { tab: 'webhooks' }));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const metas = renderer!.root.findAllByProps({ className: 'connector-item-meta' }).map(textOf);
+    expect(metas[0]).toContain('发布值班群 (oc_…111111)');
+    expect(metas[1]).toContain('发布值班群 (oc_…222222)');
+    expect(metas[2]).toContain('运维告警群');
+    expect(metas[2]).not.toContain('333333');
+  });
+
+  it('distinguishes duplicate-name groups in GroupsPage list even when search matches only one, and in ManageDialog disband confirm', async () => {
+    vi.stubGlobal('window', {
+      setTimeout,
+      clearTimeout,
+      location: { hash: '#/groups' },
+    });
+    vi.stubGlobal('location', { hash: '#/groups' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/groups')) return jsonRes({ bots: BOTS, chats: CHATS });
+      return jsonRes({ ok: true });
+    }));
+
+    renderGroupsPage({} as HTMLElement);
+    await act(async () => {
+      renderer = TestRenderer.create(mountedPage.node);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const titles = () => renderer!.root.findAllByProps({ className: 'groups-row-title' }).map(textOf);
+    expect(titles()).toEqual([
+      '发布值班群 (oc_…111111)',
+      '发布值班群 (oc_…222222)',
+      '运维告警群',
+    ]);
+
+    // Filter down to only DUP_B by ID -> still disambiguated against the full roster!
+    const searchInput = renderer!.root.findByProps({ name: 'q' });
+    act(() => searchInput.props.onChange({ currentTarget: { value: '222222' } }));
+    expect(titles()).toEqual(['发布值班群 (oc_…222222)']);
+
+    // Open ManageDialog for DUP_B and trigger disband confirmation -> confirm dialog names DUP_B distinctly.
+    const manageButton = renderer!.root.findByProps({ className: 'manage-chat' });
+    act(() => manageButton.props.onClick());
+    const disbandButton = renderer!.root.findByProps({ id: 'g-disband-btn' });
+    await act(async () => { await disbandButton.props.onClick(); });
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining('发布值班群 (oc_…222222)'),
+    }));
+  });
+
+  it('distinguishes duplicate-name groups in RolesPage tree and profile apply target selector', async () => {
+    vi.stubGlobal('window', { setTimeout, clearTimeout });
+    vi.stubGlobal('location', { hash: '#/roles/profile' });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/groups') return jsonRes({ bots: BOTS, chats: CHATS });
+      if (url === '/api/role-profiles') {
+        return jsonRes({ profiles: [{ profileId: 'ops', botCount: 1 }] });
+      }
+      if (url === '/api/role-profiles/ops') {
+        return jsonRes({ entries: [{ larkAppId: APP_ID, content: 'Role prompt' }] });
+      }
+      return jsonRes({ roles: [], profiles: [] });
+    }));
+
+    renderRolesPage({} as HTMLElement);
+    await act(async () => {
+      renderer = TestRenderer.create(mountedPage.node);
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const treeNames = renderer!.root.findAllByProps({ className: 'roles-group-name' }).map(textOf);
+    expect(treeNames).toEqual([
+      '发布值班群 (oc_…111111)',
+      '发布值班群 (oc_…222222)',
+      '运维告警群',
+    ]);
+
+    // Open profile tab -> select profile -> inspect apply-to-group dropdown options & selected label.
+    const profileRow = renderer!.root.findByProps({ className: 'roles-profile-row ' });
+    await act(async () => { await profileRow.props.onClick(); });
+
+    const applyDropdown = renderer!.root.findAllByType(DropdownMenu)
+      .find(node => node.props.id === 'roles-profile-apply-group')!;
+    expect(applyDropdown.props.label).toBe('发布值班群 (oc_…111111)');
+    expect(applyDropdown.props.options).toEqual([
+      { value: DUP_A, label: '发布值班群 (oc_…111111)' },
+      { value: DUP_B, label: '发布值班群 (oc_…222222)' },
+      { value: UNIQUE_C, label: '运维告警群' },
+    ]);
+  });
+
+  it('distinguishes duplicate-name groups in MessageListenersPage list, search, header, and real-send confirmation', async () => {
+    vi.stubGlobal('window', {
+      setTimeout,
+      clearTimeout,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url === '/api/groups') return jsonRes({ bots: BOTS, chats: CHATS });
+      if (url === `/api/message-listener/${APP_ID}`) {
+        return jsonRes({ listener: { enabled: true, prompt: 'Check messages' } });
+      }
+      if (url === `/api/group-message-listeners/${APP_ID}`) {
+        return jsonRes({
+          groups: CHATS.map(chat => ({
+            chatId: chat.chatId,
+            name: chat.name,
+            mode: chat.chatId === DUP_B ? 'custom' : 'inherit',
+            listener: chat.chatId === DUP_B ? { enabled: true, prompt: 'Handle release alerts' } : null,
+          })),
+        });
+      }
+      if (url.includes('/members-display')) return jsonRes({ members: [] });
+      return jsonRes({ ok: true });
+    }));
+
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(MessageListenersPage));
+      await new Promise(resolve => setTimeout(resolve, 0));
+    });
+
+    const groupButtons = () => renderer!.root.findAll(
+      node => node.type === 'button' && String(node.props.className ?? '').includes('message-listener-group-item'),
+    );
+    const itemNames = () => groupButtons().map(btn => textOf(btn.findByType('strong')));
+    // Custom-rule group (DUP_B) sorts first, followed by inherit groups.
+    expect(itemNames()).toEqual([
+      '发布值班群 (oc_…222222)',
+      '发布值班群 (oc_…111111)',
+      '运维告警群',
+    ]);
+
+    // Filter down to only DUP_B by ID -> still disambiguated, and detail header shows DUP_B when selected.
+    const search = renderer!.root.findByProps({ className: 'message-listener-group-search' });
+    act(() => search.props.onChange({ currentTarget: { value: '222222' } }));
+    expect(itemNames()).toEqual(['发布值班群 (oc_…222222)']);
+    await act(async () => {
+      await groupButtons()[0]!.props.onClick();
+    });
+    expect(textOf(renderer!.root.findByProps({ className: 'message-listener-detail-head' }).findByType('h3')))
+      .toBe('发布值班群 (oc_…222222)');
+
+    // Clicking the real-send test run button asks to confirm against the disambiguated group name.
+    const tr = createDashboardTranslator('zh');
+    const runBtn = renderer!.root.findAllByType('button')
+      .find(btn => textOf(btn) === tr('roles.listenerRunPreviewButton'))!;
+    await act(async () => { await runBtn.props.onClick(); });
+    expect(confirm).toHaveBeenCalledWith(expect.objectContaining({
+      message: expect.stringContaining('发布值班群 (oc_…222222)'),
+    }));
+  });
+
+  it('shows disambiguated label in SearchableGroupPicker confirmed trigger and preserves unique names', async () => {
+    const onChange = vi.fn();
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(SearchableGroupPicker, {
+        id: 'sgp-test',
+        label: '目标群',
+        groups: CHATS,
+        value: DUP_B,
+        placeholder: '选择群',
+        searchPlaceholder: '搜索',
+        emptyLabel: '无匹配',
+        selectedCountLabel: n => `${n}`,
+        onChange,
+      }));
+    });
+    const trigger = renderer!.root.findByType('button');
+    expect(trigger.props.id).toBe('sgp-test');
+    expect(textOf(trigger)).toBe('发布值班群 (oc_…222222)');
+    expect(trigger.props.title).toBe(`发布值班群 · ${DUP_B}`);
+
+    await act(async () => {
+      renderer!.update(createElement(SearchableGroupPicker, {
+        id: 'sgp-test',
+        label: '目标群',
+        groups: CHATS,
+        value: UNIQUE_C,
+        placeholder: '选择群',
+        searchPlaceholder: '搜索',
+        emptyLabel: '无匹配',
+        selectedCountLabel: n => `${n}`,
+        onChange,
+      }));
+    });
+    const uniqueTrigger = renderer!.root.findByType('button');
+    expect(textOf(uniqueTrigger)).toBe('运维告警群');
+    expect(uniqueTrigger.props.title).toBeUndefined();
+  });
+});

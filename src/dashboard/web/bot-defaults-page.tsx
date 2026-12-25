@@ -215,6 +215,7 @@ import {
 import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ownLabel, ui } from './ui.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
+import { buildGroupLabelMap, formatDisambiguatedGroupLabel } from './group-disambiguation.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
 import {
@@ -4309,6 +4310,7 @@ function FeedbackSection(props: {
 function ChatFeedbackOverrides({ appId, active, savedJson }: { appId: string; active: boolean; savedJson: string }) {
   const tr = useT();
   const chats = useBotChats(appId, active);
+  const chatLabelMap = useMemo(() => buildGroupLabelMap(chats), [chats]);
   const [chatId, setChatId] = useState('');
   const headingId = useId();
   return <section className="bd-feedback-advanced bd-feedback-chat-overrides" aria-labelledby={headingId}>
@@ -4319,7 +4321,11 @@ function ChatFeedbackOverrides({ appId, active, savedJson }: { appId: string; ac
         <span>{tr('botDefaults.feedbackChat')}</span>
         <select data-input="feedback-chat" value={chatId} onChange={event => setChatId(event.currentTarget.value)}>
           <option value="">{tr('botDefaults.feedbackSelectChat')}</option>
-          {chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}
+          {chats.map(chat => (
+            <option key={chat.chatId} value={chat.chatId}>
+              {formatDisambiguatedGroupLabel(chatLabelMap, chat.chatId, chat.name)}
+            </option>
+          ))}
         </select>
       </label>
       {chatId && <ChatFeedbackEditor key={chatId} appId={appId} chatId={chatId} savedJson={savedJson} />}

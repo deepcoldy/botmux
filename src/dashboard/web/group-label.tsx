@@ -1,0 +1,18 @@
+import type React from 'react';
+import type { GroupLabelParts } from './group-disambiguation.js';
+
+/**
+ * Render a group label while keeping any duplicate-name disambiguator
+ * (`(oc_…xxxxxx)`) visible at the trailing edge even when the group name
+ * itself overflows and truncates. Unique-name groups return a plain string
+ * directly (no wrapper element or extra React fiber).
+ */
+export function renderGroupLabel(parts: GroupLabelParts): React.ReactNode {
+  if (!parts.disambiguator) return parts.text;
+  return (
+    <span className="group-label-disambiguated">
+      <span className="group-label-name">{parts.name}</span>
+      <span className="group-label-id">{` (${parts.disambiguator})`}</span>
+    </span>
+  );
+}
