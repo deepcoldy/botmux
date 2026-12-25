@@ -1,7 +1,8 @@
 import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnSyncTsScript } from './helpers/ts-runner.js';
 import { substituteReadOnlyLocalReadAllowed } from '../src/skills/substitute-read-only-guard.js';
 import { substituteReadOnlyAttachmentsRoot } from '../src/core/substitute-read-only-files.js';
 
@@ -111,6 +112,22 @@ describe('substitute local read guard', () => {
       tool_name: 'Glob', tool_input: { path: fleetDir, pattern: 'bots.json.tmp' }, cwd: work,
     }, fleetEnv)).toBe(false);
     expect(substituteReadOnlyLocalReadAllowed(read(join(fleetDir, 'unrelated.json')), fleetEnv)).toBe(true);
+
+    const hookEnv = {
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'session-current',
+      BOTS_CONFIG: botsConfig,
+      BOTMUX_GLOBAL_CONFIG_FILE: globalConfig,
+    };
+    const hook = spawnSyncTsScript(resolve('src/cli.ts'), ['hook', 'substitute-read-only-guard'], {
+      input: JSON.stringify(read(globalConfig)),
+      encoding: 'utf8',
+      env: hookEnv,
+    });
+    expect(hook.status).toBe(2);
+    expect(hook.stderr).toContain('配置');
   });
 
   it('fails closed for malformed file input and never changes unrelated tool policy', () => {
