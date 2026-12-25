@@ -90,6 +90,47 @@ describe('personal bridge admission without a Bot in chat', () => {
       .toMatchObject({ ok: false, reason: 'prefix_required' });
   });
 
+  it.each([0, 30])('treats an unsigned self DM as owner presence, not a prompt, with empty prefixes (pause=%i)', ownerPresencePauseMinutes => {
+    const noteOwnerSpoke = vi.fn();
+    const selfDm = message({
+      eventId: `self-dm-${ownerPresencePauseMinutes}`,
+      providerMessageId: `80${ownerPresencePauseMinutes}`,
+      openMessageId: undefined,
+      chatId: '70002', providerChatId: '70002', openChatId: undefined,
+      chatType: 'p2p', chatMode: 'direct', mentions: [], text: 'On my way',
+      sender: { openId: 'ou_owner', userId: 'owner-user', name: '本人', senderType: 'user', isSelf: true },
+    });
+    expect(admit(selfDm, { triggerPrefixes: [], ownerPresencePauseMinutes }, { noteOwnerSpoke }))
+      .toMatchObject({ ok: false, reason: 'sender_ignored' });
+    expect(noteOwnerSpoke).toHaveBeenCalledWith(['70002'], NOW);
+
+    // A deliberate prefix remains an explicit owner instruction on the legacy path.
+    expect(admit({
+      ...selfDm,
+      eventId: `self-dm-explicit-${ownerPresencePauseMinutes}`,
+      providerMessageId: `90${ownerPresencePauseMinutes}`,
+      text: '/botmux explicit instruction',
+    }, { ownerPresencePauseMinutes })).toMatchObject({ ok: true, promptText: 'explicit instruction' });
+  });
+
+  it('keeps owner pause and resume commands operational with empty prefixes', () => {
+    const setPaused = vi.fn();
+    const selfDm = message({
+      eventId: 'self-pause', providerMessageId: '88001', openMessageId: undefined,
+      chatId: '70002', providerChatId: '70002', openChatId: undefined,
+      chatType: 'p2p', chatMode: 'direct', mentions: [], text: '/ai-pause',
+      sender: { openId: 'ou_owner', userId: 'owner-user', name: '本人', senderType: 'user', isSelf: true },
+    });
+    const commands = { triggerPrefixes: [], pauseCommand: '/ai-pause', resumeCommand: '/ai-resume' };
+    expect(admit(selfDm, commands, { setPaused })).toMatchObject({ ok: false, reason: 'paused' });
+    expect(setPaused).toHaveBeenLastCalledWith(['70002'], true);
+
+    expect(admit({
+      ...selfDm, eventId: 'self-resume', providerMessageId: '88002', text: '/ai-resume',
+    }, commands, { setPaused, isPaused: () => true })).toMatchObject({ ok: false, reason: 'resumed' });
+    expect(setPaused).toHaveBeenLastCalledWith(['70002'], false);
+  });
+
   it('matches chat scopes against every authenticated alias when openChatId is absent', () => {
     const aliased = message({ openChatId: undefined });
     expect(admit(aliased, { chatScope: 'blocklist', excludedChats: ['oc_group'] }))

@@ -5,6 +5,10 @@ import {createRoot} from 'react-dom/client';
 import {BotDefaultsPage} from '../../src/dashboard/web/bot-defaults-page.js';
 import {publishProviderRoster} from '../../src/dashboard/web/provider-roster.js';
 
+import {registerDashboardDictionary} from '../../src/dashboard/web/i18n.js';
+import {zh} from '../../src/dashboard/web/i18n-zh.js';
+
+registerDashboardDictionary('zh', zh);
 const wecom = new URLSearchParams(location.hash.split('?')[1]).get('provider') === 'wecom';
 publishProviderRoster('lark', wecom ? 0 : 2);
 publishProviderRoster('wecom', wecom ? 1 : 0);
