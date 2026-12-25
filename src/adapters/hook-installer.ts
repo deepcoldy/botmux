@@ -359,10 +359,15 @@ export function hasInstalledPromptHook(hookInstall: HookInstallConfig): boolean 
  *  实际读的是 per-bot BOT_HOME/claude/settings.json，不是全局那份——调用方需传入
  *  effective 路径（与 worker 的 effectiveReadyHookInstall 改写同逻辑）。 */
 export function hasInstalledPromptHookAtPath(configPath: string): boolean {
-  const settings = readJsonFile<ClaudeSettings>(expandHome(configPath));
+  return botmuxPromptHookEnabled(readJsonFile<ClaudeSettings>(expandHome(configPath)), 'UserPromptSubmit');
+}
+
+function botmuxPromptHookEnabled(settings: ClaudeSettings | null, eventName: 'UserPromptSubmit' | 'SessionStart'): boolean {
   if (settings?.disableAllHooks === true) return false;
-  const groups = settings?.hooks?.UserPromptSubmit;
-  return Array.isArray(groups) && groups.some((group) => isBotmuxPromptHookGroup(group));
+  const groups = settings?.hooks?.[eventName];
+  // The declarations come back only from a hook that runs on compaction.
+  return Array.isArray(groups) && groups.some((group) => isBotmuxPromptHookGroup(group)
+    && (eventName !== 'SessionStart' || group.matcher === 'compact'));
 }
 
 /**
@@ -380,7 +385,8 @@ interface CachedPromptHookStat {
   size: number;
   mtimeMs: number;
   ctimeMs: number;
-  ok: true;
+  /** The same file also restores the fixed declarations after a compaction. */
+  sessionRules: boolean;
 }
 const promptHookPreflightCache = new Map<string, CachedPromptHookStat>();
 const PROMPT_HOOK_PREFLIGHT_TTL_MS = 60_000;
@@ -418,7 +424,8 @@ export function hasInstalledPromptHookCached(configPath: string): boolean {
   ) {
     return true;
   }
-  const ok = hasInstalledPromptHookAtPath(key);
+  const settings = readJsonFile<ClaudeSettings>(key);
+  const ok = botmuxPromptHookEnabled(settings, 'UserPromptSubmit');
   if (ok) {
     promptHookPreflightCache.set(key, {
       at: now,
@@ -426,12 +433,19 @@ export function hasInstalledPromptHookCached(configPath: string): boolean {
       size: st.size,
       mtimeMs: st.mtimeMs,
       ctimeMs: st.ctimeMs,
-      ok: true,
+      sessionRules: botmuxPromptHookEnabled(settings, 'SessionStart'),
     });
   } else {
     promptHookPreflightCache.delete(key);
   }
   return ok;
+}
+
+/** Whether the CLI reading `configPath` can also get the fixed session
+ *  declarations back after a compaction. Same cache and staleness rules. */
+export function hasInstalledSessionRulesHookCached(configPath: string): boolean {
+  return hasInstalledPromptHookCached(configPath)
+    && promptHookPreflightCache.get(expandHome(configPath))?.sessionRules === true;
 }
 
 /** Audited Botmux-only lifecycle hooks for process-only substitute settings.
@@ -553,8 +567,20 @@ function installClaudeSettings(
 
 // ─── Codex hooks.json 格式 ─────────────────────────────────────────────────────
 
-/** Merge only Botmux's user-prompt-hook entry. The Codex notifier owns a separate
- * codex-watch-hook command in the same event; both coexist with user groups. */
+/** Set by the hook command itself to the file it was installed in: Codex runs the
+ *  hooks of several files on the same input, and tells none of them where it is
+ *  from. A Windows shell has no such prefix. */
+export const CODEX_HOOKS_FILE_ENV = 'BOTMUX_CODEX_HOOKS_FILE';
+
+function codexHookCommand(configPath: string, command: string): string {
+  return process.platform === 'win32' ? command : `${CODEX_HOOKS_FILE_ENV}=${shellQuote(configPath)} ${command}`;
+}
+
+/** Merge only Botmux's user-prompt-hook entries. The Codex notifier owns a separate
+ * codex-watch-hook command in the same event; both coexist with user groups.
+ * Codex keeps user messages across a compaction but drops hook context, so the
+ * same command also runs on SessionStart(compact) to put the fixed declarations
+ * back (0.177.4+: it fires inside the compacting turn, before the next request). */
 function installCodexHooks(configPath: string, userPromptSubmitCommand?: string): void {
   if (!userPromptSubmitCommand) return;
   let settings: ClaudeSettings = {};
@@ -567,18 +593,24 @@ function installCodexHooks(configPath: string, userPromptSubmitCommand?: string)
     throw new Error('hooks_config_invalid_hooks');
   }
   const existingHooks = (settings.hooks ?? {}) as Record<string, ClaudeHookGroup[]>;
-  if (existingHooks.UserPromptSubmit !== undefined && !Array.isArray(existingHooks.UserPromptSubmit)) {
-    throw new Error('hooks_config_invalid_userpromptsubmit');
+  const events = [['UserPromptSubmit', '*'], ['SessionStart', 'compact']] as const;
+  for (const [eventName] of events) {
+    if (existingHooks[eventName] !== undefined && !Array.isArray(existingHooks[eventName])) {
+      throw new Error(`hooks_config_invalid_${eventName.toLowerCase()}`);
+    }
   }
-  removeBotmuxPromptHookGroups(existingHooks, 'UserPromptSubmit');
-  existingHooks.UserPromptSubmit = [
-    ...(existingHooks.UserPromptSubmit ?? []),
-    { matcher: '*', hooks: [{ type: 'command', command: userPromptSubmitCommand, timeout: 10 }] },
-  ];
+  const command = codexHookCommand(configPath, userPromptSubmitCommand);
+  for (const [eventName, matcher] of events) {
+    removeBotmuxPromptHookGroups(existingHooks, eventName);
+    existingHooks[eventName] = [
+      ...(existingHooks[eventName] ?? []),
+      { matcher, hooks: [{ type: 'command', command, timeout: 10 }] },
+    ];
+  }
   settings.hooks = existingHooks;
   const changed = writeIfChanged(configPath, JSON.stringify(settings, null, 2) + '\n', 0o600);
   invalidatePromptHookPreflightCache(configPath);
-  logger.info(`[hook] ${changed ? '已写入' : '已是最新，跳过写入'} Codex UserPromptSubmit hook → ${configPath}`);
+  logger.info(`[hook] ${changed ? '已写入' : '已是最新，跳过写入'} Codex UserPromptSubmit / SessionStart hook → ${configPath}`);
 }
 
 // ─── OpenCode plugin 格式 ─────────────────────────────────────────────────────

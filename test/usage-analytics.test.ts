@@ -52,7 +52,7 @@ describe('usage ledger analytics', () => {
     const result = await queryUsageLedger({ ...query, bot: 'bot-a', model: 'model-a' }, { ledgerDir: dir });
     expect(result.summary.records).toBe(2);
     expect(result.trend.map(r => [r.id, r.totalTokens])).toEqual([['2026-11-10', 100], ['2026-11-11', 100]]);
-    expect(result.options).toEqual({ bots: ['bot-a', 'bot-b'], clis: [], providers: [], models: ['model-a', 'model-b'] });
+    expect(result.options).toEqual({ bots: ['bot-a', 'bot-b'], clis: [], providers: [], models: ['model-a', 'model-b'], callers: [] });
     expect(result.coverage.firstRecordAt).toBe(query.from);
     expect(result.coverage.lastRecordAt).toBe('2026-11-10T16:00:00.000Z');
   });
@@ -206,6 +206,7 @@ describe('usage ledger analytics', () => {
       clis: ['antigravity', 'codex'],
       providers: ['agent-plan', 'ark-official', 'custom-gateway'],
       models: ['ep-1', 'gemini-4', 'gpt-6.2-sol', 'legacy-m'],
+      callers: [],
     });
     expect(all.clis.map(r => [r.id, r.totalTokens])).toEqual([['antigravity', 300], ['codex', 300], ['', 25]]);
     expect(all.providers.map(r => [r.id, r.totalTokens])).toEqual([['custom-gateway', 300], ['ark-official', 200], ['agent-plan', 100], ['', 25]]);

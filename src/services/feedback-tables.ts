@@ -16,4 +16,4 @@ export const FEEDBACK_TABLES = [
 /** Current SQLite `PRAGMA user_version` for `botmux-feedback.sqlite`. Shared by
  *  the SQLite store, maintenance freeze checks, and snapshot migrations so they
  *  never drift apart on a schema bump. */
-export const FEEDBACK_SQLITE_SCHEMA_VERSION = 9;
+export const FEEDBACK_SQLITE_SCHEMA_VERSION = 10;

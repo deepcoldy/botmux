@@ -12,12 +12,21 @@ function binding(platformUrl: string, machineId: string, token = `token-${machin
 describe('PlatformTunnelSupervisor', () => {
   let desired: PlatformBinding[];
   let removed: PlatformBinding[];
-  let starts: Array<{ binding: PlatformBinding; stop: ReturnType<typeof vi.fn>; hooks: { onUnbound: (binding: PlatformBinding) => void } }>;
+  let starts: Array<{
+    binding: PlatformBinding;
+    stop: ReturnType<typeof vi.fn>;
+    hooks: {
+      onUnbound: (binding: PlatformBinding) => void;
+      representedBindings: readonly PlatformBinding[];
+    };
+  }>;
+  let primaryUrl: string | undefined;
 
   beforeEach(() => {
     desired = [];
     removed = [];
     starts = [];
+    primaryUrl = undefined;
   });
 
   function supervisor(failFor?: string, removalFailures = { count: 0 }): PlatformTunnelSupervisor {
@@ -43,6 +52,7 @@ describe('PlatformTunnelSupervisor', () => {
         return { removed: removedRows, remaining: desired };
       },
       onBindingRemoved: source => { removed.push(source); },
+      isPrimary: source => source.platformUrl === primaryUrl,
     });
   }
 
@@ -137,5 +147,100 @@ describe('PlatformTunnelSupervisor', () => {
     expect(supervisorInstance.status().map(item => item.running)).toEqual([false, true]);
     supervisorInstance.stopAll();
     expect(starts[0]?.stop).toHaveBeenCalledTimes(1);
+  });
+
+  it('runs one control for reciprocal same-machine aliases and moves primary ownership without revocation', () => {
+    const a = { ...binding(A, 'machine-shared', 'token-a'), companionOrigins: [B] };
+    const b = { ...binding(B, 'machine-shared', 'token-b'), companionOrigins: [A] };
+    primaryUrl = A;
+    desired = [a, b];
+    const supervisorInstance = supervisor();
+    supervisorInstance.reconcile();
+    supervisorInstance.reconcile();
+
+    expect(starts.map(item => item.binding.platformUrl)).toEqual([A]);
+    expect(starts[0]?.hooks.representedBindings.map(item => item.platformUrl)).toEqual([A, B]);
+    expect(supervisorInstance.status()).toEqual([
+      { platformUrl: A, machineId: 'machine-shared', running: true },
+      { platformUrl: B, machineId: 'machine-shared', running: true },
+    ]);
+
+    primaryUrl = B;
+    supervisorInstance.reconcile();
+    expect(starts.map(item => item.binding.platformUrl)).toEqual([A, B]);
+    expect(starts[0]?.stop).toHaveBeenCalledTimes(1);
+    expect(removed).toEqual([]);
+    expect(supervisorInstance.status().every(item => item.running)).toBe(true);
+
+    // A machine-level remote revocation settles every verified alias. The
+    // suppressed row must not restart with a token the platform just revoked.
+    starts[1]?.hooks.onUnbound(b);
+    expect(desired).toEqual([]);
+    expect(starts.map(item => item.binding.platformUrl)).toEqual([A, B]);
+    expect(removed.map(item => item.platformUrl).sort()).toEqual([A, B]);
+    expect(supervisorInstance.status()).toEqual([]);
+  });
+
+  it('keeps a failed alias unbound pending without restarting it and retries the exact row', () => {
+    const a = { ...binding(A, 'machine-shared', 'token-a'), companionOrigins: [B] };
+    const b = { ...binding(B, 'machine-shared', 'token-b'), companionOrigins: [A] };
+    primaryUrl = A;
+    desired = [a, b];
+    const supervisorInstance = supervisor(undefined, { count: 1 });
+    supervisorInstance.reconcile();
+    starts[0]?.hooks.onUnbound(a);
+
+    expect(desired).toEqual([a]);
+    expect(starts.map(item => item.binding.platformUrl)).toEqual([A]);
+    expect(supervisorInstance.status()).toEqual([
+      { platformUrl: A, machineId: 'machine-shared', running: false },
+    ]);
+    expect(removed.map(item => item.platformUrl).sort()).toEqual([A, B]);
+
+    supervisorInstance.reconcile();
+    expect(desired).toEqual([]);
+    expect(starts.map(item => item.binding.platformUrl)).toEqual([A]);
+  });
+
+  it('revokes a removed suppressed alias and drops its represented identity', () => {
+    const a = { ...binding(A, 'machine-shared', 'token-a'), companionOrigins: [B] };
+    const b = { ...binding(B, 'machine-shared', 'token-b'), companionOrigins: [A] };
+    primaryUrl = A;
+    desired = [a, b];
+    const supervisorInstance = supervisor();
+    supervisorInstance.reconcile();
+    desired = [a];
+    supervisorInstance.reconcile();
+
+    expect(starts.map(item => item.binding.platformUrl)).toEqual([A, A]);
+    expect(starts[0]?.stop).toHaveBeenCalledTimes(1);
+    expect(starts[1]?.hooks.representedBindings.map(item => item.platformUrl)).toEqual([A]);
+    expect(removed.map(item => item.platformUrl)).toEqual([B]);
+  });
+
+  it('revokes the old machine generation when only a suppressed alias changes machineId', () => {
+    const a = { ...binding(A, 'machine-shared', 'token-a'), companionOrigins: [B] };
+    const b = { ...binding(B, 'machine-shared', 'token-b'), companionOrigins: [A] };
+    primaryUrl = A;
+    desired = [a, b];
+    const supervisorInstance = supervisor();
+    supervisorInstance.reconcile();
+    desired = [a, { ...b, machineId: 'machine-replacement' }];
+    supervisorInstance.reconcile();
+
+    expect(removed.map(item => item.platformUrl)).toEqual([B]);
+    expect(starts.map(item => item.binding.platformUrl)).toEqual([A, A, B]);
+    expect(starts[0]?.stop).toHaveBeenCalledTimes(1);
+    expect(starts[1]?.hooks.representedBindings.map(item => item.platformUrl)).toEqual([A]);
+  });
+
+  it('does not collapse same-machine bindings without reciprocal pair authority', () => {
+    desired = [
+      { ...binding(A, 'machine-shared'), companionOrigins: [B] },
+      binding(B, 'machine-shared'),
+    ];
+    const supervisorInstance = supervisor();
+    supervisorInstance.reconcile();
+    expect(starts.map(item => item.binding.platformUrl)).toEqual([A, B]);
   });
 });

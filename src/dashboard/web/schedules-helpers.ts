@@ -1,5 +1,6 @@
 import { Cron } from 'croner';
 import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
+import { parseEnglishSchedule } from '../../core/schedule-english-nl.js';
 import { nextCronAfter } from '../../utils/cron-time.js';
 
 export type ScheduleRowBase = Record<string, any> & {
@@ -472,6 +473,13 @@ export function previewNextScheduleRuns(
   if (cn) {
     if (cn.kind === 'cron') return runCron(cn.expr);
     return [new Date(nowMs + cn.ms).toISOString()];
+  }
+
+  // Common English natural-language rules
+  const en = parseEnglishSchedule(s, nowMs);
+  if (en && !en.rest) {
+    if (en.kind === 'cron') return runCron(en.expr);
+    if (en.kind === 'once_offset') return [new Date(nowMs + en.ms).toISOString()];
   }
 
   return [];

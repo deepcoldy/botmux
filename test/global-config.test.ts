@@ -18,6 +18,7 @@ import {
   mergeDashboardConfig,
   mergeGlobalConfig,
   normalizeGlobalConfig,
+  updateGlobalConfig,
   paneSwitchEnv,
   mergeWorkerConfig,
   readGlobalConfig,
@@ -95,6 +96,29 @@ describe('global dashboard config', () => {
     mergeDashboardConfig({ terminalEffortWriteback: false });
     mergeDashboardConfig({ terminalEffortWriteback: true });
     expect(globalTerminalEffortWritebackConfigLive()).toMatchObject({ enabled: true, epoch: 5 });
+  });
+
+  it('computes updates from the latest on-disk document rather than a cached snapshot', () => {
+    mergeGlobalConfig({ remoteAccess: true });
+    expect(readGlobalConfig().remoteAccess).toBe(true);
+    writeFileSync(globalConfigPath(), JSON.stringify({
+      remoteAccess: false,
+      oauthRedirectBase: null,
+      futureSetting: { preserve: true },
+    }));
+
+    let observed: boolean | undefined;
+    updateGlobalConfig(current => {
+      observed = current.remoteAccess;
+      return current.remoteAccess === undefined ? { remoteAccess: true } : {};
+    });
+
+    expect(observed).toBe(false);
+    expect(JSON.parse(readFileSync(globalConfigPath(), 'utf8'))).toMatchObject({
+      remoteAccess: false,
+      oauthRedirectBase: null,
+      futureSetting: { preserve: true },
+    });
   });
 
   it('round-trips model queue notification while preserving other dashboard preferences', () => {

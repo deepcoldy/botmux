@@ -379,7 +379,10 @@ export function teardownTmuxFence(fence: TmuxFence): void {
       }
     }
   }
-  const reaped = reapRegisteredTestProcesses(fence.root);
+  // Pass the real binary (not the PATH shim) so transient inspection_unknown
+  // records on already-dead sockets can be corroborated by explicit
+  // not-running probes instead of failing a fully-passing file (issue #6134).
+  const reaped = reapRegisteredTestProcesses(fence.root, { tmux: realTmux ?? null, env: process.env });
   for (const ref of reaped.tmuxFailed) {
     console.warn(`[test cleanup] tmux server pid ${ref.pid} is still alive for ${ref.socket}`);
   }

@@ -2125,6 +2125,23 @@ export function mergeGlobalConfig(patch: Partial<Record<keyof GlobalConfig, Glob
   withGlobalConfigFileLock(() => mergeGlobalConfigUnlocked(patch));
 }
 
+/**
+ * Compute a multi-key patch from the LATEST normalized document while holding
+ * config.json.lock, then persist it in the same critical section. Unlike a
+ * readGlobalConfig() → mergeGlobalConfig() sequence, an intervening explicit
+ * user choice cannot be overwritten using a stale snapshot.
+ * The updater is synchronous and must not call another locked config writer.
+ */
+export function updateGlobalConfig(
+  update: (current: GlobalConfig) => Partial<Record<keyof GlobalConfig, GlobalConfig[keyof GlobalConfig] | null>>,
+): void {
+  withGlobalConfigFileLock(() => {
+    const current = normalizeGlobalConfig(readRawConfig(true));
+    const patch = update(current);
+    if (Object.keys(patch).length > 0) mergeGlobalConfigUnlocked(patch);
+  });
+}
+
 /** Lock-held RMW body of {@link mergeGlobalConfig}. The caller MUST already
  *  hold the global config file lock (`withGlobalConfigFileLock` or
  *  `withFileLockSync(globalConfigPath(), …)`); re-entering the non-reentrant

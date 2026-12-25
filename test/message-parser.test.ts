@@ -2490,6 +2490,521 @@ describe('card_link rendering', () => {
     expect(out).toContain('详情(https://example.invalid/body-link)');
     expect(out).not.toContain('[卡片链接:');
   });
+
+  it('skips blank, malformed, and unsafe card_link slots to keep a compliant platform fallback', () => {
+    const card = {
+      title: '示例文章标题',
+      card_link: {
+        url: 'javascript:alert(1)',
+        pc_url: '   ',
+        android_url: 'not-a-valid-url',
+        ios_url: '  https://ios.example.invalid/article?id=9  ',
+      },
+      elements: [],
+    };
+    expect(extractCardContent(JSON.stringify(card))).toBe(
+      '[卡片: 示例文章标题]\n[卡片链接: https://ios.example.invalid/article?id=9]',
+    );
+
+    const unsafeOnly = {
+      title: '示例文章标题',
+      card_link: { url: 'javascript:alert(1)', pc_url: 'data:text/html,hi', android_url: 'file:///etc/passwd', ios_url: 'https://user:pass@example.invalid/x' },
+      elements: [[{ tag: 'text', text: '保留正文' }]],
+    };
+    const out = extractCardContent(JSON.stringify(unsafeOnly));
+    expect(out).toBe('[卡片: 示例文章标题]\n保留正文');
+    expect(out).not.toContain('[卡片链接:');
+  });
+});
+
+// ─── Inbound card link targets (linked text, href map, buttons, containers, overflow, CardKit, i18n) ─
+
+describe('Inbound card link targets across formats', () => {
+  it('resolves markdown/div/field/note href-map variable links while keeping code spans literal and ignoring unreferenced keys', () => {
+    const card = {
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '发布通知' } },
+      body: {
+        elements: [
+          {
+            tag: 'markdown',
+            content: '请查看[发布说明]($release)、[[P0] 迁移指南]($guide)和[再次查看]($release)，保留 `[示例]($release)` 与\n```md\n[代码块]($release)\n```',
+            href: {
+              release: { url: 'https://example.com/release/v2.4?tab=notes', pc_url: '' },
+              guide: { url: '   ', pc_url: 'https://docs.example.com/migrate/2.4' },
+              unused_hidden: { url: 'https://internal.example.com/hidden-secret' },
+            },
+          },
+          {
+            tag: 'div',
+            text: {
+              tag: 'lark_md',
+              content: '重复地址：[ https://example.com/same ]($same)，空标签：[ ]($same)，非法目标：[危险链接]($bad)，未声明：[保留原样]($undeclared)',
+              href: {
+                same: { url: 'https://example.com/same' },
+                bad: { url: 'javascript:alert(1)', pc_url: '' },
+              },
+            },
+            fields: [
+              {
+                text: {
+                  tag: 'lark_md',
+                  content: '字段：[追踪详情]($trace)',
+                  href: { trace: { url: '', android_url: 'https://trace.example.com/t/1' } },
+                },
+              },
+            ],
+          },
+          {
+            tag: 'div',
+            text: { tag: 'plain_text', content: '纯文本保持字面：[不变]($release)' },
+            href: { release: { url: 'https://example.com/should-not-expand' } },
+          },
+          {
+            tag: 'note',
+            elements: [
+              {
+                tag: 'lark_md',
+                content: '备注：[变更记录]($changelog)',
+                href: { changelog: { url: 'https://example.com/changelog' } },
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const out = extractCardContent(JSON.stringify(card));
+    expect(out).toContain('[发布说明](https://example.com/release/v2.4?tab=notes)');
+    expect(out).toContain('[[P0] 迁移指南](https://docs.example.com/migrate/2.4)');
+    expect(out).toContain('[再次查看](https://example.com/release/v2.4?tab=notes)');
+    expect(out).toContain('`[示例]($release)`');
+    expect(out).toContain('```md\n[代码块]($release)\n```');
+    expect(out).not.toContain('hidden-secret');
+    expect(out).toContain('重复地址：https://example.com/same');
+    expect(out).not.toContain('(https://example.com/same)');
+    expect(out).toContain('空标签：https://example.com/same');
+    expect(out).toContain('非法目标：危险链接');
+    expect(out).not.toContain('javascript:');
+    expect(out).not.toContain('$bad');
+    expect(out).toContain('未声明：[保留原样]($undeclared)');
+    expect(out).toContain('字段：[追踪详情](https://trace.example.com/t/1)');
+    expect(out).toContain('纯文本保持字面：[不变]($release)');
+    expect(out).not.toContain('should-not-expand');
+    expect(out).toContain('备注：[变更记录](https://example.com/changelog)');
+  });
+
+  it('extracts interactive_container open_url targets without duplicating embedded URLs or leaking callback payloads', () => {
+    const card = {
+      schema: '2.0',
+      body: {
+        elements: [
+          {
+            tag: 'interactive_container',
+            behaviors: [{ type: 'open_url', default_url: '', pc_url: 'https://example.com/pr/101' }],
+            elements: [{ tag: 'markdown', content: 'PR #101 修复登录' }],
+          },
+          {
+            tag: 'interactive_container',
+            behaviors: [{ type: 'open_url', default_url: 'https://example.com/pr/101' }],
+            elements: [{ tag: 'markdown', content: 'PR #101 复审入口' }],
+          },
+          {
+            tag: 'interactive_container',
+            behaviors: [{ type: 'open_url', default_url: 'https://example.com/already' }],
+            elements: [{ tag: 'markdown', content: '查看 https://example.com/already' }],
+          },
+          {
+            tag: 'interactive_container',
+            behaviors: [{ type: 'open_url', default_url: 'https://example.com/pr' }],
+            elements: [{ tag: 'markdown', content: '子链接 https://example.com/pr/999' }],
+          },
+          {
+            tag: 'interactive_container',
+            behaviors: [{ type: 'callback', value: { action: 'pick', secret_url: 'https://secret.example/cb' } }],
+            elements: [{ tag: 'markdown', content: '纯回调容器' }],
+          },
+          {
+            tag: 'interactive_container',
+            behaviors: [{ type: 'open_url', default_url: 'javascript:alert(1)' }],
+            elements: [
+              { tag: 'img', img_key: 'img_in_container', alt: { tag: 'plain_text', content: '截图' } },
+            ],
+          },
+        ],
+      },
+    };
+
+    const numberer = createImgNumberer();
+    const resources = extractResources('interactive', JSON.stringify(card), numberer);
+    const out = extractCardContent(JSON.stringify(card), numberer);
+
+    expect(out).toContain('PR #101 修复登录\n[链接: https://example.com/pr/101]');
+    expect(out).toContain('PR #101 复审入口\n[链接: https://example.com/pr/101]');
+    expect(out.match(/https:\/\/example\.com\/pr\/101/g)).toHaveLength(2);
+    expect(out.match(/https:\/\/example\.com\/already/g)).toHaveLength(1);
+    expect(out).toContain('子链接 https://example.com/pr/999\n[链接: https://example.com/pr]');
+    expect(out).toContain('纯回调容器');
+    expect(out).not.toContain('secret.example');
+    expect(out).not.toContain('javascript:');
+    expect(out).toContain('[图片 1: 截图]');
+    expect(resources).toEqual([{ type: 'image', key: 'img_in_container', name: 'img_in_container.jpg' }]);
+  });
+
+  it('preserves overflow option link targets in Format A and Format B without leaking callback values or select options', () => {
+    const formatB = {
+      schema: '2.0',
+      body: {
+        elements: [
+          {
+            tag: 'overflow',
+            options: [
+              { text: { tag: 'plain_text', content: '查看工单' }, value: 'https://secret.example/cb', url: 'https://example.com/ticket/9' },
+              { text: { tag: 'plain_text', content: '多端文档' }, value: 'cb2', multi_url: { url: ' ', pc_url: 'https://docs.example.com/spec' } },
+              { text: { tag: 'plain_text', content: 'https://example.com/same' }, url: 'https://example.com/same' },
+              { text: { tag: 'plain_text', content: '畸形项' }, url: 'javascript:alert(1)' },
+              { text: { tag: 'plain_text', content: '普通回调项' }, value: 'https://callback-only.example/hidden' },
+            ],
+          },
+          {
+            tag: 'select_static',
+            placeholder: { tag: 'plain_text', content: '状态' },
+            options: [
+              { text: { tag: 'plain_text', content: '已解决' }, value: 'resolved', url: 'https://ignored-select.example/x' },
+            ],
+          },
+        ],
+      },
+    };
+    const outB = extractCardContent(JSON.stringify(formatB));
+    expect(outB).toContain('查看工单(https://example.com/ticket/9)');
+    expect(outB).toContain('多端文档(https://docs.example.com/spec)');
+    expect(outB).toContain('https://example.com/same');
+    expect(outB).not.toContain('https://example.com/same(https://example.com/same)');
+    expect(outB).toContain('畸形项');
+    expect(outB).toContain('普通回调项');
+    expect(outB).not.toContain('secret.example');
+    expect(outB).not.toContain('callback-only.example');
+    expect(outB).not.toContain('ignored-select.example');
+    expect(outB).not.toContain('javascript:');
+
+    const formatA = {
+      elements: [[
+        {
+          tag: 'overflow',
+          options: [
+            { text: '打开工单', value: 'https://secret-a.example/cb', url: 'https://example.com/ticket/a' },
+            { text: '多端', multi_url: { url: '', ios_url: 'https://m.example.com/a' } },
+          ],
+        },
+      ]],
+    };
+    const outA = extractCardContent(JSON.stringify(formatA));
+    expect(outA).toContain('打开工单(https://example.com/ticket/a)');
+    expect(outA).toContain('多端(https://m.example.com/a)');
+    expect(outA).not.toContain('secret-a.example');
+  });
+
+  it('extracts CardKit-normalized property.elements link/a nodes in markdown blocks and tables', () => {
+    const card = {
+      schema: '2.0',
+      body: {
+        elements: [
+          {
+            tag: 'markdown',
+            property: {
+              elements: [
+                { tag: 'plain_text', property: { content: '请查看 ' } },
+                { tag: 'a', property: { content: '监控报告', href: 'https://example.com/report/1' } },
+                { tag: 'plain_text', property: { content: ' 与 ' } },
+                { tag: 'link', property: { content: 'PR 925', url: { url: '', pc_url: 'https://example.com/pr/925' } } },
+                {
+                  tag: 'list',
+                  property: {
+                    items: [
+                      { elements: [{ tag: 'link', property: { content: '子项文档', url: { url: 'https://example.com/sub' } } }] },
+                      { elements: [{ tag: 'a', property: { content: '畸形链接', href: 'javascript:alert(1)' } }] },
+                    ],
+                  },
+                },
+              ],
+              markdownElements: [{ tag: 'plain_text', property: { content: 'duplicate metadata' } }],
+            },
+          },
+          {
+            tag: 'table',
+            columns: [{ name: 'detail', display_name: '详情' }],
+            rows: [{
+              detail: {
+                tag: 'markdown',
+                property: {
+                  elements: [
+                    { tag: 'a', property: { content: '表格报告', href: 'https://example.com/table-report' } },
+                  ],
+                },
+              },
+            }],
+          },
+        ],
+      },
+    };
+
+    const out = extractCardContent(JSON.stringify(card));
+    expect(out).toContain('请查看 监控报告(https://example.com/report/1) 与 PR 925(https://example.com/pr/925)');
+    expect(out).toContain('子项文档(https://example.com/sub)');
+    expect(out).toContain('畸形链接');
+    expect(out).not.toContain('javascript:');
+    expect(out).not.toContain('duplicate metadata');
+    expect(out).toContain('| 表格报告(https://example.com/table-report) |');
+  });
+
+  it('extracts i18n_elements cards, localized button labels, icon-only link buttons, and dedupes URL labels without leaking hidden fields', () => {
+    const card = {
+      header: { title: { tag: 'plain_text', i18n: { zh_cn: '国际化卡片', en_us: 'Localized Card' } } },
+      card_link: { url: 'https://example.com/whole-card' },
+      i18n_elements: {
+        zh_cn: [
+          { tag: 'div', text: { tag: 'lark_md', content: '正文保留' } },
+          { tag: 'img', img_key: 'img_i18n', alt: { tag: 'plain_text', content: '配图' } },
+          {
+            tag: 'action',
+            actions: [
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', i18n: { zh_cn: '查看详情', en_us: 'Details' } },
+                behaviors: [{ type: 'open_url', default_url: 'javascript:alert(1)', pc_url: 'https://example.com/details' }],
+              },
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: ' https://example.com/same-btn ' },
+                url: 'https://example.com/same-btn',
+              },
+              {
+                tag: 'button',
+                icon: { tag: 'standard_icon', token: 'share_outlined' },
+                behaviors: [{ type: 'open_url', default_url: 'https://example.com/icon-only' }],
+              },
+              {
+                tag: 'button',
+                text: { tag: 'plain_text', content: '不合规按钮' },
+                url: 'data:text/html,<script>x</script>',
+                value: { action: 'custom_cb', hidden_url: 'https://secret.example/callback' },
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const numberer = createImgNumberer();
+    const resources = extractResources('interactive', JSON.stringify(card), numberer);
+    const out = extractCardContent(JSON.stringify(card), numberer);
+
+    expect(out).toContain('[卡片: 国际化卡片]');
+    expect(out).toContain('[卡片链接: https://example.com/whole-card]');
+    expect(out).toContain('正文保留');
+    expect(out).toContain('[图片 1: 配图]');
+    expect(resources).toEqual([{ type: 'image', key: 'img_i18n', name: 'img_i18n.jpg' }]);
+    expect(out).toContain('[查看详情](https://example.com/details)');
+    expect(out).toContain('[https://example.com/same-btn]');
+    expect(out).not.toContain('[https://example.com/same-btn](https://example.com/same-btn)');
+    expect(out).toContain('[https://example.com/icon-only]');
+    expect(out).toContain('[不合规按钮]');
+    expect(out).not.toContain('data:text/html');
+    expect(out).not.toContain('secret.example');
+    expect(out).not.toContain('javascript:');
+  });
+
+  it('normalizes Format A links for whitespace-padded duplicates, malformed hrefs, and preserves URLs during mention resolution', async () => {
+    const mentions = [{ key: '@_user_1', name: 'Alice', id: { open_id: 'ou_alice' } }];
+    const formatA = {
+      title: '提醒',
+      card_link: { url: 'https://example.com/card/@_user_1?view=full' },
+      elements: [[
+        { tag: 'text', text: '请 @_user_1 查看 ' },
+        { tag: 'a', text: ' https://example.com/dup ', href: 'https://example.com/dup' },
+        { tag: 'text', text: '、' },
+        { tag: 'a', text: '个人页', href: 'https://example.com/u/@_user_1/profile' },
+        { tag: 'text', text: '、' },
+        { tag: 'a', text: '空白链接', href: '   ' },
+        { tag: 'text', text: '、' },
+        { tag: 'a', text: '危险链接', href: 'javascript:alert(1)' },
+        { tag: 'button', text: '打开 @_user_1 工单', url: 'https://example.com/tickets/@_user_1' },
+      ]],
+    };
+
+    const { parsed } = parseEventMessage({
+      sender: { sender_id: { open_id: 'ou_sender' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_link_mention',
+        message_type: 'interactive',
+        content: JSON.stringify(formatA),
+        chat_id: 'oc_chat',
+        chat_type: 'group',
+        create_time: '1000',
+        mentions,
+      },
+    } as any);
+
+    expect(parsed.content).toContain('[卡片链接: https://example.com/card/@_user_1?view=full]');
+    expect(parsed.content).toContain('请 @Alice 查看');
+    expect(parsed.content).toContain('https://example.com/dup');
+    expect(parsed.content).not.toContain('https://example.com/dup(https://example.com/dup)');
+    expect(parsed.content).toContain('个人页(https://example.com/u/@_user_1/profile)');
+    expect(parsed.content).toContain('空白链接、危险链接');
+    expect(parsed.content).not.toContain('javascript:');
+    expect(parsed.content).toContain('[打开 @Alice 工单](https://example.com/tickets/@_user_1)');
+
+    // Also verify the resolved-event sentinel path (resolveEventCard → parseEventMessage).
+    const eventData = {
+      sender: { sender_id: { open_id: 'ou_sender' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_resolved_link_mention',
+        message_type: 'interactive',
+        content: JSON.stringify({ elements: [] }),
+        chat_id: 'oc_chat',
+        chat_type: 'group',
+        create_time: '1000',
+        mentions,
+      },
+    };
+    const readDetail = async (_app: string, _id: string, opts: { userCardContent: boolean }) => ({
+      items: [{
+        body: {
+          content: JSON.stringify(opts.userCardContent
+            ? {
+              schema: '2.0',
+              body: {
+                elements: [
+                  {
+                    tag: 'markdown',
+                    content: '请 @_user_1 复核[变更单]($pr)',
+                    href: { pr: { url: 'https://example.com/pr/@_user_1' } },
+                  },
+                ],
+              },
+            }
+            : { title: '变更通知', card_link: { url: 'https://example.com/card/@_user_1' }, elements: [] }),
+        },
+      }],
+    });
+    await resolveEventCard(eventData as any, 'app_test', readDetail as any);
+    const resolvedParsed = parseEventMessage(eventData as any).parsed;
+    expect(resolvedParsed.content).toContain('[卡片链接: https://example.com/card/@_user_1]');
+    expect(resolvedParsed.content).toContain('请 @Alice 复核[变更单](https://example.com/pr/@_user_1)');
+  });
+
+  it('ignores non-translation i18n metadata and falls back from an empty locale body', () => {
+    const metadataOnly = {
+      i18n_header: { metadata: { title: { tag: 'plain_text', content: 'metadata title' } } },
+      i18n_elements: {
+        metadata: [
+          { tag: 'markdown', content: 'metadata body' },
+          { tag: 'img', img_key: 'img_metadata' },
+        ],
+      },
+    };
+    const metadataRaw = JSON.stringify(metadataOnly);
+    expect(extractCardContent(metadataRaw)).toBe('[卡片]');
+    expect(extractResources('interactive', metadataRaw)).toEqual([]);
+
+    const emptyChinese = {
+      i18n_elements: {
+        zh_cn: [],
+        en_us: [{ tag: 'markdown', content: 'English body' }],
+      },
+    };
+    expect(extractCardContent(JSON.stringify(emptyChinese))).toBe('English body');
+
+    for (const nonLocaleKey of ['url', 'id', 'app', 'foo']) {
+      const unknownKeyCard = {
+        i18n_elements: {
+          [nonLocaleKey]: [
+            { tag: 'markdown', content: `BODY:${nonLocaleKey}` },
+            { tag: 'img', img_key: `img_${nonLocaleKey}` },
+          ],
+        },
+      };
+      const raw = JSON.stringify(unknownKeyCard);
+      expect(extractCardContent(raw)).toBe('[卡片]');
+      expect(extractResources('interactive', raw)).toEqual([]);
+    }
+  });
+
+  it('falls back from non-empty but unreadable locale bodies and resources', () => {
+    const card = {
+      i18n_elements: {
+        zh_cn: [
+          { tag: 'markdown', content: '' },
+          { tag: 'markdown', content: '   ' },
+          { tag: 'markdown', content: '\u200b' },
+          { tag: 'markdown', content: '\uFE0F' },
+          { tag: 'markdown', content: '\u034F' },
+          { tag: 'custom', secret: 'hidden node' },
+        ],
+        en_us: [
+          { tag: 'markdown', content: 'English fallback' },
+          { tag: 'img', img_key: 'img_en' },
+        ],
+      },
+    };
+    const raw = JSON.stringify(card);
+    const numberer = createImgNumberer();
+    const resources = extractResources('interactive', raw, numberer);
+    const out = extractCardContent(raw, numberer);
+    expect(resources).toEqual([{ type: 'image', key: 'img_en', name: 'img_en.jpg' }]);
+    expect(out).toBe('English fallback\n[图片 1]');
+    expect(out).not.toContain('hidden node');
+  });
+
+  it('keeps href variables inside tilde fences literal', () => {
+    const card = {
+      schema: '2.0',
+      body: {
+        elements: [{
+          tag: 'markdown',
+          content: '~~~\n[代码]($release)\n~~~\n正文',
+          href: { release: { url: 'https://example.com/release' } },
+        }],
+      },
+    };
+    const out = extractCardContent(JSON.stringify(card));
+    expect(out).toContain('[代码]($release)');
+    expect(out).toContain('正文');
+    expect(out).not.toContain('https://example.com/release');
+  });
+
+  it('does not resolve mention keys introduced by an already-rendered display name', async () => {
+    const mentions = [
+      { key: '@_user_1', name: '@_user_2', id: { open_id: 'ou1' } },
+      { key: '@_user_2', name: 'Alice', id: { open_id: 'ou2' } },
+    ];
+    const eventData = {
+      sender: { sender_id: { open_id: 'ou_sender' }, sender_type: 'user' },
+      message: {
+        message_id: 'om_nested_mention_name',
+        message_type: 'interactive',
+        content: JSON.stringify({ elements: [] }),
+        chat_id: 'oc_chat',
+        chat_type: 'group',
+        create_time: '1000',
+        mentions,
+      },
+    };
+    const readDetail = async (_app: string, _id: string, opts: { userCardContent: boolean }) => ({
+      items: [{
+        body: {
+          content: JSON.stringify(opts.userCardContent
+            ? { schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'hi @_user_1' }] } }
+            : { elements: [] }),
+        },
+      }],
+    });
+    await resolveEventCard(eventData as any, 'app_test', readDetail as any);
+    const parsed = parseEventMessage(eventData as any).parsed;
+    expect(parsed.content).toContain('hi @@_user_2');
+    expect(parsed.content).not.toContain('Alice');
+  });
 });
 
 describe('resolved card text sentinel', () => {

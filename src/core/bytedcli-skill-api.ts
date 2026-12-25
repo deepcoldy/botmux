@@ -12,7 +12,12 @@ export interface SkillApiDescriptor {
   readonly responseMode?: 'json' | 'sse';
   readonly dutyPlan?: { readonly name: string; readonly format: 'results' | 'native' };
 }
-export function rejectSkillApi(): never { throw Object.assign(new Error('Unsupported managed Skill operation'), { code: 'unsupported_operation' }); }
+export class SkillApiValidationError extends Error {
+  readonly code = 'unsupported_operation';
+  constructor(readonly diagnostic?: { operationId: string; missingFlags: readonly string[]; invalidFlags: readonly string[];
+    missingFields: readonly string[]; invalidFields: readonly string[] }) { super('Unsupported managed Skill operation'); }
+}
+export function rejectSkillApi(): never { throw new SkillApiValidationError(); }
 export function closedRecord(value: unknown, keys: readonly string[], optional: readonly string[] = []): Record<string, any> {
   if (!value || typeof value !== 'object' || Array.isArray(value)) rejectSkillApi();
   const record = value as Record<string, any>;
@@ -85,7 +90,18 @@ export function assertConfiguredSkillApiDefinitions(definitions: readonly Bytedc
 }
 
 function configuredInput(definition: BytedcliConfiguredApiCommand, value: unknown): void {
-  if (!validateBytedcliConfigValue(definition.input, value)) rejectSkillApi();
+  if (!validateBytedcliConfigValue(definition.input, value)) {
+    if (value && typeof value === 'object' && !Array.isArray(value) && definition.input.type === 'object') {
+      const input = value as Record<string, unknown>;
+      const properties = definition.input.properties as Record<string, any> | undefined;
+      const fields = Object.keys(properties ?? {}).filter(key => /^[A-Za-z][A-Za-z0-9_-]{0,63}$/.test(key)).slice(0,64);
+      const required = Array.isArray(definition.input.required) ? definition.input.required : [];
+      const missingFields = fields.filter(key => required.includes(key) && !Object.hasOwn(input,key)).sort();
+      const invalidFields = fields.filter(key => Object.hasOwn(input,key) && !validateBytedcliConfigValue(properties![key],input[key])).sort();
+      throw new SkillApiValidationError({operationId:definition.id,missingFlags:[],invalidFlags:[],missingFields,invalidFields});
+    }
+    rejectSkillApi();
+  }
   if (definition.validate !== undefined && evaluateBytedcliConfigExpression(definition.validate, { input: value }) !== true) rejectSkillApi();
 }
 export function describeConfiguredSkillApi(id: string, value: unknown, definitions: readonly BytedcliConfiguredApiCommand[]): SkillApiDescriptor {
@@ -104,7 +120,7 @@ export function describeConfiguredSkillApi(id: string, value: unknown, definitio
       if (!boundedText(plan.name, 128) || !['native', 'results'].includes(plan.format)) rejectSkillApi();
     }
     return { id, ...request } as SkillApiDescriptor;
-  } catch { rejectSkillApi(); }
+  } catch (error) { if (error instanceof SkillApiValidationError) throw error; rejectSkillApi(); }
 }
 export function describeSkillApi(id: string, value: unknown): SkillApiDescriptor { return describeConfiguredSkillApi(id, value, definitionsNow()); }
 export function validatePickoDistribution(value: unknown): unknown { describeSkillApi('es.search.picko-tag-distribution', value); return value; }
@@ -190,6 +206,7 @@ export function matchSkillApi(rawArgv: readonly string[], inputs: BytedcliExecIn
   const applicableIds=new Set(candidates.filter(candidate=>candidate.applicable).map(candidate=>candidate.definition.id));
   if(applicableIds.size>1)rejectSkillApi();
   const matches: SkillApiMatch[] = [];
+  const failures: SkillApiValidationError[] = [];
   for (const { definition, invocation, path, applicable } of candidates) {
     if (invocation.passthroughFlags?.some(flag => argv.includes(flag))) return undefined;
     if (!applicable) continue;
@@ -203,9 +220,15 @@ export function matchSkillApi(rawArgv: readonly string[], inputs: BytedcliExecIn
         canonicalJson: canonicalJson(value), stagedRequest: decoded.stagedRequest, definition });
       if (!Array.isArray(canonical) || !canonical.every(arg => typeof arg === 'string' && !arg.includes('\0'))) continue;
       matches.push({ descriptor, argv: canonical as string[], ...(decoded.stagedRequest ? { stagedRequest: decoded.stagedRequest } : {}) });
-    } catch { /* An unsuccessful candidate never hides another complete match. */ }
+    } catch (error) {
+      // A failed signature never hides another complete match. Hints contain
+      // only declared field names, never caller values or undeclared keys.
+      if (error instanceof SkillApiValidationError && error.diagnostic) failures.push(error);
+    }
   }
   if (applicableIds.size === 0) return undefined;
   if (matches.length === 1) return matches[0];
+  if (matches.length === 0 && failures.length) throw failures.sort((a,b) =>
+    a.diagnostic!.missingFields.length+a.diagnostic!.invalidFields.length-b.diagnostic!.missingFields.length-b.diagnostic!.invalidFields.length)[0];
   return rejectSkillApi();
 }
