@@ -4,16 +4,38 @@ import {
   WIKI_INBOX_KINDS,
   WIKI_L1_HARD_MAX_BYTES,
   WIKI_L1_HARD_MAX_LINES,
+  WIKI_MAX_OVERLAY_ROOTS,
+  WIKI_ONTOLOGY_CLASSIFICATIONS,
+  WIKI_ONTOLOGY_MAX_HOPS,
+  WIKI_PAGE_STATUSES,
   WIKI_TEMPLATES,
+  buildWikiL1IndexMarkdown,
   initCompiledWiki,
   lintCompiledWiki,
+  queryWikiGraph,
+  queryWikiOntology,
+  queryWikiOverlay,
+  queryWikiOverlayGraph,
   renderWikiL1Index,
+  traceWikiOverlayProvenance,
+  traceWikiProvenance,
   writeWikiInboxNote,
+  type WikiBuildIndexResult,
   type WikiInboxKind,
   type WikiInboxNoteInput,
   type WikiInboxNoteResult,
   type WikiInitResult,
   type WikiLintReport,
+  type WikiOntologyClassification,
+  type WikiOntologyGraphResult,
+  type WikiOntologyQueryResult,
+  type WikiOntologyReadPrincipal,
+  type WikiOntologyTraceResult,
+  type WikiOverlayGraphResult,
+  type WikiOverlayLayerSpec,
+  type WikiOverlayQueryResult,
+  type WikiOverlayTraceResult,
+  type WikiPageStatus,
   type WikiTemplateId,
 } from '../core/wiki/index.js';
 
@@ -29,6 +51,8 @@ const MAX_REF_CHARS = 512;
 const MAX_BODY_CHARS = 16_384;
 const MAX_REFS_COUNT = 32;
 const MAX_ENTITIES_COUNT = 64;
+const MAX_SCOPES_COUNT = 32;
+const MAX_RELATIONS_COUNT = 32;
 
 const WIKI_USAGE = [
   'usage: botmux wiki init <dir> [--template personal|team|research] [--overwrite] [--json]',
@@ -37,6 +61,13 @@ const WIKI_USAGE = [
   '         [--ref <ref>] [--confidence low|medium|high] [--json]',
   '       botmux wiki lint <dir> [--no-strict-privacy] [--json]',
   '       botmux wiki index <dir> [--entity <e>] [--max-lines <n>] [--max-bytes <n>] [--json]',
+  '       botmux wiki build-index <dir> [--write] [--title <title>] [--max-lines <n>] [--max-bytes <n>] [--json]',
+  '       botmux wiki query <dir> [--overlay <baseDir>] [--q <text>] [--type <type>] [--status active|superseded|deprecated]',
+  '         [--max-classification public|internal|confidential|secret] [--scope <scope>] [--limit <n>] [--json]',
+  '       botmux wiki graph <dir> <id-or-keyword> [--overlay <baseDir>] [--hops 1|2] [--relation <r>]',
+  '         [--max-classification public|internal|confidential|secret] [--scope <scope>] [--max-nodes <n>] [--max-edges <n>] [--json]',
+  '       botmux wiki trace <dir> <entity-id-or-page-path> [--overlay <baseDir>]',
+  '         [--max-classification public|internal|confidential|secret] [--scope <scope>] [--json]',
   '       botmux wiki --help',
 ].join('\n');
 
@@ -74,6 +105,46 @@ export type WikiCommand =
       maxLines?: number;
       maxBytes?: number;
       json: boolean;
+    }
+  | {
+      action: 'build-index';
+      wikiDir: string;
+      write: boolean;
+      title?: string;
+      maxLines?: number;
+      maxBytes?: number;
+      json: boolean;
+    }
+  | {
+      action: 'query';
+      wikiDir: string;
+      overlays: string[];
+      query?: string;
+      type?: string;
+      status?: WikiPageStatus;
+      principal?: WikiOntologyReadPrincipal;
+      limit?: number;
+      json: boolean;
+    }
+  | {
+      action: 'graph';
+      wikiDir: string;
+      overlays: string[];
+      seed: string;
+      hops?: number;
+      relationTypes: string[];
+      principal?: WikiOntologyReadPrincipal;
+      maxNodes?: number;
+      maxEdges?: number;
+      json: boolean;
+    }
+  | {
+      action: 'trace';
+      wikiDir: string;
+      overlays: string[];
+      target: string;
+      principal?: WikiOntologyReadPrincipal;
+      json: boolean;
     };
 
 export interface WikiCommandExecutionResult {
@@ -101,12 +172,24 @@ const VALUE_FLAGS = new Set([
   '--confidence',
   '--max-lines',
   '--max-bytes',
+  '--q',
+  '--type',
+  '--status',
+  '--max-classification',
+  '--scope',
+  '--limit',
+  '--hops',
+  '--relation',
+  '--max-nodes',
+  '--max-edges',
+  '--overlay',
 ]);
 
 const FREE_TEXT_VALUE_FLAGS = new Set([
   '--body',
   '--title',
   '--ref',
+  '--q',
 ]);
 
 function splitFlagToken(
@@ -185,9 +268,39 @@ function isWikiConfidence(value: string): value is WikiConfidenceLevel {
   return (WIKI_CONFIDENCE_LEVELS as readonly string[]).includes(value);
 }
 
-function isMutatingWikiAction(action: string | undefined): boolean {
-  return action === 'init' || action === 'inbox';
+function isWikiClassification(value: string): value is WikiOntologyClassification {
+  return (WIKI_ONTOLOGY_CLASSIFICATIONS as readonly string[]).includes(value);
 }
+
+function isWikiPageStatus(value: string): value is WikiPageStatus {
+  return (WIKI_PAGE_STATUSES as readonly string[]).includes(value);
+}
+
+function isMutatingWikiCommand(command: WikiCommand): boolean {
+  return (
+    command.action === 'init' ||
+    command.action === 'inbox' ||
+    (command.action === 'build-index' && command.write)
+  );
+}
+
+function isMutatingWikiArgs(args: readonly string[]): boolean {
+  const action = args[0];
+  if (action === 'init' || action === 'inbox') return true;
+  if (action === 'build-index' && args.includes('--write')) return true;
+  return false;
+}
+
+const KNOWN_WIKI_ACTIONS = new Set([
+  'init',
+  'inbox',
+  'lint',
+  'index',
+  'build-index',
+  'query',
+  'graph',
+  'trace',
+]);
 
 export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
   if (args.length === 0) {
@@ -197,13 +310,14 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
   if (action === '--help' || action === '-h' || action === 'help') {
     return { action: 'help' };
   }
-  if (action !== 'init' && action !== 'inbox' && action !== 'lint' && action !== 'index') {
+  if (!action || !KNOWN_WIKI_ACTIONS.has(action)) {
     throw new Error(`unknown wiki subcommand: ${action}\n${WIKI_USAGE}`);
   }
 
   let json = false;
   let template: WikiTemplateId | undefined;
   let overwrite = false;
+  let write = false;
   let source: string | undefined;
   let inboxEntity: string | undefined;
   let title: string | undefined;
@@ -215,6 +329,18 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
   const indexEntities: string[] = [];
   let maxLines: number | undefined;
   let maxBytes: number | undefined;
+  let queryText: string | undefined;
+  let entityType: string | undefined;
+  let statusFilter: WikiPageStatus | undefined;
+  let maxClassification: WikiOntologyClassification | undefined;
+  const scopes: string[] = [];
+  let hasScopeFlag = false;
+  let limit: number | undefined;
+  let hops: number | undefined;
+  const relationTypes: string[] = [];
+  const overlays: string[] = [];
+  let maxNodes: number | undefined;
+  let maxEdges: number | undefined;
   const positional: string[] = [];
   let endOfOptions = false;
 
@@ -238,6 +364,11 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     if (raw === '--overwrite') {
       if (action !== 'init') throw new Error('--overwrite is only valid for init');
       overwrite = true;
+      continue;
+    }
+    if (raw === '--write') {
+      if (action !== 'build-index') throw new Error('--write is only valid for build-index');
+      write = true;
       continue;
     }
     if (raw === '--no-strict-privacy') {
@@ -282,7 +413,9 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
           break;
         }
         case '--title': {
-          if (action !== 'inbox') throw new Error('--title is only valid for inbox');
+          if (action !== 'inbox' && action !== 'build-index') {
+            throw new Error('--title is only valid for inbox or build-index');
+          }
           title = validateSingleLine(value, '--title', MAX_TITLE_CHARS);
           break;
         }
@@ -316,13 +449,96 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
           break;
         }
         case '--max-lines': {
-          if (action !== 'index') throw new Error('--max-lines is only valid for index');
+          if (action !== 'index' && action !== 'build-index') {
+            throw new Error('--max-lines is only valid for index or build-index');
+          }
           maxLines = parsePositiveInt(value, '--max-lines', 1, WIKI_L1_HARD_MAX_LINES);
           break;
         }
         case '--max-bytes': {
-          if (action !== 'index') throw new Error('--max-bytes is only valid for index');
+          if (action !== 'index' && action !== 'build-index') {
+            throw new Error('--max-bytes is only valid for index or build-index');
+          }
           maxBytes = parsePositiveInt(value, '--max-bytes', 32, WIKI_L1_HARD_MAX_BYTES);
+          break;
+        }
+        case '--q': {
+          if (action !== 'query') throw new Error('--q is only valid for query');
+          queryText = validateSingleLine(value, '--q', MAX_TITLE_CHARS);
+          break;
+        }
+        case '--type': {
+          if (action !== 'query') throw new Error('--type is only valid for query');
+          entityType = validateSingleLine(value, '--type', MAX_TAG_CHARS);
+          break;
+        }
+        case '--status': {
+          if (action !== 'query') throw new Error('--status is only valid for query');
+          if (!isWikiPageStatus(value)) {
+            throw new Error(`--status must be one of: ${WIKI_PAGE_STATUSES.join(', ')}`);
+          }
+          statusFilter = value;
+          break;
+        }
+        case '--max-classification': {
+          if (action !== 'query' && action !== 'graph' && action !== 'trace') {
+            throw new Error('--max-classification is only valid for query, graph, or trace');
+          }
+          if (!isWikiClassification(value)) {
+            throw new Error(
+              `--max-classification must be one of: ${WIKI_ONTOLOGY_CLASSIFICATIONS.join(', ')}`,
+            );
+          }
+          maxClassification = value;
+          break;
+        }
+        case '--scope': {
+          if (action !== 'query' && action !== 'graph' && action !== 'trace') {
+            throw new Error('--scope is only valid for query, graph, or trace');
+          }
+          if (scopes.length >= MAX_SCOPES_COUNT) {
+            throw new Error(`--scope may be specified at most ${MAX_SCOPES_COUNT} times`);
+          }
+          hasScopeFlag = true;
+          scopes.push(validateSingleLine(value, '--scope', MAX_TAG_CHARS));
+          break;
+        }
+        case '--limit': {
+          if (action !== 'query') throw new Error('--limit is only valid for query');
+          limit = parsePositiveInt(value, '--limit', 1, 100);
+          break;
+        }
+        case '--hops': {
+          if (action !== 'graph') throw new Error('--hops is only valid for graph');
+          hops = parsePositiveInt(value, '--hops', 1, WIKI_ONTOLOGY_MAX_HOPS);
+          break;
+        }
+        case '--relation': {
+          if (action !== 'graph') throw new Error('--relation is only valid for graph');
+          if (relationTypes.length >= MAX_RELATIONS_COUNT) {
+            throw new Error(`--relation may be specified at most ${MAX_RELATIONS_COUNT} times`);
+          }
+          relationTypes.push(validateSingleLine(value, '--relation', MAX_TAG_CHARS));
+          break;
+        }
+        case '--max-nodes': {
+          if (action !== 'graph') throw new Error('--max-nodes is only valid for graph');
+          maxNodes = parsePositiveInt(value, '--max-nodes', 1, 200);
+          break;
+        }
+        case '--max-edges': {
+          if (action !== 'graph') throw new Error('--max-edges is only valid for graph');
+          maxEdges = parsePositiveInt(value, '--max-edges', 1, 400);
+          break;
+        }
+        case '--overlay': {
+          if (action !== 'query' && action !== 'graph' && action !== 'trace') {
+            throw new Error('--overlay is only valid for query, graph, or trace');
+          }
+          if (overlays.length >= WIKI_MAX_OVERLAY_ROOTS) {
+            throw new Error(`--overlay may be specified at most ${WIKI_MAX_OVERLAY_ROOTS} times`);
+          }
+          overlays.push(validateSingleLine(value, '--overlay', MAX_DIR_CHARS));
           break;
         }
       }
@@ -332,13 +548,33 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     positional.push(raw);
   }
 
+  const expectsSecondPositional = action === 'graph' || action === 'trace';
   if (positional.length === 0) {
     throw new Error(`${action} requires <dir>`);
   }
-  if (positional.length > 1) {
+  if (expectsSecondPositional) {
+    if (positional.length < 2) {
+      throw new Error(
+        action === 'graph'
+          ? 'graph requires <dir> <id-or-keyword>'
+          : 'trace requires <dir> <entity-id-or-page-path>',
+      );
+    }
+    if (positional.length > 2) {
+      throw new Error(`unexpected positional argument: ${positional[2]}`);
+    }
+  } else if (positional.length > 1) {
     throw new Error(`unexpected positional argument: ${positional[1]}`);
   }
+
   const wikiDir = validateSingleLine(positional[0]!, '<dir>', MAX_DIR_CHARS);
+  const principal: WikiOntologyReadPrincipal | undefined =
+    maxClassification !== undefined || hasScopeFlag
+      ? {
+          ...(maxClassification !== undefined ? { maxClassification } : {}),
+          ...(hasScopeFlag ? { scopes } : {}),
+        }
+      : undefined;
 
   if (action === 'init') {
     return {
@@ -378,12 +614,66 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     };
   }
 
+  if (action === 'index') {
+    return {
+      action: 'index',
+      wikiDir,
+      relevantEntities: indexEntities,
+      ...(maxLines !== undefined ? { maxLines } : {}),
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+      json,
+    };
+  }
+
+  if (action === 'build-index') {
+    return {
+      action: 'build-index',
+      wikiDir,
+      write,
+      ...(title ? { title } : {}),
+      ...(maxLines !== undefined ? { maxLines } : {}),
+      ...(maxBytes !== undefined ? { maxBytes } : {}),
+      json,
+    };
+  }
+
+  if (action === 'query') {
+    return {
+      action: 'query',
+      wikiDir,
+      overlays,
+      ...(queryText ? { query: queryText } : {}),
+      ...(entityType ? { type: entityType } : {}),
+      ...(statusFilter ? { status: statusFilter } : {}),
+      ...(principal ? { principal } : {}),
+      ...(limit !== undefined ? { limit } : {}),
+      json,
+    };
+  }
+
+  if (action === 'graph') {
+    const seed = validateSingleLine(positional[1]!, '<id-or-keyword>', MAX_TITLE_CHARS);
+    return {
+      action: 'graph',
+      wikiDir,
+      overlays,
+      seed,
+      ...(hops !== undefined ? { hops } : {}),
+      relationTypes,
+      ...(principal ? { principal } : {}),
+      ...(maxNodes !== undefined ? { maxNodes } : {}),
+      ...(maxEdges !== undefined ? { maxEdges } : {}),
+      json,
+    };
+  }
+
+  const target = validateSingleLine(positional[1]!, '<entity-id-or-page-path>', MAX_REF_CHARS);
   return {
-    action: 'index',
+    action: 'trace',
     wikiDir,
-    relevantEntities: indexEntities,
-    ...(maxLines !== undefined ? { maxLines } : {}),
-    ...(maxBytes !== undefined ? { maxBytes } : {}),
+    overlays,
+    target,
+    ...(principal ? { principal } : {}),
     json,
   };
 }
@@ -413,10 +703,14 @@ function formatInboxOutput(result: WikiInboxNoteResult): string {
 
 function formatLintOutput(report: WikiLintReport): string {
   const { stats } = report;
+  const ledgerSuffix =
+    stats.ledgerEntities !== undefined
+      ? `, ledger=${stats.ledgerEntities}e/${stats.ledgerRelations ?? 0}r`
+      : '';
   const lines: string[] = [
     `Wiki lint: ${report.ok ? 'PASS' : 'FAIL'} `
       + `(${report.errors.length} errors, ${report.warnings.length} warnings; `
-      + `pages=${stats.formalPages}, links=${stats.indexedLinks}, inbox=${stats.inboxNotes}, indexLines=${stats.indexLines})`,
+      + `pages=${stats.formalPages}, links=${stats.indexedLinks}, inbox=${stats.inboxNotes}, indexLines=${stats.indexLines}${ledgerSuffix})`,
   ];
   for (const error of report.errors) {
     lines.push(`  ERROR: ${error}`);
@@ -424,6 +718,151 @@ function formatLintOutput(report: WikiLintReport): string {
   for (const warning of report.warnings) {
     lines.push(`  WARN: ${warning}`);
   }
+  return lines.join('\n');
+}
+
+function appendCliErrors(lines: string[], errors: readonly string[], wikiRoot: string): void {
+  if (errors.length === 0) return;
+  lines.push(`Errors (${errors.length}):`);
+  for (const error of errors) {
+    lines.push(`  ERROR: ${error}`);
+  }
+  lines.push(`Hint: run "botmux wiki lint ${wikiRoot}" for full validation details.`);
+}
+
+function formatBuildIndexOutput(result: WikiBuildIndexResult, writeRequested: boolean): string {
+  const errors = result.errors ?? [];
+  if (!result.written) {
+    if (writeRequested || errors.length > 0) {
+      const lines = [
+        writeRequested
+          ? `Refused to overwrite Compiled Wiki L1 index: ${result.indexPath} (existing index.md preserved)`
+          : `Compiled Wiki L1 index preview completed with validation errors (${result.lines} lines, ${result.bytes} bytes):`,
+      ];
+      appendCliErrors(lines, errors, result.root);
+      return lines.join('\n');
+    }
+    return result.markdown.replace(/\n$/, '');
+  }
+  const lines = [
+    `Built Compiled Wiki L1 index: ${result.indexPath} (${result.lines} lines, ${result.bytes} bytes)`,
+    `Summary: formalPages=${result.formalPages}, aliases=${result.aliasEntries}, commitments=${result.commitmentEntries}, sharedLedgerEntities=${result.ledgerEntities}${result.truncated ? ' (truncated)' : ''}`,
+  ];
+  if (result.lint) {
+    lines.push(
+      `Lint: ${result.lint.ok ? 'PASS' : 'FAIL'} (${result.lint.errors.length} errors, ${result.lint.warnings.length} warnings)`,
+    );
+    for (const error of result.lint.errors) {
+      lines.push(`  ERROR: ${error}`);
+    }
+    for (const warning of result.lint.warnings) {
+      lines.push(`  WARN: ${warning}`);
+    }
+  }
+  return lines.join('\n');
+}
+
+function buildOverlayLayerSpecs(wikiDir: string, overlays: readonly string[]): WikiOverlayLayerSpec[] {
+  return [
+    ...overlays.map((dir, idx) => ({
+      id: `overlay-${idx + 1}`,
+      role: 'base' as const,
+      root: resolveWikiDir(dir),
+    })),
+    {
+      id: 'primary',
+      role: 'override' as const,
+      root: wikiDir,
+    },
+  ];
+}
+
+function resolveErrorHintRoot(result: { root?: string; layers?: ReadonlyArray<{ root: string }> }): string {
+  if (typeof result.root === 'string' && result.root.length > 0) return result.root;
+  const primary = result.layers && result.layers.length > 0 ? result.layers[result.layers.length - 1] : undefined;
+  return primary?.root ?? '<wikiDir>';
+}
+
+function formatQueryOutput(result: WikiOntologyQueryResult | WikiOverlayQueryResult): string {
+  if (!result.present) {
+    return 'root' in result
+      ? `No relational ontology ledger found at ${result.root}/ledger/schema.yaml`
+      : 'No relational ontology ledger found across configured overlay layers';
+  }
+  const layerSuffix = 'layers' in result ? `, layers=${result.layers.length}` : '';
+  const lines = [
+    `Ontology query "${result.query || '*'}" (${result.hits.length}/${result.totalMatched} hits${layerSuffix}${result.hiddenByPrincipal > 0 ? `, hidden=${result.hiddenByPrincipal}` : ''}):`,
+  ];
+  for (const hit of result.hits) {
+    const e = hit.entity;
+    const aliasStr = e.aliases.length > 0 ? ` [aliases: ${e.aliases.join(', ')}]` : '';
+    const statusStr = e.status !== 'active' ? ` (${e.status}${e.supersededBy ? ` -> ${e.supersededBy}` : ''})` : '';
+    const originStr = 'originLayerId' in e ? ` <${e.originLayerId}>` : '';
+    lines.push(`- ${e.id} — ${e.title}${statusStr}${aliasStr}${originStr}`);
+    if (e.fact) lines.push(`    ${e.fact}`);
+    if (e.redactedFields.length > 0) {
+      lines.push(`    [redacted props: ${e.redactedFields.join(', ')}]`);
+    }
+  }
+  appendCliErrors(lines, result.errors, resolveErrorHintRoot(result));
+  return lines.join('\n');
+}
+
+function formatGraphOutput(result: WikiOntologyGraphResult | WikiOverlayGraphResult): string {
+  if (!result.present) {
+    return 'root' in result
+      ? `No relational ontology ledger found at ${result.root}/ledger/schema.yaml`
+      : 'No relational ontology ledger found across configured overlay layers';
+  }
+  const layerSuffix = 'layers' in result ? `, layers=${result.layers.length}` : '';
+  const lines = [
+    `Ontology graph seed="${result.seedQuery}" (hops=${result.hops}, seeds=${result.seeds.length}, nodes=${result.nodes.length}, edges=${result.edges.length}${layerSuffix}${result.truncated ? ', truncated' : ''}):`,
+  ];
+  if (result.nodes.length === 0) {
+    lines.push('  (no matching visible entities)');
+  } else {
+    lines.push('Nodes:');
+    for (const node of result.nodes) {
+      const factPart = node.fact ? ` — ${node.fact}` : '';
+      const originStr = 'originLayerId' in node ? ` <${node.originLayerId}>` : '';
+      lines.push(`  * ${node.id} (${node.title})${originStr}${factPart}`);
+    }
+    if (result.edges.length > 0) {
+      lines.push('Edges:');
+      for (const edge of result.edges) {
+        const qual = edge.qualifier ? ` [${edge.qualifier}]` : '';
+        lines.push(`  - ${edge.s} -[${edge.r}]-> ${edge.t}${qual}`);
+      }
+    }
+  }
+  appendCliErrors(lines, result.errors, resolveErrorHintRoot(result));
+  return lines.join('\n');
+}
+
+function formatTraceOutput(result: WikiOntologyTraceResult | WikiOverlayTraceResult): string {
+  const lines: string[] = [];
+  if (result.resolvedKind === 'not_found') {
+    lines.push(`Trace target not found: ${result.target}`);
+  } else if (result.resolvedKind === 'denied') {
+    lines.push(`Trace target denied by principal boundary: ${result.target}`);
+  } else {
+    lines.push(`Ontology trace (${result.resolvedKind}): ${result.target}`);
+    if (result.entity) {
+      lines.push(`  Entity: ${result.entity.id} — ${result.entity.title} (status=${result.entity.status}, classification=${result.entity.classification})`);
+      if (result.entity.redactedFields.length > 0) {
+        lines.push(`  Redacted props: ${result.entity.redactedFields.join(', ')}`);
+      }
+    }
+    if (result.supersessionChain.length > 1) {
+      lines.push(`  Supersession chain: ${result.supersessionChain.join(' -> ')}`);
+    }
+    if (result.page) {
+      lines.push(`  Formal page: ${result.page.relPath} (exists=${result.page.exists}${result.page.updated ? `, updated=${result.page.updated}` : ''})`);
+    }
+    lines.push(`  Sources (${result.allSources.length}): ${result.allSources.length > 0 ? result.allSources.join(', ') : '(none)'}`);
+    lines.push(`  Visible relations: ${result.relations.length}`);
+  }
+  appendCliErrors(lines, result.errors, resolveErrorHintRoot(result));
   return lines.join('\n');
 }
 
@@ -440,7 +879,7 @@ export function executeWikiCommand(
     };
   }
 
-  if (opts?.isBlockedInSession && isMutatingWikiAction(command.action)) {
+  if (opts?.isBlockedInSession && isMutatingWikiCommand(command)) {
     const data = { ok: false, error: WIKI_SESSION_BLOCKED_ERROR };
     return {
       exitCode: 2,
@@ -501,16 +940,93 @@ export function executeWikiCommand(
     };
   }
 
-  const lines = renderWikiL1Index(wikiDir, {
-    ...(command.maxLines !== undefined ? { maxLines: command.maxLines } : {}),
-    ...(command.maxBytes !== undefined ? { maxBytes: command.maxBytes } : {}),
-    ...(command.relevantEntities.length > 0 ? { relevantEntities: command.relevantEntities } : {}),
-  });
-  const data = { ok: true, wikiDir, lines, lineCount: lines.length };
+  if (command.action === 'index') {
+    const lines = renderWikiL1Index(wikiDir, {
+      ...(command.maxLines !== undefined ? { maxLines: command.maxLines } : {}),
+      ...(command.maxBytes !== undefined ? { maxBytes: command.maxBytes } : {}),
+      ...(command.relevantEntities.length > 0 ? { relevantEntities: command.relevantEntities } : {}),
+    });
+    const data = { ok: true, wikiDir, lines, lineCount: lines.length };
+    return {
+      exitCode: 0,
+      data,
+      output: command.json ? JSON.stringify(data) : lines.join('\n'),
+      stream: 'stdout',
+    };
+  }
+
+  if (command.action === 'build-index') {
+    const result = buildWikiL1IndexMarkdown(wikiDir, {
+      write: command.write,
+      ...(command.title ? { title: command.title } : {}),
+      ...(command.maxLines !== undefined ? { maxLines: command.maxLines } : {}),
+      ...(command.maxBytes !== undefined ? { maxBytes: command.maxBytes } : {}),
+    });
+    const buildErrors = result.errors ?? [];
+    const ok =
+      buildErrors.length === 0 &&
+      (!command.write || (result.written && (result.lint ? result.lint.ok : true)));
+    const data = { ok, ...result };
+    return {
+      exitCode: ok ? 0 : 1,
+      data,
+      output: command.json ? JSON.stringify(data) : formatBuildIndexOutput(result, command.write),
+      stream: 'stdout',
+    };
+  }
+
+  if (command.action === 'query') {
+    const queryOpts = {
+      ...(command.query ? { query: command.query } : {}),
+      ...(command.type ? { type: command.type } : {}),
+      ...(command.status ? { status: command.status } : {}),
+      ...(command.principal ? { principal: command.principal } : {}),
+      ...(command.limit !== undefined ? { limit: command.limit } : {}),
+    };
+    const result = command.overlays.length > 0
+      ? queryWikiOverlay(buildOverlayLayerSpecs(wikiDir, command.overlays), queryOpts)
+      : queryWikiOntology(wikiDir, queryOpts);
+    const data = { ok: result.errors.length === 0, ...result };
+    return {
+      exitCode: result.errors.length === 0 ? 0 : 1,
+      data,
+      output: command.json ? JSON.stringify(data) : formatQueryOutput(result),
+      stream: 'stdout',
+    };
+  }
+
+  if (command.action === 'graph') {
+    const graphOpts = {
+      ...(command.hops !== undefined ? { hops: command.hops } : {}),
+      ...(command.relationTypes.length > 0 ? { relationTypes: command.relationTypes } : {}),
+      ...(command.principal ? { principal: command.principal } : {}),
+      ...(command.maxNodes !== undefined ? { maxNodes: command.maxNodes } : {}),
+      ...(command.maxEdges !== undefined ? { maxEdges: command.maxEdges } : {}),
+    };
+    const result = command.overlays.length > 0
+      ? queryWikiOverlayGraph(buildOverlayLayerSpecs(wikiDir, command.overlays), command.seed, graphOpts)
+      : queryWikiGraph(wikiDir, command.seed, graphOpts);
+    const data = { ok: result.errors.length === 0, ...result };
+    return {
+      exitCode: result.errors.length === 0 ? 0 : 1,
+      data,
+      output: command.json ? JSON.stringify(data) : formatGraphOutput(result),
+      stream: 'stdout',
+    };
+  }
+
+  const traceOpts = {
+    ...(command.principal ? { principal: command.principal } : {}),
+  };
+  const result = command.overlays.length > 0
+    ? traceWikiOverlayProvenance(buildOverlayLayerSpecs(wikiDir, command.overlays), command.target, traceOpts)
+    : traceWikiProvenance(wikiDir, command.target, traceOpts);
+  const ok = (result.resolvedKind === 'entity' || result.resolvedKind === 'page') && result.errors.length === 0;
+  const data = { ok, ...result };
   return {
-    exitCode: 0,
+    exitCode: ok ? 0 : 1,
     data,
-    output: command.json ? JSON.stringify(data) : lines.join('\n'),
+    output: command.json ? JSON.stringify(data) : formatTraceOutput(result),
     stream: 'stdout',
   };
 }
@@ -525,7 +1041,7 @@ export async function runWikiCommand(
 
   if (
     opts?.isBlockedInSession
-    && isMutatingWikiAction(args[0])
+    && isMutatingWikiArgs(args)
     && !args.includes('--help')
     && !args.includes('-h')
   ) {

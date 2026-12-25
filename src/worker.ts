@@ -4601,6 +4601,7 @@ function refreshCliPluginGeneration(
     previousSkillCatalogFingerprint,
     previousWikiIndexFingerprint,
     wikiExtraDenyRoots: cfg.wikiEffectiveDenyRoots,
+    substituteReadOnly: cfg.substituteReadOnly,
     locale: cfg.locale,
   });
   for (const diagnostic of generation.diagnostics) log(`Plugin generation: ${diagnostic}`);

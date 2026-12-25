@@ -1,8 +1,28 @@
 import type { HostReadOnlyMcpTools } from './plugins/mcp/read-only-policy.js';
 import { parsePluginImUserBridgeContribution } from './plugins/im-user-bridge/protocol.js';
 import type { PluginRegistryFile } from './plugins/types.js';
+import type { WikiOntologyReadPrincipal } from './wiki/index.js';
 
 export type SubstituteChatTrust = 'internal' | 'external' | 'unknown';
+
+/** Deterministic Ring 0 mapping from substitute chat trust to Ontology read principal.
+ * External or unknown chats strictly receive `public`-only projection with zero scopes;
+ * internal chats receive at most `internal` with `['team', 'internal']` scopes (never
+ * `confidential` or `secret`). */
+export function substituteReadOnlyOntologyScope(
+  turn: SubstituteReadOnlyTurnPolicy,
+): 'external' | 'internal' {
+  return turn.external === false && turn.trust === 'internal' ? 'internal' : 'external';
+}
+
+export function substituteReadOnlyOntologyPrincipal(
+  turn: SubstituteReadOnlyTurnPolicy,
+): WikiOntologyReadPrincipal {
+  if (substituteReadOnlyOntologyScope(turn) === 'external') {
+    return { maxClassification: 'public', scopes: [] };
+  }
+  return { maxClassification: 'internal', scopes: ['team', 'internal'] };
+}
 
 /** Frozen at session creation. `external !== false` is deliberately represented
  * by `external: true`: an unknown chat must never receive the internal grants. */

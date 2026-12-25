@@ -22,8 +22,14 @@ import {
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path';
 import { formatWikiInboxMarkdown, sanitizeWikiSingleLine } from './inbox-format.js';
 import { lintCompiledWiki, parseWikiFrontmatter } from './linter.js';
+import {
+  inspectWikiOntologyLedger,
+  projectOntologyEntityForPrincipal,
+  type WikiOntologyReadPrincipal,
+} from './ontology.js';
 import { buildWikiTemplateBundle } from './templates.js';
 import {
+  countWikiLines,
   formatWikiStatusPrefix,
   truncateUtf8Bytes,
   WIKI_DIR_TO_PAGE_TYPE,
@@ -35,6 +41,7 @@ import {
   WIKI_PAGE_TYPES,
   WIKI_TEMPLATES,
   type RenderedWikiInboxNote,
+  type WikiBuildIndexResult,
   type WikiInboxNoteInput,
   type WikiInboxNoteResult,
   type WikiInitResult,
@@ -1027,4 +1034,321 @@ export function renderWikiL1Index(
   }
 
   return lines;
+}
+
+const SHARED_INDEX_LEDGER_PRINCIPAL: WikiOntologyReadPrincipal = {
+  maxClassification: 'internal',
+  scopes: [],
+};
+
+const L2_SECTION_LABELS: Readonly<Record<WikiPageType, string>> = {
+  entity: 'Entities',
+  topic: 'Topics',
+  decision: 'Decisions',
+  preference: 'Preferences',
+  pattern: 'Patterns',
+};
+
+function escapeMarkdownLinkLabel(text: string): string {
+  return sanitizeSingleLine(text).replace(/([\\[\]])/g, '\\$1');
+}
+
+function sanitizeNonLinkText(text: string): string {
+  return sanitizeSingleLine(text)
+    .replace(/`/g, "'")
+    .replace(/\]\(/g, '] (');
+}
+
+interface BuildIndexFormalPage {
+  relPath: string;
+  pageType: WikiPageType;
+  title: string;
+  summary: string;
+  status: WikiPageStatus;
+  supersededBy: string;
+  aliases: string[];
+}
+
+function parseOptionalAliasesRaw(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    const cleaned = sanitizeSingleLine(item);
+    if (cleaned.length > 0) out.push(cleaned);
+  }
+  return out;
+}
+
+/**
+ * Deterministically compiles a three-section high-SNR `index.md` (Compiled Wiki v2 PR-3):
+ * 1. Private Aliases & Grounding (backtick refs; never creates duplicate Markdown links)
+ * 2. Active Commitments & Key Decisions (active decisions/patterns + unrestricted ledger invariants/scars)
+ * 3. L2 Domain Pages (exact 1:1 relative Markdown links satisfying Gate 2 bijection)
+ *
+ * Strictly enforces `<= maxLines` (hard cap 200) and `<= maxBytes` (hard cap 16 KiB).
+ * Ledger entities with `classification > internal` or non-empty `acl_scopes` are NEVER
+ * materialized into the shared `index.md`.
+ */
+export function buildWikiL1IndexMarkdown(
+  wikiDir: string,
+  opts?: {
+    maxLines?: number;
+    maxBytes?: number;
+    maxFileBytes?: number;
+    title?: string;
+    write?: boolean;
+  },
+): WikiBuildIndexResult {
+  const canonicalRoot = ensureSafeWikiRootDir(wikiDir, false);
+  if (!canonicalRoot) {
+    throw new Error(`Wiki directory does not exist: ${resolve(wikiDir)}`);
+  }
+
+  const maxLines = resolveFiniteLimit(
+    opts?.maxLines,
+    WIKI_L1_DEFAULT_MAX_LINES,
+    WIKI_L1_HARD_MAX_LINES,
+  );
+  const maxBytes = resolveFiniteLimit(
+    opts?.maxBytes,
+    WIKI_L1_HARD_MAX_BYTES,
+    WIKI_L1_HARD_MAX_BYTES,
+  );
+  const maxFileBytes =
+    typeof opts?.maxFileBytes === 'number' && Number.isFinite(opts.maxFileBytes) && opts.maxFileBytes > 0
+      ? Math.floor(opts.maxFileBytes)
+      : undefined;
+
+  // Collect all formal pages deterministically
+  const formalPages: BuildIndexFormalPage[] = [];
+  for (const dirName of Object.values(WIKI_PAGE_DIRS)) {
+    const expectedType = WIKI_DIR_TO_PAGE_TYPE[dirName]!;
+    const dirAbs = join(canonicalRoot, dirName);
+    for (const file of collectSafeMarkdownUnder(dirAbs, canonicalRoot)) {
+      const content = readStoreFileWithOptionalLimit(file.absPath, maxFileBytes);
+      if (content === undefined) continue;
+      const parsed = parseWikiFrontmatter(content);
+      const fm = parsed.ok ? parsed.data : undefined;
+      const stem = basename(file.relPath, '.md');
+      const rawType = fm?.type;
+      const pageType: WikiPageType =
+        typeof rawType === 'string' && (WIKI_PAGE_TYPES as readonly string[]).includes(rawType)
+          ? (rawType as WikiPageType)
+          : expectedType;
+      const title = sanitizeSingleLine(fm?.title) || extractFirstHeading(parsed.body) || stem;
+      const summary = sanitizeSingleLine(fm?.summary) || title;
+      const status = parseOptionalStatus(fm?.status);
+      const supersededBy = status === 'superseded' ? sanitizeSingleLine(fm?.superseded_by) : '';
+      const aliases = parseOptionalAliasesRaw(fm?.aliases);
+      formalPages.push({
+        relPath: file.relPath,
+        pageType,
+        title,
+        summary,
+        status,
+        supersededBy,
+        aliases,
+      });
+    }
+  }
+
+  formalPages.sort((a, b) => {
+    const statusDiff = STATUS_RANK[a.status] - STATUS_RANK[b.status];
+    if (statusDiff !== 0) return statusDiff;
+    return compareAscii(a.relPath, b.relPath);
+  });
+
+  // Load optional ledger strictly filtered by SHARED_INDEX_LEDGER_PRINCIPAL (fail-closed on invalid security labels)
+  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
+  const ledger = inspectWikiOntologyLedger(canonicalRoot, {
+    formalPageSet,
+    ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
+  });
+  const sharedLedgerEntities = ledger.present
+    ? ledger.entities
+        .map((e) => projectOntologyEntityForPrincipal(e, SHARED_INDEX_LEDGER_PRINCIPAL))
+        .filter((e): e is NonNullable<typeof e> => e !== null && e.status === 'active')
+        .sort((a, b) => compareAscii(a.id, b.id))
+    : [];
+
+  // Build Section 3 (mandatory L2 formal page 1:1 bijection links)
+  const headingTitle = sanitizeNonLinkText(opts?.title ?? '') || 'Compiled Wiki Index';
+  const headerLines = [
+    `# ${headingTitle}`,
+    '',
+    '> Read-only L1 index (`<= 200` lines / `<= 16 KiB`). Load L2 pages on demand.',
+  ];
+  if (ledger.present && sharedLedgerEntities.length > 0) {
+    headerLines.push(
+      `> Relational ontology active (\`ledger/\`: ${sharedLedgerEntities.length} shared entities; use \`botmux wiki graph <dir> <id|kw>\`).`,
+    );
+  }
+
+  const section3Lines: string[] = ['', '## L2 Domain Pages'];
+  for (const pageType of WIKI_PAGE_TYPES) {
+    const group = formalPages.filter((p) => p.pageType === pageType);
+    if (group.length === 0) continue;
+    section3Lines.push(`### ${L2_SECTION_LABELS[pageType]}`);
+    for (const page of group) {
+      const statusPrefix = formatWikiStatusPrefix(page.status, page.supersededBy);
+      const safeTitle = escapeMarkdownLinkLabel(page.title);
+      const safeSummary = sanitizeNonLinkText(`${statusPrefix}${page.summary}`);
+      const linkTarget = /[\s()<>]/.test(page.relPath) ? `<${page.relPath}>` : page.relPath;
+      section3Lines.push(`- [${safeTitle}](${linkTarget}) — ${safeSummary}`);
+    }
+  }
+  if (formalPages.length === 0) {
+    section3Lines.push('- (no formal pages yet)');
+  }
+
+  // Candidate lines for Section 2 (Active Commitments & Key Decisions) — backtick refs only!
+  const commitmentCandidates: string[] = [];
+  for (const page of formalPages) {
+    if (page.status !== 'active') continue;
+    if (page.pageType !== 'decision' && page.pageType !== 'pattern') continue;
+    commitmentCandidates.push(
+      `- [${page.pageType}] **${sanitizeNonLinkText(page.title)}** (\`${page.relPath}\`) — ${sanitizeNonLinkText(page.summary)}`,
+    );
+  }
+  for (const entity of sharedLedgerEntities) {
+    if (entity.type !== 'decision' && entity.type !== 'invariant' && entity.type !== 'scar') continue;
+    const detail = entity.fact ? sanitizeNonLinkText(entity.fact) : sanitizeNonLinkText(entity.title);
+    commitmentCandidates.push(
+      `- [${entity.type}] **${sanitizeNonLinkText(entity.title)}** (\`${entity.id}\`) — ${detail}`,
+    );
+  }
+
+  // Candidate lines for Section 1 (Private Aliases & Grounding Dictionary) — backtick refs only!
+  const aliasCandidates: string[] = [];
+  const seenAliasKeys = new Set<string>();
+  for (const page of formalPages) {
+    if (page.status !== 'active') continue;
+    for (const alias of page.aliases) {
+      const key = alias.toLowerCase();
+      if (seenAliasKeys.has(key)) continue;
+      seenAliasKeys.add(key);
+      aliasCandidates.push(
+        `- \`${sanitizeNonLinkText(alias)}\` -> ${sanitizeNonLinkText(page.title)} (\`${page.relPath}\`)`,
+      );
+    }
+  }
+  for (const entity of sharedLedgerEntities) {
+    for (const alias of entity.aliases) {
+      const key = alias.toLowerCase();
+      if (seenAliasKeys.has(key)) continue;
+      seenAliasKeys.add(key);
+      const ref = entity.page ? `\`${entity.id}\`, \`${entity.page}\`` : `\`${entity.id}\``;
+      aliasCandidates.push(
+        `- \`${sanitizeNonLinkText(alias)}\` -> ${sanitizeNonLinkText(entity.title)} (${ref})`,
+      );
+    }
+  }
+
+  // Budget packing: reserve Header + Section 3 first so Gate 2 bijection is preserved,
+  // then allocate remaining line & UTF-8 byte budget to Section 2 and Section 1.
+  const baseLines = [...headerLines, ...section3Lines];
+  const byteSizeOfLines = (arr: readonly string[]): number =>
+    Buffer.byteLength(`${arr.join('\n')}\n`, 'utf8');
+
+  let truncated = false;
+  const chosenCommitments: string[] = [];
+  const chosenAliases: string[] = [];
+
+  const canFit = (aliases: readonly string[], commitments: readonly string[]): boolean => {
+    const assembled: string[] = [...headerLines];
+    if (aliases.length > 0) {
+      assembled.push('', '## Private Aliases & Grounding', ...aliases);
+    }
+    if (commitments.length > 0) {
+      assembled.push('', '## Active Commitments & Key Decisions', ...commitments);
+    }
+    assembled.push(...section3Lines);
+    return assembled.length <= maxLines && byteSizeOfLines(assembled) <= maxBytes;
+  };
+
+  const baseBytes = byteSizeOfLines(baseLines);
+  const section3Fits = baseLines.length <= maxLines && baseBytes <= maxBytes;
+
+  if (section3Fits) {
+    for (const line of commitmentCandidates) {
+      if (canFit(chosenAliases, [...chosenCommitments, line])) {
+        chosenCommitments.push(line);
+      } else {
+        truncated = true;
+        break;
+      }
+    }
+    for (const line of aliasCandidates) {
+      if (canFit([...chosenAliases, line], chosenCommitments)) {
+        chosenAliases.push(line);
+      } else {
+        truncated = true;
+        break;
+      }
+    }
+  }
+
+  let finalLines: string[] = [...headerLines];
+  if (chosenAliases.length > 0) {
+    finalLines.push('', '## Private Aliases & Grounding', ...chosenAliases);
+  }
+  if (chosenCommitments.length > 0) {
+    finalLines.push('', '## Active Commitments & Key Decisions', ...chosenCommitments);
+  }
+  finalLines.push(...section3Lines);
+
+  if (finalLines.length > maxLines) {
+    finalLines = finalLines.slice(0, maxLines);
+    truncated = true;
+  }
+
+  let markdown = `${finalLines.join('\n')}\n`;
+  if (Buffer.byteLength(markdown, 'utf8') > maxBytes) {
+    const clipped = truncateUtf8Bytes(markdown, Math.max(1, maxBytes - 1));
+    markdown = clipped.text.endsWith('\n') ? clipped.text : `${clipped.text}\n`;
+    truncated = true;
+  }
+
+  const errors: string[] = [];
+  if (ledger.present && ledger.errors.length > 0) {
+    errors.push(
+      `Cannot publish index.md while Gate 6 relational ontology validation has ${ledger.errors.length} error(s):`,
+      ...ledger.errors.map((issue) => issue.message),
+    );
+  }
+
+  const indexPath = join(canonicalRoot, 'index.md');
+  let written = false;
+  let lint;
+  if (opts?.write === true) {
+    if (!section3Fits) {
+      errors.push(
+        `L1 index capacity exceeded: ${formalPages.length} formal page(s) require ${baseLines.length} lines and ${baseBytes} bytes for Section 3 (budget: ${maxLines} lines / ${maxBytes} bytes). Existing index.md was preserved to protect Gate 2 bijection.`,
+      );
+    }
+    if (errors.length === 0) {
+      writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', markdown, true);
+      written = true;
+      lint = lintCompiledWiki(
+        canonicalRoot,
+        maxFileBytes !== undefined ? { maxFileBytes } : undefined,
+      );
+    }
+  }
+
+  return {
+    root: canonicalRoot,
+    indexPath,
+    markdown,
+    lines: countWikiLines(markdown),
+    bytes: Buffer.byteLength(markdown, 'utf8'),
+    formalPages: formalPages.length,
+    aliasEntries: chosenAliases.length,
+    commitmentEntries: chosenCommitments.length,
+    ledgerEntities: sharedLedgerEntities.length,
+    truncated,
+    written,
+    ...(errors.length > 0 ? { errors } : {}),
+    ...(lint ? { lint } : {}),
+  };
 }

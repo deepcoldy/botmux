@@ -16,6 +16,7 @@ import MarkdownIt from 'markdown-it';
 import type { RuleBlock } from 'markdown-it/lib/parser_block.mjs';
 import { parse as parseYaml } from 'yaml';
 import { sanitizeWikiSingleLine } from './inbox-format.js';
+import { inspectWikiOntologyLedger } from './ontology.js';
 import {
   countWikiLines,
   WIKI_DIR_TO_PAGE_TYPE,
@@ -1905,10 +1906,26 @@ export function lintCompiledWiki(
     }
   }
 
-  // ---- Gate 4: Zero secret leaks across ALL .md files (including inbox/) ----
-  for (const file of allMdFiles) {
-    const content = contentByRel.get(file.relPath) ?? '';
-    const lines = content.split(/\r?\n/);
+  // ---- Gate 6 (opt-in): Relational Ontology Ledger (<wikiDir>/ledger/) ----
+  const ledgerInspection = inspectWikiOntologyLedger(canonicalRoot, {
+    formalPageSet,
+    ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
+    ...(opts?.crossPage !== undefined ? { crossPage: opts.crossPage } : {}),
+  });
+  if (ledgerInspection.present) {
+    for (const issue of ledgerInspection.errors) {
+      pushError(issue.message, issue.code, issue.file);
+    }
+    warnings.push(...ledgerInspection.warnings);
+  }
+
+  // ---- Gate 4: Zero secret leaks across ALL .md files AND ledger/*.yaml files ----
+  const secretScanFiles: Array<{ relPath: string; content: string }> = [
+    ...allMdFiles.map((file) => ({ relPath: file.relPath, content: contentByRel.get(file.relPath) ?? '' })),
+    ...ledgerInspection.yamlFiles.map((file) => ({ relPath: file.relPath, content: file.content })),
+  ];
+  for (const file of secretScanFiles) {
+    const lines = file.content.split(/\r?\n/);
     for (let idx = 0; idx < lines.length; idx += 1) {
       const lineText = lines[idx] ?? '';
       for (const rule of SECRET_RULES) {
@@ -1923,11 +1940,10 @@ export function lintCompiledWiki(
     }
   }
 
-  // ---- Gate 5: Zero raw private IM identifiers across ALL .md files ----
+  // ---- Gate 5: Zero raw private IM identifiers across ALL .md AND ledger/*.yaml files ----
   if (strictPrivacy) {
-    for (const file of allMdFiles) {
-      const content = contentByRel.get(file.relPath) ?? '';
-      const lines = content.split(/\r?\n/);
+    for (const file of secretScanFiles) {
+      const lines = file.content.split(/\r?\n/);
       for (let idx = 0; idx < lines.length; idx += 1) {
         const lineText = lines[idx] ?? '';
         PRIVATE_IM_ID_RE.lastIndex = 0;
@@ -1958,6 +1974,12 @@ export function lintCompiledWiki(
       indexedLinks: indexedTargets.size,
       inboxNotes: inboxNotes.length,
       indexLines,
+      ...(ledgerInspection.present
+        ? {
+            ledgerEntities: ledgerInspection.entities.length,
+            ledgerRelations: ledgerInspection.relations.length,
+          }
+        : {}),
     },
   };
 }
