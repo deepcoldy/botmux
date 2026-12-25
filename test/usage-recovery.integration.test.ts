@@ -3,6 +3,7 @@ import { describe, it, expect, vi } from 'vitest';
 import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync, truncateSync, statSync, readSync, existsSync, copyFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { createHash } from 'node:crypto';
 
 vi.mock('node:fs', () => {
   // Inject bounded read failures and journal write failures independently.
@@ -1348,4 +1349,40 @@ describe('Codex thread changes inside a BotMux session', () => {
       rmSync(root, { recursive: true, force: true });
     }
   }, 60_000);
+
+  it('rejects a durable frontier whose complete-line hash no longer matches', () => {
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-frontier-coords-'));
+    try {
+      paths.segments = [];
+      const rollout = join(root, 'b.jsonl');
+      const first = nativeCountLine(100, 1, 0, 101, '2026-01-01T00:00:00Z');
+      const second = nativeCountLine(110, 2, 0, 112, '2026-01-03T00:00:00Z');
+      writeFileSync(rollout, first + '\n' + second + '\n');
+      const st = statSync(rollout);
+      const lineOffset = 0;
+      const scanOffset = Buffer.byteLength(first) + 1;
+      const hash = createHash('sha256').update(first).digest('hex');
+      const query: any = { cliId: 'codex', sessionId: 'topic', cliSessionId: 'b', cwd: root };
+      const ownedSince = Date.parse('2026-01-02T00:00:00Z');
+      const previous: any = {
+        inputTokens: 100, outputTokens: 1, cacheReadTokens: 0, cacheCreateTokens: 0,
+        model: 'm', nativeCheckpoint: hash, nativeOffset: lineOffset,
+        recoveryAnchor: true,
+        recoveryScanOffset: scanOffset, recoveryScanLineOffset: lineOffset,
+        recoveryScanCheckpoint: hash, recoveryScanDev: st.dev, recoveryScanIno: st.ino,
+        recoveryTokenAt: Date.parse('2026-01-01T00:00:00Z'), recoveryPreviousAt: null,
+      };
+      paths.rollout = rollout;
+      const matching = getSessionUsageRecovery(query, previous, getSessionTokenUsage(query, true)!, ownedSince);
+      expect(matching?.map(p => p.usage.inputTokens)).toEqual([110]);
+
+      // Same path and coordinates, but the persisted complete line bytes changed.
+      writeFileSync(rollout, nativeCountLine(101, 1, 0, 102, '2026-01-01T00:00:00Z') + '\n' + second + '\n');
+      const mismatched = getSessionUsageRecovery(query, previous, getSessionTokenUsage(query, true)!, ownedSince);
+      expect(mismatched).toBeNull();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
 });
