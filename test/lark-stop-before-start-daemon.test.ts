@@ -549,4 +549,96 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual(['om_preflight_runtime_m2']);
     expect(ds.session.pendingRepoSetup).toMatchObject({ mode: 'auto_worktree', prompt: '' });
   });
+
+  it('clears cancelled substitute key and keeps per-requester codexAppSubstituteKey isolated across replacement and queued tail', async () => {
+    const alice = 'ou_alice_sub';
+    const bob = 'ou_bob_sub';
+    const targetOwner = 'ou_target_owner';
+    const aliceKey = JSON.stringify([alice, null, targetOwner, null, null]);
+    const bobKey = JSON.stringify([bob, null, targetOwner, null, null]);
+    const subTrigger = {
+      target: { openId: targetOwner },
+      observedMention: { openId: targetOwner },
+    } as any;
+
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex-app',
+      allowedUsers: [OWNER, alice, bob],
+      defaultWorkingDir: '/repos/alpha',
+      defaultWorkingDirAutoWorktree: true,
+      codexAppSubstituteSteer: true,
+    } as any);
+
+    // 1) Cancelling Alice's substitute opening clears pendingCodexAppSubstituteKey;
+    //    different requester Bob replacing it gets Bob's own key (and retains auto_worktree setup).
+    const rootReplace = 'om_root_sub_replace';
+    const dsReplace = createPendingDaemonSession(rootReplace, {
+      sessionId: 'sess-sub-replace',
+      turnId: 'om_sub_m1_alice',
+      worktreeCreating: true,
+    });
+    dsReplace.session.cliId = 'codex-app';
+    dsReplace.pendingCodexAppSubstituteKey = aliceKey;
+    dsReplace.session.pendingRepoSetup!.codexAppSubstituteKey = aliceKey;
+    sessionStore.updateSession(dsReplace.session);
+
+    expect(commitPendingOpeningCancellation(dsReplace).cancelled).toBe(true);
+    expect(dsReplace.pendingCodexAppSubstituteKey).toBeUndefined();
+    expect(dsReplace.session.pendingRepoSetup?.codexAppSubstituteKey).toBeUndefined();
+
+    await daemonHandleThreadReply(
+      makeTextEvent(rootReplace, 'om_sub_m2_bob', bob, '@owner follow up from Bob'),
+      { ...makeCtx(rootReplace, 'om_sub_m2_bob'), substituteTrigger: subTrigger },
+    );
+
+    expect(dsReplace.pendingTurnId).toBe('om_sub_m2_bob');
+    expect(dsReplace.pendingCodexAppSubstituteKey).toBe(bobKey);
+    expect(dsReplace.pendingCodexAppSteerable).toBeUndefined();
+    expect(dsReplace.session.pendingRepoSetup?.mode).toBe('auto_worktree');
+    expect(dsReplace.session.pendingRepoSetup?.codexAppSubstituteKey).toBe(bobKey);
+
+    // Same requester Bob sending a second consecutive substitute follow-up keeps
+    // Bob's identical codexAppSubstituteKey in queuedActivationTail; a different
+    // requester Alice gets Alice's distinct key strictly behind Bob in FIFO order.
+    await daemonHandleThreadReply(
+      makeTextEvent(rootReplace, 'om_sub_m3_bob_cont', bob, '@owner second detail from Bob'),
+      { ...makeCtx(rootReplace, 'om_sub_m3_bob_cont'), substituteTrigger: subTrigger },
+    );
+    await daemonHandleThreadReply(
+      makeTextEvent(rootReplace, 'om_sub_m4_alice_other', alice, '@owner separate question from Alice'),
+      { ...makeCtx(rootReplace, 'om_sub_m4_alice_other'), substituteTrigger: subTrigger },
+    );
+
+    expect(dsReplace.session.queuedActivationTail?.map(entry => ({
+      turnId: entry.turnId,
+      substituteKey: entry.cliInput.codexAppSubstituteKey,
+    }))).toEqual([
+      { turnId: 'om_sub_m3_bob_cont', substituteKey: bobKey },
+      { turnId: 'om_sub_m4_alice_other', substituteKey: aliceKey },
+    ]);
+
+    // 2) Stopping Bob's opening while tail [M3(Bob), M4(Alice)] is present clears
+    //    opening buffers without dropping or reordering queued tail entries, and
+    //    a later plain human turn from Bob queues behind M4 without inheriting a substitute key.
+    expect(commitPendingOpeningCancellation(dsReplace).cancelled).toBe(true);
+    expect(dsReplace.pendingCodexAppSubstituteKey).toBeUndefined();
+
+    await daemonHandleThreadReply(
+      makeTextEvent(rootReplace, 'om_sub_m5_bob_plain', bob, 'plain human follow-up'),
+      makeCtx(rootReplace, 'om_sub_m5_bob_plain'),
+    );
+
+    expect(dsReplace.pendingPrompt).toBeUndefined();
+    expect(dsReplace.session.queuedActivationTail?.map(entry => ({
+      turnId: entry.turnId,
+      substituteKey: entry.cliInput.codexAppSubstituteKey,
+      steerable: entry.cliInput.codexAppSteerable,
+    }))).toEqual([
+      { turnId: 'om_sub_m3_bob_cont', substituteKey: bobKey, steerable: undefined },
+      { turnId: 'om_sub_m4_alice_other', substituteKey: aliceKey, steerable: undefined },
+      { turnId: 'om_sub_m5_bob_plain', substituteKey: undefined, steerable: true },
+    ]);
+  });
 });

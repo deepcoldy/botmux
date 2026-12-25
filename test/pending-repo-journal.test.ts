@@ -104,6 +104,19 @@ describe('pending repository setup journal', () => {
     expect(ds.pendingLinkRefMode).toBe('disabled');
   });
 
+  it('restores a scoped substitute opening after a daemon restart', () => {
+    const ds = makeDs();
+    ds.pendingCodexAppSubstituteKey = 'pair';
+    stagePendingRepoSetup(ds, { mode: 'picker', turnId: 'turn-scoped' });
+    const restored = {
+      ...makeDs(),
+      session: structuredClone(ds.session),
+      pendingCodexAppSubstituteKey: undefined,
+    } as DaemonSession;
+    expect(restorePendingRepoRuntime(restored)).toBe(true);
+    expect(restored.pendingCodexAppSubstituteKey).toBe('pair');
+  });
+
   it('rolls every durable field back when setup persistence fails', () => {
     const ds = makeDs();
     const oldSetup = { mode: 'picker' as const, prompt: 'OLD' };

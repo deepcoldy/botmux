@@ -349,6 +349,7 @@ export function commitPendingOpeningCancellation(
   ds.pendingTrustedCaller = undefined;
   ds.pendingCodexAppSteerable = undefined;
   ds.pendingCodexAppReceiveSteer = undefined;
+  ds.pendingCodexAppSubstituteKey = undefined;
   ds.pendingFollowUps = undefined;
   ds.pendingFollowUpTurnId = undefined;
   ds.pendingFollowUpTurnIds = undefined;
