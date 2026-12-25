@@ -5,7 +5,7 @@ import { messageDeliveryCliSupported, type DeliveryCardRow } from '../../core/me
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
-import type { CliId, ResumableSession } from '../../adapters/cli/types.js';
+import { isClaudeFamilyCliId, type CliId, type ResumableSession } from '../../adapters/cli/types.js';
 import type { SandboxMode } from '../../adapters/cli/sandbox-mode.js';
 import { CLI_DISPLAY_NAMES, lookupCliDisplayName } from '../../adapters/cli/display-names.js';
 import { allowlistSandboxVerifiedClis } from '../../core/shared-bot-sandbox-advice.js';
@@ -1515,7 +1515,8 @@ function pushStreamBody(
     if (activity.queuedMessages !== undefined && activity.queuedMessages > 0) {
       parts.push(t('card.status.queued_messages', { count: activity.queuedMessages }, locale));
     }
-    if ((cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity') && (age ?? elapsedSeconds) >= 90) {
+    if ((cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity' || isClaudeFamilyCliId(cliId))
+      && (age ?? elapsedSeconds) >= 90) {
       parts.push(t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale));
     }
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',

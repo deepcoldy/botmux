@@ -238,6 +238,8 @@ describe('sendFileAttachments (best-effort, never throws after primary send)', (
       'om:{"file_key":"key:/b"}',
     ]);
     expect(uploadFile).toHaveBeenCalledTimes(2);
+    expect(uploadFile).toHaveBeenNthCalledWith(1, 'cli_app', '/a', { msgType: 'file' });
+    expect(uploadFile).toHaveBeenNthCalledWith(2, 'cli_app', '/b', { msgType: 'file' });
   });
 
   it('captures a failing attachment without throwing and still sends the others', async () => {
@@ -879,7 +881,7 @@ describe('sendVideoAttachments (best-effort media messages)', () => {
     expect(res.sent).toEqual([
       'om:media:{"file_key":"file:/tmp/replay.mp4","image_key":"image:/tmp/cover.png","duration":0}',
     ]);
-    expect(uploadFile).toHaveBeenCalledWith('cli_app', '/tmp/replay.mp4');
+    expect(uploadFile).toHaveBeenCalledWith('cli_app', '/tmp/replay.mp4', { msgType: 'media' });
     expect(uploadImage).toHaveBeenCalledWith('cli_app', '/tmp/cover.png');
     expect(dispatch).toHaveBeenCalledWith(
       '{"file_key":"file:/tmp/replay.mp4","image_key":"image:/tmp/cover.png","duration":0}',

@@ -183,6 +183,17 @@ describe('R7 gate1 — transfer-gate steer authorization', () => {
     expect(entry!.codexAppSteerable).toBe(true);
   });
 
+  it('retains the substitute scope in both the replacement worker and its accepted ledger', async () => {
+    const ds = makeTransferringSession('session-transfer-gate-substitute');
+    const { message, ds: settled } = await forkThroughOpenTransferGate(ds, {
+      content: 'scoped opening', turnId: 'om_scoped', codexAppSubstituteKey: 'pair',
+    });
+    for (const input of [message, settled.session.codexAppDispatchLedger?.[0]]) {
+      expect(input?.codexAppSubstituteKey).toBe('pair');
+      expect(input?.codexAppSteerable).toBeUndefined();
+    }
+  });
+
   it('does NOT forward steer authorization when the payload is NOT steerable — forced serial through the gate', async () => {
     const ds = makeTransferringSession('session-transfer-gate-steer-false');
     // Explicit false — a non-human/control-rewrite/special-sink opening.
