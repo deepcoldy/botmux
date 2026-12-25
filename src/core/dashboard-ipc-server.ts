@@ -12231,9 +12231,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/steward', async (req, res, params) =>
     const currentProof = currentStewardTurnProof(current, params.sessionId, body);
     if (!currentProof.ok) throw Object.assign(new Error(currentProof.error), { code: currentProof.error });
   };
+  const requestCancellation = new AbortController();
+  const abortRequest = (): void => requestCancellation.abort();
+  const responseClosed = (): void => { if (!res.writableEnded) abortRequest(); };
+  req.once('aborted', abortRequest);
+  res.once('close', responseClosed);
+  if (req.aborted || res.destroyed) abortRequest();
   try {
     const result = await stewardHostService.handle(body ?? {}, {
       sessionId: ds.session.sessionId, chatId: ds.chatId, sessionOwner, assertCurrent,
+      signal: requestCancellation.signal,
     });
     return jsonRes(res, 200, { ok: true, ...result });
   } catch (error) {
@@ -12244,6 +12251,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/steward', async (req, res, params) =>
       && /^[a-z][a-z0-9_:-]{0,127}$/.test((error as { code: string }).code)
       ? (error as { code: string }).code : 'steward_failed';
     return jsonRes(res, code === 'session_not_current' || code === 'origin_unproven' ? 409 : 500, { ok: false, error: code });
+  } finally {
+    req.off('aborted', abortRequest);
+    res.off('close', responseClosed);
   }
 });
 
