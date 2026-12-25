@@ -7169,7 +7169,7 @@ export async function handleCommand(
           // The person asked this bot for Meego themselves: that is their consent
           // to it using the login they share across bots.
           grantSharedLoginConsent(botCfg2.larkAppId, loginOpenId);
-          const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId);
+          const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId, { retryNotSaved: true });
           if (login.state === 'link') {
             await authLinkReply([
               t('auth_link.meego_title', undefined, loc), login.authUrl, '', t('auth_link.meego_footer', undefined, loc),
@@ -7177,6 +7177,7 @@ export async function handleCommand(
           } else {
             await sessionReply(rootId, login.state === 'ready'
               ? t('cmd.login.meego_ready', undefined, loc)
+              : login.state === 'not_saved' ? t('cmd.login.meego_not_saved', { command: meegoLoginCommand(tenant) }, loc)
               : t('provider_auth.unavailable', { provider: 'Meego', detail: login.detail }, loc));
           }
           break;

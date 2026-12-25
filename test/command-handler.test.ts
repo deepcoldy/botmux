@@ -11470,7 +11470,7 @@ describe('handleCommand', () => {
           const { requestMeegoLogin } = await import('../src/services/meego-auth.js');
           const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
           await handleCommand('/login', ROOT_ID, makeLarkMessage('/login meego'), deps, LARK_APP_ID);
-          expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, LARK_APP_ID);
+          expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', undefined, LARK_APP_ID, { retryNotSaved: true });
           const [, openId, dmText] = vi.mocked(sendUserMessage).mock.calls[0]!;
           expect(openId).toBe('ou_sender');
           expect(dmText).toContain('https://meego.example/device?code=M1');
@@ -11485,7 +11485,7 @@ describe('handleCommand', () => {
             vi.mocked(sendEphemeralCard).mockRejectedValueOnce(new Error('18053'));
             const deps = makeDeps(makeDaemonSession({ chatType: 'group' }));
             await handleCommand('/login', ROOT_ID, makeLarkMessage(text), deps, LARK_APP_ID);
-            expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar', LARK_APP_ID);
+            expect(requestMeegoLogin).toHaveBeenCalledExactlyOnceWith('ou_sender', 'dcar', LARK_APP_ID, { retryNotSaved: true });
             expect(replies(deps)).toEqual([t('auth_link.dm_failed', { command: '/login meego dcar' }, 'zh')]);
           });
 
