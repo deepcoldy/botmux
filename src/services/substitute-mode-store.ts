@@ -56,6 +56,7 @@ export async function updateBotSubstituteMode(
     return { ok: false, reason: 'invalid_substitute_intent_plugin' };
   }
   const topicSessions = rec.substituteTopicSessions;
+  const steer = rec.codexAppSubstituteSteer;
 
   const r = await rmwBotEntry<SubstituteModeConfig | null>(larkAppId, (entry) => {
     if (normalized) entry.substituteMode = normalized;
@@ -64,6 +65,8 @@ export async function updateBotSubstituteMode(
       if (intentPlugin === '') delete entry.substituteIntentPlugin;
       else entry.substituteIntentPlugin = intentPlugin;
     }
+    if (steer === true) entry.codexAppSubstituteSteer = true;
+    else if (steer === false) delete entry.codexAppSubstituteSteer;
     if (topicSessions !== undefined) {
       // 只持久化显式 true；false/其它值清掉，保持「等于默认值不写盘」。
       if (topicSessions === true) entry.substituteTopicSessions = true;
@@ -75,6 +78,7 @@ export async function updateBotSubstituteMode(
   bot.config.substituteMode = r.result ?? undefined;
   if (intentPlugin !== undefined) bot.config.substituteIntentPlugin = intentPlugin || undefined;
   if (topicSessions !== undefined) bot.config.substituteTopicSessions = topicSessions === true ? true : undefined;
+  if (typeof steer === 'boolean') bot.config.codexAppSubstituteSteer = steer;
   return { ok: true, substituteMode: r.result };
 }
 
