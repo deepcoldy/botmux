@@ -3,10 +3,11 @@ import { homedir } from 'node:os';
 import { isAbsolute, join, resolve } from 'node:path';
 import { botmuxShellCommand } from '../adapters/hook-command.js';
 import { resolvePathThroughSymlinksOrNearest } from '../adapters/cli/read-isolation.js';
+import { BOTS_CONFIG_ENV } from '../core/config-dir.js';
 import { substituteReadOnlyAttachmentsRoot } from '../core/substitute-read-only-files.js';
 
 export const SUBSTITUTE_READ_ONLY_BLOCK_MESSAGE =
-  'AI 分身只读模式：禁止用文件工具读取 ~/.botmux、其他 bot 的队列/会话状态或配置。当前群消息请使用 MCP botmux_history、botmux_quoted、botmux_chat_info；只有本会话受控附件目录可读。';
+  'AI 分身只读模式：禁止用文件工具读取 Botmux 队列、会话状态或配置（含自定义 BOTS_CONFIG）。当前群消息请使用 MCP botmux_history、botmux_quoted、botmux_chat_info；附件请通过 botmux_quoted download=true 写入本会话受控目录后读取，工作目录文件仍按既有只读边界处理。';
 
 interface GuardInput {
   tool_name?: unknown;
@@ -92,13 +93,19 @@ export function substituteReadOnlyLocalReadAllowed(
   const home = env.HOME?.trim() || homedir();
   const targeted = targetedPath(input, home);
   if (targeted === null || !dataDir) return false;
+  const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   try {
     const protectedRoots = [...new Set([
       canonical(resolve(dataDir)),
       canonical(join(home, '.botmux')),
+      // Multi-fleet deployments can pin the registry and global config outside
+      // the default data/home roots; the child receives those exact paths.
+      ...[env[BOTS_CONFIG_ENV], env.BOTMUX_GLOBAL_CONFIG_FILE]
+        .filter((value): value is string => typeof value === 'string' && !!value.trim())
+        .map(value => canonical(isAbsolute(value) ? resolve(value) : resolve(cwd, value))),
     ])];
-    const candidate = canonical(targeted?.candidate ?? resolve(typeof input.cwd === 'string' ? input.cwd : process.cwd()));
-    const lexicalCandidate = targeted?.candidate ?? resolve(typeof input.cwd === 'string' ? input.cwd : process.cwd());
+    const candidate = canonical(targeted?.candidate ?? resolve(cwd));
+    const lexicalCandidate = targeted?.candidate ?? resolve(cwd);
     if (sessionId) {
       const lexicalAllow = substituteReadOnlyAttachmentsRoot(dataDir, sessionId);
       const canonicalDataDir = canonical(resolve(dataDir));

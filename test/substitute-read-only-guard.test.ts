@@ -83,6 +83,25 @@ describe('substitute local read guard', () => {
     expect(substituteReadOnlyLocalReadAllowed(read(join(attachmentRoot, 'alias.json')), env)).toBe(false);
   });
 
+  it('denies host-pinned config files outside the default Botmux roots', () => {
+    const fleetDir = join(root, 'fleet');
+    const botsConfig = join(fleetDir, 'bots.json');
+    const globalConfig = join(fleetDir, 'global-config.json');
+    mkdirSync(fleetDir, { recursive: true });
+    writeFileSync(botsConfig, '{"bots":[]}');
+    writeFileSync(globalConfig, '{}');
+    const fleetEnv = { ...env, BOTS_CONFIG: botsConfig, BOTMUX_GLOBAL_CONFIG_FILE: globalConfig };
+
+    expect(substituteReadOnlyLocalReadAllowed(read(botsConfig), fleetEnv)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed(read(globalConfig), fleetEnv)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({
+      tool_name: 'Grep', tool_input: { path: fleetDir, pattern: 'secret' }, cwd: work,
+    }, fleetEnv)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({
+      tool_name: 'Glob', tool_input: { path: fleetDir, pattern: 'bots.json' }, cwd: work,
+    }, fleetEnv)).toBe(false);
+  });
+
   it('fails closed for malformed file input and never changes unrelated tool policy', () => {
     expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Read', tool_input: {}, cwd: work }, env)).toBe(false);
     expect(substituteReadOnlyLocalReadAllowed(read(join(work, 'ok')), { HOME: root })).toBe(false);
