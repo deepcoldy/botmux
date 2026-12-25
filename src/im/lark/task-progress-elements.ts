@@ -88,68 +88,365 @@ export function buildCodexSummaryElements(notes: readonly string[], en: boolean,
   ];
 }
 
+type SummaryKind = 'blocker' | 'waiting' | 'current' | 'result' | 'next' | 'snapshot' | 'neutral' | 'cancel-waiting' | 'ignored';
+
+interface SummaryClause {
+  display: string;
+  prose: string;
+  delimiter: string;
+  contrastive: boolean;
+}
+
+interface SummaryWaiting {
+  target: string;
+  text: string;
+}
+
+interface ClassifiedSummaryClause {
+  kind: SummaryKind;
+  display: string;
+  prose: string;
+  waiting?: SummaryWaiting;
+  currentDisplay?: string;
+}
+
+interface SummaryUnit {
+  kind: Exclude<SummaryKind, 'neutral' | 'ignored'>;
+  display: string;
+  prose: string;
+  waiting?: SummaryWaiting;
+}
+
+const SUMMARY_CLAUSE_MAX_CHARS = 60;
+const SUMMARY_ACTION_RE = /^(?:(?:下一步|接下来|随后)(?:我?会)?|我会|I['’]ll\b|I\s+will\b|will\b|next\b)[，,:：\s]*(.+)/i;
+const SUMMARY_ONGOING_VERB = '(?:构建|打包|编译|运行|测试|部署|检查|校验|验证|安装|下载|上传|审查|评审|分析|排查|修复|执行|处理|同步|合并|回读|发布|启动|重试)';
+const SUMMARY_ONGOING_ACTION = '(?:检查|核对|查看|排查|修复|修改|调整|更新|实现|添加|新增|删除|移除|运行|执行|测试|验证|构建|编译|打包|部署|提交|推送|合入|发布|回滚|重启|安装|配置|查询|补查|确认|对照|分析|定位|复现|写|整理|生成|保存|同步|合并|回读|审查|评审|下载|上传|查|处理|等)';
+const SUMMARY_EN_ACTIVITY = 'running|checking|testing|verifying|reviewing|investigating|building|deploying|analyzing|inspecting|searching|editing|implementing|fixing|updating|writing|creating|adding|removing|deleting|merging|pushing|committing|preparing|reading|looking|working on';
+
+/** Sentence boundaries while keeping punctuation inside inline code untouched. */
+function splitSummarySentences(text: string): string[] {
+  const out: string[] = [];
+  let start = 0;
+  let inCode = false;
+  for (let i = 0; i < text.length; i++) {
+    const ch = text[i]!;
+    if (ch === '`') { inCode = !inCode; continue; }
+    if (inCode) continue;
+    const next = text[i + 1] ?? '';
+    if ('。！？；;!?'.includes(ch) || (ch === '.' && (next === '' || /\s/.test(next)))) {
+      const piece = text.slice(start, i + 1).trim();
+      if (piece) out.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = text.slice(start).trim();
+  if (tail) out.push(tail);
+  return out;
+}
+
+function prepareSummaryClause(raw: string): { display: string; prose: string } | undefined {
+  let part = raw.trim().replace(/^[-•*]\s*/, '').replace(/\*\*/g, '')
+    .replace(/[。；;！!.]+$/u, '').trim();
+  part = part.replace(new RegExp(`^(?:我(?=已|正在|仍在|还在|继续|在${SUMMARY_ONGOING_ACTION})|I(?:['’]m| am| have)?\\s+)`, 'i'), '')
+    .replace(/^(我会|正在|接下来我会|下一步会)?(?:使用|用|通过)\s*`[^`]+`\s*(?=\S)/u, '$1')
+    .trim().replace(/\s+…$/, '');
+  if (!part) return undefined;
+  const display = part.replace(/`/g, '').replace(/\s+/g, ' ').trim();
+  const prose = part.replace(/`[^`]*`/g, ' ').replace(/\s+/g, ' ').trim();
+  return display && prose ? { display, prose } : undefined;
+}
+
+/** Split at commas/enumeration commas outside inline code, keeping the original
+ * separator for re-joining same-category clauses. Contrastive connectors are
+ * removed from the right clause so "本地已通过，但 CI 仍然超时" keeps the real
+ * blocker text instead of the whole sentence. */
+function splitSummaryClauses(sentence: string): SummaryClause[] {
+  const raw: Array<{ text: string; delimiter: string; contrastive: boolean }> = [];
+  let buffer = '';
+  let inCode = false;
+  let delimiter = '';
+  let contrastive = false;
+  const push = () => {
+    const text = buffer.trim();
+    if (text) raw.push({ text, delimiter, contrastive });
+    buffer = '';
+  };
+  for (let i = 0; i < sentence.length; i++) {
+    const ch = sentence[i]!;
+    if (ch === '`') { inCode = !inCode; buffer += ch; continue; }
+    if (inCode) { buffer += ch; continue; }
+    let nextDelimiter: string | undefined;
+    let nextContrastive = false;
+    let wordSkip = 0;
+    if (ch === '，' || ch === ',' || ch === '、') {
+      nextDelimiter = ch === ',' ? ', ' : ch;
+    } else if (ch === '但' && sentence[i - 1] !== '不' && sentence[i - 1] !== '非') {
+      nextDelimiter = '，';
+      nextContrastive = true;
+    } else if ((ch === 'a' || ch === 'A') && (i === 0 || /\s/.test(sentence[i - 1]!))) {
+      // Split English coordination before a new subject/action phase, not
+      // inside noun phrases such as "A and B passed".
+      const and = sentence.slice(i).match(/^and\s+(?=(?:(?:I|we)(?:['’](?:m|re|ll|ve)|\s+(?:am|are|is|was|were|will|have|has))|next\b|will\b))/i);
+      if (and) {
+        nextDelimiter = ' and ';
+        wordSkip = and[0].length;
+      }
+    }
+    if (!nextDelimiter) { buffer += ch; continue; }
+    push();
+    delimiter = nextDelimiter;
+    contrastive = nextContrastive;
+    let j = i + (wordSkip || 1);
+    if (ch === '但' && sentence[j] === '是') j++;
+    while (j < sentence.length && /\s/.test(sentence[j]!)) j++;
+    if (!contrastive && !wordSkip) {
+      const rest = sentence.slice(j);
+      const zh = rest.match(/^(?:但是|但|不过|然而|可是)\s*/);
+      const en = rest.match(/^(?:but|however|though|yet)\b[,]?\s*/i);
+      if (zh || en) {
+        contrastive = true;
+        j += (zh ?? en)![0].length;
+      }
+    }
+    i = j - 1;
+  }
+  push();
+  return raw.flatMap(segment => {
+    const prepared = prepareSummaryClause(segment.text);
+    if (!prepared) return [];
+    return [{ ...prepared, delimiter: segment.delimiter, contrastive: segment.contrastive }];
+  });
+}
+
+/** Hypothetical/conditional/temporal predicates are never observations. Keep the
+ * check sentence-wide so "如果测试通过，我会发布" cannot leak a next step. */
+function isConditionalSentence(text: string): boolean {
+  if (/[?？]|如果|假如|假设|是否|可能|也许|^若|倘若|如若|要是|一旦|只要/.test(text)) return true;
+  if (/\b(?:if|unless|whether|may|might|would)\b/i.test(text) || /\bcould\b(?!\s+not\b)/i.test(text)) return true;
+  if (/^(?:once|after|before|when|until|as soon as)\b/i.test(text)
+    || /[,;]\s*(?:once|after|before|when|until|as soon as)\b/i.test(text)) return true;
+  if (/(?:^|[,，、\s])(?:通过|完成|结束|保存|回读|修复|合并|部署|构建|测试|打[包完])(?:之?后|以后)\s*(?:$|[,，、\s]|我?会|再|就|将|按|去|把|并|来|则|告诉|告知|说明|通知|回)/.test(text)) return true;
+  if (/(?:^|[,，、\s])(?:等|等待|等到)[^，,。；;]{1,30}(?:之?后|以后|再|才)/.test(text)) return true;
+  return false;
+}
+
+function isFutureOrPlanning(text: string): boolean {
+  return /^(?:准备|计划|将要|将|预计|稍后|后续|待(?:会儿?)?|打算)/.test(text)
+    || /\b(?:will|going to|plan(?:s|ning)? to|intend to|soon)\b/i.test(text);
+}
+
+function isCancelWaiting(prose: string): boolean {
+  return /^(?:我?不再|无需|不用|不必|停止|已不再)(?:再)?(?:等待|等|等候)/.test(prose);
+}
+
+function extractWaiting(prose: string): SummaryWaiting | undefined {
+  const normalized = prose.replace(/^我(?=(?:还|仍|已经?)?(?:在等|等待|等候))/, '');
+  const dependency = normalized.match(/^(?:(.{1,20}?)(?:进程)?(?:也?在运行|已启动)[，,]\s*|([^，,]{1,20}?)(?=还在等|仍在等))?(?:仍|还|已经?)?(?:在等|等待|等候)\s*([^，,。；;!?！？]{1,32}?)(?:了)?$/u)
+    ?? normalized.match(/^(?:正在|正)(?:等(?:待)?|等待)\s*([^，,。；;!?！？]{1,32}?)(?:了)?$/u)
+    ?? normalized.match(/^(?:(?:I|we|they|it)(?:['’](?:m|re)|\s+(?:am|is|are))?\s+)?(?:(?:still|currently|now)\s+)?waiting for ([^.,;!?]{1,32})$/i);
+  if (!dependency) return;
+  if (/不再|无需|不用|没在|已解决|已恢复|已合入|已通过|已批准|已就绪/.test(prose)) return;
+  const target = (dependency[3] ?? dependency[1] ?? dependency[2])?.trim();
+  if (!target) return;
+  const text = [dependency[1], dependency[2], dependency[3]].map(part => part?.trim()).filter(Boolean).join(' · ') || target;
+  return { target, text };
+}
+
+function isCountSnapshot(prose: string): boolean {
+  return /^(?:GitHub 上)?(?:(?:还|仍)?(?:有|需|剩)|剩余)\s*\d+\s*(?:个|条|项)?\s*(?:PR|请求|测试|任务|检查|用例)?\s*(?:开着|未合入|未完成|排队中|在排队|待处理|在运行|进行中)$/i.test(prose)
+    || /^\d+\s+(?:PRs?|pull requests?|checks?|jobs?|tests?)\s+(?:are |remain |still )?(?:open|queued|pending|running|remaining|left)$/i.test(prose);
+}
+
+function compactAction(text: string): string {
+  const action = text.replace(/^(?:用|使用|通过)\s*(?:GitHub CLI|gh|命令行|终端)\s*(?=[\u4e00-\u9fff])/i, '')
+    .replace(/^(?:补查|核对|检查|查询)(?:插件|工具)(?:未|没有)(?:汇总|返回|覆盖)的/, '核对');
+  if (Array.from(action).length <= 24) return action;
+  // Keep a complete action, never a clipped sentence or part of a condition.
+  const first = action.split(/[，,]\s*(?=区分|确认|核对|再|然后|随后)/, 1)[0]!;
+  return Array.from(first).length <= 24 ? first : '';
+}
+
+function isMetaAction(prose: string): boolean {
+  const zhMeta = /(?:说明|解释|告知|告诉|汇报|通知|提醒|回复|总结)/.test(prose)
+    && !/(?:检查|核对|查看|排查|修复|修改|调整|更新|实现|添加|新增|删除|移除|运行|执行|测试|验证|构建|编译|打包|部署|提交|推送|合入|发布|回滚|重启|安装|配置|查询|补查|确认|对照|分析|定位|复现|写|整理|生成|保存|同步|合并|回读)/.test(prose);
+  const enMeta = /\b(?:explain|clarify|tell|inform|report|summari[sz]e|mention|describe)\b/i.test(prose)
+    && !/\b(?:check|verify|inspect|review|fix|update|write|edit|create|delete|remove|run|test|build|compile|deploy|commit|push|merge|release|install|configure|search|query|compare|confirm|analy[sz]e|locate|reproduce|save|sync|read)\b/i.test(prose);
+  return zhMeta || enMeta;
+}
+
+function leadingCurrentDisplay(display: string, prose: string): string | undefined {
+  if (/^(?:当前|目前)?(?:正在|仍在|还在|继续)/.test(prose)) {
+    return display.replace(/^(?:当前|目前)?(?:正在|仍在|还在|继续)\s*/, '').trim() || display;
+  }
+  if (new RegExp(`^(?:当前|目前)?在${SUMMARY_ONGOING_ACTION}`).test(prose)) {
+    return display.replace(/^(?:当前|目前)?在\s*/, '').trim() || display;
+  }
+  if (new RegExp(`(?:正在|仍在|还在|继续)(?:${SUMMARY_ONGOING_VERB}|跑)`).test(prose)) return display;
+  if (/(?:在跑|在运行)$/.test(prose)) return display;
+  if (new RegExp(`^(?:${SUMMARY_EN_ACTIVITY})\\b`, 'i').test(prose)) return display;
+  if (new RegExp(`\\b(?:I\\s+am|I['’]m|we\\s+are|we['’]re|it['’]s|it\\s+is|are|is)\\s+(?:now\\s+|still\\s+)?(?:${SUMMARY_EN_ACTIVITY})\\b`, 'i').test(prose)) {
+    const stripped = display.replace(/^(?:I\s+am|I['’]m|we\s+are|we['’]re|it['’]s|it\s+is)\s+/i, '').trim();
+    return stripped || display;
+  }
+  return undefined;
+}
+
+function ongoingActivityDisplay(display: string, prose: string): string | undefined {
+  if (/(?<![未没尚还])已(?:经)?(?:开始|启动|发起|触发|进入|着手)/.test(prose)) return display;
+  if (new RegExp(`${SUMMARY_ONGOING_VERB}中$`).test(prose)) return display;
+  if (/(?:进程)?也?在运行$|在跑$/.test(prose)) return display;
+  return undefined;
+}
+
+function classifySummaryClause(prepared: { display: string; prose: string }): ClassifiedSummaryClause {
+  const { display, prose } = prepared;
+  if (Array.from(display).length > SUMMARY_CLAUSE_MAX_CHARS || display.includes('…')) return { kind: 'ignored', display, prose };
+  if (isCancelWaiting(prose)) return { kind: 'cancel-waiting', display, prose };
+  if (isCountSnapshot(prose)) return { kind: 'snapshot', display, prose };
+  const waiting = extractWaiting(prose);
+  if (waiting) return { kind: 'waiting', display: waiting.text, prose, waiting };
+  const action = display.match(SUMMARY_ACTION_RE);
+  if (action) {
+    const actionProse = action[1]!.replace(/^(?:I\s+will|I['’]ll|we\s+will|we['’]ll|I\s+am\s+going\s+to|I['’]m\s+going\s+to)\b\s*/i, '');
+    if (isMetaAction(prose)) return { kind: 'ignored', display, prose };
+    const compact = compactAction(actionProse);
+    return compact ? { kind: 'next', display: compact, prose } : { kind: 'ignored', display, prose };
+  }
+  const current = leadingCurrentDisplay(display, prose);
+  if (current !== undefined) return { kind: 'current', display, prose, currentDisplay: current };
+  if (reportsBlocker(prose)) return { kind: 'blocker', display, prose };
+  const ongoing = ongoingActivityDisplay(display, prose);
+  if (ongoing !== undefined) return { kind: 'current', display, prose, currentDisplay: ongoing };
+  if (reportsResult(prose)) return { kind: 'result', display, prose };
+  return { kind: 'neutral', display, prose };
+}
+
 /** Extract stated outcomes across updates. Only the newest update can say
  * what is still blocked, in progress or planned. Do not carry stale intent
- * forward, infer completion from activity, or shorten a claim mid-sentence. */
+ * forward, infer completion from activity, or shorten a claim mid-sentence.
+ *
+ * Clause-level state updates: split sentences/clauses first, classify each
+ * clause by verb/aspect (ongoing vs completed, condition vs fact, meta speech
+ * vs action), then merge adjacent clauses of the same category with their
+ * original punctuation. This keeps mixed updates such as "远端 Checklist
+ * 已通过、前端包已开始构建" in the right rows instead of flattening them into
+ * one "结果" line. */
 function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolActivity, paused = false) {
   const notes = updates.slice(-5).map(cleanSummaryProse);
   const results = new Set<string>();
   let blocker = '', current = '', next = '';
-  let waiting: { target: string; text: string } | undefined;
+  let waiting: SummaryWaiting | undefined;
   let freshResult = false;
+
+  const applyUnit = (unit: SummaryUnit, latest: boolean) => {
+    if (unit.kind === 'snapshot') {
+      if (latest) {
+        freshResult = true;
+        results.add(unit.display.replace(/^GitHub 上/, ''));
+      }
+      return;
+    }
+    if (!latest) {
+      if (unit.kind === 'result') results.add(unit.display);
+      return;
+    }
+    switch (unit.kind) {
+      case 'cancel-waiting':
+        waiting = undefined;
+        break;
+      case 'waiting':
+        waiting = unit.waiting;
+        break;
+      case 'next':
+        if (!next && unit.display) next = unit.display;
+        break;
+      case 'current':
+        current = unit.display;
+        break;
+      case 'blocker':
+        blocker = unit.display;
+        if (current && current.length >= 2 && unit.display.includes(current.replace(/中$/, ''))) current = '';
+        break;
+      case 'result': {
+        freshResult = true;
+        const resolvedWait = waiting && resolvesWait(unit.prose, waiting.target);
+        if (resolvedWait) waiting = undefined;
+        if (blocker && resolvesBlocker(unit.prose, blocker)) blocker = '';
+        if (current && current.length >= 2 && unit.display.includes(current.replace(/中$/, ''))) current = '';
+        results.add(unit.display);
+        break;
+      }
+    }
+  };
+
   for (const [index, note] of notes.entries()) {
     const latest = index === notes.length - 1;
-    for (const sentence of note.split(/(?<=[。！？；;!?])|(?<=\.)\s+/u)) {
-      const text = sentence.trim().replace(/^[-•]\s*|[。；;！!.]$/g, '').replace(/\*\*/g, '');
-      if (!text || /[?？]|如果|假如|假设|是否|可能|也许|^若|\b(if|unless|may|might|would|could|whether)\b/i.test(text)) continue;
-      // Keep qualifiers and numbers with their subject unless a new action
-      // starts or a distinct failure follows an observed result.
-      const parts = text.split(/[，,]\s*(?=我会|我正在|接下来|下一步|随后|正在|I\b|Next\b)/i);
-      for (let part of parts.flatMap(splitTrailingFailure)) {
-        part = part.trim().replace(/^(?:我(?=已|正在)|I(?:['’]m| am| have)?\s+)/i, '')
-          .replace(/^(我会|正在|接下来我会|下一步会)?(?:使用|用|通过)\s*\x60[^\x60]+\x60\s*(?=\S)/u, '$1')
-          .trim().replace(/\s+…$/, '');
-        // Inline code can name a file, but its contents are not status signals.
-        const prose = part.replace(/\x60[^\x60]*\x60/g, ' ').trim();
-        part = part.replace(/\x60/g, '');
-        if (!part || part.includes('…')) continue;
-        // Counts and dependencies are snapshots. Never carry them into a
-        // later update that might describe a different set or resolution.
-        if (/^(?:GitHub 上)?(?:还|仍)?有\s*\d+\s*(?:个|条|项)?\s*(?:PR|请求|测试|任务|检查|用例)\s*(?:开着|未合入|未完成|排队中|在排队|待处理|在运行|进行中)$/i.test(prose)
-          || /^\d+\s+(?:PRs?|pull requests?|checks?|jobs?|tests?)\s+(?:are |remain )?(?:open|queued|pending|running)$/i.test(prose)) {
-          if (latest) {
-            freshResult = true;
-            results.add(prose.replace(/^GitHub 上/, ''));
-          }
-          continue;
-        }
-        const dependency = prose.match(/^(?:(.{1,20}?)(?:进程)?(?:也?在运行|已启动)[，,]\s*|([^，,]{1,20}?)(?=还在等|仍在等))?(?:仍|还)?(?:在等|等待|等候)\s*(.{1,32})$/u)
-          ?? prose.match(/^(?:still )?waiting for (.{1,32})$/i);
-        if (dependency && !/不再|无需|没在|已解决|已恢复/.test(prose)) {
-          if (latest) waiting = { target: dependency.at(-1)!, text: dependency.slice(1).filter(Boolean).join(' · ') };
-          continue;
-        }
-        const action = part.match(/^(?:(?:下一步|接下来|随后)(?:我?会)?|我会|I['’]ll\b|will\b|next\b)[，,:：\s]*(.+)/i);
-        if (action) {
-          if (latest && !next) next = compactAction(action[1]!);
-          continue;
-        }
-        if (Array.from(part).length > 60) continue;
-        const resolvedWait = latest && waiting && resolvesWait(prose, waiting.target);
-        if (/^(?:正在|当前正在|目前正在|running\b|checking\b|testing\b|verifying\b|reviewing\b|investigating\b)/i.test(part)) {
-          if (latest) current = part.replace(/^(?:当前|目前)?正在/, '').trim();
-        } else if (reportsBlocker(prose)) {
-          if (latest) blocker = part;
-        } else if (resolvedWait || reportsResult(prose)) {
-          if (latest) {
-            freshResult = true;
-            // A different check passing does not resolve the current failure.
-            if (blocker && resolvesBlocker(prose, blocker)) blocker = '';
-            if (resolvedWait) waiting = undefined;
-          }
-          results.add(part);
-        }
+    for (const rawSentence of splitSummarySentences(note)) {
+      const sentence = rawSentence.trim().replace(/^[-•*]\s*/, '').replace(/[。；;！!.]+$/u, '').replace(/\*\*/g, '');
+      if (!sentence) continue;
+      const sentenceProse = sentence.replace(/`[^`]*`/g, ' ').replace(/\s+/g, ' ').trim();
+      if (!sentenceProse || isConditionalSentence(sentenceProse)) continue;
+      const sentenceWaiting = extractWaiting(sentenceProse);
+      if (sentenceWaiting) {
+        applyUnit({ kind: 'waiting', display: sentenceWaiting.text, prose: sentenceProse, waiting: sentenceWaiting }, latest);
+        continue;
       }
+
+      const units: SummaryUnit[] = [];
+      let pendingNeutral = '';
+      let pendingNeutralProse = '';
+      for (const clause of splitSummaryClauses(sentence)) {
+        const prepared = { display: clause.display, prose: clause.prose };
+        const classified = classifySummaryClause(prepared);
+        if (classified.kind === 'ignored') continue;
+        if (classified.kind === 'neutral') {
+          const prev = units.at(-1);
+          if (prev && prev.kind !== 'next' && prev.kind !== 'cancel-waiting' && !clause.contrastive
+            && Array.from(prev.display + clause.delimiter + prepared.display).length <= SUMMARY_CLAUSE_MAX_CHARS) {
+            prev.display += clause.delimiter + prepared.display;
+            prev.prose = `${prev.prose} ${prepared.prose}`.trim();
+          } else if (!units.length) {
+            pendingNeutral = pendingNeutral ? pendingNeutral + clause.delimiter + prepared.display : prepared.display;
+            pendingNeutralProse = pendingNeutralProse ? `${pendingNeutralProse} ${prepared.prose}` : prepared.prose;
+          }
+          continue;
+        }
+
+        let unit: SummaryUnit = {
+          kind: classified.kind,
+          display: classified.kind === 'current' ? (classified.currentDisplay ?? prepared.display) : classified.display,
+          prose: prepared.prose,
+          waiting: classified.waiting,
+        };
+        if (pendingNeutral && unit.kind !== 'next' && unit.kind !== 'cancel-waiting'
+          && Array.from(pendingNeutral + clause.delimiter + unit.display).length <= SUMMARY_CLAUSE_MAX_CHARS) {
+          unit.display = pendingNeutral + clause.delimiter + unit.display;
+          unit.prose = `${pendingNeutralProse} ${unit.prose}`.trim();
+        }
+        pendingNeutral = '';
+        pendingNeutralProse = '';
+
+        const prev = units.at(-1);
+        // "CI 没有通过，仍在超时": the trailing ongoing state belongs to the
+        // same unresolved blocker; keeping it together avoids a fabricated
+        // new current row that reads like a separate activity.
+        if (prev?.kind === 'blocker' && unit.kind === 'current' && !clause.contrastive
+          && /^(?:仍在|还在|仍然|依然)/.test(prepared.display)
+          && Array.from(prev.display + clause.delimiter + prepared.display).length <= SUMMARY_CLAUSE_MAX_CHARS) {
+          prev.display += clause.delimiter + prepared.display;
+          prev.prose = `${prev.prose} ${prepared.prose}`.trim();
+          continue;
+        }
+        if (prev && prev.kind === unit.kind && !clause.contrastive
+          && unit.kind !== 'next' && unit.kind !== 'waiting' && unit.kind !== 'cancel-waiting' && unit.kind !== 'snapshot'
+          && Array.from(prev.display + clause.delimiter + unit.display).length <= SUMMARY_CLAUSE_MAX_CHARS) {
+          prev.display += clause.delimiter + unit.display;
+          prev.prose = `${prev.prose} ${unit.prose}`.trim();
+          continue;
+        }
+        units.push(unit);
+      }
+      for (const unit of units) applyUnit(unit, latest);
     }
   }
   current = paused ? '' : toolActivityLabel(tool, en) ?? current;
@@ -164,26 +461,14 @@ function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolAc
   return rows;
 }
 
-function compactAction(text: string): string {
-  const action = text.replace(/^(?:用|使用|通过)\s*(?:GitHub CLI|gh|命令行|终端)\s*(?=[\u4e00-\u9fff])/i, '')
-    .replace(/^(?:补查|核对|检查|查询)(?:插件|工具)(?:未|没有)(?:汇总|返回|覆盖)的/, '核对');
-  if (Array.from(action).length <= 24) return action;
-  // Keep a complete action, never a clipped sentence or part of a condition.
-  const first = action.split(/[，,]\s*(?=区分|确认|核对|再|然后|随后)/, 1)[0]!;
-  return Array.from(first).length <= 24 ? first : '';
-}
-
 // A resolved problem can precede a different, live failure. Keep the reverse
 // order intact so “首次失败，重跑已通过” does not revive the initial failure.
-function splitTrailingFailure(text: string): string[] {
-  if (text.includes('\x60') || !/[，,]/.test(text)) return [text];
-  const clauses = text.split(/[，,]\s*(?:(?:但(?:是)?|不过|然而|but\b)\s*)?/i);
-  return reportsBlocker(clauses.at(-1)!) && clauses.slice(0, -1).some(reportsResult) ? clauses : [text];
-}
-
 function reportsNoRecurrence(text: string): boolean {
-  return /超时|失败|异常|报错|错误|故障|问题/.test(text)
-    && /(?:没(?:有)?|未|不)(?:再(?:次)?)?(?:出现|复现|发生|超时|失败|报错)/.test(text);
+  if (/超时|失败|异常|报错|错误|故障|问题/.test(text)
+    && /(?:没(?:有)?|未|不)(?:再(?:次)?)?(?:出现|复现|发生|超时|失败|报错)/.test(text)) return true;
+  if (/\bno (?:more|further) (?:timeouts?|failures?|errors?|issues?|problems?)\b/i.test(text)) return true;
+  return /\b(?:no longer|not (?:seen|reproduced|occurring) again|never (?:reproduced|recurred))\b/i.test(text)
+    && /\b(?:timeout|failure|error|issue|problem|test|build|check)s?\b/i.test(text);
 }
 
 function resolvesWait(text: string, target: string): boolean {
@@ -199,32 +484,62 @@ function resolvesWait(text: string, target: string): boolean {
     const subject = normalize(zh[1]!);
     return expected === subject || expected === subject + zh[2] || expected === subject + ' ' + zh[2];
   }
-  const en = text.match(/^(.+?)\s+(?:(?:is|was|has|has been)\s+)?(?:completed|merged|done|passed|ready|resolved|recovered)$/i);
+  const en = text.match(/^(.+?)\s+(?:(?:is|was|has|has been)\s+)?(?:completed|merged|done|passed|ready|resolved|recovered|approved|granted)$/i);
   return !!en && expected === normalize(en[1]!);
 }
 
+function canonicalResolutionSubject(raw: string): string {
+  return raw.trim().toLowerCase()
+    .replace(/^(?:the|an?)\s+/, '')
+    .replace(/^(?:已经?|现在|目前|刚刚|终于)\s*/, '')
+    .replace(/^(?:(?:修复|重跑|复跑|重试|重新运行|重新部署)后\s*)+/, '')
+    .replace(/(?:\s+(?:has|was|is|now))+\s*$/, '')
+    .trim();
+}
+
 function resolvesBlocker(text: string, blocker: string): boolean {
-  const resolved = text.match(/^(.*?)(?:已(?:全部)?(?:恢复|解决|修复|通过)|\b(?:recovered|resolved|fixed|passed|did pass)\b)/i);
-  if (!resolved) return false;
-  const subject = resolved[1]!.trim().toLowerCase().replace(/\s+(?:has|was|is|now)$/, '');
-  return !subject || /^(?:重跑|复跑|重试|rerun|retry)$/.test(subject) || blocker.toLowerCase().includes(subject);
+  if (reportsNoRecurrence(text)) {
+    const failure = blocker.match(/超时|失败|异常|报错|错误|故障|问题/)?.[0];
+    if (failure && text.includes(failure)) return true;
+  }
+  const zhDone = text.match(/^(.*?)已(?:经)?(?:全部|重新)?(?:恢复|解决|修复|通过|成功|完成|合入|就绪)/u);
+  const zhSuffix = zhDone ? undefined
+    : text.match(/^(.*?)(?:均|都|全部|重新|再次|终于)?(?:通过|成功|恢复|解决|修复|就绪)(?:了)?$/u);
+  const zh = zhDone ?? zhSuffix;
+  let subjectRaw: string | undefined;
+  if (zh) subjectRaw = zh[1] ?? '';
+  else {
+    const en = text.match(/^(.*?)(?:\b(?:has|have|is|was|are|were)\s+)?(?:now\s+)?\b(?:recovered|resolved|fixed|passed|did pass|succeeded|completed|merged|deployed|done|ready)\b/i);
+    if (en) subjectRaw = en[1] ?? '';
+  }
+  if (subjectRaw === undefined) return false;
+  const raw = canonicalResolutionSubject(subjectRaw);
+  if (!raw) return true;
+  if (/^(?:重跑|复跑|重试|rerun|retry|re-run|问题|故障|错误|异常)$/.test(raw)) return true;
+  const subject = raw.replace(/^(?:重新|再次|再度)/, '').trim();
+  return !!subject && blocker.toLowerCase().includes(subject);
 }
 
 function reportsBlocker(text: string): boolean {
+  if (isFutureOrPlanning(text)) return false;
   const failure = /\b(?:not pass(?:ing|ed)?|failed to)\b/i.exec(text);
-  if (failure) return !/\b(?:now (?:passes|passing)|recovered|resolved|fixed|passed)\b/i.test(text.slice(failure.index + failure[0].length));
-  if (reportsNoRecurrence(text) || /排除|避免|不再|已(?:全部)?(?:解决|恢复|修复|通过)|\b(no|not|resolved|fixed|recovered|passed)\b/i.test(text)) return false;
-  if (/(?:没(?:有)?|未)(?:能|全部)?(?:解决|修复|恢复|通过)(?:$|[，,])/.test(text)) return true;
+  if (failure) return !/\b(?:now (?:passes|passing)|recovered|resolved|fixed|passed|succeeded|completed)\b/i.test(text.slice(failure.index + failure[0].length));
+  if (reportsNoRecurrence(text) || /排除|避免|不再|已(?:全部|经)?(?:解决|恢复|修复|通过|成功|完成|合入|就绪)|\b(?:no|not|resolved|fixed|recovered|passed)\b/i.test(text)) return false;
+  if (/(?:还没|尚未|仍未|没有|没|未)(?:能|全部)?(?:解决|修复|恢复|通过|完成|就绪)/.test(text)) return true;
   if (/没有|并未/.test(text)) return false;
-  return /被.*拒绝|受阻|卡在|权限不足|无权|只有读权限|需要.*授权|等待.*批准|未通过|失败|超时|\b(blocked|denied|failed|timed out|waiting for)\b/i.test(text)
+  return /被.*拒绝|受阻|卡在|权限不足|无权|只有读权限|需要.*授权|等待.*批准|未通过|失败|超时|不正常|不可用|\b(blocked|denied|failed|timed out|waiting for)\b/i.test(text)
     || /(?:测试|构建|检查|流水线|任务|执行)(?:在.+)?(?:停了|停住了|中断了)$/.test(text);
 }
 
 function reportsResult(text: string): boolean {
-  if (reportsNoRecurrence(text) || /没变|未变|未发现|未复现|没有重复|没有变化/.test(text)) return true;
-  if (/未|还没|没有|无法|尚待|计划|将要|待确认|\b(not|never|pending)\b/i.test(text)) return false;
-  return /已|通过了|(?:测试|检查|用例|复跑|重跑|回归|构建)全部通过$|成功|一致|确认了|发现了/.test(text)
-    || /\b(identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|merged|deployed)\b/i.test(text);
+  if (isFutureOrPlanning(text)) return false;
+  if (reportsNoRecurrence(text) || /没变|未变|未发现|未复现|没有复现|无法复现|没有重复|没有变化/.test(text)
+    || /\b(?:could not|couldn't|unable to) reproduce\b/i.test(text)) return true;
+  if (/未|还没|没有|并未|并非|无法|尚待|留给.{0,8}确认|待确认|待评审|需要(?:全部)?通过|没(?:有|能)?(?:全部|都)?通过|\b(?:not|never|pending|planned|plan to|going to)\b/i.test(text)) return false;
+  if (/(?<![未没尚还])已(?:经)?(?:开始|启动|发起|触发|进入|着手)/.test(text)) return false;
+  if (/^(?:正在|当前正在|目前正在|仍在|还在|继续)/.test(text)) return false;
+  if (/已|通过了|(?:测试|检查|校验|验证|构建|编译|单测|用例|评审|部署|回读|模拟|合并|CI|checklist|build|tests?|checks?)\s*(?:均|都|全部)?通过(?:了)?$|成功|一致|确认了|发现了|完成了?$|就绪$/i.test(text)) return true;
+  return /\b(?:identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|complete|merged|deployed|saved|updated|pushed|created|deleted|finished|succeeded|cleared|done|ready)\b/i.test(text);
 }
 
 function escapeCardInline(raw: string): string {

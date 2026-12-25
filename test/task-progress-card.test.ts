@@ -732,6 +732,108 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(codexProgressSummary(null, ['checking', '\x60echo tests passed\x60'], true)).toBeUndefined();
   });
 
+  it('separates ongoing activity, completed facts and meta narration within one update', () => {
+    const notes = [
+      '我会先核对清单，再保存描述并等 CI 回读。通过后按计划打移动端包。',
+      'Checklist 已保存，本地脚本校验通过。一项权限说明留给评审确认。正在等这次保存触发的远端检查。',
+      '远端 Checklist 已通过。移动端安装包 `1.2.3` 已开始构建，使用同步主分支后的 SDK 提交。静态检查还有一项失败，我会把它和 Checklist 的结果分开说明。',
+    ];
+    const summary = codexProgressSummary(null, notes, false)!;
+    const rows = summary.split('\n').slice(1);
+    expect(rows.find(row => row.startsWith('⚠'))).toContain('静态检查');
+    expect(rows.find(row => row.startsWith('▶'))).toContain('移动端安装包 1.2.3 已开始构建，使用同步主分支后的 SDK 提交');
+    expect(rows.find(row => row.startsWith('✓'))).toContain('远端 Checklist 已通过');
+    expect(rows.find(row => row.startsWith('✓'))).not.toContain('已开始构建');
+    expect(summary).not.toContain('下一步');
+    expect(summary).not.toContain('等待');
+    for (const values of cardSummaryValues(notes)) {
+      expect(values.find(value => value.includes('远端 Checklist 已通过'))).not.toContain('已开始构建');
+      expect(values.some(value => value.includes('分开说明'))).toBe(false);
+    }
+  });
+
+  it.each([
+    ['我已经开始部署。', '已经开始部署'],
+    ['我在检查日志。', '检查日志'],
+    ['我还在查日志。', '查日志'],
+    ['远端 CI 还在跑。', '远端 CI 还在跑'],
+  ])('keeps ongoing narration in the current row: %s', (update, current) => {
+    const summary = codexProgressSummary(null, ['开始。', update], false)!;
+    expect(summary.split('\n')).toContain(`▶ 当前 · ${current}`);
+    expect(summary).not.toMatch(/✓ 结果|○ 等待/);
+  });
+
+  it('separates simultaneous activity from an outcome and drops stale activity once its subject fails', () => {
+    const mixed = codexProgressSummary(null, ['开始。', '测试正在运行，编译成功。'], false)!;
+    expect(mixed).toContain('▶ 当前 · 测试正在运行');
+    expect(mixed).toContain('✓ 结果 · 编译成功');
+    const failed = codexProgressSummary(null, ['开始。', '正在部署，部署失败。'], false)!;
+    expect(failed).toBe('任务总结\n⚠ 阻碍 · 部署失败');
+  });
+
+  it.each([
+    '我会把结果和清单分开说明。',
+    '我会解释为什么失败。',
+    'I will explain the result.',
+    'I will update the docs once CI passes.',
+    '如果测试通过，我会发布。',
+    '等 CI 通过后我会发布。',
+  ])('never turns meta narration or conditions into a next step: %s', note => {
+    const summary = codexProgressSummary(null, ['开始。', note], false) ?? '';
+    expect(summary).not.toMatch(/下一步|✓ 结果|⚠ 阻碍|○ 等待/);
+  });
+
+  it.each([
+    ['部署失败。重新部署成功。', '重新部署成功'],
+    ['部署失败，但重跑已通过。', '重跑已通过'],
+    ['测试失败，修复后测试全部通过。', '修复后测试全部通过'],
+    ['部署失败，但重跑后重新部署成功。', '重跑后重新部署成功'],
+  ])('retires a blocker once a follow-up outcome resolves it: %s', (update, result) => {
+    const summary = codexProgressSummary(null, ['开始。', update], false)!;
+    expect(summary).toBe(`任务总结\n✓ 结果 · ${result}`);
+  });
+
+  it('keeps waiting targets clean and ignores plans attached to a pending dependency', () => {
+    expect(codexProgressSummary(null, ['开始。', '我还在等这次保存触发的远端检查。'], false))
+      .toBe('任务总结\n○ 等待 · 这次保存触发的远端检查');
+    expect(codexProgressSummary(null, ['开始。', '我已经在等 CI 了。'], false))
+      .toBe('任务总结\n○ 等待 · CI');
+    expect(codexProgressSummary(null, ['开始。', '已经提交，正在等评审。'], false))
+      .toBe('任务总结\n○ 等待 · 评审\n✓ 结果 · 已经提交');
+    const conditional = codexProgressSummary(null, ['开始。', '等待评审，评审通过后我会合并。'], false)!;
+    expect(conditional).toBe('任务总结\n○ 等待 · 评审');
+    expect(conditional).not.toMatch(/下一步|合并/);
+  });
+
+  it('reads a remaining-count snapshot as progress rather than a blocker', () => {
+    expect(codexProgressSummary(null, ['开始。', '还剩 2 项未完成。'], false))
+      .toBe('任务总结\n✓ 结果 · 还剩 2 项未完成');
+    expect(codexProgressSummary(null, ['开始。', '还需 2 项检查未完成。'], false))
+      .toBe('任务总结\n✓ 结果 · 还需 2 项检查未完成');
+  });
+
+  it('handles English waiting, retries, negative findings and mixed results/next steps', () => {
+    expect(codexProgressSummary(null, ['started', 'We are still waiting for CI.'], true))
+      .toBe('Task summary\n○ Waiting · CI');
+    expect(codexProgressSummary(null, ['started', 'Waiting for the review. Review approved. Merging now.'], true))
+      .toMatch(/▶ Now · Merging now[\s\S]*✓ Results · Review approved/);
+    expect(codexProgressSummary(null, ['started', 'Waiting for the review. Review approved. Merging now.'], true))
+      .not.toContain('○ Waiting');
+    expect(codexProgressSummary(null, ['started', 'Deployment failed, but the retry succeeded.'], true))
+      .toBe('Task summary\n✓ Results · the retry succeeded');
+    expect(codexProgressSummary(null, ['started', 'Next I will verify the output.'], true))
+      .toBe('Task summary\n○ Next · verify the output');
+    expect(codexProgressSummary(null, ['started', 'I have verified the output and I will update the docs.'], true))
+      .toBe('Task summary\n✓ Results · verified the output\n○ Next · update the docs');
+    for (const [outcome, results] of [
+      ['The build is now complete', 'The build is now complete'],
+      ['I could not reproduce the issue', 'could not reproduce the issue'],
+      ['No more timeouts occurred', 'No more timeouts occurred'],
+    ]) {
+      expect(codexProgressSummary(null, ['started', outcome], true)).toBe(`Task summary\n✓ Results · ${results}`);
+    }
+  });
+
   it('retains completed rows in the expanded long plan and flags failed subtasks in its header', () => {
     const progress = sampleRunningProgress();
     progress.children[0].state = 'failed';
