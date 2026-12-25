@@ -1088,18 +1088,36 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
     engine.stop();
   }, 20_000);
 
+  it('fails startup promptly when the app-server exits before readiness', async () => {
+    const engine = makeEngine({ sessionId: 'exit-before-ready' }, {
+      spawnProcess: (_command, _args, options) => spawn(process.execPath, ['-e', 'process.exit(1)'], options),
+    });
+    await expect(engine.start()).rejects.toThrow(/app-server exited during startup/);
+    await engine.stopAndWait();
+  }, 20_000);
+
+  it('waits for /readyz 200 before opening WS instead of accepting an early 404', async () => {
+    const engine = makeEngine({
+      sessionId: 'readyz-pending',
+      env: { ...process.env, FAKE_READYZ_PENDING: '2' },
+    });
+    await engine.start();
+    expect(await engine.startThread()).toBe('thread-fake-1');
+    await engine.stopAndWait();
+  }, 20_000);
+
   it('app-server crash → onDead fires so the worker can restart the pane', async () => {
-    let dead = false;
+    let dead = 0;
     const engine = makeEngine({
       sessionId: 'crash',
-      env: { ...process.env, FAKE_DIE_AFTER_MS: '600' },
-      onDead: () => { dead = true; },
+      onDead: () => { dead += 1; },
     });
     await engine.start();
     await engine.startThread();
-    await new Promise((r) => setTimeout(r, 1500)); // let the fixture exit(1)
-    expect(dead).toBe(true);
-    engine.stop();
+    process.kill(engine.appServerPid!, 'SIGKILL');
+    await vi.waitFor(() => expect(dead).toBe(1));
+    expect(dead).toBe(1);
+    await engine.stopAndWait();
   }, 20_000);
 
   it('P1-2: reapStaleAppServer refuses to kill a REUSED pid that is not our app-server', async () => {
@@ -1422,7 +1440,6 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
       env: {
         ...process.env,
         FAKE_NO_TURN_TERMINAL: '1',
-        FAKE_DIE_AFTER_MS: '600',
       },
       onTurnTerminal: terminal => order.push(`terminal:${terminal.identity.turnId}:${terminal.status}`),
       onDead: () => order.push('dead'),
@@ -1430,9 +1447,10 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
     await engine.start();
     await engine.startThread();
     await engine.sendTurn('active on crash', owner('active-dead', 12));
-    await new Promise(resolve => setTimeout(resolve, 1500));
+    process.kill(engine.appServerPid!, 'SIGKILL');
+    await vi.waitFor(() => expect(order).toEqual(['terminal:active-dead:engine-dead', 'dead']));
     expect(order).toEqual(['terminal:active-dead:engine-dead', 'dead']);
-    engine.stop();
+    await engine.stopAndWait();
   }, 20_000);
 });
 

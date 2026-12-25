@@ -80,6 +80,70 @@ describe('history read views', () => {
     const result = await readHistoryMessages('app', [message('om_forward', 'merge_forward', {})], parseHistoryReadOptions(['--type', 'merge_forward_expanded', '--query', 'target']), false, d);
     expect(result.messages[0]).toMatchObject({ msgType: 'merge_forward_expanded', resources: [{ key: 'file_key' }] });
   });
+
+  it('hydrates Format A interactive cards with linkless buttons in full history to recover open_url targets without extra reads for plain or botmux-callback cards', async () => {
+    const d = deps();
+    d.resolveMergedCard.mockResolvedValue({
+      text: '[卡片: 发布单]\n请查看部署\n[打开部署单](https://deploy.example.com/123)',
+      structuredContent: '{}',
+      resources: [],
+    } as never);
+    const input = [
+      message('om_btn_card', 'interactive', {
+        title: '发布单',
+        elements: [
+          [{ tag: 'text', text: '请查看部署' }],
+          [{ tag: 'button', text: '打开部署单', type: 'primary' }],
+        ],
+      }),
+      message('om_plain_card', 'interactive', {
+        title: '纯文本卡',
+        elements: [[{ tag: 'text', text: '没有按钮' }]],
+      }),
+      message('om_botmux_cb_card', 'interactive', {
+        elements: [[
+          { tag: 'text', text: '回复正文' },
+          { tag: 'button', text: '🔊 语音总结', value: { action: 'voice_summary', __bm_cb: 1 } },
+        ]],
+      }),
+      message('om_inline_url_card', 'interactive', {
+        elements: [[
+          { tag: 'button', text: '已有链接', url: 'https://already.example.com/1' },
+        ]],
+      }),
+    ];
+
+    const result = await readHistoryMessages('app', input, parseHistoryReadOptions([]), false, d);
+    expect(d.resolveMergedCard).toHaveBeenCalledTimes(1);
+    expect(d.resolveMergedCard).toHaveBeenCalledWith('app', 'om_btn_card', expect.anything());
+    expect(result.messages[0]).toMatchObject({
+      messageId: 'om_btn_card',
+      content: '[卡片: 发布单]\n请查看部署\n[打开部署单](https://deploy.example.com/123)',
+    });
+    expect(result.messages[1]).toMatchObject({ messageId: 'om_plain_card', content: '[卡片: 纯文本卡]\n没有按钮' });
+    expect(result.messages[2]).toMatchObject({ messageId: 'om_botmux_cb_card', content: '回复正文' });
+    expect(result.messages[3]).toMatchObject({ messageId: 'om_inline_url_card', content: '[已有链接](https://already.example.com/1)' });
+    expect(result.retrieval.detailFailures).toEqual([]);
+  });
+
+  it('keeps Format A button text when speculative link hydration is unavailable and skips hydration in index view', async () => {
+    const d = deps();
+    d.resolveMergedCard.mockResolvedValue(null);
+    const btnCard = message('om_btn_fallback', 'interactive', {
+      title: '工单',
+      elements: [[{ tag: 'button', text: '打开工单', type: 'primary' }]],
+    });
+
+    const full = await readHistoryMessages('app', [btnCard], parseHistoryReadOptions([]), false, d);
+    expect(d.resolveMergedCard).toHaveBeenCalledTimes(1);
+    expect(full.messages[0]).toMatchObject({ messageId: 'om_btn_fallback', content: '[卡片: 工单]\n[打开工单]' });
+    expect(full.retrieval.detailFailures).toEqual([]);
+
+    d.resolveMergedCard.mockClear();
+    const indexed = await readHistoryMessages('app', [btnCard], parseHistoryReadOptions(['--view', 'index']), false, d);
+    expect(d.resolveMergedCard).not.toHaveBeenCalled();
+    expect(indexed.retrieval.detailsDeferred).toEqual(['om_btn_fallback']);
+  });
 });
 
 describe('read option validation', () => {

@@ -12,6 +12,7 @@ import {
   normalizeOwnerReadDelegationConfig,
   ownerReadDelegationAuditLine,
   ownerReadDelegationEnabledForWorker,
+  ownerDocumentEditRequestDecision,
   rememberOwnerReadTurnDelegation,
   resolveOwnerReadTurn,
   signOwnerReadDelegation,
@@ -143,6 +144,40 @@ describe('signed owner read delegation', () => {
     })).resolves.toBeUndefined();
   });
 
+  it('mints a document edit grant only when the policy enables it for the allowlisted Owner turn', async () => {
+    const resolveUnionId = vi.fn().mockResolvedValue(OWNER_UNION);
+    const minted = await mintOwnerReadDelegation({
+      secret: SECRET, config, routerAppId: ROUTER_APP, routerTurnId: 'om_router_turn',
+      ticketId: 'T-30', turnId: TURN, workerAppId: WORKER_APP, workerChatId: CHAT,
+      workerThreadRoot: 'om_thread_root', requesterOpenId: OWNER_OPEN, routerOwnerOpenId: OWNER_OPEN,
+      documentEdit: { documentId: 'doc_target_1' }, resolveUnionId, now: payload.issuedAt,
+    });
+    expect(minted?.payload).toMatchObject({ ...payload, documentEdit: { documentId: 'doc_target_1', operations: ['docs +update'] } });
+
+    // A read-only task (no document edit scope from the Owner) never carries an edit grant.
+    const readOnly = await mintOwnerReadDelegation({
+      secret: SECRET, config, routerAppId: ROUTER_APP, routerTurnId: 'om_router_turn',
+      ticketId: 'T-30', turnId: TURN, workerAppId: WORKER_APP, workerChatId: CHAT,
+      workerThreadRoot: 'om_thread_root', requesterOpenId: OWNER_OPEN, routerOwnerOpenId: OWNER_OPEN,
+      resolveUnionId, now: payload.issuedAt,
+    });
+    expect(readOnly?.payload.documentEdit).toBeUndefined();
+
+    // Invalid document id or non-Owner request cannot mint an edit grant.
+    await expect(mintOwnerReadDelegation({
+      secret: SECRET, config, routerAppId: ROUTER_APP, routerTurnId: 'om_router_turn',
+      ticketId: 'T-30', turnId: TURN, workerAppId: WORKER_APP, workerChatId: CHAT,
+      requesterOpenId: OWNER_OPEN, routerOwnerOpenId: OWNER_OPEN,
+      documentEdit: { documentId: 'bad doc id' }, resolveUnionId, now: payload.issuedAt,
+    })).resolves.toBeUndefined();
+    await expect(mintOwnerReadDelegation({
+      secret: SECRET, config, routerAppId: ROUTER_APP, routerTurnId: 'om_router_turn',
+      ticketId: 'T-30', turnId: TURN, workerAppId: WORKER_APP, workerChatId: CHAT,
+      requesterOpenId: 'ou_other', routerOwnerOpenId: OWNER_OPEN,
+      documentEdit: { documentId: 'doc_target_1' }, resolveUnionId, now: payload.issuedAt,
+    })).resolves.toBeUndefined();
+  });
+
   it('verifies the exact worker delivery binding and rejects non-owners, other workers and expired delegations', async () => {
     const signed = signOwnerReadDelegation(SECRET, payload);
     const base = {
@@ -179,6 +214,20 @@ describe('signed owner read delegation', () => {
       .resolves.toEqual({ ok: false, reason: 'requester_not_owner' });
     await expect(verifyWorkerOwnerReadDelegation({ ...base, now: payload.issuedAt + OWNER_READ_DELEGATION_MAX_AGE_MS + 1 }))
       .resolves.toEqual({ ok: false, reason: 'invalid_delegation' });
+
+    const editSigned = signOwnerReadDelegation(SECRET, {
+      ...payload, documentEdit: { documentId: 'doc_target_1', operations: ['docs +update'] },
+    });
+    const editAccepted = await verifyWorkerOwnerReadDelegation({
+      ...base, raw: editSigned, config,
+    });
+    expect(editAccepted).toMatchObject({ ok: true, identity: {
+      documentEdit: { documentId: 'doc_target_1', operations: ['docs +update'] },
+    } });
+    await expect(verifyWorkerOwnerReadDelegation({
+      ...base, raw: editSigned, workerAppId: WORKER_APP,
+      config: { ...config, allowedWorkerAppIds: ['cli_other'] },
+    })).resolves.toEqual({ ok: false, reason: 'worker_not_allowed' });
   });
 });
 
@@ -340,6 +389,57 @@ describe('read-only Owner read proxy boundary', () => {
     ]) {
       expect(isReadOnlyOwnerReadRequest(request), JSON.stringify(request)).toBe(false);
     }
+  });
+
+  it('allows only targeted document edit requests for the granted document and refuses everything else', () => {
+    const grant = { documentId: 'doc_target_1', operations: ['docs +update'] as ['docs +update'] };
+    for (const request of [
+      { method: 'GET', path: '/open-apis/docx/v1/documents/doc_target_1' },
+      { method: 'POST', path: '/open-apis/docx/v1/documents/doc_target_1/blocks/blk_1/children' },
+      { method: 'PATCH', path: '/open-apis/docx/v1/documents/doc_target_1/blocks/blk_1' },
+      { method: 'PATCH', path: '/open-apis/docx/v1/documents/doc_target_1/blocks/batch_update' },
+      { method: 'DELETE', path: '/open-apis/docx/v1/documents/doc_target_1/blocks/blk_1/children/batch_delete' },
+      { method: 'POST', path: '/open-apis/docx/v1/documents/doc_target_1/blocks/blk_1/descendant' },
+      { method: 'PUT', path: '/open-apis/docs_ai/v1/documents/doc_target_1',
+        body: Buffer.from(JSON.stringify({ command: 'block_insert_after', block_id: '-1', content: '<p>x</p>' })).toString('base64') },
+    ]) {
+      expect(ownerDocumentEditRequestDecision(request, grant), JSON.stringify(request)).toEqual({ ok: true });
+    }
+    expect(ownerDocumentEditRequestDecision({ method: 'POST', path: '/open-apis/docx/v1/documents/doc_other/blocks/blk_1/children' }, grant))
+      .toEqual({ ok: false, reason: 'cross_document' });
+    expect(ownerDocumentEditRequestDecision({ method: 'PUT', path: '/open-apis/docs_ai/v1/documents/doc_other',
+      body: Buffer.from(JSON.stringify({ command: 'append' })).toString('base64') }, grant))
+      .toEqual({ ok: false, reason: 'cross_document' });
+    expect(ownerDocumentEditRequestDecision({ method: 'PUT', path: '/open-apis/docs_ai/v1/documents/doc_target_1',
+      body: Buffer.from(JSON.stringify({ command: 'revert' })).toString('base64') }, grant))
+      .toEqual({ ok: false, reason: 'non_document_write' });
+    expect(ownerDocumentEditRequestDecision({ method: 'PUT', path: '/open-apis/docs_ai/v1/documents/doc_target_1',
+      body: Buffer.from(JSON.stringify({ command: 'overwrite' })).toString('base64') }, grant))
+      .toEqual({ ok: false, reason: 'non_document_write' });
+    expect(ownerDocumentEditRequestDecision({ method: 'GET', path: '/open-apis/docx/v1/documents/doc_other' }, grant))
+      .toEqual({ ok: false, reason: 'cross_document' });
+    expect(ownerDocumentEditRequestDecision({ method: 'GET', path: '/open-apis/im/v1/messages' }, grant))
+      .toEqual({ ok: false, reason: 'non_document_write' });
+    expect(ownerDocumentEditRequestDecision({ method: 'PUT', path: '/open-apis/docs_ai/v1/documents/doc_target_1/history/revert',
+      body: Buffer.from(JSON.stringify({ command: 'append' })).toString('base64') }, grant))
+      .toEqual({ ok: false, reason: 'non_document_write' });
+    for (const request of [
+      { method: 'POST', path: '/open-apis/im/v1/messages' },
+      { method: 'DELETE', path: '/open-apis/drive/v1/permissions/doc_target_1/members/ou_x' },
+      { method: 'DELETE', path: '/open-apis/docx/v1/documents/doc_target_1' },
+      { method: 'POST', path: '/open-apis/docx/v1/documents/doc_target_1/blocks/blk_1/children/batch_delete/extra' },
+      { method: 'GET', path: '/open-apis/docx/v1/documents/doc_target_1\u0000' },
+      { method: 'GET', path: '/open-apis/docx/v1/documents/doc_target_1\u0001' },
+      { method: 'GET', path: '/open-apis/docx/v1/documents/doc_target_1/..%2fdoc_other' },
+      { method: 'GET', path: '/open-apis/docx/v1/documents/doc_target_1%5c..%5cdoc_other' },
+      { method: 'GET', path: 'https://open.feishu.cn/open-apis/docx/v1/documents/doc_target_1' },
+      { method: 'GET', path: '//open.feishu.cn/open-apis/docx/v1/documents/doc_target_1' },
+      { method: 'GET', path: '/open-apis/docx/v1/documents/doc_target_1\\..\\doc_other' },
+    ]) {
+      expect(ownerDocumentEditRequestDecision(request, grant), JSON.stringify(request)).toMatchObject({ ok: false });
+    }
+    expect(ownerDocumentEditRequestDecision({ method: 'POST', path: '/open-apis/docx/v1/documents/doc_target_1/blocks/blk_1/children' },
+      { documentId: 'doc_target_1', operations: ['other'] as any })).toEqual({ ok: false, reason: 'unsupported_operation' });
   });
 
   it('validates proxy requests and keeps traversal and credential headers out', () => {

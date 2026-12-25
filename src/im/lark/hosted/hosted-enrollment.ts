@@ -10,7 +10,8 @@ import { chmodSync, lstatSync, mkdirSync, readFileSync } from 'node:fs';
 import { dirname, isAbsolute, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { readPlatformBindingByUrl, type PlatformBinding } from '../../../platform/binding.js';
-import { postJson, type PostJsonResult } from '../../../platform/platform-http.js';
+import { postJson, getJson, type PostJsonResult } from '../../../platform/platform-http.js';
+import { isVerifiedSamePlatformAlias, parsePlatformOriginPair } from '../../../platform/origin-pair.js';
 import {
   readSecureHostFileSync,
   withSecureHostParentSync,
@@ -209,6 +210,7 @@ export interface HostedEnrollmentServiceOptions {
   exchange?: (binding: PlatformBinding, request: HostedBotEnrollmentRequest) => Promise<ExchangeResult>;
   validateDirectCredentials?: typeof validateCredentials;
   unbindPost?: typeof postJson;
+  configGet?: typeof getJson;
   log?: (message: string, extra?: Record<string, unknown>) => void;
   runConfigMutation?: <T>(mutation: () => Promise<T>) => Promise<T>;
   isRunning: (appId: string) => boolean;
@@ -552,6 +554,21 @@ interface ExistingHostedPlatform {
   credentialRef?: string;
 }
 
+interface SamePlatformAliasProof {
+  previousBinding: PlatformBinding;
+  requestBinding: PlatformBinding;
+}
+
+function sameBindingAuthority(left: PlatformBinding | null, right: PlatformBinding): boolean {
+  if (!left || left.platformUrl !== right.platformUrl
+    || left.machineId !== right.machineId || left.machineToken !== right.machineToken
+    || (left.bindingGeneration ?? 0) !== (right.bindingGeneration ?? 0)) return false;
+  const leftCompanions = left.companionOrigins ?? [];
+  const rightCompanions = right.companionOrigins ?? [];
+  return leftCompanions.length === rightCompanions.length
+    && leftCompanions.every((origin, index) => origin === rightCompanions[index]);
+}
+
 function existingHostedPlatform(row: Record<string, unknown> | undefined): ExistingHostedPlatform | undefined {
   const transport = row?.larkTransport;
   if (!transport || typeof transport !== 'object' || Array.isArray(transport)) return undefined;
@@ -740,16 +757,21 @@ export class HostedEnrollmentService {
     const initialRow = this.currentRow(request.appId);
     const initialTransport = initialRow?.larkTransport;
     const previousHostedPlatform = existingHostedPlatform(initialRow);
-    const crossPlatformOverride = previousHostedPlatform?.platformUrl !== undefined
+    const differentOrigin = previousHostedPlatform?.platformUrl !== undefined
       && previousHostedPlatform.platformUrl !== request.platformUrl;
+    let samePlatformAlias: SamePlatformAliasProof | null = null;
     let previousPlatformReleased: string | undefined;
-    if (previousHostedPlatform && previousHostedPlatform.platformUrl !== request.platformUrl) {
-      // Do not perform the irreversible remote release for an already-cancelled job.
+    if (previousHostedPlatform && differentOrigin) {
+      // A read-only alias proof still honors cooperative cancellation before I/O.
       local.beforeCommit?.();
-      previousPlatformReleased = await this.releasePreviousPlatform(request, previousHostedPlatform, credentialRef)
-        ? previousHostedPlatform.platformUrl
-        : undefined;
+      samePlatformAlias = await this.verifySamePlatformAlias(request, previousHostedPlatform, binding);
+      if (!samePlatformAlias) {
+        previousPlatformReleased = await this.releasePreviousPlatform(request, previousHostedPlatform, credentialRef)
+          ? previousHostedPlatform.platformUrl
+          : undefined;
+      }
     }
+    const crossPlatformOverride = differentOrigin && !samePlatformAlias;
     try {
       if (crossPlatformOverride) {
         this.assertEnrollmentTransportUnchanged(
@@ -796,6 +818,7 @@ export class HostedEnrollmentService {
     }
     let exchanged: ExchangeResult;
     try {
+      if (samePlatformAlias) this.assertSamePlatformAliasCurrent(samePlatformAlias);
       exchanged = await this.exchange(binding, request);
       if ((exchanged.hostedBotId !== undefined && exchanged.hostedBotId !== request.hostedBotId)
         || (exchanged.appId !== undefined && exchanged.appId !== request.appId)
@@ -804,6 +827,7 @@ export class HostedEnrollmentService {
         || (exchanged.incarnation !== undefined && exchanged.incarnation !== request.incarnation)) {
         throw new HostedEnrollmentError('invalid_enrollment_response', '平台托管凭证与请求身份不一致', 502);
       }
+      if (samePlatformAlias) this.assertSamePlatformAliasCurrent(samePlatformAlias);
       local.beforeCommit?.();
     } catch (error) {
       if (previousPlatformReleased) {
@@ -873,6 +897,7 @@ export class HostedEnrollmentService {
     const mutate = async () => this.runConfigMutation(async () => {
       const result = mutateBotsJsonAtomic(this.options.botsJsonPath, previous => {
       local.beforeCommit?.();
+      if (samePlatformAlias) this.assertSamePlatformAliasCurrent(samePlatformAlias);
       const index = previous.findIndex(entry => entry?.larkAppId === request.appId);
       const existing = index >= 0 ? previous[index] as Record<string, unknown> : undefined;
       this.assertEnrollmentTransportUnchanged(initialTransport, existing, request, previousHostedPlatform);
@@ -1663,6 +1688,63 @@ export class HostedEnrollmentService {
       return normalizeHostedCredential(JSON.parse(raw)).hostedBotId;
     } catch {
       return undefined;
+    }
+  }
+
+  /**
+   * Fail closed unless the old durable binding and the new origin independently
+   * prove the same two-origin platform. A forged new /api/config is insufficient
+   * when the old binding never recorded that origin as its companion.
+   */
+  private async verifySamePlatformAlias(
+    request: HostedBotEnrollmentRequest,
+    previous: ExistingHostedPlatform,
+    requestBinding: PlatformBinding,
+  ): Promise<SamePlatformAliasProof | null> {
+    const previousBinding = this.readBinding(previous.platformUrl);
+    if (!previousBinding || previousBinding.platformUrl !== previous.platformUrl
+      || previousBinding.machineId !== requestBinding.machineId
+      || previousBinding.companionOrigins?.includes(request.platformUrl) !== true) return null;
+    let response: PostJsonResult;
+    try {
+      response = await (this.options.configGet ?? getJson)(`${request.platformUrl}/api/config`, {
+        timeoutMs: 3_000,
+        freshConnection: true,
+      });
+    } catch {
+      return null;
+    }
+    if (response.status < 200 || response.status >= 300) return null;
+    const pair = parsePlatformOriginPair(response.json);
+    if (!isVerifiedSamePlatformAlias({
+      previousOrigin: previous.platformUrl,
+      previousCompanionOrigins: previousBinding.companionOrigins,
+      requestOrigin: request.platformUrl,
+      remotePair: pair,
+    })) return null;
+    const proof = { previousBinding, requestBinding };
+    // The config wait is a trust boundary: a human rebind or companion update
+    // during it invalidates the proof instead of letting stale authority commit.
+    this.assertSamePlatformAliasCurrent(proof);
+    this.log('[hosted-enrollment] 同平台双域别名双向核验通过，跳过不可达旧域的远程解绑', {
+      appId: request.appId,
+      previousPlatformUrl: previous.platformUrl,
+      nextPlatformUrl: request.platformUrl,
+    });
+    return proof;
+  }
+
+  private assertSamePlatformAliasCurrent(proof: SamePlatformAliasProof): void {
+    const previousCurrent = this.readBinding(proof.previousBinding.platformUrl);
+    const requestCurrent = this.readBinding(proof.requestBinding.platformUrl);
+    if (!sameBindingAuthority(previousCurrent, proof.previousBinding)
+      || !sameBindingAuthority(requestCurrent, proof.requestBinding)) {
+      throw new HostedEnrollmentError(
+        'enrollment_conflict',
+        '平台绑定或双域伴生关系在接入期间已变化，已中止过期迁移；请按最新绑定重新发起',
+        409,
+        proof.previousBinding.platformUrl,
+      );
     }
   }
 

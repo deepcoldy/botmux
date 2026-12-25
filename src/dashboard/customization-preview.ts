@@ -23,7 +23,7 @@ import {
   buildHookEnvelope,
   buildNewTopicBlocks,
   FOLLOW_UP_ENVELOPE_KEYS,
-  NEW_TOPIC_ENVELOPE_KEYS,
+  newTopicHookEnvelope,
   type FollowUpBlockKey,
   type NewTopicBlockKey,
   type PromptPreviewTurnOverrides,
@@ -585,10 +585,10 @@ export function buildCustomizationPreview(input: {
     const resolveBlockKeys = makeBlockKeyResolver(catalog, stage, blockKeys);
     if (stage === 'new') {
       const typed = blocks as Array<{ key: NewTopicBlockKey; text: string }>;
-      const hookBlocks = hookMode ? typed.filter(block => NEW_TOPIC_ENVELOPE_KEYS.has(block.key)) : [];
-      const ptyBlocks = hookMode ? typed.filter(block => !NEW_TOPIC_ENVELOPE_KEYS.has(block.key)) : typed;
-      const hookText = hookMode ? buildHookEnvelope(typed, NEW_TOPIC_ENVELOPE_KEYS) : '';
-      const hook = channel('opening-hook', 'UserPromptSubmit Hook · additionalContext（终端不可见）', 'hook-additional-context', hookText,
+      const split = hookMode ? newTopicHookEnvelope(typed, scenario.cliId, () => true) : undefined;
+      const hookBlocks = split ? typed.filter(block => split.keys.has(block.key)) : [];
+      const ptyBlocks = split ? typed.filter(block => !split.keys.has(block.key)) : typed;
+      const hook = channel('opening-hook', 'UserPromptSubmit Hook · additionalContext（终端不可见）', 'hook-additional-context', split?.envelope ?? '',
         hookBlocks.flatMap(block => resolveBlockKeys(block.key, block.text)));
       if (hook) channels.push(hook);
       const pty = channel('opening-pty', hookMode ? 'PTY · 用户原文与稳定上下文' : 'PTY · 首轮完整内联输入', 'pty-inline',
@@ -598,7 +598,7 @@ export function buildCustomizationPreview(input: {
       const typed = blocks as Array<{ key: FollowUpBlockKey; text: string }>;
       const hookBlocks = hookMode ? typed.filter(block => FOLLOW_UP_ENVELOPE_KEYS.has(block.key)) : [];
       const ptyBlocks = hookMode ? typed.filter(block => !FOLLOW_UP_ENVELOPE_KEYS.has(block.key)) : typed;
-      const hookText = hookMode ? buildHookEnvelope(typed, FOLLOW_UP_ENVELOPE_KEYS) : '';
+      const hookText = hookMode ? buildHookEnvelope(typed, FOLLOW_UP_ENVELOPE_KEYS, scenario.cliId) : '';
       const hook = channel('followup-hook', 'UserPromptSubmit Hook · additionalContext（终端不可见）', 'hook-additional-context', hookText,
         hookBlocks.flatMap(block => resolveBlockKeys(block.key, block.text)));
       if (hook) channels.push(hook);
