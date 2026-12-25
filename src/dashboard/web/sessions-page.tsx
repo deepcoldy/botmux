@@ -570,6 +570,20 @@ export async function requestSessionLocate(
   headers: Record<string, string>,
 ): Promise<SessionLocateResult> {
   const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/locate`, { method: 'POST', headers });
+  const workbenchDenial = workbenchScopeDenialText(r);
+  // 401 的分类只依赖状态码与响应头；即使响应体下载断流（json() reject），也不能
+  // 提前归为 network：workbench 窄身份会丢失管理登录指引，普通 Dashboard 401 还会
+  // 与全局登录浮层重复提示。
+  if (r.status === 401) {
+    const read = await readActionJson(r);
+    return {
+      ok: false,
+      failure: 'http',
+      status: 401,
+      body: read.kind === 'json' ? read.body : undefined,
+      workbenchDenial,
+    };
+  }
   const read = await readActionJson(r);
   if (read.kind === 'network') return { ok: false, failure: 'network' };
   const body = read.body as any;
@@ -579,7 +593,7 @@ export async function requestSessionLocate(
     failure: 'http',
     status: r.status,
     body,
-    workbenchDenial: workbenchScopeDenialText(r),
+    workbenchDenial,
   };
 }
 

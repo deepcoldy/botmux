@@ -359,10 +359,11 @@ describe('locateSession visible 401 guidance', () => {
     }], null);
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
       if (String(url).includes('/locate')) {
+        // 401 且响应体下载断流：scope 分类必须仍生效，不能降级成 network。
         return {
           ok: false, status: 401,
           headers: { get: (h: string) => (h.toLowerCase() === 'x-botmux-auth-scope' ? scope : null) },
-          json: async () => ({}),
+          json: async () => { throw new TypeError('terminated'); },
         };
       }
       return new Response('{}', { status: 404 });
@@ -385,5 +386,33 @@ describe('locateSession visible 401 guidance', () => {
     const locate = await mountWithLocateScope(null);
     await act(async () => { await locate({ sessionId: 's1', capabilities: { locate: true } }); });
     expect(toast).not.toHaveBeenCalled();
+  });
+});
+
+describe('requestSessionLocate 401 precedence over a broken body', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('workbench 401 + json reject stays http/401 with guidance, not network', async () => {
+    const headers = { get: (n: string) => (n.toLowerCase() === 'x-botmux-auth-scope' ? 'workbench' : null) };
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false, status: 401, headers,
+      json: async () => { throw new TypeError('terminated'); },
+    })));
+    const result = await requestSessionLocate('s1', {});
+    expect(result.failure).toBe('http');
+    if (result.failure === 'http') {
+      expect(result.status).toBe(401);
+      expect(result.workbenchDenial).toBeTruthy();
+      expect(result.body).toBeUndefined();
+    }
+  });
+
+  it('ordinary 401 + json reject stays http/401 without workbench guidance', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false, status: 401, headers: { get: () => null },
+      json: async () => { throw new TypeError('terminated'); },
+    })));
+    const result = await requestSessionLocate('s1', {});
+    expect(result).toEqual({ ok: false, failure: 'http', status: 401, body: undefined, workbenchDenial: undefined });
   });
 });
