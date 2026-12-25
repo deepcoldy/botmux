@@ -16,6 +16,24 @@ async function hostResponse(reply:(request:any)=>unknown){return host((req:any,r
   let body='';req.on('data',(chunk:Buffer)=>body+=chunk);req.on('end',()=>res.end(JSON.stringify(reply(JSON.parse(body)))));
 });}
 describe('sandbox broker client',()=>{
+  it('reports the missing managed request field after the host rejects the invocation', async () => {
+    const port=await hostResponse(request=>({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+      operationId:'unparsed',effectiveIdentity:{kind:'none'},outcome:'rejected',stdoutBase64:'',stderrBase64:'',
+      exitCode:77,errorCode:'unsupported_operation'}));
+    let stderr='';
+    const code=await runBytedcliExecClient({sessionId:'s',port,argv:['--json','skill-api','oncall.knowledge.search','--request','{"query":"private-query"}'],stdout:()=>{},stderr:b=>stderr+=b});
+    expect(code).toBe(77);expect(stderr).toContain('missing fields: directory');expect(stderr).not.toContain('private-query');
+  });
+  it('prints closed MCP diagnostic fields from a verified failure response', async () => {
+    const port=await hostResponse(request=>({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
+      operationId:'skill-api.oncall.knowledge.search',operationEffect:'read',effectiveIdentity:{kind:'machine'},outcome:'rejected',
+      stdoutBase64:'',stderrBase64:'',exitCode:77,errorCode:'upstream_failed',
+      upstream:{stage:'proxy_initialize',transportCode:'ETIMEDOUT',proxyExitCode:1,logId:'20261224INIT'}}));
+    let stderr='';
+    expect(await runBytedcliExecClient({sessionId:'s',port,argv:['--json','skill-api','oncall.knowledge.search','--request','{"query":"q","directory":69}'],stdout:()=>{},stderr:b=>stderr+=b})).toBe(77);
+    expect(stderr).toContain('stage=proxy_initialize');expect(stderr).toContain('transportCode=ETIMEDOUT');
+    expect(stderr).toContain('proxyExitCode=1');expect(stderr).toContain('logId=20261224INIT');
+  });
   it('reports host GDPR login failure for any operation without exposing credentials',async()=>{
     const port=await hostResponse(request=>({schema:'botmux.bytedcli-exec.v1',requestId:request.requestId,
       operationId:'custom.read',operationEffect:'read',effectiveIdentity:{kind:'none'},outcome:'rejected',

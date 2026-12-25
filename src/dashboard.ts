@@ -204,6 +204,7 @@ import {
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
 import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
+import { createLocalUsageCallerResolver } from './services/usage-caller-resolver.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
@@ -508,9 +509,12 @@ import {
   readPlatformBindings,
   readPlatformBindingByUrl,
   addPendingPlatformRemoval,
+  addPendingPlatformRemovals,
   removePendingPlatformRemoval,
   readPendingPlatformRemovals,
   removePlatformBinding,
+  onPlatformBindingAuthScopeChange,
+  platformBindingAuthScopeOrigin,
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
@@ -671,7 +675,9 @@ const BOT_DEFAULTS_IPC_TIMEOUT_MS = 1_500;
 // holding the aggregate forever.
 const ROLE_PROFILE_IPC_TIMEOUT_MS = 5_000;
 const BOTS_JSON_PATH = resolveBotsConfigFile();
-const queryDashboardUsage = createUsageAnalytics();
+const queryDashboardUsage = createUsageAnalytics(undefined, {
+  resolveCaller: createLocalUsageCallerResolver(),
+});
 const REGISTRY_DIR = join(resolveBotmuxDataDir(), 'dashboard-daemons');
 // The dashboard probes upward if its configured port is busy (e.g. a second
 // botmux instance on this host). The actually-bound port is persisted here so
@@ -897,7 +903,7 @@ function dashboardRequestIdentity(
     actorHeader: req.headers['x-botmux-actor'],
     scopesHeader: req.headers['x-botmux-scopes'],
     platformMachineId: platformBinding?.machineId ?? null,
-    platformUrl: platformBinding?.platformUrl ?? null,
+    platformUrl: resolution.authScopePlatformUrl ?? platformBinding?.platformUrl ?? null,
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
@@ -11039,12 +11045,15 @@ const platformTunnels = new PlatformTunnelSupervisor({
   pendingStore: {
     load: readPendingPlatformRemovals,
     add: addPendingPlatformRemoval,
+    addAll: addPendingPlatformRemovals,
     remove: removePendingPlatformRemoval,
   },
   onBindingRemoved: revokeRemovedPlatformBinding,
+  isPrimary: binding => readPlatformBinding()?.platformUrl === binding.platformUrl,
   signature: binding => JSON.stringify({
     machineId: binding.machineId,
     machineToken: binding.machineToken,
+    bindingGeneration: binding.bindingGeneration ?? 0,
     name: binding.name,
     primary: readPlatformBinding()?.platformUrl === binding.platformUrl,
   }),
@@ -11067,6 +11076,8 @@ const platformTunnels = new PlatformTunnelSupervisor({
     let secondaryTeamSyncRev = '';
     const handle = startPlatformTunnelClient({
       binding,
+      representedBindings: hooks.representedBindings,
+      onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,
@@ -11087,6 +11098,11 @@ const platformTunnels = new PlatformTunnelSupervisor({
     return handle;
   },
   log: (message, error) => logger.warn(`[platform-tunnel] ${message}: ${error instanceof Error ? error.message : String(error ?? '')}`),
+});
+onPlatformBindingAuthScopeChange(({ previous, next }) => {
+  if (platformBindingAuthScopeOrigin(previous) !== platformBindingAuthScopeOrigin(next)) {
+    revokeRemovedPlatformBinding(previous);
+  }
 });
 onPlatformClientDefaultsChange(() => {
   void broadcastOpenApiTransportReload();

@@ -26,6 +26,17 @@ const messageIdSchema = z.string().regex(/^om_[A-Za-z0-9_-]{1,128}$/);
 const unionIdSchema = z.string().regex(/^on_[A-Za-z0-9_-]{1,128}$/);
 const ticketIdSchema = z.string().regex(/^T-[1-9][0-9]*$/);
 const nonEmpty = z.string().min(1).max(256);
+const documentIdSchema = z.string().regex(/^[A-Za-z0-9_-]{1,200}$/);
+
+/** Document edit operations the Owner delegation may authorize. Keep this narrow:
+ *  only the targeted existing-document update command, never create/delete/share. */
+export const OWNER_DOCUMENT_EDIT_OPERATIONS = ['docs +update'] as const;
+const ownerDocumentEditOperationSchema = z.enum(['docs +update']);
+export const ownerDocumentEditGrantSchema = z.object({
+  documentId: documentIdSchema,
+  operations: z.array(ownerDocumentEditOperationSchema).min(1).max(OWNER_DOCUMENT_EDIT_OPERATIONS.length),
+}).strict();
+export type OwnerDocumentEditGrant = z.infer<typeof ownerDocumentEditGrantSchema>;
 
 export const ownerReadDelegationPayloadSchema = z.object({
   domain: z.literal(OWNER_READ_DELEGATION_DOMAIN),
@@ -39,6 +50,7 @@ export const ownerReadDelegationPayloadSchema = z.object({
   workerThreadRoot: messageIdSchema.optional(),
   requesterUnionId: unionIdSchema,
   issuedAt: z.number().int().nonnegative(),
+  documentEdit: ownerDocumentEditGrantSchema.optional(),
 }).strict();
 export type OwnerReadDelegationPayload = z.infer<typeof ownerReadDelegationPayloadSchema>;
 export interface SignedOwnerReadDelegation {
@@ -148,6 +160,8 @@ export interface OwnerReadTurnIdentity {
   managedProfileAppId: string;
   issuedAt: number;
   source: 'delegated' | 'owner_turn';
+  /** Exact document edit grant carried by a signed delegation, when present. */
+  documentEdit?: OwnerDocumentEditGrant;
 }
 
 export interface MintOwnerReadDelegationInput {
@@ -163,6 +177,8 @@ export interface MintOwnerReadDelegationInput {
   workerThreadRoot?: string;
   requesterOpenId?: string;
   routerOwnerOpenId?: string;
+  /** Explicit Owner document edit authorization for this turn. */
+  documentEdit?: { documentId: string; operations?: readonly string[] };
   resolveUnionId: (appId: string, openId: string) => Promise<string | null>;
   now?: number;
 }
@@ -176,6 +192,15 @@ export async function mintOwnerReadDelegation(
   let unionId: string | null = null;
   try { unionId = await input.resolveUnionId(input.routerAppId, input.requesterOpenId); } catch { return; }
   if (!unionId || !unionIdSchema.safeParse(unionId).success) return;
+  let documentEdit: OwnerDocumentEditGrant | undefined;
+  if (input.documentEdit && ownerReadDelegationEnabledForWorker(input.config, input.workerAppId)) {
+    try {
+      documentEdit = ownerDocumentEditGrantSchema.parse({
+        documentId: input.documentEdit.documentId,
+        operations: input.documentEdit.operations ?? [...OWNER_DOCUMENT_EDIT_OPERATIONS],
+      });
+    } catch { return; }
+  }
   try {
     return signOwnerReadDelegation(input.secret, {
       domain: OWNER_READ_DELEGATION_DOMAIN,
@@ -189,6 +214,7 @@ export async function mintOwnerReadDelegation(
       ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
       requesterUnionId: unionId,
       issuedAt: input.now ?? Date.now(),
+      ...(documentEdit ? { documentEdit } : {}),
     });
   } catch { return; }
 }
@@ -239,6 +265,7 @@ export async function verifyWorkerOwnerReadDelegation(input: {
       managedProfileAppId: input.config.managedProfileAppId!,
       issuedAt: payload.issuedAt,
       source: 'delegated',
+      ...(payload.documentEdit ? { documentEdit: payload.documentEdit } : {}),
     },
   };
 }
@@ -387,6 +414,88 @@ export function isReadOnlyOwnerReadRequest(request: { method: string; path: stri
   return READ_ONLY_POST_PATHS.some(pattern => pattern.test(pathname));
 }
 
+export type OwnerDocumentEditRequestRefusal =
+  | 'invalid_request'
+  | 'unsupported_operation'
+  | 'cross_document'
+  | 'non_document_write'
+  | 'write_request';
+
+/** Decide whether one proxied HTTP request is inside a signed document edit grant.
+ *  Reads stay limited to the granted document (plus identity lookup); writes must
+ *  target exactly that document with a documented targeted `docs +update` command
+ *  (whole-document `overwrite` is intentionally excluded). */
+const OWNER_DOCUMENT_EDIT_COMMANDS = new Set([
+  'str_replace', 'block_insert_after', 'block_copy_insert_after', 'block_replace',
+  'block_move_after', 'block_delete', 'append',
+]);
+
+function allowedDocsAiDocumentEdit(request: { method: string; path: string; body?: string }): boolean {
+  if (request.method !== 'PUT' || typeof request.body !== 'string') return false;
+  try {
+    const parsed = JSON.parse(Buffer.from(request.body, 'base64').toString('utf8')) as { command?: unknown };
+    return !!parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      && typeof parsed.command === 'string' && OWNER_DOCUMENT_EDIT_COMMANDS.has(parsed.command);
+  } catch { return false; }
+}
+
+export function ownerDocumentEditRequestDecision(
+  request: { method: string; path: string; body?: string },
+  grant: OwnerDocumentEditGrant,
+): { ok: true } | { ok: false; reason: OwnerDocumentEditRequestRefusal } {
+  if (!grant.operations.includes('docs +update')) return { ok: false, reason: 'unsupported_operation' };
+  // Fail closed on raw paths that URL normalization would otherwise alter
+  // (control characters such as a trailing NUL, backslashes, encoded slashes,
+  // or absolute/protocol-relative URLs).
+  if (typeof request.path !== 'string' || !request.path.startsWith('/') || request.path.startsWith('//')
+    || /[\u0000-\u001f\u007f\\]/.test(request.path) || /%(?:2f|5c)/i.test(request.path)) {
+    return { ok: false, reason: 'invalid_request' };
+  }
+  let pathname: string;
+  try { pathname = new URL(request.path, 'https://open.feishu.cn').pathname; } catch { return { ok: false, reason: 'invalid_request' }; }
+  const targetsGranted = (pathname === `/open-apis/docs_ai/v1/documents/${grant.documentId}`
+    || pathname.startsWith(`/open-apis/docs_ai/v1/documents/${grant.documentId}/`)
+    || pathname === `/open-apis/docx/v1/documents/${grant.documentId}`
+    || pathname.startsWith(`/open-apis/docx/v1/documents/${grant.documentId}/`));
+  const otherDoc = /^\/open-apis\/(?:docs_ai|docx)\/v1\/documents\/([^/]+)/.exec(pathname);
+  if (request.method === 'GET' || request.method === 'HEAD') {
+    if (pathname === '/open-apis/authen/v1/user_info' || targetsGranted) return { ok: true };
+    return { ok: false, reason: otherDoc ? 'cross_document' : 'non_document_write' };
+  }
+  if (request.method === 'POST' && isReadOnlyOwnerReadRequest(request)) {
+    if (targetsGranted) return { ok: true };
+    return { ok: false, reason: otherDoc ? 'cross_document' : 'non_document_write' };
+  }
+  const docsAiMatch = /^\/open-apis\/docs_ai\/v1\/documents\/([^/]+)\/?$/.exec(pathname);
+  if (docsAiMatch) {
+    const docId = docsAiMatch[1];
+    if (!documentIdSchema.safeParse(docId).success) return { ok: false, reason: 'non_document_write' };
+    if (docId !== grant.documentId) return { ok: false, reason: 'cross_document' };
+    return allowedDocsAiDocumentEdit(request) ? { ok: true } : { ok: false, reason: 'non_document_write' };
+  }
+  const prefix = '/open-apis/docx/v1/documents/';
+  if (!pathname.startsWith(prefix)) {
+    const isWrite = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(request.method);
+    return { ok: false, reason: isWrite ? 'non_document_write' : 'write_request' };
+  }
+  const rest = pathname.slice(prefix.length);
+  const slash = rest.indexOf('/');
+  const docId = slash < 0 ? rest : rest.slice(0, slash);
+  if (!documentIdSchema.safeParse(docId).success) return { ok: false, reason: 'non_document_write' };
+  if (docId !== grant.documentId) return { ok: false, reason: 'cross_document' };
+  if (!['POST', 'PATCH', 'DELETE'].includes(request.method)) return { ok: false, reason: 'write_request' };
+  const sub = slash < 0 ? '' : rest.slice(slash);
+  if (!sub.startsWith('/blocks')) return { ok: false, reason: 'non_document_write' };
+  const segments = sub.slice('/blocks'.length).split('/').filter(Boolean);
+  if (segments.length === 0) return { ok: false, reason: 'non_document_write' };
+  if (segments[0] === 'batch_update') return segments.length === 1 ? { ok: true } : { ok: false, reason: 'non_document_write' };
+  if (!documentIdSchema.safeParse(segments[0]).success) return { ok: false, reason: 'non_document_write' };
+  if (segments.length === 1) return { ok: true };
+  if (segments.length === 2 && (segments[1] === 'children' || segments[1] === 'descendant')) return { ok: true };
+  if (segments.length === 3 && segments[1] === 'children' && segments[2] === 'batch_delete') return { ok: true };
+  return { ok: false, reason: 'non_document_write' };
+}
+
 export function ownerReadDelegationAuditLine(input: {
   route: string;
   appId: string;
@@ -395,9 +504,11 @@ export function ownerReadDelegationAuditLine(input: {
   owner?: string;
   source?: string;
   managedProfileAppId?: string;
+  documentId?: string;
   result: string;
 }): string {
   return `[owner-read:audit] route=${input.route} bot=${input.appId} session=${input.sessionId} turn=${input.turnId} `
     + `${input.owner ? `owner=${input.owner} ` : ''}${input.source ? `source=${input.source} ` : ''}`
-    + `${input.managedProfileAppId ? `profile=${input.managedProfileAppId} ` : ''}result=${input.result}`;
+    + `${input.managedProfileAppId ? `profile=${input.managedProfileAppId} ` : ''}`
+    + `${input.documentId ? `document=${input.documentId} ` : ''}result=${input.result}`;
 }

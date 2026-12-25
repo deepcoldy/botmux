@@ -196,3 +196,20 @@ export function normalizeExistingAppServerConfig(
     ...(value.newTopics === 'create' ? { newTopics: 'create' as const } : {}),
   };
 }
+
+/**
+ * An `existingAppServer` bot cannot accept task input without a selected
+ * shared-server thread (adopt-only mode, or a session missing its thread id).
+ * The ordinary ingress failure notifier maps this to actionable `/adopt`
+ * guidance instead of the generic "message did not reach the CLI, resend"
+ * notice: resending or `/close`-ing cannot clear an adopt-only gate.
+ */
+export class ExistingAppServerAdoptRequiredError extends Error {
+  readonly target: 'codex' | 'antigravity';
+
+  constructor(target: 'codex' | 'antigravity', message: string) {
+    super(message);
+    this.name = 'ExistingAppServerAdoptRequiredError';
+    this.target = target;
+  }
+}

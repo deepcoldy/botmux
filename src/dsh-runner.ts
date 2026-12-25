@@ -1129,7 +1129,18 @@ async function main(): Promise<void> {
     try {
       initializeResult = await client.request<unknown>(
         'initialize',
-        { cwd, provider: selection.provider, model: selection.model, maxTokens: DEFAULT_MAX_TOKENS },
+        {
+          cwd,
+          provider: selection.provider,
+          model: selection.model,
+          maxTokens: DEFAULT_MAX_TOKENS,
+          // Optional adapter-owned effort for the resolved route. Omit the
+          // key entirely when unknown so older SDKs see the original payload;
+          // the server stores it and reuses it for both create and resume.
+          ...(selection.reasoningEffort
+            ? { reasoningEffort: selection.reasoningEffort }
+            : {}),
+        },
         Math.max(1, handshakeDeadline - Date.now()),
       );
       break;

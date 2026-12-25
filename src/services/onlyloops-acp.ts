@@ -6,6 +6,10 @@ import { pathToFileURL } from 'node:url';
 import { spawnOwnedModelProcess } from './constrained-invocation/native-process.js';
 import { applySessionOwnerEnv } from '../utils/child-env.js';
 import { ONLYLOOPS_REASONING_EFFORTS, type CodexReasoningEffort } from './codex-reasoning-effort.js';
+import {
+  hasOnlyLoopsSystemPromptReceipt,
+  recordOnlyLoopsSystemPromptReceipt,
+} from './onlyloops-system-prompt-receipt.js';
 
 type JsonObject = Record<string, unknown>;
 
@@ -101,6 +105,7 @@ export interface OnlyLoopsAcpSessionOptions {
   forkFromSessionId?: string;
   model?: string;
   reasoningEffort?: string;
+  appendSystemPrompt?: string;
   mcpConfig?: string;
   mcpOAuthTokens?: string;
   mcpServers?: OnlyLoopsMcpServersInput;
@@ -598,6 +603,7 @@ class AcpConnection {
   setTitleSupported = false;
   setModelSupported = false;
   setConfigOptionSupported = false;
+  appendSystemPromptSupported = false;
   sessionId?: string;
   /** Latest native model selection, including an explicit `auto`. */
   observedModel?: string;
@@ -859,6 +865,10 @@ class AcpConnection {
 export class OnlyLoopsAcpSession {
   private readonly opts: OnlyLoopsAcpSessionOptions;
   private readonly mcpServers: OnlyLoopsAcpMcpServer[];
+  private readonly appendSystemPrompt?: string;
+  private needsInlineSystemPromptFallback = false;
+  /** Native injection is proven in this process, but its durable receipt still needs a retry. */
+  private systemPromptReceiptPending = false;
   private nativeSessionId?: string;
   private pendingForkFromSessionId?: string;
   private desiredModel?: string;
@@ -874,6 +884,7 @@ export class OnlyLoopsAcpSession {
 
   constructor(opts: OnlyLoopsAcpSessionOptions) {
     this.opts = opts;
+    this.appendSystemPrompt = opts.appendSystemPrompt?.trim() || undefined;
     this.nativeSessionId = opts.nativeSessionId?.trim() || undefined;
     this.pendingForkFromSessionId = this.nativeSessionId ? undefined : opts.forkFromSessionId?.trim() || undefined;
     const rawModel = opts.model?.trim();
@@ -993,14 +1004,21 @@ export class OnlyLoopsAcpSession {
       conn.setConfigOptionSupported = isObject(initialized.agentCapabilities)
         && isObject(initialized.agentCapabilities._meta)
         && initialized.agentCapabilities._meta.setConfigOption === true;
+      conn.appendSystemPromptSupported = isObject(initialized.agentCapabilities)
+        && isObject(initialized.agentCapabilities._meta)
+        && initialized.agentCapabilities._meta.appendSystemPrompt === true;
       if (!conn.steerSupported) conn.rejectBufferedSteers(turn);
 
       const forkSourceId = !this.nativeSessionId ? this.pendingForkFromSessionId : undefined;
       const method = forkSourceId ? 'session/fork' : this.nativeSessionId ? 'session/load' : 'session/new';
+      const sessionMeta = this.appendSystemPrompt && conn.appendSystemPromptSupported
+        ? { appendSystemPrompt: this.appendSystemPrompt }
+        : undefined;
       const control = await conn.rpc(method, {
         cwd: this.opts.cwd,
         mcpServers: this.mcpServers,
         ...(forkSourceId ? { sessionId: forkSourceId } : this.nativeSessionId ? { sessionId: this.nativeSessionId } : {}),
+        ...(sessionMeta ? { _meta: sessionMeta } : {}),
       });
       const sessionId = forkSourceId
         ? (typeof control.sessionId === 'string' && control.sessionId !== forkSourceId ? control.sessionId : undefined)
@@ -1008,8 +1026,34 @@ export class OnlyLoopsAcpSession {
       if (!sessionId || (control.sessionId !== undefined && control.sessionId !== sessionId)) {
         throw new Error('OnlyLoops ACP native session identity invalid');
       }
+      const sameNativeSession = this.nativeSessionId === sessionId;
       this.nativeSessionId = sessionId;
       this.pendingForkFromSessionId = undefined;
+      if (conn.appendSystemPromptSupported) {
+        this.needsInlineSystemPromptFallback = false;
+        this.systemPromptReceiptPending = false;
+      } else if (this.appendSystemPrompt) {
+        const receiptExists = hasOnlyLoopsSystemPromptReceipt(this.opts.sessionsDir, sessionId, this.appendSystemPrompt);
+        // Fork clones the source's native history, so a matching source receipt is
+        // proof for the destination too. Persist it before publishing the new ID.
+        const inheritedForkReceipt = !!forkSourceId
+          && hasOnlyLoopsSystemPromptReceipt(this.opts.sessionsDir, forkSourceId, this.appendSystemPrompt);
+        // A reconnect in this process must not forget native success merely because
+        // the durable receipt write failed. A new process lacks this proof and replays.
+        const pendingNativeProof = sameNativeSession && this.systemPromptReceiptPending;
+        this.needsInlineSystemPromptFallback = !receiptExists && !inheritedForkReceipt && !pendingNativeProof;
+        if (receiptExists) {
+          this.systemPromptReceiptPending = false;
+        } else if (inheritedForkReceipt) {
+          this.systemPromptReceiptPending = !recordOnlyLoopsSystemPromptReceipt(
+            this.opts.sessionsDir, sessionId, this.appendSystemPrompt,
+          );
+        } else if (!pendingNativeProof) {
+          this.systemPromptReceiptPending = false;
+        }
+      } else {
+        this.systemPromptReceiptPending = false;
+      }
       conn.sessionId = sessionId;
       // Clear pendingConfig only if no newer config update arrived while initialize/session was in flight.
       if (this.configEpoch === spawnEpoch) {
@@ -1115,9 +1159,13 @@ export class OnlyLoopsAcpSession {
       callbacks.onSession?.(sid);
 
       turn.prompting = true;
+      const inlineSystemPrompt = this.needsInlineSystemPromptFallback ? this.appendSystemPrompt : undefined;
+      const effectiveContent = inlineSystemPrompt
+        ? `${inlineSystemPrompt}\n\n${content}`
+        : content;
       const promptPromise = conn.rpc('session/prompt', {
         sessionId: sid,
-        prompt: buildPromptBlocks(content, images, conn.imageSupported),
+        prompt: buildPromptBlocks(effectiveContent, images, conn.imageSupported),
       }, false);
       conn.flushBufferedSteers(turn);
 
@@ -1125,6 +1173,13 @@ export class OnlyLoopsAcpSession {
       if (result.stopReason !== 'end_turn') {
         throw new Error(`OnlyLoops ACP turn stopped: ${String(result.stopReason)}`);
       }
+      if (inlineSystemPrompt) this.systemPromptReceiptPending = true;
+      if (this.systemPromptReceiptPending && this.appendSystemPrompt) {
+        this.systemPromptReceiptPending = !recordOnlyLoopsSystemPromptReceipt(
+          this.opts.sessionsDir, sid, this.appendSystemPrompt,
+        );
+      }
+      this.needsInlineSystemPromptFallback = false;
       const usage = extractOnlyLoopsUsage(result);
       return { content: turn.content, ...(usage ? { usage } : {}) };
     } catch (error) {
