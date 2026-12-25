@@ -183,6 +183,40 @@ describe('feedback webhook attempt contract', () => {
     } finally { await dispatcher.stop(0); db.close(); }
   });
 
+  it('uses a corrected event for the first HTTP request when the claim snapshot is stale', async () => {
+    const db = await storeWithOneOutboxRow('botmux-webhook-late-native-before-http-');
+    const admissionEntered = deferred<void>(), allowAdmission = deferred<void>();
+    const admit = db.tryStartFeedbackOutboxRequest.bind(db);
+    vi.spyOn(db, 'tryStartFeedbackOutboxRequest').mockImplementation(async (outboxId, claimToken) => {
+      admissionEntered.resolve();
+      await allowAdmission.promise;
+      return admit(outboxId, claimToken);
+    });
+    const requests: any[] = [];
+    const dispatcher = startFeedbackWebhookDispatcher({
+      store: db, readSecret: () => 'secret', intervalMs: 100_000,
+      dispatch: input => dispatchWebhookAttempt({
+        ...input,
+        lookup: async () => [{ address: '8.8.8.8', family: 4 as const }],
+        request: async request => { requests.push(request); return { status: 200, headers: {}, body: '' }; },
+      }),
+    });
+    try {
+      await admissionEntered.promise;
+      db.recordTurnTerminal({ botAppId: 'app', sessionId: 's', turnId: 't', status: 'completed', nativeTurnId: 'native-before-http' });
+      expect(db.listFeedbackOutbox()[0]).toMatchObject({ status: 'inflight', event: { data: { nativeTurnId: 'native-before-http' } } });
+      allowAdmission.resolve();
+      await dispatcher.ready;
+      expect(requests).toHaveLength(1);
+      expect(JSON.parse(requests[0].body).data.nativeTurnId).toBe('native-before-http');
+      expect(db.listFeedbackOutbox()[0]).toMatchObject({ status: 'delivered', attempts: 1, event: { data: { nativeTurnId: 'native-before-http' } } });
+    } finally {
+      allowAdmission.resolve();
+      await dispatcher.stop(0);
+      db.close();
+    }
+  });
+
   it('does not send when hard stop lands between request admission and the request', async () => {
     const db = await storeWithOneOutboxRow('botmux-webhook-admitted-stop-');
     const dispatch = vi.fn(async () => ({ kind: 'delivered' as const, status: 200 }));

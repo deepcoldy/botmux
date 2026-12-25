@@ -1314,6 +1314,58 @@ describe('one reply card per turn', () => {
     expect(buildTurnReplyCard(store.read(key)!, presentation)).not.toContain(silentReceipt());
   });
 
+  it('shrinks the card to a receipt once the answer went out apart, keeping progress in the collapsed activity', () => {
+    const base = { ...key, version: 1 as const, mode: 'unified' as const, chatId: 'oc_test', rootId: 'om_root', createdAtMs: 1,
+      phase: 'completed' as const, durationMs: 3000, progress: ['earlier note', 'latest note'], tools: [], externalFinal: true };
+    const elements = (over: object) => JSON.parse(buildTurnReplyCard({ ...base, ...over } as any,
+      { showProcess: true, showToolResults: false, canStop: false })).body.elements as any[];
+    const receipt = elements({ answerApart: true });
+    expect(receipt.map(e => e.element_id).filter((id: string) => id?.startsWith('botmux_turn_')))
+      .toEqual(['botmux_turn_status', 'botmux_turn_process']);
+    expect(receipt.find(e => e.element_id === 'botmux_turn_process')).toMatchObject({ expanded: false });
+    expect(JSON.stringify(receipt)).toContain('latest note');
+    // Still running, or another reason for the separate message: unchanged.
+    for (const over of [{ answerApart: true, phase: 'working' }, {}]) {
+      expect(elements(over).find(e => e.element_id === 'botmux_turn_progress_0')?.content).toContain('latest note');
+    }
+  });
+
+  it('hands a refused answer\'s attachment over, so a later answer repeating earlier progress is not taken for it', async () => {
+    let refuse = true;
+    const refusing = { ...io, sendOverflow: async () => 'om_attachment', patch: async () => { if (refuse) throw new Error('refused'); } };
+    await store.update(key, { kind: 'progress', text: 'short' }, { ...refusing, patch: async () => {} });
+    const long = '长'.repeat(20_000);
+    const card = (text: string) => JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: text }] } });
+    await expect(store.update(key, { kind: 'final', text: long, card: card(long), source: 'explicit' }, refusing)).rejects.toThrow('refused');
+    expect(await store.noteRejectedFinalDeliveredExternally(key, input.chatId, { delivered: false, source: 'explicit', apart: true }))
+      .toMatchObject({ updated: true, attachmentMessageId: 'om_attachment' });
+    refuse = false;
+    await store.update(key, { kind: 'final', text: 'short', card: card('short'), source: 'explicit' }, refusing);
+    expect(store.read(key)).toMatchObject({ finalDelivered: true, finalText: 'short' });
+    expect(store.read(key)?.overflowMessageId).toBeUndefined();
+  });
+
+  it('keeps final-patch uncertainty through a failed re-render and clears it only on delivery', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    vi.mocked(io.patch).mockRejectedValueOnce(new Error('provider ACK lost'));
+    await expect(store.update(key, finalEvent(), io)).rejects.toThrow('provider ACK lost');
+    expect(store.read(key)?.pendingPatch?.final).toBe(true);
+
+    // The next state revision invalidates the old body, then fails before it can
+    // install another pendingPatch. The historical uncertainty must survive.
+    await expect(store.update(key, finalEvent(), {
+      ...io, render: () => { throw new Error('render interrupted'); },
+    })).rejects.toThrow('render interrupted');
+    let saved = store.read(key)!;
+    expect(saved.pendingPatch).toBeUndefined();
+    expect(saved.finalPatchMayHaveCommitted).toBe(true);
+
+    await store.update(key, finalEvent(), io);
+    saved = store.read(key)!;
+    expect(saved.finalDelivered).toBe(true);
+    expect(saved.finalPatchMayHaveCommitted).toBeUndefined();
+  });
+
   it('does not set a refresh flag when externalFinal is marked before the terminal settles', async () => {
     await store.update(key, { kind: 'start' }, io);
     await store.noteExternalFinal(key, input.chatId);
