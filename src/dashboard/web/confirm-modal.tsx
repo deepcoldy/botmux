@@ -1,5 +1,6 @@
 import { useEffect, useReducer, useRef, useState } from 'react';
 import { ModalDialog } from './modal-dialog.js';
+import { useT } from './react-hooks.js';
 
 // ── ConfirmModal 系统 ─────────────────────────────────────────────────────────
 // 基于原生 <dialog>：showModal() 提供顶层渲染、Esc 取消与焦点圈禁（Tab 循环
@@ -39,6 +40,8 @@ export interface PromptOptions {
   placeholder?: string;
   /** 输入框初始值（取消仍返回 null，与 window.prompt 一致） */
   defaultValue?: string;
+  /** 撤回：signal 中止时这个弹窗从队列移除（展示中的随即关闭），按「取消」resolve null */
+  signal?: AbortSignal;
 }
 
 type PendingItem =
@@ -76,7 +79,10 @@ function withdraw(item: PendingItem): void {
  */
 export function promptText(options: PromptOptions): Promise<string | null> {
   return new Promise<string | null>(resolve => {
-    queue = [...queue, { kind: 'prompt', options, resolve }];
+    if (options.signal?.aborted) { resolve(null); return; }
+    const item: PendingItem = { kind: 'prompt', options, resolve };
+    queue = [...queue, item];
+    options.signal?.addEventListener('abort', () => withdraw(item), { once: true });
     emit();
   });
 }
@@ -93,10 +99,15 @@ function settle(accepted: boolean, text: string): void {
 }
 
 export function ConfirmModalRoot() {
+  const tr = useT();
   const [, force] = useReducer((c: number) => c + 1, 0);
   const confirmRef = useRef<HTMLButtonElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const [typed, setTyped] = useState('');
+  const translatedCancel = tr('common.cancel');
+  const defaultCancelLabel = translatedCancel !== 'common.cancel' ? translatedCancel : '取消';
+  const translatedConfirm = tr('common.confirm');
+  const defaultConfirmLabel = translatedConfirm !== 'common.confirm' ? translatedConfirm : '确认';
 
   const current = queue[0];
   const options = current?.options;
@@ -163,7 +174,7 @@ export function ConfirmModalRoot() {
           ) : null}
           <div className="confirm-modal-footer">
             <button type="button" className="btn-cancel" onClick={() => settle(false, '')}>
-              {options.cancelLabel ?? '取消'}
+              {options.cancelLabel ?? defaultCancelLabel}
             </button>
             <button
               ref={confirmRef}
@@ -172,7 +183,7 @@ export function ConfirmModalRoot() {
               disabled={!canConfirm}
               onClick={() => settle(true, typed)}
             >
-              {options.confirmLabel ?? '确认'}
+              {options.confirmLabel ?? defaultConfirmLabel}
             </button>
           </div>
         </div>

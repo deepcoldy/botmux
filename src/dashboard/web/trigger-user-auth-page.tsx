@@ -14,6 +14,12 @@ interface BotOption { larkAppId: string; botName?: string }
 type RosterResponse = AuthorizationRoster & { ok: true; platformCredentialsUrl?: string };
 type Notice = { kind: 'success' | 'warning' | 'error'; text: string } | null;
 
+export function matchesAuthStatusFilter(user: AuthorizationRosterUser, filter: string): boolean {
+  if (filter === 'all') return true;
+  if (user.tools.bytedcli.state === filter || user.tools['lark-cli'].state === filter) return true;
+  return user.coverage === 'local-stores' && user.tools['user-token'].state === filter;
+}
+
 function AuthState({ tool }: { tool: TriggerUserToolStatus }) {
   const tr = useT();
   const recorded = tool.state === 'authorized' && tool.basis === 'file-present';
@@ -136,7 +142,7 @@ export function TriggerUserAuthPage() {
 
   const filtered = (roster?.users ?? []).filter(user => {
     const matchesName = `${user.userName || ''} ${user.openId || ''} ${'unionId' in user ? user.unionId : ''}`.toLowerCase().includes(query.trim().toLowerCase());
-    return matchesName && (filter === 'all' || user.tools.bytedcli.state === filter);
+    return matchesName && matchesAuthStatusFilter(user, filter);
   });
   const errorText: Record<string, string> = { platform_authorization_api_unavailable: 'authUsers.platformNotDeployed', platform_machine_unbound: 'authUsers.platformUnbound', platform_machine_authority_rejected: 'authUsers.platformRejected', platform_authorization_changed: 'authUsers.changed' };
   const stats = ['total', 'bytedcliAuthorized', 'bytedcliUnknown', 'larkAuthorized'] as const;
@@ -149,7 +155,7 @@ export function TriggerUserAuthPage() {
         {bots.map(bot => <option key={bot.larkAppId} value={bot.larkAppId}>{bot.botName || bot.larkAppId}</option>)}
       </select></label>
       <label className="auth-users-search">{tr('authUsers.search')}<input type="search" value={query} placeholder={tr('authUsers.searchPlaceholder')} onChange={event => { setQuery(event.target.value); setLimit(25); }} /></label>
-      <label>{tr('authUsers.filter')}<select value={filter} onChange={event => { setFilter(event.target.value); setLimit(25); }}>
+      <label>{tr('authUsers.filter')}<select data-auth-filter value={filter} onChange={event => { setFilter(event.target.value); setLimit(25); }}>
         {['all', 'authorized', 'needs-login', 'unknown', 'revoked'].map(state => <option key={state} value={state}>{tr(state === 'all' ? 'authUsers.all' : `authUsers.state.${state}`)}</option>)}
       </select></label>
     </div>
