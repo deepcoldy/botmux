@@ -1154,6 +1154,7 @@ import { hasAcceptedFrozenWriteEvidence, trackAcceptedPtyWrites } from './utils/
 import {
   BusyReadyDeferralTracker,
   BusyReadyLogThrottle,
+  IdleProbeSkipLogThrottle,
   shouldRearmBusyProbeAfterSettleAbort,
   type PromptReadySkipReason,
 } from './utils/busy-ready-deferral.js';
@@ -5292,6 +5293,8 @@ let cursorIdleProbeConfirmTimer: ReturnType<typeof setTimeout> | null = null;
 const busyReadyDeferral = new BusyReadyDeferralTracker();
 /** One WARN per skip reason+turn; distinct reasons are spaced 30s apart. */
 const busyReadyLogThrottle = new BusyReadyLogThrottle();
+/** State-change + 60s throttle for repetitive `idle probe skipped` INFO logs. */
+const idleProbeSkipLogThrottle = new IdleProbeSkipLogThrottle();
 /**
  * Narrow bypass used only by the `turn_terminal` recovery: the terminal has
  * already proven the exact attempt is over, so only the argv-turn-start
@@ -50624,6 +50627,16 @@ function warnPromptReadySkipped(reason: PromptReadySkipReason, detail?: string):
   log(`WARN prompt-ready suppressed (reason=${reason}${detail ? `; ${detail}` : ''})`);
 }
 
+/** Log repetitive `idle probe skipped` messages on state/source/turn change or
+ *  at most once every 60s while the same hold persists. First emission stays
+ *  verbatim; subsequent periodic emissions carry the suppressed repeat count. */
+function logIdleProbeSkipped(source: string, reasonKey: string, message: string): void {
+  const key = `${source}\u0000${reasonKey}\u0000${currentBotmuxTurnId ?? '-'}\u0000${currentBotmuxDispatchAttempt ?? 0}`;
+  const decision = idleProbeSkipLogThrottle.record(key);
+  if (!decision.emit) return;
+  log(decision.suppressed > 0 ? `${message} (suppressed ${decision.suppressed} repeats)` : message);
+}
+
 function deferPromptReadyWhileBusy(source: string, be: SessionBackend): boolean {
   if (traexQuestionHoldsIdle(source, be)) {
     scheduleBusyPatternIdleProbe(source);
@@ -50716,7 +50729,11 @@ function probeBusyPatternIdle(
   // flush a queued successor into the still-running command.
   if (cliAdapter?.id === 'antigravity' && hasLiveAntigravityPendingTasks()) {
     deferBusyReady('db-busy', source);
-    log(`${source} idle probe skipped: Antigravity background task(s)/subagent(s) pending`);
+    logIdleProbeSkipped(
+      source,
+      'antigravity-pending-tasks',
+      `${source} idle probe skipped: Antigravity background task(s)/subagent(s) pending`,
+    );
     scheduleBusyPatternIdleProbe(source);
     return true;
   }
@@ -50831,7 +50848,11 @@ function probeBusyPatternIdle(
         }
       }
     }
-    log(`${source} idle probe skipped: program status authoritatively reports ${programStatusHold}`);
+    logIdleProbeSkipped(
+      source,
+      `program-status:${programStatusHold}`,
+      `${source} idle probe skipped: program status authoritatively reports ${programStatusHold}`,
+    );
     if (opts.quietDeferTakeover) {
       scheduleBusyPatternIdleProbe(source);
       return true;
@@ -50845,13 +50866,19 @@ function probeBusyPatternIdle(
     getCurrentScreen: backendScreenEvidenceIsAuthoritativeForMutation()
       ? () => captureBackendScreen(be) : undefined,
   })) {
+    idleProbeSkipLogThrottle.reset();
     return false;
   }
   if (cliAdapter?.busyPattern) {
     if (!backendScreenEvidenceIsAuthoritativeForMutation()) {
-      log(`${source} idle probe skipped: backend screen geometry is not authoritative`);
+      logIdleProbeSkipped(
+        source,
+        'screen-geometry-unauthoritative',
+        `${source} idle probe skipped: backend screen geometry is not authoritative`,
+      );
       return false;
     }
+    idleProbeSkipLogThrottle.reset();
     try {
       const content = captureBackendScreen(be);
       if (!content) return false;
@@ -51052,7 +51079,11 @@ function probeBusyPatternIdle(
           programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
         });
         if (settleProgramStatusHold) {
-          log(`${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`);
+          logIdleProbeSkipped(
+            source,
+            `program-status-after-settle:${settleProgramStatusHold}`,
+            `${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`,
+          );
           scheduleBusyPatternIdleProbe(source);
           return;
         }
@@ -51101,7 +51132,11 @@ function probeBusyPatternIdle(
         programStatusHeldWorking: idleDetector?.programStatusHeldWorking?.() === true,
       });
       if (settleProgramStatusHold) {
-        log(`${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`);
+        logIdleProbeSkipped(
+          source,
+          `program-status-after-settle:${settleProgramStatusHold}`,
+          `${source} idle probe skipped after settle: program status authoritatively reports ${settleProgramStatusHold}`,
+        );
         scheduleBusyPatternIdleProbe(source);
         return;
       }
@@ -51158,7 +51193,10 @@ function scheduleBusyPatternIdleProbe(source: string): void {
   const continuing = busyPatternIdleProbeTimer !== null
     || (typeof cursorIdleProbeConfirmTimer !== 'undefined' && cursorIdleProbeConfirmTimer !== null);
   stopBusyPatternIdleProbe();
-  if (!continuing) busyReadyFallbackGate.reset();
+  if (!continuing) {
+    busyReadyFallbackGate.reset();
+    idleProbeSkipLogThrottle.reset();
+  }
   if ((!cliAdapter?.busyPattern && !cliAdapter?.isSessionBusy) || !backend) return;
   if (!cliAdapter?.isSessionBusy) {
     if (!canCaptureBusyPatternScreen(backend)) return;
