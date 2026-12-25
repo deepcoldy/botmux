@@ -374,6 +374,41 @@ describe('native desktop dashboard discovery', () => {
     expect(result.message).toContain('/__desktop/compat');
   });
 
+  it('stops probing further candidates after a definitive protocol failure (404)', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 404, json: vi.fn() })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue(compatManifest),
+      });
+    vi.stubGlobal('fetch', fetch);
+    const runtime = {
+      getState: vi.fn().mockResolvedValue({ status: 'running' }),
+      currentDashboard: vi.fn().mockResolvedValue({
+        code: 0,
+        stdout: [
+          'http://100.64.1.10:7891/?t=old',
+          'http://192.168.1.20:7891/?t=good',
+        ].join('\n'),
+        stderr: '',
+      }),
+      dashboard: vi.fn(),
+    };
+
+    const result = await locateDashboard(runtime as any);
+
+    expect(result).toMatchObject({ ok: false, reason: 'incompatible' });
+    if (result.ok) throw new Error('expected failure');
+    expect(result.message).toContain('/__desktop/compat');
+    // Every candidate fronts the same runtime: a 404 on the first (local) one is
+    // definitive, so the second candidate must not be probed. The second mock is
+    // a positive control — without the short-circuit the chain would succeed.
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[0]).toContain('100.64.1.10');
+    expect(runtime.dashboard).not.toHaveBeenCalled();
+  });
+
   it('creates a dashboard URL only when no active dashboard token exists', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
