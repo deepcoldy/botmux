@@ -56,8 +56,8 @@ import * as sessionStore from '../src/services/session-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { restoreActiveSessions } from '../src/core/session-manager.js';
 import { commitPendingOpeningCancellation, settleCancelledPendingOpeningInCommit } from '../src/core/pending-opening-stop.js';
-import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { hasProtectedSessionMutationOwnership } from '../src/core/session-mutation-guard.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
@@ -1174,5 +1174,113 @@ describe('daemon restore for cancelled pre-worker pending-repo openings', () => 
     await restoreActiveSessions(restoredPlain, new Set());
     expect(plainSpawns).toBe(1);
     expect(restoredPlain.get(sessionKey(plainRoot, APP_ID))?.worker).toBeDefined();
+  });
+
+  it('settles cancelled promoted topic-start heads to idle or restores the successor confirmation card without auto-forking', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      customModels: ['choose-me'],
+      customModelsOnly: true,
+      replyCardMode: 'unified',
+    } as any);
+
+    const makeCancelledHead = (rootId: string, withSuccessor: boolean) => {
+      const session = sessionStore.createSession(
+        CHAT_ID, rootId, 'cancel topic-start promoted head', dir, 'thread', APP_ID, 'group', OWNER, 'claude-code',
+      );
+      const oldTurnId = `${rootId}_m1`;
+      const cancelledHeadTurnId = `${rootId}_m2`;
+      session.queued = false;
+      session.pendingRepoSetup = {
+        mode: 'picker', linkRefMode: 'disabled', prompt: '', requiresConfirmation: true,
+        repoCardMessageId: `${rootId}_card`, cancelledCardTurnId: oldTurnId,
+      };
+      session.cancelledActivationTurnIds = [oldTurnId, cancelledHeadTurnId];
+      session.queuedActivationPending = true;
+      session.queuedActivationToken = `${rootId}_token`;
+      session.queuedActivationTurnId = cancelledHeadTurnId;
+      session.queuedActivationInput = { content: 'cancelled promoted M2', isFollowUp: false };
+      session.queuedActivationResume = false;
+      if (withSuccessor) {
+        session.queuedActivationTail = [{
+          id: `${rootId}_tail_m3`, order: 1, turnId: `${rootId}_m3`,
+          userPrompt: 'eligible M3 after cancelled M2', enqueuedAt: Date.now(),
+          cliInput: { content: '<followup>eligible M3 after cancelled M2</followup>', isFollowUp: true },
+          openingSource: { sender: { openId: OWNER, type: 'user' } },
+        }];
+      }
+      sessionStore.updateSession(session);
+      return session;
+    };
+
+    const rootIdle = 'om_restore_cancelled_topic_head_idle';
+    makeCancelledHead(rootIdle, false);
+    const rootSuccessor = 'om_restore_cancelled_topic_head_successor';
+    const successor = makeCancelledHead(rootSuccessor, true);
+    let spawnCount = 0;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      spawnCount += 1;
+      return makeFakeWorker();
+    });
+    clientMocks.replyMessage.mockResolvedValue('om_restored_topic_confirmation');
+    const restoredMap = new Map<string, DaemonSession>();
+    await restoreActiveSessions(restoredMap);
+
+    const idle = restoredMap.get(sessionKey(rootIdle, APP_ID))!;
+    expect(idle.pendingRepo).toBe(false);
+    expect(idle.session.pendingRepoSetup).toBeUndefined();
+    expect(idle.session.initialUserTurnPending).toBe(true);
+    expect(hasProtectedSessionMutationOwnership(idle)).toBe(false);
+
+    const promoted = restoredMap.get(sessionKey(rootSuccessor, APP_ID))!;
+    expect(promoted.pendingRepo).toBe(true);
+    expect(promoted.repoCardMessageId).toBe('om_restored_topic_confirmation');
+    expect(promoted.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(promoted.session.queuedActivationTurnId).toBe(`${rootSuccessor}_m3`);
+    expect(hasProtectedSessionMutationOwnership(promoted)).toBe(true);
+    expect(sessionStore.getSession(successor.sessionId)?.pendingRepoSetup?.repoCardMessageId)
+      .toBe('om_restored_topic_confirmation');
+    expect(spawnCount).toBe(0);
+
+    // The restored confirmation is executable, not just a durable marker: the
+    // same M3 must launch through Path1 without a stale pendingPrompt mirror
+    // causing another cancellation or a second promotion.
+    let confirmedWorker: ReturnType<typeof makeFakeWorker> | undefined;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      spawnCount += 1;
+      confirmedWorker = makeFakeWorker();
+      return confirmedWorker;
+    });
+    await handleCardAction({
+      context: { open_message_id: 'om_restored_topic_confirmation' },
+      operator: { open_id: OWNER },
+      action: {
+        value: { action: 'topic_start_submit', root_id: rootSuccessor, session_id: successor.sessionId },
+        form_value: { topic_start_path: dir, topic_start_model: 'choose-me' },
+      },
+    }, {
+      activeSessions: restoredMap,
+      sessionReply: vi.fn(async () => 'om_confirm'),
+      getActiveCount: () => restoredMap.size,
+      lastRepoScan: new Map(),
+    }, APP_ID);
+
+    expect(spawnCount).toBe(1);
+    const initMsg = confirmedWorker?.sent.find((message: any) => message?.type === 'init');
+    expect(initMsg?.turnId).toBe(`${rootSuccessor}_m3`);
+    expect(initMsg?.model).toBe('choose-me');
+    expect(initMsg?.resume).toBe(false);
+    expect(initMsg?.prompt).toContain('eligible M3 after cancelled M2');
+    expect(initMsg?.prompt).not.toContain('<followup>');
+    expect(promoted.pendingRepo).toBe(false);
+    expect(promoted.session.pendingRepoSetup).toBeUndefined();
+    expect(promoted.session.modelPin?.model).toBe('choose-me');
+    expect(promoted.session.queuedActivationTurnId).toBe(`${rootSuccessor}_m3`);
+    expect(promoted.session.queuedActivationTail).toBeUndefined();
   });
 });

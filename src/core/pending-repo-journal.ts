@@ -185,6 +185,21 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
     // only the confirmation-form gate and card identity so restart never
     // resurrects cancelled opening buffers or auto-starts without confirmation.
     ds.pendingRepo = true;
+    ds.pendingPrompt = undefined;
+    ds.pendingPromptEnqueuedAt = undefined;
+    ds.pendingRawInput = undefined;
+    ds.pendingRawInputEnqueuedAt = undefined;
+    ds.pendingRawTurnId = undefined;
+    ds.pendingTurnId = undefined;
+    ds.pendingFollowUpInput = undefined;
+    ds.pendingFollowUps = undefined;
+    ds.pendingCodexAppText = undefined;
+    ds.pendingCodexAppApplicationContext = undefined;
+    ds.pendingCodexAppMessageContext = undefined;
+    ds.pendingAcceptedInput = undefined;
+    ds.pendingAttachments = undefined;
+    ds.pendingChatContext = undefined;
+    ds.pendingGroupJoinContext = undefined;
     ds.pendingLinkRefMode = setup.linkRefMode;
     ds.repoCardMessageId = setup.repoCardMessageId;
     ds.initialStartPending = false;

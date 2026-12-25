@@ -97,7 +97,7 @@ function hasRecoverablePromotedActivation(
 /** The same deterministic head selected by promoteQueuedActivationTail. Preparing
  * its identity before promotion keeps a preparation failure from consuming the
  * durable FIFO entry or its exact payload. */
-function nextPendingQueuedActivationHead(
+export function nextPendingQueuedActivationHead(
   session: Pick<Session, 'queuedActivationTail' | 'cancelledActivationTurnIds'>,
 ): QueuedActivationTailEntry | undefined {
   const cancelled = new Set(session.cancelledActivationTurnIds ?? []);
@@ -729,6 +729,18 @@ async function buildPromotedOpeningCliInput(
     ...(prior.trustedCaller ? { trustedCaller: prior.trustedCaller } : {}),
     ...(prior.trustedController ? { trustedController: prior.trustedController } : {}),
   };
+}
+
+/** Upgrade a fresh restored tail head to a full opening before its promotion.
+ * Existing full-opening payloads pass through unchanged; all reconstruction
+ * failures propagate so the caller can retain the durable head for retry. */
+export async function upgradeRestoredQueuedActivationHeadToOpening(
+  ds: DaemonSession,
+  head: QueuedActivationTailEntry,
+): Promise<CliTurnPayload | undefined> {
+  if (ds.session.cliSessionId || head.cliInput.isFollowUp !== true) return head.cliInput;
+  const availableBots = await fetchAvailableBotsForPromotedOpening(ds);
+  return buildPromotedOpeningCliInput(ds, head, availableBots);
 }
 
 export type CancelledPendingOpeningCommitOutcome =

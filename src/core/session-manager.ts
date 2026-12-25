@@ -5621,7 +5621,22 @@ async function restoreActiveSessionsBeforeCapacityReady(
       session.queuedPrompt = undefined;
       session.queuedCodexAppText = undefined;
       session.queuedCodexAppMessageContext = undefined;
-      if (session.pendingRepoSetup?.turnId === cancelledHeadTurnId) session.pendingRepoSetup = undefined;
+      const retainedTopicStartRetrySetup = session.pendingRepoSetup?.requiresConfirmation === true
+        && session.pendingRepoSetup.prompt === ''
+        && session.pendingRepoSetup.turnId === undefined;
+      const hasEligibleSuccessor = (session.queuedActivationTail ?? [])
+        .some(entry => !(session.cancelledActivationTurnIds ?? []).includes(entry.turnId));
+      if (session.pendingRepoSetup?.turnId === cancelledHeadTurnId
+        || (retainedTopicStartRetrySetup && !hasEligibleSuccessor)) {
+        session.pendingRepoSetup = undefined;
+        if (retainedTopicStartRetrySetup) {
+          // No eligible activation remains. Leave an explicit empty-started
+          // session rather than a protected retry owner or an empty fork.
+          session.initialUserTurnPending = true;
+          ds.pendingRepo = false;
+          ds.repoCardMessageId = undefined;
+        }
+      }
       if (!ds.pendingRawTurnId || ds.pendingRawTurnId === cancelledHeadTurnId) {
         ds.pendingRawInput = undefined;
         ds.pendingRawInputEnqueuedAt = undefined;
@@ -5631,7 +5646,20 @@ async function restoreActiveSessionsBeforeCapacityReady(
       ds.pendingPromptEnqueuedAt = undefined;
       ds.initialStartPending = false;
       sessionStore.updateSession(session);
+      if (session.pendingRepoSetup?.requiresConfirmation && (session.queuedActivationTail?.length ?? 0) > 0) {
+        const { nextPendingQueuedActivationHead, upgradeRestoredQueuedActivationHeadToOpening } =
+          await import('./pending-opening-stop.js');
+        const head = nextPendingQueuedActivationHead(session);
+        if (head) {
+          const upgradedInput = await upgradeRestoredQueuedActivationHeadToOpening(ds, head);
+          if (!upgradedInput) throw new Error('restored topic-start opening rebuild unavailable');
+          head.cliInput = upgradedInput;
+        }
+      }
       if ((session.queuedActivationTail?.length ?? 0) > 0) promoteQueuedActivationTail(ds, { send: false });
+      if (isPromotedActivationAwaitingTopicStartConfirmation(session)) {
+        restorePendingRepoRuntime(ds);
+      }
     }
     if (session.deferredScheduleRun) {
       const binding = readDeferredTopicBinding(config.session.dataDir, session.sessionId);
@@ -5857,6 +5885,17 @@ async function restoreActiveSessionsBeforeCapacityReady(
     }
     restoredByThisInvocation.push(ds);
     announceSessionRow(ds, bulkDashboardRowOptions);
+    if (isPromotedActivationAwaitingTopicStartConfirmation(session)) {
+      try {
+        await resumeRestoredPendingRepoSetup(ds, activeSessions, options.prepareTurn);
+      } catch (err) {
+        restorePendingRepoRuntime(ds);
+        logger.error(
+          `[${session.sessionId.substring(0, 8)}] Topic-start confirmation restore failed; `
+          + `confirmation metadata retained for retry: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      }
+    }
 
     if (session.initialUserTurnPending) {
       // `hasHistory: true` above means "there may be a CLI process/transcript to
