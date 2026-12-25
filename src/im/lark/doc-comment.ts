@@ -298,6 +298,10 @@ interface DriveCallOpts {
    * actually committed it. Transient reactions need the same principal for
    * their matching delete because update_reaction returns no reaction_id. */
   providerIdentityUsed?: (identity: DocCommentReactionIdentity) => void;
+  /** Reports the tenant attempt outcome before user fallback. `unknown` means
+   * the tenant write may already have committed (timeout/5xx), so cleanup must
+   * try both principals even if the user fallback succeeds. */
+  providerTenantAttempt?: (outcome: 'succeeded' | 'rejected' | 'unknown') => void;
   /**
    * The document this call acts on, when known. Used ONLY to look up which
    * person owns the subscription (see `userOpenId`); it is not sent upstream.
@@ -573,13 +577,18 @@ async function driveApiCall(larkAppId: string, opts: DriveCallOpts): Promise<any
       const res = await callTenant();
       if (res?.code === 0) {
         opts.providerIdentityUsed?.('tenant');
+        opts.providerTenantAttempt?.('succeeded');
         return res;
       }
+      opts.providerTenantAttempt?.('rejected');
       logger.debug(`[doc-comment] tenant call code=${res?.code} (${opts.path})；回退 user 身份`);
     } catch (err) {
-      if (opts.providerRequestStarted && !providerResponseProvesRejection(err)) {
+      const rejected = providerResponseProvesRejection(err);
+      if (opts.providerRequestStarted && !rejected) {
+        opts.providerTenantAttempt?.('unknown');
         throw err;
       }
+      opts.providerTenantAttempt?.(rejected ? 'rejected' : 'unknown');
       logger.debug(`[doc-comment] tenant call threw (${opts.path})；回退 user 身份：${err instanceof Error ? err.message : err}`);
     }
     const res = await callUser();
@@ -1156,7 +1165,15 @@ export async function addCommentReactionChecked(
   replyId: string,
   reactionType: string,
   options: DocProviderEffectOptions & { tenantOnly?: boolean } = {},
-): Promise<{ ok: boolean; reactionId?: string; identity?: DocCommentReactionIdentity }> {
+): Promise<{
+  ok: boolean;
+  reactionId?: string;
+  identity?: DocCommentReactionIdentity;
+  /** True when the tenant attempt may already have committed before fallback.
+   * Callers must clean up both identities instead of trusting `identity` alone. */
+  identityUncertain?: boolean;
+}> {
+  let tenantAttempt: 'succeeded' | 'rejected' | 'unknown' | undefined;
   try {
     let identity: DocCommentReactionIdentity | undefined;
     const res = await driveApiCall(larkAppId, {
@@ -1169,6 +1186,7 @@ export async function addCommentReactionChecked(
       ...(options.tenantOnly ? { tenantOnly: true } : { preferTenant: true }),
       beforeProviderEffect: options.beforeProviderEffect,
       providerIdentityUsed: used => { identity = used; },
+      providerTenantAttempt: outcome => { tenantAttempt = outcome; },
     });
     if (options.tenantOnly && (res?.code === undefined || res.code === 0)) identity = 'tenant';
     const reactionId: string | undefined = res?.data?.reaction_id;
@@ -1177,10 +1195,15 @@ export async function addCommentReactionChecked(
     }
     // 走到这里说明 driveApiCall 没抛（tenantOnly 路径 code!=0 会抛；其余路径
     // 返回体自带 code）。id 可能为空 —— 官方 schema 不承诺，不能据此判失败。
-    return { ok: res?.code === undefined || res.code === 0, reactionId, identity };
+    return {
+      ok: res?.code === undefined || res.code === 0,
+      reactionId,
+      identity,
+      identityUncertain: tenantAttempt === 'unknown' || undefined,
+    };
   } catch (err) {
     logger.warn(`[doc-comment] addCommentReaction failed for reply=${replyId.slice(0, 12)}: ${err instanceof Error ? err.message : err}`);
-    return { ok: false };
+    return { ok: false, identityUncertain: tenantAttempt === 'unknown' || undefined };
   }
 }
 

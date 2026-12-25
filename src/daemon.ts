@@ -40284,7 +40284,9 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
             commentId, userReplyId, receivedEmoji);
           if (reaction.ok) {
             reactionId = reaction.reactionId;
-            reactionIdentity = reaction.identity;
+            // 若 tenant 尝试结果未知且 user 回退成功，tenant 表情也可能已落地；
+            // 留空身份让清理同时尝试 tenant/user，避免只删 user 而残留 tenant。
+            reactionIdentity = reaction.identityUncertain ? undefined : reaction.identity;
           }
         }
       }

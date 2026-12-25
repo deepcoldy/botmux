@@ -5662,6 +5662,14 @@ describe('document comment canonical ownership and single-flight delivery', () =
       // A failed/unknown add may have committed server-side; keep the type for idempotent cleanup.
       expect(ds.session.docCommentTargets?.['reply-unknown-add-result']?.reactionType).toBe('THINKING');
 
+      addSpy.mockResolvedValueOnce({ ok: true, identity: 'user', identityUncertain: true });
+      await expect(handleDocComment(docCtx(sub, 'ambiguous-identity'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-ambiguous-identity', 'reply-ambiguous-identity', 'THINKING',
+      );
+      // The tenant attempt may have committed too; omit the identity so cleanup tries both principals.
+      expect(ds.session.docCommentTargets?.['reply-ambiguous-identity']?.reactionIdentity).toBeUndefined();
+
       addSpy.mockClear();
       botCfg.silentTurnReactions = true;
       await expect(handleDocComment(docCtx(sub, 'silent-emoji'))).resolves.toBe(true);
