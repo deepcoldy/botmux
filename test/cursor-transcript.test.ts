@@ -1663,6 +1663,16 @@ describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', 
     ]);
   });
 
+  it('fails the next turn when an untruncated success footer precedes it in the same read', () => {
+    writeFileSync(path, turnBody('Q1', 'A1') + FOOTER_OK + line(cursorUser('Q2')) + errorFooter);
+    expect(drainCursorTranscript(path, 0).events.map(e => [e.kind, e.terminalStatus])).toEqual([
+      ['user', undefined],
+      ['assistant_final', undefined],
+      ['user', undefined],
+      ['assistant_final', 'failed'],
+    ]);
+  });
+
   it('fails the turn on hc with markers when user line and error footer arrive in separate reads', () => {
     const q = new CodexBridgeQueue();
     const ingest = attach(q, 'hc', 0, { cursorInputMarkers: true });
