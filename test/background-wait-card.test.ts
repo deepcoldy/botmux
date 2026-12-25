@@ -698,7 +698,7 @@ describe('activity-triggered refresh boundaries', () => {
     });
   });
 
-  it.each(['codex-app', 'codex', 'traex'] as const)('repaints the original %s card from a real follow-up admission', async cli => {
+  it.each(['codex-app', 'codex', 'traex', 'claude-code'] as const)('repaints the original %s card from a real follow-up admission', async cli => {
     await withActivityClock(async () => {
       await beginActivity(cli, 'off');
       (worker as any).send.mockReturnValue(true);
