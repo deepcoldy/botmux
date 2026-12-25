@@ -7269,12 +7269,13 @@ function runnerDeliveryBotRecipientOpenId(
 
 // 旁问、进度等轻量回复没有用量快照，仍遵循同一组页脚偏好。
 // turnId 必须是这张卡实际投递用的轮次：定时任务注入在跑的会话时不改 currentTurnId。
-function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefined) {
+/** bodyOnly：进展卡只有正文，不能因共享状态多出页脚。 */
+function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefined, bodyOnly = false) {
   let cfg: BotConfig;
   try { cfg = getBot(ds.larkAppId).config; } catch { return undefined; }
   const preferences = normalizeReplyFooter(cfg);
   return { ...replyFooterPresentation(preferences, ds.session.sessionId, footerSessionNameForTurn(ds, preferences, turnId)),
-    ...footerContextSharingForTurn(ds, turnId) };
+    ...(bodyOnly ? {} : footerContextSharingForTurn(ds, turnId)) };
 }
 
 /** 会话名只在本会话所在的群和话题里显示：卡片所属轮次改投定时结果目标或私聊提问人时只留短 ID。
@@ -45879,7 +45880,7 @@ function setupWorkerHandlers(
         const answer = text.length > ABSORBED_REPLY_MAX_CHARS
           ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : text;
-        const presentation = auxiliaryReplyPresentation(ds, msg.turnId);
+        const presentation = auxiliaryReplyPresentation(ds, msg.turnId, !!msg.progress);
         // Mid-turn progress matches `botmux send --response-kind progress`: a
         // plain body-only card without the heavy contextual title/label chrome.
         // Folded follow-up answers keep the contextual header so users can tell
@@ -47364,7 +47365,7 @@ async function deliverAntigravityBackgroundCarriers(
     const answer = text.length > ABSORBED_REPLY_MAX_CHARS
       ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
     const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
-      presentation: auxiliaryReplyPresentation(ds, identity.turnId),
+      presentation: auxiliaryReplyPresentation(ds, identity.turnId, !final),
       workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
     state.snapshot = { sessionId, card };
   }
