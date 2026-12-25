@@ -266,7 +266,17 @@ export function validatePersonalSubstituteCommandConflicts(config: PersonalSubst
   // them effective again without a second save in the advanced dialog.
 }
 
+const PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR = /[\s,，]+/u;
+
+/** Validate the raw Dashboard text before canonicalization can discard an
+ * invalid non-empty token and turn it into the explicit empty-list policy. */
+export function validatePersonalSubstitutePrefixText(text: string): void {
+  for (const token of text.split(PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR)) {
+    if (token && !normalizeToken(token)) throw new Error('personalSubstitute_trigger_conflict');
+  }
+}
+
 /** Dashboard convenience: comma/whitespace separated text → canonical tokens. */
 export function parsePersonalSubstitutePrefixText(text: string): string[] {
-  return [...new Set(text.split(/[\s,，]+/u).map(normalizeToken).filter((value): value is string => !!value))];
+  return [...new Set(text.split(PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR).map(normalizeToken).filter((value): value is string => !!value))];
 }

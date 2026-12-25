@@ -311,6 +311,13 @@ export function evaluatePersonalSubstituteGate(
   const prefix = matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
+  // With no prefix token there is no deliberate owner instruction to distinguish
+  // from ordinary owner speech. Keep that speech as presence evidence only;
+  // signed/known echoes were already handled above. Legacy non-empty prefix
+  // policies retain their existing explicit and relaxed owner-trigger rules.
+  if (ownerSender && effectivePrefixes.length === 0) {
+    return denied('sender_ignored', false, dutyActive);
+  }
   if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned) {
     return denied('mention_required', explicitPrefix, dutyActive);
   }

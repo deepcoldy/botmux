@@ -13,6 +13,7 @@ import {
   PERSONAL_SUBSTITUTE_PROMPT_MAX,
   parsePersonalSubstitutePrefixText,
   validatePersonalSubstituteCommandConflicts,
+  validatePersonalSubstitutePrefixText,
   type PersonalSubstituteGlobalConfig,
 } from '../../core/personal-substitute-config.js';
 import { OWNER_SEND_SIGNATURE_MAX } from '../../core/owner-send-signature.js';
@@ -599,6 +600,7 @@ export function PersonalSubstituteSettingsEditor(props: {
     normalizedList(draft[field]).every(value => value.startsWith('ou_')));
   let commandError: string | null = null;
   try {
+    validatePersonalSubstitutePrefixText(draft.triggerPrefixes.join('\n'));
     validatePersonalSubstituteCommandConflicts({
       enabled: candidate.enabled,
       triggerPrefixes: candidate.triggerPrefixes,

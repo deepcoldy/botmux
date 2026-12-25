@@ -3114,11 +3114,21 @@ function isSubstituteExcludedChat(cfg: { excludedChats?: string[] } | undefined,
   return cfg?.excludedChats?.includes(chatId) ?? false;
 }
 
-function isSubstituteAllowedChat(cfg: { chats?: string[]; excludedChats?: string[] } | undefined, chatId: string): boolean {
+function isSubstituteAllowedChat(cfg: {
+  chats?: string[];
+  excludedChats?: string[];
+  personalSubstitute?: { chatScope?: string; chats?: string[] };
+} | undefined, chatId: string): boolean {
   // 黑名单先判且 deny-wins：命中即整段替身触发块短路（连带跳过其后的运行态
   // 开关 isSubstituteEnabledForChat），因此配置黑名单 = 硬关闭，/substitute on
   // 也翻不回来。对普通群与话题群一视同仁，与白名单同层。
   if (isSubstituteExcludedChat(cfg, chatId)) return false;
+  // Personal allowlist semantics come from the authoritative global block:
+  // an explicitly empty / omitted list admits no chat. Composition intentionally
+  // omits an empty effective list, which must not become legacy "all chats".
+  if (cfg?.personalSubstitute?.chatScope === 'allowlist') {
+    return cfg.personalSubstitute.chats?.includes(chatId) === true;
+  }
   if (!cfg?.chats?.length) return true;
   return cfg.chats.includes(chatId);
 }
@@ -10146,6 +10156,9 @@ export function createLarkEventDispatcherRuntime(
         && substituteCfg?.personalSubstitute !== undefined
         && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
         && !substituteMention
+        // Mentionless routing always uses the canonical human target. App-only
+        // target lists cannot synthesize a turn and must not silence normal Bot.
+        && substituteCfg.targets.some(target => !target.appId && !!(target.openId || target.userId || target.unionId))
         && isUnprefixedMentionlessCandidate(substituteCfg.personalSubstitute);
       const configuredIntentPlugin = getBot(larkAppId).config.substituteIntentPlugin;
       const intentPlugin = substituteMention && configuredIntentPlugin;
@@ -10163,11 +10176,16 @@ export function createLarkEventDispatcherRuntime(
       if (substituteCfg?.enabled === true && chatType === 'group'
           && substituteCfg.personalSubstitute?.enableGroup !== false
           && isSubstituteAllowedChat(substituteCfg, chatId)) {
-        const chatMode = await resolveEventChatMode(larkAppId, chatId, primary?.context.chatModeAttempt);
+        const chatModeResolution = await resolveEventChatModeWithFallback(larkAppId, chatId, primary?.context.chatModeAttempt);
+        const chatMode = chatModeResolution.mode;
         const modeSupported = chatMode === 'group'
           // 话题群支持默认开（缺省=开，normalize 只在显式 false 时关）。
           || (chatMode === 'topic' && substituteCfg.topicGroups !== false);
-        if (modeSupported && isSubstituteEnabledForChat(larkAppId, chatId)) {
+        // Cold lookup failures resolve to an unconfirmed group fallback. The
+        // new all-message candidate fails OPEN to ordinary Bot routing; explicit
+        // prefix / @target candidates keep their previous fallback behavior.
+        const unconfirmedUnprefixedCandidate = personalMentionlessUnprefixedCandidate && chatModeResolution.fallback;
+        if (modeSupported && !unconfirmedUnprefixedCandidate && isSubstituteEnabledForChat(larkAppId, chatId)) {
           substituteChatMode = chatMode as 'group' | 'topic';
         }
       }
@@ -10218,6 +10236,13 @@ export function createLarkEventDispatcherRuntime(
         // old keywords with newly saved targets can bypass the hand-off gate.
         ? resolveSubstituteTrigger(larkAppId, message, substituteCfg, sender)
         : undefined;
+      // This candidate explicitly excludes substituteMention, so a direct Bot
+      // request here has only the synthetic human target. Keep direct @Bot on
+      // its ordinary identity route; @Bot + @target remains an intentional
+      // substitute hand-off. Clear before creating the personal dedup claim.
+      if (explicitlyMentionedThisBot && personalMentionlessUnprefixedCandidate) {
+        substituteTrigger = undefined;
+      }
       if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence) {
         const evidence = substituteTrigger.personalEvidence;
         const claim = personalSubstituteMessageDedup(larkAppId).claimWithLease({

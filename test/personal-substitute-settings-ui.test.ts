@@ -777,6 +777,26 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(onSave.mock.calls[1][0]).toMatchObject({ triggerPrefixes: ['/ai'] });
   });
 
+  it.each([
+    { label: 'a single invalid token', raw: 'x'.repeat(33) },
+    { label: 'an invalid token mixed with a valid prefix', raw: `/ai\n${'x'.repeat(33)}` },
+  ])('rejects $label instead of silently saving a different prefix policy', async ({ raw }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+    }));
+    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
+    act(() => prefixInput.props.onChange({ currentTarget: { value: raw } }));
+
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(save.props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
+      .toBe('commands');
+    await act(async () => save.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
   it('summarizes no @ or prefix requirement when mention is off and the prefix list is empty', async () => {
     vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
     const { renderer } = await mountEditor(value({
