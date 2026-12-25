@@ -51195,8 +51195,14 @@ function scheduleBusyPatternIdleProbe(source: string): void {
   stopBusyPatternIdleProbe();
   if (!continuing) {
     busyReadyFallbackGate.reset();
-    idleProbeSkipLogThrottle.reset();
   }
+  // The skip-log throttle must NOT reset here. The tick callback clears
+  // busyPatternIdleProbeTimer before running probeBusyPatternIdle, so a branch
+  // that self-rearms through this function (pending tasks, post-settle hold,
+  // quiet takeover) is misclassified as a fresh schedule; resetting on every
+  // such re-arm would make the throttle emit on every tick. Re-entry after the
+  // hold clears is covered by the reset() calls on the non-skip probe paths,
+  // while source/reason/turn changes are part of the throttle key.
   if ((!cliAdapter?.busyPattern && !cliAdapter?.isSessionBusy) || !backend) return;
   if (!cliAdapter?.isSessionBusy) {
     if (!canCaptureBusyPatternScreen(backend)) return;

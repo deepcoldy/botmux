@@ -140,4 +140,113 @@ describe('worker probeBusyPatternIdle skip-log throttling', () => {
 
     scope.stopBusyPatternIdleProbe();
   });
+
+  it('throttles pending-task skip logs when the probe self-rearms through scheduleBusyPatternIdleProbe', async () => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_000_000);
+
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const logs: string[] = [];
+    const scope: Record<string, any> = {
+      cliAdapter: { ...agyAdapter, isSessionBusy: () => false },
+      idleDetector: undefined,
+      backend: { captureCurrentScreen: () => 'screen' },
+      isPromptReady: false,
+      awaitingFirstPrompt: false,
+      cliSpawnGeneration: 1,
+      currentBotmuxTurnId: 'turn-1',
+      currentBotmuxDispatchAttempt: 1,
+      busyReadyDeferral: new BusyReadyDeferralTracker(),
+      busyReadyFallbackGate: new BusyReadyFallbackGate(() => ({ fallbackMs: 2_000, stableScreenMs: 1_000 })),
+      busyPatternIdleProbeTimer: null,
+      cursorIdleProbeConfirmTimer: null,
+      IDLE_PROBE_INTERVAL_MS: 3_500,
+      lastPtyOutputAtMs: Date.now(),
+      lastWebTerminalInputAtMs: 0,
+      lastRawInputWriteAtMs: 0,
+      backendScreenRevision: 1,
+      log: (msg: string) => { logs.push(msg); },
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      canCaptureBusyPatternScreen: () => true,
+      hasLiveAntigravityPendingTasks: () => true,
+      traexQuestionHoldsIdle: () => false,
+      deferBusyReady: () => {},
+      maybeForceReadyOnStaleBusyMarker: () => false,
+      cliProcessAliveProbe: () => () => true,
+    };
+    scope.stopBusyPatternIdleProbe = loadWorkerFunction('stopBusyPatternIdleProbe', scope);
+    scope.probeBusyPatternIdle = loadWorkerFunction('probeBusyPatternIdle', scope);
+    scope.scheduleBusyPatternIdleProbe = loadWorkerFunction('scheduleBusyPatternIdleProbe', scope);
+
+    // Every tick nulls the timer before probing; the pending-task branch then
+    // self-rearms via scheduleBusyPatternIdleProbe. That must not reset the
+    // throttle on every tick (which would make the log flood unthrottled).
+    scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+    await vi.advanceTimersByTimeAsync(55_000);
+    const skipLogs55 = logs.filter(l => l.includes('background task(s)/subagent(s) pending'));
+    expect(skipLogs55).toEqual([
+      'Antigravity post-submit idle probe skipped: Antigravity background task(s)/subagent(s) pending',
+    ]);
+
+    await vi.advanceTimersByTimeAsync(12_000);
+    const skipLogs67 = logs.filter(l => l.includes('background task(s)/subagent(s) pending'));
+    expect(skipLogs67).toHaveLength(2);
+    expect(skipLogs67[1]).toMatch(/\(suppressed \d+ repeats\)$/);
+
+    scope.stopBusyPatternIdleProbe();
+  });
+
+  it('emits the same skip reason verbatim again after a healthy probe path resets the throttle', () => {
+    let hold: 'blocked' | undefined = 'blocked';
+    let sessionBusy = false;
+    const logs: string[] = [];
+    const message = 'test idle probe skipped: program status authoritatively reports blocked';
+    const scope: Record<string, any> = {
+      cliAdapter: {
+        id: 'generic-test-cli',
+        busyPattern: /busy/,
+        isSessionBusy: () => sessionBusy,
+      },
+      backend: { captureCurrentScreen: () => 'busy glyph' },
+      sessionId: 'sess-1',
+      lastSpawnEffectiveCliSessionId: 'cid-1',
+      cliSpawnGeneration: 1,
+      currentBotmuxTurnId: 'turn-1',
+      currentBotmuxDispatchAttempt: 1,
+      isPromptReady: false,
+      awaitingFirstPrompt: false,
+      backendScreenRevision: 1,
+      log: (msg: string) => { logs.push(msg); },
+      traexQuestionHoldsIdle: () => false,
+      hasLiveAntigravityPendingTasks: () => false,
+      programStatusHoldReasonForBusyProbe: () => hold,
+      cliProcessAliveProbe: () => () => true,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+      captureBackendScreen: () => 'busy glyph',
+      busyProbeRegion: (content: string) => content,
+    };
+    const probeBusyPatternIdle = loadWorkerFunction<(source: string, be: unknown) => boolean>(
+      'probeBusyPatternIdle', scope,
+    );
+
+    // First blocked hold emits verbatim.
+    expect(probeBusyPatternIdle('test', scope.backend)).toBe(false);
+
+    // Hold clears and the session-state busy branch is a non-skip path: it
+    // resets the throttle. Re-entering the same blocked hold must emit verbatim.
+    hold = undefined;
+    sessionBusy = true;
+    expect(probeBusyPatternIdle('test', scope.backend)).toBe(false);
+    sessionBusy = false;
+    hold = 'blocked';
+    expect(probeBusyPatternIdle('test', scope.backend)).toBe(false);
+
+    // Same guarantee through the authoritative-screen geometry reset.
+    hold = undefined;
+    expect(probeBusyPatternIdle('test', scope.backend)).toBe(false);
+    hold = 'blocked';
+    expect(probeBusyPatternIdle('test', scope.backend)).toBe(false);
+
+    expect(logs).toEqual([message, message, message]);
+  });
 });
