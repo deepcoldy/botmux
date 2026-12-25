@@ -554,6 +554,8 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     BOTS_CONFIG: process.env.BOTS_CONFIG,
     BOTMUX_LARK_APP_ID: process.env.BOTMUX_LARK_APP_ID,
     BOTMUX_COST_DISPLAY: process.env.BOTMUX_COST_DISPLAY,
+    BOTMUX_CARD_PRICING: process.env.BOTMUX_CARD_PRICING,
+    BOTMUX_BOT_INDEX: process.env.BOTMUX_BOT_INDEX,
   };
 
   beforeEach(() => {
@@ -562,6 +564,8 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     process.env.BOTS_CONFIG = botsFile;
     delete process.env.BOTMUX_LARK_APP_ID;
     delete process.env.BOTMUX_COST_DISPLAY;
+    delete process.env.BOTMUX_CARD_PRICING;
+    delete process.env.BOTMUX_BOT_INDEX;
     botRegistry.__testOnly_resetBotRegistry();
   });
 
@@ -595,6 +599,114 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     process.env.BOTMUX_COST_DISPLAY = 'usd';
     expect(botRegistry.resolveCostDisplay('app_sandbox')).toBe('usd');
     expect(botRegistry.resolveCostDisplay('app_other')).toBe('off');
+  });
+
+  it('resolves pricing overrides from registry, disk bots.json (worker/CLI fallback), and own-bot env', () => {
+    // Disk fallback when in-memory registry is empty (e.g. worker spawning child env)
+    writeFileSync(botsFile, JSON.stringify([
+      {
+        larkAppId: 'app_priced',
+        larkAppSecret: 's',
+        pricing: {
+          usdCny: 7.5,
+          models: { 'gpt-5': { input: 2, output: 12 } },
+        },
+      },
+      { larkAppId: 'app_unpriced', larkAppSecret: 's' },
+    ]));
+    expect(botRegistry.resolveBotPricingOverrides('app_priced')).toEqual({
+      usdCny: 7.5,
+      models: { 'gpt-5': { input: 2, output: 12 } },
+    });
+    expect(botRegistry.resolveBotPricingOverrides('app_unpriced')).toBeUndefined();
+
+    // Hot disk update invalidates the cache without needing registry reload
+    writeFileSync(botsFile, JSON.stringify([
+      {
+        larkAppId: 'app_priced',
+        larkAppSecret: 's',
+        pricing: { usdCny: 6.8 },
+      },
+      { larkAppId: 'app_unpriced', larkAppSecret: 's' },
+    ]));
+    expect(botRegistry.resolveBotPricingOverrides('app_priced')).toEqual({ usdCny: 6.8 });
+
+    // A bot explicitly present on disk with no pricing must not fall back to stale env
+    process.env.BOTMUX_LARK_APP_ID = 'app_unpriced';
+    process.env.BOTMUX_CARD_PRICING = JSON.stringify({ usdCny: 9.9 });
+    expect(botRegistry.resolveBotPricingOverrides('app_unpriced')).toBeUndefined();
+
+    // Own-bot env fallback when the bot is absent from readable bots.json (sandboxed pane)
+    process.env.BOTMUX_LARK_APP_ID = 'app_sandbox';
+    process.env.BOTMUX_CARD_PRICING = JSON.stringify({ usdCny: 7.4, models: { 'gpt-5': { input: 1.5, output: 8 } } });
+    expect(botRegistry.resolveBotPricingOverrides('app_sandbox')).toEqual({
+      usdCny: 7.4,
+      models: { 'gpt-5': { input: 1.5, output: 8 } },
+    });
+    expect(botRegistry.resolveBotPricingOverrides('app_other')).toBeUndefined();
+
+    // In-memory registry wins over disk bots.json when registered
+    botRegistry.registerBot({
+      larkAppId: 'app_priced',
+      larkAppSecret: 's',
+      cliId: 'claude-code',
+      pricing: { usdCny: 7.1 },
+    } as any);
+    expect(botRegistry.resolveBotPricingOverrides('app_priced')).toEqual({ usdCny: 7.1 });
+  });
+
+  it('selects the raw bots.json row by BOTMUX_BOT_INDEX for duplicate appId rows', () => {
+    // Duplicate hosted/direct rows share an appId; a later disabled slot keeps
+    // its array index and must not overwrite the running slot's pricing.
+    writeFileSync(botsFile, JSON.stringify([
+      { larkAppId: 'app_dup', larkAppSecret: 's', pricing: { usdCny: 7.5 } },
+      { larkAppId: 'app_dup', larkAppSecret: 's', disabled: true, pricing: { usdCny: 99 } },
+    ]));
+    process.env.BOTMUX_BOT_INDEX = '0';
+    expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
+
+    // Two enabled duplicates are legitimate (hosted/direct): the index still
+    // selects the exact raw row rather than last-row-wins.
+    writeFileSync(botsFile, JSON.stringify([
+      { larkAppId: 'app_dup', larkAppSecret: 's', pricing: { usdCny: 7.5 } },
+      { larkAppId: 'app_dup', larkAppSecret: 's', pricing: { usdCny: 8.8 } },
+    ]));
+    expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
+
+    // Without an index (CLI pane strips BOTMUX_BOT_INDEX), multiple enabled
+    // matches are ambiguous: do not guess a row, use the worker-injected env.
+    delete process.env.BOTMUX_BOT_INDEX;
+    process.env.BOTMUX_LARK_APP_ID = 'app_dup';
+    process.env.BOTMUX_CARD_PRICING = JSON.stringify({ usdCny: 7.5 });
+    expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
+
+    // A unique enabled row is still authoritative over a later disabled dup.
+    process.env.BOTMUX_CARD_PRICING = JSON.stringify({ usdCny: 9.9 });
+    writeFileSync(botsFile, JSON.stringify([
+      { larkAppId: 'app_dup', larkAppSecret: 's', pricing: { usdCny: 7.5 } },
+      { larkAppId: 'app_dup', larkAppSecret: 's', disabled: true, pricing: { usdCny: 99 } },
+    ]));
+    expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
+  });
+
+  it('uses the sole runnable row when duplicates are pending, deactivating, retired, or activating', () => {
+    // No BOTMUX_BOT_INDEX and no env snapshot (offline host CLI with an empty
+    // registry): non-runnable slots must not count as a second candidate.
+    const cases: Array<Record<string, unknown>> = [
+      { activationPending: true },
+      { activationDeactivating: { jobId: 'job-1' } },
+      { activationStarting: { appId: 'app_life', jobId: 'job-1' } },
+      { activationCommitted: { appId: 'app_life', jobId: 'job-1' } },
+      { cliId: 'gemini' },
+    ];
+    for (const marker of cases) {
+      writeFileSync(botsFile, JSON.stringify([
+        { larkAppId: 'app_life', larkAppSecret: 's', cliId: 'claude-code', pricing: { usdCny: 7.5 } },
+        { larkAppId: 'app_life', larkAppSecret: 's', pricing: { usdCny: 99 }, ...marker },
+      ]));
+      expect(botRegistry.resolveBotPricingOverrides('app_life'), JSON.stringify(marker))
+        .toEqual({ usdCny: 7.5 });
+    }
   });
 
   it('registers costDisplay in bot-config-store and persists sparsely via card-prefs-store', async () => {

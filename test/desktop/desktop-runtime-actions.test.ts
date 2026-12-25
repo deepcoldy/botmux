@@ -3,6 +3,8 @@ import {
   createRuntimeStateMonitor,
   locateDashboard,
   runRuntimeAction,
+  selectDesktopDashboardUrl,
+  selectDesktopDashboardUrls,
 } from '../../src/desktop/host/runtime-actions.js';
 
 const compatManifest = {
@@ -63,6 +65,85 @@ describe('native desktop runtime monitor', () => {
   });
 });
 
+describe('desktop dashboard URL selection', () => {
+  it('orders candidates loopback > private/CGNAT > platform URL', () => {
+    const output = [
+      'https://platform.example.test/?t=platform-token',
+      'http://100.64.10.20:7891/?t=tailscale',
+      'http://10.92.89.226:7891/?t=lan',
+      'http://127.0.0.1:7891/?t=loopback',
+      'http://localhost:7891/?t=localhost',
+      'http://[::1]:7891/?t=ipv6-loopback',
+    ].join('\n');
+
+    expect(selectDesktopDashboardUrls(output)).toEqual([
+      'http://127.0.0.1:7891/?t=loopback',
+      'http://localhost:7891/?t=localhost',
+      'http://[::1]:7891/?t=ipv6-loopback',
+      'http://100.64.10.20:7891/?t=tailscale',
+      'http://10.92.89.226:7891/?t=lan',
+      'https://platform.example.test/?t=platform-token',
+    ]);
+  });
+
+  it('treats RFC6598 CGNAT 100.64.0.0/10 boundaries as local direct addresses', () => {
+    for (const host of ['100.64.0.0', '100.127.255.255']) {
+      const selected = selectDesktopDashboardUrl([
+        'https://platform.example.test/',
+        `http://${host}:7891/?t=local`,
+      ].join('\n'));
+      expect(selected).toBe(`http://${host}:7891/?t=local`);
+    }
+  });
+
+  it.each([
+    ['100.63.255.255'],
+    ['100.128.0.0'],
+  ])('does not classify %s (outside 100.64.0.0/10) as local', (host) => {
+    const selected = selectDesktopDashboardUrl([
+      'https://platform.example.test/',
+      `http://${host}:7891/?t=not-local`,
+    ].join('\n'));
+    expect(selected).toBe('https://platform.example.test/');
+  });
+
+  it('recognizes RFC3927 link-local addresses as local', () => {
+    const selected = selectDesktopDashboardUrl([
+      'https://platform.example.test/',
+      'http://169.254.10.20:7891/?t=local',
+    ].join('\n'));
+    expect(selected).toBe('http://169.254.10.20:7891/?t=local');
+  });
+
+  it('recognizes IPv4-mapped and unique-local IPv6 literals as local', () => {
+    const selected = selectDesktopDashboardUrl([
+      'https://platform.example.test/',
+      'http://[::ffff:100.64.0.1]:7891/?t=mapped',
+      'http://[fd7a:115c:a1e0::1]:7891/?t=ula',
+    ].join('\n'));
+    // Both are local tier; output order breaks the tie, so the mapped literal wins.
+    expect(selected).toBe('http://[::ffff:100.64.0.1]:7891/?t=mapped');
+
+    expect(selectDesktopDashboardUrls([
+      'https://platform.example.test/',
+      'http://[fe80::1]:7891/?t=link',
+    ].join('\n'))).toEqual(['http://[fe80::1]:7891/?t=link', 'https://platform.example.test/']);
+  });
+
+  it('keeps output order within one tier and deduplicates identical URLs', () => {
+    const output = [
+      'http://10.0.0.1:7891/?t=a',
+      'http://192.168.1.2:7891/?t=b',
+      'http://10.0.0.1:7891/?t=a',
+    ].join('\n');
+
+    expect(selectDesktopDashboardUrls(output)).toEqual([
+      'http://10.0.0.1:7891/?t=a',
+      'http://192.168.1.2:7891/?t=b',
+    ]);
+  });
+});
+
 describe('native desktop dashboard discovery', () => {
   beforeEach(() => {
     vi.unstubAllGlobals();
@@ -113,6 +194,221 @@ describe('native desktop dashboard discovery', () => {
     expect(fetch).toHaveBeenCalledWith('http://10.92.89.226:7891/__desktop/compat?t=local-token', expect.any(Object));
   });
 
+  it('prefers a Tailscale/CGNAT direct URL over the platform link and probes it', async () => {
+    const fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue(compatManifest),
+    });
+    vi.stubGlobal('fetch', fetch);
+    const runtime = {
+      getState: vi.fn().mockResolvedValue({ status: 'running' }),
+      currentDashboard: vi.fn().mockResolvedValue({
+        code: 0,
+        stdout: [
+          'https://platform.example.test/?t=platform-token',
+          '本地直连(平台异常时可用): http://100.64.10.20:7891/?t=local-token',
+        ].join('\n'),
+        stderr: '',
+      }),
+      dashboard: vi.fn(),
+    };
+
+    await expect(locateDashboard(runtime as any)).resolves.toEqual({
+      ok: true,
+      url: 'http://100.64.10.20:7891/?t=local-token',
+      source: 'current',
+    });
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledWith(
+      'http://100.64.10.20:7891/__desktop/compat?t=local-token',
+      expect.any(Object),
+    );
+  });
+
+  it('uses structured dashboardUrls before parsing stdout when available', async () => {
+    const fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue(compatManifest),
+    });
+    vi.stubGlobal('fetch', fetch);
+    const runtime = {
+      getState: vi.fn().mockResolvedValue({ status: 'running' }),
+      currentDashboard: vi.fn().mockResolvedValue({
+        code: 0,
+        stdout: '',
+        stderr: '',
+        dashboardUrls: {
+          url: 'https://platform.example.test/?t=platform-token',
+          localUrl: 'http://100.64.0.5:7891/?t=structured-local',
+        },
+      }),
+      dashboard: vi.fn(),
+    };
+
+    await expect(locateDashboard(runtime as any)).resolves.toEqual({
+      ok: true,
+      url: 'http://100.64.0.5:7891/?t=structured-local',
+      source: 'current',
+    });
+    expect(fetch).toHaveBeenCalledWith(
+      'http://100.64.0.5:7891/__desktop/compat?t=structured-local',
+      expect.any(Object),
+    );
+  });
+
+  it('falls back to the next local candidate when the first returns 401', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 401, json: vi.fn() })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue(compatManifest),
+      });
+    vi.stubGlobal('fetch', fetch);
+    const runtime = {
+      getState: vi.fn().mockResolvedValue({ status: 'running' }),
+      currentDashboard: vi.fn().mockResolvedValue({
+        code: 0,
+        stdout: [
+          'http://100.64.1.10:7891/?t=stale-token',
+          'http://192.168.1.20:7891/?t=good-token',
+        ].join('\n'),
+        stderr: '',
+      }),
+      dashboard: vi.fn(),
+    };
+
+    await expect(locateDashboard(runtime as any)).resolves.toEqual({
+      ok: true,
+      url: 'http://192.168.1.20:7891/?t=good-token',
+      source: 'current',
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+    expect(fetch.mock.calls[0]?.[0]).toContain('100.64.1.10');
+    expect(fetch.mock.calls[1]?.[0]).toContain('192.168.1.20');
+  });
+
+  it('falls back to the next candidate when the first is unreachable', async () => {
+    const fetch = vi.fn()
+      .mockRejectedValueOnce(new Error('ECONNREFUSED'))
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue(compatManifest),
+      });
+    vi.stubGlobal('fetch', fetch);
+    const runtime = {
+      getState: vi.fn().mockResolvedValue({ status: 'running' }),
+      currentDashboard: vi.fn().mockResolvedValue({
+        code: 0,
+        stdout: [
+          'http://127.0.0.1:7891/?t=dead-loopback',
+          'http://100.64.1.10:7891/?t=tailscale',
+        ].join('\n'),
+        stderr: '',
+      }),
+      dashboard: vi.fn(),
+    };
+
+    await expect(locateDashboard(runtime as any)).resolves.toMatchObject({
+      ok: true,
+      url: 'http://100.64.1.10:7891/?t=tailscale',
+      source: 'current',
+    });
+    expect(fetch).toHaveBeenCalledTimes(2);
+  });
+
+  it.each([401, 403] as const)(
+    'reports %s from a platform-only candidate as unauthorized, not incompatible',
+    async (status) => {
+      const fetch = vi.fn().mockResolvedValue({
+        ok: false,
+        status,
+        json: vi.fn(),
+      });
+      vi.stubGlobal('fetch', fetch);
+      const runtime = {
+        getState: vi.fn().mockResolvedValue({ status: 'running' }),
+        currentDashboard: vi.fn().mockResolvedValue({
+          code: 0,
+          stdout: 'https://platform.example.test/?t=platform-token\n',
+          stderr: '',
+        }),
+        dashboard: vi.fn(),
+      };
+
+      const result = await locateDashboard(runtime as any);
+
+      expect(result).toMatchObject({ ok: false, reason: 'unauthorized' });
+      if (result.ok) throw new Error('expected failure');
+      expect(result.message).toContain(String(status));
+      expect(result.message).not.toContain('未提供 Desktop 兼容协议');
+      expect(result.message).not.toContain('请升级或切换全局 botmux CLI');
+      expect(runtime.dashboard).not.toHaveBeenCalled();
+    },
+  );
+
+  it('keeps reporting 404 as incompatible so old CLIs stay diagnosable', async () => {
+    const fetch = vi.fn().mockResolvedValue({
+      ok: false,
+      status: 404,
+      json: vi.fn(),
+    });
+    vi.stubGlobal('fetch', fetch);
+    const runtime = {
+      getState: vi.fn().mockResolvedValue({ status: 'running' }),
+      currentDashboard: vi.fn().mockResolvedValue({
+        code: 0,
+        stdout: 'http://100.64.1.10:7891/?t=local\n',
+        stderr: '',
+      }),
+      dashboard: vi.fn(),
+    };
+
+    const result = await locateDashboard(runtime as any);
+
+    expect(result).toMatchObject({ ok: false, reason: 'incompatible' });
+    if (result.ok) throw new Error('expected failure');
+    expect(result.message).toContain('/__desktop/compat');
+  });
+
+  it('stops probing further candidates after a definitive protocol failure (404)', async () => {
+    const fetch = vi.fn()
+      .mockResolvedValueOnce({ ok: false, status: 404, json: vi.fn() })
+      .mockResolvedValueOnce({
+        ok: true,
+        status: 200,
+        json: vi.fn().mockResolvedValue(compatManifest),
+      });
+    vi.stubGlobal('fetch', fetch);
+    const runtime = {
+      getState: vi.fn().mockResolvedValue({ status: 'running' }),
+      currentDashboard: vi.fn().mockResolvedValue({
+        code: 0,
+        stdout: [
+          'http://100.64.1.10:7891/?t=old',
+          'http://192.168.1.20:7891/?t=good',
+        ].join('\n'),
+        stderr: '',
+      }),
+      dashboard: vi.fn(),
+    };
+
+    const result = await locateDashboard(runtime as any);
+
+    expect(result).toMatchObject({ ok: false, reason: 'incompatible' });
+    if (result.ok) throw new Error('expected failure');
+    expect(result.message).toContain('/__desktop/compat');
+    // Every candidate fronts the same runtime: a 404 on the first (local) one is
+    // definitive, so the second candidate must not be probed. The second mock is
+    // a positive control — without the short-circuit the chain would succeed.
+    expect(fetch).toHaveBeenCalledTimes(1);
+    expect(fetch.mock.calls[0]?.[0]).toContain('100.64.1.10');
+    expect(runtime.dashboard).not.toHaveBeenCalled();
+  });
+
   it('creates a dashboard URL only when no active dashboard token exists', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({
       ok: true,
@@ -131,6 +427,45 @@ describe('native desktop dashboard discovery', () => {
       source: 'ensured',
     });
     expect(runtime.dashboard).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-reads structured local URLs after ensure when stdout hides the token link', async () => {
+    const fetch = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue(compatManifest),
+    });
+    vi.stubGlobal('fetch', fetch);
+    const currentDashboard = vi.fn()
+      .mockResolvedValueOnce({ code: 1, stdout: '', stderr: 'no-active-token' })
+      .mockResolvedValueOnce({
+        code: 0,
+        stdout: '',
+        stderr: '',
+        dashboardUrls: {
+          url: 'https://platform.example.test/?t=platform-token',
+          localUrl: 'http://100.64.9.9:7891/?t=local-token',
+        },
+      });
+    const runtime = {
+      getState: vi.fn().mockResolvedValue({ status: 'running' }),
+      currentDashboard,
+      // Human output hides the token-bearing local link by default.
+      dashboard: vi.fn().mockResolvedValue({
+        code: 0,
+        stdout: 'https://platform.example.test/?t=platform-token\n',
+        stderr: '',
+      }),
+    };
+
+    await expect(locateDashboard(runtime as any)).resolves.toEqual({
+      ok: true,
+      url: 'http://100.64.9.9:7891/?t=local-token',
+      source: 'ensured',
+    });
+    expect(currentDashboard).toHaveBeenCalledTimes(2);
+    expect(runtime.dashboard).toHaveBeenCalledTimes(1);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it('returns incompatible when the dashboard compat manifest is missing', async () => {

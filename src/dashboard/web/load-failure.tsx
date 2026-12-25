@@ -71,6 +71,21 @@ export async function readJsonBody(response: Response): Promise<{ body: unknown 
 }
 
 /**
+ * 供「写操作回执」类调用点使用：把响应体下载断流单独分类为网络失败。
+ * 调用方不能用 `response.json().catch(() => ({}))` 把断流吞成空 body——
+ * 那会让 HTTP 200 + 断流的响应走到通用错误分支，提示「请求失败（HTTP 200）」，
+ * 把网络问题误报成服务端通用错误。完整但非 JSON（如鉴权 HTML）仍返回
+ * `{ kind: 'json', body: undefined }`，由调用方按 HTTP 状态分类。
+ */
+export async function readActionJson(
+  response: Response,
+): Promise<{ kind: 'json'; body: unknown } | { kind: 'network' }> {
+  const read = await readJsonBody(response);
+  if ('streamFailure' in read) return { kind: 'network' };
+  return { kind: 'json', body: read.body };
+}
+
+/**
  * GET 一个 JSON 接口，**不抛错**：网络失败、非 2xx、`ok:false`、2xx 却不是 JSON
  * 都以 `{ ok: false, failure }` 返回，由调用方决定怎么展示。
  */

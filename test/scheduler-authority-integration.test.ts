@@ -64,6 +64,15 @@ function commit(id = 'a1b2c3d4') {
   });
 }
 
+it('distinguishes a failed authority from a valid empty inventory for read-only callers', () => {
+  expect(scheduler.getRuntimeTasksStrict()).toEqual([]);
+  commit();
+  expect(scheduler.getRuntimeTasksStrict()).toContainEqual(expect.objectContaining({ id: 'a1b2c3d4', enabled: true }));
+  scheduler.setScheduleAuthorityUnavailable(new Error('unavailable'));
+  expect(scheduler.getRuntimeTasks()).toEqual([]);
+  expect(() => scheduler.getRuntimeTasksStrict()).toThrow(/schedule_authority_store_unavailable/);
+});
+
 describe('creation observer', () => {
   afterEach(() => scheduler.setScheduleCreatedObserver(undefined));
 

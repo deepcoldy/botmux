@@ -10,7 +10,7 @@
  * - All RPC calls strictly use `loopbackFetch` against `http://127.0.0.1:<port>`.
  */
 
-import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { loopbackFetch } from '../core/loopback-fetch.js';
@@ -73,6 +73,157 @@ export interface DiscoverAntigravityServerOptions {
   platform?: NodeJS.Platform;
   isProcessAlive?: (pid: number) => boolean;
   readStartIdentity?: (pid: number) => string | undefined;
+  readExeLink?: (pid: number) => string | undefined;
+}
+
+const LINUX_DELETED_SUFFIX = ' (deleted)';
+
+function stripLinuxDeletedSuffix(path: string): string {
+  return path.endsWith(LINUX_DELETED_SUFFIX)
+    ? path.slice(0, -LINUX_DELETED_SUFFIX.length)
+    : path;
+}
+
+type RecordedExeKind = 'symlink' | 'present' | 'absent' | 'inaccessible';
+
+function classifyRecordedExe(expectedExePath: string): RecordedExeKind {
+  try {
+    return lstatSync(expectedExePath).isSymbolicLink() ? 'symlink' : 'present';
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'absent' : 'inaccessible';
+  }
+}
+
+function sameExecutableDirectory(
+  liveExe: string,
+  expectedExePath: string,
+  resolveRealpath: (path: string) => string = realpathSync,
+): boolean {
+  const liveDir = dirname(resolve(liveExe));
+  const expectedDir = dirname(resolve(expectedExePath));
+  const kind = classifyRecordedExe(expectedExePath);
+  // The lexical parent directory is authoritative only when the recorded
+  // executable is a regular file that is present or was renamed away. When
+  // the final component is itself a symlink into another directory, the lexical
+  // parent is the link directory, not the target/install directory, so skip
+  // this shortcut and canonicalize the target instead.
+  if ((kind === 'present' || kind === 'absent') && liveDir === expectedDir) return true;
+  const expectedCanonicalDir = resolveExpectedExeDirectory(expectedExePath, expectedDir, kind, resolveRealpath);
+  if (!expectedCanonicalDir) return false;
+  try {
+    return resolveRealpath(liveDir) === expectedCanonicalDir;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Canonical install directory of the executable recorded in `cli-server.json`.
+ *
+ * The recorded path may be a symlink into another directory
+ * (e.g. `/usr/local/bin/agy -> /opt/antigravity/bin/agy`). For a symlink the
+ * target directory is authoritative: during an in-place upgrade rename the
+ * link can be temporarily dangling (target renamed to `<base>.<digits>.old`,
+ * replacement not yet written), so resolve the link chain via `readlink`
+ * (relative targets included) and canonicalize the target's parent. If that
+ * target directory cannot be resolved, fail closed — never substitute the
+ * link's own parent, which may be an unrelated directory or symlink alias.
+ *
+ * For a plain recorded file (present or renamed away) the parent directory is
+ * the install directory; canonicalizing it also covers symlinked parent
+ * directories (e.g. a symlinked HOME).
+ */
+function resolveExpectedExeDirectory(
+  expectedExePath: string,
+  expectedDir: string,
+  kind: RecordedExeKind,
+  resolveRealpath: (path: string) => string,
+): string | undefined {
+  try {
+    return dirname(resolveRealpath(expectedExePath));
+  } catch {
+    if (kind === 'symlink') {
+      return resolveSymlinkTargetDir(expectedExePath, resolveRealpath);
+    }
+    try {
+      return resolveRealpath(expectedDir);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function resolveSymlinkTargetDir(
+  expectedExePath: string,
+  resolveRealpath: (path: string) => string,
+): string | undefined {
+  let current = resolve(expectedExePath);
+  const seen = new Set<string>();
+  for (let hops = 0; hops < 40; hops += 1) {
+    let stats: ReturnType<typeof lstatSync>;
+    try {
+      stats = lstatSync(current);
+    } catch {
+      // The final target component is absent; its parent directory survives
+      // the rename and is the directory to compare against.
+      break;
+    }
+    if (!stats.isSymbolicLink()) break;
+    if (seen.has(current)) return undefined;
+    seen.add(current);
+    let target: string;
+    try {
+      target = readlinkSync(current);
+    } catch {
+      return undefined;
+    }
+    current = isAbsolute(target) ? resolve(target) : resolve(dirname(current), target);
+  }
+  try {
+    return resolveRealpath(dirname(current));
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Check whether a Linux `/proc/<pid>/exe` link target matches the `exePath`
+ * recorded in `cli-server.json`.
+ *
+ * Accepts:
+ * - Exact resolved path or basename match (after stripping a single trailing
+ *   `" (deleted)"` suffix from an unlinked executable).
+ * - In-place self-upgrade renames in the same directory (resolved via path
+ *   or realpath for symlinked parent directories, and by canonicalizing the
+ *   recorded executable itself when it is a symlink into another directory,
+ *   including the temporarily dangling symlink between rename and
+ *   replacement write) of the form `<basename>.<digits>.old` (including
+ *   `<basename>.<digits>.old (deleted)` if the renamed binary was subsequently
+ *   unlinked).
+ *
+ * Rejects unrelated binaries, cross-directory `.old` paths, and malformed
+ * suffixes to preserve PID-reuse attestation.
+ */
+export function isMatchingAntigravityServerExe(
+  rawLiveExe: string,
+  expectedExePath: string,
+  resolveRealpath: (path: string) => string = realpathSync,
+): boolean {
+  if (!expectedExePath) return false;
+  const liveExe = stripLinuxDeletedSuffix(rawLiveExe);
+  if (!liveExe) return false;
+  const expectedBase = basename(expectedExePath);
+  if (!expectedBase) return false;
+  if (resolve(liveExe) === resolve(expectedExePath)) return true;
+  const liveBase = basename(liveExe);
+  if (liveBase === expectedBase) return true;
+  const prefix = `${expectedBase}.`;
+  const suffix = '.old';
+  if (liveBase.length <= prefix.length + suffix.length) return false;
+  if (!liveBase.startsWith(prefix) || !liveBase.endsWith(suffix)) return false;
+  const stamp = liveBase.slice(prefix.length, -suffix.length);
+  if (!/^[0-9]+$/.test(stamp)) return false;
+  return sameExecutableDirectory(liveExe, expectedExePath, resolveRealpath);
 }
 
 export function resolveAntigravityServerFilePath(
@@ -307,14 +458,17 @@ function discoverAntigravityCliServerInner(
     : undefined;
 
   // On live Linux hosts, when exePath is recorded, verify /proc/<pid>/exe does
-  // not point to an unrelated recycled binary (ignore " (deleted)" suffix from
-  // in-place upgrades).
-  if (platform === 'linux' && exePath && !opts.readStartIdentity) {
+  // not point to an unrelated recycled binary (tolerating " (deleted)" and
+  // same-directory "<basename>.<digits>.old" from in-place upgrades).
+  if (platform === 'linux' && exePath && (opts.readExeLink || !opts.readStartIdentity)) {
+    const readExe = opts.readExeLink ?? ((targetPid: number) => readlinkSync(`/proc/${targetPid}/exe`));
     try {
-      const liveExe = readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, '');
-      if (liveExe && resolve(liveExe) !== resolve(exePath) && basename(liveExe) !== basename(exePath)) {
+      const rawLiveExe = readExe(pid);
+      if (rawLiveExe !== undefined && !isMatchingAntigravityServerExe(rawLiveExe, exePath)) {
+        const liveExe = stripLinuxDeletedSuffix(rawLiveExe);
+        const found = (liveExe ? basename(liveExe) : '') || 'unknown';
         throw new Error(
-          `Antigravity shared server pid ${pid} executable mismatch (expected ${basename(exePath)}, found ${basename(liveExe)})`,
+          `Antigravity shared server pid ${pid} executable mismatch (expected ${basename(exePath)}, found ${found})`,
         );
       }
     } catch (err) {
