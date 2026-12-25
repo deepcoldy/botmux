@@ -1,4 +1,4 @@
-import { mkdtempSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, existsSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
@@ -297,16 +297,33 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
     // start commands, keeping kill/probe spawns fast.
     const realTmux = realTmuxBinary(env);
     if (!realTmux) return; // covered by skipIf; keeps the path type-narrowed
-    const binDir = join(root, 'bin');
+    // Executables live OUTSIDE the root: an early cleanup that deletes the root
+    // must not remove the still-running late binder before it rebinds.
+    const binRoot = mkdtempSync(join(tmpdir(), 'botmux-pending-bin-'));
+    tempDirs.push(binRoot);
+    const binDir = join(binRoot, 'bin');
     mkdirSync(binDir, { recursive: true });
+    const bindMarker = join(binRoot, 'delayed-start-reached');
     const delayedReal = join(binDir, 'delayed-real-tmux');
     writeFileSync(delayedReal, [
       '#!/bin/sh',
-      'case "$1" in new-session|new|start-server|start) sleep 0.4 ;; esac',
+      '# The shim forwards the original args ("-S <socket> new-session …"), so',
+      '# the start command is not necessarily $1. Scan all args.',
+      'delay=0',
+      'for a in "$@"; do',
+      '  case "$a" in new-session|new|start-server|start) delay=1 ;; esac',
+      'done',
+      'if [ "$delay" = 1 ]; then',
+      '  sleep 0.4',
+      '  # Recreate the socket directory: if cleanup wrongly removed the root',
+      '  # first, the late bind must still succeed so the leak is observable.',
+      `  mkdir -p ${JSON.stringify(sockDir)}`,
+      `  touch ${JSON.stringify(bindMarker)}`,
+      'fi',
       `exec ${JSON.stringify(realTmux)} "$@"`,
     ].join('\n'), { mode: 0o755 });
     const shim = join(binDir, 'tmux');
-    writeFileSync(shim, tmuxFenceShimScript(delayedReal, [], join(root, 'denied.log'), serverLog), { mode: 0o755 });
+    writeFileSync(shim, tmuxFenceShimScript(delayedReal, [], join(binRoot, 'denied.log'), serverLog), { mode: 0o755 });
     env.PATH = `${binDir}${delimiter}${env.PATH ?? process.env.PATH ?? ''}`;
 
     const lateClient = spawn(shim, ['-S', socket, 'new-session', '-d', '-s', 'anchor', 'sleep', '300'], {
@@ -315,28 +332,60 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
       detached: true,
     });
 
+    // Barrier: never start cleanup before the shim recorded this client's
+    // pending intent; an empty intent must not be treated as cleanable.
+    const pendingDeadline = Date.now() + 5_000;
+    let pendingReady = false;
+    while (Date.now() < pendingDeadline) {
+      try {
+        if (readFileSync(serverLog, 'utf8').includes(`pending\t${socket}\t${lateClient.pid}\t`)) {
+          pendingReady = true;
+          break;
+        }
+      } catch { /* log not created yet */ }
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+    }
+    expect(pendingReady).toBe(true);
+
     let failures: string[] = [];
+    // Do NOT kill lateClient here: if cleanup returns early, the live binder is
+    // the evidence the leak assertion needs. It is cleaned up only after the
+    // post-condition query.
+    failures = cleanupPrivateTmuxRoot(root, env, ['default']);
+
+    // The production protocol waits for the client's done, so by cleanup
+    // return it has exited. Bound the wait for a prematurely-returning buggy
+    // cleanup that leaves the delayed client sleeping.
+    const clientDeadline = Date.now() + 5_000;
+    while (lateClient.exitCode === null && lateClient.signalCode === null && Date.now() < clientDeadline) {
+      await new Promise(resolveWait => setTimeout(resolveWait, 50));
+    }
+
     try {
-      failures = cleanupPrivateTmuxRoot(root, env, ['default']);
+      // Positive evidence that the start-command selector matched and the
+      // 0.4s delayed bind branch ran (catches a wrong positional selector).
+      expect(existsSync(bindMarker)).toBe(true);
+      // Let the detached late binder finish its start sequence; the settled
+      // cleanup has already reaped the server before returning, this wait only
+      // closes scheduling gaps for the post-conditions.
+      await new Promise(resolveWait => setTimeout(resolveWait, 1_200));
+
+      expect(failures).toEqual([]);
+      expect(existsSync(root)).toBe(false);
+
+      // The reaped server must not answer on the socket.
+      let stillServing = true;
+      try {
+        execFileSync(realTmux, ['-S', socket, 'display-message', '-p', '#{pid}'], { env, timeout: 3_000, stdio: 'ignore' });
+      } catch {
+        stillServing = false;
+      }
+      expect(stillServing).toBe(false);
     } finally {
+      // Surviving server/client cleanup only AFTER the leak query above, so a
+      // buggy early cleanup cannot kill the evidence before the assertion.
+      try { execFileSync(realTmux, ['-S', socket, 'kill-server'], { env, timeout: 3_000, stdio: 'ignore' }); } catch { /* gone */ }
       try { lateClient.kill('SIGKILL'); } catch { /* already exited */ }
     }
-
-    // Let the detached late binder finish its start sequence; the settled
-    // cleanup has already reaped the server before returning, this wait only
-    // closes scheduling gaps for the post-conditions.
-    await new Promise(resolveWait => setTimeout(resolveWait, 1_200));
-
-    expect(failures).toEqual([]);
-    expect(existsSync(root)).toBe(false);
-
-    // The reaped server must not answer on the socket.
-    let stillServing = true;
-    try {
-      execFileSync(realTmux, ['-S', socket, 'display-message', '-p', '#{pid}'], { env, timeout: 3_000, stdio: 'ignore' });
-    } catch {
-      stillServing = false;
-    }
-    expect(stillServing).toBe(false);
   }, 30_000);
 });
