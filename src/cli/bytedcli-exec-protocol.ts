@@ -46,6 +46,9 @@ export interface BytedcliUpstreamDiagnostics {
   readonly httpStatus?: number;
   readonly businessCode?: string;
   readonly logId?: string;
+  readonly stage?: 'proxy_initialize' | 'retrieval';
+  readonly proxyExitCode?: number;
+  readonly transportCode?: 'ETIMEDOUT' | 'ECONNRESET' | 'ECONNREFUSED' | 'EAI_AGAIN' | 'ENOTFOUND' | 'ENETUNREACH' | 'CERT_HAS_EXPIRED' | 'UNABLE_TO_VERIFY_LEAF_SIGNATURE';
 }
 export interface BytedcliExecResponse {
   readonly schema: typeof BYTEDCLI_EXEC_SCHEMA;
@@ -84,7 +87,12 @@ const ID = /^[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}$/;
 const INPUT_ID = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/;
 
 export function parseBytedcliUpstreamDiagnostics(raw: unknown): BytedcliUpstreamDiagnostics {
-  const rec = record(raw, ['httpStatus', 'businessCode', 'logId'], 'upstream diagnostics');
+  const rec = record(raw, ['httpStatus', 'businessCode', 'logId', 'stage', 'proxyExitCode', 'transportCode'], 'upstream diagnostics');
+  if (rec.stage !== undefined && !['proxy_initialize', 'retrieval'].includes(rec.stage as string)) fail('upstream stage');
+  if (rec.proxyExitCode !== undefined && (!Number.isInteger(rec.proxyExitCode) || (rec.proxyExitCode as number) < 0
+    || (rec.proxyExitCode as number) > 255)) fail('upstream proxy exit code');
+  if (rec.transportCode !== undefined && !['ETIMEDOUT', 'ECONNRESET', 'ECONNREFUSED', 'EAI_AGAIN', 'ENOTFOUND',
+    'ENETUNREACH', 'CERT_HAS_EXPIRED', 'UNABLE_TO_VERIFY_LEAF_SIGNATURE'].includes(rec.transportCode as string)) fail('upstream transport code');
   if (rec.httpStatus !== undefined && (!Number.isInteger(rec.httpStatus) || (rec.httpStatus as number) < 100
     || (rec.httpStatus as number) > 599)) fail('upstream HTTP status');
   const businessCode = rec.businessCode === undefined ? undefined
@@ -95,7 +103,10 @@ export function parseBytedcliUpstreamDiagnostics(raw: unknown): BytedcliUpstream
   const logId = rec.logId === undefined ? undefined : text(rec.logId, 'upstream logId', /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/);
   if (logId && containsCredentialMaterial(logId)) fail('upstream logId');
   return Object.freeze({ ...(rec.httpStatus !== undefined ? { httpStatus: rec.httpStatus as number } : {}),
-    ...(businessCode !== undefined ? { businessCode } : {}), ...(logId !== undefined ? { logId } : {}) });
+    ...(businessCode !== undefined ? { businessCode } : {}), ...(logId !== undefined ? { logId } : {}),
+    ...(rec.stage !== undefined ? { stage: rec.stage as BytedcliUpstreamDiagnostics['stage'] } : {}),
+    ...(rec.proxyExitCode !== undefined ? { proxyExitCode: rec.proxyExitCode as number } : {}),
+    ...(rec.transportCode !== undefined ? { transportCode: rec.transportCode as BytedcliUpstreamDiagnostics['transportCode'] } : {}) });
 }
 
 /** Canonical padded RFC4648 only: Buffer's permissive decoder is insufficient.
