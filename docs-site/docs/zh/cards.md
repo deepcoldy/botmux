@@ -430,11 +430,16 @@ flowchart LR
 ```bash
 mkdir -p "$HOME/.local/share/mermaid-cli"
 cd "$HOME/.local/share/mermaid-cli"
-PUPPETEER_CACHE_DIR="$PWD/browser" PUPPETEER_SKIP_CHROME_DOWNLOAD=true \
+# 安装 npm 依赖时跳过浏览器下载；再用同一缓存目录显式安装 mmdc 默认使用的 chrome-headless-shell
+PUPPETEER_SKIP_DOWNLOAD=true \
   npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
+PUPPETEER_CACHE_DIR="$PWD/browser" \
+  npx puppeteer browsers install chrome-headless-shell
 ```
 
-渲染器使用独立网络和文件系统，仅挂载系统运行库、字体、Node 与专用渲染环境，保留 Chrome 沙箱。不要在渲染目录放凭据或项目数据。没有可用沙箱时保留源码。使用白底、2 倍缩放，每图上限 16 KiB，同一数据目录最多并行渲染 2 个。相同图表只计一次。超过上限的图、包含外部资源或配置指令的图、未闭合或嵌套的代码块保持原样。渲染失败、上传失败或超时的图保留源码。独立缓存 `mermaid-images/` 按应用与图内容区分，仅保存摘要、时间戳和飞书图片键。缩短有效期也会限制旧缓存。关闭缓存不会删除已上传的图片。`--dry-run` 不执行渲染或上传。
+安装后可在 Dashboard 的「Mermaid 图表」中点击「检测依赖」试绘验证；它不会上传图片。
+
+渲染器使用独立网络和文件系统，仅挂载系统运行库、字体、Node 与专用渲染环境，保留 Chrome 沙箱。不要在渲染目录放凭据或项目数据。没有可用沙箱时保留源码。使用白底、2 倍缩放，每图上限 16 KiB，整份答复超过 128 KiB 时不转换，同一数据目录最多并行渲染 2 个；两个渲染槽都忙碌时，新的图立即保留源码而不排队等待。相同图表只计一次。超过上限的图、包含外部资源或配置指令的图、未闭合或嵌套的代码块保持原样。渲染失败、上传失败或超时的图保留源码。独立缓存 `mermaid-images/` 按应用与图内容区分，仅保存摘要、时间戳和飞书图片键。缩短有效期也会限制旧缓存。关闭缓存不会删除已上传的图片。`--dry-run` 不执行渲染或上传。
 
 ### 在消息里画图表（vega-lite）
 

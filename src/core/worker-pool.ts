@@ -49319,7 +49319,7 @@ function deliverFinalOutput(
       // Only the assistant body goes through this step. Local App turns keep
       // their quoted prompt, and history/receipts keep safeAssistantText.
       if (!imageFallback.omitImages && !managedReceiver && !scheduledOutput && !msg.turnFailed
-        && (!msg.kind || msg.kind === 'bridge' || msg.kind === 'local-turn')
+        && (!msg.kind || msg.kind === 'bridge' || msg.kind === 'local-turn' || msg.kind === 'local-turn-headless')
         && ds.chatId.startsWith('oc_') && /mermaid/i.test(renderedAssistantText)
         && getBot(ds.larkAppId).config.replyCardMermaid === true && !replyCardSandboxBlocked(ds)) {
         // Apply the same egress policy as explicit sends *before* a cache

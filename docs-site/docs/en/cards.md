@@ -418,11 +418,17 @@ Install a dedicated renderer under the account running Botmux. The host needs un
 ```bash
 mkdir -p "$HOME/.local/share/mermaid-cli"
 cd "$HOME/.local/share/mermaid-cli"
-PUPPETEER_CACHE_DIR="$PWD/browser" PUPPETEER_SKIP_CHROME_DOWNLOAD=true \
+# Skip browser download during npm install, then explicitly install the
+# chrome-headless-shell that mmdc uses by default into the same cache dir
+PUPPETEER_SKIP_DOWNLOAD=true \
   npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
+PUPPETEER_CACHE_DIR="$PWD/browser" \
+  npx puppeteer browsers install chrome-headless-shell
 ```
 
-The renderer runs without external networking, with only the system runtime, fonts, Node and dedicated installation mounted. Chrome sandboxing stays enabled. Keep credentials and projects out of the renderer directory. If sandboxing is unavailable, the source stays visible. PNGs use a white background and 2× scale. The renderer accepts up to 16 KiB per diagram with two concurrent renders per data directory. Repeated diagrams count once. Extra diagrams, nested or unfinished fences, configuration directives and external references stay as code. A failed render or upload, or a timeout, leaves the affected source in place. The app-scoped `mermaid-images/` cache stores a digest, timestamps and a Feishu image key. Shorter lifetimes also apply to existing entries. Disabling the cache does not delete uploaded images. Dry runs skip rendering and uploads.
+After installing, use **Check dependencies** in the Dashboard's Mermaid diagrams section to render a sample without uploading anything.
+
+The renderer runs without external networking, with only the system runtime, fonts, Node and dedicated installation mounted. Chrome sandboxing stays enabled. Keep credentials and projects out of the renderer directory. If sandboxing is unavailable, the source stays visible. PNGs use a white background and 2× scale. The renderer accepts up to 16 KiB per diagram and skips the whole answer when it exceeds 128 KiB, with two concurrent renders per data directory; when both slots are busy, new diagrams keep their source immediately instead of queuing. Repeated diagrams count once. Extra diagrams, nested or unfinished fences, configuration directives and external references stay as code. A failed render or upload, or a timeout, leaves the affected source in place. The app-scoped `mermaid-images/` cache stores a digest, timestamps and a Feishu image key. Shorter lifetimes also apply to existing entries. Disabling the cache does not delete uploaded images. Dry runs skip rendering and uploads.
 
 ### Charts in messages (vega-lite)
 

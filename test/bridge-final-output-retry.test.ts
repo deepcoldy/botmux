@@ -978,7 +978,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(markdown).toContain('**请选择：**');
   });
 
-  it.each(['bridge', 'local-turn'] as const)('renders only the assistant diagram in %s finals', async kind => {
+  it.each(['bridge', 'local-turn', 'local-turn-headless'] as const)('renders only the assistant diagram in %s finals', async kind => {
     if (process.platform !== 'linux') return;
     const { renderReplyMermaid } = await import('../src/im/lark/reply-mermaid.js');
     const content = '~~~mermaid\ngraph LR\nA["/home/demo/private"] --> B\n~~~';
