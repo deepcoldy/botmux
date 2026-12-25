@@ -29,6 +29,11 @@ export interface SubstituteOwnerPlatformSendInput {
 export type SubstituteOwnerPlatformSendDeps = OwnerPlatformSendDeps;
 export type SubstituteOwnerPlatformSendOutcome = OwnerPlatformSendOutcome;
 
+function ownerChatAliases(chatId: string, bridge: SubstituteOwnerTurnPolicy['personalBridge']): string[] {
+  return [...new Set([chatId, bridge?.providerChatId, bridge?.openChatId]
+    .filter((id): id is string => typeof id === 'string' && id.length > 0))];
+}
+
 /** Backwards-compatible name for the shared deterministic provider uuid. */
 export function substituteOwnerPlatformUuid(clientRequestId: string): string {
   return ownerPlatformMessageUuid(clientRequestId);
@@ -51,7 +56,12 @@ export async function sendSubstituteOwnerPlatform(
       ...(input.target.mode === 'thread' ? { replyInThread: true } : {}),
     },
     text: input.text,
-    personalPost: input.ownerPolicy.personal ? { signature: input.ownerPolicy.ownerSendSignature } : undefined,
+    personalPost: input.ownerPolicy.personal
+      ? {
+          signature: input.ownerPolicy.ownerSendSignature,
+          chatIds: ownerChatAliases(input.chatId, input.ownerPolicy.personalBridge),
+        }
+      : undefined,
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     clientRequestId: input.clientRequestId,
     ...(input.signal ? { signal: input.signal } : {}),

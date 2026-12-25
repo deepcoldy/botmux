@@ -4,22 +4,48 @@ import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { outputDeliveryJournal } from './output-delivery-journal.js';
+import { resolvePostBody } from '../im/lark/message-parser.js';
+
+type OwnerOutboundEntry = {
+  chatIds: string[];
+  msgType: 'text' | 'post';
+  contentKey: string;
+  owner?: { openId?: string; unionId?: string };
+  createdAt: number;
+};
 
 type Store = {
   schemaVersion: 1;
   paused: Record<string, string[]>;
   ownerSpokeAt: Record<string, Record<string, number>>;
   ownerMessages: Record<string, Record<string, { chatId: string; chatIds?: string[]; sentAt: number }>>;
+  /** Exact pre-POST owner answer evidence, partitioned by Bot and request. */
+  ownerOutbox: Record<string, Record<string, OwnerOutboundEntry>>;
 };
 
-const EMPTY: Store = { schemaVersion: 1, paused: {}, ownerSpokeAt: {}, ownerMessages: {} };
+const EMPTY: Store = { schemaVersion: 1, paused: {}, ownerSpokeAt: {}, ownerMessages: {}, ownerOutbox: {} };
 const MAX_PRESENCE_CHATS_PER_BOT = 2_048;
 const MAX_OWNER_MESSAGES_PER_BOT = 2_048;
 const PRESENCE_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
 const OWNER_MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const lastValid = new Map<string, Store>();
-const pendingOwnerMessages = new Map<string, { larkAppId: string; chatId: string; messageId: string; sentAt: number }>();
+type PendingOwnerMessageBatch = {
+  larkAppId: string;
+  chatIds: string[];
+  messageIds: string[];
+  sentAt: number;
+  clientRequestId?: string;
+  keys: string[];
+};
+const pendingOwnerMessages = new Map<string, PendingOwnerMessageBatch>();
 const MAX_PENDING_OWNER_MESSAGES = 4_096;
+const MAX_OWNER_OUTBOX_ENTRIES = 32;
+// Match the provider echo by its original event time, not by how long a stale
+// disk entry happens to survive. Delayed replays still match; later hand-written
+// copies do not. Lark create_time and Date.now() are both milliseconds. Only a
+// small backwards clock-skew tolerance is allowed; older messages are not echoes.
+const OWNER_OUTBOX_EVENT_WINDOW_MS = 15 * 60_000;
+const OWNER_OUTBOX_CLOCK_SKEW_MS = 30_000;
 
 function ownerMessageKey(larkAppId: string, chatId: string, messageId: string): string {
   return `${larkAppId}\0${chatId}\0${messageId}`;
@@ -104,7 +130,39 @@ function normalize(raw: unknown): Store {
       if (entries.length) ownerMessages[appId] = Object.fromEntries(entries);
     }
   }
-  return { schemaVersion: 1, paused, ownerSpokeAt, ownerMessages };
+  const ownerOutbox: Store['ownerOutbox'] = {};
+  if (record.ownerOutbox !== undefined) {
+    if (!record.ownerOutbox || typeof record.ownerOutbox !== 'object' || Array.isArray(record.ownerOutbox)) invalid();
+    for (const [appId, requests] of Object.entries(record.ownerOutbox as Record<string, unknown>)) {
+      if (!appId || !requests || typeof requests !== 'object' || Array.isArray(requests)) invalid();
+      for (const [clientRequestId, value] of Object.entries(requests as Record<string, unknown>)) {
+        if (!clientRequestId || !value || typeof value !== 'object' || Array.isArray(value)) invalid();
+        const entry = value as Record<string, unknown>;
+        if (!Array.isArray(entry.chatIds) || entry.chatIds.length === 0
+          || entry.chatIds.some(chatId => typeof chatId !== 'string' || !chatId.trim())
+          || (entry.msgType !== 'text' && entry.msgType !== 'post')
+          || typeof entry.contentKey !== 'string'
+          || typeof entry.createdAt !== 'number' || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0) invalid();
+        const chatIds = [...new Set<string>((entry.chatIds as string[]).map(chatId => chatId.trim()))];
+        let owner: OwnerOutboundEntry['owner'];
+        if (entry.owner !== undefined) {
+          if (!entry.owner || typeof entry.owner !== 'object' || Array.isArray(entry.owner)) invalid();
+          const source = entry.owner as Record<string, unknown>;
+          if ((source.openId !== undefined && typeof source.openId !== 'string')
+            || (source.unionId !== undefined && typeof source.unionId !== 'string')) invalid();
+          owner = {
+            ...(typeof source.openId === 'string' ? { openId: source.openId } : {}),
+            ...(typeof source.unionId === 'string' ? { unionId: source.unionId } : {}),
+          };
+        }
+        (ownerOutbox[appId] ??= {})[clientRequestId] = {
+          chatIds, msgType: entry.msgType as 'text' | 'post', contentKey: entry.contentKey as string,
+          ...(owner ? { owner } : {}), createdAt: entry.createdAt as number,
+        };
+      }
+    }
+  }
+  return { schemaVersion: 1, paused, ownerSpokeAt, ownerMessages, ownerOutbox };
 }
 
 function readStore(): Store {
@@ -203,6 +261,7 @@ function persistPersonalSubstituteOwnerMessageAliases(
   chatIds: readonly string[],
   messageIds: readonly string[],
   sentAt: number,
+  clientRequestId?: string,
 ): void {
   mutate(store => {
     const messages = store.ownerMessages[larkAppId] ?? {};
@@ -221,6 +280,13 @@ function persistPersonalSubstituteOwnerMessageAliases(
       .sort((a, b) => b[1].sentAt - a[1].sentAt)
       .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
     store.ownerMessages[larkAppId] = Object.fromEntries(entries);
+    if (clientRequestId) {
+      const outbox = store.ownerOutbox[larkAppId];
+      if (outbox) {
+        delete outbox[clientRequestId];
+        if (Object.keys(outbox).length === 0) delete store.ownerOutbox[larkAppId];
+      }
+    }
   });
 }
 
@@ -244,12 +310,15 @@ export function notePersonalSubstituteOwnerMessage(
   // Set the volatile fence BEFORE touching disk. If the write fails, a later
   // inbound echo remains suppressed and its read performs storage-only healing;
   // no provider effect is ever rerun to repair bookkeeping.
-  pendingOwnerMessages.set(key, { larkAppId, chatId, messageId, sentAt: now });
+  const pending: PendingOwnerMessageBatch = {
+    larkAppId, chatIds: [chatId], messageIds: [messageId], sentAt: now, keys: [key],
+  };
+  pendingOwnerMessages.set(key, pending);
   while (pendingOwnerMessages.size > MAX_PENDING_OWNER_MESSAGES) {
     pendingOwnerMessages.delete(pendingOwnerMessages.keys().next().value!);
   }
   persistPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId, now);
-  pendingOwnerMessages.delete(key);
+  if (pendingOwnerMessages.get(key) === pending) pendingOwnerMessages.delete(key);
 }
 
 export function notePersonalSubstituteOwnerMessageAliases(
@@ -257,6 +326,7 @@ export function notePersonalSubstituteOwnerMessageAliases(
   chatIds: readonly string[],
   messageIds: readonly string[],
   now = Date.now(),
+  clientRequestId?: string,
 ): void {
   const chats = [...new Set(chatIds.filter(Boolean))];
   const messages = [...new Set(messageIds.filter(Boolean))];
@@ -266,16 +336,20 @@ export function notePersonalSubstituteOwnerMessageAliases(
   // cannot leave a later provider/open alias executable as an unsigned echo.
   for (const chatId of chats) {
     for (const messageId of messages) {
-      const key = ownerMessageKey(larkAppId, chatId, messageId);
-      keys.push(key);
-      pendingOwnerMessages.set(key, { larkAppId, chatId, messageId, sentAt: now });
+      keys.push(ownerMessageKey(larkAppId, chatId, messageId));
     }
   }
+  const pending: PendingOwnerMessageBatch = {
+    larkAppId, chatIds: chats, messageIds: messages, sentAt: now, clientRequestId, keys,
+  };
+  for (const key of keys) pendingOwnerMessages.set(key, pending);
   while (pendingOwnerMessages.size > MAX_PENDING_OWNER_MESSAGES) {
     pendingOwnerMessages.delete(pendingOwnerMessages.keys().next().value!);
   }
-  persistPersonalSubstituteOwnerMessageAliases(larkAppId, chats, messages, now);
-  for (const key of keys) pendingOwnerMessages.delete(key);
+  persistPersonalSubstituteOwnerMessageAliases(larkAppId, chats, messages, now, clientRequestId);
+  for (const key of keys) {
+    if (pendingOwnerMessages.get(key) === pending) pendingOwnerMessages.delete(key);
+  }
 }
 
 export function isPersonalSubstituteOwnerMessage(
@@ -288,8 +362,15 @@ export function isPersonalSubstituteOwnerMessage(
   const pending = pendingOwnerMessages.get(key);
   if (pending) {
     try {
-      persistPersonalSubstituteOwnerMessage(pending.larkAppId, pending.chatId, pending.messageId, pending.sentAt);
-      pendingOwnerMessages.delete(key);
+      // Any observed alias heals the complete original cross-product and clears
+      // the shared body fence in the same transaction. A cold process can then
+      // suppress every provider/open alias, not only the one that triggered this.
+      persistPersonalSubstituteOwnerMessageAliases(
+        pending.larkAppId, pending.chatIds, pending.messageIds, pending.sentAt, pending.clientRequestId,
+      );
+      for (const pendingKey of pending.keys) {
+        if (pendingOwnerMessages.get(pendingKey) === pending) pendingOwnerMessages.delete(pendingKey);
+      }
     } catch {
       // Keep the volatile fence; a later observation retries storage only.
     }
@@ -300,4 +381,77 @@ export function isPersonalSubstituteOwnerMessage(
   const journalPath = join(config.session.dataDir, 'output-delivery-journals', `${larkAppId}.db`);
   if (!existsSync(journalPath)) return false;
   return outputDeliveryJournal(config.session.dataDir, larkAppId).hasDeliveredOwnerMessage(chatId, messageId);
+}
+
+function canonicalOutboundValue(value: unknown): unknown {
+  if (Array.isArray(value)) return value.map(item => canonicalOutboundValue(item));
+  if (!value || typeof value !== 'object') return value;
+  const nodeTag = (value as Record<string, unknown>).tag;
+  return Object.fromEntries(Object.entries(value as Record<string, unknown>)
+    .filter(([key, item]) => !(nodeTag === 'at' && key === 'user_name')
+      && !(key === 'style' && Array.isArray(item) && item.length === 0))
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, item]) => [key, canonicalOutboundValue(item)]));
+}
+
+function ownerOutboundContentKey(msgType: string, content: string): string {
+  const parsed = JSON.parse(content);
+  if (msgType === 'text') return JSON.stringify(parsed.text ?? '');
+  // Use the exact inbound body precedence (top-level content before language
+  // wrappers). Ignore only provider display enrichment, never routable content.
+  const body = resolvePostBody(parsed);
+  return JSON.stringify(canonicalOutboundValue({ title: body.title, content: body.content }));
+}
+
+/** Persist the exact provider-bound body before the first POST. This closes the
+ * receive-event-beats-receipt window without depending on a later message ID. */
+export function notePersonalSubstituteOwnerOutbound(
+  larkAppId: string,
+  clientRequestId: string,
+  msgType: 'text' | 'post',
+  content: string,
+  chatIds: readonly string[],
+  owner?: { openId?: string; unionId?: string },
+  now = Date.now(),
+): void {
+  const contentKey = ownerOutboundContentKey(msgType, content);
+  mutate(store => {
+    const outbox = store.ownerOutbox[larkAppId] ?? {};
+    // Re-insert retries so equal-millisecond writes still have a durable newest
+    // order without adding another persisted sequence counter.
+    delete outbox[clientRequestId];
+    outbox[clientRequestId] = {
+      chatIds: [...new Set(chatIds.filter(Boolean))], msgType, contentKey,
+      ...(owner ? { owner } : {}), createdAt: now,
+    };
+    const newestFirst = Object.entries(outbox).reverse()
+      .sort((a, b) => b[1].createdAt - a[1].createdAt)
+      .slice(0, MAX_OWNER_OUTBOX_ENTRIES);
+    store.ownerOutbox[larkAppId] = Object.fromEntries(newestFirst.reverse());
+  });
+}
+
+/** Match an inbound echo against a frozen pre-POST body and aliases, before any
+ * live personal config/owner lookup. Unknown content never becomes a silent echo. */
+export function isPersonalSubstituteOwnerOutboundEcho(
+  larkAppId: string,
+  message: { message_type?: string; msg_type?: string; chat_id: string; content: string; create_time?: string },
+  sender: { sender_type?: string; sender_id?: { open_id?: string; union_id?: string } },
+): boolean {
+  const msgType = message.message_type ?? message.msg_type;
+  if ((msgType !== 'post' && msgType !== 'text') || sender?.sender_type !== 'user') return false;
+  const eventAt = Number(message.create_time);
+  if (!Number.isSafeInteger(eventAt) || eventAt < 0) return false;
+  try {
+    const contentKey = ownerOutboundContentKey(msgType, message.content);
+    const openId = sender.sender_id?.open_id;
+    const unionId = sender.sender_id?.union_id;
+    return Object.values(readStore().ownerOutbox[larkAppId] ?? {}).some(entry =>
+      eventAt - entry.createdAt >= -OWNER_OUTBOX_CLOCK_SKEW_MS
+      && eventAt - entry.createdAt <= OWNER_OUTBOX_EVENT_WINDOW_MS
+      && entry.chatIds.includes(message.chat_id) && entry.contentKey === contentKey
+      && ((!entry.owner?.openId && !entry.owner?.unionId)
+        || (!!openId && entry.owner.openId === openId)
+        || (!!unionId && entry.owner.unionId === unionId)));
+  } catch { return false; }
 }

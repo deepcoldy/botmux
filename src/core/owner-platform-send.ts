@@ -1,4 +1,6 @@
 import { resolveSignatureBot } from './substitute-signature-bot.js';
+import { notePersonalSubstituteOwnerOutbound } from '../services/personal-substitute-state-store.js';
+import { logger } from '../utils/logger.js';
 import { substituteOwnerMessage } from './substitute-owner-post.js';
 import { createHash } from 'node:crypto';
 import type { BotConfig } from '../bot-registry.js';
@@ -30,7 +32,7 @@ export interface OwnerPlatformSendInput {
   target: OwnerPlatformSendTarget;
   /** Signature, when configured, is applied by the caller before this boundary. */
   text: string;
-  personalPost?: { signature?: string };
+  personalPost?: { signature?: string; chatIds?: readonly string[] };
   attachments?: readonly unknown[];
   clientRequestId: string;
   signal?: AbortSignal;
@@ -170,6 +172,16 @@ export async function sendOwnerTextViaPlatform(
     input.beforeSend?.();
   } catch (error) {
     return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false };
+  }
+  if (input.personalPost) {
+    try {
+      notePersonalSubstituteOwnerOutbound(input.bot.larkAppId, input.clientRequestId,
+        message.msg_type as 'text' | 'post', message.content, input.personalPost.chatIds ?? [input.target.chatId], input.owner);
+    } catch (error) {
+      // Provider delivery remains the source of truth. A persistence failure
+      // must not create a second owner-answer attempt; later ID evidence applies.
+      logger.warn(`[personal-substitute] failed to persist outbound echo evidence: ${error instanceof Error ? error.message : String(error)}`);
+    }
   }
 
   let response: { status: number; json: unknown };

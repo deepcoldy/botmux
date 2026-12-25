@@ -325,7 +325,8 @@ vi.mock('../src/global-config.js', async importOriginal => {
       : actual.readGlobalConfig(options),
   };
 });
-vi.mock('../src/services/personal-substitute-state-store.js', () => ({
+vi.mock('../src/services/personal-substitute-state-store.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/personal-substitute-state-store.js')>(),
   isPersonalSubstituteChatPaused: () => personalRuntimeFixture.paused,
   personalSubstituteOwnerSpokeAt: () => personalRuntimeFixture.ownerSpokeAt,
   isPersonalSubstituteOwnerMessage: () => personalRuntimeFixture.echo,
@@ -9758,6 +9759,76 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
     await send('om_manual', false);
     expect(personalRuntimeFixture.noteOwner).toHaveBeenCalled();
+  });
+
+  it.each([
+    { kind: 'post' as const, text: 'answer' },
+    { kind: 'text' as const, text: 'x'.repeat(100_001) },
+  ])('suppresses a $kind owner echo before its provider receipt using frozen outbound evidence', async ({ kind, text }) => {
+    const dataDir = mkdtempSync(join(tmpdir(), SUBST_TEST_TMP_PREFIX + 'pre-receipt-'));
+    const previousDataDir = config.session.dataDir;
+    let resolvePost!: (value: { status: number; json: unknown }) => void;
+    try {
+      config.session.dataDir = dataDir;
+      const { sendSubstituteOwnerFinal } = await import('../src/core/substitute-owner-reply.js');
+      setupBotState({ botOpenId: MY_OPEN_ID, botName: 'Demo', cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+      const post = vi.fn((_url: string, _body: { content: string }) =>
+        new Promise<{ status: number; json: unknown }>(resolve => { resolvePost = resolve; }));
+      mockGetAllBots.mockImplementation(() => [mockGetBot() as any]);
+      const signature = '🤖 @{{bot}} 回复 · by {{model}}';
+      const pending = sendSubstituteOwnerFinal({
+        bot: { larkAppId: MY_APP_ID, larkAppSecret: 'secret' },
+        global: { plugins: [], personalSubstitute: {
+          enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+          transport: 'platform', ownerSendSignature: signature,
+        } },
+        sessionId: 'session-pre-receipt', chatId: 'oc_hall',
+        target: { mode: 'thread', rootMessageId: 'om_root' }, text, clientRequestId: `pre-receipt-${kind}`,
+        ownerPolicy: { personal: true, transport: 'platform', ownerSendSignature: signature,
+          personalOwner: { openId: USER_OPEN_ID, unionId: 'on_owner' } },
+        platform: {
+          requestGrant: async () => ({ ok: true as const, value: {
+            tool: 'lark-cli' as const, unionId: 'on_owner', expiresAt: Date.now() + 60_000,
+            variables: { LARKSUITE_CLI_APP_ID: MY_APP_ID, LARKSUITE_CLI_USER_ACCESS_TOKEN: 'token' },
+            grantedScopes: ['im:message.send_as_user'],
+          } }),
+          post,
+        },
+      });
+      await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+      personalRuntimeFixture.global = kind === 'post' ? undefined : {
+        enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], transport: 'platform',
+        ownerSendSignature: 'changed signature', requireMention: false, groupRequirePrefix: false,
+      };
+      personalRuntimeFixture.echo = false;
+      mockGetChatMode.mockResolvedValue('group');
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: `om_inbound_pre_receipt_${kind}`, messageType: kind,
+        content: post.mock.calls[0][1].content, mentions: [],
+      });
+      (event.message as any).create_time = String(Date.now());
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      resolvePost({ status: 200, json: { code: 0, data: { message_id: `om_pre_receipt_${kind}` } } });
+      await pending;
+
+      personalRuntimeFixture.global = {
+        enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], transport: 'platform',
+        requireMention: false, groupRequirePrefix: false,
+      };
+      const manual = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_manual_post', messageType: 'post',
+        content: JSON.stringify({ content: [[{ tag: 'at', user_id: MY_OPEN_ID, user_name: 'Demo' }, { tag: 'text', text: ' help' }]] }),
+        mentions: [],
+      });
+      const { resolveSubstituteTrigger } = await import('../src/im/lark/event-dispatcher.js');
+      expect(resolveSubstituteTrigger(MY_APP_ID, manual.message, undefined, manual.sender)).toBeDefined();
+    } finally {
+      config.session.dataDir = previousDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it.each(['live', 'disabled', 'retargeted'])('suppresses native signature echoes but allows manual mentions (%s)', async change => {

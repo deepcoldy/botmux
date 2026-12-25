@@ -140,6 +140,7 @@ import {
   notePersonalSubstituteOwnerSpoke,
   personalSubstituteOwnerSpokeAt,
   isPersonalSubstituteOwnerMessage,
+  isPersonalSubstituteOwnerOutboundEcho,
 } from '../../services/personal-substitute-state-store.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
@@ -2920,9 +2921,14 @@ function personalGateText(message: any): string {
 // A native signature @ also addresses the ordinary Bot. The receive event
 // can beat the send receipt, so reconstruct the signed suffix before routing.
 function isPersonalPostEcho(larkAppId: string, message: any, sender: any): boolean {
-  if (message.message_type !== 'post' || sender?.sender_type !== 'user') return false;
+  const msgType = message.message_type ?? message.msg_type;
+  if ((msgType !== 'post' && msgType !== 'text') || sender?.sender_type !== 'user') return false;
   // Provider IDs remain authoritative after a mode or owner change.
   if (isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id)) return true;
+  // The exact pre-POST body closes the race before that ID is persisted, including
+  // the oversized raw-text fallback. Only rich posts need signature reconstruction.
+  if (isPersonalSubstituteOwnerOutboundEcho(larkAppId, message, sender)) return true;
+  if (msgType !== 'post') return false;
   const mode = resolveEffectiveSubstituteMode(larkAppId);
   if (!mode?.personalSubstitute) return false;
   const identity = {

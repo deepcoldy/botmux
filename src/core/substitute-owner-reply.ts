@@ -111,13 +111,21 @@ function assertOwnerSendEnabled(
     }
     // Platform sends are group-only. A grant can outlive a chat policy edit.
     if (input.ownerPolicy.transport === 'platform') {
-      if (personal.enableGroup === false || personal.excludedChats?.includes(input.chatId)
-          || (personal.chatScope === 'allowlist' && !personal.chats?.includes(input.chatId))) {
-        throw new SubstituteOwnerSendError('not_enabled');
+      const bridge = input.ownerPolicy.personalBridge;
+      const chatIds = new Set([input.chatId, bridge?.providerChatId, bridge?.openChatId]
+        .filter((id): id is string => typeof id === 'string' && id.length > 0));
+      const matches = (configured: readonly string[] | undefined) =>
+        configured?.some(chatId => chatIds.has(chatId)) === true;
+      for (const chatId of chatIds) {
+        if (personal.enableGroup === false || !isSubstituteEnabledForChat(input.bot.larkAppId, chatId)
+            || matches(personal.excludedChats)
+            || (personal.chatScope === 'allowlist' && !matches(personal.chats))) {
+          throw new SubstituteOwnerSendError('not_enabled');
+        }
       }
       if (input.ownerPolicy.ownerCommand) {
         const targets = personal.targets ?? input.bot.substituteMode?.targets ?? [];
-        if (personal.readOnlyTools === false || personal.ownerCommandEnabled === false || !personal.ownerCommandChats?.includes(input.chatId)
+        if (personal.readOnlyTools === false || personal.ownerCommandEnabled === false || !matches(personal.ownerCommandChats)
             || personal.ignoreMentionsBetweenTargets === true
             || targets.length !== 1 || !targets[0].openId || targets[0].appId
             || personal.ignoredSenderOpenIds?.includes(targets[0].openId)
@@ -224,7 +232,7 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         input.ownerPolicy.personalBridge?.providerChatId,
         input.ownerPolicy.personalBridge?.openChatId,
       ].filter((chatId): chatId is string => !!chatId))];
-      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds);
+      notePersonalSubstituteOwnerMessageAliases(input.bot.larkAppId, chatIds, messageIds, Date.now(), input.clientRequestId);
     } catch (error) {
       // The provider has already accepted the message; never turn a bookkeeping
       // failure into an ambiguous retry that could duplicate the owner answer.
