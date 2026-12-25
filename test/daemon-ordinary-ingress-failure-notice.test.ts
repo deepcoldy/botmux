@@ -241,6 +241,7 @@ import {
 import { noteReforkTurnStarted } from '../src/core/refork-turn-start.js';
 import { XpiSharedCwdQueueFullError } from '../src/core/xpi-shared-cwd-admission.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
+import { ExistingAppServerAdoptRequiredError } from '../src/core/existing-app-server.js';
 import {
   findPendingAskByAnchor,
   setCardDispatcher,
@@ -1188,6 +1189,30 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     expect(ctx.ingressAdmission.admitted).toBe(false);
     expect(repliedText()).toContain(tr('daemon.xpi_shared_cwd_queue_full', undefined, localeForBot(APP)));
   });
+
+  it.each([
+    ['codex', 'Codex App'],
+    ['antigravity', 'Antigravity'],
+  ] as const)(
+    'replies with /adopt guidance instead of the generic resend notice for %s adopt-only bots',
+    async (target, label) => {
+      const anchor = `om_thread_adopt_${target}`;
+      const ctx = makeCtx(anchor, `om_msg_adopt_${target}`);
+      ctx.ingressAdmission = { admitted: false };
+      const error = new ExistingAppServerAdoptRequiredError(
+        target,
+        `this BotMux bot attaches only to an existing ${label} conversation; use /adopt first`,
+      );
+
+      await expect(notifyOrdinaryIngressFailure(ctx, error)).rejects.toBe(error);
+
+      expect(ctx.ingressAdmission.admitted).toBe(false);
+      expect(repliedText()).toContain(
+        tr('daemon.existing_app_server_adopt_required', { target: label }, localeForBot(APP)),
+      );
+      expect(repliedText()).not.toContain(expectedNotice());
+    },
+  );
 
   it('terminalises historical XPI records without notifying when the switch is off', async () => {
     const previousXpi = process.env.BOTMUX_XPI_ENABLED;

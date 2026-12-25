@@ -376,10 +376,10 @@ export function parseUpdateTarget(rawInput?: string): ParsedUpdateTarget | null 
   return null;
 }
 
-/** What `botmux update|upgrade [target]` does with its arguments. */
+/** What `botmux update|upgrade [target] [--restart]` does with its arguments. */
 export type UpgradeArgsDecision =
   | { kind: 'help' }
-  | { kind: 'proceed'; target: ParsedUpdateTarget }
+  | { kind: 'proceed'; target: ParsedUpdateTarget; restart?: true }
   | { kind: 'reject'; exitCode: 1 | 2; message: string };
 
 /** The one wording for `update|upgrade` given several targets; the CLI entry's
@@ -395,7 +395,8 @@ export function multipleUpgradeTargetsMessage(nonHelpArgs: readonly string[]): s
  * channel/version it cannot reach.
  */
 export function decideUpgradeArgs(args: readonly string[], localDevInstall: boolean): UpgradeArgsDecision {
-  const nonHelpArgs = args.filter(a => a !== '--help' && a !== '-h');
+  const restart = args.includes('--restart');
+  const nonHelpArgs = args.filter(a => a !== '--help' && a !== '-h' && a !== '--restart');
   if (nonHelpArgs.length > 1) {
     return { kind: 'reject', exitCode: 2, message: multipleUpgradeTargetsMessage(nonHelpArgs) };
   }
@@ -409,7 +410,7 @@ export function decideUpgradeArgs(args: readonly string[], localDevInstall: bool
   if (localDevInstall && target.isExplicit && target.tag !== 'latest') {
     return { kind: 'reject', exitCode: 1, message: `❌ 当前为本地 git checkout 开发环境，不支持切换到 npm 频道/版本（${target.raw || target.tag}）。\n若需使用发布版本，请通过安装脚本或包管理器全局安装 botmux。` };
   }
-  return { kind: 'proceed', target };
+  return { kind: 'proceed', target, ...(restart ? { restart: true as const } : {}) };
 }
 
 /**

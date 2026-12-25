@@ -16,6 +16,13 @@ export function resetLegacyBackendWarningForTests(): void {
 
 export function warnLegacyPtyBackendOnce(): void {
   if (legacyPtyWarningEmitted) return;
+  // The introspection getters are part of the concrete logger but many tests
+  // substitute a partial logger with only info/warn/error/debug. A deprecation
+  // notice must never throw (and thereby break backend resolution) on such a
+  // double; treat a missing getter as "not silent" and emit the warning.
+  const silent = typeof logger.isSilent === 'function' ? logger.isSilent() : false;
+  const debug = typeof logger.isDebug === 'function' ? logger.isDebug() : false;
+  if (silent && !debug) return;
   legacyPtyWarningEmitted = true;
   logger.warn("[backend] backendType/BACKEND_TYPE=pty 已移除，本次已自动映射为 hc（herdr-core）；请更新配置，不要再使用 pty");
 }

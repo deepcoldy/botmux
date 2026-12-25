@@ -607,6 +607,42 @@ describe('discoverRolloutSessions (codex / traex)', () => {
   const BARE_FMT = '继续看一下这个 PR\n\n<botmux_formatting>短进度优先纯文本；强调仅包短词或无中文标点的短语，标点和后文放在 `**` 外。</botmux_formatting>';
   const BARE_CODEX = `<session_id>sid-rx</session_id>\n\n${BARE_FMT}`;
 
+  describe('首轮只剩用户原文的 rollout', () => {
+    const message = (role: string, text: string) => ({
+      type: 'response_item', payload: { type: 'message', role, content: [{ type: 'input_text', text }] },
+    });
+    const DECLARATIONS = '<botmux_routing>规则</botmux_routing>\n\n<session_id>sid-owner</session_id>\n\n<sender name="A" />';
+    const discover = async (...afterMeta: unknown[]) => {
+      writeRollout('2026/11/06', 'rollout-hidden.jsonl', [
+        { type: 'session_meta', payload: { id: 'sid-hidden', cwd: '/root/fmt' } }, ...afterMeta,
+      ]);
+      return (await discoverRolloutSessions(sessionsRoot, 10)).map(session => session.cliSessionId);
+    };
+
+    it('紧随首轮的 hook 声明表明它是 botmux 自己的会话，不列为可接管', async () => {
+      expect(await discover(
+        message('user', '帮我修个 bug'),
+        { type: 'event_msg', payload: { type: 'item_completed' } },
+        message('developer', DECLARATIONS),
+        message('assistant', '好的'),
+      )).toEqual([]);
+      // Codex keeps one record per hook, and the user's own hooks run first.
+      expect(await discover(
+        message('user', '帮我修个 bug'), message('developer', '<my_hook>note</my_hook>'), message('developer', DECLARATIONS),
+      )).toEqual([]);
+    });
+
+    it.each([
+      ['直接得到回答', [message('assistant', '好的')]],
+      ['带着别的 hook 上下文', [message('developer', '<my_hook>note</my_hook>'), message('assistant', '好的')]],
+      ['之后才有人贴出声明', [message('assistant', '好的'), message('developer', DECLARATIONS)]],
+      ['自己输入了同样的文字', [message('assistant', '好的'), message('user', DECLARATIONS)]],
+      ['还没有任何后续', []],
+    ])('用户自己的会话仍然列出：%s', async (_label, rest) => {
+      expect(await discover(message('user', '帮我修个 bug'), ...rest)).toEqual(['sid-hidden']);
+    });
+  });
+
   it('strips the bare formatting block from the legacy event_msg title (codex)', async () => {
     writeRollout('2026/11/01', 'rollout-bare-legacy.jsonl', [
       { type: 'session_meta', payload: { id: 'sid-bare-legacy', cwd: '/root/fmt' } },

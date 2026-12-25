@@ -52,16 +52,19 @@ export interface SubstituteOwnerFinalInput {
   signal?: AbortSignal;
 }
 
-function ownerSendPayload(input: SubstituteOwnerFinalInput): ImUserBridgeSendRequest {
+function substituteOwnerSendSignature(input: SubstituteOwnerFinalInput): string | undefined {
   const mode = input.bot.substituteMode;
   // A substitute-specific signature overrides the steward default. There is
   // exactly one append layer, so either a matching steward default or an
   // already-present trailing substitute signature remains idempotent.
-  const signature = input.ownerPolicy?.personal === true
+  return input.ownerPolicy?.personal === true
     ? input.ownerPolicy.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE
     : input.ownerPolicy
       ? input.ownerPolicy.ownerSendSignature ?? input.bot.steward?.ownerSendSignature
       : mode?.ownerSendSignature ?? input.bot.steward?.ownerSendSignature;
+}
+
+function ownerSendPayload(input: SubstituteOwnerFinalInput): ImUserBridgeSendRequest {
   const target = input.target;
   return {
     platform: 'lark',
@@ -70,7 +73,7 @@ function ownerSendPayload(input: SubstituteOwnerFinalInput): ImUserBridgeSendReq
     scope: target.mode === 'thread' ? 'thread' : 'chat',
     ...(target.mode === 'thread' ? { rootMessageId: target.rootMessageId } : {}),
     ...(target.mode === 'quote' ? { replyToMessageId: target.rootMessageId } : {}),
-    text: appendOwnerSendSignature(input.text, signature),
+    text: appendOwnerSendSignature(input.text, substituteOwnerSendSignature(input)),
     ...(input.attachments?.length ? { attachments: input.attachments } : {}),
     editorType: 'simple',
     clientRequestId: input.clientRequestId,
@@ -150,7 +153,8 @@ export async function sendSubstituteOwnerFinal(input: SubstituteOwnerFinalInput)
         sessionId: input.sessionId,
         chatId: input.chatId,
         target: input.target,
-        text: ownerSendPayload(input).text,
+        text: input.text,
+        ownerSendSignature: substituteOwnerSendSignature(input),
         ...(input.attachments?.length ? { attachments: input.attachments } : {}),
         clientRequestId: input.clientRequestId,
         ...(input.signal ? { signal: input.signal } : {}),

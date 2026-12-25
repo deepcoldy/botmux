@@ -316,6 +316,20 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
     body: RAW,
   },
   {
+    method: 'GET',
+    path: botPath('grants/global'),
+    upstream: '/api/grants/global',
+    body: NO_BODY,
+    decodeAppId: 'on-path-match',
+  },
+  {
+    method: 'POST',
+    path: botPath('grants/global'),
+    upstream: '/api/grants/global',
+    body: RAW,
+    decodeAppId: 'on-path-match',
+  },
+  {
     method: 'PUT',
     path: botPath('chat-group-grant'),
     upstream: '/api/chat-group-grant',

@@ -13,7 +13,7 @@
  */
 import { spawnSync } from 'node:child_process';
 import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, statSync } from 'node:fs';
-import { dirname, isAbsolute, join, resolve } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const TMUX_SERVER_LOG_BASENAME = 'tmux-servers.tsv';
 export const SANDBOX_SCRIPT_LOG_BASENAME = 'sandbox-scripts.log';
@@ -122,7 +122,7 @@ export function socketProbeState(tmux, socket, env, timeoutMs = 2_000) {
  * failure is kept (fail-closed): callers retain the root and fail loudly.
  * (申晗 12-01 CI 红五分片；Kimi R7 指出 timeout 不得当死亡证明。)
  */
-export function reconcileSocketInspection(result, tmux, socket, env) {
+export function reconcileSocketInspection(result, tmux, socket, env, deadlineMs = RECONCILE_NOT_RUNNING_DEADLINE_MS) {
   const hasUnknown = result.tmuxFailed.some(
     f => f.identity === 'inspection_unknown' && f.socket === socket,
   );
@@ -134,7 +134,7 @@ export function reconcileSocketInspection(result, tmux, socket, env) {
   // socket returns kill-server status 1).
   if (!hasUnknown) return result;
   let notRunningStreak = 0;
-  const deadline = Date.now() + RECONCILE_NOT_RUNNING_DEADLINE_MS;
+  const deadline = Date.now() + deadlineMs;
   while (Date.now() < deadline) {
     const state = socketProbeState(tmux, socket, env, RECONCILE_PROBE_TIMEOUT_MS);
     if (state === 'not-running') {
@@ -240,9 +240,10 @@ function clientAlive(pid) {
   try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
 }
 
-/** Parse `lsof -n -U -F pcn` for non-Linux hosts (notably macOS). */
-export function parseLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
+function inspectLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
   const refs = new Map();
+  const holderSockets = new Set();
+  const unknownHolderSockets = new Set();
   let ok = true;
   let pid;
   let command;
@@ -253,19 +254,30 @@ export function parseLsofTmuxServers(output, sockets, identityForPid = testProce
     if (command !== 'tmux: server' && command !== 'tmux') continue;
     const socket = line.slice(1).replace(/ \(deleted\)$/, '');
     if (!sockets.has(socket)) continue;
+    // Holder evidence does not depend on ps/start-identity inspection. Even an
+    // unidentified holder vetoes socket-path absence as proof of process death.
+    holderSockets.add(socket);
     const identity = identityForPid(pid);
-    if (!identity) { ok = false; continue; }
+    if (!identity) { ok = false; unknownHolderSockets.add(socket); continue; }
     refs.set(`${pid}\t${socket}`, { pid, identity, socket });
   }
-  return { ok, refs: [...refs.values()] };
+  return { ok, refs: [...refs.values()], scanComplete: true, holderSockets, unknownHolderSockets };
+}
+
+/** Parse `lsof -n -U -F pcn` for non-Linux hosts (notably macOS). */
+export function parseLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
+  const { ok, refs } = inspectLsofTmuxServers(output, sockets, identityForPid);
+  return { ok, refs };
 }
 
 function discoverLsofTmuxServers(sockets) {
   const result = spawnSync('lsof', ['-n', '-U', '-F', 'pcn'], {
     encoding: 'utf8', timeout: 3_000,
   });
-  if (result.error || result.status !== 0) return { ok: false, refs: [] };
-  return parseLsofTmuxServers(String(result.stdout ?? ''), sockets);
+  if (result.error || result.status !== 0) {
+    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  }
+  return inspectLsofTmuxServers(String(result.stdout ?? ''), sockets);
 }
 
 /**
@@ -275,10 +287,14 @@ function discoverLsofTmuxServers(sockets) {
  * directory is gone; a pid captured later is only used with its start identity.
  */
 function discoverTmuxServers(sockets) {
-  if (sockets.size === 0) return { ok: true, refs: [] };
+  if (sockets.size === 0) {
+    return { ok: true, refs: [], scanComplete: true, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  }
   if (process.platform !== 'linux') return discoverLsofTmuxServers(sockets);
   let table;
-  try { table = readFileSync('/proc/net/unix', 'utf8'); } catch { return { ok: false, refs: [] }; }
+  try { table = readFileSync('/proc/net/unix', 'utf8'); } catch {
+    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  }
   const inodeToSocket = new Map();
   for (const line of table.split('\n')) {
     const fields = line.trim().split(/\s+/);
@@ -287,9 +303,19 @@ function discoverTmuxServers(sockets) {
     if (sockets.has(path)) inodeToSocket.set(fields[6], path);
   }
   const refs = new Map();
+  const holderSockets = new Set();
+  const unknownHolderSockets = new Set();
   let ok = true;
+  // Holder evidence has a separate completeness bit: failure to read a matching
+  // holder's ps identity makes `ok` false, but must not make an unrelated
+  // holder-less socket ineligible for death corroboration. Conversely, any
+  // structural table/process/fd inspection failure vetoes absence for all
+  // sockets in this scan because a holder could have been missed.
+  let scanComplete = true;
   let entries = [];
-  try { entries = readdirSync('/proc'); } catch { return { ok: false, refs: [] }; }
+  try { entries = readdirSync('/proc'); } catch {
+    return { ok: false, refs: [], scanComplete: false, holderSockets: new Set(), unknownHolderSockets: new Set() };
+  }
   const reaperUid = typeof process.geteuid === 'function' ? process.geteuid() : null;
   for (const entry of entries) {
     if (!/^\d+$/.test(entry)) continue;
@@ -298,7 +324,10 @@ function discoverTmuxServers(sockets) {
       let ownerUid;
       try { ownerUid = statSync(join('/proc', entry)).uid; }
       catch (error) {
-        if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') ok = false;
+        if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
+          ok = false;
+          scanComplete = false;
+        }
         continue;
       }
       // The fence and its outer runner start every test server under their own
@@ -308,25 +337,44 @@ function discoverTmuxServers(sockets) {
       if (ownerUid !== reaperUid) continue;
     }
     let comm;
-    try { comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim(); } catch { continue; }
+    try { comm = readFileSync(`/proc/${pid}/comm`, 'utf8').trim(); } catch (error) {
+      if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
+        ok = false;
+        scanComplete = false;
+      }
+      continue;
+    }
     if (comm !== 'tmux: server') continue;
     let fds = [];
     try { fds = readdirSync(`/proc/${pid}/fd`); } catch (error) {
-      if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') ok = false;
+      if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
+        ok = false;
+        scanComplete = false;
+      }
       continue;
     }
     for (const fd of fds) {
       let target;
-      try { target = readlinkSync(`/proc/${pid}/fd/${fd}`); } catch { continue; }
+      try { target = readlinkSync(`/proc/${pid}/fd/${fd}`); } catch (error) {
+        if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
+          ok = false;
+          scanComplete = false;
+        }
+        continue;
+      }
       const match = /^socket:\[(\d+)\]$/.exec(target);
       const socket = match ? inodeToSocket.get(match[1]) : undefined;
       if (!socket) continue;
+      // Record the holder before ps identity inspection. This includes sockets
+      // whose pathname has already been unlinked: a later "no such file" probe
+      // must not erase this contrary evidence and leave the live server behind.
+      holderSockets.add(socket);
       const identity = testProcessIdentity(pid);
-      if (!identity) { ok = false; continue; }
+      if (!identity) { ok = false; unknownHolderSockets.add(socket); continue; }
       refs.set(`${pid}\t${socket}`, { pid, identity, socket });
     }
   }
-  return { ok, refs: [...refs.values()] };
+  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets };
 }
 
 function reapingCandidates(registered, intents) {
@@ -336,9 +384,25 @@ function reapingCandidates(registered, intents) {
   // Registered rows are append-only history: a dead server's row must not hide
   // a later start on the same socket. Only a current discovery settles an intent.
   const pending = [...intents.keys()].filter(socket => !discovered.refs.some(ref => ref.socket === socket));
-  const unresolved = discovered.ok ? [] : pending
+  // Keep one unresolved record per socket, not merely per socket without a
+  // usable ref. An identified replacement and an unidentified old holder can
+  // coexist on the same pathname; the former must not hide the latter. A
+  // structurally incomplete scan is inconclusive even for sockets that already
+  // have a recognized ref, because another holder may have been missed.
+  const unresolvedSockets = new Set(discovered.ok ? [] : pending);
+  if (!discovered.scanComplete) {
+    for (const socket of intents.keys()) unresolvedSockets.add(socket);
+  }
+  for (const socket of discovered.unknownHolderSockets) unresolvedSockets.add(socket);
+  const unresolved = [...unresolvedSockets]
     .map(socket => ({ pid: 0, identity: 'inspection_unknown', socket }));
-  return { refs: [...refs.values()], discoveredRefs: discovered.refs, pending, unresolved };
+  // A socket probe can prove that no server answers at the pathname, not that
+  // no original process survives an unlink. Only a complete holder scan with no
+  // contrary holder is eligible for the subsequent two-probe reconciliation.
+  const noHolderSockets = new Set(discovered.scanComplete
+    ? [...intents.keys()].filter(socket => !discovered.holderSockets.has(socket))
+    : []);
+  return { refs: [...refs.values()], discoveredRefs: discovered.refs, pending, unresolved, noHolderSockets };
 }
 
 function reapServer(ref) {
@@ -363,6 +427,28 @@ function resolveRegistryRoot(options, env) {
   return options.registryRoot
     ?? (options.serverLog ? dirname(options.serverLog)
       : env.BOTMUX_TMUX_SERVER_LOG ? dirname(env.BOTMUX_TMUX_SERVER_LOG) : undefined);
+}
+
+/**
+ * Resolve the REAL tmux binary for socket-protocol death corroboration. The
+ * test fence puts a refusing shim first on PATH; that shim cannot answer for
+ * the private sockets, so skip it by its marker (same contract as
+ * `realTmuxBinary` in test/helpers/tmux-fence.ts). Returns null when no real
+ * binary is available, in which case callers keep the fail-closed result.
+ */
+export function resolveTmuxBinary(env = process.env) {
+  for (const dir of String(env.PATH ?? '').split(delimiter)) {
+    if (!dir) continue;
+    const candidate = join(dir, 'tmux');
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      let content = '';
+      try { content = readFileSync(candidate, 'utf8'); } catch { /* real binary, not a shim */ }
+      if (content.includes('refusing host tmux socket')) continue;
+      return candidate;
+    } catch { /* keep scanning PATH */ }
+  }
+  return null;
 }
 
 /**
@@ -542,7 +628,18 @@ const INTENT_STARTUP_CAP_MS = 15_000;
 const RECONCILE_NOT_RUNNING_DEADLINE_MS = 30_000;
 const RECONCILE_PROBE_TIMEOUT_MS = 8_000;
 
-export function reapRegisteredTestProcesses(root) {
+/**
+ * Sweep a registry/fence root: reap discovered tmux servers and sandbox
+ * processes, then corroborate unproven socket inspection states.
+ * @param {string} root registry/fence root to sweep
+ * @param {{ tmux?: string | null; env?: NodeJS.ProcessEnv; reconcileDeadlineMs?: number }} [options]
+ *   Optional real tmux binary used for socket-probe death corroboration. The
+ *   Bun runner resolves it from its own PATH; the in-child fence helper passes
+ *   the binary behind its refusing shim explicitly. `reconcileDeadlineMs` is
+ *   the shared corroboration budget across sockets (default 30s); tests use a
+ *   short bound for the fail-closed live-server case.
+ */
+export function reapRegisteredTestProcesses(root, options = {}) {
   const registered = registeredServers(root);
   const intents = registeredServerIntents(root);
   // A client may have detached its server without binding the socket yet. A
@@ -596,6 +693,38 @@ export function reapRegisteredTestProcesses(root) {
     sleep(25);
     const alive = new Set(sandboxPids(scripts));
     remaining = matched.filter(pid => alive.has(pid));
+  }
+  // A transient /proc/ps inspection failure labels a socket inspection_unknown
+  // even when its server is already dead; under load that pid-0 record turned
+  // fully-passing integration files into cleanup failures (issue #6134
+  // worker-pi-sandbox / worker-atomcode; #5785 family). The settled kill
+  // wrapper already corroborates death with two explicit not-running probes, but
+  // this root sweep (used by the in-child tmux fence teardown and the Bun
+  // runner) previously did not. Reuse that proof here, with one shared deadline
+  // across sockets so a genuinely unprovable host cannot spend the whole file
+  // wall. Only a complete scan with no holder may enter reconciliation:
+  // responding/unknown probes, incomplete discovery and observed holders all
+  // keep the failure (fail-closed), including a live server whose socket was
+  // unlinked before the sweep.
+  const unknownSockets = [...new Set(
+    tmuxFailed.filter(ref => ref.identity === 'inspection_unknown').map(ref => ref.socket),
+  )].filter(socket => candidates.noHolderSockets.has(socket));
+  if (unknownSockets.length > 0) {
+    const env = options.env ?? process.env;
+    const tmux = options.tmux ?? resolveTmuxBinary(env);
+    if (tmux) {
+      let reconciled = { tmuxFailed };
+      const reconcileBudgetMs = Number.isSafeInteger(options.reconcileDeadlineMs) && options.reconcileDeadlineMs > 0
+        ? options.reconcileDeadlineMs
+        : RECONCILE_NOT_RUNNING_DEADLINE_MS;
+      const sharedDeadline = Date.now() + reconcileBudgetMs;
+      for (const socket of unknownSockets) {
+        const remainingMs = sharedDeadline - Date.now();
+        if (remainingMs <= 0) break;
+        reconciled = reconcileSocketInspection(reconciled, tmux, socket, env, remainingMs);
+      }
+      tmuxFailed = reconciled.tmuxFailed;
+    }
   }
   return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining };
 }

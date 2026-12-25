@@ -18,21 +18,24 @@ function fixture(signature = '-- signed') {
     larkAppId: 'cli_steward', larkAppSecret: 'not-used',
     steward: { enabled: true, chatId: 'oc_steward', ...(signature ? { ownerSendSignature: signature } : {}) },
   };
+  let owner: { openId: string; unionId: string } = { openId: 'ou_owner', unionId: 'on_owner' };
   const requestGrant = vi.fn(async () => GRANT);
+  const resolveUnionId = vi.fn(async (_appId: string, openId: string) => openId === 'ou_target' ? 'on_target' : null);
   const post = vi.fn(async () => ({ status: 200, json: { code: 0, data: { message_id: 'om_owner_sent' } } }));
   const service = new StewardHostService({
     bot: () => bot,
-    owner: () => ({ openId: 'ou_owner', unionId: 'on_owner' }),
+    owner: () => owner,
     localMachineId: () => 'machine_local',
     listLocalSessions: async () => [],
     readLocalSessionMessages: async () => ({ status: 404, body: { ok: false, error: 'session_not_found' } }),
     platformCredentialsUrl: () => 'https://platform.example/credentials',
-    sendOverrides: { requestGrant, post },
+    sendOverrides: { requestGrant, resolveUnionId, post },
     sendTimeoutMs: 5,
   });
   return {
-    service, requestGrant, post,
+    service, requestGrant, resolveUnionId, post,
     setBot: (next: StewardHostBot) => { bot = next; },
+    setOwner: (next: { openId: string; unionId: string }) => { owner = next; },
     ctx: { sessionId: 'sess_steward', chatId: 'oc_steward', assertCurrent: vi.fn() },
   };
 }
@@ -45,7 +48,7 @@ function sendBody(patch: Record<string, unknown> = {}): Record<string, unknown> 
 }
 
 describe('Steward platform owner send', () => {
-  it('uses the shared grant/OpenAPI path for top-level text, explicit mentions and one configured signature', async () => {
+  it('uses a rich post for mapped mentions, literal body text and one quoted configured signature', async () => {
     const f = fixture();
     const result = await f.service.handle(sendBody({
       text: 'hello <at user_id="ou_not_explicit">not-a-mention</at>',
@@ -58,14 +61,114 @@ describe('Steward platform owner send', () => {
     }, {});
     const [url, body, options] = f.post.mock.calls[0]!;
     expect(url).toBe('https://open.feishu.cn/open-apis/im/v1/messages?receive_id_type=chat_id');
-    const text = JSON.parse((body as any).content).text as string;
-    expect(text).toContain('<at user_id="ou_target">A &amp; &lt;B&gt; &quot;C&quot;</at> hello');
-    expect(text).toContain('&lt;at user_id="ou_not_explicit">not-a-mention&lt;/at&gt;');
-    expect(text.endsWith('\n\n-- signed')).toBe(true);
-    expect(text.split('-- signed')).toHaveLength(2);
+    expect((body as any).msg_type).toBe('post');
+    const post = JSON.parse((body as any).content).zh_cn;
+    expect(post.content).toEqual([
+      [
+        { tag: 'at', user_id: 'on_target' },
+        { tag: 'text', text: ' hello &lt;at user_id="ou_not_explicit">not-a-mention&lt;/at&gt;', un_escape: true },
+      ],
+      [{ tag: 'md', text: '> -- signed' }],
+    ]);
+    expect((body as any).content).not.toContain('ou_target');
+    expect(f.resolveUnionId).toHaveBeenCalledWith('cli_steward', 'ou_target', undefined);
     expect(Buffer.byteLength((body as any).uuid)).toBe(50);
     expect(options).toMatchObject({ headers: { authorization: 'Bearer user-token-fixture' }, freshConnection: true });
     expect(f.ctx.assertCurrent.mock.calls.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('separates multiple explicit mention nodes in the rich-post paragraph', async () => {
+    const f = fixture();
+    await f.service.handle(sendBody({
+      text: 'hello',
+      mentions: [
+        { userId: 'tenant_user_1', name: 'One' },
+        { unionId: 'on_other', name: 'Two' },
+      ],
+    }), f.ctx);
+    const body = f.post.mock.calls[0]![1] as any;
+    expect(JSON.parse(body.content).zh_cn.content[0]).toEqual([
+      { tag: 'at', user_id: 'tenant_user_1' },
+      { tag: 'text', text: ' ', un_escape: true },
+      { tag: 'at', user_id: 'on_other' },
+      { tag: 'text', text: ' hello', un_escape: true },
+    ]);
+  });
+
+  it('keeps the legacy text payload without a signature and accepts stable user_id/union_id mentions', async () => {
+    const f = fixture('');
+    await f.service.handle(sendBody({
+      text: 'first\nsecond',
+      mentions: [
+        { userId: 'tenant_user_1', name: 'A & <B> "C"' },
+        { unionId: 'on_other', name: 'Second' },
+      ],
+    }), f.ctx);
+    const body = f.post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('text');
+    expect(JSON.parse(body.content)).toEqual({
+      text: '<at user_id="tenant_user_1">A &amp; &lt;B&gt; &quot;C&quot;</at> <at user_id="on_other">Second</at> first\nsecond',
+    });
+    expect(f.resolveUnionId).not.toHaveBeenCalled();
+  });
+
+  it('renders every multiline signature line as a quote without duplicating an upstream suffix', async () => {
+    const f = fixture('-- signed\n第二行');
+    await f.service.handle(sendBody({ text: 'first\nsecond\n\n-- signed\n第二行' }), f.ctx);
+    const body = f.post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('post');
+    expect(JSON.parse(body.content).zh_cn.content).toEqual([
+      [{ tag: 'text', text: 'first\nsecond', un_escape: true }],
+      [{ tag: 'md', text: '> -- signed\n> 第二行' }],
+    ]);
+  });
+
+  it('rejects an app-scoped mention that cannot be mapped before grant or provider effects', async () => {
+    const f = fixture();
+    f.resolveUnionId.mockResolvedValue(null);
+    await expect(f.service.handle(sendBody({ mentions: [{ openId: 'ou_unmapped', name: 'Target' }] }), f.ctx))
+      .rejects.toMatchObject({ code: 'mention_identity_unavailable', status: 409 });
+    expect(f.requestGrant).not.toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it('falls back to the larger text envelope when a rich-post request exceeds 30 KB', async () => {
+    const f = fixture();
+    await f.service.handle(sendBody({ text: 'x'.repeat(31 * 1024) }), f.ctx);
+    const [, body] = f.post.mock.calls[0]!;
+    expect((body as any).msg_type).toBe('text');
+    const content = JSON.parse((body as any).content);
+    expect(content.text.endsWith('\n\n-- signed')).toBe(true);
+    expect(Buffer.byteLength((body as any).content, 'utf8')).toBeLessThan(150 * 1024);
+    expect(f.requestGrant).toHaveBeenCalledTimes(1);
+  });
+
+  it('rechecks authority after mention mapping and before requesting a credential', async () => {
+    const f = fixture();
+    let finishLookup!: (unionId: string | null) => void;
+    f.resolveUnionId.mockImplementationOnce(() => new Promise<string | null>(resolve => { finishLookup = resolve; }));
+    const pending = f.service.handle(sendBody({ mentions: [{ openId: 'ou_target', name: 'Target' }] }), f.ctx);
+    await vi.waitFor(() => { expect(f.resolveUnionId).toHaveBeenCalled(); });
+    f.setOwner({ openId: 'ou_other', unionId: 'on_other' });
+    finishLookup('on_target');
+    await expect(pending).rejects.toMatchObject({ code: 'steward_authority_changed' });
+    expect(f.requestGrant).not.toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it('rejects ambiguous or incorrectly namespaced mention identities at the IPC boundary', async () => {
+    const f = fixture();
+    for (const mentions of [
+      [{ name: 'Target' }],
+      [{ openId: 'ou_target', unionId: 'on_target', name: 'Target' }],
+      [{ userId: 'on_not_a_user_id', name: 'Target' }],
+      [{ openId: 'ou_bad id', name: 'Target' }],
+    ]) {
+      await expect(f.service.handle(sendBody({ mentions }), f.ctx))
+        .rejects.toMatchObject({ code: 'invalid_mentions', status: 400 });
+    }
+    expect(f.requestGrant).not.toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
   });
 
   it.each([

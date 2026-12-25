@@ -52,7 +52,7 @@ export async function executeHostedLarkToolRequest(client: Client, request: Lark
   return { status: response.status, headers, body: body.toString('base64') };
 }
 
-/** Execute one read-only API request with a host-held user access token.
+/** Execute one Owner-delegated API request with a host-held user access token.
  *  The token never enters the response or any worker-visible artifact. */
 export async function executeOwnerReadLarkToolRequest(input: {
   brand: Brand;
@@ -60,6 +60,10 @@ export async function executeOwnerReadLarkToolRequest(input: {
   token: string;
   request: LarkToolProxyRequest;
   signal?: AbortSignal;
+  /** Runs immediately before fetch. Writers must treat every later failure as
+   *  outcome-unknown: a timeout, disconnect or response error can follow a
+   *  committed non-idempotent upstream edit. */
+  onUpstreamDispatch?: () => void;
 }): Promise<LarkToolProxyResponse> {
   validateLarkToolProxyRequest(input.request);
   if (!input.token) throw new Error('owner_read_token_unavailable');
@@ -71,6 +75,8 @@ export async function executeOwnerReadLarkToolRequest(input: {
   else input.signal?.addEventListener('abort', abortFromCaller, { once: true });
   let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
   try {
+    controller.signal.throwIfAborted();
+    input.onUpstreamDispatch?.();
     const response = await fetch(url, {
       method: input.request.method,
       headers: { ...input.request.headers, authorization: `Bearer ${input.token}` },
