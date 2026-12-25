@@ -17,7 +17,7 @@ import { MessageListenersPage } from '../src/dashboard/web/message-listeners-pag
 import { renderRolesPage } from '../src/dashboard/web/roles-page.js';
 import { ScheduleFormModal, scheduleChatPresentation } from '../src/dashboard/web/schedules-page.js';
 import { SearchableGroupPicker } from '../src/dashboard/web/searchable-group-picker.js';
-import { __testOnly_resetNameMaps, loadNameMaps } from '../src/dashboard/web/ui.js';
+import { __testOnly_resetNameMaps, buildKnownChatLabelMap, loadNameMaps } from '../src/dashboard/web/ui.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
 
 const mountedPage = { node: null as React.ReactNode };
@@ -302,8 +302,37 @@ describe('Dashboard Feishu group pickers & confirmed target displays', () => {
       { id: 'renamed', chatId: DUP_A, chatIds: [DUP_A], chatDisplayName: '新群名' } as never,
       tr,
     );
-    expect(presentation?.summary).toBe('新群名 (oc_…111111)');
+    // Effective name 新群名 no longer collides with the roster-only 旧群名 B.
+    expect(presentation?.summary).toBe('新群名');
     expect(presentation?.title).toBe(`新群名 · ${DUP_A}`);
+  });
+
+  it('recomputes collisions from schedule row effective names that collide with a roster name', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/groups')) {
+        return jsonRes({
+          bots: BOTS,
+          chats: [
+            { chatId: DUP_A, name: '旧群名' },
+            { chatId: DUP_B, name: '发布群' },
+          ],
+        });
+      }
+      return jsonRes({ ok: true });
+    }));
+    await loadNameMaps({ force: true });
+    const tr = createDashboardTranslator('zh');
+    // Mirrors SchedulesPage: one shared map built from every row's inline name.
+    const map = buildKnownChatLabelMap([
+      { chatId: DUP_A, name: '发布群' },
+    ]);
+    const rowA = { id: 'a', chatId: DUP_A, chatIds: [DUP_A], chatDisplayName: '发布群' };
+    const rowB = { id: 'b', chatId: DUP_B, chatIds: [DUP_B] };
+    const presA = scheduleChatPresentation(rowA as never, tr, map);
+    const presB = scheduleChatPresentation(rowB as never, tr, map);
+    expect(presA?.summary).toBe('发布群 (oc_…111111)');
+    expect(presB?.summary).toBe('发布群 (oc_…222222)');
+    expect(presA?.summary).not.toBe(presB?.summary);
   });
 
   it('distinguishes duplicate-name fixed targets in ConnectorsPage picker and saved list', async () => {

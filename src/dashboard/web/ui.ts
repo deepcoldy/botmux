@@ -529,6 +529,11 @@ export function chatDisplayTitle(s: Record<string, any>): string | null {
 /**
  * 基于已加载的全局 `/api/groups?view=names` 群名表（及调用方额外已知群条目）
  * 构建同名群消歧映射。未传 `extraChats` 时复用模块级缓存。
+ *
+ * 传入的 `extraChats`（如定时任务行保存的 `chatDisplayName`）会覆盖同 ID 的
+ * 名册名参与碰撞计算：卡片实际展示的是行内有效名，碰撞关系必须按有效名重建。
+ * 显示名本身仍由 `resolveGroupLabelParts` 的调用方 fallback 决定，因此共享
+ * map 中其它任务行的名称不会改写当前卡片的展示。
  */
 export function buildKnownChatLabelMap(
   extraChats?: ReadonlyArray<GroupDisambiguationInput>,
@@ -543,7 +548,7 @@ export function buildKnownChatLabelMap(
   for (const chat of extraChats) {
     const id = String(chat.chatId ?? '').trim();
     const name = typeof chat.name === 'string' ? chat.name.trim() : '';
-    if (id && name && !merged.has(id)) merged.set(id, name);
+    if (id && name) merged.set(id, name);
   }
   return buildGroupLabelMap(
     [...merged.entries()].map(([chatId, name]) => ({ chatId, name })),
