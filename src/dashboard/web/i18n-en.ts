@@ -2898,6 +2898,8 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.personalSubstituteDutyGroup': 'Duty mode, presence pause, and commands',
   'settings.personalSubstituteDutyGroupHelp': 'Duty mode relaxes only the selected prefix gates during its validity window. Manual and owner-presence pauses still take precedence.',
   'settings.personalHours': 'Daily auto-reply window (UTC+8)',
+  'settings.personalHoursAdd': 'Add time window',
+  'settings.personalHoursRemove': 'Remove time window',
   'settings.personalHoursStart': 'Start',
   'settings.personalHoursEnd': 'End',
   'settings.personalHoursTomorrow': 'End next day',

@@ -33,14 +33,21 @@ export interface PersonalSubstituteHours {
   /** Daily wall clock times in Beijing (UTC+8), end exclusive. */
   start: string;
   end: string;
+  additional?: Array<{ start: string; end: string }>;
 }
 
 export function validPersonalSubstituteHours(value: unknown): value is PersonalSubstituteHours {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const { enabled, start, end } = value as Partial<PersonalSubstituteHours>;
+  const { enabled, additional } = value as Partial<PersonalSubstituteHours>;
   const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
-  return typeof enabled === 'boolean' && typeof start === 'string' && clock.test(start)
-    && typeof end === 'string' && clock.test(end) && start !== end;
+  const valid = (range: unknown) => {
+    if (!range || typeof range !== 'object' || Array.isArray(range)) return false;
+    const { start, end } = range as Partial<PersonalSubstituteHours>;
+    return typeof start === 'string' && clock.test(start)
+      && typeof end === 'string' && clock.test(end) && start !== end;
+  };
+  return typeof enabled === 'boolean' && valid(value)
+    && (additional === undefined || (Array.isArray(additional) && additional.every(valid)));
 }
 
 export interface PersonalSubstituteGlobalConfig {
@@ -210,7 +217,10 @@ export function normalizePersonalSubstituteConfig(
     ? input.ownerPresencePauseMinutes : undefined, value => { out.ownerPresencePauseMinutes = value; });
 
   read('activeHours', validPersonalSubstituteHours(input.activeHours) ? input.activeHours : undefined,
-    ({ enabled, start, end }) => { out.activeHours = { enabled, start, end }; });
+    ({ enabled, start, end, additional }) => {
+      out.activeHours = { enabled, start, end,
+        ...(additional?.length ? { additional: additional.map(({ start, end }) => ({ start, end })) } : {}) };
+    });
   read('dutyMode', input.dutyMode && typeof input.dutyMode === 'object' && !Array.isArray(input.dutyMode)
     ? input.dutyMode as Record<string, unknown> : undefined, value => {
       if (typeof value.enabled !== 'boolean') { fail('invalid_personalSubstitute_dutyMode'); return; }

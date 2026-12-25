@@ -303,9 +303,8 @@ export function evaluatePersonalSubstituteGate(
   if (hours?.enabled && !ownerCommand && !alwaysOnGroup) {
     // Use the gate clock for both initial admission and queued work, independent of host TZ.
     const local = new Date(input.now + 8 * 60 * 60 * 1000).toISOString().slice(11, 16);
-    const active = hours.start > hours.end
-      ? local >= hours.start || local < hours.end
-      : local >= hours.start && local < hours.end;
+    const active = [hours, ...(hours.additional ?? [])].some(({ start, end }) =>
+      start > end ? local >= start || local < end : local >= start && local < end);
     if (!active) return denied('outside_active_hours');
   }
   const configuredPrefix = matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);

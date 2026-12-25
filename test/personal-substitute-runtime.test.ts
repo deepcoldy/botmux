@@ -278,6 +278,14 @@ describe('daily personal auto-reply window (Beijing time)', () => {
     expect(check('11:00:00', { ...activeHours, enabled: false })).toBe(true);
   });
 
+  it('unions daytime and overnight windows without opening gaps', () => {
+    const current = mode({ activeHours: { enabled: true, start: '12:00', end: '14:00',
+      additional: [{ start: '18:00', end: '19:00' }, { start: '22:00', end: '10:30' }] } });
+    const allows = (utc: string) => gate({ chatType: 'group', now: at(utc), mode: current }).ok;
+    for (const utc of ['04:00:00', '10:00:00', '14:00:00', '02:29:59']) expect(allows(utc)).toBe(true);
+    for (const utc of ['06:00:00', '11:00:00', '13:59:59', '02:30:00']) expect(allows(utc)).toBe(false);
+  });
+
   it('exempts only configured groups from the window and keeps all other gates', () => {
     const policy = { activeHours, alwaysOnChats: ['oc_group'], ownerPresencePauseMinutes: 5,
       groupRequirePrefix: false, explicitPrefixBypassesPresencePause: false };

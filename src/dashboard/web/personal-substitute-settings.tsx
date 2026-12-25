@@ -663,6 +663,10 @@ export function PersonalSubstituteSettingsEditor(props: {
     || (draft.transport === 'platform' && candidate.ownerCommandEnabled
       && (!candidate.ownerCommandChats?.length || !candidate.ownerCommandPrefixes?.length));
   const hours = draft.activeHours ?? { enabled: false, start: '21:00', end: '10:00' };
+  const ranges = [{ start: hours.start, end: hours.end }, ...(hours.additional ?? [])];
+  const setRanges = ([first, ...additional]: typeof ranges) => {
+    if (first) patch({ activeHours: { enabled: hours.enabled, ...first, ...(additional.length ? { additional } : {}) } });
+  };
   const invalidHours = !validPersonalSubstituteHours(hours);
   const validation = invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
     ? 'presence'
@@ -1231,16 +1235,26 @@ export function PersonalSubstituteSettingsEditor(props: {
           <ToggleRow title={tr('settings.personalHours')} checked={hours.enabled} disabled={controlsDisabled}
             dataAction="personal-substitute-hours" onChange={enabled => patch({ activeHours: { ...hours, enabled } })} />
           {(hours.enabled || invalidHours) && <>
-            <div className="personal-substitute-policy-grid">
-              {(['start', 'end'] as const).map(key => (
-                <label key={key} className="personal-substitute-field">
-                  {key === 'start' ? tr('settings.personalHoursStart')
-                    : hours.end && hours.end < hours.start ? tr('settings.personalHoursTomorrow') : tr('settings.personalHoursEnd')}
-                  <input type="time" data-testid={'personal-hours-' + key} disabled={controlsDisabled}
-                    value={hours[key]} onChange={event => patch({ activeHours: { ...hours, [key]: event.currentTarget.value } })} />
-                </label>
-              ))}
-            </div>
+            {ranges.map((range, index) => (
+              <div className="personal-substitute-policy-grid" key={index}>
+                {(['start', 'end'] as const).map(key => (
+                  <label key={key} className="personal-substitute-field">
+                    {key === 'start' ? tr('settings.personalHoursStart')
+                      : range.end && range.end < range.start ? tr('settings.personalHoursTomorrow') : tr('settings.personalHoursEnd')}
+                    <input type="time" data-testid={'personal-hours-' + key + (index ? '-' + index : '')}
+                      disabled={controlsDisabled} value={range[key]}
+                      onChange={event => setRanges(ranges.map((item, i) =>
+                        i === index ? { ...item, [key]: event.currentTarget.value } : item))} />
+                  </label>
+                ))}
+                {ranges.length > 1 && <button type="button" className="secondary" disabled={controlsDisabled}
+                  data-testid={'personal-hours-remove-' + index} onClick={() => setRanges(ranges.filter((_, i) => i !== index))}>
+                  {tr('settings.personalHoursRemove')}
+                </button>}
+              </div>
+            ))}
+            <button type="button" className="secondary" disabled={controlsDisabled} data-testid="personal-hours-add"
+              onClick={() => setRanges([...ranges, { start: '', end: '' }])}>{tr('settings.personalHoursAdd')}</button>
             {draft.enableGroup && listField('alwaysOnChats', tr('settings.personalAlwaysOnChats'),
               tr('settings.personalAlwaysOnChatsHelp'), 'oc_xxx\noc_yyy')}
             <p className="settings-help">{tr('settings.personalHoursHelp')}</p>

@@ -298,6 +298,17 @@ describe('AI Twin dual-transport visual evidence', () => {
         await toggle.locator('xpath=..').click();
         expect(await end.inputValue()).toBe('09:30');
         expect(await groups.inputValue()).toBe('oc_example');
+        await start.fill('12:00');
+        await end.fill('14:00');
+        for (const [index, from, to] of [['1', '18:00', '19:00'], ['2', '22:00', '10:30']]) {
+          await card.getByTestId('personal-hours-add').click();
+          await card.getByTestId('personal-hours-start-' + index).fill(from);
+          await card.getByTestId('personal-hours-end-' + index).fill(to);
+        }
+        await toggle.locator('xpath=..').click();
+        await toggle.locator('xpath=..').click();
+        expect(await card.getByTestId('personal-hours-start-1').inputValue()).toBe('18:00');
+        expect(await card.getByTestId('personal-hours-end-2').inputValue()).toBe('10:30');
       }
       if (scenario === 'platform-unauthorized') {
         expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').getAttribute('href'))
