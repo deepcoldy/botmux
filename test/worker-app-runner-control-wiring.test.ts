@@ -64,6 +64,34 @@ describe('Codex App runner control-channel primitives', () => {
     expect(admit()).toBeUndefined();
   });
 
+  it('releases only an exact same-key scoped substitute follow-up for a recovered runner', () => {
+    const socket = { destroyed: false };
+    const token = 'b'.repeat(64);
+    const owner = { turnId: 'om_root', dispatchId: 'root', state: 'prepared', codexAppSubstituteKey: 'pair',
+      requesterOpenId: 'ou_owner', requesterIsBot: false, crossChatOrigin: undefined as unknown };
+    const input = { content: 'follow', turnId: 'om_follow', codexAppDispatchId: 'follow', codexAppSubstituteKey: 'pair',
+      trustedCaller: { requestLarkAppId: 'app', senderType: 'user', requestUserOpenId: 'ou_owner' } };
+    const queue = new CodexAppTurnDispatchQueue();
+    // Production restore maps rootCanReceiveSteer(entry) to this internal
+    // settlement bit while the durable entry itself retains only the scoped key.
+    queue.restore([{ ...owner, codexAppSteerable: true }]);
+    const capability = { socket, threadId: 'thread', turnId: owner.turnId, token, challenge: 'current' };
+    const scope = {
+      codexRunnerFreshness: 'stale_waiting_idle', codexAppUpgradeSteer: capability,
+      lastInitConfig: { cliId: 'codex-app', cliSessionId: 'thread', larkAppId: 'app', persistedRunnerBuildId: 'old', runnerBuildId: 'new' },
+      codexAppControlConnections: new Map([[socket, { authenticated: true, challenge: 'current' }]]),
+      codexAppControlActiveSocket: socket, codexAppRuntimeTypeAheadReady: () => true,
+      codexAppControlFatal: false, codexAppControlStopping: false, codexAppCompletionAwaitingFinal: false,
+      codexAppTurnLiveness: { hasActiveTurn: () => true }, codexAppTurnDispatchQueue: queue,
+      codexAppRecoveredDispatches: [owner], pendingMessages: [input], pendingRawInputs: [] as unknown[],
+      activeTurnBlocks: () => false,
+    };
+    const admit = loadWorkerFunction('pendingCodexUpgradeSteer', scope);
+    expect(admit()).toBe(token);
+    input.codexAppSubstituteKey = 'other';
+    expect(admit()).toBeUndefined();
+  });
+
   it('keeps the proof timer armed for acceptingInput:false and clears it only for true', async () => {
     vi.useFakeTimers();
     const deadline = new CodexAppControlProofDeadline();

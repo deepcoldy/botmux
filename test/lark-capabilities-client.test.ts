@@ -81,6 +81,56 @@ describe('lark capabilities client', () => {
     expect(http.get).not.toHaveBeenCalled();
   });
 
+  it('accepts an application-only unscoped response without inventing owner authorization', async () => {
+    const http = httpReturning(200, {
+      sendAsUserSupported: true,
+      larkUserScopesStatus: 'known',
+    });
+    const result = await probeLarkCapabilities({}, { binding: BINDING, http });
+    expect(result).toEqual({
+      bound: true,
+      endpointDeployed: true,
+      sendAsUserSupported: true,
+      larkUserScopesStatus: 'known',
+      userAuthorizedSendAsUser: false,
+      readGroupAsUserSupported: false,
+      readP2pAsUserSupported: false,
+      platformCredentialsUrl: 'https://platform.example/credentials?scope=im%3Amessage.send_as_user',
+      status: 200,
+    });
+    expect(result.reason).toBeUndefined();
+    expect(http.get.mock.calls[0][0]).toBe(`https://platform.example${LARK_CAPABILITIES_PATH}`);
+
+    const insecure = await probeLarkCapabilities({}, {
+      binding: { ...BINDING, platformUrl: 'http://platform.example' },
+      http: httpReturning(200, { sendAsUserSupported: true, larkUserScopesStatus: 'known' }),
+    });
+    expect(insecure.sendAsUserSupported).toBe(true);
+    expect(insecure.platformCredentialsUrl).toBeUndefined();
+  });
+
+  it('never accepts an affirmative owner bit from an unscoped response', async () => {
+    const result = await probeLarkCapabilities({}, {
+      binding: BINDING,
+      http: httpReturning(200, { ...READY, userAuthorizedSendAsUser: true }),
+    });
+    expect(result.sendAsUserSupported).toBe(true);
+    expect(result.userAuthorizedSendAsUser).toBe(false);
+    expect(result.reason).toBeUndefined();
+  });
+
+  it('still requires a boolean owner verdict for a person-scoped probe', async () => {
+    const result = await probeLarkCapabilities({ unionId: 'on_owner' }, {
+      binding: BINDING,
+      http: httpReturning(200, { sendAsUserSupported: true, larkUserScopesStatus: 'known' }),
+    });
+    expect(result).toMatchObject({
+      sendAsUserSupported: false,
+      userAuthorizedSendAsUser: false,
+      reason: 'invalid_response',
+    });
+  });
+
   it('keeps platform support separate from the current owner authorization', async () => {
     const http = httpReturning(200, {
       ...READY,
@@ -141,7 +191,7 @@ describe('lark capabilities client', () => {
     {},
     { ...READY, larkUserScopesStatus: undefined },
     { ...READY, sendAsUserSupported: 'yes' },
-    { ...READY, userAuthorizedSendAsUser: undefined },
+    { ...READY, userAuthorizedSendAsUser: 'yes' },
   ])('rejects malformed success payloads: %j', async json => {
     const result = await probeLarkCapabilities({}, { binding: BINDING, http: httpReturning(200, json) });
     expect(result).toMatchObject({

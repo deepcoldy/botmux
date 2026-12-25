@@ -73,6 +73,101 @@ describe('substitute owner platform OpenAPI transport', () => {
     expect(options.signal).toBeInstanceOf(AbortSignal);
   });
 
+  it('sends signed platform replies as a rich post with a separate multiline quote block', async () => {
+    const post = successPost();
+    const result = await sendSubstituteOwnerPlatform(input({
+      text: 'first\nsecond',
+      ownerSendSignature: '-- signed\n第二行',
+    }), { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(result.ok).toBe(true);
+    const body = post.mock.calls[0][1];
+    expect(body.msg_type).toBe('post');
+    expect(JSON.parse(body.content)).toEqual({
+      zh_cn: {
+        content: [
+          [{ tag: 'text', text: 'first\nsecond', un_escape: true }],
+          [{ tag: 'md', text: '> -- signed\n> 第二行' }],
+        ],
+      },
+    });
+  });
+
+  it('does not repeat a signature already appended by an upstream payload builder', async () => {
+    const post = successPost();
+    await sendSubstituteOwnerPlatform(input({
+      text: 'signed answer\n\n-- signed',
+      ownerSendSignature: '-- signed',
+    }), { requestGrant: vi.fn(async () => grantResult()), post });
+    const content = JSON.parse(post.mock.calls[0][1].content).zh_cn.content;
+    expect(content).toEqual([
+      [{ tag: 'text', text: 'signed answer', un_escape: true }],
+      [{ tag: 'md', text: '> -- signed' }],
+    ]);
+    expect(JSON.stringify(content).split('-- signed')).toHaveLength(2);
+  });
+
+  it('recognizes a multiline CRLF suffix without repeating the signature', async () => {
+    const post = successPost();
+    await sendSubstituteOwnerPlatform(input({
+      text: 'answer\r\n\r\n-- signed\r\n第二行',
+      ownerSendSignature: '-- signed\n第二行',
+    }), { requestGrant: vi.fn(async () => grantResult()), post });
+    expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content).toEqual([
+      [{ tag: 'text', text: 'answer', un_escape: true }],
+      [{ tag: 'md', text: '> -- signed\n> 第二行' }],
+    ]);
+  });
+
+  it('turns complete inline at tags into mapped post nodes while preserving other text', async () => {
+    const post = successPost();
+    const resolveUnionId = vi.fn(async () => 'on_target');
+    await sendSubstituteOwnerPlatform(input({
+      text: 'before <at user_id="ou_target">Target</at> after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;',
+      ownerSendSignature: '-- signed',
+    }), { requestGrant: vi.fn(async () => grantResult()), resolveUnionId, post });
+    expect(JSON.parse(post.mock.calls[0][1].content).zh_cn.content).toEqual([
+      [
+        { tag: 'text', text: 'before ', un_escape: true },
+        { tag: 'at', user_id: 'on_target' },
+        { tag: 'text', text: ' after\n&lt;at user_id="ou_literal"&gt;literal&lt;/at&gt;', un_escape: true },
+      ],
+      [{ tag: 'md', text: '> -- signed' }],
+    ]);
+    expect(resolveUnionId).toHaveBeenCalledWith('cli_target', 'ou_target', undefined);
+  });
+
+  it('leaves inline at markup untouched in the unsigned legacy text payload', async () => {
+    const post = successPost();
+    const text = 'before <at user_id="on_target">Target</at> after';
+    await sendSubstituteOwnerPlatform(input({ text }), {
+      requestGrant: vi.fn(async () => grantResult()), post,
+    });
+    expect(post.mock.calls[0][1].msg_type).toBe('text');
+    expect(JSON.parse(post.mock.calls[0][1].content)).toEqual({ text });
+  });
+
+  it('falls back to text when a signed rich-post request exceeds 30 KB', async () => {
+    const requestGrant = vi.fn(async () => grantResult());
+    const post = successPost();
+    const result = await sendSubstituteOwnerPlatform(input({
+      text: 'x'.repeat(31 * 1024), ownerSendSignature: '-- signed',
+    }), { requestGrant, post });
+    expect(result.ok).toBe(true);
+    const body = post.mock.calls[0]![1] as any;
+    expect(body.msg_type).toBe('text');
+    expect(JSON.parse(body.content).text.endsWith('\n\n-- signed')).toBe(true);
+  });
+
+  it('rejects a text request above 150 KB before grant or provider effects', async () => {
+    const requestGrant = vi.fn(async () => grantResult());
+    const post = successPost();
+    expect(await sendSubstituteOwnerPlatform(input({
+      text: 'x'.repeat(151 * 1024), ownerSendSignature: '-- signed',
+    }), { requestGrant, post })).toEqual({ ok: false, code: 'text_too_large', providerAttempted: false });
+    expect(requestGrant).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+  });
+
   it.each([
     { mode: 'quote' as const, replyInThread: false, brand: undefined, origin: 'https://open.feishu.cn' },
     { mode: 'thread' as const, replyInThread: true, brand: 'lark' as const, origin: 'https://open.larksuite.com' },

@@ -576,7 +576,15 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
         logger.warn(`usage-ledger: pricing resolver failed: ${err?.message ?? err}`);
       }
     }
-    const recordModel = models ? (deltas?.length === 1 ? deltas[0].model : '') : cur.model;
+    // `model` labels this delta; a mixed/unattributed delta is "". When
+    // attribution is incomplete without a reconcilable per-model breakdown
+    // (positive usage on a <synthetic>/missing-model line: tokens stay in the
+    // totals but the model is excluded from modelTotals), do not fall back to
+    // cur.model — that would assign the unattributed share to the real model.
+    // Cost is already omitted by the incomplete flag.
+    const recordModel = models
+      ? (deltas?.length === 1 ? deltas[0].model : '')
+      : (cur.modelAttributionIncomplete === true ? '' : cur.model);
     // Provider 归属：显式 args.provider 优先，其次 args.usageProvider / 进程级
     // providerResolver；未配置或 resolver 异常时留空（fail-closed，不丢账本）。
     let providerConfig = args.usageProvider;

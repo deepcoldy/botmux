@@ -13460,7 +13460,7 @@ function sessionMojoBlockEnv(ds: DaemonSession): Record<string, string> {
  */
 export function latestModelForRespawn(
   ds: DaemonSession,
-  opts: { applyModelPinNow?: boolean } = {},
+  opts: { applyModelPinNow?: boolean; record?: boolean } = {},
 ): string | null | undefined {
   let botCfg: Parameters<typeof resolveSessionLaunchModel>[1];
   try {
@@ -13475,8 +13475,10 @@ export function latestModelForRespawn(
   ).model;
   // An in-worker respawn IS a launch, so the rule-3 record must converge here
   // too — otherwise `/restart` starts B while the record still says A, and a
-  // later CLI hot-switch pulls A back out of the record.
-  recordLaunchModel(ds, model);
+  // later CLI hot-switch pulls A back out of the record. Callers that need the
+  // value before the restart's own pre-snapshot (card transport decision) pass
+  // `record: false` and let requestSessionRestart record at dispatch time.
+  if (opts.record !== false) recordLaunchModel(ds, model);
   return model ?? null;
 }
 
@@ -13685,6 +13687,37 @@ function latestCodexRpcInputForRespawn(ds: DaemonSession): boolean | undefined {
     if (isSessionLaunchModelBlockedError(error)) throw error;
     return undefined;
   }
+}
+
+/**
+ * Effective hybrid-RPC mode the next model-pin restart will engage, aligned
+ * with the tri-state `codexRpcInput` field carried on the restart IPC. The bot
+ * preference can be hot-toggled after spawn (it applies on the next restart),
+ * so the frozen `initConfig` snapshot alone can disagree with what the worker
+ * folds into `lastInitConfig` and re-engages.
+ *
+ * Card model selection must use this answer: in hybrid RPC the `--remote resume`
+ * argv deliberately omits `--model` and TraeX has no one-shot settings/update
+ * pin channel yet, so the native `/model` write is still required there.
+ *
+ * The live resolver normally returns a boolean. It returns `undefined` only for
+ * a bot lookup failure or a non-blocked resolution error; the restart IPC then
+ * omits the tri-state field and the worker keeps its current `lastInitConfig`
+ * (which earlier restart IPC patches may have updated). `ds.initConfig` is the
+ * frozen spawn snapshot and is the daemon-side fallback here. A blocked catalog
+ * state is thrown by the live resolver instead and surfaces as a restart start
+ * failure, not as this fallback. In the card flow the lookup and catalogue
+ * resolution have already succeeded before the pin is written, so the
+ * `undefined` fallback is not reachable on the synchronous path.
+ */
+export function isEffectiveCodexRpcInputForRestart(ds: DaemonSession): boolean {
+  let live: boolean | undefined;
+  try {
+    live = latestCodexRpcInputForRespawn(ds);
+  } catch {
+    live = undefined;
+  }
+  return live ?? ds.initConfig?.codexRpcInput === true;
 }
 
 /**
@@ -14052,8 +14085,25 @@ export function latestLaunchCommandsForRespawn(ds: DaemonSession): {
 }
 
 export interface SessionRestartOptions {
-  /** Apply an explicit Codex pin to the existing native thread; ordinary resumes restore its settings. */
+  /** The restart must apply the just-written model pin on this generation.
+   *  Codex additionally turns it into a one-shot native-thread pin-apply intent
+   *  (thread/settings/update for RPC app-server sessions); launch-arg CLIs such
+   *  as TraeX consume the same pin through the resolved restart launch model.
+   *  Ordinary restarts otherwise restore the session's persisted settings. */
   applyModelPinNow?: boolean;
+  /** Freeze the effective hybrid-RPC mode (`codexRpcInput`) carried on this
+   *  restart IPC. Callers that chose the delivery path from a post-pin decision
+   *  (the reply-card model pick) pass the resolved boolean so a hot toggle
+   *  between the decision and a deferred dispatch (bootstrap FIFO / primary
+   *  checkpoint flush) cannot split the chosen `/model` transport from the
+   *  launch argv. Omit to resolve the live preference at dispatch time. */
+  codexRpcInput?: boolean;
+  /** Frozen launch model for this restart IPC (string = explicit model,
+   *  null = explicitly no model). Card model-pick resolves the post-pin model
+   *  synchronously and passes it so a bot lookup failure during a deferred
+   *  dispatch (bootstrap FIFO / primary checkpoint flush) cannot omit `model`
+   *  and silently respawn the CLI on its previous model. Omit to resolve live. */
+  model?: string | null;
   topicEffort?: import('../utils/traex-session-effort.js').TraexTopicEffortRestart;
   /** Explicit general restart only: authorize one generation-scoped replay of
    *  activations still lacking submission evidence. Never set for model/effort,
@@ -14244,7 +14294,20 @@ export function requestSessionRestart(
         const previousSessionModel = ds.session.model;
         const previousInitModel = ds.initConfig?.model;
         const applyPin = opts.applyModelPinNow && ds.session.cliId === 'codex' ? ds.session.modelPin : undefined;
-        const model = sharedClient ? undefined : opts.topicEffort?.model ?? latestModelForRespawn(ds, { applyModelPinNow: !!applyPin });
+        let model: string | null | undefined;
+        if (sharedClient) {
+          model = undefined;
+        } else if (opts.topicEffort?.model != null) {
+          model = opts.topicEffort.model;
+        } else if (opts.model !== undefined) {
+          // The caller resolved this value without recording (card transport
+          // decision). Record it here, after the previous-model snapshots above,
+          // so a failed send rolls the record back to the generation still live.
+          recordLaunchModel(ds, opts.model ?? undefined);
+          model = opts.model;
+        } else {
+          model = latestModelForRespawn(ds, { applyModelPinNow: !!applyPin });
+        }
         const hadClearedAntigravityEffort = ds.antigravityEffortClearedForRespawn === true;
         const pinEffort = sharedClient ? {} : latestPinEffortForRespawn(ds, applyPin ? model ?? undefined : undefined, { deferAntigravityReassertClear: true });
         const reassertedAntigravityEffort = hadClearedAntigravityEffort && pinEffort.reasoningEffort !== undefined && pinEffort.reasoningEffort !== null;
@@ -14383,7 +14446,7 @@ export function requestSessionRestart(
                 ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
                 ...restartQoderPatch,
                 traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
-                ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
+                ...(opts.topicEffort ? {} : { codexRpcInput: opts.codexRpcInput ?? latestCodexRpcInputForRespawn(ds),
                   larkToolBinding: latestLarkToolBindingForRespawn(ds),
                   triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
                   replyDelivery: latestReplyDeliveryForRespawn(ds, restartEnv),
@@ -14448,7 +14511,7 @@ export function requestSessionRestart(
         // old CLI's quota/statusline.
         return;
       }
-      if (opts.applyModelPinNow) throw new Error('Codex model pin worker changed before restart');
+      if (opts.applyModelPinNow) throw new Error('model-pin restart requires a live worker before restart');
       if (opts.preserveClaudeAdvisor) {
         // A single-setting reload must preserve the running Advisor launch, but
         // there is no live worker to receive the explicit tri-state. The workerless
@@ -25651,6 +25714,7 @@ function acceptCodexAppDispatch(
     queuedActivationToken?: string;
     codexAppSteerable?: true;
     codexAppReceiveSteer?: true;
+    codexAppSubstituteKey?: string;
     linkRefMode?: 'observe' | 'enabled';
   },
   turnId: string | undefined,
@@ -26662,9 +26726,9 @@ function capacityColdForkPayload(
   payload: string | CliTurnPayload,
   inputOptions: CapacityRequest['inputOptions'],
 ): string | CliTurnPayload {
-  const { codexAppSteerable, codexAppReceiveSteer } = codexAppSteerFields(inputOptions ?? {});
-  return codexAppSteerable || codexAppReceiveSteer
-    ? { ...(typeof payload === 'string' ? { content: payload } : payload), codexAppSteerable, codexAppReceiveSteer }
+  const policy = codexAppSteerFields(inputOptions ?? {});
+  return codexAppRootCanReceiveSteer(policy)
+    ? { ...(typeof payload === 'string' ? { content: payload } : payload), ...policy }
     : payload;
 }
 function collectLiveExecutionWorkers(appId: string): Array<{ sessionId: string; generation?: number; backgroundTasks?: number; pid?: number; procStart?: string }> {
@@ -27366,6 +27430,7 @@ function sendWorkerInputUnmetered(
      * serial runner may steer this turn into an active one. */
     codexAppSteerable?: true;
     codexAppReceiveSteer?: true;
+    codexAppSubstituteKey?: string;
     /** Explicit Remote Runner in-turn steer authorization. */
     activeTurnSteer?: true;
     /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
@@ -49325,7 +49390,7 @@ function deliverFinalOutput(
       const zeroPromptFooterRecipient = zeroPromptReply && requesterEvidence === 'unknown'
         ? undefined
         : requesterOpenId;
-      const zeroPromptAddressed = zeroPromptReply && msg.turnFailed !== true
+      const zeroPromptAddressed = zeroPromptReply && msg.turnFailed !== true && msg.emptyCompletedNotice !== true
         ? addressZeroPromptReply(ds, renderedAssistantText,
           zeroPromptBodyInitiator, zeroPromptFooterRecipient,
           reportInsteadOfAt ? effectiveRequesterOpenId : undefined, t, msg.turnId)
@@ -49336,7 +49401,8 @@ function deliverFinalOutput(
       const zeroPromptBodyWakeDelivered = zeroPromptAddressed !== undefined && !reportInsteadOfAt
         && ds.chatType !== 'p2p' && zeroPromptBodyInitiator !== null
         && zeroPromptBodyInitiator.isBot !== false;
-      const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId : requesterOpenId;
+      const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId
+        : msg.emptyCompletedNotice ? zeroPromptFooterRecipient : requesterOpenId;
       // Stdout-runner CLIs cannot issue an explicit `botmux send`. Preserve
       // their deliberate dispatcher wakeup as a body mention; the signed footer
       // remains human-only and the receiver can safely reject legacy footer-only
@@ -50287,7 +50353,7 @@ function deliverFinalOutput(
       if (preparedListenerReply?.kind === 'send' || preparedListenerReply?.kind === 'succeeded') {
         finishVcMeetingImReply(config.session.dataDir, preparedListenerReply.ref, messageId);
       }
-      if (!managedReceiver && (!msg.kind || msg.kind === 'bridge')
+      if (!managedReceiver && !msg.emptyCompletedNotice && (!msg.kind || msg.kind === 'bridge')
         && sessionPromptInjection(ds) === 'none' && (!zeroPromptBodyWakeOnActualCard || !!explicit)) {
         // A real @ already returns this result to the initiating bot. Do not
         // also inject an HTTP report and make it process the same result twice.

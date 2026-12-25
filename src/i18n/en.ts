@@ -3189,6 +3189,7 @@ export const messages: Record<string, string> = {
   'toast.action_received_no_repeat': 'Action received — please don’t click again',
   'toast.action_in_progress': 'Action in progress — please wait',
   'toast.action_received_bg': 'Action received — processing in the background',
+  'toast.action_failed': 'Action failed — please try again later',
   'toast.card_update_busy_retry': 'The card is updating — please tap again in a moment',
 
   // Quote hint (injected into the CLI prompt)

@@ -94,8 +94,11 @@ describe('substitute intent config controls', () => {
 
     await act(async () => select.props.onChange({ currentTarget: { value: 'intent-demo' } }));
     const topicToggle = renderer.root.findByProps({ 'data-action': 'toggle-substitute-topic-sessions' });
+    const steer = renderer.root.findByProps({ 'data-action': 'toggle-codex-app-substitute-steer' });
     expect(topicToggle.props.checked).toBe(false);
     await act(async () => topicToggle.props.onChange({ currentTarget: { checked: true } }));
+    expect(steer.props.checked).toBe(false);
+    await act(async () => steer.props.onChange({ currentTarget: { checked: true } }));
 
     await act(async () => {
       renderer.root.findByProps({ 'data-action': 'save-substitute-mode' }).props.onClick();
@@ -107,6 +110,7 @@ describe('substitute intent config controls', () => {
       expect.objectContaining({
         substituteIntentPlugin: 'intent-demo',
         substituteTopicSessions: true,
+        codexAppSubstituteSteer: true,
       }),
     );
   });
