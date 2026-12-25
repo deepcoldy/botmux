@@ -1095,6 +1095,83 @@ describe('readSessionTokenUsageFile caching', () => {
     }
   });
 
+  it('preserves derived metadata across two EIO cycles with growth between them', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-oversized-double-eio-derived.jsonl');
+    writeFileSync(p, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n');
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    const grow = (usage: number) => {
+      const prefixEnd = fileSize(p);
+      truncateSync(p, prefixEnd + 40 * MiB);
+      appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n`);
+      const afterModel = fileSize(p);
+      truncateSync(p, afterModel + 24 * MiB);
+      appendFileSync(p, `\n${codexCountLine(usage, 0, 0, { used: usage, window: 1_000_000 })}\n`);
+    };
+    grow(3_000_000);
+
+    const tailBase = () => fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+    const fsReadSync = vi.mocked(readSync);
+    const originalReadSync = fsReadSync.getMockImplementation() as unknown as (
+      fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+    ) => number;
+    let failNext = true;
+    fsReadSync.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+      if (failNext && length > 1 && typeof position === 'number' && position < tailBase()) {
+        failNext = false;
+        const error = new Error('simulated EIO in back-scan region') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+      return originalReadSync(fd, buffer, offset, length, position);
+    }) as typeof readSync);
+    try {
+      readSessionTokenUsageFile(p, 'codex', { fresh: true });
+      expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+      grow(4_000_000);
+      failNext = true;
+      readSessionTokenUsageFile(p, 'codex', { fresh: true });
+      failNext = false;
+      const recovered = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+      expect(recovered.modelAttributionIncomplete).toBe(true);
+      expect(estimateCostUsd(recovered, resolveCardPricingConfig())).toBeNull();
+    } finally {
+      fsReadSync.mockImplementation(originalReadSync as typeof readSync);
+    }
+  });
+
+  it('keeps confirmed attribution when a residual-only giant record is terminated and appended', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-residual-continuity.jsonl');
+    writeFileSync(p, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n');
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    const giant = JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'x' } });
+    appendFileSync(p, giant + ' '.repeat(72 * MiB));
+    readSessionTokenUsageFile(p, 'codex', { fresh: true });
+
+    appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n`);
+    appendFileSync(p, `${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+    const after = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(after.model).toBe('gpt-5-mini');
+    expect(after.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(after, resolveCardPricingConfig())).toBeNull();
+  });
+
   it('does not inherit attribution from a same-inode truncate rewrite smaller than the cached frontier', () => {
     const MiB = 1024 * 1024;
     const p = join(dir, 'codex-oversized-truncate-rewrite.jsonl');

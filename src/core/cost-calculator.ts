@@ -1266,32 +1266,33 @@ function readCodexTokenAggregateCached(
     && cached.canReadIncrementally
     && cached.offset > 0
     && fdStat.size >= cached.offset;
-  // Attribution history may only carry over on an append-only continuation
-  // past the durable frontier: a same-inode truncate/rewrite (smaller than the
-  // frontier) invalidates it. A pending recovery entry holds a preventive
-  // missing-model flag from the failed widen, so a successful retry is
-  // authoritative and must be allowed to clear that preventive state. The
-  // separate confirmed bit below survives the recovery degradation itself.
-  const frontierValid = canConsiderReplay;
-  const carriedConfirmedAttributionIncomplete = frontierValid
+  // Attribution continuity is about the file generation (same inode and no
+  // shrink below the recorded frontier), NOT about replay-cursor usability.
+  // A residual tail entry has canReadIncrementally=false, but an append after
+  // it is still the same generation and must keep its attribution history.
+  // A same-inode truncate/rewrite shrinks below cached.offset and is a new
+  // generation, so its history is reset.
+  const historyContinuous = sameOpenFileAsCache
+    && typeof cached?.offset === 'number'
+    && fdStat.size >= cached.offset;
+  const carriedConfirmedAttributionIncomplete = historyContinuous
     && cached?.confirmedAttributionIncomplete === true;
-  const carriedDerivedAttributionIncomplete = frontierValid && (
+  const carriedDerivedAttributionIncomplete = historyContinuous && (
     cached?.derivedAttributionIncomplete === true
     || (cached?.derivedAttributionIncomplete === undefined
       && cached?.result?.modelAttributionIncomplete === true)
   );
   // Tracked replay windows include the source lines needed to rederive the
   // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
-  // latch (mixed-model history no bounded window can reconstruct) is carried
-  // across there. Oversized tail/widen inheritance is decided after the scan
-  // using window coverage of the earliest governing source offset.
-  const priorAggregateAttributionIncomplete = frontierValid && !modelRecoveryPending
+  // latch is carried across there. Oversized inheritance is decided after the
+  // scan using window coverage of the earliest governing source offset.
+  const priorAggregateAttributionIncomplete = historyContinuous && !modelRecoveryPending
     && previousAgg?.modelAttributionIncomplete === true;
   const oversized = fdStat.size > MAX_USAGE_TRANSCRIPT_BYTES;
   const candidateReplayBaseOffset = canConsiderReplay
     ? earliestCodexReplaySourceOffset(previousAgg)
     : null;
-  const carriedHistoryEarliestOffset = frontierValid
+  const carriedHistoryEarliestOffset = historyContinuous
     ? (typeof cached?.attributionHistoryEarliestOffset === 'number'
       ? cached.attributionHistoryEarliestOffset
       : candidateReplayBaseOffset)
@@ -1306,6 +1307,9 @@ function readCodexTokenAggregateCached(
     : null;
   const replaySpan = replayBaseOffset === null ? Number.POSITIVE_INFINITY : fdStat.size - replayBaseOffset;
   const reuseTrackedReplay = replayBaseOffset !== null && replaySpan <= CODEX_USAGE_REPLAY_BYTES;
+  // The branch actually executed: a pending model recovery forces the
+  // oversized bounded path even when a tracked-replay candidate exists.
+  const usedTrackedReplay = reuseTrackedReplay && !modelRecoveryPending;
 
   // Scan one [from, size) window into a fresh aggregate. Codex token_count is a
   // cumulative snapshot (latest wins), so a wider window that re-includes older
@@ -1488,45 +1492,64 @@ function readCodexTokenAggregateCached(
   // authoritative and reset it; a degraded widen preserves it verbatim; a
   // bounded window that covers the earliest governing source line rederives
   // it; otherwise carry the prior bits and their earliest offset forward.
-  const isFullScan = !oversized && !reuseTrackedReplay;
+  const isFullScan = !oversized && !usedTrackedReplay;
   const isDegradedRecovery = cacheModelRecoveryIncomplete;
   const windowCoversHistory = carriedHistoryEarliestOffset !== null
     && baseOffset <= carriedHistoryEarliestOffset;
+  // Earliest source line this scan itself proves; fallback to the window start
+  // when a metric record lacks a source record (oversized tail).
+  const freshEarliestSourceOffset = earliestCodexReplaySourceOffset(previewAgg) ?? baseOffset;
   let nextConfirmedAttributionIncomplete: boolean;
   let nextDerivedAttributionIncomplete: boolean;
   let nextHistoryEarliestOffset: number | null;
   if (isDegradedRecovery) {
     // A failed widen keeps a preventive model-less tail. Never promote its
-    // raw/derived flags; preserve the carried history (empty when the frontier
-    // was already invalidated by a truncate/rewrite).
+    // raw/derived flags; preserve the carried history verbatim (empty when the
+    // file generation was already invalidated).
     nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete;
     nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete;
     nextHistoryEarliestOffset = carriedHistoryEarliestOffset;
-  } else if (!frontierValid) {
-    // Truncate/rewrite invalidated the frontier: only this scan is evidence.
+  } else if (!historyContinuous) {
+    // Same-inode truncate/rewrite shrank below the recorded frontier: this is
+    // a new generation, so only the fresh scan counts. A residual cursor
+    // (canReadIncrementally=false) does NOT reach this branch.
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
     nextHistoryEarliestOffset = null;
   } else if (isFullScan) {
+    // Offset-0 scan is authoritative over the whole file.
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
     nextHistoryEarliestOffset = null;
-  } else if (reuseTrackedReplay) {
-    // Tracked replay rederives the finalize state (derived not latched), but
-    // the raw confirmed latch must survive: the window only re-folds the latest
-    // governing sources and a later oversized/EIO window may lose the older
-    // history. Preserve the oldest known source offset for that later check.
+  } else if (usedTrackedReplay) {
+    // Tracked replay rederives finalize state (derived not latched), but the
+    // raw confirmed latch survives. Keep the oldest known offset for a later
+    // oversized/EIO coverage check.
     nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
-    nextHistoryEarliestOffset = carriedHistoryEarliestOffset ?? candidateReplayBaseOffset;
+    nextHistoryEarliestOffset = carriedHistoryEarliestOffset
+      ?? candidateReplayBaseOffset
+      ?? freshEarliestSourceOffset;
   } else if (windowCoversHistory) {
+    // The bounded window contains every governing source line: fresh evidence
+    // is authoritative and any old offset must be dropped when clean.
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
     nextHistoryEarliestOffset = null;
   } else {
     nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
     nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete || freshPreviewDerived;
-    nextHistoryEarliestOffset = carriedHistoryEarliestOffset ?? candidateReplayBaseOffset;
+    nextHistoryEarliestOffset = carriedHistoryEarliestOffset
+      ?? candidateReplayBaseOffset
+      ?? freshEarliestSourceOffset;
+  }
+  // Only retain an earliest offset while unresolved attribution exists; a
+  // clean read must not leave a stale offset that mis-covers later derived
+  // mismatches. Prefer the oldest known offset (append-only stability).
+  if (!nextConfirmedAttributionIncomplete && !nextDerivedAttributionIncomplete) {
+    nextHistoryEarliestOffset = null;
+  } else if (typeof nextHistoryEarliestOffset !== 'number') {
+    nextHistoryEarliestOffset = freshEarliestSourceOffset;
   }
 
   const nextOffset = pendingTailIsInitialResidualLine ? baseOffset : baseOffset + completeBytes;
