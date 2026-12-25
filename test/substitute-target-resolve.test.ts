@@ -40,6 +40,21 @@ describe('resolveSubstituteTargets', () => {
     ]);
   });
 
+  it('returns a same-person Union ID from the target Bot profile without changing stored per-Bot targets', async () => {
+    const withUnion: SubstituteResolveDeps = {
+      ...deps,
+      getProfile: async () => ({
+        status: 'ok' as const,
+        profile: { name: 'Direct', unionId: 'on_direct' },
+      }),
+    };
+    const { targets, resolution } = await resolveSubstituteTargets('app', [{ openId: 'ou_direct' }], withUnion);
+    expect(resolution).toEqual([{
+      input: 'ou_direct', ok: true, openId: 'ou_direct', unionId: 'on_direct', name: 'Direct', avatarUrl: undefined,
+    }]);
+    expect(targets).toEqual([{ openId: 'ou_direct', name: 'Direct' }]);
+  });
+
   it('drops an unresolvable email from targets but reports it ok:false', async () => {
     const { targets, resolution } = await resolveSubstituteTargets('app', [
       { email: 'alice@x.com' },

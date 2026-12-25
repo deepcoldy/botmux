@@ -154,12 +154,12 @@ import { AutoWorktreeFailClosedError } from '../../services/default-worktree.js'
 import { attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../../services/worktree-notice-privacy.js';
 import { loadFrozenCards, saveFrozenCards } from '../../services/frozen-card-store.js';
 import { resumeSuccessMessage } from '../../core/resume-result-message.js';
-import { cliSupportsCompactAction, cliSupportsSessionModelAction } from '../../core/passthrough-commands.js';
+import { cliSupportsCompactAction, cliSupportsSessionModelAction, modelPickUsesManagedRestart } from '../../core/passthrough-commands.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
 import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
 import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
-import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
+import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, isEffectiveCodexRpcInputForRestart, latestModelForRespawn, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
@@ -172,7 +172,7 @@ import { stuckPageOptionAt, type StuckPageOption } from '../../core/stuck-page-c
 import { decideStuckKeyClick } from '../../core/stuck-warning-card.js';
 import { validateWorkingDir } from '../../core/working-dir.js';
 import type { DaemonToWorker, DisplayMode, TermActionKey } from '../../types.js';
-import { activeSessionKey, sessionKey, sessionAnchorId, frozenDisplayMode, markRepoCardConsumed, isActiveRepoCard, larkTransportEnabled } from '../../core/types.js';
+import { activeSessionKey, sessionKey, sessionAnchorId, runtimeSessionAnchorId, frozenDisplayMode, markRepoCardConsumed, isActiveRepoCard, larkTransportEnabled } from '../../core/types.js';
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
@@ -576,6 +576,54 @@ function getSessionByActionValue(
   // on a different current session just because an old card shared the root.
   if (primary && isLegacySelfHealAction(actionType)) return primary;
   return undefined;
+}
+
+/** Resolve a stateless card's source Session without guessing across privilege
+ * lanes. New cards carry source_session_id; old cards remain compatible only
+ * when no personal lane shares their visible root. */
+function getSessionByCardSourceIdentity(
+  activeSessions: Map<string, DaemonSession>,
+  rootId: string,
+  larkAppId: string,
+  sourceSessionId: string | undefined,
+  actionType: string,
+): DaemonSession | undefined {
+  if (!sourceSessionId && [...activeSessions.values()].some(candidate =>
+    candidate.larkAppId === larkAppId
+    && sessionAnchorId(candidate) === rootId
+    && !!candidate.session.personalSubstituteSessionLane)) return undefined;
+  const ds = getSessionByActionValue(activeSessions, rootId, larkAppId, sourceSessionId, actionType);
+  if (!ds || (sourceSessionId !== undefined && sessionAnchorId(ds) !== rootId)) return undefined;
+  return ds;
+}
+
+const REPO_PICKER_VALUE_ACTIONS = new Set([
+  'skip_repo',
+  'repo_rebuild_worktree',
+  'repo_manual_submit',
+  'worktree_toggle_mode',
+  'repo_worktree_submit',
+]);
+
+/** Repo cards predate lane-separated sessions and carry only their visible
+ * root. Their exact message id is already the mutation capability, so use it to
+ * disambiguate lanes without putting an internal routing anchor on the card.
+ * `null` means ambiguous distinct owners and must fail closed. */
+function exactRepoPickerSession(
+  activeSessions: Map<string, DaemonSession>,
+  rootId: string | undefined,
+  larkAppId: string | undefined,
+  cardMessageId: string | undefined,
+): DaemonSession | null | undefined {
+  if (!rootId || !larkAppId || !cardMessageId) return undefined;
+  const matches = new Map<string, DaemonSession>();
+  for (const ds of activeSessions.values()) {
+    if (ds.larkAppId !== larkAppId || sessionAnchorId(ds) !== rootId
+        || ds.repoCardMessageId !== cardMessageId) continue;
+    matches.set(ds.session.sessionId, ds);
+  }
+  if (matches.size > 1) return null;
+  return matches.values().next().value;
 }
 
 export interface PrincipalLaneCardAuthorityDeps {
@@ -2638,10 +2686,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!rootId || !sessionId || !larkAppId || !operatorOpenId) {
       return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
     }
-    const target = activeSessions.get(sessionKey(rootId, larkAppId));
-    if (!target || target.session.sessionId !== sessionId) {
+    const target = getSessionByCardSourceIdentity(
+      activeSessions, rootId, larkAppId, sessionId, 'close_worktree_confirm',
+    );
+    if (!target) {
       return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
     }
+    const runtimeRoutingAnchor = runtimeSessionAnchorId(target);
     if (!canOperate(target.larkAppId, target.chatId, operatorOpenId)) {
       return { toast: { type: 'error', content: t('cmd.close.worktree_confirm_no_perm', undefined, localeForBot(larkAppId)) } };
     }
@@ -2659,6 +2710,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       content: `/close wt --yes${confirmationState ? ` --state=${confirmationState}` : ''}`,
       createTime: String(Date.now()),
     }, {
+      ...(runtimeRoutingAnchor !== rootId ? {
+        invocationSessionRouting: { visibleAnchor: rootId, runtimeAnchor: runtimeRoutingAnchor },
+      } : {}),
       activeSessions,
       sessionReply: deps.sessionReply,
       lastRepoScan,
@@ -3115,6 +3169,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       (value.follow_up as string) ?? '',
       (value.visibility as 'private' | 'public') ?? 'public',
       excludeIds,
+      value.session_id as string | undefined,
     );
     return JSON.parse(cardJson);
   }
@@ -3138,7 +3193,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!operatorOpenId || (invokerOpenId && invokerOpenId !== operatorOpenId)) {
       return { toast: { type: 'error', content: t('card.quote.toast_not_invoker', undefined, loc) } };
     }
-    const ds = activeSessions.get(sessionKey(rootId, larkAppId));
+    const ds = getSessionByCardSourceIdentity(
+      activeSessions,
+      rootId,
+      larkAppId,
+      value.session_id as string | undefined,
+      'quote_confirm',
+    );
     if (!ds) {
       return { toast: { type: 'error', content: t('card.quote.toast_no_session', undefined, loc) } };
     }
@@ -4029,8 +4090,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const rootId = value.root_id as string | undefined;
     if (!rootId) return { toast: { type: 'error', content: t('card.adopt.toast_missing_value', undefined, localeForBot(larkAppId)) } };
     const loc = localeForBot(larkAppId);
-    const sKey = sessionKey(rootId, larkAppId);
-    const ds = activeSessions.get(sKey);
+    const ds = getSessionByCardSourceIdentity(
+      activeSessions,
+      rootId,
+      larkAppId,
+      value.source_session_id as string | undefined,
+      value.action as string,
+    );
     if (!ds) return { toast: { type: 'error', content: t('card.adopt.toast_no_session', undefined, loc) } };
 
     // Owner-only, same gate as the command path.
@@ -4095,6 +4161,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       candidates.resumeLimit,
       botCfg.cliId,
       sessionRuntimeDisplayName(ds),
+      ds.session.sessionId,
     );
     // event-dispatcher wraps this as { card: { type: 'raw', data } } → in-place patch.
     return JSON.parse(cardJson);
@@ -4110,8 +4177,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const entryKey = value.entry_key as string | undefined;
     if (!rootId || !entryKey) return;
     const loc = localeForBot(larkAppId);
-    const sKey = sessionKey(rootId, larkAppId);
-    const ds = activeSessions.get(sKey);
+    const ds = getSessionByCardSourceIdentity(
+      activeSessions,
+      rootId,
+      larkAppId,
+      value.source_session_id as string | undefined,
+      value.action as string,
+    );
+    const sKey = ds ? activeSessionKey(ds) : sessionKey(rootId, larkAppId);
     if (!ds) return { toast: { type: 'error', content: t('card.adopt.toast_no_session', undefined, loc) } };
     // The picker can live in a folded chat-scope topic while rootId remains the
     // chat session anchor. Freeze the trusted card placement before adoption
@@ -4271,9 +4344,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
   if (value?.action) {
     const { action: actionType, root_id: rootId } = value;
-    const ds = larkAppId
-      ? getSessionByActionValue(activeSessions, rootId, larkAppId, value.session_id, actionType)
-      : activeSessions.get(rootId);
+    const exactPicker = REPO_PICKER_VALUE_ACTIONS.has(actionType)
+      ? exactRepoPickerSession(activeSessions, rootId, larkAppId, cardMessageId)
+      : undefined;
+    const ds = exactPicker === null
+      ? undefined
+      : exactPicker ?? (larkAppId
+        ? getSessionByActionValue(activeSessions, rootId, larkAppId, value.session_id, actionType)
+        : activeSessions.get(rootId));
     if (ds && !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)) {
       logger.warn(
         `[${tag(ds)}] Rejected stale principal-lane card action=${actionType} `
@@ -7106,8 +7184,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!ds.worker || ds.worker.killed) {
         return { toast: { type: 'warning', content: t('daemon.cmd_needs_active_cli', { cmd: '/model' }, loc) } };
       }
-      if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
-        || (sessionCliId(ds) !== 'codex' && sessionCliId(ds) !== 'onlyloops' && !deps.deliverPassthroughCommand)) {
+      const cliId = sessionCliId(ds);
+      // Restart-applied model picks (Codex/OnlyLoops/TraeX terminal mode) never
+      // reach the raw `/model` transport, so a missing delivery seam must not
+      // reject them. Hybrid-RPC TraeX still needs the native write; resolve
+      // the mode from the same live source the restart IPC uses (the bot
+      // preference can be hot-toggled after spawn).
+      const modelPickRestartOnly = modelPickUsesManagedRestart(cliId, {
+        rpcHybrid: isEffectiveCodexRpcInputForRestart(ds),
+      });
+      if (!cliSupportsSessionModelAction(cliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
+        || (!modelPickRestartOnly && !deps.deliverPassthroughCommand)) {
         return rejectPick('card.reply_actions.model_unsupported');
       }
       if (!sessionAcceptsDirectCommand(ds)) {
@@ -7123,7 +7210,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const worker = ds.worker;
       const workerGeneration = ds.workerGeneration;
       const sessionWorkerGeneration = ds.session.workerGeneration;
-      const cliId = sessionCliId(ds);
       const selection = await sessionModelPickerData(ds, { includeLoad: false });
       if (!selection.models.includes(slug) || !selection.canApply()) {
         return rejectPick('card.reply_actions.model_unsupported');
@@ -7177,6 +7263,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };
       const selectedEffort = ds.session.modelPin?.effort;
+      // Resolved AFTER the pin write: a TraeX Auto session's launch choice is
+      // the virtual `auto`, which forces terminal mode even when the bot's RPC
+      // preference is on; pinning a concrete model removes the auto policy and
+      // can make the very next resolution hybrid RPC. The restart IPC must carry
+      // the same post-pin answer, and it is frozen there for this restart.
+      let traexRpcHybrid = false;
+      let traexLaunchModel: string | null | undefined;
       if (cliId === 'onlyloops') {
         const live = await updateOnlyLoopsRuntimeConfig(ds);
         if (live.status === 'applied' || live.status === 'future_only') {
@@ -7226,6 +7319,55 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         logger.info(`[${tag(ds)}] reply-card menu: model pin ${slug} applying via managed restart`);
         return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
       }
+      if (cliId === 'traex') {
+        // Re-resolve AFTER the pin write (see selectedEffort note): the answer
+        // must be the post-pin launch mode the restart IPC will use.
+        traexRpcHybrid = isEffectiveCodexRpcInputForRestart(ds);
+        // Pure resolution only: requestSessionRestart records the launch model
+        // at dispatch time, after its previous-model snapshots, so a failed
+        // send can roll back to the generation that is still running.
+        try {
+          traexLaunchModel = latestModelForRespawn(ds, { record: false });
+        } catch {
+          traexLaunchModel = undefined;
+        }
+        if (!traexRpcHybrid) {
+          // TraeX applies the pin through the respawn argv (`traex resume
+          // --model <pin>`). The legacy `/model` write is redundant here and
+          // races the text/Enter submission window against worker teardown: a
+          // rejected write reports raw_input_write_failed even though the
+          // replacement process comes up with the pinned model. Freeze the
+          // terminal mode for this restart so a hot toggle during a deferred
+          // dispatch cannot flip the IPC to remote resume (which omits --model).
+          const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } }, { applyModelPinNow: true, codexRpcInput: false, model: traexLaunchModel });
+          if (!restart || restart.startFailure) {
+            return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
+          }
+          logger.info(`[${tag(ds)}] reply-card menu: traex model pin ${slug} applying via managed restart`);
+          return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
+        }
+        // Hybrid RPC: the `--remote resume` argv omits `--model` and TraeX has
+        // no settings/update pin channel yet, so the native `/model` write below
+        // is still required. Without a delivery seam the saved pin cannot be
+        // applied; roll it back (unless a concurrent action replaced it).
+        if (!deps.deliverPassthroughCommand) {
+          let rollbackFailed = false;
+          if (ds.session.modelPin === writtenPin) {
+            try {
+              writeSessionModelPin(ds, beforePin);
+            } catch (rollbackError) {
+              rollbackFailed = true;
+              logger.warn(`[${tag(ds)}] TraeX 卡片切模缺少透传接缝，回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+            }
+          }
+          if (rollbackFailed) {
+            return { toast: { type: 'warning', content: '模型固定已保存，但当前会话无法透传切换且回滚失败；请空闲后 /restart。' } };
+          }
+          return rejectPick('card.reply_actions.model_unsupported');
+        }
+      }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
@@ -7247,9 +7389,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       } catch (err) {
         logger.warn(`[${tag(ds)}] model command delivery failed: ${String(err)}`);
       }
-      const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
-        if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
-      } });
+      // Hybrid-RPC TraeX freezes the post-pin RPC mode for this restart; other
+      // CLIs and live-resolved paths keep the existing call shape.
+      const restart = traexRpcHybrid
+        ? requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } }, { codexRpcInput: true, model: traexLaunchModel })
+        : requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } });
       if (!restart || restart.startFailure) {
         return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
       }
@@ -7587,8 +7735,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const rootId = action?.value?.root_id;
     if (!rootId) return;
 
-    const sKey = larkAppId ? sessionKey(rootId, larkAppId) : rootId;
-    const ds = activeSessions.get(sKey);
+    const sourceSessionId = action.value.source_session_id as string | undefined;
+    const ds = larkAppId
+      ? getSessionByCardSourceIdentity(activeSessions, rootId, larkAppId, sourceSessionId, action.value.key as string)
+      : activeSessions.get(rootId);
+    const sKey = ds ? activeSessionKey(ds) : (larkAppId ? sessionKey(rootId, larkAppId) : rootId);
     if (!ds) return;
     const sourceSession = ds.session;
     if (isSessionTransferring(ds)) {
@@ -7668,8 +7819,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const rootId = action?.value?.root_id;
     if (!rootId) return;
 
-    const sKey = larkAppId ? sessionKey(rootId, larkAppId) : rootId;
-    const ds = activeSessions.get(sKey);
+    const sourceSessionId = action.value.source_session_id as string | undefined;
+    const ds = larkAppId
+      ? getSessionByCardSourceIdentity(activeSessions, rootId, larkAppId, sourceSessionId, action.value.key as string)
+      : activeSessions.get(rootId);
+    const sKey = ds ? activeSessionKey(ds) : (larkAppId ? sessionKey(rootId, larkAppId) : rootId);
     if (!ds) return;
     const sourceSession = ds.session;
     if (isSessionTransferring(ds)) {
@@ -7785,7 +7939,10 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return;
   }
 
-  const targetDs = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
+  const exactPicker = exactRepoPickerSession(activeSessions, rootId, larkAppId, cardMessageId);
+  const targetDs = exactPicker === null
+    ? undefined
+    : exactPicker ?? (larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined);
   if (!targetDs) {
     logger.warn(`Card action: no active session found for root ${rootId}`);
     return;
@@ -7851,7 +8008,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
   // `/close` deletes the active-map entry without touching sessionId or
   // pendingRepo — identity against the map is the only tell that the session
   // this flow captured is gone. Checked alongside the generation snapshots.
-  const repoSessionKey = sessionKey(rootId, larkAppId!);
+  const repoSessionKey = activeSessionKey(targetDs);
   const sessionStillActive = () => activeSessions.get(repoSessionKey) === targetDs;
 
   // Shared commit context for a resolved directory — funnels the dropdown,

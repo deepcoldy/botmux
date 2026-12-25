@@ -1,7 +1,8 @@
 import React from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { TriggerUserAuthPage } from '../src/dashboard/web/trigger-user-auth-page.js';
+import { TriggerUserAuthPage, matchesAuthStatusFilter } from '../src/dashboard/web/trigger-user-auth-page.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 vi.mock('../src/dashboard/web/confirm-modal.js', () => ({ confirm: vi.fn(async (_options: unknown) => true) }));
@@ -127,5 +128,114 @@ describe('authorization management page', () => {
     await revoke();
     await act(async () => { stale.resolve(Response.json(roster(true))); });
     expect(renderer.root.findByProps({ 'data-auth-stat': 'bytedcliAuthorized' }).children).toEqual(['0']);
+  });
+
+  it('filters across all applicable tools (bytedcli, lark-cli, and local user-token) without hiding lark-only or user-token-only users', async () => {
+    vi.stubGlobal('location', { hash: '#/authorizations?bot=' + APP });
+    vi.stubGlobal('fetch', vi.fn(async (input: string) => {
+      if (input === '/api/bots') return Response.json({ bots: [{ larkAppId: APP, botName: 'Bot One' }] });
+      return Response.json({
+        ok: true,
+        coverage: 'local-stores',
+        summary: { total: 4, bytedcliAuthorized: 1, bytedcliUnknown: 1, larkAuthorized: 2, unattributed: 0 },
+        users: [
+          {
+            openId: 'ou_bytedcli_only', userName: 'BytedUser', association: 'bot', coverage: 'local-stores',
+            stores: { bytedcli: true, larkCli: false, userToken: false },
+            tools: {
+              bytedcli: { state: 'authorized', basis: 'provider-probe' },
+              'lark-cli': { state: 'needs-login', basis: 'file-present' },
+              'user-token': { state: 'needs-login', basis: 'expiry-check' },
+            },
+          },
+          {
+            openId: 'ou_lark_only', userName: 'LarkUser', association: 'bot', coverage: 'local-stores',
+            stores: { bytedcli: false, larkCli: true, userToken: false },
+            tools: {
+              bytedcli: { state: 'needs-login', basis: 'provider-probe' },
+              'lark-cli': { state: 'authorized', basis: 'file-present' },
+              'user-token': { state: 'needs-login', basis: 'expiry-check' },
+            },
+          },
+          {
+            openId: 'ou_token_only', userName: 'TokenUser', association: 'bot', coverage: 'local-stores',
+            stores: { bytedcli: false, larkCli: false, userToken: true },
+            tools: {
+              bytedcli: { state: 'needs-login', basis: 'provider-probe' },
+              'lark-cli': { state: 'needs-login', basis: 'file-present' },
+              'user-token': { state: 'authorized', basis: 'expiry-check' },
+            },
+          },
+          {
+            openId: 'ou_unknown_only', userName: 'UnknownUser', association: 'bot', coverage: 'local-stores',
+            stores: { bytedcli: true, larkCli: false, userToken: false },
+            tools: {
+              bytedcli: { state: 'unknown', basis: 'provider-probe' },
+              'lark-cli': { state: 'needs-login', basis: 'file-present' },
+              'user-token': { state: 'needs-login', basis: 'expiry-check' },
+            },
+          },
+        ],
+      });
+    }));
+
+    await load();
+    const visibleIds = () => renderer.root
+      .findAll(node => node.type === 'button' && typeof node.props['data-revoke-user'] === 'string')
+      .map(node => node.props['data-revoke-user']);
+
+    expect(visibleIds()).toEqual(['ou_bytedcli_only', 'ou_lark_only', 'ou_token_only', 'ou_unknown_only']);
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-auth-filter': true }).props.onChange({ target: { value: 'authorized' } });
+    });
+    expect(visibleIds()).toEqual(['ou_bytedcli_only', 'ou_lark_only', 'ou_token_only']);
+
+    await act(async () => {
+      renderer.root.findByProps({ 'data-auth-filter': true }).props.onChange({ target: { value: 'unknown' } });
+    });
+    expect(visibleIds()).toEqual(['ou_unknown_only']);
+
+    expect(matchesAuthStatusFilter({
+      unionId: 'on_platform_lark',
+      association: 'bot',
+      coverage: 'platform-authorizations',
+      tools: {
+        bytedcli: { state: 'revoked', basis: 'platform-record' },
+        'lark-cli': { state: 'authorized', basis: 'platform-record' },
+      },
+    }, 'authorized')).toBe(true);
+    expect(matchesAuthStatusFilter({
+      unionId: 'on_platform_lark',
+      association: 'bot',
+      coverage: 'platform-authorizations',
+      tools: {
+        bytedcli: { state: 'revoked', basis: 'platform-record' },
+        'lark-cli': { state: 'authorized', basis: 'platform-record' },
+      },
+    }, 'revoked')).toBe(true);
+
+    // Platform roster rows have no user-token tool. When neither displayed tool
+    // matches the filter, the coverage guard must yield false instead of reading
+    // .state off an absent user-token entry (which would throw during render).
+    const platformNoMatch = {
+      unionId: 'on_platform_other',
+      association: 'bot' as const,
+      coverage: 'platform-authorizations' as const,
+      tools: {
+        bytedcli: { state: 'authorized' as const, basis: 'platform-record' as const },
+        'lark-cli': { state: 'authorized' as const, basis: 'platform-record' as const },
+      },
+    };
+    expect(() => matchesAuthStatusFilter(platformNoMatch, 'unknown')).not.toThrow();
+    expect(matchesAuthStatusFilter(platformNoMatch, 'unknown')).toBe(false);
+    expect(matchesAuthStatusFilter(platformNoMatch, 'revoked')).toBe(false);
+
+    const zh = createDashboardTranslator('zh');
+    const en = createDashboardTranslator('en');
+    expect(zh('authUsers.filter')).toBe('授权状态');
+    expect(en('authUsers.filter')).toBe('Authorization status');
+    expect(zh('authUsers.subtitle')).toContain('白名单');
+    expect(en('authUsers.subtitle')).toContain('allowlists');
   });
 });

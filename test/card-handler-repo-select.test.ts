@@ -71,6 +71,7 @@ vi.mock('../src/services/session-store.js', () => ({
   updateSession: vi.fn(),
   createSession: vi.fn(),
   getSession: vi.fn(),
+  findActiveSessionsByWorkingDirStrict: vi.fn(() => []),
 }));
 
 vi.mock('../src/core/worker-pool.js', () => {
@@ -148,6 +149,14 @@ vi.mock('../src/services/frozen-card-store.js', () => ({
 
 vi.mock('../src/services/git-worktree.js', () => ({
   createRepoWorktree: vi.fn(),
+  isLinkedWorktree: vi.fn(async () => true),
+  mainWorktreeFor: vi.fn(async () => '/repos/alpha'),
+  worktreeRootFor: vi.fn(async (dir: string) => dir),
+  withWorktreeTargetLock: vi.fn(async (_path: string, fn: () => Promise<unknown>) => fn()),
+  worktreeSafetyStatus: vi.fn(async () => ({
+    dirty: false, dirtyCount: 0, dirtyFiles: [], uncommittedCount: 0, uncommittedFiles: [],
+    ignoredCount: 0, ignoredFiles: [], ahead: 0, unpushedCommits: [], fingerprint: 'clean-state',
+  })),
   restoreDeletedWorktree: vi.fn(),
   removeRepoWorktree: vi.fn(async () => {}),
   pushWorktreeBranch: vi.fn(async () => {}),
@@ -197,11 +206,13 @@ import { deleteMessage, sendUserMessage } from '../src/im/lark/client.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ProjectInfo } from '../src/services/project-scanner.js';
 import { mkdtempSync, rmSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, join, resolve } from 'node:path';
 import {
   __testOnly_resetBotTurnMutationGates,
   withBotTurnMutation,
@@ -479,6 +490,44 @@ describe('repo select card — plain switch', () => {
     // calls sessionStore.closeSession / publishClosedSessionPatch directly.
     expect(closeWorkerPoolSession).toHaveBeenCalledWith(oldSession.sessionId);
     expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it('pendingRepo selection resolves the personal lane by its exact picker card, not the legacy visible sibling', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT_ID, 'unrestricted');
+    const lane = makeDs({ pendingRepo: true, pendingPrompt: 'owner opening', worker: null });
+    lane.session.personalSubstituteSessionLane = 'unrestricted';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ pendingRepo: false, repoCardMessageId: 'om_legacy_picker' });
+    legacy.session.sessionId = 'uuid-legacy';
+    const { deps, sessionReply } = makeDeps(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, APP_ID), lane);
+
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/alpha'), deps, APP_ID);
+
+    expect(lane.pendingRepo).toBe(false);
+    expect(lane.workingDir).toBe('/repos/alpha');
+    expect(forkWorker).toHaveBeenCalledWith(lane, { content: 'mock-prompt' }, expect.anything());
+    expect(forkWorker).not.toHaveBeenCalledWith(legacy, expect.anything(), expect.anything());
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(sessionReply.mock.calls[0]![1]).toContain('已选择');
+    expect(sessionReply.mock.calls.every(call => call[0] === ROOT_ID)).toBe(true);
+  });
+
+  it('skip_repo resolves the same personal lane through the value-action path', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT_ID, 'read-only');
+    const lane = makeDs({ pendingRepo: true, pendingPrompt: 'read only opening', worker: null });
+    lane.session.personalSubstituteSessionLane = 'read-only';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ pendingRepo: false, repoCardMessageId: 'om_legacy_picker' });
+    legacy.session.sessionId = 'uuid-legacy';
+    const { deps } = makeDeps(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, APP_ID), lane);
+
+    await handleCardAction(makeSkipEvent(), deps, APP_ID);
+
+    expect(lane.pendingRepo).toBe(false);
+    expect(forkWorker).toHaveBeenCalledWith(lane, { content: 'mock-prompt' }, expect.anything());
+    expect(forkWorker).not.toHaveBeenCalledWith(legacy, expect.anything(), expect.anything());
   });
 
   it('pendingRepo selection forks the CLI with the buffered prompt', async () => {
@@ -2468,6 +2517,40 @@ describe('repo select card — worktree open', () => {
     expect(res?.toast).toBeUndefined();                // sensitive gate blocks silently (logs only)
     expect(vi.mocked(applyConfigField)).not.toHaveBeenCalled(); // no bot-config write
     expect(vi.mocked(deleteMessage)).not.toHaveBeenCalled();
+  });
+
+  it('close_worktree_confirm executes against the exact personal lane through command handling', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT_ID, 'read-only');
+    const lane = makeDs({ workingDir: '/repos/alpha-wt-task', worker: null });
+    lane.session.sessionId = 'uuid-read-only-lane';
+    lane.session.personalSubstituteSessionLane = 'read-only';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ workingDir: '/repos/alpha-wt-task', worker: null });
+    legacy.session.sessionId = 'uuid-unrestricted-legacy';
+    const { deps } = makeDeps(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, APP_ID), lane);
+    const confirmationState = createHash('sha256').update(JSON.stringify({
+      sessionId: lane.session.sessionId,
+      worktreeDir: resolve('/repos/alpha-wt-task'),
+      siblingSessionIds: [], safetyFingerprint: 'clean-state', invokerOpenId: OWNER,
+    })).digest('hex');
+
+    const res = await handleCardAction({
+      operator: { open_id: OWNER },
+      action: { value: {
+        action: 'close_worktree_confirm', root_id: ROOT_ID,
+        session_id: lane.session.sessionId, invoker_open_id: OWNER,
+        confirmation_state: confirmationState,
+      } },
+      context: { open_message_id: 'om_card' },
+    }, deps, APP_ID);
+
+    expect(res?.toast?.type).toBe('success');
+    expect(closeWorkerPoolSession).toHaveBeenCalledWith(
+      lane.session.sessionId,
+      expect.objectContaining({ explicitClose: true }),
+    );
+    expect(closeWorkerPoolSession).not.toHaveBeenCalledWith(legacy.session.sessionId, expect.anything());
   });
 
   it('close_worktree_confirm rejects a non-operator before running the destructive command', async () => {

@@ -1,8 +1,12 @@
 import { useEffect, useRef, useState } from 'react';
+import { confirm, promptText } from './confirm-modal.js';
 import { sendJson } from './dashboard-api.js';
 import { FeedbackTemplatePreview } from './feedback-template-preview.js';
+import { useT } from './react-hooks.js';
+import { toast } from './toast.js';
 
 export function FeedbackExtensionPanel(props: { appId: string }) {
+  const tr = useT();
   const [config, setConfig] = useState<any>();
   const [presentation, setPresentation] = useState('{}');
   const [templates, setTemplates] = useState('[]');
@@ -18,8 +22,24 @@ export function FeedbackExtensionPanel(props: { appId: string }) {
   const [editingTemplateId, setEditingTemplateId] = useState('default');
   const [preview, setPreview] = useState<any>();
   const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
   const [executions, setExecutions] = useState<any[]>([]);
   const request = useRef(0);
+  const alive = useRef(true);
+  const dialogScopeRef = useRef(0);
+  const dialogAbortRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    alive.current = true;
+    dialogScopeRef.current += 1;
+    dialogAbortRef.current?.abort();
+    dialogAbortRef.current = null;
+    return () => {
+      alive.current = false;
+      dialogScopeRef.current += 1;
+      dialogAbortRef.current?.abort();
+      dialogAbortRef.current = null;
+    };
+  }, [props.appId]);
   async function reload() {
     const response = await fetch('/api/feedback/extensions');
     const body = await response.json();
@@ -64,37 +84,82 @@ export function FeedbackExtensionPanel(props: { appId: string }) {
   try { const parsed = JSON.parse(templates); if (Array.isArray(parsed)) editableTemplates = parsed; } catch {}
   const selectedTemplate = editableTemplates.find(template => template.id === editingTemplateId);
   async function save(kind: 'hooks' | 'presentation' | 'subscriptions', confirmed = false) {
+    if (saving) return;
+    setSaving(true);
     try {
       const body = kind === 'hooks' ? { hooks: JSON.parse(hooks), actions: JSON.parse(actions), subscriptions: JSON.parse(subscriptions), confirmed }
         : kind === 'subscriptions' ? { subscriptions: JSON.parse(subscriptions) }
           : { appId: props.appId, templates: JSON.parse(templates), presentation: JSON.parse(presentation), actions: JSON.parse(actions) };
       const response = await sendJson('POST', `/api/feedback/extensions/${kind}`, { ...body, expectedVersion: config.version });
       if (!response.ok) throw new Error(response.body.error);
-      await reload(); setError('');
-    } catch (error) { setError(String(error)); }
+      await reload();
+      if (!alive.current) return;
+      setError('');
+      toast(tr('feedbackExt.saved'), { kind: 'success' });
+    } catch (error) {
+      if (alive.current) setError(String(error));
+    } finally {
+      if (alive.current) setSaving(false);
+    }
   }
   async function loadExecutions() {
     try {
       const response = await fetch(`/api/feedback/extensions/executions?appId=${encodeURIComponent(props.appId)}`);
       const body = await response.json();
       if (!response.ok) throw new Error(body.error);
-      setExecutions(body.items);
-    } catch (error) { setError(String(error)); }
+      if (alive.current) setExecutions(body.items);
+    } catch (error) { if (alive.current) setError(String(error)); }
   }
   async function reconcile(jobId: string, outcome: 'succeeded' | 'failed_before_effect') {
-    const evidence = window.prompt('请填写已核对的业务回执或确认未执行的证据。此操作不会重新执行脚本。');
-    if (!evidence?.trim()) return;
-    if (!window.confirm(outcome === 'succeeded' ? '确认已有业务回执证明操作成功？' : '确认外部操作没有发生？核对后用户才能重新请求。')) return;
+    const scope = dialogScopeRef.current;
+    dialogAbortRef.current?.abort();
+    const controller = new AbortController();
+    dialogAbortRef.current = controller;
+    const evidence = await promptText({
+      title: tr('feedbackExt.reconcileTitle'),
+      message: tr('feedbackExt.reconcileEvidencePrompt'),
+      signal: controller.signal,
+    });
+    if (dialogAbortRef.current === controller) dialogAbortRef.current = null;
+    if (!alive.current || controller.signal.aborted || dialogScopeRef.current !== scope || !evidence?.trim()) return;
+    const confirmController = new AbortController();
+    dialogAbortRef.current = confirmController;
+    const confirmed = await confirm({
+      title: tr('feedbackExt.reconcileConfirmTitle'),
+      message: tr(outcome === 'succeeded' ? 'feedbackExt.reconcileConfirmSucceeded' : 'feedbackExt.reconcileConfirmFailed'),
+      signal: confirmController.signal,
+    });
+    if (dialogAbortRef.current === confirmController) dialogAbortRef.current = null;
+    if (!alive.current || confirmController.signal.aborted || dialogScopeRef.current !== scope || !confirmed) return;
     const response = await sendJson('POST', '/api/feedback/extensions/reconcile', { jobId, outcome, evidence, confirmed: true });
-    if (!response.ok) setError(response.body.error ?? '状态已变化，请刷新');
+    if (!alive.current || dialogScopeRef.current !== scope) return;
+    if (!response.ok) setError(response.body.error ?? tr('feedbackExt.reconcileStale'));
     await loadExecutions();
   }
   async function reconcileSurface(jobId: string) {
-    const messageId = window.prompt('已发送反馈卡的消息 ID（服务端将核验应用、群、原问题及卡片内容）：');
-    const evidence = messageId ? window.prompt('填写定位到该消息的回执依据：') : null;
-    if (!messageId || !evidence?.trim()) return;
-    const response = await sendJson('POST', '/api/feedback/extensions/reconcile-surface', { jobId, messageId, evidence, confirmed: true });
-    if (!response.ok) setError(response.body.error ?? '回执未核实，保留未知状态');
+    const scope = dialogScopeRef.current;
+    dialogAbortRef.current?.abort();
+    const firstController = new AbortController();
+    dialogAbortRef.current = firstController;
+    const messageId = await promptText({
+      title: tr('feedbackExt.reconcileSurfaceTitle'),
+      message: tr('feedbackExt.reconcileSurfaceMessageIdPrompt'),
+      signal: firstController.signal,
+    });
+    if (dialogAbortRef.current === firstController) dialogAbortRef.current = null;
+    if (!alive.current || firstController.signal.aborted || dialogScopeRef.current !== scope || !messageId?.trim()) return;
+    const secondController = new AbortController();
+    dialogAbortRef.current = secondController;
+    const evidence = await promptText({
+      title: tr('feedbackExt.reconcileSurfaceTitle'),
+      message: tr('feedbackExt.reconcileSurfaceEvidencePrompt'),
+      signal: secondController.signal,
+    });
+    if (dialogAbortRef.current === secondController) dialogAbortRef.current = null;
+    if (!alive.current || secondController.signal.aborted || dialogScopeRef.current !== scope || !evidence?.trim()) return;
+    const response = await sendJson('POST', '/api/feedback/extensions/reconcile-surface', { jobId, messageId: messageId.trim(), evidence, confirmed: true });
+    if (!alive.current || dialogScopeRef.current !== scope) return;
+    if (!response.ok) setError(response.body.error ?? tr('feedbackExt.reconcileSurfaceUnverified'));
     await loadExecutions();
   }
   if (!config) return <p role="status">{error || '正在加载反馈扩展配置…'}</p>;
@@ -122,7 +187,7 @@ export function FeedbackExtensionPanel(props: { appId: string }) {
           </select></label>
         </fieldset>
         <label>自定义模板 JSON<textarea rows={10} value={templates} onChange={event => setTemplates(event.target.value)} /></label>
-        <button type="button" onClick={() => void save('presentation')}>保存规则与模板</button>
+        <button type="button" disabled={saving} onClick={() => void save('presentation')}>保存规则与模板</button>
       </div>
       <div>
         <label>宽度<select value={width} onChange={event => setWidth(Number(event.target.value))}><option value={360}>窄屏</option><option value={640}>宽屏</option></select></label>
@@ -138,13 +203,28 @@ export function FeedbackExtensionPanel(props: { appId: string }) {
     <details><summary>Hook 注册与按钮绑定</summary>
       <p>脚本运行宿主：{config.hostId}。保存不是执行。新建请设 enabled:false。</p>
       <label>评价提交订阅 JSON（appId、chatId、buttonKey、hookId）<textarea rows={6} value={subscriptions} onChange={event => setSubscriptions(event.target.value)} /></label>
-      <button type="button" onClick={() => void save('subscriptions')}>保存已授权 Hook 的订阅</button>
+      <button type="button" disabled={saving} onClick={() => void save('subscriptions')}>保存已授权 Hook 的订阅</button>
       <label>动作与已批准 Hook 绑定<textarea rows={6} value={actions} onChange={event => setActions(event.target.value)} /></label>
-      <button type="button" onClick={() => void save('presentation')}>保存动作绑定与展示规则</button>
+      <button type="button" disabled={saving} onClick={() => void save('presentation')}>保存动作绑定与展示规则</button>
       {config.hostAdmin ? <>
         <label>Hook 注册 JSON（命令数组、cwd、作用域、timeoutMs、concurrency、envRefs）<textarea rows={12} value={hooks} onChange={event => setHooks(event.target.value)} /></label>
-        <button type="button" onClick={() => void save('hooks')}>保存 Hook 配置</button>
-        <button type="button" onClick={() => { if (window.confirm(`将在 ${config.hostId} 启用所编辑的 Hook；后续授权点击可能执行其命令。请确认命令与作用范围。`)) void save('hooks', true); }}>确认启用／更新启用配置</button>
+        <button type="button" disabled={saving} onClick={() => void save('hooks')}>保存 Hook 配置</button>
+        <button type="button" disabled={saving} onClick={() => {
+          void (async () => {
+            const scope = dialogScopeRef.current;
+            dialogAbortRef.current?.abort();
+            const controller = new AbortController();
+            dialogAbortRef.current = controller;
+            const ok = await confirm({
+              title: tr('feedbackExt.enableHooksTitle'),
+              message: tr('feedbackExt.enableHooksConfirm', { hostId: String(config.hostId ?? '') }),
+              danger: true,
+              signal: controller.signal,
+            });
+            if (dialogAbortRef.current === controller) dialogAbortRef.current = null;
+            if (alive.current && !controller.signal.aborted && dialogScopeRef.current === scope && ok) await save('hooks', true);
+          })();
+        }}>确认启用／更新启用配置</button>
       </> : <p>只有宿主管理员可注册脚本。展示规则可引用已批准动作。</p>}
     </details>
     <details><summary>执行状态与回执</summary>

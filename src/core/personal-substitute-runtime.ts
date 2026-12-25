@@ -4,7 +4,7 @@ import { logger } from '../utils/logger.js';
 import { normalizeOwnerSendSignature } from './owner-send-signature.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
-  DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
+  effectivePersonalSubstituteTriggerPrefixes,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 
@@ -123,6 +123,25 @@ export function isPersonalSubstituteOwnerSender(
     && (sender.isSelf === true || mode.targets.some(target => personalSubstituteTargetMatchesSender(target, sender)));
 }
 
+function escapeSignatureRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+/** Match the legacy plain suffix and the blockquote projection emitted by
+ * post messages. The routing extractor joins paragraphs without separators, so
+ * the quote marker itself can be the only boundary before the signature. */
+export function hasOwnerSendSignatureSuffix(text: string, signature: string): boolean {
+  const normalized = normalizeOwnerSendSignature(signature);
+  if (!normalized) return false;
+  const trimmed = text.trimEnd();
+  if (trimmed === normalized || trimmed.endsWith(`\n${normalized}`)) return true;
+  const lines = normalized.split('\n').map(line => escapeSignatureRegExp(line));
+  const quoted = lines
+    .map((line, index) => `${index === 0 ? '(?:^|\\r?\\n)?' : '(?:\\r?\\n)?'}>\\s*${line}`)
+    .join('');
+  return new RegExp(`${quoted}$`).test(trimmed);
+}
+
 /** Owner-bridge output is observed again as a user message on Lark. A configured
  * trailing signature is transport evidence for this exact output shape; never
  * count it as owner presence or let its body start another owner turn. */
@@ -136,8 +155,7 @@ export function isSignedPersonalSubstituteMessage(
   const signature = normalizeOwnerSendSignature(
     mode?.personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
-  return !!signature
-    && (text.trimEnd() === signature || text.trimEnd().endsWith(`\n${signature}`));
+  return hasOwnerSendSignatureSuffix(text, signature);
 }
 
 export interface PersonalSubstitutePrefixMatch {
@@ -152,7 +170,7 @@ export function matchPersonalSubstitutePrefix(
   configuredPrefixes?: string[],
 ): PersonalSubstitutePrefixMatch | undefined {
   const text = rawText.trimStart();
-  const prefixes = configuredPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+  const prefixes = effectivePersonalSubstituteTriggerPrefixes({ triggerPrefixes: configuredPrefixes });
   for (const prefix of [...prefixes].sort((a, b) => b.length - a.length)) {
     if (!text.toLowerCase().startsWith(prefix.toLowerCase())) continue;
     const rest = text.slice(prefix.length);
@@ -160,6 +178,22 @@ export function matchPersonalSubstitutePrefix(
     return { prefix, text: rest.trimStart() };
   }
   return undefined;
+}
+
+/** Group policy with the @mention requirement explicitly disabled and an
+ * explicitly empty prefix list: every supported message is a mentionless
+ * personal-substitute candidate. A missing triggerPrefixes field keeps the
+ * legacy defaults and therefore never enters this mode. Admission is still
+ * decided by {@link evaluatePersonalSubstituteGate}; callers must hard-silence
+ * a rejected candidate instead of letting it fall through to ordinary Bot
+ * routing (parity with an explicit prefix candidate). */
+export function isUnprefixedMentionlessCandidate(
+  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes'>,
+): boolean {
+  return config.requireMention === false
+    && config.enableGroup !== false
+    && Array.isArray(config.triggerPrefixes)
+    && config.triggerPrefixes.length === 0;
 }
 
 export function isPersonalSubstituteDutyActive(
@@ -170,13 +204,19 @@ export function isPersonalSubstituteDutyActive(
 }
 
 /** External evidence is deliberately independent of the optional internal
- * read-only preset: allowing external chats never unlocks cross-session reads. */
+ * read-only preset: allowing external chats never unlocks cross-session reads.
+ * Only authenticated owner identity can exempt an internal turn; callers must
+ * pass ownerSender:false when that evidence is unavailable. */
 export function personalSubstituteTrustAdmission(
   config: PersonalSubstituteGlobalConfig,
   trust: { external: boolean },
+  options: { ownerSender: boolean },
 ): { allow: false } | { allow: true; readOnly: boolean } {
   if (config.allowExternal !== true && trust.external) return { allow: false };
-  return { allow: true, readOnly: config.readOnlyTools !== false || trust.external };
+  return {
+    allow: true,
+    readOnly: trust.external || (!options.ownerSender && config.readOnlyTools !== false),
+  };
 }
 
 export type PersonalSubstituteGateReason =
@@ -207,6 +247,8 @@ export interface PersonalSubstituteGateInput {
   targetMentioned: boolean;
   /** Original body used by the legacy case-insensitive substring keyword rule. */
   keywordText?: string;
+  /** Rich-text projection used only to recognize a quote-block signature. */
+  signatureText?: string;
   /** Lark-aware caller projection; takes precedence over keywordText. */
   keywordMatched?: boolean;
   manualPaused: boolean;
@@ -248,7 +290,7 @@ export function evaluatePersonalSubstituteGate(
   // signed AI answer must never become owner-presence evidence merely because
   // the operator disabled the scene or changed a filter before it arrived.
   if (input.knownOwnerEcho
-      || isSignedPersonalSubstituteMessage(mode, sender, input.text, input.stewardSignature)) {
+      || isSignedPersonalSubstituteMessage(mode, sender, input.signatureText ?? input.text, input.stewardSignature)) {
     return denied('signed_owner_message');
   }
   if (input.chatType === 'group' ? config.enableGroup === false : config.enableDm === false) {
@@ -268,9 +310,20 @@ export function evaluatePersonalSubstituteGate(
   const ownerSender = isPersonalSubstituteOwnerSender(mode, sender);
   if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
 
-  const prefix = matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
+  // An explicit empty list disables prefix matching; a missing field keeps the
+  // legacy defaults. group/dmRequirePrefix are preferences that only apply
+  // while at least one trigger prefix is configured.
+  const effectivePrefixes = effectivePersonalSubstituteTriggerPrefixes(config);
+  const prefix = matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
+  // With no prefix token there is no deliberate owner instruction to distinguish
+  // from ordinary owner speech. Keep that speech as presence evidence only;
+  // signed/known echoes were already handled above. Legacy non-empty prefix
+  // policies retain their existing explicit and relaxed owner-trigger rules.
+  if (ownerSender && effectivePrefixes.length === 0) {
+    return denied('sender_ignored', false, dutyActive);
+  }
   if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned) {
     return denied('mention_required', explicitPrefix, dutyActive);
   }
@@ -278,9 +331,9 @@ export function evaluatePersonalSubstituteGate(
   const dutyPrefixBypass = input.chatType === 'group'
     ? dutyActive && config.dutyMode?.allowMentionWithoutPrefix === true && input.targetMentioned
     : dutyActive && config.dutyMode?.allowDmWithoutPrefix === true;
-  const prefixRequired = input.chatType === 'group'
+  const prefixRequired = effectivePrefixes.length > 0 && (input.chatType === 'group'
     ? config.groupRequirePrefix !== false
-    : config.dmRequirePrefix !== false;
+    : config.dmRequirePrefix !== false);
   if (prefixRequired && !prefix && !trusted && !dutyPrefixBypass) {
     return denied('prefix_required', false, dutyActive);
   }

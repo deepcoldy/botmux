@@ -20,8 +20,11 @@ describe('root fleet option parser', () => {
   });
 
   it('accepts positional arguments up to maxPositionalArgs and channel flags', () => {
-    const update = { boolFlags: ['--canary', '--beta', '--rc', '--next', '--latest'], maxPositionalArgs: 1 };
+    const update = { boolFlags: ['--canary', '--beta', '--rc', '--next', '--latest', '--restart'], maxPositionalArgs: 1 };
     expect(unknownFleetArgs([], update)).toEqual([]);
+    expect(unknownFleetArgs(['--restart'], update)).toEqual([]);
+    expect(unknownFleetArgs(['canary', '--restart'], update)).toEqual([]);
+    expect(unknownFleetArgs(['--restart', '3.28.0'], update)).toEqual([]);
     expect(unknownFleetArgs(['canary'], update)).toEqual([]);
     expect(unknownFleetArgs(['@canary'], update)).toEqual([]);
     expect(unknownFleetArgs(['--canary'], update)).toEqual([]);

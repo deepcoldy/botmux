@@ -4,7 +4,14 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { countActiveSessionsOnDisk } from '../src/services/session-store.js';
 import { seedPersistedSessionRows, sessionStorePath } from './helpers/session-store-disk.js';
-import { buildRestartReportText, sendRestartReportIfPending, fetchChangelog } from '../src/core/restart-report.js';
+import {
+  buildRestartReportText,
+  MAX_CHANGELOG_CHARS,
+  releasesUrl,
+  sendRestartReportIfPending,
+  fetchChangelog,
+  truncateChangelog,
+} from '../src/core/restart-report.js';
 import {
   commitRestartIntentAttemptTo,
   restartIntentPathIn,
@@ -122,6 +129,38 @@ describe('buildRestartReportText', () => {
     expect(md).toContain('3.1.0');
     expect(md).toContain('3.0.0');
     expect(md).not.toContain('must not be shown');
+  });
+
+  it('truncates oversized update changelogs with ellipsis and release link', () => {
+    const huge = Array.from({ length: 120 }, (_, i) => `- Release bullet number ${i + 1}: lots of details here`).join('\n');
+    expect(huge.length).toBeGreaterThan(MAX_CHANGELOG_CHARS);
+    const truncated = truncateChangelog(huge, { releaseUrl: releasesUrl('3.28.0') });
+    expect(truncated.length).toBeLessThanOrEqual(MAX_CHANGELOG_CHARS);
+    expect(truncated).toContain('…');
+    expect(truncated).toContain(releasesUrl('3.28.0'));
+
+    const md = buildRestartReportText({
+      kind: 'update',
+      version: '3.28.0',
+      sessionCount: 2,
+      oldVersion: '3.27.0',
+      newVersion: '3.28.0',
+      changelog: huge,
+    });
+    expect(md).toContain('…');
+    expect(md).toContain(releasesUrl('3.28.0'));
+    expect(md.length).toBeLessThan(MAX_CHANGELOG_CHARS + 300);
+  });
+
+  it('avoids splitting a UTF-16 surrogate pair when truncating changelog', () => {
+    const emojis = '🚀'.repeat(900); // 1800 UTF-16 code units
+    const truncated = truncateChangelog(emojis, { maxChars: 100 });
+    expect(truncated.length).toBeLessThanOrEqual(100);
+    expect(truncated.endsWith('…')).toBe(true);
+    // No lone high surrogate left before the ellipsis.
+    const beforeEllipsis = truncated.slice(0, -1);
+    const last = beforeEllipsis.charCodeAt(beforeEllipsis.length - 1);
+    expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
   });
 });
 
@@ -268,6 +307,57 @@ describe('sendRestartReportIfPending', () => {
     expect(wait).toHaveBeenCalledOnce();
     expect(sent).toHaveLength(0);
     expect(existsSync(restartIntentPathIn(dir))).toBe(false);
+  });
+
+  it('falls back to a compact card without changelog when sending the full update card fails', async () => {
+    writeRestartIntentTo(dir, {
+      kind: 'update',
+      oldVersion: '3.27.0',
+      newVersion: '3.28.0',
+      at: new Date(T0).toISOString(),
+    });
+    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce({
+      ok: true,
+      json: async () => ({ body: '- Big release note\n- Another feature' }),
+    } as Response);
+    const attempts: string[] = [];
+    const log = vi.fn();
+    const { w } = fakeWiring({
+      log,
+      sendCard: async (_openId, card) => {
+        attempts.push(card);
+        if (attempts.length === 1) throw new Error('card size limit exceeded');
+      },
+    });
+
+    try {
+      await sendRestartReportIfPending(w);
+    } finally {
+      fetchSpy.mockRestore();
+    }
+
+    expect(attempts).toHaveLength(2);
+    // First attempt carried the fetched changelog body.
+    expect(attempts[0]).toContain('Big release note');
+    // Second (fallback) attempt omits the changelog body but keeps version delta + dashboard link.
+    expect(attempts[1]).toContain('3.27.0');
+    expect(attempts[1]).toContain('3.28.0');
+    expect(attempts[1]).toContain('http://10.0.0.1:7891/?t=tok');
+    expect(attempts[1]).not.toContain('Big release note');
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('retrying compact card without changelog'));
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('sent via compact fallback'));
+  });
+
+  it('does not retry a manual restart card when sendCard fails (no changelog to strip)', async () => {
+    writeRestartIntentTo(dir, { kind: 'manual', at: new Date(T0).toISOString() });
+    const sendCard = vi.fn(async () => { throw new Error('network error'); });
+    const log = vi.fn();
+    const { w } = fakeWiring({ sendCard, log });
+
+    await sendRestartReportIfPending(w);
+
+    expect(sendCard).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith(expect.stringContaining('restart-report send failed'));
   });
 });
 

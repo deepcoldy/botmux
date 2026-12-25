@@ -3,13 +3,17 @@ import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteDutyActive,
+  isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
   personalSubstituteTrustAdmission,
   personalSubstituteTargetIsCurrent,
   type EffectivePersonalSubstituteMode,
   type PersonalSubstituteGateInput,
 } from '../src/core/personal-substitute-runtime.js';
-import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import {
+  effectivePersonalSubstituteTriggerPrefixes,
+  type PersonalSubstituteGlobalConfig,
+} from '../src/core/personal-substitute-config.js';
 import type { SubstituteModeConfig } from '../src/bot-registry.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
@@ -54,18 +58,29 @@ describe('personal substitute target identity revalidation', () => {
 });
 
 describe('personal substitute external-chat trust', () => {
-  it('silently refuses external/unknown evidence by default', () => {
-    expect(personalSubstituteTrustAdmission(personal(), { external: true })).toEqual({ allow: false });
+  it('silently refuses external/unknown evidence by default for owner and other senders', () => {
+    for (const ownerSender of [true, false]) {
+      expect(personalSubstituteTrustAdmission(personal(), { external: true }, { ownerSender })).toEqual({ allow: false });
+    }
   });
 
-  it('uses the full read-only preset internally and forces the cropped set externally', () => {
-    expect(personalSubstituteTrustAdmission(personal(), { external: false })).toEqual({ allow: true, readOnly: true });
-    expect(personalSubstituteTrustAdmission(personal({ allowExternal: true }), { external: true }))
-      .toEqual({ allow: true, readOnly: true });
-    expect(personalSubstituteTrustAdmission(personal({ allowExternal: true, readOnlyTools: false }), { external: true }))
-      .toEqual({ allow: true, readOnly: true });
-    expect(personalSubstituteTrustAdmission(personal({ allowExternal: true, readOnlyTools: false }), { external: false }))
-      .toEqual({ allow: true, readOnly: false });
+  it.each([
+    { external: false, ownerSender: true, readOnlyTools: true, readOnly: false },
+    { external: false, ownerSender: true, readOnlyTools: false, readOnly: false },
+    { external: false, ownerSender: false, readOnlyTools: true, readOnly: true },
+    { external: false, ownerSender: false, readOnlyTools: false, readOnly: false },
+    { external: true, ownerSender: true, readOnlyTools: true, readOnly: true },
+    { external: true, ownerSender: true, readOnlyTools: false, readOnly: true },
+    { external: true, ownerSender: false, readOnlyTools: true, readOnly: true },
+    { external: true, ownerSender: false, readOnlyTools: false, readOnly: true },
+  ])('applies the trust matrix: external=$external owner=$ownerSender readOnlyTools=$readOnlyTools', (
+    { external, ownerSender, readOnlyTools, readOnly },
+  ) => {
+    expect(personalSubstituteTrustAdmission(
+      personal({ allowExternal: true, readOnlyTools }),
+      { external },
+      { ownerSender },
+    )).toEqual({ allow: true, readOnly });
   });
 });
 
@@ -170,6 +185,37 @@ describe('personal substitute trigger gate', () => {
     }).reason).toBe('signed_owner_message');
   });
 
+  it('recognizes the blockquote signature projection from post echoes', () => {
+    const quoted = mode({ ownerSendSignature: '— answered for owner' });
+    expect(gate({
+      mode: quoted,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai a previous answer> — answered for owner',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: quoted,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai a previous answer\n\n> — answered for owner',
+    }).reason).toBe('signed_owner_message');
+
+    const multiline = mode({ ownerSendSignature: '-- line one\n-- line two' });
+    expect(gate({
+      mode: multiline,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: 'answer> -- line one> -- line two',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: multiline,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: 'answer\n> -- line one\n> -- line two',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: multiline,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: 'real request after signature\n> -- line one',
+    }).reason).not.toBe('signed_owner_message');
+  });
+
   it('uses the fixed default signature for self echoes without inheriting steward text', () => {
     expect(mode()).toMatchObject({ replyMode: 'quote', ownerSendSignature: '本条消息由AI回答' });
     expect(gate({
@@ -223,5 +269,102 @@ describe('personal substitute trigger gate', () => {
     expect(gate({ mode: mode({ customPrompt: 'Answer briefly.' }) }))
       .toMatchObject({ ok: true, customPrompt: 'Answer briefly.' });
     expect(gate({ text: 'plain chat' })).not.toHaveProperty('customPrompt');
+  });
+});
+
+describe('personal substitute gate with an explicit empty prefix list', () => {
+  it('admits an @mentioned group message with explicitPrefix=false and keeps the full text', () => {
+    const result = gate({
+      mode: mode({ triggerPrefixes: [], groupRequirePrefix: true }),
+      text: 'please answer',
+      targetMentioned: true,
+    });
+    expect(result).toMatchObject({
+      ok: true, reason: 'ok', promptText: 'please answer', explicitPrefix: false, dutyActive: false,
+    });
+    // Without a configured prefix the leading token is not stripped.
+    const leadingToken = gate({
+      mode: mode({ triggerPrefixes: [] }),
+      text: '/ai please answer',
+      targetMentioned: true,
+    });
+    expect(leadingToken.promptText).toBe('/ai please answer');
+  });
+
+  it('still requires the group @mention when prefixes are disabled', () => {
+    expect(gate({
+      mode: mode({ triggerPrefixes: [], requireMention: true }),
+      targetMentioned: false,
+      text: 'please answer',
+    }).reason).toBe('mention_required');
+  });
+
+  it('admits a direct DM even when dmRequirePrefix stays enabled in storage', () => {
+    const result = gate({
+      chatType: 'p2p',
+      mode: mode({ triggerPrefixes: [], dmRequirePrefix: true }),
+      text: 'hello',
+      targetMentioned: false,
+    });
+    expect(result).toMatchObject({ ok: true, reason: 'ok', promptText: 'hello', explicitPrefix: false });
+  });
+
+  it('keeps owner-presence pause strict because no prefix can count as explicit', () => {
+    const result = gate({
+      mode: mode({ triggerPrefixes: [], ownerPresencePauseMinutes: 10, groupRequirePrefix: true }),
+      text: 'please answer',
+      targetMentioned: true,
+      ownerSpokeAt: NOW - 60_000,
+    });
+    expect(result).toMatchObject({ ok: false, reason: 'owner_presence_pause', explicitPrefix: false });
+  });
+
+  it('does not treat the configured prefix switches as active without prefixes', () => {
+    expect(gate({
+      mode: mode({ triggerPrefixes: [], groupRequirePrefix: true }),
+      text: 'please answer',
+      targetMentioned: true,
+    })).toMatchObject({ ok: true });
+    expect(gate({
+      chatType: 'p2p',
+      mode: mode({ triggerPrefixes: [], dmRequirePrefix: true }),
+      text: 'hello',
+    })).toMatchObject({ ok: true });
+  });
+
+  it('still requires prefixes for legacy configs that omit triggerPrefixes', () => {
+    expect(gate({
+      mode: mode({ triggerPrefixes: undefined, groupRequirePrefix: true }),
+      text: 'please answer',
+      targetMentioned: true,
+    }).reason).toBe('prefix_required');
+    expect(matchPersonalSubstitutePrefix('please answer', [])).toBeUndefined();
+    expect(matchPersonalSubstitutePrefix('/ai please answer', [])).toBeUndefined();
+  });
+
+  it('keeps the explicit empty list distinct from a missing field in wire projection', () => {
+    expect(effectivePersonalSubstituteTriggerPrefixes(undefined)).toEqual(['/ai', '!ai']);
+    expect(effectivePersonalSubstituteTriggerPrefixes({})).toEqual(['/ai', '!ai']);
+    expect(effectivePersonalSubstituteTriggerPrefixes({ triggerPrefixes: [] })).toEqual([]);
+    expect(effectivePersonalSubstituteTriggerPrefixes({ triggerPrefixes: ['/x'] })).toEqual(['/x']);
+  });
+
+  it('only flags the unprefixed mentionless candidate when mention and prefix requirements are both off', () => {
+    expect(isUnprefixedMentionlessCandidate({
+      requireMention: false, enableGroup: true, triggerPrefixes: [],
+    })).toBe(true);
+    expect(isUnprefixedMentionlessCandidate({
+      requireMention: true, enableGroup: true, triggerPrefixes: [],
+    })).toBe(false);
+    expect(isUnprefixedMentionlessCandidate({
+      requireMention: false, enableGroup: false, triggerPrefixes: [],
+    })).toBe(false);
+    // A missing field keeps legacy defaults, so ordinary messages are not candidates.
+    expect(isUnprefixedMentionlessCandidate({
+      requireMention: false, enableGroup: true, triggerPrefixes: undefined,
+    })).toBe(false);
+    expect(isUnprefixedMentionlessCandidate({
+      requireMention: false, enableGroup: true, triggerPrefixes: ['/ai'],
+    })).toBe(false);
   });
 });

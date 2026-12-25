@@ -4894,11 +4894,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     prefix?: unknown;
     keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
+    submissionReported?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
     keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
+    submissionReported?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
@@ -4970,7 +4972,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     // queued turn. Only the actual IM hook may consume that sidecar.
     return jsonRes(res, 200, { ok: true });
   }
-  if (ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
+  // The hook asks again for a while after a 404. The worker must hear of the
+  // submission once: it takes a second report for a prompt typed in the terminal.
+  let submissionReported = body.submissionReported === true;
+  if (!submissionReported && ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
     try {
       w.send({
         type: 'prompt_submitted', at,
@@ -4982,15 +4987,18 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
       } satisfies DaemonToWorker, () => {
         /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
       });
+      submissionReported = true;
     } catch { /* IPC gone */ }
   }
+  const notFound = (error: string): void =>
+    jsonRes(res, 404, { ok: false, error, ...(submissionReported ? { submissionReported } : {}) });
   // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 turnId，因此
   // 只有全局唯一精确/前缀匹配才能领取；同正文多候选必须 fail-open，不能按队序猜。
   const turnId = ds?.managedTurnOrigin?.turnId;
-  if (!turnId) return jsonRes(res, 404, { ok: false, error: 'no_active_turn' });
+  if (!turnId) return notFound('no_active_turn');
   const claimed = claimPromptContextAmongTurnsCandidates(params.sessionId,
     [turnId, ...(ds?.typeAheadPromptTurnIds ?? [])], keyCandidates);
-  if (!claimed) return jsonRes(res, 404, { ok: false, error: 'not_found' });
+  if (!claimed) return notFound('not_found');
   if (ds?.typeAheadPromptTurnIds?.includes(claimed.turnId)) {
     markTypeAheadPromptClaimed(ds, claimed.turnId);
   }
@@ -6921,12 +6929,20 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && headlessChatId(ds.session.headless.id) === ds.chatId;
   let botConfig: { larkToolBinding?: boolean; apiOnly?: boolean } | undefined;
   try { botConfig = targetLarkAppId ? larkToolBotConfig(targetLarkAppId) : undefined; } catch { /* bot missing */ }
+  // Private scheduler addresses have no chat UI, but retain their bound tool
+  // identity. Use the same capability as the worker at admission and after
+  // every await; chat-write routes keep their separate transport guard.
+  const toolIdentityAvailable = (
+    target: { chatId?: string; session?: Pick<Session, 'headless'> },
+    liveBot: { apiOnly?: boolean } | undefined,
+  ): boolean => larkToolIdentityEnabled({
+    chatId: target.chatId ?? '', apiOnly: liveBot?.apiOnly, headless: target.session?.headless,
+  });
   if ((!ds && !detachedScheduled)
     || (ds && ds.session.status !== 'active')
     || (isHeadlessSessionChatId(targetChatId) && !validHeadlessSession)
     || botConfig?.apiOnly === true
-    || (targetChatId !== undefined && !validHeadlessSession
-      && sessionTransportDisabled({ chatId: targetChatId, larkAppId: targetLarkAppId }))
+    || !toolIdentityAvailable({ chatId: targetChatId, session: ds?.session }, botConfig)
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
@@ -7043,9 +7059,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           && ds.session.chatId === targetSessionChatId && ds.managedTurnOrigin === documentOrigin
           && (ds.managedTurnOrigin?.identityTurnId ?? ds.managedTurnOrigin?.turnId) === documentTurn
           && !!documentExecution && !!documentExecutionInput && currentTurnPeerAttestationStable(documentExecution, documentExecutionInput)
-          && (validHeadlessSession || !sessionTransportDisabled(ds))
+          && toolIdentityAvailable(ds, liveBot)
           : !!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
-            && !sessionTransportDisabled(detachedScheduled))
+            && toolIdentityAvailable(detachedScheduled, liveBot))
         && documentOrigin?.provenanceIncomplete !== true
         && JSON.stringify(ds?.managedTurnOrigin?.trustedCaller ?? null) === documentCallerSnapshot
         && (!liveDelegated || !liveDelegated.denialReason && !!liveDelegated.targetOpenId && liveDelegated.tools.includes('lark-cli'))
@@ -7237,11 +7253,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
             && ds.larkAppId === targetLarkAppId && ds.chatId === targetChatId
             && ds.session.chatId === targetSessionChatId
             && (!isHeadlessSessionChatId(ds.chatId) || validHeadlessSession)
-            && (validHeadlessSession || !sessionTransportDisabled(ds))
+            && toolIdentityAvailable(ds, live)
           : !!liveBackground && liveBackground.job.id === detachedScheduled?.job.id
             && targetMatches(liveBackground) && !liveBackground.session.headless
             && (!liveBackground.ds || (targetMatches(liveBackground.ds) && !liveBackground.ds.session.headless))
-            && !sessionTransportDisabled(liveBackground);
+            && toolIdentityAvailable(liveBackground, live);
         if (!targetStillValid || live.apiOnly === true || !larkUserNative(live.triggerUserAuth)
           || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, live)) {
           return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
@@ -7275,9 +7291,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           return live.larkTransport?.mode === 'hosted' && live.apiOnly !== true && !botSecretWithheld(live)
             && boundLarkToolRequest(req, params.sessionId, live.larkAppId, live)
             && (ds ? findSession(params.sessionId) === ds && ds.session.status === 'active'
-              && ds.larkAppId === live.larkAppId && (validHeadlessSession || !sessionTransportDisabled(ds))
+              && ds.larkAppId === live.larkAppId && toolIdentityAvailable(ds, live)
               : !!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
-                && !sessionTransportDisabled(detachedScheduled));
+                && toolIdentityAvailable(detachedScheduled, live));
         } catch { return false; }
       };
       if (!current()) return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
@@ -7318,16 +7334,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (botSecretWithheld(bot)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_bot_identity_withheld' });
     }
-    const validHeadlessSessionAfterToken = !!ds?.session.headless
-      && ds.session.headless.source === 'cli'
-      && isHeadlessId(ds.session.headless.id)
-      && headlessChatId(ds.session.headless.id) === ds.chatId;
     const stillValidSession = ds
       ? (findSession(params.sessionId) === ds && ds.session.status === 'active'
-        && (validHeadlessSessionAfterToken || !sessionTransportDisabled(ds))
+        && toolIdentityAvailable(ds, bot)
         && ds.larkAppId === bot.larkAppId)
       : (!!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
-        && !sessionTransportDisabled({ chatId: targetChatId, larkAppId: bot.larkAppId }));
+        && toolIdentityAvailable(detachedScheduled, bot));
     if (!stillValidSession || !boundLarkToolRequest(req, params.sessionId, bot.larkAppId)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
     }
@@ -7357,13 +7369,33 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const member = sessionMembership(req, params.sessionId, arrivalGeneration, () => peer?.ok
       ? attestSessionProcessLoopbackPeer({ sessionId: params.sessionId, peer: peer.peer, findSession }) : null, findSession);
     const fallbackStillAllowed = () => {
-      // A registered detached executor may use its own still-valid authority.
-      // Once revoked, only a current session member can switch the call to the
-      // ordinary session principal. An earlier live-turn proof is never an
-      // exemption from this re-check.
-      const detachedValid = !!(detachedForUser && backgroundInput
-        && backgroundContextStillValid(backgroundInput, detachedForUser));
-      return detachedValid || !requirePeerProof || !!member?.();
+      try {
+        const liveBot = larkToolBotConfig(targetLarkAppId!);
+        if (!boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)) return false;
+        // A registered detached executor may use its own still-valid authority.
+        // Once revoked, only a current session member can switch the call to the
+        // ordinary session principal. An earlier live-turn proof is never an
+        // exemption from this re-check.
+        const liveDetached = detachedForUser && backgroundInput
+          ? resolveRegisteredBackgroundContext(backgroundInput) : null;
+        const validDetached = liveDetached && detachedForUser && liveDetached.job.id === detachedForUser.job.id
+          ? liveDetached : null;
+        if (!validDetached && requirePeerProof && !member?.()) return false;
+        const target = validDetached ?? findSession(params.sessionId);
+        if (!target || target.larkAppId !== targetLarkAppId || target.chatId !== targetChatId
+          || target.session.headless || validDetached?.ds?.session.headless) return false;
+        const expectedSessionChatId = targetSessionChatId ?? detachedForUser?.session.chatId;
+        const storedChatMatches = expectedSessionChatId !== undefined
+          ? target.session.chatId === expectedSessionChatId
+          : target.session.chatId === undefined || target.session.chatId === targetChatId;
+        if (!storedChatMatches) return false;
+        // The stored detached target can be in its automatic-cleanup state; its
+        // job resolver above owns that lifecycle. Other fallback targets must be
+        // active, and an originally ordinary call must retain its exact session.
+        if (!validDetached && target.session.status !== 'active') return false;
+        if (!detachedForUser && target !== ds) return false;
+        return toolIdentityAvailable(target, liveBot);
+      } catch { return false; }
     };
     if (!fallbackStillAllowed()) return null;
     const resolved = await resolveSessionPrincipalLarkUser({
@@ -7634,39 +7666,48 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       };
       const ownerReadTargetStillValid = async (): Promise<boolean> => {
         try {
-          const liveBot = larkToolBotConfig(targetLarkAppId!);
-          const livePolicy = readGlobalConfig().ownerReadDelegation;
-          const liveDelegation = getOwnerReadTurnDelegation(config.session.dataDir, params.sessionId, fallbackTurnId);
-          const staticStateMatches = liveBot.larkAppId === targetLarkAppId && liveBot.apiOnly !== true
-            && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
-            && livePolicy?.enabled === true
-            && ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
-            && livePolicy.managedProfileAppId === managedAppId
-            && findSession(params.sessionId) === ds && ds.session.status === 'active'
-            && ownerReadSessionAllowed(liveBot, ds, identity.ownerOpenId)
-            && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
-            && requirePeerProof === requiresPeerProof()
-            && ds.managedTurnOrigin?.turnId === turnId
-            && ds.managedTurnOrigin?.identityTurnId === identityTurnId
-            && ds.managedTurnOrigin?.provenanceIncomplete !== true
-            && (ds.managedTurnOrigin?.speakers ?? []).every(speaker => speaker.openId === identity.ownerOpenId)
-            && (!ds.managedTurnOrigin?.callerOpenId || ds.managedTurnOrigin.callerOpenId === identity.ownerOpenId)
-            && (ds.managedTurnOrigin?.trustedCaller?.senderType !== 'user'
-              || ds.managedTurnOrigin?.trustedCaller?.requestUserOpenId === identity.ownerOpenId)
-            && JSON.stringify(liveDelegation ?? null) === JSON.stringify(ownerReadTurnDelegation ?? null)
-            && (!liveDelegation || ownerReadDelegationFreshAt(liveDelegation.issuedAt))
-            && (!documentEditRequested || (ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
-              && !!identity.documentEdit
-              && JSON.stringify(liveDelegation?.documentEdit ?? null) === JSON.stringify(identity.documentEdit)))
-            && JSON.stringify(livePolicy ?? null) === JSON.stringify(ownerReadConfig ?? null);
-          if (!staticStateMatches) return false;
-          const liveOwnerOpenId = getOwnerOpenId(liveBot.larkAppId);
-          if (liveOwnerOpenId !== identity.ownerOpenId) return false;
-          if (!(await ownerUnionMatches(liveBot.larkAppId, liveOwnerOpenId, identity.ownerUnionId))) return false;
+          const currentSyncStateMatches = (): boolean => {
+            const liveBot = larkToolBotConfig(targetLarkAppId!);
+            const livePolicy = readGlobalConfig().ownerReadDelegation;
+            const liveDelegation = getOwnerReadTurnDelegation(config.session.dataDir, params.sessionId, fallbackTurnId);
+            return liveBot.larkAppId === targetLarkAppId && liveBot.apiOnly !== true
+              && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
+              && livePolicy?.enabled === true
+              && ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
+              && livePolicy.managedProfileAppId === managedAppId
+              && findSession(params.sessionId) === ds && ds.session.status === 'active'
+              && ds.larkAppId === targetLarkAppId && ds.chatId === targetChatId
+              && ds.session.chatId === targetSessionChatId
+              && !ds.session.headless && toolIdentityAvailable(ds, liveBot)
+              && ownerReadSessionAllowed(liveBot, ds, identity.ownerOpenId)
+              && getOwnerOpenId(liveBot.larkAppId) === identity.ownerOpenId
+              && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
+              && requirePeerProof === requiresPeerProof()
+              && ds.managedTurnOrigin?.turnId === turnId
+              && ds.managedTurnOrigin?.identityTurnId === identityTurnId
+              && ds.managedTurnOrigin?.provenanceIncomplete !== true
+              && (ds.managedTurnOrigin?.speakers ?? []).every(speaker => speaker.openId === identity.ownerOpenId)
+              && (!ds.managedTurnOrigin?.callerOpenId || ds.managedTurnOrigin.callerOpenId === identity.ownerOpenId)
+              && (ds.managedTurnOrigin?.trustedCaller?.senderType !== 'user'
+                || ds.managedTurnOrigin?.trustedCaller?.requestUserOpenId === identity.ownerOpenId)
+              && JSON.stringify(liveDelegation ?? null) === JSON.stringify(ownerReadTurnDelegation ?? null)
+              && (!liveDelegation || ownerReadDelegationFreshAt(liveDelegation.issuedAt))
+              && (!documentEditRequested || (ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
+                && !!identity.documentEdit
+                && JSON.stringify(liveDelegation?.documentEdit ?? null) === JSON.stringify(identity.documentEdit)))
+              && JSON.stringify(livePolicy ?? null) === JSON.stringify(ownerReadConfig ?? null);
+          };
+          if (!currentSyncStateMatches()) return false;
+          if (!(await ownerUnionMatches(targetLarkAppId!, identity.ownerOpenId, identity.ownerUnionId))) return false;
+          // The authority lookup itself may span an operator/session mutation.
+          if (!currentSyncStateMatches()) return false;
           const liveManagedProfile = await resolveManagedOwnerProfile(identity);
-          return liveManagedProfile.ok
-            && liveManagedProfile.managedOwnerOpenId === managedProfile.managedOwnerOpenId
-            && liveManagedProfile.configSnapshot === managedProfile.configSnapshot;
+          if (!liveManagedProfile.ok
+            || liveManagedProfile.managedOwnerOpenId !== managedProfile.managedOwnerOpenId
+            || liveManagedProfile.configSnapshot !== managedProfile.configSnapshot) return false;
+          // No result from either await is usable until the complete live target
+          // and authority snapshot has been read again after the final await.
+          return currentSyncStateMatches();
         } catch { return false; }
       };
       const ownerReadChanged = () => {
@@ -8004,8 +8045,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           === (liveOrigin?.callerOpenId ? turnCaller : turnPrincipal))
       && ds.managedTurnOrigin?.identityTurnId === identityTurnId)
     : (!!backgroundInput && !!detachedForUser && backgroundContextStillValid(backgroundInput, detachedForUser));
-  // Caller/turn stability does not imply that the original transport still
-  // exists. Unlike bot credentials, personal credentials must never enter a
+  // Caller/turn stability does not imply that the original tool capability
+  // still exists. Unlike bot credentials, personal credentials must never enter a
   // headless session, including one created while the provider was awaited.
   const userTargetStillValid = () => {
     try {
@@ -8033,9 +8074,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
             // A detached stored identity can remain valid while the active registry
             // is replaced. Check that live replacement too, not only the old snapshot.
             && (!liveDetached.ds || (targetMatches(liveDetached.ds) && !liveDetached.ds.session.headless))
-            && !sessionTransportDisabled(liveDetached)
+            && toolIdentityAvailable(liveDetached, liveBot)
           : !!liveDs && liveDs.session.status === 'active' && targetMatches(liveDs)
-            && !liveDs.session.headless && !sessionTransportDisabled(liveDs));
+            && !liveDs.session.headless && toolIdentityAvailable(liveDs, liveBot));
     } catch { return false; }
   };
   const requestingUserStillCurrent = () => userTargetStillValid()
@@ -17349,6 +17390,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     substituteMode: substituteModeStore.getBotSubstituteMode(cachedLarkAppId) ?? null,
     substituteIntentPlugin: (() => { try { return getBot(cachedLarkAppId).config.substituteIntentPlugin ?? null; } catch { return null; } })(),
     substituteTopicSessions: (() => { try { return getBot(cachedLarkAppId).config.substituteTopicSessions === true; } catch { return false; } })(),
+    codexAppSubstituteSteer: (() => { try { return getBot(cachedLarkAppId).config.codexAppSubstituteSteer === true; } catch { return false; } })(),
     feedback: (() => { try { return getBot(cachedLarkAppId).config.feedback ?? null; } catch { return null; } })(),
     oncallGroup: (() => { try { return getBot(cachedLarkAppId).config.oncallGroup ?? null; } catch { return null; } })(),
     steward: (() => { try { return getBot(cachedLarkAppId).config.steward ?? null; } catch { return null; } })(),
@@ -17900,6 +17942,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     // 两项可选路由能力随替身配置一起保存；缺省/空值由 store 清回默认。
     substituteIntentPlugin: rec.substituteIntentPlugin,
     substituteTopicSessions: rec.substituteTopicSessions,
+    codexAppSubstituteSteer: rec.codexAppSubstituteSteer,
   });
   if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason, resolution });
   jsonRes(res, 200, { ok: true, substituteMode: r.substituteMode, resolution });
@@ -21373,6 +21416,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
     botCfg.substituteMode = latest.substituteMode;
     botCfg.substituteIntentPlugin = latest.substituteIntentPlugin;
     botCfg.substituteTopicSessions = latest.substituteTopicSessions;
+    botCfg.codexAppSubstituteSteer = latest.codexAppSubstituteSteer;
     botCfg.executionConcurrency = latest.executionConcurrency;
     botCfg.maxLiveWorkers = latest.maxLiveWorkers;
     const executionConcurrencyChanged = JSON.stringify(latest.executionConcurrency ?? null) !== prevExecutionConcurrency;
