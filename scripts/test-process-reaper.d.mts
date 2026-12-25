@@ -16,6 +16,7 @@ export interface TmuxServerDiscovery {
   unknownHolderSockets: Set<string>;
   scanErrors?: TmuxScanError[];
   uninspectableHolderPids?: number[];
+  listenerSockets?: string[];
   presentSockets?: string[];
 }
 
@@ -34,6 +35,10 @@ export interface TmuxRegistrationOptions {
   registryRoot?: string;
   /** Override the 15s pending-intent startup cap (load-sensitive late-bind tests). */
   startupCapMs?: number;
+  /** Shared post-kill inspection settlement budget (default 30000ms). */
+  reconcileDeadlineMs?: number;
+  /** Deterministic scan-failure injection for regression tests. */
+  discoverTmuxServers?: (sockets: ReadonlySet<string>) => TmuxServerDiscovery;
 }
 
 export interface ReapTestProcessesResult {
@@ -110,11 +115,18 @@ export declare function reapRegisteredTestProcesses(
   root: string,
   options?: ReapRegisteredProcessesOptions,
 ): ReapTestProcessesResult;
-export declare function classifyPresentSockets(
-  presentSockets: Set<string>,
-  holderSockets: Set<string>,
+export declare function parseUnixSocketTable(
+  table: string,
+  sockets: ReadonlySet<string>,
+): {
+  inodeToSocket: Map<string, string>;
+  listenerInodes: Set<string>;
+};
+export declare function classifyListenerInodes(
+  listenerInodes: Set<string>,
+  mappedInodes: Set<string>,
+  inodeToSocket: Map<string, string>,
   unknownHolderSockets: Set<string>,
-  uninspectableHolderCount: number,
 ): void;
 export declare function absenceEligibleSockets(
   intentSockets: Iterable<string>,

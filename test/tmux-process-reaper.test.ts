@@ -5,10 +5,11 @@ import { once } from 'node:events';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   absenceEligibleSockets,
-  classifyPresentSockets,
+  classifyListenerInodes,
   killPrivateTmuxServer,
   killPrivateTmuxServerSettled,
   parseLsofTmuxServers,
+  parseUnixSocketTable,
   reapRegisteredTestProcesses,
   reconcileSocketInspection,
   registerSandboxScriptForCleanup,
@@ -329,6 +330,70 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(result.tmuxFailed).toEqual([]);
     expect(result.ok).toBe(true);
     expect(alive(pid)).toBe(false);
+  });
+
+  it('rescans after kill when the first post-kill discovery stays unknown', () => {
+    // CI under pool load: kill-server returns before teardown/ps settles, so
+    // the first discovery leaves inspection_unknown even though the server is
+    // dying. The settled wrapper must keep rescanning instead of failing the
+    // afterEach immediately (the root sweep already did).
+    const dir = root('/tmp/bmx-reaper-rescan-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), '');
+    let calls = 0;
+    const discovery = (sockets: ReadonlySet<string>) => {
+      calls += 1;
+      const unknown = calls < 3;
+      return {
+        ok: !unknown,
+        refs: [],
+        scanComplete: true,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: unknown ? new Set(sockets) : new Set<string>(),
+        scanErrors: [],
+        uninspectableHolderPids: [],
+        listenerSockets: [],
+        presentSockets: [],
+      };
+    };
+
+    const result = killPrivateTmuxServerSettled('/bin/true', socket, {
+      env: process.env,
+      registryRoot: dir,
+      reconcileDeadlineMs: 10_000,
+      discoverTmuxServers: discovery,
+    });
+
+    expect(result.tmuxFailed).toEqual([]);
+    expect(result.ok).toBe(true);
+    expect(calls).toBeGreaterThanOrEqual(3);
+  });
+
+  it('keeps inspection_unknown when the listener uncertainty outlasts the budget', () => {
+    const dir = root('/tmp/bmx-reaper-rescan-cap-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), '');
+    const discovery = (sockets: ReadonlySet<string>) => ({
+      ok: false,
+      refs: [],
+      scanComplete: true,
+      holderSockets: new Set<string>(),
+      unknownHolderSockets: new Set(sockets),
+      scanErrors: [],
+      uninspectableHolderPids: [],
+      listenerSockets: [],
+      presentSockets: [],
+    });
+
+    const result = killPrivateTmuxServerSettled('/bin/true', socket, {
+      env: process.env,
+      registryRoot: dir,
+      reconcileDeadlineMs: 120,
+      discoverTmuxServers: discovery,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.tmuxFailed.map(row => row.identity)).toContain('inspection_unknown');
   });
 
   it('corroborates inspection_unknown in the root sweep before keeping the fence', () => {
@@ -1257,27 +1322,55 @@ describe('test-process-reaper declaration drift', () => {
   });
 });
 
-describe('present-socket ownership with uninspectable holders', () => {
-  it('keeps a path unknown even with a readable replacement when an EACCES holder exists', () => {
-    // Old unlinked EACCES holder + recognized replacement on the same path: the
-    // replacement must not mask the old holder's uncertainty.
-    const path = '/tmp/bmx-sock';
-    const unknown = new Set<string>();
-    classifyPresentSockets(new Set([path]), new Set([path]), unknown, 1);
-    expect([...unknown]).toEqual([path]);
+describe('unix table listener classification', () => {
+  it('parses listener state separately from connected rows and strips deleted suffix', () => {
+    // AF_UNIX listeners stay in SS_UNCONNECTED (St=01); accepted/client
+    // connected sockets are St=03 but carry the same pathname in /proc/net/unix.
+    const socket = '/tmp/bmx-sock';
+    const table = [
+      'Num RefCount Protocol Flags Type St Inode Path',
+      `ffff: 00000002 00000000 00010000 0001 01 111 ${socket}`,
+      `ffff: 00000003 00000000 00000000 0001 03 222 ${socket}`,
+      `ffff: 00000002 00000000 00010000 0001 01 333 ${socket} (deleted)`,
+    ].join('\n');
+    const parsed = parseUnixSocketTable(table, new Set([socket]));
+    expect(parsed.inodeToSocket.get('111')).toBe(socket);
+    expect(parsed.inodeToSocket.get('222')).toBe(socket);
+    expect(parsed.inodeToSocket.get('333')).toBe(socket);
+    expect([...parsed.listenerInodes].sort()).toEqual(['111', '333']);
   });
 
-  it('adds nothing for a readable holder when there are no uninspectable pids', () => {
-    const path = '/tmp/bmx-sock';
+  it('flags an unmapped listener inode even when a replacement inode is mapped', () => {
+    // Old unlinked EACCES holder (inode 100) + readable replacement (inode 101)
+    // on the same path: per-inode mapping keeps the old listener uncertainty.
+    const socket = '/tmp/bmx-sock';
+    const inodeToSocket = new Map([['100', socket], ['101', socket]]);
     const unknown = new Set<string>();
-    classifyPresentSockets(new Set([path]), new Set([path]), unknown, 0);
+    classifyListenerInodes(
+      new Set(['100', '101']),
+      new Set(['101']),
+      inodeToSocket,
+      unknown,
+    );
+    expect([...unknown]).toEqual([socket]);
+  });
+
+  it('does not flag fully mapped listener inodes', () => {
+    const socket = '/tmp/bmx-sock';
+    const inodeToSocket = new Map([['100', socket]]);
+    const unknown = new Set<string>();
+    classifyListenerInodes(new Set(['100']), new Set(['100']), inodeToSocket, unknown);
     expect(unknown.size).toBe(0);
   });
 
-  it('marks a present path unknown when it has no readable holder', () => {
+  it('ignores connected-only rows because they are not listener evidence', () => {
+    // A lingering St=03 row after the listener closed must not veto pathname
+    // absence proof (the test worker's accepted/client socket can lag).
+    const socket = '/tmp/bmx-sock';
+    const inodeToSocket = new Map([['222', socket]]);
     const unknown = new Set<string>();
-    classifyPresentSockets(new Set(['/tmp/bmx-sock']), new Set(), unknown, 0);
-    expect(unknown.has('/tmp/bmx-sock')).toBe(true);
+    classifyListenerInodes(new Set(), new Set(), inodeToSocket, unknown);
+    expect(unknown.size).toBe(0);
   });
 });
 
@@ -1309,10 +1402,11 @@ describe('absence probe eligibility', () => {
     expect(eligible.has(socket)).toBe(false);
   });
 
-  it('blocks a present path after classify marks it unknown for an EACCES holder', () => {
+  it('blocks a path whose listener inode has no readable holder', () => {
     const socket = '/tmp/bmx-replacement';
+    const inodeToSocket = new Map([['7', socket]]);
     const unknown = new Set<string>();
-    classifyPresentSockets(new Set([socket]), new Set([socket]), unknown, 1);
+    classifyListenerInodes(new Set(['7']), new Set(), inodeToSocket, unknown);
     const eligible = absenceEligibleSockets([socket], true, unknown);
     expect(eligible.has(socket)).toBe(false);
   });

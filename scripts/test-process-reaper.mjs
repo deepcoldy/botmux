@@ -213,6 +213,37 @@ function registeredServers(root) {
   return [...refs.values()];
 }
 
+/**
+ * AF_UNIX stream sockets stay in SS_UNCONNECTED while listening (the state
+ * column is "01"); accepted/connected sockets are SS_CONNECTED ("03"). A
+ * lingering connected row (server-side accepted fd or a client socket) keeps
+ * the pathname in /proc/net/unix after the listener is gone and must not be
+ * read as a live holder. `ss -xl` prints LISTEN for the "01" row.
+ */
+const UNIX_SOCKET_STATE_LISTEN = '01';
+
+/**
+ * Parse /proc/net/unix rows for the target socket paths. `inodeToSocket`
+ * covers every matching row (used to map tmux server fds, including accepted
+ * sockets); `listenerInodes` covers only listening sockets, which are the
+ * evidence that a server still binds the pathname. Exported as a pure seam so
+ * the state classification is unit-testable without a real socket table.
+ */
+export function parseUnixSocketTable(table, sockets) {
+  const inodeToSocket = new Map();
+  const listenerInodes = new Set();
+  for (const line of String(table ?? '').split('\n')) {
+    const fields = line.trim().split(/\s+/);
+    if (fields.length < 8 || !/^\d+$/.test(fields[6] ?? '')) continue;
+    const inode = fields[6];
+    const path = fields.slice(7).join(' ').replace(/ \(deleted\)$/, '');
+    if (!sockets.has(path)) continue;
+    inodeToSocket.set(inode, path);
+    if (fields[5] === UNIX_SOCKET_STATE_LISTEN) listenerInodes.add(inode);
+  }
+  return { inodeToSocket, listenerInodes };
+}
+
 /** Socket -> outstanding start intents. `done` is written by the shim monitor
  * only after the exec'd client has exited. The per-start intent token prevents
  * a stale monitor from closing a later pending record after PID reuse. */
@@ -320,13 +351,8 @@ function discoverTmuxServers(sockets) {
   try { table = readFileSync('/proc/net/unix', 'utf8'); } catch (error) {
     return incompleteScan('readProcNetUnix', error);
   }
-  const inodeToSocket = new Map();
-  for (const line of table.split('\n')) {
-    const fields = line.trim().split(/\s+/);
-    if (fields.length < 8 || !/^\d+$/.test(fields[6] ?? '')) continue;
-    const path = fields.slice(7).join(' ').replace(/ \(deleted\)$/, '');
-    if (sockets.has(path)) inodeToSocket.set(fields[6], path);
-  }
+  const { inodeToSocket, listenerInodes } = parseUnixSocketTable(table, sockets);
+  const mappedInodes = new Set();
   const refs = new Map();
   const holderSockets = new Set();
   const unknownHolderSockets = new Set();
@@ -403,6 +429,7 @@ function discoverTmuxServers(sockets) {
       const match = /^socket:\[(\d+)\]$/.exec(target);
       const socket = match ? inodeToSocket.get(match[1]) : undefined;
       if (!socket) continue;
+      mappedInodes.add(match[1]);
       // Record the holder before ps identity inspection. This includes sockets
       // whose pathname has already been unlinked: a later "no such file" probe
       // must not erase this contrary evidence and leave the live server behind.
@@ -412,24 +439,37 @@ function discoverTmuxServers(sockets) {
       refs.set(`${pid}\t${socket}`, { pid, identity, socket });
     }
   }
-  // A target path still listed by /proc/net/unix with no readable holder must
-  // stay unknown. If ANY tmux pid was uninspectable, a readable replacement on
-  // the same path must NOT clear it either: the uninspectable pid may be the old
-  // unlinked holder whose deleted inode keeps the table entry. Absent paths have
-  // no listener and are safe despite foreign processes.
-  classifyPresentSockets(new Set(inodeToSocket.values()), holderSockets, unknownHolderSockets, uninspectableHolderPids.size);
-  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors, uninspectableHolderPids: [...uninspectableHolderPids], presentSockets: [...new Set(inodeToSocket.values())] };
+  // A LISTEN row whose inode no readable tmux:server fd maps to can be:
+  // an EACCES/non-dumpable/foreign holder (cross-job shared pool), an old
+  // unlinked listener masked by a readable replacement, or a listener whose
+  // process is in teardown lag. Per-inode mapping keeps the uncertainty
+  // socket-local: an unrelated uninspectable tmux pid and connected (state 03)
+  // rows do not veto a healthy target path.
+  classifyListenerInodes(listenerInodes, mappedInodes, inodeToSocket, unknownHolderSockets);
+  return {
+    ok,
+    refs: [...refs.values()],
+    scanComplete,
+    holderSockets,
+    unknownHolderSockets,
+    scanErrors,
+    uninspectableHolderPids: [...uninspectableHolderPids],
+    listenerSockets: [...new Set([...listenerInodes].map(inode => inodeToSocket.get(inode)).filter(Boolean))],
+    presentSockets: [...new Set(inodeToSocket.values())],
+  };
 }
 
-/** Ownership decision for sockets present in the unix table. When an
- *  uninspectable holder exists, every present target socket stays unknown even
- *  if a readable replacement holds the same path. Exported for deterministic
- *  unit tests without requiring a real EACCES / non-dumpable process. */
-export function classifyPresentSockets(presentSockets, holderSockets, unknownHolderSockets, uninspectableHolderCount) {
-  for (const socket of presentSockets) {
-    if (!holderSockets.has(socket) || uninspectableHolderCount > 0) {
-      unknownHolderSockets.add(socket);
-    }
+/**
+ * Flag listener inodes without a readable tmux:server fd mapping. Exported for
+ * deterministic unit tests without a real EACCES / non-dumpable process.
+ * `inodeToSocket` maps every observed row; `mappedInodes` are socket inodes
+ * reachable through a scanned tmux server fd.
+ */
+export function classifyListenerInodes(listenerInodes, mappedInodes, inodeToSocket, unknownHolderSockets) {
+  for (const inode of listenerInodes) {
+    if (mappedInodes.has(inode)) continue;
+    const socket = inodeToSocket.get(inode);
+    if (socket) unknownHolderSockets.add(socket);
   }
 }
 
@@ -489,8 +529,11 @@ function reapingCandidates(registered, intents, discover = discoverTmuxServers) 
     unresolved,
     holderSockets: discovered.holderSockets,
     noHolderSockets,
+    scanComplete: discovered.scanComplete,
     scanErrors: discovered.scanErrors ?? [],
     uninspectableHolderPids: discovered.uninspectableHolderPids ?? [],
+    listenerSockets: discovered.listenerSockets ?? [],
+    unknownHolderSockets: discovered.unknownHolderSockets ?? new Set(),
   };
 }
 
@@ -554,7 +597,11 @@ function killSocketOnce(tmux, socket, options, registryRoot) {
   const registered = ref ? [ref] : registryRoot
     ? registeredServers(registryRoot).filter(candidate => candidate.socket === socket)
     : [];
-  const candidates = reapingCandidates(registered, new Set([socket]));
+  const candidates = reapingCandidates(
+    registered,
+    new Set([socket]),
+    options.discoverTmuxServers ?? discoverTmuxServers,
+  );
   const socketRefs = candidates.refs.filter(candidate => candidate.socket === socket);
   const tmuxFailed = [...candidates.unresolved, ...socketRefs.filter(candidate => !reapServer(candidate))];
   // `handled` must mean a server was positively observed THIS pass: either the
@@ -575,6 +622,14 @@ function killSocketOnce(tmux, socket, options, registryRoot) {
     },
     handled,
     eligibleSockets: candidates.noHolderSockets,
+    detail: {
+      scanComplete: candidates.scanComplete,
+      scanErrors: candidates.scanErrors,
+      uninspectableHolderPids: candidates.uninspectableHolderPids,
+      listenerSockets: candidates.listenerSockets,
+      holderSockets: [...candidates.holderSockets],
+      unknownHolderSockets: [...candidates.unknownHolderSockets],
+    },
   };
 }
 
@@ -610,8 +665,13 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   // tmux-process-reaper stale-ref test took 16.8s under 4-file load).
   const parsedCap = Number(options.startupCapMs);
   const startupCapMs = Number.isSafeInteger(parsedCap) && parsedCap > 0 ? parsedCap : INTENT_STARTUP_CAP_MS;
+  const parsedSettle = Number(options.reconcileDeadlineMs);
+  const settleBudgetMs = Number.isSafeInteger(parsedSettle) && parsedSettle > 0
+    ? parsedSettle
+    : RECONCILE_NOT_RUNNING_DEADLINE_MS;
   let pass = killSocketOnce(tmux, socket, options, registryRoot);
   let result = pass.result;
+  let lastDetail = pass.detail;
   if (!registryRoot) return result;
   const start = Date.now();
   let settled = pass.handled;
@@ -639,10 +699,30 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
       // was reaped, this final pass also catches that client's replacement.
       if (!settled || waitedForOutstanding) {
         const finalPass = killSocketOnce(tmux, socket, options, registryRoot);
+        lastDetail = finalPass.detail;
         result = reconcileSocketInspection(
           finalPass.result,
           tmux, socket, env, undefined, finalPass.eligibleSockets,
         );
+      }
+      // A `tmux kill-server` return can precede process/fd teardown, and a
+      // loaded pool can make the ps identity probe or the unix table lag. The
+      // first scan can therefore leave inspection_unknown even when the server
+      // is already dying; keep rescanning within the shared budget instead of
+      // failing the afterEach immediately. Listener evidence that persists
+      // (foreign/uninspectable/orphan holder) stays ineligible for pathname
+      // probes and is retained at the deadline.
+      const settleDeadline = Date.now() + settleBudgetMs;
+      const isUnknown = row => row.identity === 'inspection_unknown';
+      while (result.tmuxFailed.some(isUnknown) && Date.now() < settleDeadline) {
+        sleep(HOLDER_SETTLE_POLL_MS);
+        const settlePass = killSocketOnce(tmux, socket, options, registryRoot);
+        lastDetail = settlePass.detail;
+        result = reconcileSocketInspection(
+          settlePass.result,
+          tmux, socket, env, settleDeadline - Date.now(), settlePass.eligibleSockets,
+        );
+        if (settlePass.handled) settled = true;
       }
       if (intent?.legacy && elapsed >= LEGACY_INTENT_GRACE_MS) {
         result.tmuxFailed.push({ pid: 0, identity: 'startup_unsettled', socket });
@@ -659,6 +739,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
     }
     sleep(25);
     pass = killSocketOnce(tmux, socket, options, registryRoot);
+    lastDetail = pass.detail;
     result = reconcileSocketInspection(pass.result, tmux, socket, env, undefined, pass.eligibleSockets);
     if (pass.handled) settled = true;
   }
@@ -676,6 +757,15 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   if (result.killServerError) {
     const code = result.killServerError?.code || 'spawn_failed';
     tmuxFailed.push({ pid: 0, identity: `spawn_error:${code}`, socket });
+  }
+  if (tmuxFailed.some(row => row.identity === 'inspection_unknown')) {
+    // One structured snapshot per failed settlement so CI logs can tell
+    // listener evidence / scan incompleteness / uninspectable holders apart.
+    try {
+      process.stderr.write(
+        `[test-process-reaper] settlement unresolved for ${socket} ${JSON.stringify(lastDetail)}\n`,
+      );
+    } catch { /* stderr closed */ }
   }
   return { ...result, tmuxFailed, ok: tmuxFailed.length === 0 };
 }
