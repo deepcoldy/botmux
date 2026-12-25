@@ -377,6 +377,25 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
       crossDirExeSymlink,
     )).toBe(false);
 
+    // Dangling window: the target was renamed to .old and the replacement is
+    // not written yet, so the recorded symlink still points at a missing file.
+    const oldImage = join(targetBinDir, 'agy.1234567890123456789.old');
+    writeFileSync(oldImage, '');
+    rmSync(targetExe);
+    expect(isMatchingAntigravityServerExe(oldImage, crossDirExeSymlink)).toBe(true);
+    expect(isMatchingAntigravityServerExe(`${oldImage} (deleted)`, crossDirExeSymlink)).toBe(true);
+    expect(isMatchingAntigravityServerExe(
+      join(otherBinDir, 'agy.1234567890123456789.old'),
+      crossDirExeSymlink,
+    )).toBe(false);
+
+    // Relative symlink targets are resolved against the link's directory.
+    const relativeLinkDir = join(tempHome, 'relative-link-bin');
+    mkdirSync(relativeLinkDir, { recursive: true });
+    const relativeExeSymlink = join(relativeLinkDir, 'agy');
+    symlinkSync(join('..', 'opt', 'antigravity', 'bin', 'agy'), relativeExeSymlink);
+    expect(isMatchingAntigravityServerExe(oldImage, relativeExeSymlink)).toBe(true);
+
     // Negative cases: PID-reuse defense must reject cross-directory .old, unrelated binaries, and malformed suffixes
     expect(isMatchingAntigravityServerExe('/tmp/agy.123.old', '/opt/agy')).toBe(false);
     const rejected = [
@@ -533,6 +552,26 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
       expect(discovered.port, exeLink).toBe(13734);
     }
 
+    expect(() => discoverAntigravityCliServer({
+      home: tempHome,
+      platform: 'linux',
+      isProcessAlive: () => true,
+      readStartIdentity: () => 'start-id-1',
+      readExeLink: () => join(otherBinDir, 'agy.1234567890123456789.old'),
+    })).toThrow(/executable mismatch/);
+
+    // Dangling window: target renamed away and replacement not yet written.
+    rmSync(targetExe);
+    for (const exeLink of acceptedExeLinks) {
+      const discovered = discoverAntigravityCliServer({
+        home: tempHome,
+        platform: 'linux',
+        isProcessAlive: () => true,
+        readStartIdentity: () => 'start-id-1',
+        readExeLink: () => exeLink,
+      });
+      expect(discovered.port, `dangling ${exeLink}`).toBe(13734);
+    }
     expect(() => discoverAntigravityCliServer({
       home: tempHome,
       platform: 'linux',

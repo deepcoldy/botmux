@@ -10,7 +10,7 @@
  * - All RPC calls strictly use `loopbackFetch` against `http://127.0.0.1:<port>`.
  */
 
-import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { loopbackFetch } from '../core/loopback-fetch.js';
@@ -92,26 +92,75 @@ function sameExecutableDirectory(
   const liveDir = dirname(resolve(liveExe));
   const expectedDir = dirname(resolve(expectedExePath));
   if (liveDir === expectedDir) return true;
-  // The recorded executable may itself be a symlink into another directory
-  // (e.g. /usr/local/bin/agy -> /opt/antigravity/bin/agy). Canonicalize the
-  // executable itself so the comparison uses its real target directory.
-  // When the recorded file is gone (in-place upgrade rename/unlink), fall back
-  // to canonicalizing its parent directory, which also covers symlinked home
-  // directories.
-  let expectedCanonicalDir: string;
-  try {
-    expectedCanonicalDir = dirname(resolveRealpath(expectedExePath));
-  } catch {
-    try {
-      expectedCanonicalDir = resolveRealpath(expectedDir);
-    } catch {
-      return false;
-    }
-  }
+  const expectedCanonicalDir = resolveExpectedExeDirectory(expectedExePath, expectedDir, resolveRealpath);
+  if (!expectedCanonicalDir) return false;
   try {
     return resolveRealpath(liveDir) === expectedCanonicalDir;
   } catch {
     return false;
+  }
+}
+
+/**
+ * Canonical directory of the executable recorded in `cli-server.json`.
+ *
+ * The recorded path may be a symlink into another directory
+ * (e.g. `/usr/local/bin/agy -> /opt/antigravity/bin/agy`). During an in-place
+ * upgrade rename the symlink can be temporarily dangling (the target has been
+ * renamed to `<base>.<digits>.old` but the replacement is not written yet), so
+ * `realpath` on the executable fails. In that window resolve the symlink chain
+ * via `readlink` (relative targets included) and canonicalize the target's
+ * parent directory, which still exists. Falls back to the recorded parent
+ * directory for a plain renamed-away file and symlinked HOME directories.
+ */
+function resolveExpectedExeDirectory(
+  expectedExePath: string,
+  expectedDir: string,
+  resolveRealpath: (path: string) => string,
+): string | undefined {
+  try {
+    return dirname(resolveRealpath(expectedExePath));
+  } catch {
+    const danglingTargetDir = resolveDanglingSymlinkTargetDir(expectedExePath, resolveRealpath);
+    if (danglingTargetDir) return danglingTargetDir;
+    try {
+      return resolveRealpath(expectedDir);
+    } catch {
+      return undefined;
+    }
+  }
+}
+
+function resolveDanglingSymlinkTargetDir(
+  expectedExePath: string,
+  resolveRealpath: (path: string) => string,
+): string | undefined {
+  let current = resolve(expectedExePath);
+  const seen = new Set<string>();
+  for (let hops = 0; hops < 40; hops += 1) {
+    let stats: ReturnType<typeof lstatSync>;
+    try {
+      stats = lstatSync(current);
+    } catch {
+      // The final target component is absent; its parent directory survives
+      // the rename and is the directory to compare against.
+      break;
+    }
+    if (!stats.isSymbolicLink()) break;
+    if (seen.has(current)) return undefined;
+    seen.add(current);
+    let target: string;
+    try {
+      target = readlinkSync(current);
+    } catch {
+      return undefined;
+    }
+    current = isAbsolute(target) ? resolve(target) : resolve(dirname(current), target);
+  }
+  try {
+    return resolveRealpath(dirname(current));
+  } catch {
+    return undefined;
   }
 }
 
@@ -124,10 +173,11 @@ function sameExecutableDirectory(
  *   `" (deleted)"` suffix from an unlinked executable).
  * - In-place self-upgrade renames in the same directory (resolved via path
  *   or realpath for symlinked parent directories, and by canonicalizing the
- *   recorded executable itself when it is a symlink into another directory)
- *   of the form `<basename>.<digits>.old` (including
- *   `<basename>.<digits>.old (deleted)` if the renamed binary was
- *   subsequently unlinked).
+ *   recorded executable itself when it is a symlink into another directory,
+ *   including the temporarily dangling symlink between rename and
+ *   replacement write) of the form `<basename>.<digits>.old` (including
+ *   `<basename>.<digits>.old (deleted)` if the renamed binary was subsequently
+ *   unlinked).
  *
  * Rejects unrelated binaries, cross-directory `.old` paths, and malformed
  * suffixes to preserve PID-reuse attestation.
