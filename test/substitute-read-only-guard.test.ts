@@ -141,6 +141,27 @@ describe('substitute local read guard', () => {
     }
   });
 
+  it('does not fold `..` in pinned config authority paths', () => {
+    const protectedDir = join(root, 'protected-config');
+    const authorityDir = join(root, 'authority');
+    mkdirSync(protectedDir, { recursive: true });
+    mkdirSync(authorityDir, { recursive: true });
+    const globalFile = join(protectedDir, 'global.json');
+    writeFileSync(globalFile, '{}');
+    const link = join(authorityDir, 'link');
+    symlinkSync(protectedDir, link, 'dir');
+    const dottedConfig = `${link}/../global.json`;
+    const configEnv = { ...env, BOTMUX_GLOBAL_CONFIG_FILE: dottedConfig };
+    expect(substituteReadOnlyLocalReadAllowed(read(dottedConfig), configEnv)).toBe(false);
+
+    const hook = spawnSyncTsScript(resolve('src/cli.ts'), ['hook', 'substitute-read-only-guard'], {
+      input: JSON.stringify(read(dottedConfig)),
+      encoding: 'utf8',
+      env: { ...process.env, ...configEnv },
+    });
+    expect(hook.status, hook.stderr).toBe(2);
+  });
+
   it('denies other bot homes beside a custom session data root', () => {
     const customDataDir = join(root, 'fleet-data', 'data');
     const otherBotCred = join(root, 'fleet-data', 'bots', 'other-bot', 'send-cred.json');

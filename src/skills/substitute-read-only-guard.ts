@@ -126,8 +126,11 @@ export function substituteReadOnlyLocalReadAllowed(
     const configAuthorities: ConfigAuthority[] = [env[BOTS_CONFIG_ENV], env.BOTMUX_GLOBAL_CONFIG_FILE]
       .filter((value): value is string => typeof value === 'string' && !!value.trim())
       .map(value => {
-        const lexical = isAbsolute(value.trim()) ? resolve(value.trim()) : resolve(cwd, value.trim());
-        return { lexical, canonical: canonical(lexical) };
+        const raw = value.trim();
+        const lexical = isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw);
+        // Do not resolve `..` before the symlink walk: a config path may cross a
+        // symlink and then use `..`, and the host loader keeps that raw path.
+        return { lexical, canonical: canonical(raw, cwd) };
       });
     const dataDirLexical = resolve(dataDir);
     const botsRoot = join(dirname(dataDirLexical), 'bots');
