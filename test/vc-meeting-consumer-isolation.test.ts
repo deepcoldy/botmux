@@ -37,20 +37,30 @@ describe('VC meeting consumer managed side-effect isolation (plan B: operator ow
     'FAILS CLOSED when sandbox is requested but the %s backend cannot deliver it',
     (backendType) => {
       // An explicit isolation request must never be silently downgraded.
-      expect(evaluateVcMeetingConsumerIsolation({
+      const res = evaluateVcMeetingConsumerIsolation({
         sandbox: true,
         platform: 'linux',
         backendType,
-      })).toMatchObject({ ok: false, reason: 'backend_unsupported' });
+      });
+      expect(res).toMatchObject({ ok: false, reason: 'backend_unsupported' });
+      if (!res.ok) {
+        expect(res.error).toContain('tmux/hc');
+        expect(res.error).not.toContain('pty');
+      }
     },
   );
 
   it('FAILS CLOSED when sandbox is requested on macOS (Seatbelt exposes the credential, no host relay)', () => {
-    expect(evaluateVcMeetingConsumerIsolation({
+    const res = evaluateVcMeetingConsumerIsolation({
       sandbox: true,
       platform: 'darwin',
       backendType: 'tmux',
-    })).toMatchObject({ ok: false, reason: 'platform_unsupported' });
+    });
+    expect(res).toMatchObject({ ok: false, reason: 'platform_unsupported' });
+    if (!res.ok) {
+      expect(res.error).toContain('tmux/hc');
+      expect(res.error).not.toContain('pty');
+    }
   });
 
   it('allows an unsandboxed receiver on macOS (no isolation requested → no downgrade to refuse)', () => {

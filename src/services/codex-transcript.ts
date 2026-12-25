@@ -1432,7 +1432,11 @@ const SESSION_META_HEADER_MAX_BYTES = 1024 * 1024;
  *    written, larger than the cap, symlink refusal, IO/parse error). Callers
  *    that need positive identification must treat unverified as untrusted. */
 type RolloutHeaderCheck =
-  | { verified: true; sid: string | null; internal: boolean }
+  | {
+    verified: true; sid: string | null; internal: boolean;
+    /** A native fork: the thread whose records before `endOffset` it continues. */
+    historyBase?: { threadId: string; endOffset?: number };
+  }
   | { verified: false };
 
 export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeaderCheck {
@@ -1473,6 +1477,13 @@ export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeade
         ? row.payload.id
         : null,
       internal: isMeta && isInternalCodexSessionMeta(row.payload),
+      ...(isMeta && typeof row.payload.history_base?.thread_id === 'string' ? {
+        historyBase: {
+          threadId: row.payload.history_base.thread_id,
+          ...(Number.isInteger(row.payload.history_base.end_byte_offset)
+            ? { endOffset: row.payload.history_base.end_byte_offset } : {}),
+        },
+      } : {}),
     };
   } catch { return { verified: false }; }
   finally { if (fd !== undefined) closeSync(fd); }

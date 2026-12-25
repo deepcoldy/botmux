@@ -150,6 +150,17 @@ describe('superagent model & config normalization', () => {
   });
 
   it('CLI 参数解析支持 route / relay / handback / subscribe / close', () => {
+    const editRoute = parseSuperAgentArgs(['route', '--ticket', 'T-37', '--message', '按 Owner 指示修改文档',
+      '--owner-edit-doc', 'https://example.larksuite.com/docx/doc_owner_task_1']);
+    expect(editRoute.ok && !editRoute.help && editRoute.parsed.request.ownerEditDocumentId).toBe('doc_owner_task_1');
+    const badEditRoute = parseSuperAgentArgs(['route', '--ticket', 'T-37', '--message', 'x', '--owner-edit-doc', 'bad doc']);
+    expect(badEditRoute.ok).toBe(false);
+    const wikiEditRoute = parseSuperAgentArgs(['route', '--ticket', 'T-37', '--message', 'x', '--owner-edit-doc',
+      'https://example.larksuite.com/wiki/wiki_node_token']);
+    expect(wikiEditRoute.ok).toBe(false);
+    const nonRouteEdit = parseSuperAgentArgs(['relay', '--ticket', 'T-37', '--status', 'completed', 'x', '--owner-edit-doc', 'doc_owner_task_1']);
+    expect(nonRouteEdit.ok).toBe(false);
+
     const r1 = parseSuperAgentArgs(['route', '--new', '--title', '修登录 bug', '--brief', '查 auth.ts', '--json']);
     expect(r1.ok && !r1.help && r1.parsed).toMatchObject({
       action: 'route',

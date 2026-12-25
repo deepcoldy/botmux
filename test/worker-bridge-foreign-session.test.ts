@@ -1,12 +1,12 @@
-import { appendFileSync, mkdtempSync, rmSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, statSync, utimesSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { BridgeTurnQueue, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, makeFingerprint, normaliseForFingerprint } from '../src/services/bridge-turn-queue.js';
 import { BLIND_TURN_MIN_BUSY_MS, BridgeBlindTurnWatch } from '../src/services/claude-bridge-blind-turn.js';
-import { decideFingerprintSwitch, foreignNativeSessionIds, SESSION_ID_FILENAME_RE, sessionIdFromJsonlPath } from '../src/services/bridge-rotation-policy.js';
-import { findJsonlContainingFingerprint, findJsonlsContainingExactContent, ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
+import { decideFingerprintSwitch, evaluatePidResolverPullback, foreignNativeSessionIds, SESSION_ID_FILENAME_RE, sessionIdFromJsonlPath } from '../src/services/bridge-rotation-policy.js';
+import { findJsonlContainingFingerprint, findJsonlsContainingFingerprintAcrossProjects, findJsonlsContainingExactContent, ClaudeModelRequestClock } from '../src/services/claude-transcript.js';
 
 // The worker's fingerprint fallback, with real transcripts on disk and a
 // session-store stand-in: which file it switches to when one broadcast lands
@@ -24,13 +24,18 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 function fixture(rows: () => Array<Record<string, unknown>>, trust: {
   watching?: string; known?: string[]; proven?: string[];
 } = {}) {
-  const dir = mkdtempSync(join(tmpdir(), 'bridge-foreign-'));
-  roots.push(dir);
+  const root = mkdtempSync(join(tmpdir(), 'bridge-foreign-'));
+  roots.push(root);
+  const dir = join(root, 'projects', 'current');
+  mkdirSync(dir, { recursive: true });
   const markTimeMs = Date.now();
-  const write = (sid: string) => appendFileSync(join(dir, `${sid}.jsonl`), JSON.stringify({
-    type: 'user', uuid: `u-${sid}`, timestamp: new Date(markTimeMs + 500).toISOString(),
-    message: { role: 'user', content: TEXT },
-  }) + '\n');
+  const write = (sid: string, atDir = dir) => {
+    mkdirSync(atDir, { recursive: true });
+    appendFileSync(join(atDir, `${sid}.jsonl`), JSON.stringify({
+      type: 'user', uuid: `u-${sid}`, timestamp: new Date(markTimeMs + 500).toISOString(),
+      message: { role: 'user', content: TEXT },
+    }) + '\n');
+  };
   const queue = new BridgeTurnQueue();
   queue.mark('t1', makeFingerprint(TEXT), markTimeMs, normaliseForFingerprint(TEXT));
   const switches: string[] = [];
@@ -52,13 +57,21 @@ function fixture(rows: () => Array<Record<string, unknown>>, trust: {
     lastInitConfig: { sessionId: OWN, larkAppId: 'cli_app' },
     sessionStore: { loadAllSessionsSnapshot: () => new Map(rows().map(r => [r.sessionId as string, r])) },
     decideFingerprintSwitch, foreignNativeSessionIds,
-    findJsonlContainingFingerprint, findJsonlsContainingExactContent,
+    findJsonlContainingFingerprint, findJsonlsContainingFingerprintAcrossProjects, findJsonlsContainingExactContent,
+    statSafe: (path: string) => {
+      try {
+        const stat = statSync(path);
+        return stat.isFile() ? { mtimeMs: stat.mtimeMs, size: stat.size } : null;
+      } catch {
+        return null;
+      }
+    },
     bridgeApplyFingerprintSwitch: (path: string) => { switches.push(path); },
     log,
   };
   scope.bridgeForeignSessionIds = loadWorkerFunction('bridgeForeignSessionIds', scope);
   const scan = loadWorkerFunction<() => boolean>('maybeSwitchBridgeJsonl', scope);
-  return { dir, write, scan, switches, log };
+  return { dir, projectsRoot: dirname(dir), write, scan, switches, log };
 }
 
 describe('worker fingerprint fallback and other sessions\' transcripts', () => {
@@ -77,6 +90,51 @@ describe('worker fingerprint fallback and other sessions\' transcripts', () => {
     g.write(ADOPTED_PANE);
     expect(g.scan()).toBe(false);
     expect([...f.switches, ...g.switches]).toEqual([]);
+  });
+
+  it('recovers the same session id actively written in a sibling project bucket', () => {
+    const f = fixture(() => [{ sessionId: OWN, status: 'active' }]);
+    const activePath = join(f.projectsRoot, 'worktree', `${OWN}.jsonl`);
+    f.write(OWN, dirname(activePath));
+
+    expect(f.scan()).toBe(true);
+    expect(f.switches).toEqual([activePath]);
+  });
+
+  it('selects the active same-sid bucket rather than the lexicographically first duplicate', () => {
+    const f = fixture(() => [{ sessionId: OWN, status: 'active' }]);
+    const frozenPath = join(f.projectsRoot, 'a-frozen', `${OWN}.jsonl`);
+    const activePath = join(f.projectsRoot, 'b-active', `${OWN}.jsonl`);
+    f.write(OWN, dirname(frozenPath));
+    f.write(OWN, dirname(activePath));
+    appendFileSync(activePath, JSON.stringify({
+      type: 'assistant', uuid: 'active-reply', timestamp: new Date().toISOString(),
+      message: { role: 'assistant', content: [] },
+    }) + '\n');
+    utimesSync(frozenPath, new Date(Date.now() - 2_000), new Date(Date.now() - 2_000));
+
+    expect(f.scan()).toBe(true);
+    expect(f.switches).toEqual([activePath]);
+  });
+
+  it('never follows a same-sid bucket owned by another live session', () => {
+    const f = fixture(() => [
+      { sessionId: OWN, status: 'active', cliSessionId: OWN },
+      { sessionId: SIBLING, status: 'active', cliSessionId: OWN },
+    ]);
+    f.write(OWN, join(f.projectsRoot, 'a-foreign'));
+
+    expect(f.scan()).toBe(false);
+    expect(f.switches).toEqual([]);
+  });
+
+  it('lets the normal primary drain win when the pinned transcript already holds the pending anchor', () => {
+    const f = fixture(() => [{ sessionId: OWN, status: 'active' }]);
+    f.write(OWN);
+    f.write(OWN, join(f.projectsRoot, 'a-duplicate'));
+
+    expect(f.scan()).toBe(false);
+    expect(f.switches).toEqual([]);
   });
 
   it('still recovers this session\'s own post-/clear file', () => {
@@ -265,6 +323,7 @@ describe('proven trust-set: the whole pid/fd producer chain', () => {
         bridgeJsonlPath: `/d/${ANCHOR_SID}.jsonl`,
         bridgePathConfirmedAtMs: 1000, bridgeStalePidStateSessionId: undefined,
         PENDING_MARK_SKEW_MS: 5_000,
+        evaluatePidResolverPullback,
         switchBridgeToPidStatePath: () => {},
         bridgeMarkStalePidStateForAcceptedSid: () => {},
         statSafe: () => ({ mtimeMs: 5_000, size: 1 }),

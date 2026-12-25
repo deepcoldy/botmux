@@ -92,6 +92,7 @@ import { RevertDirectDialog } from './revert-direct.js';
 import { revertDirectAppIdFromHash } from './revert-direct-model.js';
 import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
+import { GlobalGrantsEditor } from './global-grants-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
@@ -177,7 +178,7 @@ import type { HerdrBackendConfig } from '../../adapters/backend/types.js';
 import { SessionEnvEditor } from './session-env-editor.js';
 import { zeroPromptInjectionUnsupportedReason, type ZeroPromptUnsupportedReason } from '../../core/zero-prompt-support.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { confirm } from './confirm-modal.js';
+import { confirm, promptText } from './confirm-modal.js';
 import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.js';
 import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
@@ -228,6 +229,7 @@ import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selectio
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
+import { supportsBoardSyncHookCli } from '../../core/decision-board/board-sync-clis.js';
 import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
 import { normalizeTraexAutoModelConfig, resolveTraexAutoModelSettings, type TraexAutoModelPreviousSettings } from '../../services/traex-auto-model.js';
 import { TraexAutoModelEditor } from './traex-auto-model-editor.js';
@@ -251,6 +253,7 @@ import {
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
   BOARD_CARD_COLUMNS,
+  BOARD_CARD_GROUP_BYS,
   BOARD_CARD_SORTS,
   BOARD_CARD_TIP_MAX_LENGTH,
   TASK_BOARD_STATES,
@@ -2944,7 +2947,7 @@ export function BotDefaultsCard(props: {
             {!bot.apiOnly && bot.brand !== 'lark' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('approval-compat')}><AutoAvoidApprovalSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
-            <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /><GlobalGrantsEditor larkAppId={bot.larkAppId} tr={tr} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('blocked-users')}><BlockedUsersEditor larkAppId={bot.larkAppId} tr={tr}
               onConfiguredChange={blockedUsersConfigured => patchBot(providerBotKey(bot), { blockedUsersConfigured })} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('slash-commands')}><SlashCommandPermissionsSection {...sectionProps.slashCommands} bot={bot} patchBot={patchBot} /></section>
@@ -5785,6 +5788,18 @@ export function BotAgentSection(props: {
   const [cliConfigDirTouched, setCliConfigDirTouched] = useState(false);
   const [dshProfileList, setDshProfileList] = useState<string[]>([]);
   const [dshProfileStatus, setDshProfileStatus] = useState<StatusMessage>(null);
+  const dshPromptAbortRef = useRef<AbortController | null>(null);
+  const dshPromptScopeRef = useRef(0);
+  useEffect(() => {
+    dshPromptScopeRef.current += 1;
+    dshPromptAbortRef.current?.abort();
+    dshPromptAbortRef.current = null;
+    return () => {
+      dshPromptScopeRef.current += 1;
+      dshPromptAbortRef.current?.abort();
+      dshPromptAbortRef.current = null;
+    };
+  }, [bot.larkAppId]);
   const [runtimeDraft, setRuntimeDraft] = useState<RuntimeDraft>(() => runtimeDraftFromBot(bot));
   const [runtimeTouched, setRuntimeTouched] = useState(false);
   const [runtimeStatus, setRuntimeStatus] = useState<StatusMessage>(null);
@@ -7265,9 +7280,20 @@ export function BotAgentSection(props: {
                 className="bd-aux"
                 disabled={agentBusy}
                 onClick={async () => {
-                  const name = window.prompt(tr('botDefaults.dshProfileCreatePrompt'));
+                  const scope = dshPromptScopeRef.current;
+                  dshPromptAbortRef.current?.abort();
+                  const controller = new AbortController();
+                  dshPromptAbortRef.current = controller;
+                  const name = await promptText({
+                    title: tr('botDefaults.dshProfileCreateTitle'),
+                    message: tr('botDefaults.dshProfileCreatePrompt'),
+                    signal: controller.signal,
+                  });
+                  if (dshPromptAbortRef.current === controller) dshPromptAbortRef.current = null;
+                  if (controller.signal.aborted || dshPromptScopeRef.current !== scope) return;
                   if (!name || !name.trim()) return;
                   const created = await createDshProfile(name.trim());
+                  if (dshPromptScopeRef.current !== scope) return;
                   if (created) {
                     setDshProfileList(prev => prev.includes(created) ? prev : [...prev, created]);
                     setDshProfile(created);
@@ -14764,6 +14790,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const savedCard = resolveBoardCardConfig(savedForm.boardCard);
   const boardCardSummary = savedForm.boardCard
     ? [tr(`botDefaults.boardCardLayout.${savedCard.layout}`),
+      ...(savedCard.groupBy !== 'state' ? [tr(`botDefaults.boardCardGroupBy.${savedCard.groupBy}`)] : []),
       ...(savedCard.layout === 'table' ? [tr('botDefaults.boardCardSummaryColumns', { count: savedCard.columns.length })] : []),
       tr(`botDefaults.boardCardThreadJump.${savedCard.threadJumpMode}`)].join(' · ')
     : tr('botDefaults.boardCardDefault');
@@ -14876,6 +14903,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
                   value={card.layout} disabled={busy}
                   options={(['compact', 'table'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardLayout.${value === 'compact' ? 'compactDefault' : value}`) }))}
                   onChange={layout => setBoardCard(current => ({ ...current, layout }))} />
+              </div></div>
+              <div className="bd-row"><div className="bd-field">
+                <FieldTitle>{tr('botDefaults.boardCardGroupBy')}</FieldTitle>
+                <DropdownField dataInput="boardCardGroupBy" ariaLabel={tr('botDefaults.boardCardGroupBy')}
+                  value={card.groupBy} disabled={busy}
+                  options={BOARD_CARD_GROUP_BYS.map(value => ({ value, label: tr(`botDefaults.boardCardGroupBy.${value}`) }))}
+                  onChange={groupBy => setBoardCard(current => ({ ...current, groupBy }))} />
               </div></div>
               {card.layout === 'table' ? (
                 <>
@@ -14995,6 +15029,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             help={tr('botDefaults.stewardBoardSyncHookHelp')}
             onChange={toggleBoardSyncHook}
           />
+          {props.bot.cliId && !supportsBoardSyncHookCli(props.bot.cliId) ? (
+            <p className="bd-section-note" data-board-sync-unsupported>
+              {tr('botDefaults.stewardBoardSyncHookUnsupported', { cli: lookupCliDisplayName(props.bot.cliId) ?? props.bot.cliId })}
+            </p>
+          ) : null}
           <div className="bd-row bd-steward-owner-send">
             <div className="bd-field">
               <FieldTitle help={tr('botDefaults.stewardOwnerSendSignatureHelp', { max: OWNER_SEND_SIGNATURE_MAX })}>{tr('botDefaults.stewardOwnerSendSignature')}</FieldTitle>
@@ -15391,6 +15430,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   // 两项新路由能力均缺省关/未选：substituteTopicSessions 显式 true 才开；
   // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
   const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
+  const [substituteSteer, setSubstituteSteer] = useState(props.bot.codexAppSubstituteSteer === true);
   const [intentPlugin, setIntentPlugin] = useState<string>(props.bot.substituteIntentPlugin ?? '');
   const [intentPluginOptions, setIntentPluginOptions] = useState<Array<{ id: string; label: string; enabledForBot: boolean }>>([]);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -15552,12 +15592,13 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setTopicGroups(next?.topicGroups !== false);
     setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
     setTopicSessions(props.bot.substituteTopicSessions === true);
+    setSubstituteSteer(props.bot.codexAppSubstituteSteer === true);
     setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
   }, [props.bot.larkAppId, props.bot.substituteMode]);
 
-  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; substituteIntentPlugin?: string }): Promise<void> {
+  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -15621,9 +15662,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         }
         props.patchBot(props.bot.larkAppId, {
           substituteMode: next,
-          // 仅在本次保存显式携带这两项时同步本地行；「关闭替身」等精简载荷不动它们。
+          // 仅同步本次保存显式携带的选项；「关闭替身」等精简载荷不动它们。
           ...(body.substituteIntentPlugin !== undefined
             ? { substituteIntentPlugin: body.substituteIntentPlugin || undefined }
+            : {}),
+          ...(body.codexAppSubstituteSteer !== undefined
+            // Default-off is persisted as absent (store deletes false); mirror
+            // that so the row never carries a defined false key.
+            ? { codexAppSubstituteSteer: body.codexAppSubstituteSteer === true ? true : undefined }
             : {}),
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
@@ -15666,7 +15712,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -15792,6 +15838,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         title={tr('botDefaults.substituteTopicActive')}
         help={tr('botDefaults.substituteTopicActiveHelp')}
         onChange={setTopicActiveSessionTrigger}
+      />
+      <ToggleRow
+        checked={substituteSteer}
+        disabled={busy}
+        dataAction="toggle-codex-app-substitute-steer"
+        title={tr('botDefaults.codexAppSubstituteSteer')}
+        help={tr('botDefaults.codexAppSubstituteSteerHelp')}
+        onChange={setSubstituteSteer}
       />
       <ToggleRow
         checked={topicSessions}

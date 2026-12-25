@@ -1,4 +1,4 @@
-import { readFileSync, readlinkSync } from 'node:fs';
+import { readFileSync, readlinkSync, statSync } from 'node:fs';
 import { basename, isAbsolute, join } from 'node:path';
 import { collectSessionLineagePids } from '../core/preview-port-owner.js';
 import {
@@ -52,6 +52,14 @@ function darwin(procRoot: string): boolean { return procRoot === '/proc' && proc
 function executable(pid: number, procRoot: string): string | undefined {
   return darwin(procRoot) ? darwinReadProcessPath(pid) : readlinkSync(join(procRoot, String(pid), 'exe'));
 }
+function isCodexEngine(pid: number, procRoot: string): boolean {
+  const name = basename(executable(pid, procRoot) ?? '');
+  if (name === 'codex') return true;
+  // Linux appends this suffix when an upgrade unlinks a running executable.
+  // Stat the kernel's handle, not the replacement file or a literal suffix.
+  return !darwin(procRoot) && name === 'codex (deleted)'
+    && statSync(join(procRoot, String(pid), 'exe')).nlink === 0;
+}
 function argv(pid: number, procRoot: string): string[] | undefined {
   if (darwin(procRoot)) return darwinReadProcessArgsAndEnv(pid)?.argv;
   const raw = readFileSync(join(procRoot, String(pid), 'cmdline'), 'utf8');
@@ -90,7 +98,7 @@ export function captureCodexAppProcessIdentity(
     for (const enginePid of pids) {
       try {
         const engineProcStart = start(enginePid, procRoot);
-        if (!engineProcStart || basename(executable(enginePid, procRoot) ?? '') !== 'codex') continue;
+        if (!engineProcStart || !isCodexEngine(enginePid, procRoot)) continue;
         const args = argv(enginePid, procRoot);
         if (args?.length !== 4 || args[1] !== 'app-server' || args[2] !== '--listen' || args[3] !== 'stdio://') continue;
         if (!endpoints.every((fd, index) => stdio(enginePid, index, procRoot) === fd)) continue;

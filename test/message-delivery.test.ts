@@ -31,7 +31,7 @@ const native = { turnId: 'om_a', dispatchId: 'dispatch-om_a', appTurnId: 'native
 const state = (ds: DaemonSession) => deliveryRows(ds)?.[0]?.state;
 
 describe('follow-up delivery evidence', () => {
-  it.each([['codex', 'written'], ['codex-app', 'written'], ['traex', 'queued']])(
+  it.each([['codex', 'written'], ['codex-app', 'written'], ['traex', 'queued'], ['claude-code', 'written']])(
     'shows only the current physical write on %s', (cli, expected) => {
       const ds = session(cli);
       begin(ds);
@@ -96,6 +96,73 @@ describe('follow-up delivery evidence', () => {
       write(ds, 'w', true);
       expect(state(ds)).toBe(proofKind === 'codex_rpc_turn_start' ? 'startedSeparately' : 'acceptedInTurn');
     });
+
+  it.each(['claude-code', 'seed', 'relay', 'genius'])(
+    'marks an absorbed Claude-family follow-up accepted even before its write receipt (%s)', cli => {
+      const ds = session(cli);
+      begin(ds);
+      write(ds, 'w');
+      expect(state(ds)).toBe('pending');
+      expect(observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a',
+        proofKind: 'claude_transcript_user_record', absorbedIntoTurnId: 'om_root' })).toBe(true);
+      expect(state(ds)).toBe('acceptedInTurn');
+      write(ds, 'w', true);
+      expect(state(ds)).toBe('acceptedInTurn');
+    });
+
+  it('marks a written Claude follow-up accepted when the transcript folds it mid-turn', () => {
+    const ds = session('claude-code');
+    begin(ds);
+    write(ds, 'w');
+    write(ds, 'w', true);
+    expect(state(ds)).toBe('written');
+    expect(observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a',
+      proofKind: 'claude_transcript_user_record', absorbedIntoTurnId: 'om_root' })).toBe(true);
+    expect(state(ds)).toBe('acceptedInTurn');
+    expect(observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a',
+      proofKind: 'claude_transcript_user_record', absorbedIntoTurnId: 'om_root' })).toBe(false);
+    expect(state(ds)).toBe('acceptedInTurn');
+  });
+
+  it('marks a Claude follow-up that starts its own turn separately', () => {
+    const ds = session('claude-code');
+    begin(ds);
+    write(ds, 'w');
+    write(ds, 'w', true);
+    expect(state(ds)).toBe('written');
+    expect(observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a',
+      proofKind: 'claude_transcript_user_record' })).toBe(true);
+    expect(state(ds)).toBe('startedSeparately');
+
+    const selfMarked = session('claude-code');
+    begin(selfMarked);
+    observeDelivery(selfMarked, { type: 'native_input_consumed', turnId: 'om_a',
+      proofKind: 'claude_transcript_user_record', absorbedIntoTurnId: 'om_a' });
+    expect(state(selfMarked)).toBe('startedSeparately');
+  });
+
+  it('lets a Claude follow-up start its own turn after a queued serial admission', () => {
+    const ds = session('claude-code');
+    beginDelivery(ds, { type: 'message', turnId: 'om_a', content: 'private prompt',
+      queueAfterActiveTurn: true }, 'plain:oc_chat', 'hello');
+    expect(state(ds)).toBe('pending');
+    observeDelivery(ds, { type: 'promoted', turnId: 'om_a' });
+    observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a',
+      proofKind: 'claude_transcript_user_record' });
+    expect(state(ds)).toBe('startedSeparately');
+  });
+
+  it('rejects a stale Claude transcript receipt from an older attempt', () => {
+    const ds = session('claude-code');
+    begin(ds, 'om_a', false, 1);
+    begin(ds, 'om_a', false, 2);
+    expect(observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a',
+      proofKind: 'claude_transcript_user_record', absorbedIntoTurnId: 'om_root', dispatchAttempt: 1 })).toBe(false);
+    expect(state(ds)).toBe('pending');
+    expect(observeDelivery(ds, { type: 'native_input_consumed', turnId: 'om_a',
+      proofKind: 'claude_transcript_user_record', absorbedIntoTurnId: 'om_root', dispatchAttempt: 2 })).toBe(true);
+    expect(state(ds)).toBe('acceptedInTurn');
+  });
 
   it('keeps visible successors when promotion advances a head outside the history limit', () => {
     const ds = session();
@@ -173,7 +240,7 @@ describe('follow-up delivery evidence', () => {
   });
 
   it('leaves unrelated CLIs unchanged', () => {
-    const ds = session('claude-code');
+    const ds = session('pi');
     begin(ds);
     write(ds, 'w');
     write(ds, 'w', true);

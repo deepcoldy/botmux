@@ -1,5 +1,5 @@
-import { computeCodexAppSteerable, codexAppSteerFields } from '../utils/codex-app-steerable.js';
-import type { TrustedCaller } from '../types.js';
+import { codexAppAdmissionPolicy, computeCodexAppSteerable, codexAppSteerFields } from '../utils/codex-app-steerable.js';
+import type { SubstituteTrigger, TrustedCaller } from '../types.js';
 import type { DaemonSession } from './types.js';
 import { getBot } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
@@ -39,11 +39,13 @@ export function resolveThreadReplyCodexAppSteerPolicy(
   ds: DaemonSession | undefined,
   caller: TrustedCaller | undefined,
   facts: Parameters<typeof computeCodexAppSteerable>[0],
+  trigger?: SubstituteTrigger,
 ): ReturnType<typeof codexAppSteerFields> {
-  if ((ds && isSerialGroupInput(ds, caller)) || !computeCodexAppSteerable(facts)) return {};
-  if (facts.isForeignBot && facts.explicitBotSteer) return { codexAppSteerable: true };
-  return ds && codexAppFollowUpModeState(ds)?.mode === 'queue'
-    ? { codexAppReceiveSteer: true } : { codexAppSteerable: true };
+  if (ds && isSerialGroupInput(ds, caller)) return {};
+  const policy = codexAppAdmissionPolicy(facts, caller?.requestUserOpenId, trigger);
+  if (!ds || codexAppFollowUpModeState(ds)?.mode !== 'queue') return policy;
+  if (facts.isForeignBot && facts.explicitBotSteer) return policy;
+  return policy.codexAppSteerable ? { codexAppReceiveSteer: true } : {};
 }
 
 /** Bot→bot input goes to the Queue: an inbound IM message from a foreign bot

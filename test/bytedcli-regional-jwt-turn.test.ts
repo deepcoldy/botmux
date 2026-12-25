@@ -13,7 +13,7 @@
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { recordPerson } from '../src/services/person-directory.js';
@@ -226,6 +226,12 @@ function resolverArgs(): string {
   return readFileSync(join(dir, 'resolver-args'), 'utf8').trim();
 }
 
+// Pure help runs before identity resolution, so the daemon resolver is never
+// contacted for those forms.
+function resolverWasCalled(): boolean {
+  return existsSync(join(dir, 'resolver-args'));
+}
+
 describe.each(['single', 'proven'] as const)('%s identity storage', model => {
 beforeEach(() => { storageModel = model; });
 
@@ -405,10 +411,13 @@ describe('platform grant', () => {
     platform = { upToDate: false, partitions: {} };
     await publishFor('platform', ALICE);
     const site = { BYTEDCLI_CLOUD_SITE: 'i18n-tt' };
-    for (const args of [['codebase', 'mr', 'list'], ['-j', 'meego', 'workitem', 'list'], ['aa', 'query', '--help']]) {
+    for (const args of [['codebase', 'mr', 'list'], ['-j', 'meego', 'workitem', 'list']]) {
       expect(bytedcliWithEnv(site, ...args)).toMatchObject({ status: 0, jwt: jwt('cn', 'on_alice') });
     }
-    for (const args of [['--version'], []]) {
+    // Recognized pure help now runs in a credential-free scratch HOME before
+    // identity resolution: it still succeeds under the overseas site but the
+    // stub receives no JWT, matching the bare/version help cases below.
+    for (const args of [['aa', 'query', '--help'], ['--version'], []]) {
       expect(bytedcliWithEnv(site, ...args)).toMatchObject({ status: 0, jwt: '' });
     }
     expectRefused(bytedcliWithEnv(site, 'aa', 'query'), 'i18n', '升级平台');
@@ -537,11 +546,17 @@ it('requests the Codebase ticket for nested commands while leaving help and Meeg
     expect(resolverArgs()).toBe('bytedcli --codebase');
   }
   for (const args of [
-    ['aa', 'query', '--help'], ['meego', 'workitem', 'list'], ['codebase'], ['codebase', 'help'],
-    ['codebase', 'mr', '--help'], ['codebase', 'mr', '-h'], ['codebase', 'mr', '--all-help'], ['--version', 'codebase', 'mr'],
+    ['meego', 'workitem', 'list'], ['codebase'], ['codebase', 'help'],
+    ['codebase', 'mr', '--all-help'], ['--version', 'codebase', 'mr'],
   ]) {
     expect(bytedcliWithEnv(site, ...args).status).toBe(0);
     expect(resolverArgs()).toBe('bytedcli');
+  }
+  // End-of-path --help forms are recognized as pure help and skip resolution
+  // entirely (no codebase ticket, no daemon round-trip).
+  for (const args of [['aa', 'query', '--help'], ['codebase', 'mr', '--help'], ['codebase', 'mr', '-h']]) {
+    expect(bytedcliWithEnv(site, ...args).status).toBe(0);
+    expect(resolverWasCalled()).toBe(false);
   }
 });
 

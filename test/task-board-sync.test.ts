@@ -58,6 +58,16 @@ beforeEach(() => {
 afterEach(() => { setDecisionCardService(undefined); service.close(); vi.useRealTimers(); vi.restoreAllMocks(); rmSync(dir, { recursive: true, force: true }); });
 
 function add(title = '任务', now = Date.now() - 3_600_000) { return service.store().addItem(APP, { title }, 's', now).item; }
+function taskActionButtons(card: any): any[] {
+  const out: any[] = [];
+  const visit = (value: any): void => {
+    if (!value || typeof value !== 'object') return;
+    if ((value.behaviors ?? []).some((behavior: any) => behavior?.value?.card === 'task_board')) out.push(value);
+    for (const child of Object.values(value)) visit(child);
+  };
+  visit(card);
+  return out;
+}
 function cardText(card: any) { return JSON.stringify(card); }
 function cardThreadPosition(card: any, thread: string) {
   const urls = cardText(card).match(/https:\/\/applink\.feishu\.cn\/client\/thread\/open\?[^)]+/g) ?? [];
@@ -570,5 +580,468 @@ describe('task board synchronization', () => {
     await pending.catch(() => undefined);
     await new Promise(r => setTimeout(r, 60));
     expect(gatedSend).toHaveBeenCalledTimes(1);
+  });
+
+  it('syncs group-header origin thread positions in table originThread mode (including collapsed panels) and handles done callbacks', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'originThread', columns: ['task', 'done'] };
+    const expanded = add('需要拍板的专题');
+    service.store().updateItem(APP, expanded.seq, {
+      state: 'decide',
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_origin_expanded', label: '管家群对话' }],
+    });
+    const collapsed = add('进行中的专题');
+    service.store().updateItem(APP, collapsed.seq, {
+      state: 'active',
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_origin_collapsed', label: '管家群对话' }],
+    });
+
+    loadPosition.mockImplementation(async (_app, threadId) => (threadId === 'omt_origin_expanded' ? 81 : 82));
+    await service.taskBoardCard!.refresh();
+
+    expect(sent).toHaveLength(1);
+    expect(loadPosition.mock.calls.map(c => c[1])).toEqual(['omt_origin_expanded', 'omt_origin_collapsed']);
+    expect(cardThreadPosition(sent[0]!.card, 'omt_origin_expanded')).toBe('81');
+    expect(cardThreadPosition(sent[0]!.card, 'omt_origin_collapsed')).toBe('82');
+
+    setDecisionCardService(service);
+    const panel = sent[0]!.card.body.elements.find((el: { tag: string }) => el.tag === 'collapsible_panel');
+    expect(panel).toBeTruthy();
+    expect(panel.elements[0].tag).toBe('markdown');
+    expect(panel.elements[0].content).toContain('open_thread_id=omt_origin_collapsed');
+    const rowEl = panel.elements.find((el: { tag: string }) => el.tag === 'column_set');
+    const value = rowEl.columns.at(-1).elements[0].behaviors[0].value;
+    expect(isBotmuxCardAction(value.action)).toBe(true);
+    const res = await handleDecisionCardAction({ operator: { open_id: 'ou_owner' }, action: { value }, context: { open_message_id: 'om_1' } } as any, APP);
+    expect(res.card.type).toBe('raw');
+    expect(service.store().getItem(APP, collapsed.seq)?.state).toBe('done');
+  });
+
+  it('syncs group-header origin thread positions in compact originThread mode when threadJumpMode is latest', async () => {
+    steward.boardCard = { layout: 'compact', groupBy: 'originThread', threadJumpMode: 'latest' };
+    const item = add('紧凑分组任务');
+    service.store().updateItem(APP, item.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_compact_origin', label: '管家群对话' }],
+    });
+    loadPosition.mockResolvedValue(95);
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(loadPosition).toHaveBeenCalledOnce();
+    expect(loadPosition.mock.calls.map(c => [c[0], c[1]])).toEqual([[APP, 'omt_compact_origin']]);
+    expect(cardThreadPosition(sent[0]!.card, 'omt_compact_origin')).toBe('95');
+  });
+
+  it('syncs both origin subgroup headers and clickable dispatch links in compact stateAndOriginThread mode', async () => {
+    steward.boardCard = { layout: 'compact', groupBy: 'stateAndOriginThread', collapsedStates: [], threadJumpMode: 'latest' };
+    const parent = add('父级专题');
+    service.store().updateItem(APP, parent.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_sync_origin', label: '管家群对话' }],
+    });
+    const child = add('派发子任务');
+    service.store().updateItem(APP, child.seq, {
+      parentSeq: parent.seq,
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_sync_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_sync_dispatch', label: '执行话题' },
+      ],
+    });
+    loadPosition.mockImplementation(async (_app, threadId) => (threadId === 'omt_sync_origin' ? 101 : 102));
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(new Set(loadPosition.mock.calls.map(c => c[1]))).toEqual(new Set(['omt_sync_origin', 'omt_sync_dispatch']));
+    expect(cardThreadPosition(sent[0]!.card, 'omt_sync_origin')).toBe('101');
+    expect(cardThreadPosition(sent[0]!.card, 'omt_sync_dispatch')).toBe('102');
+  });
+
+  it('syncs thread positions for overflow dispatch topics tucked inside collapsible_panel in expanded stateAndOriginThread table mode', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [], threadJumpMode: 'latest' };
+    const task = add('多派发任务');
+    service.store().updateItem(APP, task.seq, {
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_ov_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_1', label: '波次1' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_2', label: '波次2' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_3', label: '波次3' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_4', label: '波次4' },
+        { kind: 'thread', ref: 'oc_exec/omt_ov_5', label: '波次5' },
+      ],
+    });
+    const positions: Record<string, number> = {
+      omt_ov_origin: 200,
+      omt_ov_1: 201,
+      omt_ov_2: 202,
+      omt_ov_3: 203,
+      omt_ov_4: 204,
+      omt_ov_5: 205,
+    };
+    loadPosition.mockImplementation(async (_app, threadId) => positions[threadId]);
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    expect(new Set(loadPosition.mock.calls.map(c => c[1]))).toEqual(new Set(Object.keys(positions)));
+    for (const [tid, pos] of Object.entries(positions)) {
+      expect(cardThreadPosition(sent[0]!.card, tid)).toBe(String(pos));
+    }
+  });
+
+  it('supports cascade task_done and task_done_group callbacks with owner auth, validation, idempotency and multi-card sync', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [] };
+    const rootA = add('父任务A');
+    const childA1 = add('子任务A1');
+    const grandA1 = add('孙任务A1-1');
+    const rootB = add('同原话题父任务B');
+    const childB1 = add('子任务B1');
+    const unrelated = add('其他原话题任务');
+
+    service.store().updateItem(APP, rootA.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, childA1.seq, {
+      parentSeq: rootA.seq,
+      state: 'waiting',
+      waitingOn: 'owner',
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, grandA1.seq, {
+      parentSeq: childA1.seq,
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, rootB.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, childB1.seq, {
+      parentSeq: rootB.seq,
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp1', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, unrelated.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_grp2', label: '管家群对话' }],
+    });
+    await service.taskBoardCard!.refresh();
+
+    // Non-owner click on cascade & group-done is rejected with zero state changes.
+    const denyCascade = service.cardClick({
+      operatorOpenId: 'ou_other',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', seq: rootA.seq, cascade: true, card: 'task_board' },
+    });
+    expect(denyCascade.toast?.type).toBe('error');
+    const denyGroup = service.cardClick({
+      operatorOpenId: 'ou_other',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', origin: 'oc_dm/omt_grp1', seqs: [rootA.seq, rootB.seq], card: 'task_board' },
+    });
+    expect(denyGroup.toast?.type).toBe('error');
+    expect(service.store().getItem(APP, rootA.seq)?.state).toBe('active');
+
+    // Invalid group seqs rejected safely.
+    for (const badSeqs of [[], [0], [-1], ['abc'], Array.from({ length: 201 }, (_, i) => i + 1)]) {
+      const bad = service.cardClick({
+        operatorOpenId: 'ou_owner',
+        messageId: 'om_1',
+        value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', origin: 'oc_dm/omt_grp1', seqs: badSeqs, card: 'task_board' },
+      });
+      expect(bad.toast?.type).toBe('warning');
+    }
+
+    // A valid seq list without the new origin scope fails closed before any persistent write.
+    const missingOrigin = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', seqs: [rootA.seq, rootB.seq], card: 'task_board' },
+    });
+    expect(missingOrigin.toast?.type).toBe('warning');
+    expect(service.store().getItem(APP, rootA.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, rootB.seq)?.state).toBe('active');
+
+    // 1) Owner clicks rootA with cascade: true -> finishes rootA + childA1 (clears waitingOn) + grandA1 atomically, leaving rootB/childB1/unrelated untouched!
+    const resCascade = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', seq: rootA.seq, cascade: true, card: 'task_board' },
+    });
+    expect(resCascade.card).toBeTruthy();
+    expect(resCascade.toast).toBeUndefined();
+    expect(service.store().getItem(APP, rootA.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, childA1.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, childA1.seq)?.waitingOn).toBeUndefined();
+    expect(service.store().getItem(APP, grandA1.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, rootB.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, childB1.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, unrelated.seq)?.state).toBe('active');
+    expect(service.store().detail(APP, grandA1.seq)!.events[0]?.text).toContain(`由父项 #${rootA.seq} 级联完成`);
+
+    // Duplicate cascade click is idempotent and returns unavailable warning toast without adding duplicate events.
+    const grandEventsBefore = service.store().detail(APP, grandA1.seq)!.events.length;
+    const dupCascade = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done', seq: rootA.seq, cascade: true, card: 'task_board' },
+    });
+    expect(dupCascade.toast?.type).toBe('warning');
+    expect(service.store().detail(APP, grandA1.seq)!.events).toHaveLength(grandEventsBefore);
+
+    // 2) Owner clicks task_done_group passing only [rootB.seq] (childB1 hidden/unexpanded) -> finishes rootB AND cascades childB1, leaving unrelated untouched!
+    const resGroup = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', origin: 'oc_dm/omt_grp1', seqs: [rootB.seq], card: 'task_board' },
+    });
+    expect(resGroup.card).toBeTruthy();
+    expect(resGroup.toast).toBeUndefined();
+    expect(service.store().getItem(APP, rootB.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, childB1.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, unrelated.seq)?.state).toBe('active');
+    expect(service.store().detail(APP, rootB.seq)!.events[0]?.text).toBe('在看板卡片上整组标记完成');
+    expect(service.store().detail(APP, childB1.seq)!.events[0]?.text).toContain(`由父项 #${rootB.seq} 级联完成`);
+
+    // Duplicate group click is idempotent with unavailable warning toast.
+    const dupGroup = service.cardClick({
+      operatorOpenId: 'ou_owner',
+      messageId: 'om_1',
+      value: { action: TASK_BOARD_ACTION_DONE, app: APP, kind: 'task_done_group', origin: 'oc_dm/omt_grp1', seqs: [rootB.seq, childB1.seq], card: 'task_board' },
+    });
+    expect(dupGroup.toast?.type).toBe('warning');
+    await service.cardsIdle();
+  });
+
+  it('completes a cross-state group beyond 200 items from its actual callback and refreshes the board once', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [] };
+    const store = service.store();
+    const links = [{ kind: 'thread' as const, ref: 'oc_dm/omt_large' }];
+    const first = store.addItem(APP, { title: 'First', links }).item;
+    const second = store.addItem(APP, { title: 'Second', links, state: 'waiting', waitingOn: 'owner' }).item;
+    for (let i = 0; i < 199; i++) store.addItem(APP, { title: 'Child ' + i, parentSeq: first.seq });
+    const outside = add('Other topic');
+    await service.taskBoardCard!.refresh();
+    const refresh = vi.spyOn(service.taskBoardCard!, 'refresh');
+    const actions = sent[0]!.card.body.elements.flatMap((el: any) =>
+      el.columns?.at(-1)?.elements?.[0]?.behaviors?.map((b: any) => b.value) ?? []);
+    const value = actions.find((v: any) => v.kind === 'task_done_group');
+    expect(value.seqs).toHaveLength(2);
+    expect(value.origin).toBe('oc_dm/omt_large');
+    expect(value.seqs).toContain(second.seq);
+    const result = service.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value });
+    expect(result.toast).toBeUndefined();
+    expect(store.listItems(APP, 'all').filter(i => i.state !== 'done').map(i => i.seq)).toEqual([outside.seq]);
+    expect(refresh).toHaveBeenCalledTimes(1);
+    await service.cardsIdle();
+  });
+
+  it('scopes a real cross-state group callback to its resolved origin and prunes an explicitly different-origin subtree', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [] };
+    const originA = 'oc_dm/omt_scope_A';
+    const originB = 'oc_dm/omt_scope_B';
+    const a1 = add('A1');
+    const a2 = add('A2');
+    const aChild = add('A child');
+    const b1 = add('B1, explicitly regrouped under A1');
+    const bChild = add('B child');
+    const b2 = add('B2');
+    service.store().updateItem(APP, a1.seq, { links: [{ kind: 'thread', ref: originA }] });
+    service.store().updateItem(APP, a2.seq, { state: 'waiting', links: [{ kind: 'thread', ref: originA }] });
+    service.store().updateItem(APP, aChild.seq, { parentSeq: a1.seq });
+    service.store().updateItem(APP, b1.seq, { parentSeq: a1.seq, links: [{ kind: 'thread', ref: originB }] });
+    service.store().updateItem(APP, bChild.seq, { parentSeq: b1.seq });
+    service.store().updateItem(APP, b2.seq, { links: [{ kind: 'thread', ref: originB }] });
+    await service.taskBoardCard!.refresh();
+
+    const buttons = taskActionButtons(sent[0]!.card);
+    const groupA = buttons.find(button => button.behaviors[0].value.kind === 'task_done_group' && button.behaviors[0].value.origin === originA);
+    const groupB = buttons.find(button => button.behaviors[0].value.kind === 'task_done_group' && button.behaviors[0].value.origin === originB);
+    const valueA = groupA?.behaviors[0].value;
+    const valueB = groupB?.behaviors[0].value;
+    expect(new Set(valueA?.seqs)).toEqual(new Set([a1.seq, a2.seq]));
+    expect(new Set(valueB?.seqs)).toEqual(new Set([b1.seq, b2.seq]));
+    expect(valueA?.seqs).not.toContain(b1.seq);
+    expect(valueA?.seqs).not.toContain(bChild.seq);
+    expect(groupA.confirm.text.content).toContain('全部 3 个未完成事项');
+    expect(groupB.confirm.text.content).toContain('全部 3 个未完成事项');
+
+    // Exercise the actual rendered callback through owner auth, service and the real SQLite transaction.
+    const result = service.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: valueA });
+    expect(result.toast).toBeUndefined();
+    for (const item of [a1, a2, aChild]) expect(service.store().getItem(APP, item.seq)?.state).toBe('done');
+    for (const item of [b1, bChild, b2]) expect(service.store().getItem(APP, item.seq)?.state).toBe('active');
+    await service.cardsIdle();
+  });
+
+  it.each(['link', 'parent'] as const)('keeps a rendered group callback inside the current origin after a mid-flight %s change', async mode => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [] };
+    const originA = 'oc_dm/omt_stale_A';
+    const originB = 'oc_dm/omt_stale_B';
+    const a1 = add('A1');
+    const a2 = add('A2');
+    const middle = add('Middle');
+    const leaf = add('Leaf explicitly in A');
+    const boundary = add('B boundary');
+    service.store().updateItem(APP, a1.seq, { links: [{ kind: 'thread', ref: originA }] });
+    service.store().updateItem(APP, a2.seq, { links: [{ kind: 'thread', ref: originA }] });
+    service.store().updateItem(APP, middle.seq, { parentSeq: a1.seq, links: [{ kind: 'thread', ref: originA }] });
+    service.store().updateItem(APP, leaf.seq, { parentSeq: middle.seq, links: [{ kind: 'thread', ref: originA }] });
+    service.store().updateItem(APP, boundary.seq, { parentSeq: a1.seq, links: [{ kind: 'thread', ref: originB }] });
+    await service.taskBoardCard!.refresh();
+    const oldButton = taskActionButtons(sent[0]!.card).find(button =>
+      button.behaviors[0].value.kind === 'task_done_group' && button.behaviors[0].value.origin === originA);
+    const oldValue = oldButton?.behaviors[0].value;
+    expect(new Set(oldValue?.seqs)).toEqual(new Set([a1.seq, a2.seq]));
+    expect(oldButton.confirm.text.content).toContain('全部 4 个未完成事项');
+
+    if (mode === 'link') {
+      // The leaf remains explicitly A, but its middle ancestor becomes a B subtree boundary.
+      service.store().updateItem(APP, middle.seq, {
+        unlinks: [{ kind: 'thread', raw: originA, ref: originA }],
+        links: [{ kind: 'thread', ref: originB }],
+      });
+    } else {
+      // Same boundary, reached by human reparenting rather than a link edit.
+      service.store().updateItem(APP, leaf.seq, { parentSeq: boundary.seq });
+    }
+    const currentButton = taskActionButtons(service.taskBoardCard!.render().card).find(button =>
+      button.behaviors[0].value.kind === 'task_done_group' && button.behaviors[0].value.origin === originA);
+    expect(currentButton.confirm.text.content).toContain(`全部 ${mode === 'link' ? 2 : 3} 个未完成事项`);
+
+    const result = service.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: oldValue });
+    expect(result.toast).toBeUndefined();
+    expect(service.store().getItem(APP, a1.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, a2.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, leaf.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, boundary.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, middle.seq)?.state).toBe(mode === 'link' ? 'active' : 'done');
+    await service.cardsIdle();
+  });
+
+  it('does not restart a stale main root that was moved under another-origin subtree', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [] };
+    const originA = 'oc_dm/omt_root_A';
+    const originB = 'oc_dm/omt_root_B';
+    const a1 = add('A1');
+    const a2 = add('A2, later moved');
+    const boundary = add('B boundary');
+    service.store().updateItem(APP, a1.seq, { links: [{ kind: 'thread', ref: originA }] });
+    service.store().updateItem(APP, a2.seq, { links: [{ kind: 'thread', ref: originA }] });
+    service.store().updateItem(APP, boundary.seq, { parentSeq: a1.seq, links: [{ kind: 'thread', ref: originB }] });
+    await service.taskBoardCard!.refresh();
+    const oldValue = taskActionButtons(sent[0]!.card).find(button =>
+      button.behaviors[0].value.kind === 'task_done_group' && button.behaviors[0].value.origin === originA)?.behaviors[0].value;
+    expect(new Set(oldValue?.seqs)).toEqual(new Set([a1.seq, a2.seq]));
+
+    service.store().updateItem(APP, a2.seq, { parentSeq: boundary.seq });
+    const currentGroup = taskActionButtons(service.taskBoardCard!.render().card).find(button =>
+      button.behaviors[0].value.kind === 'task_done_group' && button.behaviors[0].value.origin === originA);
+    expect(currentGroup).toBeUndefined();
+
+    const result = service.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: oldValue });
+    expect(result.toast).toBeUndefined();
+    expect(service.store().getItem(APP, a1.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, a2.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, boundary.seq)?.state).toBe('active');
+    await service.cardsIdle();
+  });
+
+  it('keeps single-task cascade whole-tree when a child explicitly belongs to another origin', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'originThread', collapsedStates: [] };
+    const parent = add('Parent in A');
+    const child = add('Child explicitly in B');
+    service.store().updateItem(APP, parent.seq, { links: [{ kind: 'thread', ref: 'oc_dm/omt_single_A' }] });
+    service.store().updateItem(APP, child.seq, {
+      parentSeq: parent.seq,
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_single_B' }],
+    });
+    await service.taskBoardCard!.refresh();
+
+    const button = taskActionButtons(sent[0]!.card).find(candidate =>
+      candidate.behaviors[0].value.kind === 'task_done' && candidate.behaviors[0].value.seq === parent.seq);
+    const value = button?.behaviors[0].value;
+    expect(value?.cascade).toBe(true);
+    expect(button.confirm.text.content).toContain('旗下 1 个未完成子任务');
+    const result = service.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value });
+    expect(result.toast).toBeUndefined();
+    expect(service.store().getItem(APP, parent.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, child.seq)?.state).toBe('done');
+    await service.cardsIdle();
+  });
+
+  it('syncs thread positions for active subtask dispatch links merged into the top-level main task without rendering a subtask panel', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [], threadJumpMode: 'latest' };
+    const root = add('主线任务');
+    const sub = add('派发子任务');
+    service.store().updateItem(APP, root.seq, {
+      links: [{ kind: 'thread', ref: 'oc_dm/omt_cs_origin', label: '管家群对话' }],
+    });
+    service.store().updateItem(APP, sub.seq, {
+      parentSeq: root.seq,
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_cs_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_cs_sub_disp', label: '子任务执行' },
+      ],
+    });
+    loadPosition.mockImplementation(async (_app, tid) => (tid === 'omt_cs_origin' ? 301 : 302));
+    await service.taskBoardCard!.refresh();
+    expect(sent).toHaveLength(1);
+    const json = JSON.stringify(sent[0]!.card);
+    expect(json).not.toContain('展开');
+    expect(json).not.toContain('派发子任务');
+    expect(new Set(loadPosition.mock.calls.map(c => c[1]))).toEqual(new Set(['omt_cs_origin', 'omt_cs_sub_disp']));
+    expect(cardThreadPosition(sent[0]!.card, 'omt_cs_origin')).toBe('301');
+    expect(cardThreadPosition(sent[0]!.card, 'omt_cs_sub_disp')).toBe('302');
+  });
+
+  it('TaskBoardCard.render() hides done-descendant dispatch links from card & thread refreshes without mutating DB or reading unrelated closed projects', async () => {
+    steward.boardCard = { layout: 'table', groupBy: 'stateAndOriginThread', collapsedStates: [], threadJumpMode: 'latest' };
+    const parent = add('活跃主控');
+    const doneChild = add('已完成子项');
+    const activeChild = add('活跃子项');
+    const closedProject = add('无关已结案项目');
+
+    service.store().updateItem(APP, parent.seq, {
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_live_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_expired_disp', label: '历史派发' },
+        { kind: 'thread', ref: 'oc_exec/omt_shared_disp', label: '共享活跃派发' },
+      ],
+    });
+    service.store().updateItem(APP, doneChild.seq, {
+      parentSeq: parent.seq,
+      state: 'done',
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_live_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_expired_disp', label: '历史派发' },
+        { kind: 'thread', ref: 'oc_exec/omt_shared_disp', label: '共享活跃派发' },
+      ],
+    });
+    service.store().updateItem(APP, activeChild.seq, {
+      parentSeq: parent.seq,
+      links: [
+        { kind: 'thread', ref: 'oc_dm/omt_live_origin', label: '管家群对话' },
+        { kind: 'thread', ref: 'oc_exec/omt_shared_disp', label: '共享活跃派发' },
+      ],
+    });
+    service.store().updateItem(APP, closedProject.seq, {
+      state: 'done',
+      links: [{ kind: 'thread', ref: 'oc_exec/omt_unrelated_closed', label: '结案历史' }],
+    });
+
+    const listItemsSpy = vi.spyOn(service.store(), 'listItems');
+    const linksSpy = vi.spyOn(service.store(), 'links');
+    loadPosition.mockResolvedValue(401);
+    await service.taskBoardCard!.refresh();
+
+    expect(sent).toHaveLength(1);
+    const json = JSON.stringify(sent[0]!.card);
+    // Expired done-child dispatch hidden from card AND never queried in refreshThreadPositions.
+    expect(json).not.toContain('open_thread_id=omt_expired_disp');
+    expect(json).toContain('open_thread_id=omt_live_origin');
+    expect(json).toContain('open_thread_id=omt_shared_disp');
+    expect(new Set(loadPosition.mock.calls.map(c => c[1]))).toEqual(new Set(['omt_live_origin', 'omt_shared_disp']));
+
+    // Performance: render() reuses item.links from listItems without issuing extra store.links() queries,
+    // and unrelated closed projects are excluded before building the card.
+    const renderCalls = listItemsSpy.mock.calls.length;
+    expect(renderCalls).toBeGreaterThanOrEqual(1);
+    const closedLinkCalls = linksSpy.mock.calls.filter(c => c[1] === closedProject.seq).length;
+    const parentLinkCalls = linksSpy.mock.calls.filter(c => c[1] === parent.seq).length;
+    expect(closedLinkCalls).toBe(renderCalls);
+    expect(parentLinkCalls).toBe(renderCalls);
+
+    // DB board_links remain 100% untouched for audit history.
+    expect(service.store().links(APP, parent.seq).map(l => l.ref)).toContain('oc_exec/omt_expired_disp');
   });
 });
