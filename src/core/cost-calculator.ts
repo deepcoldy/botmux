@@ -1272,8 +1272,12 @@ function readCodexTokenAggregateCached(
   // it is still the same generation and must keep its attribution history.
   // A same-inode truncate/rewrite shrinks below cached.offset and is a new
   // generation, so its history is reset.
+  // offset must be a meaningful positive frontier: a degenerate offset 0
+  // (e.g. a source-less pending preview) must not make every later rewrite
+  // look continuous via `size >= 0`. Positive residual offsets still count.
   const historyContinuous = sameOpenFileAsCache
     && typeof cached?.offset === 'number'
+    && cached.offset > 0
     && fdStat.size >= cached.offset;
   const carriedConfirmedAttributionIncomplete = historyContinuous
     && cached?.confirmedAttributionIncomplete === true;
@@ -1496,60 +1500,62 @@ function readCodexTokenAggregateCached(
   const isDegradedRecovery = cacheModelRecoveryIncomplete;
   const windowCoversHistory = carriedHistoryEarliestOffset !== null
     && baseOffset <= carriedHistoryEarliestOffset;
-  // Earliest source line this scan itself proves; fallback to the window start
-  // when a metric record lacks a source record (oversized tail).
-  const freshEarliestSourceOffset = earliestCodexReplaySourceOffset(previewAgg) ?? baseOffset;
+  // Exact earliest source offset proven by this scan. Source-less pending
+  // tails produce null — never synthesize baseOffset (a full scan starts at 0,
+  // and persisting 0 would make every later window look non-covering forever).
+  const freshEarliestSourceOffset = earliestCodexReplaySourceOffset(previewAgg);
+  const carryingUnresolved = carriedConfirmedAttributionIncomplete
+    || carriedDerivedAttributionIncomplete;
   let nextConfirmedAttributionIncomplete: boolean;
   let nextDerivedAttributionIncomplete: boolean;
-  let nextHistoryEarliestOffset: number | null;
   if (isDegradedRecovery) {
     // A failed widen keeps a preventive model-less tail. Never promote its
     // raw/derived flags; preserve the carried history verbatim (empty when the
     // file generation was already invalidated).
     nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete;
     nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete;
-    nextHistoryEarliestOffset = carriedHistoryEarliestOffset;
   } else if (!historyContinuous) {
     // Same-inode truncate/rewrite shrank below the recorded frontier: this is
     // a new generation, so only the fresh scan counts. A residual cursor
     // (canReadIncrementally=false) does NOT reach this branch.
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
-    nextHistoryEarliestOffset = null;
   } else if (isFullScan) {
     // Offset-0 scan is authoritative over the whole file.
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
-    nextHistoryEarliestOffset = null;
   } else if (usedTrackedReplay) {
     // Tracked replay rederives finalize state (derived not latched), but the
-    // raw confirmed latch survives. Keep the oldest known offset for a later
-    // oversized/EIO coverage check.
+    // raw confirmed latch survives for a later oversized/EIO window.
     nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
-    nextHistoryEarliestOffset = carriedHistoryEarliestOffset
-      ?? candidateReplayBaseOffset
-      ?? freshEarliestSourceOffset;
   } else if (windowCoversHistory) {
-    // The bounded window contains every governing source line: fresh evidence
-    // is authoritative and any old offset must be dropped when clean.
+    // The bounded window contains every governing source line: fresh
+    // evidence is authoritative and any old offset is dropped when clean.
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
-    nextHistoryEarliestOffset = null;
   } else {
     nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
     nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete || freshPreviewDerived;
-    nextHistoryEarliestOffset = carriedHistoryEarliestOffset
-      ?? candidateReplayBaseOffset
-      ?? freshEarliestSourceOffset;
   }
-  // Only retain an earliest offset while unresolved attribution exists; a
-  // clean read must not leave a stale offset that mis-covers later derived
-  // mismatches. Prefer the oldest known offset (append-only stability).
-  if (!nextConfirmedAttributionIncomplete && !nextDerivedAttributionIncomplete) {
-    nextHistoryEarliestOffset = null;
-  } else if (typeof nextHistoryEarliestOffset !== 'number') {
-    nextHistoryEarliestOffset = freshEarliestSourceOffset;
+  // Persist an earliest offset only while attribution is unresolved. A clean
+  // read must clear it (no stale offset for a later fresh derived mismatch).
+  // Prefer the oldest carried offset when old history is still being carried;
+  // otherwise associate newly produced evidence with this scan's exact source.
+  let nextHistoryEarliestOffset: number | null = null;
+  if (nextConfirmedAttributionIncomplete || nextDerivedAttributionIncomplete) {
+    const offsets: number[] = [];
+    if (carryingUnresolved && typeof carriedHistoryEarliestOffset === 'number') {
+      offsets.push(carriedHistoryEarliestOffset);
+    }
+    if (typeof freshEarliestSourceOffset === 'number') {
+      offsets.push(freshEarliestSourceOffset);
+    }
+    if (offsets.length === 0 && carryingUnresolved
+      && typeof candidateReplayBaseOffset === 'number') {
+      offsets.push(candidateReplayBaseOffset);
+    }
+    if (offsets.length > 0) nextHistoryEarliestOffset = Math.min(...offsets);
   }
 
   const nextOffset = pendingTailIsInitialResidualLine ? baseOffset : baseOffset + completeBytes;

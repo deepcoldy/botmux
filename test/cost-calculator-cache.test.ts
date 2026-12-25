@@ -1172,6 +1172,26 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(estimateCostUsd(after, resolveCardPricingConfig())).toBeNull();
   });
 
+  it('does not treat an offset-0 preview cache as rewrite-proof continuity', () => {
+    const p = join(dir, 'codex-zero-offset-generation-rewrite.jsonl');
+    // A lone unterminated model-less usage yields a preview-only cache with
+    // durable offset 0; it must not make a later same-inode rewrite look like
+    // an append-only continuation (size >= 0 is always true).
+    writeFileSync(p, codexCountLine(1_000_000, 0, 0));
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    // Rewrite same path as an oversized clean single-model file.
+    const MiB = 1024 * 1024;
+    writeFileSync(p, '');
+    truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES + 4 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(1_000_000, 0, 0)}\n`);
+    const rewritten = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(rewritten.model).toBe('gpt-5');
+    expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+  });
+
   it('does not inherit attribution from a same-inode truncate rewrite smaller than the cached frontier', () => {
     const MiB = 1024 * 1024;
     const p = join(dir, 'codex-oversized-truncate-rewrite.jsonl');
