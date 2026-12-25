@@ -554,6 +554,7 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     BOTS_CONFIG: process.env.BOTS_CONFIG,
     BOTMUX_LARK_APP_ID: process.env.BOTMUX_LARK_APP_ID,
     BOTMUX_COST_DISPLAY: process.env.BOTMUX_COST_DISPLAY,
+    BOTMUX_CARD_PRICING: process.env.BOTMUX_CARD_PRICING,
   };
 
   beforeEach(() => {
@@ -562,6 +563,7 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     process.env.BOTS_CONFIG = botsFile;
     delete process.env.BOTMUX_LARK_APP_ID;
     delete process.env.BOTMUX_COST_DISPLAY;
+    delete process.env.BOTMUX_CARD_PRICING;
     botRegistry.__testOnly_resetBotRegistry();
   });
 
@@ -595,6 +597,60 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     process.env.BOTMUX_COST_DISPLAY = 'usd';
     expect(botRegistry.resolveCostDisplay('app_sandbox')).toBe('usd');
     expect(botRegistry.resolveCostDisplay('app_other')).toBe('off');
+  });
+
+  it('resolves pricing overrides from registry, disk bots.json (worker/CLI fallback), and own-bot env', () => {
+    // Disk fallback when in-memory registry is empty (e.g. worker spawning child env)
+    writeFileSync(botsFile, JSON.stringify([
+      {
+        larkAppId: 'app_priced',
+        larkAppSecret: 's',
+        pricing: {
+          usdCny: 7.5,
+          models: { 'gpt-5': { input: 2, output: 12 } },
+        },
+      },
+      { larkAppId: 'app_unpriced', larkAppSecret: 's' },
+    ]));
+    expect(botRegistry.resolveBotPricingOverrides('app_priced')).toEqual({
+      usdCny: 7.5,
+      models: { 'gpt-5': { input: 2, output: 12 } },
+    });
+    expect(botRegistry.resolveBotPricingOverrides('app_unpriced')).toBeUndefined();
+
+    // Hot disk update invalidates the cache without needing registry reload
+    writeFileSync(botsFile, JSON.stringify([
+      {
+        larkAppId: 'app_priced',
+        larkAppSecret: 's',
+        pricing: { usdCny: 6.8 },
+      },
+      { larkAppId: 'app_unpriced', larkAppSecret: 's' },
+    ]));
+    expect(botRegistry.resolveBotPricingOverrides('app_priced')).toEqual({ usdCny: 6.8 });
+
+    // A bot explicitly present on disk with no pricing must not fall back to stale env
+    process.env.BOTMUX_LARK_APP_ID = 'app_unpriced';
+    process.env.BOTMUX_CARD_PRICING = JSON.stringify({ usdCny: 9.9 });
+    expect(botRegistry.resolveBotPricingOverrides('app_unpriced')).toBeUndefined();
+
+    // Own-bot env fallback when the bot is absent from readable bots.json (sandboxed pane)
+    process.env.BOTMUX_LARK_APP_ID = 'app_sandbox';
+    process.env.BOTMUX_CARD_PRICING = JSON.stringify({ usdCny: 7.4, models: { 'gpt-5': { input: 1.5, output: 8 } } });
+    expect(botRegistry.resolveBotPricingOverrides('app_sandbox')).toEqual({
+      usdCny: 7.4,
+      models: { 'gpt-5': { input: 1.5, output: 8 } },
+    });
+    expect(botRegistry.resolveBotPricingOverrides('app_other')).toBeUndefined();
+
+    // In-memory registry wins over disk bots.json when registered
+    botRegistry.registerBot({
+      larkAppId: 'app_priced',
+      larkAppSecret: 's',
+      cliId: 'claude-code',
+      pricing: { usdCny: 7.1 },
+    } as any);
+    expect(botRegistry.resolveBotPricingOverrides('app_priced')).toEqual({ usdCny: 7.1 });
   });
 
   it('registers costDisplay in bot-config-store and persists sparsely via card-prefs-store', async () => {

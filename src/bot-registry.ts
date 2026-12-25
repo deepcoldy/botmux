@@ -3270,6 +3270,7 @@ export function __testOnly_resetBotRegistry(): void {
   usageDisplayCache = null;
   showUsageQuotaCache = null;
   costDisplayCache = null;
+  pricingOverridesCache = null;
   replyStyleCache = null;
 }
 
@@ -4166,6 +4167,13 @@ let brandLabelCache: { mtimeMs: number; map: Map<string, string | undefined> } |
 let usageDisplayCache: { mtimeMs: number; map: Map<string, UsageDisplayMode> } | null = null;
 let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
 let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
+let pricingOverridesCache: {
+  path: string;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  map: Map<string, PricingOverrides | undefined>;
+} | null = null;
 let replyStyleCache: { mtimeMs: number; map: Map<string, ReplyStyleConfig | undefined> } | null = null;
 
 /** Default ON: only an explicit `false` hides the 5h / 7d quota segments. */
@@ -4414,15 +4422,54 @@ export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
 /**
  * Raw per-bot `pricing` overrides (custom `usdCny` / model prices) for transport
  * into sandboxed / offline `botmux send` processes that cannot read bots.json.
+ * Live registry first, mtime-cached disk bots.json second (so worker processes
+ * and host CLIs that never populate `bots` still read configured overrides),
+ * own-bot `BOTMUX_CARD_PRICING` env fallback for sandboxed / remote sessions
+ * where bots.json is unreadable.
  * Returns undefined when the bot or its pricing block is unavailable; callers
  * must then fall back to the built-in table + default rate (display only).
  */
 export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides | undefined {
-  try {
-    return getBot(larkAppId)?.config?.pricing;
-  } catch {
-    return undefined;
+  const inMem = bots.get(larkAppId);
+  if (inMem) return inMem.config.pricing;
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const stat = statSync(path);
+      if (
+        !pricingOverridesCache
+        || pricingOverridesCache.path !== path
+        || pricingOverridesCache.mtimeMs !== stat.mtimeMs
+        || pricingOverridesCache.ctimeMs !== stat.ctimeMs
+        || pricingOverridesCache.size !== stat.size
+      ) {
+        const raw = JSON.parse(readFileSync(path, 'utf-8'));
+        const map = new Map<string, PricingOverrides | undefined>();
+        if (Array.isArray(raw)) {
+          for (const entry of raw) {
+            if (entry && typeof entry.larkAppId === 'string') {
+              map.set(entry.larkAppId, normalizePricingOverrides(entry.pricing));
+            }
+          }
+        }
+        pricingOverridesCache = {
+          path,
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          size: stat.size,
+          map,
+        };
+      }
+      if (pricingOverridesCache.map.has(larkAppId)) {
+        return pricingOverridesCache.map.get(larkAppId);
+      }
+    } catch { /* isolated send: disk is intentionally unreadable */ }
   }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId
+    && 'BOTMUX_CARD_PRICING' in process.env) {
+    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
+  }
+  return undefined;
 }
 
 /** Parse the `BOTMUX_CARD_PRICING` JSON snapshot transported to child processes. */
