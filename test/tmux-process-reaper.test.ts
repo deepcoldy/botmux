@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { once } from 'node:events';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
+  absenceEligibleSockets,
   classifyPresentSockets,
   killPrivateTmuxServer,
   killPrivateTmuxServerSettled,
@@ -1296,5 +1297,54 @@ describe.skipIf(!linux || !realTmux)('reconcile holder-evidence gating', () => {
 
     const eligible = reconcileSocketInspection(result, realTmux!, socket, process.env, 5_000, new Set([socket]));
     expect(eligible.tmuxFailed).toEqual([]);
+  });
+});
+
+describe('absence probe eligibility', () => {
+  it('blocks a ps-unknown unlinked holder-backed socket', () => {
+    // Unlinked ("(deleted)") entry: pathname probes cannot prove the holder dead.
+    const socket = '/tmp/bmx-live-unlinked';
+    const eligible = absenceEligibleSockets(
+      [socket], true, new Set([socket]), new Set([socket]), 0, new Set([socket]),
+    );
+    expect(eligible.has(socket)).toBe(false);
+  });
+
+  it('allows a ps-unknown but linked socket: pathname absence is authoritative', () => {
+    const socket = '/tmp/bmx-linked';
+    const eligible = absenceEligibleSockets(
+      [socket], true, new Set([socket]), new Set([socket]), 0, new Set(),
+    );
+    expect(eligible.has(socket)).toBe(true);
+  });
+
+  it('blocks a present socket when an uninspectable holder exists', () => {
+    const socket = '/tmp/bmx-replacement';
+    const eligible = absenceEligibleSockets(
+      [socket], true, new Set([socket]), new Set(), 1,
+    );
+    expect(eligible.has(socket)).toBe(false);
+  });
+
+  it('allows a socket absent from the table when no holder uncertainty exists', () => {
+    const socket = '/tmp/bmx-dead';
+    const eligible = absenceEligibleSockets(
+      [socket], true, new Set(), new Set(), 0,
+    );
+    expect(eligible.has(socket)).toBe(true);
+  });
+
+  it('allows a known reaped-holder socket whose table entry lingers', () => {
+    // Known identified holder (not in unknownHolderSockets), no EACCES pid.
+    const socket = '/tmp/bmx-reaped';
+    const eligible = absenceEligibleSockets(
+      [socket], true, new Set([socket]), new Set(), 0,
+    );
+    expect(eligible.has(socket)).toBe(true);
+  });
+
+  it('returns empty for an incomplete scan', () => {
+    const eligible = absenceEligibleSockets(['/x'], false, new Set(), new Set(), 0);
+    expect(eligible.size).toBe(0);
   });
 });

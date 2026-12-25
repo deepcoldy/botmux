@@ -16,6 +16,8 @@ export interface TmuxServerDiscovery {
   unknownHolderSockets: Set<string>;
   scanErrors?: TmuxScanError[];
   uninspectableHolderPids?: number[];
+  presentSockets?: string[];
+  deletedSockets?: string[];
 }
 
 export interface TmuxScanError {
@@ -115,4 +117,12 @@ export declare function classifyPresentSockets(
   unknownHolderSockets: Set<string>,
   uninspectableHolderCount: number,
 ): void;
+export declare function absenceEligibleSockets(
+  intentSockets: Iterable<string>,
+  scanComplete: boolean,
+  presentSockets: Set<string>,
+  unknownHolderSockets: Set<string>,
+  uninspectableHolderCount: number,
+  deletedSockets?: Set<string>,
+): Set<string>;
 export declare function resolveTmuxBinary(env?: NodeJS.ProcessEnv): string | null;
