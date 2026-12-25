@@ -282,6 +282,7 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 | `replyFooterTemplate` | 自定义页脚模板（支持 `{model}` / `{cost}` / `{tokensRaw}` / `{cacheHitPct}` / `{waiting}` / `{duration}` / `{extra}` 等占位符；配合 `botmux send --footer-extra` 可传入单条回复自定义信息；收件人固定在末尾） | 关 |
 | `replyFooterRecipients` | 收件人及 @ 通知；关掉后页脚不再 @，正文里显式写的 @ 不受影响 | 开 |
 | `replyFooterSession` | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 | 关 |
+| `replyFooterContextSharing` | 本群上下文共享状态（同时控制实时状态卡） | 开 |
 | `replyFooterVoice` | 语音总结按钮 | 开 |
 | `showReplyTiming` | 等待与执行耗时 | 关 |
 

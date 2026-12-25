@@ -360,7 +360,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
-      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterVoice',
+      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterContextSharing', 'botDefaults.replyFooterVoice',
       'botDefaults.streamingButton.output', 'botDefaults.streamingButton.terminal',
       'botDefaults.streamingButton.writeLink', 'botDefaults.streamingButton.compact',
       'botDefaults.streamingButton.stop', 'botDefaults.streamingButton.close',
@@ -856,6 +856,7 @@ export type BotDefaultsRow = {
   replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   replyFooterSession?: boolean;
+  replyFooterContextSharing?: boolean;
   replyFooterVoice?: boolean;
   replyFooterCompact?: boolean;
   showReplyTiming?: boolean;

@@ -30,7 +30,7 @@ import {
 } from '../../services/session-tag-config.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { formatClockTime } from '../../utils/clock-time.js';
-import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
+import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextSharingSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
 import { resolveReplyFooterPolicy, type ReplyFooterPreferences } from '../../services/reply-footer.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
 import type { ConfigCardData } from '../../services/bot-config-store.js';
@@ -1603,7 +1603,9 @@ function pushStreamBody(
     ? cardUsageFooterSegment(usage, locale, 'streaming', { compactHintThreshold: contextCompactThreshold() })
     : null;
   const runtimeSeg = usage && !opts.hideRuntime ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
-  if (usageSeg || runtimeSeg) {
+  const sharingSeg = resolveReplyFooterPolicy(opts.footerPreferences).contextSharing
+    ? contextSharingSegment(usage?.contextSharing, locale) : null;
+  if (usageSeg || runtimeSeg || sharingSeg) {
     // Usage metrics + runtime identity render as ONE single-line text run in a
     // single markdown element, joined by ` · ` — not a two-column split. This
     // reads as "one row": when the content is short it's literally one line;
@@ -1614,7 +1616,7 @@ function pushStreamBody(
     // to the right edge — it simply follows the metrics in reading order. The
     // runtime self-truncates so the tail stays bounded. No
     // runtime → the metrics render alone, unchanged.
-    const line = [usageSeg, runtimeSeg].filter(Boolean).join(' · ');
+    const line = [usageSeg, runtimeSeg, sharingSeg].filter(Boolean).join(' · ');
     // 上下文吃紧时整行转红（而不是另起一行报警）：提示就在用量数字旁边，一眼可见，
     // 且不多占卡片高度。判据与 footer 里追加「建议压缩」的**是同一个谓词**——刻意不去
     // 嗅 usageSeg 里有没有那串提示文案：那份文案是可被用户自定义覆盖的（覆盖成空串时

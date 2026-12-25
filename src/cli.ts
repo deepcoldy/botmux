@@ -300,7 +300,7 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { replyCardAnswerGoesApart, replyCardFinalTextHash, replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
-import { groupContextReadState } from './services/group-context-settings-store.js';
+import { combinedGroupContextReadState } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
 import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
@@ -12528,18 +12528,21 @@ async function readCurrentDashboardHistory(session: SessionData): Promise<Dashbo
   }
 }
 
-async function authorizeContextLookup(sid: string, chatId: string) {
+async function authorizeContextLookup(sid: string, appId: string, chatId: string) {
   const dataDir = resolveDataDir();
   const origin = findAncestorSessionId();
   const source = origin && origin !== sid ? await requireSessionById(origin) : undefined;
-  // The policy is group-wide, so a `--session-id` override to another session in
-  // the SAME chat carries no cross-group escalation. The guard keeps the target
+  // The policy belongs to one bot in one chat. A `--session-id` override can
+  // point at another bot's session, so both the calling bot and the target bot
+  // must allow the read; otherwise a strict bot could borrow a peer's policy.
+  const appIds = [appId, ...(source?.larkAppId ? [source.larkAppId] : [])];
+  // The guard keeps the target
   // chat's first read as the revocation baseline and only adds a baseline for a
   // genuinely cross-chat source (see context-lookup-guard).
   const guard = createContextLookupGuard({
     chatId,
     sourceChatId: source?.chatId,
-    readState: id => groupContextReadState(id, dataDir),
+    readState: id => combinedGroupContextReadState(appIds, id, dataDir),
   });
   if (guard.denied) {
     console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
@@ -12588,7 +12591,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
-  const lookup = await authorizeContextLookup(sid, s.chatId);
+  const lookup = await authorizeContextLookup(sid, appId, s.chatId);
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -12793,7 +12796,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
-  const lookup = await authorizeContextLookup(sid, quotedSession.chatId);
+  const lookup = await authorizeContextLookup(sid, appId, quotedSession.chatId);
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
   const chatLocked = lookup.policy === 'on-demand' || remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
@@ -13014,7 +13017,7 @@ import {
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
-import { replyFooterPresentation, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
+import { replyFooterPresentation, withoutReplyFooterContextSharing, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { resolveNamedSessionTitle } from './core/cli-auto-title.js';
 import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFooterSessionHome } from './im/lark/reply-footer-home.js';
 import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
@@ -18782,11 +18785,17 @@ async function cmdSend(
       || (overrideChatId !== undefined && overrideChatId !== s.chatId)
       || scheduledResultTargets !== undefined
       || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
+    // 上下文共享状态按「机器人 + 群」算，发到别的群或私聊时不能带着本群的状态。
+    const footerLeavesSessionChat = () => (overrideChatId !== undefined && overrideChatId !== s.chatId)
+      || sendInto !== undefined || scheduledResultTargets !== undefined
+      || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
     const readReplyRenderSnapshot = async () => {
       if (replyRenderSnapshot) return replyRenderSnapshot;
       const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
-      const trimmed = snapshot.sessionName !== undefined && footerLeavesSessionThread()
+      const named = snapshot.sessionName !== undefined && footerLeavesSessionThread()
         ? withoutReplyFooterSessionName(snapshot) : snapshot;
+      const trimmed = named.contextSharing !== undefined && footerLeavesSessionChat()
+        ? withoutReplyFooterContextSharing(named) : named;
       return replyRenderSnapshot = footerExtra ? { ...trimmed, footerExtra } : trimmed;
     };
     // Keep an exact requester's notification visible when recipient footers are hidden.

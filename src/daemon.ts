@@ -33461,7 +33461,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // text; `content` may instead be the generated workflow prompt on legacy
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
-  const lookupPolicy = groupContextReadPolicy(chatId);
+  const lookupPolicy = groupContextReadPolicy(larkAppId, chatId);
   const codexAppQuoteContext = lookupPolicy === 'strict' || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId), lookupPolicy === 'on-demand');
@@ -36161,7 +36161,7 @@ async function handleThreadReplyAdmittedInner(
   const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
     && (!parsed.parentId
       || parsed.parentId === ctx.forwardSeedData.message?.message_id);
-  const lookupPolicy = groupContextReadPolicy(ctx.chatId);
+  const lookupPolicy = groupContextReadPolicy(larkAppId, ctx.chatId);
   const quoteHint = zeroInjection || suppressForwardSeedQuoteHint
     || !quoteHintLookupAllowed(lookupPolicy, !!crossChatOrigin) ? '' : buildQuoteHint(
     parsed,
@@ -43891,14 +43891,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       });
       // Reconcile the optional im.message.recalled_v1 subscription only for an
       // app that is actually a member of an enabled group. Membership is the
-      // authoritative, app-scoped signal: the settings registry is group-wide
-      // and readable by every managed app, but the event subscription is a
+      // authoritative, app-scoped signal: a legacy group-wide entry applies to
+      // every app without its own setting, but the event subscription is a
       // per-app platform write. It also recovers legacy sessionless enablement.
       // Fire-and-forget so membership queries never block boot; an inconclusive
       // membership check falls back to this app's bound session evidence.
       void resolveRecallReconcile({
         appId: cfg.larkAppId,
-        enabledChatIds: listEnabledGroupContextChatIds(),
+        enabledChatIds: listEnabledGroupContextChatIds(cfg.larkAppId),
         sessions: sessionStore.listSessions(),
         isChatEnabled: chatId => getGroupContextSettings(cfg.larkAppId, chatId).enabled,
         isMember: chatId => botInChat(cfg.larkAppId, chatId),

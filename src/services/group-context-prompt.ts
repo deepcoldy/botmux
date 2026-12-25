@@ -198,7 +198,7 @@ export function commitGroupContextDispatchIntoPayload(payload: GroupContextDispa
   const { appId, chatId, turnId } = input;
   if (!appId || !chatId?.startsWith('oc_') || !turnId) return undefined;
   try {
-    const policy = groupContextReadPolicy(chatId, dataDir);
+    const policy = groupContextReadPolicy(appId, chatId, dataDir);
     if (policy === 'normal') {
       discardQueuedHistory(payload, input.sessionId, turnId, dataDir, '');
       return undefined;
