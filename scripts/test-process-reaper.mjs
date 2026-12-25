@@ -402,7 +402,14 @@ function reapingCandidates(registered, intents) {
   const noHolderSockets = new Set(discovered.scanComplete
     ? [...intents.keys()].filter(socket => !discovered.holderSockets.has(socket))
     : []);
-  return { refs: [...refs.values()], discoveredRefs: discovered.refs, pending, unresolved, noHolderSockets };
+  return {
+    refs: [...refs.values()],
+    discoveredRefs: discovered.refs,
+    pending,
+    unresolved,
+    holderSockets: discovered.holderSockets,
+    noHolderSockets,
+  };
 }
 
 function reapServer(ref) {
@@ -627,6 +634,12 @@ const INTENT_STARTUP_CAP_MS = 15_000;
  */
 const RECONCILE_NOT_RUNNING_DEADLINE_MS = 30_000;
 const RECONCILE_PROBE_TIMEOUT_MS = 8_000;
+/**
+ * Poll interval while waiting for a just-killed server's socket holder to
+ * release its fd. `tmux kill-server` returns when the server accepts the
+ * command; on a loaded host the process/fd teardown lags behind that return.
+ */
+const HOLDER_SETTLE_POLL_MS = 25;
 
 /**
  * Sweep a registry/fence root: reap discovered tmux servers and sandbox
@@ -706,24 +719,64 @@ export function reapRegisteredTestProcesses(root, options = {}) {
   // responding/unknown probes, incomplete discovery and observed holders all
   // keep the failure (fail-closed), including a live server whose socket was
   // unlinked before the sweep.
-  const unknownSockets = [...new Set(
-    tmuxFailed.filter(ref => ref.identity === 'inspection_unknown').map(ref => ref.socket),
-  )].filter(socket => candidates.noHolderSockets.has(socket));
-  if (unknownSockets.length > 0) {
-    const env = options.env ?? process.env;
-    const tmux = options.tmux ?? resolveTmuxBinary(env);
-    if (tmux) {
-      let reconciled = { tmuxFailed };
-      const reconcileBudgetMs = Number.isSafeInteger(options.reconcileDeadlineMs) && options.reconcileDeadlineMs > 0
-        ? options.reconcileDeadlineMs
-        : RECONCILE_NOT_RUNNING_DEADLINE_MS;
-      const sharedDeadline = Date.now() + reconcileBudgetMs;
-      for (const socket of unknownSockets) {
-        const remainingMs = sharedDeadline - Date.now();
-        if (remainingMs <= 0) break;
-        reconciled = reconcileSocketInspection(reconciled, tmux, socket, env, remainingMs);
+  const env = options.env ?? process.env;
+  const tmux = options.tmux ?? resolveTmuxBinary(env);
+  if (tmux) {
+    const reconcileBudgetMs = Number.isSafeInteger(options.reconcileDeadlineMs) && options.reconcileDeadlineMs > 0
+      ? options.reconcileDeadlineMs
+      : RECONCILE_NOT_RUNNING_DEADLINE_MS;
+    const sharedDeadline = Date.now() + reconcileBudgetMs;
+    const unknownSockets = () => [...new Set(
+      tmuxFailed.filter(ref => ref.identity === 'inspection_unknown').map(ref => ref.socket),
+    )];
+    // A re-scan rebuilds tmuxFailed from discovery; while another socket still
+    // has an unidentified holder, discovered.ok is false and an already-cleared
+    // socket gets its inspection_unknown row back. Remember proven sockets so
+    // the final result does not resurrect them.
+    const clearedSockets = new Set();
+    const reconcileSocket = (socket) => {
+      const remainingMs = sharedDeadline - Date.now();
+      if (remainingMs <= 0 || clearedSockets.has(socket)) return;
+      const reconciled = reconcileSocketInspection({ tmuxFailed }, tmux, socket, env, remainingMs);
+      if (!reconciled.tmuxFailed.some(
+        ref => ref.identity === 'inspection_unknown' && ref.socket === socket,
+      )) {
+        clearedSockets.add(socket);
       }
-      tmuxFailed = reconciled.tmuxFailed;
+    };
+
+    // Sockets with no holder can be proven immediately. Process them before
+    // waiting on a stuck holder so one live/unlinked server cannot consume the
+    // shared budget and starve another socket's death proof.
+    for (const socket of unknownSockets()) {
+      if (candidates.noHolderSockets.has(socket)) reconcileSocket(socket);
+    }
+
+    // `tmux kill-server` returns when the server accepts the command; on a
+    // loaded host the process exits and its socket fd closes a little later.
+    // A first scan in that window sees the unidentified holder (ps spawn
+    // failed/timed out) and correctly vetoes probe corroboration. Re-scan for
+    // holder release within the shared budget instead of turning the teardown
+    // lag into an immediate inspection_unknown. A holder that stays — a live
+    // server, including one whose pathname was unlinked — is retained fail-closed
+    // once the budget expires.
+    let heldSockets = unknownSockets().filter(socket => candidates.holderSockets.has(socket));
+    while (heldSockets.length > 0 && Date.now() < sharedDeadline) {
+      sleep(HOLDER_SETTLE_POLL_MS);
+      sweep();
+      for (const socket of unknownSockets()) {
+        if (!candidates.holderSockets.has(socket) && candidates.noHolderSockets.has(socket)) {
+          reconcileSocket(socket);
+        }
+      }
+      heldSockets = unknownSockets()
+        .filter(socket => !clearedSockets.has(socket) && candidates.holderSockets.has(socket));
+    }
+
+    if (clearedSockets.size > 0) {
+      tmuxFailed = tmuxFailed.filter(
+        ref => !(ref.identity === 'inspection_unknown' && clearedSockets.has(ref.socket)),
+      );
     }
   }
   return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining };

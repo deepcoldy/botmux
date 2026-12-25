@@ -548,6 +548,25 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // remains pinned in BUN_ISOLATED_FILES for the classifier guard; the serial
   // phase is what removes sibling overlap for this integration suite.
   'test/worker-atomcode-program-status.integration.test.ts',
+  // --- 2026-12-25 snapshot-compile herd follow-up (post-#6150 master runs) ---
+  // worker-runtime-reservation-late runs a real Worker + private tmux backend +
+  // fake Claude per generation and compiles its own tsc worker snapshot on the
+  // first startWorker (~82s measured in test/bun-shard-timings.json). In the
+  // parallel pool its cold compile herds with sibling integration files:
+  // run 51699399590 (master cdb6e64527) bun-test 8/12 job 159816894525 hit the
+  // 120s WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS spawnSync ETIMEDOUT in four files
+  // at once (worker-traex-startup-admission-guards, worker-agy-native-consumption,
+  // traex-auto-model-quota and this file; stack createWorkerSnapshot <-
+  // workerTestModules <- startWorker, test line 73). Run 51715331673 (master
+  // 24c1810fe9) bun-test 8/12 job 159869626993 then failed both cases of this
+  // file at ~39s with the compiler child exiting 1 with empty output while the
+  // other 383 files in the shard passed; it had run in the parallel pool (only
+  // the pre-existing 4 serial-after files ran late). The integration filename
+  // rule already gives it one process per file; pin it to the serial tail so its
+  // compile/worker/tmux process tree no longer overlaps sibling cold compiles.
+  // Readiness/test budgets stay intact; the harness afterEach kills every
+  // generation's worker/CLI/tmux server and removes its temp root.
+  'test/worker-runtime-reservation-late.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
