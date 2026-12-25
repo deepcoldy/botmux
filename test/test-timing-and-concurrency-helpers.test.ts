@@ -304,6 +304,10 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
     const binDir = join(binRoot, 'bin');
     mkdirSync(binDir, { recursive: true });
     const bindMarker = join(binRoot, 'delayed-start-reached');
+    // Cleanup creates this marker on its first display/kill query through the
+    // same shim; the late start waits for it so cleanup is already inside its
+    // outstanding-intent loop regardless of scheduler ordering.
+    const handshakeMarker = join(binRoot, 'cleanup-started');
     const delayedReal = join(binDir, 'delayed-real-tmux');
     writeFileSync(delayedReal, [
       '#!/bin/sh',
@@ -313,12 +317,18 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
       'for a in "$@"; do',
       '  case "$a" in new-session|new|start-server|start) delay=1 ;; esac',
       'done',
-      'if [ "$delay" = 1 ]; then',
+      `if [ "$delay" = 1 ]; then`,
+      '  i=0',
+      `  while [ ! -e ${JSON.stringify(handshakeMarker)} ] && [ "$i" -lt 100 ]; do`,
+      '    sleep 0.05; i=$((i+1))',
+      '  done',
       '  sleep 0.4',
       '  # Recreate the socket directory: if cleanup wrongly removed the root',
       '  # first, the late bind must still succeed so the leak is observable.',
       `  mkdir -p ${JSON.stringify(sockDir)}`,
       `  touch ${JSON.stringify(bindMarker)}`,
+      'else',
+      `  touch ${JSON.stringify(handshakeMarker)}`,
       'fi',
       `exec ${JSON.stringify(realTmux)} "$@"`,
     ].join('\n'), { mode: 0o755 });
@@ -326,42 +336,45 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
     writeFileSync(shim, tmuxFenceShimScript(delayedReal, [], join(binRoot, 'denied.log'), serverLog), { mode: 0o755 });
     env.PATH = `${binDir}${delimiter}${env.PATH ?? process.env.PATH ?? ''}`;
 
-    const lateClient = spawn(shim, ['-S', socket, 'new-session', '-d', '-s', 'anchor', 'sleep', '300'], {
-      env: { ...env, TMUX: undefined, TMUX_PANE: undefined },
-      stdio: 'ignore',
-      detached: true,
-    });
-
-    // Barrier: never start cleanup before the shim recorded this client's
-    // pending intent; an empty intent must not be treated as cleanable.
-    const pendingDeadline = Date.now() + 5_000;
-    let pendingReady = false;
-    while (Date.now() < pendingDeadline) {
-      try {
-        if (readFileSync(serverLog, 'utf8').includes(`pending\t${socket}\t${lateClient.pid}\t`)) {
-          pendingReady = true;
-          break;
-        }
-      } catch { /* log not created yet */ }
-      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
-    }
-    expect(pendingReady).toBe(true);
-
+    let lateClient!: ChildProcess;
     let failures: string[] = [];
-    // Do NOT kill lateClient here: if cleanup returns early, the live binder is
-    // the evidence the leak assertion needs. It is cleaned up only after the
-    // post-condition query.
-    failures = cleanupPrivateTmuxRoot(root, env, ['default']);
-
-    // The production protocol waits for the client's done, so by cleanup
-    // return it has exited. Bound the wait for a prematurely-returning buggy
-    // cleanup that leaves the delayed client sleeping.
-    const clientDeadline = Date.now() + 5_000;
-    while (lateClient.exitCode === null && lateClient.signalCode === null && Date.now() < clientDeadline) {
-      await new Promise(resolveWait => setTimeout(resolveWait, 50));
-    }
-
     try {
+      lateClient = spawn(shim, ['-S', socket, 'new-session', '-d', '-s', 'anchor', 'sleep', '300'], {
+        env: { ...env, TMUX: undefined, TMUX_PANE: undefined },
+        stdio: 'ignore',
+        detached: true,
+      });
+
+      // Barrier: never start cleanup before the shim recorded this client's
+      // pending intent; an empty intent must not be treated as cleanable.
+      const pendingDeadline = Date.now() + 5_000;
+      let pendingReady = false;
+      while (Date.now() < pendingDeadline) {
+        try {
+          if (readFileSync(serverLog, 'utf8').includes(`pending\t${socket}\t${lateClient.pid}\t`)) {
+            pendingReady = true;
+            break;
+          }
+        } catch { /* log not created yet */ }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      expect(pendingReady).toBe(true);
+
+      failures = cleanupPrivateTmuxRoot(root, env, ['default']);
+
+      // The production protocol waits for the client's done, so by cleanup
+      // return it has exited. Bound the wait for a prematurely-returning buggy
+      // cleanup that leaves the delayed client sleeping.
+      const clientDeadline = Date.now() + 5_000;
+      while (lateClient.exitCode === null && lateClient.signalCode === null && Date.now() < clientDeadline) {
+        await new Promise(resolveWait => setTimeout(resolveWait, 50));
+      }
+      // The real tmux start launcher must have exited cleanly (positive proof
+      // that the server start command succeeded, not merely that the marker
+      // was touched before exec).
+      expect(lateClient.signalCode).toBeNull();
+      expect(lateClient.exitCode).toBe(0);
+
       // Positive evidence that the start-command selector matched and the
       // 0.4s delayed bind branch ran (catches a wrong positional selector).
       expect(existsSync(bindMarker)).toBe(true);
@@ -383,9 +396,10 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
       expect(stillServing).toBe(false);
     } finally {
       // Surviving server/client cleanup only AFTER the leak query above, so a
-      // buggy early cleanup cannot kill the evidence before the assertion.
+      // buggy early cleanup cannot kill the evidence before the assertion. This
+      // also covers errors thrown by the barrier or cleanup itself.
       try { execFileSync(realTmux, ['-S', socket, 'kill-server'], { env, timeout: 3_000, stdio: 'ignore' }); } catch { /* gone */ }
-      try { lateClient.kill('SIGKILL'); } catch { /* already exited */ }
+      if (lateClient) try { lateClient.kill('SIGKILL'); } catch { /* already exited */ }
     }
   }, 30_000);
 });
