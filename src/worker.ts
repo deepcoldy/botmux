@@ -20,6 +20,8 @@ import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { executeSubstituteSessionReadTool } from './core/substitute-session-read.js';
+import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
 import { resolveDetachedSubstituteChatTrust as resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
@@ -4847,9 +4849,9 @@ async function prepareCliPluginGenerationAndGateway(
       log(`[protected-egress] guard unavailable; continuing deny-only: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (adapter.mcpGateway && manifest?.entries.length) {
+  if (adapter.mcpGateway && (manifest?.entries.length || cfg.substituteReadOnly)) {
     await startAndRecordSessionMcpGatewayHost(cfg.sessionId);
-    log(`[mcp-gateway] trusted host listening for ${manifest.entries.length} plugin server(s)`);
+    log(`[mcp-gateway] trusted host listening for ${manifest?.entries.length ?? 0} plugin server(s)${cfg.substituteReadOnly ? ' with substitute session reads' : ''}`);
   } else {
     clearMcpGatewayLaunchRecord(config.session.dataDir, cfg.sessionId);
   }
@@ -4939,6 +4941,37 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
         } catch { return false; }
       },
     } } : {}),
+    ...(strictInit?.substituteReadOnly ? {
+      substituteSessionRead: {
+        authorize: (identity: GatewayTrustedTurnIdentity): boolean => {
+          const cfg = lastInitConfig;
+          return !!cfg?.substituteReadOnly && cfg.sessionId === sessionId
+            && isCurrentReadOnlyMcpExecution(identity, workerSessionEventScope);
+        },
+        handle: async ({ tool, arguments: args, identity, assertCurrent }) => {
+          const cfg = lastInitConfig;
+          if (!cfg?.substituteReadOnly || cfg.sessionId !== sessionId || !identity.turnId) {
+            throw new Error('substitute session read context is unavailable');
+          }
+          return executeSubstituteSessionReadTool({
+            tool,
+            arguments: args,
+            context: {
+              sessionId,
+              chatId: cfg.chatId,
+              larkAppId: cfg.larkAppId,
+              dataDir: config.session.dataDir,
+            },
+            deps: {
+              assertCurrent,
+              runSessionTool: (request, attachmentTransfer) => runCurrentWorkerSessionTool(
+                request, identity.turnId!, attachmentTransfer,
+              ),
+            },
+          });
+        },
+      },
+    } : {}),
     trustedResultDelivery: deliverPluginResultThroughHost,
     observeScheduledHandoffUnknown: identity => observeScheduledProtectedHandoffUnknown(identity),
     protectedCallLifetime: beginProtectedMcpCallLifetime,
@@ -21425,14 +21458,16 @@ async function deliverRemoteRunnerOutboundMessage(
   return result;
 }
 
-async function deliverRemoteRunnerSessionTool(
-  operation: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolOperation,
+async function runCurrentWorkerSessionTool(
+  request: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolRequest,
+  turnId: string,
   attachmentTransfer?: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'],
+  controllerOpenId?: string,
 ): Promise<import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolResult> {
   const authority = activeTurnAuthority.identity();
   if (!sessionId || !lastInitConfig
-    || operation.turnId !== currentBotmuxTurnId
-    || authority.turnId !== operation.turnId
+    || turnId !== currentBotmuxTurnId
+    || authority.turnId !== turnId
     || (authority.dispatchAttempt !== undefined
       && authority.dispatchAttempt !== currentBotmuxDispatchAttempt)) {
     return {
@@ -21441,7 +21476,7 @@ async function deliverRemoteRunnerSessionTool(
       message: 'The session tool no longer belongs to the worker\'s active turn.',
     };
   }
-  if (operation.controllerOpenId && authority.caller?.senderType !== 'bot') {
+  if (controllerOpenId && authority.caller?.senderType !== 'bot') {
     return {
       outcome: 'rejected',
       code: 'session_tool_controller_forbidden',
@@ -21469,17 +21504,28 @@ async function deliverRemoteRunnerSessionTool(
   if (pinnedConfig) env.BOTS_CONFIG = pinnedConfig;
   else delete env.BOTS_CONFIG;
 
-  return runRemoteRunnerSessionTool(operation.request, {
+  return runRemoteRunnerSessionTool(request, {
     sessionId,
-    turnId: operation.turnId,
+    turnId,
     chatId: lastInitConfig.chatId,
-    ...(operation.controllerOpenId ? { controllerOpenId: operation.controllerOpenId } : {}),
+    ...(controllerOpenId ? { controllerOpenId } : {}),
     ...(currentBotmuxDispatchAttempt !== undefined
       ? { dispatchAttempt: currentBotmuxDispatchAttempt }
       : {}),
     ...(attachmentTransfer ? { attachmentTransfer } : {}),
+    ...(request.tool === 'history' && lastInitConfig.substituteReadOnly ? { excludeDashboardHistory: true } : {}),
+    ...(request.tool === 'quoted' && lastInitConfig.substituteReadOnly
+      ? { attachmentsRoot: substituteReadOnlyAttachmentsRoot(config.session.dataDir, sessionId) }
+      : {}),
     env,
   });
+}
+
+async function deliverRemoteRunnerSessionTool(
+  operation: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolOperation,
+  attachmentTransfer?: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'],
+): Promise<import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolResult> {
+  return runCurrentWorkerSessionTool(operation.request, operation.turnId, attachmentTransfer, operation.controllerOpenId);
 }
 
 function submitActivityEvidenceSince(
