@@ -304,6 +304,7 @@ import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegular
 import { renameBotOnOpenPlatform, changeBotAvatarOnOpenPlatform, readBotDescriptionsOnOpenPlatform, updateBotDescriptionsOnOpenPlatform } from './services/open-platform-rename.js';
 import { createSerializedBotRenamer, persistRenamedBotName } from './services/bot-name-sync.js';
 import { migrateSandboxConfigAtStartup } from './services/sandbox-migration.js';
+import { migrateLegacyPtyConfigAtStartup } from './services/pty-migration.js';
 import * as sessionStore from './services/session-store.js';
 import { resubmitPendingSessionTagsAfterRestore } from './services/session-tag.js';
 import { coordinationModeIsPrimary, initializeDurableCoordinationRuntime, type DurableCoordinationMode } from './services/durable-coordination-runtime.js';
@@ -41215,6 +41216,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   // host fleet config — its identity is a synthesized in-memory apiOnly bot.
   if (!isCoreOnlyProcess()) {
     await migrateSandboxConfigAtStartup();
+    await migrateLegacyPtyConfigAtStartup();
   }
 
   // Load the assigned bot (one daemon per bot)

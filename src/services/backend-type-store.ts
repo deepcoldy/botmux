@@ -50,6 +50,7 @@ export async function updateBotBackendType(
     if (error) return { write: false, result: { error } };
     if (backendType) entry.backendType = backendType;
     else delete entry.backendType;  // omit key → "absent = follow daemon default"
+    delete entry.backendTypeMigratedFrom;
     return { write: true, result: {} };
   });
   if (!r.ok) return { ok: false, reason: r.reason };

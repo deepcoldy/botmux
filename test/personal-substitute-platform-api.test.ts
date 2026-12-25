@@ -84,6 +84,48 @@ describe('personal substitute platform status API', () => {
     expect(JSON.stringify(result.body)).not.toContain('hosted-secret');
   });
 
+  it('preserves application support and the safe authorization link when owner identity is incomplete', async () => {
+    const injected = deps();
+    injected.probe = (request, options) => probeLarkCapabilities(request, {
+      ...options,
+      http: { get: vi.fn(async () => ({ status: 200, json: {
+        sendAsUserSupported: true,
+        larkUserScopesStatus: 'known',
+      } })) },
+    });
+    const result = await queryPersonalSubstitutePlatformStatus(injected.readPersonal(), {
+      appId: 'cli_target', unionIds: [''],
+    }, injected);
+    expect(result).toMatchObject({ ok: true, value: {
+      ownerIdentityComplete: false,
+      platform: {
+        bound: true,
+        sendAsUserSupported: true,
+        userAuthorizedSendAsUser: false,
+        platformCredentialsUrl: 'https://platform.example/credentials?scope=im%3Amessage.send_as_user',
+      },
+    } });
+    expect(result.ok && result.value.platform.reason).toBeUndefined();
+
+    // Even an upstream affirmative bit cannot be attributed to an owner when
+    // the request had no unionId; the real client and API aggregate both deny it.
+    injected.probe = (request, options) => probeLarkCapabilities(request, {
+      ...options,
+      http: { get: vi.fn(async () => ({ status: 200, json: {
+        sendAsUserSupported: true,
+        larkUserScopesStatus: 'known',
+        userAuthorizedSendAsUser: true,
+      } })) },
+    });
+    const unscopedAffirmative = await queryPersonalSubstitutePlatformStatus(injected.readPersonal(), {
+      appId: 'cli_target', unionIds: [''],
+    }, injected);
+    expect(unscopedAffirmative).toMatchObject({ ok: true, value: {
+      ownerIdentityComplete: false,
+      platform: { sendAsUserSupported: true, userAuthorizedSendAsUser: false },
+    } });
+  });
+
   it('parses repeated draft owner ids without dropping later owners', async () => {
     const result = await invoke(HOST_ADMIN, 'GET', '/api/settings/personal-substitute/platform-status?appId=cli_target&unionId=on_owner_a&unionId=on_owner_b');
     expect(result.status).toBe(200);

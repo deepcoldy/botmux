@@ -1342,11 +1342,11 @@ function larkHttpStatus(error: unknown): number | undefined {
  *  错误会把合法用户长期钉成「查不到」。分类器在零依赖的 lark-errors.ts，
  *  body 与 throw 两种返回形状共用同一口径。 */
 type DefinitiveProfileMiss = DefinitiveContactErrorCode;
-const userProfileCache = new Map<string, { name: string; avatarUrl?: string } | DefinitiveProfileMiss>();
+const userProfileCache = new Map<string, { name: string; avatarUrl?: string; unionId?: string } | DefinitiveProfileMiss>();
 const USER_PROFILE_CACHE_MAX = 1000;
 
 export type UserProfileLookup =
-  | { status: 'ok'; profile: { name: string; avatarUrl?: string } }
+  | { status: 'ok'; profile: { name: string; avatarUrl?: string; unionId?: string } }
   /** Definitive: the open_id belongs to another app (99992361). */
   | { status: 'cross_app' }
   /** Definitive: outside this app's contact visibility scope (41050). */
@@ -1380,7 +1380,16 @@ export async function getUserProfileStrict(
     }, requestOptions);
     const u = res?.code === 0 ? res?.data?.user : null;
     if (u?.name) {
-      out = { status: 'ok', profile: { name: String(u.name), avatarUrl: u.avatar?.avatar_72 ?? u.avatar?.avatar_240 ?? undefined } };
+      out = {
+        status: 'ok',
+        profile: {
+          name: String(u.name),
+          avatarUrl: u.avatar?.avatar_72 ?? u.avatar?.avatar_240 ?? undefined,
+          ...(typeof u.union_id === 'string' && u.union_id.trim()
+            ? { unionId: u.union_id.trim() }
+            : {}),
+        },
+      };
     } else {
       const miss = res?.code === 0 ? 'not_visible' : classifyContactErrorCode(res?.code);
       if (miss) out = { status: miss };
@@ -3332,11 +3341,43 @@ async function writeResourceToDisk(res: any, savePath: string, guard?: DownloadD
   }, guard);
 }
 
-const EXT_TO_FILE_TYPE: Record<string, string> = {
-  '.opus': 'opus', '.mp4': 'mp4', '.pdf': 'pdf',
-  '.doc': 'doc', '.docx': 'doc', '.xls': 'xls', '.xlsx': 'xls',
+export type LarkUploadFileType = 'opus' | 'mp4' | 'pdf' | 'doc' | 'xls' | 'ppt' | 'stream';
+export type LarkFileUploadMessageType = 'file' | 'media' | 'audio';
+export type UploadFileOptions = {
+  duration?: number;
+  sensitive?: boolean;
+  /** Outbound Feishu/Lark `msg_type` that will carry the returned `file_key` (default: `'file'`). */
+  msgType?: LarkFileUploadMessageType;
+};
+
+// Document extensions accepted by `/im/v1/files` for `msg_type: 'file'`.
+// `.mp4` and `.opus` are intentionally excluded here: uploading them with
+// `file_type: 'mp4' | 'opus'` binds the key to `msg_type: 'media' | 'audio'`
+// and Feishu rejects posting that key as `msg_type: 'file'` (HTTP 400 230055).
+const FILE_MSG_EXT_TO_FILE_TYPE: Readonly<Record<string, Exclude<LarkUploadFileType, 'opus' | 'mp4' | 'stream'>>> = {
+  '.pdf': 'pdf',
+  '.doc': 'doc', '.docx': 'doc',
+  '.xls': 'xls', '.xlsx': 'xls',
   '.ppt': 'ppt', '.pptx': 'ppt',
 };
+
+/**
+ * Resolve the `/im/v1/files` `file_type` matching the outbound `msg_type`.
+ *
+ * - `'media'` (video preview) -> `'mp4'`
+ * - `'audio'` (voice bubble)  -> `'opus'`
+ * - `'file'` (default)        -> document type (`pdf`/`doc`/`xls`/`ppt`) or
+ *                                `'stream'` (including `.mp4` and `.opus`)
+ */
+export function resolveLarkUploadFileType(
+  fileName: string,
+  targetMsgType: LarkFileUploadMessageType = 'file',
+): LarkUploadFileType {
+  if (targetMsgType === 'media') return 'mp4';
+  if (targetMsgType === 'audio') return 'opus';
+  const ext = extname(basename(fileName)).toLowerCase();
+  return Object.hasOwn(FILE_MSG_EXT_TO_FILE_TYPE, ext) ? FILE_MSG_EXT_TO_FILE_TYPE[ext]! : 'stream';
+}
 
 export async function uploadImage(larkAppId: string, imagePath: string | Buffer, opts?: { sensitive?: boolean }): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadImage');
@@ -3356,11 +3397,10 @@ export async function uploadImage(larkAppId: string, imagePath: string | Buffer,
   });
 }
 
-export async function uploadFile(larkAppId: string, source: string | { name: string; bytes: Buffer }, opts?: { duration?: number; sensitive?: boolean }): Promise<string> {
+export async function uploadFile(larkAppId: string, source: string | { name: string; bytes: Buffer }, opts?: UploadFileOptions): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadFile');
   const fileName = basename(typeof source === 'string' ? source : source.name);
-  const ext = extname(fileName).toLowerCase();
-  const fileType = EXT_TO_FILE_TYPE[ext] ?? 'stream';
+  const fileType = resolveLarkUploadFileType(fileName, opts?.msgType);
   // `duration` (ms) only applies to opus voice uploads — it sets the length
   // shown on the Feishu voice bubble. Lark wants ≥1000ms; clamp up.
   const duration = fileType === 'opus' && opts?.duration
@@ -3399,7 +3439,7 @@ export async function uploadFile(larkAppId: string, source: string | { name: str
       try {
         // SDK returns { file_key } directly (not wrapped in { code, data })
         const res: { file_key?: string } | null | undefined = await c.im.v1.file.create({
-          data: { file_type: fileType as any, file_name: fileName, file, ...(duration ? { duration } : {}) },
+          data: { file_type: fileType, file_name: fileName, file, ...(duration ? { duration } : {}) },
         });
         const fileKey = res?.file_key;
         if (!fileKey) throw new Error(`Failed to upload file: no file_key in response (${JSON.stringify(res)})`);

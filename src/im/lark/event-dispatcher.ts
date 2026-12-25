@@ -2034,6 +2034,36 @@ async function patchTimedOutCardActionResult(larkAppId: string, data: any, shape
   }
 }
 
+async function deliverTimedOutCardToastFallback(
+  larkAppId: string,
+  data: any,
+  content: string,
+): Promise<void> {
+  const operatorOpenId = cardActionOperatorOpenId(data);
+  if (operatorOpenId) {
+    try {
+      await sendUserMessage(larkAppId, operatorOpenId, content, 'text');
+    } catch (err) {
+      logger.warn(
+        `[card-action] slow toast DM fallback failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return;
+  }
+  const messageId = cardActionMessageId(data);
+  if (messageId) {
+    try {
+      await replyMessage(larkAppId, messageId, content, 'text');
+    } catch (err) {
+      logger.warn(
+        `[card-action] slow toast reply fallback failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    return;
+  }
+  logger.warn('[card-action] slow toast fallback skipped: missing operator open_id and card message_id');
+}
+
 async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: EventHandlers): Promise<any> {
   const eventId = eventIdForKey(data), key = cardActionKey(larkAppId, data);
   // Durable dedupe ONLY when the platform gave a stable per-interaction id:
@@ -2059,7 +2089,14 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
   cardActionInFlight.add(key);
   let timedOut = false;
   let deferredCardUpdateScheduled = false;
-  const work = handlers.handleCardAction(data, larkAppId)
+  let afterAckScheduled = false;
+  let rawWork: Promise<any>;
+  try {
+    rawWork = Promise.resolve(handlers.handleCardAction(data, larkAppId));
+  } catch (err) {
+    rawWork = Promise.reject(err);
+  }
+  const work = rawWork
     .then(shapeCardActionResult)
     .then(result => {
       if (!result?.deferredCard && typeof result?.afterAck !== 'function' && typeof result?.afterCardPatch !== 'function') return result;
@@ -2070,6 +2107,7 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
       // to the same message. Settle the intermediate update before starting the
       // continuation; otherwise a slow token request can overwrite the result.
       if (result.deferredCard) deferredCardUpdateScheduled = true;
+      if (typeof result.afterAck === 'function') afterAckScheduled = true;
       setTimeout(() => {
         void (async () => {
           let cardPatchApplied = false;
@@ -2108,7 +2146,12 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     })
     .catch(err => {
       logger.error(`Error handling card action: ${err}`);
-      return {};
+      return {
+        toast: {
+          type: 'error',
+          content: t('toast.action_failed', undefined, localeForBot(larkAppId)),
+        },
+      };
     });
 
   void work.then(result => {
@@ -2118,9 +2161,18 @@ async function handleCardActionAckSafe(data: any, larkAppId: string, handlers: E
     // issue a second, empty patch from this timeout fallback.
     if (deferredCardUpdateScheduled) return;
     if (!result.card && result.toast) {
-      // A toast-only result can't be re-surfaced after we already ACKed with the
-      // generic "后台处理中" toast: toasts ride the synchronous callback response,
-      // and the message-update API only patches the card. Log rather than drop.
+      // Handlers that supply an afterAck callback (e.g. stop_turn,
+      // substituteToggleRejection, inline ask) already receive `timedOut` and
+      // own any post-ACK user-visible fallback; do not double-notify.
+      if (afterAckScheduled) return;
+      const toastType = result.toast?.type;
+      const toastContent = typeof result.toast?.content === 'string' ? result.toast.content.trim() : '';
+      if ((toastType === 'error' || toastType === 'warning') && toastContent) {
+        logger.warn(`[card-action] slow handler resolved to a ${toastType} toast after ACK; delivering fallback notice`);
+        return deliverTimedOutCardToastFallback(larkAppId, data, toastContent);
+      }
+      // A non-error toast-only result can't be re-surfaced after we already ACKed
+      // with the generic "后台处理中" toast without noisy duplicate messages.
       logger.warn('[card-action] slow handler resolved to a toast-only result after ACK; not shown to user');
       return;
     }
