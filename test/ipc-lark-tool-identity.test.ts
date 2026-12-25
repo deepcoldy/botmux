@@ -123,6 +123,76 @@ function useRunAsTurn(allowedUsers: string[]) {
   vi.spyOn(larkClient, 'resolveUnionIdFromOpenId').mockResolvedValue('on_sender');
   return botConfig;
 }
+describe('private scheduler tool identity', () => {
+  beforeEach(() => {
+    session.chatId = 'schedule-private:a1b2c3d4:run';
+    session.session.chatId = session.chatId;
+  });
+  it.each(['schedule-private', 'schedule-private:a1b2c3d4', 'schedule-private:a1b2c3d4:run'])(
+    'allows the bound bot and requesting user to use tools at %s', async chatId => {
+      session.chatId = chatId;
+      session.session.chatId = chatId;
+      const bot = await request('bot');
+      expect(bot.status).toBe(200);
+      expect(await bot.json()).toMatchObject({ appId: 'cli_bound', credential: 'bound-bot-token' });
+      const user = await request('user');
+      expect(user.status).toBe(200);
+      expect(await user.json()).toMatchObject({ appId: 'cli_bound', credential: 'bound-user-token' });
+    },
+  );
+  it('reads alert messages through the bound hosted bot', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } } } as any);
+    const forward = vi.fn().mockResolvedValue({ status: 200, data: Buffer.from('{"code":0,"data":{"items":[]}}'), headers: {} });
+    vi.mocked(bots.getBotClient).mockReturnValue({ httpInstance: { request: forward } } as any);
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'bot', botRequest: { method: 'GET',
+        path: '/open-apis/im/v1/messages?container_id_type=chat&container_id=oc_alerts', headers: {}, body: '' } }),
+    });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result).toMatchObject({ hosted: true, botResponse: { status: 200 } });
+    expect(JSON.parse(Buffer.from(result.botResponse.body, 'base64').toString())).toEqual({ code: 0, data: { items: [] } });
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({ method: 'GET',
+      url: 'https://open.feishu.cn/open-apis/im/v1/messages?container_id_type=chat&container_id=oc_alerts' }));
+    expect(botToken).not.toHaveBeenCalled();
+  });
+  it.each(['closed', 'disabled', 'apiOnly', 'unbound'])(
+    'refuses credentials when the private execution is %s', async change => {
+      if (change === 'closed') session.session.status = 'closed';
+      if (change === 'disabled') vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkToolBinding: false } } as any);
+      if (change === 'apiOnly') vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', apiOnly: true } } as any);
+      for (const mode of ['bot', 'user']) {
+        const response = await request(mode, change === 'unbound' ? '00'.repeat(32) : binding.accessKey);
+        expect(response.status).toBe(403);
+        expect(await response.json()).not.toHaveProperty('credential');
+      }
+      expect(botToken).not.toHaveBeenCalled();
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    },
+  );
+  it.each(['closed', 'disabled', 'apiOnly', 'virtual'])(
+    'withholds hosted results when the private execution becomes %s during the request', async change => {
+      const cfg: any = { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } };
+      vi.mocked(bots.getBot).mockImplementation(() => ({ config: cfg }) as any);
+      const forward = vi.fn().mockImplementation(async () => {
+        if (change === 'closed') session.session.status = 'closed';
+        if (change === 'disabled') cfg.larkToolBinding = false;
+        if (change === 'apiOnly') cfg.apiOnly = true;
+        if (change === 'virtual') session.chatId = 'http_async_runner';
+        return { status: 200, data: Buffer.from('private-alert-result'), headers: {} };
+      });
+      vi.mocked(bots.getBotClient).mockReturnValue({ httpInstance: { request: forward } } as any);
+      const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+        body: JSON.stringify({ mode: 'bot', botRequest: { method: 'GET', path: '/open-apis/im/v1/chats', headers: {}, body: '' } }),
+      });
+      expect(forward).toHaveBeenCalledOnce();
+      expect(response.status).toBe(403);
+      expect(await response.text()).not.toContain('private-alert-result');
+    },
+  );
+});
 describe('session application identity route', () => {
   it('returns hosted transport instead of an SDK-local tenant token', async () => {
     vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: {
@@ -208,7 +278,10 @@ describe('session application identity route', () => {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
       body: JSON.stringify({ mode: 'user', machineCredential: true }),
     });
-    it('exports only the selected machine access token without resolving the trigger user', async () => {
+    it.each(['oc_chat', 'schedule-private:a1b2c3d4:run'])(
+      'exports only the selected machine access token without resolving the trigger user (%s)', async chatId => {
+      session.chatId = chatId;
+      session.session.chatId = chatId;
       const response = await machineRequest();
       expect(response.status).toBe(200);
       const body = await response.json();
@@ -560,9 +633,14 @@ describe('session application identity route', () => {
     expect(await user.json()).toEqual({ ok: true, appId: 'cli_bound', mode: 'user', credentialType: 'user_access_token', credential: 'bound-user-token' });
     expect(tokens.resolveUserToken).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender', undefined, undefined);
   });
-  it.each(['linux', 'darwin'] as const)(
-    'serves an ownerless schedule child through its exact-turn tool actor only on %s', async platform => {
+  it.each([
+    ['linux', 'oc_chat'], ['darwin', 'oc_chat'],
+    ['linux', 'schedule-private:a1b2c3d4:run'], ['darwin', 'schedule-private:a1b2c3d4:run'],
+  ] as const)(
+    'serves an ownerless schedule child through its exact-turn tool actor on %s at %s', async (platform, chatId) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+    session.chatId = chatId;
+    session.session.chatId = chatId;
     const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
     session.managedTurnOrigin = {
       ...session.managedTurnOrigin,

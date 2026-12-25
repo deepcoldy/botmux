@@ -6910,12 +6910,20 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && headlessChatId(ds.session.headless.id) === ds.chatId;
   let botConfig: { larkToolBinding?: boolean; apiOnly?: boolean } | undefined;
   try { botConfig = targetLarkAppId ? larkToolBotConfig(targetLarkAppId) : undefined; } catch { /* bot missing */ }
+  // Private scheduler addresses have no chat UI, but retain their bound tool
+  // identity. Use the same capability as the worker at admission and after
+  // every await; chat-write routes keep their separate transport guard.
+  const toolIdentityAvailable = (
+    target: { chatId?: string; session?: Pick<Session, 'headless'> },
+    liveBot: { apiOnly?: boolean } | undefined,
+  ): boolean => larkToolIdentityEnabled({
+    chatId: target.chatId ?? '', apiOnly: liveBot?.apiOnly, headless: target.session?.headless,
+  });
   if ((!ds && !detachedScheduled)
     || (ds && ds.session.status !== 'active')
     || (isHeadlessSessionChatId(targetChatId) && !validHeadlessSession)
     || botConfig?.apiOnly === true
-    || (targetChatId !== undefined && !validHeadlessSession
-      && sessionTransportDisabled({ chatId: targetChatId, larkAppId: targetLarkAppId }))
+    || !toolIdentityAvailable({ chatId: targetChatId, session: ds?.session }, botConfig)
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
@@ -7013,9 +7021,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           && ds.session.chatId === targetSessionChatId && ds.managedTurnOrigin === documentOrigin
           && (ds.managedTurnOrigin?.identityTurnId ?? ds.managedTurnOrigin?.turnId) === documentTurn
           && !!documentExecution && !!documentExecutionInput && currentTurnPeerAttestationStable(documentExecution, documentExecutionInput)
-          && (validHeadlessSession || !sessionTransportDisabled(ds))
+          && toolIdentityAvailable(ds, liveBot)
           : !!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
-            && !sessionTransportDisabled(detachedScheduled))
+            && toolIdentityAvailable(detachedScheduled, liveBot))
         && documentOrigin?.provenanceIncomplete !== true
         && JSON.stringify(ds?.managedTurnOrigin?.trustedCaller ?? null) === documentCallerSnapshot
         && (!liveDelegated || !liveDelegated.denialReason && !!liveDelegated.targetOpenId && liveDelegated.tools.includes('lark-cli'))
@@ -7198,11 +7206,11 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
             && ds.larkAppId === targetLarkAppId && ds.chatId === targetChatId
             && ds.session.chatId === targetSessionChatId
             && (!isHeadlessSessionChatId(ds.chatId) || validHeadlessSession)
-            && (validHeadlessSession || !sessionTransportDisabled(ds))
+            && toolIdentityAvailable(ds, live)
           : !!liveBackground && liveBackground.job.id === detachedScheduled?.job.id
             && targetMatches(liveBackground) && !liveBackground.session.headless
             && (!liveBackground.ds || (targetMatches(liveBackground.ds) && !liveBackground.ds.session.headless))
-            && !sessionTransportDisabled(liveBackground);
+            && toolIdentityAvailable(liveBackground, live);
         if (!targetStillValid || live.apiOnly === true || !larkUserNative(live.triggerUserAuth)
           || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, live)) {
           return jsonRes(res, 409, { ok: false, error: 'lark_tool_machine_policy_changed' });
@@ -7236,9 +7244,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           return live.larkTransport?.mode === 'hosted' && live.apiOnly !== true && !botSecretWithheld(live)
             && boundLarkToolRequest(req, params.sessionId, live.larkAppId, live)
             && (ds ? findSession(params.sessionId) === ds && ds.session.status === 'active'
-              && ds.larkAppId === live.larkAppId && (validHeadlessSession || !sessionTransportDisabled(ds))
+              && ds.larkAppId === live.larkAppId && toolIdentityAvailable(ds, live)
               : !!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
-                && !sessionTransportDisabled(detachedScheduled));
+                && toolIdentityAvailable(detachedScheduled, live));
         } catch { return false; }
       };
       if (!current()) return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
@@ -7279,16 +7287,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (botSecretWithheld(bot)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_bot_identity_withheld' });
     }
-    const validHeadlessSessionAfterToken = !!ds?.session.headless
-      && ds.session.headless.source === 'cli'
-      && isHeadlessId(ds.session.headless.id)
-      && headlessChatId(ds.session.headless.id) === ds.chatId;
     const stillValidSession = ds
       ? (findSession(params.sessionId) === ds && ds.session.status === 'active'
-        && (validHeadlessSessionAfterToken || !sessionTransportDisabled(ds))
+        && toolIdentityAvailable(ds, bot)
         && ds.larkAppId === bot.larkAppId)
       : (!!backgroundInput && !!detachedScheduled && backgroundContextStillValid(backgroundInput, detachedScheduled)
-        && !sessionTransportDisabled({ chatId: targetChatId, larkAppId: bot.larkAppId }));
+        && toolIdentityAvailable(detachedScheduled, bot));
     if (!stillValidSession || !boundLarkToolRequest(req, params.sessionId, bot.larkAppId)) {
       return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
     }
@@ -7812,8 +7816,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           === (liveOrigin?.callerOpenId ? turnCaller : turnPrincipal))
       && ds.managedTurnOrigin?.identityTurnId === identityTurnId)
     : (!!backgroundInput && !!detachedForUser && backgroundContextStillValid(backgroundInput, detachedForUser));
-  // Caller/turn stability does not imply that the original transport still
-  // exists. Unlike bot credentials, personal credentials must never enter a
+  // Caller/turn stability does not imply that the original tool capability
+  // still exists. Unlike bot credentials, personal credentials must never enter a
   // headless session, including one created while the provider was awaited.
   const userTargetStillValid = () => {
     try {
@@ -7841,9 +7845,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
             // A detached stored identity can remain valid while the active registry
             // is replaced. Check that live replacement too, not only the old snapshot.
             && (!liveDetached.ds || (targetMatches(liveDetached.ds) && !liveDetached.ds.session.headless))
-            && !sessionTransportDisabled(liveDetached)
+            && toolIdentityAvailable(liveDetached, liveBot)
           : !!liveDs && liveDs.session.status === 'active' && targetMatches(liveDs)
-            && !liveDs.session.headless && !sessionTransportDisabled(liveDs));
+            && !liveDs.session.headless && toolIdentityAvailable(liveDs, liveBot));
     } catch { return false; }
   };
   const requestingUserStillCurrent = () => userTargetStillValid()
