@@ -10160,11 +10160,15 @@ export function createLarkEventDispatcherRuntime(
         // target lists cannot synthesize a turn and must not silence normal Bot.
         && substituteCfg.targets.some(target => !target.appId && !!(target.openId || target.userId || target.unionId))
         && isUnprefixedMentionlessCandidate(substituteCfg.personalSubstitute);
-      if (personalMentionlessUnprefixedCandidate) {
+      const personalEmptyPrefixGroupRoute = chatType === 'group'
+        && substituteCfg?.personalSubstitute?.triggerPrefixes?.length === 0
+        && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type);
+      if (personalEmptyPrefixGroupRoute) {
         // A missing trigger conflates policy rejection with an owner echo. Check
         // the same authenticated identity, persisted message id and signature
-        // projection before either direct-Bot or fallback ordinary routing can
-        // claim the event. This must stay silent in either arrival order.
+        // projection before any explicit-empty-prefix group route can claim the
+        // event. This includes direct @Bot + @target, whose mention disables the
+        // mentionless candidate but must never make an echo visible as Bot input.
         const echoText = stripLeadingMentions(
           (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
         ).trim();

@@ -10986,6 +10986,10 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     { route: 'direct', echo: 'signed', order: 'bridge-first' },
     { route: 'direct', echo: 'known', order: 'ws-first' },
     { route: 'direct', echo: 'known', order: 'bridge-first' },
+    { route: 'direct-target', echo: 'signed', order: 'ws-first' },
+    { route: 'direct-target', echo: 'signed', order: 'bridge-first' },
+    { route: 'direct-target', echo: 'known', order: 'ws-first' },
+    { route: 'direct-target', echo: 'known', order: 'bridge-first' },
   ] as const)('personalSubstitute: $echo owner echo is never replayed through $route ordinary routing ($order)', async ({ route, echo, order }) => {
     setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
     const personal = {
@@ -10999,9 +11003,10 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     else mockGetChatMode.mockResolvedValue('group');
     const senderOpenId = echo === 'signed' ? 'ou_sub' : USER_OPEN_ID;
     const text = echo === 'signed' ? 'answer\n\n本条消息由AI回答' : 'ordinary answer';
-    const mentions = route === 'direct'
-      ? [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }]
-      : [];
+    const mentions = route === 'fallback' ? [] : [
+      { key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } },
+      ...(route === 'direct-target' ? [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }] : []),
+    ];
     const suffix = `${route}_${echo}_${order.replace('-', '_')}`;
     const event = makeUserMessageEvent({
       senderOpenId, messageId: `om_echo_${suffix}`, rootId: `om_owned_${suffix}`,
@@ -11025,7 +11030,10 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       chatType: 'group' as const, chatMode: 'group' as const, isExternal: false,
       rootMessageId: event.message.root_id,
       sender: { openId: senderOpenId, senderType: 'user', isSelf: echo === 'signed' },
-      mentions: route === 'direct' ? [{ openId: MY_OPEN_ID, name: 'BotA', isSelf: false }] : [],
+      mentions: route === 'fallback' ? [] : [
+        { openId: MY_OPEN_ID, name: 'BotA', isSelf: false },
+        ...(route === 'direct-target' ? [{ openId: 'ou_sub', name: 'Owner', isSelf: echo === 'signed' }] : []),
+      ],
       text, hasAttachments: false, createdAtMs: Number(event.message.create_time),
     };
     const runWs = async () => {
