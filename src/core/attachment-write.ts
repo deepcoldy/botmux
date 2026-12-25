@@ -48,7 +48,14 @@ export function prepareRealAttachmentRoot(rootInput: string, anchorInput: string
       info = lstatSync(current);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
-      mkdirSync(current, { mode: 0o700 });
+      try {
+        mkdirSync(current, { mode: 0o700 });
+      } catch (mkdirError) {
+        // Another worker/process can create the same component between the
+        // lstat and mkdir; re-validate the winner below instead of failing the
+        // whole download.
+        if ((mkdirError as NodeJS.ErrnoException).code !== 'EEXIST') throw mkdirError;
+      }
       info = lstatSync(current);
     }
     if (info.isSymbolicLink() || !info.isDirectory() || realpathSync(current) !== current) {

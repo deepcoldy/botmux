@@ -33,8 +33,8 @@ function isConfigSidecar(candidate: string, configPath: string): boolean {
     && candidateName.startsWith(configName);
 }
 
-function canonical(path: string): string {
-  const resolved = resolvePathThroughSymlinksOrNearest(path, 'substitute-read-only-guard');
+function canonical(path: string, baseCwd?: string): string {
+  const resolved = resolvePathThroughSymlinksOrNearest(path, 'substitute-read-only-guard', baseCwd);
   if (!resolved) throw new Error('empty path');
   return resolved;
 }
@@ -44,7 +44,11 @@ function expanded(raw: string, home: string): string {
 }
 
 interface TargetedRead {
+  /** Lexically resolved absolute path for prefix/glob reasoning. */
   candidate: string;
+  /** Original path before lexical `..` folding, for kernel-style symlink walk. */
+  walkPath: string;
+  baseCwd: string;
   recursive: boolean;
   /** Static directory prefix before the first glob-magic path segment. */
   globPrefix?: string;
@@ -55,26 +59,27 @@ function targetedPath(input: GuardInput, home: string): TargetedRead | undefined
   const body = input.tool_input && typeof input.tool_input === 'object' && !Array.isArray(input.tool_input)
     ? input.tool_input as Record<string, unknown> : {};
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
-  const from = (key: string, optional: boolean): string | undefined | null => {
-    const raw = body[key];
-    if (typeof raw !== 'string' || !raw) return optional ? undefined : null;
-    const value = expanded(raw, home);
-    return isAbsolute(value) ? resolve(value) : resolve(cwd, value);
+  const from = (key: string, optional: boolean): { raw: string; lexical: string } | undefined | null => {
+    const rawValue = body[key];
+    if (typeof rawValue !== 'string' || !rawValue) return optional ? undefined : null;
+    const raw = expanded(rawValue, home);
+    const lexical = isAbsolute(raw) ? resolve(raw) : resolve(cwd, raw);
+    return { raw, lexical };
   };
   if (tool === 'Read') {
-    const candidate = from('file_path', false);
-    return candidate == null ? candidate : { candidate, recursive: false };
+    const path = from('file_path', false);
+    return path == null ? path : { candidate: path.lexical, walkPath: path.raw, baseCwd: cwd, recursive: false };
   }
   if (tool === 'NotebookRead') {
-    const candidate = from('notebook_path', false);
-    return candidate == null ? candidate : { candidate, recursive: false };
+    const path = from('notebook_path', false);
+    return path == null ? path : { candidate: path.lexical, walkPath: path.raw, baseCwd: cwd, recursive: false };
   }
   if (tool === 'Grep') {
-    const candidate = body.path === undefined ? resolve(cwd) : from('path', false);
-    return candidate == null ? candidate : { candidate, recursive: true };
+    const path = body.path === undefined ? { raw: cwd, lexical: resolve(cwd) } : from('path', false);
+    return path == null ? path : { candidate: path.lexical, walkPath: path.raw, baseCwd: cwd, recursive: true };
   }
   if (tool === 'Glob') {
-    const base = body.path === undefined ? resolve(cwd) : from('path', false);
+    const base = body.path === undefined ? { raw: cwd, lexical: resolve(cwd) } : from('path', false);
     if (base == null) return null;
     const pattern = typeof body.pattern === 'string' && body.pattern ? expanded(body.pattern, home) : '**/*';
     const absolute = isAbsolute(pattern);
@@ -82,11 +87,13 @@ function targetedPath(input: GuardInput, home: string): TargetedRead | undefined
     // Recursive globs containing parent segments are needlessly ambiguous at
     // trust boundaries. Callers can select a literal base path instead.
     if (segments.includes('..')) return null;
-    const patternBase = absolute ? '/' : base;
+    const patternBase = absolute ? '/' : base.lexical;
     const magicAt = segments.findIndex(segment => /[*?[\]{}()]/.test(segment));
     const candidate = resolve(patternBase, ...segments);
     return {
       candidate,
+      walkPath: candidate,
+      baseCwd: cwd,
       recursive: true,
       ...(magicAt >= 0 ? { globPrefix: resolve(patternBase, ...segments.slice(0, magicAt)) } : {}),
     };
@@ -106,7 +113,7 @@ export function substituteReadOnlyLocalReadAllowed(
   const sessionId = env.BOTMUX_SESSION_ID?.trim();
   const home = env.HOME?.trim() || homedir();
   const targeted = targetedPath(input, home);
-  if (targeted === null || !dataDir) return false;
+  if (targeted == null || !dataDir) return false;
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   try {
     const configAuthorities: ConfigAuthority[] = [env[BOTS_CONFIG_ENV], env.BOTMUX_GLOBAL_CONFIG_FILE]
@@ -115,15 +122,19 @@ export function substituteReadOnlyLocalReadAllowed(
         const lexical = isAbsolute(value.trim()) ? resolve(value.trim()) : resolve(cwd, value.trim());
         return { lexical, canonical: canonical(lexical) };
       });
+    const dataDirLexical = resolve(dataDir);
+    const botsRoot = join(dirname(dataDirLexical), 'bots');
     const protectedRoots = [...new Set([
-      canonical(resolve(dataDir)),
+      canonical(dataDirLexical),
       canonical(join(home, '.botmux')),
+      // Per-bot homes live beside the session data root in multi-fleet layouts.
+      canonical(botsRoot),
       // Multi-fleet deployments can pin the registry and global config outside
       // the default data/home roots; the child receives those exact paths.
       ...configAuthorities.map(config => config.canonical),
     ])];
-    const candidate = canonical(targeted?.candidate ?? resolve(cwd));
-    const lexicalCandidate = targeted?.candidate ?? resolve(cwd);
+    const candidate = canonical(targeted.walkPath, targeted.baseCwd);
+    const lexicalCandidate = targeted.candidate;
     if (sessionId) {
       const lexicalAllow = substituteReadOnlyAttachmentsRoot(dataDir, sessionId);
       const canonicalDataDir = canonical(resolve(dataDir));
@@ -139,8 +150,8 @@ export function substituteReadOnlyLocalReadAllowed(
       if (actualAllow === expectedAllow && actualInAllow) return true;
       if (lexicalInAllow || actualInAllow) return false;
     }
-    if (targeted?.globPrefix) {
-      const prefix = canonical(targeted.globPrefix);
+    if (targeted.globPrefix) {
+      const prefix = canonical(targeted.globPrefix, targeted.baseCwd);
       if (protectedRoots.some(root => covers(root, prefix) || covers(prefix, root))) return false;
     }
     if (targeted?.recursive

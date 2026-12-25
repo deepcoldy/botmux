@@ -84,6 +84,37 @@ describe('substitute local read guard', () => {
     expect(substituteReadOnlyLocalReadAllowed(read(join(attachmentRoot, 'alias.json')), env)).toBe(false);
   });
 
+  it('does not fold symlink `..` segments before kernel path resolution', () => {
+    const botDir = join(dataDir, 'bots', 'other-bot');
+    const parentQueue = join(dataDir, 'bots', 'queue.json');
+    mkdirSync(botDir, { recursive: true });
+    writeFileSync(parentQueue, 'OLD_GROUP_MESSAGES');
+    const link = join(work, 'link');
+    symlinkSync(botDir, link, 'dir');
+    // Do not use path.join here: it lexically folds `..` before the guard sees
+    // the path, which is the bypass being tested.
+    const dottedQueue = `${link}/../queue.json`;
+    const dottedDir = `${link}/..`;
+    expect(substituteReadOnlyLocalReadAllowed(read(dottedQueue), env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({
+      tool_name: 'Grep', tool_input: { path: dottedDir, pattern: 'recent' }, cwd: work,
+    }, env)).toBe(false);
+  });
+
+  it('denies other bot homes beside a custom session data root', () => {
+    const customDataDir = join(root, 'fleet-data', 'data');
+    const otherBotCred = join(root, 'fleet-data', 'bots', 'other-bot', 'send-cred.json');
+    mkdirSync(dirname(otherBotCred), { recursive: true });
+    writeFileSync(otherBotCred, 'secret');
+    const customEnv = { ...env, SESSION_DATA_DIR: customDataDir };
+    expect(substituteReadOnlyLocalReadAllowed(read(otherBotCred), customEnv)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({
+      tool_name: 'Grep',
+      tool_input: { path: join(root, 'fleet-data', 'bots'), pattern: 'secret' },
+      cwd: work,
+    }, customEnv)).toBe(false);
+  });
+
   it('denies host-pinned config files outside the default Botmux roots', () => {
     const fleetDir = join(root, 'fleet');
     const botsConfig = join(fleetDir, 'bots.json');
