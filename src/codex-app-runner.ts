@@ -3007,14 +3007,18 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
       // (hang). Canonical → settle directly; non-canonical → bounded reconcile.
       // When the start response is still pending, item notifications (including
       // commentary) are buffered and only replayed in the response continuation;
-      // settling here would bypass that replay and miss the lastNonFinalMessage
-      // guard. Defer to the unified replay/settle path once the response resolves.
-      if (!turn.startResponsePending && turn.completionSeen && turn.terminalCompletion) {
+      // settling the CANONICAL completion here would bypass that replay and miss
+      // the lastNonFinalMessage guard, so defer it to the continuation. The
+      // non-canonical / missing-id branch must still run bounded-history reconcile
+      // immediately (the continuation's resume path no-ops once the rejected
+      // steer leaves accepted.length === 1), otherwise the turn hangs with the
+      // completion stranded in terminalCompletion.
+      if (turn.completionSeen && turn.terminalCompletion) {
         const bufferedId = typeof turn.terminalCompletion.id === 'string'
           ? turn.terminalCompletion.id
           : undefined;
         if (bufferedId !== undefined && bufferedId === turn.canonicalNativeTurnId) {
-          settleSteeredCompletion(turn, turn.terminalCompletion);
+          if (!turn.startResponsePending) settleSteeredCompletion(turn, turn.terminalCompletion);
         } else {
           void reconcileSteeredGroupFromHistory(turn, bufferedId);
         }

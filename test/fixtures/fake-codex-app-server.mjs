@@ -1085,12 +1085,13 @@ function handle(request) {
       const { threadId, turnId } = activeTurn;
       const text = 'buffered commentary note';
       const item = { id: 'message-reject-commentary', type: 'agentMessage', phase: 'commentary', text };
+      const completeId = process.env.FAKE_STEER_NONCANON === '1' ? 'turn-foreign-nc' : turnId;
       // Commentary + thin completion then a DEFINITE steer rejection, in one
       // chunk, while the root start response is still held (startResponsePending).
       writeBatch([
         { method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: item.id, delta: text } },
         { method: 'item/completed', params: { threadId, turnId, item } },
-        { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } },
+        { method: 'turn/completed', params: { threadId, turn: { id: completeId, status: 'completed' } } },
         { id: request.id, error: { code: -32601, message: 'active turn not steerable' } },
       ]);
       if (process.env.FAKE_CODEX_REJECT_MARKER) {

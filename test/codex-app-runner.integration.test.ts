@@ -4918,6 +4918,51 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it('still reconciles a non-canonical rejection completion while start response pending', async () => {
+    // P2 (review follow-up): gating the whole completion branch on
+    // startResponsePending stranded the non-canonical / missing-id completion.
+    // Only the canonical settle is deferred; non-canonical must immediately run
+    // bounded-history reconcile, which finds no match and fails closed instead
+    // of hanging after the held root response is released.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-reject-noncanon-pending-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const releaseStart = join(dir, 'release-start');
+    const rejectMarker = join(dir, 'reject-sent');
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-reject-commentary-pending', control.bootstrap.path, {
+      env: {
+        FAKE_CODEX_START_RELEASE: releaseStart,
+        FAKE_CODEX_REJECT_MARKER: rejectMarker,
+        FAKE_STEER_NONCANON: '1',
+      },
+    });
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(`legacy:${text}`, { text }, replyTurnId, true);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_ncp_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow', 'om_ncp_follow');
+      await waitFor(harness, () => existsSync(rejectMarker), 10_000);
+      // Non-canonical reconcile must start even while the root response is held.
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'thread/turns/list'), 15_000);
+      writeFileSync(releaseStart, '1');
+      await waitFor(harness, () => control.finals.some(f => f.turnId === 'om_ncp_root'), 20_000);
+      const rootFinal = control.finals.find(f => f.turnId === 'om_ncp_root');
+      expect(rootFinal?.content).toContain('identity conflict');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('sends two ordered turn/steer requests, emits both acceptances, then one final', async () => {
     // PR #597 moved the runner's finals + lifecycle off terminal OSC onto the
     // signed control channel and serializes Lark turn/start requests (a queued
