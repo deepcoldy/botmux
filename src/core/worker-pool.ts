@@ -13675,13 +13675,21 @@ function latestCodexRpcInputForRespawn(ds: DaemonSession): boolean | undefined {
  * with the tri-state `codexRpcInput` field carried on the restart IPC. The bot
  * preference can be hot-toggled after spawn (it applies on the next restart),
  * so the frozen `initConfig` snapshot alone can disagree with what the worker
- * folds into `lastInitConfig` and re-engages. When the live resolver returns
- * undefined (lookup failure / blocked catalog), the IPC field is omitted and
- * the worker keeps the frozen snapshot — fall back to that same value.
+ * folds into `lastInitConfig` and re-engages.
  *
  * Card model selection must use this answer: in hybrid RPC the `--remote resume`
  * argv deliberately omits `--model` and TraeX has no one-shot settings/update
  * pin channel yet, so the native `/model` write is still required there.
+ *
+ * The live resolver normally returns a boolean. It returns `undefined` only for
+ * a bot lookup failure or a non-blocked resolution error; the restart IPC then
+ * omits the tri-state field and the worker keeps its current `lastInitConfig`
+ * (which earlier restart IPC patches may have updated). `ds.initConfig` is the
+ * frozen spawn snapshot and is the daemon-side fallback here. A blocked catalog
+ * state is thrown by the live resolver instead and surfaces as a restart start
+ * failure, not as this fallback. In the card flow the lookup and catalogue
+ * resolution have already succeeded before the pin is written, so the
+ * `undefined` fallback is not reachable on the synchronous path.
  */
 export function isEffectiveCodexRpcInputForRestart(ds: DaemonSession): boolean {
   let live: boolean | undefined;

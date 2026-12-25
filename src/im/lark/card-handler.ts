@@ -7177,6 +7177,20 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (freshStrict && !freshStrict.includes(slug)) {
         return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
       }
+      // Re-resolve the TraeX RPC mode after the model-discovery await: the bot
+      // preference can hot-toggle during that window, and requestSessionRestart
+      // reads the same live value when building the IPC. Validate the transport
+      // before persisting the pin so a late terminal→hybrid flip cannot leave a
+      // saved pin with neither the native `/model` write nor a restart to apply
+      // it. No await sits between this check and the branch below, so the value
+      // stays valid there.
+      let traexRestartOnly = false;
+      if (cliId === 'traex') {
+        traexRestartOnly = !isEffectiveCodexRpcInputForRestart(ds);
+        if (!traexRestartOnly && !deps.deliverPassthroughCommand) {
+          return rejectPick('card.reply_actions.model_unsupported');
+        }
+      }
       const beforePin = ds.session.modelPin ? { ...ds.session.modelPin } : undefined;
       try {
         writeSessionModelPin(ds, { model: slug, source: 'card', setBy: operatorOpenId, setAt: new Date().toISOString() });
@@ -7234,29 +7248,24 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         logger.info(`[${tag(ds)}] reply-card menu: model pin ${slug} applying via managed restart`);
         return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
       }
-      if (cliId === 'traex') {
-        // Re-resolve after the model-discovery await: the RPC preference can
-        // hot-toggle during that window, and requestSessionRestart reads the
-        // same live value when building the IPC.
-        const traexRestartOnly = !isEffectiveCodexRpcInputForRestart(ds);
-        if (traexRestartOnly) {
-          // TraeX applies the pin through the respawn argv (`traex resume
-          // --model <pin>`). The legacy `/model` write is redundant here and
-          // races the text/Enter submission window against worker teardown: a
-          // rejected write reports raw_input_write_failed even though the
-          // replacement process comes up with the pinned model. Use the single
-          // restart path. Hybrid RPC falls through to the native write below
-          // (its remote-resume argv omits the model and it has no pin settings
-          // update channel yet).
-          const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
-            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
-          } }, { applyModelPinNow: true });
-          if (!restart || restart.startFailure) {
-            return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
-          }
-          logger.info(`[${tag(ds)}] reply-card menu: traex model pin ${slug} applying via managed restart`);
-          return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
+      if (cliId === 'traex' && traexRestartOnly) {
+        // TraeX applies the pin through the respawn argv (`traex resume
+        // --model <pin>`). The legacy `/model` write is redundant here and
+        // races the text/Enter submission window against worker teardown: a
+        // rejected write reports raw_input_write_failed even though the
+        // replacement process comes up with the pinned model. Use the single
+        // restart path. Hybrid RPC falls through to the native write below
+        // (its remote-resume argv omits the model and it has no pin settings
+        // update channel yet). The mode was re-resolved and the seam checked
+        // before the pin was persisted.
+        const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
+          if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+        } }, { applyModelPinNow: true });
+        if (!restart || restart.startFailure) {
+          return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
         }
+        logger.info(`[${tag(ds)}] reply-card menu: traex model pin ${slug} applying via managed restart`);
+        return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
       }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };

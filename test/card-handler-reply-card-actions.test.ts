@@ -729,6 +729,39 @@ describe('reply_model_pick action', () => {
     expect(requestSessionRestartMock.mock.calls[0][2]).toBeUndefined();
   });
 
+  it('rejects a terminal→hybrid toggle without the seam before persisting the pin', async () => {
+    enableMenu('traex');
+    // The guard saw terminal mode and skipped the seam requirement; RPC flips
+    // on during discovery. The pre-write recheck must refuse instead of saving
+    // a pin that neither the native write nor the restart can apply.
+    effectiveRpcInputMock
+      .mockReturnValueOnce(false)
+      .mockReturnValueOnce(true);
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds), LARK_APP_ID);
+    expect(result.toast.type).toBe('warning');
+    expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).not.toHaveBeenCalled();
+  });
+
+  it('honors a hybrid→terminal toggle after discovery and uses the restart-only path', async () => {
+    enableMenu('traex');
+    // Guard saw hybrid (seam required); RPC flips off during discovery, so the
+    // pre-write recheck selects the argv restart and no `/model` write is sent.
+    effectiveRpcInputMock
+      .mockReturnValueOnce(true)
+      .mockReturnValueOnce(false);
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+    const deliver = vi.fn(() => true);
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(deliver).not.toHaveBeenCalled();
+    expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(
+      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true },
+    );
+  });
+
   it('does not require the raw passthrough seam for a terminal traex restart', async () => {
     enableMenu('traex');
     const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
