@@ -216,7 +216,7 @@ import {
   isDeferrableAuthorityReleaseReason,
   isVisibleTurnBoundaryRelease,
 } from '../../src/core/background-turn-authority.js';
-import { backgroundTaskSettledIds, eventTimeMs, isClaudeTurnDurationEvent } from '../../src/services/claude-transcript.js';
+import { backgroundTaskSettledIds, eventTimeMs, isClaudeMemoryToolUse, isClaudeTurnDurationEvent } from '../../src/services/claude-transcript.js';
 import { BusyReadyDeferralTracker, BusyReadyLogThrottle } from '../../src/utils/busy-ready-deferral.js';
 import { hasAcceptedFrozenWriteEvidence, trackAcceptedPtyWrites } from '../../src/utils/input-write-evidence.js';
 import { ClaudePermissionNoticeTracker } from '../../src/services/claude-action-prompt.js';
@@ -583,6 +583,7 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   // Real CLI-family predicate for extracted IPC cases; explicit scope stubs win.
   if (key === 'isCodexAppCliId') return (scope.isCodexAppCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isCodexAppCliId;
   if (key === 'isClaudeFamilyCliId') return (scope.isClaudeFamilyCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isClaudeFamilyCliId;
+  if (key === 'isClaudeMemoryToolUse') return (scope.isClaudeMemoryToolUse as typeof isClaudeMemoryToolUse | undefined) ?? isClaudeMemoryToolUse;
   if (key === 'boundedPublicCommentary') return boundedPublicCommentary;
   if (key === 'antigravityNativeQuotaLog') return scope.antigravityNativeQuotaLog;
   if (key === 'antigravityFoldedReconcilePending') return scope.antigravityFoldedReconcilePending;

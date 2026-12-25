@@ -19487,17 +19487,33 @@ function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn
     : rawEntries;
   if (entries.length > 0) {
     if (isClaudeFamilyCliId(lastInitConfig?.cliId)) {
-      for (const entry of entries) {
-        if (entry.kind !== 'text') continue;
+      const transcriptPath = turn.sourceJsonlPath ?? bridgeJsonlPath;
+      const memoryToolIds = new Set<string>();
+      if (transcriptPath && Array.isArray(ev.message?.content)) {
+        for (const block of ev.message.content) {
+          if (block && typeof block === 'object' && block.type === 'tool_use'
+            && typeof block.id === 'string'
+            && isClaudeMemoryToolUse(block, transcriptPath)) {
+            memoryToolIds.add(block.id);
+          }
+        }
+      }
+      entries.forEach((entry, index) => {
+        if (entry.kind !== 'text') return;
+        // A memory write after the closing answer is housekeeping, not proof
+        // that the preceding text was interim narration. Keep it out of the
+        // public progress channel so it is not duplicated from the final reply.
+        const nextNonText = entries.slice(index + 1).find(candidate => candidate.kind !== 'text');
+        if (nextNonText?.kind === 'tool_call' && memoryToolIds.has(nextNonText.id)) return;
         const text = boundedPublicCommentary(entry.text);
-        if (!text) continue;
+        if (!text) return;
         send({
           type: 'codex_commentary',
           turnId: target.turnId,
           ...(target.dispatchAttempt === undefined ? {} : { dispatchAttempt: target.dispatchAttempt }),
           text,
         });
-      }
+      });
     }
     observeCotEntries(entries, target);
   }

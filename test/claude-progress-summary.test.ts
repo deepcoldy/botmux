@@ -71,8 +71,11 @@ describe('Claude public progress narration', () => {
     ]), turn);
     expect(h.sent).toHaveLength(1);
     const text = h.sent[0].text as string;
-    expect(Array.from(text)).toHaveLength(400);
+    const original = Array.from('长'.repeat(600));
+    const characters = Array.from(text);
+    expect(characters.length).toBeLessThan(original.length);
     expect(text.endsWith('…')).toBe(true);
+    expect(characters.slice(0, -1)).toEqual(original.slice(0, characters.length - 1));
   });
 
   it('does not emit public commentary for a CLI outside the Claude family', () => {
@@ -101,6 +104,27 @@ describe('Claude public progress narration', () => {
     expect(h.sent).toEqual([{
       type: 'codex_commentary', turnId: 'om_origin', dispatchAttempt: 3, text: '继续处理上一轮。',
     }]);
+  });
+
+  it('does not expose the final answer released by post-answer memory writes', () => {
+    const transcriptPath = join(homedir(), '.claude', 'projects', '-repo', 'session.jsonl');
+    const memoryPath = join(homedir(), '.claude', 'projects', '-repo', 'memory', 'MEMORY.md');
+    const h = harness('claude-code');
+    const turn = { turnId: 'om_turn', dispatchAttempt: 1, isLocal: false, sourceJsonlPath: transcriptPath };
+    const answer = '这是最终答复，不应进入任务进展。';
+
+    h.observeThinkingAttribution(assistant('a1', [{ type: 'text', text: answer }]), turn);
+    h.observeThinkingAttribution(assistant('a2', [{
+      type: 'tool_use', id: 'mem-1', name: 'Write', input: { file_path: memoryPath },
+    }]), turn);
+    h.observeThinkingAttribution({
+      type: 'user',
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'mem-1', content: '' }] },
+    }, turn);
+    h.observeThinkingAttribution(assistant('a3', [{ type: 'text', text: '我也把结论保存到了 memory。' }]), turn);
+
+    expect(h.sent).toEqual([]);
+    expect(JSON.stringify(h.observeCotEntries.mock.calls)).toContain(answer);
   });
 
   it('reads a genius session plan through the shared Claude dialect', () => {
