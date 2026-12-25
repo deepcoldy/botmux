@@ -1172,6 +1172,37 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(estimateCostUsd(after, resolveCardPricingConfig())).toBeNull();
   });
 
+  it('does not let a non-metric pending fragment stand in for the attribution source', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-pending-notice-imposter.jsonl');
+    // Near-oversized file with derived-only A/B history, read once to establish
+    // the cache before the gap.
+    writeFileSync(p, '');
+    truncateSync(p, MAX_USAGE_TRANSCRIPT_BYTES - 4 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 })}\n`);
+    appendFileSync(p, `${codexModelLine('gpt-5-mini')}\n`);
+    appendFileSync(p, `${codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 })}\n`);
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+    // ~6MiB gap so the old A/B sources fall outside the final 4MiB tail.
+    appendFileSync(p, Buffer.alloc(6 * MiB, 0x20));
+    // Unterminated non-metric notice fragment.
+    const notice = JSON.stringify({ type: 'event_msg', payload: { type: 'agent_message', message: 'pending' } });
+    appendFileSync(p, notice);
+    const pending = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(pending.modelAttributionIncomplete).toBe(true);
+
+    // Terminate the notice, switch back to A and add a complete usage snapshot
+    // inside the tail. The fast path is complete, so no 32MiB widen runs and
+    // coverage must not be claimed from the notice's line start.
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+    const after = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(after.model).toBe('gpt-5');
+    expect(after.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(after, resolveCardPricingConfig())).toBeNull();
+  });
+
   it('recovers source-less pending derived after termination when widen covers its line start', () => {
     const MiB = 1024 * 1024;
     const p = join(dir, 'codex-pending-derived-cover.jsonl');
