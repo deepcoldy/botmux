@@ -616,7 +616,7 @@ describe('resolveSessionTranscriptPath — sandboxed-bot BOT_HOME fallback', () 
 
 describe('cliSupportsNativeUsage', () => {
   it('is true only for CLIs with a resolvable transcript (sync with the resolver switch)', () => {
-    for (const id of ['claude-code', 'aiden', 'seed', 'relay', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'atomcode']) {
+    for (const id of ['claude-code', 'aiden', 'seed', 'relay', 'genius', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'atomcode']) {
       expect(cliSupportsNativeUsage(id)).toBe(true);
     }
     // CLIs the resolver's switch has no case for → no native usage → hide the UI.

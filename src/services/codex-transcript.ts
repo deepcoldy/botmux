@@ -2174,6 +2174,38 @@ function terminalExecFallbacks(
   });
 }
 
+function codexTaskComplete(obj: any): { turnId: string; text: string } | undefined {
+  const p = obj?.payload;
+  if (obj?.type !== 'event_msg' || p?.type !== 'task_complete'
+    || typeof p.turn_id !== 'string' || !p.turn_id) return undefined;
+  return { turnId: p.turn_id, text: typeof p.last_agent_message === 'string' ? p.last_agent_message : '' };
+}
+
+/** The app-server's turn/completed notification omits last_agent_message.
+ * Read only the matching terminal, even when another turn has already started. */
+export function readCodexTurnFinal(path: string, turnId: string): string | undefined {
+  let answer: string | undefined;
+  try {
+    const endOffset = statSync(path).size;
+    scanJsonlBackward(path, {
+      endOffset,
+      floor: Math.max(0, endOffset - CODEX_RUNTIME_SCAN_MAX_BYTES),
+      dropPartialAtFloor: true,
+      onLine: (line, start) => {
+        // Match the CLI drainer: a record is complete only after its newline.
+        if (start + line.length === endOffset || !line.includes('"task_complete"')) return false;
+        let obj: any;
+        try { obj = JSON.parse(line.toString('utf8')); } catch { return false; }
+        const terminal = codexTaskComplete(obj);
+        if (terminal?.turnId !== turnId) return false;
+        if (obj.payload.error == null) answer = terminal.text;
+        return true;
+      },
+    });
+  } catch { return undefined; }
+  return answer;
+}
+
 /** Increment-read the rollout from `fromOffset`. Mirrors the byte-offset
  *  contract of claude-transcript.drainTranscript so callers can swap them
  *  out and reuse the existing fs.watch / poll wakeup machinery. */
@@ -2409,10 +2441,8 @@ export function drainCodexRollout(
     // task_complete also dedups codex's triple representation of one answer
     // (event_msg agent_message / response_item message / event_msg
     // task_complete). Mirrors the traex reader. See file header.
-    if (obj.type === 'event_msg'
-      && p.type === 'task_complete'
-      && typeof p.turn_id === 'string'
-      && p.turn_id.length > 0) {
+    const terminal = codexTaskComplete(obj);
+    if (terminal) {
       const failed = p.error !== null && p.error !== undefined;
       const replyRuntime = activeTurnRuntime?.turnId === p.turn_id ? activeTurnRuntime : undefined;
       const failureLimitKind = failed ? codexRolloutLimitKind(p.error) : undefined;
@@ -2430,7 +2460,7 @@ export function drainCodexRollout(
         rawId: lineId,
         timestampMs,
         kind: 'assistant_final',
-        text: typeof p.last_agent_message === 'string' ? p.last_agent_message : '',
+        text: terminal.text,
         ...(replyRuntime?.model ? { replyModel: replyRuntime.model } : {}),
         ...(replyRuntime?.reasoningEffort ? { replyReasoningEffort: replyRuntime.reasoningEffort } : {}),
         ...(failed ? {
@@ -2439,7 +2469,7 @@ export function drainCodexRollout(
           terminalErrorSummary: safeFailureSummary(p.error),
           ...(failureLimitKind ? { terminalLimitKind: failureLimitKind } : {}),
         } : {}),
-        sourceTurnId: p.turn_id,
+        sourceTurnId: terminal.turnId,
         ...(sourceSessionId ? { sourceSessionId } : {}),
       });
       activeNativeTurnId = undefined;

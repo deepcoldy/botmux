@@ -76,11 +76,12 @@ import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
 import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
-  readHistoryMessages, selectSessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+  readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { EXCLUDE_DASHBOARD_HISTORY_ENV } from './core/history-read-options.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { assertMessageOriginsAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import { assertMessageOriginsAllowed, currentChatOriginBlocker, readQuotedMessages } from './cli/quoted-read.js';
 import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
@@ -314,7 +315,7 @@ import {
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { supportsTaskSummary } from './services/task-progress-activity.js';
-import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress, replyCardPlanStart } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -12651,8 +12652,15 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, lookup.isChatBlocked);
-      const dashboardRead: DashboardHistoryRead = scopeArg === 'session' && lookup.policy !== 'on-demand'
+      const historyOriginBlocker = currentChatOriginBlocker(
+        process.env.BOTMUX_REMOTE_RUNNER_SESSION_TOOL === '1' && process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1'
+          ? s.chatId : undefined,
+        lookup.isChatBlocked,
+      );
+      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, historyOriginBlocker);
+      const dashboardRead: DashboardHistoryRead = shouldIncludeDashboardHistory(
+        scopeArg, lookup.policy, process.env[EXCLUDE_DASHBOARD_HISTORY_ENV] === '1',
+      )
         ? await readCurrentDashboardHistory(s)
         : { messages: [] };
       const dashboard = dashboardRead.messages;
@@ -12665,7 +12673,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
         expandMergeForward: async (botId, messageId, parsed, numberer) => {
           const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
           if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
-          await assertMessageOriginsAllowed(detail.items, lookup.isChatBlocked);
+          await assertMessageOriginsAllowed(detail.items, historyOriginBlocker);
           lookup.checkCurrent();
           return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
         },
@@ -13011,6 +13019,7 @@ import {
   resolveShowUsageQuota,
   resolveCostDisplay,
   DEFAULT_COST_DISPLAY,
+  resolveBotPricingOverrides,
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
@@ -13692,16 +13701,9 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
  *  secret）覆盖到注册表上——每次本地重载后必须把 env bot 重新注册回去压轴。 */
 let envPinnedRiffBot: import('./bot-registry.js').BotConfig | null = null;
 
-/** 从 bot 配置读取原始 pricing 覆盖块；沙盒内注册表不可读时回退 worker 透传的 env 快照。 */
+/** 从 bot 配置读取原始 pricing 覆盖块；未加载注册表时回退磁盘 bots.json，沙盒不可读时回退 worker 透传的 env 快照。 */
 function resolvePricingOverridesForCli(larkAppId: string): PricingOverrides | undefined {
-  try {
-    const fromRegistry = getBot(larkAppId)?.config?.pricing;
-    if (fromRegistry) return fromRegistry;
-  } catch { /* sandbox / unknown bot */ }
-  if (process.env.BOTMUX_LARK_APP_ID === larkAppId) {
-    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
-  }
-  return undefined;
+  return resolveBotPricingOverrides(larkAppId);
 }
 
 function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { session: SessionData; botConfig: import('./bot-registry.js').BotConfig } | null {
@@ -19280,7 +19282,7 @@ async function cmdSend(
                 larkAppId: appId,
                 sessionId: sid,
                 cliId,
-                planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                planSinceMs: replyCardPlanStart(cliId, record, hidden),
                 turnStartedAtMs: replyCardTurnStartedAtMs(record),
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
@@ -26515,6 +26517,12 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'bytedcli-audit-runner') {
     process.exit(await (await import('./cli/bytedcli-audit-run.js')).runBytedcliAuditRunner(process.argv.slice(3)));
   }
+  else if (__entrySubcommand === 'bytedcli-process-supervisor') {
+    const executableIndex = process.argv.indexOf('bytedcli');
+    const entryArgs = executableIndex >= 0 ? process.argv.slice(executableIndex) : process.argv.slice(2);
+    const exitCode = await (await import('./services/bytedcli-process-supervisor.js')).runBytedcliProcessSupervisor(entryArgs);
+    if (exitCode) process.exit(exitCode);
+  }
   else if (__entrySubcommand === 'cli-identity-runner') {
     await import('./cli-identity-runner.js');
     process.exit(process.exitCode ?? 0);
@@ -26528,6 +26536,20 @@ if (__entrySubcommand) {
   // core-only bind failure exits from within). Park here so the normal dispatch
   // below never runs. This awaits forever; the imported module owns exit().
   await new Promise<never>(() => {});
+}
+
+// Hidden: bytedcli process-supervision smoke. Exercises the same parent path used
+// by daemon authentication without needing an account, bot session or provider.
+if (command === '__bytedcli-auth-smoke') {
+  const home = process.argv[3];
+  if (!home) {
+    console.error('usage: __bytedcli-auth-smoke <scratch-home>');
+    process.exit(2);
+  }
+  const { runBytedcliInHome } = await import('./services/bytedcli-auth.js');
+  const result = await runBytedcliInHome(home, ['auth', 'status']);
+  console.log(JSON.stringify(result));
+  process.exit(0);
 }
 
 // Hidden: runtime host for the native Botmux.app shell (stdio JSON protocol,
@@ -28269,6 +28291,11 @@ switch (command) {
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
+    if (cliId === 'substitute-read-only-guard') {
+      // Hidden: process-scoped PreToolUse local-path guard for AI substitutes.
+      const { runSubstituteReadOnlyGuardHook } = await import('./skills/substitute-read-only-guard.js');
+      runSubstituteReadOnlyGuardHook();
+    }
     if (cliId === 'lead-only-guard') {
       // Hidden: PreToolUse guard of the dedicated lead-only plugin dir (never listed in help).
       const { runLeadOnlyGuardHook } = await import('./skills/lead-only-guard.js');

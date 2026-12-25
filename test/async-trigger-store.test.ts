@@ -170,6 +170,62 @@ describe('recordPending + lookup', () => {
     expect(readFileSync(corruptPath, 'utf-8')).toBe('{{corrupt');
   });
 
+  it('aligns recordCompleted and recordSteerParked with best-effort owner/corrupt fail-closed semantics (#5550)', () => {
+    recordPending('sess_sym', 'trg_a', 1000, 'cli_botA');
+    const filePath = join(tempDir, 'async-triggers', 'sess_sym.json');
+    const before = readFileSync(filePath, 'utf-8');
+
+    // Cross-owner and empty-owner calls must leave another bot's file byte-untouched.
+    recordCompleted('sess_sym', 'trg_a', 'hijacked', 2000, 'cli_botB');
+    recordCompleted('sess_sym', 'trg_a', 'hijacked-empty', 2100, '');
+    recordSteerParked('sess_sym', 'trg_a', 'trg_evil', 2200, 'cli_botB');
+    recordSteerParked('sess_sym', 'trg_a', 'trg_evil2', 2300, '');
+    expect(readFileSync(filePath, 'utf-8')).toBe(before);
+
+    // Same-owner calls still succeed normally.
+    recordSteerParked('sess_sym', 'trg_a', 'trg_b', 2400, 'cli_botA');
+    expect(lookupStrict('sess_sym', 'trg_a')?.result.steerParkedBy).toBe('trg_b');
+    recordCompleted('sess_sym', 'trg_a', 'owner final', 2500, 'cli_botA');
+    expect(lookupStrict('sess_sym', 'trg_a')?.result).toMatchObject({
+      status: 'completed',
+      content: 'owner final',
+    });
+
+    // Corrupt files are never clobbered or thrown over by best-effort writers.
+    const dir = join(tempDir, 'async-triggers');
+    mkdirSync(dir, { recursive: true });
+    const corruptPath = join(dir, 'sess_corrupt_sym.json');
+    writeFileSync(corruptPath, '{{corrupt', 'utf-8');
+    expect(() => recordCompleted('sess_corrupt_sym', 'trg_x', 'ok', 1000, 'cli_botA')).not.toThrow();
+    expect(() => recordSteerParked('sess_corrupt_sym', 'trg_x', 'trg_y', 1000, 'cli_botA')).not.toThrow();
+    expect(readFileSync(corruptPath, 'utf-8')).toBe('{{corrupt');
+  });
+
+  it('backfills ownerLarkAppId on ownerless legacy files when re-recording an existing trigger (#5550)', () => {
+    const dir = join(tempDir, 'async-triggers');
+    mkdirSync(dir, { recursive: true });
+    const legacyPath = join(dir, 'sess_legacy_ownerless.json');
+    writeFileSync(legacyPath, JSON.stringify({
+      latestTriggerId: 'trg_latest',
+      results: {
+        trg_existing: { status: 'completed', createdAt: 1000, completedAt: 1500, content: 'legacy answer' },
+        trg_latest: { status: 'pending', createdAt: 2000 },
+      },
+    }, null, 2), 'utf-8');
+
+    recordPending('sess_legacy_ownerless', 'trg_existing', 9999, 'cli_botA');
+
+    const got = lookupStrict('sess_legacy_ownerless', 'trg_existing');
+    expect(got?.ownerLarkAppId).toBe('cli_botA');
+    expect(got?.result).toEqual({
+      status: 'completed',
+      createdAt: 1000,
+      completedAt: 1500,
+      content: 'legacy answer',
+    });
+    expect(lookupStrict('sess_legacy_ownerless')?.triggerId).toBe('trg_latest');
+  });
+
   it('serializes under the per-session file lock against a concurrent cross-process writer', async () => {
     recordPending('sess_lock', 'trg_done', 1000, 'cli_test');
     const filePath = join(tempDir, 'async-triggers', 'sess_lock.json');

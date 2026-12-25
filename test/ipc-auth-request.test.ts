@@ -1765,6 +1765,9 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       triggerUserAuth: { enabled: true, tools: ['bytedcli'] },
     } } as any);
     vi.spyOn(meegoAuth, 'requestMeegoLogin').mockResolvedValue({ state: 'link', authUrl: MEEGO_URL });
+    // These IPC tests mock the login result without creating a real challenge;
+    // the proofless URL fence has dedicated real-state coverage elsewhere.
+    vi.spyOn(meegoAuth, 'meegoLoginUrlStillCurrent').mockReturnValue(true);
     // Nothing here may reach a real bytedcli: a Meego request also lists a
     // missing ByteCloud login, and listing it starts one. As on CI (no
     // bytedcli installed), there is no ByteCloud link unless a test gives one.
