@@ -163,6 +163,23 @@ export interface WikiLintStats {
   indexedLinks: number;
   inboxNotes: number;
   indexLines: number;
+  ledgerEntities?: number;
+  ledgerRelations?: number;
+}
+
+export interface WikiBuildIndexResult {
+  root: string;
+  indexPath: string;
+  markdown: string;
+  lines: number;
+  bytes: number;
+  formalPages: number;
+  aliasEntries: number;
+  commitmentEntries: number;
+  ledgerEntities: number;
+  truncated: boolean;
+  written: boolean;
+  lint?: WikiLintReport;
 }
 
 export interface WikiLintReport {
