@@ -31,7 +31,9 @@ import {
   nodeTerminalSignature,
 } from '../src/dashboard/web/v3-terminal.js';
 import type { RunNodeView, RunSummary, RunView } from '../src/workflows/v3/ops-projection.js';
-import { DagNode, NodeExecution, NodeInterventions, V3CancelButton } from '../src/dashboard/web/v3-components.js';
+import { DagNode, NodeExecution, NodeInterventions, V3CancelButton, V3Legend } from '../src/dashboard/web/v3-components.js';
+import './helpers/dashboard-i18n-register.js';
+import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { ui } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -534,5 +536,55 @@ describe('v3 dashboard 节点：负责 Bot、五类状态与耗时', () => {
     });
     expect(renderer.root.findAllByType('li')).toHaveLength(0);
     act(() => { renderer.unmount(); });
+  });
+});
+
+describe('v3 shared components follow the dashboard locale', () => {
+  it('renders the legend without Chinese under en and in Chinese under zh', () => {
+    const state = ui as any;
+    const previous = { locale: state.locale, translate: state.translate };
+    const switchTo = (locale: 'zh' | 'en') => {
+      state.locale = locale;
+      state.translate = createDashboardTranslator(locale);
+    };
+    try {
+      switchTo('en');
+      const en = renderToStaticMarkup(React.createElement(V3Legend));
+      expect(en).not.toMatch(/[\u4e00-\u9fff]/);
+      expect(en).toContain('In progress');
+      switchTo('zh');
+      expect(renderToStaticMarkup(React.createElement(V3Legend))).toContain('进行中');
+    } finally {
+      Object.assign(state, previous);
+    }
+  });
+
+  it('renders node card, detail, status line and terminal messages without Chinese under en', () => {
+    const state = ui as any;
+    const previous = { locale: state.locale, translate: state.translate };
+    const cjk = /[\u4e00-\u9fff]/;
+    try {
+      state.locale = 'en';
+      state.translate = createDashboardTranslator('en');
+      const running = node({
+        status: 'running',
+        hasPtyLog: true,
+        attempts: [{ n: 1, startedAt: 0, status: 'running' } as any],
+      });
+      const now = 7000;
+      const card = renderToStaticMarkup(React.createElement('svg', null,
+        React.createElement(DagNode, { box: { node: running, x: 0, y: 0, width: 200, height: 66 }, generatedAt: now, selected: false, onSelect: vi.fn() })));
+      const detail = renderToStaticMarkup(React.createElement(NodeExecution, { node: running, generatedAt: now }));
+      const markup = [card, detail, nodeStatusLine(running, now), formatV3Duration(7000)];
+      for (const html of markup) expect(html).not.toMatch(cjk);
+      const replay = buildNodeTerminalRender('r', running);
+      const empty = buildNodeTerminalRender('r', node());
+      const starting = buildNodeTerminalRender('r', node({ webTerminal: { status: 'live', sessionId: 's', webPort: 0 } as any }));
+      for (const r of [replay, empty, starting]) expect(r.html).not.toMatch(cjk);
+      expect(empty.html).toContain('No terminal record');
+      expect(buildReplayTerminalSrcdoc('/x', 'r / n')).not.toMatch(cjk);
+    } finally {
+      Object.assign(state, previous);
+    }
   });
 });

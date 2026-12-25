@@ -8,6 +8,7 @@
  */
 import type { RunNodeView } from '../../workflows/v3/ops-projection.js';
 import { XTERM_VENDOR_ASSETS, xtermVendorRootUrl } from '../../core/xterm-vendor-assets.js';
+import { t } from './ui.js';
 import { WEB_TERMINAL_APPEARANCE } from '../../core/web-terminal-appearance.js';
 
 export type NodeTerminalRenderKind = 'live' | 'replay' | 'empty';
@@ -47,7 +48,7 @@ export function buildNodeTerminalRender(
     return { kind: 'replay', signature, html: replayTerminalHtml(runId, node.id, wt?.status === 'closed') };
   }
 
-  const message = wt?.status === 'live' ? '终端正在启动，稍后刷新' : '暂无终端记录';
+  const message = wt?.status === 'live' ? t('workflow.v3t.starting') : t('workflow.v3t.empty');
   return { kind: 'empty', signature, html: emptyTerminalHtml(message) };
 }
 
@@ -56,9 +57,9 @@ function liveTerminalHtml(webPort: number, sessionId: string, host?: string): st
   return `<div class="v3-terminal-panel">
     <div class="v3-terminal-head">
       <span class="v3-terminal-dot live"></span>
-      <span>实时终端（只读）</span>
+      <span>${escapeHtml(t('workflow.v3t.live'))}</span>
       <span class="muted">:${webPort}</span>
-      <a class="btn-link" href="${escapeAttr(url)}" target="_blank" rel="noopener">新窗口打开</a>
+      <a class="btn-link" href="${escapeAttr(url)}" target="_blank" rel="noopener">${escapeHtml(t('workflow.v3t.openNew'))}</a>
     </div>
     <iframe class="v3-terminal-frame" src="${escapeAttr(url)}" title="v3 live terminal" loading="lazy"></iframe>
   </div>`;
@@ -70,9 +71,9 @@ function replayTerminalHtml(runId: string, nodeId: string, closed: boolean): str
   return `<div class="v3-terminal-panel">
     <div class="v3-terminal-head">
       <span class="v3-terminal-dot ${closed ? 'closed' : 'replay'}"></span>
-      <span>${closed ? '终端回放' : '终端记录'}</span>
+      <span>${escapeHtml(closed ? t('workflow.v3t.replay') : t('workflow.v3t.record'))}</span>
       <span class="muted">PTY log</span>
-      <a class="btn-link" href="${escapeAttr(endpoint)}" target="_blank" rel="noopener">下载/打开原始日志</a>
+      <a class="btn-link" href="${escapeAttr(endpoint)}" target="_blank" rel="noopener">${escapeHtml(t('workflow.v3t.rawLog'))}</a>
     </div>
     <iframe class="v3-terminal-frame" srcdoc="${escapeAttr(srcdoc)}" title="v3 terminal replay" loading="lazy"></iframe>
   </div>`;
@@ -95,6 +96,11 @@ function browserHost(): string {
 
 export function buildReplayTerminalSrcdoc(endpoint: string, title: string): string {
   const endpointJson = JSON.stringify(endpoint);
+  const msgJson = JSON.stringify({
+    login: t('workflow.v3t.needLogin'),
+    noLog: t('workflow.v3t.noLog'),
+    failed: t('workflow.v3t.loadFailed'),
+  }).replace(/</g, '\\u003c');
   const titleText = escapeHtml(title);
   // xterm 由 Dashboard 自己在根路径下提供（#1940 固定的 5.5.0 组），不走外部 CDN。
   // srcdoc 文档的相对地址按父页面（Dashboard，总在源站根路径）解析，与下面 fetch 的
@@ -123,6 +129,7 @@ export function buildReplayTerminalSrcdoc(endpoint: string, title: string): stri
   <script>
   (function(){
     var endpoint=${endpointJson};
+    var MSG=${msgJson};
     // v3 ephemeral workers spawn their PTY at DEFAULT_RENDER_COLS (=160, see
     // worker.ts) and never adopt, so the captured stream's TUI / box-drawing
     // is exactly 160 cols wide.  Fitting it into a narrower (or oddly-measured)
@@ -151,9 +158,9 @@ export function buildReplayTerminalSrcdoc(endpoint: string, title: string): stri
     doFit(); window.addEventListener('resize',doFit);
     fetch(endpoint,{credentials:'include'}).then(function(res){
       if(!res.ok){
-        if(res.status===401){status.textContent='需要登录 dashboard 后查看回放';}
-        else if(res.status===404){status.textContent='没有 PTY 日志';}
-        else{status.textContent='加载失败 HTTP '+res.status;}
+        if(res.status===401){status.textContent=MSG.login;}
+        else if(res.status===404){status.textContent=MSG.noLog;}
+        else{status.textContent=MSG.failed+' HTTP '+res.status;}
         return null;
       }
       var total=Number(res.headers.get('x-botmux-log-bytes')||0);
@@ -168,7 +175,7 @@ export function buildReplayTerminalSrcdoc(endpoint: string, title: string): stri
       term.write(new TextDecoder().decode(buf));
       setTimeout(doFit,0);
     }).catch(function(err){
-      status.textContent='加载失败: '+(err&&err.message?err.message:String(err));
+      status.textContent=MSG.failed+': '+(err&&err.message?err.message:String(err));
     });
     function formatBytes(n){
       if(!Number.isFinite(n)||n<=0)return '0 B';
