@@ -12,6 +12,9 @@ import {
 } from './cli-identity.js';
 import { rememberLarkToolDelegation } from './lark-tool-delegation.js';
 import { hostedTurnProvenance } from './hosted-turn-provenance.js';
+import { persistedCancelledCardTurnId, recordCancelledPreparationTurn } from './pending-repo-journal.js';
+
+export { persistedCancelledCardTurnId } from './pending-repo-journal.js';
 
 export type PendingRepoSetupMeta = Pick<
   PendingRepoSetup,
@@ -98,17 +101,6 @@ export function pendingOpeningTurnId(ds: DaemonSession): string | undefined {
     ?? ds.pendingTurnId
     ?? ds.pendingFollowUpInput?.turnId
     ?? ds.session.pendingRepoSetup?.turnId;
-}
-
-/** Display-only cancelled preparation-card turnId carried across restart.
- *  Verified against `cancelledActivationTurnIds` so display metadata can never
- *  target an active or uncancelled turn, and never used for execution/auth. */
-export function persistedCancelledCardTurnId(
-  session: Pick<Session, 'pendingRepoSetup' | 'cancelledActivationTurnIds'>,
-): string | undefined {
-  const candidate = session.pendingRepoSetup?.cancelledCardTurnId;
-  if (!candidate) return undefined;
-  return (session.cancelledActivationTurnIds ?? []).includes(candidate) ? candidate : undefined;
 }
 
 function extractPendingRepoSetupMeta(setup: PendingRepoSetup | undefined): PendingRepoSetupMeta | undefined {
@@ -412,6 +404,7 @@ export function commitPendingOpeningCancellation(
     return { cancelled: false };
   }
 
+  const legacyCardTurnId = persistedCancelledCardTurnId(ds.session);
   const setupMeta = extractPendingRepoSetupMeta(ds.session.pendingRepoSetup)
     ?? ds.pendingOpeningStop?.setupMeta;
   const hasTail = hasPendingQueuedActivationTail(ds.session);
@@ -425,13 +418,18 @@ export function commitPendingOpeningCancellation(
     cancelledActivationTurnIds: ds.session.cancelledActivationTurnIds
       ? [...ds.session.cancelledActivationTurnIds]
       : undefined,
+    cancelledPreparationTurnIds: ds.session.cancelledPreparationTurnIds
+      ? [...ds.session.cancelledPreparationTurnIds]
+      : undefined,
     initialUserTurnPending: ds.session.initialUserTurnPending,
   };
 
+  recordCancelledPreparationTurn(ds.session, legacyCardTurnId);
   if (targetTurnId) {
     ds.session.cancelledActivationTurnIds = [
       ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), targetTurnId]),
     ];
+    recordCancelledPreparationTurn(ds.session, targetTurnId);
   }
   ds.session.queuedPrompt = undefined;
   ds.session.queuedCodexAppText = undefined;
@@ -469,6 +467,7 @@ export function commitPendingOpeningCancellation(
     ds.session.queuedCodexAppMessageContext = priorSession.queuedCodexAppMessageContext;
     ds.session.pendingRepoSetup = priorSession.pendingRepoSetup;
     ds.session.cancelledActivationTurnIds = priorSession.cancelledActivationTurnIds;
+    ds.session.cancelledPreparationTurnIds = priorSession.cancelledPreparationTurnIds;
     ds.session.initialUserTurnPending = priorSession.initialUserTurnPending;
     if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed) {
       ds.pendingOpeningStop = undefined;
@@ -812,6 +811,10 @@ export async function settleCancelledPendingOpeningInCommit(
     const priorWorkingDir = ds.workingDir;
     const priorSessionWorkingDir = ds.session.workingDir;
     const priorRiffRepoDirs = ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined;
+    const priorCancelledPreparationTurnIds = ds.session.cancelledPreparationTurnIds
+      ? [...ds.session.cancelledPreparationTurnIds]
+      : undefined;
+    recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
     opts.pinWorkingDir();
     try {
       sessionStore.updateSession(ds.session);
@@ -819,6 +822,7 @@ export async function settleCancelledPendingOpeningInCommit(
       ds.workingDir = priorWorkingDir;
       ds.session.workingDir = priorSessionWorkingDir;
       ds.session.riffRepoDirs = priorRiffRepoDirs;
+      ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
       throw err;
     }
     transferPendingOpeningStopReceipt(ds);
@@ -870,13 +874,20 @@ export async function settleCancelledPendingOpeningInCommit(
       cancelledActivationTurnIds: ds.session.cancelledActivationTurnIds
         ? [...ds.session.cancelledActivationTurnIds]
         : undefined,
+      cancelledPreparationTurnIds: ds.session.cancelledPreparationTurnIds
+        ? [...ds.session.cancelledPreparationTurnIds]
+        : undefined,
       initialUserTurnPending: ds.session.initialUserTurnPending,
     };
 
+    // Upgrade the pre-independent-journal nested key in the SAME write that
+    // removes its setup owner, so two consecutive crashes cannot strand it.
+    recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
     if (needsCancel && targetTurnId) {
       ds.session.cancelledActivationTurnIds = [
         ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), targetTurnId]),
       ];
+      recordCancelledPreparationTurn(ds.session, targetTurnId);
     }
     opts.pinWorkingDir();
     ds.session.pendingRepoSetup = undefined;
@@ -898,6 +909,7 @@ export async function settleCancelledPendingOpeningInCommit(
       ds.session.queuedCodexAppMessageContext = priorSession.queuedCodexAppMessageContext;
       ds.session.pendingRepoSetup = priorSession.pendingRepoSetup;
       ds.session.cancelledActivationTurnIds = priorSession.cancelledActivationTurnIds;
+      ds.session.cancelledPreparationTurnIds = priorSession.cancelledPreparationTurnIds;
       ds.session.initialUserTurnPending = priorSession.initialUserTurnPending;
       if (needsCancel) {
         if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed) {
@@ -1001,6 +1013,10 @@ export async function settleCancelledPendingOpeningInCommit(
   // nor a promoted journal for the durable tail.
   const priorPendingRepoSetup = ds.session.pendingRepoSetup;
   const priorInitialUserTurnPending = ds.session.initialUserTurnPending;
+  const priorCancelledPreparationTurnIds = ds.session.cancelledPreparationTurnIds
+    ? [...ds.session.cancelledPreparationTurnIds]
+    : undefined;
+  recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
   ds.session.pendingRepoSetup = undefined;
   delete ds.session.initialUserTurnPending;
   let promoted = false;
@@ -1010,12 +1026,14 @@ export async function settleCancelledPendingOpeningInCommit(
     if (upgradedHead && priorHeadCliInput) upgradedHead.cliInput = priorHeadCliInput;
     ds.session.pendingRepoSetup = priorPendingRepoSetup;
     ds.session.initialUserTurnPending = priorInitialUserTurnPending;
+    ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
     throw err;
   }
   if (!promoted || !ds.session.queuedActivationPending || !ds.session.queuedActivationInput) {
     if (upgradedHead && priorHeadCliInput) upgradedHead.cliInput = priorHeadCliInput;
     ds.session.pendingRepoSetup = priorPendingRepoSetup;
     ds.session.initialUserTurnPending = priorInitialUserTurnPending;
+    ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
     return finishPromotionRefused();
   }
 

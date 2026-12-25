@@ -1070,6 +1070,11 @@ export interface Session {
   /** Exact scheduled turns cancelled before submission. Durable tombstones keep
    * later promotion/restart from executing them after an operator pause/delete. */
   cancelledActivationTurnIds?: string[];
+  /** Display-only preparation cards still awaiting a best-effort cancelled
+   * terminal PATCH. Independent of pendingRepoSetup so a crash after opening
+   * settlement cannot strand a working card. Never used for execution, replay,
+   * dispatch, identity, or authorization; entries must also be execution-tombstoned. */
+  cancelledPreparationTurnIds?: string[];
   /** Monotonic per-session reservation cursor. Reserved synchronously before
    * async prompt materialization so completion order cannot reorder arrivals. */
   queuedActivationTailNextOrder?: number;

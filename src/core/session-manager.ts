@@ -145,7 +145,7 @@ import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
 import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy.js';
 import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
-import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput } from './pending-repo-journal.js';
+import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput, persistedCancelledCardTurnId, recordCancelledPreparationTurn } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
 import { noteTurnDispatched, noteTurnStarted, recoverTurnDeliveryBlocksFromMarkers } from './turn-outcome.js';
 import { applyFollowActive, followActiveOpenedFreshTopic, recordFollowActiveFreshTopic } from './schedule-follow-active.js';
@@ -219,6 +219,53 @@ function sessionLastMessageAtMs(session: { createdAt?: string; lastMessageAt?: s
   return session.lastMessageAt ? (Date.parse(session.lastMessageAt) || sessionCreatedAtMs(session)) : sessionCreatedAtMs(session);
 }
 
+/**
+ * Retry display-only preparation-card terminalization after a crash. Unlike
+ * pendingRepoSetup recovery, this never reconstructs or dispatches an opening:
+ * an entry is eligible only when the exact turn is already execution-tombstoned.
+ */
+async function settleRestoredCancelledPreparationCards(ds: DaemonSession): Promise<void> {
+  const journal = ds.session.cancelledPreparationTurnIds;
+  if (!journal?.length) return;
+  const executionTombstones = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  const turnIds = [...new Set(journal)].filter(turnId => executionTombstones.has(turnId));
+  if (turnIds.length === 0) return;
+
+  let settle: typeof import('./turn-reply-card.js').settleTurnReplyPreparationStage;
+  try {
+    ({ settleTurnReplyPreparationStage: settle } = await import('./turn-reply-card.js'));
+  } catch {
+    return;
+  }
+  const anchor = sessionAnchorId(ds);
+  const settled = new Set<string>();
+  for (const turnId of turnIds) {
+    try {
+      if (await settle(
+        ds,
+        turnId,
+        anchor,
+        t('cmd.stop.stopped', undefined, localeForBot(ds.larkAppId)),
+        { phase: 'cancelled', existingOnly: true },
+      )) {
+        settled.add(turnId);
+      }
+    } catch { /* retain the journal for a later restart */ }
+  }
+  if (settled.size === 0) return;
+
+  // Remove only the entries proved terminal by this pass. A failed clearing
+  // write leaves an idempotent card retry, never an execution/replay owner.
+  const prior = ds.session.cancelledPreparationTurnIds;
+  const remaining = (prior ?? []).filter(turnId => !settled.has(turnId));
+  ds.session.cancelledPreparationTurnIds = remaining.length > 0 ? remaining : undefined;
+  try {
+    sessionStore.updateSession(ds.session);
+  } catch {
+    ds.session.cancelledPreparationTurnIds = prior;
+  }
+}
+
 async function resumeRestoredPendingRepoSetup(
   ds: DaemonSession,
   activeSessions: Map<string, DaemonSession>,
@@ -290,7 +337,7 @@ async function resumeRestoredPendingRepoSetup(
   const { missingStartDir, publishWorkingDirRecovery } = await import('./working-dir-recovery.js');
   const missingDir = missingStartDir(ds);
   if (missingDir) {
-    await settleRestoredCancelledCard(restoredCancelledCardTurnId);
+    void settleRestoredCancelledCard(restoredCancelledCardTurnId);
     const { sendMessage, replyMessage, deleteMessage } = await import('../im/lark/client.js');
     const messageId = await publishWorkingDirRecovery(ds, missingDir, {
       sessionReply: (_rootId, content, msgType = 'text') => ds.scope === 'thread'
@@ -310,7 +357,7 @@ async function resumeRestoredPendingRepoSetup(
     ? scanMultipleProjects(scanDirs, 3, globalConfigModule.repoPickerScanOptions())
     : [];
   if (projects.length > 0) {
-    await settleRestoredCancelledCard(restoredCancelledCardTurnId);
+    void settleRestoredCancelledCard(restoredCancelledCardTurnId);
     const bot = getBot(ds.larkAppId);
     const card = buildRepoSelectCard(
       projects,
@@ -373,7 +420,7 @@ async function resumeRestoredPendingRepoSetup(
         void deleteMessage(ds.larkAppId, oldCardMessageId).catch(() => {});
       }
       ds.repoCardMessageId = undefined;
-      await settleRestoredCancelledCard(outcome.cancelledTurnId);
+      void settleRestoredCancelledCard(outcome.cancelledTurnId);
       logger.info(
         `[${ds.session.sessionId.substring(0, 8)}] Settled cancelled pending repo opening without selectable projects`
         + `${outcome.kind === 'promoted_tail' && outcome.forkAccepted ? '; promoted queued follow-up' : ' (session kept idle)'}`,
@@ -4931,6 +4978,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   // whole live Map would then mistake that new session for a startup snapshot
   // row and could close it while its backing pane is still being created.
   const restoredByThisInvocation: DaemonSession[] = [];
+  const restoredCancelledCardJournalOwners = new Set<DaemonSession>();
   const stillOwnsRestoreRegistration = (ds: DaemonSession): boolean =>
     ds.session.status === 'active'
     && activeSessions.get(activeSessionKey(ds)) === ds;
@@ -5365,7 +5413,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
             queuedCodexAppText: session.queuedCodexAppText,
             queuedCodexAppMessageContext: session.queuedCodexAppMessageContext,
             pendingRepoSetup: session.pendingRepoSetup,
+            cancelledPreparationTurnIds: session.cancelledPreparationTurnIds
+              ? [...session.cancelledPreparationTurnIds]
+              : undefined,
           };
+          recordCancelledPreparationTurn(session, persistedCancelledCardTurnId(session));
           session.queuedActivationPending = undefined;
           session.queuedActivationToken = undefined;
           session.queuedActivationInput = undefined;
@@ -5424,6 +5476,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
       const restoredPendingRepo = restorePendingRepoRuntime(ds);
       const anchor = sessionAnchorId(ds);
       messageQueue.ensureQueue(anchor);
+      // Nested recovery handles the current setup key; the independent journal
+      // may also contain older cards. Drain both after execution recovery.
+      restoredCancelledCardJournalOwners.add(ds);
       const registration = await setActiveSessionSafe(activeSessions, activeSessionKey(ds), ds);
       if (runtimeWinnerFor(session.sessionId, ds)) {
         logger.debug(`[${session.sessionId.substring(0, 8)}] Live runtime won queued restore registration`);
@@ -5517,6 +5572,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
       // patch a streaming card. Cleared on the first real CLI input.
       suppressRecoveryCard: true,
     };
+    // Setup may already have been removed by the atomic cancellation commit;
+    // display cleanup is scheduled only after execution/worker recovery.
+    restoredCancelledCardJournalOwners.add(ds);
     const cancelledHeadTurnId = session.queuedActivationTurnId;
     if (session.queuedActivationPending && cancelledHeadTurnId
       && (session.cancelledActivationTurnIds ?? []).includes(cancelledHeadTurnId)) {
@@ -6092,6 +6150,15 @@ async function restoreActiveSessionsBeforeCapacityReady(
     RECOVERY_FORK_DELAY_MS,
     ds => activeSessions.get(activeSessionKey(ds)) === ds,
   );
+
+  // Card PATCHes are display-only and may retry through Lark's backoff. Never
+  // hold active-session registration or worker recovery behind them.
+  for (const ds of restoredCancelledCardJournalOwners) {
+    if (!stillOwnsRestoreRegistration(ds)) continue;
+    void settleRestoredCancelledPreparationCards(ds).catch(err => {
+      logger.debug(`[${ds.session.sessionId.substring(0, 8)}] Cancelled preparation-card recovery deferred: ${String(err)}`);
+    });
+  }
 
   const hasPersistentBackend = [...activeSessions.values()].some(ds => !!getSessionPersistentBackendType(ds));
   logger.info(`Restored ${active.length} session(s)${hasPersistentBackend ? '' : ', waiting for messages to resume'}`);

@@ -1826,7 +1826,7 @@ import {
 } from './types.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from './session-mutation-guard.js';
 import { retryCancelledActivationPersistence } from './deferred-schedule-settlement.js';
-import { retainQueuedActivationRawInput } from './pending-repo-journal.js';
+import { recordCancelledPreparationTurn, persistedCancelledCardTurnId, retainQueuedActivationRawInput } from './pending-repo-journal.js';
 import { failedTurnRewindInFlight, mergeFailedTurnInput, planFailedTurnRewind, turnAnswersInChat } from './failed-turn-rewind.js';
 import { startupExitHint } from './cli-startup-failure.js';
 import { decideAutoRestart, type RestartCounter } from './restart-policy.js';
@@ -25981,6 +25981,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
   | 'pendingRepoSetup'
+  | 'cancelledPreparationTurnIds'
 >;
 
 function snapshotQueuedActivationJournal(session: Session): QueuedActivationJournalSnapshot {
@@ -25999,6 +26000,9 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     pendingRepoSetup: session.pendingRepoSetup
       ? structuredClone(session.pendingRepoSetup)
       : undefined,
+    cancelledPreparationTurnIds: session.cancelledPreparationTurnIds
+      ? [...session.cancelledPreparationTurnIds]
+      : undefined,
   };
 }
 
@@ -26010,6 +26014,7 @@ function restoreQueuedActivationJournal(
 }
 
 function clearQueuedActivationJournal(session: Session): void {
+  recordCancelledPreparationTurn(session, persistedCancelledCardTurnId(session));
   session.queuedActivationPending = undefined;
   session.queuedActivationToken = undefined;
   session.queuedActivationInput = undefined;

@@ -138,6 +138,7 @@ const OWNER = 'ou_owner_daemon';
 const STRANGER = 'ou_stranger_daemon';
 
 const tempDirs: string[] = [];
+const originalDataDir = config.session.dataDir;
 const registeredKeys: string[] = [];
 
 function makeTextEvent(rootId: string, messageId: string, senderOpenId: string, text: string) {
@@ -252,6 +253,7 @@ afterEach(() => {
   while (registeredKeys.length > 0) {
     daemonActiveSessions.delete(registeredKeys.pop()!);
   }
+  config.session.dataDir = originalDataDir;
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -1373,6 +1375,7 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     expect(commitPendingOpeningCancellation(ds).cancelled).toBe(false);
     updateSpy.mockRestore();
     expect(ds.pendingFollowUpInput?.userPrompt).toBe('stale raw follow-up');
+    expect(ds.session.cancelledPreparationTurnIds).toBeUndefined();
     expect(sessionCloseBusyState(ds)?.queuedInput).toBe(true);
 
     // Successful cancellation atomically clears pendingRawInput AND pendingFollowUpInput
@@ -1380,6 +1383,7 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
     expect(ds.pendingRawInput).toBeUndefined();
     expect(ds.pendingFollowUpInput).toBeUndefined();
+    expect(ds.session.cancelledPreparationTurnIds).toEqual(['om_raw_open_m1']);
     expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['om_after_raw_m2']);
 
     // Next commit launches M2 with zero stale pendingFollowUpInput residue.
@@ -1552,18 +1556,101 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
       undefined,
     )).toBe(false);
 
-    // Restored auto-worktree commit settles M1's preparation card to 'cancelled' and stays idle.
+    // Restored auto-worktree execution must not wait for the old display PATCH.
     const activeMap = new Map([[sessionKey(rootId, APP_ID), restoredDs]]);
     defaultWorktreeMocks.maybeCreateDefaultWorktree.mockResolvedValueOnce({ dir: '/worktrees/wt-restart-card' });
-    await runAutoWorktreeCommit({
+    let releasePatch!: () => void;
+    const patchGate = new Promise<void>(resolve => { releasePatch = resolve; });
+    clientMocks.updateMessage.mockImplementationOnce(() => patchGate as any);
+    const commit = runAutoWorktreeCommit({
       ds: restoredDs, anchor: rootId, larkAppId: APP_ID, baseDir: '/repos/alpha',
       title: 'initial request', prompt: '', operatorOpenId: OWNER,
       activeSessions: activeMap, notify: vi.fn(async () => undefined), force: false,
     });
-
+    await vi.waitFor(() => {
+      expect(clientMocks.updateMessage).toHaveBeenCalled();
+      expect(restoredDs.pendingRepo).toBe(false);
+    });
+    expect(defaultWorktreeMocks.maybeCreateDefaultWorktree).toHaveBeenCalled();
     expect(workerPoolMocks.forkWorker).not.toHaveBeenCalled();
-    expect(restoredDs.pendingRepo).toBe(false);
     expect(restoredDs.session.initialUserTurnPending).toBe(true);
-    expect(store.read({ larkAppId: APP_ID, sessionId: sid, turnId: 'om_restart_card_m1' })?.phase).toBe('cancelled');
+
+    releasePatch();
+    await commit;
+    await vi.waitFor(() => expect(
+      store.read({ larkAppId: APP_ID, sessionId: sid, turnId: 'om_restart_card_m1' })?.phase,
+    ).toBe('cancelled'));
+  });
+
+  it('retains a legacy cancelled card key when restored auto-worktree fails before settlement', async () => {
+    const rootId = 'om_root_legacy_worktree_failure_journal';
+    const oldTurnId = 'om_legacy_worktree_failure_card';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-legacy-worktree-failure-journal',
+      turnId: oldTurnId,
+      worktreeCreating: true,
+    });
+    ds.session.pendingRepoSetup = {
+      mode: 'auto_worktree', linkRefMode: 'disabled', prompt: '',
+      baseDir: '/repos/alpha', cancelledCardTurnId: oldTurnId,
+    };
+    ds.session.queuedPrompt = undefined;
+    ds.session.cancelledActivationTurnIds = [oldTurnId];
+    ds.pendingPrompt = undefined;
+    ds.pendingTurnId = undefined;
+    ds.pendingOpeningStop = undefined;
+    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockRejectedValueOnce(new Error('worktree create failed'));
+
+    await runAutoWorktreeCommit({
+      ds, anchor: rootId, larkAppId: APP_ID, baseDir: '/repos/alpha',
+      title: 'legacy cancelled opening', prompt: '', operatorOpenId: OWNER,
+      activeSessions: daemonActiveSessions, notify: vi.fn(async () => undefined), force: false,
+    });
+
+    const durable = sessionStore.getSession(ds.session.sessionId)!;
+    expect(durable.pendingRepoSetup).toBeUndefined();
+    expect(durable.cancelledPreparationTurnIds).toEqual([oldTurnId]);
+  });
+
+  it('migrates an older nested card key when a buffered replacement is cancelled directly', () => {
+    const rootId = 'om_root_direct_replacement_nested_migration';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-direct-replacement-nested-migration',
+      turnId: 'om_replacement_m2',
+      worktreeCreating: true,
+    });
+    ds.session.pendingRepoSetup!.cancelledCardTurnId = 'om_cancelled_m1_legacy';
+    ds.session.cancelledActivationTurnIds = ['om_cancelled_m1_legacy'];
+
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+
+    const durable = sessionStore.getSession(ds.session.sessionId)!;
+    expect(durable.cancelledActivationTurnIds).toEqual(['om_cancelled_m1_legacy', 'om_replacement_m2']);
+    expect(durable.cancelledPreparationTurnIds).toEqual(['om_cancelled_m1_legacy', 'om_replacement_m2']);
+  });
+
+  it('retires a wrapped raw follow-up on cancel and starts a later raw command without it', async () => {
+    const { __testOnly_forkReservedInitialRawSession: forkRaw } = await import('../src/daemon.js');
+    const rootId = 'om_root_raw_followup_cold_restart';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-raw-followup-cold-restart',
+      turnId: 'om_raw_old',
+    });
+    ds.pendingRawInput = '/old raw opening';
+    ds.pendingRawTurnId = 'om_raw_old';
+    ds.pendingFollowUpInput = {
+      userPrompt: 'stale follow-up', cliInput: '<user_message>stale follow-up</user_message>',
+    } as any;
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    expect(ds.pendingFollowUpInput).toBeUndefined();
+
+    ds.pendingRawInput = '/new raw opening';
+    ds.pendingRawTurnId = 'om_raw_new';
+    forkRaw(ds, []);
+
+    expect(ds.pendingFollowUpInput).toBeUndefined();
+    expect(ds.lastCliInput).toBe('/new raw opening');
+    expect(ds.lastCliInput).not.toContain('stale follow-up');
+    expect(ds.session.lastCliInput).not.toContain('stale follow-up');
   });
 });

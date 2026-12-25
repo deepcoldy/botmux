@@ -5,6 +5,24 @@ import { getBot } from '../bot-registry.js';
 import { resolveEffectiveLinkRefMode } from '../services/link-ref-config.js';
 import * as sessionStore from '../services/session-store.js';
 
+/** Display-only cancelled preparation-card turnId carried across restart.
+ *  Verified against `cancelledActivationTurnIds` so display metadata can never
+ *  target an active or uncancelled turn, and never used for execution/auth. */
+export function persistedCancelledCardTurnId(
+  session: Pick<Session, 'pendingRepoSetup' | 'cancelledActivationTurnIds'>,
+): string | undefined {
+  const candidate = session.pendingRepoSetup?.cancelledCardTurnId;
+  if (!candidate) return undefined;
+  return (session.cancelledActivationTurnIds ?? []).includes(candidate) ? candidate : undefined;
+}
+
+export function recordCancelledPreparationTurn(session: Session, turnId: string | undefined): void {
+  if (!turnId) return;
+  session.cancelledPreparationTurnIds = [
+    ...new Set([...(session.cancelledPreparationTurnIds ?? []), turnId]),
+  ].slice(-16);
+}
+
 export function stagePendingRepoSetup(
   ds: DaemonSession,
   args: Pick<PendingRepoSetup, 'mode'> & Partial<Pick<
@@ -26,12 +44,16 @@ export function stagePendingRepoSetup(
         return 'disabled' as const;
       }
     })();
+  const legacyCardTurnId = persistedCancelledCardTurnId(ds.session);
   const prior = {
     queued: ds.session.queued,
     queuedPrompt: ds.session.queuedPrompt,
     queuedCodexAppText: ds.session.queuedCodexAppText,
     queuedCodexAppMessageContext: ds.session.queuedCodexAppMessageContext,
     pendingRepoSetup: ds.session.pendingRepoSetup,
+    cancelledPreparationTurnIds: ds.session.cancelledPreparationTurnIds
+      ? [...ds.session.cancelledPreparationTurnIds]
+      : undefined,
     pendingLinkRefMode: ds.pendingLinkRefMode,
   };
   const setup: PendingRepoSetup = {
@@ -75,6 +97,9 @@ export function stagePendingRepoSetup(
   ds.session.queuedCodexAppMessageContext = setup.codexAppMessageContext;
   ds.session.pendingRepoSetup = setup;
   ds.pendingLinkRefMode = setup.linkRefMode;
+  // Replacing the setup must not orphan an older cancelled display card. Move
+  // its verified nested key into the independent journal in the same write.
+  recordCancelledPreparationTurn(ds.session, legacyCardTurnId);
   try {
     sessionStore.updateSession(ds.session);
   } catch (err) {
@@ -83,6 +108,7 @@ export function stagePendingRepoSetup(
     ds.session.queuedCodexAppText = prior.queuedCodexAppText;
     ds.session.queuedCodexAppMessageContext = prior.queuedCodexAppMessageContext;
     ds.session.pendingRepoSetup = prior.pendingRepoSetup;
+    ds.session.cancelledPreparationTurnIds = prior.cancelledPreparationTurnIds;
     ds.pendingLinkRefMode = prior.pendingLinkRefMode;
     throw err;
   }

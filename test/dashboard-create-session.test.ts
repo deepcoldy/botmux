@@ -985,12 +985,37 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     expect(registered?.initialStartClaimToken).toBeUndefined();
   });
 
+  it('migrates a legacy nested card key during terminal Codex App activation cleanup', async () => {
+    const terminal: Session = {
+      sessionId: 'terminal-cleanup-card-migration', chatId: CHAT, rootMessageId: CHAT, scope: 'chat', larkAppId: APP,
+      title: 'terminal card migration', status: 'active', createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      cliId: 'codex-app', queuedActivationPending: true, queuedActivationToken: 'terminal-token',
+      queuedActivationInput: { content: 'SETTLED_N' }, queuedActivationTurnId: 'terminal-turn',
+      pendingRepoSetup: {
+        mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: 'om_legacy_terminal_card',
+      },
+      cancelledActivationTurnIds: ['om_legacy_terminal_card'],
+    };
+    store.set(terminal.sessionId, terminal);
+
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+
+    expect(terminal.queuedActivationPending).toBeUndefined();
+    expect(terminal.pendingRepoSetup).toBeUndefined();
+    expect(terminal.cancelledPreparationTurnIds).toEqual(['om_legacy_terminal_card']);
+  });
+
   it('rolls back a failed terminal-empty cleanup and continues restoring later rows', async () => {
     const failed: Session = {
       sessionId: 'failed-terminal-cleanup', chatId: CHAT, rootMessageId: CHAT, scope: 'chat', larkAppId: APP,
       title: 'terminal', status: 'active', createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
       cliId: 'codex-app', queuedActivationPending: true, queuedActivationToken: 'terminal-token',
       queuedActivationInput: { content: 'SETTLED_N' }, queuedActivationTurnId: 'terminal-turn',
+      pendingRepoSetup: {
+        mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: 'om_legacy_terminal_card',
+      },
+      cancelledActivationTurnIds: ['om_legacy_terminal_card'],
     };
     const healthy: Session = {
       sessionId: 'healthy-after-terminal', chatId: 'oc_healthy_3', rootMessageId: 'oc_healthy_3', scope: 'chat', larkAppId: APP,
@@ -1012,7 +1037,9 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
       queuedActivationPending: true,
       queuedActivationToken: 'terminal-token',
       queuedActivationInput: { content: 'SETTLED_N' },
+      pendingRepoSetup: { cancelledCardTurnId: 'om_legacy_terminal_card' },
     });
+    expect(failed.cancelledPreparationTurnIds).toBeUndefined();
     expect(active.get(sessionKey('oc_healthy_3', APP))?.session.sessionId).toBe(healthy.sessionId);
   });
 });

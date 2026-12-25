@@ -55,6 +55,7 @@ import { config } from '../src/config.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { restoreActiveSessions } from '../src/core/session-manager.js';
+import { settleCancelledPendingOpeningInCommit } from '../src/core/pending-opening-stop.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { updateTurnReplyPreparationStage } from '../src/core/turn-reply-card.js';
@@ -281,7 +282,9 @@ describe('daemon restore for cancelled pre-worker pending-repo openings', () => 
     expect(cancelledInit.prompt).toContain('/tmp/restore.png');
     expect(dsCancelled.session.queuedActivationTurnId).toBe('om_picker_m2_promote');
     expect(dsCancelled.session.queuedActivationInput?.trustedCaller?.requestUserOpenId).toBe(USER_B);
-    expect(store.read({ larkAppId: APP_ID, sessionId: sCancelled.sessionId, turnId: 'om_picker_m1_cancel' })?.phase).toBe('cancelled');
+    await vi.waitFor(() => expect(
+      store.read({ larkAppId: APP_ID, sessionId: sCancelled.sessionId, turnId: 'om_picker_m1_cancel' })?.phase,
+    ).toBe('cancelled'));
     expect(clientMocks.deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_old_picker_card_cancel');
 
     // (2) Cancelled + no tail: stayed idle with ZERO worker spawn; M1 card cancelled
@@ -289,7 +292,9 @@ describe('daemon restore for cancelled pre-worker pending-repo openings', () => 
     expect(dsIdle.pendingRepo).toBe(false);
     expect(dsIdle.session.pendingRepoSetup).toBeUndefined();
     expect(dsIdle.session.initialUserTurnPending).toBe(true);
-    expect(store.read({ larkAppId: APP_ID, sessionId: sIdle.sessionId, turnId: 'om_picker_idle_m1' })?.phase).toBe('cancelled');
+    await vi.waitFor(() => expect(
+      store.read({ larkAppId: APP_ID, sessionId: sIdle.sessionId, turnId: 'om_picker_idle_m1' })?.phase,
+    ).toBe('cancelled'));
     expect(clientMocks.deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_old_picker_card_idle');
 
     // (3) Uncancelled normal opening: spawned M1 normally with its original prompt and turnId
@@ -333,9 +338,17 @@ describe('daemon restore for cancelled pre-worker pending-repo openings', () => 
       prompt: '',
       cancelledCardTurnId: 'om_withproj_m1_cancel',
     };
-    session.cancelledActivationTurnIds = ['om_withproj_m1_cancel'];
+    session.cancelledActivationTurnIds = ['om_withproj_previous_card', 'om_withproj_m1_cancel'];
+    session.cancelledPreparationTurnIds = ['om_withproj_previous_card', 'om_withproj_m1_cancel'];
     sessionStore.updateSession(session);
 
+    clientMocks.replyMessage.mockResolvedValueOnce('om_prep_card_withproj_previous');
+    await updateTurnReplyPreparationStage(
+      { session, larkAppId: APP_ID, chatId: CHAT_ID, scope: 'thread' } as DaemonSession,
+      'om_withproj_previous_card',
+      'worktree_preparing',
+      rootId,
+    );
     clientMocks.replyMessage.mockResolvedValueOnce('om_prep_card_withproj');
     await updateTurnReplyPreparationStage(
       { session, larkAppId: APP_ID, chatId: CHAT_ID, scope: 'thread' } as DaemonSession,
@@ -343,6 +356,7 @@ describe('daemon restore for cancelled pre-worker pending-repo openings', () => 
       'worktree_preparing',
       rootId,
     );
+    expect(store.read({ larkAppId: APP_ID, sessionId: session.sessionId, turnId: 'om_withproj_previous_card' })?.phase).toBe('working');
     expect(store.read({ larkAppId: APP_ID, sessionId: session.sessionId, turnId: 'om_withproj_m1_cancel' })?.phase).toBe('working');
 
     workerPool.__testOnly_setWorkerSpawner(() => makeFakeWorker());
@@ -352,6 +366,267 @@ describe('daemon restore for cancelled pre-worker pending-repo openings', () => 
     const ds = restoredMap.get(sessionKey(rootId, APP_ID))!;
     expect(ds.pendingRepo).toBe(true);
     expect(ds.worker).toBeNull();
-    expect(store.read({ larkAppId: APP_ID, sessionId: session.sessionId, turnId: 'om_withproj_m1_cancel' })?.phase).toBe('cancelled');
+    await vi.waitFor(() => {
+      expect(store.read({ larkAppId: APP_ID, sessionId: session.sessionId, turnId: 'om_withproj_previous_card' })?.phase).toBe('cancelled');
+      expect(store.read({ larkAppId: APP_ID, sessionId: session.sessionId, turnId: 'om_withproj_m1_cancel' })?.phase).toBe('cancelled');
+      expect(sessionStore.getSession(session.sessionId)?.cancelledPreparationTurnIds).toBeUndefined();
+    });
+    // The nested picker setup remains pending; older independent cards must
+    // still be recovered in this same restore pass, not a later restart.
+    expect(ds.session.pendingRepoSetup?.cancelledCardTurnId).toBe('om_withproj_m1_cancel');
+  });
+
+  it('recovers a preparation card when a crash follows durable no-tail settlement before its terminal PATCH', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      workingDirs: [join(dir, 'no-projects-here')],
+      replyCardMode: 'unified',
+    } as any);
+
+    const rootId = 'om_root_restore_no_tail_crash';
+    const turnId = 'om_no_tail_crash_m1';
+    const session = sessionStore.createSession(
+      CHAT_ID, rootId, 'cancel before card patch', dir, 'thread', APP_ID, 'group', OWNER, 'codex',
+    );
+    session.queued = true;
+    session.queuedPrompt = 'cancel this opening';
+    session.pendingRepoSetup = {
+      mode: 'picker', linkRefMode: 'disabled', prompt: 'cancel this opening', turnId,
+    };
+    sessionStore.updateSession(session);
+    const ds = {
+      session, worker: null, workerPort: null, workerToken: null,
+      larkAppId: APP_ID, chatId: CHAT_ID, chatType: 'group', scope: 'thread',
+      spawnedAt: Date.now(), cliVersion: '1.0.0', lastMessageAt: Date.now(),
+      hasHistory: false, pendingRepo: true, pendingRepoCommitInFlight: true,
+      pendingPrompt: 'cancel this opening', pendingTurnId: turnId,
+      workingDir: dir, ownerOpenId: OWNER,
+    } as DaemonSession;
+    const store = new TurnReplyCardStore(dir);
+    clientMocks.replyMessage.mockResolvedValueOnce('om_prep_card_no_tail_crash');
+    await updateTurnReplyPreparationStage(ds, turnId, 'worktree_preparing', rootId);
+
+    const outcome = await settleCancelledPendingOpeningInCommit(ds, {
+      expectedTurnId: turnId,
+      pinWorkingDir: () => {},
+      ensureSessionWhiteboard: () => {},
+      canPrepareTurn: () => true,
+      isStillCurrent: () => true,
+      isCodexApp: false,
+      promoteQueuedActivationTail: () => false,
+      forkWorker: () => { throw new Error('cancelled opening must not fork'); },
+      markInitialUserTurnPending: () => {},
+      publishAttentionPatch: () => {},
+    });
+    expect(outcome).toEqual({ kind: 'cancelled_idle', cancelledTurnId: turnId });
+
+    // Crash boundary: cancellation and setup removal are durable, but the caller
+    // has not yet PATCHed the preparing card. The independent journal is the
+    // only remaining recovery owner; it must not become a replay/execution id.
+    const durable = sessionStore.getSession(session.sessionId)!;
+    expect(durable.pendingRepoSetup).toBeUndefined();
+    expect(durable.cancelledPreparationTurnIds).toEqual([turnId]);
+    expect(store.read({ larkAppId: APP_ID, sessionId: session.sessionId, turnId })?.phase).toBe('working');
+
+    sessionStore.init(APP_ID);
+    let spawnCount = 0;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      spawnCount += 1;
+      return makeFakeWorker();
+    });
+    const restoredMap = new Map<string, DaemonSession>();
+    await restoreActiveSessions(restoredMap);
+
+    await vi.waitFor(() => {
+      expect(store.read({ larkAppId: APP_ID, sessionId: session.sessionId, turnId })?.phase).toBe('cancelled');
+      expect(sessionStore.getSession(session.sessionId)?.cancelledPreparationTurnIds).toBeUndefined();
+    });
+    const restored = restoredMap.get(sessionKey(rootId, APP_ID));
+    expect(restored).toBeDefined();
+    expect(restored?.pendingTurnId).toBeUndefined();
+    expect(restored?.pendingRawTurnId).toBeUndefined();
+    expect(spawnCount).toBe(0);
+  });
+
+  it('migrates a nested cancelled card key in the same durable write as no-tail setup removal', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      workingDirs: [join(dir, 'no-projects-here')],
+      replyCardMode: 'unified',
+    } as any);
+
+    const rootId = 'om_root_nested_key_no_tail_migration';
+    const oldTurnId = 'om_nested_key_no_tail_old';
+    const session = sessionStore.createSession(
+      CHAT_ID, rootId, 'nested key no-tail migration', dir, 'thread', APP_ID, 'group', OWNER, 'codex',
+    );
+    session.queued = true;
+    session.pendingRepoSetup = {
+      mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: oldTurnId,
+    };
+    session.cancelledActivationTurnIds = [oldTurnId];
+    sessionStore.updateSession(session);
+    const ds = {
+      session, worker: null, workerPort: null, workerToken: null,
+      larkAppId: APP_ID, chatId: CHAT_ID, chatType: 'group', scope: 'thread',
+      spawnedAt: Date.now(), cliVersion: '1.0.0', lastMessageAt: Date.now(),
+      hasHistory: false, pendingRepo: true, pendingRepoCommitInFlight: true,
+      workingDir: dir, ownerOpenId: OWNER,
+    } as DaemonSession;
+
+    const outcome = await settleCancelledPendingOpeningInCommit(ds, {
+      pinWorkingDir: () => {},
+      ensureSessionWhiteboard: () => {},
+      canPrepareTurn: () => true,
+      isStillCurrent: () => true,
+      isCodexApp: false,
+      promoteQueuedActivationTail: () => false,
+      forkWorker: () => { throw new Error('cancelled idle session must not fork'); },
+      markInitialUserTurnPending: () => {},
+      publishAttentionPatch: () => {},
+    });
+
+    expect(outcome).toEqual({ kind: 'cancelled_idle', cancelledTurnId: oldTurnId });
+    const durable = sessionStore.getSession(session.sessionId)!;
+    expect(durable.pendingRepoSetup).toBeUndefined();
+    expect(durable.cancelledPreparationTurnIds).toEqual([oldTurnId]);
+  });
+
+  it('migrates a nested cancelled card key in the same durable write as tail promotion', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      allowedUsers: [OWNER, USER_B],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      workingDirs: [join(dir, 'no-projects-here')],
+      replyCardMode: 'unified',
+    } as any);
+
+    const rootId = 'om_root_nested_key_tail_migration';
+    const oldTurnId = 'om_nested_key_tail_old';
+    const successorTurnId = 'om_nested_key_tail_successor';
+    const session = sessionStore.createSession(
+      CHAT_ID, rootId, 'nested key migration', dir, 'thread', APP_ID, 'group', OWNER, 'codex',
+    );
+    session.queued = true;
+    session.pendingRepoSetup = {
+      mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: oldTurnId,
+    };
+    session.cancelledActivationTurnIds = [oldTurnId];
+    session.queuedActivationTail = [{
+      id: 'tail-nested-key-migration', order: 1, turnId: successorTurnId,
+      userPrompt: 'successor survives migration', enqueuedAt: Date.now(),
+      cliInput: { content: '<followup>successor survives migration</followup>', isFollowUp: true },
+      openingSource: { sender: { openId: USER_B, type: 'user' } },
+    }];
+    sessionStore.updateSession(session);
+    const ds = {
+      session, worker: null, workerPort: null, workerToken: null,
+      larkAppId: APP_ID, chatId: CHAT_ID, chatType: 'group', scope: 'thread',
+      spawnedAt: Date.now(), cliVersion: '1.0.0', lastMessageAt: Date.now(),
+      hasHistory: false, pendingRepo: true, pendingRepoCommitInFlight: true,
+      workingDir: dir, ownerOpenId: OWNER,
+    } as DaemonSession;
+    workerPool.__testOnly_setWorkerSpawner(() => makeFakeWorker());
+
+    const outcome = await settleCancelledPendingOpeningInCommit(ds, {
+      pinWorkingDir: () => {},
+      ensureSessionWhiteboard: () => {},
+      canPrepareTurn: workerPool.canPrepareQueuedActivationTailTurn,
+      isStillCurrent: () => true,
+      isCodexApp: false,
+      promoteQueuedActivationTail: (target, opts) => workerPool.promoteQueuedActivationTail(target, opts),
+      forkWorker: (target, prompt, turnOpts, forkOptions) => workerPool.forkWorker(target, prompt, turnOpts, forkOptions),
+      markInitialUserTurnPending: () => {},
+      publishAttentionPatch: () => {},
+    });
+
+    expect(outcome).toEqual({ kind: 'promoted_tail', cancelledTurnId: oldTurnId, forkAccepted: true });
+    const durable = sessionStore.getSession(session.sessionId)!;
+    expect(durable.pendingRepoSetup).toBeUndefined();
+    expect(durable.cancelledPreparationTurnIds).toEqual([oldTurnId]);
+    expect(durable.queuedActivationTurnId).toBe(successorTurnId);
+    expect((ds.worker as any).sent.find((message: any) => message.type === 'init')?.prompt)
+      .toContain('successor survives migration');
+  });
+
+  it('restores a live successor before awaiting an old cancelled card PATCH', async () => {
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      allowedUsers: [OWNER],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      workingDirs: [join(dir, 'no-projects-here')],
+      replyCardMode: 'unified',
+    } as any);
+
+    const rootId = 'om_root_restore_old_card_live_successor';
+    const oldTurnId = 'om_old_card_live_successor';
+    const successorTurnId = 'om_live_successor_after_old_card';
+    const session = sessionStore.createSession(
+      CHAT_ID, rootId, 'old card must not block successor', dir, 'thread', APP_ID, 'group', OWNER, 'codex',
+    );
+    session.cancelledActivationTurnIds = [oldTurnId];
+    session.cancelledPreparationTurnIds = [oldTurnId];
+    const store = new TurnReplyCardStore(dir);
+    clientMocks.replyMessage.mockResolvedValueOnce('om_prep_card_old_live_successor');
+    await updateTurnReplyPreparationStage(
+      { session, larkAppId: APP_ID, chatId: CHAT_ID, scope: 'thread' } as DaemonSession,
+      oldTurnId,
+      'worktree_preparing',
+      rootId,
+    );
+
+    session.queued = false;
+    session.queuedActivationPending = true;
+    session.queuedActivationToken = 'token-live-successor';
+    session.queuedActivationTurnId = successorTurnId;
+    session.queuedActivationInput = { content: 'live successor opening', isFollowUp: false };
+    session.queuedActivationResume = false;
+    sessionStore.updateSession(session);
+
+    let releasePatch!: () => void;
+    const patchGate = new Promise<void>(resolve => { releasePatch = resolve; });
+    clientMocks.updateMessage.mockImplementationOnce(() => patchGate as any);
+    let spawnCount = 0;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      spawnCount += 1;
+      return makeFakeWorker();
+    });
+    const restoredMap = new Map<string, DaemonSession>();
+    const restore = restoreActiveSessions(restoredMap);
+
+    // The old card PATCH is still pending, but execution recovery must already
+    // have registered and forked the non-cancelled successor.
+    await vi.waitFor(() => expect(spawnCount).toBe(1));
+    await restore;
+    const restored = restoredMap.get(sessionKey(rootId, APP_ID));
+    expect(restored?.worker).toBeDefined();
+    expect(restored?.session.queuedActivationTurnId).toBe(successorTurnId);
+    await vi.waitFor(() => expect(clientMocks.updateMessage).toHaveBeenCalled());
+    // The local card phase is optimistic; the durable journal proves the remote
+    // PATCH has not completed yet. Neither may hold back successor execution.
+    expect(sessionStore.getSession(session.sessionId)?.cancelledPreparationTurnIds).toEqual([oldTurnId]);
+
+    releasePatch();
+    await vi.waitFor(() => {
+      expect(store.read({ larkAppId: APP_ID, sessionId: session.sessionId, turnId: oldTurnId })?.phase).toBe('cancelled');
+      expect(sessionStore.getSession(session.sessionId)?.cancelledPreparationTurnIds).toBeUndefined();
+    });
+    expect(sessionStore.getSession(session.sessionId)?.cancelledActivationTurnIds).toEqual([oldTurnId]);
   });
 });

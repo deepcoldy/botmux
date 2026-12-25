@@ -234,7 +234,7 @@ import {
   preflightLocalCliOpen,
 } from '../../services/local-cli-opener.js';
 import { hasNonActivationSessionMutationOwnership, hasProtectedSessionMutationOwnership, restartBlockedMessage, sessionMutationBlockedMessage } from '../../core/session-mutation-guard.js';
-import { persistPendingRepoCardMessageId } from '../../core/pending-repo-journal.js';
+import { persistPendingRepoCardMessageId, recordCancelledPreparationTurn } from '../../core/pending-repo-journal.js';
 import { runDetachedBotTurnAdmission, SESSION_CLOSE_ADMISSION_TIMEOUT_MS, withBotTurnMutation, tryWithBotTurnMutation } from '../../core/bot-turn-mutation-gate.js';
 import { sessionCloseBusyNow } from '../../core/session-close-busy-runtime.js';
 import { closeBusyAlreadyConfirmed } from '../../core/session-close-busy.js';
@@ -1579,16 +1579,20 @@ export async function runAutoWorktreeCommit(deps: {
   let worktreeStageVisible = false;
   try {
     if (!preparationTurnId && cancelledPreparationCardTurnId) {
-      try {
-        const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
-        await settleTurnReplyPreparationStage(
-          ds,
-          cancelledPreparationCardTurnId,
-          anchor,
-          t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
-          { phase: 'cancelled', existingOnly: true },
-        );
-      } catch { /* best-effort card settle */ }
+      // This is an old display card, not the worktree/execution owner. Let the
+      // restored worktree and any successor proceed while its PATCH retries.
+      void (async () => {
+        try {
+          const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+          await settleTurnReplyPreparationStage(
+            ds,
+            cancelledPreparationCardTurnId,
+            anchor,
+            t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
+            { phase: 'cancelled', existingOnly: true },
+          );
+        } catch { /* best-effort card settle */ }
+      })();
     }
     const { maybeCreateDefaultWorktree } = await import('../../services/default-worktree.js');
     // The worktree stage is the unified-card replacement for the ordinary
@@ -1853,6 +1857,7 @@ export async function runAutoWorktreeCommit(deps: {
         } else {
           ds.initialStartPending = false;
           ds.session.queued = false;
+          recordCancelledPreparationTurn(ds.session, genericCancelledCardTurnId);
           ds.session.pendingRepoSetup = undefined;
           markInitialUserTurnPending(ds);
           try { sessionStore.updateSession(ds.session); } catch { /* best-effort */ }
