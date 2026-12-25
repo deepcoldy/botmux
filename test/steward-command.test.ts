@@ -36,6 +36,37 @@ describe('botmux steward CLI', () => {
     expect(JSON.parse(f.stdout())).toEqual({ ok: true, messageId: 'om_sent' });
   });
 
+  it('parses bot display names, including colons, into the isolated bot mention identity', async () => {
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--mention', 'bot:  值班机器人  ',
+      '--mention', 'bot:CI:Alert', '--text', 'hello',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toMatchObject({
+      mentions: [
+        { botName: '值班机器人', name: '值班机器人' },
+        { botName: 'CI:Alert', name: 'CI:Alert' },
+      ],
+    });
+  });
+
+  it('rejects empty bot names and cli_ app IDs before touching IPC', async () => {
+    for (const spec of ['bot:', 'bot:   ', 'bot:bad\nname', `bot:${'B'.repeat(201)}`]) {
+      const f = fixture();
+      expect(await runStewardCommand([
+        'send-as-owner', '--chat-id', 'oc_target', '--mention', spec, '--text', 'hello',
+      ], f.deps)).toBe(2);
+      expect(f.stderr()).toContain('bot:机器人名');
+      expect(f.resolveSession).not.toHaveBeenCalled();
+    }
+    const appId = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--mention', 'cli_xxx:Bot', '--text', 'hello',
+    ], appId.deps)).toBe(2);
+    expect(appId.stderr()).toContain('bot:<机器人名>');
+    expect(appId.resolveSession).not.toHaveBeenCalled();
+  });
+
   it('parses tenant user_id and developer union_id as distinct cross-app mention identities', async () => {
     const f = fixture();
     expect(await runStewardCommand([

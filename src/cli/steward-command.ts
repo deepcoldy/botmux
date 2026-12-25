@@ -4,7 +4,8 @@ export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner
 
 用法:
   botmux steward send-as-owner (--chat-id <oc_...> | --reply-to <om_...>)
-      [--chat-id <oc_...>] [--thread] [--mention <union_id|user_id|open_id:name> ...]
+      [--chat-id <oc_...>] [--thread]
+      [--mention <on_union_id:name|user_id:name|ou_open_id:name|bot:机器人名> ...]
       (--text <正文> | --content-file <path|-> | stdin)
       [--client-request-id <幂等键>] [--json]
   botmux steward sessions [--all-machines | --machine <id>]
@@ -13,11 +14,14 @@ export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner
       [--machine <id>] [--limit <1-100>] [--json]
 
 仅在已启用且配置了管家群的当前管家会话中可用。send-as-owner 经中心化平台的
-im:message.send_as_user 短效授权发送；不提供插件依赖，也绝不回显 token。
+im:message.send_as_user 短效授权发送；仅 @Bot 时额外按需申请 im:chat.members:read。
+不提供插件依赖，也绝不回显 token。
 引用回复用 --reply-to；--thread 表示话题内回复，不能单独用于群顶层发消息。
 --mention 推荐用 on_ union_id 或租户 user_id：前者在同一开发商内稳定，后者在同租户
 跨应用稳定。兼容 ou_ open_id 入参，但会先由管家应用换算 union_id；换算失败即拒绝，
-绝不把管家应用的 ou_ 直接交给平台应用 token。
+绝不把管家应用的 ou_ 直接交给平台应用 token。@群内任意同租户应用机器人（不限于
+botmux 机器人）用 --mention "bot:<机器人显示名>"，按完整名称精确匹配，找不到或重名
+都会拒绝发送。仅传 --reply-to 且要 @Bot 时推荐同时带 --chat-id，省去消息反查。
 重试结果不确定的发送时必须沿用同一个 --client-request-id，且不能修改正文或目标。
 sessions 默认读本机所有 Bot；--all-machines 读同 owner 机器聚合，旧平台不支持时
 明确降级为本机结果。--machine <id> 只查询指定远端机器，不用本机结果冒充。
@@ -102,14 +106,26 @@ class StewardArgumentError extends Error {}
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,125}$/;
 const UNION_ID_RE = /^on_[A-Za-z0-9_-]{1,125}$/;
 const USER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
-const MENTION_SYNTAX = '--mention 需要 <on_union_id:name>、<user_id:name> 或兼容格式 <ou_open_id:name>（ou_ 会先换算，失败即拒绝）';
+const MENTION_SYNTAX = '--mention 需要 <on_union_id:name>、<user_id:name>、兼容格式 <ou_open_id:name> 或 <bot:机器人名>（ou_ 会先换算，失败即拒绝）';
+const CLI_APP_ID_MENTION_SYNTAX = 'cli_ 是应用 app_id，不是租户 user_id；@机器人请改用 --mention bot:<机器人名>';
 
-function mentions(parsed: ParsedCommand): Array<{ name: string; openId?: string; unionId?: string; userId?: string }> {
+function validUserId(value: string): boolean {
+  return USER_ID_RE.test(value) && !value.startsWith('cli_');
+}
+
+function mentions(parsed: ParsedCommand): Array<{ name: string; openId?: string; unionId?: string; userId?: string; botName?: string }> {
   return (parsed.values.get('--mention') ?? []).map(spec => {
+    if (spec.startsWith('bot:')) {
+      const rawBotName = spec.slice('bot:'.length);
+      const botName = rawBotName.trim();
+      if (!botName || botName.length > 200 || /[\r\n\0]/.test(rawBotName)) throw new StewardArgumentError(MENTION_SYNTAX);
+      return { botName, name: botName };
+    }
     const colon = spec.indexOf(':');
     if (colon <= 0 || colon === spec.length - 1) throw new StewardArgumentError(MENTION_SYNTAX);
     const id = spec.slice(0, colon);
     const name = spec.slice(colon + 1);
+    if (id.startsWith('cli_')) throw new StewardArgumentError(CLI_APP_ID_MENTION_SYNTAX);
     if (id.startsWith('ou_')) {
       if (!OPEN_ID_RE.test(id)) throw new StewardArgumentError(MENTION_SYNTAX);
       return { openId: id, name };
@@ -118,7 +134,7 @@ function mentions(parsed: ParsedCommand): Array<{ name: string; openId?: string;
       if (!UNION_ID_RE.test(id)) throw new StewardArgumentError(MENTION_SYNTAX);
       return { unionId: id, name };
     }
-    if (!USER_ID_RE.test(id)) throw new StewardArgumentError(MENTION_SYNTAX);
+    if (!validUserId(id)) throw new StewardArgumentError(MENTION_SYNTAX);
     return { userId: id, name };
   });
 }
@@ -213,7 +229,11 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
     else if (error) {
       const mentionHint = body.error === 'mention_identity_unavailable'
         ? '\n提及的 ou_ 无法换算为 union_id；请改用同租户 user_id 或同开发商 on_ union_id。'
-        : body.error === 'invalid_mentions' ? `\n${MENTION_SYNTAX}。` : '';
+        : body.error === 'invalid_mentions' ? `\n${MENTION_SYNTAX}。`
+          : body.error === 'mention_bot_not_found' ? '\n目标群没有完全同名的机器人；请核对 bot:<机器人显示名>。'
+            : body.error === 'mention_bot_ambiguous' ? '\n目标群存在重名机器人，无法安全选择；请核对目标群或机器人名称。'
+              : body.error === 'mention_bot_lookup_failed' ? '\n群机器人列表查询失败；不会降级为纯文本 @，请检查目标群与授权后重试。'
+                : body.error === 'chat_id_required' ? '\n无法从 --reply-to 确定目标群；@Bot 时请同时传 --chat-id <oc_...>。' : '';
       writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}${mentionHint}\n`);
     } else printHuman(body, write);
   };

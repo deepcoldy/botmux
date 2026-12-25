@@ -82,6 +82,8 @@ export interface StewardMention {
   openId?: string;
   unionId?: string;
   userId?: string;
+  /** Exact display name resolved through the platform app's chat-bot list. */
+  botName?: string;
 }
 
 export interface StewardSendRequest {
@@ -123,6 +125,10 @@ function encodeMentionName(value: string): string {
     .replaceAll('"', '&quot;').replaceAll("'", '&#39;');
 }
 
+function validUserId(value: string): boolean {
+  return USER_ID_RE.test(value) && !value.startsWith('ou_') && !value.startsWith('on_') && !value.startsWith('cli_');
+}
+
 function parseSend(body: Record<string, unknown>): StewardSendRequest {
   const text = stringField(body.text);
   if (!text?.trim() || Buffer.byteLength(text, 'utf8') > SEND_TEXT_MAX_BYTES) fail('invalid_text');
@@ -143,17 +149,26 @@ function parseSend(body: Record<string, unknown>): StewardSendRequest {
     const openId = stringField(rec.openId);
     const unionId = stringField(rec.unionId);
     const userId = stringField(rec.userId);
+    const rawBotName = stringField(rec.botName);
+    const botName = rawBotName?.trim();
     const name = stringField(rec.name)?.trim() ?? '';
-    const identities = [openId, unionId, userId].filter((id): id is string => !!id);
+    const identities = [openId, unionId, userId, rawBotName].filter((id): id is string => !!id);
     const id = identities[0] ?? '';
-    if (identities.length !== 1 || !name || name.length > 200 || /[\r\n\0]/.test(name) || seen.has(id)
+    // NUL keeps bot display names in a separate namespace from every human ID.
+    const dedupeKey = rawBotName !== undefined ? `bot:\0${botName ?? ''}` : id;
+    if (identities.length !== 1 || !name || name.length > 200 || /[\r\n\0]/.test(name) || seen.has(dedupeKey)
+      || (rawBotName !== undefined && (!botName || botName.length > 200 || /[\r\n\0]/.test(rawBotName)))
       || (openId !== undefined && !OPEN_ID_RE.test(openId))
       || (unionId !== undefined && !UNION_ID_RE.test(unionId))
-      || (userId !== undefined && (!USER_ID_RE.test(userId) || userId.startsWith('ou_') || userId.startsWith('on_')))) {
+      || (userId !== undefined && !validUserId(userId))) {
       fail('invalid_mentions');
     }
-    seen.add(id);
-    return { name, ...(openId ? { openId } : {}), ...(unionId ? { unionId } : {}), ...(userId ? { userId } : {}) };
+    seen.add(dedupeKey);
+    return {
+      name,
+      ...(openId ? { openId } : {}), ...(unionId ? { unionId } : {}), ...(userId ? { userId } : {}),
+      ...(botName ? { botName } : {}),
+    };
   });
   return {
     action: 'send-as-owner', text, ...(chatId ? { chatId } : {}),
@@ -204,7 +219,9 @@ function sendFailure(outcome: Extract<OwnerPlatformSendOutcome, { ok: false }>, 
     : code === 'owner_not_authorized' || code === 'owner_not_teammate' || code === 'steward_session_required' ? 403
       : code === 'platform_send_as_user_unsupported' ? 501
         : code === 'platform_unbound' || code === 'credential_grant_unavailable' ? 503
-          : outcome.providerAttempted ? 502 : 409;
+          : code === 'mention_bot_lookup_failed' ? 502
+            : code === 'chat_id_required' ? 400
+              : outcome.providerAttempted ? 502 : 409;
   const authorizeUrl = outcome.authorizeUrl ?? (code === 'owner_not_authorized' ? credentialsUrl ?? undefined : undefined);
   throw new StewardRequestError(code, status, {
     providerAttempted: outcome.providerAttempted,
@@ -269,7 +286,12 @@ export class StewardHostService {
     const signature = normalizeOwnerSendSignature(bot.steward?.ownerSendSignature ?? '');
     const snapshot = JSON.stringify([bot.larkAppId, owner?.openId ?? '', owner?.unionId ?? '', signature]);
     const mentionText = request.mentions
-      .map(mention => `<at user_id="${mention.openId ?? mention.unionId ?? mention.userId}">${encodeMentionName(mention.name)}</at>`)
+      .map(mention => {
+        const identity = mention.botName !== undefined
+          ? `bot:\0${mention.botName}`
+          : mention.openId ?? mention.unionId ?? mention.userId;
+        return `<at user_id="${identity}">${encodeMentionName(mention.name)}</at>`;
+      })
       .join(' ');
     const safeBody = request.text.replace(/<at\b/gi, '&lt;at').replace(/<\/at\s*>/gi, '&lt;/at&gt;');
     // Keep the legacy canonical text for size/conflict checks. The actual send
