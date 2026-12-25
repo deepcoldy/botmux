@@ -52,6 +52,7 @@ export {
   inspectWikiOntologyLedger,
   isOntologySecurityVisible,
   projectOntologyEntityForPrincipal,
+  sanitizeOntologyErrorsForPrincipal,
   queryWikiOntology,
   queryWikiGraph,
   traceWikiProvenance,

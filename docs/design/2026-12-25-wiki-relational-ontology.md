@@ -85,8 +85,9 @@ relation_files:
 
 ## 4. 安全与确定性门禁不变量
 
-1. **符号链接与 FIFO 零容忍**：遍历 `ledger/` 时逐段 `lstatSync` 拒绝任意符号链接与非普通文件；读文件使用 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 并受 `maxFileBytes`（默认 256 KiB）及实体/关系数量硬上限保护。
-2. **Gate 4（密钥）与 Gate 5（私密 IM ID）全覆盖**：`lintCompiledWiki` 对 `ledger/` 下**所有** `.yaml`/`.yml` 文件执行与 Markdown 一致的密钥与私密 IM 标识符扫描，杜绝借 YAML 文件绕过安全门禁。
-3. **Gate 6（关系本体完整性）**：校验 schema、实体 ID/类型唯一性、跨实体废止链与活跃别名冲突、`page` 指向正式页存在性、关系 0 坏外键 / 0 未知谓词 / 0 重复边及合法 `security` 声明。
-4. **Principal 裁剪零泄漏**：当调用方传入 `principal`（`maxClassification` 与/或 `scopes`）时，不可见实体既不作为检索命中也不作为 BFS 邻居暴露，任何关联不可见实体的边一律裁除；可见实体的 `props` 按 `field_overrides` 执行 Sub-Cell 剥离，仅返回被裁剪字段名 `redactedFields`。
-5. **三段式 `build-index` 严格守卫 Gate 2 双射与预算**：Section 1（私有别名词典）与 Section 2（Active 关键裁决）使用反引号路径引用而非重复 Markdown 链接；Section 3（L2 分域页）保留全量正式页精确 1:1 相对 Markdown 链接，优先保证 Section 3 完整，再用剩余行数/字节预算填充 Section 2 与 Section 1，始终严守 `<= 200` 行与 `<= 16 KiB`。
+1. **显式开启边界（100% 兼容既有 Wiki）**：仅当 `<wikiDir>/ledger/schema.yaml` 存在（或存在大小写/扩展名变体如 `SCHEMA.YAML` / `schema.yml` 时显式报错要求小写 `ledger/schema.yaml`）才启用 Gate 6；既有 Wiki 中不含 `schema.yaml` 的无关 `ledger/` 目录将被忽略，确保不阻塞既有 `bot-memory` 或常规 Wiki 写入。
+2. **符号链接与 FIFO 零容忍**：遍历 `ledger/` 时逐段 `lstatSync` 拒绝任意符号链接与非普通文件；读文件使用 `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` 并受 `maxFileBytes`（默认 256 KiB）及实体/关系数量硬上限保护。
+3. **Gate 4（密钥）与 Gate 5（私密 IM ID）大小写不敏感全覆盖**：`lintCompiledWiki` 对 `ledger/` 下**所有**大小写不敏感的 `.yaml`/`.yml`（含 `.YAML`/`.YML` 及未登记文件）执行与 Markdown 一致的密钥与私密 IM 标识符扫描，杜绝借扩展名大小写或未登记 YAML 文件绕过安全门禁。
+4. **Gate 6（关系本体完整性）与非法 `security` Fail-Closed**：校验 schema、实体 ID/类型唯一性、跨实体废止链与活跃别名冲突、`page` 指向正式页存在性、关系 0 坏外键 / 0 未知谓词 / 0 重复边及合法 `security` 声明；任何非法 `security` 声明（如非数组 `acl_scopes`、非法 `classification` 或 `field_overrides`）必须标记为无效并在 Principal 投影与共享索引中 **fail-closed**，不得回落为默认开放标签。
+5. **Principal 裁剪与错误通道零泄漏**：当调用方传入 `principal`（`maxClassification` 与/或 `scopes`）时，不可见实体既不作为检索命中也不作为 BFS 邻居暴露，任何关联不可见实体的边一律裁除；可见实体的 `props` 按 `field_overrides` 执行 Sub-Cell 剥离，仅返回被裁剪字段名 `redactedFields`；查询/图/溯源返回的 Gate 6 `errors` 对受限 principal 自动脱敏为聚合计数提示，避免借错误文本侧信道泄露隐藏实体 ID 或别名。注：Phase 1 CLI 的 `--max-classification`/`--scope` 属于调用方自报过滤参数（默认无限制宿主视角），真实会话/分身级强制主权绑定在 Phase 2 完成；正式页本身在 Phase 1 尚无页面级 ACL，Section 3 仍列出全部正式页，分身场景由 Phase 2 宿主机投影收敛。
+6. **三段式 `build-index` 严格守卫 Gate 2 双射与预算**：Section 1（私有别名词典）与 Section 2（Active 关键裁决）使用反引号路径引用而非重复 Markdown 链接；Section 3（L2 分域页）保留全量正式页精确 1:1 相对 Markdown 链接。`--write` 落盘前预检 Gate 6 零错误且完整 Section 3 可容纳于 `<= 200` 行 / `<= 16 KiB` 预算内；任一前提不满足时拒绝覆盖原 `index.md` 并返回明确错误（预览模式仍可返回截断后的有界 Markdown）。

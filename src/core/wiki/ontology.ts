@@ -57,7 +57,9 @@ const STATUS_RANK: Readonly<Record<WikiPageStatus, number>> = {
 const FORBIDDEN_RECORD_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
 const SLUG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
 const ENTITY_ID_RE = /^([a-z][a-z0-9_-]{0,63}):([a-z0-9][a-z0-9._-]{0,127})$/;
-const SAFE_LEDGER_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml$/;
+const SAFE_LEDGER_FILENAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}\.ya?ml$/i;
+const YAML_EXT_RE = /\.ya?ml$/i;
+const SCHEMA_FILENAME_VARIANT_RE = /^schema\.ya?ml$/i;
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const URI_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;
@@ -79,6 +81,12 @@ export interface WikiOntologySecurityLabel {
   classification: WikiOntologyClassification;
   aclScopes: string[];
   fieldOverrides: Record<string, WikiOntologyClassification>;
+  /**
+   * `false` when the raw YAML `security` block had any schema/type violation.
+   * Principal visibility checks and shared index compilation MUST fail-closed
+   * whenever `valid === false` (never falling back to unrestricted defaults).
+   */
+  valid?: boolean;
 }
 
 export interface WikiOntologySchema {
@@ -401,31 +409,41 @@ function parseSecurityLabel(
     classification: WIKI_ONTOLOGY_DEFAULT_CLASSIFICATION,
     aclScopes: [],
     fieldOverrides: {},
+    valid: true,
   };
   if (raw === undefined) {
     return defaultLabel;
   }
   if (!isPlainRecord(raw)) {
     pushError(`Gate 6: ${relFile}: ${contextLabel} "security" must be a mapping object`, 'gate_6', relFile);
-    return defaultLabel;
+    return {
+      classification: 'secret',
+      aclScopes: [],
+      fieldOverrides: {},
+      valid: false,
+    };
   }
+
+  let valid = true;
+  const recordSecurityError = (message: string): void => {
+    valid = false;
+    pushError(message, 'gate_6', relFile);
+  };
 
   const allowedKeys = allowFieldOverrides
     ? new Set(['classification', 'acl_scopes', 'field_overrides'])
     : new Set(['classification', 'acl_scopes']);
   for (const key of Object.keys(raw)) {
     if (FORBIDDEN_RECORD_KEYS.has(key) || !allowedKeys.has(key)) {
-      pushError(`Gate 6: ${relFile}: ${contextLabel} "security" has unsupported key "${key}"`, 'gate_6', relFile);
+      recordSecurityError(`Gate 6: ${relFile}: ${contextLabel} "security" has unsupported key "${key}"`);
     }
   }
 
   let classification: WikiOntologyClassification = WIKI_ONTOLOGY_DEFAULT_CLASSIFICATION;
   if (raw.classification !== undefined) {
     if (!isWikiOntologyClassification(raw.classification)) {
-      pushError(
+      recordSecurityError(
         `Gate 6: ${relFile}: ${contextLabel} "security.classification" must be one of: ${WIKI_ONTOLOGY_CLASSIFICATIONS.join(', ')}`,
-        'gate_6',
-        relFile,
       );
     } else {
       classification = raw.classification;
@@ -435,28 +453,22 @@ function parseSecurityLabel(
   const aclScopes: string[] = [];
   if (raw.acl_scopes !== undefined) {
     if (!Array.isArray(raw.acl_scopes) || raw.acl_scopes.length > MAX_ACL_SCOPES) {
-      pushError(
+      recordSecurityError(
         `Gate 6: ${relFile}: ${contextLabel} "security.acl_scopes" must be an array of at most ${MAX_ACL_SCOPES} scopes`,
-        'gate_6',
-        relFile,
       );
     } else {
       const seenScopes = new Set<string>();
       for (const entry of raw.acl_scopes) {
         const scope = validateBoundedSingleLine(entry, MAX_ACL_SCOPE_CHARS);
         if (!scope) {
-          pushError(
+          recordSecurityError(
             `Gate 6: ${relFile}: ${contextLabel} "security.acl_scopes" entries must be non-empty single-line strings`,
-            'gate_6',
-            relFile,
           );
           continue;
         }
         if (seenScopes.has(scope)) {
-          pushError(
+          recordSecurityError(
             `Gate 6: ${relFile}: ${contextLabel} duplicate scope "${scope}" in "security.acl_scopes"`,
-            'gate_6',
-            relFile,
           );
           continue;
         }
@@ -469,35 +481,27 @@ function parseSecurityLabel(
   const fieldOverrides: Record<string, WikiOntologyClassification> = {};
   if (allowFieldOverrides && raw.field_overrides !== undefined) {
     if (!isPlainRecord(raw.field_overrides)) {
-      pushError(
+      recordSecurityError(
         `Gate 6: ${relFile}: ${contextLabel} "security.field_overrides" must be a mapping object`,
-        'gate_6',
-        relFile,
       );
     } else {
       const keys = Object.keys(raw.field_overrides);
       if (keys.length > MAX_PROPS_KEYS) {
-        pushError(
+        recordSecurityError(
           `Gate 6: ${relFile}: ${contextLabel} "security.field_overrides" exceeds ${MAX_PROPS_KEYS} entries`,
-          'gate_6',
-          relFile,
         );
       }
       for (const key of keys) {
         if (FORBIDDEN_RECORD_KEYS.has(key) || !validateBoundedSingleLine(key, 128)) {
-          pushError(
+          recordSecurityError(
             `Gate 6: ${relFile}: ${contextLabel} forbidden or invalid field_overrides key "${key}"`,
-            'gate_6',
-            relFile,
           );
           continue;
         }
         const level = raw.field_overrides[key];
         if (!isWikiOntologyClassification(level)) {
-          pushError(
+          recordSecurityError(
             `Gate 6: ${relFile}: ${contextLabel} "security.field_overrides.${key}" must be a valid classification`,
-            'gate_6',
-            relFile,
           );
           continue;
         }
@@ -506,7 +510,12 @@ function parseSecurityLabel(
     }
   }
 
-  return { classification, aclScopes, fieldOverrides };
+  return {
+    classification: valid ? classification : 'secret',
+    aclScopes,
+    fieldOverrides,
+    valid,
+  };
 }
 
 function parseOptionalSources(
@@ -637,8 +646,7 @@ export function inspectWikiOntologyLedger(
     return { present: true, entities, relations, yamlFiles, errors, warnings };
   }
   if (!ledgerSt.isDirectory()) {
-    pushError('Gate 6: ledger path exists and is not a directory: ledger', 'gate_6', 'ledger');
-    return { present: true, entities, relations, yamlFiles, errors, warnings };
+    return { present: false, entities, relations, yamlFiles, errors, warnings };
   }
 
   let canonicalLedger: string;
@@ -657,8 +665,28 @@ export function inspectWikiOntologyLedger(
     return { present: true, entities, relations, yamlFiles, errors, warnings };
   }
 
+  // Opt-in boundary (compatibility guard): only activate Gate 6 when `ledger/schema.yaml`
+  // (or a case/extension variant such as `SCHEMA.YAML` / `schema.yml`) is present at the
+  // top level of `ledger/`. Unrelated `ledger/` directories without a schema manifest are
+  // ignored so existing wikis and bot-memory flows remain 100% unaffected.
+  let topLedgerEntries;
+  try {
+    topLedgerEntries = readdirSync(canonicalLedger, { withFileTypes: true });
+  } catch {
+    pushError('Gate 6: unable to read ledger directory: ledger', 'gate_6', 'ledger');
+    return { present: true, entities, relations, yamlFiles, errors, warnings };
+  }
+  topLedgerEntries.sort((a, b) => compareAscii(a.name, b.name));
+  const exactSchemaEntry = topLedgerEntries.find((entry) => entry.name === 'schema.yaml');
+  const variantSchemaEntries = topLedgerEntries.filter(
+    (entry) => entry.name !== 'schema.yaml' && SCHEMA_FILENAME_VARIANT_RE.test(entry.name),
+  );
+  if (!exactSchemaEntry && variantSchemaEntries.length === 0) {
+    return { present: false, entities, relations, yamlFiles, errors, warnings };
+  }
+
   // Walk ALL files under ledger/ recursively so symlinks/non-regular files are caught
-  // and EVERY .yaml/.yml file is collected for Gate 4 (secret) & Gate 5 (privacy) scans.
+  // and EVERY .yaml/.yml (case-insensitive) file is collected for Gate 4 (secret) & Gate 5 (privacy) scans.
   const discoveredYamlByRel = new Map<string, WikiOntologyYamlFile>();
   const unreadableYamlRels = new Set<string>();
 
@@ -698,7 +726,7 @@ export function inspectWikiOntologyLedger(
         pushError(`Gate 6: non-regular file is forbidden inside wiki ledger: ${relPath}`, 'gate_6', relPath);
         continue;
       }
-      if (entry.name.endsWith('.yaml') || entry.name.endsWith('.yml')) {
+      if (YAML_EXT_RE.test(entry.name)) {
         const bounded = readRegularFileNoFollowBounded(absPath, maxFileBytes);
         if (!bounded.ok) {
           unreadableYamlRels.add(relPath);
@@ -722,11 +750,18 @@ export function inspectWikiOntologyLedger(
 
   walkLedgerDir(canonicalLedger);
 
-  // If ledger/ exists and is completely empty (no YAML files and no errors), treat as empty/missing schema.
+  // Enforce exact lowercase `ledger/schema.yaml` schema filename policy across case-sensitive & case-insensitive FS.
   const schemaRel = 'ledger/schema.yaml';
   const schemaFile = discoveredYamlByRel.get(schemaRel);
   if (!schemaFile) {
-    if (!unreadableYamlRels.has(schemaRel)) {
+    if (variantSchemaEntries.length > 0) {
+      const found = variantSchemaEntries.map((entry) => `ledger/${entry.name}`).join(', ');
+      pushError(
+        `Gate 6: ontology schema must be named lowercase "${schemaRel}" (found ${found})`,
+        'gate_6',
+        schemaRel,
+      );
+    } else if (!unreadableYamlRels.has(schemaRel)) {
       pushError('Gate 6: ledger directory is missing required ledger/schema.yaml', 'gate_6', schemaRel);
     }
     return { present: true, entities, relations, yamlFiles, errors, warnings };
@@ -815,7 +850,7 @@ export function inspectWikiOntologyLedger(
     const out: string[] = [];
     const seen = new Set<string>();
     for (const item of raw) {
-      if (typeof item !== 'string' || !SAFE_LEDGER_FILENAME_RE.test(item) || item.toLowerCase() === 'schema.yaml') {
+      if (typeof item !== 'string' || !SAFE_LEDGER_FILENAME_RE.test(item) || SCHEMA_FILENAME_VARIANT_RE.test(item)) {
         pushError(
           `Gate 6: ${schemaRel}: "${field}" contains invalid ledger filename ${JSON.stringify(item)}`,
           'gate_6',
@@ -1449,6 +1484,7 @@ export function isOntologySecurityVisible(
   principal: WikiOntologyReadPrincipal | undefined,
 ): boolean {
   if (!principal) return true;
+  if (security.valid === false) return false;
   const maxClass = principal.maxClassification ?? WIKI_ONTOLOGY_DEFAULT_CLASSIFICATION;
   if (CLASSIFICATION_RANK[security.classification] > CLASSIFICATION_RANK[maxClass]) {
     return false;
@@ -1461,6 +1497,25 @@ export function isOntologySecurityVisible(
     }
   }
   return true;
+}
+
+/**
+ * Sanitizes Gate 6 validation errors when a scoped `principal` is provided so
+ * diagnostic messages can NEVER leak hidden entity IDs, aliases, relation
+ * endpoints, or private ledger filenames. Unrestricted host callers (`principal === undefined`)
+ * receive the complete raw diagnostic list.
+ */
+export function sanitizeOntologyErrorsForPrincipal(
+  issues: readonly WikiOntologyIssue[],
+  principal: WikiOntologyReadPrincipal | undefined,
+): string[] {
+  if (issues.length === 0) return [];
+  if (!principal) {
+    return issues.map((issue) => issue.message);
+  }
+  return [
+    `Gate 6: ontology ledger contains ${issues.length} validation error(s) (details redacted for scoped principal; run "botmux wiki lint <wikiDir>" as host operator for full diagnostics)`,
+  ];
 }
 
 /**
@@ -1731,7 +1786,7 @@ export function queryWikiOntology(
     truncated,
     hiddenByPrincipal,
     hits: matched.slice(0, limit),
-    errors: inspected.errors.map((e) => e.message),
+    errors: sanitizeOntologyErrorsForPrincipal(inspected.errors, opts?.principal),
   };
 }
 
@@ -1754,6 +1809,8 @@ export function queryWikiGraph(
   const maxNodes = clampInt(opts?.maxNodes, WIKI_ONTOLOGY_DEFAULT_GRAPH_NODE_LIMIT, 1, WIKI_ONTOLOGY_MAX_GRAPH_NODE_LIMIT);
   const maxEdges = clampInt(opts?.maxEdges, WIKI_ONTOLOGY_DEFAULT_GRAPH_EDGE_LIMIT, 1, WIKI_ONTOLOGY_MAX_GRAPH_EDGE_LIMIT);
 
+  const sanitizedErrors = sanitizeOntologyErrorsForPrincipal(inspected.errors, opts?.principal);
+
   if (!inspected.present || cleanedSeed.length === 0) {
     return {
       present: inspected.present,
@@ -1765,7 +1822,7 @@ export function queryWikiGraph(
       edges: [],
       truncated: false,
       hiddenByPrincipal: 0,
-      errors: inspected.errors.map((e) => e.message),
+      errors: sanitizedErrors,
     };
   }
 
@@ -1834,7 +1891,7 @@ export function queryWikiGraph(
       edges: [],
       truncated: false,
       hiddenByPrincipal,
-      errors: inspected.errors.map((e) => e.message),
+      errors: sanitizedErrors,
     };
   }
 
@@ -1921,7 +1978,7 @@ export function queryWikiGraph(
     edges: inducedEdges,
     truncated,
     hiddenByPrincipal,
-    errors: inspected.errors.map((e) => e.message),
+    errors: sanitizedErrors,
   };
 }
 
@@ -2022,7 +2079,7 @@ export function traceWikiProvenance(
       : WIKI_ONTOLOGY_DEFAULT_MAX_FILE_BYTES;
   const cleanedTarget = sanitizeWikiSingleLine(target);
   const inspected = inspectWikiOntologyLedger(canonicalRoot, { maxFileBytes });
-  const errors = inspected.errors.map((e) => e.message);
+  const errors = sanitizeOntologyErrorsForPrincipal(inspected.errors, opts?.principal);
 
   // Build visible lookup tables
   const rawEntityById = new Map<string, WikiOntologyEntity>();

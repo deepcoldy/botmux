@@ -695,8 +695,27 @@ function formatLintOutput(report: WikiLintReport): string {
   return lines.join('\n');
 }
 
-function formatBuildIndexOutput(result: WikiBuildIndexResult): string {
+function appendCliErrors(lines: string[], errors: readonly string[], wikiRoot: string): void {
+  if (errors.length === 0) return;
+  lines.push(`Errors (${errors.length}):`);
+  for (const error of errors) {
+    lines.push(`  ERROR: ${error}`);
+  }
+  lines.push(`Hint: run "botmux wiki lint ${wikiRoot}" for full validation details.`);
+}
+
+function formatBuildIndexOutput(result: WikiBuildIndexResult, writeRequested: boolean): string {
+  const errors = result.errors ?? [];
   if (!result.written) {
+    if (writeRequested || errors.length > 0) {
+      const lines = [
+        writeRequested
+          ? `Refused to overwrite Compiled Wiki L1 index: ${result.indexPath} (existing index.md preserved)`
+          : `Compiled Wiki L1 index preview completed with validation errors (${result.lines} lines, ${result.bytes} bytes):`,
+      ];
+      appendCliErrors(lines, errors, result.root);
+      return lines.join('\n');
+    }
     return result.markdown.replace(/\n$/, '');
   }
   const lines = [
@@ -707,13 +726,19 @@ function formatBuildIndexOutput(result: WikiBuildIndexResult): string {
     lines.push(
       `Lint: ${result.lint.ok ? 'PASS' : 'FAIL'} (${result.lint.errors.length} errors, ${result.lint.warnings.length} warnings)`,
     );
+    for (const error of result.lint.errors) {
+      lines.push(`  ERROR: ${error}`);
+    }
+    for (const warning of result.lint.warnings) {
+      lines.push(`  WARN: ${warning}`);
+    }
   }
   return lines.join('\n');
 }
 
 function formatQueryOutput(result: WikiOntologyQueryResult): string {
   if (!result.present) {
-    return `No relational ontology ledger found at ${result.root}/ledger`;
+    return `No relational ontology ledger found at ${result.root}/ledger/schema.yaml`;
   }
   const lines = [
     `Ontology query "${result.query || '*'}" (${result.hits.length}/${result.totalMatched} hits${result.hiddenByPrincipal > 0 ? `, hidden=${result.hiddenByPrincipal}` : ''}):`,
@@ -728,57 +753,61 @@ function formatQueryOutput(result: WikiOntologyQueryResult): string {
       lines.push(`    [redacted props: ${e.redactedFields.join(', ')}]`);
     }
   }
+  appendCliErrors(lines, result.errors, result.root);
   return lines.join('\n');
 }
 
 function formatGraphOutput(result: WikiOntologyGraphResult): string {
   if (!result.present) {
-    return `No relational ontology ledger found at ${result.root}/ledger`;
+    return `No relational ontology ledger found at ${result.root}/ledger/schema.yaml`;
   }
   const lines = [
     `Ontology graph seed="${result.seedQuery}" (hops=${result.hops}, seeds=${result.seeds.length}, nodes=${result.nodes.length}, edges=${result.edges.length}${result.truncated ? ', truncated' : ''}):`,
   ];
   if (result.nodes.length === 0) {
     lines.push('  (no matching visible entities)');
-    return lines.join('\n');
-  }
-  lines.push('Nodes:');
-  for (const node of result.nodes) {
-    const factPart = node.fact ? ` — ${node.fact}` : '';
-    lines.push(`  * ${node.id} (${node.title})${factPart}`);
-  }
-  if (result.edges.length > 0) {
-    lines.push('Edges:');
-    for (const edge of result.edges) {
-      const qual = edge.qualifier ? ` [${edge.qualifier}]` : '';
-      lines.push(`  - ${edge.s} -[${edge.r}]-> ${edge.t}${qual}`);
+  } else {
+    lines.push('Nodes:');
+    for (const node of result.nodes) {
+      const factPart = node.fact ? ` — ${node.fact}` : '';
+      lines.push(`  * ${node.id} (${node.title})${factPart}`);
+    }
+    if (result.edges.length > 0) {
+      lines.push('Edges:');
+      for (const edge of result.edges) {
+        const qual = edge.qualifier ? ` [${edge.qualifier}]` : '';
+        lines.push(`  - ${edge.s} -[${edge.r}]-> ${edge.t}${qual}`);
+      }
     }
   }
+  appendCliErrors(lines, result.errors, result.root);
   return lines.join('\n');
 }
 
 function formatTraceOutput(result: WikiOntologyTraceResult): string {
+  const lines: string[] = [];
   if (result.resolvedKind === 'not_found') {
-    return `Trace target not found: ${result.target}`;
-  }
-  if (result.resolvedKind === 'denied') {
-    return `Trace target denied by principal boundary: ${result.target}`;
-  }
-  const lines = [`Ontology trace (${result.resolvedKind}): ${result.target}`];
-  if (result.entity) {
-    lines.push(`  Entity: ${result.entity.id} — ${result.entity.title} (status=${result.entity.status}, classification=${result.entity.classification})`);
-    if (result.entity.redactedFields.length > 0) {
-      lines.push(`  Redacted props: ${result.entity.redactedFields.join(', ')}`);
+    lines.push(`Trace target not found: ${result.target}`);
+  } else if (result.resolvedKind === 'denied') {
+    lines.push(`Trace target denied by principal boundary: ${result.target}`);
+  } else {
+    lines.push(`Ontology trace (${result.resolvedKind}): ${result.target}`);
+    if (result.entity) {
+      lines.push(`  Entity: ${result.entity.id} — ${result.entity.title} (status=${result.entity.status}, classification=${result.entity.classification})`);
+      if (result.entity.redactedFields.length > 0) {
+        lines.push(`  Redacted props: ${result.entity.redactedFields.join(', ')}`);
+      }
     }
+    if (result.supersessionChain.length > 1) {
+      lines.push(`  Supersession chain: ${result.supersessionChain.join(' -> ')}`);
+    }
+    if (result.page) {
+      lines.push(`  Formal page: ${result.page.relPath} (exists=${result.page.exists}${result.page.updated ? `, updated=${result.page.updated}` : ''})`);
+    }
+    lines.push(`  Sources (${result.allSources.length}): ${result.allSources.length > 0 ? result.allSources.join(', ') : '(none)'}`);
+    lines.push(`  Visible relations: ${result.relations.length}`);
   }
-  if (result.supersessionChain.length > 1) {
-    lines.push(`  Supersession chain: ${result.supersessionChain.join(' -> ')}`);
-  }
-  if (result.page) {
-    lines.push(`  Formal page: ${result.page.relPath} (exists=${result.page.exists}${result.page.updated ? `, updated=${result.page.updated}` : ''})`);
-  }
-  lines.push(`  Sources (${result.allSources.length}): ${result.allSources.length > 0 ? result.allSources.join(', ') : '(none)'}`);
-  lines.push(`  Visible relations: ${result.relations.length}`);
+  appendCliErrors(lines, result.errors, result.root);
   return lines.join('\n');
 }
 
@@ -878,12 +907,15 @@ export function executeWikiCommand(
       ...(command.maxLines !== undefined ? { maxLines: command.maxLines } : {}),
       ...(command.maxBytes !== undefined ? { maxBytes: command.maxBytes } : {}),
     });
-    const ok = !result.written || (result.lint ? result.lint.ok : true);
+    const buildErrors = result.errors ?? [];
+    const ok =
+      buildErrors.length === 0 &&
+      (!command.write || (result.written && (result.lint ? result.lint.ok : true)));
     const data = { ok, ...result };
     return {
       exitCode: ok ? 0 : 1,
       data,
-      output: command.json ? JSON.stringify(data) : formatBuildIndexOutput(result),
+      output: command.json ? JSON.stringify(data) : formatBuildIndexOutput(result, command.write),
       stream: 'stdout',
     };
   }
@@ -925,7 +957,7 @@ export function executeWikiCommand(
   const result = traceWikiProvenance(wikiDir, command.target, {
     ...(command.principal ? { principal: command.principal } : {}),
   });
-  const ok = result.resolvedKind === 'entity' || result.resolvedKind === 'page';
+  const ok = (result.resolvedKind === 'entity' || result.resolvedKind === 'page') && result.errors.length === 0;
   const data = { ok, ...result };
   return {
     exitCode: ok ? 0 : 1,

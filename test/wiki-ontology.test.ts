@@ -610,4 +610,207 @@ describe('Compiled Wiki Relational Ontology (Phase 1)', () => {
     ).toBe(0);
     expect(JSON.parse(tOut[0]!).resolvedKind).toBe('entity');
   });
+
+  it('ignores unrelated ledger/ directories without ledger/schema.yaml for 100% backward compatibility', () => {
+    const dir = makeTempDir('wiki-onto-unrelated-ledger-');
+    initCompiledWiki(dir, { template: 'personal' });
+
+    // An existing wiki with an unrelated ledger/ directory (no schema.yaml) MUST NOT fail Gate 6
+    mkdirSync(join(dir, 'ledger'), { recursive: true });
+    writeFileSync(join(dir, 'ledger/notes.txt'), 'personal accounting notes\n', 'utf8');
+    writeFileSync(join(dir, 'ledger/misc.yaml'), 'items: [1, 2, 3]\n', 'utf8');
+
+    const lint = lintCompiledWiki(dir);
+    expect(lint.ok).toBe(true);
+    expect(lint.errors).toEqual([]);
+    expect(lint.stats.ledgerEntities).toBeUndefined();
+    expect(lint.stats.ledgerRelations).toBeUndefined();
+
+    expect(queryWikiOntology(dir, { query: 'items' }).present).toBe(false);
+    expect(queryWikiGraph(dir, 'items').present).toBe(false);
+  });
+
+  it('scans uppercase .YAML/.YML files in Gate 4/5 and enforces lowercase ledger/schema.yaml policy', () => {
+    const dir = makeTempDir('wiki-onto-upper-ext-');
+    writeWikiWithOntology(dir);
+
+    // Uppercase .YAML and .YML stray files MUST be scanned by Gate 4 & Gate 5 and warned by Gate 6
+    writeFileSync(
+      join(dir, 'ledger/stray.YAML'),
+      'note: "leaked sk-proj-abcdef1234567890abcdef1234567890"\nchat: "oc_abcdef1234567890abcd"\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(dir, 'ledger/extra.YML'),
+      'note: "ghp_1234567890abcdefghijklmnopqrstuvwxyz"\n',
+      'utf8',
+    );
+
+    const lint = lintCompiledWiki(dir);
+    expect(lint.ok).toBe(false);
+    expect(lint.errors.some((e) => e.startsWith('Gate 4:') && e.includes('ledger/stray.YAML'))).toBe(true);
+    expect(lint.errors.some((e) => e.startsWith('Gate 5:') && e.includes('ledger/stray.YAML'))).toBe(true);
+    expect(lint.errors.some((e) => e.startsWith('Gate 4:') && e.includes('ledger/extra.YML'))).toBe(true);
+    expect(lint.warnings.some((w) => w.includes('ledger/stray.YAML'))).toBe(true);
+    expect(lint.warnings.some((w) => w.includes('ledger/extra.YML'))).toBe(true);
+
+    // Case-variant schema filename (SCHEMA.YAML without lowercase schema.yaml) fails Gate 6 cleanly
+    const dir2 = makeTempDir('wiki-onto-schema-case-');
+    initCompiledWiki(dir2, { template: 'team' });
+    mkdirSync(join(dir2, 'ledger'), { recursive: true });
+    writeFileSync(
+      join(dir2, 'ledger/SCHEMA.YAML'),
+      'version: 1\nnote: "sk-proj-1234567890abcdef1234567890"\n',
+      'utf8',
+    );
+    const caseLint = lintCompiledWiki(dir2);
+    expect(caseLint.ok).toBe(false);
+    expect(caseLint.errors.some((e) => e.includes('must be named lowercase "ledger/schema.yaml"'))).toBe(true);
+    expect(caseLint.errors.some((e) => e.startsWith('Gate 4:') && e.includes('ledger/SCHEMA.YAML'))).toBe(true);
+  });
+
+  it('fail-closes malformed security labels and refuses build-index --write when Gate 6 has errors', () => {
+    const dir = makeTempDir('wiki-onto-failclosed-sec-');
+    writeWikiWithOntology(dir);
+
+    // Write a known valid index.md first so we can verify it is preserved on failure
+    const initial = buildWikiL1IndexMarkdown(dir, { write: true });
+    expect(initial.written).toBe(true);
+    const originalIndex = readFileSync(join(dir, 'index.md'), 'utf8');
+
+    // Inject malformed security declarations (acl_scopes as string instead of array; invalid classification)
+    writeFileSync(
+      join(dir, 'ledger/entities.yaml'),
+      [
+        'entities:',
+        '  - id: decision:malformed-scope',
+        '    type: decision',
+        '    title: "Malformed Scope Decision"',
+        '    fact: "TOP-SECRET-MALFORMED-FACT"',
+        '    aliases: ["malformed-alias"]',
+        '    security:',
+        '      classification: public',
+        '      acl_scopes: "team:owner"',
+        '  - id: decision:malformed-class',
+        '    type: decision',
+        '    title: "Malformed Class Decision"',
+        '    fact: "TOP-SECRET-BAD-CLASS"',
+        '    security:',
+        '      classification: super-secret-typo',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    writeFileSync(join(dir, 'ledger/relations.yaml'), 'relations: []\n', 'utf8');
+
+    // Scoped principal query MUST fail-closed (0 hits)
+    const q = queryWikiOntology(dir, {
+      query: 'malformed',
+      principal: { maxClassification: 'secret', scopes: ['team:owner'] },
+    });
+    expect(q.hits).toHaveLength(0);
+    expect(q.hiddenByPrincipal).toBe(2);
+
+    // Preview build-index MUST NOT materialize invalid-security entities into shared index markdown
+    const preview = buildWikiL1IndexMarkdown(dir, { write: false });
+    expect(preview.written).toBe(false);
+    expect(preview.markdown).not.toContain('TOP-SECRET-MALFORMED-FACT');
+    expect(preview.markdown).not.toContain('TOP-SECRET-BAD-CLASS');
+    expect(preview.markdown).not.toContain('malformed-alias');
+    expect(preview.errors && preview.errors.length > 0).toBe(true);
+
+    // Write build-index MUST refuse to overwrite index.md when Gate 6 has errors
+    const writeAttempt = buildWikiL1IndexMarkdown(dir, { write: true });
+    expect(writeAttempt.written).toBe(false);
+    expect(writeAttempt.errors && writeAttempt.errors.length > 0).toBe(true);
+    expect(readFileSync(join(dir, 'index.md'), 'utf8')).toBe(originalIndex);
+  });
+
+  it('refuses to overwrite index.md when Section 3 exceeds capacity budget (201 formal pages)', () => {
+    const dir = makeTempDir('wiki-onto-capacity-');
+    initCompiledWiki(dir, { template: 'team', now: new Date('2026-12-25T00:00:00Z') });
+
+    // Record sentinel valid index.md before adding 201 formal pages
+    const sentinel = readFileSync(join(dir, 'index.md'), 'utf8');
+
+    for (let i = 1; i <= 201; i += 1) {
+      const slug = `svc-${String(i).padStart(3, '0')}`;
+      writeFileSync(
+        join(dir, `entities/${slug}.md`),
+        [
+          '---',
+          `title: "Service ${i}"`,
+          'type: entity',
+          'updated: 2026-12-25',
+          `summary: "Summary for service ${i}"`,
+          '---',
+          '',
+          `# Service ${i}`,
+          '',
+        ].join('\n'),
+        'utf8',
+      );
+    }
+
+    // Preview mode still returns bounded truncated markdown (<= 200 lines / <= 16 KiB)
+    const preview = buildWikiL1IndexMarkdown(dir, { write: false });
+    expect(preview.written).toBe(false);
+    expect(preview.truncated).toBe(true);
+    expect(preview.lines).toBeLessThanOrEqual(200);
+    expect(preview.bytes).toBeLessThanOrEqual(16 * 1024);
+
+    // Write mode MUST refuse to overwrite index.md and report capacity error
+    const writeAttempt = buildWikiL1IndexMarkdown(dir, { write: true });
+    expect(writeAttempt.written).toBe(false);
+    expect(writeAttempt.truncated).toBe(true);
+    expect(writeAttempt.errors?.some((e) => e.includes('L1 index capacity exceeded'))).toBe(true);
+    expect(readFileSync(join(dir, 'index.md'), 'utf8')).toBe(sentinel);
+  });
+
+  it('sanitizes Gate 6 error details for scoped principals and prints errors in CLI text mode on exit 1', async () => {
+    const dir = makeTempDir('wiki-onto-err-leak-');
+    writeWikiWithOntology(dir);
+
+    // Introduce a Gate 6 error on a secret entity so raw diagnostics contain "service:secret-vault" & "vault-core"
+    const brokenEntities = readFileSync(join(dir, 'ledger/entities.yaml'), 'utf8').replace(
+      '      - "vault-core"',
+      '      - "vault-core"\n      - "vault-core"',
+    );
+    writeFileSync(join(dir, 'ledger/entities.yaml'), brokenEntities, 'utf8');
+
+    // Unrestricted host call keeps full diagnostic details
+    const hostQ = queryWikiOntology(dir, { query: 'api' });
+    expect(hostQ.errors.some((e) => e.includes('service:secret-vault'))).toBe(true);
+
+    // Scoped principal calls MUST NOT leak hidden entity ID or alias through errors
+    const pubPrincipal = { maxClassification: 'public' as const, scopes: [] as string[] };
+    const pubQ = queryWikiOntology(dir, { query: 'api', principal: pubPrincipal });
+    expect(pubQ.errors.length).toBeGreaterThan(0);
+    expect(pubQ.errors.join('\n')).not.toContain('secret-vault');
+    expect(pubQ.errors.join('\n')).not.toContain('vault-core');
+
+    const pubG = queryWikiGraph(dir, 'apigw', { principal: pubPrincipal });
+    expect(pubG.errors.length).toBeGreaterThan(0);
+    expect(pubG.errors.join('\n')).not.toContain('secret-vault');
+
+    const pubT = traceWikiProvenance(dir, 'service:secret-vault', { principal: pubPrincipal });
+    expect(pubT.resolvedKind).toBe('denied');
+    expect(pubT.errors.length).toBeGreaterThan(0);
+    expect(pubT.errors.join('\n')).not.toContain('secret-vault');
+
+    // CLI text mode exits 1 AND prints visible error + lint hint for query, graph, trace, and build-index --write
+    for (const argv of [
+      ['query', dir, '--q', 'api'],
+      ['graph', dir, 'apigw'],
+      ['trace', dir, 'service:api-gateway'],
+      ['build-index', dir, '--write'],
+    ]) {
+      const out: string[] = [];
+      const code = await runWikiCommand(argv, { stdout: (line) => out.push(line) });
+      expect(code).toBe(1);
+      const rendered = out.join('\n');
+      expect(rendered).toContain('ERROR:');
+      expect(rendered).toContain('botmux wiki lint');
+    }
+  });
 });

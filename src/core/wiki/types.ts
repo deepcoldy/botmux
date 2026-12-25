@@ -179,6 +179,7 @@ export interface WikiBuildIndexResult {
   ledgerEntities: number;
   truncated: boolean;
   written: boolean;
+  errors?: string[];
   lint?: WikiLintReport;
 }
 

@@ -1158,8 +1158,10 @@ export function buildWikiL1IndexMarkdown(
     return compareAscii(a.relPath, b.relPath);
   });
 
-  // Load optional ledger strictly filtered by SHARED_INDEX_LEDGER_PRINCIPAL
+  // Load optional ledger strictly filtered by SHARED_INDEX_LEDGER_PRINCIPAL (fail-closed on invalid security labels)
+  const formalPageSet = new Set(formalPages.map((page) => page.relPath));
   const ledger = inspectWikiOntologyLedger(canonicalRoot, {
+    formalPageSet,
     ...(maxFileBytes !== undefined ? { maxFileBytes } : {}),
   });
   const sharedLedgerEntities = ledger.present
@@ -1264,7 +1266,10 @@ export function buildWikiL1IndexMarkdown(
     return assembled.length <= maxLines && byteSizeOfLines(assembled) <= maxBytes;
   };
 
-  if (baseLines.length <= maxLines && byteSizeOfLines(baseLines) <= maxBytes) {
+  const baseBytes = byteSizeOfLines(baseLines);
+  const section3Fits = baseLines.length <= maxLines && baseBytes <= maxBytes;
+
+  if (section3Fits) {
     for (const line of commitmentCandidates) {
       if (canFit(chosenAliases, [...chosenCommitments, line])) {
         chosenCommitments.push(line);
@@ -1304,16 +1309,31 @@ export function buildWikiL1IndexMarkdown(
     truncated = true;
   }
 
+  const errors: string[] = [];
+  if (ledger.present && ledger.errors.length > 0) {
+    errors.push(
+      `Cannot publish index.md while Gate 6 relational ontology validation has ${ledger.errors.length} error(s):`,
+      ...ledger.errors.map((issue) => issue.message),
+    );
+  }
+
   const indexPath = join(canonicalRoot, 'index.md');
   let written = false;
   let lint;
   if (opts?.write === true) {
-    writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', markdown, true);
-    written = true;
-    lint = lintCompiledWiki(
-      canonicalRoot,
-      maxFileBytes !== undefined ? { maxFileBytes } : undefined,
-    );
+    if (!section3Fits) {
+      errors.push(
+        `L1 index capacity exceeded: ${formalPages.length} formal page(s) require ${baseLines.length} lines and ${baseBytes} bytes for Section 3 (budget: ${maxLines} lines / ${maxBytes} bytes). Existing index.md was preserved to protect Gate 2 bijection.`,
+      );
+    }
+    if (errors.length === 0) {
+      writeFileAtomicallyNoFollow(canonicalRoot, 'index.md', markdown, true);
+      written = true;
+      lint = lintCompiledWiki(
+        canonicalRoot,
+        maxFileBytes !== undefined ? { maxFileBytes } : undefined,
+      );
+    }
   }
 
   return {
@@ -1328,6 +1348,7 @@ export function buildWikiL1IndexMarkdown(
     ledgerEntities: sharedLedgerEntities.length,
     truncated,
     written,
+    ...(errors.length > 0 ? { errors } : {}),
     ...(lint ? { lint } : {}),
   };
 }
