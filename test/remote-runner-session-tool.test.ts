@@ -310,4 +310,38 @@ process.stdout.write(JSON.stringify({
       code: 'session_tool_attachment_rejected',
     });
   });
+
+  it('pins substitute privacy and per-session attachment roots in the trusted child environment', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-session-tool-substitute-env-'));
+    roots.push(root);
+    const observed = join(root, 'observed.json');
+    const fixture = join(root, 'fixture.mjs');
+    writeFileSync(fixture, `#!/usr/bin/env node
+import fs from 'node:fs';
+fs.writeFileSync(${JSON.stringify(observed)}, JSON.stringify({
+  excludeDashboard: process.env.BOTMUX_HOST_RELAY_EXCLUDE_DASHBOARD,
+  attachmentsRoot: process.env.BOTMUX_ATTACHMENTS_ROOT,
+  strictAttachmentsRoot: process.env.BOTMUX_STRICT_ATTACHMENTS_ROOT,
+}));
+process.stdout.write(JSON.stringify({ messageId: 'om_test', chatId: 'oc_current', attachments: [] }) + '\\n');
+`);
+    chmodSync(fixture, 0o755);
+    const attachmentsRoot = join(root, 'session-attachments');
+    mkdirSync(attachmentsRoot);
+    const result = await runRemoteRunnerSessionTool({ tool: 'quoted', messageId: 'om_test', download: true }, {
+      sessionId: 'session-1', turnId: 'turn-1', chatId: 'oc_current', cliPath: fixture,
+      attachmentsRoot, excludeDashboardHistory: true, attachmentTransfer: 'host_file',
+      env: { PATH: process.env.PATH, SESSION_DATA_DIR: root },
+    });
+    expect(result).toMatchObject({ outcome: 'completed', exitCode: 0 });
+    expect(JSON.parse(readFileSync(observed, 'utf8'))).toEqual({ excludeDashboard: '1', attachmentsRoot, strictAttachmentsRoot: '1' });
+  });
+
+  it('rejects a non-normalized attachment root before spawning a child', async () => {
+    const result = await runRemoteRunnerSessionTool({ tool: 'quoted', messageId: 'om_test' }, {
+      sessionId: 'session-1', turnId: 'turn-1', chatId: 'oc_current', cliPath: '/must/not/spawn',
+      attachmentsRoot: 'relative/path', env: { PATH: process.env.PATH },
+    });
+    expect(result).toMatchObject({ outcome: 'rejected', code: 'session_tool_attachment_root_invalid' });
+  });
 });

@@ -33,6 +33,7 @@ describe('Steward guide platform capability', () => {
     expect(section).toContain('botmux steward sessions');
     expect(section).toContain('botmux steward session-messages');
     expect(section).toContain('--all-machines');
+    expect(section).toContain('bot:<');
     expect(section).not.toContain('open_lark_send_message');
     expect(section).toMatchSnapshot();
 
