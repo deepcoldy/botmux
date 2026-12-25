@@ -285,6 +285,11 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       // no longer finds a server (ok=true) and the socket is gone, so the root
       // result must be clean instead of keeping the fence.
       spawnSync(realTmux!, ['-S', socket, 'kill-server'], { stdio: 'ignore' });
+      // The client returns before the server process is gone, and a sweep in
+      // between rightly keeps the failure. `ps` is broken here, so ask the kernel.
+      const gone = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
+      for (let i = 0; i < 400 && !gone(); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+      expect(gone()).toBe(true);
       const dead = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 1_500 });
       expect(dead.tmuxFailed).toEqual([]);
     } finally {

@@ -10,6 +10,10 @@
 //   FAKE_DUPLICATE_TERMINAL=1 → broadcast turn/completed twice
 //   FAKE_READYZ_PENDING=N → first N /readyz requests return 404 and WS upgrades
 //                           are rejected 404 until /readyz returns 200
+//   FAKE_READYZ_DELAY_MS=N → delay the /readyz response so a caller can stop
+//                           while the readiness request is in flight
+//   FAKE_READYZ_REQUEST_FILE=path → append each /readyz request number
+//   FAKE_READYZ_RESPONSE_FILE=path → append when a /readyz response is sent
 //   FAKE_THREAD_CONFIG_FILE=path → write the received thread/start params to path
 //                                  (lets a test assert model/effort forwarding)
 //   FAKE_RESUME_CONFIG_FILE=path → write the received thread/resume params to path
@@ -69,6 +73,7 @@ const DUPLICATE_TERMINAL = process.env.FAKE_DUPLICATE_TERMINAL === '1';
 const NO_TURN_TERMINAL = process.env.FAKE_NO_TURN_TERMINAL === '1';
 const TURN_STATUS = process.env.FAKE_TURN_STATUS ?? '';
 const READYZ_PENDING = Number(process.env.FAKE_READYZ_PENDING ?? '0');
+const READYZ_DELAY_MS = Number(process.env.FAKE_READYZ_DELAY_MS ?? '0');
 const PREVIEW_DELAY_READS = Number(process.env.FAKE_PREVIEW_DELAY_READS ?? '0');
 const UPDATED_DELAY_READS = Number(process.env.FAKE_UPDATED_DELAY_READS ?? '0');
 const UPDATED_BEFORE = Number(process.env.FAKE_UPDATED_BEFORE ?? '100');
@@ -87,6 +92,28 @@ let upgradeReady = READYZ_PENDING === 0;
 const httpServer = createServer((req, res) => {
   if (req.url === '/readyz') {
     readyzAttempts += 1;
+    if (process.env.FAKE_READYZ_REQUEST_FILE) {
+      appendFileSync(process.env.FAKE_READYZ_REQUEST_FILE, `${readyzAttempts}\n`);
+    }
+    const sendReadyz = () => {
+      if (readyzAttempts <= READYZ_PENDING) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      upgradeReady = true;
+      res.writeHead(200);
+      res.end('ok');
+      if (process.env.FAKE_READYZ_RESPONSE_FILE) {
+        appendFileSync(process.env.FAKE_READYZ_RESPONSE_FILE, `${readyzAttempts}\n`);
+      }
+    };
+    if (READYZ_DELAY_MS > 0) {
+      const timer = setTimeout(sendReadyz, READYZ_DELAY_MS);
+      timer.unref?.();
+      req.on('close', () => clearTimeout(timer));
+      return;
+    }
     if (readyzAttempts <= READYZ_PENDING) {
       res.writeHead(404);
       res.end();
@@ -95,6 +122,9 @@ const httpServer = createServer((req, res) => {
     upgradeReady = true;
     res.writeHead(200);
     res.end('ok');
+    if (process.env.FAKE_READYZ_RESPONSE_FILE) {
+      appendFileSync(process.env.FAKE_READYZ_RESPONSE_FILE, `${readyzAttempts}\n`);
+    }
     return;
   }
   res.writeHead(404); res.end();
