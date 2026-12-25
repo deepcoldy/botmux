@@ -208,36 +208,33 @@ function registeredServers(root) {
   return [...refs.values()];
 }
 
-/** Socket -> pids of the clients that announced a server start on it. A
- *  record without a pid (older fence) has an empty set. */
+/** Socket -> outstanding start intents. `done` is written by the shim monitor
+ * only after the exec'd client has exited. The per-start intent token prevents
+ * a stale monitor from closing a later pending record after PID reuse. */
 function registeredServerIntents(root) {
   const intents = new Map();
   for (const file of registryFiles(root, TMUX_SERVER_LOG_BASENAME)) {
     let lines = [];
     try { lines = readFileSync(file, 'utf8').split('\n').filter(Boolean); } catch { continue; }
     for (const line of lines) {
-      if (!line.startsWith('pending\t')) continue;
-      const [, socket, rawPid] = line.split('\t');
+      const isPending = line.startsWith('pending\t');
+      const isDone = line.startsWith('done\t');
+      if (!isPending && !isDone) continue;
+      const [, socket, rawPid, token = ''] = line.split('\t');
       if (!socket?.startsWith('/')) continue;
-      const clients = intents.get(socket) ?? new Set();
+      const entry = intents.get(socket) ?? { clients: [], legacy: false };
       const pid = Number(rawPid);
-      if (Number.isSafeInteger(pid) && pid > 1) clients.add(pid);
-      intents.set(socket, clients);
+      if (isPending) {
+        if (Number.isSafeInteger(pid) && pid > 1) entry.clients.push({ pid, token });
+        else entry.legacy = true;
+      } else if (Number.isSafeInteger(pid) && pid > 1) {
+        const index = entry.clients.findIndex(client => client.pid === pid && client.token === token);
+        if (index >= 0) entry.clients.splice(index, 1);
+      }
+      intents.set(socket, entry);
     }
   }
   return intents;
-}
-
-/** A live, non-zombie process. Unknown evidence counts as alive. */
-function clientAlive(pid) {
-  if (process.platform === 'linux') {
-    let stat;
-    try { stat = readFileSync(`/proc/${pid}/stat`, 'utf8'); } catch (error) {
-      return error?.code !== 'ENOENT' && error?.code !== 'ESRCH';
-    }
-    return stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) !== 'Z';
-  }
-  try { process.kill(pid, 0); return true; } catch (error) { return error?.code === 'EPERM'; }
 }
 
 function inspectLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
@@ -377,8 +374,8 @@ function discoverTmuxServers(sockets) {
   return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets };
 }
 
-function reapingCandidates(registered, intents) {
-  const discovered = discoverTmuxServers(new Set(intents.keys()));
+function reapingCandidates(registered, intents, discover = discoverTmuxServers) {
+  const discovered = discover(new Set(intents.keys()));
   const refs = new Map();
   for (const ref of [...registered, ...discovered.refs]) refs.set(`${ref.pid}\t${ref.identity}\t${ref.socket}`, ref);
   // Registered rows are append-only history: a dead server's row must not hide
@@ -539,29 +536,36 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   if (!registryRoot) return result;
   const start = Date.now();
   let settled = pass.handled;
+  let waitedForOutstanding = false;
   result = reconcileSocketInspection(result, tmux, socket, env);
   for (;;) {
     const intents = registeredServerIntents(registryRoot);
-    const clients = intents.get(socket);
-    const pendingRecord = intents.has(socket);
+    const intent = intents.get(socket);
+    const pendingRecord = intent !== undefined;
     const now = Date.now();
-    const stillStarting = !settled && pendingRecord && (
-      clients && clients.size > 0
-        ? [...clients].some(clientAlive)
-        : now - start < LEGACY_INTENT_GRACE_MS
+    const elapsed = now - start;
+    // Outstanding pids remain unproven until the monitor writes done, even if
+    // kill(pid,0) already reports dead: without done, a late bind can still be
+    // ordered after the next snapshot. Legacy pid-less records retain only the
+    // old short grace and then become an explicit terminal failure.
+    const stillStarting = pendingRecord && (
+      intent.clients.length > 0 || (intent.legacy && elapsed < LEGACY_INTENT_GRACE_MS)
     );
+    if (stillStarting) waitedForOutstanding = true;
     if (!stillStarting) {
-      // Final postcondition pass after the pending window closes (Kimi R8
-      // P2-1): an announcing client could bind the server in the gap after the
-      // last discovery and then exit. When no current server was positively
-      // handled this pass, run one more kill/discovery; reconcile the result so
-      // a dead-socket second pass's transient unknown is cleared only by an
-      // explicit not-running probe, while timeout/permission stay fail-closed.
-      if (!settled) {
+      // A completed intent writes done only after the real client has exited;
+      // the final kill/discovery below therefore cannot be overtaken by that
+      // client's later startup. An expired legacy intent has no such proof.
+      // If another client kept the socket outstanding after an earlier server
+      // was reaped, this final pass also catches that client's replacement.
+      if (!settled || waitedForOutstanding) {
         result = reconcileSocketInspection(
           killSocketOnce(tmux, socket, options, registryRoot).result,
           tmux, socket, env,
         );
+      }
+      if (intent?.legacy && elapsed >= LEGACY_INTENT_GRACE_MS) {
+        result.tmuxFailed.push({ pid: 0, identity: 'startup_unsettled', socket });
       }
       break;
     }
@@ -652,7 +656,7 @@ const HOLDER_SETTLE_POLL_MS = 25;
  * Sweep a registry/fence root: reap discovered tmux servers and sandbox
  * processes, then corroborate unproven socket inspection states.
  * @param {string} root registry/fence root to sweep
- * @param {{ tmux?: string | null; env?: NodeJS.ProcessEnv; reconcileDeadlineMs?: number; startupCapMs?: number }} [options]
+ * @param {{ tmux?: string | null; env?: NodeJS.ProcessEnv; reconcileDeadlineMs?: number; startupCapMs?: number; discoverTmuxServers?: typeof discoverTmuxServers }} [options]
  *   Optional real tmux binary used by the socket-probe reconciliation in the
  *   kill wrappers. The Bun runner resolves it from its own PATH; the in-child
  *   fence helper passes the binary behind its refusing shim explicitly.
@@ -660,25 +664,25 @@ const HOLDER_SETTLE_POLL_MS = 25;
  *   release its socket (default 30s); tests use a short bound for the
  *   fail-closed live-server case. `startupCapMs` bounds the pending-client wait
  *   (default 15s) and is injectable for deterministic overlap tests.
+ *   `discoverTmuxServers` injects deterministic scan failures in root-sweep tests.
  */
 export function reapRegisteredTestProcesses(root, options = {}) {
-  const registered = registeredServers(root);
-  const intents = registeredServerIntents(root);
+  let registered = registeredServers(root);
+  let intents = registeredServerIntents(root);
   const parsedStartupCap = Number(options.startupCapMs);
   const startupCapMs = Number.isSafeInteger(parsedStartupCap) && parsedStartupCap > 0
     ? parsedStartupCap
     : INTENT_STARTUP_CAP_MS;
-  // A client may have detached its server without binding the socket yet. A
-  // fixed window lost that race on a loaded CI host: the server came up after
-  // the wait and outlived the run. Wait as long as the announcing client is
-  // alive (it exits once its server is up or has failed), bounded; a record
-  // without a client pid keeps the old short grace. A socket whose server was
-  // already found is settled, even though its reaped server no longer shows.
+  // A pidful intent stays outstanding until its monitor writes done; a dead PID
+  // without done is inconclusive, not permission to trust one last snapshot.
+  // A socket whose server was found and reaped is settled even before its client
+  // exits. Pid-less legacy records retain the short grace, then fail closed.
   // The runner invokes this BEFORE killTree too.
   const start = Date.now();
   const settled = new Set();
   let candidates;
   let tmuxFailed;
+  let waitedForOutstanding = false;
   // Terminal verdicts from the startup phase that later sweeps must not erase:
   // sweep() rebuilds tmuxFailed from discovery, so without this a cap-time
   // startup_unsettled row vanishes when the holder-settle loop runs another
@@ -686,34 +690,51 @@ export function reapRegisteredTestProcesses(root, options = {}) {
   // pending client can still bind late.
   const startupFailures = new Map();
   const sweep = () => {
-    candidates = reapingCandidates(registered, intents);
+    // Refresh both logs and the process snapshot together. In particular, done
+    // is ordered after real client exit: if a late bind races the log refresh,
+    // this scan still sees an outstanding token and cannot finish as clean.
+    registered = registeredServers(root);
+    intents = registeredServerIntents(root);
+    candidates = reapingCandidates(registered, intents, options.discoverTmuxServers);
     for (const ref of candidates.discoveredRefs) settled.add(ref.socket);
     tmuxFailed = [...candidates.unresolved, ...candidates.refs.filter(ref => !reapServer(ref))];
+  };
+  const recordStartupFailures = (sockets) => {
+    const rows = sockets.map(socket => ({ pid: 0, identity: 'startup_unsettled', socket }));
+    for (const row of rows) startupFailures.set(row.socket, row);
+    tmuxFailed.push(...rows);
   };
   for (;;) {
     sweep();
     const now = Date.now();
-    const starting = candidates.pending.filter((socket) => {
-      if (settled.has(socket)) return false;
-      const clients = intents.get(socket);
-      return clients.size > 0
-        ? [...clients].some(clientAlive)
-        : now - start < LEGACY_INTENT_GRACE_MS;
+    const pending = [...intents.keys()].filter(socket => {
+      const intent = intents.get(socket);
+      // A discovered/reaped ref settles only that server, not other clients
+      // that can still start a replacement on the same socket.
+      return !settled.has(socket) || intent.clients.length > 0 || intent.legacy;
     });
+    const legacyExpired = pending.filter(socket => {
+      const intent = intents.get(socket);
+      return intent.legacy && now - start >= LEGACY_INTENT_GRACE_MS && !startupFailures.has(socket);
+    });
+    if (legacyExpired.length > 0) recordStartupFailures(legacyExpired);
+    const starting = pending.filter(socket => {
+      const intent = intents.get(socket);
+      if (intent.clients.length > 0) return true;
+      return intent.legacy && !startupFailures.has(socket) && now - start < LEGACY_INTENT_GRACE_MS;
+    });
+    if (starting.length > 0) waitedForOutstanding = true;
     if (starting.length === 0) {
-      // The last client can exit after the discovery above but before the
-      // liveness check, with its server becoming visible in that gap. A single
-      // sweep caller has no later pass to catch it, so close that window now.
-      if (candidates.pending.some(socket => !settled.has(socket))) sweep();
+      // Refresh once more after any outstanding clients have completed, even if
+      // an earlier server on that socket was already reaped. The done ordering
+      // makes a late replacement visible to this final discovery.
+      if (waitedForOutstanding
+        || candidates.pending.some(socket => !settled.has(socket) && !startupFailures.has(socket))) sweep();
       break;
     }
     if (now - start >= startupCapMs) {
-      // Never report success over a server that may still appear. Save the
-      // verdict separately because later holder-settle sweeps rebuild
-      // tmuxFailed and would otherwise erase it.
-      const rows = starting.map(socket => ({ pid: 0, identity: 'startup_unsettled', socket }));
-      for (const row of rows) startupFailures.set(row.socket, row);
-      tmuxFailed.push(...rows);
+      // Never report success over an intent whose client has not completed.
+      recordStartupFailures(starting);
       break;
     }
     sleep(25);
@@ -733,26 +754,20 @@ export function reapRegisteredTestProcesses(root, options = {}) {
   // `tmux kill-server` returns when the server accepts the command; on a loaded
   // host the process exits and its socket fd closes a little later. A first scan
   // in that window sees the unidentified holder (ps spawn failed/timed out)
-  // and records inspection_unknown. Re-run the complete holder scan for holder
-  // release within the shared budget. Every sweep rebuilds tmuxFailed from the
-  // scan, so a released socket disappears and a socket that acquires a new
-  // holder (late bind / replacement) is retained instead of being hidden by an
-  // earlier proof. A holder that stays — a live server, including one whose
-  // pathname was unlinked — keeps its record and the root is preserved
-  // fail-closed once the budget expires. A structurally incomplete scan never
-  // enters this wait: its rows are retained immediately (noHolderSockets is
-  // empty), because a holder may have been missed.
+  // and records inspection_unknown. A structurally incomplete scan also records
+  // inspection_unknown, even when no holder was positively observed. Re-run the
+  // complete scan for either uncertainty within the shared budget. Every sweep
+  // rebuilds tmuxFailed from the scan, so a released socket disappears and a
+  // socket that acquires a new holder (late bind / replacement) is retained
+  // instead of being hidden by an earlier proof. A holder or an incomplete scan
+  // that stays — including a live server whose pathname was unlinked — keeps its
+  // record and the root is preserved fail-closed once the budget expires.
   const settleBudgetMs = Number.isSafeInteger(options.reconcileDeadlineMs) && options.reconcileDeadlineMs > 0
     ? options.reconcileDeadlineMs
     : RECONCILE_NOT_RUNNING_DEADLINE_MS;
   const settleDeadline = Date.now() + settleBudgetMs;
-  const heldUnknownSockets = () => new Set(
-    tmuxFailed
-      .filter(ref => ref.identity === 'inspection_unknown')
-      .map(ref => ref.socket)
-      .filter(socket => candidates.holderSockets.has(socket)),
-  );
-  while (heldUnknownSockets().size > 0 && Date.now() < settleDeadline) {
+  const hasInspectionUnknown = () => tmuxFailed.some(ref => ref.identity === 'inspection_unknown');
+  while (hasInspectionUnknown() && Date.now() < settleDeadline) {
     sleep(HOLDER_SETTLE_POLL_MS);
     sweep();
   }

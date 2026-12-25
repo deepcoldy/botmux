@@ -248,9 +248,54 @@ record_server_intent() {
   # a custom registry is NOT enough — same-namespace reaper tests rely on it.
   [ "\${BOTMUX_TMUX_FENCE_NAMESPACE_PID:-}" != 1 ] || return 0
   # Synchronous before exec: no background writer can lose a scheduling race.
-  # $$ stays the real client's pid across exec: while it lives, the server it
-  # starts may still be on its way.
-  printf 'pending\t%s\t%s\n' "$socket" "$$" >> "$SERVER_LOG" 2>/dev/null || true
+  # $$ stays the real client's pid across exec. A monitor appends done only after
+  # this exact start token exits (or becomes a zombie), including SIGKILL exits.
+  printf 'pending\t%s\t%s\t%s\n' "$socket" "$$" "$1" >> "$SERVER_LOG" 2>/dev/null || true
+}
+client_start_token() {
+  [ -r "/proc/$1/stat" ] || return 1
+  IFS= read -r stat < "/proc/$1/stat" || return 1
+  rest=\${stat##*)}
+  set -- $rest
+  [ "$#" -ge 20 ] || return 1
+  shift 19
+  printf '%s' "$1"
+}
+monitor_client() {
+  client_pid=$1
+  client_start=$2
+  intent_token=$3
+  while :; do
+    if [ -n "$client_start" ]; then
+      [ -e "/proc/$client_pid/stat" ] || break
+      if ! IFS= read -r stat < "/proc/$client_pid/stat"; then
+        [ -e "/proc/$client_pid/stat" ] || break
+        exit 1
+      fi
+      rest=\${stat##*)}
+      set -- $rest
+      [ "$#" -ge 20 ] || exit 1
+      state=$1
+      shift 19
+      [ "$1" = "$client_start" ] || break
+      [ "$state" = "Z" ] && break
+    else
+      kill -0 "$client_pid" 2>/dev/null || break
+    fi
+    sleep 0.05
+  done
+  # Never mkdir here: teardown may already have removed an otherwise-settled
+  # root. Failure to append leaves the intent unterminated and thus fail-closed.
+  printf 'done\t%s\t%s\t%s\n' "$socket" "$client_pid" "$intent_token" >> "$SERVER_LOG" 2>/dev/null || true
+}
+start_monitored_client() {
+  intent_file=$(mktemp "\${TMPDIR:-/tmp}/bmxt-intent.XXXXXX") || exit 1
+  rm -f "$intent_file"
+  intent_token=\${intent_file##*/}
+  client_start=$(client_start_token "$$" 2>/dev/null) || client_start=''
+  record_server_intent "$intent_token"
+  monitor_client "$$" "$client_start" "$intent_token" &
+  exec "$REAL" "$@"
 }
 case "$socket" in */*) dir=\${socket%/*} ;; *) dir=. ;; esac
 rdir=$(cd "$dir" 2>/dev/null && pwd -P) || rdir=$dir
@@ -268,10 +313,9 @@ done
 IFS=$old_ifs
 case "$command" in
   new-session|new|start-server|start)
-    # exec preserves the real client's PID, timeout and signal semantics. Linux
-    # teardown resolves this intent through /proc/net/unix + the server fd.
-    record_server_intent
-    exec "$REAL" "$@" ;;
+    # exec preserves the real client's PID, timeout, signals and exit status;
+    # the monitor supplies the terminal record needed by the cleanup protocol.
+    start_monitored_client "$@" ;;
   kill-server)
     # Capture the pid BEFORE a failing cleanup can delete the socket directory.
     register_server

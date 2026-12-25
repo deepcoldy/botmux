@@ -98,6 +98,11 @@ function waitForServerExit(pid: number, timeoutMs: number): void {
   expect(processExited(pid), `process pid ${pid} did not exit within ${timeoutMs}ms`).toBe(true);
 }
 
+function completedIntent(socket: string, clientPid: number): string {
+  const token = `intent-${clientPid}`;
+  return `pending\t${socket}\t${clientPid}\t${token}\ndone\t${socket}\t${clientPid}\t${token}\n`;
+}
+
 describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
   it('reaps the original server pid when kill-server fails', () => {
     const dir = root('/tmp/bmx-reaper-kill-failure-');
@@ -126,7 +131,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     const registry = join(dir, 'registry');
     mkdirSync(registry, { mode: 0o755 });
     const missingSocket = join(registry, 'missing-private-socket');
-    writeFileSync(join(registry, TMUX_SERVER_LOG_BASENAME), `pending\t${missingSocket}\t99999999\n`);
+    writeFileSync(join(registry, TMUX_SERVER_LOG_BASENAME), completedIntent(missingSocket, 99999999));
     try {
       const probe = spawnSyncTsEvalWithRepoImports(`
         import { reapRegisteredTestProcesses } from ${JSON.stringify(join(process.cwd(), 'scripts/test-process-reaper.mjs'))};
@@ -145,11 +150,10 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     }
   }, 30_000);
 
-  it('settles immediately when the query pass found and reaped the server despite other pending clients', () => {
-    // Kimi R4 P2-1: the first kill pass finds the server via the pre-kill
-    // query and kill-server reaps it; post-kill discovery is empty. Other
-    // alive pending clients must not keep the settle loop alive for the full
-    // startup cap and produce a false startup_unsettled failure.
+  it('does not settle one client while another same-socket client is outstanding', () => {
+    // Reaping a server proves only the current server is gone. Other pending
+    // clients may still exec and start a replacement, so the socket must retain
+    // startup_unsettled until every intent is done or the cap expires.
     const dir = root('/tmp/bmx-reaper-settled-clients-');
     const socket = join(dir, 'tmux-0', 'default');
     const serverPid = startServer(socket);
@@ -168,17 +172,60 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       TMUX_PANE: undefined,
     };
 
-    const startedAt = Date.now();
-    const result = killPrivateTmuxServerSettled(realTmux!, socket, { env });
-    const elapsedMs = Date.now() - startedAt;
+    const result = killPrivateTmuxServerSettled(realTmux!, socket, { env, startupCapMs: 100 });
 
-    expect(result.tmuxFailed).toEqual([]);
-    expect(elapsedMs).toBeLessThan(8_000);
+    expect(result.tmuxFailed).toContainEqual({ pid: 0, identity: 'startup_unsettled', socket });
     expect(alive(serverPid)).toBe(false);
+    expect(alive(client1.pid!)).toBe(true);
+    expect(alive(client2.pid!)).toBe(true);
     for (const client of [client1, client2]) {
       if (client.exitCode === null && client.signalCode === null) client.kill('SIGKILL');
     }
   }, 30_000);
+
+  it('root sweep retains outstanding clients after reaping a discovered server', () => {
+    const dir = root('/tmp/bmx-reaper-root-outstanding-');
+    const socket = join(dir, 'tmux-0', 'default');
+    const serverPid = startServer(socket);
+    const client = spawn('sleep', ['30'], { stdio: 'ignore' });
+    children.add(client);
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME),
+      `${completedIntent(socket, 999999)}pending\t${socket}\t${client.pid}\tnew-intent\n`);
+
+    try {
+      const result = reapRegisteredTestProcesses(dir, {
+        startupCapMs: 100,
+        reconcileDeadlineMs: 100,
+      });
+      expect(result.tmuxFailed).toContainEqual({ pid: 0, identity: 'startup_unsettled', socket });
+      expect(alive(serverPid)).toBe(false);
+      expect(alive(client.pid!)).toBe(true);
+    } finally {
+      if (client.exitCode === null && client.signalCode === null) client.kill('SIGKILL');
+    }
+  });
+
+  it("does not let a stale done close a reused pid's new intent", () => {
+    const dir = root('/tmp/bmx-reaper-stale-done-');
+    const socket = join(dir, 'tmux-0', 'default');
+    const client = spawn('sleep', ['30'], { stdio: 'ignore' });
+    children.add(client);
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME),
+      `pending\t${socket}\t${client.pid}\told-intent\n`
+      + `pending\t${socket}\t${client.pid}\tnew-intent\n`
+      + `done\t${socket}\t${client.pid}\told-intent\n`);
+
+    try {
+      const result = reapRegisteredTestProcesses(dir, {
+        startupCapMs: 100,
+        reconcileDeadlineMs: 100,
+      });
+      expect(result.tmuxFailed).toContainEqual({ pid: 0, identity: 'startup_unsettled', socket });
+      expect(alive(client.pid!)).toBe(true);
+    } finally {
+      if (client.exitCode === null && client.signalCode === null) client.kill('SIGKILL');
+    }
+  });
 
   it('does not settle on a stale registry history ref while a new live pending client awaits a late server', async () => {
     // Kimi R5 P2: candidates.refs merges append-only registeredServers()
@@ -196,21 +243,20 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     children.add(stale);
     await once(stale, 'exit');
 
-    // A new live announcing client with a fresh pending intent.
-    const liveClient = spawn('sleep', ['30'], { stdio: 'ignore' });
-    children.add(liveClient);
-    writeFileSync(serverLog,
-      `${stale.pid}\tstale-start-identity|tmux: server\t${socket}\n`
-      + `pending\t${socket}\t${liveClient.pid}\n`);
-
-    // The late binder runs in a detached process: the SUT is synchronous and
-    // blocks the event loop between settle polls.
-    const starter = spawn('bash', ['-c', `sleep 0.4; mkdir -p ${JSON.stringify(dirname(socket))}; exec tmux -S ${JSON.stringify(socket)} new-session -d -s stale-late sleep 60`], {
+    // Use a real shim client whose real tmux exec is delayed. Its pending/done
+    // records and PID all come from the production fence path; no impossible
+    // permanently-live synthetic client is needed to keep the startup window open.
+    const delayedReal = join(dir, 'delayed-real-tmux');
+    writeFileSync(delayedReal, `#!/bin/sh\nsleep 0.4\nexec ${JSON.stringify(realTmux!)} "$@"\n`, { mode: 0o755 });
+    const shim = join(dir, 'tmux');
+    writeFileSync(shim, tmuxFenceShimScript(delayedReal, [], join(dir, 'denied.log'), serverLog), { mode: 0o755 });
+    writeFileSync(serverLog, `${stale.pid}\tstale-start-identity|tmux: server\t${socket}\n`);
+    const liveClient = spawn(shim, ['-S', socket, 'new-session', '-d', '-s', 'stale-late', 'sleep 60'], {
       stdio: 'ignore',
       detached: true,
       env: { ...process.env, TMUX: undefined, TMUX_PANE: undefined },
     });
-    starter.unref();
+    children.add(liveClient);
 
     const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog, TMUX: undefined, TMUX_PANE: undefined };
     const startedAt = Date.now();
@@ -293,7 +339,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
     // A pending intent with a dead announcing client so the startup wait loop
     // exits immediately; only the unknown discovery is under test.
-    writeFileSync(serverLog, `pending\t${socket}\t999999\n`);
+    writeFileSync(serverLog, completedIntent(socket, 999999));
     const fakeBin = join(dir, 'fakebin');
     mkdirSync(fakeBin, { recursive: true });
     writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
@@ -352,7 +398,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       }
       expect(readFileSync('/proc/net/unix', 'utf8')).toContain(socket);
       const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
-      writeFileSync(serverLog, `pending\t${socket}\t999999\n`);
+      writeFileSync(serverLog, completedIntent(socket, 999999));
       const fakeBin = join(dir, 'fakebin');
       mkdirSync(fakeBin, { recursive: true });
       writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
@@ -373,6 +419,109 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       }
     }
   }, 30_000);
+
+  it('retries a structurally incomplete scan even without a known holder', () => {
+    // CI run 51750625211: an incomplete /proc pass creates inspection_unknown
+    // for every intent, but no known holder means the old settle loop never runs.
+    // Two initial scans fail, then the first settle retry gets a complete scan.
+    const dir = root('/tmp/bmx-reaper-scan-retry-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), completedIntent(socket, 999999));
+    let scanCount = 0;
+    const discoverTmuxServers = () => {
+      scanCount += 1;
+      const scanComplete = scanCount > 2;
+      return {
+        ok: scanComplete,
+        refs: [],
+        scanComplete,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: new Set<string>(),
+      };
+    };
+
+    const result = reapRegisteredTestProcesses(dir, {
+      tmux: realTmux!,
+      reconcileDeadlineMs: 1_000,
+      discoverTmuxServers,
+    });
+
+    expect(result.tmuxFailed).toEqual([]);
+    expect(scanCount).toBeGreaterThan(2);
+  });
+
+  it('keeps inspection_unknown when structural scans stay incomplete through the budget', () => {
+    const dir = root('/tmp/bmx-reaper-scan-incomplete-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), completedIntent(socket, 999999));
+    let scanCount = 0;
+    const discoverTmuxServers = () => {
+      scanCount += 1;
+      return {
+        ok: false,
+        refs: [],
+        scanComplete: false,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: new Set<string>(),
+      };
+    };
+
+    const result = reapRegisteredTestProcesses(dir, {
+      tmux: realTmux!,
+      reconcileDeadlineMs: 100,
+      discoverTmuxServers,
+    });
+
+    expect(result.tmuxFailed).toEqual([{ pid: 0, identity: 'inspection_unknown', socket }]);
+    expect(scanCount).toBeGreaterThan(2);
+  });
+
+  it("keeps a failure when a late server follows an unterminated intent's snapshot", () => {
+    // The third scan is complete with no holder, then a real tmux starts before
+    // reapingCandidates consumes that snapshot. Without a done record the client
+    // lifecycle is still unproven: return startup_unsettled and retain the root,
+    // never report clean while that late server is alive.
+    const dir = root('/tmp/bmx-reaper-final-snapshot-race-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), `pending\t${socket}\t999999\n`);
+    let scanCount = 0;
+    let latePid: number | undefined;
+    const discoverTmuxServers = () => {
+      scanCount += 1;
+      if (scanCount <= 2) {
+        return {
+          ok: false,
+          refs: [],
+          scanComplete: false,
+          holderSockets: new Set<string>(),
+          unknownHolderSockets: new Set<string>(),
+        };
+      }
+      const complete = {
+        ok: true,
+        refs: [],
+        scanComplete: true,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: new Set<string>(),
+      };
+      if (latePid === undefined) latePid = startServer(socket);
+      return complete;
+    };
+
+    try {
+      const result = reapRegisteredTestProcesses(dir, {
+        tmux: realTmux!,
+        startupCapMs: 100,
+        reconcileDeadlineMs: 1_000,
+        discoverTmuxServers,
+      });
+      expect(result.tmuxFailed).toEqual([{ pid: 0, identity: 'startup_unsettled', socket }]);
+      expect(latePid).toBeDefined();
+      expect(alive(latePid!)).toBe(true);
+    } finally {
+      if (latePid && alive(latePid)) killPrivateTmuxServer(realTmux!, socket);
+    }
+  });
 
   it('keeps a socket that acquires a new holder after an earlier proof in the same sweep', () => {
     // Review P1: one socket's ps identity failure must not create unresolved
@@ -405,8 +554,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       };
       expect(waitForSocket(socketT)).toBe(true);
       const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
-      writeFileSync(serverLog,
-        `pending\t${socketT}\t999999\npending\t${socketS}\t999998\n`);
+      writeFileSync(serverLog, completedIntent(socketT, 999999) + completedIntent(socketS, 999998));
       const fakeBin = join(dir, 'fakebin');
       mkdirSync(fakeBin, { recursive: true });
       writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
@@ -435,7 +583,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     }
   }, 20_000);
 
-  it('keeps startup_unsettled when another unknown holder keeps re-sweeping after the cap', () => {
+  it("keeps the late client's root when another unknown holder keeps re-sweeping after the cap", () => {
     // Review P1: the startup-cap verdict is terminal. The holder-settle loop
     // rebuilds tmuxFailed from discovery, so an unrelated temporary holder T
     // keeps the loop sweeping after the cap and would erase the verdict for a
@@ -490,10 +638,12 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
         process.env.PATH = previousPath;
       }
 
-      const startupRows = result.tmuxFailed.filter(
-        ref => ref.identity === 'startup_unsettled' && ref.socket === socketS,
-      );
-      expect(startupRows).toHaveLength(1);
+      // A final structural inspection failure also keeps the root and already
+      // covers S, so the final merge intentionally does not add a duplicate
+      // startup_unsettled row. Under a complete scan S retains the startup row;
+      // under persistent host inspection failure either identity is fail-closed.
+      const socketFailures = result.tmuxFailed.filter(ref => ref.socket === socketS);
+      expect(socketFailures).toHaveLength(1);
       expect(processExited(lateS.pid!)).toBe(false);
 
       // The late bind really happens after the sweep returned: the alive
@@ -530,7 +680,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     const deadPid = startServer(deadSocket);
     const livePid = startServer(liveSocket);
     writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME),
-      `pending\t${deadSocket}\t999999\npending\t${liveSocket}\t999999\n`);
+      completedIntent(deadSocket, 999999) + completedIntent(liveSocket, 999999));
     const fakeBin = join(dir, 'fakebin');
     mkdirSync(fakeBin, { recursive: true });
     writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
@@ -568,7 +718,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     const oldPid = startServer(socket);
     rmSync(socket, { force: true });
     const replacementPid = startServer(socket);
-    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), `pending\t${socket}\t999999\n`);
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), completedIntent(socket, 999999));
 
     const previousPath = process.env.PATH;
     const fakeBin = join(dir, 'fakebin');
@@ -754,10 +904,10 @@ exit 0
       const exited = once(client, 'exit');
       try {
         for (let attempt = 0; attempt < 100; attempt++) {
-          if (readFileSync(serverLog, 'utf8').includes(`pending\t${socket}\t${client.pid}\n`)) break;
+          if (readFileSync(serverLog, 'utf8').includes(`pending\t${socket}\t${client.pid}\t`)) break;
           Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
         }
-        expect(readFileSync(serverLog, 'utf8')).toContain(`pending\t${socket}\t${client.pid}\n`);
+        expect(readFileSync(serverLog, 'utf8')).toContain(`pending\t${socket}\t${client.pid}\t`);
         const result = reapRegisteredTestProcesses(dir);
         await exited;
         expect(result.tmuxFailed).toEqual([]);
@@ -862,6 +1012,60 @@ exit 0
     expect(result!.tmuxFailed.map(ref => ref.pid)).toContain(child.pid);
     expect(alive(child.pid!)).toBe(true);
     child.kill('SIGKILL');
+  });
+
+  it('records a terminal intent only after the exec client exits', async () => {
+    const dir = root('/tmp/bmx-reaper-intent-done-');
+    const fakeReal = join(dir, 'real-tmux');
+    const clientPidFile = join(dir, 'client.pid');
+    const clientArgsFile = join(dir, 'client.args');
+    const allowExit = join(dir, 'allow-exit');
+    const clientFinished = join(dir, 'client-finished');
+    writeFileSync(fakeReal, `#!/bin/sh
+printf '%s\\n' "$$" > ${JSON.stringify(clientPidFile)}
+printf '%s\\n' "$@" > ${JSON.stringify(clientArgsFile)}
+while [ ! -f ${JSON.stringify(allowExit)} ]; do sleep 0.02; done
+printf 'done\\n' > ${JSON.stringify(clientFinished)}
+`, { mode: 0o755 });
+    const socket = join(dir, 'socket');
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    const shim = join(dir, 'tmux');
+    writeFileSync(shim, tmuxFenceShimScript(fakeReal, [], join(dir, 'denied.log'), serverLog), { mode: 0o755 });
+    const client = spawn(shim, ['-S', socket, 'new-session', '-d'], { stdio: 'ignore' });
+    children.add(client);
+    const exited = once(client, 'exit');
+    try {
+      const startDeadline = Date.now() + 5_000;
+      while (!existsSync(clientPidFile) && Date.now() < startDeadline) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      expect(existsSync(clientPidFile)).toBe(true);
+      expect(Number(readFileSync(clientPidFile, 'utf8'))).toBe(client.pid);
+      expect(readFileSync(clientArgsFile, 'utf8').split('\n').filter(Boolean))
+        .toEqual(['-S', socket, 'new-session', '-d']);
+      expect(readFileSync(serverLog, 'utf8')).toContain(`pending\t${socket}\t${client.pid}\t`);
+      expect(readFileSync(serverLog, 'utf8')).not.toContain(`done\t${socket}\t${client.pid}\t`);
+
+      writeFileSync(allowExit, '');
+      await exited;
+      const doneDeadline = Date.now() + 5_000;
+      let terminal = false;
+      while (Date.now() < doneDeadline) {
+        if (readFileSync(serverLog, 'utf8').includes(`done\t${socket}\t${client.pid}\t`)) {
+          terminal = true;
+          break;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      expect(terminal).toBe(true);
+      const records = readFileSync(serverLog, 'utf8').split('\n');
+      const pendingToken = records.find(line => line.startsWith(`pending\t${socket}\t${client.pid}\t`))?.split('\t')[3];
+      const doneToken = records.find(line => line.startsWith(`done\t${socket}\t${client.pid}\t`))?.split('\t')[3];
+      expect(doneToken).toBe(pendingToken);
+      expect(existsSync(clientFinished)).toBe(true);
+    } finally {
+      if (client.exitCode === null && client.signalCode === null) client.kill('SIGKILL');
+    }
   });
 
   it('execs the real client so a caller timeout cannot leave it running behind the shim', () => {

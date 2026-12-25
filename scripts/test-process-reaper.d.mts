@@ -8,6 +8,14 @@ export interface RegisteredTmuxServer {
   socket: string;
 }
 
+export interface TmuxServerDiscovery {
+  ok: boolean;
+  refs: RegisteredTmuxServer[];
+  scanComplete: boolean;
+  holderSockets: Set<string>;
+  unknownHolderSockets: Set<string>;
+}
+
 export interface TmuxRegistrationOptions {
   env?: NodeJS.ProcessEnv;
   serverLog?: string;
@@ -81,6 +89,8 @@ export interface ReapRegisteredProcessesOptions {
   reconcileDeadlineMs?: number;
   /** Bound pending-client wait before reporting startup_unsettled (default 15000ms). */
   startupCapMs?: number;
+  /** Deterministic scan-failure injection for root-sweep regression tests. */
+  discoverTmuxServers?: (sockets: ReadonlySet<string>) => TmuxServerDiscovery;
 }
 export declare function reapRegisteredTestProcesses(
   root: string,
