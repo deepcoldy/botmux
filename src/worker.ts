@@ -50634,8 +50634,11 @@ function warnPromptReadySkipped(reason: PromptReadySkipReason, detail?: string):
  *  stays verbatim; subsequent periodic emissions carry the suppressed repeat
  *  count. Confirmed hold releases call reset() so the next episode logs fresh. */
 function logIdleProbeSkipped(source: string, reasonKey: string, message: string): void {
+  const episodeId = typeof idleDetector?.programStatusBusyEpisodeId === 'function'
+    ? idleDetector.programStatusBusyEpisodeId()
+    : 0;
   const key = `${source}\u0000${reasonKey}\u0000${currentBotmuxTurnId ?? '-'}`
-    + `\u0000${currentBotmuxDispatchAttempt ?? 0}\u0000${cliSpawnGeneration}`;
+    + `\u0000${currentBotmuxDispatchAttempt ?? 0}\u0000${cliSpawnGeneration}\u0000${episodeId}`;
   const decision = idleProbeSkipLogThrottle.record(key);
   if (!decision.emit) return;
   log(decision.suppressed > 0 ? `${message} (suppressed ${decision.suppressed} repeats)` : message);

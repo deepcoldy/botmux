@@ -8,7 +8,6 @@ import {
 import { BusyReadyFallbackGate } from '../src/utils/busy-ready-fallback.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
-
 describe('IdleProbeSkipLogThrottle', () => {
   it('emits immediately on first skip, suppresses repeats within 60s, and emits heartbeat with count after 60s', () => {
     let now = 1_000_000;
@@ -285,4 +284,64 @@ describe('worker probeBusyPatternIdle skip-log throttling', () => {
     probeBusyPatternIdle('test', scope.backend);
     expect(logs).toEqual([message, message]);
   });
+
+  it.each(['done', 'idle'] as const)(
+    're-emits verbatim after a normal %s release and a same-burst working re-entry',
+    (terminalState) => {
+      vi.setSystemTime(1_000_000);
+      const agyAdapter = createAntigravityAdapter('/bin/agy');
+      const detector = new IdleDetector(agyAdapter);
+      detector.reset({ inputCycle: true });
+      detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+      const logs: string[] = [];
+      const scope: Record<string, any> = {
+        cliAdapter: { ...agyAdapter, isSessionBusy: () => false },
+        idleDetector: detector,
+        backend: { captureCurrentScreen: () => '────────\r\n>\r\n────────\r\n? for shortcuts\r\n' },
+        isPromptReady: false,
+        awaitingFirstPrompt: false,
+        cliSpawnGeneration: 1,
+        currentBotmuxTurnId: 'turn-1',
+        currentBotmuxDispatchAttempt: 1,
+        busyReadyDeferral: new BusyReadyDeferralTracker(),
+        busyReadyFallbackGate: new BusyReadyFallbackGate(() => ({ fallbackMs: 2_000, stableScreenMs: 1_000 })),
+        busyPatternIdleProbeTimer: null,
+        cursorIdleProbeConfirmTimer: null,
+        IDLE_PROBE_INTERVAL_MS: 3_500,
+        STALE_PROGRAM_STATUS_QUIET_MS: 60_000,
+        lastPtyOutputAtMs: Date.now(),
+        lastWebTerminalInputAtMs: 0,
+        lastRawInputWriteAtMs: 0,
+        backendScreenRevision: 1,
+        log: (msg: string) => { logs.push(msg); },
+        backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+        canCaptureBusyPatternScreen: () => true,
+        captureBackendScreen: () => '────────\r\n>\r\n────────\r\n? for shortcuts\r\n',
+        hasLiveAntigravityPendingTasks: () => false,
+        traexQuestionHoldsIdle: () => false,
+        maybeForceReadyOnStaleBusyMarker: () => false,
+        cliProcessAliveProbe: () => () => true,
+      };
+      const probeBusyPatternIdle = loadWorkerFunction<(source: string, be: unknown) => boolean>(
+        'probeBusyPatternIdle', scope,
+      );
+      const skipMessage = 'Antigravity post-submit idle probe skipped: program status authoritatively reports working';
+
+      // First episode: one verbatim log; a repeated working report folds.
+      probeBusyPatternIdle('Antigravity post-submit', scope.backend);
+      detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+      probeBusyPatternIdle('Antigravity post-submit', scope.backend);
+      expect(logs).toEqual([skipMessage]);
+
+      // Normal terminal release (same PTY burst may re-enter working before the
+      // renderer flush continuation, bypassing the healthy probe reset paths).
+      detector.observeProgramStatus({ state: terminalState, app: 'antigravity' });
+      expect(detector.programStatusHeldBusy()).toBe(false);
+      detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+      probeBusyPatternIdle('Antigravity post-submit', scope.backend);
+
+      expect(logs).toEqual([skipMessage, skipMessage]);
+    },
+  );
 });
