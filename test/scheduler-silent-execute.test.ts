@@ -244,6 +244,7 @@ vi.mock('../src/services/whiteboard-store.js', () => ({
 // 恒为 inline，锁不住 executeScheduledTask → buildFollowUpCliInput 的 sessionBackendType 传参。
 vi.mock('../src/adapters/hook-installer.js', () => ({
   hasInstalledPromptHookCached: vi.fn(() => true),
+  hasInstalledSessionRulesHookCached: vi.fn(() => false),
 }));
 
 import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } from '../src/core/session-manager.js';

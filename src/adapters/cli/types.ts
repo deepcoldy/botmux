@@ -141,6 +141,10 @@ export interface WriteInputContext {
    * An exact post-write history match then proves ownership even when the OS
    * sandbox prevents reading the CLI's open rollout file descriptors. */
   correlateTranscript?: true;
+  /** Codex: this input's hook delivers the fixed declarations of the named
+   *  botmux session. Their record in the rollout proves ownership instead of a
+   *  marker typed into the user's message. */
+  hookedSessionId?: string;
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;

@@ -128,6 +128,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
 
 import { buildNewTopicPrompt, buildNewTopicCliInput, buildFollowUpContent, buildFollowUpCliInput, buildReforkCliInput, prepareFollowUpReforkInput, rememberLastCliInput, renderSenderTag, renderCursorSenderNote, renderBufferedSenderBlock, buildSilentScheduleHint } from '../src/core/session-manager.js';
 import { getActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { keepSessionRules, keptSessionRules, sessionRulesIn, withSessionRules } from '../src/services/codex-session-rules.js';
 import { updateSession } from '../src/services/session-store.js';
 import { validateMentionDecision } from '../src/services/send-policy.js';
 import { config } from '../src/config.js';
@@ -1734,6 +1735,58 @@ describe('replyDelivery=transcript envelope', () => {
     expect(bareFormattingCold.content).toContain(t('ai.followup.feishu_safe_emphasis', undefined, 'zh'));
     expect(bareFormattingCold.content.match(/用户正文自己的示例/g)).toHaveLength(1);
     expect(bareFormattingCold.content).toContain(`请解释 ${userFormatting}`);
+  });
+
+  it.each([
+    ['没有角色', ''],
+    ['有角色', '<role>值班</role>\n\n'],
+  ])('cold-fork 后 hook 补发的声明不缺路由，格式与看得见的一致（%s）', async (_label, role) => {
+    mockBotConfig.replyDelivery = 'send';
+    const sid = `sid-kept-refork-${role.length}`;
+    const declared = (formatting: string) => ['<botmux_routing>规则</botmux_routing>',
+      `<botmux_formatting>${formatting}</botmux_formatting>`, `<session_id>${sid}</session_id>`].join('\n\n');
+    keepSessionRules(sid, declared('首轮时的旧格式'), config.session.dataDir);
+    const live = buildFollowUpCliInput('继续', sid, { ...base, cliId: 'codex' });
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1',
+      session: { sessionId: sid, chatId: 'oc_1', status: 'active', cliId: 'codex' },
+    } as unknown as DaemonSession;
+    const cold = prepareFollowUpReforkInput(ds, { ...live, content: `${role}${live.content}` });
+    expect(cold.content).toContain(`<session_id>${sid}</session_id>`);
+    // 首轮没落盘，对话里还没有声明：hook 随这条消息补上。
+    const added = await withSessionRules({
+      sessionId: sid, rolloutPath: '/tmp/rollout-2026-12-24T10-00-00-none.jsonl', prompt: cold.content,
+      claimed: '<sender name="A" />', kept: keptSessionRules(sid, config.session.dataDir), nested: false, extraCopy: false,
+    });
+    expect(added).toContain('<botmux_routing>规则</botmux_routing>');
+    const formattings = (text: string) => text.match(/<botmux_formatting>[^]*?<\/botmux_formatting>/g);
+    expect(formattings(cold.content)).toEqual([
+      `<botmux_formatting>${t('ai.followup.feishu_safe_emphasis', undefined, 'zh')}</botmux_formatting>`]);
+    expect(formattings(added!)).toEqual(formattings(cold.content));
+  });
+
+  it.each([
+    ['没有角色', '', '首次准备时的旧格式'],
+    ['有角色', '<role>值班</role>\n\n', '首次准备时的旧格式'],
+    ['首次准备时还没有格式说明', '', undefined],
+  ])('cold-fork 输入格式说明变了以后再准备一次，只留新的，也不会被当成完整声明（%s）', (_label, role, before) => {
+    mockBotConfig.replyDelivery = 'transcript';
+    const sid = 'sid-prepared-twice';
+    const ds = {
+      larkAppId: 'app_test', chatId: 'oc_1',
+      session: { sessionId: sid, chatId: 'oc_1', status: 'active', cliId: 'codex' },
+    } as unknown as DaemonSession;
+    const live = buildFollowUpCliInput('继续', sid, { ...base, cliId: 'codex', solo: true });
+    const now = `<botmux_formatting>${t('ai.followup.feishu_safe_emphasis', undefined, 'zh')}</botmux_formatting>`;
+    const cold = prepareFollowUpReforkInput(ds, { ...live, content: `${role}继续` }).content;
+    expect(cold).toBe(`${role}<session_id>${sid}</session_id>\n\n${now}\n\n继续`);
+    const earlier = cold.replace(`${now}\n\n`, before ? `<botmux_formatting>${before}</botmux_formatting>\n\n` : '');
+    const again = prepareFollowUpReforkInput(ds, { ...live, content: earlier }).content;
+    expect(again).toBe(cold);
+    expect(sessionRulesIn(again)).toBeUndefined();
+    // 正文里引用的同名标签不是结构位置。
+    const quoting = `请解释 <session_id>${sid}</session_id> 和 ${now.replace('>', '>旧')}`;
+    expect(prepareFollowUpReforkInput(ds, { ...live, content: `${role}${quoting}` }).content.endsWith(`\n\n${quoting}`)).toBe(true);
   });
 
   it('rememberLastCliInput 持久化 follow-up 来源，同内容重建不清除、不同输入才清除', () => {

@@ -26,7 +26,7 @@ import { readPluginRegistry } from './services/plugin-registry-store.js';
 import { bytecloudBrokerEnabled } from './core/identity-policy.js';
 import { scrubBytedcliBrokerEnv } from './utils/child-env.js';
 import { isCliStartupFailure } from './core/cli-startup-failure.js';
-import { fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback } from './services/prompt-context-store.js';
+import { bindPromptContextToWrittenText, fingerprintPromptText, removePromptContextForTurn, rekeyPromptContextWithFallback, sessionRulesEnvelopeForTurn } from './services/prompt-context-store.js';
 import { CLAUDE_NATIVE_WAKE_MARKER } from './services/claude-native-wake.js';
 import { readLatestNativeGoal, readNativeGoalForRollout } from './services/native-goal-state.js';
 import { WorkerSessionEventScope, type RuntimeEventBinding, type CapturedSessionOrigin } from './services/session-event-scope.js';
@@ -270,7 +270,7 @@ import { applySessionTempEnv, ensureSessionTempDir, setWorkerSessionTempRoot } f
 // Central no-transport predicate. Aliased because a local `const larkTransportEnabled`
 // (the role-library gate) already binds that name in one function scope.
 import { isHttpVirtualSession, larkTransportEnabled as sessionLarkTransportEnabled } from './core/types.js';
-import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
+import { drainTranscript, normaliseTranscriptFingerprintCandidateSet, isMeaningfulUserEvent, isMeaningfulQueuedCommand, joinAssistantText, trailingAssistantText, absorbedInputReplyText, AbsorbedReplyCollector, ABSORBED_REPLY_MAX_CHARS, type AbsorbedInputReply, isMidTurnAbsorbedQueuedCommand, isClaudeMemoryToolUse, findJsonlContainingFingerprint, findJsonlsContainingFingerprintAcrossProjects, findJsonlsContainingExactContent, findLatestJsonl, extractAssistantTurns, extractLastAssistantTurn, extractTurnStartText, splitTranscriptEventsByCutoff, isTranscriptRateLimitEvent, apiErrorMessageText, ClaudeGoalAbortWatch, extractCotEntries, ClaudeCotNarrationBuffer, transcriptFilesSignature, ClaudeModelFallbackTracker, BackgroundTaskTracker, ClaudeModelRequestClock, backgroundTaskSettledIds, backgroundTaskStopsInSiblingTranscripts, eventTimeMs, isClaudeTurnDurationEvent, transcriptShowsTurnDurationMarker, transcriptHoldsConversation, type ModelFallbackObservation, type TranscriptEvent } from './services/claude-transcript.js';
 import { BackgroundTaskPinSnapshot, BridgeTurnQueue, CLI_QUEUE_HOLD_MAX_MS, takeAbsorbedReplyCandidates, liveFoldedReplyUuids, noteHostFinalCarried, BRIDGE_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_HELD_FINGERPRINT_SCAN_MIN_INTERVAL_MS, BRIDGE_FINGERPRINT_FULL_SCAN_AFTER_MS, BRIDGE_FINGERPRINT_FULL_SCAN_INTERVAL_MS, isHeldPendingMark, makeFingerprint, normaliseForFingerprint, PROVISIONAL_EXIT_WATCH_MS, type BackgroundTaskAnchor, type BridgePendingTurn, type BridgeNativeAttributionScope, type BridgeTurnStartEvidence, type PendingWakeCotObserver } from './services/bridge-turn-queue.js';
 import { hasExplicitClaudeFolderTrustDenial, updateClaudeStateFile } from './core/claude-folder-trust.js';
 import { inspectClaudeFolderTrustDialog } from './core/claude-trust-dialog.js';
@@ -409,6 +409,7 @@ import { parseScheduledTurnId } from './core/scheduled-turn-provenance.js';
 import { recordScheduledProtectedHandoffUnknown } from './core/scheduled-send.js';
 import { decideArgvFirstTurnGate, effectiveArgvStartDeadlineMs, type ArgvSubmissionProbeState } from './core/argv-first-turn-gate.js';
 import { recordSessionTurnInput, updateSessionTurnNativeAnchor } from './services/session-turns.js';
+import { publishObservedTurnNativeAnchor } from './core/turn-native-anchor.js';
 import { remoteWorkerShutdownInputBlocker } from './core/remote-worker-shutdown-readiness.js';
 import { remoteRunnerPassthroughReplyKey } from './core/remote-runner-passthrough.js';
 import { detachIdleRemoteRunnerForTransfer } from './core/transfer-runner-detach.js';
@@ -630,6 +631,7 @@ import { InflightInputTracker } from './core/inflight-input-tracker.js';
 import { MissingBackendRecovery, type MissingBackendRecoveryResult, type MissingBackendSnapshot } from './core/missing-backend-recovery.js';
 import { InputTurnDeduper } from './core/input-turn-dedupe.js';
 import { isOrdinaryImTurnId } from './core/ordinary-im-turn.js';
+import { compareClaudeTranscriptActivity, sameClaudeTranscriptFile } from './services/claude-transcript-activity.js';
 import {
   shouldRunQuietRotation,
   evaluatePidResolverPullback,
@@ -659,6 +661,7 @@ import { WebTerminalInputController, WebTerminalInputWireState } from './core/we
 import { isTerminalColorQueryOnly } from './core/terminal-color-query.js';
 import { detectCodexComposerState } from './services/codex-composer-state.js';
 import { codexNativeComposerState, refreshCodexTerminalSession, codexTerminalSessionIsBound } from './services/codex-terminal-session.js';
+import { sessionDeclaredInRollout } from './services/codex-session-rules.js';
 import { armPreStartDiagnostic, type PreStartDiagnostic } from './services/pre-start-diagnostic.js';
 import { refreshTraexTerminalSession, traexTerminalSessionIsBound, traexTerminalIdentityNeedsRefresh, traexTerminalInputBlocked } from './services/traex-terminal-session.js';
 import { splitTraexAdoptEvents } from './services/traex-transcript.js';
@@ -931,7 +934,7 @@ import { reapStaleCodexThreadWriter, shouldReapStaleCodexWriterBeforeSpawn } fro
 import { pidNotProvablyGone } from './utils/process-alive.js';
 import { decideTurnIdleReport } from './utils/turn-idle-report.js';
 import { restoredTurnLabel } from './services/restored-turn-label.js';
-import { claudeJsonlPathForSession, resolveClaudeJsonlPath, resolveJsonlFromPid, resolveJsonlFromPidState, findOpenClaudeSessionIds, readClaudeLiveSessionId, sanitizeClaudeInput, syncClaudeResumeTargetToCwd, resolveShadowedStatusLine, DEFAULT_CLAUDE_DATA_DIR } from './adapters/cli/claude-code.js';
+import { claudeJsonlPathForSession, resolveClaudeJsonlPath, resolveJsonlFromPid, resolveJsonlFromPidState, findOpenClaudeSessionIds, findOpenClaudeTranscriptPaths, readClaudeLiveSessionId, sanitizeClaudeInput, syncClaudeResumeTargetToCwd, resolveShadowedStatusLine, DEFAULT_CLAUDE_DATA_DIR } from './adapters/cli/claude-code.js';
 import { resolveShadowedAntigravityStatusLine } from './adapters/cli/antigravity.js';
 import { sessionReadyHookCommand, turnIdleHookCommand } from './adapters/hook-command.js';
 import { cliProcessAliveFromBackend } from './adapters/cli/backend-liveness.js';
@@ -3123,7 +3126,8 @@ function sessionEventMetadata(msg: WorkerToDaemon, origin?: CapturedSessionOrigi
   if (msg.type === 'codex_app_btw_result' || (msg.type === 'error' && msg.workflowLogLimit) || msg.type === 'cli_input_backlog' || msg.type === 'worker_queue_state' || msg.type === 'protected_mcp_call_hold' || msg.type === 'failed_turn_rewind'
     || msg.type === 'type_ahead_queued' || msg.type === 'type_ahead_delivered' || msg.type === 'type_ahead_turn_dropped'
     || msg.type === 'type_ahead_queue_snapshot' || msg.type === 'steer_progress' || msg.type === 'queued_activation_submitted'
-    || msg.type === 'turn_input_superseded' || msg.type === 'antigravity_eligibility_recovery'
+    || msg.type === 'turn_input_superseded' || msg.type === 'turn_native_anchor'
+    || msg.type === 'antigravity_eligibility_recovery'
     || msg.type === 'antigravity_eligibility_recovery_cancel') {
     delete context.scope.execution;
     delete context.scope.runtime;
@@ -5966,7 +5970,7 @@ function notifyNativeTranscriptConsumedLarkTurn(
     absorbedIntoTurnId?: string;
     absorbedIntoDispatchAttempt?: number;
   },
-  evidence: { fullContentMatch: boolean; sourceJsonlPath?: string },
+  evidence: BridgeTurnStartEvidence,
 ): void {
   if (!evidence.fullContentMatch || turn.isLocal || turn.isScheduled) return;
   if (!cliAdapter?.claudeDataDir || lastInitConfig?.adoptMode) return;
@@ -5984,6 +5988,18 @@ function notifyNativeTranscriptConsumedLarkTurn(
     }
     : undefined;
   const nativeTurnId = turn.nativeTurnId ?? turn.userUuid;
+  if (evidence.claudeTranscriptFoldedIntoRunningTurn) {
+    acknowledgeNativeInputConsumed(
+      turn.turnId,
+      'claude_transcript_user_record',
+      resolvedSessionId,
+      nativeTurnId,
+      turn.dispatchAttempt,
+      absorbedHost,
+      true,
+    );
+    return;
+  }
   if (absorbedHost) {
     acknowledgeNativeInputConsumed(
       turn.turnId,
@@ -6094,6 +6110,7 @@ function observeAuthoritativeStructuredTurnStart(
     exactUserInputMatch?: boolean;
     sourceSessionId?: string;
     sourceTurnId?: string;
+    nativeTurnId?: string;
     isLocal?: boolean;
     restoredFromJournal?: boolean;
   },
@@ -6118,11 +6135,13 @@ function observeAuthoritativeStructuredTurnStart(
       cancelAntigravityEligibilityRecoveryForEvidence(turn.turnId, 'start');
     }
   }
+  const sameStructuredSession = !turn.sourceSessionId
+    || !inputDeliveryObservedCliSessionId
+    || turn.sourceSessionId === inputDeliveryObservedCliSessionId;
+  let nativeConsumedAcknowledged = false;
   if (evidence?.exactUserInputMatch === true
     && isAuthoritativeStructuredTranscriptTurn(turn)
-    && (!turn.sourceSessionId
-      || !inputDeliveryObservedCliSessionId
-      || turn.sourceSessionId === inputDeliveryObservedCliSessionId)) {
+    && sameStructuredSession) {
     const cliSessionId = turn.sourceSessionId;
     if (cliSessionId && typeof confirmPendingArgvOpeningPromptCatalog === 'function') {
       try {
@@ -6158,6 +6177,7 @@ function observeAuthoritativeStructuredTurnStart(
       && (currentBotmuxTurnId !== turn.turnId || currentBotmuxDispatchAttempt === turn.dispatchAttempt)
       && !nativeSessionForkPending() && !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt)) {
       acknowledgeNativeInputConsumed(turn.turnId, 'codex_history_match', cliSessionId, turn.sourceTurnId, turn.dispatchAttempt);
+      nativeConsumedAcknowledged = true;
     }
     const belongsToBoundAntigravityTranscript = !!codexBridgeRolloutPath && !!userUuid
       && (userUuid.startsWith(`${codexBridgeRolloutPath}:`)
@@ -6167,9 +6187,48 @@ function observeAuthoritativeStructuredTurnStart(
       && antigravityBridgeReceiptBindingIsAuthoritative()
       && belongsToBoundAntigravityTranscript) {
       const nativeSessionId = cliSessionId ?? inputDeliveryObservedCliSessionId;
-      if (nativeSessionId) acknowledgeNativeInputConsumed(
-        turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
-      );
+      if (nativeSessionId) {
+        acknowledgeNativeInputConsumed(
+          turn.turnId, 'antigravity_transcript_user_input', nativeSessionId, turn.userUuid, turn.dispatchAttempt,
+        );
+        nativeConsumedAcknowledged = true;
+      }
+    }
+  }
+  // Persist and propagate the mid-turn native turn anchor for Pi and ordinary
+  // Codex turns without invoking `acknowledgeNativeInputConsumed` (which owns
+  // replay, activation, and absorption state-machine transitions).
+  if (!nativeConsumedAcknowledged
+    && evidence?.exactUserInputMatch === true
+    && sameStructuredSession
+    && turn.started === true
+    && turn.provisionalTaskStartedAtMs === undefined
+    && !turn.isLocal
+    && !lastInitConfig?.adoptMode
+    && (lastInitConfig?.cliId === 'pi' || lastInitConfig?.cliId === 'codex')
+    && (typeof codexRpcEngine === 'undefined' || !codexRpcEngine)
+    && !lastInitConfig?.existingAppServerEndpoint
+    && (typeof currentBotmuxTurnId === 'undefined'
+      || currentBotmuxTurnId !== turn.turnId
+      || currentBotmuxDispatchAttempt === turn.dispatchAttempt)
+    && (typeof nativeSessionForkPending !== 'function' || !nativeSessionForkPending())
+    && (typeof turnTerminalEmitted !== 'function' || !turnTerminalEmitted(turn.turnId, turn.dispatchAttempt))
+    && typeof publishObservedTurnNativeAnchor === 'function'
+    && typeof updateSessionTurnNativeAnchor === 'function'
+    && typeof send === 'function') {
+    const observedNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
+    if (observedNativeTurnId) {
+      publishObservedTurnNativeAnchor({
+        dataDir: process.env.SESSION_DATA_DIR,
+        sessionId,
+        turnId: turn.turnId,
+        dispatchAttempt: turn.dispatchAttempt,
+        nativeSessionId: turn.sourceSessionId ?? inputDeliveryObservedCliSessionId,
+        nativeTurnId: observedNativeTurnId,
+        updateAnchor: updateSessionTurnNativeAnchor,
+        sendAnchor: frame => send(frame),
+        onError: () => log('Failed to record structured native turn anchor'),
+      });
     }
   }
 }
@@ -20396,6 +20455,9 @@ function discardScheduledBacklogForStop(): void {
 function noteCliInputWritten(
   item: PendingCliInput,
   antigravityAnchor?: AntigravityTranscriptWriteBoundary,
+  /** What the adapter actually types when it changed the text (Codex appends a
+   *  correlation marker). The submit hook reports this text, not item.content. */
+  writtenText?: string,
 ): void {
   // This input now owns the CLI: a held scheduled write is no longer its writer.
   heldScheduledWrite = undefined;
@@ -20423,7 +20485,8 @@ function noteCliInputWritten(
         writtenAtMs: lastWrittenCliInputAtMs,
       });
     }
-    writtenInputs.noteWritten(item.turnId, item.content, item.dispatchAttempt);
+    if (writtenText !== undefined) bindPromptContextToWrittenText(sessionId, item.turnId, writtenText);
+    writtenInputs.noteWritten(item.turnId, writtenText ?? item.content, item.dispatchAttempt);
   }
   if (restoredUnsentInputs.delete(item) && restoredUnsentInputs.size === 0) {
     const unsentPath = unsentInputJournalPath();
@@ -22174,11 +22237,18 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
       knownSessionIds: bridgeKnownSessionIds,
       cliProvenSessionIds: bridgeCliProvenSessionIds,
       readForeignSessionIds: bridgeForeignSessionIds,
+      currentPath: bridgeJsonlPath,
       findSubstring: (acceptCandidate) =>
         findJsonlContainingFingerprint(bridgeJsonlDir!, candidate.contentFingerprint!, {
           ...scanOptions,
           acceptCandidate,
         }),
+      findSameSidAcrossProjects: (acceptCandidate) =>
+        findJsonlsContainingFingerprintAcrossProjects(bridgeJsonlDir!, candidate.contentFingerprint!, {
+          ...scanOptions,
+          acceptCandidate,
+        }),
+      readActivity: statSafe,
       findExact: (acceptCandidate) =>
         candidate.contentNormalized
           ? findJsonlsContainingExactContent(bridgeJsonlDir!, candidate.contentNormalized, {
@@ -22230,8 +22300,32 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
     bridgeFingerprintLastAbstain.delete(candidate.turnId);
   }
   if (decision.action === 'switch') {
+    // The normal primary drain runs after this fallback. If the pinned file
+    // already carries this turn's anchor, a duplicate in another bucket must
+    // not win before that drain gets a chance to attribute it.
+    if (bridgeJsonlPath) {
+      const acceptCurrent = (path: string) => path === bridgeJsonlPath;
+      const currentHoldsAnchor = decision.reason === 'unknown-sid-exact'
+        ? !!candidate.contentNormalized && findJsonlsContainingExactContent(
+            bridgeJsonlDir!, candidate.contentNormalized, {
+              includeQueueOperations: true,
+              minEventTimestampMs,
+              acceptCandidate: acceptCurrent,
+            }).length > 0
+        : !!findJsonlContainingFingerprint(bridgeJsonlDir!, candidate.contentFingerprint!, {
+            includeQueueOperations: true,
+            minEventTimestampMs,
+            acceptCandidate: acceptCurrent,
+          });
+      if (currentHoldsAnchor) {
+        log(`Bridge fingerprint fallback kept the pinned transcript: it already contains the pending turn's anchor`);
+        return false;
+      }
+    }
     const reason = decision.reason === 'known-sid-substring'
       ? 'known-sid fingerprint match'
+      : decision.reason === 'same-sid-cross-project'
+      ? 'same-sid cross-project fingerprint recovery'
       : 'unknown-sid exact-content recovery (in-pane /clear with stale pid file)';
     // Boundary alignment with the fingerprint scanner:
     //
@@ -22256,7 +22350,7 @@ function maybeSwitchBridgeJsonl(forcedCandidate?: BridgePendingTurn, forceFullSc
     return true;
   }
   if (decision.action === 'abstain') {
-    log(`Bridge fingerprint switch ABSTAINED (${decision.reason}): ${decision.candidates.length} unknown jsonls have an exact-content match for the pending Lark turn (${decision.candidates.join(', ')}). User should re-/adopt or send a longer disambiguating message.`);
+    log(`Bridge fingerprint switch ABSTAINED (${decision.reason}): ${decision.candidates.length} transcript candidates matched the pending turn (${decision.candidates.join(', ')}). User should re-/adopt or provide stronger recovery evidence.`);
     return false;
   }
   return false;
@@ -22347,14 +22441,14 @@ function findOpenJsonlsForPid(pid: number, dir: string): string[] {
   return out;
 }
 
-/** Pick the most recently modified path among `paths`. Returns null if
- *  none of them stat. */
+/** Pick the most active path among `paths`: newest mtime, then largest size
+ *  for coarse-mtime ties. Returns null if none of them stat. */
 function newestPath(paths: string[]): string | null {
-  let best: { path: string; mtimeMs: number } | null = null;
+  let best: { path: string; mtimeMs: number; size: number } | null = null;
   for (const p of paths) {
     const st = statSafe(p);
     if (!st) continue;
-    if (!best || st.mtimeMs > best.mtimeMs) best = { path: p, mtimeMs: st.mtimeMs };
+    if (!best || compareClaudeTranscriptActivity(st, best) > 0) best = { path: p, ...st };
   }
   return best?.path ?? null;
 }
@@ -22567,7 +22661,9 @@ function maybeFollowQuietRotation(): void {
 function maybeFollowSessionRotationViaPid(): PidFollowResult {
   if (lastInitConfig?.executionCapacityObservation?.observationTranscript) return 'same';
   if (!bridgeCliPid || !bridgeCliCwd) return 'unavailable';
-  const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir);
+  const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir, {
+    preferPidCwdOnTie: lastInitConfig?.adoptMode === true,
+  });
   if (!resolved) return 'unavailable';
   if (bridgeObservedCliSessionId !== resolved.cliSessionId) {
     bridgeObservedCliSessionId = resolved.cliSessionId;
@@ -22576,7 +22672,7 @@ function maybeFollowSessionRotationViaPid(): PidFollowResult {
   // that genuinely belongs to our adopted Claude pid, so remember it for
   // the sibling-pane hijack guard.
   bridgeRememberSessionIdForPath(resolved.path, 'cli');
-  if (resolved.path === bridgeJsonlPath) {
+  if (bridgeJsonlPath && sameClaudeTranscriptFile(resolved.path, bridgeJsonlPath)) {
     bridgePathConfirmedAtMs = Date.now();
     recordPidStateCliSessionId(resolved);
     return 'same';
@@ -22592,6 +22688,8 @@ function maybeFollowSessionRotationViaPid(): PidFollowResult {
     resolvedCliSessionId: resolved.cliSessionId,
     resolvedPath: resolved.path,
     currentBridgeJsonlPath: bridgeJsonlPath,
+    currentBridgeActivity: bridgeJsonlPath ? statSafe(bridgeJsonlPath) : null,
+    resolvedActivity: statSafe(resolved.path),
     stalePidStateSessionId: bridgeStalePidStateSessionId,
   });
   if (pullback.clearStale) bridgeStalePidStateSessionId = undefined;
@@ -22939,9 +23037,24 @@ function relocateUnreadClaudeTranscript(blindSinceMs: number): 'moved' | 'mid-re
   }
   if (bridgeCliPid === undefined) return 'none';
   const confirmedAtMs = Math.min(bridgePathConfirmedAtMs, blindSinceMs - PENDING_MARK_SKEW_MS);
-  const resolved = resolveJsonlFromPidState(bridgeCliPid, bridgeCliCwd, bridgeDataDir);
+  const resolved = resolveJsonlFromPidState(bridgeCliPid, bridgeCliCwd, bridgeDataDir, {
+    preferPidCwdOnTie: lastInitConfig?.adoptMode === true,
+  });
+  const resolvedMatchesCurrent = !!(resolved && resolved !== 'mid-rewrite' && bridgeJsonlPath
+    && sameClaudeTranscriptFile(resolved.path, bridgeJsonlPath));
+  const pullback = resolved && resolved !== 'mid-rewrite' && !resolvedMatchesCurrent
+    ? evaluatePidResolverPullback({
+        resolvedCliSessionId: resolved.cliSessionId,
+        resolvedPath: resolved.path,
+        currentBridgeJsonlPath: bridgeJsonlPath,
+        currentBridgeActivity: bridgeJsonlPath ? statSafe(bridgeJsonlPath) : null,
+        resolvedActivity: statSafe(resolved.path),
+        stalePidStateSessionId: bridgeStalePidStateSessionId,
+      })
+    : undefined;
+  if (pullback?.clearStale) bridgeStalePidStateSessionId = undefined;
   if (resolved && resolved !== 'mid-rewrite'
-    && resolved.path !== bridgeJsonlPath && resolved.cliSessionId !== bridgeStalePidStateSessionId) {
+    && !resolvedMatchesCurrent && !pullback?.suppress) {
     bridgeObservedCliSessionId = resolved.cliSessionId;
     bridgeRememberSessionIdForPath(resolved.path, 'cli');
     switchBridgeToPidStatePath(resolved.path, 'unread turn → pid state', confirmedAtMs);
@@ -22951,9 +23064,29 @@ function relocateUnreadClaudeTranscript(blindSinceMs: number): 'moved' | 'mid-re
   // an in-pane /clear; the session files Claude holds open can — accepted only
   // if written since the unread run started.
   const cwd = bridgeCliCwd;
-  const written = findOpenClaudeSessionIds(bridgeCliPid, bridgeDataDir)
-    .map(sid => claudeJsonlPathForSession(sid, cwd, bridgeDataDir))
-    .filter(path => path !== bridgeJsonlPath && (statSafe(path)?.mtimeMs ?? 0) >= confirmedAtMs);
+  const directPaths = findOpenClaudeTranscriptPaths(bridgeCliPid, bridgeDataDir);
+  const directPathSet = new Set(directPaths);
+  const directSids = new Set(directPaths.map(sessionIdFromJsonlPath));
+  const sidPaths = findOpenClaudeSessionIds(bridgeCliPid, bridgeDataDir)
+    .filter(sid => !directSids.has(sid))
+    .map(sid => resolved && resolved !== 'mid-rewrite' && resolved.cliSessionId === sid
+      // Tasks fds prove only a sid. Keep this tick's pid/activity decision for
+      // that conversation; without one, expected cwd remains a recovery hint.
+      ? (pullback?.suppress ? bridgeJsonlPath! : resolved.path)
+      : claudeJsonlPathForSession(sid, cwd, bridgeDataDir));
+  const currentSid = sessionIdFromJsonlPath(bridgeJsonlPath ?? '');
+  const currentActivity = bridgeJsonlPath ? statSafe(bridgeJsonlPath) : null;
+  const written = [...new Set([...directPaths, ...sidPaths])].filter(path => {
+    if (bridgeJsonlPath && sameClaudeTranscriptFile(path, bridgeJsonlPath)) return false;
+    const activity = statSafe(path);
+    if (!activity || activity.mtimeMs < confirmedAtMs) return false;
+    // A guessed same-sid bucket may replace the current path only when it is
+    // strictly more active. A direct JSONL fd is stronger: it is the actual
+    // path this pid opened, so preserve it rather than remapping by cwd.
+    if (!directPathSet.has(path) && sessionIdFromJsonlPath(path) === currentSid
+      && currentActivity && compareClaudeTranscriptActivity(activity, currentActivity) <= 0) return false;
+    return true;
+  });
   const newest = newestPath(written);
   if (!newest) return resolved === 'mid-rewrite' ? 'mid-rewrite' : 'none';
   bridgeRememberSessionIdForPath(newest, 'cli');
@@ -24079,6 +24212,21 @@ function bridgeIngest(): void {
         rescued.add(candidate);
         continue;
       }
+      // The fallback can refuse a switch because the pinned transcript already
+      // carries this turn's anchor; that refusal expects the primary drain to
+      // attribute it. Expiry settles the head before the normal tail drain, so
+      // run the authoritative primary pipeline once here (the same
+      // drain-before-expiry guarantee as the fingerprint-less branch) instead
+      // of dropping a mark the pinned file already answers.
+      if (!primaryDrainedBeforeExpiry && bridgeJsonlPath) {
+        try {
+          drainPrimaryAuthoritative();
+          primaryDrainedBeforeExpiry = true;
+        } catch (err) {
+          log(`Bridge pre-expiry authoritative drain failed for turnId=${candidate.turnId}: ${err instanceof Error ? err.message : String(err)}`);
+          return;
+        }
+      }
       const settled = bridgeQueue.pruneExpired(BRIDGE_PENDING_TURN_TTL_MS, expiryNow, candidate);
       if (settled.length === 0) break;
       settleExpiredTurns(settled);
@@ -24319,12 +24467,16 @@ function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?
   // stale jsonl), the pid file points at the actual current sessionId
   // and we swap to it before baseline so we don't waste a baseline on
   // a frozen file.
+  let pidStateResolved = false;
   if (bridgeCliPid && bridgeCliCwd) {
-    const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir);
+    const resolved = resolveJsonlFromPid(bridgeCliPid, bridgeCliCwd, bridgeDataDir, {
+      preferPidCwdOnTie: lastInitConfig?.adoptMode === true,
+    });
     if (resolved) {
+      pidStateResolved = true;
       bridgeObservedCliSessionId = resolved.cliSessionId;
       bridgeRememberSessionIdForPath(resolved.path, 'cli');
-      if (resolved.path !== bridgeJsonlPath) {
+      if (!sameClaudeTranscriptFile(resolved.path, bridgeJsonlPath)) {
         log(`Bridge transcript adjusted at start (pid resolver): ${bridgeJsonlPath} → ${resolved.path}`);
         bridgeJsonlPath = resolved.path;
         bridgeJsonlDir = dirname(resolved.path);
@@ -24345,16 +24497,24 @@ function startBridgeWatcher(jsonlPath: string, opts?: { cliPid?: number; cliCwd?
   // continuously for the active session, so this catches the rotation
   // even between writes). `findOpenClaudeSessionIds` unions both.
   if (bridgeCliPid !== undefined && bridgeJsonlDir && bridgeCliCwd) {
+    const directPaths = findOpenClaudeTranscriptPaths(bridgeCliPid, bridgeDataDir);
+    const directSids = new Set(directPaths.map(sessionIdFromJsonlPath));
+    for (const path of directPaths) bridgeRememberSessionIdForPath(path, 'cli');
+    const candidates: string[] = directPaths.filter(existsSyncSafe);
     const sids = findOpenClaudeSessionIds(bridgeCliPid, bridgeDataDir);
-    const candidates: string[] = [];
     for (const sid of sids) {
-      const path = claudeJsonlPathForSession(sid, bridgeCliCwd, bridgeDataDir);
+      if (directSids.has(sid)) continue;
+      const path = pidStateResolved && sessionIdFromJsonlPath(bridgeJsonlPath!) === sid
+        // A tasks-only signal names a session id, not its project bucket. Do
+        // not remap the pid resolver's same-sid activity choice by cwd.
+        ? bridgeJsonlPath!
+        : claudeJsonlPathForSession(sid, bridgeCliCwd, bridgeDataDir);
       bridgeRememberSessionIdForPath(path, 'cli');
       if (existsSyncSafe(path)) candidates.push(path);
     }
     if (candidates.length > 0) {
-      const newest = newestPath(candidates);
-      if (newest && newest !== bridgeJsonlPath) {
+      const newest = newestPath([...new Set(candidates)]);
+      if (newest && !sameClaudeTranscriptFile(newest, bridgeJsonlPath)) {
         log(`Bridge transcript adjusted at start (pid fd probe — Claude rotated since worker spawn): ${bridgeJsonlPath} → ${newest}`);
         bridgeJsonlPath = newest;
         bridgeJsonlDir = dirname(newest);
@@ -25648,22 +25808,45 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
       };
       try {
         const mergedTurnMeta = mergedTurnMetaFor(turn);
-        emitTurnTerminal(
-          turn.turnId,
-          terminalStatus,
-          terminalErrorCode,
-          turn.dispatchAttempt,
-          hasDeliveredFinal
-            ? 'explicit_final_delivered'
-            : nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
-          hasDeliveredFinal ? undefined : outcome.retryable,
-          undefined,
-          hasDeliveredFinal ? undefined : turn.terminalErrorDetail,
-          undefined,
-          Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
-          undefined,
-          mergedTurnMeta,
-        );
+        const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
+        if (claudeNativeTurnId) {
+          emitTurnTerminal(
+            turn.turnId,
+            terminalStatus,
+            terminalErrorCode,
+            turn.dispatchAttempt,
+            hasDeliveredFinal
+              ? 'explicit_final_delivered'
+              : nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+            hasDeliveredFinal ? undefined : outcome.retryable,
+            undefined,
+            hasDeliveredFinal ? undefined : turn.terminalErrorDetail,
+            undefined,
+            Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
+            undefined,
+            mergedTurnMeta,
+            undefined,
+            true,
+            claudeNativeTurnId,
+          );
+        } else {
+          emitTurnTerminal(
+            turn.turnId,
+            terminalStatus,
+            terminalErrorCode,
+            turn.dispatchAttempt,
+            hasDeliveredFinal
+              ? 'explicit_final_delivered'
+              : nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+            hasDeliveredFinal ? undefined : outcome.retryable,
+            undefined,
+            hasDeliveredFinal ? undefined : turn.terminalErrorDetail,
+            undefined,
+            Object.keys(providerTiming).length > 0 ? providerTiming : undefined,
+            undefined,
+            mergedTurnMeta,
+          );
+        }
       } catch (error) {
         // The bridge loop restores the queue for a same-turn retry. Direct send
         // failures release their exact claim inside emitTurnTerminal; this outer
@@ -25735,7 +25918,26 @@ function emitReadyTurns(opts: EmitReadyTurnsOptions = {}): void {
     }
     try {
       const mergedTurnMeta = mergedTurnMetaFor(turn);
-      if (mergedTurnMeta) {
+      const claudeNativeTurnId = turn.nativeTurnId ?? turn.userUuid;
+      if (claudeNativeTurnId) {
+        emitTurnTerminal(
+          turn.turnId,
+          outcome?.status ?? 'completed',
+          undefined,
+          turn.dispatchAttempt,
+          outputDisposition,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          mergedTurnMeta,
+          undefined,
+          true,
+          claudeNativeTurnId,
+        );
+      } else if (mergedTurnMeta) {
         emitTurnTerminal(
           turn.turnId,
           outcome?.status ?? 'completed',
@@ -28558,10 +28760,12 @@ function maybeBindUnprovenCodexSession(): boolean {
     return true;
   }
   const pid = currentCodexObservedPid();
-  if (!pid || !codexHistorySidIsOwned(pending.sessionId, findCodexRolloutSetByPid(pid))) return false;
+  const held = !!pid && codexHistorySidIsOwned(pending.sessionId, findCodexRolloutSetByPid(pid));
   const path = resolveFileBridgePath('codex', { sessionId: pending.sessionId });
-  if (!path) return false;
-  log(`Codex rollout ownership proven late: pid ${pid} holds session ${pending.sessionId}`);
+  // Where the fd table is unreadable, our own declarations in the rollout say
+  // the same: the hook that puts them there can finish after writeInput's wait.
+  if (!path || !(held || sessionDeclaredInRollout(path) === sessionId)) return false;
+  log(`Codex rollout ownership proven late: ${held ? `pid ${pid} holds` : 'our hook context is in'} session ${pending.sessionId}`);
   persistCliSessionId(pending.sessionId);
   // Now the exact owned history match writeInput would have reported.
   if (codexHistoryMatchProvesConsumption()) {
@@ -30919,7 +31123,15 @@ function finalizeRpcTurnTerminal(
         : terminal.status === 'aborted' ? 'rpc_turn_aborted'
           : terminal.status === 'failed' ? 'rpc_turn_failed'
             : undefined);
-  emitTurnTerminal(identity.turnId, status, errorCode, identity.dispatchAttempt);
+  if (terminal.nativeTurnId) {
+    emitTurnTerminal(
+      identity.turnId, status, errorCode, identity.dispatchAttempt,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true,
+      terminal.nativeTurnId,
+    );
+  } else {
+    emitTurnTerminal(identity.turnId, status, errorCode, identity.dispatchAttempt);
+  }
   log(
     `Codex RPC terminal ${terminal.status}: native=${terminal.nativeTurnId.slice(0, 12)} `
     + `turn=${identity.turnId.slice(0, 12)} attempt=${identity.dispatchAttempt ?? '-'}`,
@@ -32518,6 +32730,7 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
         ? { dispatchAttempt: turn.dispatchAttempt }
         : {}),
     });
+    const structuredNativeTurnId = turn.nativeTurnId ?? turn.sourceTurnId;
     const merged = mergedGatewayTurns.get(turn);
     if (merged) {
       const status = turn.terminalStatus ?? 'completed';
@@ -32527,9 +32740,16 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       // Publish the answer once on the surviving trigger. The gateway receives
       // the other triggers' host link before their completion becomes visible.
       // A failed execution must fail every member, even after a partial send.
-      emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
-        undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
-        { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) });
+      if (structuredNativeTurnId) {
+        emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
+          undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
+          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) },
+          undefined, true, structuredNativeTurnId);
+      } else {
+        emitTurnTerminal(turn.turnId, status, turn.terminalErrorCode, undefined, disposition,
+          undefined, undefined, turn.terminalErrorSummary, undefined, undefined, undefined,
+          { absorbedTurnIds: merged.members, ...(supersededFinalDeliveredTurns.has(turn) ? { supersededFinalDelivered: true } : {}) });
+      }
       for (const member of merged.members) {
         emitTurnTerminal(member, status, turn.terminalErrorCode, undefined,
           disposition === 'boundary_unobserved' ? disposition : undefined,
@@ -32547,13 +32767,25 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     }
     if (foldedHostFinalDeliveredTurns.has(turn)) {
       log(`Settled superseded Antigravity host turn ${turn.turnId.substring(0, 8)} as completed via exact delivered final receipt`);
-      emitTurnTerminal(
-        turn.turnId,
-        'completed',
-        undefined,
-        turn.dispatchAttempt,
-        'explicit_final_delivered',
-      );
+      if (structuredNativeTurnId) {
+        emitTurnTerminal(
+          turn.turnId,
+          'completed',
+          undefined,
+          turn.dispatchAttempt,
+          'explicit_final_delivered',
+          undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, true,
+          structuredNativeTurnId,
+        );
+      } else {
+        emitTurnTerminal(
+          turn.turnId,
+          'completed',
+          undefined,
+          turn.dispatchAttempt,
+          'explicit_final_delivered',
+        );
+      }
       continue;
     }
     if (
@@ -32562,11 +32794,21 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
       && (turn.terminalErrorSummary || turn.terminalRetryable !== undefined)
     ) {
       // The provider's sanitized error summary and retryability.
-      emitTurnTerminal(
-        turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
-        nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
-        turn.terminalRetryable, undefined, turn.terminalErrorSummary,
-      );
+      if (structuredNativeTurnId) {
+        emitTurnTerminal(
+          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+          turn.terminalRetryable, undefined, turn.terminalErrorSummary,
+          undefined, undefined, undefined, undefined, undefined, true,
+          structuredNativeTurnId,
+        );
+      } else {
+        emitTurnTerminal(
+          turn.turnId, turn.terminalStatus, turn.terminalErrorCode, turn.dispatchAttempt,
+          nothingToSendTurns.has(turn) ? 'nothing_to_send' : undefined,
+          turn.terminalRetryable, undefined, turn.terminalErrorSummary,
+        );
+      }
       continue;
     }
     const outputDisposition = nothingToSendTurns.has(turn) ? 'nothing_to_send'
@@ -32579,7 +32821,25 @@ function emitReadyCodexTurns(selectedTurns?: CodexPendingTurn[]): void {
     const terminalErrorCode = erroredSupersededHostTurns.has(turn)
       ? 'structured_turn_aborted'
       : turn.terminalErrorCode;
-    if (supersededFinalMeta) {
+    if (structuredNativeTurnId) {
+      emitTurnTerminal(
+        turn.turnId,
+        turn.terminalStatus ?? 'completed',
+        terminalErrorCode,
+        turn.dispatchAttempt,
+        outputDisposition,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        supersededFinalMeta,
+        undefined,
+        true,
+        structuredNativeTurnId,
+      );
+    } else if (supersededFinalMeta) {
       emitTurnTerminal(
         turn.turnId,
         turn.terminalStatus ?? 'completed',
@@ -46634,6 +46894,7 @@ async function flushPending(): Promise<void> {
         : undefined;
       const msg = traexPaste?.content ?? cursorWrite.content;
       let submittedText = item.codexAppInput?.text ?? msg;
+      let preparedText: string | undefined;
       let turnSeq = usageLimitTracker.currentTurn();
       let bridgeTurnId: string | undefined;
       let steerHandedBack = false;
@@ -46966,7 +47227,7 @@ async function flushPending(): Promise<void> {
             }
           }
         }
-        if (!reuseCodexRpcPreparation) noteCliInputWritten(item, antigravityWriteAnchor);
+        if (!reuseCodexRpcPreparation) noteCliInputWritten(item, antigravityWriteAnchor, preparedText);
         writeCliPidMarker();
         publishSandboxRelayCapability();
         if (!reuseCodexRpcPreparation && !isTypeAhead) {
@@ -47439,6 +47700,11 @@ async function flushPending(): Promise<void> {
           recoveryFailureReason = transaction.recoveryFailureReason;
         } else {
           submissionBackend = writeBackend;
+          const marksCodexInput = lastInitConfig?.cliId === 'codex'
+            && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none';
+          const sessionRulesEnvelope = marksCodexInput && item.turnId
+            ? sessionRulesEnvelopeForTurn(sessionId, item.turnId, item.content, item.sessionRulesEnvelope) : undefined;
+          if (sessionRulesEnvelope) item.sessionRulesEnvelope = sessionRulesEnvelope;
           const nativeGuard: SubmitGuard | undefined = lastInitConfig?.cliId === 'traex'
             ? traexQuestionSubmitGuard(item)
             : lastInitConfig?.cliId === 'doubao' ? {
@@ -47586,11 +47852,10 @@ async function flushPending(): Promise<void> {
                   }
                   return true;
                 } } : {}),
-                onInputPrepared: content => { submittedText = content; },
+                onInputPrepared: content => { submittedText = preparedText = content; },
                 ...(tracePreStart ? { onPasteAcknowledged: () => acknowledgePreStartPaste?.() } : {}),
-                ...(lastInitConfig?.cliId === 'codex'
-                  && !lastInitConfig.adoptMode && lastInitConfig.promptInjection !== 'none'
-                  ? { correlateTranscript: true as const } : {}),
+                ...(sessionRulesEnvelope ? { hookedSessionId: sessionId }
+                  : marksCodexInput ? { correlateTranscript: true as const } : {}),
                 ...(item.trustedCaller ? { trustedCaller: item.trustedCaller } : {}),
                 ...codexAppSteerFields(item),
                 ...(upgradeSteerToken ? { upgradeSteerToken } : {}),
@@ -66235,6 +66500,8 @@ function emitTurnTerminal(
   /** Structured drain retries own their failed publication. Fatal startup
    * reconciliation instead retains the commit-unknown claim for worker exit. */
   releaseClaimOnSendFailure = true,
+  /** Opaque native CLI turn identifier carried for turn-terminal backfill. */
+  nativeTurnId?: string,
 ): void {
   if (!sessionId || !turnId) return;
   if (workerSessionEventScope && !workerSessionEventScope.ownsExecutionEvent(turnId, dispatchAttempt)) return;
@@ -66247,7 +66514,7 @@ function emitTurnTerminal(
     const resume = () => emitTurnTerminal(
       turnId, status, errorCode, dispatchAttempt, outputDisposition, retryable, completedAtMs,
       errorDetail, continuationFailure, providerTiming, composerRefusal, mergedTurnMeta, remoteMeta,
-      releaseClaimOnSendFailure,
+      releaseClaimOnSendFailure, nativeTurnId,
     );
     if (status === 'completed' && protectedMcpTurnLifetime.deferTerminal(turnId, dispatchAttempt,
       workerSessionEventScope ? workerSessionEventScope.bind(resume) : resume)) return;
@@ -66328,12 +66595,20 @@ function emitTurnTerminal(
     ? directSubmitBindingTracker.takeForTerminal(turnId)
     : undefined;
   if (directSubmitId && directSubmitId === activeNativeWakeEpisodeId) activeNativeWakeEpisodeId = undefined;
-  const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = retryTerminal ?? {
+  const normalizedNativeTurnId = typeof nativeTurnId === 'string' && nativeTurnId.trim()
+    ? nativeTurnId.trim()
+    : undefined;
+  const terminal: Extract<WorkerToDaemon, { type: 'turn_terminal' }> = retryTerminal
+    ? (normalizedNativeTurnId && !retryTerminal.nativeTurnId
+      ? { ...retryTerminal, nativeTurnId: normalizedNativeTurnId }
+      : retryTerminal)
+    : {
     type: 'turn_terminal',
     sessionId,
     turnId,
     status,
     ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
+    ...(normalizedNativeTurnId ? { nativeTurnId: normalizedNativeTurnId } : {}),
     ...(directSubmitId ? { directSubmitId } : {}),
     ...(errorCode ? { errorCode } : {}),
     ...(errorCode === 'turn_inactivity_timeout'
@@ -66791,6 +67066,7 @@ function acknowledgeNativeInputConsumed(
   nativeTurnId?: string,
   dispatchAttempt?: number,
   absorbedHost?: { hostTurnId: string; hostDispatchAttempt?: number },
+  claudeTranscriptFoldedIntoRunningTurn?: true,
 ): void {
   if (!turnId) return;
   const parkBinding = workerSessionEventScope?.contextBinding();
@@ -66835,6 +67111,7 @@ function acknowledgeNativeInputConsumed(
     ...(ordinary && activation ? { queuedActivationToken: activation } : {}),
     ...(nativeSessionId ? { nativeSessionId } : {}),
     ...(nativeTurnId ? { nativeTurnId } : {}),
+    ...(claudeTranscriptFoldedIntoRunningTurn ? { claudeTranscriptFoldedIntoRunningTurn: true as const } : {}),
     ...(absorbedHost?.hostTurnId && absorbedHost.hostTurnId !== turnId ? {
       absorbedIntoTurnId: absorbedHost.hostTurnId,
       ...(absorbedHost.hostDispatchAttempt !== undefined

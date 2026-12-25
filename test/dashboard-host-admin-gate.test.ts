@@ -10,6 +10,8 @@ const ADMIN_PATHS: Array<{ method: string; pathname: string }> = [
   { method: 'GET', pathname: '/api/bots/cli_a/blocked-users' },
   { method: 'PUT', pathname: '/api/bots/cli_a/blocked-users' },
   { method: 'POST', pathname: '/api/bots/cli_a/grants/chat' },
+  { method: 'GET', pathname: '/api/bots/cli_a/grants/global' },
+  { method: 'POST', pathname: '/api/bots/cli_a/grants/global' },
   { method: 'PUT', pathname: '/api/bots/cli_a/chat-group-grant' },
 ];
 
@@ -38,17 +40,19 @@ describe('host gate for new member-admin proxies', () => {
   }
 
   it('does not accidentally place the new paths on the public read allowlist', () => {
-    // GET blocked-users in particular must not be world-readable even though
-    // sibling /api/groups GETs are public read.
-    const decision = resolveDashboardRequestGate({
-      method: 'GET',
-      pathname: '/api/bots/cli_a/blocked-users',
-      hasTokenParam: false,
-      identity: null,
-      tokenFromRequest: undefined,
-      activeToken: TOK,
-      publicReadOnly: true,
-    }).decision;
-    expect(decision.kind).toBe('deny401');
+    // GET blocked-users and GET grants/global must not be world-readable even
+    // though sibling /api/groups GETs are public read.
+    for (const pathname of ['/api/bots/cli_a/blocked-users', '/api/bots/cli_a/grants/global']) {
+      const decision = resolveDashboardRequestGate({
+        method: 'GET',
+        pathname,
+        hasTokenParam: false,
+        identity: null,
+        tokenFromRequest: undefined,
+        activeToken: TOK,
+        publicReadOnly: true,
+      }).decision;
+      expect(decision.kind, pathname).toBe('deny401');
+    }
   });
 });
