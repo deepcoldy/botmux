@@ -477,6 +477,12 @@ export interface DaemonSession {
     rebuild?: { repo: string; branch: string };
   };
   worktreeCreating?: boolean;    // a worktree-open is in flight — dedups repeated card clicks / `/repo wt`
+  /** In-memory cancellation state for a pending pre-worker opening request
+   *  stopped during `worktreeCreating` / `pendingRepoCommitInFlight`. */
+  pendingOpeningStop?: import('./pending-opening-stop.js').PendingOpeningStopState;
+  /** One-shot pre-admission receipt preserved across clearing `pendingOpeningStop`
+   *  when the commit settles before the blocked stop handler acquires admission. */
+  pendingOpeningStopReceipt?: import('./pending-opening-stop.js').PendingOpeningStopReceipt;
   pendingPrompt?: string;        // original user message to send after repo is selected
   /** First admission time of the pending opening/coalesced follow-up batch.
    *  In-memory only; restored legacy buffers without a stamp report null oldest. */

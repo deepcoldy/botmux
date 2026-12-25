@@ -432,6 +432,13 @@ import {
   canStopCancelQuotaFallbackSwitch,
   cancelQuotaFallbackChainSwitch,
 } from './core/quota-fallback-switch-cancel.js';
+import {
+  clearPendingOpeningStopOnReplacement,
+  clearPendingOpeningStopState,
+  hasPendingQueuedActivationTail,
+  isPendingOpeningStopEligible,
+  markPendingOpeningStopBeforeAdmission,
+} from './core/pending-opening-stop.js';
 import { handleCodexCapacityRetry, settleCodexCapacityFallback } from './core/codex-capacity-fallback.js';
 import { isSilentScheduledTurn } from './core/silent-schedule-turns.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
@@ -10307,6 +10314,7 @@ function clearPendingRepoStateForNotifierAdopt(ds: DaemonSession): void {
   ds.pendingRepo = false;
   ds.pendingRepoCommitInFlight = false;
   ds.worktreeCreating = false;
+  clearPendingOpeningStopState(ds);
   ds.repoCardMessageId = undefined;
   ds.pendingPrompt = undefined;
   ds.pendingPromptEnqueuedAt = undefined;
@@ -32254,7 +32262,12 @@ function noteInboundStopBeforeAdmission(
   const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
   const ds = activeSessions.get(sessionKey(anchor, ctx.larkAppId));
   const activeSwitch = ds?.quotaFallbackChainSwitch;
-  if (!ds || !activeSwitch || activeSwitch.committed || activeSwitch.cancelled) return false;
+  const hasActiveSwitch = !!ds && !!activeSwitch && !activeSwitch.committed && !activeSwitch.cancelled;
+  const hasPendingPreStart = !!ds
+    && ds.pendingRepo === true
+    && (ds.worktreeCreating === true || ds.pendingRepoCommitInFlight === true)
+    && (!ds.worker || ds.worker.killed);
+  if (!ds || (!hasActiveSwitch && !hasPendingPreStart)) return false;
   try {
     const parsed = (replay ?? prepared)?.parsed ?? parseEventMessage(data, createImgNumberer()).parsed;
     const cmdContent = stripLeadingMentions(parsed.content.trim(), parsed.mentions);
@@ -32264,13 +32277,16 @@ function noteInboundStopBeforeAdmission(
     const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
     const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
       || effectiveCliId === 'remote-runner';
-    if (!canStopCancelQuotaFallbackSwitch(ds, {
+    const stopEligibility = {
       effectiveCliId,
       isRemoteRunner,
       isRemoteCli: isRemoteCliId(effectiveCliId),
       isRemoteBackend: isRemoteBackendSession(ds),
       isSessionTransferring: isSessionTransferring(ds),
-    })) {
+    };
+    const canCancelSwitch = hasActiveSwitch && canStopCancelQuotaFallbackSwitch(ds, stopEligibility);
+    const canCancelPreStart = hasPendingPreStart && isPendingOpeningStopEligible(ds, stopEligibility);
+    if (!canCancelSwitch && !canCancelPreStart) {
       return false;
     }
 
@@ -32338,6 +32354,12 @@ function noteInboundStopBeforeAdmission(
       queuePositionImpl: () => 0,
     });
     if (collabGate.kind !== 'open' && collabGate.kind !== 'not-collab') return false;
+    if (canCancelPreStart) {
+      return markPendingOpeningStopBeforeAdmission(ds, {
+        ...stopEligibility,
+        cancelledByMessageId: parsed.messageId ?? ctx.messageId,
+      });
+    }
     return cancelQuotaFallbackChainSwitch(ds, {
       worker: ds.worker!,
       cancelledByMessageId: parsed.messageId ?? ctx.messageId,
@@ -37456,11 +37478,15 @@ async function handleThreadReplyAdmittedInner(
     if (ds.pendingRepo) {
       const hasOpening = (ds.pendingPrompt?.trim().length ?? 0) > 0
         || (ds.pendingAttachments?.length ?? 0) > 0
-        || !!ds.pendingRawInput;
+        || !!ds.pendingRawInput
+        || hasPendingQueuedActivationTail(ds.session);
       ds.session.queued = true;
       if (!hasOpening) {
-        // A bare /repo placeholder has no N yet. This inbound becomes the
-        // durable opening instead of an impossible successor to an empty ACK.
+        // A bare /repo placeholder (or a worktree-preparing session whose opening
+        // was cancelled with no queued tail) has no N yet. This inbound becomes
+        // the durable opening instead of an impossible successor to an empty ACK.
+        const existingSetup = ds.session.pendingRepoSetup ?? ds.pendingOpeningStop?.setupMeta;
+        clearPendingOpeningStopOnReplacement(ds);
         ds.pendingPrompt = promptContent;
         ds.pendingPromptEnqueuedAt = Date.now();
         ds.pendingTurnId = parsed.messageId;
@@ -37481,7 +37507,6 @@ async function handleThreadReplyAdmittedInner(
         // steer authorization so the repo-selected opening isn't forced-serial.
         ds.pendingCodexAppSteerable = steerPolicy.codexAppSteerable;
         ds.pendingCodexAppReceiveSteer = steerPolicy.codexAppReceiveSteer;
-        const existingSetup = ds.session.pendingRepoSetup;
         stagePendingRepoSetup(ds, {
           mode: existingSetup?.mode ?? 'picker',
           ...(existingSetup?.baseDir ? { baseDir: existingSetup.baseDir } : {}),
@@ -37490,6 +37515,7 @@ async function handleThreadReplyAdmittedInner(
           ...(existingSetup?.branch ? { branch: existingSetup.branch } : {}),
           ...(existingSetup?.reuseExisting !== undefined ? { reuseExisting: existingSetup.reuseExisting } : {}),
           ...(existingSetup?.targetSubdir ? { targetSubdir: existingSetup.targetSubdir } : {}),
+          ...(existingSetup?.linkRefMode ? { linkRefMode: existingSetup.linkRefMode } : {}),
           turnId: parsed.messageId,
         });
       } else {
