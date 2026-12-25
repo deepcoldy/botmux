@@ -282,8 +282,11 @@ function isConditionalSentence(text: string): boolean {
 }
 
 function isFutureOrPlanning(text: string): boolean {
+  if (/将会|将要|即将/.test(text)
+    || /(?<!已)将(?:在[^，,。；;!?！？]{0,10})?(?:完成|成功|通过|结束|合入|部署|更新|恢复|解决|修复|构建|运行|发布|开始|进行)/.test(text)
+    || /(?:预计|预期|有望)(?:会|将|要)?(?:在[^，,。；;!?！？]{0,10})?(?:完成|成功|通过|结束|合入|部署|更新|恢复|解决|修复|构建|运行|发布|开始|进行)/.test(text)
+    || /会(?:完成|成功|通过|结束|合入|部署|更新|恢复|解决|修复|构建|运行|发布)/.test(text)) return true;
   if (/^(?:计划|准备)/.test(text) && /已|通过了|成功|完成|失败|结束|恢复|解决|合入|就绪/.test(text)) return false;
-  if (/将会|将要|即将/.test(text) || /会(?:完成|成功|通过|结束|合入|部署|更新|恢复|解决|修复|构建|运行|发布)/.test(text)) return true;
   if (/\bplan to\b[^.]*\b(?:was|is|were|are|has been)\s+(?:approved|passed|verified|completed|complete|resolved|failed)\b/i.test(text)) return false;
   return /^(?:准备|计划|将要|将|预计|稍后|待(?:会儿?)?|打算)/.test(text)
     || /^后续(?:我?会|将要|将会|即将|将|准备|计划|预计|打算)/.test(text)
@@ -359,7 +362,7 @@ function hasNegatedRunningSuffix(text: string): boolean {
 }
 
 function leadingCurrentDisplay(display: string, prose: string): string | undefined {
-  if (/^(?:当前|目前)?(?:正在|仍在|还在|继续)(?:失败|超时|报错|错误|异常|中断|停了)$/.test(prose)) return undefined;
+  if (/^(?:当前|目前)?(?:正在|仍在|还在|继续)(?:失败|超时|报错|错误|异常|中断|停了)(?:中)?$/.test(prose)) return undefined;
   if (/^(?:当前|目前)?(?:正在|仍在|还在|继续)/.test(prose)) {
     return display.replace(/^(?:当前|目前)?(?:正在|仍在|还在|继续)\s*/, '').trim() || display;
   }
@@ -835,7 +838,7 @@ function extractNoRecurrence(text: string): { subject: string; roots: string[] }
 }
 
 function blockerSegmentSubject(segment: string): string {
-  if (/^(?:权限不足|无权|只有读权限)/.test(segment)) return '权限';
+  if (/^(?:权限不足|无权|只有读权限|未授权)/.test(segment)) return '权限';
   if (/^需要.*授权/.test(segment)) return '授权';
   if (/^等待.*批准/.test(segment)) return '批准';
   const raw = extractTerminalSubject(segment) ?? extractActivitySubject(segment) ?? '';
@@ -853,6 +856,11 @@ function blockerSegmentResolved(segment: string, result: string, inheritedSubjec
     const segmentSubject = blockerSegmentSubject(segment);
     return (!!segmentSubject && subjectsMatch(noRecurrence.subject, segmentSubject))
       || (!!inheritedSubject && subjectsMatch(noRecurrence.subject, inheritedSubject));
+  }
+  const permissionBlocker = /^(?:权限不足|无权|只有读权限|未授权)/.test(segment)
+    || /\b(?:permission|access)\b[^.]*\b(?:denied|required|missing|insufficient)\b/i.test(segment);
+  if (permissionBlocker && /(?:权限|授权|批准|审批).{0,6}(?:已)?(?:恢复|授予|批准)|\b(?:permission|access)\s+(?:granted|approved|restored|recovered)\b/i.test(result)) {
+    return true;
   }
   const subject = extractTerminalSubject(result);
   if (subject === undefined) return false;
@@ -951,8 +959,9 @@ function currentResolvedByOutcome(currentIdentity: string, currentKey: string, o
 function hasObservedClosure(text: string): boolean {
   const closure = /已(?:经)?(?:全部|重新|均|都)*(?:关闭|取消|归档|完成|结束|解决|恢复|停止|通过|成功|合入|就绪)/.exec(text);
   if (!closure) return false;
-  const tail = text.slice(closure.index + closure[0].length);
-  return !/失败|超时|报错|错误|异常|故障|\b(?:failed|timed out|blocked|denied)\b/i.test(tail);
+  const tail = text.slice(closure.index + closure[0].length)
+    .replace(/(?:无|没有|未发现|未见|不再|没再|未再|已无)(?:任何|明显)?(?:发现)?(?:失败|超时|报错|错误|异常|故障)/g, '');
+  return !/失败|超时|报错|错误|异常|故障|未能|没能|未通过|没有通过|未完成|中断|\b(?:failed|timed out|blocked|denied)\b/i.test(tail);
 }
 
 function reportsBlocker(text: string): boolean {
@@ -964,7 +973,7 @@ function reportsBlocker(text: string): boolean {
     || /排除|避免|不再|\b(?:no|not|resolved|fixed|recovered|passed)\b/i.test(text)) return false;
   if (/(?:还没|尚未|仍未|没有|没|未)(?:能|全部)?(?:解决|修复|恢复|通过|完成|就绪)/.test(text)) return true;
   if (/没有|并未/.test(text)) return false;
-  return /被.*拒绝|受阻|卡在|权限不足|无权|只有读权限|需要.*授权|等待.*批准|未通过|失败|超时|不正常|不可用|\b(blocked|denied|failed|timed out|waiting for)\b/i.test(text)
+  return /被.*拒绝|受阻|卡在|权限不足|无权|只有读权限|未授权|需要.*授权|等待.*批准|(?:仍在|还在|继续|正在)(?:失败|超时|报错|错误|异常|中断)(?:中)?|未通过|失败|超时|不正常|不可用|\b(blocked|denied|failed|timed out|waiting for)\b/i.test(text)
     || /(?:测试|构建|检查|流水线|任务|执行)(?:在.+)?(?:停了|停住了|中断了)$/.test(text);
 }
 
@@ -974,13 +983,13 @@ function reportsResult(text: string): boolean {
   if (reportsNoRecurrence(text) || /没变|未变|未发现|未复现|没有复现|无法复现|没有重复|没有变化/.test(text)
     || /\b(?:could not|couldn't|unable to) reproduce\b/i.test(text)) return true;
   if (hasObservedClosure(text)) return true;
-  if (/\bplanned\b[^.]*\b(?:completed|complete|deployed|passed|approved|finished|ended)\b/i.test(text)) return true;
+  if (/\bplanned\b[^.]*\b(?:completed|complete|deployed|passed|approved|finished|ended|successful|succeeded|done|ready)\b/i.test(text)) return true;
   if (/\bplan to\b[^.]*\b(?:was|is|were|are|has been)\s+(?:approved|passed|verified|completed|complete|resolved|failed)\b/i.test(text)) return true;
   if (/未|还没|没有|并未|并非|无法|尚待|留给.{0,8}确认|待确认|待评审|需要(?:全部)?通过|没(?:有|能)?(?:全部|都)?通过|\b(?:not|never|pending|planned|plan to|going to)\b/i.test(text)) return false;
   if (/(?<![未没尚还])已(?:经)?(?:开始|启动|发起|触发|进入|着手)/.test(text) && !hasObservedOutcome(text)) return false;
   if (/^(?:正在|当前正在|目前正在|仍在|还在|继续)/.test(text)) return false;
   if (/已|通过了|(?:测试|复跑|重跑|回归|检查|校验|验证|构建|编译|单测|用例|评审|部署|回读|模拟|合并|CI|checklist|build|tests?|checks?)\s*(?:均|都|全部)?通过(?:了)?$|成功|一致|确认了|发现了|完成了?$|结束了?$|恢复了?$|解决了?$|合入了?$|就绪了?$/i.test(text)) return true;
-  return /\b(?:identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|complete|merged|deployed|saved|updated|pushed|created|deleted|finished|ended|succeeded|cleared|done|ready)\b/i.test(text);
+  return /\b(?:identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|granted|restored|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|complete|merged|deployed|saved|updated|pushed|created|deleted|finished|ended|succeeded|cleared|done|ready)\b/i.test(text);
 }
 
 function escapeCardInline(raw: string): string {

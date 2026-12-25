@@ -1274,10 +1274,20 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     const summary = codexProgressSummary(null, ['开始。', '部署已完成后测试失败。'], false)!;
     expect(summary).toContain('⚠ 阻碍');
     expect(summary).not.toContain('✓ 结果');
+    expect(codexProgressSummary(null, ['开始。', '部署已完成并未能通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署已完成并未能通过');
+    expect(codexProgressSummary(null, ['开始。', '部署已完成后测试超时。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署已完成后测试超时');
+    expect(codexProgressSummary(null, ['开始。', '问题已解决无异常。'], false))
+      .toBe('任务总结\n✓ 结果 · 问题已解决无异常');
   });
 
-  it.each(['CI 将会完成。', 'CI shall be updated.'])('rejects subject-first future outcomes: %s', update => {
+  it.each(['CI 将会完成。', 'CI 将完成。', 'CI 预计完成。', 'CI shall be updated.'])('rejects subject-first future outcomes: %s', update => {
     expect(codexProgressSummary(null, ['开始。', update], update.startsWith('CI shall'))).toBeUndefined();
+  });
+
+  it.each(['计划将会完成。', '计划将在稍后完成。'])('rejects future plans even with planning nouns: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false)).toBeUndefined();
   });
 
   it('keeps observed outcomes with planning nouns or planned subjects', () => {
@@ -1289,6 +1299,8 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       .toBe('Task summary\n✓ Results · Planned deployment completed');
     expect(codexProgressSummary(null, ['started', 'Planned deployment was deployed.'], true))
       .toBe('Task summary\n✓ Results · Planned deployment was deployed');
+    expect(codexProgressSummary(null, ['started', 'Planned deployment was successful.'], true))
+      .toBe('Task summary\n✓ Results · Planned deployment was successful');
   });
 
   it('limits approval-based waiting resolution to approval targets', () => {
@@ -1296,6 +1308,8 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       .toBe('Task summary\n○ Waiting · deployment\n✓ Results · Deployment approved');
     expect(codexProgressSummary(null, ['started', 'Waiting for approval. Approval granted.'], true))
       .toBe('Task summary\n✓ Results · Approval granted');
+    expect(codexProgressSummary(null, ['started', 'Waiting for review. Review approved.'], true))
+      .toBe('Task summary\n✓ Results · Review approved');
   });
 
   it('recognizes qualified success and negated terminal predicates after started', () => {
@@ -1312,6 +1326,8 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
   it.each([
     ['仍在失败。', '仍在失败'],
     ['仍在超时。', '仍在超时'],
+    ['仍在失败中。', '仍在失败中'],
+    ['仍在报错。', '仍在报错'],
   ])('treats persistent failure as a blocker rather than current work: %s', (update, blocker) => {
     expect(codexProgressSummary(null, ['开始。', update], false))
       .toBe(`任务总结\n⚠ 阻碍 · ${blocker}`);
@@ -1322,6 +1338,10 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       .toBe('任务总结\n✓ 结果 · 权限已恢复');
     expect(codexProgressSummary(null, ['开始。', '权限不足。测试通过。'], false))
       .toBe('任务总结\n⚠ 阻碍 · 权限不足\n✓ 结果 · 测试通过');
+    expect(codexProgressSummary(null, ['开始。', '未授权。授权已恢复。'], false))
+      .toBe('任务总结\n✓ 结果 · 授权已恢复');
+    expect(codexProgressSummary(null, ['started', 'Permission denied. Permission granted.'], true))
+      .toBe('Task summary\n✓ Results · Permission granted');
   });
 
   it.each([
