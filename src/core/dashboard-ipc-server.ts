@@ -7360,13 +7360,33 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     const member = sessionMembership(req, params.sessionId, arrivalGeneration, () => peer?.ok
       ? attestSessionProcessLoopbackPeer({ sessionId: params.sessionId, peer: peer.peer, findSession }) : null, findSession);
     const fallbackStillAllowed = () => {
-      // A registered detached executor may use its own still-valid authority.
-      // Once revoked, only a current session member can switch the call to the
-      // ordinary session principal. An earlier live-turn proof is never an
-      // exemption from this re-check.
-      const detachedValid = !!(detachedForUser && backgroundInput
-        && backgroundContextStillValid(backgroundInput, detachedForUser));
-      return detachedValid || !requirePeerProof || !!member?.();
+      try {
+        const liveBot = larkToolBotConfig(targetLarkAppId!);
+        if (!boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)) return false;
+        // A registered detached executor may use its own still-valid authority.
+        // Once revoked, only a current session member can switch the call to the
+        // ordinary session principal. An earlier live-turn proof is never an
+        // exemption from this re-check.
+        const liveDetached = detachedForUser && backgroundInput
+          ? resolveRegisteredBackgroundContext(backgroundInput) : null;
+        const validDetached = liveDetached && detachedForUser && liveDetached.job.id === detachedForUser.job.id
+          ? liveDetached : null;
+        if (!validDetached && requirePeerProof && !member?.()) return false;
+        const target = validDetached ?? findSession(params.sessionId);
+        if (!target || target.larkAppId !== targetLarkAppId || target.chatId !== targetChatId
+          || target.session.headless || validDetached?.ds?.session.headless) return false;
+        const expectedSessionChatId = targetSessionChatId ?? detachedForUser?.session.chatId;
+        const storedChatMatches = expectedSessionChatId !== undefined
+          ? target.session.chatId === expectedSessionChatId
+          : target.session.chatId === undefined || target.session.chatId === targetChatId;
+        if (!storedChatMatches) return false;
+        // The stored detached target can be in its automatic-cleanup state; its
+        // job resolver above owns that lifecycle. Other fallback targets must be
+        // active, and an originally ordinary call must retain its exact session.
+        if (!validDetached && target.session.status !== 'active') return false;
+        if (!detachedForUser && target !== ds) return false;
+        return toolIdentityAvailable(target, liveBot);
+      } catch { return false; }
     };
     if (!fallbackStillAllowed()) return null;
     const resolved = await resolveSessionPrincipalLarkUser({
@@ -7637,39 +7657,48 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       };
       const ownerReadTargetStillValid = async (): Promise<boolean> => {
         try {
-          const liveBot = larkToolBotConfig(targetLarkAppId!);
-          const livePolicy = readGlobalConfig().ownerReadDelegation;
-          const liveDelegation = getOwnerReadTurnDelegation(config.session.dataDir, params.sessionId, fallbackTurnId);
-          const staticStateMatches = liveBot.larkAppId === targetLarkAppId && liveBot.apiOnly !== true
-            && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
-            && livePolicy?.enabled === true
-            && ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
-            && livePolicy.managedProfileAppId === managedAppId
-            && findSession(params.sessionId) === ds && ds.session.status === 'active'
-            && ownerReadSessionAllowed(liveBot, ds, identity.ownerOpenId)
-            && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
-            && requirePeerProof === requiresPeerProof()
-            && ds.managedTurnOrigin?.turnId === turnId
-            && ds.managedTurnOrigin?.identityTurnId === identityTurnId
-            && ds.managedTurnOrigin?.provenanceIncomplete !== true
-            && (ds.managedTurnOrigin?.speakers ?? []).every(speaker => speaker.openId === identity.ownerOpenId)
-            && (!ds.managedTurnOrigin?.callerOpenId || ds.managedTurnOrigin.callerOpenId === identity.ownerOpenId)
-            && (ds.managedTurnOrigin?.trustedCaller?.senderType !== 'user'
-              || ds.managedTurnOrigin?.trustedCaller?.requestUserOpenId === identity.ownerOpenId)
-            && JSON.stringify(liveDelegation ?? null) === JSON.stringify(ownerReadTurnDelegation ?? null)
-            && (!liveDelegation || ownerReadDelegationFreshAt(liveDelegation.issuedAt))
-            && (!documentEditRequested || (ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
-              && !!identity.documentEdit
-              && JSON.stringify(liveDelegation?.documentEdit ?? null) === JSON.stringify(identity.documentEdit)))
-            && JSON.stringify(livePolicy ?? null) === JSON.stringify(ownerReadConfig ?? null);
-          if (!staticStateMatches) return false;
-          const liveOwnerOpenId = getOwnerOpenId(liveBot.larkAppId);
-          if (liveOwnerOpenId !== identity.ownerOpenId) return false;
-          if (!(await ownerUnionMatches(liveBot.larkAppId, liveOwnerOpenId, identity.ownerUnionId))) return false;
+          const currentSyncStateMatches = (): boolean => {
+            const liveBot = larkToolBotConfig(targetLarkAppId!);
+            const livePolicy = readGlobalConfig().ownerReadDelegation;
+            const liveDelegation = getOwnerReadTurnDelegation(config.session.dataDir, params.sessionId, fallbackTurnId);
+            return liveBot.larkAppId === targetLarkAppId && liveBot.apiOnly !== true
+              && boundLarkToolRequest(req, params.sessionId, targetLarkAppId, liveBot)
+              && livePolicy?.enabled === true
+              && ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
+              && livePolicy.managedProfileAppId === managedAppId
+              && findSession(params.sessionId) === ds && ds.session.status === 'active'
+              && ds.larkAppId === targetLarkAppId && ds.chatId === targetChatId
+              && ds.session.chatId === targetSessionChatId
+              && !ds.session.headless && toolIdentityAvailable(ds, liveBot)
+              && ownerReadSessionAllowed(liveBot, ds, identity.ownerOpenId)
+              && getOwnerOpenId(liveBot.larkAppId) === identity.ownerOpenId
+              && (!execution || currentTurnPeerAttestationStable(execution, executionInput!))
+              && requirePeerProof === requiresPeerProof()
+              && ds.managedTurnOrigin?.turnId === turnId
+              && ds.managedTurnOrigin?.identityTurnId === identityTurnId
+              && ds.managedTurnOrigin?.provenanceIncomplete !== true
+              && (ds.managedTurnOrigin?.speakers ?? []).every(speaker => speaker.openId === identity.ownerOpenId)
+              && (!ds.managedTurnOrigin?.callerOpenId || ds.managedTurnOrigin.callerOpenId === identity.ownerOpenId)
+              && (ds.managedTurnOrigin?.trustedCaller?.senderType !== 'user'
+                || ds.managedTurnOrigin?.trustedCaller?.requestUserOpenId === identity.ownerOpenId)
+              && JSON.stringify(liveDelegation ?? null) === JSON.stringify(ownerReadTurnDelegation ?? null)
+              && (!liveDelegation || ownerReadDelegationFreshAt(liveDelegation.issuedAt))
+              && (!documentEditRequested || (ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
+                && !!identity.documentEdit
+                && JSON.stringify(liveDelegation?.documentEdit ?? null) === JSON.stringify(identity.documentEdit)))
+              && JSON.stringify(livePolicy ?? null) === JSON.stringify(ownerReadConfig ?? null);
+          };
+          if (!currentSyncStateMatches()) return false;
+          if (!(await ownerUnionMatches(targetLarkAppId!, identity.ownerOpenId, identity.ownerUnionId))) return false;
+          // The authority lookup itself may span an operator/session mutation.
+          if (!currentSyncStateMatches()) return false;
           const liveManagedProfile = await resolveManagedOwnerProfile(identity);
-          return liveManagedProfile.ok
-            && liveManagedProfile.managedOwnerOpenId === managedProfile.managedOwnerOpenId
-            && liveManagedProfile.configSnapshot === managedProfile.configSnapshot;
+          if (!liveManagedProfile.ok
+            || liveManagedProfile.managedOwnerOpenId !== managedProfile.managedOwnerOpenId
+            || liveManagedProfile.configSnapshot !== managedProfile.configSnapshot) return false;
+          // No result from either await is usable until the complete live target
+          // and authority snapshot has been read again after the final await.
+          return currentSyncStateMatches();
         } catch { return false; }
       };
       const ownerReadChanged = () => {

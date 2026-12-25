@@ -2675,6 +2675,33 @@ describe('Owner read delegation for collaborating workers', () => {
   const managedTokenCalls = () => vi.mocked(tokens.resolveUserToken).mock.calls.filter(call => call[0] === MANAGED_APP);
   const auditLines = () => vi.mocked(logger.info).mock.calls.map(call => String(call[0]))
     .filter(line => line.startsWith('[owner-read:audit]'));
+  const deferOwnerAuthorityAfterToken = (stage: 'union' | 'profile') => {
+    let tokenReturned = false;
+    let enterAuthority!: () => void;
+    let releaseAuthority!: () => void;
+    const entered = new Promise<void>(resolve => { enterAuthority = resolve; });
+    const authorityGate = new Promise<void>(resolve => { releaseAuthority = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockImplementation(async (app, _secret, _brand, person) => {
+      if (app !== MANAGED_APP || person !== MANAGED_OWNER) return null;
+      tokenReturned = true;
+      return 'managed-owner-token';
+    });
+    vi.mocked(larkClient.resolveUnionIdFromOpenId).mockImplementation(async (app, openId) => {
+      if (stage === 'union' && tokenReturned && app === 'cli_bound' && openId === OWNER) {
+        enterAuthority();
+        await authorityGate;
+      }
+      return openId === OWNER || openId === MANAGED_OWNER ? OWNER_UNION : null;
+    });
+    vi.mocked(larkClient.resolveTargetAppOpenIdWithConfig).mockImplementation(async () => {
+      if (stage === 'profile' && tokenReturned) {
+        enterAuthority();
+        await authorityGate;
+      }
+      return { status: 'resolved', openId: MANAGED_OWNER };
+    });
+    return { entered, release: () => releaseAuthority() };
+  };
 
   beforeEach(async () => {
     apiRequests = [];
@@ -2739,6 +2766,87 @@ describe('Owner read delegation for collaborating workers', () => {
       undefined, apiBase, undefined]]);
     expect(auditLines().some(line => line.includes('route=lark-tool-owner-read') && line.includes('result=granted'))).toBe(true);
     expect(auditLines().some(line => line.includes('route=lark-tool-owner-read-proxy') && line.includes('result=granted'))).toBe(true);
+  });
+
+  it.each([
+    { checkpoint: 'stable', change: 'unchanged', expectedStatus: 200, upstreamCalls: 1 },
+    { checkpoint: 'token', change: 'virtual', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'upstream', change: 'virtual', expectedStatus: 409, upstreamCalls: 1 },
+    { checkpoint: 'authority', change: 'closed', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'profile', change: 'closed', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'token', change: 'headless', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'token', change: 'runtime-chat', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'token', change: 'stored-chat', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'token', change: 'application', expectedStatus: 409, upstreamCalls: 0 },
+  ] as const)('handles $change at the $checkpoint checkpoint', async (
+    { checkpoint, change, expectedStatus, upstreamCalls },
+  ) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    session.chatId = 'schedule-private:a1b2c3d4:run';
+    session.session.chatId = session.chatId;
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    const scheduledTurn = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+    setOrigin({ turnId: scheduledTurn, identityTurnId: scheduledTurn, callerOpenId: OWNER,
+      trustedCaller: { requestLarkAppId: 'cli_bound', requestUserOpenId: OWNER,
+        senderType: 'user', source: 'schedule_creator', taskId: 'a1b2c3d4' },
+      speakers: [{ openId: OWNER, turnId: 'om_owner' }] });
+    const changeTarget = () => {
+      if (change === 'virtual') {
+        session.chatId = 'http_async_runner';
+        session.session.chatId = session.chatId;
+      }
+      if (change === 'headless') {
+        session.session.headless = { id: 'hl_11111111-1111-4111-8111-111111111111', source: 'cli' };
+      }
+      if (change === 'runtime-chat') session.chatId = 'oc_replacement';
+      if (change === 'stored-chat') session.session.chatId = 'oc_replacement';
+      if (change === 'application') session.larkAppId = 'cli_other';
+      if (change === 'closed') session.session.status = 'closed';
+    };
+    const authority = checkpoint === 'authority' || checkpoint === 'profile'
+      ? deferOwnerAuthorityAfterToken(checkpoint === 'authority' ? 'union' : 'profile') : undefined;
+    let releaseToken!: (value: string | null) => void;
+    if (checkpoint === 'token') {
+      const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+      vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    }
+    if (checkpoint === 'upstream') {
+      apiServer!.removeAllListeners('request');
+      apiServer!.on('request', (req, res) => {
+        apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: '' });
+        changeTarget();
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_owner_read' }] } }));
+      });
+    }
+
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    if (checkpoint === 'token') {
+      await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+      changeTarget();
+      releaseToken('managed-owner-token');
+    }
+    if (authority) {
+      await authority.entered;
+      changeTarget();
+      authority.release();
+    }
+    const response = await pending;
+    const body = await response.json();
+
+    if (change === 'virtual' || change === 'closed') {
+      const fresh = await post({ mode: 'user', ownerReadOnly: true });
+      expect(fresh.status).toBe(403);
+    }
+    expect(apiRequests).toHaveLength(upstreamCalls);
+    expect(response.status).toBe(expectedStatus);
+    if (expectedStatus === 200) {
+      expect(Buffer.from(body.ownerReadResponse.body, 'base64').toString()).toContain('om_owner_read');
+    } else {
+      expect(body.ownerReadResponse).toBeUndefined();
+      expect(JSON.stringify(body)).not.toContain('managed-owner-token');
+    }
   });
 
   it('allows a direct human Owner turn through the same read-only path', async () => {
@@ -3078,6 +3186,28 @@ describe('Owner read delegation for collaborating workers', () => {
     expect(apiRequests).toEqual([]);
     expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
       && line.includes('result=granted'))).toBe(false);
+  });
+
+  it.each(['union', 'profile'] as const)(
+    'withholds a delegated edit when the session closes during the pre-dispatch %s recheck', async stage => {
+    const DOC = 'doc_owner_edit_1';
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    const authority = deferOwnerAuthorityAfterToken(stage);
+    const editBody = JSON.stringify({ command: 'append', block_id: 'blk_1', content: '<p>must-not-write</p>' });
+    const pending = post({ mode: 'user', ownerDocumentEditRequest: { method: 'PUT',
+      path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(editBody).toString('base64') } });
+    await authority.entered;
+    session.session.status = 'closed';
+    authority.release();
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'The current requesting user changed; retry the command' });
+    expect(apiRequests).toEqual([]);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=denied:request_changed'))).toBe(true);
+    expect(auditLines().some(line => line.includes('result=committed:postflight_revoked')
+      || line.includes('result=granted'))).toBe(false);
   });
 
   it('records an in-flight client disconnect as an ambiguous edit and closes the upstream request', async () => {
