@@ -20,6 +20,7 @@ import type {
 import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { isSessionTitleMode, type SessionTitleMode } from '../core/session-title-mode.js';
+import { parseSidebarLinkDomains } from '../im/lark/lark-hosts.js';
 import { getLoadedConfigPath } from '../bot-registry.js';
 import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
@@ -102,6 +103,7 @@ export interface ResolvedDashboardSettingsView {
   /** Default-OFF switch: local TCP peers auto-resolve as legacy owner. */
   trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  sidebarLinkDomains?: string[];
   taskProgressInCard: boolean;
   taskProgressMinSteps: number;
   enableLocalCliOpen: boolean;
@@ -393,6 +395,7 @@ export type ApplySettingsWriteError =
   | 'invalid_publicReadOnly'
   | 'invalid_trustLocalPeer'
   | 'invalid_openTerminalInFeishu'
+  | 'invalid_sidebarLinkDomains'
   | 'invalid_taskProgressInCard'
   | 'invalid_taskProgressMinSteps'
   | 'invalid_enableLocalCliOpen'
@@ -837,6 +840,13 @@ export async function applySettingsWrite(
       return { ok: false, error: 'invalid_openTerminalInFeishu' };
     }
     patch.openTerminalInFeishu = obj.openTerminalInFeishu;
+  }
+  if ('sidebarLinkDomains' in obj) {
+    const domains = parseSidebarLinkDomains(obj.sidebarLinkDomains);
+    if (!domains) {
+      return { ok: false, error: 'invalid_sidebarLinkDomains' };
+    }
+    patch.sidebarLinkDomains = domains.length > 0 ? domains : undefined;
   }
   if ('taskProgressInCard' in obj) {
     if (typeof obj.taskProgressInCard !== 'boolean') {

@@ -7,6 +7,7 @@ import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core
 import { parseHostReadOnlyMcpTools } from './core/plugins/mcp/read-only-policy.js';
 import { normalizeVcMeetingListenerPolicy, type VcMeetingListenerPolicy } from './services/vc-meeting-listener-policy.js';
 import { normalizeOpenApiBaseUrl, type LarkOpenApiBaseUrls, type OpenApiBaseUrlBrand } from './im/lark/open-api-base-url.js';
+import { normalizeSidebarLinkDomains } from './im/lark/lark-hosts.js';
 import { normalizeSessionTmpRoot, isValidSessionTmpIdleMaxDays } from './core/session-temp-config.js';
 import { readPlatformBinding } from './platform/binding.js';
 import {
@@ -689,6 +690,9 @@ export interface DashboardGlobalConfig {
   /** When true, terminal buttons on Feishu cards use Feishu's sidebar web_url
    *  wrapper. Default false opens the terminal URL directly. */
   openTerminalInFeishu?: boolean;
+  /** Optional hostname/suffix allowlist (max 50) whose card & CoT links wrap as
+   *  Feishu `mode=sidebar-semi` AppLinks. Empty/absent leaves links untouched. */
+  sidebarLinkDomains?: string[];
   /** Default-off machine-wide switch for embedding session task & sub-session
    *  progress summaries directly inside Streaming Cards and Unified Reply Cards.
    *  Individual bots may override via BotConfig.taskProgressInCard (true/false). */
@@ -973,6 +977,8 @@ function readDashboard(raw: unknown): DashboardGlobalConfig | undefined {
   if (typeof d.publicReadOnly === 'boolean') out.publicReadOnly = d.publicReadOnly;
   if (typeof d.trustLocalPeer === 'boolean') out.trustLocalPeer = d.trustLocalPeer;
   if (typeof d.openTerminalInFeishu === 'boolean') out.openTerminalInFeishu = d.openTerminalInFeishu;
+  const sidebarLinkDomains = normalizeSidebarLinkDomains(d.sidebarLinkDomains);
+  if (sidebarLinkDomains) out.sidebarLinkDomains = sidebarLinkDomains;
   if (typeof d.taskProgressInCard === 'boolean') out.taskProgressInCard = d.taskProgressInCard;
   if (typeof d.taskProgressMinSteps === 'number'
     && Number.isFinite(d.taskProgressMinSteps)

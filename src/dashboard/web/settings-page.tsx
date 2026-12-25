@@ -112,6 +112,7 @@ interface DashboardSettings {
   /** Default-OFF: local TCP peers (loopback / host NIC addresses) auto-owner. */
   trustLocalPeer: boolean;
   openTerminalInFeishu: boolean;
+  sidebarLinkDomains?: string[];
   taskProgressInCard?: boolean;
   taskProgressMinSteps?: number;
   enableLocalCliOpen: boolean;
@@ -309,6 +310,9 @@ export function parseSettings(s: any): DashboardSettings {
     publicReadOnly: s?.publicReadOnly === true,
     trustLocalPeer: s?.trustLocalPeer === true,
     openTerminalInFeishu: s?.openTerminalInFeishu === true,
+    sidebarLinkDomains: Array.isArray(s?.sidebarLinkDomains)
+      ? s.sidebarLinkDomains.filter((d: unknown): d is string => typeof d === 'string')
+      : [],
     taskProgressInCard: s?.taskProgressInCard === true,
     taskProgressMinSteps: typeof s?.taskProgressMinSteps === 'number'
       && Number.isFinite(s.taskProgressMinSteps)
@@ -1358,6 +1362,15 @@ export function SettingsBody(props: {
             checked={settings.openTerminalInFeishu}
             disabled={dis || savingKey === 'openTerminalInFeishu'}
             onChange={value => saveBoolean('openTerminalInFeishu', value)}
+          />
+          <SidebarLinkDomainsRow
+            value={settings.sidebarLinkDomains ?? []}
+            disabled={dis || savingKey === 'sidebarLinkDomains'}
+            onSave={domains => props.onSave(
+              'sidebarLinkDomains',
+              { sidebarLinkDomains: domains },
+              s => ({ ...s, sidebarLinkDomains: domains }),
+            )}
           />
           <ToggleRow
             title={tr('settings.taskProgressInCard')}
@@ -3082,6 +3095,51 @@ export function WorktreeRootRow(props: {
           onClick={submit}
         >
           {tr('settings.worktreeRootSave')}
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function SidebarLinkDomainsRow(props: {
+  value: readonly string[];
+  disabled: boolean;
+  onSave(value: string[]): Promise<void> | void;
+}) {
+  const tr = useT();
+  const formatted = props.value.join(', ');
+  const [draft, setDraft] = useState(formatted);
+  useEffect(() => setDraft(formatted), [props.value, formatted]);
+
+  const parsed = draft.split(/[\s,，]+/).map(s => s.trim()).filter(Boolean);
+  const dirty = parsed.join(',') !== props.value.join(',');
+  const submit = () => {
+    if (props.disabled || !dirty) return;
+    void props.onSave(parsed);
+  };
+
+  return (
+    <div className="settings-subfield">
+      <div className="settings-field-row">
+        <FieldTitle help={tr('settings.sidebarLinkDomainsHelp')}>{tr('settings.sidebarLinkDomains')}</FieldTitle>
+        <input
+          className="settings-text-input"
+          type="text"
+          value={draft}
+          placeholder={tr('settings.sidebarLinkDomainsPlaceholder')}
+          disabled={props.disabled}
+          onChange={event => setDraft(event.currentTarget.value)}
+          onKeyDown={event => { if (event.key === 'Enter') { event.preventDefault(); submit(); } }}
+        />
+      </div>
+      <div className="actions">
+        <button
+          type="button"
+          className="page-primary-action"
+          disabled={props.disabled || !dirty}
+          onClick={submit}
+        >
+          {tr('settings.sidebarLinkDomainsSave')}
         </button>
       </div>
     </div>

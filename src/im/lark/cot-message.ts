@@ -68,6 +68,9 @@ import { localeForBot, t } from '../../i18n/index.js';
 import type { TurnReplyCardMode } from '../../services/turn-reply-card.js';
 import { prepareLocalAddressContent, sanitizeLocalAddressText } from './local-address-policy.js';
 import { localAddressContextForBot } from './local-address-context.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
+import { normalizeBrand, type Brand } from './lark-hosts.js';
+import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 import type { CotEntry, WorkerToDaemon } from '../../types.js';
 import type { DaemonSession } from '../../core/types.js';
 
@@ -1576,6 +1579,14 @@ function thinkingPlaceholderEvents(ds: DaemonSession, state: CotState): CotEvent
  *    node (`parentMessageId`), preceded by the placeholder reasoning node only
  *    when thinking is enabled and no parent node exists yet;
  *  - `tool_result` → RESULT in code style (or compact completion marker). */
+function rewriteCotSidebarLinks(text: string, larkAppId: string): string {
+  const domains = readGlobalConfigBestEffort().dashboard?.sidebarLinkDomains;
+  if (!domains?.length) return text;
+  let brand: Brand = 'feishu';
+  try { brand = normalizeBrand(getBot(larkAppId)?.config?.brand); } catch { /* unregistered in tests */ }
+  return protectCardMarkdownUrls(text, { domains, brand, onlySidebar: true });
+}
+
 function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index: number): CotEvent[] {
   if (entry.kind === 'thinking') {
     if (!cotThinkingEnabled(ds)) return [];
@@ -1590,9 +1601,12 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
     // Sanitize local addresses on the whole string BEFORE chunking so patterns
     // straddling the 3600-byte split point are still redacted and any label
     // expansion stays inside the 4096-byte single-event ceiling.
-    const safeText = sanitizeLocalAddressText(
-      entry.text,
-      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+    const safeText = rewriteCotSidebarLinks(
+      sanitizeLocalAddressText(
+        entry.text,
+        localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+      ),
+      ds.larkAppId,
     );
     events.push(
       ev('REASONING_MESSAGE_START', { messageId: mid, role: 'reasoning' }, state),
@@ -1611,9 +1625,12 @@ function entryEvents(ds: DaemonSession, state: CotState, entry: CotEntry, index:
       state.reasoningOpenId = undefined;
     }
     state.lastParentId = mid;
-    const safeText = sanitizeLocalAddressText(
-      text,
-      localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+    const safeText = rewriteCotSidebarLinks(
+      sanitizeLocalAddressText(
+        text,
+        localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir),
+      ),
+      ds.larkAppId,
     );
     events.push(
       ev('TEXT_MESSAGE_START', { messageId: mid, role: 'assistant' }, state),

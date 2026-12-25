@@ -15,6 +15,8 @@ import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from './turn-rep
 import { markGroupContextCardPurpose } from './group-context-card.js';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
+import { normalizeBrand, type Brand } from './lark-hosts.js';
 import { buildNextStepElement, NEXT_STEP_ELEMENT_ID } from './next-step-card.js';
 import { buildRecapElement } from './turn-recap-card.js';
 import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_TURN_ELEMENT_ID } from './task-progress-elements.js';
@@ -40,6 +42,7 @@ export interface TurnReplyCardPresentation {
   /** An unconnected `botmux send` process may retain the last host-rendered Ask
    *  footer instead of dropping its live-only owner hint. Recovery never opts in. */
   preserveStoredAskFooter?: boolean;
+  larkBrand?: Brand;
 }
 
 /** Extract tools without mixing provider-supplied reasoning into tool output. */
@@ -114,10 +117,14 @@ function publicText(text: string): string {
 /** Model narration is markdown prose rendered by Feishu, like the reply body:
  * apply the same strong-emphasis punctuation repair and URL protection
  * (tool output stays raw). */
-function narrationText(text: string): string {
+function narrationText(text: string, larkBrand?: Brand): string {
   const withoutMentions = text.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]');
+  const sidebarDomains = readGlobalConfigBestEffort().dashboard?.sidebarLinkDomains;
   return protectCardMarkdownUrls(
     repairCardStrongPunctuation(stripCardMarkdownImages(withoutMentions)),
+    sidebarDomains?.length
+      ? { domains: sidebarDomains, brand: normalizeBrand(larkBrand ?? process.env.BOTMUX_LARK_BRAND) }
+      : undefined,
   ).replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
@@ -358,7 +365,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     } else if (content) {
       // When only the latest update is shown, fold just the earlier ones.
       if (summarize) inlineProgress = latest;
-      card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled')
+      card.body.elements.push(...buildCardBodyElements(content, presentation.workingDir, 'disabled', undefined, undefined, presentation.larkBrand)
         .map((element, index) => ({ ...element, element_id: element.element_id ?? `botmux_turn_progress_${index}` })));
     }
     if (!terminal && stageText && latest) {
@@ -398,7 +405,7 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     if (!terminal && !record.finalCard && !pendingAsks.length && latest?.kind === 'thinking') {
       // Compose first, then strip: the `💭 ` prefix shifts the first line and can
       // un-fence it, exposing image syntax that was inert in the bare text.
-      card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_thinking', content: stripCardMarkdownImages(`💭 ${narrationText(bounded(latest.text, 600))}`) });
+      card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_thinking', content: stripCardMarkdownImages(`💭 ${narrationText(bounded(latest.text, 600), presentation.larkBrand)}`) });
     }
     if (!hasSummary && !terminal && !record.finalCard && !pendingAsks.length && presentation.showTools !== false && record.tools.length) {
       card.body.elements.push({ tag: 'markdown', element_id: 'botmux_turn_tools', content: stripCardMarkdownImages(record.tools.slice(-2).map(tool =>
@@ -418,12 +425,12 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
   for (const item of activity) {
     if (item === alreadyVisible) continue;
     if (item.kind === 'progress') {
-      if (hasSummary || terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text)}` });
+      if (hasSummary || terminal || record.finalCard || record.progress.length > 1 || pendingAsks.length) process.push({ kind: 'text', content: `💬 ${narrationText(item.text, presentation.larkBrand)}` });
     } else if (item.kind === 'ask') {
       const entry = displayAsks.find(entry => entry.ask.askId === item.id);
       if (entry?.result) process.push({ kind: 'text', content: turnReplyAskSummary(entry, presentation.locale) });
     } else if (presentation.showProcess && item.kind === 'thinking') {
-      process.push({ kind: 'text', content: `💭 ${narrationText(item.text)}` });
+      process.push({ kind: 'text', content: `💭 ${narrationText(item.text, presentation.larkBrand)}` });
     } else if (presentation.showProcess && presentation.showTools !== false && item.kind === 'tool') {
       const tool = record.tools.find(tool => tool.id === item.id);
       if (tool) {
@@ -650,9 +657,9 @@ export function keepPublishedTaskProgress(rendered: string, published: string | 
 
 export function replyCardPresentation(
   config: Pick<BotConfig, 'cotEnabled' | 'thinkingCardToolResult' | 'replyCardShowTools' | 'noCotChats'
-    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel' | 'replyFooterEffortSource'>,
+    | 'hiddenStreamingCardButtons' | 'replyFooterEnabled' | 'replyFooterModel' | 'replyFooterEffortSource' | 'brand'>,
   chatId: string,
-): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo' | 'showEffortSource'> {
+): Pick<TurnReplyCardPresentation, 'showProcess' | 'showTools' | 'showToolResults' | 'canStop' | 'showModelInfo' | 'showEffortSource' | 'larkBrand'> {
   return {
     showProcess: config.cotEnabled !== false && !config.noCotChats?.includes(chatId),
     showTools: config.replyCardShowTools !== false,
@@ -660,5 +667,6 @@ export function replyCardPresentation(
     canStop: !config.hiddenStreamingCardButtons?.includes('stop'),
     showModelInfo: resolveReplyFooterPolicy(config).model,
     showEffortSource: resolveReplyFooterPolicy(config).effortSource,
+    larkBrand: normalizeBrand(config.brand),
   };
 }

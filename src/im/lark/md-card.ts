@@ -28,6 +28,8 @@ import { resolve } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { repairCardStrongPunctuation } from './card-strong-punctuation.js';
 import { protectCardMarkdownUrls } from './card-markdown-urls.js';
+import { readGlobalConfigBestEffort } from '../../global-config.js';
+import { normalizeBrand, type Brand } from './lark-hosts.js';
 import type Token from 'markdown-it/lib/token.mjs';
 import StateInline from 'markdown-it/lib/rules_inline/state_inline.mjs';
 import { t, type Locale } from '../../i18n/index.js';
@@ -1796,6 +1798,7 @@ export function buildCardBodyElements(
   localHomeLinkMode: LocalHomeLinkMode = 'filesystem',
   imageMode = 'fit_horizontal',
   diagnostics?: CardRenderDiagnostic[],
+  larkBrand?: Brand,
 ): any[] {
   if (!input) return [];
   // JSON is data, including its quotes and URL delimiters. Feishu's Markdown
@@ -1821,7 +1824,13 @@ export function buildCardBodyElements(
   // Protect HTTP(S) URLs with Markdown-special characters (both explicit
   // `[title](url)` destinations and bare URLs) so Feishu does not truncate
   // them or render underscores inside URLs as italics.
-  input = protectCardMarkdownUrls(input);
+  const sidebarDomains = readGlobalConfigBestEffort().dashboard?.sidebarLinkDomains;
+  input = protectCardMarkdownUrls(
+    input,
+    sidebarDomains?.length
+      ? { domains: sidebarDomains, brand: normalizeBrand(larkBrand ?? process.env.BOTMUX_LARK_BRAND) }
+      : undefined,
+  );
   // Pre-pass: a line that is nothing but 2+ images renders as a side-by-side
   // image row (column_set) instead of stacked full-width images. Everything
   // else flows through the markdown element builder unchanged. Fence-aware so

@@ -127,3 +127,116 @@ export function threadAppLink(chatId: string, threadId: string, brand: Brand = '
   const position = mode === 'latest' && typeof latestPosition === 'number' && Number.isSafeInteger(latestPosition) && latestPosition >= 0 ? latestPosition : -1;
   return `https://${host}/client/thread/open?open_chat_id=${chat}&open_thread_id=${thread}&openchatid=${chat}&openthreadid=${thread}&thread_position=${position}`;
 }
+
+export const SIDEBAR_LINK_DOMAINS_MAX = 50;
+
+const APPLINK_HOSTS: ReadonlySet<string> = new Set([FEISHU.applink, LARK.applink]);
+const SIDEBAR_LINK_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$/;
+
+function isAppLinkHost(host: string): boolean {
+  return APPLINK_HOSTS.has(host) || host.startsWith('applink.');
+}
+
+/** Build a brand-aware `mode=sidebar-semi` AppLink; encodes `*` so Markdown destinations stay link-safe. */
+export function sidebarWebUrlAppLink(targetUrl: string, brand: Brand = 'feishu'): string {
+  const qs = new URLSearchParams({
+    mode: 'sidebar-semi',
+    min_width: '350',
+    width: '900',
+    max_width: '1400',
+    reload: 'false',
+    url: targetUrl,
+  }).toString().replace(/\*/g, '%2A');
+  return `https://${larkHosts(brand).applink}/client/web_url/open?${qs}`;
+}
+
+/** Extract the original HTTP(S) URL from a `mode=sidebar-semi` AppLink, or undefined for all other URLs. */
+export function unwrapSidebarWebUrlAppLink(rawUrl: string): string | undefined {
+  if (!/applink\.(?:feishu\.cn|larksuite\.com)/i.test(rawUrl)) return undefined;
+  try {
+    const parsed = new URL(rawUrl);
+    if (
+      parsed.protocol !== 'https:'
+      || parsed.username
+      || parsed.password
+      || !APPLINK_HOSTS.has(parsed.hostname.toLowerCase())
+      || parsed.pathname !== '/client/web_url/open'
+      || parsed.searchParams.get('mode') !== 'sidebar-semi'
+      || parsed.searchParams.getAll('url').length !== 1
+    ) {
+      return undefined;
+    }
+    const target = parsed.searchParams.get('url')?.trim();
+    if (!target || /[\s\u0000-\u001f\u007f]/.test(target)) return undefined;
+    const inner = new URL(target);
+    if ((inner.protocol !== 'http:' && inner.protocol !== 'https:') || !inner.hostname || inner.username || inner.password) {
+      return undefined;
+    }
+    return target;
+  } catch {
+    return undefined;
+  }
+}
+
+/** Normalize one sidebar-link rule (exact host `code.example.com` or suffix `.internal.example` / `*.internal.example`). */
+export function normalizeSidebarLinkDomain(raw: unknown): string | null {
+  if (typeof raw !== 'string') return null;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed || /[\s\u0000-\u001f\u007f/:?#@]/.test(trimmed)) return null;
+  const normalized = trimmed.startsWith('*.') ? trimmed.slice(1) : trimmed;
+  const suffix = normalized.startsWith('.');
+  const host = suffix ? normalized.slice(1) : normalized;
+  if (!host || host.length > 253 || !SIDEBAR_LINK_HOST_RE.test(host)) return null;
+  if (isAppLinkHost(host) || (suffix && (FEISHU.applink.endsWith(normalized) || LARK.applink.endsWith(normalized)))) {
+    return null;
+  }
+  return suffix ? `.${host}` : host;
+}
+
+/** Strict list validator for write APIs: returns null on non-array, >50 entries, or any invalid entry. */
+export function parseSidebarLinkDomains(raw: unknown): string[] | null {
+  if (!Array.isArray(raw) || raw.length > SIDEBAR_LINK_DOMAINS_MAX) return null;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    const rule = normalizeSidebarLinkDomain(entry);
+    if (!rule) return null;
+    if (!seen.has(rule)) {
+      seen.add(rule);
+      out.push(rule);
+    }
+  }
+  return out;
+}
+
+/** Forgiving list reader for config projection: drops invalid entries, deduplicates, caps at 50. */
+export function normalizeSidebarLinkDomains(raw: unknown): string[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const entry of raw) {
+    const rule = normalizeSidebarLinkDomain(entry);
+    if (!rule || seen.has(rule)) continue;
+    seen.add(rule);
+    out.push(rule);
+    if (out.length >= SIDEBAR_LINK_DOMAINS_MAX) break;
+  }
+  return out.length > 0 ? out : undefined;
+}
+
+/** Whether `hostname` matches any rule in `domains` (never matches `applink.*` hosts). */
+export function matchesSidebarLinkDomain(hostname: string, domains: readonly string[]): boolean {
+  const host = hostname.trim().toLowerCase().replace(/\.+$/, '');
+  if (!host || !domains.length || isAppLinkHost(host)) return false;
+  for (const entry of domains) {
+    const rule = normalizeSidebarLinkDomain(entry);
+    if (!rule) continue;
+    if (rule.startsWith('.')) {
+      if (host === rule.slice(1) || host.endsWith(rule)) return true;
+    } else if (host === rule) {
+      return true;
+    }
+  }
+  return false;
+}
+
