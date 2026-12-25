@@ -603,6 +603,7 @@ export function supersedePendingTriggerByCompletedSuccessorStrict(
     }
     const predecessor = file.results[predecessorTriggerId];
     const successor = file.results[successorTriggerId];
+    assertWritableEntry(sessionId, predecessorTriggerId, predecessor);
     if (!isValidPersistedResult(successor) || successor.status !== 'completed') return 'successor_not_completed' as const;
     if (predecessor?.status === 'failed'
       && predecessor.reason === 'turn_terminal'

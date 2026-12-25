@@ -888,4 +888,21 @@ describe('recordCompleted persistence guards', () => {
       expect(readFileSync(filePath, 'utf-8')).toBe(raw);
     });
   });
+
+  it('supersede writer rejects a malformed predecessor and keeps the file intact', () => {
+    mkdirSync(join(tempDir, 'async-triggers'), { recursive: true });
+    const filePath = join(tempDir, 'async-triggers', 'sess_bad_sup.json');
+    const raw = JSON.stringify({
+      ownerLarkAppId: 'cli_test',
+      results: {
+        trg_bad: { status: 'pending', createdAt: 'not-a-number' },
+        trg_ok: { status: 'completed', createdAt: 1000, completedAt: 1100, content: 'x' },
+      },
+    });
+    writeFileSync(filePath, raw, 'utf-8');
+    expect(() => supersedePendingTriggerByCompletedSuccessorStrict(
+      'sess_bad_sup', 'trg_bad', 'trg_ok', 2000, 'cli_test',
+    )).toThrow(/corrupt/);
+    expect(readFileSync(filePath, 'utf-8')).toBe(raw);
+  });
 });
