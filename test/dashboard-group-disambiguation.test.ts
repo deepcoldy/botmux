@@ -17,7 +17,7 @@ import { MessageListenersPage } from '../src/dashboard/web/message-listeners-pag
 import { renderRolesPage } from '../src/dashboard/web/roles-page.js';
 import { ScheduleFormModal, scheduleChatPresentation } from '../src/dashboard/web/schedules-page.js';
 import { SearchableGroupPicker } from '../src/dashboard/web/searchable-group-picker.js';
-import { __testOnly_resetNameMaps, buildKnownChatLabelMap, loadNameMaps } from '../src/dashboard/web/ui.js';
+import { __testOnly_resetNameMaps, buildScheduleLabelResolver, loadNameMaps } from '../src/dashboard/web/ui.js';
 import { confirm } from '../src/dashboard/web/confirm-modal.js';
 
 const mountedPage = { node: null as React.ReactNode };
@@ -322,17 +322,60 @@ describe('Dashboard Feishu group pickers & confirmed target displays', () => {
     }));
     await loadNameMaps({ force: true });
     const tr = createDashboardTranslator('zh');
-    // Mirrors SchedulesPage: one shared map built from every row's inline name.
-    const map = buildKnownChatLabelMap([
+    // Mirrors SchedulesPage: one shared resolver built from every row's inline name.
+    const resolveLabel = buildScheduleLabelResolver([
       { chatId: DUP_A, name: '发布群' },
     ]);
     const rowA = { id: 'a', chatId: DUP_A, chatIds: [DUP_A], chatDisplayName: '发布群' };
     const rowB = { id: 'b', chatId: DUP_B, chatIds: [DUP_B] };
-    const presA = scheduleChatPresentation(rowA as never, tr, map);
-    const presB = scheduleChatPresentation(rowB as never, tr, map);
+    const presA = scheduleChatPresentation(rowA as never, tr, resolveLabel);
+    const presB = scheduleChatPresentation(rowB as never, tr, resolveLabel);
     expect(presA?.summary).toBe('发布群 (oc_…111111)');
     expect(presB?.summary).toBe('发布群 (oc_…222222)');
     expect(presA?.summary).not.toBe(presB?.summary);
+  });
+
+  it('keeps historical aliases for one chat across rows and is order-independent', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/groups')) {
+        return jsonRes({
+          bots: BOTS,
+          chats: [
+            { chatId: DUP_A, name: '旧群名' },
+            { chatId: DUP_B, name: '发布群' },
+          ],
+        });
+      }
+      return jsonRes({ ok: true });
+    }));
+    await loadNameMaps({ force: true });
+    const tr = createDashboardTranslator('zh');
+    const rowOld = { id: 'a-old', chatId: DUP_A, chatIds: [DUP_A], chatDisplayName: '发布群' };
+    const rowNew = { id: 'a-new', chatId: DUP_A, chatIds: [DUP_A], chatDisplayName: '其它群' };
+    const rowB = { id: 'b', chatId: DUP_B, chatIds: [DUP_B] };
+
+    const summarize = (extras: Array<{ chatId: string; name: string }>) => {
+      const resolveLabel = buildScheduleLabelResolver(extras);
+      return [
+        scheduleChatPresentation(rowOld as never, tr, resolveLabel)?.summary,
+        scheduleChatPresentation(rowNew as never, tr, resolveLabel)?.summary,
+        scheduleChatPresentation(rowB as never, tr, resolveLabel)?.summary,
+      ];
+    };
+    const order1 = summarize([
+      { chatId: DUP_A, name: '发布群' },
+      { chatId: DUP_A, name: '其它群' },
+    ]);
+    const order2 = summarize([
+      { chatId: DUP_A, name: '其它群' },
+      { chatId: DUP_A, name: '发布群' },
+    ]);
+    expect(order1).toEqual([
+      '发布群 (oc_…111111)',
+      '其它群',
+      '发布群 (oc_…222222)',
+    ]);
+    expect(order2).toEqual(order1);
   });
 
   it('distinguishes duplicate-name fixed targets in ConnectorsPage picker and saved list', async () => {

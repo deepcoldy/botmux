@@ -191,3 +191,54 @@ export function formatDisambiguatedGroupLabel(
 ): string {
   return resolveGroupLabelParts(labelMap, chatId, fallbackName).text;
 }
+
+/**
+ * Resolves a label using the name the caller is actually displaying.
+ *
+ * Schedule rows can carry historical aliases for the same chatId (an old card
+ * keeps the pre-rename name, a newer card the current name). A single
+ * `chatId -> name` map can only retain one of them and makes collision results
+ * depend on row order. The index groups every known occurrence by its effective
+ * name, so each card is resolved against the collision set of its own name.
+ */
+export interface NameAwareLabelResolver {
+  (chatId: string, fallbackName?: string | null): GroupLabelParts;
+}
+
+export function buildNameAwareLabelResolver(
+  occurrences: ReadonlyArray<GroupDisambiguationInput>,
+): NameAwareLabelResolver {
+  const idsByName = new Map<string, Set<string>>();
+  for (const occurrence of occurrences) {
+    const id = String(occurrence.chatId ?? '').trim();
+    const name = typeof occurrence.name === 'string' ? occurrence.name.trim() : '';
+    if (!id || !name) continue;
+    let ids = idsByName.get(name);
+    if (!ids) {
+      ids = new Set<string>();
+      idsByName.set(name, ids);
+    }
+    ids.add(id);
+  }
+
+  const tokensByName = new Map<string, Map<string, string>>();
+  for (const [name, ids] of idsByName) {
+    if (ids.size <= 1) continue;
+    tokensByName.set(name, distinguishingTokenById([...ids]));
+  }
+
+  return (chatId, fallbackName) => {
+    const id = String(chatId ?? '').trim();
+    const name = typeof fallbackName === 'string' ? fallbackName.trim() : '';
+    if (name) {
+      const disambiguator = tokensByName.get(name)?.get(id);
+      return {
+        name,
+        disambiguator,
+        text: disambiguator ? `${name} (${disambiguator})` : name,
+        tooltip: composeTooltip(name, id),
+      };
+    }
+    return { name: '', text: id, tooltip: id };
+  };
+}

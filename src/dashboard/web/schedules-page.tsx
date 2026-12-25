@@ -28,13 +28,14 @@ import {
   RefreshIconButton,
 } from './dashboard-components.js';
 import { store } from './store.js';
-import { botNameForAppId, buildKnownChatLabelMap, chatDisplayTitle, loadNameMaps, ui } from './ui.js';
+import { botNameForAppId, buildKnownChatLabelMap, buildScheduleLabelResolver, chatDisplayTitle, loadNameMaps, ui } from './ui.js';
 import {
   buildGroupLabelMap,
   formatDisambiguatedGroupLabel,
   resolveGroupLabelParts,
   type GroupDisambiguationInput,
   type GroupLabelParts,
+  type NameAwareLabelResolver,
 } from './group-disambiguation.js';
 import { renderGroupLabel } from './group-label.js';
 import { confirm } from './confirm-modal.js';
@@ -1382,7 +1383,7 @@ function scheduleRunHistoryLabel(
 export function scheduleChatPresentation(
   schedule: ScheduleRow,
   tr: ReturnType<typeof useT>,
-  groupLabelMap?: ReadonlyMap<string, GroupLabelParts>,
+  resolveLabel?: NameAwareLabelResolver,
 ): { summary: string; title: string; singleParts?: GroupLabelParts } | null {
   if (schedule.wecom && schedule.chatId) {
     return { summary: schedule.chatDisplayName || schedule.chatId, title: schedule.chatId };
@@ -1393,7 +1394,7 @@ export function scheduleChatPresentation(
   }
   const chatIds = scheduleTargetChatIds(schedule);
   if (chatIds.length === 0) return null;
-  const resolvedMap = groupLabelMap ?? buildKnownChatLabelMap(
+  const resolve = resolveLabel ?? buildScheduleLabelResolver(
     schedule.chatId && schedule.chatDisplayName
       ? [{ chatId: schedule.chatId, name: schedule.chatDisplayName }]
       : undefined,
@@ -1403,7 +1404,7 @@ export function scheduleChatPresentation(
       chatId,
       chatDisplayName: schedule.chatId === chatId ? schedule.chatDisplayName : undefined,
     });
-    return resolveGroupLabelParts(resolvedMap, chatId, fallbackName);
+    return resolve(chatId, fallbackName);
   });
   const labels = partsList.map(parts => parts.text);
   const summary = labels.length === 1
@@ -1427,7 +1428,7 @@ export function scheduleChatPresentation(
 function ScheduleRowCard(props: {
   schedule: ScheduleRow;
   scheduleTimeZone?: string;
-  groupLabelMap?: ReadonlyMap<string, GroupLabelParts>;
+  resolveLabel?: NameAwareLabelResolver;
   pending: string | null;
   feedback: Record<string, ActionFeedback>;
   selected?: boolean;
@@ -1440,9 +1441,9 @@ function ScheduleRowCard(props: {
   onEdit(schedule: ScheduleRow): void;
   onDelete(schedule: ScheduleRow): void;
 }) {
-  const { schedule: s, scheduleTimeZone, groupLabelMap, tr } = props;
+  const { schedule: s, scheduleTimeZone, resolveLabel, tr } = props;
   const locale = useDashboardLocale();
-  const chatPresentation = scheduleChatPresentation(s, tr, groupLabelMap);
+  const chatPresentation = scheduleChatPresentation(s, tr, resolveLabel);
   const kind = String(s.parsed?.kind ?? 'unknown');
   const toggleOp: ScheduleAction = s.enabled ? 'pause' : 'resume';
   const toggleKey = `${s.id}:${toggleOp}`;
@@ -1784,14 +1785,14 @@ export function SchedulesPage() {
     ];
   }, [bots, wecom.bots, scheduleRows, nameMapsVersion, tr]);
 
-  const scheduleGroupLabelMap = useMemo(() => {
+  const scheduleLabelResolver = useMemo(() => {
     const extraChats: GroupDisambiguationInput[] = [];
     for (const row of larkRows) {
       if (row.chatId && row.chatDisplayName) {
         extraChats.push({ chatId: row.chatId, name: row.chatDisplayName });
       }
     }
-    return buildKnownChatLabelMap(extraChats);
+    return buildScheduleLabelResolver(extraChats);
   }, [larkRows, nameMapsVersion]);
 
   const errorCount = useMemo(
@@ -2379,7 +2380,7 @@ export function SchedulesPage() {
                   key={s.id}
                   schedule={s}
                   scheduleTimeZone={s.wecom?.timeZone ?? scheduleTimeZone}
-                  groupLabelMap={scheduleGroupLabelMap}
+                  resolveLabel={scheduleLabelResolver}
                   pending={pending}
                   feedback={feedback}
                   selected={selectedIds.has(selectionKey(s))}

@@ -3,8 +3,10 @@ import {
 } from './groups-api.js';
 import {
   buildGroupLabelMap,
+  buildNameAwareLabelResolver,
   type GroupDisambiguationInput,
   type GroupLabelParts,
+  type NameAwareLabelResolver,
 } from './group-disambiguation.js';
 
 import {
@@ -527,32 +529,30 @@ export function chatDisplayTitle(s: Record<string, any>): string | null {
 }
 
 /**
- * 基于已加载的全局 `/api/groups?view=names` 群名表（及调用方额外已知群条目）
- * 构建同名群消歧映射。未传 `extraChats` 时复用模块级缓存。
- *
- * 传入的 `extraChats`（如定时任务行保存的 `chatDisplayName`）会覆盖同 ID 的
- * 名册名参与碰撞计算：卡片实际展示的是行内有效名，碰撞关系必须按有效名重建。
- * 显示名本身仍由 `resolveGroupLabelParts` 的调用方 fallback 决定，因此共享
- * map 中其它任务行的名称不会改写当前卡片的展示。
+ * 基于已加载的全局 `/api/groups?view=names` 群名表构建同名群消歧映射，
+ * 复用模块级缓存。只适用于按 chatId 取唯一名册名的入口。
  */
-export function buildKnownChatLabelMap(
-  extraChats?: ReadonlyArray<GroupDisambiguationInput>,
-): Map<string, GroupLabelParts> {
-  if (!extraChats || extraChats.length === 0) {
-    knownChatLabelMapCache ??= buildGroupLabelMap(
-      [...chatNameById.entries()].map(([chatId, name]) => ({ chatId, name })),
-    );
-    return knownChatLabelMapCache;
-  }
-  const merged = new Map<string, string>(chatNameById);
-  for (const chat of extraChats) {
-    const id = String(chat.chatId ?? '').trim();
-    const name = typeof chat.name === 'string' ? chat.name.trim() : '';
-    if (id && name) merged.set(id, name);
-  }
-  return buildGroupLabelMap(
-    [...merged.entries()].map(([chatId, name]) => ({ chatId, name })),
+export function buildKnownChatLabelMap(): Map<string, GroupLabelParts> {
+  knownChatLabelMapCache ??= buildGroupLabelMap(
+    [...chatNameById.entries()].map(([chatId, name]) => ({ chatId, name })),
   );
+  return knownChatLabelMapCache;
+}
+
+/**
+ * 定时任务卡片专用：把全局名册名与每个任务行保存的 `chatDisplayName`
+ * 都作为“有效名称出现”保留。同一个 chatId 在不同历史任务行里可能有不同
+ * 别名，因此不能合并成单个 id→name；解析器按卡片实际使用的名称分组计算
+ * 碰撞，结果与行顺序无关。
+ */
+export function buildScheduleLabelResolver(
+  extraChats?: ReadonlyArray<GroupDisambiguationInput>,
+): NameAwareLabelResolver {
+  const occurrences: GroupDisambiguationInput[] = [
+    ...[...chatNameById.entries()].map(([chatId, name]) => ({ chatId, name })),
+    ...(extraChats ?? []),
+  ];
+  return buildNameAwareLabelResolver(occurrences);
 }
 
 export function sessionDisplayTitle(row: Record<string, any>): string {
