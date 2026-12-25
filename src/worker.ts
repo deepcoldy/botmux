@@ -3335,6 +3335,13 @@ async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessio
     ...(typeof deploymentNote !== 'undefined' && deploymentNote.generation === cliSpawnGeneration
       && pendingMessages[0] === deploymentNote.input ? { deploymentContinuationTurnId: deploymentNote.input.turnId } : {}),
     ...(continuesBindingId ? { continuesBindingId } : {}), ...(binding.operationId ? { operationId: binding.operationId } : {}) });
+  // A surviving runner can authenticate before backend.spawn returns a PID.
+  // Retry at the other edge of that race, after the bare binding is on the
+  // wire. The attested publication supplies nativeSessionId and cannot recurse.
+  if (!nativeSessionId && !identity.nativeSessionId && identity.proof === 'process_start'
+      && lastInitConfig?.cliId === 'codex-app' && codexAppControlProven) {
+    restoreCodexAppContractNativeSession();
+  }
 }
 function refreshActiveRuntimeContract(): void {
   const scope = workerSessionEventScope;
@@ -16039,6 +16046,7 @@ async function prepareCodexAppControlGeneration(
   // when the existence probe predicted fresh. The backend may race between
   // probe and spawn; the socket proof, not that prediction, selects old reuse
   // versus the fresh candidate.
+  codexAppControlPersistentGeneration = persistentGeneration;
   if (persistentGeneration) codexAppControlStateValue = readPersistedCodexAppControlState(cfg);
   const started = await startCodexAppControlEndpoint(cfg, channelId);
   if (codexAppControlStopping || channelId !== codexAppControlChannelId) {
@@ -16054,6 +16062,10 @@ function prepareFreshCodexAppControlBootstrap(
   persistentGeneration: boolean,
 ): void {
   if (!isCodexAppCliId(cfg.cliId)) return;
+  // The locator is already visible during async launch preparation. Never
+  // demote a proven survivor to pending or arm a second startup deadline.
+  // A persisted active record alone does not authenticate a live connection.
+  if (persistentGeneration && codexAppControlProven && codexAppControlStateValue?.status === 'active') return;
   if (!codexAppControlDirectoryForSpawn || !codexAppControlLocatorPathValue) {
     throw new Error('Codex App control channel was not prepared');
   }

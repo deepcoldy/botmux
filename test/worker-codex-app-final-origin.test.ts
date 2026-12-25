@@ -3,7 +3,7 @@ import { AsyncResource } from 'node:async_hooks';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
@@ -19,7 +19,7 @@ import { normalizeFinalUsage } from '../src/services/codex-app-runner-protocol.j
 import { bridgePostText } from '../src/services/bridge-fallback-gate.js';
 import { committedCodexAppSequence } from '../src/utils/codex-app-dispatch-ledger.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
-import { CodexAppControlSequenceFence, CodexAppControlFinalAssembler, CodexAppControlReplayWindow,
+import { CodexAppControlProofDeadline, CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS, CodexAppControlSequenceFence, CodexAppControlFinalAssembler, CodexAppControlReplayWindow,
   CodexAppControlRecordApplicationGate, parseCodexAppControlWireRecord, verifyCodexAppSignedControlMarker,
   encodeCodexAppSignedControlMarker, encodeCodexAppControlAck, codexAppSignedStateReadiness } from '../src/utils/codex-app-control.js';
 import { sameWorker } from '../src/services/session-contract.js';
@@ -479,6 +479,57 @@ describe('authenticated native proof recovery across a bare intermediate observa
     expect(final.executionStartedAtMs).toBe(4900);
     expect(final.codexAppSettlement.completedAtMs).toBe(139300);
     expect(final.codexAppSettlement.durationMs).toBeUndefined();
+  });
+
+  it('keeps an early authenticated survivor ready across late bootstrap preparation', async () => {
+    vi.useFakeTimers();
+    const env = {
+      isCodexAppCliId, codexAppControlProven: false, codexAppSignedStateObserved: false,
+      codexAppControlPersistentGeneration: false, codexAppControlChannelId: 1,
+      stopCodexAppControlChannel: vi.fn(), codexAppReadyAuthority: new CodexAppReadyAuthority(),
+      codexAppPosixControlRoot: () => 'private', codexAppWindowsControlRoot: () => 'private',
+      ensureCodexAppPosixOwnerLease: vi.fn(), ensureCodexAppWindowsOwnerLease: vi.fn(),
+      ensureCodexAppControlDirectory: vi.fn(), cleanupStaleCodexAppControlBootstraps: vi.fn(),
+      join, dirname, tmpdir, botHomePath: () => 'private', codexAppControlLocatorPath: () => 'locator',
+      readPersistedCodexAppControlState: () => ({ status: 'active' }),
+      startCodexAppControlEndpoint: vi.fn(), installCodexAppControlEndpoint: vi.fn(),
+      codexAppProofDeadline: new CodexAppControlProofDeadline(), cleanupCodexAppControlBootstrap: vi.fn(),
+      failCodexAppControlGeneration: vi.fn(), createCodexAppControlBootstrap: vi.fn(),
+      codexAppControlDirectoryForSpawn: 'dir', codexAppControlLocatorPathValue: 'locator',
+    };
+    const prepare = loadWorkerFunction<any>('prepareFreshCodexAppControlBootstrap', env);
+    const finalize = loadWorkerFunction<any>('finalizeCodexAppControlGeneration', env);
+    const cfg = { cliId: 'codex-app' };
+    env.startCodexAppControlEndpoint.mockImplementation(() => {
+      // A connection can arrive as soon as the locator is published.
+      expect(env.codexAppControlPersistentGeneration).toBe(true);
+      env.codexAppControlProven = env.codexAppSignedStateObserved = true;
+      return {};
+    });
+    await loadWorkerFunction<any>('prepareCodexAppControlGeneration', env)(cfg, true, true);
+    prepare(cfg, true);
+    finalize(cfg, true, true);
+    await vi.advanceTimersByTimeAsync(CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS + 1);
+    expect(env.createCodexAppControlBootstrap).not.toHaveBeenCalled();
+    expect(env.failCodexAppControlGeneration).not.toHaveBeenCalled();
+    env.codexAppControlProven = false;
+    env.createCodexAppControlBootstrap.mockImplementation(() => { throw new Error('fresh candidate required'); });
+    expect(() => prepare(cfg, true)).toThrow('fresh candidate required');
+  });
+
+  it('observes the original execution once when authentication precedes PID publication', async () => {
+    vi.useFakeTimers(); const h = harness('native-recovery');
+    h.env.restoreCodexAppContractNativeSession = h.restoreNative;
+    h.startup.identity = undefined;
+    h.restoreNative();
+    expect(h.env.captureAttachedCodexAppProcessIdentity).not.toHaveBeenCalled();
+    await h.scope.run(h.startup, () => h.env.publishRuntimeContract(h.startup));
+    await h.drainBindings();
+    expect(h.startup.identity?.nativeSessionId).toBe('native-conversation');
+    const pending = h.final(); await vi.advanceTimersByTimeAsync(0); await pending;
+    expect(h.wire.filter(m => m.type === 'final_output')).toHaveLength(1);
+    expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('succeeded');
+    expect(h.store.executions(h.ref)).toHaveLength(1);
   });
 
   it('keeps the bare runtime selected and observes the historical attempt before the signed final', async () => {
