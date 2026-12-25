@@ -24,6 +24,18 @@ export interface RunResult {
   stdout: string;
   stderr: string;
   signal?: NodeJS.Signals | null;
+  /**
+   * Structured dashboard URLs from the loopback `/__cli/current` response
+   * (`url` primary + `localUrl` direct escape hatch). Present only on that
+   * IPC path; plain `botmux dashboard` subprocess output is parsed from stdout.
+   * The host keeps the same links in `stdout` for human-readable fallback.
+   */
+  dashboardUrls?: DashboardUrlCandidates;
+}
+
+export interface DashboardUrlCandidates {
+  url?: string;
+  localUrl?: string;
 }
 
 export interface RunCommandOptions {
@@ -183,7 +195,13 @@ function dashboardEndpointResultToRunResult(result: DashboardResult): RunResult 
     const stdout = result.localUrl
       ? `${result.url}\n本地直连(平台异常时可用): ${result.localUrl}`
       : result.url;
-    return { code: 0, stdout, stderr: '', signal: null };
+    return {
+      code: 0,
+      stdout,
+      stderr: '',
+      signal: null,
+      dashboardUrls: { url: result.url, localUrl: result.localUrl },
+    };
   }
   const detail = result.detail ? `: ${result.detail}` : '';
   return { code: 1, stdout: '', stderr: `${result.reason}${detail}`, signal: null };
