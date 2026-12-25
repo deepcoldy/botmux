@@ -34,7 +34,7 @@ interface Job {
 }
 
 interface Workflow {
-  on: { pull_request?: unknown; pull_request_target?: unknown; push?: { branches?: string[] }; workflow_dispatch?: unknown };
+  on: { pull_request?: unknown; pull_request_target?: unknown; push?: { branches?: string[]; 'paths-ignore'?: string[] }; workflow_dispatch?: unknown };
   concurrency: { group: string; 'cancel-in-progress': boolean | string };
   jobs: Record<string, Job>;
 }
@@ -123,6 +123,16 @@ describe('Midscene E2E runs after merge on master', () => {
     expect(workflow.on.pull_request).toBeUndefined();
     expect(workflow.on.pull_request_target).toBeUndefined();
     expect(workflow.on.push?.branches).toEqual(['master']);
+    expect(workflow.on.push?.['paths-ignore']).toEqual(expect.arrayContaining([
+      'docs/**/*.md',
+      'docs-site/**/*.md',
+      'test/*.test.ts',
+      'test/*.spec.ts',
+    ]));
+    // Midscene's own test changes must never be swallowed by a test/** ignore.
+    expect(workflow.on.push?.['paths-ignore']).not.toContain('test/**');
+    expect(workflow.on.push?.['paths-ignore']).not.toContain('test/midscene/**');
+    expect(workflow.on.push?.['paths-ignore']).not.toContain('test/e2e-browser/**');
     expect(workflow.on).toHaveProperty('workflow_dispatch');
   });
 

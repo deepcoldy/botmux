@@ -4,6 +4,47 @@ on:
   push:
     branches:
       - master
+    # Keep full application/workflow coverage and the weekly scan, but do not
+    # allocate three hosted analyzers for documentation- or test-only merges.
+    # Any accompanying src/, .github/, build or config change still triggers.
+    paths-ignore:
+      - 'README*.md'
+      - 'CHANGELOG*.md'
+      - 'CONTRIBUTING*.md'
+      - 'SECURITY*.md'
+      - 'LICENSE*'
+      - 'CLAUDE.md'
+      - 'AGENTS.md'
+      - 'CONTEXT.md'
+      - 'cover.svg'
+      - 'docs/**/*.md'
+      - 'docs/**/*.mdx'
+      - 'docs/**/*.txt'
+      - 'docs/**/*.png'
+      - 'docs/**/*.jpg'
+      - 'docs/**/*.jpeg'
+      - 'docs/**/*.gif'
+      - 'docs/**/*.webp'
+      - 'docs/**/*.svg'
+      - 'docs/**/*.ico'
+      - 'docs/**/*.mp4'
+      - 'docs/**/*.webm'
+      - 'docs/**/*.avif'
+      - 'docs-site/**/*.md'
+      - 'docs-site/**/*.mdx'
+      - 'docs-site/docs/**/*.png'
+      - 'docs-site/docs/**/*.jpg'
+      - 'docs-site/docs/**/*.jpeg'
+      - 'docs-site/docs/**/*.gif'
+      - 'docs-site/docs/**/*.webp'
+      - 'docs-site/docs/**/*.svg'
+      - 'docs-site/docs/**/*.ico'
+      - 'docs-site/docs/**/*.mp4'
+      - 'docs-site/docs/**/*.webm'
+      - 'docs-site/docs/**/*.avif'
+      - 'docs-site/static/**'
+      - 'gif/**'
+      - 'test/**'
   schedule:
     - cron: '17 3 * * 1'
   workflow_dispatch:
