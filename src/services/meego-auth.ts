@@ -37,14 +37,26 @@ import { personOf } from './person-directory.js';
 import { withCliAuthEpochLock } from './cli-auth-epoch.js';
 import { grantSharedLoginConsentFromChallenge } from './shared-login-consent.js';
 import { MEEGO_CHALLENGE_TTL_MS as CHALLENGE_TTL_MS, meegoChallengePath } from './meego-challenge-layout.js';
+import { meegoFileStoreEnv } from './meego-file-store.js';
 
 const MAX_CONSECUTIVE_POLL_ERRORS = 10;
+
+/** A link that turns out used up this soon after bytedcli reported an approved
+ *  login it could not save was used up BY that poll. The next poll comes at most
+ *  a minute of error backoff later; after a longer gap it is treated as expired. */
+const INTERRUPTED_POLL_MS = 2 * 60_000;
+/** How long no new link goes out after a login that could not be saved. */
+export const MEEGO_NOT_SAVED_HOLD_MS = 30 * 60_000;
+const NOT_SAVED_FILE = '.botmux-meego-not-saved';
 
 export type MeegoLoginRequest =
   /** The login works now; the refused call can simply run. */
   | { state: 'ready' }
   /** The person has to open `authUrl` (the same one until it expires). */
   | { state: 'link'; authUrl: string; /** Opaque daemon-local proof used only after confirmed private delivery. */ deliveryId?: string }
+  /** The person approved the link, but the login was not saved on this host.
+   *  Another link would end the same way, so none is made. */
+  | { state: 'not_saved' }
   | { state: 'unavailable'; detail: string };
 
 interface ChallengeRequester {
@@ -62,6 +74,8 @@ interface SavedChallenge {
   ownerEpoch?: number;
   /** Only bots whose private delivery was confirmed may be granted on completion. */
   requestedBy?: ChallengeRequester[];
+  /** When bytedcli last reported that the approved login could not be saved or read back. */
+  interruptedAt?: number;
 }
 
 interface DeliveryProof {
@@ -108,6 +122,7 @@ function readChallenge(ctx: Ctx, now: number): SavedChallenge | null {
       ...(typeof raw.ownerKey === 'string' ? { ownerKey: raw.ownerKey } : {}),
       ...(typeof raw.ownerEpoch === 'number' && Number.isInteger(raw.ownerEpoch) && raw.ownerEpoch >= 0 ? { ownerEpoch: raw.ownerEpoch } : {}),
       ...(requestedBy.length ? { requestedBy } : {}),
+      ...(typeof raw.interruptedAt === 'number' && Number.isFinite(raw.interruptedAt) ? { interruptedAt: raw.interruptedAt } : {}),
     };
   } catch { return null; }
 }
@@ -184,22 +199,64 @@ function completeChallenge(ctx: Ctx, completed: SavedChallenge): void {
   } catch { /* login remains usable; consent can still be granted by its card */ }
 }
 
-/** Remove the challenge only when it still belongs to `token`. The comparison
- * and unlink share the writer lock, so another daemon cannot install a new
- * token between them. Returns false when a different live challenge remains. */
-function clearChallengeIfMatches(ctx: Ctx, token: string): boolean {
+/**
+ * Drop a challenge the provider no longer accepts, unless a different live one
+ * has replaced it (`replaced`): the comparison and the unlink share the writer
+ * lock, so another daemon cannot install a new token between them.
+ *
+ * The provider answers "expired" both for a link nobody opened in time and for
+ * one that was already used. It was used when the poll just before reported a
+ * login it could not save (see {@link INTERRUPTED_POLL_MS}). This is remembered, so the person is not asked to approve again.
+ */
+function retireChallenge(ctx: Ctx, token: string): 'replaced' | 'expired' | 'not_saved' {
   try {
     return withChallengeLock(ctx, () => {
-      try {
-        const raw = JSON.parse(readFileSync(challengePath(ctx), 'utf8')) as Partial<SavedChallenge>;
-        if (raw.token !== token) return false;
-        removeChallengeUnlocked(ctx);
-        return true;
-      } catch (error) {
-        return (error as NodeJS.ErrnoException).code === 'ENOENT';
-      }
+      let raw: Partial<SavedChallenge>;
+      try { raw = JSON.parse(readFileSync(challengePath(ctx), 'utf8')) as Partial<SavedChallenge>; }
+      catch (error) { return (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'expired' : 'replaced'; }
+      if (raw.token !== token) return 'replaced';
+      const lost = typeof raw.interruptedAt === 'number' && Date.now() - raw.interruptedAt <= INTERRUPTED_POLL_MS;
+      if (lost) rememberNotSaved(ctx);
+      removeChallengeUnlocked(ctx);
+      return lost ? 'not_saved' : 'expired';
     });
+  } catch { return 'replaced'; }
+}
+
+/** Record on the challenge whether the last poll failed to save the login; a later
+ *  answer ("still waiting") proves the link unused and clears it. */
+function noteInterrupted(ctx: Ctx, token: string, interrupted: boolean): void {
+  try {
+    withChallengeLock(ctx, () => {
+      const current = readChallenge(ctx, Date.now());
+      if (!current || current.token !== token || (!interrupted && current.interruptedAt === undefined)) return;
+      const { interruptedAt: _previous, ...rest } = current;
+      atomicWriteFileSync(challengePath(ctx), JSON.stringify(interrupted ? { ...rest, interruptedAt: Date.now() } : rest), { mode: 0o600 });
+    });
+  } catch { /* the link is then treated as expired, as before */ }
+}
+
+function notSavedPath({ home, tenant }: Ctx): string {
+  return join(home, tenant ? `${NOT_SAVED_FILE}-${tenant}` : NOT_SAVED_FILE);
+}
+
+function rememberNotSaved(ctx: Ctx): void {
+  atomicWriteFileSync(notSavedPath(ctx), JSON.stringify({ at: Date.now() }), { mode: 0o600 });
+}
+
+function forgetNotSaved(ctx: Ctx): void {
+  try { rmSync(notSavedPath(ctx), { force: true }); } catch { /* it ages out */ }
+}
+
+function recentlyNotSaved(ctx: Ctx, now: number): boolean {
+  try {
+    const { at } = JSON.parse(readFileSync(notSavedPath(ctx), 'utf8')) as { at?: unknown };
+    return typeof at === 'number' && at <= now && now - at < MEEGO_NOT_SAVED_HOLD_MS;
   } catch { return false; }
+}
+
+function logNotSaved(openId: string, tenant: MeegoTenant | undefined): void {
+  logger.warn(`[meego-auth] ${openId}${tenant ? ` (tenant=${tenant})` : ''} approved the Meego link but the login was not saved on this host; no new link for ${MEEGO_NOT_SAVED_HOLD_MS / 60_000} minutes`);
 }
 
 /** Re-check under the writer lock: an expired/invalid observation must not
@@ -219,7 +276,15 @@ function meegoEnv({ home, tenant }: Ctx): Record<string, string> {
     TMPDIR: join(home, '.tmp'),
     // Empty is the default tenant, whatever the daemon's own environment says.
     BYTEDCLI_MEEGO_TENANT: tenant ?? '',
+    ...fileStoreEnv(home),
   };
+}
+
+function fileStoreEnv(home: string): Record<string, string> {
+  try { return meegoFileStoreEnv(home); } catch (error) {
+    logger.warn(`[meego-auth] could not prepare the file login store: ${error instanceof Error ? error.message : String(error)}`);
+    return {};
+  }
 }
 
 async function runMeego(ctx: Ctx, args: string[]) {
@@ -234,6 +299,8 @@ async function loginStatus(ctx: Ctx): Promise<'authorized' | 'missing' | 'unavai
   const official = data?.official_meegle_cli_authenticated;
   const authenticated = typeof official === 'boolean' ? official : data?.authenticated;
   if (envelope?.status !== 'success' || typeof authenticated !== 'boolean') return 'unavailable';
+  // `false` with an unknown status means the check itself failed (network), not that there is no login.
+  if (!authenticated && data?.official_meegle_cli_status === 'unknown') return 'unavailable';
   return authenticated ? 'authorized' : 'missing';
 }
 
@@ -251,11 +318,18 @@ async function completeOnce(ctx: Ctx, token: string): Promise<'success' | 'pendi
   const result = await runMeego(ctx, ['login', '--complete', token, '--max-wait-ms', '1000', '--poll-interval-ms', '2000']);
   const envelope = parseEnvelope(result.stdout);
   const data = envelope?.data as Record<string, unknown> | undefined;
-  const code = (envelope?.error as Record<string, unknown> | undefined)?.code;
+  const error = envelope?.error as Record<string, unknown> | undefined;
+  const code = error?.code;
   if (envelope?.status === 'success' && data?.login_status === 'success') return 'success';
   if (envelope?.status === 'success' && data?.login_status === 'expired') return 'gone';
-  if (code === 'MEEGO_LOGIN_TIMEOUT') return 'pending';
+  if (code === 'MEEGO_LOGIN_TIMEOUT') { noteInterrupted(ctx, token, false); return 'pending'; }
   if (code === 'MEEGO_LOGIN_CHALLENGE_NOT_FOUND' || code === 'MEEGO_LOGIN_CHALLENGE_INVALID') return 'gone';
+  // Only bytedcli's own report that the provider accepted the link but the login
+  // could not be saved or read back. Any other failure (network, provider down,
+  // our deadline or a host that slept) says nothing about whether it was used.
+  if (/did not persist a usable profile session|save token: primary unavailable/.test(`${error?.message ?? ''} ${error?.details ?? ''}`)) {
+    noteInterrupted(ctx, token, true);
+  }
   return 'error';
 }
 
@@ -287,13 +361,21 @@ async function begin(ctx: Ctx, now: number): Promise<AttemptOutcome> {
   return { result: { state: 'link', authUrl: stored.authUrl }, challenge: stored };
 }
 
-async function attempt(openId: string, ctx: Ctx, now: number): Promise<AttemptOutcome> {
+async function attempt(openId: string, ctx: Ctx, now: number, retryNotSaved: boolean): Promise<AttemptOutcome> {
+  if (retryNotSaved) forgetNotSaved(ctx);
   const pending = readChallenge(ctx, now);
+  let lost = false;
   if (pending) {
     const outcome = await completeOnce(ctx, pending.token);
     if (outcome === 'success') {
       completeChallenge(ctx, pending);
-      if (await loginStatus(ctx) === 'authorized') return { result: { state: 'ready' } };
+      const status = await loginStatus(ctx);
+      if (status === 'authorized') { forgetNotSaved(ctx); return { result: { state: 'ready' } }; }
+      if (status === 'missing') {
+        rememberNotSaved(ctx);
+        logNotSaved(openId, ctx.tenant);
+        return { result: { state: 'not_saved' } };
+      }
       return { result: { state: 'unavailable', detail: 'Meego login completed but is not usable yet; retry shortly.' } };
     }
     if (outcome === 'pending') return { result: { state: 'link', authUrl: pending.authUrl }, challenge: pending };
@@ -305,17 +387,22 @@ async function attempt(openId: string, ctx: Ctx, now: number): Promise<AttemptOu
       challenge: pending,
     };
     // Provider-side expiry only retires the token we actually polled.
-    if (clearChallengeIfMatches(ctx, pending.token)) {
-      notifyListeners(challengeGoneListeners, openId, ctx.tenant);
-    }
+    const retired = retireChallenge(ctx, pending.token);
+    if (retired !== 'replaced') notifyListeners(challengeGoneListeners, openId, ctx.tenant);
+    lost = retired === 'not_saved';
   } else {
     // The first read was missing, malformed or expired; re-check under lock so
     // a fresh cross-daemon challenge cannot be removed on this stale evidence.
     clearChallengeIfInvalid(ctx, now);
   }
   const status = await loginStatus(ctx);
-  if (status === 'authorized') return { result: { state: 'ready' } };
+  if (status === 'authorized') { forgetNotSaved(ctx); return { result: { state: 'ready' } }; }
+  // Not before the check above: the login may be readable by now.
+  if (lost) logNotSaved(openId, ctx.tenant);
   if (status === 'unavailable') return { result: { state: 'unavailable', detail: 'Meego status could not be read; retry shortly.' } };
+  // The person asking for a new login gets a link, also when this very call found out.
+  if (!retryNotSaved && recentlyNotSaved(ctx, Date.now())) return { result: { state: 'not_saved' } };
+  if (lost) forgetNotSaved(ctx);
   return await begin(ctx, now);
 }
 
@@ -458,15 +545,24 @@ function ensureChallengePoller(
             return 'stop' as const;
           }
           logger.info(`[meego-auth] background login completed for ${openId}${tenant ? ` (tenant=${tenant})` : ''} (status=${status})`);
-          if (status === 'authorized') notifyListeners(completionListeners, openId, tenant);
+          if (status === 'missing') { rememberNotSaved(ctx); logNotSaved(openId, tenant); }
+          if (status === 'authorized') { forgetNotSaved(ctx); notifyListeners(completionListeners, openId, tenant); }
           return 'stop' as const;
         }
         if (outcome === 'gone') {
           // A newer cross-daemon challenge suppresses the event: the old token's
           // expiry must not invalidate the replacement's creation-offer dedup.
-          if (clearChallengeIfMatches(ctx, challenge.token)) {
-            notifyListeners(challengeGoneListeners, openId, tenant);
+          const retired = retireChallenge(ctx, challenge.token);
+          if (retired !== 'replaced') notifyListeners(challengeGoneListeners, openId, tenant);
+          if (retired !== 'not_saved') return 'stop' as const;
+          // The login may be readable by now.
+          const status = await loginStatus(ctx).catch(() => 'unavailable' as const);
+          if (meegoAuthEpoch(openId) !== startEpoch) {
+            try { rmSync(ctx.home, { recursive: true, force: true }); } catch { /* best effort */ }
+            return 'stop' as const;
           }
+          if (status === 'authorized') { forgetNotSaved(ctx); notifyListeners(completionListeners, openId, tenant); }
+          else logNotSaved(openId, tenant);
           return 'stop' as const;
         }
         if (outcome === 'error') {
@@ -513,7 +609,7 @@ interface RequestFence {
   startUserGen: number;
 }
 
-async function request(openId: string, tenant: MeegoTenant | undefined, requester: ChallengeRequester | undefined, now: number, fence: RequestFence): Promise<MeegoLoginRequest> {
+async function request(openId: string, tenant: MeegoTenant | undefined, requester: ChallengeRequester | undefined, now: number, fence: RequestFence, retryNotSaved: boolean): Promise<MeegoLoginRequest> {
   const { epoch, startGlobalGen, startUserGen } = fence;
   // The fence is captured when requestMeegoLogin is called, not when a queued
   // request finally runs. A pre-revoke operation must not recreate a HOME after
@@ -529,7 +625,7 @@ async function request(openId: string, tenant: MeegoTenant | undefined, requeste
     ...(person ? { ownerKey: person.unionId, ownerEpoch: epoch } : {}),
     ...(requester ? { requester } : {}),
   };
-  const { result, challenge } = await attempt(openId, ctx, now);
+  const { result, challenge } = await attempt(openId, ctx, now, retryNotSaved);
   if (meegoAuthEpoch(openId) !== epoch) {
     // Revoked meanwhile. Revoking removed the person's directory, but a provider
     // call already running here can write a login back into it afterwards. That
@@ -587,8 +683,12 @@ async function runSerialized<T>(openId: string, fn: () => Promise<T>): Promise<T
  * person approves in the browser. Serialized per person: two sessions asking
  * at once share one challenge. `requestedBy` is the bot that will send the
  * link; the person completing it consents to that bot using the login.
+ * `retryNotSaved`: the person asked for the login themselves, so a login that
+ * could not be saved earlier does not hold back a new link.
  */
-export async function requestMeegoLogin(openId: string, tenant?: MeegoTenant, requestedBy?: string): Promise<MeegoLoginRequest> {
+export async function requestMeegoLogin(
+  openId: string, tenant?: MeegoTenant, requestedBy?: string, opts: { retryNotSaved?: boolean } = {},
+): Promise<MeegoLoginRequest> {
   meegoPersonRoot(openId);
   if (tenant !== undefined && !MEEGO_TENANTS.includes(tenant)) throw new Error(`[meego-auth] unknown tenant: ${JSON.stringify(tenant)}`);
   const person = personOf(openId);
@@ -603,7 +703,7 @@ export async function requestMeegoLogin(openId: string, tenant?: MeegoTenant, re
     startGlobalGen: globalPollerGeneration,
     startUserGen: userPollerGeneration.get(openId) ?? 0,
   };
-  return await runSerialized(openId, () => request(openId, tenant, requester, Date.now(), fence));
+  return await runSerialized(openId, () => request(openId, tenant, requester, Date.now(), fence, opts.retryNotSaved === true));
 }
 
 /** Forget this person's Meego login on this host, every epoch included.

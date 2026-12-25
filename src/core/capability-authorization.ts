@@ -682,7 +682,7 @@ export async function requestUnattendedAuthorization(args: {
   let meegoDeliveryId: string | undefined;
   if (provider === 'meego') {
     const login = await requestMeegoLogin(openId, args.tenant, args.appId);
-    if (login.state === 'unavailable') return 'unavailable';
+    if (login.state === 'unavailable' || login.state === 'not_saved') return 'unavailable';
     if (login.state === 'ready' && !sharedLoginConsented(args.appId, openId)) return await offerUnattendedConsent(args);
     if (login.state === 'ready') { clearUnattendedLapse(args.appId, args.taskId, openId, provider, args.tenant); return 'ready'; }
     url = login.authUrl;

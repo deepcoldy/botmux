@@ -247,6 +247,12 @@ describe('requestProviderAuth — Meego', () => {
     expect(__providerAuthTrackedForTest()).toBe(1);
   });
 
+  it('approved but not saved here: its own status, nothing sent', async () => {
+    meego = { state: 'not_saved' };
+    expect((await ask('meego')).status).toBe('not_saved');
+    expect(deps.deliver).not.toHaveBeenCalled();
+  });
+
   it('provider down: unavailable, nothing sent', async () => {
     meego = { state: 'unavailable', detail: 'Meego status could not be read; retry shortly.' };
     expect((await ask('meego')).status).toBe('unavailable');

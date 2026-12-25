@@ -25,7 +25,9 @@ export const AUTH_PROVIDERS: readonly AuthProvider[] = ['meego', 'bytedcli'];
  *  not per command. Another conversation still gets its own line. */
 export const LINK_RESEND_MS = 3 * 60_000;
 
-export type ProviderAuthStatus = 'ready' | 'delivered' | 'pending' | 'undeliverable' | 'unavailable';
+export type ProviderAuthStatus = 'ready' | 'delivered' | 'pending' | 'undeliverable' | 'unavailable'
+  /** The person approved, but this host failed to save the login; no link was sent. */
+  | 'not_saved';
 
 export interface ProviderAuthResult {
   status: ProviderAuthStatus;
@@ -104,6 +106,9 @@ export async function requestProviderAuth(
         return await offerSharedLoginConsent(input, deps.sharedLoginConsent, deps.now);
       }
       return { status: 'ready', message: t('provider_auth.ready_meego', undefined, locale) };
+    }
+    if (login.state === 'not_saved') {
+      return { status: 'not_saved', message: t('provider_auth.meego_not_saved', { command: meegoLoginCommand(tenant) }, locale) };
     }
     if (login.state === 'unavailable') {
       return { status: 'unavailable', message: t('provider_auth.unavailable', { ...vars, detail: login.detail }, locale) };

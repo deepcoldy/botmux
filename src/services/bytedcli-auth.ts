@@ -31,7 +31,7 @@
  * login, Botmux starts the device flow automatically; after the person opens
  * that link, the next retry completes the saved challenge before minting JWTs.
  */
-import { spawn } from 'node:child_process';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -267,6 +267,23 @@ export interface BytedcliResult {
 }
 
 /**
+ * Kill a child started with `detached` (so it leads its own process group)
+ * together with everything it started. Without the group a helper it waits on,
+ * such as a stuck `security`, stays behind for good.
+ *
+ * Only while the leader has not been reaped: until then its pid, and so the
+ * group id, cannot belong to anyone else. A leader that already exited is left
+ * alone, as its number may have been handed out again.
+ */
+function killOwnGroup(child: ChildProcess): void {
+  if ((child.exitCode ?? child.signalCode ?? null) !== null) return;
+  if (child.pid && process.platform !== 'win32') {
+    try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* no such group: kill the child itself */ }
+  }
+  child.kill('SIGKILL');
+}
+
+/**
  * Run `bytedcli` as one person.
  *
  * Keep transport settings, but remove session wrappers and caller credentials.
@@ -299,6 +316,8 @@ export async function runBytedcliInHome(
     const child = spawn('bytedcli', args, {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
+      // Its own process group, so a kill takes its descendants (killOwnGroup).
+      detached: process.platform !== 'win32',
     });
     let stdout = '';
     let stderr = '';
@@ -312,13 +331,13 @@ export async function runBytedcliInHome(
       resolve({ ok, stdout, stderr });
     };
     const abort = () => {
-      child.kill('SIGKILL');
+      killOwnGroup(child);
       child.stdout.destroy(); child.stderr.destroy();
       finish(false);
     };
     const timer = setTimeout(() => {
       timedOut = true;
-      child.kill('SIGKILL');
+      killOwnGroup(child);
       stderr += `\n${TIMEOUT_MARKER}`;
       // A descendant can retain the pipes after the CLI exits; do not wait for close.
       child.stdout.destroy();
