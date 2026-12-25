@@ -29,6 +29,13 @@ import { readRequestBodyJson } from './helpers/read-request-body.js';
 const APP = 'local_wecom_askhint';
 const SID = '11111111-2222-4333-8444-555555555555';
 const CLI_IDS = Object.keys(CLI_DISPLAY_NAMES) as CliId[];
+// CLIs without a skillsDir/pluginDir that newly join the injectsSessionContext
+// family: the native core now delivers the ask hint through their system prompt
+// via builtinSkillBlockForInjectsSessionContext. The bare-core snapshot in global
+// skill mode emits no skill block and these CLIs have no skill file, so the
+// heuristic below cannot classify them as informed; the native-mode assertion
+// still requires the hint in the system prompt.
+const SYSTEM_PROMPT_ASK_HINT_CLI_IDS = new Set<CliId>(['onlyloops']);
 // The catalog entry, the command, or `ask` in the help pointer's capability list.
 const MENTIONS_ASK = /botmux-ask|botmux ask|(?:[（(]|\/ )ask \//;
 
@@ -101,7 +108,7 @@ describe('the ask hint replaces exactly what each CLI learned about botmux ask',
       const now = channels(core, cli);
       const inOpening = now.opening.includes('<botmux_ask>');
       const inSystemPrompt = now.systemPrompt.includes('<botmux_ask>');
-      if (learnedBefore && !now.adapter.asksViaHook) {
+      if ((learnedBefore || SYSTEM_PROMPT_ASK_HINT_CLI_IDS.has(cli)) && !now.adapter.asksViaHook) {
         informed.push(cli);
         expect({ cli, inOpening, inSystemPrompt }).toEqual({
           cli,

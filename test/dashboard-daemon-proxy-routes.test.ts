@@ -101,6 +101,8 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['GET', '/api/bots/cli_a/blocked-users', '/api/blocked-users', 'none'],
   ['PUT', '/api/bots/cli_a/blocked-users', '/api/blocked-users', 'raw'],
   ['POST', '/api/bots/cli_a/grants/chat', '/api/grants/chat', 'raw'],
+  ['GET', '/api/bots/cli_a/grants/global', '/api/grants/global', 'none'],
+  ['POST', '/api/bots/cli_a/grants/global', '/api/grants/global', 'raw'],
   ['PUT', '/api/bots/cli_a/chat-group-grant', '/api/chat-group-grant', 'raw'],
   ['PUT', '/api/bots/cli_a/execution-concurrency', '/api/bot-execution-concurrency', 'raw'],
 ];

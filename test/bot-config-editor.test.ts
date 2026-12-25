@@ -532,6 +532,27 @@ describe('applyBotConfigEdits', () => {
     expect(() => applyBotConfigEdits(base, { backendType: 'herdr-core' })).toThrow(/hc/);
   });
 
+  it('drops the legacy pty migration marker on an explicit backend set or clear', () => {
+    const migrated = {
+      larkAppId: 'app', larkAppSecret: 'secret', cliId: 'linbo',
+      backendType: 'hc', backendTypeMigratedFrom: 'pty' as const,
+    };
+    const setTmux = applyBotConfigEdits(migrated, { backendType: 'tmux' });
+    expect(setTmux.backendType).toBe('tmux');
+    expect(setTmux.backendTypeMigratedFrom).toBeUndefined();
+
+    const setHc = applyBotConfigEdits(migrated, { backendType: 'hc' });
+    expect(setHc.backendTypeMigratedFrom).toBeUndefined();
+
+    const cleared = applyBotConfigEdits(migrated, { backendType: '-' });
+    expect(cleared.backendType).toBeUndefined();
+    expect(cleared.backendTypeMigratedFrom).toBeUndefined();
+
+    // A non-backend edit must preserve the migration origin.
+    const renameOnly = applyBotConfigEdits(migrated, { name: 'renamed' });
+    expect(renameOnly.backendTypeMigratedFrom).toBe('pty');
+  });
+
   it('accepts remote-runner as a backendType', () => {
     const edited = applyBotConfigEdits({
       larkAppId: 'cli_remote_runner',

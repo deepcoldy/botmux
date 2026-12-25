@@ -39,6 +39,28 @@ describe('Steward guide platform capability', () => {
     const unsupported = composeStewardGuide(cfg, locale, 'ou_owner', { ownerSendPlatformSupported: false });
     expect(unsupported).not.toContain('botmux steward send-as-owner');
     expect(unsupported).not.toContain('botmux steward sessions');
+    expect(unsupported).not.toContain('ownerSendSignature');
+    expect(unsupported).not.toContain('-- signed');
+    expect(unsupported).toContain('botmux send --chat-id');
+  });
+
+  it('does not invent owner-send guidance for a disabled bot or an orphaned signature', () => {
+    for (const locale of ['zh', 'en'] as const) {
+      const disabled = composeStewardGuide(
+        { enabled: false, ownerSendSignature: '-- signed' }, locale, 'ou_owner',
+        { ownerSendPlatformSupported: true, ownerSendMcpPluginIds: ['open-lark'] },
+      );
+      expect(disabled).not.toContain('botmux steward send-as-owner');
+      expect(disabled).not.toContain('open_lark_send_message');
+      expect(disabled).not.toContain('-- signed');
+
+      const noLane = composeStewardGuide(
+        { enabled: true, ownerSendSignature: '-- signed' }, locale, 'ou_owner',
+        { ownerSendPlatformSupported: false, ownerSendMcpPluginIds: [] },
+      );
+      expect(noLane).toBe(composeStewardGuide({ enabled: true }, locale, 'ou_owner'));
+      expect(noLane).toContain('botmux send --chat-id');
+    }
   });
 
   it('waits for a fresh capability verdict for board guide and prefers an enabled bridge without another probe', async () => {

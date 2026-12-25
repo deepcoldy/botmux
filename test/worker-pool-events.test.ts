@@ -426,6 +426,23 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(JSON.stringify(streamCardLabel(ds) ?? {})).not.toContain('run tests');
   });
 
+  it('projects Claude mid-turn absorption on the matching live card without an extra chat reply', async () => {
+    const { ds, worker, reply } = setup('p2p', 'claude-code', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'raw prompt' },
+      'thread:om_original', 'run tests');
+    const emit = (event: object) => worker.emit('message', { turnId: 'om_next', ...event });
+    emit({ type: 'type_ahead_queued', writeId: 'w' });
+    emit({ type: 'type_ahead_delivered', writeId: 'w', delivery: { channel: 'adapter-write' } });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written', preview: 'run tests' }] });
+    emit({ type: 'native_input_consumed', proofKind: 'claude_transcript_user_record', absorbedIntoTurnId: 'om_turn' });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'acceptedInTurn' }] });
+    expect(reply).not.toHaveBeenCalled();
+  });
+
   it('keeps delivery rows visible with background tasks', () => {
     const { ds } = setup('p2p', 'codex-app', false, false, {
       streamCardReplyTargetKey: 'thread:om_original', backgroundTaskCount: 1,

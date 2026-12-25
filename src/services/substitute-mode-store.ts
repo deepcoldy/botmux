@@ -4,6 +4,7 @@ import { normalizeSubstituteMode } from './substitute-mode-normalize.js';
 import { isValidPluginId } from '../core/plugins/ids.js';
 import { OWNER_SEND_SIGNATURE_MAX, normalizeOwnerSendSignature } from '../core/owner-send-signature.js';
 import { substituteReadOnlySupportReason } from '../core/substitute-mode-policy.js';
+import { LARK_UNION_ID_PATTERN } from './trigger-types.js';
 
 export { normalizeSubstituteMode };
 
@@ -95,6 +96,8 @@ export interface SubstituteTargetResolution {
   ok: boolean;
   appId?: string;
   openId?: string;
+  /** Returned only from the same target-Bot profile lookup as openId. */
+  unionId?: string;
   name?: string;
   avatarUrl?: string;
   /** Machine-readable failure reason when ok=false. */
@@ -113,7 +116,7 @@ export interface SubstituteResolveDeps {
    *  'not_visible' = outside this app's contact visibility scope; 'invalid_id'
    *  = no such user / malformed; 'error' = transient, retry may succeed. */
   getProfile: (larkAppId: string, openId: string) => Promise<
-    | { status: 'ok'; profile: { name: string; avatarUrl?: string } }
+    | { status: 'ok'; profile: { name: string; avatarUrl?: string; unionId?: string } }
     | { status: 'cross_app' }
     | { status: 'not_visible' }
     | { status: 'invalid_id' }
@@ -186,6 +189,7 @@ export async function resolveSubstituteTargets(
     if (openId) {
       let name = t.name;
       let avatarUrl: string | undefined;
+      let unionId: string | undefined;
       // Per-cause lookup: definitive failures keep their reason (跨应用 ≠
       // 通讯录不可见 ≠ 无效 id)，'error' is transient (network / rate limit)
       // and must not masquerade as any definitive cause or the user gets told
@@ -195,6 +199,8 @@ export async function resolveSubstituteTargets(
       if (lookup.status === 'ok' && lookup.profile.name) {
         name = lookup.profile.name;
         avatarUrl = lookup.profile.avatarUrl;
+        const candidate = lookup.profile.unionId?.trim();
+        if (candidate && LARK_UNION_ID_PATTERN.test(candidate)) unionId = candidate;
       } else if (isRawOpenId) {
         // A hand-typed open_id must be reachable by this app to be matchable at
         // runtime. Email/union_id resolved open_ids are already app-scoped, so a
@@ -206,7 +212,7 @@ export async function resolveSubstituteTargets(
         resolution.push({ input: raw, ok: false, reason });
         continue;
       }
-      resolution.push({ input: raw, ok: true, openId, name, avatarUrl });
+      resolution.push({ input: raw, ok: true, openId, ...(unionId ? { unionId } : {}), name, avatarUrl });
       if (seen.has(openId)) continue; // dedupe duplicate people, keep both chips
       seen.add(openId);
       const out: SubstituteTarget = { openId };

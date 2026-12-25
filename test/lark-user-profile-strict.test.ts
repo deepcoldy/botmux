@@ -62,6 +62,18 @@ describe('getUserProfileStrict', () => {
     expect(requestMock).toHaveBeenCalledTimes(1); // second hit served from cache
   });
 
+  it('keeps the Union ID returned by the same app-scoped profile lookup', async () => {
+    const id = freshId();
+    requestMock.mockResolvedValue({
+      code: 0,
+      data: { user: { name: 'Alice', union_id: 'on_same_person', avatar: { avatar_72: 'https://a/72' } } },
+    });
+    expect(await getUserProfileStrict(APP, id)).toEqual({
+      status: 'ok',
+      profile: { name: 'Alice', unionId: 'on_same_person', avatarUrl: 'https://a/72' },
+    });
+  });
+
   it('classifies an Axios-thrown 403 + 99992361 as cross_app, not transient error', async () => {
     const id = freshId();
     requestMock.mockRejectedValue(axiosError(403, 99992361));

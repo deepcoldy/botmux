@@ -60,7 +60,7 @@ function cliEnv(home: string, port: number, extra: Record<string, string> = {}):
   };
 }
 
-function runCli(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 25_000): { code: number; stdout: string; stderr: string } {
+function runCli(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 40_000): { code: number; stdout: string; stderr: string } {
   try {
     const stdout = execFileSync(process.execPath, [CLI_DIST, ...args], {
       env,
@@ -76,6 +76,15 @@ function runCli(args: string[], env: NodeJS.ProcessEnv, timeoutMs = 25_000): { c
       stderr: String(err?.stderr ?? err?.message ?? ''),
     };
   }
+}
+
+// The 25s cap was below the 28-46s start/stop durations observed on the loaded
+// self-hosted pool (#6134 run 51565285767 attempt 1 job 159402753966; run
+// 51640467708 job 159634316705). Keep a bounded margin under the 45s case
+// budget and surface child output in assertion messages so a real exit-1
+// readiness/lease failure is diagnosable from CI logs.
+function cliFailureDetail(result: { code: number; stdout: string; stderr: string }): string {
+  return `\nCLI exit ${result.code}\nstdout:\n${result.stdout}\nstderr:\n${result.stderr}`;
 }
 
 afterEach(() => {
@@ -327,7 +336,7 @@ describe('0-bot CLI + Desktop end-to-end onboarding lifecycle', () => {
     });
 
     const startRes = runCli(['start', '--allow-empty'], env);
-    expect(startRes.code).toBe(0);
+    expect(startRes.code, cliFailureDetail(startRes)).toBe(0);
     const dashLog = readFileSync(join(botmuxHome, 'logs', 'dashboard-out.log'), 'utf-8');
     // Under parallel CI shards the pre-probed port can be claimed between
     // reserveFreePort() closing and Dashboard binding, causing Dashboard to
@@ -355,7 +364,8 @@ describe('0-bot CLI + Desktop end-to-end onboarding lifecycle', () => {
     const botmuxHome = join(home, '.botmux');
     const env = cliEnv(home, port);
 
-    expect(runCli(['start', '--allow-empty'], env).code).toBe(0);
+    const startRes = runCli(['start', '--allow-empty'], env);
+    expect(startRes.code, cliFailureDetail(startRes)).toBe(0);
     const sup = readLiveSupervisorSnapshot(botmuxHome)!;
     expect(sup).not.toBeNull();
 

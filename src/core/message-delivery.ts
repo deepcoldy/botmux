@@ -109,8 +109,14 @@ type AttemptHighWater = number | typeof ATTEMPTLESS_HIGH_WATER;
 // persistence (the fence is a display-side, generation-scoped projection).
 let deliveryAdmissionSeq = 0;
 
+/** Claude Code family shares one adapter/transcript bridge (claudeDataDir), so
+ *  its mid-turn absorption proof (`claude_transcript_user_record`) applies to
+ *  every variant. */
+const CLAUDE_FAMILY_CLI_IDS: ReadonlySet<string> = new Set(['claude-code', 'seed', 'relay', 'genius']);
+
 export function messageDeliveryCliSupported(cli: string | undefined): boolean {
-  return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex';
+  return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex'
+    || (cli !== undefined && CLAUDE_FAMILY_CLI_IDS.has(cli));
 }
 
 function current(ds: DaemonSession): DeliveryView | undefined {
@@ -432,6 +438,16 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
       if (event.dispatchAttempt !== row.dispatchAttempt) return false;
       if (event.proofKind === 'codex_rpc_turn_steer') row.state = 'acceptedInTurn';
       else if (event.proofKind === 'codex_rpc_turn_start') row.state = 'startedSeparately';
+      else if (event.proofKind === 'claude_transcript_user_record') {
+        // Claude Code has no synchronous steer RPC: a mid-turn folded
+        // queued_command either names its ordinary host or carries explicit
+        // display-only fold evidence for the background-wake promotion path,
+        // which deliberately leaves absorbedIntoTurnId unset for reply routing.
+        const absorbedHost = !!event.absorbedIntoTurnId && event.absorbedIntoTurnId !== event.turnId;
+        const foldedIntoRunningTurn = event.claudeTranscriptFoldedIntoRunningTurn === true
+          && event.absorbedIntoTurnId !== event.turnId;
+        row.state = absorbedHost || foldedIntoRunningTurn ? 'acceptedInTurn' : 'startedSeparately';
+      }
       break;
     case 'turn_progress':
       if (event.dispatchAttempt !== row.dispatchAttempt || lane.parent !== row.turnId) return false;

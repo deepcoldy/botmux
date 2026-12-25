@@ -68,6 +68,10 @@ export interface PendingCliInput {
   trustedController?: TrustedCaller;
   codexAppInput?: CodexAppTurnInput;
   localImages?: string[];
+  /** Codex opening: the hook envelope holding the session's fixed declarations,
+   *  kept from the first time this item was typed. If that CLI dies after its hook
+   *  claimed them, `content` alone would start the replacement without any. */
+  sessionRulesEnvelope?: string;
   /** Best-effort CLI-native title to apply after this exact user input has
    * reached the CLI. Used by terminal Codex-family CLIs so their resume picker
    * does not fall back to Botmux's injected routing envelope. */

@@ -18,10 +18,12 @@ import {
   EXISTING_SESSION_ONLY_DAEMON_COMMANDS,
   FORCE_TOPIC_COMMANDS,
   MULTILINE_COMMANDS,
+  NATIVE_MENU_PRE_ROUTING_COMMANDS,
   ROUTE_SPECIAL_COMMANDS,
   SESSIONLESS_DAEMON_COMMANDS,
   commandCliIdMatches,
   commandSpec,
+  isBuiltinSlashCommandName,
 } from '../src/core/command-schema.js';
 import { PASSTHROUGH_COMMANDS } from '../src/core/passthrough-commands.js';
 import { messages as zh } from '../src/i18n/zh.js';
@@ -90,6 +92,11 @@ describe('command schema ↔ /help 文案', () => {
         expect(key in zh, `zh 缺 ${key}（${spec.name}）`).toBe(true);
         expect(key in en, `en 缺 ${key}（${spec.name}）`).toBe(true);
       }
+    }
+    for (const spec of NATIVE_MENU_PRE_ROUTING_COMMANDS) {
+      expect(isBuiltinSlashCommandName(spec.name), `${spec.name} 未登记为内置命令`).toBe(true);
+      expect(spec.helpKey in zh, `zh 缺 ${spec.helpKey}（${spec.name}）`).toBe(true);
+      expect(spec.helpKey in en, `en 缺 ${spec.helpKey}（${spec.name}）`).toBe(true);
     }
   });
   it('/adopt 帮助同时覆盖通用目标与实验性 Orca 直连', () => {

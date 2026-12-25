@@ -21,6 +21,7 @@ export async function handleUsageAnalyticsApi(req: IncomingMessage, res: ServerR
       ...(p.get('cliId') ? { cliId: p.get('cliId')! } : {}),
       ...(p.get('provider') ? { provider: p.get('provider')! } : {}),
       ...(p.get('model') ? { model: p.get('model')! } : {}),
+      ...(p.get('caller') ? { caller: p.get('caller')! } : {}),
     });
     jsonRes(res, 200, report);
   } catch (error) {

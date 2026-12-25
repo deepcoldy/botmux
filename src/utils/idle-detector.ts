@@ -169,6 +169,11 @@ export class IdleDetector {
   private rootClearedAwaitingChildren = false;
   /** Wall clock of the last accepted OSC 7501 report (0 = none yet). */
   private programStatusLastAtMs = 0;
+  /** Monotonic id of the current/last program-status busy episode. Increments
+   *  when an accepted working/blocked report starts a held-busy interval after
+   *  any terminal/clear/stale release. Survives reset() so a reused detector
+   *  never reuses an episode id. */
+  private programStatusBusyEpisode = 0;
   /** Exact transcript completion in the current input cycle. Screen idle is
    * not sufficient to retire a native question that has not drawn yet. */
   private transcriptTerminalObservedAtMs: number | undefined;
@@ -695,6 +700,9 @@ export class IdleDetector {
       }
     }
     this.programStatusLastAtMs = Date.now();
+    if (busyReport && !this.programStatusHeldBusy()) {
+      this.programStatusBusyEpisode += 1;
+    }
     if (event.state === 'working' || event.state === 'blocked') {
       this.transcriptTerminalObservedAtMs = undefined;
     }
@@ -781,6 +789,11 @@ export class IdleDetector {
 
   programStatusActive(): boolean {
     return this.programStatusAuthority;
+  }
+
+  /** Monotonic busy-episode id (see `programStatusBusyEpisode`). */
+  programStatusBusyEpisodeId(): number {
+    return this.programStatusBusyEpisode;
   }
 
   /** Called at the literal write of a managed Claude PTY turn. A root done

@@ -31,6 +31,7 @@ import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { unwrapClaudePastedContent } from '../utils/prompt-display-strip.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE, normaliseForFingerprint } from './claude-transcript.js';
+import { sessionRulesIn } from './codex-session-rules.js';
 
 /** sidecar 保留上限：超出按 mtime 淘汰最旧的。 */
 const SIDECAR_MAX_FILES = 100;
@@ -190,6 +191,7 @@ export function rekeyPromptContext(
   previousPtyText: string,
   nextPtyText: string,
   dataDir?: string,
+  extra: { typed?: true } = {},
 ): boolean {
   try {
     if (previousPtyText === nextPtyText) return false;
@@ -212,6 +214,7 @@ export function rekeyPromptContext(
     const next = join(dir, `${nextFingerprint}${suffix}`);
     atomicWriteFileSync(next, JSON.stringify({
       ...parsed,
+      ...extra,
       prefix: prefixOf(nextPtyText),
       fingerprint: nextFingerprint,
     }) + '\n', { mode: 0o600, followTargetSymlink: false });
@@ -220,6 +223,17 @@ export function rekeyPromptContext(
   } catch {
     return false;
   }
+}
+
+/** Key this turn's sidecar by the text about to be typed, whatever it is keyed by
+ *  now: an earlier write of the same turn may have bound it to a different one.
+ *  No-op without a sidecar; on failure the old key stays. `typed` tells the claim
+ *  that this turn's own submit matches exactly: text sharing only the opening is
+ *  another message (a recalled one, or this turn's superseded attempt). */
+export function bindPromptContextToWrittenText(
+  sessionId: string, turnId: string, writtenText: string, dataDir?: string,
+): boolean {
+  return rekeyPromptContext(sessionId, turnId, '', writtenText, dataDir, { typed: true });
 }
 
 /** Read the unique envelope without consuming it; ambiguity is a failure. */
@@ -235,6 +249,18 @@ function readPromptContextEnvelopeForTurn(sessionId: string, turnId: string, dat
   } catch {
     return undefined;
   }
+}
+
+/** This turn's envelope if its hook is to deliver the session's fixed
+ *  declarations. `typedBefore` is what an earlier call returned for the same
+ *  input: the CLI it was typed into may have claimed the sidecar and died, and
+ *  the text going into its replacement no longer holds the declarations. */
+export function sessionRulesEnvelopeForTurn(
+  sessionId: string, turnId: string, text: string, typedBefore?: string,
+): string | undefined {
+  const envelope = readPromptContextEnvelopeForTurn(sessionId, turnId);
+  if (envelope !== undefined) return sessionRulesIn(envelope, sessionId) ? envelope : undefined;
+  return typedBefore && writePromptContext(sessionId, turnId, text, typedBefore) === 'written' ? typedBefore : undefined;
 }
 
 /**
@@ -373,6 +399,7 @@ export function claimPromptContextAmongTurnsCandidates(
               && candidateTurnSet.has(parsed.turnId)
               && typeof parsed?.prefix === 'string'
               && parsed.prefix === candidate.prefix
+              && !parsed.typed
               ? { full, turnId: parsed.turnId as string, envelope: parsed.envelope as string }
               : undefined;
           } catch { return undefined; }

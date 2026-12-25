@@ -71,5 +71,17 @@ export declare function reconcileSocketInspection(
   tmux: string,
   socket: string,
   env?: NodeJS.ProcessEnv,
+  deadlineMs?: number,
 ): SocketInspectionResult;
-export declare function reapRegisteredTestProcesses(root: string): ReapTestProcessesResult;
+export interface ReapRegisteredProcessesOptions {
+  /** Real tmux binary used for socket-probe death corroboration (not the fence shim). */
+  tmux?: string | null;
+  env?: NodeJS.ProcessEnv;
+  /** Shared socket-probe corroboration budget across sockets (default 30000ms). */
+  reconcileDeadlineMs?: number;
+}
+export declare function reapRegisteredTestProcesses(
+  root: string,
+  options?: ReapRegisteredProcessesOptions,
+): ReapTestProcessesResult;
+export declare function resolveTmuxBinary(env?: NodeJS.ProcessEnv): string | null;

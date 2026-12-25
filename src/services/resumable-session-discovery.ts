@@ -21,6 +21,7 @@ import { createInterface } from 'node:readline';
 import { basename, join } from 'node:path';
 import { assertOpenedInsideTree } from '../core/context-rewind.js';
 import type { ResumableSession } from '../adapters/cli/types.js';
+import { sessionRulesIn } from './codex-session-rules.js';
 import { isInternalCodexSessionMeta } from './codex-session-meta.js';
 import { isSyntheticRolloutPreamble } from './codex-rollout-preamble.js';
 import { isBotmuxGoalObjective } from '../workflows/v3/contract.js';
@@ -690,6 +691,7 @@ async function parseRolloutTranscript(
     rejected: false, weakDecided: false, weakBotmux: false, weakTurnId: undefined, weakText: '',
   };
   let excluded = false;
+  let sawFirstTurn = false;
   let nativeMetadata: RolloutSessionMetadata | undefined;
   const pathSessionId = options.sessionIdFromPath?.(path);
   // TraeX also runs botmux v3 goal workers, whose first input is botmux's own
@@ -783,6 +785,13 @@ async function parseRolloutTranscript(
         // possibly huge rollout.
         return true;
       }
+    } else if (sawFirstTurn && rec.type === 'response_item') {
+      // One record per hook, the user's own hooks first.
+      if (payload?.type !== 'message' || payload.role !== 'developer') return true;
+      if (sessionRulesIn(rolloutResponseItemText(payload)) !== undefined) {
+        acc.botmux = true;
+        return true;
+      }
     } else if (rec.type === 'response_item' && payload?.type === 'message' && payload.role === 'user') {
       // New-format (>=0.147) fallback title source. The first meaningful user
       // turn determines origin, mirroring parseClaudeTranscript: a synthetic
@@ -798,7 +807,9 @@ async function parseRolloutTranscript(
       // 为空：不含 fallbackTitle 会扫满 MAX_HEAD_LINES_PER_FILE。首个真实用户
       // 回合即定 origin（与 legacy 路径「id+cwd+title 齐即停扫」一致）；混合
       // 格式文件中 legacy 条目按时间序在前，acc.title 会先命中早退，不受影响。
-      if (acc.id && acc.cwd && acc.weakTitle) return true;
+      // botmux 的首轮可以只剩正文，固定声明经 hook 落在紧随其后的 developer
+      // 记录里，所以把这些记录看完才停。
+      sawFirstTurn = Boolean(acc.id && acc.cwd && acc.weakTitle);
     }
     return Boolean(acc.id && acc.cwd && acc.title);
   });

@@ -1,4 +1,5 @@
 import { Fragment, useEffect, useId, useRef, useState, type ReactNode } from 'react';
+import { confirm } from './confirm-modal.js';
 import { fetchGroupsNamesSnapshot } from './groups-api.js';
 import { previewMarkdownHtml } from './preview-markdown.js';
 import { copyText } from './clipboard.js';
@@ -349,6 +350,18 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const chatFf = useFollowupForm(settings.traceChatFollowup);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const confirmAbortRef = useRef<AbortController | null>(null);
+  const confirmGenRef = useRef(0);
+  useEffect(() => {
+    confirmGenRef.current += 1;
+    confirmAbortRef.current?.abort();
+    confirmAbortRef.current = null;
+    return () => {
+      confirmGenRef.current += 1;
+      confirmAbortRef.current?.abort();
+      confirmAbortRef.current = null;
+    };
+  }, [bot.larkAppId]);
   const ffDirty = threadFf.dirty || chatFf.dirty;
   const changed = (enabled && bytedcli !== (settings.traceBytedcli === true)) ||
     (enabled ? dir.trim() : '') !== (settings.traceDir || '') || (enabled ? days : 0) !== (settings.traceRetentionDays || 0)
@@ -356,7 +369,20 @@ export function TraceSettings(props: Props & { usage?: TraceList; saved(value: S
   const cannotSave = busy || (enabled && !dir.trim()) || invalidRegex;
   async function save() {
     if (cannotSave) return;
-    if (enabled && days && !window.confirm(tr('ocTrace.confirm', { days }))) return;
+    const generation = confirmGenRef.current;
+    if (enabled && days) {
+      confirmAbortRef.current?.abort();
+      const controller = new AbortController();
+      confirmAbortRef.current = controller;
+      const accepted = await confirm({
+        title: tr('ocTrace.confirmTitle'),
+        message: tr('ocTrace.confirm', { days }),
+        danger: true,
+        signal: controller.signal,
+      });
+      if (confirmAbortRef.current === controller) confirmAbortRef.current = null;
+      if (!accepted || controller.signal.aborted || confirmGenRef.current !== generation) return;
+    }
     const threadPayload = threadFf.payload();
     const chatPayload = chatFf.payload();
     if (threadPayload === 'invalid' || chatPayload === 'invalid') {

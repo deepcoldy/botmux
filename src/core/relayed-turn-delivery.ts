@@ -3,6 +3,7 @@ import type { FeedbackWebhookDestination } from '../services/feedback-outbox.js'
 import type { CompatibleFeedbackStore } from '../services/feedback-storage-types.js';
 import type { FeedbackPolicy } from '../services/feedback-policy.js';
 import { buildFeedbackElement } from '../im/lark/skill-feedback-card.js';
+import { lookupTurnNativeTurnId } from './turn-native-anchor.js';
 
 /**
  * Daemon-side half of `botmux send --response-kind final` for a CLI that
@@ -68,10 +69,7 @@ export async function recordRelayedTurnDelivery(input: {
       : { ok: false, status: 409, error: 'message_already_recorded' };
   }
   const dispatchAttempt = ds.managedTurnOrigin?.dispatchAttempt;
-  const nativeTurnId = dispatchAttempt === undefined
-    ? ds.turnNativeTurnIds?.get(turnId)
-    : (ds.turnNativeTurnIds?.get(`${turnId}\0${dispatchAttempt}`)
-      ?? (dispatchAttempt <= 1 ? ds.turnNativeTurnIds?.get(turnId) : undefined));
+  const nativeTurnId = lookupTurnNativeTurnId(ds, turnId, dispatchAttempt);
   const delivery = await store.recordTurnDelivery({
     botAppId: ds.larkAppId,
     sessionId: ds.session.sessionId,

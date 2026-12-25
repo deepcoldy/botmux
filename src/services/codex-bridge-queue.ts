@@ -794,6 +794,7 @@ export class CodexBridgeQueue {
     turn.taskStartedRollbackAtMs = observedAtMs;
     turn.sourceSessionId = undefined;
     turn.sourceTurnId = undefined;
+    turn.nativeTurnId = undefined;
     turn.submitVerificationStartedAtMs = undefined;
     if (turn.submitConfirmedAtMs !== undefined) {
       turn.submitConfirmedAtMs = observedAtMs;
@@ -1064,6 +1065,7 @@ export class CodexBridgeQueue {
     const prevSid = turn.sourceSessionId;
     turn.sourceSessionId = ev.sourceSessionId;
     if (ev.sourceTurnId) turn.sourceTurnId = ev.sourceTurnId;
+    if (ev.nativeTurnId) turn.nativeTurnId = ev.nativeTurnId;
     turn.sourceMessageId = ev.sourceMessageId;
     turn.transcriptStartTimeMs = ev.timestampMs;
     turn.exactUserInputMatch = this.exactlyMatchesUserInput(turn, ev);
@@ -1919,6 +1921,7 @@ export class CodexBridgeQueue {
       if (target.sourceSessionId && ev.sourceSessionId
         && target.sourceSessionId !== ev.sourceSessionId) return;
       target.sourceTurnId = ev.sourceTurnId;
+      if (!target.nativeTurnId && ev.nativeTurnId) target.nativeTurnId = ev.nativeTurnId;
       if (ev.sourceMessageId) target.sourceMessageId = ev.sourceMessageId;
       this.rememberNativeUserMessage(ev);
       return;
@@ -2059,6 +2062,7 @@ export class CodexBridgeQueue {
           if (active.transcriptStartTimeMs !== undefined
             && ev.timestampMs < active.transcriptStartTimeMs) return;
           if (ev.sourceTurnId) active.sourceTurnId = ev.sourceTurnId;
+          if (!active.nativeTurnId && ev.nativeTurnId) active.nativeTurnId = ev.nativeTurnId;
           if (!active.sourceSessionId && ev.sourceSessionId) active.sourceSessionId = ev.sourceSessionId;
           return;
         }
@@ -2078,6 +2082,7 @@ export class CodexBridgeQueue {
       next.taskStartedRollbackAtMs = undefined;
       next.sourceSessionId = ev.sourceSessionId;
       next.sourceTurnId = ev.sourceTurnId;
+      if (!next.nativeTurnId && ev.nativeTurnId) next.nativeTurnId = ev.nativeTurnId;
       next.markTimeMs = next.markTimeMs === undefined
         ? ev.timestampMs
         : Math.max(next.markTimeMs, ev.timestampMs);

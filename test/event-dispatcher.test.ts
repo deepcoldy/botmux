@@ -413,7 +413,7 @@ import {
 } from '../src/vc-agent/push-source.js';
 // grant-pending is a real (unmocked) module-level table; reset it per test so the
 // grant-card throttle state never leaks across cases (it backs the @blocked card path).
-import { claimPendingGrant, getPendingGrantLimits, _resetForTest as _resetGrantPending } from '../src/im/lark/grant-pending.js';
+import { claimPendingGrant, getPendingGrantLimits, markDenied, _resetForTest as _resetGrantPending } from '../src/im/lark/grant-pending.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { hasTriggeredMessage } from '../src/services/triggered-message-store.js';
 import { _resetCacheForTest as _resetTriggeredMessagesForTest } from '../src/services/triggered-message-store.js';
@@ -586,19 +586,22 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     vi.useRealTimers();
   });
 
-  it('holds a topic seed, then starts from its root-linked clarification', async () => {
+  it('keeps the real topic root as anchor when the clarification replies inside the forwarded topic (#6109)', async () => {
     const seed = makeUserMessageEvent({
       senderOpenId: USER_OPEN_ID,
       content: JSON.stringify({ text: '@BotA forwarded report' }),
       messageId: 'msg-forward-seed',
       chatId: 'chat-forward',
       chatType: 'group',
+      threadId: 'omt_forward_topic',
       mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
     });
     const clarification = makeUserMessageEvent({
       senderOpenId: USER_OPEN_ID,
       content: JSON.stringify({ text: '请分析这个慢查询' }),
       rootId: 'msg-forward-seed',
+      parentId: 'msg-forward-seed',
+      threadId: 'omt_forward_topic',
       messageId: 'msg-forward-clarification',
       chatId: 'chat-forward',
       chatType: 'group',
@@ -614,7 +617,10 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
       scope: 'thread',
-      anchor: 'msg-forward-clarification',
+      // The session must anchor at the topic root (the forwarding bubble), not
+      // at the clarification's own messageId, so later root_id-linked replies
+      // keep hitting this same session.
+      anchor: 'msg-forward-seed',
       messageId: 'msg-forward-clarification',
       forwardSeedData: seed,
     }));
@@ -653,7 +659,7 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
 
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
-      anchor: 'msg-racing-clarification',
+      anchor: 'msg-racing-seed',
       forwardSeedData: seed,
     }));
   });
@@ -1161,6 +1167,680 @@ describe('im.message.receive_v1 — forwarded topic clarification coalescing', (
     expect(handlers.handleNewTopic).toHaveBeenCalledWith(restoredData, expect.objectContaining({
       anchor: 'msg-restored-always-seed',
     }));
+  });
+
+  it('keeps the clarification as anchor for a threadless quote-linked follow-up (legacy shape)', async () => {
+    // A root_id without thread_id is a main-timeline quote reply (Lark UI
+    // quirk), NOT a reply inside a native topic. The #4042 coalescing rule
+    // must keep making the clarification the visible topic root here — it must
+    // not be re-anchored under the forwarding bubble (#6109).
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA forwarded report' }),
+      messageId: 'msg-quote-seed',
+      chatId: 'chat-quote-forward',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    const clarification = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '请分析这个慢查询' }),
+      rootId: 'msg-quote-seed',
+      threadId: null,
+      messageId: 'msg-quote-clarification',
+      chatId: 'chat-quote-forward',
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await flushForwardingEvents();
+    await capturedHandlers['im.message.receive_v1'](clarification);
+    await flushForwardingEvents();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
+      scope: 'thread',
+      anchor: 'msg-quote-clarification',
+      messageId: 'msg-quote-clarification',
+      forwardSeedData: seed,
+    }));
+  });
+
+  it('does not attach a genuinely top-level clarification under the forward bubble', async () => {
+    // Both messages are top-level (no root_id/thread_id): no root-link pairing
+    // exists, so the clarification keeps its own messageId anchor instead of
+    // being folded under the forward bubble.
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA forwarded report' }),
+      messageId: 'msg-toplevel-seed',
+      chatId: 'chat-toplevel-forward',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    const clarification = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA 这是顶层附言' }),
+      messageId: 'msg-toplevel-clarification',
+      chatId: 'chat-toplevel-forward',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await flushForwardingEvents();
+    await capturedHandlers['im.message.receive_v1'](clarification);
+    await flushForwardingEvents();
+    await vi.advanceTimersByTimeAsync(30);
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
+      anchor: 'msg-toplevel-clarification',
+    }));
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(seed, expect.objectContaining({
+      anchor: 'msg-toplevel-seed',
+    }));
+  });
+
+  it('routes the merged in-topic clarification to an already-owned root session', async () => {
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA forwarded report' }),
+      messageId: 'msg-owned-root',
+      chatId: 'chat-owned-root',
+      chatType: 'group',
+      threadId: 'omt_owned_root',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    const clarification = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '补充附言' }),
+      rootId: 'msg-owned-root',
+      parentId: 'msg-owned-root',
+      threadId: 'omt_owned_root',
+      messageId: 'msg-owned-clarification',
+      chatId: 'chat-owned-root',
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await flushForwardingEvents();
+    // A session already owns the topic root by the time the clarification lands.
+    handlers.isSessionOwner.mockImplementation(anchor => anchor === 'msg-owned-root');
+
+    await capturedHandlers['im.message.receive_v1'](clarification);
+    await flushForwardingEvents();
+
+    expect(handlers.isSessionOwner).toHaveBeenCalledWith('msg-owned-root', MY_APP_ID);
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(clarification, expect.objectContaining({
+      scope: 'thread',
+      anchor: 'msg-owned-root',
+    }));
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('keeps mention-free and @ follow-ups on the same root session after an in-topic merge (#6109)', async () => {
+    // Reported production shape: mentionMode=topic + autoStartOnNewTopic. The
+    // non-@ forward seed is held as an auto-start seed; the in-topic reply
+    // pairs with it. Once the merged turn spawns the session at the topic root,
+    // every later root_id-linked reply must continue that one session.
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'topic',
+      autoStartOnNewTopic: true,
+    });
+    const ownedRoots = new Set<string>();
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (_data, ctx) => {
+      // Simulate the canonical session registering at the routed anchor.
+      ownedRoots.add(ctx.anchor);
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '一段转发的上下文' }),
+      messageId: 'msg-continue-root',
+      chatId: 'chat-continue',
+      chatType: 'group',
+      threadId: 'omt_continue_topic',
+    });
+    const clarification = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '请分析这个问题' }),
+      rootId: 'msg-continue-root',
+      parentId: 'msg-continue-root',
+      threadId: 'omt_continue_topic',
+      messageId: 'msg-continue-0468',
+      chatId: 'chat-continue',
+      chatType: 'group',
+    });
+    const mentionlessFollowUp = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '再补充一点细节' }),
+      rootId: 'msg-continue-root',
+      parentId: 'msg-continue-root',
+      threadId: 'omt_continue_topic',
+      messageId: 'msg-continue-1405',
+      chatId: 'chat-continue',
+      chatType: 'group',
+    });
+    const mentionedFollowUp = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA 继续处理' }),
+      rootId: 'msg-continue-root',
+      parentId: 'msg-continue-root',
+      threadId: 'omt_continue_topic',
+      messageId: 'msg-continue-1426',
+      chatId: 'chat-continue',
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await flushForwardingEvents();
+    await capturedHandlers['im.message.receive_v1'](clarification);
+    await flushForwardingEvents();
+
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(clarification, expect.objectContaining({
+      anchor: 'msg-continue-root',
+    }));
+
+    await capturedHandlers['im.message.receive_v1'](mentionlessFollowUp);
+    await flushForwardingEvents();
+    await capturedHandlers['im.message.receive_v1'](mentionedFollowUp);
+    await flushForwardingEvents();
+
+    // Both follow-ups continue the root session; no second anchor is spawned.
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(mentionlessFollowUp, expect.objectContaining({
+      anchor: 'msg-continue-root',
+    }));
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(mentionedFollowUp, expect.objectContaining({
+      anchor: 'msg-continue-root',
+    }));
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('im.message.receive_v1 — #6123 seed flush / root registration birth window', () => {
+  let handlers: ReturnType<typeof makeHandlers>;
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    capturedHandlers = {};
+    __resetAnchorQueues();
+    __resetEventClaimsForTest();
+    _resetGrantPending();
+    mockGetChatMode.mockResolvedValue('topic');
+    config.daemon.forwardFollowupWaitMs = 25;
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  /** Drain real setImmediate rounds plus fake-timer microtasks so async
+   *  dispatch chains (multiple promise hops) settle without advancing the
+   *  birth-recheck safety timer. */
+  async function drainAsync(rounds = 12): Promise<void> {
+    for (let i = 0; i < rounds; i += 1) {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      await vi.advanceTimersByTimeAsync(0);
+    }
+  }
+
+  function startTopicAutoStartRuntime() {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'topic',
+      autoStartOnNewTopic: true,
+    });
+    handlers = makeHandlers();
+    mockFindOncallChat.mockReturnValue(undefined);
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    runtime.connect();
+    markForwardFollowupsSessionsReady(MY_APP_ID);
+    return runtime;
+  }
+
+  it('admits the same-root mention-free reply after waiting for the blocked seed registration', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-seed';
+    const chatId = 'chat-birth-window';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        // Registration is not observable until the test releases the birth.
+        await registrationBlocked;
+        ownedRoots.add(seedId);
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发的原始需求上下文' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '同话题里再补充一个关键细节' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_window',
+      messageId: 'msg-birth-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    // Grace timer fires: the buffer deletes the seed entry and starts the
+    // flush, but root registration stays blocked inside handleNewTopic.
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    // The mention-free reply lands inside the registration window.
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+
+    // Registration completes: the gate's bounded recheck converges and the
+    // reply enters the already-owned topic session at the real root anchor.
+    releaseRegistration();
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(reply, expect.objectContaining({
+      scope: 'thread',
+      anchor: seedId,
+      messageId: 'msg-birth-reply',
+    }));
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    // The settled birth marker must not leak.
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('still blocks a mention-free reply in a brand-new topic with no in-flight seed', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    handlers.isSessionOwner.mockReturnValue(false);
+
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '没人开过这个话题，我直接说一句' }),
+      rootId: 'om-brand-new-root',
+      parentId: 'om-brand-new-root',
+      threadId: 'omt-brand-new',
+      messageId: 'msg-brand-new-reply',
+      chatId: 'chat-birth-negative',
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
+  it('keeps the reply gated when the in-flight seed flush fails before registration', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-fail-inflight-seed';
+    const chatId = 'chat-birth-fail-inflight';
+    handlers.isSessionOwner.mockReturnValue(false);
+    let rejectRegistration!: (error: Error) => void;
+    const registrationBlocked = new Promise<void>((_resolve, reject) => {
+      rejectRegistration = reject;
+    });
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) await registrationBlocked;
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '窗口内的补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_fail_inflight',
+      messageId: 'msg-birth-fail-inflight-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // Seed birth fails: ownership never appears. The waiting reply must not be
+    // relaxed into a new-topic spawn (no session and no live seed anymore).
+    rejectRegistration(new Error('registration boom'));
+    await drainAsync(20);
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    // The failed birth marker is released, not leaked.
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('does not admit the waiting reply if the sender is revoked during the birth window', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-revoke-seed';
+    const chatId = 'chat-birth-revoke';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        await registrationBlocked;
+        ownedRoots.add(seedId);
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '窗口内补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_revoke',
+      messageId: 'msg-birth-revoke-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+
+    // Revoke the sender while the reply is waiting on the seed birth.
+    setupBotState({
+      allowedUsers: ['ou_someone_else'],
+      regularGroupMentionMode: 'topic',
+      autoStartOnNewTopic: true,
+    });
+    releaseRegistration();
+    await drainAsync(20);
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('releases the in-flight birth state after flush failure and keeps later replies gated', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-fail-seed';
+    const chatId = 'chat-birth-fail';
+    handlers.isSessionOwner.mockReturnValue(false);
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) throw new Error('registration boom');
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const laterReply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '失败后我再补一句' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_fail',
+      messageId: 'msg-birth-fail-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync(20);
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    // The failed flush must have removed its in-flight marker; a later
+    // same-root mention-free reply has no birth to wait on and stays gated.
+    await capturedHandlers['im.message.receive_v1'](laterReply);
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('bounds the birth wait at 5s: a reply is dropped even if registration lands at 6s', async () => {
+    const runtime = startTopicAutoStartRuntime();
+    const seedId = 'msg-birth-timeout-late-seed';
+    const chatId = 'chat-birth-timeout-late';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        // Registration only completes after the 5s birth-recheck bound.
+        setTimeout(() => {
+          ownedRoots.add(seedId);
+          releaseRegistration();
+        }, 6_000);
+        await registrationBlocked;
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发种子' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '窗口内补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_birth_timeout_late',
+      messageId: 'msg-birth-timeout-late-reply',
+      chatId,
+      chatType: 'group',
+    });
+
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    await vi.advanceTimersByTimeAsync(30);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+
+    // Past the 5s bound but before the 6s registration: the reply has settled
+    // with the pre-existing drop semantics rather than blocking the chat lane.
+    await vi.advanceTimersByTimeAsync(5_050);
+    await drainAsync(10);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+
+    // The late registration must not retroactively admit the already-dropped
+    // reply, and the settled birth marker still releases.
+    await vi.advanceTimersByTimeAsync(1_000);
+    await drainAsync(20);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(1);
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('tracks a stale pending seed flushed via the current message so a same-root reply waits for its registration', async () => {
+    config.daemon.forwardFollowupWaitMs = 1_000;
+    const state = setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'never',
+    });
+    handlers = makeHandlers();
+    mockFindOncallChat.mockReturnValue(undefined);
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    runtime.connect();
+    markForwardFollowupsSessionsReady(MY_APP_ID);
+    const seedId = 'msg-stale-birth-seed';
+    const chatId = 'chat-stale-birth';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        await registrationBlocked;
+        ownedRoots.add(seedId);
+      }
+    });
+
+    const seed = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '转发的原始需求上下文' }),
+      messageId: seedId,
+      chatId,
+      chatType: 'group',
+    });
+    await capturedHandlers['im.message.receive_v1'](seed);
+    await drainAsync();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+
+    // The group switches to topic mode while the seed is still held.
+    (state.config as any).regularGroupMentionMode = 'topic';
+    const mentioned = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '@BotA 看一下' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_stale_birth',
+      messageId: 'msg-stale-birth-mention',
+      chatId,
+      chatType: 'group',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    });
+    const reply = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      content: JSON.stringify({ text: '同话题免 @ 补充' }),
+      rootId: seedId,
+      parentId: seedId,
+      threadId: 'omt_stale_birth',
+      messageId: 'msg-stale-birth-reply',
+      chatId,
+      chatType: 'group',
+    });
+    await capturedHandlers['im.message.receive_v1'](mentioned);
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    void capturedHandlers['im.message.receive_v1'](reply);
+    await drainAsync();
+    releaseRegistration();
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(reply, expect.objectContaining({
+      scope: 'thread',
+      anchor: seedId,
+    }));
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
+  });
+
+  it('scopes the stale-seed birth key to its anchor: a reply under a different root is not admitted by it', async () => {
+    config.daemon.forwardFollowupWaitMs = 1_000;
+    const state = setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    handlers = makeHandlers();
+    mockFindOncallChat.mockReturnValue(undefined);
+    const runtime = createLarkEventDispatcherRuntime(MY_APP_ID, 'secret', handlers);
+    runtime.connect();
+    markForwardFollowupsSessionsReady(MY_APP_ID);
+    const seedId = 'msg-scope-seed';
+    const chatId = 'chat-scope';
+    const ownedRoots = new Set<string>();
+    let releaseRegistration!: () => void;
+    const registrationBlocked = new Promise<void>(resolve => { releaseRegistration = resolve; });
+    handlers.isSessionOwner.mockImplementation(anchor => ownedRoots.has(anchor));
+    handlers.handleNewTopic.mockImplementation(async (data: any) => {
+      if (data?.message?.message_id === seedId) {
+        await registrationBlocked;
+        ownedRoots.add(seedId);
+      }
+    });
+    const base = { senderOpenId: USER_OPEN_ID, chatId, chatType: 'group' as const };
+    await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+      ...base, content: JSON.stringify({ text: '转发的原始需求上下文' }), messageId: seedId,
+    }));
+    await drainAsync();
+    (state.config as any).regularGroupMentionMode = 'topic';
+    await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+      ...base,
+      content: JSON.stringify({ text: '@BotA 看一下' }),
+      rootId: seedId, parentId: seedId, threadId: 'omt_scope',
+      messageId: 'msg-scope-mention',
+      mentions: [{ key: '@_bot_a', name: 'BotA', id: { open_id: MY_OPEN_ID } }],
+    }));
+    await drainAsync();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+
+    const otherRoot = 'msg-scope-other-root';
+    const otherReply = makeUserMessageEvent({
+      ...base,
+      content: JSON.stringify({ text: '另一个话题的免 @ 回复' }),
+      rootId: otherRoot, parentId: otherRoot, threadId: 'omt_scope_other',
+      messageId: 'msg-scope-other-reply',
+    });
+    void capturedHandlers['im.message.receive_v1'](otherReply);
+    await drainAsync();
+    expect(handlers.isSessionOwner).toHaveBeenCalledWith(otherRoot, MY_APP_ID);
+
+    // A birth tail keyed to the seed root must not hold the chat-wide routing
+    // lane for a different root while seed registration is still blocked.
+    const thirdRoot = 'msg-scope-third-root';
+    const thirdReply = makeUserMessageEvent({
+      ...base,
+      content: JSON.stringify({ text: '第三个话题的免 @ 回复' }),
+      rootId: thirdRoot, parentId: thirdRoot, threadId: 'omt_scope_third',
+      messageId: 'msg-scope-third-reply',
+    });
+    void capturedHandlers['im.message.receive_v1'](thirdReply);
+    await drainAsync();
+    expect(handlers.isSessionOwner).toHaveBeenCalledWith(thirdRoot, MY_APP_ID);
+
+    releaseRegistration();
+    await drainAsync();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalledWith(otherReply, expect.anything());
+    expect(handlers.handleThreadReply).not.toHaveBeenCalledWith(thirdReply, expect.anything());
+    expect(runtime.__testOnlySeedBirthSize()).toBe(0);
   });
 });
 
@@ -13032,15 +13712,18 @@ describe('im.message.receive_v1 — p2p from a non-allowed user (grantRequestToO
     const [, replyTo, ack] = mockReplyMessage.mock.calls[0] as any[];
     expect(replyTo).toBe('msg-dm-stranger-1');
     expect(ack).not.toContain(OWNER);
-    // pending 已开：同一人继续发不会重复发卡，只回一句「还在等确认」
+    // pending 已开：同一人继续发不会重复发卡，追发消息挂在 pending 上等批准后按序重放（不发误导性的「先不处理」提示）
     await capturedHandlers['im.message.receive_v1'](strangerDm('msg-dm-stranger-2'));
     await flushEventWork();
     expect(mockSendUserMessage).toHaveBeenCalledTimes(1);
-    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
-    expect((mockReplyMessage.mock.calls[1] as any[]).slice(1, 3)).toEqual([
-      'msg-dm-stranger-2',
-      t('card.grant.request_still_pending', undefined, localeForBot(MY_APP_ID)),
-    ]);
+    expect(mockReplyMessage).toHaveBeenCalledTimes(1);
+    const nonce = /"nonce":"([^"]+)"/.exec(card as string)?.[1] ?? '';
+    const claim = claimPendingGrant(MY_APP_ID, 'oc_dm_stranger', [STRANGER], nonce);
+    expect(claim.ok).toBe(true);
+    if (claim.ok) {
+      expect(claim.messageData?.message?.message_id).toBe('msg-dm-stranger-1');
+      expect((claim.heldMessages ?? []).map(m => m.message.message_id)).toEqual(['msg-dm-stranger-2']);
+    }
   });
 
   it('autoGrantRequestCards=false wins over grantRequestToOwnerDm (silent drop)', async () => {
@@ -14489,7 +15172,9 @@ describe('im.message.receive_v1 — 主动开工 场景② (autoStartOnNewTopic)
       expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
       expect(handlers.handleNewTopic).toHaveBeenCalledWith(comment, expect.objectContaining({
         scope: 'thread',
-        anchor: 'msg-auto-fwd-comment',
+        // #6109: the comment is a real in-topic reply, so the session anchors
+        // at the seed/topic root rather than the comment messageId.
+        anchor: 'msg-auto-fwd-seed',
         forwardSeedData: s,
       }));
       await new Promise(resolve => setTimeout(resolve, 40));
@@ -14595,7 +15280,7 @@ describe('im.message.receive_v1 — 主动开工 场景② (autoStartOnNewTopic)
       await flushEventWork();
       expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
       expect(handlers.handleNewTopic).toHaveBeenCalledWith(comment, expect.objectContaining({
-        anchor: 'msg-auto-fwd-post-restart-comment',
+        anchor: 'msg-auto-fwd-seed',
         forwardSeedData: persistedSeed,
       }));
     });
@@ -14630,7 +15315,7 @@ describe('im.message.receive_v1 — 主动开工 场景② (autoStartOnNewTopic)
       await flushEventWork();
       expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
       expect(handlers.handleNewTopic).toHaveBeenCalledWith(comment, expect.objectContaining({
-        anchor: 'msg-auto-fwd-gate-comment',
+        anchor: 'msg-auto-fwd-seed',
         forwardSeedData: s,
       }));
     });
@@ -15942,7 +16627,10 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     __resetEventClaimsForTest();
     mockUpdateMessage.mockClear();
     mockUpdateInteractiveCardByToken.mockReset().mockResolvedValue(undefined);
+    mockSendUserMessage.mockClear();
+    mockReplyMessage.mockClear();
     vi.mocked(logger.error).mockClear();
+    vi.mocked(logger.warn).mockClear();
     setupBotState();
     handlers = makeHandlers();
     startLarkEventDispatcher(MY_APP_ID, 'secret', handlers);
@@ -16200,6 +16888,8 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       release();
       await vi.runAllTimersAsync();
       expect(mockUpdateInteractiveCardByToken).toHaveBeenCalledOnce();
+      expect(mockSendUserMessage).not.toHaveBeenCalled();
+      expect(mockReplyMessage).not.toHaveBeenCalled();
       expect(logger.warn).not.toHaveBeenCalledWith(expect.stringContaining('toast-only result'));
     } finally {
       release();
@@ -16335,7 +17025,7 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     expect(result).toEqual({ card: { type: 'raw', data: {} } });
   });
 
-  it('still returns a valid empty ACK when a card handler rejects', async () => {
+  it('returns a localized error toast ACK when a card handler rejects', async () => {
     handlers.handleCardAction.mockRejectedValue(new Error('handler boom'));
 
     const result = await capturedHandlers['card.action.trigger']({
@@ -16344,9 +17034,70 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
       context: { open_message_id: 'om_error_card' },
     });
 
-    expect(result).toEqual({});
+    expect(result).toEqual({
+      toast: { type: 'error', content: t('toast.action_failed', undefined, 'zh') },
+    });
+    expect(t('toast.action_failed', undefined, 'en')).toBe('Action failed — please try again later');
     expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('handler boom'));
     expect(mockUpdateMessage).not.toHaveBeenCalled();
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it('catches synchronous card handler throws and releases the in-flight lock', async () => {
+    handlers.handleCardAction.mockImplementationOnce(() => {
+      throw new Error('sync boom');
+    });
+    handlers.handleCardAction.mockResolvedValueOnce({ toast: { type: 'success', content: 'recovered' } });
+
+    const event = {
+      action: { value: { action: 'repo_switch', root_id: 'root-sync-error' } },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_sync_error_card' },
+    };
+
+    const first = await capturedHandlers['card.action.trigger'](event);
+    expect(first).toEqual({
+      toast: { type: 'error', content: '操作处理失败，请稍后重试' },
+    });
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('sync boom'));
+
+    // Next click must not be stuck behind a leaked cardActionInFlight entry.
+    const second = await capturedHandlers['card.action.trigger']({ ...event });
+    expect(second).toEqual({ toast: { type: 'success', content: 'recovered' } });
+  });
+
+  it('delivers an operator DM fallback when a slow card handler rejects after ACK', async () => {
+    let rejectWork!: (err: Error) => void;
+    handlers.handleCardAction.mockReturnValue(new Promise((_resolve, reject) => {
+      rejectWork = reject;
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'repo_switch', root_id: 'root-slow-error' } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_slow_error_card' },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      rejectWork(new Error('late boom'));
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(logger.error).toHaveBeenCalledWith(expect.stringContaining('late boom'));
+    expect(mockUpdateMessage).not.toHaveBeenCalled();
+    expect(mockSendUserMessage).toHaveBeenCalledWith(
+      MY_APP_ID,
+      USER_OPEN_ID,
+      '操作处理失败，请稍后重试',
+      'text',
+    );
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
   it('hot-applies the bot-level card action ACK cutoff without reconnecting', async () => {
@@ -16462,11 +17213,9 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
   });
 
   // Regression: browser-restart slow-fail visibility.
-  // the browser-restart handler can run up to ~12s (quit-wait), well past the
+  // The browser-restart handler can run up to ~12s (quit-wait), well past the
   // 2.5s ACK window. A slow handler that resolves to a CARD body must be patched
-  // into the message in the background (owner sees the failure). Contrast with
-  // the very next test: a slow TOAST-only result is dropped, which is exactly
-  // why the handler now returns a failure CARD instead of a toast.
+  // into the message in the background without emitting a duplicate toast DM.
   it('patches a slow browser-restart FAILURE card in after ACK (visible failure)', async () => {
     let release!: () => void;
     const failureCard = { elements: [{ tag: 'note', elements: [{ tag: 'lark_md', content: '⚠️ **Arc**：已退出但重开失败' }] }] };
@@ -16485,29 +17234,153 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     await vi.runAllTimersAsync();
     vi.useRealTimers();
 
-    // The failure card is wrapped as a raw patch and applied to the message.
+    // The failure card is wrapped as a raw patch and applied to the message; no duplicate DM/reply.
     expect(mockUpdateMessage).toHaveBeenCalledWith(MY_APP_ID, 'om_browser_fail', JSON.stringify(failureCard));
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
   });
 
-  it('drops a slow TOAST-only result after ACK (proves why failures must be cards)', async () => {
+  it.each(['error', 'warning'] as const)('delivers a DM fallback when a slow handler resolves to a %s toast after ACK', async toastType => {
     let release!: () => void;
-    handlers.handleCardAction.mockReturnValue(new Promise(resolve => { release = () => resolve({ toast: { type: 'error', content: 'too late' } }); }) as any);
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ toast: { type: toastType, content: 'too late' } });
+    }) as any);
 
     vi.useFakeTimers();
-    const call = capturedHandlers['card.action.trigger']({
-      action: { value: { action: 'overload_restart_browser', bundleId: 'com.google.Chrome' } },
-      operator: { open_id: USER_OPEN_ID },
-      context: { open_message_id: 'om_toast_dropped' },
-    });
-    await vi.advanceTimersByTimeAsync(2500);
-    await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'overload_restart_browser', bundleId: `bundle.${toastType}` } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: `om_toast_${toastType}` },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
 
-    release();
-    await vi.runAllTimersAsync();
-    vi.useRealTimers();
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
 
-    // Toast-only slow result is NOT patched (dropped) — logged instead.
-    expect(mockUpdateMessage).not.toHaveBeenCalledWith(MY_APP_ID, 'om_toast_dropped', expect.anything());
+    expect(mockUpdateMessage).not.toHaveBeenCalledWith(MY_APP_ID, `om_toast_${toastType}`, expect.anything());
+    expect(mockSendUserMessage).toHaveBeenCalledWith(MY_APP_ID, USER_OPEN_ID, 'too late', 'text');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining(`slow handler resolved to a ${toastType} toast after ACK`));
+  });
+
+  it('falls back to replying on the card message when slow error toast has no operator open_id', async () => {
+    let release!: () => void;
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ toast: { type: 'error', content: 'missing operator fallback' } });
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'slow_no_operator' } },
+        context: { open_message_id: 'om_toast_no_operator' },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).toHaveBeenCalledWith(MY_APP_ID, 'om_toast_no_operator', 'missing operator fallback', 'text');
+  });
+
+  it('swallows DM delivery errors during slow toast fallback without leaking a group reply', async () => {
+    mockSendUserMessage.mockRejectedValueOnce(new Error('dm unavailable'));
+    let release!: () => void;
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ toast: { type: 'warning', content: 'private warning' } });
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'slow_dm_fail' } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_toast_dm_fail' },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(mockSendUserMessage).toHaveBeenCalledWith(MY_APP_ID, USER_OPEN_ID, 'private warning', 'text');
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+    expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('slow toast DM fallback failed: dm unavailable'));
+  });
+
+  it('does not double-notify when a slow warning toast provides its own afterAck callback', async () => {
+    const afterAck = vi.fn(async () => {});
+    let release!: () => void;
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({
+        toast: { type: 'warning', content: 'handled by afterAck' },
+        afterAck,
+      });
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: 'stop_turn' } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: 'om_toast_after_ack' },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(afterAck).toHaveBeenCalledWith(true);
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { label: 'success toast', toast: { type: 'success', content: 'all good' } },
+    { label: 'info toast', toast: { type: 'info', content: 'fyi' } },
+    { label: 'blank error toast', toast: { type: 'error', content: '   ' } },
+  ])('stays silent without fallback DM/reply for a slow $label after ACK', async ({ label, toast }) => {
+    let release!: () => void;
+    handlers.handleCardAction.mockReturnValue(new Promise(resolve => {
+      release = () => resolve({ toast });
+    }) as any);
+
+    vi.useFakeTimers();
+    try {
+      const call = capturedHandlers['card.action.trigger']({
+        action: { value: { action: `slow_silent_${label}` } },
+        operator: { open_id: USER_OPEN_ID },
+        context: { open_message_id: `om_silent_${label}` },
+      });
+      await vi.advanceTimersByTimeAsync(2500);
+      await expect(call).resolves.toEqual({ toast: { type: 'info', content: '操作已收到，后台处理中' } });
+
+      release();
+      await vi.runAllTimersAsync();
+    } finally {
+      vi.useRealTimers();
+    }
+
+    expect(mockUpdateMessage).not.toHaveBeenCalled();
+    expect(mockSendUserMessage).not.toHaveBeenCalled();
+    expect(mockReplyMessage).not.toHaveBeenCalled();
     expect(logger.warn).toHaveBeenCalledWith(expect.stringContaining('slow handler resolved to a toast-only result'));
   });
 
@@ -17532,16 +18405,26 @@ describe('im.message.receive_v1 — mention-drop WARN for silently dropped @', (
     expect(lines[0]).not.toContain(BODY);
   });
 
-  it('stays quiet while the grant card is visible, and warns once a repeat @ gets no notice at all', async () => {
+  it('stays quiet while the grant card is pending (follow-up held for replay), and warns once a denied repeat @ gets no notice at all', async () => {
     setupBotState({ allowedUsers: ['ou_owner'] });
     mockGetOwnerOpenId.mockReturnValue('ou_owner');
     await deliver(groupEvent('om_drop_grant_first', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
     expect(mockReplyMessage).toHaveBeenCalledTimes(1);
     expect(dropLines()).toEqual([]);
 
-    // 卡已经回在申请人自己的消息下，待处理期间再 @ 不另发提示：这一条没有任何可见回执。
-    await deliver(groupEvent('om_drop_grant_again', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
+    // 待处理期间再 @ 会被挂起等批准后按序重放（非静默丢弃），不报 mention-drop。
+    await deliver(groupEvent('om_drop_grant_held', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
     expect(mockReplyMessage).toHaveBeenCalledTimes(1);
+    expect(dropLines()).toEqual([]);
+
+    // 被拒绝后：第 1 次再 @ 收到一次性拒绝提示（非静默）；第 2 次再 @ 既不挂起也无可见回执 → 报 grant_throttled。
+    expect(markDenied(MY_APP_ID, 'chat-drop', 'ou_guest_repeat')).toBe(true);
+    await deliver(groupEvent('om_drop_grant_denied_notice', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
+    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
+    expect(dropLines()).toEqual([]);
+
+    await deliver(groupEvent('om_drop_grant_again', `@_user_1 ${BODY}`, [selfMention], 'ou_guest_repeat'));
+    expect(mockReplyMessage).toHaveBeenCalledTimes(2);
     const lines = dropLines();
     expect(lines).toHaveLength(1);
     expect(lines[0]).toContain('reason=grant_throttled');
