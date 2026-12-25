@@ -440,10 +440,13 @@ export function observeDelivery(ds: DaemonSession, event: Evidence): boolean {
       else if (event.proofKind === 'codex_rpc_turn_start') row.state = 'startedSeparately';
       else if (event.proofKind === 'claude_transcript_user_record') {
         // Claude Code has no synchronous steer RPC: a mid-turn folded
-        // queued_command carries absorbedIntoTurnId, while the ordinary user
-        // transcript record means the queued input started its own turn.
-        row.state = event.absorbedIntoTurnId && event.absorbedIntoTurnId !== event.turnId
-          ? 'acceptedInTurn' : 'startedSeparately';
+        // queued_command either names its ordinary host or carries explicit
+        // display-only fold evidence for the background-wake promotion path,
+        // which deliberately leaves absorbedIntoTurnId unset for reply routing.
+        const absorbedHost = !!event.absorbedIntoTurnId && event.absorbedIntoTurnId !== event.turnId;
+        const foldedIntoRunningTurn = event.claudeTranscriptFoldedIntoRunningTurn === true
+          && event.absorbedIntoTurnId !== event.turnId;
+        row.state = absorbedHost || foldedIntoRunningTurn ? 'acceptedInTurn' : 'startedSeparately';
       }
       break;
     case 'turn_progress':

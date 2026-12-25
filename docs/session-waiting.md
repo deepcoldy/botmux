@@ -66,7 +66,7 @@ Codex App、Codex CLI、TraeX 与 Claude Code 家族（`claude-code` / `seed` / 
 
 实际写入完成后，支持插入的通道显示「已写入 CLI，等待本轮确认」，串行通道显示「已排队，将独立执行」。Codex App 的 `/queue` 仍然独立执行。只有与本次投递精确配对的原生插入确认才显示「本轮已接纳」。批量插入会逐条关联展示结果，非末条只更新卡片，不额外发送聊天确认。明确拒绝后显示「未插入本轮，已排队」，由原队列继续处理。结果不明时请勿重复发送。接纳仅说明运行端已收到消息，无法保证先前执行的操作已停止。
 
-Claude Code 家族没有同步的插入 RPC：transcript 以中途 `queued_command` 记录消费该输入（带 `absorbedIntoTurnId` 的 `claude_transcript_user_record`）时显示「本轮已接纳」，普通 user 记录开始独立轮次时显示「已另起一轮处理」；不会出现「正在尝试插入本轮」或「未插入本轮，已排队」。
+Claude Code 家族没有同步的插入 RPC：transcript 以中途 `queued_command` 记录消费该输入时显示「本轮已接纳」。普通 host 由 `absorbedIntoTurnId` 标识；Monitor/后台 wake 提升分支为保持回复路由不变，改由仅用于展示的 `claudeTranscriptFoldedIntoRunningTurn` 证据标识。普通 user 记录开始独立轮次时显示「已另起一轮处理」；不会出现「正在尝试插入本轮」或「未插入本轮，已排队」。
 
 接收端会自动重试的 durable attempt 保持非终态，并等待新 attempt 的结果；只有已确定不再自动重放的同一 attempt 退休时才显示发送失败。
 
