@@ -1151,4 +1151,67 @@ describe('Codex thread changes inside a BotMux session', () => {
       expect(recordUsageForDaemonSession(ds, opts)).toBeNull();
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  it('defers a switch when a newline-terminated ledger row is corrupt, then recovers after repair', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-corrupt-row-'));
+    const ledgerDir = join(root, 'ledger');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'a' } } as any;
+    try {
+      paths.rollout = join(root, 'a.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(110, 6, 10, 116, '2026-01-01T10:00:00Z') + '\n');
+      recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-01T10:00:00Z') });
+
+      ds.session.cliSessionId = 'b';
+      paths.rollout = join(root, 'b.jsonl');
+      recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-02T09:00:00Z') });
+      writeFileSync(paths.rollout, nativeCountLine(312, 7, 12, 319, '2026-01-02T10:00:00Z') + '\n');
+
+      // The row is complete (trailing newline), so the torn-tail guard does
+      // not fire; the integrity scan must still withhold the switch settlement.
+      const journal = join(ledgerDir, 'usage-2026-01-01.jsonl');
+      const intact = readFileSync(journal, 'utf8');
+      const corrupt = intact + '{"sessionId":"topic","broken":\n';
+      writeFileSync(journal, corrupt);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-02T10:01:00Z') })).toBeNull();
+      expect(readFileSync(journal, 'utf8')).toBe(corrupt);
+
+      writeFileSync(journal, intact);
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-02T10:01:00Z') }))
+        .toMatchObject({ inputTokens: 300, outputTokens: 7, cacheReadTokens: 12 });
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('continues scanning past a capped window whose points all precede ownership', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-oversized-prefix-'));
+    const ledgerDir = join(root, 'ledger');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'a' } } as any;
+    try {
+      paths.segments = [];
+      paths.rollout = join(root, 'a.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(110, 6, 10, 116, '2026-01-01T10:00:00Z') + '\n');
+      recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-01T10:00:00Z') });
+
+      ds.session.cliSessionId = 'b';
+      paths.rollout = join(root, 'b.jsonl');
+      // More than one scan window of pre-ownership history: the capped
+      // prefix must not be returned as a proven interval, otherwise the
+      // post-ownership delta at the tail is stranded forever.
+      const stale = nativeCountLine(100, 1, 0, 101, '2026-01-01T00:00:00Z') + '\n';
+      writeFileSync(paths.rollout, stale);
+      const chunk = stale.repeat(Math.floor(1024 * 1024 / stale.length));
+      const targetSize = MAX_USAGE_TRANSCRIPT_BYTES + 2 * 1024 * 1024;
+      while (statSync(paths.rollout).size < targetSize) appendFileSync(paths.rollout, chunk);
+      recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-02T00:00:00Z') });
+      appendFileSync(paths.rollout, nativeCountLine(110, 2, 0, 112, '2026-01-03T00:00:00Z') + '\n');
+
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:01:00Z') }))
+        .toMatchObject({ inputTokens: 10, outputTokens: 1 });
+      expect(readLedgerRecords(ledgerDir).filter(r => !r.kind)
+        .sort((a, b) => a.ts.localeCompare(b.ts)).map(r => r.inputTokens)).toEqual([100, 10]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
 });
