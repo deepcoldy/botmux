@@ -3434,6 +3434,7 @@ describe('/rename production routing — must not pre-create a session (review P
     ['codex', 'chat', undefined],
     ['claude-code', 'thread', undefined],
     ['codex-app', 'thread', 'om_reply_anchor'],
+    ['antigravity', 'thread', 'om_reply_anchor'],
   ] as const)('new topic: includes the original Lark message location in the %s %s opening', async (cliId, scope, replyAnchorMessageId) => {
     const bot = registerBot({
       larkAppId: APP,
@@ -3455,7 +3456,8 @@ describe('/rename production routing — must not pre-create a session (review P
     const [, opening, admission] = mocks.forkWorker.mock.calls[0]!;
     expect(admission).toMatchObject({ turnId: replyAnchorMessageId ?? messageId });
     const root = scope === 'thread' ? ` root_message_id="${messageId}"` : '';
-    const location = `<message_location message_id="${messageId}" placement="${scope}"${root} />`;
+    const dispatch = replyAnchorMessageId ? ` dispatch_turn_id="${replyAnchorMessageId}"` : '';
+    const location = `<message_location message_id="${messageId}"${dispatch} placement="${scope}"${root} />`;
     expect(opening.content.split('<user_message>')[0].match(/<message_location[^>]+>/)?.[0]).toBe(location);
     if (cliId === 'codex-app') {
       expect(opening.codexAppInput?.text).toBe('第一条问题');

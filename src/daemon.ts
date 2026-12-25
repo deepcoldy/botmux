@@ -27266,6 +27266,7 @@ function buildReservedInitialInput(
   const openingMessageLocation = openingReplyContext?.sourceMessageId
     ? buildInboundMessageLocation({
       messageId: openingReplyContext.sourceMessageId,
+      dispatchTurnId: openingTurnId,
       // A chat-scope reply target can be a main-timeline quote or a substitute
       // anchor. Only a message carrying thread_id (inThread) is a real topic;
       // thread-scope sessions always use their frozen topic root.

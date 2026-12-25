@@ -88,6 +88,7 @@ import {
   pendingMarkerIdentity,
   pendingMarkersCovered,
   drainAntigravityTranscript,
+  extractBotmuxMessageLocationTurnId,
   findCompletedAntigravityTurnIdsPaired,
   isAntigravityConversationFullyIdleInSummaryDb,
 } from '../../src/services/antigravity-transcript.js';
@@ -969,6 +970,7 @@ export function loadWorkerFunction<T extends (...args: any[]) => any>(
     if (key === 'inspectAntigravityAccounts') return inspectAntigravityAccounts;
     if (key === 'resolveAntigravitySpawnStoreOptions') return resolveAntigravitySpawnStoreOptions;
     if (key === 'drainAntigravityTranscript') return drainAntigravityTranscript;
+    if (key === 'extractBotmuxMessageLocationTurnId') return extractBotmuxMessageLocationTurnId;
     if (key === 'shouldAcceptAntigravityDiscoveredSessionId') return shouldAcceptAntigravityDiscoveredSessionId;
     if (key === 'antigravityDeferredPreservedFinalSuppressed') return antigravityDeferredPreservedFinalSuppressed;
     if (key === 'antigravityFoldedSuccessorFinalCoversCandidate') return antigravityFoldedSuccessorFinalCoversCandidate;
