@@ -180,6 +180,7 @@ describe('codex-app runner instructions in a native gateway core', () => {
     expect(native).toContain('request_user_input');
     expect(native).toContain('--no-custom');
     expect(native).toContain('--quick');
+    expect(native).toContain('--layout row');
     expect(native).not.toContain('open_id');
     expect(native).not.toContain(APP);
     // Same runner, same identity, without the flag: the existing instructions
@@ -189,6 +190,7 @@ describe('codex-app runner instructions in a native gateway core', () => {
     expect(bare).toMatch(/Lark/);
     expect(bare).toContain('--no-custom');
     expect(bare).toContain('--quick');
+    expect(bare).toContain('--layout row');
     expect(bare).toContain('BOTMUX_NOTHING_TO_SEND');
     expect(bare).toContain('botmux report');
     expect(native).not.toContain('BOTMUX_NOTHING_TO_SEND');

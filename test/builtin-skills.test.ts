@@ -389,6 +389,7 @@ describe('botmux-ask skill 条件兜底（hook 优先 + 非 hook CLI 保留）',
   it('默认保留自定义回复输入框，只有明确点选才关闭', () => {
     expect(ASK_SKILL).toContain('--no-custom');
     expect(ASK_SKILL).toContain('--quick');
+    expect(ASK_SKILL).toContain('--layout row');
     expect(ASK_SKILL).toContain('自定义回复输入框');
   });
 
