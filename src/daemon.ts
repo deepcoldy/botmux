@@ -9296,6 +9296,8 @@ function commandDepsForInvocation(input: {
   anchor: string;
   messageId: string;
   replyRootId?: string;
+  /** Internal process-isolation lane selected by authenticated inbound routing. */
+  runtimeRoutingAnchor?: string;
   /** Sender identity already resolved by the route, including cross-ref peer bots. */
   senderIsBot: boolean;
 }): CommandHandlerDeps {
@@ -9308,6 +9310,12 @@ function commandDepsForInvocation(input: {
   return {
     ...commandDeps,
     invocationContext: input.context,
+    ...(input.runtimeRoutingAnchor ? {
+      invocationSessionRouting: {
+        visibleAnchor: input.anchor,
+        runtimeAnchor: input.runtimeRoutingAnchor,
+      },
+    } : {}),
     invocationReplyTarget: replyTarget,
     deliverCliCommand: (ds, command, message) => {
       // Same refusal as a routed passthrough: a raw command must not overtake
@@ -9372,7 +9380,8 @@ async function reconcileRetiredInputBeforeBirth(ctx: RoutingContext, message: La
   // senderIsBot 按消息发送者类型给出标准分类即可。
   const senderIsBot = message.senderType === 'app' || message.senderType === 'bot';
   const deps = commandDepsForInvocation({ scope: ctx.scope, chatId: ctx.chatId, anchor: ctx.anchor,
-    messageId: message.messageId, replyRootId: ctx.replyRootId, senderIsBot });
+    messageId: message.messageId, replyRootId: ctx.replyRootId, senderIsBot,
+    runtimeRoutingAnchor: ctx.runtimeRoutingAnchor });
   deps.effortTaskReplay = effortTaskReplayFor(ctx, effortTaskFingerprint(message, resources));
   return reconcileRetiredEffortTaskInput(ds, root, message, deps, ctx.larkAppId, nativeAudit);
 }
@@ -34244,6 +34253,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       anchor,
       messageId: parsed.messageId,
       replyRootId,
+      runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
       senderIsBot: isForeignBotSender,
     });
     const restrictedText = grantRestrictedSlashCommandText(larkAppId, chatId, senderOpenId, cmd);
@@ -34464,6 +34474,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       const session = sessionStore.createSession(chatId, cmdRootIdForStore, cmdContent.substring(0, 50), chatType, undefined, {
         source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
         ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
+        substituteTrigger,
         creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
           trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId),
       });
@@ -34547,6 +34558,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         lastMessageAt: now,
         hasHistory: false,
         ownerOpenId: senderOpenId,
+        ...(ctx.runtimeRoutingAnchor ? { runtimeRoutingAnchor: ctx.runtimeRoutingAnchor } : {}),
         ...cmdPending,
       };
       const registration = await claimNewDaemonSession(activeSessions, cmdDs);
@@ -39445,6 +39457,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       anchor,
       messageId: parsed.messageId,
       replyRootId,
+      runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
       senderIsBot: isForeignBotSender,
     });
     invocationDeps.submitEffortTask = async (ds, message, text) => {
@@ -39788,6 +39801,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         const session = sessionStore.createSession(chatId, anchor, cmdContent.substring(0, 50), chatType, undefined, {
           source: cmd === '/adopt' ? 'external' : 'ordinary-feishu',
           ...(cmd === '/adopt' ? {} : { cliLaunchSnapshot }),
+          substituteTrigger,
           creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
             trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),
         });
@@ -39843,6 +39857,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           lastMessageAt: now,
           hasHistory: false,
           ownerOpenId: senderOpenId,
+          ...(ctx.runtimeRoutingAnchor ? { runtimeRoutingAnchor: ctx.runtimeRoutingAnchor } : {}),
           ...cmdPending,
         };
         const registration = await claimNewDaemonSession(activeSessions, cmdDs);

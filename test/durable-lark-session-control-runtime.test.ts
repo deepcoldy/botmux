@@ -185,6 +185,36 @@ afterEach(() => {
 });
 
 describe('durable Lark session control runtime', () => {
+  it('advertises controls for the exact personal-lane lease owned by this replica', () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor('om_root', 'unrestricted');
+    const laneKey = sessionKey(runtimeRoutingAnchor, 'cli_test');
+    const active = {
+      session: session({ personalSubstituteSessionLane: 'unrestricted' }),
+      larkAppId: 'cli_test',
+      chatId: 'oc_chat',
+      scope: 'thread',
+      runtimeRoutingAnchor,
+    } as DaemonSession;
+    const ownsLease = vi.fn((key: string) => key === laneKey);
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store: {} as any,
+      facade: () => ({ ownsLease }) as any,
+      listActiveSessions: () => [active], findActiveSession: () => active,
+      listPersistedSessions: () => [], getPersistedSession: () => undefined,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession: vi.fn(), resumeSession: vi.fn(),
+      buildClosedCard: () => 'closed', buildActiveCard: () => 'active',
+      closeResidualText: () => '', closeRefusedText: () => '', resumeRefusedText: () => '',
+    });
+
+    expect(runtime.ownedPartitionKeys()).toEqual([
+      'lark-session-control:cli_test:interactive:session-1',
+      'lark-session-control:cli_test:session-1',
+    ]);
+    expect(ownsLease).toHaveBeenCalledWith(laneKey);
+  });
+
   it('treats a shadow row left at the canonical key as no canonical Session (#1861)', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-shadow-row-'));
     tempDirs.push(dir);

@@ -197,6 +197,7 @@ import { deleteMessage, sendUserMessage } from '../src/im/lark/client.js';
 import { canOperate } from '../src/im/lark/event-dispatcher.js';
 import { publishClosedSessionPatch } from '../src/core/session-activity.js';
 import { sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { DaemonSession } from '../src/core/types.js';
 import type { ProjectInfo } from '../src/services/project-scanner.js';
 import { mkdtempSync, rmSync } from 'node:fs';
@@ -479,6 +480,44 @@ describe('repo select card — plain switch', () => {
     // calls sessionStore.closeSession / publishClosedSessionPatch directly.
     expect(closeWorkerPoolSession).toHaveBeenCalledWith(oldSession.sessionId);
     expect(closeSession).not.toHaveBeenCalled();
+  });
+
+  it('pendingRepo selection resolves the personal lane by its exact picker card, not the legacy visible sibling', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT_ID, 'unrestricted');
+    const lane = makeDs({ pendingRepo: true, pendingPrompt: 'owner opening', worker: null });
+    lane.session.personalSubstituteSessionLane = 'unrestricted';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ pendingRepo: false, repoCardMessageId: 'om_legacy_picker' });
+    legacy.session.sessionId = 'uuid-legacy';
+    const { deps, sessionReply } = makeDeps(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, APP_ID), lane);
+
+    await handleCardAction(makeSelectEvent('repo_switch', '/repos/alpha'), deps, APP_ID);
+
+    expect(lane.pendingRepo).toBe(false);
+    expect(lane.workingDir).toBe('/repos/alpha');
+    expect(forkWorker).toHaveBeenCalledWith(lane, { content: 'mock-prompt' }, expect.anything());
+    expect(forkWorker).not.toHaveBeenCalledWith(legacy, expect.anything(), expect.anything());
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(sessionReply.mock.calls[0]![1]).toContain('已选择');
+    expect(sessionReply.mock.calls.every(call => call[0] === ROOT_ID)).toBe(true);
+  });
+
+  it('skip_repo resolves the same personal lane through the value-action path', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT_ID, 'read-only');
+    const lane = makeDs({ pendingRepo: true, pendingPrompt: 'read only opening', worker: null });
+    lane.session.personalSubstituteSessionLane = 'read-only';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ pendingRepo: false, repoCardMessageId: 'om_legacy_picker' });
+    legacy.session.sessionId = 'uuid-legacy';
+    const { deps } = makeDeps(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, APP_ID), lane);
+
+    await handleCardAction(makeSkipEvent(), deps, APP_ID);
+
+    expect(lane.pendingRepo).toBe(false);
+    expect(forkWorker).toHaveBeenCalledWith(lane, { content: 'mock-prompt' }, expect.anything());
+    expect(forkWorker).not.toHaveBeenCalledWith(legacy, expect.anything(), expect.anything());
   });
 
   it('pendingRepo selection forks the CLI with the buffered prompt', async () => {

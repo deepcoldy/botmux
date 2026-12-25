@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import {
   buildQuotePickerCard,
+  buildCodexAppThreadSelectCard,
+  buildAntigravitySharedConvSelectCard,
   buildRepoSelectCard,
   buildStreamingCard,
   buildTurnTerminalFooterPatch,
@@ -399,6 +401,22 @@ describe('streaming execution activity', () => {
   });
 });
 
+describe('shared-session selector source identity', () => {
+  it('pins the Codex App thread selector to its source session', () => {
+    const card = JSON.parse(buildCodexAppThreadSelectCard([], 'om_root', 'en', undefined, 'sess-codex-lane'));
+    expect(card.elements[1].actions[0].value).toMatchObject({
+      key: 'codex_app_thread_select', root_id: 'om_root', source_session_id: 'sess-codex-lane',
+    });
+  });
+
+  it('pins the Antigravity shared conversation selector to its source session', () => {
+    const card = JSON.parse(buildAntigravitySharedConvSelectCard([], 'om_root', 'en', 'sess-agy-lane'));
+    expect(card.elements[1].actions[0].value).toMatchObject({
+      key: 'antigravity_shared_conv_select', root_id: 'om_root', source_session_id: 'sess-agy-lane',
+    });
+  });
+});
+
 describe('buildQuotePickerCard & quotePickerFilter', () => {
   const entries: QuotePickerEntry[] = [
     { containerId: 'omt_a', containerKind: 'thread', title: '接口格式讨论', starterName: 'UserA', lastMessageAt: Date.now() - 60_000 },
@@ -451,6 +469,15 @@ describe('buildQuotePickerCard & quotePickerFilter', () => {
     ));
     expect(allValues(card).every(v => v.follow_up === 'qtok1')).toBe(true);
     expect(JSON.stringify(card)).toContain('读取并执行我的指令');
+  });
+
+  it('pins every callback to the exact source session when one is supplied', () => {
+    const card = parse(buildQuotePickerCard(
+      entries, 'oc_1', 'om_root', 'ou_me', 'zh', { selectedContainerId: 'omt_a' }, '', 'public', '', 'sess-lane',
+    ));
+    const values = allValues(card);
+    expect(values.length).toBeGreaterThan(0);
+    expect(values.every(v => v.session_id === 'sess-lane')).toBe(true);
   });
 
   it('carries the exclusion list through re-render actions', () => {

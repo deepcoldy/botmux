@@ -3,8 +3,8 @@ import { localeForBot, t } from '../i18n/index.js';
 import { normalizeRemoteRunnerBackendState } from '../adapters/backend/remote-runner-protocol.js';
 import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualForRow } from '../core/legacy-tmates.js';
 import type { DaemonSession } from '../core/types.js';
-import { larkTransportEnabled, sessionAnchorId, sessionKey } from '../core/types.js';
-import { personalSubstituteSessionRoutingAnchor } from '../core/personal-substitute-session-lane.js';
+import { activeSessionKey, larkTransportEnabled, sessionAnchorId } from '../core/types.js';
+import { readDurableSessionControlCanonical } from './durable-session-control-canonical.js';
 import {
   closeBusyAlreadyConfirmed,
   type SessionCloseBusyState,
@@ -302,7 +302,7 @@ export function createDurableLarkSessionControlRuntime(
   const ownedPartitionKeys = (): string[] => {
     const partitions = new Set<string>();
     for (const ds of options.listActiveSessions()) {
-      const canonicalKey = sessionKey(sessionAnchorId(ds), options.larkAppId);
+      const canonicalKey = activeSessionKey(ds);
       if (ds.larkAppId === options.larkAppId
           && ds.session.status === 'active'
           && options.facade().ownsLease(canonicalKey)) {
@@ -347,26 +347,13 @@ export function createDurableLarkSessionControlRuntime(
     return undefined;
   };
 
-  const readCanonicalForControl = async (rootId: string, sessionId: string) => {
-    const readKey = async (key: string) => {
-      const record = await options.store.readSession(key);
-      return { key, record, session: canonicalPrimarySession(record) };
-    };
-    const visible = await readKey(sessionKey(rootId, options.larkAppId));
-    if (visible.session?.sessionId === sessionId) return visible;
-    // A card carries only the visible root, while personal privilege lanes have
-    // independent canonical keys. Exact sessionId matching selects the intended
-    // lane without allowing a replaced sibling to authorize the operation.
-    for (const lane of ['unrestricted', 'read-only'] as const) {
-      const candidate = await readKey(sessionKey(
-        personalSubstituteSessionRoutingAnchor(rootId, lane),
-        options.larkAppId,
-      ));
-      if (candidate.session?.sessionId === sessionId) return candidate;
-    }
-    // Preserve the existing missing/replaced behavior for ordinary controls.
-    return visible;
-  };
+  const readCanonicalForControl = (rootId: string, sessionId: string) =>
+    readDurableSessionControlCanonical({
+      store: options.store,
+      larkAppId: options.larkAppId,
+      rootId,
+      sessionId,
+    });
 
   const authorizeBeforeAck = async (raw: unknown): Promise<boolean> => {
     const data = record(raw);

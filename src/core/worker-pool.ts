@@ -24865,6 +24865,13 @@ export async function transferSession(
   forgetPublishedStreamingCardIdentity(ds);
   forgetStreamCardDisplayTarget(ds);
   rehomeReplyTargetState(ds);
+  // Personal lanes derive their process-isolation key from the visible route.
+  // Relay changed that route, so retaining the old explicit anchor would leave
+  // the live worker registered at the source while destination turns spawn a
+  // second process. Principal-lane virtual anchors keep their existing rules.
+  if (ds.session.personalSubstituteSessionLane) {
+    ds.runtimeRoutingAnchor = storedRuntimeSessionAnchorId(ds.session);
+  }
 
   sessionStore.updateSession(ds.session);
 
