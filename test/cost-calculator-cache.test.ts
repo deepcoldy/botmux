@@ -825,6 +825,83 @@ describe('readSessionTokenUsageFile caching', () => {
     }
   });
 
+  it('clears the preventive incomplete flag once a one-shot EIO back-scan recovers the model', () => {
+    // The EIO fallback caches a model-less tail whose incomplete flag means
+    // "model not recovered yet", not confirmed mixed-model history. A later
+    // successful widen must be authoritative and restore the cost.
+    const p = join(dir, 'codex-eio-recovery-cost.jsonl');
+    const finalSize = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+    writeFileSync(p, '');
+    truncateSync(p, finalSize - 6 * 1024 * 1024);
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, Buffer.alloc(finalSize - fileSize(p), 0x20));
+    appendFileSync(p, `\n${codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 })}\n`);
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+
+    const tailBase = fileSize(p) - CODEX_USAGE_TRANSCRIPT_TAIL_BYTES;
+    const fsReadSync = vi.mocked(readSync);
+    const originalReadSync = fsReadSync.getMockImplementation() as unknown as (
+      fd: number, buffer: Buffer, offset: number, length: number, position: number | null,
+    ) => number;
+    let eioRemaining = 1;
+    fsReadSync.mockImplementation(((fd: number, buffer: Buffer, offset: number, length: number, position: number | null) => {
+      if (eioRemaining > 0 && length > 1 && typeof position === 'number' && position < tailBase) {
+        eioRemaining -= 1;
+        const error = new Error('simulated one-shot EIO in back-scan region') as NodeJS.ErrnoException;
+        error.code = 'EIO';
+        throw error;
+      }
+      return originalReadSync(fd, buffer, offset, length, position);
+    }) as typeof readSync);
+    try {
+      const first = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(first.tokens?.model).toBeFalsy();
+      expect(first.tokens?.modelAttributionIncomplete).toBe(true);
+
+      const second = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+      expect(second.tokens?.model).toBe('gpt-5');
+      expect(second.tokens?.modelAttributionIncomplete).toBeUndefined();
+      expect(estimateCostUsd(second.tokens as any, resolveCardPricingConfig())).toBe(1.25);
+    } finally {
+      fsReadSync.mockImplementation(originalReadSync as typeof readSync);
+    }
+  });
+
+  it('does not inherit attribution from a same-inode truncate rewrite smaller than the cached frontier', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-oversized-truncate-rewrite.jsonl');
+    writeFileSync(p, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n');
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    const prefixEnd = fileSize(p);
+    truncateSync(p, prefixEnd + 48 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n`);
+    const afterModel = fileSize(p);
+    truncateSync(p, afterModel + 24 * MiB);
+    appendFileSync(p, `\n${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+    appendFileSync(p, `${codexModelLine('gpt-5-mini')}\n`);
+    expect(readSessionTokenUsageFile(p, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    // Same path/inode, truncated and rewritten as a shorter oversized
+    // single-model transcript. The cached frontier (~old EOF) no longer applies.
+    writeFileSync(p, '');
+    const newSize = MAX_USAGE_TRANSCRIPT_BYTES + 2 * MiB;
+    truncateSync(p, newSize - 4096);
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 })}\n`);
+
+    const rewritten = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(rewritten.model).toBe('gpt-5');
+    expect(rewritten.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(rewritten, resolveCardPricingConfig())).toBe(1.25);
+  });
+
   it('keeps serving the retained tail on throttled non-fresh reads while model recovery is pending', () => {
     // P2-2: under a persistent back-scan failure the pending marker must not
     // cancel the 15s reparse throttle for ordinary non-fresh dashboard reads.

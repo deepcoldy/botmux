@@ -1243,15 +1243,6 @@ function readCodexTokenAggregateCached(
   const sameOpenFileAsCache = !!cached
     && cached.dev === fdStat.dev
     && cached.ino === fdStat.ino;
-  // Tracked replay windows include the source lines needed to rederive the
-  // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
-  // latch (mixed-model history no bounded window can reconstruct) is carried
-  // across. Oversized tail/widen windows cannot reach older history: inherit
-  // the prior final determination as well, including its derived flag.
-  const priorAggregateAttributionIncomplete = sameOpenFileAsCache
-    && previousAgg?.modelAttributionIncomplete === true;
-  const priorAttributionIncomplete = priorAggregateAttributionIncomplete
-    || (sameOpenFileAsCache && cached?.result?.modelAttributionIncomplete === true);
   // A degraded entry whose model recovery failed on a read error must not take
   // the small tracked-replay window: that window only covers recent metric
   // sources and cannot reach the model line inside the back-scan region. Force
@@ -1262,6 +1253,21 @@ function readCodexTokenAggregateCached(
     && cached.canReadIncrementally
     && cached.offset > 0
     && fdStat.size >= cached.offset;
+  // Attribution history may only carry over on an append-only continuation
+  // past the durable frontier: a same-inode truncate/rewrite (smaller than the
+  // frontier) invalidates it. A pending recovery entry holds a preventive
+  // missing-model flag from the failed widen, so a successful retry is
+  // authoritative and must be allowed to clear it.
+  const inheritPriorAttribution = canConsiderReplay && !modelRecoveryPending;
+  // Tracked replay windows include the source lines needed to rederive the
+  // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
+  // latch (mixed-model history no bounded window can reconstruct) is carried
+  // across. Oversized tail/widen windows cannot reach older history: inherit
+  // the prior final determination as well, including its derived flag.
+  const priorAggregateAttributionIncomplete = inheritPriorAttribution
+    && previousAgg?.modelAttributionIncomplete === true;
+  const priorAttributionIncomplete = priorAggregateAttributionIncomplete
+    || (inheritPriorAttribution && cached?.result?.modelAttributionIncomplete === true);
   const oversized = fdStat.size > MAX_USAGE_TRANSCRIPT_BYTES;
   const candidateReplayBaseOffset = canConsiderReplay
     ? earliestCodexReplaySourceOffset(previousAgg)
