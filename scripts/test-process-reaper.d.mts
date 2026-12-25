@@ -92,6 +92,7 @@ export declare function reconcileSocketInspection(
   socket: string,
   env?: NodeJS.ProcessEnv,
   deadlineMs?: number,
+  eligibleSockets?: Set<string> | null,
 ): SocketInspectionResult;
 export interface ReapRegisteredProcessesOptions {
   /** Real tmux binary used for socket-probe death corroboration (not the fence shim). */

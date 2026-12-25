@@ -1279,3 +1279,22 @@ describe('present-socket ownership with uninspectable holders', () => {
     expect(unknown.has('/tmp/bmx-sock')).toBe(true);
   });
 });
+
+describe.skipIf(!linux || !realTmux)('reconcile holder-evidence gating', () => {
+  it('keeps holder-backed unknown when the socket is not absence-eligible', () => {
+    // A pathname probe can say not-running while an unlinked old holder still
+    // keeps the socket inode alive; eligibility (complete scan, no holder
+    // evidence) must gate clearing.
+    const socket = join(mkdtempSync('/tmp/bmx-eligibility-'), 'sock');
+    const result = {
+      ok: false,
+      killServerStatus: 0,
+      tmuxFailed: [{ pid: 0, identity: 'inspection_unknown' as const, socket }],
+    };
+    const gated = reconcileSocketInspection(result, realTmux!, socket, process.env, 2_000, new Set());
+    expect(gated.tmuxFailed).toHaveLength(1);
+
+    const eligible = reconcileSocketInspection(result, realTmux!, socket, process.env, 5_000, new Set([socket]));
+    expect(eligible.tmuxFailed).toEqual([]);
+  });
+});

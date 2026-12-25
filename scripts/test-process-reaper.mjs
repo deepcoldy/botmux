@@ -122,10 +122,15 @@ export function socketProbeState(tmux, socket, env, timeoutMs = 2_000) {
  * failure is kept (fail-closed): callers retain the root and fail loudly.
  * (申晗 12-01 CI 红五分片；Kimi R7 指出 timeout 不得当死亡证明。)
  */
-export function reconcileSocketInspection(result, tmux, socket, env, deadlineMs = RECONCILE_NOT_RUNNING_DEADLINE_MS) {
+export function reconcileSocketInspection(result, tmux, socket, env, deadlineMs = RECONCILE_NOT_RUNNING_DEADLINE_MS, eligibleSockets = null) {
   const hasUnknown = result.tmuxFailed.some(
     f => f.identity === 'inspection_unknown' && f.socket === socket,
   );
+  // Holder-backed uncertainty must not be cleared by a pathname probe: an
+  // unlinked/foreign holder can keep the socket inode alive while connect()
+  // still refuses at the pathname. Only sockets with a complete scan and no
+  // holder evidence are authoritative absence candidates.
+  if (eligibleSockets !== null && !eligibleSockets.has(socket)) return result;
   // The three-state probe is the authoritative settlement: only two consecutive
   // EXPLICIT not-running diagnostics clear the uncertainty. A timeout /
   // permission / unknown probe keeps the failure (fail-closed). The pass's own
@@ -390,6 +395,7 @@ function discoverTmuxServers(sockets) {
         if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
           // Same scoping as readProcFd: the socket table presence pass decides
           // whether a target path is still alive without this fd mapping.
+          uninspectableHolderPids.add(pid);
           scanError('readlinkProcFd', error, { pid, fd });
         }
         continue;
@@ -412,7 +418,7 @@ function discoverTmuxServers(sockets) {
   // unlinked holder whose deleted inode keeps the table entry. Absent paths have
   // no listener and are safe despite foreign processes.
   classifyPresentSockets(new Set(inodeToSocket.values()), holderSockets, unknownHolderSockets, uninspectableHolderPids.size);
-  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors, uninspectableHolderPids: [...uninspectableHolderPids] };
+  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors, uninspectableHolderPids: [...uninspectableHolderPids], presentSockets: [...new Set(inodeToSocket.values())] };
 }
 
 /** Ownership decision for sockets present in the unix table. When an
@@ -453,12 +459,16 @@ function reapingCandidates(registered, intents, discover = discoverTmuxServers) 
   for (const socket of discovered.unknownHolderSockets) unresolvedSockets.add(socket);
   const unresolved = [...unresolvedSockets]
     .map(socket => ({ pid: 0, identity: 'inspection_unknown', socket }));
-  // A socket probe can prove that no server answers at the pathname, not that
-  // no original process survives an unlink. Only a complete holder scan with no
-  // contrary holder is eligible for the subsequent two-probe reconciliation.
+  // Socket-probe reconciliation is authoritative only when the scan is
+  // complete and there is no uninspectable holder that could keep THIS path's
+  // unix-table entry alive (an old unlinked EACCES holder masked by a readable
+  // replacement). A path absent from the table is safe; ps-identity unknown for
+  // a readable/reaped holder still uses the two-probe absence proof.
+  const presentSockets = new Set(discovered.presentSockets ?? []);
+  const uninspectableCount = (discovered.uninspectableHolderPids ?? []).length;
   const noHolderSockets = new Set(discovered.scanComplete
     ? [...intents.keys()].filter(socket =>
-      !discovered.holderSockets.has(socket) && !discovered.unknownHolderSockets.has(socket))
+      !(uninspectableCount > 0 && presentSockets.has(socket)))
     : []);
   return {
     refs: [...refs.values()],
@@ -552,6 +562,7 @@ function killSocketOnce(tmux, socket, options, registryRoot) {
       tmuxFailed,
     },
     handled,
+    eligibleSockets: candidates.noHolderSockets,
   };
 }
 
@@ -593,7 +604,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   const start = Date.now();
   let settled = pass.handled;
   let waitedForOutstanding = false;
-  result = reconcileSocketInspection(result, tmux, socket, env);
+  result = reconcileSocketInspection(result, tmux, socket, env, undefined, pass.eligibleSockets);
   for (;;) {
     const intents = registeredServerIntents(registryRoot);
     const intent = intents.get(socket);
@@ -615,9 +626,10 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
       // If another client kept the socket outstanding after an earlier server
       // was reaped, this final pass also catches that client's replacement.
       if (!settled || waitedForOutstanding) {
+        const finalPass = killSocketOnce(tmux, socket, options, registryRoot);
         result = reconcileSocketInspection(
-          killSocketOnce(tmux, socket, options, registryRoot).result,
-          tmux, socket, env,
+          finalPass.result,
+          tmux, socket, env, undefined, finalPass.eligibleSockets,
         );
       }
       if (intent?.legacy && elapsed >= LEGACY_INTENT_GRACE_MS) {
@@ -635,7 +647,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
     }
     sleep(25);
     pass = killSocketOnce(tmux, socket, options, registryRoot);
-    result = reconcileSocketInspection(pass.result, tmux, socket, env);
+    result = reconcileSocketInspection(pass.result, tmux, socket, env, undefined, pass.eligibleSockets);
     if (pass.handled) settled = true;
   }
   // For the settled wrapper the authoritative outcome is the residual failure
@@ -857,7 +869,7 @@ export function reapRegisteredTestProcesses(root, options = {}) {
       for (const socket of eligibleSockets) {
         const remainingMs = settleDeadline - Date.now();
         if (remainingMs <= 0) break;
-        reconciled = reconcileSocketInspection(reconciled, tmux, socket, env, remainingMs);
+        reconciled = reconcileSocketInspection(reconciled, tmux, socket, env, remainingMs, eligibleSockets);
       }
       tmuxFailed = reconciled.tmuxFailed;
     }
