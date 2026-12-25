@@ -2920,7 +2920,7 @@ export function SessionsPage(): React.JSX.Element {
   const restartSession = useCallback(async (row: any, restartBtn?: HTMLButtonElement): Promise<boolean> => {
     if (!sessionSupports(row, 'restart')) return false;
     if (restartCooldownIds.current.has(row.sessionId)) return false;
-    if (!await confirm({ title: t('sessions.restartTitle'), message: restartConfirmMessage(row), danger: true })) return false;
+    if (!await confirm({ title: t('sessions.restartConfirmTitle'), message: restartConfirmMessage(row), danger: true })) return false;
     if (restartBtn) restartBtn.disabled = true;
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/restart`, { method: 'POST', ...providerMutationOptions(row) });

@@ -819,6 +819,10 @@ export interface BridgeTurnStartEvidence {
   fullContentMatch: boolean;
   exactContentMatch?: boolean;
   sourceJsonlPath?: string;
+  /** Display-only proof that a queued_command folded into the native turn already
+   *  running. Unlike absorbedIntoTurnId this carries no reply-routing meaning:
+   *  background-wake promotion intentionally leaves that host field unset. */
+  claudeTranscriptFoldedIntoRunningTurn?: true;
 }
 
 const MAX_TRACKED_CHAIN_UUIDS = 512;
@@ -3647,6 +3651,7 @@ export class BridgeTurnQueue {
     this.onLarkTurnStarted?.(next, {
       fullContentMatch,
       exactContentMatch,
+      claudeTranscriptFoldedIntoRunningTurn: true,
       ...(sourceJsonlPath ? { sourceJsonlPath } : {}),
     });
     return true;
