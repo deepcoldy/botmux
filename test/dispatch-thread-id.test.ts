@@ -153,9 +153,15 @@ function harness(mode: Mode, options: {
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
     isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
     isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
-    resolveSessionContext: () => options.freshTurnId
+    resolveSessionContext: (_dataDir: string, _envSessionId: string | undefined) => options.freshTurnId
       ? { sessionId: 'source', turnId: options.freshTurnId }
       : undefined,
+    // cmdDispatch and findAncestorSessionContext now route through the CLI-layer
+    // OpenCode 2 origin wrapper. No OpenCode 2 shared-service origin exists in
+    // this sandbox, so the wrapper falls through to the overridable state stub.
+    checkOpenCode2CliOrigin: () => undefined,
+    resolveCliSessionContext: (dataDir: string, envSessionId: string | undefined) =>
+      state.resolveSessionContext(dataDir, envSessionId),
     process: {
       env: {
         SESSION_DATA_DIR: '/isolated/data',

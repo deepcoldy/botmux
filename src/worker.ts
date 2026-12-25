@@ -738,6 +738,7 @@ import { filterHermesEventsForBotmuxSession } from './services/hermes-session-fi
 import { currentOpenCodeOffset, drainOpenCodeSession } from './services/opencode-transcript.js';
 import { findOpenCodeOpeningSession, latestOpenCodeSessionForBotmuxSession } from './adapters/cli/opencode.js';
 import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
+import { startOpenCode2SharedService, usesOpenCode2Service } from './core/opencode2-service-start.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
 import {
@@ -58773,6 +58774,15 @@ async function spawnCliBody(
       if (runtime) runtime.env[CODEX_APP_CONTROL_BOOTSTRAP_ENV] = codexAppControlBootstrapPathForSpawn;
     }
     if (!cfg.adoptMode && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)) {
+      // The shared service belongs outside the pane's KillMode=control-group
+      // scope. Never pre-launch a sandboxed client on the host.
+      if (process.platform === 'linux' && cfg.cliId === 'opencode2' && !sandboxRequested
+        && !cfg.wrapperCli?.trim() && !runtime && !cfg.existingAppServerEndpoint && !cfg.sharedServer
+        && usesOpenCode2Service(cfg.cliVersion, args)) {
+        await startOpenCode2SharedService({
+          cliPath: cliAdapter.resolvedBin, env: process.env, paneEnv: { ...childEnv, ...perBotInjectEnv },
+        });
+      }
       // Wrap the command executed INSIDE the pane, not `tmux new-session`.
       // The shared tmux server keeps its own cgroup while the owned CLI and all
       // of its command descendants enter this per-session scope.
