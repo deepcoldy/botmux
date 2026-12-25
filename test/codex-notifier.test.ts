@@ -479,18 +479,18 @@ describe('buildCodexCompletionCard', () => {
     expect(card.body.elements.some((el: any) => el.tag === 'img')).toBe(false);
   });
 
-  it('shrinks oversized tables to the 30KB budget while keeping the truncation notice and actions', () => {
+  it('shrinks wide tables to the 30KB budget while keeping the notice and actions', () => {
     // Wide tables expand into one object per row/column and can exceed the
-    // wire budget even with the 6500-char preview cap; narrow tables do not
-    // reach the truncation branch.
-    const columns = Array.from({ length: 70 }, (_, index) => `column_${index}_name`);
-    const rows = Array.from({ length: 300 }, () => `|${columns.map(() => 'x').join('|')}|`);
+    // wire budget even after the 6500-char preview cap; keep the source under
+    // the line ceiling so the byte-budget binary search is what shrinks it.
+    const columns = Array.from({ length: 120 }, (_, index) => `column_${index}_name`);
+    const rows = Array.from({ length: 60 }, () => `|${columns.map(() => 'x').join('|')}|`);
     const tableMarkdown = [
       `|${columns.join('|')}|`,
       `|${columns.map(() => '---').join('|')}|`,
       ...rows,
     ].join('\n');
-    const event = { ...validEvent('oversized-table'), finalPreview: tableMarkdown.slice(0, 6500) };
+    const event = { ...validEvent('oversized-table'), finalPreview: tableMarkdown };
     const serialized = buildCodexCompletionCard(event, { platform: 'darwin' });
     const bytes = turnReplyCardRequestBytes(serialized, 'ou_'.padEnd(35, '0'), codexNotifierMessageUuid(event.eventId));
     expect(bytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
@@ -501,6 +501,44 @@ describe('buildCodexCompletionCard', () => {
       .filter((el: any) => el.tag === 'markdown')
       .map((el: any) => String(el.content));
     expect(markdownContents.some((content: string) => content.includes('…'))).toBe(true);
+    // The length cap and the byte-budget search must not stack two markers.
+    expect(serialized.split('…').length - 1).toBe(1);
+  });
+
+  it('keeps the truncation marker outside the table when the 6500-char cap cuts a row', () => {
+    // Few lines (below the 30-line ceiling) but each row is long, so the
+    // character cap truncates mid-table; the marker must survive as a
+    // standalone element instead of being absorbed into an extra table cell.
+    const cell = 'x'.repeat(320);
+    const rows = Array.from({ length: 24 }, (_, index) => `| row_${index} | ${cell} |`);
+    const tableMarkdown = ['| A | B |', '| --- | --- |', ...rows].join('\n');
+    expect(tableMarkdown.length).toBeGreaterThan(6500);
+    const event = { ...validEvent('char-cap-table'), finalPreview: tableMarkdown };
+    const card = JSON.parse(buildCodexCompletionCard(event, { platform: 'darwin' }));
+    const table = card.body.elements.find((el: any) => el.tag === 'table');
+    expect(table).toBeTruthy();
+    expect(JSON.stringify(table.rows)).not.toContain('…');
+    const outsideTable = card.body.elements.some(
+      (el: any) => el.tag === 'markdown' && String(el.content).includes('…'),
+    );
+    expect(outsideTable).toBe(true);
+  });
+
+  it('bounds long plain-text previews to the legacy 30-line height', () => {
+    const preview = Array.from({ length: 1000 }, (_, index) => `line-${index}`).join('\n');
+    const serialized = buildCodexCompletionCard({ ...validEvent('many-lines'), finalPreview: preview });
+    const card = JSON.parse(serialized);
+    const visibleUnits = card.body.elements.reduce((total: number, el: any) => {
+      if (el.tag === 'markdown' && typeof el.content === 'string') {
+        return total + el.content.split('\n').length;
+      }
+      if (el.tag === 'table') return total + el.rows.length;
+      return total;
+    }, 0);
+    expect(visibleUnits).toBeLessThanOrEqual(45);
+    expect(serialized).toContain('line-0');
+    expect(serialized).not.toContain('line-999');
+    expect(serialized).toContain('…');
   });
 });
 

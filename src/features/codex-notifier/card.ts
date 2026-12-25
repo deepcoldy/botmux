@@ -22,14 +22,35 @@ function safeSingleLine(value: string, maxLength: number): string {
   return chars.length > maxLength ? `${chars.slice(0, maxLength - 1).join('')}…` : normalized;
 }
 
+/** Legacy `div/plain_text lines: 30` preview ceiling; the Markdown widget has
+ * no client-side line clamp, so keep a bounded height for long replies. */
+const PREVIEW_MAX_LINES = 30;
+
+function withTruncationMarker(text: string): string {
+  // Blank line keeps the marker outside a table row / code fence / list item;
+  // otherwise the renderer absorbs it into a cell or block and hides it.
+  return `${text.trimEnd()}\n\n…`;
+}
+
 function safeMultiline(value: string, maxLength: number): string {
-  const normalized = value
+  let normalized = value
     .replace(/\r\n?/g, '\n')
     .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
+  let truncated = false;
   const chars = Array.from(normalized);
-  return chars.length > maxLength ? `${chars.slice(0, maxLength - 1).join('')}…` : normalized;
+  if (chars.length > maxLength) {
+    // Reserve code points for the "\n\n…" marker.
+    normalized = chars.slice(0, Math.max(0, maxLength - 3)).join('');
+    truncated = true;
+  }
+  const lines = normalized.split('\n');
+  if (lines.length > PREVIEW_MAX_LINES) {
+    normalized = lines.slice(0, PREVIEW_MAX_LINES).join('\n');
+    truncated = true;
+  }
+  return truncated ? withTruncationMarker(normalized) : normalized;
 }
 
 function escapeMarkdownText(value: string): string {
@@ -187,7 +208,10 @@ export function buildCodexCompletionCard(
 
   // Rendered tables/structures can expand beyond Feishu's 30KB card request limit;
   // shrink the preview markdown to the longest prefix that fits the wire budget.
-  const chars = Array.from(finalPreview);
+  // The length/line cap may already append the "\n\n…" marker; search the content
+  // without it so every attempt appends exactly one marker.
+  const searchPreview = finalPreview.replace(/\n\n…$/, '');
+  const chars = Array.from(searchPreview);
   let lo = 0;
   let hi = chars.length - 1;
   let best = assembleCompletionCard(meta, prefixElements, [], suffixElements, messageUuid).serialized;
