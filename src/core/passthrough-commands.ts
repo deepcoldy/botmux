@@ -209,6 +209,33 @@ export function cliSupportsSessionModelAction(
 }
 
 /**
+ * Whether a session model pick is applied through the managed restart's launch
+ * path instead of a raw `/model <slug>` write into the CLI generation that is
+ * about to be torn down. Sending both races the writer's text/Enter window
+ * against restart teardown and can surface a false `raw_input_write_failed`
+ * even though the replacement process already starts with the pinned model.
+ *
+ * - codex / onlyloops: dedicated branches (one-shot native-thread pin apply for
+ *   Codex RPC app-server sessions; framed ACP live switch for OnlyLoops).
+ * - traex: the ordinary tmux/hc respawn argv carries `--model <pin>`. Hybrid
+ *   RPC (`codexRpcInput`) sessions are the exception: their `--remote resume`
+ *   argv deliberately omits `--model` and has no settings/update pin channel
+ *   yet, so they still need the native `/model` write today.
+ *
+ * Other CLIs keep the legacy passthrough + restart path: this predicate only
+ * claims restart application where the launch path was verified to carry the
+ * pin; an unverified resume semantics must not silently lose the native switch.
+ */
+export function modelPickUsesManagedRestart(
+  cliId: string | undefined,
+  opts: { rpcHybrid?: boolean } = {},
+): boolean {
+  if (cliId === 'codex' || cliId === 'onlyloops') return true;
+  if (cliId === 'traex' && opts.rpcHybrid !== true) return true;
+  return false;
+}
+
+/**
  * Normalize a single custom passthrough command: lowercase, must match the
  * slash-command shape, and must not shadow a daemon command (passthrough is
  * checked BEFORE DAEMON_COMMANDS in the router). Returns null for anything that

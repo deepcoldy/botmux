@@ -22,6 +22,8 @@ const SEND_TEXT_MAX_BYTES = 128 * 1024;
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,125}$/;
+const UNION_ID_RE = /^on_[A-Za-z0-9_-]{1,125}$/;
+const USER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MACHINE_ID_RE = /^[A-Za-z0-9_-]{1,200}$/;
 const BOT_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 const STATUS_RE = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -75,13 +77,20 @@ export interface StewardHostServiceDeps {
   sendTimeoutMs?: number;
 }
 
+export interface StewardMention {
+  name: string;
+  openId?: string;
+  unionId?: string;
+  userId?: string;
+}
+
 export interface StewardSendRequest {
   action: 'send-as-owner';
   text: string;
   chatId?: string;
   replyToMessageId?: string;
   replyInThread?: boolean;
-  mentions: Array<{ openId: string; name: string }>;
+  mentions: StewardMention[];
   clientRequestId: string;
 }
 
@@ -131,11 +140,20 @@ function parseSend(body: Record<string, unknown>): StewardSendRequest {
   const seen = new Set<string>();
   const mentions = body.mentions.map(raw => {
     const rec = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw as Record<string, unknown> : {};
-    const openId = stringField(rec.openId) ?? '';
+    const openId = stringField(rec.openId);
+    const unionId = stringField(rec.unionId);
+    const userId = stringField(rec.userId);
     const name = stringField(rec.name)?.trim() ?? '';
-    if (!OPEN_ID_RE.test(openId) || !name || name.length > 200 || /[\r\n\0]/.test(name) || seen.has(openId)) fail('invalid_mentions');
-    seen.add(openId);
-    return { openId, name };
+    const identities = [openId, unionId, userId].filter((id): id is string => !!id);
+    const id = identities[0] ?? '';
+    if (identities.length !== 1 || !name || name.length > 200 || /[\r\n\0]/.test(name) || seen.has(id)
+      || (openId !== undefined && !OPEN_ID_RE.test(openId))
+      || (unionId !== undefined && !UNION_ID_RE.test(unionId))
+      || (userId !== undefined && (!USER_ID_RE.test(userId) || userId.startsWith('ou_') || userId.startsWith('on_')))) {
+      fail('invalid_mentions');
+    }
+    seen.add(id);
+    return { name, ...(openId ? { openId } : {}), ...(unionId ? { unionId } : {}), ...(userId ? { userId } : {}) };
   });
   return {
     action: 'send-as-owner', text, ...(chatId ? { chatId } : {}),
@@ -182,10 +200,11 @@ function parseMessages(body: Record<string, unknown>): StewardMessagesRequest {
 
 function sendFailure(outcome: Extract<OwnerPlatformSendOutcome, { ok: false }>, credentialsUrl: string | null): never {
   const code = outcome.code === 'platform_not_deployed' ? 'platform_send_as_user_unsupported' : outcome.code;
-  const status = code === 'owner_not_authorized' || code === 'owner_not_teammate' || code === 'steward_session_required' ? 403
-    : code === 'platform_send_as_user_unsupported' ? 501
-      : code === 'platform_unbound' || code === 'credential_grant_unavailable' ? 503
-        : outcome.providerAttempted ? 502 : 409;
+  const status = code === 'text_too_large' ? 413
+    : code === 'owner_not_authorized' || code === 'owner_not_teammate' || code === 'steward_session_required' ? 403
+      : code === 'platform_send_as_user_unsupported' ? 501
+        : code === 'platform_unbound' || code === 'credential_grant_unavailable' ? 503
+          : outcome.providerAttempted ? 502 : 409;
   const authorizeUrl = outcome.authorizeUrl ?? (code === 'owner_not_authorized' ? credentialsUrl ?? undefined : undefined);
   throw new StewardRequestError(code, status, {
     providerAttempted: outcome.providerAttempted,
@@ -250,14 +269,17 @@ export class StewardHostService {
     const signature = normalizeOwnerSendSignature(bot.steward?.ownerSendSignature ?? '');
     const snapshot = JSON.stringify([bot.larkAppId, owner?.openId ?? '', owner?.unionId ?? '', signature]);
     const mentionText = request.mentions
-      .map(mention => `<at user_id="${mention.openId}">${encodeMentionName(mention.name)}</at>`)
+      .map(mention => `<at user_id="${mention.openId ?? mention.unionId ?? mention.userId}">${encodeMentionName(mention.name)}</at>`)
       .join(' ');
     const safeBody = request.text.replace(/<at\b/gi, '&lt;at').replace(/<\/at\s*>/gi, '&lt;/at&gt;');
-    const text = appendOwnerSendSignature(`${mentionText ? `${mentionText} ` : ''}${safeBody}`, signature);
-    if (Buffer.byteLength(text, 'utf8') > SEND_TEXT_MAX_BYTES) fail('text_too_large', 413);
+    // Keep the legacy canonical text for size/conflict checks. The actual send
+    // passes structured mentions/signature separately so rich-post rendering
+    // cannot duplicate either of them.
+    const canonicalText = appendOwnerSendSignature(`${mentionText ? `${mentionText} ` : ''}${safeBody}`, signature);
+    if (Buffer.byteLength(canonicalText, 'utf8') > SEND_TEXT_MAX_BYTES) fail('text_too_large', 413);
     const requestKey = `${ctx.sessionId}\0${request.clientRequestId}`;
     const fingerprint = createHash('sha256').update(JSON.stringify({
-      bot: bot.larkAppId, owner, target: [request.chatId ?? '', request.replyToMessageId ?? '', request.replyInThread], text,
+      bot: bot.larkAppId, owner, target: [request.chatId ?? '', request.replyToMessageId ?? '', request.replyInThread], text: canonicalText,
     })).digest('hex');
     const previous = this.sendRequests.get(requestKey);
     if (previous && previous.fingerprint !== fingerprint) fail('client_request_id_reused', 409);
@@ -301,7 +323,9 @@ export class StewardHostService {
         ...(request.replyToMessageId ? { replyToMessageId: request.replyToMessageId } : {}),
         replyInThread: request.replyInThread,
       },
-      text,
+      text: safeBody,
+      ownerSendSignature: signature,
+      mentions: request.mentions,
       clientRequestId: providerRequestId,
       ...(this.deps.sendTimeoutMs !== undefined ? { timeoutMs: this.deps.sendTimeoutMs } : {}),
       beforeGrant: assertAuthority,

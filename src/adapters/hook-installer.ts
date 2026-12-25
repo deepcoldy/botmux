@@ -4,15 +4,22 @@
  * 把 botmux 的 askUserQuestion hook 写入各 CLI 的配置文件。
  * 幂等：写前比对内容，相同则跳过；展开 ~ 路径；出错只 warn 不抛。
  */
-import { readFileSync, mkdirSync, existsSync, chmodSync, statSync } from 'node:fs';
+import { readFileSync, mkdirSync, existsSync, chmodSync, statSync, rmSync } from 'node:fs';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { stewardBoardSyncHookOn, type StewardConfig } from '../core/decision-board/model.js';
 import { join, dirname } from 'node:path';
 import { homedir } from 'node:os';
 import { logger } from '../utils/logger.js';
-import { antigravityBoardSyncHookCommandParts, hookCommandParts, zcodeSessionHookCommandParts } from './hook-command.js';
+import {
+  antigravityBoardSyncHookCommandParts,
+  boardSyncHookCommandParts,
+  botmuxShellCommand,
+  hookCommandParts,
+  zcodeSessionHookCommandParts,
+} from './hook-command.js';
 import { shellQuote } from '../core/cli-launch-mode.js';
+import { grokHooksDir } from '../services/grok-paths.js';
 
 // ─── 类型 ────────────────────────────────────────────────────────────────────
 
@@ -143,6 +150,18 @@ function botmuxHookSuffix(hookCommand: string): string {
  * 生产安装入口通常叫 `botmux`；本地 `bun run use:here --binary` 会指向
  * `dist-bin/botmux-<plat>-<arch>[-musl]`，因此也需精确覆盖这些构建产物名。
  */
+function isBotmuxExecutableBasename(basename: string): boolean {
+  return basename === 'cli.js'
+    || basename === 'cli.ts'
+    || basename === 'standalone-entry.js'
+    || basename === 'standalone-entry.ts'
+    || basename === 'botmux'
+    || basename === 'botmux.exe'
+    || /^botmux-linux-(?:x64|arm64)(?:-musl)?$/.test(basename)
+    || /^botmux-darwin-(?:x64|arm64)$/.test(basename)
+    || /^botmux-windows-(?:x64|arm64)(?:\.exe)?$/.test(basename);
+}
+
 function isBotmuxHookCommand(command: string, suffix: string): boolean {
   const trimmed = command.trimEnd();
   if (!trimmed.endsWith(suffix)) return false;
@@ -151,13 +170,68 @@ function isBotmuxHookCommand(command: string, suffix: string): boolean {
   if (!target) return false;
   const slash = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'));
   const basename = target.slice(slash + 1);
-  return basename === 'cli.js'
-    || basename === 'cli.ts'
-    || basename === 'botmux'
-    || basename === 'botmux.exe'
-    || /^botmux-linux-(?:x64|arm64)(?:-musl)?$/.test(basename)
-    || /^botmux-darwin-(?:x64|arm64)$/.test(basename)
-    || /^botmux-windows-(?:x64|arm64)(?:\.exe)?$/.test(basename);
+  return isBotmuxExecutableBasename(basename);
+}
+
+/**
+ * Identify a botmux-managed board-sync hook command across plain and POSIX-guarded
+ * invocation forms (`if [ -n "${BOTMUX_LARK_APP_ID:-}" ] ...; then exec <botmux> hook <cliId> board-sync; fi; ...`).
+ */
+export function isBotmuxBoardSyncHookCommand(command: string): boolean {
+  const guarded = /;\s*then\s+exec\s+([\s\S]+?);\s*fi\b/.exec(command);
+  const candidate = (guarded ? guarded[1]! : command).trimEnd();
+  const suffixMatch = /\s+hook(?:\s+[a-z0-9-]+)?\s+board-sync$/.exec(candidate);
+  if (!suffixMatch) return false;
+  const target = candidate.slice(0, suffixMatch.index).trimEnd().replace(/["']+$/, '');
+  if (!target) return false;
+  const slash = Math.max(target.lastIndexOf('/'), target.lastIndexOf('\\'));
+  const basename = target.slice(slash + 1);
+  return isBotmuxExecutableBasename(basename);
+}
+
+function stripBotmuxBoardSyncFromGroups(
+  hooks: Record<string, ClaudeHookGroup[]>,
+  eventName: string,
+): boolean {
+  const existing = hooks[eventName];
+  if (!Array.isArray(existing)) return false;
+  let removed = false;
+  const retained: ClaudeHookGroup[] = [];
+  for (const group of existing) {
+    if (!group || !Array.isArray(group.hooks)) {
+      retained.push(group);
+      continue;
+    }
+    const kept = group.hooks.filter(entry =>
+      !(entry && entry.type === 'command' && typeof entry.command === 'string' && isBotmuxBoardSyncHookCommand(entry.command)));
+    if (kept.length !== group.hooks.length) {
+      removed = true;
+      if (kept.length > 0) retained.push({ ...group, hooks: kept });
+    } else {
+      retained.push(group);
+    }
+  }
+  if (!removed) return false;
+  if (retained.length === 0) delete hooks[eventName];
+  else hooks[eventName] = retained;
+  return true;
+}
+
+function hasBotmuxBoardSyncInGroups(hooks: Record<string, unknown> | undefined): boolean {
+  if (!isRecord(hooks)) return false;
+  for (const eventName of ['PostToolUse', 'Stop']) {
+    const groups = hooks[eventName];
+    if (!Array.isArray(groups)) continue;
+    for (const group of groups) {
+      if (!isRecord(group) || !Array.isArray(group.hooks)) continue;
+      for (const entry of group.hooks) {
+        if (isRecord(entry) && entry.type === 'command' && typeof entry.command === 'string' && isBotmuxBoardSyncHookCommand(entry.command)) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /**
@@ -489,6 +563,8 @@ function installClaudeSettings(
   inheritClaudeEnvExclude: readonly string[] = [],
   stopFailureCommand?: string,
   preCompactCommand?: string,
+  boardSyncCommand?: string,
+  reconcileBoardSync = false,
 ): void {
   const settings: ClaudeSettings = readJsonFile<ClaudeSettings>(configPath) ?? {};
   let inheritedEnvState: { path: string; content: string } | undefined;
@@ -545,6 +621,12 @@ function installClaudeSettings(
   );
   for (const [event, groups] of Object.entries(audited)) {
     existingHooks[event] = [...(existingHooks[event] ?? []), ...groups];
+  }
+
+  // Steward board-sync hooks (PostToolUse/Bash + Stop): reconciled only when requested
+  // (startup with bot config or explicit sync), preserving unrelated user hooks.
+  if (reconcileBoardSync || boardSyncCommand) {
+    reconcileBoardSyncGroups(existingHooks, boardSyncCommand);
   }
 
   settings.hooks = existingHooks;
@@ -1191,8 +1273,15 @@ function installZcodeHooks(configPath: string, parts: { cmd: string; args: strin
 /** Our named hook in agy's hooks.json. */
 export const ANTIGRAVITY_HOOK_NAME = 'botmux';
 export const ANTIGRAVITY_HOOK_INSTALL = { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' } as const;
-const ANTIGRAVITY_BOARD_SYNC_TIMEOUT_S = 9;
-type ReadHookBots = () => readonly { cliId: string; steward?: StewardConfig }[];
+const BOARD_SYNC_HOOK_TIMEOUT_S = 9;
+const ANTIGRAVITY_BOARD_SYNC_TIMEOUT_S = BOARD_SYNC_HOOK_TIMEOUT_S;
+export interface HookBotSummary {
+  cliId: string;
+  cliConfigDir?: string;
+  cliPathOverride?: string;
+  steward?: StewardConfig;
+}
+type ReadHookBots = () => readonly HookBotSummary[];
 /** agy kills the handler at this many seconds and fails the tool call. Above
  *  the hook client's own default ask wait (24h, cli.ts runHook), so the client
  *  answers "nobody answered" before agy kills it. */
@@ -1215,6 +1304,14 @@ export function antigravityHookCommand(parts: { cmd: string; args: string[] }, b
   const run = [parts.cmd, ...parts.args].map(arg => /^[A-Za-z0-9_-]+$/.test(arg) ? arg : shellQuote(arg)).join(' ');
   const fallback = boardSync ? `; printf '{}\\n'` : '';
   return `if ${checks.join(' && ')}; then exec ${run}; fi; cat >/dev/null 2>&1 || :${fallback}`;
+}
+
+/** Fail-open board-sync hook shell command for any supported CLI. */
+export function boardSyncHookCommand(cliId: string, platform: NodeJS.Platform = process.platform): string {
+  if (platform === 'win32') {
+    return botmuxShellCommand(['hook', cliId, 'board-sync'], undefined, undefined, undefined, 'standalone-entry');
+  }
+  return antigravityHookCommand(boardSyncHookCommandParts(cliId), true);
 }
 
 function installAntigravityHooks(configPath: string, parts: { cmd: string; args: string[] },
@@ -1248,7 +1345,7 @@ function writeAntigravityHooks(configPath: string, parts: { cmd: string; args: s
   }
   const previous = existing[ANTIGRAVITY_HOOK_NAME];
   const installed = isRecord(previous);
-  let boardSync = false;
+  let boardSync: boolean | undefined;
   try {
     boardSync = readBots().some(bot => stewardBoardSyncHookOn(bot.steward)
       && (ensureAsk || installed || bot.cliId === 'antigravity'));
@@ -1265,7 +1362,11 @@ function writeAntigravityHooks(configPath: string, parts: { cmd: string; args: s
       hooks: [{ type: 'command', command: antigravityHookCommand(parts), timeout: ANTIGRAVITY_HOOK_TIMEOUT_S }],
     }],
   };
-  if (boardSync) {
+  if (boardSync === undefined && installed) {
+    // A transient config read failure is not an opt-out. Still repair the ask hook.
+    if (previous.PostToolUse !== undefined) spec.PostToolUse = previous.PostToolUse;
+    if (previous.Stop !== undefined) spec.Stop = previous.Stop;
+  } else if (boardSync) {
     const handler = {
       type: 'command', command: antigravityHookCommand(antigravityBoardSyncHookCommandParts(), true),
       timeout: ANTIGRAVITY_BOARD_SYNC_TIMEOUT_S,
@@ -1291,6 +1392,240 @@ export function syncAntigravityBoardSyncHooks(readBots: ReadHookBots): void {
   }
 }
 
+// ─── Multi-Agent Steward Board-Sync Hook Installers ───────────────────────────
+
+/** Reconcile only owned commands. Do not try to spread an unknown event shape. */
+function reconcileBoardSyncGroups(hooks: Record<string, ClaudeHookGroup[]>, command?: string): boolean {
+  if (['PostToolUse', 'Stop'].some(event => hooks[event] !== undefined && !Array.isArray(hooks[event]))) {
+    logger.warn('[hook] PostToolUse/Stop 格式异常，跳过 board-sync 同步');
+    return false;
+  }
+  const removedPost = stripBotmuxBoardSyncFromGroups(hooks, 'PostToolUse');
+  const removedStop = stripBotmuxBoardSyncFromGroups(hooks, 'Stop');
+  if (!command) return removedPost || removedStop;
+  const handler: ClaudeHookEntry = { type: 'command', command, timeout: BOARD_SYNC_HOOK_TIMEOUT_S };
+  hooks.PostToolUse = [...(hooks.PostToolUse ?? []), { matcher: 'Bash', hooks: [handler] }];
+  hooks.Stop = [...(hooks.Stop ?? []), { hooks: [handler] }];
+  return true;
+}
+
+/** Claude, Codex and Grok use the same grouped PostToolUse/Stop event format. */
+function syncGroupedBoardSyncHooks(configPath: string, cliId: string, enabled: boolean): void {
+  const expanded = expandHome(configPath);
+  if (!enabled && !existsSync(expanded)) return;
+  const codex = cliId === 'codex' || cliId === 'codex-app';
+  mkdirSync(dirname(expanded), { recursive: true, ...(codex ? { mode: 0o700 } : {}) });
+  withFileLockSync(expanded, () => {
+    const root = existsSync(expanded) ? readJsonFile<unknown>(expanded) : {};
+    if (!isRecord(root) || (root.hooks !== undefined && !isRecord(root.hooks))) {
+      logger.warn(`[hook] ${expanded} 格式异常，跳过 ${cliId} board-sync hook 同步`);
+      return;
+    }
+    const hooks = (root.hooks ?? {}) as Record<string, ClaudeHookGroup[]>;
+    if (!reconcileBoardSyncGroups(hooks, enabled ? boardSyncHookCommand(cliId) : undefined)) return;
+    if (codex || Object.keys(hooks).length) root.hooks = hooks;
+    else delete root.hooks;
+    // Grok 的专用文件也可能有用户自定义项。只有确实移除了托管命令且文件已空，才可删除。
+    if (cliId === 'grok' && !enabled && !Object.keys(root).length) {
+      rmSync(expanded, { force: true });
+      return;
+    }
+    const content = JSON.stringify(root, null, 2) + '\n';
+    if (writeIfChanged(expanded, content, codex ? 0o600 : undefined)) {
+      logger.info(`[hook] 已同步 ${cliId} board-sync hooks → ${expanded}`);
+    }
+  });
+}
+
+export function syncCodexBoardSyncHooksAtPath(configPath: string, enabled: boolean, cliId = 'codex'): void {
+  syncGroupedBoardSyncHooks(configPath, cliId, enabled);
+}
+
+function hasBotmuxBoardSyncInCursorHooks(hooks: Record<string, unknown> | undefined): boolean {
+  if (!isRecord(hooks)) return false;
+  for (const eventName of ['postToolUse', 'stop']) {
+    const entries = hooks[eventName];
+    if (!Array.isArray(entries)) continue;
+    if (entries.some(entry => isRecord(entry) && typeof entry.command === 'string' && isBotmuxBoardSyncHookCommand(entry.command))) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Reconcile Cursor (`cursor`) board-sync hooks in `~/.cursor/hooks.json` using Cursor's
+ *  native flat entry format (`version: 1`), preserving `__cursor-usage-v1` and user hooks. */
+export function syncCursorBoardSyncHooksAtPath(configPath: string, enabled: boolean): void {
+  const expanded = expandHome(configPath);
+  if (!enabled && !existsSync(expanded)) return;
+  mkdirSync(dirname(expanded), { recursive: true });
+  withFileLockSync(expanded, () => {
+    let config: Record<string, unknown> = { version: 1 };
+    if (existsSync(expanded)) {
+      const parsed = readJsonFile<unknown>(expanded);
+      if (!isRecord(parsed) || (parsed.version !== undefined && parsed.version !== 1)) {
+        logger.warn(`[hook] ${expanded} 不是合法的 Cursor hooks.json (version=1)，跳过 board-sync hook 同步`);
+        return;
+      }
+      config = { ...parsed };
+    }
+    if (config.hooks !== undefined && !isRecord(config.hooks)) {
+      logger.warn(`[hook] ${expanded} 的 hooks 字段格式异常，跳过 cursor board-sync hook 同步`);
+      return;
+    }
+    const hooks: Record<string, unknown> = isRecord(config.hooks) ? { ...config.hooks } : {};
+    if ((hooks.postToolUse !== undefined && !Array.isArray(hooks.postToolUse))
+      || (hooks.stop !== undefined && !Array.isArray(hooks.stop))) {
+      logger.warn(`[hook] ${expanded} 的 postToolUse/stop 字段格式异常，跳过 cursor board-sync hook 同步`);
+      return;
+    }
+    const hadAny = hasBotmuxBoardSyncInCursorHooks(hooks);
+    if (!enabled && !hadAny) return;
+    const isBoardSync = (entry: unknown) =>
+      isRecord(entry) && typeof entry.command === 'string' && isBotmuxBoardSyncHookCommand(entry.command);
+    const postToolUse = ((hooks.postToolUse ?? []) as unknown[]).filter(entry => !isBoardSync(entry));
+    const stop = ((hooks.stop ?? []) as unknown[]).filter(entry => !isBoardSync(entry));
+    if (enabled) {
+      const command = boardSyncHookCommand('cursor');
+      postToolUse.push({ command, matcher: 'Shell', timeout: BOARD_SYNC_HOOK_TIMEOUT_S });
+      stop.push({ command, timeout: BOARD_SYNC_HOOK_TIMEOUT_S, loop_limit: 1 });
+    }
+    if (postToolUse.length > 0) hooks.postToolUse = postToolUse;
+    else delete hooks.postToolUse;
+    if (stop.length > 0) hooks.stop = stop;
+    else delete hooks.stop;
+    const content = JSON.stringify({ ...config, version: 1, hooks }, null, 2) + '\n';
+    const changed = writeIfChanged(expanded, content);
+    if (changed) {
+      logger.info(`[hook] 已同步 cursor board-sync hooks → ${expanded}`);
+    }
+  });
+}
+
+export const GROK_BOARD_SYNC_HOOK_FILE = 'botmux-board-sync.json';
+
+function fileHasGroupedBoardSyncHooks(configPath: string): boolean {
+  const parsed = readJsonFile<unknown>(expandHome(configPath));
+  return isRecord(parsed) && hasBotmuxBoardSyncInGroups(isRecord(parsed.hooks) ? parsed.hooks : undefined);
+}
+
+function fileHasCursorBoardSyncHooks(configPath: string): boolean {
+  const parsed = readJsonFile<unknown>(expandHome(configPath));
+  return isRecord(parsed) && hasBotmuxBoardSyncInCursorHooks(isRecord(parsed.hooks) ? parsed.hooks : undefined);
+}
+
+function defaultCodexHooksPath(): string {
+  const codexHome = process.env.CODEX_HOME?.trim() || join(homedir(), '.codex');
+  return join(codexHome, 'hooks.json');
+}
+
+function defaultRelaySettingsPath(): string {
+  const relayDir = process.env.RELAY_CONFIG_DIR?.trim() || join(homedir(), '.relay');
+  return join(relayDir, 'settings.json');
+}
+
+/** True when any configured bot currently has `steward.enabled && steward.boardSyncHook`. */
+export function anyStewardBoardSyncHookEnabled(readBots: ReadHookBots): boolean {
+  // Let the installer's catch skip reconciliation if the config could not be read.
+  return readBots().some(bot => stewardBoardSyncHookOn(bot.steward));
+}
+
+/** Reconcile steward board-sync hooks across all supported Agent CLIs without creating
+ *  hook files on unused CLIs. Cleans up stale hooks when the last opt-in is disabled. */
+export function syncStewardBoardSyncHooks(readBots: ReadHookBots): void {
+  let bots: readonly HookBotSummary[];
+  try {
+    bots = readBots();
+  } catch (error) {
+    logger.warn(`[hook] Steward board-sync bot config unavailable: ${String(error)}`);
+    return;
+  }
+  const anyEnabled = bots.some(bot => stewardBoardSyncHookOn(bot.steward));
+
+  // 1. Antigravity (`~/.gemini/config/hooks.json`)
+  syncAntigravityBoardSyncHooks(() => bots);
+
+  // 2. Claude Code (`~/.claude/settings.json` + custom `cliConfigDir` profiles)
+  try {
+    const defaultClaudeSettings = join(homedir(), '.claude', 'settings.json');
+    const claudeDefaultEnabled = bots.some(bot =>
+      bot.cliId === 'claude-code' && !bot.cliConfigDir?.trim() && stewardBoardSyncHookOn(bot.steward))
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(defaultClaudeSettings));
+    syncGroupedBoardSyncHooks(defaultClaudeSettings, 'claude-code', claudeDefaultEnabled);
+
+    const claudeProfileDirs = new Set(
+      bots.filter(bot => bot.cliId === 'claude-code' && bot.cliConfigDir?.trim()).map(bot => bot.cliConfigDir!.trim()),
+    );
+    for (const dir of claudeProfileDirs) {
+      const profileEnabled = bots.some(bot =>
+        bot.cliId === 'claude-code' && bot.cliConfigDir?.trim() === dir && stewardBoardSyncHookOn(bot.steward));
+      syncGroupedBoardSyncHooks(join(expandHome(dir), 'settings.json'), 'claude-code', profileEnabled);
+    }
+  } catch (error) {
+    logger.warn(`[hook] Claude board-sync reconcile failed: ${String(error)}`);
+  }
+
+  // 3. Relay (`$RELAY_CONFIG_DIR/settings.json` or `~/.relay/settings.json`)
+  try {
+    const relaySettings = defaultRelaySettingsPath();
+    const relayEnabled = bots.some(bot => bot.cliId === 'relay' && stewardBoardSyncHookOn(bot.steward))
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(relaySettings));
+    syncGroupedBoardSyncHooks(relaySettings, 'relay', relayEnabled);
+  } catch (error) {
+    logger.warn(`[hook] Relay board-sync reconcile failed: ${String(error)}`);
+  }
+
+  // 4. Seed (`~/.claude-runtime/settings.json` fallback; exact package runtime path is also synced on startup)
+  try {
+    const seedFallback = join(homedir(), '.claude-runtime', 'settings.json');
+    const seedEnabled = bots.some(bot => bot.cliId === 'seed' && stewardBoardSyncHookOn(bot.steward))
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(seedFallback));
+    syncGroupedBoardSyncHooks(seedFallback, 'seed', seedEnabled);
+  } catch (error) {
+    logger.warn(`[hook] Seed board-sync reconcile failed: ${String(error)}`);
+  }
+
+  // 5. Codex & Codex App (`$CODEX_HOME/hooks.json` + custom `cliConfigDir` profiles)
+  try {
+    const defaultCodexHooks = defaultCodexHooksPath();
+    const codexDefaultEnabled = bots.some(bot =>
+      (bot.cliId === 'codex' || bot.cliId === 'codex-app') && !bot.cliConfigDir?.trim() && stewardBoardSyncHookOn(bot.steward))
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(defaultCodexHooks));
+    syncCodexBoardSyncHooksAtPath(defaultCodexHooks, codexDefaultEnabled, 'codex');
+
+    const codexProfileDirs = new Set(
+      bots.filter(bot => (bot.cliId === 'codex' || bot.cliId === 'codex-app') && bot.cliConfigDir?.trim()).map(bot => bot.cliConfigDir!.trim()),
+    );
+    for (const dir of codexProfileDirs) {
+      const profileEnabled = bots.some(bot =>
+        (bot.cliId === 'codex' || bot.cliId === 'codex-app') && bot.cliConfigDir?.trim() === dir && stewardBoardSyncHookOn(bot.steward));
+      syncCodexBoardSyncHooksAtPath(join(expandHome(dir), 'hooks.json'), profileEnabled, 'codex');
+    }
+  } catch (error) {
+    logger.warn(`[hook] Codex board-sync reconcile failed: ${String(error)}`);
+  }
+
+  // 6. Cursor (`~/.cursor/hooks.json`)
+  try {
+    const cursorHooks = join(homedir(), '.cursor', 'hooks.json');
+    const cursorEnabled = bots.some(bot => bot.cliId === 'cursor' && stewardBoardSyncHookOn(bot.steward))
+      || (anyEnabled && fileHasCursorBoardSyncHooks(cursorHooks));
+    syncCursorBoardSyncHooksAtPath(cursorHooks, cursorEnabled);
+  } catch (error) {
+    logger.warn(`[hook] Cursor board-sync reconcile failed: ${String(error)}`);
+  }
+
+  // 7. Grok (`$GROK_HOME/hooks/botmux-board-sync.json`)
+  try {
+    const grokBoardSyncPath = join(grokHooksDir(), GROK_BOARD_SYNC_HOOK_FILE);
+    const grokEnabled = bots.some(bot => bot.cliId === 'grok' && stewardBoardSyncHookOn(bot.steward))
+      || (anyEnabled && fileHasGroupedBoardSyncHooks(grokBoardSyncPath));
+    syncGroupedBoardSyncHooks(grokBoardSyncPath, 'grok', grokEnabled);
+  } catch (error) {
+    logger.warn(`[hook] Grok board-sync reconcile failed: ${String(error)}`);
+  }
+}
+
 // ─── 主入口 ───────────────────────────────────────────────────────────────────
 
 /**
@@ -1305,10 +1640,18 @@ export function installHook(
   cliId: string,
   hookInstall: HookInstallConfig,
   hookCommand: string,
-  readAntigravityBots: ReadHookBots = () => [],
+  readBots?: ReadHookBots,
 ): void {
   try {
     const configPath = expandHome(hookInstall.configPath);
+    const hasBoardSync = (() => {
+      if (!readBots || (hookInstall.format !== 'claude-settings' && hookInstall.format !== 'grok-hooks')) return undefined;
+      try { return anyStewardBoardSyncHookEnabled(readBots); }
+      catch (error) {
+        logger.warn(`[hook] ${cliId} board sync bot config unavailable: ${String(error)}`);
+        return undefined;
+      }
+    })();
     switch (hookInstall.format) {
       case 'claude-settings':
         installClaudeSettings(
@@ -1320,6 +1663,8 @@ export function installHook(
           hookInstall.inheritClaudeEnvExclude,
           hookInstall.stopFailureCommand,
           hookInstall.preCompactCommand,
+          hasBoardSync === true ? boardSyncHookCommand(cliId) : undefined,
+          hasBoardSync !== undefined,
         );
         break;
       case 'codex-hooks':
@@ -1334,8 +1679,11 @@ export function installHook(
         installOpenCode2Plugin(configPath, hookCommandParts(cliId));
         break;
       case 'grok-hooks':
-        // Grok has no ask-hook surface yet; only SessionStart ready-gate.
+        // Grok has no ask-hook surface yet; SessionStart ready-gate + optional board-sync hooks.
         installGrokHooks(configPath, hookInstall.sessionStartCommand);
+        if (hasBoardSync !== undefined) {
+          syncGroupedBoardSyncHooks(join(dirname(configPath), GROK_BOARD_SYNC_HOOK_FILE), 'grok', hasBoardSync);
+        }
         break;
       case 'zcode-hooks':
         // ZCode has no ask-hook surface: the bridge records session identity and
@@ -1344,7 +1692,7 @@ export function installHook(
         break;
       case 'antigravity-hooks':
         // agy runs `sh -c` command strings: argv parts rendered with a guard.
-        installAntigravityHooks(configPath, hookCommandParts(cliId), readAntigravityBots, true);
+        installAntigravityHooks(configPath, hookCommandParts(cliId), readBots ?? (() => []), true);
         break;
       default: {
         // TypeScript exhaustiveness（编译时保障，运行时防御）
