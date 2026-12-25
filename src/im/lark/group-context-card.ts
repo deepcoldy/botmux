@@ -1,4 +1,5 @@
 import { REPLY_CARD_FOOTER_ELEMENT_ID, REPLY_CARD_FOOTER_MARKER } from './reply-card-footer-signature.js';
+import { REPLY_FOOTER_SESSION_NAME_DELIMITER, repairReplyFooterSessionName } from '../../services/reply-card-render.js';
 import { messages as zhMessages } from '../../i18n/zh.js';
 import { messages as enMessages } from '../../i18n/en.js';
 
@@ -62,7 +63,7 @@ export function hasTrailingGroupContextMediaPurposeMarker(value: string): boolea
  * B→A flattening cannot distinguish an arbitrary custom-brand footer from an
  * ordinary footerless body paragraph carrying the same purpose. */
 function stampFooterPurposeCarrier(value: string, marker: string): string {
-  const content = value.replace(PURPOSE_CARRIER, '');
+  const content = repairReplyFooterSessionName(value).replace(PURPOSE_CARRIER, '');
   const closing = /<\/font>\s*$/.exec(content);
   const end = closing?.index ?? content.length;
   let head = content.slice(0, end);
@@ -70,7 +71,12 @@ function stampFooterPurposeCarrier(value: string, marker: string): string {
   const opening = /^<font\b[^>]*>/i.exec(head);
   const contentStart = opening?.[0].length ?? 0;
   const insertAtStart = (text: string) => `${head.slice(0, contentStart)}${text}${head.slice(contentStart)}`;
-  const hasSignature = [...head.matchAll(CARRIER)].some(match => match[0].length === REPLY_CARD_FOOTER_MARKER.length);
+  // A signature moved in front of a session name touches the name's opening
+  // delimiter (4 + 2). Count that run too, or re-stamping signs the footer
+  // again and the delimiter is lost with the oversized run.
+  const hasSignature = [...head.matchAll(CARRIER)].some(match => match[0].length === REPLY_CARD_FOOTER_MARKER.length
+    || (match.index === contentStart
+      && match[0].length === REPLY_CARD_FOOTER_MARKER.length + REPLY_FOOTER_SESSION_NAME_DELIMITER.length));
   if (!hasSignature) head = insertAtStart(REPLY_CARD_FOOTER_MARKER);
 
   // A signature already at the end (recipient-only footers) would merge with
@@ -83,8 +89,10 @@ function stampFooterPurposeCarrier(value: string, marker: string): string {
       head = insertAtStart(REPLY_CARD_FOOTER_MARKER);
     }
   }
-  // Empty compatibility footers have no visible text to separate the two runs.
-  const separator = head.slice(contentStart) === REPLY_CARD_FOOTER_MARKER ? ' ' : '';
+  // Keep the carrier apart from a run already at the end: the signature of an
+  // empty compatibility footer, or the closing delimiter of a trailing session
+  // name (2 + 13 would read as the runtime purpose).
+  const separator = head.endsWith('\u2063') ? ' ' : '';
   return `${head}${separator}${marker}${tail}`;
 }
 
@@ -455,6 +463,8 @@ interface CardAnalysis {
   authored: boolean;
   /** Depth/shape could not be fully analyzed -> fail closed. */
   uncertain: boolean;
+  /** An unrecognized labeled action prevents proving the card is runtime-only. */
+  unknownAction?: boolean;
 }
 
 const EMPTY_ANALYSIS: CardAnalysis = { runtimeSignal: false, authored: false, uncertain: false };
@@ -464,6 +474,7 @@ function combineAnalysis(parts: CardAnalysis[]): CardAnalysis {
     runtimeSignal: parts.some(part => part.runtimeSignal),
     authored: parts.some(part => part.authored),
     uncertain: parts.some(part => part.uncertain),
+    unknownAction: parts.some(part => part.unknownAction),
   };
 }
 
@@ -647,7 +658,7 @@ function analyzeCardValue(value: unknown, depth: number, ctx: CardAnalyzeContext
     if (buttonHasHref(node)) return { runtimeSignal: false, authored: true, uncertain: false };
     if (!rawLabel) return EMPTY_ANALYSIS;
     // Unknown labeled action: cannot prove it is a runtime control -> fail closed.
-    return { runtimeSignal: false, authored: false, uncertain: true };
+    return { runtimeSignal: false, authored: false, uncertain: true, unknownAction: true };
   }
   if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) {
     return { runtimeSignal: false, authored: true, uncertain: false };
@@ -678,14 +689,12 @@ function analyzeCardValue(value: unknown, depth: number, ctx: CardAnalyzeContext
   return combineAnalysis(childValues.map(child => analyzeCardValue(child, depth + 1, ctx)));
 }
 
-/** Counting-only guard for LEGACY runtime cards that predate purpose markers.
- *  True only when the card is fully analyzable, contains a runtime status/
- *  control signal, and has NO authored text/media/data. Any uncertainty or
- *  authored content makes this false so countSince stays fail-closed. */
-export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
+/** Parse and structurally analyze a legacy card. Returns null for malformed
+ *  input or cards without a renderable root. */
+export function analyzeLegacyCard(rawContent: string): CardAnalysis | null {
   let card: CardNode;
-  try { card = JSON.parse(rawContent); } catch { return false; }
-  if (!card || typeof card !== 'object' || Array.isArray(card)) return false;
+  try { card = JSON.parse(rawContent); } catch { return null; }
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return null;
   if (typeof card.user_dsl === 'string') {
     try {
       const inner = JSON.parse(card.user_dsl);
@@ -693,11 +702,19 @@ export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
     } catch { /* keep outer */ }
   }
   const root = elements(card);
-  if (!Array.isArray(root) || root.length === 0) return false;
-  const analysis = analyzeCardValue(
+  if (!Array.isArray(root) || root.length === 0) return null;
+  return analyzeCardValue(
     { header: card.header, body: card.body, elements: root },
     0,
     { desktop: cardHasDesktopProvenance(card) },
   );
-  return !analysis.uncertain && analysis.runtimeSignal && !analysis.authored;
+}
+
+/** Counting-only guard for LEGACY runtime cards that predate purpose markers.
+ *  True only when the card is fully analyzable, contains a runtime status/
+ *  control signal, and has NO authored text/media/data. Any uncertainty or
+ *  authored content makes this false so countSince stays fail-closed. */
+export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
+  const analysis = analyzeLegacyCard(rawContent);
+  return Boolean(analysis && !analysis.uncertain && analysis.runtimeSignal && !analysis.authored);
 }

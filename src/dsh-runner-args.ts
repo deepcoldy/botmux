@@ -14,6 +14,8 @@ export const MAX_TURN_TIMEOUT_MS = 2_147_483_647;
 export interface Args {
   sessionId: string;
   dshBin: string;
+  webGateway?: string;
+  webTokenFile?: string;
   /** Cold start must restore this exact native conversation before accepting input. */
   resume?: boolean;
   resumeSessionId?: string;
@@ -38,6 +40,8 @@ const NATIVE_GATEWAY_FLAG = '--native-gateway';
 const VALUE_FLAGS: Readonly<Record<string, RunnerFlag<Args>>> = {
   '--session-id': 'sessionId',
   '--dsh-bin': 'dshBin',
+  '--web-gateway': 'webGateway',
+  '--web-token-file': 'webTokenFile',
   '--resume-session-id': 'resumeSessionId',
   '--cwd': 'cwd',
   '--bot-name': 'botName',
@@ -68,6 +72,11 @@ export function parseArgs(argv: string[]): Args {
     else if (Object.prototype.hasOwnProperty.call(VALUE_FLAGS, argv[i]!) && argv[i + 1] !== undefined) i++;
   }
   if (!out.sessionId) throw new Error('--session-id is required');
-  if (!out.dshBin) throw new Error('--dsh-bin is required');
+  if (!out.dshBin && !out.webGateway) throw new Error('--dsh-bin or --web-gateway is required');
+  if (out.dshBin && out.webGateway) throw new Error('Choose one DSH transport');
+  if (Boolean(out.webGateway) !== Boolean(out.webTokenFile)) throw new Error('--web-gateway and --web-token-file must be used together');
+  if (out.webGateway && !/^[A-Za-z0-9_-]{1,152}$/.test(out.sessionId)) {
+    throw new Error('Invalid BotMux session ID for DSH Web');
+  }
   return out;
 }

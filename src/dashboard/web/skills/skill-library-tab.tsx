@@ -40,6 +40,8 @@ interface SkillLibraryTabProps {
   removalError: string | null;
   skillBusy: string | null;
   installedStatus: StatusMessage;
+  inspectingSkill?: string | null;
+  onInspectSkill?: (name: string) => void;
   onUpdateSkill: (name: string) => void;
   onRequestRemove: (names: string[]) => void;
   onCancelRemoval: () => void;
@@ -144,6 +146,8 @@ export function SkillLibraryTab(props: SkillLibraryTabProps) {
         busySkill={props.skillBusy}
         removingNames={props.removingNames}
         status={props.installedStatus}
+        inspectingSkill={props.inspectingSkill}
+        onInspect={props.onInspectSkill}
         onUpdate={props.onUpdateSkill}
         onRequestRemove={props.onRequestRemove}
         externalQuery={props.navIntent?.librarySearch ?? null}

@@ -37,6 +37,33 @@ export function isPollingDocTriggerMode(mode: CommentTriggerMode | undefined): b
   return mode === 'all' || mode === 'owner-mention';
 }
 
+/**
+ * Dashboard 写触发模式时的硬闸错误码（前端据此本地化）。
+ * - owner_required：owner-mention 必须有有效负责人 open_id，否则「@ 负责人」这条
+ *   触发分支在轮询/WS 谓词里恒 false，订阅会静默永不投递替身评论。
+ * - legacy_polling_unsupported：旧式 subscribe-lark-doc 行只靠逐文件 WS 事件，
+ *   daemon poller 只选 managedBy==='watch-comment' 的行；把它切成轮询模式后
+ *   「未 @bot」的评论没有任何链路覆盖。POST 重登记会把行迁移成 watch-comment，
+ *   所以该闸只作用于保留 managedBy 的 PUT 改模式。
+ */
+export type DocWatchModeGateError = 'owner_required' | 'legacy_polling_unsupported';
+
+export function docWatchModeGate(input: {
+  mode: CommentTriggerMode;
+  ownerOpenId?: string | null;
+  /** 目标行当前的 managedBy；旧记录物理缺字段时按契约等同 subscribe-lark-doc。
+   *  只有明确的 'watch-comment' 才在 poller 覆盖范围内。 */
+  managedBy?: string | null;
+}): DocWatchModeGateError | null {
+  if (input.mode === 'owner-mention' && !input.ownerOpenId) return 'owner_required';
+  // 注意不能写成 `managedBy && managedBy !== 'watch-comment'`：物理缺字段（undefined）
+  // 的最老记录按契约就是 legacy，放行会让 poller 永不选中却显示待建基线。
+  if (isPollingDocTriggerMode(input.mode) && input.managedBy !== 'watch-comment') {
+    return 'legacy_polling_unsupported';
+  }
+  return null;
+}
+
 /** 已通过 WS 的 @/审计门、但 daemon 尚未接纳的评论投递。 */
 export interface PendingDocCommentDelivery {
   commentId: string;
@@ -330,17 +357,20 @@ export function listAllDocSubscriptions(dataDir: string, larkAppId: string): Doc
   return Object.values(readFile(dataDir, larkAppId));
 }
 
-/** 改某文档订阅的触发范围（dashboard）。返回是否命中。 */
+/** 改某文档订阅的触发范围（dashboard）。返回是否命中。
+ *  ownerOpenId 传入非空值时一并补齐负责人（旧行缺字段的回填）；不传不动。 */
 export function setCommentTriggerMode(
   dataDir: string,
   larkAppId: string,
   fileToken: string,
   mode: CommentTriggerMode,
+  ownerOpenId?: string,
 ): boolean {
   const data = readFile(dataDir, larkAppId);
   const sub = data[fileToken];
   if (!sub) return false;
   sub.commentTriggerMode = mode;
+  if (ownerOpenId) sub.ownerOpenId = ownerOpenId;
   writeFile(dataDir, larkAppId, data);
   return true;
 }

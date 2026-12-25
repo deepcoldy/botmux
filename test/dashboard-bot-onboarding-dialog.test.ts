@@ -176,6 +176,25 @@ describe('bot creation wizard opens on the Feishu flow', () => {
     expect(wecomModeRadios()).toHaveLength(0);
     expect(feishuForms()).toHaveLength(1);
   });
+  it('submits a blank fixed default and keeps the scan root blank after switching to card', async () => {
+    stubFetch(url => {
+      if (url === '/api/cli-options') return { body: cliOptions(false) };
+      if (url === '/api/bot-onboarding/start') return { status: 400, body: { error: 'invalid_input' } };
+      return undefined;
+    });
+    const dialog = await openDialog();
+    expect(dialog.root.findByProps({ id: 'ob-dir' }).props.value).toBe('');
+    expect(dialog.root.findByProps({ id: 'ob-dir' }).props.placeholder).toBe(t('botOnboarding.dirPlaceholderFixed'));
+    await submitForm();
+    expect(startBodies()[0]).toMatchObject({ workingDir: '', dirMode: 'fixed' });
+
+    await act(async () => dialog.root.findByProps({ id: 'ob-dir-mode' }).props.onChange('card'));
+    await flush();
+    expect(dialog.root.findByProps({ id: 'ob-dir' }).props.value).toBe('');
+    expect(dialog.root.findByProps({ id: 'ob-dir' }).props.placeholder).toBe(t('botOnboarding.dirPlaceholderCard'));
+    await submitForm();
+    expect(startBodies()[1]).toMatchObject({ workingDir: '', dirMode: 'card' });
+  });
 });
 
 describe('Feishu creation failures stay visible and recoverable', () => {

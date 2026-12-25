@@ -9,6 +9,7 @@ import { beginReplyTargetTurn } from '../src/core/reply-target.js';
 import { sessionExecutionActivity } from '../src/core/session-execution-activity.js';
 import { replyCardPresentation } from '../src/im/lark/turn-reply-card.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
+import { claudeTwoTurnTasks } from './helpers/claude-two-turn-tasks.js';
 
 afterEach(() => vi.restoreAllMocks());
 
@@ -174,4 +175,73 @@ it('isolates chat, worker, turn, attempt and terminal, and rechecks visibility a
   execution.completed = true;
   expect(add('late')).toBe(false);
   expect(snapshot().commentary).toBeUndefined();
+});
+
+it('scopes the live Claude checklist to the displayed turn once its native start is known', () => {
+  const home = mkdtempSync(join(tmpdir(), 'claude-turn-progress-'));
+  const prior = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { ds, config, execution } = fixture();
+    config.cliId = ds.session.cliId = 'claude-code';
+    ds.session.sessionId = '01234567-89ab-4def-8123-456789abcdef';
+    ds.session.workingDir = '/repo';
+    const dir = join(home, '.claude', 'projects', '-repo');
+    mkdirSync(dir, { recursive: true });
+    const write = (at: number, ...statuses: string[]) => appendFileSync(join(dir, `${ds.session.sessionId}.jsonl`),
+      JSON.stringify({ type: 'assistant', timestamp: new Date(at).toISOString(), message: { content: [{
+        type: 'tool_use', id: 't', name: 'TodoWrite',
+        input: { todos: statuses.map((status, i) => ({ content: `step${i}`, status })) },
+      }] } }) + '\n');
+    write(2000, 'completed', 'completed', 'pending', 'pending', 'pending');
+    write(4000, 'completed', 'completed', 'completed', 'pending', 'pending');
+    const todos = () => getDaemonStreamingCardUsageSnapshot(ds, 'claude-code').taskProgress?.todos;
+    execution.startedAtMs = 3000;
+    ds.turnReceivedAtMs = new Map([['om_turn', 1000]]);
+    expect(todos()).toMatchObject({ done: 1, total: 3 });
+    ds.replyExecutionStarts!.clear();
+    ds.turnReceivedAtMs = new Map([['om_turn', 2500]]);
+    expect(todos()).toMatchObject({ done: 1, total: 3 });
+    // No boundary at all (for example after a daemon restart): session-wide view.
+    ds.turnReceivedAtMs = undefined;
+    expect(todos()).toMatchObject({ done: 3, total: 5 });
+  } finally {
+    if (prior === undefined) delete process.env.HOME;
+    else process.env.HOME = prior;
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+it('starts the second question of a topic at its own steps on the streaming card', () => {
+  const home = mkdtempSync(join(tmpdir(), 'claude-second-question-'));
+  const prior = process.env.HOME;
+  process.env.HOME = home;
+  try {
+    const { ds, config, execution } = fixture();
+    config.cliId = ds.session.cliId = 'claude-code';
+    ds.session.sessionId = '01234567-89ab-4def-8123-456789abcdef';
+    ds.session.workingDir = '/repo';
+    const start = execution.startedAtMs = Date.parse('2026-12-22T10:00:00Z');
+    const tasks = claudeTwoTurnTasks(home, ds.session.sessionId, '/repo', start);
+    tasks.finishFirst(1, 2, 3, 4, 5);
+    for (let id = 6; id <= 10; id++) tasks.create(start + 1_000, id, `second-${id}`);
+    for (const id of [6, 7, 8]) tasks.update(start + 2_000, id, 'completed');
+    const text = () => {
+      const usage = getDaemonStreamingCardUsageSnapshot(ds, 'claude-code');
+      return JSON.stringify(JSON.parse(buildStreamingCard('s', 'om_root', '', 'title', '', 'working', 'claude-code', 'hidden',
+        undefined, undefined, undefined, undefined, 'zh', undefined, undefined, false, usage)).elements
+        ?.find((e: any) => e.element_id === 'botmux_stream_plan'));
+    };
+    expect(text()).toContain('进行中 · 3/5');
+    expect(text()).not.toMatch(/first|子任务|已完成前/);
+    // Three more steps make the list long enough to fold; the count is this turn's too.
+    for (let id = 11; id <= 13; id++) tasks.create(start + 3_000, id, `second-${id}`);
+    tasks.update(start + 3_000, 9, 'completed');
+    expect(text()).toContain('进行中 · 4/8');
+    expect(text()).toContain('已完成前 3 步');
+  } finally {
+    if (prior === undefined) delete process.env.HOME;
+    else process.env.HOME = prior;
+    rmSync(home, { recursive: true, force: true });
+  }
 });

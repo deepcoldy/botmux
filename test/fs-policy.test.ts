@@ -8,6 +8,7 @@ import {
   canonicalizeUserAllowRules,
   mergeFsRules,
   accessForPath,
+  findCarveDenyConflicts,
   normalizeFsPath,
   coversPath,
   authPathsSurvivingCliDataRedirect,
@@ -2731,5 +2732,201 @@ describe('buildFsPolicy — assistant mode (per-owner USER_HOME)', () => {
     for (const p of shared) expect(p, p).not.toMatch(/\/users\/ou_|\/attachments\/cli_self\/u\//);
     expect(rwA.some(p => p.includes(`/users/${A}`))).toBe(true);
     expect(rwA.some(p => p.includes(`/users/${B}`))).toBe(false);
+  });
+});
+
+describe('verified extension carve vs explicit deny precedence', () => {
+  const extRoot = '/Users/u/.botmux/pi-skills/extensions';
+
+  it('findCarveDenyConflicts detects overlap in both directions (ancestor and nested deny)', () => {
+    expect(findCarveDenyConflicts([extRoot], [extRoot])).toEqual([{ carve: extRoot, deny: extRoot }]);
+    // Deny is an ANCESTOR of the carve (ceiling the carve would pierce).
+    expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux/pi-skills'])).toEqual([
+      { carve: extRoot, deny: '/Users/u/.botmux/pi-skills' },
+    ]);
+    // A deny NESTED inside the carve root is also a conflict — the
+    // whole-subtree final allow would otherwise re-open it.
+    const nested = `${extRoot}/private`;
+    expect(findCarveDenyConflicts([extRoot], [nested])).toEqual([{ carve: extRoot, deny: nested }]);
+    // An unrelated sibling does not overlap.
+    expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux/other'])).toEqual([]);
+    // Segment-boundary safe: /Users/u/.botmux2 must not cover /Users/u/.botmux.
+    expect(findCarveDenyConflicts([extRoot], ['/Users/u/.botmux2'])).toEqual([]);
+  });
+
+  it('refuses to build the policy when a user explicit deny covers the verified root', () => {
+    const options = ctx({
+      verifiedReadonlyRoots: [extRoot],
+      userPaths: { readWrite: [], readOnly: [], deny: [extRoot] },
+    });
+    expect(() => buildFsPolicy(options)).toThrowError(FsPolicyConfigError);
+    try {
+      buildFsPolicy(options);
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(extRoot);
+    }
+  });
+
+  it('refuses when a user deny is nested inside the verified root', () => {
+    const nested = `${extRoot}/private`;
+    const options = ctx({
+      verifiedReadonlyRoots: [extRoot],
+      userPaths: { readWrite: [], readOnly: [], deny: [nested] },
+    });
+    try {
+      buildFsPolicy(options);
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(nested);
+    }
+  });
+
+  it('refuses on a covering mandatory or protected deny', () => {
+    expect(() => buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      mandatoryDenyPaths: ['/Users/u/.botmux/pi-skills'],
+    }))).toThrowError(/overlaps an effective deny/);
+    expect(() => buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      protectedDenyPaths: [extRoot],
+    }))).toThrowError(/overlaps an effective deny/);
+  });
+
+  it('includes every root that actually enters finalDenyPaths in the conflict check (masked root)', () => {
+    // hostOnlyDenyPaths flows into hostOnlyRoots -> policy.finalDenyPaths, which
+    // compileToSeatbelt emits as its LAST deny pass BEFORE the final carve allow.
+    // A masked credential root nested in the carve must still refuse, not be
+    // re-opened by the later whole-subtree carve.
+    const maskedNested = `${extRoot}/private-cred`;
+    try {
+      buildFsPolicy(ctx({
+        verifiedReadonlyRoots: [extRoot],
+        hostOnlyDenyPaths: [maskedNested],
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(maskedNested);
+    }
+    // The same root is visibly present in the policy's finalDenyPaths when no
+    // verified carve conflicts (control: the wiring is real).
+    const policy = buildFsPolicy(ctx({ hostOnlyDenyPaths: ['/Users/u/.botmux/other-host-root'] }));
+    expect(policy.finalDenyPaths).toContain('/Users/u/.botmux/other-host-root');
+  });
+
+  it('refuses when a custom botmux home places the carve inside a baseline credential deny (~/.ssh)', () => {
+    // botmuxHome=/Users/u/.ssh and the verified root under it. The
+    // baseline preset denies /Users/u/.ssh; the internal readOnly carve plus the
+    // last Seatbelt allow would otherwise re-open the credential tree.
+    const sshHome = '/Users/u/.ssh';
+    const sshExtRoot = `${sshHome}/pi-skills/extensions`;
+    expect(() => buildFsPolicy(ctx({
+      homeDir: '/Users/u',
+      botmuxHome: sshHome,
+      sessionDataDir: `${sshHome}/data`,
+      botHome: `${sshHome}/bots/cli_self`,
+      verifiedReadonlyRoots: [sshExtRoot],
+    }))).toThrowError(FsPolicyConfigError);
+    try {
+      buildFsPolicy(ctx({
+        homeDir: '/Users/u',
+        botmuxHome: sshHome,
+        sessionDataDir: `${sshHome}/data`,
+        botHome: `${sshHome}/bots/cli_self`,
+        verifiedReadonlyRoots: [sshExtRoot],
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain('/Users/u/.ssh');
+    }
+  });
+
+  it('keeps the default ~/.botmux carve exception despite baseline denies', () => {
+    // Control: the normal layout must NOT trip the baseline check — baseline
+    // credential denies (~/.ssh etc.) do not overlap ~/.botmux/pi-skills.
+    const policy = buildFsPolicy(ctx({ verifiedReadonlyRoots: [extRoot] }));
+    expect(policy.rules.some(r => r.access === 'deny' && r.path === '/Users/u/.ssh')).toBe(true);
+    expect(compileToSeatbelt(policy)).toContain(`(allow file-read* (subpath "${extRoot}"))`);
+  });
+
+  it('refuses when the loaded bots config sits inside the extension carve root', () => {
+    const cfgPath = `${extRoot}/bots.json`;
+    try {
+      buildFsPolicy(ctx({
+        verifiedReadonlyRoots: [extRoot],
+        loadedBotsConfigPath: cfgPath,
+        larkTransportEnabled: true,
+      }));
+      throw new Error('expected throw');
+    } catch (err) {
+      expect(err).toBeInstanceOf(FsPolicyConfigError);
+      expect((err as FsPolicyConfigError).kind).toBe('verified-root-deny-conflict');
+      expect((err as Error).message).toContain(cfgPath);
+    }
+  });
+
+  it('records (instead of throwing) a carve conflict in defer mode for predicted reattach', () => {
+    // A live-pane reattach does not use the rebuilt policy; the conflict must be
+    // returned for the authoritative fresh-spawn hook to enforce, not abort the
+    // recovery wiring.
+    const cfgPath = `${extRoot}/bots.json`;
+    const policy = buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      loadedBotsConfigPath: cfgPath,
+      deferVerifiedCarveConflict: true,
+    }));
+    expect(policy.verifiedCarveConflicts).toEqual(expect.arrayContaining([
+      expect.objectContaining({ carve: extRoot, deny: cfgPath }),
+    ]));
+    // Default (no defer) still throws.
+    expect(() => buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      loadedBotsConfigPath: cfgPath,
+    }))).toThrowError(FsPolicyConfigError);
+  });
+
+  it('emits mandatory deny regexes AFTER the final carve allow so regex secrets stay denied', () => {    // A mandatory credential regex that can match inside the carve subtree must
+    // win under Seatbelt last-match-wins, even though the whole carve is allowed.
+    const regex = `^${extRoot.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}/secret-.*$`;
+    const policy = buildFsPolicy(ctx({
+      verifiedReadonlyRoots: [extRoot],
+      mandatoryDenyRegexes: [regex],
+    }));
+    const sbpl = compileToSeatbelt(policy);
+    const carveIdx = sbpl.lastIndexOf(`(allow file-read* (subpath "${extRoot}"))`);
+    const regexDenyIdx = sbpl.lastIndexOf(`(deny file-read* (regex #"`);
+    expect(carveIdx).toBeGreaterThanOrEqual(0);
+    expect(regexDenyIdx).toBeGreaterThan(carveIdx);
+  });
+
+  it('still emits the carve through the broad internal HOME authority seal (the non-secret extension exception)', () => {
+    // No user/mandatory/protected deny covers the root: the internal authority
+    // seal is the broad ~/.botmux deny that the carve is designed to pierce.
+    const policy = buildFsPolicy(ctx({ verifiedReadonlyRoots: [extRoot] }));
+    const sbpl = compileToSeatbelt(policy);
+    expect(sbpl).toContain(`(allow file-read* (subpath "${extRoot}"))`);
+    expect(sbpl).toContain(`(deny file-write* (subpath "${extRoot}"))`);
+  });
+
+  it('keeps the user deny effective in the merged rules for the exact same path', () => {
+    const options = ctx({
+      // The throw is the production guard; also assert the rule merge would
+      // rank user deny above the internal verified allow at the same path.
+      verifiedReadonlyRoots: [extRoot],
+      userPaths: { readWrite: [], readOnly: [], deny: [extRoot] },
+    });
+    const candidates = [
+      { path: extRoot, access: 'readOnly' as const, source: 'internal' as const },
+      { path: extRoot, access: 'deny' as const, source: 'user' as const },
+    ];
+    expect(mergeFsRules(candidates).find(r => r.path === extRoot)?.access).toBe('deny');
+    expect(() => buildFsPolicy(options)).toThrow(FsPolicyConfigError);
   });
 });

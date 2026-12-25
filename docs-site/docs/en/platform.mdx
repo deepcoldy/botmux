@@ -82,7 +82,7 @@ A few notes:
 
 - `botmux bind` and `botmux unbind` only run in a host terminal. Inside an AI CLI session they're refused, so an AI can't consume a bind credential or change machine ownership.
 - Rebinding the same platform is safe and keeps that platform's machine identity (machineId). Different platforms have independent machine IDs. The binding is stored in `~/.botmux/platform.json`, which also retains the legacy top-level fields for the primary platform.
-- If you've never set "Remote terminal access" (`remoteAccess`), binding turns it on: session terminals, the terminal button on cards, and webhook addresses switch to platform links. To go back to local links, turn it off in the Dashboard under General → Access; see [Global Settings](/en/global-settings).
+- Once this machine is bound to the central platform, "Remote terminal access" (`remoteAccess`) is on by default: as long as `~/.botmux/platform.json` holds a valid binding and the value is not explicitly `false`, session terminals, the terminal button on cards, Dashboard entries, and webhook addresses use platform links. Machines bound by an older release, or whose `config.json` was rebuilt while the platform binding stayed in place, therefore pick up platform links automatically after upgrading — no rebind needed. To go back to local links, turn it off in the Dashboard under General → Access (this persists `remoteAccess: false` and rebinding does not overwrite it); see [Global Settings](/en/global-settings). When unbound the switch has no effect and all links stay local/self-hosted reverse-proxy links.
 
 ## Self-hosting
 

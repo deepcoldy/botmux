@@ -6,9 +6,10 @@
  *   (b) 幂等——二次调用内容不变
  *   (c) 既有无关配置保留（合并而非覆盖）
  */
-import { describe, it, expect, beforeEach } from 'vitest';
+import { describe, it, expect, beforeEach, vi } from 'vitest';
+import { execFileSync } from 'node:child_process';
 import { mkdtempSync, readFileSync, writeFileSync, mkdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { pathToFileURL } from 'node:url';
 import { botmuxShellCommand } from '../src/adapters/hook-command.js';
@@ -17,6 +18,7 @@ import {
   hasInstalledSessionReadyHook,
   hasInstalledPromptHook,
   hasInstalledPromptHookCached,
+  hasInstalledSessionRulesHookCached,
   invalidatePromptHookPreflightCache,
   installHook,
 } from '../src/adapters/hook-installer.js';
@@ -748,7 +750,7 @@ describe('installHook — codex-hooks', () => {
     const botmuxPromptGroups = doc.hooks.UserPromptSubmit.filter((group: any) =>
       group.hooks?.some((entry: any) => entry.command?.endsWith('user-prompt-hook')));
     expect(botmuxPromptGroups).toHaveLength(1);
-    expect(botmuxPromptGroups[0].hooks[0].command).toBe('/opt/botmux/bin/botmux user-prompt-hook');
+    expect(botmuxPromptGroups[0].hooks[0].command).toMatch(/ \/opt\/botmux\/bin\/botmux user-prompt-hook$/);
     expect(hasInstalledPromptHook(hookInstall)).toBe(true);
     expect(statSync(configPath).mode & 0o777).toBe(0o600);
   });
@@ -776,6 +778,84 @@ describe('installHook — codex-hooks', () => {
     expect(hasInstalledPromptHook({
       configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand,
     })).toBe(true);
+  });
+
+  it('压缩后补回规则的 hook 只在 compact 时触发，换 checkout 幂等替换，不动用户自己的 SessionStart', () => {
+    writeFileSync(configPath, JSON.stringify({ hooks: { SessionStart: [userGroup] } }));
+    const install = (command: string) => installHook('codex', {
+      configPath, format: 'codex-hooks', userPromptSubmitCommand: command,
+    }, `${command} codex`);
+    install(promptCommand);
+    install('/opt/botmux/bin/botmux user-prompt-hook');
+    const installed = readFileSync(configPath, 'utf8');
+    const groups = JSON.parse(installed).hooks.SessionStart;
+    expect(groups).toHaveLength(2);
+    expect(groups).toContainEqual(userGroup);
+    expect(groups.find((group: any) => group.matcher === 'compact')?.hooks[0].command)
+      .toMatch(/ \/opt\/botmux\/bin\/botmux user-prompt-hook$/);
+    install('/opt/botmux/bin/botmux user-prompt-hook');
+    expect(readFileSync(configPath, 'utf8')).toBe(installed);
+  });
+
+  it('命令跑起来能说出自己装在哪个文件', () => {
+    const script = join(tmpDir, 'cli.js');
+    writeFileSync(script, 'process.stdout.write(process.env.BOTMUX_CODEX_HOOKS_FILE ?? "")');
+    const userPromptSubmitCommand = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)} user-prompt-hook`;
+    const commandsIn = (path: string) => {
+      mkdirSync(dirname(path), { recursive: true });
+      installHook('codex', { configPath: path, format: 'codex-hooks', userPromptSubmitCommand }, 'botmux hook codex');
+      const { hooks } = JSON.parse(readFileSync(path, 'utf8'));
+      return ['UserPromptSubmit', 'SessionStart'].map(event => hooks[event].at(-1).hooks[0].command as string);
+    };
+    const quoted = join(tmpDir, `it's a bot`, 'hooks.json');
+    for (const path of [configPath, quoted]) {
+      for (const command of commandsIn(path)) {
+        expect(execFileSync('sh', ['-c', command], { encoding: 'utf8' })).toBe(path);
+      }
+    }
+    // Windows 的 shell 不支持 `A=b 命令`。
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('win32');
+    try {
+      expect(commandsIn(quoted)).toEqual([userPromptSubmitCommand, userPromptSubmitCommand]);
+    } finally {
+      vi.restoreAllMocks();
+    }
+  });
+
+  it.each(['UserPromptSubmit', 'SessionStart'])('%s 不是数组时整个文件保持原样', eventName => {
+    const original = JSON.stringify({ hooks: { [eventName]: { broken: true } } });
+    writeFileSync(configPath, original);
+    installHook('codex', {
+      configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand,
+    }, '/usr/bin/node /first/cli.js hook codex');
+    expect(readFileSync(configPath, 'utf8')).toBe(original);
+  });
+
+  it('只有装了压缩 hook 的配置才算能补回规则；旧版本装的配置仍可用于每轮注入', () => {
+    const hookInstall = { configPath, format: 'codex-hooks' as const, userPromptSubmitCommand: promptCommand };
+    installHook('codex', hookInstall, '/usr/bin/node /first/cli.js hook codex');
+    expect(hasInstalledSessionRulesHookCached(configPath)).toBe(true);
+
+    const doc = JSON.parse(readFileSync(configPath, 'utf8'));
+    delete doc.hooks.SessionStart;
+    writeFileSync(configPath, JSON.stringify(doc));
+    expect(hasInstalledPromptHookCached(configPath)).toBe(true);
+    expect(hasInstalledSessionRulesHookCached(configPath)).toBe(false);
+
+    writeFileSync(configPath, JSON.stringify({ hooks: {} }));
+    expect(hasInstalledSessionRulesHookCached(configPath)).toBe(false);
+  });
+
+  it.each(['startup', 'resume', '*', 'startup|resume', undefined])('botmux 的 SessionStart 挂在 matcher=%s 上时不算能补回规则', matcher => {
+    installHook('codex', { configPath, format: 'codex-hooks', userPromptSubmitCommand: promptCommand }, '/usr/bin/node /first/cli.js hook codex');
+    const doc = JSON.parse(readFileSync(configPath, 'utf8'));
+    const { hooks } = doc.hooks.SessionStart[0];
+    // 用户自己的 compact 组不能替它作数。
+    doc.hooks.SessionStart = [{ ...(matcher === undefined ? {} : { matcher }), hooks },
+      { matcher: 'compact', hooks: [{ type: 'command', command: 'echo user' }] }];
+    writeFileSync(configPath, JSON.stringify(doc));
+    expect(hasInstalledPromptHookCached(configPath)).toBe(true);
+    expect(hasInstalledSessionRulesHookCached(configPath)).toBe(false);
   });
 
   it('损坏的 hooks.json 不被覆盖，preflight fail-closed', () => {

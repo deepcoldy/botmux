@@ -129,6 +129,7 @@ describe('platform authorization continuation', () => {
     register(status);
     await vi.advanceTimersByTimeAsync(2_000);
     expect(continueAfter).toHaveBeenCalledOnce();
+    expect(completeCard).not.toHaveBeenCalled();
     expect(controller.size()).toBe(1);
     await vi.advanceTimersByTimeAsync(5_000);
     expect(status).toHaveBeenCalledOnce(); // ready is retained; no status re-poll
@@ -136,6 +137,213 @@ describe('platform authorization continuation', () => {
     expect(completeCard).toHaveBeenCalledOnce();
     expect(continueAfter).toHaveBeenCalledTimes(2);
     expect(controller.size()).toBe(0);
+  });
+
+  it('settles a refreshed wait when a duplicate registration crosses the deadline after the sweep', async () => {
+    const now = vi.fn(() => Date.now());
+    controller = createPlatformAuthorizationContinuation({ now, continueAfter: continueAfter as any });
+    continueAfter.mockResolvedValue('turn_in_progress');
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(completeCard).not.toHaveBeenCalled();
+
+    // The sweep sees a live wait, but the same-key lookup reaches its deadline.
+    now.mockReturnValueOnce(399_999).mockReturnValue(400_000);
+    expect(register(async () => ready())).toBe(false);
+    expect(completeCard).toHaveBeenCalledExactlyOnceWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
+  it('keeps a late refresh silent if a new request owns the turn after expiry', async () => {
+    let release!: (ok: boolean) => void;
+    refresh.mockReturnValueOnce(new Promise<boolean>(resolve => { release = resolve; }));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(controller.size()).toBe(0);
+
+    expect(register(async () => pending(), { requestId: 'cr_2', deferStart: true })).toBe(true);
+    release(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(completeCard).not.toHaveBeenCalled();
+    expect(continueAfter).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(1);
+  });
+
+  it('does not send an expired completion after a newer request already completed on this turn', async () => {
+    let release!: (ok: boolean) => void;
+    refresh.mockReturnValueOnce(new Promise<boolean>(resolve => { release = resolve; }));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(controller.size()).toBe(0);
+
+    const newer = vi.fn(async () => undefined);
+    expect(register(async () => ({ ...ready(), requestId: 'cr_2' }), {
+      requestId: 'cr_2', completeCard: newer,
+    })).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(newer).toHaveBeenCalledExactlyOnceWith('submitted');
+    expect(controller.size()).toBe(0);
+    release(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(completeCard).not.toHaveBeenCalled();
+    expect(continueAfter).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a late refresh notice for rejected requests and other sessions', async () => {
+    let release!: (ok: boolean) => void;
+    refresh.mockReturnValueOnce(new Promise<boolean>(resolve => { release = resolve; }));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(300_000);
+
+    expect(register(async () => ready())).toBe(false);
+    expect(register(async () => ready(), { requestId: 'cr_2', isCurrent: () => false })).toBe(false);
+    ds.pendingPrompt = 'temporary';
+    expect(register(async () => ready(), { requestId: 'cr_3' })).toBe(false);
+    ds.pendingPrompt = undefined;
+    const other = { ...ds, session: { ...ds.session, sessionId: 'sess_2' } };
+    expect(register(async () => pending(), { ds: other, deferStart: true })).toBe(true);
+    release(true);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(completeCard).toHaveBeenCalledExactlyOnceWith('unconfirmed');
+    expect(continueAfter).not.toHaveBeenCalled();
+  });
+
+  it('reports an uncertain completion when retryable dispatch lasts until the wait window expires', async () => {
+    continueAfter.mockResolvedValue('turn_in_progress');
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(completeCard).not.toHaveBeenCalled();
+
+    // Retries run on the 5s cadence until the clamped final timer hits the
+    // five-minute boundary; the user must still get the uncertain-result card.
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(continueAfter.mock.calls.length).toBeGreaterThan(1);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
+  it('never writes the stale completion card after the wait is dropped during dispatch', async () => {
+    let settleDispatch: (outcome: string) => void = () => undefined;
+    continueAfter.mockImplementationOnce(() => new Promise<string>(resolve => { settleDispatch = resolve; }));
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    // Human intervention invalidates the wait; a duplicate registration drops it.
+    ds.lastHumanMessageAt = 103_000;
+    expect(register(status)).toBe(false);
+    expect(controller.size()).toBe(0);
+
+    settleDispatch('wait_superseded');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(completeCard).not.toHaveBeenCalled();
+  });
+
+  it('reports uncertain completion when dispatch throws after credentials refresh', async () => {
+    continueAfter.mockRejectedValueOnce(new Error('boom'));
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
+  it('stays silent when human input supersedes a pending dispatch without a duplicate register', async () => {
+    let settleDispatch: (outcome: string) => void = () => undefined;
+    continueAfter.mockImplementationOnce(() => new Promise<string>(resolve => { settleDispatch = resolve; }));
+    const status = vi.fn(async () => ready());
+    register(status);
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    // Human intervenes while dispatch is in flight; no duplicate register drops
+    // the wait, so the post-dispatch liveness recheck must suppress the card.
+    ds.lastHumanMessageAt = 103_000;
+    settleDispatch('wait_superseded');
+    await vi.advanceTimersByTimeAsync(10);
+    expect(completeCard).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(0);
+  });
+
+  it('still reports unconfirmed when refresh resolves just after the deadline', async () => {
+    let releaseRefresh: (ok: boolean) => void = () => undefined;
+    refresh.mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseRefresh = resolve; }));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000); // ready -> refresh pending
+    vi.setSystemTime(400_001); // past the five-minute boundary; timer not fired
+    releaseRefresh(true);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+  });
+
+  it('register expiry sweep reports unconfirmed for a refreshed wait', async () => {
+    continueAfter.mockImplementationOnce(() => new Promise<string>(() => undefined)); // dispatch hangs
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000); // refresh done, dispatch pending
+    expect(controller.size()).toBe(1);
+    vi.setSystemTime(400_001);
+    // A later registration runs the expired-wait cleanup sweep first.
+    expect(controller.register(registration(async () => ready(), { requestId: 'cr_other' }))).toBe(true);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+  });
+
+  it('hard deadline closes a wait whose dispatch never settles', async () => {
+    continueAfter.mockImplementationOnce(() => new Promise<string>(() => undefined));
+    register(async () => ready());
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continueAfter).toHaveBeenCalledOnce();
+    await vi.advanceTimersByTimeAsync(300_000);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
+  it('settles an already-refreshed wait when a late duplicate start lands after expiry', async () => {
+    continueAfter.mockResolvedValue('turn_in_progress');
+    const status = vi.fn(async () => ready());
+    const first = registration(status, { deferStart: true });
+    const second = registration(status, { deferStart: true });
+    expect(controller.register(first)).toBe(true);
+    expect(controller.register(second)).toBe(true);
+    expect(controller.start(first)).toBe(true);
+    await vi.advanceTimersByTimeAsync(2_000); // activated, refreshed, retryable dispatch
+    expect(continueAfter).toHaveBeenCalledOnce();
+
+    // Clock past the boundary without flushing the deadline callback; the second
+    // delivery's card write now confirms and calls start().
+    vi.setSystemTime(400_001);
+    expect(controller.start(second)).toBe(false);
+    await vi.advanceTimersByTimeAsync(10);
+    expect(completeCard).toHaveBeenCalledOnce();
+    expect(completeCard).toHaveBeenCalledWith('unconfirmed');
+    expect(controller.size()).toBe(0);
+  });
+
+  it('stays silent when a replaced request refreshes after the newer request took over', async () => {
+    let releaseOldRefresh: (ok: boolean) => void = () => undefined;
+    refresh.mockImplementationOnce(() => new Promise<boolean>(resolve => { releaseOldRefresh = resolve; }));
+    const oldStatus = vi.fn(async () => ready());
+    const oldCard = vi.fn(async () => undefined);
+    const oldInput = registration(oldStatus, { requestId: 'cr_old', completeCard: oldCard });
+    controller.register(oldInput);
+    await vi.advanceTimersByTimeAsync(2_000); // old request ready, refresh pending
+
+    // A newer request for the same session/turn replaces the old wait.
+    const newCard = vi.fn(async () => undefined);
+    const newInput = registration(async () => ready(), { requestId: 'cr_new', completeCard: newCard });
+    controller.register(newInput);
+
+    vi.setSystemTime(400_001);
+    releaseOldRefresh(true); // old refresh resolves only after replacement + deadline
+    await vi.advanceTimersByTimeAsync(10);
+    expect(oldCard).not.toHaveBeenCalled();
+    expect(controller.size()).toBe(1); // newer wait still owns the turn
   });
 
   it('a schedule precheck refreshes its completion card but never dispatches a turn', async () => {
@@ -420,6 +628,7 @@ describe('platform authorization continuation', () => {
     expect(attendedRefresh).toHaveBeenCalledOnce();
     expect(manualRefresh).not.toHaveBeenCalled();
     expect(manualCard).toHaveBeenCalledOnce();
+    expect(manualCard).toHaveBeenCalledWith('submitted');
     expect(attendedCard).not.toHaveBeenCalled();
     expect(continueAfter).toHaveBeenCalledOnce();
     expect(continueAfter.mock.calls[0][1].wait.openId).toBe(attended.openId);

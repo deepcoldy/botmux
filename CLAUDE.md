@@ -81,10 +81,10 @@ worktree 的 `node_modules` **形态不统一**，是逐个手工决定的，不
 
 ### 多 checkout：全局 `botmux` 指向谁
 
-全局 `botmux` 命令走 `~/.botmux/bin/botmux` 瘦 wrapper，指向「最后认领的 checkout」的 `dist/cli.js`（daemon 启动时也会写；编译态下则改为 `exec` 二进制自身，且当该路径就是正在运行的二进制时会跳过写入，不再自毁）：
+全局 `botmux` 命令走 `~/.botmux/bin/botmux` 瘦 wrapper。源码态在 `use:here` / `start` / `restart` 时先把当前 checkout 的产物与依赖物化到 `~/.botmux/releases/<build>-<指纹>`，wrapper 指向该持久副本（daemon 启动时也会写）；编译态则改为 `exec` 二进制自身，且当该路径就是正在运行的二进制时会跳过写入，不再自毁：
 
 ```bash
-bun run use:here             # 把全局 botmux 指向当前 checkout（仅改指向，不重启 daemon）
+bun run use:here             # 物化当前 checkout 并把全局 botmux 指向其持久副本（不重启 daemon）
 bun run switch:here          # = build + use:here 一步到位
 BOTMUX_NO_CLAIM=1 bun run use:here   # 逃生阀：本次不认领
 ```
@@ -104,7 +104,7 @@ namespace，新 worker 无权读取它的 `/proc/<pid>/fd`，会导致 transcrip
 bun run switch:here && bun run daemon:restart
 ```
 
-这里故意用 `bun run daemon:restart`，确保从当前 checkout 的 `dist/cli.js` 重启；不要依赖裸 `botmux restart`，它可能被 PATH 中更靠前的 npm 全局安装抢先。否则用户测的还是旧代码（典型症状：新加的命令/配置「找不到」）。⚠️ 这会让**所有 bot** 都跑本 checkout 的 build；测试/合并完成后记得切回 canonical checkout，以免 review worktree 被删后全局 shim 失效。
+这里故意用 `bun run daemon:restart`，确保从当前 checkout 的 `dist/cli.js` 进入持久部署流程；不要依赖裸 `botmux restart`，它可能被 PATH 中更靠前的 npm 全局安装抢先。否则用户测的还是旧代码（典型症状：新加的命令/配置「找不到」）。⚠️ 这会让**所有 bot** 都跑本 checkout 的 build；测试/合并完成后记得切回 canonical checkout 以恢复日常部署。源码 wrapper 指向持久副本，review worktree 被删后 shim 不会失效；旧副本不自动清理，须在确认 worker/hook 均无引用后另行回收。
 
 ## 模块结构
 

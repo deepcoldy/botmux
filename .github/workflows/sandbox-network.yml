@@ -117,6 +117,12 @@ on:
       - 'test/unit-global-setup.ts'
       - 'test/unit-setup.ts'
       - 'test/helpers/ts-runner.ts'
+      - 'test/helpers/dashboard-i18n-register.ts'
+      - 'src/dashboard/web/i18n.ts'
+      - 'src/dashboard/web/i18n-zh.ts'
+      - 'src/dashboard/web/i18n-en.ts'
+      - 'src/dashboard/web/bytedcli-config-messages.ts'
+      - 'src/services/oncall-improvement/cli-diagnostics.ts'
   push:
     branches:
       - master
@@ -211,6 +217,12 @@ on:
       - 'test/unit-global-setup.ts'
       - 'test/unit-setup.ts'
       - 'test/helpers/ts-runner.ts'
+      - 'test/helpers/dashboard-i18n-register.ts'
+      - 'src/dashboard/web/i18n.ts'
+      - 'src/dashboard/web/i18n-zh.ts'
+      - 'src/dashboard/web/i18n-en.ts'
+      - 'src/dashboard/web/bytedcli-config-messages.ts'
+      - 'src/services/oncall-improvement/cli-diagnostics.ts'
 
 permissions:
   contents: read
@@ -261,3 +273,7 @@ jobs:
             ip -6 addr add fd55::1/128 dev lo nodad
             bun test test/sandbox-network-linux.test.ts --timeout=30000
           '
+      - name: Verify compiled single-file __worker boots inside real Linux bwrap
+        env:
+          BOTMUX_TEST_BINARY: ${{ runner.temp }}/botmux-network-test
+        run: bun test test/worker-bwrap-compiled-binary.integration.test.ts --timeout=60000

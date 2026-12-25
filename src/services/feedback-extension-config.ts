@@ -5,10 +5,41 @@ import { hostname } from 'node:os';
 import { atomicWriteFile } from '../utils/atomic-write.js';
 import { withFileLock } from '../utils/file-lock.js';
 import { normalizeFeedbackPresentation, resolveFeedbackPresentation } from './feedback-presentation.js';
-import { normalizeFeedbackHook } from './feedback-hook-config.js';
+import { hookAllowsChat, normalizeFeedbackHook } from './feedback-hook-config.js';
 import { defaultFeedbackTemplate, validateFeedbackTemplate, type FeedbackTemplate } from './feedback-template.js';
 import { feedbackExtensionId } from './feedback-extension-id.js';
 import type { FeedbackHookRegistration, FeedbackPresentationConfig } from './feedback-extension-types.js';
+
+export interface FeedbackHookSubscription {
+  id: string;
+  appId: string;
+  chatId: string;
+  buttonKey: string;
+  hookId: string;
+}
+
+export function feedbackSubscriptionMatches(
+  subscription: Pick<FeedbackHookSubscription, 'appId' | 'chatId' | 'buttonKey' | 'hookId'>,
+  target: { appId: string; chatId?: string; buttonKey?: string; hookId?: string },
+): boolean {
+  if (typeof target.chatId !== 'string' || !target.chatId || target.chatId === '*') return false;
+  if (typeof target.buttonKey !== 'string' || !target.buttonKey || target.buttonKey === '*') return false;
+  if (subscription.appId !== target.appId) return false;
+  if (target.hookId !== undefined && subscription.hookId !== target.hookId) return false;
+  const chatMatched = subscription.chatId === '*' || subscription.chatId === target.chatId;
+  const buttonMatched = subscription.buttonKey === '*' || subscription.buttonKey === target.buttonKey;
+  return chatMatched && buttonMatched;
+}
+
+function isWildcardOrIdentifier(value: unknown): value is string {
+  if (value === '*') return true;
+  try {
+    feedbackExtensionId(value, 'value');
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 export interface FeedbackExtensionConfig {
   version: number;
@@ -20,7 +51,7 @@ export interface FeedbackExtensionConfig {
   updatedBy?: string;
   presentationEffectiveAt?: Record<string, string>;
   ruleEffectiveAt?: Record<string, string>;
-  subscriptions?: Array<{ id: string; appId: string; chatId: string; buttonKey: string; hookId: string }>;
+  subscriptions?: FeedbackHookSubscription[];
 }
 function normalize(input: unknown): FeedbackExtensionConfig {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new Error('feedback_extension_config_invalid');
@@ -40,13 +71,31 @@ function normalize(input: unknown): FeedbackExtensionConfig {
     if (new Set(collection.map(item => item.id)).size !== collection.length) throw new Error('feedback_extension_duplicate_id');
   }
   const presentations: Record<string, FeedbackPresentationConfig> = {};
+  if (raw.subscriptions !== undefined && !Array.isArray(raw.subscriptions)) {
+    throw new Error('feedback_subscription_invalid');
+  }
   const subscriptions = (raw.subscriptions ?? []).map(subscription => {
+    if (!subscription || typeof subscription !== 'object' || Array.isArray(subscription)) {
+      throw new Error('feedback_subscription_invalid');
+    }
     feedbackExtensionId(subscription.id, 'feedbackSubscription.id');
     const hook = hooks.find(item => item.id === subscription.hookId);
-    if (!hook || !hook.allowedBotAppIds.includes(subscription.appId) || !hook.allowedChatIds.includes(subscription.chatId)
-      || typeof subscription.buttonKey !== 'string' || !subscription.buttonKey) throw new Error('feedback_subscription_invalid');
-    return { ...subscription };
+    const chatAuthorized = !!hook && (subscription.chatId === '*'
+      ? hook.allowedChatIds.includes('*')
+      : isWildcardOrIdentifier(subscription.chatId) && hookAllowsChat(hook, subscription.chatId));
+    if (!hook || !hook.allowedBotAppIds.includes(subscription.appId) || !chatAuthorized
+      || !isWildcardOrIdentifier(subscription.buttonKey)) throw new Error('feedback_subscription_invalid');
+    return {
+      id: subscription.id,
+      appId: subscription.appId,
+      chatId: subscription.chatId,
+      buttonKey: subscription.buttonKey,
+      hookId: subscription.hookId,
+    };
   });
+  if (new Set(subscriptions.map(item => item.id)).size !== subscriptions.length) {
+    throw new Error('feedback_extension_duplicate_id');
+  }
   for (const [appId, config] of Object.entries(raw.presentations)) {
     feedbackExtensionId(appId, 'feedbackPresentation.appId');
     const normalized = normalizeFeedbackPresentation(config);
@@ -57,7 +106,7 @@ function normalize(input: unknown): FeedbackExtensionConfig {
         const hook = hooks.find(item => item.id === action?.hookId);
         if (!hook || !hook.allowedBotAppIds.includes(appId)) throw new Error('feedback_action_not_authorized');
         if ('match' in layer && layer.match && typeof layer.match === 'object'
-          && !hook.allowedChatIds.includes((layer.match as { chatId: string }).chatId)) throw new Error('feedback_action_not_authorized');
+          && !hookAllowsChat(hook, (layer.match as { chatId: string }).chatId)) throw new Error('feedback_action_not_authorized');
       }
       if (layer.actionIds?.length && layer.templateId) {
         const template = templates.find(item => item.id === layer.templateId);
@@ -77,7 +126,7 @@ function normalize(input: unknown): FeedbackExtensionConfig {
         const hookId = actions.find(action => action.id === id)?.hookId;
         const hook = hooks.find(item => item.id === hookId);
         if (!hook || !hook.allowedBotAppIds.includes(appId)
-          || (scope.chatId && !hook.allowedChatIds.includes(scope.chatId))) throw new Error('feedback_action_not_authorized');
+          || (scope.chatId && !hookAllowsChat(hook, scope.chatId))) throw new Error('feedback_action_not_authorized');
       }
     }
     presentations[appId] = normalized;

@@ -47,6 +47,23 @@ function hasRenderedMention(value: any): boolean {
 afterEach(() => vi.unstubAllEnvs());
 
 describe('Lark mention suppression at the provider write boundary', () => {
+  it('rejects a rewritten approval before dispatch but delivers unchanged text to the exact topic', async () => {
+    const { app, writes } = capture();
+    const beforeWrite = vi.fn(async () => undefined);
+    const options = { beforeWrite, singleAttempt: true, requireExactText: true };
+    await expect(replyMessage(app, 'om_source', text, 'text', true, undefined, undefined, options))
+      .rejects.toThrow('approved_text_changed');
+    expect(beforeWrite).not.toHaveBeenCalled();
+    expect(writes).toHaveLength(0);
+    const approved = '决定：周五上线。\n  明早复查。';
+    await replyMessage(app, 'om_source', approved, 'text', true, undefined, undefined, options);
+    expect(beforeWrite).toHaveBeenCalledOnce();
+    expect(writes).toHaveLength(1);
+    expect(writes[0]).toMatchObject({ path: { message_id: 'om_source' }, data: {
+      reply_in_thread: true, msg_type: 'text', content: JSON.stringify({ text: approved }),
+    } });
+  });
+
   it.each(['send', 'reply', 'dm', 'ephemeral', 'patch', 'callback', 'cardkit'] as const)(
     '%s suppresses card mentions while keeping the result and retry identity', async surface => {
       const { app, writes } = capture();

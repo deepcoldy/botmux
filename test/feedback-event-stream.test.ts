@@ -26,7 +26,7 @@ describe('feedback event stream', () => {
       expect(second[0].event.data.turnId).toBe('late-old-timestamp');
       const third = await reader.readFeedbackEventsAfter({ after: second[0].sequence, limit: 10 });
       expect(third.map(entry => entry.event.data.turnId)).toEqual(['same-timestamp']);
-      expect(writer.schemaVersion()).toBe(8);
+      expect(writer.schemaVersion()).toBe(10);
       expect(writer.integrityCheck()).toEqual({ integrity: 'ok', foreignKeys: [] });
       expect(await reader.readFeedbackEventsAfter({ after: third[0].sequence, limit: 10 })).toEqual([]);
     } finally { reader.close(); writer.close(); rmSync(directory, { recursive: true, force: true }); }

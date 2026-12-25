@@ -1,17 +1,20 @@
 import { useEffect, useState } from 'react';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
+import { useT } from './react-hooks.js';
 
 export interface FederationIdentityStatus { teamId: string; teamName: string; hubDeploymentId?: string; hubIdentityConflict: boolean }
 export function FederationIdentityList({ memberships }: { memberships: FederationIdentityStatus[] }) {
-  return <section><h1>跨机团队</h1>{!memberships.length && <p>尚未加入跨机团队。</p>}
+  const tr = useT();
+  return <section><h1>{tr('federation.title')}</h1>{!memberships.length && <p>{tr('federation.empty')}</p>}
     {memberships.map(member => <article className="card" key={member.teamId}>
       <h2>{member.teamName}</h2>
-      {member.hubIdentityConflict ? <p role="alert">身份冲突（hub_identity_conflict）：已拒绝跨机写入。请核对团队身份；不会自动覆盖固定身份。</p>
-        : <p>{member.hubDeploymentId ? '团队身份已固定' : '尚未确认团队身份，跨机写入不可用'}</p>}
+      {member.hubIdentityConflict ? <p role="alert">{tr('federation.identityConflict')}</p>
+        : <p>{member.hubDeploymentId ? tr('federation.identityPinned') : tr('federation.identityUnconfirmed')}</p>}
     </article>)}
   </section>;
 }
 function FederationPage() {
+  const tr = useT();
   const [memberships, setMemberships] = useState<FederationIdentityStatus[]>([]);
   const [error, setError] = useState('');
   useEffect(() => {
@@ -22,11 +25,11 @@ function FederationPage() {
         if (!response.ok) throw new Error(`HTTP ${response.status}`);
         const body = await response.json();
         if (!controller.signal.aborted) { setMemberships(body.memberships); setError(''); }
-      } catch { if (!controller.signal.aborted) setError('团队身份状态暂时无法读取'); }
+      } catch { if (!controller.signal.aborted) setError(tr('federation.loadError')); }
     };
     void load(); const timer = setInterval(() => { void load(); }, 15_000);
     return () => { controller.abort(); clearInterval(timer); };
-  }, []);
+  }, [tr]);
   return <>{error && <p role="alert">{error}</p>}<FederationIdentityList memberships={memberships} /></>;
 }
 export function renderFederationPage(root: HTMLElement): PageDisposer { return mountReactPage(root, <FederationPage />); }

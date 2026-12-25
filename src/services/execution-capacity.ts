@@ -52,7 +52,7 @@ export interface CapacityRequest {
   dispatchAttempt?: number;
   resume?: ForkResumeOrTurnId;
   forkOptions?: Pick<ForkWorkerOptions, 'memoryNoticeAudience' | 'deferDuringDeviceIsolation' | 'reattachLiveBackend' | 'deploymentContinuation'>;
-  inputOptions?: { atMostOnce?: true; durablePrimaryInbox?: true; codexAppSteerable?: true; trustedCaller?: TrustedCaller; queueAfterActiveTurn?: true; purgeUndersizedImages?: true; notifyRejection?: false; failedTurnResendOf?: string };
+  inputOptions?: { atMostOnce?: true; durablePrimaryInbox?: true; codexAppSteerable?: true; codexAppReceiveSteer?: true; trustedCaller?: TrustedCaller; queueAfterActiveTurn?: true; purgeUndersizedImages?: true; notifyRejection?: false; failedTurnResendOf?: string };
   replyContext?: FrozenSessionReplyContext;
   state: 'prepared' | 'attempted' | 'submitted' | 'terminal';
   generation?: number;

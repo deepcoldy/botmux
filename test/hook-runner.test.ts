@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { tsRunnerPrefix, tsEvalArgs } from './helpers/ts-runner.js';
+import { spawnSyncTsEvalWithRepoImports, tsRunnerPrefix, tsEvalArgs } from './helpers/ts-runner.js';
 import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { logger } from '../src/utils/logger.js';
 
@@ -398,38 +398,49 @@ describe('runHookCommandForTest', () => {
     expect(Date.now() - started).toBeLessThan(2000);
   });
 
-  it('does not keep CLI-style emitHookEvent processes alive for running hooks', () => {
-    const started = Date.now();
-    // Node needs `--import tsx` on top of the eval args because the snippet
-    // imports a repo .ts module; Bun runs TypeScript natively.
-    const { command, prefixArgs } = tsRunnerPrefix();
-    const result = spawnSync(
-      command,
-      [
-        ...prefixArgs,
-        ...tsEvalArgs(
-          [
-            "const { emitHookEvent } = await import('./src/services/hook-runner.ts');",
-            "emitHookEvent('outbound.send', { content: 'hello' });",
-          ].join('\n'),
-        ).args,
-      ],
+  it('does not keep CLI-style emitHookEvent processes alive for running hooks', async () => {
+    // Only release the hook after the CLI exits. Its acknowledgement proves it
+    // actually ran and outlived the CLI, regardless of runtime/import latency.
+    const script = join(tmpDir, 'wait-for-cli.mjs');
+    const release = join(tmpDir, 'cli-exited');
+    const ack = join(tmpDir, 'hook-ack');
+    writeFileSync(script, `
+      import { existsSync, renameSync } from 'node:fs';
+      import { setTimeout as delay } from 'node:timers/promises';
+      const release = ${JSON.stringify(release)};
+      // The CLI's own hook timeout stops working once it exits.
+      const watchdog = setTimeout(() => process.exit(1), 5000);
+      while (!existsSync(release)) await delay(20);
+      clearTimeout(watchdog);
+      renameSync(release, ${JSON.stringify(ack)});
+    `);
+
+    const command = `${JSON.stringify(process.execPath)} ${JSON.stringify(script)}`;
+    const result = spawnSyncTsEvalWithRepoImports(
+      `
+        const { emitHookEvent } = await import('./src/services/hook-runner.ts');
+        emitHookEvent('outbound.send', { content: 'hello' });
+      `,
       {
-        cwd: process.cwd(),
-        encoding: 'utf8',
         env: {
           ...process.env,
+          BOTMUX_SESSION_ID: '',
+          BOTMUX_LARK_APP_ID: '',
           BOTMUX_HOOKS_JSON: JSON.stringify([
-            { event: 'outbound.send', command: '/bin/sleep 1', timeoutMs: 5000 },
+            { event: 'outbound.send', command, timeoutMs: 5000 },
           ]),
         },
-        timeout: 2500,
+        // Bound a hung child, including a cold tsx import, within the unit test budget.
+        timeout: 20_000,
       },
     );
 
-    expect(result.error).toBeUndefined();
-    expect(result.status).toBe(0);
-    expect(Date.now() - started).toBeLessThan(900);
+    expect(result.error, 'CLI failed to start or exit').toBeUndefined();
+    expect(result.status, result.stderr?.toString()).toBe(0);
+    writeFileSync(release, '');
+    await vi.waitFor(() => {
+      expect(existsSync(ack), 'hook did not acknowledge CLI exit').toBe(true);
+    }, { timeout: 5000 });
   });
 
   it('emitHookEventLocal spawns locally even when session env leaked into the process', async () => {

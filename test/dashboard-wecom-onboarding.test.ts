@@ -2,10 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import type { ChildProcess } from 'node:child_process';
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { WecomOnboardingManager, preflightWecomOnboarding, type WecomOnboardingOptions } from '../src/dashboard/wecom/onboarding.js';
+import { WecomOnboardingManager, preflightWecomOnboarding, resolveWecomOnboardingWorkingDir, type WecomOnboardingOptions } from '../src/dashboard/wecom/onboarding.js';
 import { commitWecomConfiguration, parseWecomConfig, readWecomCredentialFile } from '../src/im/wecom/config/config.js';
 import { readWecomConfigPaths } from '../src/im/wecom/config/discovery.js';
 import { setWecomFleetDesiredState } from '../src/im/wecom/config/fleet-desired-state.js';
@@ -288,8 +288,30 @@ describe('Wecom onboarding private receipt and exact activation', () => {
   it.each(['codex', 'definitely-unknown-cli'])('rejects the removed pty spelling before any CLI probe: %s', async cliId => {
     await expect(preflightWecomOnboarding({ cliId, backend: 'pty' })).rejects.toThrow('wecom_invalid_backend');
   });
-  it('rejects Lark-only managed agents before registration', async () => {
-    await expect(preflightWecomOnboarding({ cliId: ' tmates ', backend: 'tmux' })).rejects.toThrow('wecom_cli_unavailable');
+  it('creates the isolated workspace only for a blank fixed directory', () => {
+    const home = mkdtempSync(join(tmpdir(), 'wecom-default-home-'));
+    roots.push(home);
+    const previousHome = process.env.HOME;
+    const workspace = join(home, 'botmux-workspace');
+    try {
+      process.env.HOME = home;
+      expect(resolveWecomOnboardingWorkingDir({ workingDir: '', dirMode: 'fixed' })).toEqual({
+        workingDir: workspace, dirMode: 'fixed',
+      });
+      expect(existsSync(workspace)).toBe(true);
+      rmSync(workspace, { recursive: true });
+      expect(resolveWecomOnboardingWorkingDir({ workingDir: '', dirMode: 'card' })).toEqual({
+        workingDir: home, dirMode: 'card',
+      });
+      expect(existsSync(workspace)).toBe(false);
+      expect(resolveWecomOnboardingWorkingDir({ workingDir: '~', dirMode: 'fixed' })).toEqual({
+        workingDir: home, dirMode: 'fixed',
+      });
+      expect(existsSync(workspace)).toBe(false);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
   });
   it('checks local inputs before producing any platform QR', async () => {
     await expect(preflightWecomOnboarding({

@@ -34,7 +34,7 @@
  * migration only moves the source of truth; the new watcher ignores the old key.
  * Never throws — a failed/partial migration must not brick daemon startup.
  */
-import { readGlobalConfig, writeHostOverloadAlertConfig, globalConfigPath, invalidateGlobalConfigCache } from '../global-config.js';
+import { readGlobalConfig, writeHostOverloadAlertConfigUnlocked, globalConfigPath, invalidateGlobalConfigCache } from '../global-config.js';
 import { getBotCardPrefs, updateBotCardPrefs } from './card-prefs-store.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { logger } from '../utils/logger.js';
@@ -92,7 +92,9 @@ export async function migrateOverloadAlertAtStartup(
       invalidateGlobalConfigCache();
       if (readGlobalConfig().hostOverloadAlert !== undefined) return; // another daemon won (or a user saved)
       // Write global FIRST so a crash here still leaves a valid enabled config.
-      writeHostOverloadAlertConfig({ enabled: true, targetBotAppId: target });
+      // We already hold config.json's lock, so use the unlocked body (the
+      // public writer would re-enter the non-reentrant lock and time out).
+      writeHostOverloadAlertConfigUnlocked({ enabled: true, targetBotAppId: target });
       didWrite = true;
     });
     if (!didWrite) return; // another daemon migrated; it will clear the keys

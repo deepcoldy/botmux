@@ -27,7 +27,7 @@ import {
 import { listObservedBots } from '../../services/observed-bots-store.js';
 import { logger } from '../../utils/logger.js';
 import { buildGrantCard } from './card-builder.js';
-import { getUserProfile, findChatUserMember, replyMessage, sendMessage } from './client.js';
+import { getChatName, getUserProfile, findChatUserMember, replyMessage, sendMessage, sendUserMessage } from './client.js';
 import { normalizeGrantTargetName } from './grant-target.js';
 import {
   beginGrantRequestPreparation,
@@ -37,10 +37,12 @@ import {
   checkNonce,
   markPendingDelivered,
   openPending,
+  releaseOwnerDmSlot,
   throttleReason,
+  tryReserveOwnerDmSlot,
   type GrantRequestPreparation,
 } from './grant-pending.js';
-import { resolveGrantApprover } from './grant-owner.js';
+import { resolveGrantApprover, resolveGrantRequestRoute } from './grant-owner.js';
 import { evaluateTalk } from './event-dispatcher.js';
 
 /** 本次升级的结论。调用方据此选 toast 文案。 */
@@ -64,6 +66,9 @@ export interface AskGrantRequestTarget {
   cardMessageId?: string;
   /** thread-scope 时为话题根 `om_`；chat-scope 时为 null。决定是否 reply_in_thread。 */
   rootMessageId: string | null;
+  /** 来源会话类型。p2p 的 ask 授权过期后再次点击仍可达本路径，必须按 p2p 直投 owner DM
+   *  （dm_p2p），不能走群成员查询——查询失败会回落成发回申请人私聊的不可操作死卡。 */
+  chatType?: 'group' | 'p2p';
 }
 
 export interface AskGrantRequestDeps {
@@ -72,18 +77,25 @@ export interface AskGrantRequestDeps {
   openPending?: typeof openPending;
   clearPending?: typeof clearPending;
   markPendingDelivered?: typeof markPendingDelivered;
-  /** 读 bot 配置（额度/有效期默认值 + autoGrantRequestCards 开关）。 */
+  /** 读 bot 配置（额度/有效期默认值 + autoGrantRequestCards / grantRequestToOwnerDm 开关）。 */
   getBotConfig?: (larkAppId: string) => {
     autoGrantRequestCards?: boolean;
+    grantRequestToOwnerDm?: boolean;
     messageQuota?: { defaultLimit?: number };
     grantDefaultDurationMs?: number;
   };
   /** 展示名解析（异步，不在 ACK 路径上）。 */
   resolveTargetName?: (larkAppId: string, chatId: string, openId: string) => Promise<string | undefined>;
-  /** 实际投递授权卡（异步，不在 ACK 路径上）。 */
+  /** 实际投递授权卡到原会话（异步，不在 ACK 路径上）。 */
   deliverCard?: (target: AskGrantRequestTarget, cardJson: string) => Promise<void>;
-  /** 群内审批人解析（异步，不在 ACK 路径上）。 */
+  /** 群内审批人解析（异步，不在 ACK 路径上；grantRequestToOwnerDm 关闭时使用）。 */
   resolveGrantApprover?: typeof resolveGrantApprover;
+  /** 投递路线解析（异步，不在 ACK 路径上；grantRequestToOwnerDm 开启时使用）。 */
+  resolveGrantRequestRoute?: typeof resolveGrantRequestRoute;
+  /** 实际投递授权卡到管理员私聊（异步，不在 ACK 路径上；dm_group 转投时使用）。 */
+  deliverCardToOwnerDm?: (larkAppId: string, approverOpenId: string, cardJson: string) => Promise<void>;
+  /** 来源群名查询（dm_group 转投时展示在私聊卡片里）。 */
+  getChatName?: (larkAppId: string, chatId: string) => Promise<string | null>;
   /** talk 判定（黑名单否决用）。可注入：既有测试未注册真实 bot，注入假谓词即可，
    *  不必为这条短路把整套 bot registry 拉进测试。生产缺省走 evaluateTalk 真源。 */
   evaluateTalk?: (
@@ -113,6 +125,9 @@ export function requestGrantForAskClicker(
   const resolveName = deps.resolveTargetName ?? defaultResolveTargetName;
   const deliver = deps.deliverCard ?? defaultDeliverCard;
   const approverResolver = deps.resolveGrantApprover ?? resolveGrantApprover;
+  const routeResolver = deps.resolveGrantRequestRoute ?? resolveGrantRequestRoute;
+  const deliverToOwnerDm = deps.deliverCardToOwnerDm ?? defaultDeliverCardToOwnerDm;
+  const chatNameOf = deps.getChatName ?? getChatName;
   const evaluateTalkOf = deps.evaluateTalk ?? evaluateTalk;
 
   const { larkAppId, chatId } = ask;
@@ -153,30 +168,86 @@ export function requestGrantForAskClicker(
       return 'pending';
     }
 
+    const forwardToOwnerDm = botConfig.grantRequestToOwnerDm === true;
+    // 旧快照可能没有 chatType，缺省按群聊处理（与本功能上线前的行为一致）。
+    const chatType: 'group' | 'p2p' = ask.chatType === 'p2p' ? 'p2p' : 'group';
+
     // 取名字 + 发卡都不在 ACK 路径上：失败只回滚 pending，不影响本次 toast。
     void (async () => {
+      let reservedOwnerDm: { approver: string; reservedAt: number } | undefined;
       try {
-        const [name, approver] = await Promise.all([
+        const [name, route] = await Promise.all([
           resolveName(larkAppId, chatId, clickerOpenId),
-          approverResolver(larkAppId, chatId).catch(() => undefined),
+          forwardToOwnerDm
+            ? routeResolver(larkAppId, chatId, chatType).catch(() => undefined)
+            : approverResolver(larkAppId, chatId)
+              .then(approver => (approver ? { approver, delivery: 'in_chat' as const } : undefined))
+              .catch(() => undefined),
         ]);
-        const cardJson = buildGrantCard(
-          {
-            ownerOpenId: approver ?? owner,
-            // 卡片点击操作人是飞书已验明的真人；即使 contact 41050，也不能在回调时降成 bot。
-            targets: [{ openId: clickerOpenId, name: normalizeGrantTargetName(name, clickerOpenId), identity: 'human' }],
-            chatId,
-            nonce,
-            mode: 'request',
-            quota,
-            durationMs,
-          },
-          localeForBot(larkAppId),
-        );
+        const approver = route?.approver ?? owner;
+        const target = {
+          openId: clickerOpenId,
+          // 卡片点击操作人是飞书已验明的真人；即使 contact 41050，也不能在回调时降成 bot。
+          name: normalizeGrantTargetName(name, clickerOpenId),
+          identity: 'human' as const,
+        };
         // 异步准备可能已被较新申请替换；交付前拒绝陈旧 nonce，且不能误清新卡。
         if (preparation && !checkNonce(larkAppId, chatId, clickerOpenId, nonce)) return;
-        await deliver(ask, cardJson);
+
+        if (route?.delivery === 'dm') {
+          const reservedAt = Date.now();
+          if (!tryReserveOwnerDmSlot(larkAppId, approver, reservedAt)) {
+            logger.info(`[grant:${larkAppId}] owner DM request-card cap reached; not forwarding ask grant request from ${clickerOpenId.substring(0, 12)} in ${chatId.substring(0, 12)}`);
+            clear(larkAppId, chatId, clickerOpenId, nonce);
+            return;
+          }
+          reservedOwnerDm = { approver, reservedAt };
+          // p2p 来源用 dm_p2p 文案且不需要群名；只有群转投才查群名（查不到用 chatId 缩略占位）。
+          const dmDelivery: 'dm_p2p' | 'dm_group' = chatType === 'p2p' ? 'dm_p2p' : 'dm_group';
+          const chatName = chatType === 'p2p'
+            ? undefined
+            : ((await chatNameOf(larkAppId, chatId).catch(() => null)) ?? `${chatId.slice(0, 10)}…`);
+          if (preparation && !checkNonce(larkAppId, chatId, clickerOpenId, nonce)) {
+            releaseOwnerDmSlot(larkAppId, approver, reservedAt);
+            reservedOwnerDm = undefined;
+            return;
+          }
+          const cardJson = buildGrantCard(
+            {
+              ownerOpenId: approver,
+              targets: [target],
+              chatId,
+              nonce,
+              mode: 'request',
+              quota,
+              durationMs,
+              delivery: dmDelivery,
+              ...(chatName ? { chatName } : {}),
+            },
+            localeForBot(larkAppId),
+          );
+          await deliverToOwnerDm(larkAppId, approver, cardJson);
+          reservedOwnerDm = undefined;
+          logger.info(`[grant:${larkAppId}] ask request card forwarded to approver DM (${dmDelivery}) for ${clickerOpenId.substring(0, 12)} in ${chatId.substring(0, 12)}`);
+        } else {
+          const cardJson = buildGrantCard(
+            {
+              ownerOpenId: approver,
+              targets: [target],
+              chatId,
+              nonce,
+              mode: 'request',
+              quota,
+              durationMs,
+            },
+            localeForBot(larkAppId),
+          );
+          await deliver(ask, cardJson);
+        }
       } catch (err) {
+        if (reservedOwnerDm) {
+          releaseOwnerDmSlot(larkAppId, reservedOwnerDm.approver, reservedOwnerDm.reservedAt);
+        }
         clear(larkAppId, chatId, clickerOpenId, nonce);
         logger.debug(`ask grant request card send failed: ${err}`);
         return;
@@ -234,4 +305,12 @@ async function defaultDeliverCard(ask: AskGrantRequestTarget, cardJson: string):
     return;
   }
   await sendMessage(ask.larkAppId, ask.chatId, cardJson, 'interactive');
+}
+
+async function defaultDeliverCardToOwnerDm(
+  larkAppId: string,
+  approverOpenId: string,
+  cardJson: string,
+): Promise<void> {
+  await sendUserMessage(larkAppId, approverOpenId, cardJson, 'interactive');
 }

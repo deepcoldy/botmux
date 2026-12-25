@@ -72,6 +72,26 @@ const NEGATIVE_OBSERVE_MS = 500;
 function sqlState(db: DatabaseSyncLike) {
   return readIndependentCapacityLedger(db);
 }
+// DROP TRIGGER needs a write lock that the real receiver process can hold
+// briefly during rollback. On a saturated slot the immediate exec returned
+// SQLITE_BUSY from the finally cleanup and turned an otherwise-passing case red
+// (#6134 run 51604658380 bun 3/12 job 159501683923). Retry only lock errors,
+// bounded; any other SQLite error still fails loudly.
+function isSqliteBusy(error: unknown): boolean {
+  const detail = error as { code?: string; message?: string } | undefined;
+  return /SQLITE_BUSY|database is locked/i.test(`${detail?.code ?? ''} ${detail?.message ?? ''}`);
+}
+async function execSqlWithBusyRetry(db: DatabaseSyncLike, sql: string): Promise<void> {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    try {
+      db.exec(sql);
+      return;
+    } catch (error) {
+      if (!isSqliteBusy(error) || attempt === 59) throw error;
+      await sleep(100);
+    }
+  }
+}
 function events() { return readJournal(join(runDir, 'journal.ndjson')); }
 function aPrepared(): ExecutionCapacityPreparation | undefined {
   return readExecutionCapacityPreparation({ runId, attemptId: 'A#001/attempts/001', attemptDir: join(runDir, 'A#001/attempts/001') });
@@ -569,14 +589,14 @@ describe('scheduler withdrawal retry ownership', () => {
       expect(JSON.parse(readFileSync(duty, 'utf8'))).toMatchObject({ status: 'pending', grant });
       expect(sqlState(observerB!)!.records[grant.subjectId].token).toBe(grant.token);
       expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]);
-      writer.exec('DROP TRIGGER withdraw_fault'); writer.close(); writer = undefined;
+      await execSqlWithBusyRetry(writer, 'DROP TRIGGER withdraw_fault'); writer.close(); writer = undefined;
       await ready(() => !sqlState(observerB!)!.records[grant.subjectId].token, 'same-owner durable rollback retry');
       expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'cancelled' });
       expect(events().filter(e => ['nodeDispatched', 'nodeWorkerFenceArmed', 'nodeAttemptDrained'].includes(e.type))).toEqual([]);
       expect(sqlState(observerB!)!.records[grant.subjectId].history).toMatchObject([{ id: grant.requestId, outcome: 'not_started' }]);
       expect(hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')))).toBe(before);
       captureStartup('WITHDRAW-RETRY', prepared, { grant });
-    } finally { if (writer) { writer.exec('DROP TRIGGER IF EXISTS withdraw_fault'); writer.close(); } release?.(); }
+    } finally { if (writer) { await execSqlWithBusyRetry(writer, 'DROP TRIGGER IF EXISTS withdraw_fault'); writer.close(); } release?.(); }
   });
 });
 

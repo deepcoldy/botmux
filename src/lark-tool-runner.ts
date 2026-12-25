@@ -51,11 +51,20 @@ async function main(): Promise<void> {
   let identity: { mode: 'bot' | 'user'; credential: string; appId?: string; brand?: 'feishu' | 'lark' } | undefined;
   let native = false;
   let hostedForward: ((request: LarkToolProxyRequest) => Promise<LarkToolProxyResponse>) | undefined;
+  let ownerReadForward: ((request: LarkToolProxyRequest) => Promise<LarkToolProxyResponse>) | undefined;
+  let ownerReadBrand: 'feishu' | 'lark' | undefined;
+  let ownerDocumentEditForward: ((request: LarkToolProxyRequest) => Promise<LarkToolProxyResponse>) | undefined;
+  let ownerDocumentEditBrand: 'feishu' | 'lark' | undefined;
   if (!invocation.offline) {
     const port = parseDaemonIpcPort(findOnlineDaemon(binding.appId, binding.dataDir)?.ipcPort)
       ?? binding.ipcPort ?? Number(process.env.BOTMUX_DAEMON_IPC_PORT);
     if (!Number.isSafeInteger(port) || port <= 0 || port > 65535) throw new Error('The bound bot daemon is unavailable');
-    const payload = JSON.stringify({ mode: invocation.mode, ...(isPassthrough ? { policyOnly: true } : {}), ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}) });
+    const ownerReadOnly = invocation.mode === 'user' && !isPassthrough && invocation.risk === 'read';
+    const ownerDocumentEditTarget = invocation.mode === 'user' && !isPassthrough && invocation.risk === 'write'
+      && invocation.command.join(' ') === 'docs +update' && !process.env.BOTMUX_AS ? larkDocumentTarget(invocation) : undefined;
+    const payload = JSON.stringify({ mode: invocation.mode, ...(isPassthrough ? { policyOnly: true } : {}),
+      ...(invocation.mode === 'user' && process.env.BOTMUX_AS ? { as: process.env.BOTMUX_AS } : {}),
+      ...(ownerReadOnly ? { ownerReadOnly: true } : {}) });
     // `--as user` can run a platform credential grant inside this request.
     const request = async (body: string, timeoutMs = GRANT_ROUTE_CLIENT_TIMEOUT_MS) => {
       const response = await loopbackFetch(`http://127.0.0.1:${port}/api/sessions/${encodeURIComponent(binding.sessionId)}/${LARK_TOOL_ROUTE}`, {
@@ -66,6 +75,9 @@ async function main(): Promise<void> {
         credentialType?: string; credential?: string; native?: boolean; error?: string; code?: string;
         issuer?: string; actingAs?: string; brand?: string; userName?: string;
         hosted?: boolean; botResponse?: LarkToolProxyResponse; reason?: string;
+        ownerReadDelegated?: boolean; ownerReadResponse?: LarkToolProxyResponse;
+        ownerDocumentEditDelegated?: boolean; ownerDocumentEditResponse?: LarkToolProxyResponse;
+        documentId?: string; operations?: string[];
         documentDelivery?: boolean; documentDeliveryRequired?: boolean; documentIdentity?: string; result?: Record<string, unknown> };
       if (!response.ok || result.ok !== true) {
         const code = result.error ?? result.code ?? 'lark_tool_identity_unavailable';
@@ -77,7 +89,24 @@ async function main(): Promise<void> {
       }
       return result;
     };
-    let result = await request(payload);
+    let result;
+    if (ownerDocumentEditTarget) {
+      try {
+        result = await request(JSON.stringify({ mode: 'user', ownerDocumentEditOnly: true,
+          ownerDocumentEditDocumentId: ownerDocumentEditTarget }));
+      } catch (error) {
+        // Only the generic "no edit grant available" refusal may reuse the
+        // ordinary identity path. A native-lark worker refusal is an explicit
+        // Owner-delegation boundary: the daemon rejects before comparing the
+        // grant document, and retrying with the plain request would switch to
+        // the machine login (a different, unbound identity) and could edit a
+        // document outside the grant. Keep the explicit failure (exit 77).
+        if (error instanceof Error && error.message === 'owner_document_edit_unavailable') result = await request(payload);
+        else throw error;
+      }
+    } else {
+      result = await request(payload);
+    }
     const command = invocation.command.join(' '), target = larkDocumentTarget(invocation);
     if (isPassthrough && command === 'docs +create' && (result.documentDelivery === true || result.documentDeliveryRequired === true)) throw new Error('document_delivery_foreign_profile_unsupported');
     const canonicalCreate = /^lark-cli docs \+create(?:\s|$)/.test(invocation.usage);
@@ -134,8 +163,50 @@ async function main(): Promise<void> {
         result = await request(JSON.stringify({ mode: 'bot', documentId: target }));
       }
     }
+    const ownerDocumentEditDelegated = result.ownerDocumentEditDelegated === true;
+    if (ownerDocumentEditDelegated) {
+      if (isPassthrough || invocation.mode !== 'user' || invocation.risk !== 'write'
+        || invocation.command.join(' ') !== 'docs +update' || process.env.BOTMUX_AS
+        || !ownerDocumentEditTarget || result.mode !== 'user'
+        || result.documentId !== ownerDocumentEditTarget
+        || !Array.isArray(result.operations) || !result.operations.includes('docs +update')
+        || typeof result.appId !== 'string' || !isLarkAppId(result.appId)
+        || (result.brand !== undefined && !['feishu', 'lark'].includes(result.brand))) {
+        throw new Error('The Owner document edit delegation does not match this invocation');
+      }
+      ownerDocumentEditBrand = (result.brand as 'feishu' | 'lark' | undefined) ?? binding.brand;
+      ownerDocumentEditForward = async ownerDocumentEditRequest => {
+        const forwarded = await request(JSON.stringify({ mode: 'user', ownerDocumentEditRequest }), 125_000);
+        if (forwarded.ownerDocumentEditDelegated !== true || !forwarded.ownerDocumentEditResponse) {
+          throw new Error('The Owner document edit proxy response does not match this invocation');
+        }
+        return forwarded.ownerDocumentEditResponse;
+      };
+      identity = { mode: 'user', credential: '', appId: result.appId, brand: ownerDocumentEditBrand };
+      process.stderr.write('botmux: --as user 使用 Owner 已授权身份编辑指定文档\n');
+    }
+    const ownerReadDelegated = !ownerDocumentEditDelegated && result.ownerReadDelegated === true;
+    if (ownerReadDelegated) {
+      if (isPassthrough || invocation.mode !== 'user' || invocation.risk !== 'read' || process.env.BOTMUX_AS) {
+        throw new Error('Owner read delegation is only available for read-only --as user calls');
+      }
+      if (result.mode !== 'user' || typeof result.appId !== 'string' || !isLarkAppId(result.appId)
+        || (result.brand !== undefined && !['feishu', 'lark'].includes(result.brand))) {
+        throw new Error('The Owner read identity does not match this invocation');
+      }
+      ownerReadBrand = (result.brand as 'feishu' | 'lark' | undefined) ?? binding.brand;
+      ownerReadForward = async ownerReadRequest => {
+        const forwarded = await request(JSON.stringify({ mode: 'user', ownerReadRequest }), 125_000);
+        if (forwarded.ownerReadDelegated !== true || !forwarded.ownerReadResponse) {
+          throw new Error('The Owner read proxy response does not match this invocation');
+        }
+        return forwarded.ownerReadResponse;
+      };
+      identity = { mode: 'user', credential: '', appId: result.appId, brand: ownerReadBrand };
+      process.stderr.write('botmux: --as user 使用 Owner 已授权身份只读代读\n');
+    }
     // The daemon says `native` when this bot leaves `--as user` to the machine's own lark-cli login.
-    native = invocation.mode === 'user' && result.native === true;
+    native = invocation.mode === 'user' && !ownerReadDelegated && !ownerDocumentEditDelegated && result.native === true;
     let machine = false;
     if (native && !isPassthrough && process.platform === 'linux') {
       result = await request(JSON.stringify({ mode: 'user', machineCredential: true }));
@@ -150,7 +221,7 @@ async function main(): Promise<void> {
       process.stderr.write(`botmux: --as user 使用本机 lark-cli 登录${suffix}\n`);
     }
     if (isPassthrough && result.policyOnly !== true) throw new Error('The lark-cli policy check did not complete');
-    if (!native && !isPassthrough) {
+    if (!native && !isPassthrough && !ownerReadDelegated && !ownerDocumentEditDelegated) {
       if (invocation.mode === 'bot' && result.hosted === true) {
         if (result.appId !== binding.appId || result.mode !== 'bot' || result.credential !== undefined) throw new Error('The lark-cli identity does not match this invocation');
         hostedForward = async botRequest => {
@@ -187,8 +258,12 @@ async function main(): Promise<void> {
   const childEnv = isPassthrough || native
     ? larkToolPassthroughEnv(process.env)
     : larkToolChildEnv(process.env, binding, identity);
-  const hostedProxy = hostedForward ? await startLarkToolProxy({ brand: binding.brand, forward: hostedForward,
-    ports: parseLarkToolProxyPorts(process.env[LARK_TOOL_PROXY_PORTS_ENV]) }) : undefined;
+  const proxyPorts = parseLarkToolProxyPorts(process.env[LARK_TOOL_PROXY_PORTS_ENV]);
+  const hostedProxy = hostedForward ? await startLarkToolProxy({ brand: binding.brand, forward: hostedForward, ports: proxyPorts })
+    : ownerReadForward ? await startLarkToolProxy({ brand: ownerReadBrand ?? binding.brand, forward: ownerReadForward,
+      ports: proxyPorts, tokenEnv: 'user' })
+    : ownerDocumentEditForward ? await startLarkToolProxy({ brand: ownerDocumentEditBrand ?? binding.brand,
+      forward: ownerDocumentEditForward, ports: proxyPorts, tokenEnv: 'user' }) : undefined;
   Object.assign(childEnv, hostedProxy?.env);
   try {
     const child = spawn(binding.realBinary, args, {

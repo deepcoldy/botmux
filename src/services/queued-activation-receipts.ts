@@ -16,6 +16,9 @@ export interface QueuedActivationTurnIdentity {
 export interface QueuedActivationProof {
   source: QueuedActivationEvidenceSource;
   cliSessionId?: string;
+  transcriptFloorOffset?: number;
+  transcriptFloorPath?: string;
+  transcriptFloorFileIdentity?: string;
   ownershipProven?: boolean;
   unprovenCliSessionId?: string;
   /** Exact SubmitRecheckResult from watch.recheck() so legacy 1-arg onConfirmed
@@ -78,6 +81,12 @@ export function proofFromSubmitRecheckResult(
     ...(typeof result.cliSessionId === 'string' && result.cliSessionId
       ? { cliSessionId: result.cliSessionId }
       : {}),
+    ...(typeof result.transcriptFloorOffset === 'number'
+      ? { transcriptFloorOffset: result.transcriptFloorOffset } : {}),
+    ...(typeof result.transcriptFloorPath === 'string'
+      ? { transcriptFloorPath: result.transcriptFloorPath } : {}),
+    ...(typeof result.transcriptFloorFileIdentity === 'string'
+      ? { transcriptFloorFileIdentity: result.transcriptFloorFileIdentity } : {}),
     ...(result.ownershipProven === true ? { ownershipProven: true } : {}),
     ...(typeof result.unprovenCliSessionId === 'string' && result.unprovenCliSessionId
       ? { unprovenCliSessionId: result.unprovenCliSessionId }
@@ -88,12 +97,18 @@ export function proofFromSubmitRecheckResult(
 
 export function recheckResultFromProof(proof: QueuedActivationProof): SubmitRecheckResult {
   if (proof.rawRecheckResult !== undefined) return proof.rawRecheckResult;
-  if (!proof.cliSessionId && !proof.ownershipProven && !proof.unprovenCliSessionId) {
+  if (!proof.cliSessionId && !proof.ownershipProven && !proof.unprovenCliSessionId
+    && proof.transcriptFloorOffset === undefined && proof.transcriptFloorPath === undefined
+    && proof.transcriptFloorFileIdentity === undefined) {
     return true;
   }
   return {
     submitted: true,
     ...(proof.cliSessionId ? { cliSessionId: proof.cliSessionId } : {}),
+    ...(proof.transcriptFloorOffset !== undefined ? { transcriptFloorOffset: proof.transcriptFloorOffset } : {}),
+    ...(proof.transcriptFloorPath !== undefined ? { transcriptFloorPath: proof.transcriptFloorPath } : {}),
+    ...(proof.transcriptFloorFileIdentity !== undefined
+      ? { transcriptFloorFileIdentity: proof.transcriptFloorFileIdentity } : {}),
     ...(proof.ownershipProven ? { ownershipProven: true } : {}),
     ...(proof.unprovenCliSessionId ? { unprovenCliSessionId: proof.unprovenCliSessionId } : {}),
   };

@@ -74,6 +74,26 @@ If the ID belongs to a Botmux session:
 
 **Codex App conversations.** If the bot's CLI is `codex-app`, `/adopt` lists existing Codex App conversations instead ("📱 Choose a Codex App conversation"). Pick one to continue that thread in the topic, or send `/adopt <threadId>` (an ID prefix works too).
 
+**Select a Codex conversation by project and title**
+
+Use `/adopt <project> <title>` with a Codex App bot or an existing Codex App Server. Quote a project name that contains spaces. The rest of the command is the title.
+
+```text
+/adopt demo Search
+/adopt "mobile team" Checkout review
+```
+
+Map unique project names to absolute working directories in `~/.botmux/codex-projects.json` on the host running Botmux. Changes apply on the next lookup. Keep the mapping up to date when you rename or move projects.
+
+```json
+[
+  { "name": "demo", "path": "/absolute/path/to/demo" },
+  { "name": "mobile team", "path": "/absolute/path/to/mobile" }
+]
+```
+
+Only unarchived conversations in that directory are considered. A case-insensitive full title match takes priority over a substring match. One match connects immediately. For multiple matches, pick a conversation from the card, or narrow your search if more than 50 match. Only the requester can use the card. Run the command again after a restart. Other people in a group can see the candidate titles and new turns after you connect, so try it in a direct message first.
+
 **Sharing a Codex App on your dev machine (experimental).** To have Lark and the desktop Codex App connected to the **same** App Server and the same thread at once, add this to a bot whose `cliId` is `codex` or `codex-app`:
 
 ```json

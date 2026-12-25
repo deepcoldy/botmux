@@ -1,5 +1,5 @@
 import type { DaemonSession } from './types.js';
-import { hasQueuedCardCommand } from './card-command-queue.js';
+import { hasQueuedCardCommand } from './card-command-queue-state.js';
 import {
   hasPendingOrdinaryImInput,
   hasUnsettledAcceptedInput,

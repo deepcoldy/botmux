@@ -8446,6 +8446,37 @@ describe('GET /api/events', () => {
 });
 
 describe('GET /api/sessions/:sessionId/write-link', () => {
+  it('opens the authorized native session for a preferred link', async () => {
+    setIpcAuthSecret(TEST_IPC_SECRET);
+    vi.stubEnv('BOTMUX_DSH_WEB_URL', 'https://dsh.example/workbench');
+    const session = { sessionId: 's1', cliId: 'dsh-web', cliSessionId: 'session-native' };
+    const spy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({ session } as any);
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const pathname = '/api/sessions/s1/write-link';
+      const path = `${pathname}?target=preferred`;
+      expect((await requestJson(handle.port, path)).status).toBe(401);
+      const open = await requestJson(handle.port, path, { headers: trustedHostHeaders('GET', pathname, handle.port) });
+      expect(open.json).toEqual({ ok: true, url: 'https://dsh.example/workbench/botmux-session?botmuxSession=session-native' });
+      const nativeOnly = `${pathname}?target=native`;
+      const headers = trustedHostHeaders('GET', pathname, handle.port);
+      expect((await requestJson(handle.port, nativeOnly, { headers })).json).toEqual(open.json);
+
+      session.cliSessionId = '';
+      const early = await requestJson(handle.port, path, { headers: trustedHostHeaders('GET', pathname, handle.port) });
+      expect(early.status).toBe(409);
+      expect(early.json.error).toBe('native_session_not_ready');
+      session.cliId = 'codex';
+      spy.mockReturnValue({ session, workerPort: 3090, workerToken: 'test-pty-token' } as any);
+      const other = await requestJson(handle.port, nativeOnly, { headers: trustedHostHeaders('GET', pathname, handle.port) });
+      expect(other.status).toBe(409);
+      expect(other.json).toEqual({ ok: false, error: 'terminal_unsupported' });
+    } finally {
+      spy.mockRestore();
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('returns 401 without a valid loopback-HMAC signature', async () => {
     setIpcAuthSecret(TEST_IPC_SECRET);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
@@ -16631,6 +16662,23 @@ describe('PUT /api/bot-card-prefs — reply footer master and blocks', () => {
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterConsole');
       expect((await save({ replyFooterEffortSource: true })).status).toBe(200);
       expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterEffortSource');
+      expect((await save({ replyFooterTokens: 'true' })).status).toBe(400);
+      expect((await save({ replyFooterTemplate: 123 })).status).toBe(400);
+      expect((await save({ replyFooterTemplate: 'x'.repeat(300) })).status).toBe(400);
+      const tokensAndTemplate = await save({ replyFooterTokens: true, replyFooterTemplate: '{model} · {cost} · {tokensRaw}' });
+      expect(tokensAndTemplate.status).toBe(200);
+      expect(await tokensAndTemplate.json()).toMatchObject({
+        ok: true,
+        replyFooterTokens: true,
+        replyFooterTemplate: '{model} · {cost} · {tokensRaw}',
+      });
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).toMatchObject({
+        replyFooterTokens: true,
+        replyFooterTemplate: '{model} · {cost} · {tokensRaw}',
+      });
+      expect((await save({ replyFooterTokens: false, replyFooterTemplate: null })).status).toBe(200);
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterTokens');
+      expect(JSON.parse(readFileSync(configPath, 'utf8'))[0]).not.toHaveProperty('replyFooterTemplate');
     } finally {
       if (handle) await handle.close();
       handle = null;
@@ -16737,6 +16785,66 @@ describe('POST /api/sessions/:sessionId/reply-card-ready', () => {
       expect(independentRejected.status).toBe(409);
       expect(independentRejected.json).toMatchObject({ ok: false, error: 'reply_turn_changed' });
     } finally { findSpy.mockRestore(); prepareSpy.mockRestore(); }
+  });
+});
+
+describe('POST /api/sessions/:sessionId/reply-card-answered', () => {
+  it('repaints the named turn only for an authorized caller of a live session', async () => {
+    const cards = await import('../src/core/turn-reply-card.js');
+    const appId = 'cli_card_answered';
+    const ds = { larkAppId: appId, currentTurnId: 'om_next', session: { sessionId: 'card-answered', status: 'active' } } as any;
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds);
+    const repaintSpy = vi.spyOn(cards, 'repaintAnsweredReplyCard').mockResolvedValue(undefined);
+    try {
+      setLarkAppId(appId); setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      const path = '/api/sessions/card-answered/reply-card-answered';
+      const query = (payload: unknown) => requestJson(handle!.port, path, { method: 'POST', body: JSON.stringify(payload),
+        headers: { ...trustedHostHeaders('POST', path, handle!.port), 'content-type': 'application/json' } });
+      expect((await requestJson(handle.port, path, { method: 'POST', body: JSON.stringify({ expectedTurnId: 'om_done' }) })).status).toBe(403);
+      expect((await query({})).status).toBe(400);
+      expect((await query({ expectedTurnId: 'om_done', dispatchAttempt: 0 })).status).toBe(400);
+      expect(repaintSpy).not.toHaveBeenCalled();
+      // The turn is over by definition, so a newer current turn is no reason to refuse.
+      expect((await query({ expectedTurnId: 'om_done', dispatchAttempt: 2 })).status).toBe(200);
+      expect(repaintSpy).toHaveBeenCalledOnce();
+      expect(repaintSpy.mock.calls[0]!.slice(0, 2)).toEqual([ds, { turnId: 'om_done', dispatchAttempt: 2 }]);
+      ds.session.status = 'closed';
+      expect((await query({ expectedTurnId: 'om_done' })).status).toBe(404);
+    } finally { findSpy.mockRestore(); repaintSpy.mockRestore(); }
+  });
+
+  it('lets an isolated session in with its own capability only, and only for its own cards', async () => {
+    const cards = await import('../src/core/turn-reply-card.js');
+    const appId = 'cli_card_isolated';
+    const session = (sessionId: string, capability: string) => ({ larkAppId: appId, currentTurnId: `om_${sessionId}`,
+      managedTurnOrigin: { capability, turnId: `om_${sessionId}` }, session: { sessionId, status: 'active' } }) as any;
+    const mine = session('mine', 'capability-mine');
+    const other = session('other', 'capability-other');
+    const findSpy = vi.spyOn(workerPool, 'findActiveBySessionId')
+      .mockImplementation(id => [mine, other].find(ds => ds.session.sessionId === id));
+    const repaintSpy = vi.spyOn(cards, 'repaintAnsweredReplyCard').mockResolvedValue(undefined);
+    try {
+      setLarkAppId(appId); setIpcAuthSecret(TEST_IPC_SECRET);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+      // No host secret here: an isolated CLI cannot read it.
+      const post = async (sessionId: string, route: string, payload: object) => (await requestJson(handle!.port,
+        `/api/sessions/${sessionId}/${route}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(payload) })).status;
+      const claim = { expectedTurnId: 'om_done', originCapability: 'capability-mine', originTurnId: 'om_mine' };
+      expect(await post('mine', 'reply-card-answered', claim)).toBe(200);
+      expect(repaintSpy).toHaveBeenCalledOnce();
+      expect(repaintSpy.mock.calls[0]![0]).toBe(mine);
+      // Naming another session in the URL or the body does not reach its cards.
+      expect(await post('other', 'reply-card-answered', claim)).toBe(403);
+      expect(await post('mine', 'reply-card-answered', { ...claim, originCapability: 'forged' })).toBe(403);
+      expect(await post('mine', 'reply-card-answered', { expectedTurnId: 'om_done' })).toBe(403);
+      expect(repaintSpy).toHaveBeenCalledOnce();
+      expect(await post('mine', 'reply-card-answered', { ...claim, sessionId: 'other' })).toBe(200);
+      expect(repaintSpy.mock.calls.at(-1)![0]).toBe(mine);
+      // The aperture is this POST alone.
+      expect(await post('mine', 'reply-card-answered-other', claim)).toBe(401);
+      expect((await requestJson(handle.port, '/api/sessions/mine/reply-card-answered', {})).status).toBe(401);
+    } finally { findSpy.mockRestore(); repaintSpy.mockRestore(); }
   });
 });
 

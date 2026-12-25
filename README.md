@@ -76,7 +76,7 @@ botmux start
 - **本地 CLI 启动器**：通过 Dashboard 配置兼容启动器的路径与参数，保存到机器人配置并跨升级保留，详见[使用说明](docs/local-cli-launcher.md)。
 - **完整新手路径**：[文档首页](https://deepcoldy.github.io/botmux/) · [快速上手](https://deepcoldy.github.io/botmux/quickstart) · [常见问题](https://deepcoldy.github.io/botmux/faq)
 - **更多协作方式**：[多话题并行](https://deepcoldy.github.io/botmux/multi-topic) · [角色与团队](https://deepcoldy.github.io/botmux/roles) · [多人独立会话](https://deepcoldy.github.io/botmux/global-settings#xpi) · [语音总结](https://deepcoldy.github.io/botmux/voice)
-- **支持的 AI 工具**：已适配包括本地 NCA、AtomCode、CodeBuddy Code、Qoder CLI、OnlyLoops、Linbo 在内的 30+ CLI / Agent。[查看完整列表与配置](https://deepcoldy.github.io/botmux/adapters)。
+- **支持的 AI 工具**：已适配包括 DeepSeek Harness Web、本地 NCA、AtomCode、CodeBuddy Code、Qoder CLI、OnlyLoops、Linbo、CodeM 在内的 30+ CLI / Agent。[查看完整列表与配置](https://deepcoldy.github.io/botmux/adapters)。
 - **按需进阶**：[命令参考](https://deepcoldy.github.io/botmux/cli-commands) · [bots.json 配置](https://deepcoldy.github.io/botmux/bots-json) · [零注入](https://deepcoldy.github.io/botmux/bots-json#zero-prompt-injection) · [最佳实践](https://deepcoldy.github.io/botmux/best-practices) · [架构原理](https://deepcoldy.github.io/botmux/architecture)
 - **多机器与团队协作**：可自托管开源的[中心化平台](https://deepcoldy.github.io/botmux/platform)，单机使用不需要它。
 - **多副本集群部署**：支持多副本资源池、排空滚动发布、跨副本 Trigger 转发与 Prometheus 集群观测，详见[多副本集群运维指南](docs/replicas.md)（单机默认模式无需配置）。

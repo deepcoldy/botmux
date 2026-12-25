@@ -26,7 +26,7 @@ import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import type { Session, ScheduledTask } from '../src/types.js';
 import type { DaemonSession } from '../src/core/types.js';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { ScheduleAuthorityStore } from '../src/services/schedule-authority-store.js';
@@ -34,6 +34,7 @@ import { updateSession } from '../src/services/session-store.js';
 import { setScheduleAuthorityStore, updateTask } from '../src/core/scheduler.js';
 import { isSilentScheduledTurn } from '../src/core/silent-schedule-turns.js';
 import { scheduledTaskTurnOpen } from '../src/core/scheduled-send.js';
+import { sendScheduledResult } from '../src/core/schedule-result-delivery.js';
 import { turnDispatchedAt } from '../src/core/turn-outcome.js';
 
 // ── in-memory session store ──────────────────────────────────────────────
@@ -76,6 +77,8 @@ const sendMessageMock = vi.fn(async () => 'om_banner_123');
 const checkTopicMock = vi.fn(async () => {});
 const probeTopicMock = vi.fn(async () => 'available' as const);
 const replyMessageMock = vi.fn(async () => 'om_reply_456');
+const sendUserMessageMock = vi.fn(async (_app: string, user: string, _content: string, ..._args: unknown[]) => `om_${user}`);
+const getMessageChatIdMock = vi.fn(async () => 'oc_private');
 const getChatModeMock = vi.fn(async () => 'group');
 const getMessageThreadIdMock = vi.fn(async () => 'omt_target_thread');
 const getChatRoutingFactsMock = vi.fn(async () => ({ external: false, mode: 'group' as 'group' | 'p2p' }));
@@ -94,6 +97,7 @@ vi.mock('../src/core/assistant-spawn.js', async (importOriginal) => {
 });
 vi.mock('../src/im/lark/client.js', () => ({
   sendMessage: (...a: any[]) => sendMessageMock(...a),
+  sendUserMessage: (...a: any[]) => sendUserMessageMock(...a),
   assertMessageWriteAllowed: () => checkTopicMock(),
   probeMessageTopicAvailability: (...a: any[]) => probeTopicMock(...a),
   replyMessage: (...a: any[]) => replyMessageMock(...a),
@@ -111,7 +115,7 @@ vi.mock('../src/im/lark/client.js', () => ({
   removeChatGrant: vi.fn(async () => ({ ok: true })),
   resolveAllowedUsersWithMap: vi.fn(async (_app: string, users: string[]) => ({ map: new Map(users.map(user => [user, user])) })),
   UserTokenMissingError: class extends Error {},
-  getMessageChatId: vi.fn(),
+  getMessageChatId: (...a: any[]) => getMessageChatIdMock(...a),
 }));
 
 const forkWorkerMock = vi.fn();
@@ -240,6 +244,7 @@ vi.mock('../src/services/whiteboard-store.js', () => ({
 // 恒为 inline，锁不住 executeScheduledTask → buildFollowUpCliInput 的 sessionBackendType 传参。
 vi.mock('../src/adapters/hook-installer.js', () => ({
   hasInstalledPromptHookCached: vi.fn(() => true),
+  hasInstalledSessionRulesHookCached: vi.fn(() => false),
 }));
 
 import { executeScheduledTask, rememberLastCliInput, restoreActiveSessions } from '../src/core/session-manager.js';
@@ -313,6 +318,8 @@ beforeEach(() => {
   sendWorkerInputMock.mockReturnValue(true);
   sendMessageMock.mockClear();
   replyMessageMock.mockClear();
+  sendUserMessageMock.mockClear();
+  getMessageChatIdMock.mockClear();
   probeTopicMock.mockReset();
   probeTopicMock.mockResolvedValue('available');
   findActiveThreadSessionsByChatMock.mockReset();
@@ -333,6 +340,138 @@ beforeEach(() => {
 });
 
 describe('personal result task execution', () => {
+  let previousDataDir: string;
+  let dataDir: string;
+  beforeEach(() => {
+    previousDataDir = config.session.dataDir;
+    dataDir = mkdtempSync(join(tmpdir(), 'botmux-schedule-personal-output-'));
+    config.session.dataDir = dataDir;
+  });
+  afterEach(() => {
+    config.session.dataDir = previousDataDir;
+    rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it.each(['new-topic', 'task'] as const)('names the default personal %s root and preserves it after run history eviction', async position => {
+    const active = new Map<string, DaemonSession>();
+    const task = baseTask({ executionPosition: position, resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, { runId: 'named-run' });
+    const session = [...active.values()][0]!.session;
+    const turnId = session.scheduledRun!.turnId;
+    session.scheduledRun = undefined;
+    session.scheduledRuns = undefined;
+    await sendScheduledResult(session, turnId, '服务正常', 'text');
+    expect(sendUserMessageMock).toHaveBeenCalledTimes(1);
+    expect(sendUserMessageMock.mock.calls[0]![2]).toContain(task.name);
+    expect(replyMessageMock.mock.calls.map(call => [call[1], call[2], call[4]]))
+      .toEqual([['om_ou_a', '服务正常', true]]);
+    expect(sendMessageMock).not.toHaveBeenCalled();
+  });
+
+  it.each(['new-topic', 'task'] as const)('keeps an explicit personal %s title', async position => {
+    const active = new Map<string, DaemonSession>();
+    await executeScheduledTask(baseTask({ executionPosition: position, topicTitle: '自定义巡检报告',
+      resultDelivery: { users: ['ou_a'], chats: [] } }), active, refreshCliVersion, undefined, { runId: 'custom-run' });
+    const session = [...active.values()][0]!.session;
+    await sendScheduledResult(session, session.scheduledRun!.turnId, '服务正常', 'text');
+    expect(sendUserMessageMock.mock.calls[0]![2]).toBe('自定义巡检报告');
+  });
+
+  it.each(['new-topic', 'task'] as const)('delivers a personal %s result when its task name exceeds the title budget', async position => {
+    const active = new Map<string, DaemonSession>();
+    await executeScheduledTask(baseTask({ executionPosition: position, name: `长名称巡检${'🔎'.repeat(220)}`,
+      resultDelivery: { users: ['ou_a'], chats: [] } }), active, refreshCliVersion, undefined, { runId: 'long-name-run' });
+    const session = [...active.values()][0]!.session;
+    await sendScheduledResult(session, session.scheduledRun!.turnId, '服务正常', 'text');
+    expect(sendUserMessageMock.mock.calls[0]![2]).toContain('长名称巡检');
+    expect(replyMessageMock.mock.calls.map(call => call[2])).toEqual(['服务正常']);
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('reuses the first-admission route on a same-turn continuation after the task is renamed', async () => {
+    const active = new Map<string, DaemonSession>();
+    const turnId = 'schedule:task0001:00000000-0000-4000-8000-0000000000d1';
+    const task = baseTask({ name: '旧任务名', executionPosition: 'task',
+      resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, { runId: 'reuse-r1', turnId });
+    const ds = [...active.values()][0]!;
+    ds.session.cliId = 'claude-code';
+    const frozenTitle = ds.session.scheduledRun!.resultDelivery!.topicTitle!;
+    expect(frozenTitle).toContain('旧任务名');
+    // A rename while parked must not make the same-turn retry re-freeze a title
+    // that disagrees with the immutable route already persisted.
+    await expect(executeScheduledTask({ ...task, name: '新任务名' }, active, refreshCliVersion, undefined,
+      { runId: 'reuse-r1', turnId })).resolves.toBeTruthy();
+    expect(ds.session.scheduledRun!.resultDelivery!.topicTitle).toBe(frozenTitle);
+  });
+
+  it.each([
+    ['old non-silent default route lacks the generated title', false,
+      { users: ['ou_a'], chats: [], position: 'task' }],
+    ['old silent topic route freezes a topic position', true,
+      { users: ['ou_a'], chats: [], position: 'task' }],
+  ] as const)('keeps the pre-upgrade route on same-turn retry: %s', async (_label, silent, oldRouteShape) => {
+    const active = new Map<string, DaemonSession>();
+    const turnId = 'schedule:task0001:00000000-0000-4000-8000-0000000000d2';
+    const task = baseTask({ name: '升级巡检', executionPosition: 'task', silent,
+      resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, { runId: 'upgrade-r1', turnId });
+    const ds = [...active.values()][0]!;
+    ds.session.cliId = 'claude-code';
+    // Simulate a route/snapshot written by the previous release: the old shape
+    // predates the generated name title and the silent->top-level remap.
+    ds.session.scheduledRun!.resultDelivery = oldRouteShape as any;
+    if (ds.session.scheduledRuns?.[turnId]) {
+      ds.session.scheduledRuns[turnId]!.resultDelivery = oldRouteShape as any;
+    }
+    const routeDir = join(config.session.dataDir, 'schedule-result-routes', ds.session.sessionId);
+    const routeFile = join(routeDir, readdirSync(routeDir).find(name => name.startsWith('result-route-'))!);
+    const record = JSON.parse(readFileSync(routeFile, 'utf8'));
+    record.resultDelivery = oldRouteShape;
+    writeFileSync(routeFile, JSON.stringify(record));
+    // Retry the exact same turn; it must adopt the admitted route instead of
+    // re-deriving the new shape and colliding with the immutable store.
+    await expect(executeScheduledTask(task, active, refreshCliVersion, undefined,
+      { runId: 'upgrade-r1', turnId })).resolves.toBeTruthy();
+    expect(ds.session.scheduledRun!.resultDelivery).toMatchObject(oldRouteShape);
+  });
+
+  it('falls back to the durable route when the bounded run cache was evicted', async () => {
+    const active = new Map<string, DaemonSession>();
+    const turnId = 'schedule:task0001:00000000-0000-4000-8000-0000000000d3';
+    const task = baseTask({ name: '缓存淘汰巡检', executionPosition: 'task',
+      resultDelivery: { users: ['ou_a'], chats: [] } });
+    await executeScheduledTask(task, active, refreshCliVersion, undefined, { runId: 'evict-r1', turnId });
+    const ds = [...active.values()][0]!;
+    ds.session.cliId = 'claude-code';
+    const frozenTitle = ds.session.scheduledRun!.resultDelivery!.topicTitle!;
+    // Evict the in-session run metadata; only the durable route remains.
+    ds.session.scheduledRun = undefined as any;
+    ds.session.scheduledRuns = undefined;
+    await expect(executeScheduledTask({ ...task, name: '改名后' }, active, refreshCliVersion, undefined,
+      { runId: 'evict-r1', turnId })).resolves.toBeTruthy();
+    expect(ds.session.scheduledRun!.resultDelivery!.topicTitle).toBe(frozenTitle);
+  });
+
+  it.each(['top-level', 'new-topic', 'task'] as const)('sends silent personal %s results directly after run history eviction', async position => {
+    const active = new Map<string, DaemonSession>();
+    await executeScheduledTask(baseTask({ executionPosition: position, silent: true, topicTitle: '隐藏标题',
+      resultDelivery: { users: ['ou_a', 'ou_b'], chats: [] } }), active, refreshCliVersion,
+      undefined, { runId: 'silent-personal-run' });
+    const session = [...active.values()][0]!.session;
+    const turnId = session.scheduledRun!.turnId;
+    session.scheduledRun = undefined;
+    session.scheduledRuns = undefined;
+    await sendScheduledResult(session, turnId, '服务正常', 'text');
+    await sendScheduledResult(structuredClone(session), turnId, '服务正常', 'text');
+    expect(sendUserMessageMock.mock.calls.map(call => [call[1], call[2]]))
+      .toEqual([['ou_a', '服务正常'], ['ou_b', '服务正常']]);
+    expect(replyMessageMock).not.toHaveBeenCalled();
+    expect(getMessageChatIdMock).not.toHaveBeenCalled();
+    expect(sendMessageMock).not.toHaveBeenCalled();
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+  });
+
   it('applies an explicit placement edit to the next run despite an older result route position', async () => {
     vi.useFakeTimers({ toFake: ['Date'] });
     try {
@@ -364,7 +503,7 @@ describe('personal result task execution', () => {
     expect(key).toBe(sessionKey(sessionAnchorId(ds), APP));
     expect(key).toBe(sessionKey(storedSessionAnchorId(ds.session), APP));
     expect(ds.session.chatId).toBe(sessionAnchorId(ds));
-    expect(ds.session.scheduledRun?.resultDelivery).toEqual({ users: ['ou_a', 'ou_b'], chats: [], position });
+    expect(ds.session.scheduledRun?.resultDelivery).toMatchObject({ users: ['ou_a', 'ou_b'], chats: [], position });
     expect(ds.session.deferredScheduleRun).toBeUndefined();
   });
 

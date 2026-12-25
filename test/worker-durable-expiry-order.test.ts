@@ -185,6 +185,10 @@ describe('worker restart input fence', () => {
       // non-traex assertion, but the real worker global must be present or the
       // harness throws a TypeError before reaching the expected rejection.
       followBotTraeHome: vi.fn(),
+      // The extracted spawn path routes launch env through botInjectedEnv; the
+      // restart/evidence assertions do not care about env normalization, so a
+      // pass-through keeps the AST harness complete after the env-scrub refactor.
+      botInjectedEnv: (env?: Record<string, string>) => ({ ...(env ?? {}) }),
     };
     const spawn = loadWorkerFunction<(cfg: unknown) => Promise<void>>('spawnCli', scope);
 

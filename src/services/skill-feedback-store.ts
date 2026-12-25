@@ -2,6 +2,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDatabaseSync, type DatabaseSyncLike } from './sqlite-compat.js';
+import { FEEDBACK_SQLITE_SCHEMA_VERSION } from './feedback-tables.js';
 import { feedbackDeliveryContext } from './feedback-extension-store.js';
 import { normalizeFeedbackPolicy, type FeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination, type FrozenWebhookDestination } from './feedback-outbox.js';
@@ -52,6 +53,7 @@ export interface TurnDeliveryCorrelation {
   sessionId: string;
   turnId: string;
   nativeSessionId?: string;
+  nativeTurnId?: string;
   platform: string;
   platformMessageId: string;
   platformAppId: string;
@@ -93,6 +95,7 @@ export interface RecordTurnTerminalInput {
   sessionId: string;
   turnId: string;
   nativeSessionId?: string;
+  nativeTurnId?: string;
   dispatchAttempt?: number;
   status: Exclude<TurnDeliveryStatus, 'delivered'>;
   completedAt?: string;
@@ -119,10 +122,40 @@ export interface TurnCompletionEventPayload {
   contentHash: string; contentRef?: string;
   platform: string; platformMessageId: string; platformAppId: string;
   botAppId: string; sessionId: string; turnId: string;
-  nativeSessionId?: string; dispatchAttempt?: number; chatId?: string; topicRootId?: string;
+  nativeSessionId?: string; nativeTurnId?: string; dispatchAttempt?: number; chatId?: string; topicRootId?: string;
   durationMs?: number; usage?: Record<string, unknown>;
   cliId?: string; cliVersion?: string; model?: string; reasoningEffort?: string;
   skillName?: string; skillVersion?: string; workflowId?: string; taskId?: string; parentTaskId?: string;
+}
+
+function nonEmptyNativeTurnId(value: unknown): string | undefined {
+  return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+/** Correct an already-persisted completion and its feedback envelope in place.
+ *  Existing non-empty IDs win on either side; only missing/blank fields are
+ *  filled. Event/stream/outbox identities stay stable and no outbox row is
+ *  requeued: future claims join the corrected feedback_events payload, while
+ *  an already-claimed snapshot or delivered webhook is not sent a duplicate. */
+export function backfillExistingTurnCompletionNativeTurnId(
+  completionPayload: TurnCompletionEventPayload,
+  feedbackEventPayload: FeedbackEventEnvelope | undefined,
+  effectiveNativeTurnId: unknown,
+): {
+  completionPayload: TurnCompletionEventPayload;
+  feedbackEventPayload: FeedbackEventEnvelope | undefined;
+} {
+  const completionNativeTurnId = nonEmptyNativeTurnId(completionPayload.nativeTurnId);
+  const feedbackNativeTurnId = nonEmptyNativeTurnId(feedbackEventPayload?.data?.nativeTurnId);
+  const nativeTurnId = completionNativeTurnId ?? feedbackNativeTurnId ?? nonEmptyNativeTurnId(effectiveNativeTurnId);
+  if (!nativeTurnId) return { completionPayload, feedbackEventPayload };
+  return {
+    completionPayload: completionNativeTurnId ? completionPayload : { ...completionPayload, nativeTurnId },
+    feedbackEventPayload: !feedbackEventPayload || feedbackNativeTurnId ? feedbackEventPayload : {
+      ...feedbackEventPayload,
+      data: { ...feedbackEventPayload.data, nativeTurnId },
+    },
+  };
 }
 
 interface ResponseRow {
@@ -150,6 +183,7 @@ interface DeliveryRow {
   session_id: string | null;
   turn_id: string | null;
   native_session_id: string | null;
+  native_turn_id: string | null;
   dispatch_attempt: number | null;
   chat_id: string | null;
   topic_root_id: string | null;
@@ -211,7 +245,20 @@ function feedbackCardTemplate(baseCard: Record<string, unknown> | undefined): Re
   return card as Record<string, unknown>;
 }
 
-const SCHEMA_VERSION = 8;
+const SCHEMA_VERSION = FEEDBACK_SQLITE_SCHEMA_VERSION;
+
+/** v10: additive nullable native CLI turn identifier on turn_terminals so
+ *  turn-terminal backfill stays symmetric even when terminal arrives before
+ *  delivery. Does not participate in delivery_id or correlation uniqueness. */
+const TERMINAL_V10_SCHEMA = `
+  ALTER TABLE turn_terminals ADD COLUMN native_turn_id TEXT;
+`;
+
+/** v9: additive nullable native CLI turn identifier on deliveries. Does not
+ *  participate in delivery_id hashing or deliveries_correlation_identity. */
+const DELIVERY_V9_SCHEMA = `
+  ALTER TABLE deliveries ADD COLUMN native_turn_id TEXT;
+`;
 
 /** v8: mark rows whose completed_at is the store's write time rather than a
  *  measured completion instant. Pre-v8 rows are all estimates (nothing upstream
@@ -313,12 +360,12 @@ const DELIVERY_V3_COLUMNS = `
     WHERE bot_app_id IS NOT NULL AND session_id IS NOT NULL AND turn_id IS NOT NULL;
 `;
 
-/** Fresh-build DDL for a brand-new DB (version 0 → 8). No BEGIN/COMMIT/PRAGMA:
+/** Fresh-build DDL for a brand-new DB (version 0 → 10). No BEGIN/COMMIT/PRAGMA:
  *  migrateStep() owns the transaction and the user_version bump. Base tables use
  *  IF NOT EXISTS so a loser that somehow re-enters is a no-op on them; the later
  *  ${...} fragments (bare ALTER/CREATE) are guarded by migrateStep re-reading
  *  user_version under the write lock, so the loser never reaches this SQL. */
-const FRESH_V8_SCHEMA = `
+const FRESH_V10_SCHEMA = `
   CREATE TABLE IF NOT EXISTS interactions (
     interaction_id TEXT PRIMARY KEY,
     context_json TEXT,
@@ -375,6 +422,8 @@ const FRESH_V8_SCHEMA = `
   ${ANALYTICS_V6_SCHEMA}
   ${DELIVERY_V7_SCHEMA}
   ${TERMINAL_V8_SCHEMA}
+  ${DELIVERY_V9_SCHEMA}
+  ${TERMINAL_V10_SCHEMA}
 `;
 
 /** Legacy v1→v2 columns (no BEGIN/COMMIT/PRAGMA — migrateStep owns those). */
@@ -441,7 +490,7 @@ export class SkillFeedbackStore {
     // still within [from,to]; the fresh-build step (from 0) creates the full v7
     // schema, later steps are incremental ALTER/CREATE for legacy DBs.
     const steps: Array<{ from: number; to: number; target: number; sql: string }> = [
-      { from: 0, to: 0, target: 8, sql: FRESH_V8_SCHEMA },
+      { from: 0, to: 0, target: 10, sql: FRESH_V10_SCHEMA },
       { from: 1, to: 1, target: 2, sql: MIGRATE_V1_TO_V2 },
       { from: 1, to: 2, target: 3, sql: DELIVERY_V3_COLUMNS },
       { from: 1, to: 3, target: 4, sql: COMPLETION_V4_SCHEMA },
@@ -449,6 +498,8 @@ export class SkillFeedbackStore {
       { from: 1, to: 5, target: 6, sql: ANALYTICS_V6_SCHEMA },
       { from: 1, to: 6, target: 7, sql: DELIVERY_V7_SCHEMA },
       { from: 1, to: 7, target: 8, sql: TERMINAL_V8_SCHEMA },
+      { from: 1, to: 8, target: 9, sql: DELIVERY_V9_SCHEMA },
+      { from: 1, to: 9, target: 10, sql: TERMINAL_V10_SCHEMA },
     ];
     for (const step of steps) {
       // Stop as soon as the DB is fully migrated: a loser that lost every race
@@ -608,14 +659,14 @@ export class SkillFeedbackStore {
         VALUES(?,?,?,?,?,?)`).run(responseId, interactionId, null, hash, input.contentRef ?? null, createdAt);
       this.db.prepare(`INSERT OR IGNORE INTO deliveries(
         delivery_id,response_id,platform,platform_message_id,platform_app_id,level,policy_snapshot_json,base_card_json,
-        requester_subject_id,context_json,created_at,bot_app_id,session_id,turn_id,native_session_id,dispatch_attempt,
+        requester_subject_id,context_json,created_at,bot_app_id,session_id,turn_id,native_session_id,native_turn_id,dispatch_attempt,
         chat_id,topic_root_id,scope,workflow_id,task_id,parent_task_id,cli_id,cli_version,model,reasoning_effort,
         skill_name,skill_version,card_mode,status,duration_ms,usage_json,completed_at,webhook_destinations_json,correlation_discriminator
-      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
+      ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(
         deliveryId, responseId, input.platform, input.platformMessageId, input.platformAppId, 'L1',
         input.policy ? JSON.stringify(input.policy) : null, baseCard ? JSON.stringify(baseCard) : null,
         input.requesterSubjectId ?? null, input.context ? JSON.stringify(input.context) : null, createdAt, input.botAppId, input.sessionId, input.turnId,
-        input.nativeSessionId ?? null, input.dispatchAttempt ?? null, input.chatId ?? null, input.topicRootId ?? null,
+        input.nativeSessionId ?? null, input.nativeTurnId?.trim() || null, input.dispatchAttempt ?? null, input.chatId ?? null, input.topicRootId ?? null,
         input.scope ?? null, input.workflowId ?? null, input.taskId ?? null, input.parentTaskId ?? null,
         input.cliId ?? null, input.cliVersion ?? null, input.model ?? null, input.reasoningEffort ?? null,
         input.skillName ?? null, input.skillVersion ?? null, input.cardMode, input.status, input.durationMs ?? null,
@@ -697,18 +748,31 @@ export class SkillFeedbackStore {
     // instant send completedAt and land in the authoritative branch.
     const completedAtEstimated = input.completedAt === undefined;
     const completedAt = input.completedAt ?? new Date().toISOString();
+    const nativeTurnId = input.nativeTurnId?.trim() || null;
     const prior = this.db.prepare(`SELECT status FROM turn_terminals WHERE bot_app_id=? AND session_id=? AND turn_id=?
       AND dispatch_attempt=?`).get(
       input.botAppId, input.sessionId, input.turnId, attempt,
     ) as { status: string } | undefined;
     if (prior && prior.status !== input.status) throw new Error('turn_terminal_status_conflict');
     this.db.prepare(`INSERT OR IGNORE INTO turn_terminals(
-      bot_app_id,session_id,turn_id,dispatch_attempt,status,completed_at,completed_at_estimated,duration_ms,usage_json
-    ) VALUES(?,?,?,?,?,?,?,?,?)`).run(
+      bot_app_id,session_id,turn_id,dispatch_attempt,status,completed_at,completed_at_estimated,duration_ms,usage_json,native_turn_id
+    ) VALUES(?,?,?,?,?,?,?,?,?,?)`).run(
       input.botAppId, input.sessionId, input.turnId, attempt, input.status, completedAt,
       completedAtEstimated ? 1 : 0,
-      input.durationMs ?? null, input.usage ? JSON.stringify(input.usage) : null,
+      input.durationMs ?? null, input.usage ? JSON.stringify(input.usage) : null, nativeTurnId,
     );
+    if (nativeTurnId !== null) {
+      if (prior) {
+        this.db.prepare(`UPDATE turn_terminals SET native_turn_id=COALESCE(native_turn_id,?)
+          WHERE bot_app_id=? AND session_id=? AND turn_id=? AND dispatch_attempt=? AND native_turn_id IS NULL`).run(
+          nativeTurnId, input.botAppId, input.sessionId, input.turnId, attempt,
+        );
+      }
+      this.db.prepare(`UPDATE deliveries SET native_turn_id=COALESCE(native_turn_id,?)
+        WHERE bot_app_id=? AND session_id=? AND turn_id=? AND IFNULL(dispatch_attempt,0)=? AND native_turn_id IS NULL`).run(
+        nativeTurnId, input.botAppId, input.sessionId, input.turnId, attempt,
+      );
+    }
     const deliveries = this.db.prepare(`SELECT delivery_id FROM deliveries WHERE bot_app_id=? AND session_id=? AND turn_id=?
       AND IFNULL(dispatch_attempt,0)=? ORDER BY created_at,delivery_id`).all(
       input.botAppId, input.sessionId, input.turnId, attempt,
@@ -736,6 +800,17 @@ export class SkillFeedbackStore {
       this.db.prepare(`INSERT OR IGNORE INTO feedback_outbox(outbox_id,event_id,destination_id,destination_json,status,attempts,next_attempt_at,created_at) VALUES(?,?,?,?,'pending',0,?,?)`)
         .run(stableId('out', envelope.eventId, destination.id), envelope.eventId, destination.id, JSON.stringify(destination), Date.parse(envelope.time) || Date.now(), envelope.time);
     }
+  }
+
+  /** Publish an in-place payload correction to cursor consumers as a new stream
+   *  revision of the SAME event. The event/outbox identity and webhook delivery
+   *  state stay unchanged; only the cursor-visible revision advances. */
+  private reviseFeedbackEventStream(eventId: string): void {
+    if (!this.db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='feedback_event_stream'").get()) return;
+    const existing = this.db.prepare('SELECT sequence FROM feedback_event_stream WHERE event_id=?').get(eventId);
+    if (!existing) return;
+    this.db.prepare('DELETE FROM feedback_event_stream WHERE event_id=?').run(eventId);
+    this.db.prepare('INSERT INTO feedback_event_stream(event_id) VALUES(?)').run(eventId);
   }
 
   listFeedbackEvents(): Array<FeedbackEventEnvelope> {
@@ -850,14 +925,39 @@ export class SkillFeedbackStore {
   private reconcileTurnCompletion(deliveryId: string): TurnCompletionEventPayload | undefined {
     const row = this.db.prepare(`SELECT d.*,r.content_hash,r.content_ref,t.status AS terminal_status,
       t.completed_at AS terminal_completed_at,t.completed_at_estimated AS terminal_completed_at_estimated,
-      t.duration_ms AS terminal_duration_ms,t.usage_json AS terminal_usage_json
+      t.duration_ms AS terminal_duration_ms,t.usage_json AS terminal_usage_json,
+      t.native_turn_id AS terminal_native_turn_id
       FROM deliveries d JOIN responses r ON r.response_id=d.response_id
       JOIN turn_terminals t ON t.bot_app_id=d.bot_app_id AND t.session_id=d.session_id AND t.turn_id=d.turn_id
        AND t.dispatch_attempt=IFNULL(d.dispatch_attempt,0)
       WHERE d.delivery_id=?`).get(deliveryId) as any;
     if (!row) return undefined;
     const existing = this.db.prepare('SELECT payload_json FROM turn_completion_events WHERE delivery_id=?').get(deliveryId) as { payload_json: string } | undefined;
-    if (existing) return JSON.parse(existing.payload_json) as TurnCompletionEventPayload;
+    if (existing) {
+      const completionPayload = JSON.parse(existing.payload_json) as TurnCompletionEventPayload;
+      const feedbackRow = this.db.prepare('SELECT payload_json FROM feedback_events WHERE event_id=?').get(completionPayload.eventId) as { payload_json: string } | undefined;
+      const feedbackEventPayload = feedbackRow ? JSON.parse(feedbackRow.payload_json) as FeedbackEventEnvelope : undefined;
+      const corrected = backfillExistingTurnCompletionNativeTurnId(
+        completionPayload, feedbackEventPayload, row.native_turn_id || row.terminal_native_turn_id,
+      );
+      if (corrected.completionPayload !== completionPayload) {
+        this.db.prepare(`UPDATE turn_completion_events SET payload_json=? WHERE delivery_id=?
+          AND NULLIF(trim(COALESCE(json_extract(payload_json,'$.nativeTurnId'),'')),'') IS NULL`).run(
+          JSON.stringify(corrected.completionPayload), deliveryId,
+        );
+      }
+      if (corrected.feedbackEventPayload !== feedbackEventPayload) {
+        this.db.prepare(`UPDATE feedback_events SET payload_json=? WHERE event_id=?
+          AND NULLIF(trim(COALESCE(json_extract(payload_json,'$.data.nativeTurnId'),'')),'') IS NULL`).run(
+          JSON.stringify(corrected.feedbackEventPayload), completionPayload.eventId,
+        );
+      }
+      if (corrected.completionPayload !== completionPayload || corrected.feedbackEventPayload !== feedbackEventPayload) {
+        this.reviseFeedbackEventStream(completionPayload.eventId);
+      }
+      return corrected.completionPayload;
+    }
+    const effectiveNativeTurnId = row.native_turn_id || row.terminal_native_turn_id || null;
     const eventId = stableId('evt', deliveryId, row.terminal_status);
     const payload: TurnCompletionEventPayload = {
       type: 'turn.completed', version: 1, eventId, time: row.terminal_completed_at,
@@ -869,6 +969,7 @@ export class SkillFeedbackStore {
       ...(row.terminal_completed_at_estimated ? { completedAtEstimated: true as const } : {}),
       ...(row.content_ref ? { contentRef: row.content_ref } : {}),
       ...(row.native_session_id ? { nativeSessionId: row.native_session_id } : {}),
+      ...(effectiveNativeTurnId ? { nativeTurnId: effectiveNativeTurnId } : {}),
       ...(row.dispatch_attempt !== null ? { dispatchAttempt: row.dispatch_attempt } : {}),
       ...(row.chat_id ? { chatId: row.chat_id } : {}), ...(row.topic_root_id ? { topicRootId: row.topic_root_id } : {}),
       ...(row.terminal_duration_ms !== null || row.duration_ms !== null ? { durationMs: row.terminal_duration_ms ?? row.duration_ms } : {}),
@@ -882,10 +983,11 @@ export class SkillFeedbackStore {
     // COALESCE so a terminal that carries no usage/duration (an emitter that
     // could not measure the turn, or a legacy worker predating the timing
     // fields) does not clobber the usage/duration_ms the delivery captured at
-    // send time. status/completed_at are authoritative from the terminal and
+    // send time, and a terminal native_turn_id only backfills NULL rows.
+    // status/completed_at are authoritative from the terminal and
     // intentionally overwrite.
-    this.db.prepare('UPDATE deliveries SET status=?,duration_ms=COALESCE(?,duration_ms),usage_json=COALESCE(?,usage_json),completed_at=? WHERE delivery_id=?').run(
-      row.terminal_status, row.terminal_duration_ms, row.terminal_usage_json, row.terminal_completed_at, deliveryId,
+    this.db.prepare('UPDATE deliveries SET status=?,duration_ms=COALESCE(?,duration_ms),usage_json=COALESCE(?,usage_json),completed_at=?,native_turn_id=COALESCE(native_turn_id,?) WHERE delivery_id=?').run(
+      row.terminal_status, row.terminal_duration_ms, row.terminal_usage_json, row.terminal_completed_at, row.terminal_native_turn_id ?? null, deliveryId,
     );
     this.db.prepare(`INSERT INTO turn_completion_events(event_id,delivery_id,event_type,version,payload_json,created_at)
       VALUES(?,?, 'turn.completed',1,?,?)`).run(eventId, deliveryId, JSON.stringify(payload), row.terminal_completed_at);
@@ -938,7 +1040,7 @@ export class SkillFeedbackStore {
       base_card_json: baseCard ? JSON.stringify(baseCard) : null,
       requester_subject_id: input.requesterSubjectId ?? null,
       context_json: input.context ? JSON.stringify(input.context) : null, created_at: new Date().toISOString(),
-      bot_app_id: null, session_id: null, turn_id: null, native_session_id: null, dispatch_attempt: null,
+      bot_app_id: null, session_id: null, turn_id: null, native_session_id: null, native_turn_id: null, dispatch_attempt: null,
       chat_id: null, topic_root_id: null, scope: null, workflow_id: null, task_id: null, parent_task_id: null,
       cli_id: null, cli_version: null, model: null, reasoning_effort: null, skill_name: null, skill_version: null,
       card_mode: null, status: null, duration_ms: null, usage_json: null, completed_at: null,
@@ -1068,7 +1170,7 @@ export class SkillFeedbackStore {
     return {
       deliveryId: row.delivery_id, responseId: row.response_id,
       botAppId: row.bot_app_id ?? undefined, sessionId: row.session_id ?? undefined, turnId: row.turn_id ?? undefined,
-      nativeSessionId: row.native_session_id ?? undefined, platform: row.platform, platformAppId: row.platform_app_id,
+      nativeSessionId: row.native_session_id ?? undefined, nativeTurnId: row.native_turn_id ?? undefined, platform: row.platform, platformAppId: row.platform_app_id,
       platformMessageId: row.platform_message_id, dispatchAttempt: row.dispatch_attempt ?? undefined,
       contentHash: response?.content_hash, contentRef: response?.content_ref ?? undefined,
       chatId: row.chat_id ?? undefined, topicRootId: row.topic_root_id ?? undefined,
