@@ -18,10 +18,11 @@ export function renderGroupLabel(parts: GroupLabelParts): React.ReactNode {
 }
 
 /**
- * Render several target labels in one truncating flex line. Plain strings
- * (no disambiguator) keep the historical joined text; when any label carries a
- * disambiguator every label is wrapped so its name can shrink while its ID
- * suffix stays visible.
+ * Render several target labels in one truncating flex line. Every item is
+ * wrapped so even a unique-name label (no ID suffix) is a shrinkable flex item;
+ * otherwise a long plain-text item pushes sibling disambiguators past the
+ * clip edge in mixed lists. When no label carries a disambiguator the historical
+ * joined text is used unchanged.
  */
 export function renderGroupLabelList(
   parts: ReadonlyArray<GroupLabelParts>,
@@ -33,12 +34,20 @@ export function renderGroupLabelList(
   }
   return (
     <span className="group-label-list">
-      {parts.map((part, index) => (
-        <span className="group-label-item" key={index}>
-          {index > 0 ? <span className="group-label-sep" aria-hidden="true">{separator}</span> : null}
-          {renderGroupLabel(part)}
-        </span>
-      ))}
+      {parts.map((part, index) => {
+        const name = part.name || part.text;
+        return (
+          <span className="group-label-item" key={index}>
+            {index > 0 ? <span className="group-label-sep" aria-hidden="true">{separator}</span> : null}
+            <span className="group-label-disambiguated">
+              <span className="group-label-name">{name}</span>
+              {part.disambiguator
+                ? <span className="group-label-id">{` (${part.disambiguator})`}</span>
+                : null}
+            </span>
+          </span>
+        );
+      })}
     </span>
   );
 }

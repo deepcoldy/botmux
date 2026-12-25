@@ -52,6 +52,15 @@ describe('SearchableGroupPicker keyboard and layering', () => {
             listMap.get('oc_cccccccccccccccccccccccccc333333')!,
             listMap.get('oc_cccccccccccccccccccccccccc444444')!,
           ];
+          const mixedMap = buildGroupLabelMap([
+            { chatId: 'oc_dddddddddddddddddddddddddd111111', name: '核心基础设施与生产发布协同群' },
+            { chatId: 'oc_dddddddddddddddddddddddddd222222', name: '核心基础设施与生产发布协同群' },
+            { chatId: 'oc_eeeeeeeeeeeeeeeeeeeeeeeeee333333', name: '另一个超长的唯一名称协作平台群' },
+          ]);
+          const mixedParts = [
+            mixedMap.get('oc_eeeeeeeeeeeeeeeeeeeeeeeeee333333')!,
+            mixedMap.get('oc_dddddddddddddddddddddddddd111111')!,
+          ];
           window.changes = [];
 
           function Fixture() {
@@ -95,6 +104,9 @@ describe('SearchableGroupPicker keyboard and layering', () => {
               </div>
               <div id="label-list" style={{ width: 240 }}>
                 {renderGroupLabelList(listParts)}
+              </div>
+              <div id="label-list-mixed" className="schedule-chat-picker-summary" style={{ width: 240, flex: 'none' }}>
+                {renderGroupLabelList(mixedParts)}
               </div>
               <dialog ref={dialogRef} id="modal" style={{ width: 420 }}>
                 <SearchableGroupPicker id="in-dialog" label="弹窗内" groups={groups} value={chips} multiple
@@ -397,5 +409,22 @@ describe('SearchableGroupPicker keyboard and layering', () => {
     });
     expect(visibleSuffixWidths).toHaveLength(2);
     for (const width of visibleSuffixWidths) expect(width).toBeGreaterThan(20);
+  });
+
+  it('keeps the disambiguator visible when a unique long-name item is mixed into the list', async () => {
+    const mixed = page.locator('#label-list-mixed');
+    // Even the unique-name item is wrapped in a shrinkable name element.
+    const uniqueItem = mixed.locator('.group-label-item').first();
+    expect(await uniqueItem.locator('.group-label-name').count()).toBe(1);
+    const suffixWidth = await mixed.evaluate(el => {
+      const root = el.getBoundingClientRect();
+      const idEl = el.querySelector('.group-label-id') as HTMLElement | null;
+      if (!idEl) return -1;
+      const range = document.createRange();
+      range.selectNodeContents(idEl);
+      const rect = range.getBoundingClientRect();
+      return Math.max(0, Math.min(rect.right, root.right) - Math.max(rect.left, root.left));
+    });
+    expect(suffixWidth).toBeGreaterThan(20);
   });
 });
