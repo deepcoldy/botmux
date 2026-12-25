@@ -50,12 +50,15 @@ vi.mock('../src/im/lark/client.js', async () => {
   };
 });
 
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import * as sessionStore from '../src/services/session-store.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import { restoreActiveSessions } from '../src/core/session-manager.js';
-import { settleCancelledPendingOpeningInCommit } from '../src/core/pending-opening-stop.js';
+import { commitPendingOpeningCancellation, settleCancelledPendingOpeningInCommit } from '../src/core/pending-opening-stop.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { hasProtectedSessionMutationOwnership } from '../src/core/session-mutation-guard.js';
+import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
 import { updateTurnReplyPreparationStage } from '../src/core/turn-reply-card.js';
@@ -628,5 +631,548 @@ describe('daemon restore for cancelled pre-worker pending-repo openings', () => 
       expect(sessionStore.getSession(session.sessionId)?.cancelledPreparationTurnIds).toBeUndefined();
     });
     expect(sessionStore.getSession(session.sessionId)?.cancelledActivationTurnIds).toEqual([oldTurnId]);
+  });
+
+  it('persists confirmation-form retry metadata atomically with tail promotion so a crash before launch-selection commit does not silently auto-start M2 without confirmed model', async () => {
+    const selectedDir = mkdtempSync(join(tmpdir(), 'botmux-stop-pre-restore-sel-'));
+    tempDirs.push(selectedDir);
+    const stranger = 'ou_stranger_crash_restore';
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER, USER_B, USER_C],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      customModels: ['choose-me'],
+      customModelsOnly: true,
+      replyCardMode: 'unified',
+    } as any);
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: (target: DaemonSession) => target.workingDir || dir,
+      getActiveCount: () => 0,
+      closeSession: vi.fn(),
+    });
+
+    const rootId = 'om_root_crash_after_promote';
+    const preCrashCardId = 'om_card_pre_crash_promote';
+    const postRestartCardId = 'om_card_post_restart_promote';
+    const session = sessionStore.createSession(
+      CHAT_ID, rootId, 'crash after promote', 'group', 'thread', { larkAppId: APP_ID, ownerOpenId: OWNER },
+    );
+    session.cliId = 'claude-code';
+    session.workingDir = dir;
+    session.queued = true;
+    session.pendingRepoSetup = {
+      mode: 'picker',
+      requiresConfirmation: true,
+      repoCardMessageId: preCrashCardId,
+      linkRefMode: 'disabled',
+      prompt: 'cancelled M1 opening',
+      turnId: 'turn_cw1_m1',
+    };
+    session.queuedActivationTail = [
+      {
+        id: 'tail-cw1-m2',
+        order: 1,
+        turnId: 'turn_cw1_m2',
+        userPrompt: 'M2 crash-safe opening',
+        enqueuedAt: Date.now(),
+        cliInput: {
+          content: '<followup>M2 crash-safe opening</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: USER_B, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: USER_B, type: 'user' } },
+      },
+      {
+        id: 'tail-cw1-m3',
+        order: 2,
+        turnId: 'turn_cw1_m3',
+        userPrompt: 'M3 stays behind in FIFO',
+        enqueuedAt: Date.now() + 1,
+        cliInput: {
+          content: '<followup>M3 stays behind in FIFO</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: USER_C, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: USER_C, type: 'user' } },
+      },
+    ];
+    sessionStore.updateSession(session);
+    const ds: DaemonSession = {
+      session,
+      worker: null,
+      workerPort: null,
+      workerToken: null,
+      larkAppId: APP_ID,
+      chatId: CHAT_ID,
+      chatType: 'group',
+      scope: 'thread',
+      spawnedAt: Date.now(),
+      cliVersion: '1.0.0',
+      lastMessageAt: Date.now(),
+      hasHistory: false,
+      workingDir: dir,
+      ownerOpenId: OWNER,
+      pendingRepo: true,
+      repoCardMessageId: preCrashCardId,
+      pendingPrompt: 'cancelled M1 opening',
+      pendingTurnId: 'turn_cw1_m1',
+      worktreeCreating: true,
+    };
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    ds.worktreeCreating = false;
+
+    // Simulate process exit right AFTER promoteQueuedActivationTail persisted,
+    // BEFORE commitLaunchSelection commits dir/model or forkWorker runs.
+    let diskAfterPromote: ReturnType<typeof sessionStore.getSessionFresh>;
+    await expect(settleCancelledPendingOpeningInCommit(ds, {
+      pinWorkingDir: () => { ds.workingDir = selectedDir; ds.session.workingDir = selectedDir; },
+      commitLaunchSelection: () => {
+        diskAfterPromote = sessionStore.getSessionFresh(session.sessionId);
+        throw new Error('simulated process exit before launch commit');
+      },
+      retainTopicStartRetry: true,
+      ensureSessionWhiteboard: () => {},
+      canPrepareTurn: workerPool.canPrepareQueuedActivationTailTurn,
+      isStillCurrent: () => true,
+      isCodexApp: false,
+      promoteQueuedActivationTail: workerPool.promoteQueuedActivationTail,
+      forkWorker: workerPool.forkWorker,
+      markInitialUserTurnPending: () => {},
+      publishAttentionPatch: () => {},
+    })).rejects.toThrow('simulated process exit before launch commit');
+
+    // Fresh SQLite snapshot proves confirmation gate and activation journal
+    // were persisted together while dir/model remain uncommitted.
+    expect(diskAfterPromote?.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(diskAfterPromote?.pendingRepoSetup?.prompt).toBe('');
+    expect(diskAfterPromote?.pendingRepoSetup?.repoCardMessageId).toBe(preCrashCardId);
+    expect(diskAfterPromote?.queuedActivationPending).toBe(true);
+    expect(diskAfterPromote?.queuedActivationTurnId).toBe('turn_cw1_m2');
+    expect(diskAfterPromote?.queuedActivationTail?.map(e => e.turnId)).toEqual(['turn_cw1_m3']);
+    expect(diskAfterPromote?.modelPin).toBeUndefined();
+    expect(diskAfterPromote?.workingDir).toBe(dir);
+
+    // Cold daemon restart from SQLite: must NOT auto-fork M2 without model confirmation.
+    sessionStore.init(APP_ID);
+    clientMocks.replyMessage.mockResolvedValue(postRestartCardId);
+    const restoredActive = new Map<string, DaemonSession>();
+    let spawnCount = 0;
+    let spawnedWorker: ReturnType<typeof makeFakeWorker> | undefined;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      spawnCount += 1;
+      spawnedWorker = makeFakeWorker();
+      return spawnedWorker;
+    });
+
+    await restoreActiveSessions(restoredActive, new Set());
+    expect(spawnCount).toBe(0);
+    const restoredDs = restoredActive.get(sessionKey(rootId, APP_ID))!;
+    expect(restoredDs.pendingRepo).toBe(true);
+    expect(restoredDs.repoCardMessageId).toBe(postRestartCardId);
+    expect(restoredDs.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(restoredDs.session.modelPin).toBeUndefined();
+    expect(restoredDs.workingDir).toBe(dir);
+    expect(clientMocks.deleteMessage).toHaveBeenCalledWith(APP_ID, preCrashCardId);
+
+    const submitCard = (cardMessageId: string, operatorOpenId = OWNER, model = 'choose-me') => handleCardAction(
+      {
+        context: { open_message_id: cardMessageId },
+        operator: { open_id: operatorOpenId },
+        action: {
+          value: { action: 'topic_start_submit', root_id: rootId, session_id: restoredDs.session.sessionId },
+          form_value: { topic_start_repo: selectedDir, topic_start_model: model },
+        },
+      },
+      {
+        activeSessions: restoredActive,
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getActiveCount: () => restoredActive.size,
+        lastRepoScan: new Map(),
+      },
+      APP_ID,
+    );
+
+    const loc = localeForBot(APP_ID);
+    // Negative controls: stale pre-crash card, unauthorized user, revoked model.
+    expect((await submitCard(preCrashCardId))?.toast?.type).toBe('warning');
+    expect(await submitCard(postRestartCardId, stranger)).toBeUndefined();
+    getBot(APP_ID).config.customModels = ['other-model'];
+    const revokedRes = await submitCard(postRestartCardId, OWNER, 'choose-me');
+    expect(revokedRes?.toast?.type).toBe('warning');
+    expect(revokedRes?.toast?.content).toBe(t('card.topic_start.model_changed', undefined, loc));
+    expect(spawnCount).toBe(0);
+    expect(restoredDs.session.modelPin).toBeUndefined();
+
+    // Valid confirmation launches exact M2 with confirmed dir + model, preserving M3 FIFO.
+    getBot(APP_ID).config.customModels = ['choose-me'];
+    expect(await submitCard(postRestartCardId, OWNER, 'choose-me')).toBeUndefined();
+    expect(spawnCount).toBe(1);
+    const initMsg = spawnedWorker?.sent.find((m: any) => m?.type === 'init');
+    expect(initMsg?.model).toBe('choose-me');
+    expect(initMsg?.workingDir).toBe(selectedDir);
+    expect(initMsg?.resume).toBe(false);
+    expect(initMsg?.prompt).toContain('M2 crash-safe opening');
+    expect(initMsg?.prompt).not.toContain('cancelled M1 opening');
+    expect(initMsg?.prompt).not.toContain('<followup>');
+    expect(restoredDs.pendingRepo).toBe(false);
+    expect(restoredDs.session.modelPin?.model).toBe('choose-me');
+    expect(restoredDs.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['turn_cw1_m3']);
+    const afterStartDisk = sessionStore.getSessionFresh(session.sessionId)!;
+    expect(afterStartDisk.pendingRepoSetup).toBeUndefined();
+    expect(afterStartDisk.modelPin?.model).toBe('choose-me');
+    expect(afterStartDisk.workingDir).toBe(selectedDir);
+
+    // Single delivery: 2nd click on the restored card is rejected.
+    expect((await submitCard(postRestartCardId, OWNER, 'choose-me'))?.toast?.type).toBe('warning');
+    expect(spawnCount).toBe(1);
+
+    // Real worker ACK clears the activation journal with zero pendingRepoSetup leak.
+    const ackToken = restoredDs.session.queuedActivationToken!;
+    expect(ackToken).toBeTruthy();
+    spawnedWorker!.emit('message', {
+      type: 'queued_activation_submitted',
+      sessionId: session.sessionId,
+      activationToken: ackToken,
+      sessionContract: {
+        version: 2,
+        session: initMsg.sessionContract.session,
+        producer: initMsg.sessionContract.worker,
+        sequence: 1,
+        eventId: `${initMsg.sessionContract.worker.workerId}:1`,
+        scope: {},
+      },
+    });
+    await vi.waitFor(() => {
+      const settled = sessionStore.getSessionFresh(session.sessionId)!;
+      expect(settled.queuedActivationPending).toBeUndefined();
+      expect(settled.pendingRepoSetup).toBeUndefined();
+    });
+  });
+
+  it('does not auto-start M2 without modelPin when daemon restarts after a real topic-start fork failure rolled back dir/model', async () => {
+    const selectedDir = mkdtempSync(join(tmpdir(), 'botmux-stop-pre-restore-rb-'));
+    tempDirs.push(selectedDir);
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER, USER_B, USER_C],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      customModels: ['choose-me'],
+      customModelsOnly: true,
+      replyCardMode: 'unified',
+    } as any);
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: (target: DaemonSession) => target.workingDir || dir,
+      getActiveCount: () => 0,
+      closeSession: vi.fn(),
+    });
+
+    const rootId = 'om_root_restart_after_rollback';
+    const cardId = 'om_card_restart_after_rollback';
+    const restoredCardId = 'om_card_after_rollback_restart';
+    const session = sessionStore.createSession(
+      CHAT_ID, rootId, 'restart after fork rollback', 'group', 'thread', { larkAppId: APP_ID, ownerOpenId: OWNER },
+    );
+    session.cliId = 'claude-code';
+    session.workingDir = dir;
+    session.queued = true;
+    session.pendingRepoSetup = {
+      mode: 'picker',
+      requiresConfirmation: true,
+      repoCardMessageId: cardId,
+      linkRefMode: 'disabled',
+      prompt: 'cancelled M1 rollback',
+      turnId: 'turn_rb_m1',
+    };
+    session.queuedActivationTail = [
+      {
+        id: 'tail-rb-m2',
+        order: 1,
+        turnId: 'turn_rb_m2',
+        userPrompt: 'M2 waits for confirmed restart retry',
+        enqueuedAt: Date.now(),
+        cliInput: {
+          content: '<followup>M2 waits for confirmed restart retry</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: USER_B, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: USER_B, type: 'user' } },
+      },
+    ];
+    sessionStore.updateSession(session);
+    const ds: DaemonSession = {
+      session,
+      worker: null,
+      workerPort: null,
+      workerToken: null,
+      larkAppId: APP_ID,
+      chatId: CHAT_ID,
+      chatType: 'group',
+      scope: 'thread',
+      spawnedAt: Date.now(),
+      cliVersion: '1.0.0',
+      lastMessageAt: Date.now(),
+      hasHistory: false,
+      workingDir: dir,
+      ownerOpenId: OWNER,
+      pendingRepo: true,
+      repoCardMessageId: cardId,
+      pendingPrompt: 'cancelled M1 rollback',
+      pendingTurnId: 'turn_rb_m1',
+      worktreeCreating: true,
+    };
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    ds.worktreeCreating = false;
+    const activeSessions = new Map<string, DaemonSession>([[sessionKey(rootId, APP_ID), ds]]);
+
+    // Real handleCardAction fails during spawn -> onForkFailure rolls back dir/model and keeps confirmation gate.
+    workerPool.__testOnly_setWorkerSpawner(() => { throw new Error('spawn ENOMEM'); });
+    const failRes = await handleCardAction(
+      {
+        context: { open_message_id: cardId },
+        operator: { open_id: OWNER },
+        action: {
+          value: { action: 'topic_start_submit', root_id: rootId, session_id: session.sessionId },
+          form_value: { topic_start_repo: selectedDir, topic_start_model: 'choose-me' },
+        },
+      },
+      {
+        activeSessions,
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getActiveCount: () => activeSessions.size,
+        lastRepoScan: new Map(),
+      },
+      APP_ID,
+    );
+    expect(failRes?.toast?.type).toBe('error');
+    const diskAfterRollback = sessionStore.getSessionFresh(session.sessionId)!;
+    expect(diskAfterRollback.queuedActivationPending).toBe(true);
+    expect(diskAfterRollback.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(diskAfterRollback.modelPin).toBeUndefined();
+    expect(diskAfterRollback.workingDir).toBe(dir);
+
+    // Cold restart from disk: must stay pending confirmation (zero auto-spawn).
+    sessionStore.init(APP_ID);
+    clientMocks.replyMessage.mockResolvedValue(restoredCardId);
+    const restoredActive = new Map<string, DaemonSession>();
+    let spawnCount = 0;
+    let spawnedWorker: ReturnType<typeof makeFakeWorker> | undefined;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      spawnCount += 1;
+      spawnedWorker = makeFakeWorker();
+      return spawnedWorker;
+    });
+
+    await restoreActiveSessions(restoredActive, new Set());
+    expect(spawnCount).toBe(0);
+    const restoredDs = restoredActive.get(sessionKey(rootId, APP_ID))!;
+    expect(restoredDs.pendingRepo).toBe(true);
+    expect(restoredDs.repoCardMessageId).toBe(restoredCardId);
+    expect(restoredDs.session.modelPin).toBeUndefined();
+
+    // Confirming the restored card launches M2 with the confirmed model and directory.
+    const okRes = await handleCardAction(
+      {
+        context: { open_message_id: restoredCardId },
+        operator: { open_id: OWNER },
+        action: {
+          value: { action: 'topic_start_submit', root_id: rootId, session_id: session.sessionId },
+          form_value: { topic_start_repo: selectedDir, topic_start_model: 'choose-me' },
+        },
+      },
+      {
+        activeSessions: restoredActive,
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getActiveCount: () => restoredActive.size,
+        lastRepoScan: new Map(),
+      },
+      APP_ID,
+    );
+    expect(okRes).toBeUndefined();
+    expect(spawnCount).toBe(1);
+    const initMsg = spawnedWorker?.sent.find((m: any) => m?.type === 'init');
+    expect(initMsg?.model).toBe('choose-me');
+    expect(initMsg?.workingDir).toBe(selectedDir);
+    expect(initMsg?.prompt).toContain('M2 waits for confirmed restart retry');
+    expect(sessionStore.getSessionFresh(session.sessionId)?.pendingRepoSetup).toBeUndefined();
+    // After ACK with empty tail, zero protected ownership remains.
+    spawnedWorker!.emit('message', {
+      type: 'queued_activation_submitted',
+      sessionId: session.sessionId,
+      activationToken: restoredDs.session.queuedActivationToken!,
+      sessionContract: {
+        version: 2,
+        session: initMsg.sessionContract.session,
+        producer: initMsg.sessionContract.worker,
+        sequence: 1,
+        eventId: `${initMsg.sessionContract.worker.workerId}:1`,
+        scope: {},
+      },
+    });
+    await vi.waitFor(() => {
+      const settled = sessionStore.getSessionFresh(session.sessionId)!;
+      expect(settled.queuedActivationPending).toBeUndefined();
+      expect(settled.pendingRepoSetup).toBeUndefined();
+      expect(hasProtectedSessionMutationOwnership(settled)).toBe(false);
+    });
+  });
+
+  it('recovers M2 with confirmed modelPin when crashing after launch-selection commit and preserves non-topic-start auto-recovery', async () => {
+    const selectedDir = mkdtempSync(join(tmpdir(), 'botmux-stop-pre-restore-post-'));
+    tempDirs.push(selectedDir);
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER, USER_B],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      customModels: ['choose-me'],
+      customModelsOnly: true,
+      replyCardMode: 'unified',
+    } as any);
+    workerPool.initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_reply'),
+      getSessionWorkingDir: (target: DaemonSession) => target.workingDir || dir,
+      getActiveCount: () => 0,
+      closeSession: vi.fn(),
+    });
+
+    // Part 1: Crash AFTER commitLaunchSelection committed (inside forkWorker before onForkFailure).
+    const rootId = 'om_root_crash_post_commit';
+    const cardId = 'om_card_crash_post_commit';
+    const session = sessionStore.createSession(
+      CHAT_ID, rootId, 'crash post commit', 'group', 'thread', { larkAppId: APP_ID, ownerOpenId: OWNER },
+    );
+    session.cliId = 'claude-code';
+    session.workingDir = dir;
+    session.queued = true;
+    session.pendingRepoSetup = {
+      mode: 'picker',
+      requiresConfirmation: true,
+      repoCardMessageId: cardId,
+      linkRefMode: 'disabled',
+      prompt: 'cancelled M1 post commit',
+      turnId: 'turn_pc_m1',
+    };
+    session.queuedActivationTail = [{
+      id: 'tail-pc-m2',
+      order: 1,
+      turnId: 'turn_pc_m2',
+      userPrompt: 'M2 recovers with confirmed pin',
+      enqueuedAt: Date.now(),
+      cliInput: {
+        content: '<followup>M2 recovers with confirmed pin</followup>',
+        isFollowUp: true,
+        trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: USER_B, senderType: 'user' },
+      },
+      openingSource: { sender: { openId: USER_B, type: 'user' } },
+    }];
+    sessionStore.updateSession(session);
+    const ds: DaemonSession = {
+      session,
+      worker: null,
+      workerPort: null,
+      workerToken: null,
+      larkAppId: APP_ID,
+      chatId: CHAT_ID,
+      chatType: 'group',
+      scope: 'thread',
+      spawnedAt: Date.now(),
+      cliVersion: '1.0.0',
+      lastMessageAt: Date.now(),
+      hasHistory: false,
+      workingDir: dir,
+      ownerOpenId: OWNER,
+      pendingRepo: true,
+      repoCardMessageId: cardId,
+      pendingPrompt: 'cancelled M1 post commit',
+      pendingTurnId: 'turn_pc_m1',
+      worktreeCreating: true,
+    };
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    ds.worktreeCreating = false;
+    const activeSessions = new Map<string, DaemonSession>([[sessionKey(rootId, APP_ID), ds]]);
+
+    let midForkDisk: ReturnType<typeof sessionStore.getSessionFresh>;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      midForkDisk = sessionStore.getSessionFresh(session.sessionId);
+      throw new Error('simulated kill during spawn');
+    });
+    await handleCardAction(
+      {
+        context: { open_message_id: cardId },
+        operator: { open_id: OWNER },
+        action: {
+          value: { action: 'topic_start_submit', root_id: rootId, session_id: session.sessionId },
+          form_value: { topic_start_repo: selectedDir, topic_start_model: 'choose-me' },
+        },
+      },
+      {
+        activeSessions,
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getActiveCount: () => activeSessions.size,
+        lastRepoScan: new Map(),
+      },
+      APP_ID,
+    );
+    expect(midForkDisk?.pendingRepoSetup).toBeUndefined();
+    expect(midForkDisk?.modelPin?.model).toBe('choose-me');
+    expect(midForkDisk?.workingDir).toBe(selectedDir);
+    expect(midForkDisk?.queuedActivationPending).toBe(true);
+
+    // Restore from that exact mid-fork disk snapshot (before onForkFailure could write).
+    sessionStore.updateSession(midForkDisk!, { modelPinWrite: true });
+    sessionStore.init(APP_ID);
+    const restoredActive = new Map<string, DaemonSession>();
+    let spawnCount = 0;
+    let spawnedWorker: ReturnType<typeof makeFakeWorker> | undefined;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      spawnCount += 1;
+      spawnedWorker = makeFakeWorker();
+      return spawnedWorker;
+    });
+
+    await restoreActiveSessions(restoredActive, new Set());
+    expect(spawnCount).toBe(1);
+    const initMsg = spawnedWorker?.sent.find((m: any) => m?.type === 'init');
+    expect(initMsg?.model).toBe('choose-me');
+    expect(initMsg?.workingDir).toBe(selectedDir);
+    expect(initMsg?.prompt).toContain('M2 recovers with confirmed pin');
+    expect(sessionStore.getSessionFresh(session.sessionId)?.pendingRepoSetup).toBeUndefined();
+
+    // Part 2 (Negative control): Non-topic-start promoted activation without requiresConfirmation still auto-recovers.
+    sessionStore.closeSession(session.sessionId);
+    const plainRoot = 'om_root_plain_auto_recover';
+    const plainSession = sessionStore.createSession(
+      CHAT_ID, plainRoot, 'plain auto recover', 'group', 'thread', { larkAppId: APP_ID, ownerOpenId: OWNER },
+    );
+    plainSession.cliId = 'claude-code';
+    plainSession.workingDir = selectedDir;
+    plainSession.queued = false;
+    plainSession.queuedActivationPending = true;
+    plainSession.queuedActivationToken = 'tok-plain-auto';
+    plainSession.queuedActivationTurnId = 'turn_plain_m2';
+    plainSession.queuedActivationInput = { content: 'plain promoted M2', isFollowUp: false };
+    plainSession.queuedActivationResume = false;
+    sessionStore.updateSession(plainSession);
+    sessionStore.init(APP_ID);
+
+    const restoredPlain = new Map<string, DaemonSession>();
+    let plainSpawns = 0;
+    workerPool.__testOnly_setWorkerSpawner(() => {
+      plainSpawns += 1;
+      return makeFakeWorker();
+    });
+    await restoreActiveSessions(restoredPlain, new Set());
+    expect(plainSpawns).toBe(1);
+    expect(restoredPlain.get(sessionKey(plainRoot, APP_ID))?.worker).toBeDefined();
   });
 });

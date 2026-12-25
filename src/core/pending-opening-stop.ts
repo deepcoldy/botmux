@@ -877,10 +877,11 @@ export async function settleCancelledPendingOpeningInCommit(
       ? [...ds.session.cancelledPreparationTurnIds]
       : undefined;
     recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
-    // Clear stripped retry metadata before commit/fork so worker-pool's empty
-    // pending-repo guard never mistakes a Codex App empty forkInput for a bare
-    // /repo launch; restore it only if fork fails/rejects.
-    if (retrySetup) ds.session.pendingRepoSetup = undefined;
+    // Clear pendingRepoSetup atomically with committing the validated launch
+    // selection right before forkWorker so a successful launch (or post-commit
+    // crash) never leaves a stale confirmation gate on disk. Restore retry
+    // metadata atomically with workingDir/modelPin rollback if fork fails.
+    if (priorPendingRepoSetup) ds.session.pendingRepoSetup = undefined;
     let rollbackLaunch: (() => void) | undefined;
     if (opts.commitLaunchSelection) {
       try {
@@ -902,9 +903,18 @@ export async function settleCancelledPendingOpeningInCommit(
         ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
         throw err;
       }
+      rollbackLaunch = () => {
+        ds.workingDir = priorWorkingDir;
+        ds.session.workingDir = priorSessionWorkingDir;
+        ds.session.riffRepoDirs = priorRiffRepoDirs;
+        sessionStore.updateSession(ds.session);
+      };
     }
     return forkPromotedJournal(resolvedCancelledCardTurnId(), () => {
       if (retrySetup) ds.session.pendingRepoSetup = retrySetup;
+      else if (priorPendingRepoSetup && !opts.retainTopicStartRetry) {
+        ds.session.pendingRepoSetup = priorPendingRepoSetup;
+      }
       rollbackLaunch?.();
     });
   }
@@ -1081,12 +1091,97 @@ export async function settleCancelledPendingOpeningInCommit(
     liveHead.cliInput = upgradedInput;
   }
 
-  // Apply directory (and optional validated topic-start modelPin) ONLY after
-  // all async checks and `isStillCurrent()` have passed, with rollback on any
-  // promotion or fork failure.
   const priorWorkingDir = ds.workingDir;
   const priorSessionWorkingDir = ds.session.workingDir;
   const priorRiffRepoDirs = ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined;
+  const priorPendingRepoSetup = ds.session.pendingRepoSetup;
+  const retrySetup = buildStrippedTopicStartRetrySetup(priorPendingRepoSetup);
+  const priorInitialUserTurnPending = ds.session.initialUserTurnPending;
+  const priorCancelledPreparationTurnIds = ds.session.cancelledPreparationTurnIds
+    ? [...ds.session.cancelledPreparationTurnIds]
+    : undefined;
+
+  if (retrySetup) {
+    // Topic-start confirmation form: write stripped confirmation-gate metadata
+    // atomically WITH tail promotion BEFORE committing dir/model. Every crash
+    // point then observes a consistent durable state:
+    //  - Crash after promotion, before launch-selection commit (or after fork
+    //    failure rollback): pendingRepoSetup.requiresConfirmation=true +
+    //    uncommitted dir/model → restore rebuilds the confirmation card and
+    //    never auto-forks M2 without confirmed dir/model.
+    //  - Crash after launch-selection commit: pendingRepoSetup=undefined +
+    //    committed workingDir/modelPin → restore recovers M2 with the exact
+    //    confirmed dir/model.
+    recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
+    ds.session.pendingRepoSetup = retrySetup;
+    delete ds.session.initialUserTurnPending;
+    let promoted = false;
+    try {
+      promoted = opts.promoteQueuedActivationTail(ds, { send: false });
+    } catch (err) {
+      if (upgradedHead && priorHeadCliInput) upgradedHead.cliInput = priorHeadCliInput;
+      ds.session.pendingRepoSetup = priorPendingRepoSetup;
+      ds.session.initialUserTurnPending = priorInitialUserTurnPending;
+      ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
+      throw err;
+    }
+    if (!promoted || !ds.session.queuedActivationPending || !ds.session.queuedActivationInput) {
+      if (upgradedHead && priorHeadCliInput) upgradedHead.cliInput = priorHeadCliInput;
+      ds.session.pendingRepoSetup = priorPendingRepoSetup;
+      ds.session.initialUserTurnPending = priorInitialUserTurnPending;
+      ds.session.cancelledPreparationTurnIds = priorCancelledPreparationTurnIds;
+      return finishPromotionRefused();
+    }
+
+    const promotedTurnId = ds.session.queuedActivationTurnId;
+    if (preparedTurnId && promotedTurnId !== preparedTurnId) {
+      ds.pendingPrompt = undefined;
+      ds.pendingPromptEnqueuedAt = undefined;
+      ds.pendingRepo = false;
+      ds.initialStartPending = true;
+      opts.publishAttentionPatch(ds);
+      return { kind: 'aborted' };
+    }
+
+    // Atomically clear the confirmation gate TOGETHER with committing the
+    // validated workingDir/modelPin right before forkWorker.
+    ds.session.pendingRepoSetup = undefined;
+    let rollbackLaunch: () => void;
+    if (opts.commitLaunchSelection) {
+      try {
+        rollbackLaunch = opts.commitLaunchSelection();
+      } catch (err) {
+        ds.session.pendingRepoSetup = retrySetup;
+        throw err;
+      }
+    } else {
+      opts.pinWorkingDir();
+      try {
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        ds.workingDir = priorWorkingDir;
+        ds.session.workingDir = priorSessionWorkingDir;
+        ds.session.riffRepoDirs = priorRiffRepoDirs;
+        ds.session.pendingRepoSetup = retrySetup;
+        throw err;
+      }
+      rollbackLaunch = () => {
+        ds.workingDir = priorWorkingDir;
+        ds.session.workingDir = priorSessionWorkingDir;
+        ds.session.riffRepoDirs = priorRiffRepoDirs;
+        sessionStore.updateSession(ds.session);
+      };
+    }
+
+    return forkPromotedJournal(resolvedCancelledCardTurnId(), () => {
+      ds.session.pendingRepoSetup = retrySetup;
+      rollbackLaunch();
+    });
+  }
+
+  // Non-topic-start paths: apply directory (and any custom commitLaunchSelection)
+  // before promoting so the promoter removes pendingRepoSetup together with
+  // the tokened head in one store write.
   let rollbackLaunch: (() => void) | undefined;
   if (opts.commitLaunchSelection) {
     try {
@@ -1104,15 +1199,6 @@ export async function settleCancelledPendingOpeningInCommit(
     };
   }
 
-  // The promoter persists setup removal together with the tokened head. Keeping
-  // a separate write here would leave a crash window with neither a setup owner
-  // nor a promoted journal for the durable tail.
-  const priorPendingRepoSetup = ds.session.pendingRepoSetup;
-  const retrySetup = buildStrippedTopicStartRetrySetup(priorPendingRepoSetup);
-  const priorInitialUserTurnPending = ds.session.initialUserTurnPending;
-  const priorCancelledPreparationTurnIds = ds.session.cancelledPreparationTurnIds
-    ? [...ds.session.cancelledPreparationTurnIds]
-    : undefined;
   recordCancelledPreparationTurn(ds.session, restoredCardTurnId);
   ds.session.pendingRepoSetup = undefined;
   delete ds.session.initialUserTurnPending;
@@ -1150,7 +1236,6 @@ export async function settleCancelledPendingOpeningInCommit(
   }
 
   return forkPromotedJournal(resolvedCancelledCardTurnId(), () => {
-    if (retrySetup) ds.session.pendingRepoSetup = retrySetup;
     rollbackLaunch();
   });
 }

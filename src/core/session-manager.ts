@@ -146,7 +146,7 @@ import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
 import { evaluateVcMeetingManagedSend } from '../services/vc-meeting-send-policy.js';
 import { findVcMeetingDeliveryByKey } from '../services/vc-meeting-delivery-store.js';
-import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput, persistedCancelledCardTurnId, recordCancelledPreparationTurn } from './pending-repo-journal.js';
+import { stagePendingRepoSetup, persistPendingRepoCardMessageId, restorePendingRepoRuntime, restoreQueuedActivationRawInput, persistedCancelledCardTurnId, recordCancelledPreparationTurn, isPromotedActivationAwaitingTopicStartConfirmation } from './pending-repo-journal.js';
 import { announceSessionRow, clearAgentAttention, markSessionActivity, stampHumanActivity, announcePendingRepoSession } from './session-activity.js';
 import { noteTurnDispatched, noteTurnStarted, recoverTurnDeliveryBlocksFromMarkers } from './turn-outcome.js';
 import { applyFollowActive, followActiveOpenedFreshTopic, recordFollowActiveFreshTopic } from './schedule-follow-active.js';
@@ -273,7 +273,9 @@ async function resumeRestoredPendingRepoSetup(
   prepareTurn?: (ds: DaemonSession, turnId: string) => Promise<void> | undefined,
 ): Promise<void> {
   const setup = ds.session.pendingRepoSetup;
-  if (!setup || ds.session.queuedActivationPending || !ds.pendingRepo) return;
+  if (!setup || !ds.pendingRepo) return;
+  if (ds.session.queuedActivationPending
+    && !isPromotedActivationAwaitingTopicStartConfirmation(ds.session)) return;
   const anchor = sessionAnchorId(ds);
   if (setup.requiresConfirmation) {
     const { publishTopicStartCard } = await import('../im/lark/topic-start-card.js');
@@ -4744,7 +4746,7 @@ async function restoreActiveSessionsBeforeCapacityReady(
   const restorePriority = (session: Session): number => {
     if (session.headless) return 2;
     if (session.adoptedFrom || session.cliId || session.cliLaunchSnapshot || session.lastCliInput || session.backendType) return 2;
-    if (session.queued) return 1;
+    if (session.queued || isPromotedActivationAwaitingTopicStartConfirmation(session)) return 1;
     return 0; // disposable daemon-command scratch
   };
   // Deterministic winner policy for corrupt/legacy same-anchor duplicates:
@@ -5463,7 +5465,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // Queued（待办池）会话：CLI 从没起过，restore 必须保持 parked（hasHistory:false +
     // queued），绝不能走下面 hasHistory:true 的通用分支——否则下一条消息会 --resume 一个
     // 不存在的 CLI 会话。pendingPrompt 从持久化的 queuedPrompt 恢复，供激活时发首轮。
-    if (session.queued || session.executionCapacity?.phase === 'waiting_for_capacity'
+    const awaitingPromotedTopicStartConfirmation =
+      isPromotedActivationAwaitingTopicStartConfirmation(session);
+    if (session.queued
+      || awaitingPromotedTopicStartConfirmation
+      || session.executionCapacity?.phase === 'waiting_for_capacity'
       || session.executionCapacity?.phase === 'reconciliation_required') {
       if (session.queued && hasUnsettledCodexAppDispatch(session.codexAppDispatchLedger)) {
         throw new Error(`queued session ${session.sessionId} carries an unsettled Codex App dispatch`);
@@ -5482,7 +5488,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
         spawnedAt: sessionCreatedAtMs(session),
         cliVersion: getCurrentCliVersion(),
         lastMessageAt: sessionLastMessageAtMs(session),
-        hasHistory: session.queued ? false : session.cliLaunchSnapshot?.state !== 'pending'
+        hasHistory: session.queued
+          ? false
+          : awaitingPromotedTopicStartConfirmation
+          ? (session.queuedActivationResume ?? false)
+          : session.cliLaunchSnapshot?.state !== 'pending'
           && (session.cliLaunchSnapshot?.state === 'resolved' || !!session.lastCliInput || !!session.cliSessionId),
         workingDir: session.workingDir,
         ownerOpenId: session.ownerOpenId,
@@ -5931,9 +5941,9 @@ async function restoreActiveSessionsBeforeCapacityReady(
     // Botmux's deterministic managed backing name. They were already restored
     // through the adopt path above and must not enter the managed probe batch.
     if (ds.adoptedFrom) continue;
-    // Queued（待办池）会话从没起过 CLI，没有任何后端会话——别去探它，否则 tmux 后端
-    // 会把「找不到 backing」误判成僵尸而关掉它。
-    if (ds.session.queued) continue;
+    // Queued（待办池）与等待新话题确认表单的已提升顺延会话都尚未确认启动，
+    // 没有任何后端会话——绝不能探活或静默自动恢复启动。
+    if (ds.session.queued || isPromotedActivationAwaitingTopicStartConfirmation(ds.session)) continue;
     const backendType = getSessionPersistentBackendType(ds);
     if (!backendType) {
       if (ds.session.queuedActivationPending) {

@@ -153,9 +153,43 @@ function restoredEmptyBareCodexOpening(setup: PendingRepoSetup): boolean {
     && !setup.substituteTrigger;
 }
 
+/** True when a promoted queued activation head still requires topic-start
+ *  confirmation (repository/model selection) before any worker may start —
+ *  for example after a crash between tail promotion and launch-selection
+ *  commit, or after a rejected/throwing topic-start fork rolled back
+ *  workingDir/modelPin and kept the confirmation card retryable. */
+export function isPromotedActivationAwaitingTopicStartConfirmation(
+  session: Pick<
+    Session,
+    | 'queuedActivationPending'
+    | 'queuedActivationInput'
+    | 'queuedActivationTurnId'
+    | 'cancelledActivationTurnIds'
+    | 'pendingRepoSetup'
+  >,
+): boolean {
+  if (session.queuedActivationPending !== true || !session.queuedActivationInput) return false;
+  if (session.queuedActivationTurnId
+    && (session.cancelledActivationTurnIds ?? []).includes(session.queuedActivationTurnId)) {
+    return false;
+  }
+  return session.pendingRepoSetup?.requiresConfirmation === true;
+}
+
 export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   const setup = ds.session.pendingRepoSetup;
-  if (!setup || ds.session.queuedActivationPending) return false;
+  if (!setup) return false;
+  if (ds.session.queuedActivationPending) {
+    if (!isPromotedActivationAwaitingTopicStartConfirmation(ds.session)) return false;
+    // The promoted opening already lives in queuedActivationInput; restore
+    // only the confirmation-form gate and card identity so restart never
+    // resurrects cancelled opening buffers or auto-starts without confirmation.
+    ds.pendingRepo = true;
+    ds.pendingLinkRefMode = setup.linkRefMode;
+    ds.repoCardMessageId = setup.repoCardMessageId;
+    ds.initialStartPending = false;
+    return true;
+  }
   ds.pendingRepo = true;
   ds.pendingPrompt = setup.prompt;
   ds.pendingPromptEnqueuedAt = undefined;
