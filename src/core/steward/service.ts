@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import type { BotConfig } from '../../bot-registry.js';
 import { appendOwnerSendSignature, normalizeOwnerSendSignature } from '../owner-send-signature.js';
 import {
+  OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS,
   sendOwnerTextViaPlatform,
   type OwnerPlatformSendDeps,
   type OwnerPlatformSendOutcome,
@@ -38,6 +39,8 @@ export interface StewardRequestContext {
   sessionOwner?: { openId?: string; unionId?: string } | null;
   /** Re-proves the exact live session/capability at an external-effect fence. */
   assertCurrent(): void;
+  /** Request-owned cancellation propagated from the IPC client disconnect. */
+  signal?: AbortSignal;
 }
 
 export class StewardRequestError extends Error {
@@ -75,6 +78,8 @@ export interface StewardHostServiceDeps {
   sendOverrides?: Partial<OwnerPlatformSendDeps>;
   /** Test seam for the hard provider timeout; production uses the shared default. */
   sendTimeoutMs?: number;
+  /** Test seam for the whole send deadline; production stays below the CLI timeout. */
+  sendTotalTimeoutMs?: number;
 }
 
 export interface StewardMention {
@@ -170,6 +175,9 @@ function parseSend(body: Record<string, unknown>): StewardSendRequest {
       ...(botName ? { botName } : {}),
     };
   });
+  if (replyToMessageId && mentions.some(mention => mention.botName !== undefined)) {
+    fail('bot_mention_reply_unsupported');
+  }
   return {
     action: 'send-as-owner', text, ...(chatId ? { chatId } : {}),
     ...(replyToMessageId ? { replyToMessageId } : {}), replyInThread, mentions, clientRequestId,
@@ -219,7 +227,7 @@ function sendFailure(outcome: Extract<OwnerPlatformSendOutcome, { ok: false }>, 
     : code === 'owner_not_authorized' || code === 'owner_not_teammate' || code === 'steward_session_required' ? 403
       : code === 'platform_send_as_user_unsupported' ? 501
         : code === 'platform_unbound' || code === 'credential_grant_unavailable' ? 503
-          : code === 'mention_bot_lookup_failed' ? 502
+          : code === 'mention_bot_lookup_failed' || code === 'steward_send_timeout' ? 502
             : code === 'chat_id_required' ? 400
               : outcome.providerAttempted ? 502 : 409;
   const authorizeUrl = outcome.authorizeUrl ?? (code === 'owner_not_authorized' ? credentialsUrl ?? undefined : undefined);
@@ -301,7 +309,11 @@ export class StewardHostService {
     if (Buffer.byteLength(canonicalText, 'utf8') > SEND_TEXT_MAX_BYTES) fail('text_too_large', 413);
     const requestKey = `${ctx.sessionId}\0${request.clientRequestId}`;
     const fingerprint = createHash('sha256').update(JSON.stringify({
-      bot: bot.larkAppId, owner, target: [request.chatId ?? '', request.replyToMessageId ?? '', request.replyInThread], text: canonicalText,
+      bot: bot.larkAppId, owner, target: [request.chatId ?? '', request.replyToMessageId ?? '', request.replyInThread],
+      text: canonicalText,
+      // Rendered canonical text is for byte accounting, not identity: bot names
+      // may contain markup characters. Hash the normalized structure and order.
+      mentions: request.mentions,
     })).digest('hex');
     const previous = this.sendRequests.get(requestKey);
     if (previous && previous.fingerprint !== fingerprint) fail('client_request_id_reused', 409);
@@ -314,6 +326,9 @@ export class StewardHostService {
       };
     }
     const assertAuthority = (): void => {
+      if (ctx.signal?.aborted) {
+        throw Object.assign(new Error('steward_request_cancelled'), { code: 'steward_request_cancelled' });
+      }
       ctx.assertCurrent();
       const current = this.authority(ctx);
       const currentOwner = readOwner();
@@ -336,6 +351,9 @@ export class StewardHostService {
     const providerRequestId = JSON.stringify([
       'steward-send-as-owner-v1', bot.larkAppId, ctx.sessionId, owner.unionId ?? owner.openId ?? '', request.clientRequestId,
     ]);
+    const totalTimeoutMs = this.deps.sendTotalTimeoutMs
+      ?? (ctx.signal || request.mentions.some(mention => mention.botName !== undefined)
+        ? OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS : undefined);
     const outcome = await this.send({
       bot,
       owner,
@@ -349,7 +367,9 @@ export class StewardHostService {
       ownerSendSignature: signature,
       mentions: request.mentions,
       clientRequestId: providerRequestId,
+      ...(ctx.signal ? { signal: ctx.signal } : {}),
       ...(this.deps.sendTimeoutMs !== undefined ? { timeoutMs: this.deps.sendTimeoutMs } : {}),
+      ...(totalTimeoutMs !== undefined ? { totalTimeoutMs } : {}),
       beforeGrant: assertAuthority,
       beforeSend: assertAuthority,
     }, this.deps.sendOverrides);

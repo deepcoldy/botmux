@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { runStewardCommand, type StewardCommandDeps } from '../src/cli/steward-command.js';
+import { runStewardCommand, STEWARD_IPC_TIMEOUT_MS, type StewardCommandDeps } from '../src/cli/steward-command.js';
+import { OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS } from '../src/core/owner-platform-send.js';
 
 function fixture(response: { status?: number; body: Record<string, unknown> } = { body: { ok: true, messageId: 'om_sent' } }) {
   let stdout = '';
@@ -48,6 +49,16 @@ describe('botmux steward CLI', () => {
         { botName: 'CI:Alert', name: 'CI:Alert' },
       ],
     });
+  });
+
+  it('rejects bot mentions on replies before touching IPC', async () => {
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--reply-to', 'om_root',
+      '--mention', 'bot:Bot', '--text', 'hello',
+    ], f.deps)).toBe(2);
+    expect(f.resolveSession).not.toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
   });
 
   it('rejects empty bot names and cli_ app IDs before touching IPC', async () => {
@@ -157,6 +168,41 @@ describe('botmux steward CLI', () => {
     ], f.deps)).toBe(1);
     expect(JSON.parse(f.stdout())).toEqual({
       ok: false, error: 'lark_send_network', status: 502, providerAttempted: true, outcomeUnknown: true,
+      clientRequestId: 'generated-request-id',
+    });
+  });
+
+  it('marks malformed IPC send verdicts as uncertain while preserving the retry key', async () => {
+    for (const response of [
+      new Response('not-json', { status: 502, headers: { 'content-type': 'text/plain' } }),
+      Response.json({}, { status: 200 }),
+      new Response(null, { status: 204 }),
+    ]) {
+      const f = fixture();
+      f.post.mockResolvedValueOnce(response);
+      expect(await runStewardCommand([
+        'send-as-owner', '--chat-id', 'oc_target', '--text', 'body',
+        '--client-request-id', 'retry-key', '--json',
+      ], f.deps)).toBe(1);
+      expect(JSON.parse(f.stdout())).toEqual({
+        ok: false, error: `http_${response.status}`, status: response.status,
+        outcomeUnknown: true, clientRequestId: 'retry-key',
+      });
+    }
+  });
+
+  it('keeps the daemon send deadline below the CLI IPC wait', () => {
+    expect(OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS).toBeLessThan(STEWARD_IPC_TIMEOUT_MS);
+  });
+
+  it('marks an IPC timeout as an uncertain send and preserves the retry key', async () => {
+    const f = fixture();
+    f.post.mockRejectedValueOnce(new Error('TimeoutError'));
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--text', 'body', '--json',
+    ], f.deps)).toBe(1);
+    expect(JSON.parse(f.stdout())).toEqual({
+      ok: false, error: 'steward_ipc_unavailable', outcomeUnknown: true,
       clientRequestId: 'generated-request-id',
     });
   });

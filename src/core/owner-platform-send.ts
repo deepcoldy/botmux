@@ -17,8 +17,8 @@ import {
 export type OwnerPlatformBot = Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
 
 export interface OwnerPlatformSendTarget {
-  /** Required for a top-level chat message. For bot-name mentions it also selects
-   * the chat whose bot list is read, including when replying to a message. */
+  /** Required for a top-level chat message. Bot-name mentions only support this
+   * form and read the roster of this exact chat. */
   chatId: string;
   /** Reply to this message when present; null retains a malformed legacy reply target. */
   replyToMessageId?: string | null;
@@ -55,6 +55,8 @@ export interface OwnerPlatformSendInput {
   clientRequestId: string;
   signal?: AbortSignal;
   timeoutMs?: number;
+  /** Whole-operation deadline, including lookups, grant and the provider POST. */
+  totalTimeoutMs?: number;
   beforeGrant?(): void;
   beforeSend?(): void;
 }
@@ -116,6 +118,8 @@ const UNION_ID_RE = /^on_[A-Za-z0-9_-]{1,125}$/;
 const USER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
 const BOT_LIST_MAX_PAGES = 20;
+const BOT_LIST_RESPONSE_MAX_BYTES = 256 * 1024;
+export const OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS = 80_000;
 const INLINE_AT_RE = /<at\b[^>]*\buser_id\s*=\s*(?:"(all|[A-Za-z0-9_-]{1,128})"|'(all|[A-Za-z0-9_-]{1,128})')[^>]*>/gi;
 const POST_REQUEST_MAX_BYTES = 30 * 1024;
 const TEXT_REQUEST_MAX_BYTES = 150 * 1024;
@@ -307,13 +311,64 @@ function ownerPlatformContent(
   return { msg_type: 'post', content: JSON.stringify({ zh_cn: { content } }) };
 }
 
+/** Send with one request-owned cancellation and an overall deadline below the
+ * Steward CLI's 90s wait. The race bounds callers even if an injected transport
+ * ignores abort; the inner final fence still prevents a late provider POST. */
+export async function sendOwnerTextViaPlatform(
+  input: OwnerPlatformSendInput,
+  overrides: Partial<OwnerPlatformSendDeps> = {},
+): Promise<OwnerPlatformSendOutcome> {
+  const scoped = input.totalTimeoutMs !== undefined
+    || (input.mentions ?? []).some(mention => mention.botName !== undefined);
+  if (!scoped) return sendOwnerTextViaPlatformInner(input, overrides, Number.POSITIVE_INFINITY);
+  const totalTimeoutMs = input.totalTimeoutMs ?? OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS;
+  if (!Number.isSafeInteger(totalTimeoutMs) || totalTimeoutMs <= 0) {
+    return { ok: false, code: 'invalid_timeout', providerAttempted: false };
+  }
+  if (input.signal?.aborted) {
+    return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
+  }
+
+  const controller = new AbortController();
+  let providerAttempted = false;
+  let settleCancellation!: (outcome: OwnerPlatformSendOutcome) => void;
+  const cancellation = new Promise<OwnerPlatformSendOutcome>(resolve => { settleCancellation = resolve; });
+  const cancel = (code: string): void => {
+    controller.abort(new Error(code));
+    settleCancellation({ ok: false, code, providerAttempted });
+  };
+  const onParentAbort = (): void => cancel('steward_request_cancelled');
+  input.signal?.addEventListener('abort', onParentAbort, { once: true });
+  const timer = setTimeout(() => cancel('steward_send_timeout'), totalTimeoutMs);
+  timer.unref?.();
+  const trackedOverrides: Partial<OwnerPlatformSendDeps> = {
+    ...overrides,
+    post: (url, body, options) => {
+      providerAttempted = true;
+      return (overrides.post ?? postJson)(url, body, options);
+    },
+  };
+  try {
+    return await Promise.race([
+      sendOwnerTextViaPlatformInner(
+        { ...input, signal: controller.signal }, trackedOverrides, Date.now() + totalTimeoutMs,
+      ),
+      cancellation,
+    ]);
+  } finally {
+    clearTimeout(timer);
+    input.signal?.removeEventListener('abort', onParentAbort);
+  }
+}
+
 /** Send one text or signed rich-post message with a short-lived owner token. The
  * Lark POST is the point of no return: every result after it stays
  * provider-attempted. Neither grant variables nor provider response details are
  * included in the outcome. */
-export async function sendOwnerTextViaPlatform(
+async function sendOwnerTextViaPlatformInner(
   input: OwnerPlatformSendInput,
-  overrides: Partial<OwnerPlatformSendDeps> = {},
+  overrides: Partial<OwnerPlatformSendDeps>,
+  deadlineAt: number,
 ): Promise<OwnerPlatformSendOutcome> {
   try {
     input.beforeGrant?.();
@@ -322,6 +377,10 @@ export async function sendOwnerTextViaPlatform(
   }
   if (input.attachments?.length) {
     return { ok: false, code: 'attachments_unsupported', providerAttempted: false };
+  }
+  if (input.target.replyToMessageId
+      && (input.mentions ?? []).some(mention => mention.botName !== undefined)) {
+    return { ok: false, code: 'bot_mention_reply_unsupported', providerAttempted: false };
   }
   const unionLookups = new Map<string, Promise<string | null>>();
   const resolveOpenId: OpenIdResolver = openId => {
@@ -443,16 +502,20 @@ export async function sendOwnerTextViaPlatform(
   }
 
   const timeoutMs = input.timeoutMs ?? 10_000;
-  const get = (getUrl: string): Promise<{ status: number; json: unknown }> => withHardTimeout(
-    signal => (overrides.get ?? getJson)(getUrl, {
-      headers: { authorization: `Bearer ${token}` },
-      timeoutMs,
-      freshConnection: true,
-      signal,
-    }),
-    timeoutMs,
-    input.signal,
-  );
+  const get = (getUrl: string): Promise<{ status: number; json: unknown }> => {
+    const requestTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
+    return withHardTimeout(
+      signal => (overrides.get ?? getJson)(getUrl, {
+        headers: { authorization: `Bearer ${token}` },
+        timeoutMs: requestTimeoutMs,
+        freshConnection: true,
+        maxResponseBytes: BOT_LIST_RESPONSE_MAX_BYTES,
+        signal,
+      }),
+      requestTimeoutMs,
+      input.signal,
+    );
+  };
   const record = (value: unknown): Record<string, unknown> | undefined =>
     value && typeof value === 'object' && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
   const permissionDenied = (response: { status: number; json: unknown }): boolean => {
@@ -461,31 +524,7 @@ export async function sendOwnerTextViaPlatform(
   };
 
   if (botMentions.length) {
-    let targetChatId = input.target.chatId;
-    if (!targetChatId) {
-      if (!input.target.replyToMessageId) {
-        return { ok: false, code: 'chat_id_required', providerAttempted: false };
-      }
-      let response: { status: number; json: unknown };
-      try {
-        response = await get(`${origin}/open-apis/im/v1/messages/${encodeURIComponent(input.target.replyToMessageId)}`);
-      } catch {
-        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
-      }
-      if (permissionDenied(response)) {
-        return { ok: false, code: 'owner_not_authorized', providerAttempted: false };
-      }
-      const rec = record(response.json);
-      if (response.status < 200 || response.status >= 300 || rec?.code !== 0) {
-        return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
-      }
-      const items = record(rec.data)?.items;
-      const chatId = Array.isArray(items) && items.length ? record(items[0])?.chat_id : undefined;
-      if (typeof chatId !== 'string') {
-        return { ok: false, code: 'chat_id_required', providerAttempted: false };
-      }
-      targetChatId = chatId;
-    }
+    const targetChatId = input.target.chatId;
     if (!CHAT_ID_RE.test(targetChatId)) {
       return { ok: false, code: 'chat_id_required', providerAttempted: false };
     }
@@ -519,11 +558,17 @@ export async function sendOwnerTextViaPlatform(
         }
         bots.push({ id: item.bot_id, name: item.bot_name });
       }
+      const next = data.page_token;
       if (data.has_more !== true) {
+        // Only an absent/null/empty token can be a final page. Any other
+        // value, including a malformed non-string token, is not proof of a
+        // complete roster and must never resolve uniqueness from this prefix.
+        if (next !== undefined && next !== null && next !== '') {
+          return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
+        }
         complete = true;
         break;
       }
-      const next = data.page_token;
       if (typeof next !== 'string' || !next || pageTokens.has(next)) {
         return { ok: false, code: 'mention_bot_lookup_failed', providerAttempted: false };
       }
@@ -545,24 +590,31 @@ export async function sendOwnerTextViaPlatform(
 
   const request = prepared ?? prepareRequest(mentions);
   if (!request.ok) return { ok: false, code: request.code, providerAttempted: false };
-  // Human ID mapping, reply chat lookup and bot pagination can all yield while
-  // live owner/session authority changes. This is the final pre-POST fence.
+  // Human ID mapping and bot pagination can all yield while live authority or
+  // request cancellation changes. This is the final synchronous pre-POST fence.
   try {
     input.beforeSend?.();
   } catch (error) {
     return { ok: false, code: errorCode(error, 'session_not_current'), providerAttempted: false };
   }
+  if (Date.now() >= deadlineAt) {
+    return { ok: false, code: 'steward_send_timeout', providerAttempted: false };
+  }
+  if (input.signal?.aborted) {
+    return { ok: false, code: 'steward_request_cancelled', providerAttempted: false };
+  }
 
   let response: { status: number; json: unknown };
+  const postTimeoutMs = Math.max(1, Math.min(timeoutMs, deadlineAt - Date.now()));
   try {
     response = await withHardTimeout(
       signal => (overrides.post ?? postJson)(url, request.body, {
         headers: { authorization: `Bearer ${token}` },
-        timeoutMs,
+        timeoutMs: postTimeoutMs,
         freshConnection: true,
         signal,
       }),
-      timeoutMs,
+      postTimeoutMs,
       input.signal,
     );
   } catch {

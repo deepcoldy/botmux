@@ -1,5 +1,7 @@
 import { randomUUID } from 'node:crypto';
 
+export const STEWARD_IPC_TIMEOUT_MS = 90_000;
+
 export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner 代发与跨 Bot 只读工具
 
 用法:
@@ -21,7 +23,7 @@ im:message.send_as_user 短效授权发送；仅 @Bot 时额外按需申请 im:c
 跨应用稳定。兼容 ou_ open_id 入参，但会先由管家应用换算 union_id；换算失败即拒绝，
 绝不把管家应用的 ou_ 直接交给平台应用 token。@群内任意同租户应用机器人（不限于
 botmux 机器人）用 --mention "bot:<机器人显示名>"，按完整名称精确匹配，找不到或重名
-都会拒绝发送。仅传 --reply-to 且要 @Bot 时推荐同时带 --chat-id，省去消息反查。
+都会拒绝发送。Bot 提及仅支持 --chat-id 顶层发消息，不能与 --reply-to 同用。
 重试结果不确定的发送时必须沿用同一个 --client-request-id，且不能修改正文或目标。
 sessions 默认读本机所有 Bot；--all-machines 读同 owner 机器聚合，旧平台不支持时
 明确降级为本机结果。--machine <id> 只查询指定远端机器，不用本机结果冒充。
@@ -108,6 +110,7 @@ const UNION_ID_RE = /^on_[A-Za-z0-9_-]{1,125}$/;
 const USER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
 const MENTION_SYNTAX = '--mention 需要 <on_union_id:name>、<user_id:name>、兼容格式 <ou_open_id:name> 或 <bot:机器人名>（ou_ 会先换算，失败即拒绝）';
 const CLI_APP_ID_MENTION_SYNTAX = 'cli_ 是应用 app_id，不是租户 user_id；@机器人请改用 --mention bot:<机器人名>';
+const BOT_MENTION_REPLY_UNSUPPORTED = 'bot: 提及仅支持 --chat-id 顶层发消息，不能与 --reply-to 同用';
 
 function validUserId(value: string): boolean {
   return USER_ID_RE.test(value) && !value.startsWith('cli_');
@@ -149,13 +152,18 @@ async function requestBody(parsed: ParsedCommand, deps: StewardCommandDeps): Pro
     else if (textArg !== undefined) text = textArg;
     else text = await deps.readStdin();
     if (!text.trim()) throw new Error('正文为空；请用 --text、--content-file 或 stdin 提供正文');
+    const replyToMessageId = one(parsed, '--reply-to');
+    const parsedMentions = mentions(parsed);
+    if (replyToMessageId && parsedMentions.some(mention => mention.botName !== undefined)) {
+      throw new StewardArgumentError(BOT_MENTION_REPLY_UNSUPPORTED);
+    }
     return {
       action: parsed.action,
       text,
       ...(one(parsed, '--chat-id') !== undefined ? { chatId: one(parsed, '--chat-id') } : {}),
-      ...(one(parsed, '--reply-to') !== undefined ? { replyToMessageId: one(parsed, '--reply-to') } : {}),
+      ...(replyToMessageId !== undefined ? { replyToMessageId } : {}),
       replyInThread: parsed.flags.has('--thread'),
-      mentions: mentions(parsed),
+      mentions: parsedMentions,
       clientRequestId: one(parsed, '--client-request-id') ?? deps.newClientRequestId?.() ?? `steward:${randomUUID()}`,
     };
   }
@@ -233,7 +241,8 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
           : body.error === 'mention_bot_not_found' ? '\n目标群没有完全同名的机器人；请核对 bot:<机器人显示名>。'
             : body.error === 'mention_bot_ambiguous' ? '\n目标群存在重名机器人，无法安全选择；请核对目标群或机器人名称。'
               : body.error === 'mention_bot_lookup_failed' ? '\n群机器人列表查询失败；不会降级为纯文本 @，请检查目标群与授权后重试。'
-                : body.error === 'chat_id_required' ? '\n无法从 --reply-to 确定目标群；@Bot 时请同时传 --chat-id <oc_...>。' : '';
+                : body.error === 'bot_mention_reply_unsupported' ? '\nBot 提及不能与 --reply-to 同用；请改用 --chat-id 顶层发消息。'
+                  : body.error === 'chat_id_required' ? '\n请提供 --chat-id <oc_...> 或 --reply-to <om_...>；Bot 提及仅支持 --chat-id。' : '';
       writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}${mentionHint}\n`);
     } else printHuman(body, write);
   };
@@ -250,15 +259,20 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
     ? body.clientRequestId : undefined;
   try {
     const session = await deps.resolveSession();
-    const response = await deps.post(session.ipcPort, session.sessionId, body, AbortSignal.timeout(deps.timeoutMs ?? 90_000));
+    const response = await deps.post(session.ipcPort, session.sessionId, body, AbortSignal.timeout(deps.timeoutMs ?? STEWARD_IPC_TIMEOUT_MS));
     const result = await response.json().catch(() => ({})) as Record<string, unknown>;
     if (!response.ok || result.ok !== true) {
+      const validFailureVerdict = result.ok === false && typeof result.error === 'string';
       emit({
         ok: false,
         error: typeof result.error === 'string' ? result.error : `http_${response.status}`,
         status: response.status,
         ...(typeof result.authorizeUrl === 'string' ? { authorizeUrl: result.authorizeUrl } : {}),
-        ...(result.outcomeUnknown === true ? { outcomeUnknown: true } : {}),
+        // A malformed/empty HTTP body is not a daemon verdict. For an owner
+        // send the provider may already have accepted the POST, so fail
+        // conservatively and require the same idempotency key on retry.
+        ...(parsed.value.action === 'send-as-owner'
+          && (result.outcomeUnknown === true || !validFailureVerdict) ? { outcomeUnknown: true } : {}),
         ...(result.providerAttempted === true ? { providerAttempted: true } : {}),
         ...(requestId ? { clientRequestId: requestId } : {}),
       }, true);
@@ -272,7 +286,13 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
   } catch (error) {
     const code = error instanceof Error && /^[a-z][a-z0-9_:-]{0,127}$/.test(error.message)
       ? error.message : 'steward_ipc_unavailable';
-    emit({ ok: false, error: code, ...(requestId ? { clientRequestId: requestId } : {}) }, true);
+    emit({
+      ok: false, error: code,
+      // No IPC verdict means the daemon may already have entered the provider
+      // POST. Always retry an owner send with the original idempotency key.
+      ...(parsed.value.action === 'send-as-owner' ? { outcomeUnknown: true } : {}),
+      ...(requestId ? { clientRequestId: requestId } : {}),
+    }, true);
     return 1;
   }
 }

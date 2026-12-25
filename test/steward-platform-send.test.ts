@@ -14,7 +14,7 @@ const GRANT = {
   },
 };
 
-function fixture(signature = '-- signed', sendTimeoutMs = 5) {
+function fixture(signature = '-- signed', sendTimeoutMs = 5, sendTotalTimeoutMs?: number) {
   let bot: StewardHostBot = {
     larkAppId: 'cli_steward', larkAppSecret: 'not-used',
     steward: { enabled: true, chatId: 'oc_steward', ...(signature ? { ownerSendSignature: signature } : {}) },
@@ -23,6 +23,7 @@ function fixture(signature = '-- signed', sendTimeoutMs = 5) {
   const requestGrant = vi.fn(async () => GRANT);
   const resolveUnionId = vi.fn(async (_appId: string, openId: string) => openId === 'ou_target' ? 'on_target' : null);
   const post = vi.fn(async () => ({ status: 200, json: { code: 0, data: { message_id: 'om_owner_sent' } } }));
+  const send = vi.fn(sendOwnerTextViaPlatform);
   const get = vi.fn(async (_url: string, _options?: unknown): Promise<{ status: number; json: unknown }> => ({
     status: 200, json: { code: 0, data: { items: [], has_more: false } },
   }));
@@ -33,11 +34,13 @@ function fixture(signature = '-- signed', sendTimeoutMs = 5) {
     listLocalSessions: async () => [],
     readLocalSessionMessages: async () => ({ status: 404, body: { ok: false, error: 'session_not_found' } }),
     platformCredentialsUrl: () => 'https://platform.example/credentials',
+    send,
     sendOverrides: { requestGrant, resolveUnionId, post, get },
     sendTimeoutMs,
+    ...(sendTotalTimeoutMs !== undefined ? { sendTotalTimeoutMs } : {}),
   });
   return {
-    service, requestGrant, resolveUnionId, post, get,
+    service, requestGrant, resolveUnionId, post, get, send,
     setBot: (next: StewardHostBot) => { bot = next; },
     setOwner: (next: { openId: string; unionId: string }) => { owner = next; },
     ctx: { sessionId: 'sess_steward', chatId: 'oc_steward', assertCurrent: vi.fn() },
@@ -144,7 +147,7 @@ describe('Steward platform owner send', () => {
     }), f.ctx);
     expect(f.requestGrant).toHaveBeenCalledWith(expect.objectContaining({
       requiredScopes: ['im:message.send_as_user', 'im:chat.members:read'],
-    }), {});
+    }), { signal: expect.any(AbortSignal) });
     expect(f.get).toHaveBeenCalledTimes(2);
     expect(f.get.mock.calls.map(call => call[0])).toEqual([
       'https://open.feishu.cn/open-apis/im/v1/chats/oc_target/members/bots',
@@ -152,6 +155,7 @@ describe('Steward platform owner send', () => {
     ]);
     expect(f.get.mock.calls[0]![1]).toMatchObject({
       headers: { authorization: 'Bearer user-token-fixture' }, freshConnection: true,
+      maxResponseBytes: expect.any(Number),
     });
     const body = f.post.mock.calls[0]![1] as any;
     expect(JSON.parse(body.content).zh_cn.content).toEqual([
@@ -167,35 +171,16 @@ describe('Steward platform owner send', () => {
     ]);
   });
 
-  it('uses an explicitly supplied chat_id for reply bot lookup without reading the replied message', async () => {
+  it('rejects bot mentions with a reply target at IPC before grant or provider effects', async () => {
     const f = fixture();
-    f.get.mockResolvedValueOnce(botPage([{ bot_id: 'ou_platform_bot', bot_name: 'Bot' }]));
-    await f.service.handle(sendBody({
+    await expect(f.service.handle(sendBody({
       chatId: 'oc_explicit', replyToMessageId: 'om_root',
       mentions: [{ botName: 'Bot', name: 'Bot' }],
-    }), f.ctx);
-    expect(f.get).toHaveBeenCalledOnce();
-    expect(f.get.mock.calls[0]![0]).toContain('/chats/oc_explicit/members/bots');
-    expect(f.post.mock.calls[0]![0]).toBe('https://open.feishu.cn/open-apis/im/v1/messages/om_root/reply');
-  });
-
-  it('reverse-looks up a reply chat with the same platform token before resolving its bots', async () => {
-    const f = fixture('');
-    f.get
-      .mockResolvedValueOnce({ status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_from_reply' }] } } })
-      .mockResolvedValueOnce(botPage([{ bot_id: 'ou_platform_bot', bot_name: 'Bot' }]));
-    await f.service.handle(sendBody({
-      chatId: undefined, replyToMessageId: 'om_root', mentions: [{ botName: 'Bot', name: 'Bot' }],
-    }), f.ctx);
-    expect(f.get.mock.calls.map(call => call[0])).toEqual([
-      'https://open.feishu.cn/open-apis/im/v1/messages/om_root',
-      'https://open.feishu.cn/open-apis/im/v1/chats/oc_from_reply/members/bots',
-    ]);
-    for (const call of f.get.mock.calls) {
-      expect(call[1]).toMatchObject({ headers: { authorization: 'Bearer user-token-fixture' } });
-    }
-    expect(JSON.parse((f.post.mock.calls[0]![1] as any).content).text)
-      .toBe('<at user_id="ou_platform_bot">Bot</at> body');
+    }), f.ctx)).rejects.toMatchObject({ code: 'bot_mention_reply_unsupported', status: 400 });
+    expect(f.send).not.toHaveBeenCalled();
+    expect(f.requestGrant).not.toHaveBeenCalled();
+    expect(f.get).not.toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
   });
 
   it('keeps the legacy text payload without a signature and accepts stable user_id/union_id mentions', async () => {
@@ -264,44 +249,6 @@ describe('Steward platform owner send', () => {
     expect(f.post).not.toHaveBeenCalled();
   });
 
-  it('fails closed when reply-only bot sending cannot derive a valid chat_id', async () => {
-    const f = fixture();
-    f.get.mockResolvedValueOnce({ status: 200, json: { code: 0, data: { items: [{ chat_id: 'not-a-chat' }] } } });
-    await expect(f.service.handle(sendBody({
-      chatId: undefined, replyToMessageId: 'om_root', mentions: [{ botName: 'Bot', name: 'Bot' }],
-    }), f.ctx)).rejects.toMatchObject({ code: 'chat_id_required', status: 400 });
-    expect(f.get).toHaveBeenCalledOnce();
-    expect(f.post).not.toHaveBeenCalled();
-  });
-
-  it.each(['network', 'http', 'business', 'timeout'] as const)('classifies reply-only %s failure as a lookup error without POST', async kind => {
-    const f = fixture();
-    if (kind === 'network') f.get.mockRejectedValueOnce(new Error('raw-provider-secret'));
-    else if (kind === 'http') {
-      f.get.mockResolvedValueOnce({ status: 500, json: { code: 0, msg: 'raw-provider-secret' } });
-    } else if (kind === 'business') {
-      f.get.mockResolvedValueOnce({ status: 200, json: { code: 500, msg: 'raw-provider-secret' } });
-    } else f.get.mockImplementationOnce(() => new Promise(() => {}));
-    const error = await f.service.handle(sendBody({
-      chatId: undefined, replyToMessageId: 'om_root', mentions: [{ botName: 'Bot', name: 'Bot' }],
-    }), f.ctx).catch((cause: unknown) => cause);
-    expect(error).toMatchObject({
-      code: 'mention_bot_lookup_failed', status: 502, details: { providerAttempted: false },
-    });
-    expect(JSON.stringify(error)).not.toContain('raw-provider-secret');
-    expect(JSON.stringify(error)).not.toContain('user-token-fixture');
-    expect(f.post).not.toHaveBeenCalled();
-  });
-
-  it('maps reply-only message permission failures to owner authorization without a send', async () => {
-    const f = fixture();
-    f.get.mockResolvedValueOnce({ status: 403, json: { code: 99991679, msg: 'raw-provider-secret' } });
-    await expect(f.service.handle(sendBody({
-      chatId: undefined, replyToMessageId: 'om_root', mentions: [{ botName: 'Bot', name: 'Bot' }],
-    }), f.ctx)).rejects.toMatchObject({ code: 'owner_not_authorized', status: 403 });
-    expect(f.post).not.toHaveBeenCalled();
-  });
-
   it('rejects an unbounded or incomplete bot listing instead of sending from a prefix', async () => {
     const f = fixture();
     for (let page = 0; page < 20; page++) {
@@ -312,6 +259,57 @@ describe('Steward platform owner send', () => {
     }), f.ctx)).rejects.toMatchObject({ code: 'mention_bot_lookup_failed', status: 502 });
     expect(f.get).toHaveBeenCalledTimes(20);
     expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it.each([undefined, false])('rejects a nonempty page_token without affirmative has_more=%s', async hasMore => {
+    const f = fixture();
+    f.get.mockResolvedValueOnce({
+      status: 200,
+      json: { code: 0, data: {
+        items: [{ bot_id: 'ou_prefix_bot', bot_name: 'Bot' }],
+        ...(hasMore !== undefined ? { has_more: hasMore } : {}),
+        page_token: 'next-page',
+      } },
+    });
+    await expect(f.service.handle(sendBody({
+      mentions: [{ botName: 'Bot', name: 'Bot' }],
+    }), f.ctx)).rejects.toMatchObject({ code: 'mention_bot_lookup_failed', status: 502 });
+    expect(f.get).toHaveBeenCalledOnce();
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it.each([7, true, { token: 'next' }, ['next']])('rejects non-string final page_token=%j without POST', async pageToken => {
+    for (const hasMore of [undefined, false]) {
+      const f = fixture();
+      f.get.mockResolvedValueOnce({
+        status: 200,
+        json: { code: 0, data: {
+          items: [{ bot_id: 'ou_prefix_bot', bot_name: 'Bot' }],
+          ...(hasMore !== undefined ? { has_more: hasMore } : {}),
+          page_token: pageToken,
+        } },
+      });
+      await expect(f.service.handle(sendBody({
+        mentions: [{ botName: 'Bot', name: 'Bot' }],
+      }), f.ctx)).rejects.toMatchObject({ code: 'mention_bot_lookup_failed', status: 502 });
+      expect(f.get).toHaveBeenCalledOnce();
+      expect(f.post).not.toHaveBeenCalled();
+    }
+  });
+
+  it.each([null, ''])('accepts a protocol-empty final page_token=%s', async pageToken => {
+    const f = fixture();
+    f.get.mockResolvedValueOnce({
+      status: 200,
+      json: { code: 0, data: {
+        items: [{ bot_id: 'ou_platform_bot', bot_name: 'Bot' }],
+        has_more: false, page_token: pageToken,
+      } },
+    });
+    await f.service.handle(sendBody({
+      mentions: [{ botName: 'Bot', name: 'Bot' }],
+    }), f.ctx);
+    expect(f.post).toHaveBeenCalledOnce();
   });
 
   it('falls back to the larger text envelope when a rich-post request exceeds 30 KB', async () => {
@@ -352,6 +350,72 @@ describe('Steward platform owner send', () => {
     expect(f.post).not.toHaveBeenCalled();
   });
 
+  it('rechecks request cancellation after the last bot listing and stops before POST', async () => {
+    const f = fixture('', 1_000);
+    const controller = new AbortController();
+    let finishLookup!: () => void;
+    f.get.mockImplementationOnce(() => new Promise(resolve => {
+      finishLookup = () => resolve(botPage([{ bot_id: 'ou_platform_bot', bot_name: 'Bot' }]));
+    }));
+    const pending = f.service.handle(sendBody({
+      mentions: [{ botName: 'Bot', name: 'Bot' }],
+    }), { ...f.ctx, signal: controller.signal } as any);
+    await vi.waitFor(() => { expect(f.get).toHaveBeenCalled(); });
+    controller.abort();
+    finishLookup();
+    await expect(pending).rejects.toMatchObject({ code: 'steward_request_cancelled' });
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it('marks the overall deadline as outcome-unknown once POST has started', async () => {
+    vi.useFakeTimers();
+    const f = fixture('', 1_000, 20);
+    f.get.mockResolvedValue(botPage([{ bot_id: 'ou_platform_bot', bot_name: 'Bot' }]));
+    f.post.mockImplementation((_url: string, _body: unknown, options: any) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    }));
+    let outcome: any;
+    const pending = f.service.handle(sendBody({
+      mentions: [{ botName: 'Bot', name: 'Bot' }],
+    }), f.ctx).catch((error: unknown) => { outcome = error; });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.post).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(outcome).toMatchObject({
+        code: 'steward_send_timeout', status: 502,
+        details: { providerAttempted: true, outcomeUnknown: true, retryHint: 'reuse_client_request_id' },
+      });
+    } finally {
+      await vi.advanceTimersByTimeAsync(2_000);
+      await pending;
+      vi.useRealTimers();
+    }
+  });
+
+  it('bounds the whole bot lookup below the per-request timeout', async () => {
+    vi.useFakeTimers();
+    const f = fixture('', 1_000, 20);
+    f.get.mockImplementation((_url: string, options: any) => new Promise((_resolve, reject) => {
+      options.signal.addEventListener('abort', () => reject(new Error('aborted')), { once: true });
+    }));
+    let outcome: any;
+    const pending = f.service.handle(sendBody({
+      mentions: [{ botName: 'Bot', name: 'Bot' }],
+    }), f.ctx).catch((error: unknown) => { outcome = error; });
+    try {
+      await vi.advanceTimersByTimeAsync(0);
+      expect(f.get).toHaveBeenCalledOnce();
+      await vi.advanceTimersByTimeAsync(20);
+      expect(outcome).toMatchObject({ code: 'steward_send_timeout', status: 502 });
+      expect(f.post).not.toHaveBeenCalled();
+    } finally {
+      await vi.advanceTimersByTimeAsync(2_000);
+      await pending;
+      vi.useRealTimers();
+    }
+  });
+
   it('rechecks authority after a suspended bot listing and stops before POST', async () => {
     const f = fixture('-- signed', 1_000);
     let finishLookup!: () => void;
@@ -365,26 +429,6 @@ describe('Steward platform owner send', () => {
     f.setOwner({ openId: 'ou_other', unionId: 'on_other' });
     finishLookup();
     await expect(pending).rejects.toMatchObject({ code: 'steward_authority_changed' });
-    expect(f.post).not.toHaveBeenCalled();
-  });
-
-  it('rechecks authority after a suspended reply chat lookup and stops before POST', async () => {
-    const f = fixture('', 1_000);
-    f.get.mockResolvedValue(botPage([{ bot_id: 'ou_platform_bot', bot_name: 'Bot' }]));
-    let finishLookup!: () => void;
-    f.get.mockImplementationOnce(() => new Promise(resolve => {
-      finishLookup = () => resolve({
-        status: 200, json: { code: 0, data: { items: [{ chat_id: 'oc_from_reply' }] } },
-      });
-    }));
-    const pending = f.service.handle(sendBody({
-      chatId: undefined, replyToMessageId: 'om_root', mentions: [{ botName: 'Bot', name: 'Bot' }],
-    }), f.ctx);
-    await vi.waitFor(() => { expect(f.get).toHaveBeenCalledOnce(); });
-    f.setOwner({ openId: 'ou_other', unionId: 'on_other' });
-    finishLookup();
-    await expect(pending).rejects.toMatchObject({ code: 'steward_authority_changed' });
-    expect(f.get).toHaveBeenCalledTimes(2);
     expect(f.post).not.toHaveBeenCalled();
   });
 
@@ -405,6 +449,39 @@ describe('Steward platform owner send', () => {
     }
     expect(f.requestGrant).not.toHaveBeenCalled();
     expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it('propagates parent cancellation through the shared sender immediately before POST', async () => {
+    const controller = new AbortController();
+    const get = vi.fn(async () => botPage([{ bot_id: 'ou_platform_bot', bot_name: 'Bot' }]));
+    const post = vi.fn(async () => ({ status: 200, json: { code: 0, data: { message_id: 'om_late' } } }));
+    const pending = sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_steward', larkAppSecret: 'not-used' },
+      owner: { unionId: 'on_owner' }, sessionId: 'sess_steward',
+      target: { chatId: 'oc_target' }, text: 'body', signal: controller.signal,
+      mentions: [{ botName: 'Bot', name: 'Bot' }], clientRequestId: 'shared-cancel',
+      beforeSend: () => { controller.abort(); },
+    }, { requestGrant: vi.fn(async () => GRANT), post, get });
+    expect(await pending).toEqual({ ok: false, code: 'steward_request_cancelled', providerAttempted: false });
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(post).not.toHaveBeenCalled();
+  });
+
+  it('enforces the reply boundary in the shared sender without relying on IPC parsing', async () => {
+    const requestGrant = vi.fn(async () => GRANT);
+    const post = vi.fn(async () => ({ status: 200, json: { code: 0 } }));
+    const get = vi.fn(async () => ({ status: 200, json: { code: 0 } }));
+    expect(await sendOwnerTextViaPlatform({
+      bot: { larkAppId: 'cli_steward', larkAppSecret: 'not-used' },
+      owner: { unionId: 'on_owner' }, sessionId: 'sess_steward',
+      target: { chatId: 'oc_target', replyToMessageId: 'om_root' }, text: 'body',
+      mentions: [{ botName: 'Bot', name: 'Bot' }], clientRequestId: 'direct-reply-request',
+    }, { requestGrant, post, get })).toEqual({
+      ok: false, code: 'bot_mention_reply_unsupported', providerAttempted: false,
+    });
+    expect(requestGrant).not.toHaveBeenCalled();
+    expect(post).not.toHaveBeenCalled();
+    expect(get).not.toHaveBeenCalled();
   });
 
   it('enforces the cli_ boundary in the shared sender without relying on the Steward parser', async () => {
@@ -499,6 +576,21 @@ describe('Steward platform owner send', () => {
     expect(await f.service.handle(body, f.ctx)).toMatchObject({ replayed: true });
     await expect(f.service.handle(sendBody({ mentions: [{ botName: 'Other', name: 'Bot' }] }), f.ctx))
       .rejects.toMatchObject({ code: 'client_request_id_reused', status: 409 });
+    expect(f.get).toHaveBeenCalledOnce();
+    expect(f.post).toHaveBeenCalledOnce();
+  });
+
+  it('rejects markup-like bot names that make different structured mentions share canonical text', async () => {
+    const f = fixture();
+    f.get.mockResolvedValue(botPage([{ bot_id: 'ou_platform_bot', bot_name: 'X' }]));
+    await f.service.handle(sendBody({
+      clientRequestId: 'structured-mentions',
+      mentions: [{ botName: 'X', name: 'N' }, { userId: 'H', name: 'M' }],
+    }), f.ctx);
+    await expect(f.service.handle(sendBody({
+      clientRequestId: 'structured-mentions',
+      mentions: [{ botName: 'X">N</at> <at user_id="H', name: 'M' }],
+    }), f.ctx)).rejects.toMatchObject({ code: 'client_request_id_reused', status: 409 });
     expect(f.get).toHaveBeenCalledOnce();
     expect(f.post).toHaveBeenCalledOnce();
   });
