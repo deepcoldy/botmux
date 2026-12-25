@@ -1270,6 +1270,69 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       .toBe('任务总结\n⚠ 阻碍 · 失败了');
   });
 
+  it('does not hide a later failure behind an earlier closure', () => {
+    const summary = codexProgressSummary(null, ['开始。', '部署已完成后测试失败。'], false)!;
+    expect(summary).toContain('⚠ 阻碍');
+    expect(summary).not.toContain('✓ 结果');
+  });
+
+  it.each(['CI 将会完成。', 'CI shall be updated.'])('rejects subject-first future outcomes: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], update.startsWith('CI shall'))).toBeUndefined();
+  });
+
+  it('keeps observed outcomes with planning nouns or planned subjects', () => {
+    expect(codexProgressSummary(null, ['开始。', '计划已失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 计划已失败');
+    expect(codexProgressSummary(null, ['开始。', '准备已完成。'], false))
+      .toBe('任务总结\n✓ 结果 · 准备已完成');
+    expect(codexProgressSummary(null, ['started', 'Planned deployment completed.'], true))
+      .toBe('Task summary\n✓ Results · Planned deployment completed');
+    expect(codexProgressSummary(null, ['started', 'Planned deployment was deployed.'], true))
+      .toBe('Task summary\n✓ Results · Planned deployment was deployed');
+  });
+
+  it('limits approval-based waiting resolution to approval targets', () => {
+    expect(codexProgressSummary(null, ['started', 'Waiting for deployment. Deployment approved.'], true))
+      .toBe('Task summary\n○ Waiting · deployment\n✓ Results · Deployment approved');
+    expect(codexProgressSummary(null, ['started', 'Waiting for approval. Approval granted.'], true))
+      .toBe('Task summary\n✓ Results · Approval granted');
+  });
+
+  it('recognizes qualified success and negated terminal predicates after started', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署已开始并取得成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 部署已开始并取得成功');
+    expect(codexProgressSummary(null, ['开始。', '部署已开始并未能通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署已开始并未能通过');
+  });
+
+  it.each(['CI 未在测试中。', 'CI 未在构建中。', 'CI 已不在检查中。'])('rejects negated activity nouns as current: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false)).toBeUndefined();
+  });
+
+  it.each([
+    ['仍在失败。', '仍在失败'],
+    ['仍在超时。', '仍在超时'],
+  ])('treats persistent failure as a blocker rather than current work: %s', (update, blocker) => {
+    expect(codexProgressSummary(null, ['开始。', update], false))
+      .toBe(`任务总结\n⚠ 阻碍 · ${blocker}`);
+  });
+
+  it('resolves permission blockers only for matching recovery subjects', () => {
+    expect(codexProgressSummary(null, ['开始。', '权限不足。权限已恢复。'], false))
+      .toBe('任务总结\n✓ 结果 · 权限已恢复');
+    expect(codexProgressSummary(null, ['开始。', '权限不足。测试通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 权限不足\n✓ 结果 · 测试通过');
+  });
+
+  it.each([
+    'Checking on CI. CI passed.',
+    'Looking at logs. Logs passed.',
+    'Searching for CI. CI passed.',
+  ])('strips phrasal verb prepositions from English activity subjects: %s', update => {
+    expect(codexProgressSummary(null, ['started', update], true))
+      .toBe('Task summary\n✓ Results · ' + update.split('. ')[1]!.replace(/\.$/, ''));
+  });
+
   it('retains completed rows in the expanded long plan and flags failed subtasks in its header', () => {
     const progress = sampleRunningProgress();
     progress.children[0].state = 'failed';
