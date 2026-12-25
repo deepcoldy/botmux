@@ -325,12 +325,18 @@ function discoverTmuxServers(sockets) {
   const refs = new Map();
   const holderSockets = new Set();
   const unknownHolderSockets = new Set();
+  // tmux:server pids whose fd directory denied access (cross-job same-uid
+  // servers on a shared self-hosted host, or non-dumpable processes). They can
+  // hold a foreign socket but must not veto absence for unrelated target paths;
+  // /proc/net/unix presence is used below for per-socket fail-closed.
+  const uninspectableHolderPids = new Set();
   let ok = true;
   // Holder evidence has a separate completeness bit: failure to read a matching
   // holder's ps identity makes `ok` false, but must not make an unrelated
   // holder-less socket ineligible for death corroboration. Conversely, any
-  // structural table/process/fd inspection failure vetoes absence for all
-  // sockets in this scan because a holder could have been missed.
+  // structural table/process/comm inspection failure vetoes absence for all
+  // sockets in this scan because a holder could have been missed. Per-pid fd
+  // EACCES is scoped: the unix table still proves which target paths exist.
   let scanComplete = true;
   let entries = [];
   try { entries = readdirSync('/proc'); } catch (error) {
@@ -370,8 +376,10 @@ function discoverTmuxServers(sockets) {
     let fds = [];
     try { fds = readdirSync(`/proc/${pid}/fd`); } catch (error) {
       if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
-        ok = false;
-        scanComplete = false;
+        // A same-uid but uninspectable tmux server (cross-job/non-dumpable on
+        // a shared host). Do not globally veto: the /proc/net/unix presence pass
+        // below fail-closes only target sockets this pid could hold.
+        uninspectableHolderPids.add(pid);
         scanError('readProcFd', error, { pid });
       }
       continue;
@@ -380,8 +388,8 @@ function discoverTmuxServers(sockets) {
       let target;
       try { target = readlinkSync(`/proc/${pid}/fd/${fd}`); } catch (error) {
         if (error?.code !== 'ENOENT' && error?.code !== 'ESRCH') {
-          ok = false;
-          scanComplete = false;
+          // Same scoping as readProcFd: the socket table presence pass decides
+          // whether a target path is still alive without this fd mapping.
           scanError('readlinkProcFd', error, { pid, fd });
         }
         continue;
@@ -398,7 +406,14 @@ function discoverTmuxServers(sockets) {
       refs.set(`${pid}\t${socket}`, { pid, identity, socket });
     }
   }
-  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors };
+  // A target path still listed by /proc/net/unix but with no readable holder
+  // evidence must stay unknown (it may be held by one of the EACCES/foreign
+  // tmux pids). Paths absent from the table have no listener and are safe to
+  // clear even though unrelated foreign tmux processes could not be inspected.
+  for (const socket of inodeToSocket.values()) {
+    if (!holderSockets.has(socket)) unknownHolderSockets.add(socket);
+  }
+  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors, uninspectableHolderPids: [...uninspectableHolderPids] };
 }
 
 function reapingCandidates(registered, intents, discover = discoverTmuxServers) {
@@ -431,7 +446,8 @@ function reapingCandidates(registered, intents, discover = discoverTmuxServers) 
   // no original process survives an unlink. Only a complete holder scan with no
   // contrary holder is eligible for the subsequent two-probe reconciliation.
   const noHolderSockets = new Set(discovered.scanComplete
-    ? [...intents.keys()].filter(socket => !discovered.holderSockets.has(socket))
+    ? [...intents.keys()].filter(socket =>
+      !discovered.holderSockets.has(socket) && !discovered.unknownHolderSockets.has(socket))
     : []);
   return {
     refs: [...refs.values()],
@@ -441,6 +457,7 @@ function reapingCandidates(registered, intents, discover = discoverTmuxServers) 
     holderSockets: discovered.holderSockets,
     noHolderSockets,
     scanErrors: discovered.scanErrors ?? [],
+    uninspectableHolderPids: discovered.uninspectableHolderPids ?? [],
   };
 }
 

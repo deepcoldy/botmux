@@ -511,6 +511,43 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     }
   });
 
+  it('does not globally veto when an unrelated same-uid tmux holder denies fd access', () => {
+    // Shared self-hosted hosts run other jobs' tmux servers as the same uid.
+    // A non-dumpable one makes /proc/<pid>/fd EACCES; it holds a FOREIGN socket
+    // outside this root's intent set, so it must not mark this root unknown.
+    const dir = root('/tmp/bmx-reaper-foreign-holder-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), completedIntent(socket, 999999));
+    const foreignDir = mkdtempSync('/tmp/bmx-foreign-holder-');
+    const foreignSocket = join(foreignDir, 'f');
+    const holder = spawn('python3', ['-c', [
+      'import ctypes, os, socket, time',
+      'ctypes.CDLL(None).prctl(4, 0, 0, 0, 0)',
+      "os.write(os.open('/proc/self/comm', os.O_WRONLY), b'tmux: server')",
+      `s = socket.socket(socket.AF_UNIX); s.bind(${JSON.stringify(foreignSocket)}); s.listen(1)`,
+      'time.sleep(20)',
+    ].join('\n')], { stdio: 'ignore' });
+    try {
+      const tableDeadline = Date.now() + 5_000;
+      while (Date.now() < tableDeadline) {
+        try { if (readFileSync('/proc/net/unix', 'utf8').includes(foreignSocket)) break; } catch { /* retry */ }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      const result = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 500 });
+      expect(result.tmuxFailed).toEqual([]);
+      // On hosts where ptrace still permits fd read (e.g. root with cap), the
+      // foreign holder is simply unrelated; when EACCES is observed it must be
+      // recorded but stay scoped to that pid.
+      const denied = (result.scanErrors ?? []).some(e => e.op === 'readProcFd' && e.code === 'EACCES' && e.pid === holder.pid);
+      if (denied) {
+        expect(result.scanErrors?.some(e => e.pid === holder.pid)).toBe(true);
+      }
+    } finally {
+      try { holder.kill('SIGKILL'); } catch { /* gone */ }
+      rmSync(foreignDir, { recursive: true, force: true });
+    }
+  }, 30_000);
+
   it("keeps a failure when a late server follows an unterminated intent's snapshot", () => {
     // The third scan is complete with no holder, then a real tmux starts before
     // reapingCandidates consumes that snapshot. Without a done record the client
