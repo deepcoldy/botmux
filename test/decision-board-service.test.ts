@@ -1533,4 +1533,37 @@ describe('事项关联群', () => {
     expect(shown.item).toMatchObject({ progress: '已给 A/B 两案，等 owner 拍板' });
     expect(shown.links[0]).toMatchObject({ kind: 'thread', url: expect.stringContaining('thread/open') });
   });
+
+  it('finishTasksFromCard 与 finishTaskFromCard 单事务级联完成多层后代、防环且叶子不误伤兄弟', async () => {
+    const p = await cli({ action: 'add', title: '父任务', links: ['chat=oc_a'] });
+    const c1 = await cli({ action: 'add', title: '子任务1', parent: String(p.item.seq), links: ['chat=oc_a'] });
+    const c2 = await cli({ action: 'add', title: '子任务2', parent: String(p.item.seq), links: ['chat=oc_a'] });
+    const g1 = await cli({ action: 'add', title: '孙任务1', parent: String(c1.item.seq), links: ['chat=oc_a'] });
+
+    // Leaf finish without cascade only finishes c2; parent p and sibling c1/g1 remain untouched.
+    const leafDone = service.store().finishTaskFromCard(APP, c2.item.seq, 'owner');
+    expect(leafDone).toBe(true);
+    expect(service.store().getItem(APP, c2.item.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, p.item.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, c1.item.seq)?.state).toBe('active');
+    expect(service.store().getItem(APP, g1.item.seq)?.state).toBe('active');
+
+    // Cascade finish on p finishes p + c1 + g1 atomically (skipping already-done c2).
+    const changed = service.store().finishTasksFromCard(APP, [p.item.seq], 'owner', undefined, 'zh', { cascadeChildren: true, groupAction: false });
+    expect(changed).toEqual([p.item.seq, c1.item.seq, g1.item.seq]);
+    expect(service.store().getItem(APP, p.item.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, c1.item.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, g1.item.seq)?.state).toBe('done');
+
+    // Cycle safety: corrupted parent cycle in DB still completes safely without infinite loop.
+    const cycA = await cli({ action: 'add', title: '环A', links: ['chat=oc_a'] });
+    const cycB = await cli({ action: 'add', title: '环B', parent: String(cycA.item.seq), links: ['chat=oc_a'] });
+    const db = openDatabaseSyncOrThrow(decisionBoardDbPath(dir));
+    db.prepare(`UPDATE board_items SET parent_seq = ? WHERE app_id = ? AND seq = ?`).run(cycB.item.seq, APP, cycA.item.seq);
+    db.close();
+    const cycChanged = service.store().finishTasksFromCard(APP, [cycA.item.seq, cycB.item.seq], 'owner', undefined, 'zh', { groupAction: false });
+    expect(new Set(cycChanged)).toEqual(new Set([cycA.item.seq, cycB.item.seq]));
+    expect(service.store().getItem(APP, cycA.item.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, cycB.item.seq)?.state).toBe('done');
+  });
 });

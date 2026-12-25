@@ -15,6 +15,10 @@ import { t, localeForBot, type Locale } from '../i18n/index.js';
 
 export const GITHUB_REPO = 'deepcoldy/botmux';
 
+/** Upper bound on embedded GitHub Release notes inside a Feishu interactive
+ *  card so oversized releases never trigger card-size rejection. */
+export const MAX_CHANGELOG_CHARS = 1500;
+
 export interface RestartReportInput {
   kind: RestartKind;
   /** Current (post-restart) botmux version. */
@@ -34,6 +38,35 @@ export interface RestartReportInput {
 
 function vtag(v: string): string {
   return v.startsWith('v') ? v : `v${v}`;
+}
+
+function sliceSafeUtf16(text: string, maxUnits: number): string {
+  if (maxUnits <= 0) return '';
+  if (text.length <= maxUnits) return text;
+  let end = maxUnits;
+  // Avoid splitting a UTF-16 surrogate pair in half.
+  const lastCode = text.charCodeAt(end - 1);
+  if (lastCode >= 0xd800 && lastCode <= 0xdbff) end -= 1;
+  return text.slice(0, end);
+}
+
+/** Bound a release changelog to `maxChars` (default 1500) with ellipsis and an
+ *  optional GitHub release link when truncated. Pure — unit tested. */
+export function truncateChangelog(
+  changelog: string,
+  opts?: { maxChars?: number; releaseUrl?: string; locale?: Locale },
+): string {
+  const trimmed = changelog.trim();
+  if (!trimmed) return '';
+  const maxChars = opts?.maxChars ?? MAX_CHANGELOG_CHARS;
+  if (trimmed.length <= maxChars) return trimmed;
+  const linkLine = opts?.releaseUrl
+    ? `\n${t('restart.changelog_link_fallback', { url: opts.releaseUrl }, opts?.locale)}`
+    : '';
+  const suffix = `…${linkLine}`;
+  if (maxChars <= suffix.length) return sliceSafeUtf16(suffix, maxChars);
+  const head = sliceSafeUtf16(trimmed, maxChars - suffix.length).trimEnd();
+  return `${head}${suffix}`;
 }
 
 /** The human-facing markdown body of the report. Pure — unit tested. */
@@ -56,9 +89,14 @@ export function buildRestartReportText(input: RestartReportInput, locale?: Local
   if (input.dashboardLocalUrl) lines.push(t('restart.dashboard_local', { url: input.dashboardLocalUrl }, locale));
 
   if (input.kind === 'update' && input.changelog && input.changelog.trim()) {
+    const releaseLink = input.newVersion
+      ? releasesUrl(input.newVersion)
+      : input.version
+        ? releasesUrl(input.version)
+        : undefined;
     lines.push('');
     lines.push(t('restart.changelog_label', undefined, locale));
-    lines.push(input.changelog.trim());
+    lines.push(truncateChangelog(input.changelog, { releaseUrl: releaseLink, locale }));
   }
   return lines.join('\n');
 }
@@ -148,7 +186,7 @@ export async function sendRestartReportIfPending(w: RestartReportWiring): Promis
     changelog = (await fetchChangelog(intent.newVersion, { auth: w.githubAuth }))
       ?? t('restart.changelog_link_fallback', { url: releasesUrl(intent.newVersion) }, locale);
   }
-  const card = buildRestartReportCard({
+  const reportInput: RestartReportInput = {
     kind: intent.kind,
     version,
     sessionCount,
@@ -157,12 +195,26 @@ export async function sendRestartReportIfPending(w: RestartReportWiring): Promis
     oldVersion: intent.oldVersion,
     newVersion: intent.newVersion,
     changelog,
-  }, locale);
+  };
+  const card = buildRestartReportCard(reportInput, locale);
   try {
     await w.sendCard(w.ownerOpenId, card);
     log(`restart-report sent (kind=${intent.kind}, sessions=${sessionCount})`);
   } catch (e) {
-    log(`restart-report send failed: ${e instanceof Error ? e.message : e}`);
+    const errMsg = e instanceof Error ? e.message : String(e);
+    if (changelog && changelog.trim()) {
+      log(`restart-report send with changelog failed (${errMsg}); retrying compact card without changelog`);
+      const compactCard = buildRestartReportCard({ ...reportInput, changelog: undefined }, locale);
+      try {
+        await w.sendCard(w.ownerOpenId, compactCard);
+        log(`restart-report sent via compact fallback (kind=${intent.kind}, sessions=${sessionCount})`);
+        return;
+      } catch (fallbackErr) {
+        log(`restart-report compact fallback send failed: ${fallbackErr instanceof Error ? fallbackErr.message : fallbackErr}`);
+        return;
+      }
+    }
+    log(`restart-report send failed: ${errMsg}`);
   }
 }
 
