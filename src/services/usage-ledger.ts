@@ -48,6 +48,23 @@ export interface UsageLedgerRecord {
   recordId: string;
   ts: string;
   nativeCheckpoint?: string;
+  /** A zero-delta, pre-ownership scan frontier. It is a recovery anchor, not
+   *  proof that BotMux owned the cumulative totals before ownedSince. */
+  recoveryAnchor?: true;
+  /** Native-event-time boundary shared with the ownership marker. */
+  ownedSince?: number;
+  /** Complete-line transcript provenance, persisted only for recovery anchors. */
+  nativeOffset?: number;
+  nativeDev?: number;
+  nativeIno?: number;
+  /** Durable scan coordinates are separate from the token checkpoint above. */
+  recoveryScanOffset?: number;
+  recoveryScanLineOffset?: number;
+  recoveryScanCheckpoint?: string;
+  recoveryScanDev?: number;
+  recoveryScanIno?: number;
+  recoveryTokenAt?: number | null;
+  recoveryPreviousAt?: number | null;
   /** Baseline reset epoch this delta was measured in — lets the ledger itself
    *  re-seed a lost baseline (crash recovery) without ambiguity. */
   epoch: number;
@@ -119,8 +136,21 @@ interface SessionBaseline {
   recordedAt: string;
   nativeCheckpoint?: string;
   /** Byte offset paired with the native checkpoint for bounded post-anchor
-   *  recovery. Stored only in state baselines, never in usage JSONL records. */
+   *  recovery. Persisted in state and dedicated recovery-anchor JSONL rows. */
   nativeOffset?: number;
+  /** Transcript identity paired with nativeOffset on a recovery anchor. */
+  nativeDev?: number;
+  nativeIno?: number;
+  recoveryScanOffset?: number;
+  recoveryScanLineOffset?: number;
+  recoveryScanCheckpoint?: string;
+  recoveryScanDev?: number;
+  recoveryScanIno?: number;
+  recoveryTokenAt?: number | null;
+  recoveryPreviousAt?: number | null;
+  /** True only for a non-billable pre-ownership recovery frontier. */
+  recoveryAnchor?: true;
+  ownedSince?: number;
   /** Aggregate model at the checkpoint, used only to seed bounded recovery. */
   model?: string;
   /** Native conversation identity paired with the checkpoint. AtomCode bucket
@@ -284,6 +314,33 @@ function baselineFromLedger(
           ...(semanticsPresent ? { inputTokenSemantics: latest.inputTokenSemantics } : {}),
           recordedAt: typeof latest.ts === 'string' ? latest.ts : new Date(0).toISOString(),
           ...(typeof latest.nativeCheckpoint === 'string' ? { nativeCheckpoint: latest.nativeCheckpoint } : {}),
+          ...(latest.recoveryAnchor === true ? {
+            recoveryAnchor: true as const,
+            ...(typeof latest.ownedSince === 'number' && Number.isFinite(latest.ownedSince)
+              ? { ownedSince: latest.ownedSince } : {}),
+            ...(typeof latest.nativeOffset === 'number' && Number.isSafeInteger(latest.nativeOffset) && latest.nativeOffset >= 0
+              ? { nativeOffset: latest.nativeOffset } : {}),
+            ...(typeof latest.nativeDev === 'number' && Number.isFinite(latest.nativeDev)
+              ? { nativeDev: latest.nativeDev } : {}),
+            ...(typeof latest.nativeIno === 'number' && Number.isFinite(latest.nativeIno)
+              ? { nativeIno: latest.nativeIno } : {}),
+            ...(typeof latest.recoveryScanOffset === 'number' && Number.isSafeInteger(latest.recoveryScanOffset)
+              && latest.recoveryScanOffset > 0 ? { recoveryScanOffset: latest.recoveryScanOffset } : {}),
+            ...(typeof latest.recoveryScanLineOffset === 'number' && Number.isSafeInteger(latest.recoveryScanLineOffset)
+              && latest.recoveryScanLineOffset >= 0 ? { recoveryScanLineOffset: latest.recoveryScanLineOffset } : {}),
+            ...(typeof latest.recoveryScanCheckpoint === 'string' && latest.recoveryScanCheckpoint
+              ? { recoveryScanCheckpoint: latest.recoveryScanCheckpoint } : {}),
+            ...(typeof latest.recoveryScanDev === 'number' && Number.isFinite(latest.recoveryScanDev)
+              ? { recoveryScanDev: latest.recoveryScanDev } : {}),
+            ...(typeof latest.recoveryScanIno === 'number' && Number.isFinite(latest.recoveryScanIno)
+              ? { recoveryScanIno: latest.recoveryScanIno } : {}),
+            ...(latest.recoveryTokenAt === null ? { recoveryTokenAt: null }
+              : typeof latest.recoveryTokenAt === 'number' && Number.isFinite(latest.recoveryTokenAt)
+                ? { recoveryTokenAt: latest.recoveryTokenAt } : {}),
+            ...(latest.recoveryPreviousAt === null ? { recoveryPreviousAt: null }
+              : typeof latest.recoveryPreviousAt === 'number' && Number.isFinite(latest.recoveryPreviousAt)
+                ? { recoveryPreviousAt: latest.recoveryPreviousAt } : {}),
+          } : {}),
           ...(typeof latest.model === 'string' ? { model: latest.model } : {}),
           ...(typeof latest.cliSessionId === 'string' ? { cliSessionId: latest.cliSessionId } : {}),
           epoch: finiteNum(latest.epoch),
@@ -746,6 +803,91 @@ function appendCodexAnchor(dir: string, args: RecordSessionUsageArgs, prev: Sess
   appendFileSync(ledgerFilePath(dir, new Date(prev.recordedAt)), JSON.stringify(record) + '\n');
 }
 
+/** Persist the furthest validated complete-line boundary as a zero-delta
+ *  recovery anchor. Token totals/checkpoints remain separate from the byte
+ *  cursor, and every later call must still apply ownedSince. */
+function appendCodexRecoveryFrontier(
+  dir: string,
+  args: RecordSessionUsageArgs,
+  current: SessionBaseline,
+  prev: SessionBaseline,
+  cur: SessionTokenUsage,
+  frontier: {
+    dev: number; ino: number; offset: number; lineOffset: number;
+    checkpoint: string; model: string; at: Date | null; previousAt: number | null;
+  },
+  ownedSince: number,
+  journalAt: Date,
+  now: Date,
+): void {
+  const tokenProvenanceValid = !cur.nativeCheckpoint || (
+    Number.isSafeInteger(cur.nativeOffset) && (cur.nativeOffset ?? -1) >= 0
+    && Number.isSafeInteger(cur.nativeDev) && (cur.nativeDev ?? -1) >= 0
+    && Number.isSafeInteger(cur.nativeIno) && (cur.nativeIno ?? -1) >= 0
+  );
+  if (!frontier.checkpoint || !Number.isFinite(ownedSince) || !tokenProvenanceValid
+    || (frontier.at !== null && (!Number.isFinite(frontier.at.getTime()) || frontier.at.getTime() >= ownedSince))
+    || (frontier.previousAt !== null && !Number.isFinite(frontier.previousAt))
+    || !Number.isSafeInteger(frontier.offset) || frontier.offset <= frontier.lineOffset
+    || !Number.isSafeInteger(frontier.lineOffset) || frontier.lineOffset < 0
+    || !Number.isSafeInteger(frontier.dev) || frontier.dev < 0
+    || !Number.isSafeInteger(frontier.ino) || frontier.ino < 0) {
+    throw new Error('Invalid Codex pre-ownership recovery frontier');
+  }
+  // Flush displaced manual anchors before replacing the current topic baseline.
+  journalCodexAnchors(dir, args, current);
+  const models = normalizeModelTokenUsage(cur.models, cur);
+  const baseline: SessionBaseline = {
+    inputTokens: cur.inputTokens, outputTokens: cur.outputTokens,
+    cacheReadTokens: cur.cacheReadTokens, cacheCreateTokens: cur.cacheCreateTokens,
+    model: frontier.model, inputTokenSemantics: 'uncached', recordedAt: now.toISOString(),
+    ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
+    ...(cur.nativeOffset !== undefined ? { nativeOffset: cur.nativeOffset } : {}),
+    ...(cur.nativeDev !== undefined ? { nativeDev: cur.nativeDev } : {}),
+    ...(cur.nativeIno !== undefined ? { nativeIno: cur.nativeIno } : {}),
+    recoveryScanOffset: frontier.offset,
+    recoveryScanLineOffset: frontier.lineOffset,
+    recoveryScanCheckpoint: frontier.checkpoint,
+    recoveryScanDev: frontier.dev, recoveryScanIno: frontier.ino,
+    recoveryTokenAt: frontier.at?.getTime() ?? null,
+    recoveryPreviousAt: frontier.previousAt,
+    recoveryAnchor: true, ownedSince,
+    cliSessionId: args.cliSessionId,
+    // Every persisted frontier is a new recovery generation. Replaying the same
+    // prev→cur transition after a crash regenerates the same deterministic id.
+    epoch: prev.epoch ?? 0,
+    ...(models ? { models } : {}),
+  };
+  const record: UsageLedgerRecord = {
+    v: 2, kind: 'checkpoint', recoveryAnchor: true, ownedSince,
+    inputTokenSemantics: 'uncached',
+    recordId: deterministicRecordId(args.sessionId, baseline.epoch ?? 0, prev, cur),
+    ts: journalAt.toISOString(), epoch: baseline.epoch ?? 0,
+    ...(args.larkAppId ? { larkAppId: args.larkAppId } : {}),
+    sessionId: args.sessionId, cliId: 'codex', cliSessionId: args.cliSessionId,
+    ...(cur.nativeCheckpoint ? { nativeCheckpoint: cur.nativeCheckpoint } : {}),
+    ...(cur.nativeOffset !== undefined ? { nativeOffset: cur.nativeOffset } : {}),
+    ...(cur.nativeDev !== undefined ? { nativeDev: cur.nativeDev } : {}),
+    ...(cur.nativeIno !== undefined ? { nativeIno: cur.nativeIno } : {}),
+    recoveryScanOffset: frontier.offset,
+    recoveryScanLineOffset: frontier.lineOffset,
+    recoveryScanCheckpoint: frontier.checkpoint,
+    recoveryScanDev: frontier.dev, recoveryScanIno: frontier.ino,
+    recoveryTokenAt: frontier.at?.getTime() ?? null,
+    recoveryPreviousAt: frontier.previousAt,
+    model: frontier.model,
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+    totalInputTokens: cur.inputTokens, totalOutputTokens: cur.outputTokens,
+    totalCacheReadTokens: cur.cacheReadTokens, totalCacheCreateTokens: cur.cacheCreateTokens,
+    ...(models ? { modelTotals: models } : {}),
+  };
+  appendFileSync(ledgerFilePath(dir, journalAt), JSON.stringify(record) + '\n');
+  sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
+  const state = loadState(dir, args.larkAppId);
+  state.sessions[args.sessionId] = baseline;
+  saveState(dir, args.larkAppId, state, now);
+}
+
 /**
  * Re-anchor a session's baseline to the current cumulative snapshot WITHOUT
  * billing it. Called at worker spawn: anything already in the
@@ -988,6 +1130,9 @@ function recordUsageSinceBaseline(
   ds: DaemonSession, args: RecordSessionUsageArgs, baseline: SessionBaseline,
   opts?: DaemonSessionLedgerOpts,
 ): UsageLedgerRecord | null {
+  // A recovery anchor is never an ordinary billing baseline. In particular, a
+  // transiently missing native id must not fall through to aggregate diffing.
+  if (baseline.recoveryAnchor === true && (args.cliId !== 'codex' || !args.cliSessionId)) return null;
   // Preserve native per-model snapshots where the CLI provides them.
   if (args.usage.models || (args.cliId !== 'codex' && args.cliId !== 'traex')) {
     return recordSessionUsage({ ...args, ...opts });
@@ -995,17 +1140,25 @@ function recordUsageSinceBaseline(
   // A BotMux topic can switch between independent Codex transcripts. Their
   // totals are incomparable, even if every counter happens to increase.
   const dir = opts?.ledgerDir ?? defaultLedgerDir();
+  const resumeFrontier = args.cliId === 'codex' && baseline.recoveryAnchor === true
+    && baseline.cliSessionId === args.cliSessionId;
   const switched = args.cliId === 'codex' && args.cliSessionId && baseline.cliSessionId
     && args.cliSessionId !== baseline.cliSessionId;
+  const recoveringThread = switched || resumeFrontier;
   let firstBaseline: SessionBaseline | undefined;
+  let recoveryBase: SessionBaseline | undefined;
   let ownedSince: number | undefined;
   let tornFiles: Set<string> | undefined;
-  if (switched) {
+  if (recoveringThread) {
     const thread = baselineFromLedger(dir, args.sessionId, args.cliId, args.larkAppId, args.cliSessionId);
     tornFiles = thread.tornFiles;
     const pending = baseline.pendingCodexAnchors?.find(a => a.cliSessionId === args.cliSessionId);
-    const prior = newerBaseline(thread.baseline, pending);
-    if (!prior) {
+    let prior = newerBaseline(thread.baseline, pending);
+    if (resumeFrontier) prior = newerBaseline(prior, baseline);
+    if (prior?.recoveryAnchor) {
+      if (!Number.isFinite(prior.ownedSince)) return null;
+      ownedSince = prior.ownedSince!;
+    } else if (!prior) {
       if (!Number.isFinite(thread.ownedSince)) return null;
       ownedSince = thread.ownedSince;
     }
@@ -1014,20 +1167,22 @@ function recordUsageSinceBaseline(
     firstBaseline = {
       inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
       recordedAt: baseline.recordedAt, ...prior, cliSessionId: args.cliSessionId,
-      epoch: (baseline.epoch ?? 0) + 1,
+      epoch: Math.max((baseline.epoch ?? 0) + 1, (prior?.epoch ?? 0) + 1),
     };
+    recoveryBase = firstBaseline;
   }
   const active = firstBaseline ?? baseline;
   const previous = { ...args.usage, ...active, nativeCheckpoint: active.nativeCheckpoint };
   const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
-  if (ownedSince === undefined && fields.every(k => previous[k] === args.usage[k])
-      && (!active.nativeCheckpoint || active.nativeCheckpoint === args.usage.nativeCheckpoint)) {
-    if (!switched) repairBaselineProvenance(dir, args, baseline, opts);
+  if (fields.every(k => previous[k] === args.usage[k])
+      && (!active.nativeCheckpoint || active.nativeCheckpoint === args.usage.nativeCheckpoint)
+      && (ownedSince === undefined || active.nativeCheckpoint)) {
+    if (!recoveringThread) repairBaselineProvenance(dir, args, baseline, opts);
     return null;
   }
   // A flush may have stopped just before a reset. Replay from the exact
   // checkpoint first so that growth after the reset is not swallowed.
-  const shrank = !switched && fields.some(k => args.usage[k] < previous[k]);
+  const shrank = !recoveringThread && fields.some(k => args.usage[k] < previous[k]);
   if (shrank && (args.cliId !== 'codex' || !active.nativeCheckpoint || args.usage.modelRecoveryIncomplete)) {
     return recordSessionUsage({ ...args, ...opts });
   }
@@ -1062,6 +1217,17 @@ function recordUsageSinceBaseline(
       const committed = sessionBaselineMemory.get(key);
       if (args.cliId === 'codex' && (committed?.nativeCheckpoint !== point.usage.nativeCheckpoint
         || committed?.cliSessionId !== args.cliSessionId)) break;
+    }
+    const frontier = recovered.preOwnershipFrontier;
+    if (firstBaseline && recoveryBase && frontier && ownedSince !== undefined) {
+      const journalAt = frontier.at ?? opts?.now ?? new Date();
+      if (tornFiles?.has(ledgerFilePath(dir, journalAt))) {
+        throw new Error('Unterminated usage ledger row; repair the journal before retrying');
+      }
+      appendCodexRecoveryFrontier(
+        dir, { ...args, ...opts }, baseline, recoveryBase, frontier.usage, frontier,
+        ownedSince, journalAt, opts?.now ?? new Date(),
+      );
     }
     return record;
   }

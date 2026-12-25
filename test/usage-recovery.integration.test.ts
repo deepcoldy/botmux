@@ -1,6 +1,6 @@
 import './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi } from 'vitest';
-import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync, truncateSync, statSync, readSync, existsSync } from 'node:fs';
+import { mkdtempSync, appendFileSync, writeFileSync, readdirSync, readFileSync, rmSync, truncateSync, statSync, readSync, existsSync, copyFileSync, renameSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -1214,4 +1214,138 @@ describe('Codex thread changes inside a BotMux session', () => {
         .sort((a, b) => a.ts.localeCompare(b.ts)).map(r => r.inputTokens)).toEqual([100, 10]);
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
+
+  it('persists a non-billable frontier beyond two windows across restart and state loss', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-durable-frontier-'));
+    const ledgerDir = join(root, 'ledger');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'a' } } as any;
+    try {
+      paths.segments = [];
+      paths.rollout = join(root, 'a.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(110, 6, 10, 116, '2026-01-01T10:00:00Z') + '\n');
+      recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-01T10:00:00Z') });
+
+      ds.session.cliSessionId = 'b';
+      paths.rollout = join(root, 'b.jsonl');
+      const stale = nativeCountLine(100, 1, 0, 101, '2026-01-01T00:00:00Z') + '\n';
+      writeFileSync(paths.rollout, stale);
+      const chunk = stale.repeat(Math.floor(1024 * 1024 / stale.length));
+      const targetSize = 2 * MAX_USAGE_TRANSCRIPT_BYTES + 2 * 1024 * 1024;
+      while (statSync(paths.rollout).size < targetSize) appendFileSync(paths.rollout, chunk);
+      const ownedSince = Date.parse('2026-01-02T00:00:00Z');
+      recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date(ownedSince) });
+
+      // The first two windows cannot reach the end of pre-ownership history.
+      // zero-delta frontier rather than billing pre-ownership history or stalling.
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:01:00Z') })).toBeNull();
+      const afterFrontier = readLedgerRecords(ledgerDir);
+      const frontier = afterFrontier.find(r => r.recoveryAnchor);
+      const transcriptStat = statSync(paths.rollout);
+      expect(frontier).toMatchObject({
+        kind: 'checkpoint', cliSessionId: 'b', ownedSince,
+        inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+        totalInputTokens: 100, totalOutputTokens: 1,
+        nativeDev: transcriptStat.dev, nativeIno: transcriptStat.ino,
+        recoveryScanDev: transcriptStat.dev, recoveryScanIno: transcriptStat.ino,
+      });
+      expect(frontier.recoveryScanOffset).toBeGreaterThan(MAX_USAGE_TRANSCRIPT_BYTES);
+      expect(frontier.recoveryScanOffset).toBeLessThan(transcriptStat.size);
+      expect(afterFrontier.filter(r => !r.kind).map(r => r.inputTokens)).toEqual([100]);
+      expect(readLedgerState(ledgerDir).sessions.topic).toMatchObject({
+        recoveryAnchor: true, ownedSince, recoveryScanOffset: frontier.recoveryScanOffset,
+        nativeDev: transcriptStat.dev, nativeIno: transcriptStat.ino,
+      });
+
+      // More pre-ownership history can arrive after a frontier. A transiently
+      // missing native id must never turn that history into an aggregate delta.
+      appendFileSync(paths.rollout, nativeCountLine(500, 1, 0, 501, '2026-01-01T23:00:00Z') + '\n'
+        + nativeCountLine(510, 2, 0, 512, '2026-01-03T00:00:00Z') + '\n');
+      ds.session.cliSessionId = undefined;
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:01:30Z') })).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(afterFrontier.length);
+      ds.session.cliSessionId = 'b';
+
+      // Lose both the process caches and state.json. The dedicated JSONL control
+      // row is the only remaining source of byte provenance for the next scan.
+      rmSync(join(ledgerDir, 'state-default.json'));
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      const settled = reconcileUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:02:00Z') });
+      expect(settled).toMatchObject({ cliSessionId: 'b', inputTokens: 10, outputTokens: 1 });
+      expect(settled!.epoch).toBeGreaterThan(frontier.epoch);
+      const records = readLedgerRecords(ledgerDir);
+      expect(records.filter(r => !r.kind).sort((a, b) => a.ts.localeCompare(b.ts))
+        .map(r => r.inputTokens)).toEqual([100, 10]);
+      expect(new Set(records.map(r => r.recordId)).size).toBe(records.length);
+
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:03:00Z') })).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(records.length);
+    } finally {
+      paths.segments = [];
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+
+  it('advances through non-token gaps and verifies identical content across inode replacement', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-byte-frontier-'));
+    const ledgerDir = join(root, 'ledger');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'a' } } as any;
+    try {
+      paths.segments = [];
+      paths.rollout = join(root, 'a.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(110, 6, 10, 116, '2026-01-01T10:00:00Z') + '\n');
+      recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-01T10:00:00Z') });
+
+      ds.session.cliSessionId = 'b';
+      paths.rollout = join(root, 'b.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(100, 1, 0, 101, '2026-01-01T00:00:00Z') + '\n');
+      const notice = JSON.stringify({ type: 'event_msg', timestamp: '2026-01-01T01:00:00Z',
+        payload: { type: 'notice', message: 'no token usage here' } }) + '\n';
+      const chunk = notice.repeat(Math.floor(1024 * 1024 / notice.length));
+      const targetSize = 2 * MAX_USAGE_TRANSCRIPT_BYTES + 2 * 1024 * 1024;
+      while (statSync(paths.rollout).size < targetSize) appendFileSync(paths.rollout, chunk);
+      const ownedSince = Date.parse('2026-01-02T00:00:00Z');
+      recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date(ownedSince) });
+      appendFileSync(paths.rollout, nativeCountLine(110, 2, 0, 112, '2026-01-03T00:00:00Z') + '\n');
+
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:01:00Z') })).toBeNull();
+      const frontier = readLedgerRecords(ledgerDir).find(r => r.recoveryAnchor);
+      expect(frontier).toMatchObject({
+        nativeOffset: 0, totalInputTokens: 100,
+        recoveryScanDev: statSync(paths.rollout).dev, recoveryScanIno: statSync(paths.rollout).ino,
+      });
+      expect(frontier.recoveryScanOffset).toBeGreaterThan(MAX_USAGE_TRANSCRIPT_BYTES);
+
+      // Replace the path with identical bytes under a different inode. Recovery
+      // must verify the persisted complete line, not blindly trust or reject it.
+      const oldIno = statSync(paths.rollout).ino;
+      const replacement = join(root, 'replacement.jsonl');
+      copyFileSync(paths.rollout, replacement);
+      renameSync(replacement, paths.rollout);
+      expect(statSync(paths.rollout).ino).not.toBe(oldIno);
+      rmSync(join(ledgerDir, 'state-default.json'));
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+
+      expect(reconcileUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:02:00Z') }))
+        .toMatchObject({ cliSessionId: 'b', inputTokens: 10, outputTokens: 1 });
+      const records = readLedgerRecords(ledgerDir);
+      expect(records.filter(r => !r.kind).sort((a, b) => a.ts.localeCompare(b.ts))
+        .map(r => r.inputTokens)).toEqual([100, 10]);
+      expect(new Set(records.map(r => r.recordId)).size).toBe(records.length);
+    } finally {
+      paths.segments = [];
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 60_000);
 });

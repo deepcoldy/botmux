@@ -65,8 +65,22 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
    * cannot be reconstructed. Card cost estimation must fail closed. */
   modelAttributionIncomplete?: boolean;
   nativeCheckpoint?: string;
-  /** Internal byte provenance for bounded ledger recovery; never serialized. */
+  /** Internal byte provenance for bounded ledger recovery. Dedicated
+   *  pre-ownership recovery anchors persist it in the usage journal. */
   nativeOffset?: number;
+  /** File identity paired with nativeOffset for durable recovery anchors. */
+  nativeDev?: number;
+  nativeIno?: number;
+  /** Durable complete-line scan coordinates, distinct from the last token
+   *  checkpoint above. Present only on pre-ownership recovery anchors. */
+  recoveryAnchor?: true;
+  recoveryScanOffset?: number;
+  recoveryScanLineOffset?: number;
+  recoveryScanCheckpoint?: string;
+  recoveryScanDev?: number;
+  recoveryScanIno?: number;
+  recoveryTokenAt?: number | null;
+  recoveryPreviousAt?: number | null;
   /** Offset of the model line active for this snapshot; never serialized. */
   nativeModelOffset?: number;
   /** True when the model dimension is degraded because the bounded Codex/TraeX
@@ -985,7 +999,7 @@ function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage |
 
 function setInternalUsageField(
   usage: SessionTokenUsage,
-  key: 'nativeOffset' | 'nativeModelOffset' | 'modelRecoveryIncomplete',
+  key: 'nativeOffset' | 'nativeDev' | 'nativeIno' | 'nativeModelOffset' | 'modelRecoveryIncomplete',
   value: number | boolean,
 ): void {
   Object.defineProperty(usage, key, { value, enumerable: false, configurable: true });
@@ -2129,37 +2143,80 @@ function findCodexCheckpointOffset(path: string, checkpoint: string): number | n
   }
 }
 
+type UsageRecoveryPoints = Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> & {
+  /** Furthest validated complete-line boundary in a capped, entirely
+   *  pre-ownership scan. Non-enumerable so the API remains a point array. */
+  preOwnershipFrontier?: {
+    dev: number; ino: number; offset: number; lineOffset: number;
+    checkpoint: string; model: string;
+    at: Date | null; previousAt: number | null; usage: SessionTokenUsage;
+  };
+};
+
 /** Recover only a complete, monotone interval anchored by an exact native checkpoint. */
 export function getSessionUsageRecovery(
   q: SessionTokenUsageQuery, previous: SessionTokenUsage, current: SessionTokenUsage,
   ownedSince?: number,
-): Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> | null {
+): UsageRecoveryPoints | null {
   if (q.cliId !== 'codex' && q.cliId !== 'traex') return null;
-  const fromOwnedThreadStart = q.cliId === 'codex' && ownedSince !== undefined;
+  const fromOwnedThread = q.cliId === 'codex' && ownedSince !== undefined;
+  const fromOwnedThreadStart = fromOwnedThread && !previous.nativeCheckpoint;
   const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
   const equal = (a: SessionTokenUsage, b: SessionTokenUsage) => fields.every(k => a[k] === b[k]);
   const recover = (paths: string[], resume?: {
     dev?: number; ino?: number; offset: number; line?: string; model: string;
+    scanOffset?: number; scanLineOffset?: number; scanCheckpoint?: string;
+    scanDev?: number; scanIno?: number;
+    recoveryTokenAt?: number | null; recoveryPreviousAt?: number | null;
   }) => {
     const aggregate = newTokenUsageAggregate();
-    const recovered: Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> = [];
+    const recovered: UsageRecoveryPoints = [];
     let last = previous;
     // A newly owned thread has no physical zero token_count checkpoint.
     // Its first delta must be read from the beginning, never from a stale cursor.
     let anchored = fromOwnedThreadStart;
-    let previousAt: number | null = null;
+    let previousAt: number | null = resume?.recoveryPreviousAt ?? null;
     let checkpoint: typeof cursor;
+    let checkpointAt: number | null = resume?.recoveryTokenAt ?? null;
     let invalid = false;
     let remainingScanBytes = MAX_USAGE_TRANSCRIPT_BYTES;
     const seenCheckpoints = new Set<string>();
     let extraWindowAvailable = true;
+    let scanResume = resume?.scanOffset !== undefined ? resume : undefined;
+    if (scanResume && previous.nativeCheckpoint) seenCheckpoints.add(previous.nativeCheckpoint);
     for (const path of paths) {
       const st = statSync(path);
+      let durableFromOffset: number | undefined;
+      let durableModel: string | undefined;
+      if (scanResume) {
+        const candidate = scanResume;
+        if (candidate.scanLineOffset === undefined || candidate.scanCheckpoint === undefined
+          || candidate.scanOffset === undefined || candidate.scanLineOffset < 0 || candidate.scanOffset <= candidate.scanLineOffset
+          || candidate.scanOffset > st.size) continue;
+        let verified = false;
+        let lineCount = 0;
+        const verification = scanJsonlFromOffset(path, candidate.scanLineOffset, {
+          endOffset: candidate.scanOffset,
+          onLine(line, offset) {
+            lineCount += 1;
+            verified = lineCount === 1 && offset === candidate.scanLineOffset
+              && checkpointHash(line) === candidate.scanCheckpoint;
+          },
+        });
+        // A replacement inode is safe only when the persisted complete line is
+        // byte-identical at the same coordinates. Otherwise try another segment.
+        if (!verification || verification.newOffset !== candidate.scanOffset || !verified || lineCount !== 1) continue;
+        durableFromOffset = candidate.scanOffset;
+        durableModel = candidate.model;
+        scanResume = undefined;
+        resume = undefined;
+        anchored = true;
+      }
       if (resume?.dev !== undefined && (st.dev !== resume.dev || st.ino !== resume.ino)) return null;
       if (resume && !anchored && resume.line === undefined && resume.offset > st.size) continue;
-      let fromOffset = anchored ? 0 : resume?.offset ?? 0;
+      let fromOffset = durableFromOffset ?? (anchored ? 0 : resume?.offset ?? 0);
       // Model context belongs to this segment. A prior segment cannot supply it.
-      aggregate.model = anchored ? '' : resume?.model ?? '';
+      aggregate.model = durableModel ?? (anchored ? '' : resume?.model ?? '');
       if (!anchored && resume && resume.line === undefined && !resume.model) {
         const historicalModel = current.nativeModelOffset !== undefined && current.nativeModelOffset <= resume.offset
           ? current.model
@@ -2168,6 +2225,10 @@ export function getSessionUsageRecovery(
         aggregate.model = historicalModel;
       }
       let dropResidual = false;
+      let residualDropped = false;
+      let scannedFrontier: {
+        offset: number; lineOffset: number; checkpoint: string; model: string;
+      } | undefined;
       while (true) {
         const scanEndOffset = Math.min(st.size, fromOffset + remainingScanBytes);
         if (scanEndOffset <= fromOffset) {
@@ -2183,13 +2244,22 @@ export function getSessionUsageRecovery(
         const scan = scanJsonlFromOffset(path, fromOffset, { endOffset: scanEndOffset, onLine(line, offset) {
           if (dropResidual) {
             dropResidual = false;
+            residualDropped = true;
             return;
           }
-          if (invalid || !line.trim()) return;
+          if (invalid) return;
+          if (!line.trim()) {
+            scannedFrontier = {
+              offset: offset + Buffer.byteLength(line) + 1, lineOffset: offset,
+              checkpoint: checkpointHash(line), model: aggregate.model,
+            };
+            return;
+          }
+          const lineCheckpoint = checkpointHash(line);
           if (resume && offset === resume.offset) {
             const matches = resume.line !== undefined
               ? line === resume.line
-              : !!previous.nativeCheckpoint && checkpointHash(line) === previous.nativeCheckpoint;
+              : !!previous.nativeCheckpoint && lineCheckpoint === previous.nativeCheckpoint;
             if (!matches) {
               if (resume.line === undefined && !anchored) skipSegment = true;
               else invalid = true;
@@ -2199,10 +2269,16 @@ export function getSessionUsageRecovery(
           let entry: any;
           try { entry = JSON.parse(line); } catch { invalid = anchored; return; }
           foldCodexLine(aggregate, entry, () => null);
+          scannedFrontier = {
+            offset: offset + Buffer.byteLength(line) + 1, lineOffset: offset,
+            checkpoint: lineCheckpoint, model: aggregate.model,
+          };
           const usage = extractCodexTokenCountUsage(entry);
           if (!usage) return;
-          usage.nativeCheckpoint = checkpointHash(line);
+          usage.nativeCheckpoint = lineCheckpoint;
           setInternalUsageField(usage, 'nativeOffset', offset);
+          setInternalUsageField(usage, 'nativeDev', st.dev);
+          setInternalUsageField(usage, 'nativeIno', st.ino);
           usage.model = firstNonEmptyString(entry.payload.context?.model, aggregate.model) ?? '';
           const ms = entryTimestampMs(entry);
           if (!anchored) {
@@ -2218,6 +2294,7 @@ export function getSessionUsageRecovery(
             // Keep the cursor with the newest physical copy of the current point.
             if (equal(usage, last) && usage.nativeCheckpoint === last.nativeCheckpoint) {
               checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+              checkpointAt = ms;
             }
             return;
           }
@@ -2227,6 +2304,7 @@ export function getSessionUsageRecovery(
           if (equal(usage, last)) {
             last = usage;
             checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+            checkpointAt = ms;
             return;
           }
           if (ms === null || (previousAt !== null && ms < previousAt)) {
@@ -2240,6 +2318,7 @@ export function getSessionUsageRecovery(
           }
           recovered.push({ at: new Date(ms), usage, ...(reset ? { reset: true as const } : {}) });
           checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+          checkpointAt = ms;
           last = usage;
           previousAt = ms;
         } });
@@ -2270,11 +2349,33 @@ export function getSessionUsageRecovery(
             fromOffset = nextFromOffset;
             continue;
           }
+          if (ownedSince !== undefined && anchored && scannedFrontier && !residualDropped
+            && scannedFrontier.offset === scan.newOffset
+            && (checkpointAt === null || checkpointAt < ownedSince)
+            && (recovered.length > 0 || previous.recoveryScanOffset === undefined
+              || st.dev !== previous.recoveryScanDev || st.ino !== previous.recoveryScanIno
+              || scannedFrontier.offset > previous.recoveryScanOffset)
+            && fields.every(k => last[k] <= current[k])) {
+            // The ownedSince gate above still prevents an early first-window
+            // return. After the second window persist a byte frontier even when
+            // no token_count appeared, retaining token and time state separately.
+            Object.defineProperty(recovered, 'preOwnershipFrontier', {
+              value: {
+                dev: st.dev, ino: st.ino,
+                offset: scannedFrontier.offset, lineOffset: scannedFrontier.lineOffset,
+                checkpoint: scannedFrontier.checkpoint, model: scannedFrontier.model,
+                at: checkpointAt === null ? null : new Date(checkpointAt),
+                previousAt, usage: last,
+              },
+            });
+            return { recovered, checkpoint };
+          }
           return null;
         }
         break;
       }
     }
+    if (scanResume) return null;
     if (!anchored || !equal(last, current)
       || (current.nativeCheckpoint && last.nativeCheckpoint !== current.nativeCheckpoint)) return null;
     return { recovered, checkpoint };
@@ -2299,6 +2400,8 @@ export function getSessionUsageRecovery(
     ? (previous.models.length === 1 ? previous.models[0].model : '')
     : previous.model;
   const offsetResume = previousOffset !== undefined ? {
+    dev: previous.nativeDev,
+    ino: previous.nativeIno,
     offset: previousOffset,
     model: baselineModel || (
       current.nativeModelOffset !== undefined && current.nativeModelOffset <= previousOffset
@@ -2306,10 +2409,25 @@ export function getSessionUsageRecovery(
         : ''
     ),
   } : undefined;
+  const ownedScanResume = fromOwnedThread && previous.recoveryAnchor
+    && previous.recoveryScanOffset !== undefined && previous.recoveryScanLineOffset !== undefined
+    && previous.recoveryScanCheckpoint ? {
+      offset: previous.nativeOffset ?? previous.recoveryScanLineOffset,
+      model: baselineModel,
+      scanOffset: previous.recoveryScanOffset,
+      scanLineOffset: previous.recoveryScanLineOffset,
+      scanCheckpoint: previous.recoveryScanCheckpoint,
+      scanDev: previous.recoveryScanDev,
+      scanIno: previous.recoveryScanIno,
+      recoveryTokenAt: previous.recoveryTokenAt ?? null,
+      recoveryPreviousAt: previous.recoveryPreviousAt ?? null,
+    } : undefined;
   try {
-    const result = (!fromOwnedThreadStart && cursor && recover([path], cursor))
-      || (offsetResume && recover(resolveSessionTranscriptPaths(q), offsetResume))
-      || recover(resolveSessionTranscriptPaths(q));
+    const result = ownedScanResume
+      ? recover(resolveSessionTranscriptPaths(q), ownedScanResume)
+      : (!fromOwnedThread && cursor && recover([path], cursor))
+        || (offsetResume && recover(resolveSessionTranscriptPaths(q), offsetResume))
+        || recover(resolveSessionTranscriptPaths(q));
     if (!result) return null;
     if (result.checkpoint) {
       if (usageRecoveryCursor.size >= USAGE_FILE_CACHE_MAX_ENTRIES && !usageRecoveryCursor.has(path)) {
