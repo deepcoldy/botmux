@@ -33,6 +33,7 @@ import {
   __testOnly_resetUserAuthorizationCards,
 } from '../src/core/user-authorization-card.js';
 import { AuthLinkWriteCancelledError } from '../src/core/auth-link-delivery.js';
+import { markErrorWithPriorUncertainCardAttempt } from '../src/im/lark/card-text-fallback.js';
 import { readUserAuthorizationCardRecovery } from '../src/core/user-authorization-card-recovery.js';
 import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import {
@@ -250,6 +251,24 @@ describe('user authorization Card 2.0', () => {
     expect(publicText).not.toContain('https://accounts.feishu.cn');
   });
 
+  it('keeps additional private links on the initial and terminal compound card', async () => {
+    vi.useFakeTimers();
+    const auth = authorization();
+    vi.mocked(auth.poll).mockResolvedValue({ status: 'ready', token: 'user-token' });
+    const otherUrl = 'https://platform.example.test/credentials';
+    const replyCard = vi.fn(async () => 'om_compound');
+    await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: true,
+      authorization: auth, replyText: vi.fn(), replyCard,
+      additionalLinks: [{ text: 'ByteCloud is also required', buttonText: 'Authorize ByteCloud', url: otherUrl }],
+    });
+    expect(replyCard.mock.calls[0]?.[0]).toContain(otherUrl);
+    expect(replyCard.mock.calls[0]?.[0]).toContain(STATE);
+    await vi.advanceTimersByTimeAsync(1_000);
+    const terminalPatch = vi.mocked(updateMessage).mock.calls.at(-1);
+    expect(terminalPatch?.[2]).toContain(otherUrl);
+  });
+
   it('keeps polling a relayed device-code grant without a card message to patch', async () => {
     vi.useFakeTimers();
     vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('outside availability'), { code: 230013 }));
@@ -291,6 +310,41 @@ describe('user authorization Card 2.0', () => {
     expect(warn.mock.calls.flatMap(call => call.map(String)).join('\n')).not.toContain(reflected);
     expect(warn.mock.calls.flatMap(call => call.map(String)).join('\n')).not.toContain('oauth-secret');
     warn.mockRestore();
+  });
+
+  it('passes the provider-write fence through inline delivery before any DM fallback', async () => {
+    let allowed = true;
+    const beforeWrite = vi.fn(() => { if (!allowed) throw new AuthLinkWriteCancelledError(); });
+    const replyCard = vi.fn(async (_card: string, fence: () => void | Promise<void>) => {
+      await fence();
+      // Simulate a later gate wait: the origin disappears before a retry.
+      allowed = false;
+      await fence();
+      return 'om_stale_inline';
+    });
+    const result = await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: true,
+      authorization: authorization(), replyText: vi.fn(), replyCard,
+      isCurrent: () => allowed, beforeWrite,
+    });
+    expect(result.delivery).toBe('cancelled_before_write');
+    expect(replyCard).toHaveBeenCalledWith(expect.any(String), expect.any(Function));
+    expect(beforeWrite).toHaveBeenCalledOnce();
+    expect(sendUserMessage).not.toHaveBeenCalled();
+  });
+
+  it('returns an unknown outcome when an inline cancellation has prior uncertain writes', async () => {
+    let allowed = true;
+    const cancelled = new AuthLinkWriteCancelledError();
+    markErrorWithPriorUncertainCardAttempt(cancelled);
+    const result = await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: true,
+      authorization: authorization(), replyText: vi.fn(),
+      replyCard: vi.fn(async () => { allowed = false; throw cancelled; }),
+      isCurrent: () => allowed,
+    });
+    expect(result.delivery).toBe('dm_failed');
+    expect(sendUserMessage).not.toHaveBeenCalled();
   });
 
   it('rechecks the provider fence after an inline failure and a queued DM wait', async () => {

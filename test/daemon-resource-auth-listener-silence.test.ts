@@ -9,7 +9,7 @@ import { sessionKey } from '../src/core/types.js';
 const APP = 'cli_listener_resource';
 
 function loadWrapper(activeSessions: Map<string, unknown>) {
-  const suppressed = loadDaemonFunction<(appId: string, anchor: string) => boolean>(
+  const suppressed = loadDaemonFunction<(appId: string, anchor: string, silentMessageListener?: boolean) => boolean>(
     'resourceAuthReplySuppressed',
     {
       isMessageListenerTaskAnchor,
@@ -18,7 +18,7 @@ function loadWrapper(activeSessions: Map<string, unknown>) {
       sessionKey,
     },
   );
-  const offer = vi.fn(async () => 'delivered' as const);
+  const offer = vi.fn(async (_input: any) => 'delivered' as const);
   const sessionReply = vi.fn(async () => 'om_reply');
   const wrapper = loadDaemonFunction<
     (input: {
@@ -27,6 +27,7 @@ function loadWrapper(activeSessions: Map<string, unknown>) {
       chatId: string;
       privateChat: boolean;
       anchor: string;
+      silentMessageListener?: boolean;
       kind: 'attachment' | 'audio';
     }) => Promise<string>
   >('offerDaemonResourceDownloadAuthorization', {
@@ -42,6 +43,7 @@ const baseInput = {
   senderOpenId: 'ou_sender',
   chatId: 'oc_group',
   privateChat: false,
+  silentMessageListener: false,
   kind: 'attachment' as const,
 };
 
@@ -49,7 +51,7 @@ describe('offerDaemonResourceDownloadAuthorization listener silence', () => {
   it('does not issue or DM an authorization card for a message-listener anchor', async () => {
     const { wrapper, offer } = loadWrapper(new Map());
     const result = await wrapper({ ...baseInput, anchor: `ml:om_source_1` });
-    expect(result).toBe('unavailable');
+    expect(result).toBe('cancelled');
     expect(offer).not.toHaveBeenCalled();
   });
 
@@ -60,8 +62,36 @@ describe('offerDaemonResourceDownloadAuthorization listener silence', () => {
     ]);
     const { wrapper, offer } = loadWrapper(sessions);
     const result = await wrapper({ ...baseInput, anchor });
-    expect(result).toBe('unavailable');
+    expect(result).toBe('cancelled');
     expect(offer).not.toHaveBeenCalled();
+  });
+
+  it('does not issue for a live silent listener before its session is registered', async () => {
+    const { wrapper, offer, sessionReply } = loadWrapper(new Map());
+    const result = await wrapper({
+      ...baseInput,
+      anchor: 'om_live_silent_listener',
+      silentMessageListener: true,
+    });
+    expect(result).toBe('cancelled');
+    if (result === 'unavailable') {
+      await sessionReply('om_live_silent_listener', 'legacy /login notice');
+    }
+    expect(offer).not.toHaveBeenCalled();
+    expect(sessionReply).not.toHaveBeenCalled();
+  });
+
+  it('forwards the inline provider-write fence to sessionReply', async () => {
+    const { wrapper, offer, sessionReply } = loadWrapper(new Map());
+    offer.mockImplementationOnce(async input => {
+      expect(input.replyCard).toEqual(expect.any(Function));
+      await input.replyCard('{}', async () => undefined);
+      return 'delivered';
+    });
+    const result = await wrapper({ ...baseInput, anchor: 'om_private', privateChat: true });
+    expect(result).toBe('delivered');
+    expect(sessionReply.mock.calls[0]?.[0]).toBe('om_private');
+    expect(sessionReply.mock.calls[0]?.[5]?.beforeWrite).toEqual(expect.any(Function));
   });
 
   it('keeps the private card flow for an ordinary group session', async () => {

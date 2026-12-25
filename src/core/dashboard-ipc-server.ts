@@ -8645,7 +8645,7 @@ export function authLinkDeliverer(
       replyInPlace: content => replyInSession(ds, content, isCurrent),
       ...(deliveredCard ? {
         card: deliveredCard,
-        replyCardInPlace: (content: string) => replyInSession(ds, content, isCurrent, 'interactive'),
+        replyCardInPlace: (content, fence) => replyInSession(ds, content, isCurrent, 'interactive', fence),
         sendDirectCard: (to: string, cardJson: string) => sendUserMessage(ds.larkAppId, to, cardJson,
           'interactive', undefined, undefined, { beforeWrite }),
       } : {}),
@@ -8703,17 +8703,23 @@ async function deliverPlatformAuthorization(
 }
 
 /** A plain text line where this session's replies go. */
-async function replyInSession(ds: DaemonSession, text: string, isCurrent?: () => boolean, msgType = 'text'): Promise<string> {
+async function replyInSession(
+  ds: DaemonSession,
+  text: string,
+  isCurrent?: () => boolean,
+  msgType = 'text',
+  beforeWrite?: () => void | Promise<void>,
+): Promise<string> {
   if (ds.scope === 'chat' && ds.chatId) {
     const mode = await getChatMode(ds.larkAppId, ds.chatId, { forceRefresh: true });
     if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
     return mode === 'topic' && ds.session.rootMessageId
-      ? replyMessage(ds.larkAppId, ds.session.rootMessageId, text, msgType, true)
-      : sendMessage(ds.larkAppId, ds.chatId, text, msgType);
+      ? replyMessage(ds.larkAppId, ds.session.rootMessageId, text, msgType, true, undefined, undefined, { beforeWrite })
+      : sendMessage(ds.larkAppId, ds.chatId, text, msgType, undefined, undefined, { beforeWrite });
   }
   if (isCurrent?.() === false) throw new Error('authorization context changed');
   if (!ds.session.rootMessageId) throw new Error('session has no reply anchor');
-  return replyMessage(ds.larkAppId, ds.session.rootMessageId, text, msgType, true);
+  return replyMessage(ds.larkAppId, ds.session.rootMessageId, text, msgType, true, undefined, undefined, { beforeWrite });
 }
 
 for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
@@ -9484,7 +9490,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       authorization,
       chatId: ds.chatId,
       replyText: content => replyInSession(ds, content, isAuthorizationValid),
-      replyCard: card => replyInSession(ds, card, isAuthorizationValid, 'interactive'),
+      replyCard: (card, fence) => replyInSession(ds, card, isAuthorizationValid, 'interactive', fence),
       ...(actingAsOwner ? {} : { outOfRange: () => outOfRangeEscalation(cfg.larkAppId, callerOpenId, isAuthorizationValid) }),
       isCurrent: isAuthorizationValid,
       restart: async (previous, previousDelivery) => {

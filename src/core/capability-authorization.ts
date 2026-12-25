@@ -34,9 +34,18 @@ import * as scheduler from './scheduler.js';
 import { parseScheduledTurnId } from './scheduled-turn-provenance.js';
 import { normalizeBrand } from '../im/lark/lark-hosts.js';
 import { sendEphemeralCard, sendUserMessage } from '../im/lark/client.js';
-import { authLinkButtonCard, AuthLinkWriteCancelledError, directOrEphemeral } from './auth-link-delivery.js';
-import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
-import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
+import {
+  addAuthLinkButtons,
+  authLinkButtonCard,
+  AuthLinkWriteCancelledError,
+  authorizationAttemptMayHaveCommitted,
+  directOrEphemeral,
+} from './auth-link-delivery.js';
+import { extractLarkBusinessCode, LARK_CODE_USER_OUT_OF_AVAILABILITY } from '../im/lark/lark-errors.js';
+import {
+  hasPriorUncertainCardAttempt,
+  markErrorWithPriorUncertainCardAttempt,
+} from '../im/lark/card-text-fallback.js';
 import type { ScheduledTask } from '../types.js';
 import { meegoLoginCommand } from './provider-auth-request.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from './refusal-reasons.js';
@@ -62,7 +71,14 @@ export function privateCardSender(appId: string, chat: { chatId?: string; chatTy
       return await sendUserMessage(appId, to, card, 'interactive', undefined, undefined, { beforeWrite });
     } catch (error) {
       if (error instanceof AuthLinkWriteCancelledError || !chatId || chat.chatType === 'p2p') throw error;
-      return sendEphemeralCard(appId, chatId, to, card, { beforeWrite });
+      try {
+        return await sendEphemeralCard(appId, chatId, to, card, { beforeWrite });
+      } catch (fallbackError) {
+        // Keep the first DM's uncertain commit evidence on the fallback error;
+        // otherwise a later pre-write cancellation looks safe to retry.
+        if (authorizationAttemptMayHaveCommitted(error)) markErrorWithPriorUncertainCardAttempt(fallbackError);
+        throw fallbackError;
+      }
     }
   };
 }
@@ -332,6 +348,8 @@ interface LastSentRecord {
   policyKey?: string;
   /** The provider may have accepted the card/text, but its response was lost. */
   outcomeUnknown?: boolean;
+  /** Settlement time of that uncertain outcome, not the claim's start time. */
+  unknownAt?: number;
   openId: string;
   provider: UnattendedProvider;
   tenant: NoticeTenantKey;
@@ -551,100 +569,56 @@ function authorizationEntryNotice(args: AuthorizationEntryDeliveryArgs, entry: A
   }, args.locale)].join('\n');
 }
 
-function authorizationEntryText(args: AuthorizationEntryDeliveryArgs, entry: AuthorizationEntry): string {
-  const lines = [authorizationEntryNotice(args, entry), t('unattended.lapse_entry', {
-    capability: capabilityOfProvider(entry.provider),
-    where: entry.url ?? t(entry.provider === 'meego' ? 'unattended.how_meego'
-      : entry.provider === 'bytedcli' ? 'unattended.how_bytecloud' : 'unattended.how_lark', undefined, args.locale),
-  }, args.locale)];
-  if (entry.provider === 'meego' && entry.url) {
-    lines.push(t('unattended.meego_completion_hint', { command: meegoLoginCommand(args.tenant) }, args.locale));
+function authorizationEntriesText(args: AuthorizationEntryDeliveryArgs, entries: readonly AuthorizationEntry[]): string {
+  const primary = entries[0]!;
+  const lines = [authorizationEntryNotice(args, primary)];
+  for (const entry of entries) {
+    lines.push(t('unattended.lapse_entry', {
+      capability: capabilityOfProvider(entry.provider),
+      where: entry.url ?? t(entry.provider === 'meego' ? 'unattended.how_meego'
+        : entry.provider === 'bytedcli' ? 'unattended.how_bytecloud' : 'unattended.how_lark', undefined, args.locale),
+    }, args.locale));
+  }
+  for (const entry of entries) {
+    if (entry.provider === 'meego' && entry.url) {
+      lines.push(t('unattended.meego_completion_hint', { command: meegoLoginCommand(args.tenant) }, args.locale));
+    }
   }
   return lines.join('\n');
+}
+
+function additionalAuthorizationLinks(
+  args: AuthorizationEntryDeliveryArgs,
+  entries: readonly AuthorizationEntry[],
+  primary: AuthorizationEntry,
+) {
+  return entries.filter(entry => entry !== primary && !!entry.url).map(entry => ({
+    text: t('auth_link.also_needed_card', { capability: capabilityOfProvider(entry.provider), url: entry.url! }, args.locale),
+    buttonText: t(entry.platformLegacy ? 'auth_link.platform_action_button' : 'auth_link.action_button', undefined, args.locale),
+    url: entry.url!,
+  }));
 }
 
 type AuthorizationEntryDeliveryOutcome = 'delivered' | 'confirmed_undelivered' | 'unknown';
 
 function provenPreWriteCancellation(error: unknown): boolean {
-  return error instanceof AuthLinkWriteCancelledError && getLarkGatePriorAttemptErrors(error).length === 0;
+  return error instanceof AuthLinkWriteCancelledError && !hasPriorUncertainCardAttempt(error);
 }
 
 function authorizationWriteErrorOutcome(error: unknown): Exclude<AuthorizationEntryDeliveryOutcome, 'delivered'> {
-  // A normal network/response-loss error says nothing about provider acceptance.
-  // Only a definite Lark rejection or a fenced pre-write cancellation releases dedup.
-  return provenPreWriteCancellation(error) || extractLarkBusinessCode(error) !== undefined
-    ? 'confirmed_undelivered' : 'unknown';
+  if (provenPreWriteCancellation(error)) return 'confirmed_undelivered';
+  if (hasPriorUncertainCardAttempt(error)) return 'unknown';
+  // Availability refusal is a definite no-write outcome; preserve the existing
+  // immediate retry for users who later enter the bot's availability range.
+  if (extractLarkBusinessCode(error) === LARK_CODE_USER_OUT_OF_AVAILABILITY) return 'confirmed_undelivered';
+  // Internal errors, in-flight sends, 5xx and response loss are not proof of
+  // non-delivery. Only deterministic pre-commit failures may release a claim.
+  return authorizationAttemptMayHaveCommitted(error) ? 'unknown' : 'confirmed_undelivered';
 }
 
-/** Deliver one entry while preserving the claim when a provider write's outcome is unknown. */
-async function deliverAuthorizationEntry(
-  args: AuthorizationEntryDeliveryArgs,
-  entry: AuthorizationEntry,
-): Promise<AuthorizationEntryDeliveryOutcome> {
-  const current = () => args.isCurrent?.() !== false && args.isEntryCurrent(entry.provider);
-  if (!current()) return 'confirmed_undelivered';
-  let cardOutcome: Exclude<AuthorizationEntryDeliveryOutcome, 'delivered'> | undefined;
-  const dynamicOAuth = entry.provider === 'lark-cli' && !!entry.authorization?.state;
-  if (dynamicOAuth) {
-    try {
-      const result = await deliverUserAuthorizationCard({
-        appId: args.appId,
-        botName: args.botName ?? args.appId,
-        openId: args.openId,
-        locale: args.locale,
-        notice: authorizationEntryNotice(args, entry),
-        successDetail: t('unattended.auth_success', undefined, args.locale),
-        privateChat: false,
-        authorization: entry.authorization!,
-        ...(args.chatId ? { chatId: args.chatId } : {}),
-        // Unattended notices never add a public group hint, including delivery errors.
-        replyText: async () => undefined,
-        replyCard: async () => { throw new Error('in-place unattended OAuth delivery is disabled'); },
-        isCurrent: current,
-        beforeWrite: () => { if (!current()) throw new AuthLinkWriteCancelledError(); },
-      });
-      if ((result.delivery === 'inline' || result.delivery === 'dm' || result.delivery === 'ephemeral')
-        && result.messageId) return 'delivered';
-      if (result.delivery === 'cancelled_before_write') return 'confirmed_undelivered';
-      // dm_failed also covers a provider-accepted write whose response was lost.
-      cardOutcome = result.delivery === 'content_rejected' || result.delivery === 'out_of_range'
-        ? 'confirmed_undelivered' : 'unknown';
-    } catch (error) {
-      logger.warn(`[unattended-auth] OAuth card delivery failed, trying private text: ${authorizationErrorLabel(error)}`);
-      if (provenPreWriteCancellation(error)) return 'confirmed_undelivered';
-      cardOutcome = authorizationWriteErrorOutcome(error);
-    }
-  } else if (entry.url && args.sendCard) {
-    try {
-      const meegoHint = entry.provider === 'meego'
-        ? t('unattended.meego_completion_hint', { command: meegoLoginCommand(args.tenant) }, args.locale)
-        : undefined;
-      const card = authLinkButtonCard({
-        title: t('auth_link.action_required_title', undefined, args.locale),
-        text: authorizationEntryNotice(args, entry),
-        url: entry.url,
-        buttonText: t(entry.platformLegacy ? 'auth_link.platform_action_button' : 'auth_link.action_button', undefined, args.locale),
-        footer: [t('auth_link.action_completion_hint', undefined, args.locale), meegoHint].filter(Boolean).join('\n'),
-      });
-      await args.sendCard(args.openId, card);
-      return 'delivered';
-    } catch (error) {
-      logger.warn(`[unattended-auth] authorization button card failed, trying private text: ${authorizationErrorLabel(error)}`);
-      if (provenPreWriteCancellation(error)) return 'confirmed_undelivered';
-      cardOutcome = authorizationWriteErrorOutcome(error);
-    }
-  }
-  if (!current()) return cardOutcome ?? 'confirmed_undelivered';
-  try {
-    await args.sendDirect(args.openId, authorizationEntryText(args, entry));
-    return 'delivered';
-  } catch (error) {
-    logger.warn(`[unattended-auth] private authorization text not delivered: ${authorizationErrorLabel(error)}`);
-    const textOutcome = authorizationWriteErrorOutcome(error);
-    return cardOutcome === 'unknown' || textOutcome === 'unknown' ? 'unknown' : 'confirmed_undelivered';
-  }
-}
-
+/** Deliver a compound private notice with one card and, when needed, one text
+ * fallback. Every entry shares the write outcome so per-provider claims can be
+ * rolled back or retained together without sending one message per capability. */
 async function deliverAuthorizationEntries(
   args: AuthorizationEntryDeliveryArgs,
   entries: readonly AuthorizationEntry[],
@@ -653,20 +627,97 @@ async function deliverAuthorizationEntries(
   failed: AuthorizationEntry[];
   unknown: AuthorizationEntry[];
 }> {
-  const delivered: AuthorizationEntry[] = [];
-  const failed: AuthorizationEntry[] = [];
-  const unknown: AuthorizationEntry[] = [];
-  for (const entry of entries) {
-    const outcome = await deliverAuthorizationEntry(args, entry);
-    if (outcome === 'delivered') delivered.push(entry);
-    else if (outcome === 'unknown') unknown.push(entry);
-    else failed.push(entry);
+  const result = { delivered: [] as AuthorizationEntry[], failed: [] as AuthorizationEntry[], unknown: [] as AuthorizationEntry[] };
+  const currentEntries = entries.filter(entry => args.isEntryCurrent(entry.provider));
+  for (const entry of entries) if (!currentEntries.includes(entry)) result.failed.push(entry);
+  if (!currentEntries.length || args.isCurrent?.() === false) {
+    result.failed.push(...currentEntries);
+    return result;
   }
-  return { delivered, failed, unknown };
+  const primary = currentEntries[0]!;
+  const dynamicOAuth = currentEntries.find(entry => entry.provider === 'lark-cli' && !!entry.authorization?.state);
+  const current = () => args.isCurrent?.() !== false
+    && currentEntries.every(entry => args.isEntryCurrent(entry.provider));
+  const settle = (outcome: AuthorizationEntryDeliveryOutcome): void => {
+    if (outcome === 'delivered') result.delivered.push(...currentEntries);
+    else if (outcome === 'unknown') result.unknown.push(...currentEntries);
+    else result.failed.push(...currentEntries);
+  };
+  let cardOutcome: Exclude<AuthorizationEntryDeliveryOutcome, 'delivered'> | undefined;
+  try {
+    if (dynamicOAuth) {
+      const delivered = await deliverUserAuthorizationCard({
+        appId: args.appId,
+        botName: args.botName ?? args.appId,
+        openId: args.openId,
+        locale: args.locale,
+        notice: authorizationEntryNotice(args, dynamicOAuth),
+        successDetail: t('unattended.auth_success', undefined, args.locale),
+        additionalLinks: additionalAuthorizationLinks(args, currentEntries, dynamicOAuth),
+        privateChat: false,
+        authorization: dynamicOAuth.authorization!,
+        ...(args.chatId ? { chatId: args.chatId } : {}),
+        // Unattended notices never add a public group hint, including delivery errors.
+        replyText: async () => undefined,
+        replyCard: async () => { throw new Error('in-place unattended OAuth delivery is disabled'); },
+        isCurrent: current,
+        beforeWrite: () => { if (!current()) throw new AuthLinkWriteCancelledError(); },
+      });
+      if ((delivered.delivery === 'inline' || delivered.delivery === 'dm' || delivered.delivery === 'ephemeral')
+        && delivered.messageId) {
+        settle('delivered');
+        return result;
+      }
+      if (delivered.delivery === 'cancelled_before_write') {
+        settle('confirmed_undelivered');
+        return result;
+      }
+      // dm_failed also covers a provider-accepted write whose response was lost.
+      cardOutcome = delivered.delivery === 'content_rejected' || delivered.delivery === 'out_of_range'
+        ? 'confirmed_undelivered' : 'unknown';
+    } else if (primary.url && args.sendCard) {
+      const meegoHint = currentEntries.some(entry => entry.provider === 'meego' && !!entry.url)
+        ? t('unattended.meego_completion_hint', { command: meegoLoginCommand(args.tenant) }, args.locale)
+        : undefined;
+      const card = addAuthLinkButtons(authLinkButtonCard({
+        title: t('auth_link.action_required_title', undefined, args.locale),
+        text: authorizationEntryNotice(args, primary),
+        url: primary.url,
+        buttonText: t(primary.platformLegacy ? 'auth_link.platform_action_button' : 'auth_link.action_button', undefined, args.locale),
+        footer: [t('auth_link.action_completion_hint', undefined, args.locale), meegoHint].filter(Boolean).join('\n'),
+      }), additionalAuthorizationLinks(args, currentEntries, primary));
+      await args.sendCard(args.openId, card);
+      settle('delivered');
+      return result;
+    }
+  } catch (error) {
+    logger.warn(`[unattended-auth] authorization card failed, trying private text: ${authorizationErrorLabel(error)}`);
+    if (provenPreWriteCancellation(error)) {
+      settle('confirmed_undelivered');
+      return result;
+    }
+    cardOutcome = authorizationWriteErrorOutcome(error);
+  }
+  if (!current()) {
+    settle(cardOutcome ?? 'confirmed_undelivered');
+    return result;
+  }
+  try {
+    await args.sendDirect(args.openId, authorizationEntriesText(args, currentEntries));
+    settle('delivered');
+  } catch (error) {
+    logger.warn(`[unattended-auth] private authorization text not delivered: ${authorizationErrorLabel(error)}`);
+    const textOutcome = authorizationWriteErrorOutcome(error);
+    settle(cardOutcome === 'unknown' || textOutcome === 'unknown' ? 'unknown' : 'confirmed_undelivered');
+  }
+  return result;
 }
 
 const DAY_MS = 86_400_000;
 const LINK_NOTICE_INTERVAL_MS = 60 * 60_000;
+// Unknown writes retain the claim for a full existing notice cadence, then may
+// retry. One hour bounds duplicates while preventing permanent silent lapses.
+const UNKNOWN_OUTCOME_RETRY_MS = LINK_NOTICE_INTERVAL_MS;
 
 /** Invalidate first, then delete matching durable-in-this-process dedup records.
  *  Invalidation also stops an older asynchronous assembly from writing a record
@@ -795,6 +846,7 @@ export async function deliverUnattendedLapse(args: {
     if (!last) return true;
     if (last.policyKey !== policyKey) return true;
     if (last.expiresAt !== undefined) return last.expiresAt <= now;
+    if (last.outcomeUnknown) return now - (last.unknownAt ?? last.at) >= UNKNOWN_OUTCOME_RETRY_MS;
     return last.marker !== marker(e) && (e.platform || now - last.at >= LINK_NOTICE_INTERVAL_MS);
   });
   if (!due.length) return hasUnknownOutcome() ? 'undelivered' : 'delivered';
@@ -865,7 +917,10 @@ export async function deliverUnattendedLapse(args: {
   for (const entry of unknown) {
     const key = keyOf(entry);
     const rec = claimed.get(key);
-    if (rec && lastSent.get(key) === rec) rec.outcomeUnknown = true;
+    if (rec && lastSent.get(key) === rec) {
+      rec.outcomeUnknown = true;
+      rec.unknownAt = Date.now();
+    }
   }
   for (const entry of failed) rollback(entry);
   if (delivered.some(e => e.provider === 'meego' && !!e.url)) args.onMeegoLinkDelivered?.();

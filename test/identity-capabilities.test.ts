@@ -764,6 +764,31 @@ describe('unattended turns (scheduled and background)', () => {
       expect(() => input.beforeWrite!()).toThrow(AuthLinkWriteCancelledError);
     });
 
+    it('adds another missing capability to the same dynamic OAuth notice', async () => {
+      const authorization = {
+        authUrl: 'https://local-bot.example.test/authorize', state: 'c'.repeat(64),
+        expiresIn: 300, scopes: ['im:chat:read'], flow: 'authorization_code' as const,
+        poll: vi.fn(async () => ({ status: 'pending' as const })),
+      };
+      const otherUrl = 'https://platform.example.test/credentials';
+      const entries = [
+        { provider: 'lark-cli' as const, url: authorization.authUrl, authorization, scopeFallback: true as const },
+        { provider: 'bytedcli' as const, url: otherUrl, platformLegacy: true as const },
+      ];
+      vi.mocked(deliverBotOAuthCard).mockResolvedValue({ delivery: 'dm', messageId: 'om_compound' });
+      const sendCard = vi.fn(async () => 'om_static');
+      expect(await deliverUnattendedLapse({
+        appId: 'cli_bot', taskId: 'oauth-compound', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        botConfig: noticeBot(['lark-user', 'bytecloud']), entries, sendDirect: send, sendCard,
+      })).toBe('delivered');
+      expect(deliverBotOAuthCard).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(deliverBotOAuthCard).mock.calls[0]?.[0].additionalLinks).toEqual([
+        expect.objectContaining({ url: otherUrl }),
+      ]);
+      expect(send).not.toHaveBeenCalled();
+      expect(sendCard).not.toHaveBeenCalled();
+    });
+
     it('rolls back a dynamic OAuth claim only when both card and private text fail', async () => {
       const authorization = {
         authUrl: 'https://local-bot.example.test/authorize', state: 'b'.repeat(64),

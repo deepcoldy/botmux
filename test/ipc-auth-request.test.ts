@@ -1022,6 +1022,15 @@ describe('agent authorization', () => {
     expect(cliIdentity.refreshSessionIdentity).not.toHaveBeenCalled();
   });
 
+  it('passes the provider-write fence to the inline authorization reply', async () => {
+    const response = await post();
+    expect(response.status).toBe(200);
+    const call = vi.mocked(larkClient.replyMessage).mock.calls[0]!;
+    expect(call[2]).toContain(AUTH_URL);
+    expect(call[3]).toBe('interactive');
+    expect(call[7]?.beforeWrite).toEqual(expect.any(Function));
+  });
+
   it('falls back to a private card DM instead of failing authorization when inline reply fails', async () => {
     vi.mocked(larkClient.replyMessage).mockRejectedValue(new Error('session has no reply anchor'));
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
@@ -2947,7 +2956,7 @@ esac
       const body = await (await ask({ unattended: true })).json() as Record<string, unknown>;
       expect(body).toMatchObject({ ok: true, status: 'delivered' });
       expect(JSON.stringify(body)).not.toContain(MEEGO_URL);
-      expect(dm).toHaveBeenCalledTimes(2);
+      expect(dm).toHaveBeenCalledTimes(1);
       expect(dm.mock.calls.every(call => call[3] === 'interactive')).toBe(true);
       const cards = dm.mock.calls.map(call => String(call[2]));
       expect(cards.some(card => card.includes(MEEGO_URL))).toBe(true);
@@ -2956,7 +2965,7 @@ esac
       expect(replies).toEqual([]);
       await ask({ unattended: true });
       await ask({ unattended: true, provider: 'bytedcli' });
-      expect(dm).toHaveBeenCalledTimes(2);
+      expect(dm).toHaveBeenCalledTimes(1);
     });
 
     it('--unattended on a bound host: ByteCloud requests its platform card and Meego waits until called', async () => {
@@ -3083,9 +3092,10 @@ esac
       const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
       const body = await (await ask({ unattended: true })).json();
       expect(body).toMatchObject({ ok: true, status: 'delivered', message: '' });
-      expect(ephemeral).toHaveBeenCalledTimes(2);
+      expect(ephemeral).toHaveBeenCalledTimes(1);
       expect(ephemeral.mock.calls.every(call => call.slice(0, 3).join(',') === 'cli_test,oc_test,ou_sender')).toBe(true);
       expect(ephemeral.mock.calls.map(call => String(call[3])).join('\n')).toContain(MEEGO_URL);
+      expect(ephemeral.mock.calls.map(call => String(call[3])).join('\n')).toContain('https://cloud.example/device?code=B1');
     });
 
     it('--unattended: DM and card both fail: undelivered, and the agent is told the person cannot be reached privately', async () => {

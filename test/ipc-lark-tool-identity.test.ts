@@ -477,7 +477,8 @@ describe('session application identity route', () => {
     expect(typeof grant.requestId).toBe('string');
     expect(grant.authUrl).toBeUndefined();
     expect(larkClient.replyMessage).toHaveBeenCalledWith('cli_bound', 'om_root',
-      expect.stringContaining('user_code=delegated'), 'interactive', true);
+      expect.stringContaining('user_code=delegated'), 'interactive', true,
+      undefined, undefined, { beforeWrite: expect.any(Function) });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
       'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );

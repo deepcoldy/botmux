@@ -5178,6 +5178,7 @@ describe('handleCommand', () => {
       const replyCall = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0];
       const replyContent = replyCall[1] as string;
       expect(replyCall[2]).toBe('interactive');
+      expect(replyCall[5]?.beforeWrite).toEqual(expect.any(Function));
       expect(replyContent).toContain('文档权限');
       const tracked = vi.mocked(trackAuthorizationCodeRequest).mock.calls.at(-1)?.[0];
       expect(tracked).toMatchObject({
@@ -10940,6 +10941,7 @@ describe('handleCommand', () => {
       expect(beginLarkCliLogin).not.toHaveBeenCalled();
       const call = vi.mocked(deps.sessionReply).mock.calls[0]!;
       expect(call[2]).toBe('interactive');
+      expect(call[5]?.beforeWrite).toEqual(expect.any(Function));
       const card = expectAuthorizationButtonCard(call[1], PAGE, 'auth_link.platform_action_button');
       expect(JSON.stringify(card)).toContain(t('cmd.login.platform_title', undefined, 'zh'));
       expect(JSON.stringify(card)).not.toContain(t('auth_link.action_completion_hint', undefined, 'zh'));
@@ -11370,6 +11372,7 @@ describe('handleCommand', () => {
 
         const call = vi.mocked(deps.sessionReply).mock.calls[0]!;
         expect(call[2]).toBe('interactive');
+        expect(call[5]?.beforeWrite).toEqual(expect.any(Function));
         const card = expectAuthorizationButtonCard(call[1], 'https://lark.example.com/device', 'auth_link.action_button');
         expect(JSON.stringify(card)).toContain(t('cmd.login.lark_card_step1', undefined, 'zh'));
         expect(JSON.stringify(card)).not.toContain(t('auth_link.action_completion_hint', undefined, 'zh'));

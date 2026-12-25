@@ -2112,7 +2112,7 @@ async function deliverLocalOAuthCard(input: {
   privateCommand?: string;
   isCurrent: () => boolean;
   replyText: (text: string) => Promise<unknown>;
-  replyCard: (card: string) => Promise<string>;
+  replyCard: (card: string, beforeWrite: () => void | Promise<void>) => Promise<string>;
 }): Promise<void> {
   const { cfg, authorization, openId } = input;
   const tracked = trackAuthorizationCodeRequest({
@@ -3392,9 +3392,11 @@ export async function handleCommand(
   // that thread (resolveSessionReplyTarget turnId gate) instead of leaking a
   // plain top-level message.
   let replyAttemptFailed = false;
-  const sessionReply = async (rid: string, content: string, msgType?: string) => {
+  const sessionReplyWithOptions = async (rid: string, content: string, msgType: string | undefined, opts?: WorkerSessionReplyOptions) => {
     try {
-      const result = await deps.sessionReply(rid, content, msgType, larkAppId, message.messageId);
+      const result = opts
+        ? await deps.sessionReply(rid, content, msgType, larkAppId, message.messageId, opts)
+        : await deps.sessionReply(rid, content, msgType, larkAppId, message.messageId);
       replyAttemptFailed = false;
       return result;
     } catch (replyErr) {
@@ -3402,6 +3404,8 @@ export async function handleCommand(
       throw replyErr;
     }
   };
+  const sessionReply = (rid: string, content: string, msgType?: string) =>
+    sessionReplyWithOptions(rid, content, msgType);
   const replyHere: GuardReply = (content) => sessionReply(rootId, content);
   const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
   const logTag = ds ? tag(ds) : rootId.substring(0, 12);
@@ -7064,7 +7068,7 @@ export async function handleCommand(
           sendDirect: (openId, content) => sendUserMessage(botCfg2.larkAppId, openId, content),
           ...(options.card ? {
             card: options.card,
-            replyCardInPlace: card => sessionReply(rootId, card, 'interactive'),
+            replyCardInPlace: (card, beforeWrite) => sessionReplyWithOptions(rootId, card, 'interactive', { beforeWrite }),
             sendDirectCard: (openId, card) => sendUserMessage(botCfg2.larkAppId, openId, card, 'interactive'),
           } : {}),
           ...(loginChatId ? { sendEphemeral: (openId: string, card: string) => sendEphemeralCard(botCfg2.larkAppId, loginChatId, openId, card) } : {}),
@@ -7097,7 +7101,7 @@ export async function handleCommand(
             ...(loginChatType ? { chatType: loginChatType } : {}),
             isCurrent: () => loginSourceStillCurrent('lark-user'),
             replyText: content => sessionReply(rootId, content),
-            replyCard: card => sessionReply(rootId, card, 'interactive'),
+            replyCard: (card, beforeWrite) => sessionReplyWithOptions(rootId, card, 'interactive', { beforeWrite }),
           });
         };
         // Sessions on the managed lark-cli binding authorize the receiving app;
@@ -7579,7 +7583,7 @@ export async function handleCommand(
             ...(docChatType ? { chatType: docChatType } : {}),
             isCurrent: docAuthorizationCurrent,
             replyText: content => sessionReply(rootId, content),
-            replyCard: card => sessionReply(rootId, card, 'interactive'),
+            replyCard: (card, beforeWrite) => sessionReplyWithOptions(rootId, card, 'interactive', { beforeWrite }),
           });
         };
         // Keyed by the sender: the authorize link this command hands out is

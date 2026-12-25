@@ -109,6 +109,26 @@ describe('resource download authorization', () => {
     expect(larkClient.sendUserMessage).not.toHaveBeenCalled();
   });
 
+  it('fences the inline card write after a gate wait and permits a current retry', async () => {
+    let current = true;
+    replyCard.mockImplementationOnce(async (_card: string, beforeWrite: () => void | Promise<void>) => {
+      current = false;
+      await beforeWrite();
+      return 'om_stale_inline';
+    });
+    await expect(offerResourceDownloadAuthorization(input({ isCurrent: () => current }))).resolves.toBe('cancelled');
+    expect(replyCard).toHaveBeenCalledWith(expect.any(String), expect.any(Function));
+    expect(larkClient.sendUserMessage).not.toHaveBeenCalled();
+
+    current = true;
+    replyCard.mockImplementationOnce(async (_card: string, beforeWrite: () => void | Promise<void>) => {
+      await beforeWrite();
+      return 'om_current_inline';
+    });
+    await expect(offerResourceDownloadAuthorization(input({ isCurrent: () => current }))).resolves.toBe('delivered');
+    expect(larkClient.sendUserMessage).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['appId', (cfg: any) => { cfg.larkAppId = 'cli_changed_app'; }],
     ['brand', (cfg: any) => { cfg.brand = 'lark'; }],
@@ -294,6 +314,34 @@ describe('resource download authorization', () => {
     expect(larkClient.sendUserMessage).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ['DM response loss before a card rejection', new Error('response lost'), new LarkApiError('card rejected', 230099)],
+    ['a card rejection before ephemeral response loss', new LarkApiError('card rejected', 230099), new Error('response lost')],
+  ])('retains the claim when either fallback order has an uncertain outcome: %s', async (_name, dmError, ephemeralError) => {
+    vi.mocked(larkClient.sendUserMessage).mockRejectedValue(dmError);
+    vi.mocked(larkClient.sendEphemeralCard).mockRejectedValue(ephemeralError);
+    const group = input({ privateChat: false });
+    await expect(offerResourceDownloadAuthorization(group)).resolves.toBe('unavailable');
+    await expect(offerResourceDownloadAuthorization(group)).resolves.toBe('unavailable');
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+    expect(larkClient.sendUserMessage).toHaveBeenCalledTimes(1);
+    expect(larkClient.sendEphemeralCard).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains the claim when an uncertain inline attempt is followed by cancellation', async () => {
+    let current = true;
+    replyCard.mockImplementationOnce(async () => {
+      current = false;
+      throw new Error('inline response lost');
+    });
+    await expect(offerResourceDownloadAuthorization(input({ isCurrent: () => current }))).resolves.toBe('unavailable');
+    current = true;
+    await expect(offerResourceDownloadAuthorization(input({ isCurrent: () => current }))).resolves.toBe('unavailable');
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
+    expect(replyCard).toHaveBeenCalledTimes(1);
+    expect(larkClient.sendUserMessage).not.toHaveBeenCalled();
+  });
+
   it('shares an in-flight issuance and delivery with concurrent attachment/audio callers', async () => {
     const pending = deferred<UserAuthorizationRequest>();
     vi.mocked(tokens.requestUserAuthorization).mockReturnValue(pending.promise);
@@ -412,7 +460,7 @@ describe('resource download authorization', () => {
     vi.mocked(larkClient.sendUserMessage)
       .mockRejectedValueOnce(new LarkApiError('message content refused (code: 230025)', 230025))
       .mockResolvedValue('om_dm');
-    vi.mocked(larkClient.sendEphemeralCard).mockRejectedValueOnce(new Error('topic unsupported'));
+    vi.mocked(larkClient.sendEphemeralCard).mockRejectedValueOnce(new LarkApiError('topic unsupported (code: 18053)', 18053));
     const group = input({ privateChat: false });
     await expect(offerResourceDownloadAuthorization(group)).resolves.toBe('unavailable');
     await expect(offerResourceDownloadAuthorization(group)).resolves.toBe('delivered');

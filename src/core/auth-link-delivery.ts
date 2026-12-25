@@ -20,9 +20,18 @@
  */
 import { t, type Locale } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
-import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
+import {
+  cardAttemptFailureMayHaveCommitted,
+  hasPriorUncertainCardAttempt,
+  isLarkCardContentRejectionForTextFallback,
+  markErrorWithPriorUncertainCardAttempt,
+} from '../im/lark/card-text-fallback.js';
 import { larkContentRejectionCode } from '../im/lark/content-audit.js';
-import { extractLarkBusinessCode, LARK_CODE_USER_OUT_OF_AVAILABILITY } from '../im/lark/lark-errors.js';
+import {
+  extractLarkBusinessCode,
+  LARK_CODE_EPHEMERAL_NOT_GROUP,
+  LARK_CODE_USER_OUT_OF_AVAILABILITY,
+} from '../im/lark/lark-errors.js';
 
 export type AuthLinkDelivery = 'inline' | 'dm' | 'platform_dm' | 'ephemeral' | 'dm_failed' | 'content_rejected' | 'out_of_range' | 'cancelled_before_write';
 
@@ -30,6 +39,19 @@ export type AuthLinkDelivery = 'inline' | 'dm' | 'platform_dm' | 'ephemeral' | '
  * may follow provider acceptance and must retain the delivery claim. */
 export class AuthLinkWriteCancelledError extends Error {
   constructor() { super('authorization context changed before write'); }
+}
+
+class AuthLinkRelayUndeliveredError extends Error {}
+
+/** Conservative commit classification shared by every authorization fallback.
+ * Availability refusal and a clean pre-write cancellation prove no write; any
+ * earlier uncertain attempt dominates all later errors. */
+export function authorizationAttemptMayHaveCommitted(error: unknown): boolean {
+  if (hasPriorUncertainCardAttempt(error)) return true;
+  const code = extractLarkBusinessCode(error);
+  if (code === LARK_CODE_USER_OUT_OF_AVAILABILITY || code === LARK_CODE_EPHEMERAL_NOT_GROUP) return false;
+  if (error instanceof AuthLinkWriteCancelledError || error instanceof AuthLinkRelayUndeliveredError) return false;
+  return cardAttemptFailureMayHaveCommitted(error);
 }
 
 export interface OutOfRangeEscalation {
@@ -54,11 +76,15 @@ export interface AuthLinkDeliveryInput {
   sendDirect: (openId: string, text: string) => Promise<unknown>;
   /** Optional interactive in-place/DM transports. Supplying `card` without the
    * corresponding card transport retains the legacy text delivery. */
-  replyCardInPlace?: (cardJson: string) => Promise<unknown>;
+  replyCardInPlace?: (cardJson: string, beforeWrite: () => void | Promise<void>) => Promise<unknown>;
   sendDirectCard?: (openId: string, cardJson: string) => Promise<unknown>;
   /** Optional interactive card used for in-place/DM/ephemeral delivery.
    * Platform relay remains text-only and still receives `text`. */
   card?: string;
+  /** A clean card-content refusal may retry through the legacy private text
+   * transport. Dynamic OAuth cards disable this because their message id must
+   * remain PATCHable by the polling terminal-state flow. */
+  allowCardTextFallback?: boolean;
   /** Send `cardJson` to `openId` only, inside the current group. */
   sendEphemeral?: (openId: string, cardJson: string) => Promise<unknown>;
   /** Out-of-availability escalation for this bot and person, built only after a 230013 refusal. */
@@ -74,13 +100,24 @@ export interface AuthLinkDeliveryInput {
 export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<AuthLinkDelivery> {
   if (input.privateChat) {
     if (input.isCurrent?.() === false) return 'cancelled_before_write';
-    if (input.card && input.replyCardInPlace) await input.replyCardInPlace(input.card);
-    else await input.replyInPlace(input.text);
+    if (input.card && input.replyCardInPlace) {
+      const beforeWrite = () => {
+        if (input.isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
+      };
+      try {
+        await input.replyCardInPlace(input.card, beforeWrite);
+      } catch (error) {
+        if (input.allowCardTextFallback === false || !isLarkCardContentRejectionForTextFallback(error)) throw error;
+        if (input.isCurrent?.() === false) return 'cancelled_before_write';
+        await input.replyInPlace(input.text);
+      }
+    } else await input.replyInPlace(input.text);
     return 'inline';
   }
   // A failed write has an unknown outcome. Only cancellation before the first
   // attempted provider write is safe for callers to retry without dedup state.
   let providerAttempted = false;
+  let uncertainOutcome = false;
   let lastError: unknown;
   // Kept from whichever attempt hit it: a later one can fail for another reason
   // (a topic group refuses every ephemeral card) and would hide the real cause.
@@ -92,6 +129,7 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     try { await send(); return 'sent'; }
     catch (error) {
       lastError = error;
+      if (authorizationAttemptMayHaveCommitted(error)) uncertainOutcome = true;
       const code = larkContentRejectionCode(error);
       if (code !== undefined) {
         // Codes only: Feishu's message can quote the card, link included.
@@ -101,7 +139,7 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
       }
       // A retry fence can cancel after an earlier transient provider write.
       // That write has an unknown outcome, so its delivery claim must survive.
-      if (error instanceof AuthLinkWriteCancelledError && getLarkGatePriorAttemptErrors(error).length === 0) {
+      if (!uncertainOutcome && error instanceof AuthLinkWriteCancelledError && !hasPriorUncertainCardAttempt(error)) {
         providerAttempted=previouslyAttempted; return 'cancelled';
       }
       return 'failed';
@@ -113,11 +151,17 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     // The link reached the person; failing to say so in the group must not
     // turn into "I could not message you".
     const directCard = !!input.card && !!input.sendDirectCard;
-    const direct = await attempt(() => directCard
+    let direct = await attempt(() => directCard
       ? input.sendDirectCard!(openId, input.card!)
       : input.sendDirect(openId, input.text));
+    let deliveredCard = direct === 'sent' && directCard;
+    if (direct === 'failed' && directCard && input.allowCardTextFallback !== false
+      && isLarkCardContentRejectionForTextFallback(lastError)) {
+      direct = await attempt(() => input.sendDirect(openId, input.text));
+      deliveredCard = false;
+    }
     if (direct === 'sent') {
-      await input.replyInPlace(t(directCard ? 'auth_link.card_sent_privately' : 'auth_link.sent_privately', undefined, input.locale)).catch(() => undefined);
+      await input.replyInPlace(t(deliveredCard ? 'auth_link.card_sent_privately' : 'auth_link.sent_privately', undefined, input.locale)).catch(() => undefined);
       return 'dm';
     }
     if (direct === 'cancelled') return 'cancelled_before_write';
@@ -125,7 +169,7 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     const relay = outOfRange?.relayViaPlatform;
     if (relay) {
       const relayed = await attempt(async () => {
-        if (await relay(input.text) !== 'sent') throw new Error('platform relay not delivered');
+        if (await relay(input.text) !== 'sent') throw new AuthLinkRelayUndeliveredError('platform relay not delivered');
       });
       if (relayed === 'sent') {
         await input.replyInPlace(t('auth_link.sent_by_platform', undefined, input.locale)).catch(() => undefined);
@@ -141,17 +185,20 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     }
   }
   if (input.isCurrent?.() === false) return providerAttempted ? 'dm_failed' : 'cancelled_before_write';
-  if (outOfRange) {
+  if (outOfRange && !uncertainOutcome) {
     const told = await outOfRange.notifyAdmins().catch(() => false);
     await input.replyInPlace(t(told ? 'auth_link.out_of_range_admins_told' : 'auth_link.out_of_range',
       { bot: outOfRange.botName }, input.locale));
     return 'out_of_range';
   }
   const command = input.privateCommand ?? '/login';
-  if (rejectedCode !== undefined) {
+  if (rejectedCode !== undefined && !uncertainOutcome) {
     await input.replyInPlace(t('auth_link.content_rejected', { code: rejectedCode, command }, input.locale));
     return 'content_rejected';
   }
+  // A deterministic rejection later in the chain cannot erase an earlier
+  // response loss or other uncertain provider write. Keep the same link-free
+  // failure notice, but never relabel that outcome as confirmed non-delivery.
   await input.replyInPlace(t('auth_link.dm_failed', { command }, input.locale));
   return 'dm_failed';
 }
@@ -171,7 +218,13 @@ export function directOrEphemeral(
       return await sendDirect(openId, text);
     } catch (error) {
       if (!sendEphemeral) throw error;
-      return sendEphemeral(openId, authLinkCard(text));
+      try {
+        return await sendEphemeral(openId, authLinkCard(text));
+      } catch (fallbackError) {
+        // A later pre-write cancellation must not erase an earlier uncertain DM.
+        if (authorizationAttemptMayHaveCommitted(error)) markErrorWithPriorUncertainCardAttempt(fallbackError);
+        throw fallbackError;
+      }
     }
   };
 }
@@ -212,11 +265,17 @@ export function authLinkButtonCard(input: {
   });
 }
 
+export interface AuthLinkButton {
+  text: string;
+  buttonText: string;
+  url: string;
+}
+
 /** Add other privately delivered authorization entries to an existing Card 2.0.
  * Every destination receives the same http(s) validation as the primary button. */
 export function addAuthLinkButtons(
   cardJson: string,
-  links: ReadonlyArray<{ text: string; buttonText: string; url: string }>,
+  links: ReadonlyArray<AuthLinkButton>,
 ): string {
   if (!links.length) return cardJson;
   const card = JSON.parse(cardJson) as { schema?: string; body?: { elements?: unknown[] } };

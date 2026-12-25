@@ -23,7 +23,7 @@ export interface ResourceDownloadAuthorizationInput {
   privateChat: boolean;
   kind: ResourceDownloadAuthorizationKind;
   replyText: (text: string) => Promise<unknown>;
-  replyCard: (cardJson: string) => Promise<string>;
+  replyCard: (cardJson: string, beforeWrite: () => void | Promise<void>) => Promise<string>;
   isCurrent?: () => boolean;
 }
 
@@ -165,8 +165,8 @@ export async function offerResourceDownloadAuthorization(
         authorization,
         chatId: input.chatId,
         replyText: input.replyText,
-        replyCard: async card => {
-          const messageId = await input.replyCard(card);
+        replyCard: async (card, beforeWrite) => {
+          const messageId = await input.replyCard(card, beforeWrite);
           // sessionReply uses '' for suppressed/no-transport sessions. Treating
           // that as inline success would skip the DM fallback and the watcher.
           if (!messageId) throw new Error('authorization card returned no message id');

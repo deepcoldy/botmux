@@ -57,6 +57,14 @@
 4. 卡片未投递不消费永久状态；失败回滚只删除同一代 claim。
 5. 应用级权限、只读健康预警不在本次主动发起个人 OAuth。
 
+## 投递一致性与静默边界（修复补充）
+
+- 实时人类 listener 在 `replyMode:none` 的首 turn 使用普通 `om_` anchor，且资源准备早于会话登记。所有资源授权入口必须显式传入 `ctx.messageListener` 的静默标志，不能只依赖 `ml:` anchor 或 `activeSessions`。静默返回 `cancelled`，同时阻止授权卡与调用方的旧文本补发；真正 `unavailable` 才走原有失败降级。
+- 动态 OAuth 的 inline `replyCard` 接收并执行 provider-write fence；资源下载、`/login`、文档订阅和 dashboard 均把 fence 传至出站 gate。静态卡同样接收该 fence。
+- 静态按钮卡只有在没有前置不确定尝试的 `230099` 下才回退旧私密文本。`2200`、`230049`、5xx、网络错误和响应丢失均按可能已提交处理，不回退文本，也不释放 claim；动态 OAuth 保持同卡 DM/ephemeral，避免文本消息 ID 进入卡片 PATCH 生命周期。
+- 同一批缺失能力只发**一张私密卡**，必要时再发**一条合并文本**：本地 OAuth 是主卡，其余入口经 `addAuthLinkButtons` 并列展示；不能按 provider 拆成多条消息。compound 结果同时结算各 provider claim，避免一条失败遮蔽另一条。动态 unattended 卡的附加链接只保留在内存；与 durable recovery 组合直接拒绝，避免重启恢复后丢按钮。
+- DM → ephemeral fallback 保留首次写入的不确定证据，后续写前取消不能抹掉它。确定拒收可立即重试；unknown outcome 在短窗口内保留 claim 防重，stable URL 复用现有 **1 小时**通知节奏后允许重试，窗口从 unknown **结算时**起算，长 gate/投递不能提前耗尽；带真实 challenge 的条目仍以 `expiresAt` 为准。1 小时不增加新的通知频率，且比定时任务常见的周期间隔更保守。
+
 ## 影响面
 
 - 公共层：授权链接投递、动态卡成功提示、scope 中英文标签；未提供新传输的既有调用方保持文本兼容。

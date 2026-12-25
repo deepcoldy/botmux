@@ -1,5 +1,13 @@
 import type { Locale } from '../i18n/index.js';
-import { AuthLinkWriteCancelledError, deliverAuthLink, type AuthLinkDelivery, type OutOfRangeEscalation } from './auth-link-delivery.js';
+import {
+  addAuthLinkButtons,
+  AuthLinkWriteCancelledError,
+  authorizationAttemptMayHaveCommitted,
+  deliverAuthLink,
+  type AuthLinkButton,
+  type AuthLinkDelivery,
+  type OutOfRangeEscalation,
+} from './auth-link-delivery.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import {
   handleCallbackUrlDetailed,
@@ -179,6 +187,9 @@ interface CardRecord {
   locale?: Locale;
   notice?: string;
   successDetail?: string;
+  /** Extra private capabilities rendered beside the primary OAuth button.
+   * In-memory only: durable recovery rejects compound cards. */
+  additionalLinks?: readonly AuthLinkButton[];
   authorization: UserAuthorizationRequest;
   expiresAt: number;
   delivery: AuthLinkDelivery;
@@ -296,14 +307,14 @@ function recoveryMatchesRecord(binding: UserAuthorizationCardRecoveryBinding | n
 }
 
 function cardJson(record: CardRecord): string {
-  return JSON.stringify(buildUserAuthorizationCard({
+  return addAuthLinkButtons(JSON.stringify(buildUserAuthorizationCard({
     appId: record.appId, botName: record.botName, openId: record.openId, locale: record.locale,
     ...(record.notice ? { notice: record.notice } : {}),
     ...(record.successDetail ? { successDetail: record.successDetail } : {}),
     authorization: record.authorization, ...(record.terminal ? { terminal: record.terminal } : {}),
     ...(record.error ? { error: record.error } : {}), canRetry: !!record.restart,
     ...(record.recoveryId ? { cardId: record.recoveryId } : {}),
-  }));
+  })), record.additionalLinks ?? []);
 }
 
 async function patchRecord(record: CardRecord): Promise<void> {
@@ -394,11 +405,13 @@ export interface DeliverUserAuthorizationCardInput {
   notice?: string;
   /** Success action for flows whose original operation must be retried explicitly. */
   successDetail?: string;
+  /** Other private authorization capabilities rendered on the same card. */
+  additionalLinks?: readonly AuthLinkButton[];
   privateChat: boolean;
   authorization: UserAuthorizationRequest;
   chatId?: string;
   replyText: (text: string) => Promise<unknown>;
-  replyCard: (card: string) => Promise<string>;
+  replyCard: (card: string, beforeWrite: () => void | Promise<void>) => Promise<string>;
   outOfRange?: () => OutOfRangeEscalation;
   isCurrent?: () => boolean;
   /** Extra provider-write fence for DM/ephemeral fallback. Inline replyCard owns its transport. */
@@ -421,10 +434,16 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
   if (input.recovery && (!recoveryHandler || !input.authorization.state)) {
     throw new Error('authorization card recovery is unavailable');
   }
+  if (input.recovery && input.additionalLinks?.length) {
+    // Recovery deliberately stores no extra provider URLs; never silently drop
+    // compound-card buttons on the next restore/PATCH.
+    throw new Error('compound authorization card recovery is unavailable');
+  }
   const record: CardRecord = {
     appId: input.appId, botName: input.botName, openId: input.openId, ...(input.locale ? { locale: input.locale } : {}),
     ...(input.notice ? { notice: input.notice } : {}),
     ...(input.successDetail ? { successDetail: input.successDetail } : {}),
+    ...(input.additionalLinks?.length ? { additionalLinks: input.additionalLinks } : {}),
     authorization: input.authorization, expiresAt: Date.now() + input.authorization.expiresIn * 1_000,
     delivery: input.privateChat ? 'inline' : 'dm', messageId: '',
     ...(input.chatId ? { chatId: input.chatId } : {}), ...(input.isCurrent ? { isCurrent: input.isCurrent } : {}),
@@ -461,10 +480,16 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
   if (input.privateChat) {
     if (input.isCurrent?.() === false) return { delivery: 'cancelled_before_write' };
     try {
-      record.messageId = await input.replyCard(card);
+      const beforeWrite = async () => {
+        if (generation !== resetGeneration || input.isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
+        await input.beforeWrite?.();
+      };
+      record.messageId = await input.replyCard(card, beforeWrite);
       delivery = 'inline';
     } catch (error) {
-      if (input.isCurrent?.() === false) return { delivery: 'cancelled_before_write' };
+      if (input.isCurrent?.() === false) {
+        return { delivery: authorizationAttemptMayHaveCommitted(error) ? 'dm_failed' : 'cancelled_before_write' };
+      }
       // A test reset (or any generation bump) during the inline attempt must
       // not start the DM fallback: that would write cards/hints after teardown.
       if (generation !== resetGeneration) {
@@ -505,6 +530,9 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
       },
       sendDirect: sendDirectCard,
       sendDirectCard,
+      // A text fallback would return a non-PATCHable message id to the polling
+      // card lifecycle. Keep the existing same-card DM/ephemeral fallback here.
+      allowCardTextFallback: false,
       ...(input.chatId ? { sendEphemeral: async (openId, ephemeralCard) => {
         record.messageId = beforeWrite
           ? await sendEphemeralCard(input.appId, input.chatId!, openId, ephemeralCard, { beforeWrite })

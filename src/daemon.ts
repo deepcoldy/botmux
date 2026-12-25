@@ -835,8 +835,8 @@ let activeSuperAgentService: SuperAgentService | null = null;
 /** Silent message-listener runs suppress all notices, including the private DM
  * fallback inside the card delivery layer. Mirrors sessionReply's suppression so
  * the authorization card cannot bypass the listener's silence contract. */
-function resourceAuthReplySuppressed(appId: string, anchor: string): boolean {
-  if (isMessageListenerTaskAnchor(anchor)) return true;
+function resourceAuthReplySuppressed(appId: string, anchor: string, silentMessageListener = false): boolean {
+  if (silentMessageListener || isMessageListenerTaskAnchor(anchor)) return true;
   const ds = activeSessions.get(sessionKey(anchor, appId));
   return !!ds && isSilentMessageListenerSession(ds.session);
 }
@@ -848,10 +848,13 @@ async function offerDaemonResourceDownloadAuthorization(input: {
   chatId: string;
   privateChat: boolean;
   anchor: string;
+  /** Live human listener runs reach resource preparation before their session
+   * exists, so the routing context must supply silence independently. */
+  silentMessageListener: boolean;
   kind: ResourceDownloadAuthorizationKind;
   isCurrent?: () => boolean;
 }): Promise<ResourceDownloadAuthorizationStatus> {
-  if (resourceAuthReplySuppressed(input.appId, input.anchor)) return 'unavailable';
+  if (resourceAuthReplySuppressed(input.appId, input.anchor, input.silentMessageListener)) return 'cancelled';
   try {
     return await offerResourceDownloadAuthorization({
       appId: input.appId,
@@ -860,7 +863,9 @@ async function offerDaemonResourceDownloadAuthorization(input: {
       privateChat: input.privateChat,
       kind: input.kind,
       replyText: text => sessionReply(input.anchor, text, 'text', input.appId),
-      replyCard: card => sessionReply(input.anchor, card, 'interactive', input.appId),
+      replyCard: (card, beforeWrite) => sessionReply(
+        input.anchor, card, 'interactive', input.appId, undefined, { beforeWrite },
+      ),
       ...(input.isCurrent ? { isCurrent: input.isCurrent } : {}),
     });
   } catch {
@@ -916,6 +921,7 @@ async function tryDispatchSuperAgentInbound(
               chatId: input.chatId,
               privateChat: input.chatType === 'p2p',
               anchor: ctx.runtimeRoutingAnchor ?? ctx.anchor,
+              silentMessageListener: ctx.messageListener?.replyMode === 'none',
               kind: 'attachment',
               isCurrent: () => crossChatFollowUpIsCurrent(ctx),
             });
@@ -33011,6 +33017,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     chatId,
     privateChat: chatType === 'p2p',
     anchor,
+    silentMessageListener: messageListener?.replyMode === 'none',
     kind: 'audio',
     isCurrent: () => crossChatFollowUpIsCurrent(ctx),
   });
@@ -33521,6 +33528,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       chatId,
       privateChat: chatType === 'p2p',
       anchor,
+      silentMessageListener: messageListener?.replyMode === 'none',
       kind: 'attachment',
       isCurrent: () => crossChatFollowUpIsCurrent(ctx),
     });
@@ -35984,6 +35992,7 @@ async function handleThreadReplyAdmittedInner(
     chatId: ctxChatId,
     privateChat: ctxChatType === 'p2p',
     anchor,
+    silentMessageListener: ctx.messageListener?.replyMode === 'none',
     kind: 'audio',
     isCurrent: threadInboundAuthorizationCurrent,
   });
@@ -37270,6 +37279,7 @@ async function handleThreadReplyAdmittedInner(
         chatId: ctxChatId ?? data?.message?.chat_id ?? '',
         privateChat: (ctxChatType ?? data?.message?.chat_type) === 'p2p',
         anchor,
+        silentMessageListener: ctx.messageListener?.replyMode === 'none',
         kind: 'attachment',
         isCurrent: threadInboundAuthorizationCurrent,
       });
