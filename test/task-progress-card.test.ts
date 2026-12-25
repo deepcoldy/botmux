@@ -876,6 +876,7 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
 
   it.each([
     ['修复后 CI 通过。', false, '修复后 CI 通过'],
+    ['修复后已将代码合入。', false, '修复后已将代码合入'],
     ['After the fix, CI passed.', true, 'After the fix, CI passed'],
     ['Once fixed, the build passed.', true, 'Once fixed, the build passed'],
   ])('keeps an observed outcome after a temporal clause: %s', (update, en, result) => {

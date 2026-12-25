@@ -225,7 +225,9 @@ function splitSummaryClauses(sentence: string): SummaryClause[] {
 }
 
 function hasFutureIntent(text: string): boolean {
-  return /(?:我?会|将会?|将要|准备|计划|打算|预计|稍后|后续|待(?:会儿?)?|下一步|接下来|随后)/.test(text)
+  // Only explicit future modals are strong enough to override an observed
+  // outcome. Narrative words such as 后续/随后 can describe past events.
+  return /(?:我?会|将要|将会|即将|(?<!已)将|打算|计划(?!已))/.test(text)
     || /\b(?:will|shall|going to|plan(?:s|ning)? to|intend to|soon(?!\s+after\b))\b/i.test(text);
 }
 
