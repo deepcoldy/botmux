@@ -52664,7 +52664,7 @@ async function spawnCliBody(
   // lastInitConfig for the whole generation and must not stay 'transcript'
   // while the new spawn prompts for `botmux send`.
   if (cfg.replyDelivery === 'transcript'
-      && !(cfg.cliId === 'codex-app' && cfg.substituteReadOnly)
+      && !(isCodexAppCliId(cfg.cliId) && cfg.substituteReadOnly)
       && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
         sandbox: sandboxMode,
         env: cfg.env,
