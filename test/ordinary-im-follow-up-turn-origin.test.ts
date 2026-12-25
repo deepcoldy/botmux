@@ -252,6 +252,11 @@ describe('ordinary IM follow-up turn origin', () => {
       requestId: 'origin-stale', workerGeneration: 2, turnId: OPENING,
       capability: 'capability-stale', ok: false, error: 'stale_worker_generation',
     });
+    await s.scope.run(s.binding, () => s.toDaemon({
+      type: 'managed_turn_origin', sessionId: SESSION, requestId: 'origin-unbound', workerGeneration: 1,
+      capability: 'unbound', turnId: 'unadmitted', trustedCaller: caller('ou_opening_sender'),
+    }));
+    expect(ackObservations[2]?.message).toMatchObject({ requestId: 'origin-unbound', ok: false });
     expect(s.ds.managedTurnOrigin).toMatchObject({ turnId: OPENING, capability: 'capability-acked' });
   });
 

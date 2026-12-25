@@ -666,7 +666,13 @@ export class SessionController {
     }
     const uncertainTerminal = message.type === 'turn_terminal' && contractTerminalStatus(message.status, message.errorCode) === 'reconciling';
     if (['turn_terminal', 'final_output', 'turn_execution_started', 'native_input_consumed'].includes(message.type) && !context.scope.execution) return { kind: 'reject', reason: 'execution_scope_missing' };
-    const admission = this.gateway.admit(message.type, context, channel, recoveredOrigin, isStructuredNoticeProtocolMessage(message));
+    const preparedOrigin = (message.type === 'managed_turn_origin' || message.type === 'managed_turn_origin_revoked')
+      && (this.ds.initConfig?.cliId ?? this.ds.session.cliId) === 'codex-app'
+      && !!message.turnId && context.scope.execution?.turnId === message.turnId
+      && context.scope.execution?.dispatchAttempt === message.dispatchAttempt
+      && this.ds.session.codexAppDispatchLedger?.some(entry => entry.state === 'prepared'
+        && entry.turnId === message.turnId && entry.dispatchAttempt === message.dispatchAttempt) === true;
+    const admission = this.gateway.admit(message.type, context, channel, recoveredOrigin, isStructuredNoticeProtocolMessage(message), preparedOrigin);
     if (admission.kind === 'reject' || admission.kind === 'defer') return admission;
     if (message.type === 'internal_parent_park_result') {
       if (typeof message.turnId !== 'string' || !['confirmed', 'refused', 'unknown'].includes(String(message.outcome))) return { kind: 'reject', reason: 'invalid_internal_park_result' };

@@ -13200,6 +13200,18 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
       const execution = capability.turnId
         ? scope?.executionForTurn(capability.turnId, capability.dispatchAttempt)
         : undefined;
+      // A recovered execution belongs to the previous worker. Keep the
+      // local capability for runtime_contract_assigned to republish, but
+      // do not open an ACK wait before the host grants this exact attempt.
+      if (capability.turnId && scope && binding && isCodexAppCliId(lastInitConfig?.cliId)
+          && typeof codexAppRecoveredDispatches !== 'undefined'
+          && codexAppRecoveredDispatches.some(entry => entry.state === 'prepared'
+            && entry.turnId === capability.turnId && entry.dispatchAttempt === capability.dispatchAttempt)
+          && (!binding.runtime || !execution || !scope.run(binding, () =>
+            scope.provesExecutionEvent(capability.turnId!, capability.dispatchAttempt)))) {
+        publishedOriginContractScope = undefined;
+        return true;
+      }
       const explicitOrigin = binding?.runtime
         ? { bindingId: binding.bindingId, runtime: binding.runtime, ...(execution ? { execution } : {}) }
         : undefined;

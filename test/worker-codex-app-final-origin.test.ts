@@ -481,6 +481,41 @@ describe('authenticated native proof recovery across a bare intermediate observa
     expect(final.codexAppSettlement.durationMs).toBeUndefined();
   });
 
+  it.each([true, false])('waits for the exact surviving origin grant before requesting an ACK (ordinary=%s)', async ordinary => {
+    vi.useFakeTimers();
+    const h = harness('native-recovery', ordinary);
+    const { env } = h;
+    env.process.env = {};
+    env.lastInitConfig.managedOriginAckGeneration = 2;
+    Object.assign(env, {
+      currentBotmuxTurnId: 'turnA', currentBotmuxDispatchAttempt: h.execution.dispatchAttempt,
+      parseDaemonIpcPort: vi.fn(), writeCliPidMarker: vi.fn(),
+      activeTurnAuthority: { identity: () => ({}), speakers: () => [] },
+      CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS: 30000,
+    });
+    for (const name of ['waitForManagedOriginApplied', 'publishSandboxRelayCapability']) env[name] = loadWorkerFunction(name, env);
+    h.scope.run(h.startup, () => env.publishSandboxRelayCapability());
+    expect(env.managedOriginAppliedAcks.size).toBe(0);
+    h.restoreNative(); await h.drainBindings();
+    const publications = h.wire.filter(m => m.type === 'managed_turn_origin');
+    expect(publications).toHaveLength(1);
+    expect(h.admissions.at(-1)?.kind).toBe('current');
+    const publication = publications[0];
+    expect(publication.sessionContract.scope.runtime).toEqual(h.startup.runtime);
+    await loadWorkerMessageHandler('managed_turn_origin_applied', env)({ ...publication, type: 'managed_turn_origin_applied', ok: true });
+    await expect(env.sandboxRelayCapability.applied).resolves.toBe(true);
+    expect(env.managedOriginAppliedAcks.size).toBe(0);
+    if (ordinary) {
+      const { operation } = h.controller.beginControl('cancel', undefined, h.execution);
+      h.controller.controlStarted(operation.operationId);
+      h.controller.controlResult(operation.operationId, 'confirmed');
+    } else {
+      h.controller.ds.session.codexAppDispatchLedger = [];
+    }
+    h.scope.run(h.startup, () => env.publishSandboxRelayCapability());
+    expect(h.admissions.at(-1)?.kind).toBe('reject');
+  });
+
   it('keeps an early authenticated survivor ready across late bootstrap preparation', async () => {
     vi.useFakeTimers();
     const env = {
