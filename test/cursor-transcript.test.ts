@@ -1536,6 +1536,113 @@ describe('cursor bridge attribution across footer rewrites (drain + CodexBridgeQ
   });
 });
 
+describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', () => {
+  const providerError = "Request blocked We are unable to complete this request because it was blocked under the model provider's usage guidelines. Try a less sensitive prompt.";
+  const errorFooter = JSON.stringify({ type: 'turn_ended', status: 'error', error: providerError });
+
+  function attach(q: CodexBridgeQueue, backendType: 'tmux' | 'hc', offset = 0): () => void {
+    let state: unknown;
+    return () => {
+      const result = cursorBridgeSpec.drain(path, offset, { adoptMode: false, state, backendType });
+      offset = result.newOffset;
+      state = result.state;
+      q.ingest(result.events);
+    };
+  }
+
+  function emitted(q: CodexBridgeQueue) {
+    return q.drainEmittable().map(t => ({
+      turnId: t.turnId, finalText: t.finalText, terminalStatus: t.terminalStatus, terminalErrorSummary: t.terminalErrorSummary,
+    }));
+  }
+
+  const answered = (turnId: string, finalText: string) =>
+    ({ turnId, finalText, terminalStatus: undefined, terminalErrorSummary: undefined });
+
+  it.each(['tmux', 'hc'] as const)('closes a queued turn as failed with the provider error exactly once on %s', (backendType) => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, backendType);
+    const first = 'The first prompt that Cursor answers normally.';
+    const blocked = 'A queued prompt that the model provider refuses.';
+    q.mark('first', first);
+    q.mark('blocked', blocked);
+
+    writeCursorTurn(path, turnBody(first, 'answer one'));
+    ingest();
+    expect(emitted(q)).toEqual([answered('first', 'answer one')]);
+
+    writeCursorTurn(path, line(cursorUser(blocked)), '');
+    ingest();
+    appendFileSync(path, errorFooter);
+    ingest();
+    ingest();
+    expect(emitted(q)).toEqual([
+      { turnId: 'blocked', finalText: '', terminalStatus: 'failed', terminalErrorSummary: providerError },
+    ]);
+
+    const next = 'The next prompt after the failed turn.';
+    q.mark('next', next);
+    writeCursorTurn(path, turnBody(next, 'answer three'));
+    ingest();
+    expect(emitted(q)).toEqual([answered('next', 'answer three')]);
+  });
+
+  it('closes the turn when the error footer lands in the same read as its tool steps', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const prompt = 'A prompt whose turn fails after a tool step.';
+    q.mark('mid-turn', prompt);
+    writeFileSync(path, line(cursorUser(prompt)) + line(assistantStep('先看一下仓库结构', 'Grep')) + FOOTER_ERROR);
+    ingest();
+    expect(emitted(q)).toEqual([expect.objectContaining({ turnId: 'mid-turn', terminalStatus: 'failed' })]);
+  });
+
+  it.each(['tmux', 'hc'] as const)('does not pin an error footer from before attach on a later turn on %s', (backendType) => {
+    writeFileSync(path, line(cursorUser('A prompt that failed before this worker attached.')) + errorFooter);
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, backendType, baselineCursorTranscript(path)!.newOffset);
+    ingest();
+    const next = 'The first prompt after the worker attached.';
+    q.mark('next', next);
+    writeCursorTurn(path, line(cursorUser(next)), '');
+    ingest();
+    q.mark('queued', 'A prompt queued while the first one runs.');
+    appendFileSync(path, line(assistantFinal('answer after attach')) + FOOTER_OK);
+    ingest();
+    expect(emitted(q)).toEqual([answered('next', 'answer after attach')]);
+  });
+
+  it('does not report an error footer written after the turn already answered', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const first = 'A prompt that Cursor answers before the footer.';
+    const second = 'A prompt queued behind the answered one.';
+    q.mark('first', first);
+    q.mark('second', second);
+    writeFileSync(path, turnBody(first, 'answer one'));
+    ingest();
+    appendFileSync(path, errorFooter);
+    ingest();
+    writeCursorTurn(path, line(cursorUser(second)), '');
+    ingest();
+    q.mark('third', 'A third prompt that replays buffered events.');
+    appendFileSync(path, line(assistantFinal('answer two')) + FOOTER_OK);
+    ingest();
+    expect(emitted(q)).toEqual([answered('first', 'answer one'), answered('second', 'answer two')]);
+  });
+
+  it.each([['success', FOOTER_OK], ['aborted', FOOTER_ABORTED]])('leaves an unanswered turn open on a %s footer', (_status, footer) => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const prompt = 'A prompt that ends without a text-only reply.';
+    q.mark('open', prompt);
+    writeFileSync(path, line(cursorUser(prompt)) + footer);
+    ingest();
+    expect(emitted(q)).toEqual([]);
+    expect(q.peek()).toEqual([expect.objectContaining({ turnId: 'open', started: true })]);
+  });
+});
+
 describe('cursorBridgeSpec.drain adopt-mode sentinel contract (review 6138530846)', () => {
   const adoptCase = 'BOTMUX_NOTHING_TO_SEND\n\n**Final Check**\n\nMy plan is to deploy at noon.';
 
