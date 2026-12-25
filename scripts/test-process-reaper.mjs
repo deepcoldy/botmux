@@ -321,20 +321,11 @@ function discoverTmuxServers(sockets) {
     return incompleteScan('readProcNetUnix', error);
   }
   const inodeToSocket = new Map();
-  // Target paths whose current/lingering unix entry is unlinked ("(deleted)").
-  // Pathname probes are unreliable for these: an old unlinked holder can stay
-  // alive while connect() at the pathname refuses after a replacement dies.
-  const deletedSockets = new Set();
   for (const line of table.split('\n')) {
     const fields = line.trim().split(/\s+/);
     if (fields.length < 8 || !/^\d+$/.test(fields[6] ?? '')) continue;
-    const rawPath = fields.slice(7).join(' ');
-    const deleted = rawPath.endsWith(' (deleted)');
-    const path = rawPath.replace(/ \(deleted\)$/, '');
-    if (sockets.has(path)) {
-      inodeToSocket.set(fields[6], path);
-      if (deleted) deletedSockets.add(path);
-    }
+    const path = fields.slice(7).join(' ').replace(/ \(deleted\)$/, '');
+    if (sockets.has(path)) inodeToSocket.set(fields[6], path);
   }
   const refs = new Map();
   const holderSockets = new Set();
@@ -427,7 +418,7 @@ function discoverTmuxServers(sockets) {
   // unlinked holder whose deleted inode keeps the table entry. Absent paths have
   // no listener and are safe despite foreign processes.
   classifyPresentSockets(new Set(inodeToSocket.values()), holderSockets, unknownHolderSockets, uninspectableHolderPids.size);
-  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors, uninspectableHolderPids: [...uninspectableHolderPids], presentSockets: [...new Set(inodeToSocket.values())], deletedSockets: [...deletedSockets] };
+  return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors, uninspectableHolderPids: [...uninspectableHolderPids], presentSockets: [...new Set(inodeToSocket.values())] };
 }
 
 /** Ownership decision for sockets present in the unix table. When an
@@ -443,29 +434,16 @@ export function classifyPresentSockets(presentSockets, holderSockets, unknownHol
 }
 
 /** Socket-probe reconciliation eligibility. A pathname probe is authoritative
- *  only when the scan is complete and there is no holder-backed uncertainty:
- *  a readable holder whose ps identity failed (unlinked live holder), or an
- *  uninspectable holder that could keep the path's table entry alive. A
- *  readable identified holder that was just reaped is NOT an uncertainty and a
- *  lingering table entry may still be cleared by two explicit not-running
- *  probes. Exported for deterministic unit tests. */
-export function absenceEligibleSockets(
-  intentSockets,
-  scanComplete,
-  presentSockets,
-  unknownHolderSockets,
-  uninspectableHolderCount,
-  deletedSockets = new Set(),
-) {
+ *  only when the scan is complete and the socket has NO holder-backed
+ *  uncertainty: an entry in unknownHolderSockets (ps-unknown live holder,
+ *  EACCES/uninspectable holder) must never be cleared by pathname not-running,
+ *  since an unlinked holder can survive while connect refuses at the path. A
+ *  known identified holder that was reaped is not in that set, and a lingering
+ *  table entry may still be cleared by two explicit not-running probes.
+ *  Exported for deterministic unit tests. */
+export function absenceEligibleSockets(intentSockets, scanComplete, unknownHolderSockets) {
   if (!scanComplete) return new Set();
-  return new Set([...intentSockets].filter(socket => {
-    // An uninspectable holder may keep a present path's inode alive.
-    if (uninspectableHolderCount > 0 && presentSockets.has(socket)) return false;
-    // A ps-unknown holder on an unlinked path can survive kill-server while
-    // pathname probes report not-running; the deleted table entry is the tell.
-    if (unknownHolderSockets.has(socket) && deletedSockets.has(socket)) return false;
-    return true;
-  }));
+  return new Set([...intentSockets].filter(socket => !unknownHolderSockets.has(socket)));
 }
 
 function reapingCandidates(registered, intents, discover = discoverTmuxServers) {
@@ -499,16 +477,10 @@ function reapingCandidates(registered, intents, discover = discoverTmuxServers) 
   // unix-table entry alive (an old unlinked EACCES holder masked by a readable
   // replacement). A path absent from the table is safe; ps-identity unknown for
   // a readable/reaped holder still uses the two-probe absence proof.
-  const presentSockets = new Set(discovered.presentSockets ?? []);
-  const deletedSockets = new Set(discovered.deletedSockets ?? []);
-  const uninspectableCount = (discovered.uninspectableHolderPids ?? []).length;
   const noHolderSockets = absenceEligibleSockets(
     intents.keys(),
     discovered.scanComplete,
-    presentSockets,
     discovered.unknownHolderSockets ?? new Set(),
-    uninspectableCount,
-    deletedSockets,
   );
   return {
     refs: [...refs.values()],

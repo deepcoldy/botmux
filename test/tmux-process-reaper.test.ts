@@ -1301,50 +1301,37 @@ describe.skipIf(!linux || !realTmux)('reconcile holder-evidence gating', () => {
 });
 
 describe('absence probe eligibility', () => {
-  it('blocks a ps-unknown unlinked holder-backed socket', () => {
-    // Unlinked ("(deleted)") entry: pathname probes cannot prove the holder dead.
-    const socket = '/tmp/bmx-live-unlinked';
-    const eligible = absenceEligibleSockets(
-      [socket], true, new Set([socket]), new Set([socket]), 0, new Set([socket]),
-    );
+  it('blocks any holder-backed unknown socket without explicit reap proof', () => {
+    // Covers ps-unknown live/unlinked holders and EACCES holders alike:
+    // pathname not-running cannot prove their inode is gone.
+    const socket = '/tmp/bmx-live-holder';
+    const eligible = absenceEligibleSockets([socket], true, new Set([socket]));
     expect(eligible.has(socket)).toBe(false);
   });
 
-  it('allows a ps-unknown but linked socket: pathname absence is authoritative', () => {
-    const socket = '/tmp/bmx-linked';
-    const eligible = absenceEligibleSockets(
-      [socket], true, new Set([socket]), new Set([socket]), 0, new Set(),
-    );
-    expect(eligible.has(socket)).toBe(true);
-  });
-
-  it('blocks a present socket when an uninspectable holder exists', () => {
+  it('blocks a present path after classify marks it unknown for an EACCES holder', () => {
     const socket = '/tmp/bmx-replacement';
-    const eligible = absenceEligibleSockets(
-      [socket], true, new Set([socket]), new Set(), 1,
-    );
+    const unknown = new Set<string>();
+    classifyPresentSockets(new Set([socket]), new Set([socket]), unknown, 1);
+    const eligible = absenceEligibleSockets([socket], true, unknown);
     expect(eligible.has(socket)).toBe(false);
   });
 
-  it('allows a socket absent from the table when no holder uncertainty exists', () => {
-    const socket = '/tmp/bmx-dead';
-    const eligible = absenceEligibleSockets(
-      [socket], true, new Set(), new Set(), 0,
-    );
+  it('allows a socket with no holder uncertainty even if its table entry lingers', () => {
+    // A known identified holder was reaped; the pathname probe may corroborate.
+    const socket = '/tmp/bmx-reaped';
+    const eligible = absenceEligibleSockets([socket], true, new Set());
     expect(eligible.has(socket)).toBe(true);
   });
 
-  it('allows a known reaped-holder socket whose table entry lingers', () => {
-    // Known identified holder (not in unknownHolderSockets), no EACCES pid.
-    const socket = '/tmp/bmx-reaped';
-    const eligible = absenceEligibleSockets(
-      [socket], true, new Set([socket]), new Set(), 0,
-    );
+  it('allows an absent socket when no holder uncertainty exists', () => {
+    const socket = '/tmp/bmx-dead';
+    const eligible = absenceEligibleSockets([socket], true, new Set());
     expect(eligible.has(socket)).toBe(true);
   });
 
   it('returns empty for an incomplete scan', () => {
-    const eligible = absenceEligibleSockets(['/x'], false, new Set(), new Set(), 0);
+    const eligible = absenceEligibleSockets(['/x'], false, new Set());
     expect(eligible.size).toBe(0);
   });
 });
