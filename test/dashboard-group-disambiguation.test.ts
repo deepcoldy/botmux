@@ -378,6 +378,28 @@ describe('Dashboard Feishu group pickers & confirmed target displays', () => {
     expect(order2).toEqual(order1);
   });
 
+  it('falls back to a known alias for a secondary target without a row name', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/groups')) {
+        return jsonRes({ bots: BOTS, chats: [{ chatId: DUP_B, name: '主目标群' }] });
+      }
+      return jsonRes({ ok: true });
+    }));
+    await loadNameMaps({ force: true });
+    const tr = createDashboardTranslator('zh');
+    const resolveLabel = buildScheduleLabelResolver([
+      { chatId: DUP_A, name: '发布群' },
+    ]);
+    const row = {
+      id: 'multi',
+      chatId: DUP_B,
+      chatIds: [DUP_B, DUP_A],
+      chatDisplayName: '主目标群',
+    };
+    const presentation = scheduleChatPresentation(row as never, tr, resolveLabel);
+    expect(presentation?.parts?.map(p => p.text)).toEqual(['主目标群', '发布群']);
+  });
+
   it('distinguishes duplicate-name fixed targets in ConnectorsPage picker and saved list', async () => {
     vi.stubGlobal('location', { origin: 'https://dashboard.example' });
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {

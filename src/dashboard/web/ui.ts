@@ -552,7 +552,7 @@ export function buildScheduleLabelResolver(
     ...[...chatNameById.entries()].map(([chatId, name]) => ({ chatId, name })),
     ...(extraChats ?? []),
   ];
-  return buildNameAwareLabelResolver(occurrences);
+  return buildNameAwareLabelResolver(occurrences, chatNameById);
 }
 
 export function sessionDisplayTitle(row: Record<string, any>): string {

@@ -207,8 +207,10 @@ export interface NameAwareLabelResolver {
 
 export function buildNameAwareLabelResolver(
   occurrences: ReadonlyArray<GroupDisambiguationInput>,
+  preferredNames?: ReadonlyMap<string, string>,
 ): NameAwareLabelResolver {
   const idsByName = new Map<string, Set<string>>();
+  const namesById = new Map<string, Set<string>>();
   for (const occurrence of occurrences) {
     const id = String(occurrence.chatId ?? '').trim();
     const name = typeof occurrence.name === 'string' ? occurrence.name.trim() : '';
@@ -219,6 +221,12 @@ export function buildNameAwareLabelResolver(
       idsByName.set(name, ids);
     }
     ids.add(id);
+    let names = namesById.get(id);
+    if (!names) {
+      names = new Set<string>();
+      namesById.set(id, names);
+    }
+    names.add(name);
   }
 
   const tokensByName = new Map<string, Map<string, string>>();
@@ -229,7 +237,14 @@ export function buildNameAwareLabelResolver(
 
   return (chatId, fallbackName) => {
     const id = String(chatId ?? '').trim();
-    const name = typeof fallbackName === 'string' ? fallbackName.trim() : '';
+    let name = typeof fallbackName === 'string' ? fallbackName.trim() : '';
+    if (!name && id) {
+      // Secondary targets carry no row-specific name. Prefer the roster name,
+      // otherwise pick one known alias deterministically (never by row order).
+      name = preferredNames?.get(id)?.trim()
+        ?? [...(namesById.get(id) ?? [])].sort()[0]
+        ?? '';
+    }
     if (name) {
       const disambiguator = tokensByName.get(name)?.get(id);
       return {

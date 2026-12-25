@@ -2533,6 +2533,7 @@ export const en: Record<keyof typeof zh, string> = {
   'schedules.deliveryLocal': 'Log only',
   'schedules.chatSummaryTwo': '{first}, {second}',
   'schedules.chatSummaryMany': '{first}, {second} +{remaining} more',
+  'schedules.chatSummaryTail': ' +{remaining} more',
   'schedules.silent': 'Silent',
   'schedules.precondition': 'Bash precondition',
   'schedules.preconditionPaused': 'Bash precondition paused',

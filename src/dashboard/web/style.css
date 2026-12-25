@@ -45286,3 +45286,34 @@ span.group-label-disambiguated > span.group-label-id {
   text-overflow: clip;
   white-space: pre;
 }
+
+/* 多目标标签行：每个名称各自截断，ID 后缀保持可见 */
+span.group-label-list {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  max-width: 100%;
+}
+
+span.group-label-list > .group-label-item {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+}
+
+span.group-label-list .group-label-disambiguated {
+  min-width: 0;
+  max-width: 100%;
+}
+
+span.group-label-list .group-label-sep {
+  flex: none;
+  white-space: pre;
+}
+
+.schedule-chip-strip > span.schedule-chat-chip > .schedule-chat-chip-more {
+  flex: none;
+  white-space: nowrap;
+}

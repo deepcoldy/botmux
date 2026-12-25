@@ -37,7 +37,7 @@ import {
   type GroupLabelParts,
   type NameAwareLabelResolver,
 } from './group-disambiguation.js';
-import { renderGroupLabel } from './group-label.js';
+import { renderGroupLabel, renderGroupLabelList } from './group-label.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
 import { BotSearchPicker } from './bot-search-picker.js';
@@ -1384,7 +1384,7 @@ export function scheduleChatPresentation(
   schedule: ScheduleRow,
   tr: ReturnType<typeof useT>,
   resolveLabel?: NameAwareLabelResolver,
-): { summary: string; title: string; singleParts?: GroupLabelParts } | null {
+): { summary: string; title: string; parts?: GroupLabelParts[]; singleParts?: GroupLabelParts } | null {
   if (schedule.wecom && schedule.chatId) {
     return { summary: schedule.chatDisplayName || schedule.chatId, title: schedule.chatId };
   }
@@ -1421,6 +1421,7 @@ export function scheduleChatPresentation(
   return {
     summary,
     title,
+    parts: partsList,
     ...(partsList.length === 1 ? { singleParts: partsList[0] } : {}),
   };
 }
@@ -1595,21 +1596,32 @@ function ScheduleRowCard(props: {
         <div className="schedule-chip-strip">
           <span>{kind}</span>
           {chatPresentation ? (
-            <span
-              className={`schedule-chat-chip${chatPresentation.singleParts?.disambiguator ? ' has-disambiguator' : ''}`}
-              title={chatPresentation.title}
-            >
-              {chatPresentation.singleParts?.disambiguator ? (
-                <>
-                  <span className="schedule-chat-chip-prefix">
-                    {`${tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat')}: `}
-                  </span>
-                  {renderGroupLabel(chatPresentation.singleParts)}
-                </>
-              ) : (
-                `${tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat')}: ${chatPresentation.summary}`
-              )}
-            </span>
+            (() => {
+              const parts = chatPresentation.parts ?? [];
+              const structured = parts.some(part => part.disambiguator);
+              const prefixLabel = tr(isSchedulePrivateDelivery(s.resultDelivery) ? 'schedules.form.resultUsers' : 'schedules.form.chat');
+              const visibleParts = parts.length > 2 ? parts.slice(0, 2) : parts;
+              return (
+                <span
+                  className={`schedule-chat-chip${structured ? ' has-disambiguator' : ''}`}
+                  title={chatPresentation.title}
+                >
+                  {structured ? (
+                    <>
+                      <span className="schedule-chat-chip-prefix">{`${prefixLabel}: `}</span>
+                      {renderGroupLabelList(visibleParts)}
+                      {parts.length > 2 ? (
+                        <span className="schedule-chat-chip-more">
+                          {tr('schedules.chatSummaryTail', { count: parts.length, remaining: parts.length - 2 })}
+                        </span>
+                      ) : null}
+                    </>
+                  ) : (
+                    `${prefixLabel}: ${chatPresentation.summary}`
+                  )}
+                </span>
+              );
+            })()
           ) : null}
           {!s.wecom && <span>{tr('schedules.delivery')}: {placementLabel(s, tr)}</span>}
           {s.silent ? <span>🔇 {tr('schedules.silent')}</span> : null}
@@ -3715,7 +3727,9 @@ export function ScheduleFormModal(props: {
                     ? tr('schedules.form.chatSelectPlaceholder')
                     : selectedChatParts.length === 1
                       ? renderGroupLabel(selectedChatParts[0]!)
-                      : selectedChatParts.map(parts => parts.text).join('、')}
+                      : selectedChatParts.some(part => part.disambiguator)
+                        ? renderGroupLabelList(selectedChatParts)
+                        : selectedChatParts.map(parts => parts.text).join('、')}
                 </span>
                 {chatIds.length > 0 ? (
                   <small>{tr('schedules.form.chatSelectedCount', { count: chatIds.length })}</small>

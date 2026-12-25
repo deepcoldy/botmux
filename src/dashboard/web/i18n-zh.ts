@@ -2537,6 +2537,7 @@ export const zh = {
   'schedules.deliveryLocal': '仅记录',
   'schedules.chatSummaryTwo': '{first}、{second}',
   'schedules.chatSummaryMany': '{first}、{second} 等 {count} 个群',
+  'schedules.chatSummaryTail': ' 等 {count} 个群',
   'schedules.silent': '静默',
   'schedules.precondition': 'Bash 前置条件',
   'schedules.preconditionPaused': 'Bash 前置条件已暂停',

@@ -20,6 +20,8 @@ describe('SearchableGroupPicker keyboard and layering', () => {
           import { createRoot } from 'react-dom/client';
           import { SearchableGroupPicker } from './src/dashboard/web/searchable-group-picker.tsx';
           import { BotPickerChips } from './src/dashboard/web/bot-picker-chips.tsx';
+          import { renderGroupLabelList } from './src/dashboard/web/group-label.tsx';
+          import { buildGroupLabelMap } from './src/dashboard/web/group-disambiguation.ts';
 
           const groups = [
             { chatId: 'oc_alpha', name: 'Alpha 群' },
@@ -41,6 +43,14 @@ describe('SearchableGroupPicker keyboard and layering', () => {
             { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
             { chatId: 'oc_baaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
             { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg', name: '同名群' },
+          ];
+          const listMap = buildGroupLabelMap([
+            { chatId: 'oc_cccccccccccccccccccccccccc333333', name: '核心基础设施与生产发布协同群' },
+            { chatId: 'oc_cccccccccccccccccccccccccc444444', name: '核心基础设施与生产发布协同群' },
+          ]);
+          const listParts = [
+            listMap.get('oc_cccccccccccccccccccccccccc333333')!,
+            listMap.get('oc_cccccccccccccccccccccccccc444444')!,
           ];
           window.changes = [];
 
@@ -82,6 +92,9 @@ describe('SearchableGroupPicker keyboard and layering', () => {
                   placeholder="选择群" searchPlaceholder="搜索群" emptyLabel="无匹配"
                   selectedCountLabel={n => '已选 ' + n}
                   onChange={v => { record('three', v); setThree(v); }} />
+              </div>
+              <div id="label-list" style={{ width: 240 }}>
+                {renderGroupLabelList(listParts)}
               </div>
               <dialog ref={dialogRef} id="modal" style={{ width: 420 }}>
                 <SearchableGroupPicker id="in-dialog" label="弹窗内" groups={groups} value={chips} multiple
@@ -367,5 +380,22 @@ describe('SearchableGroupPicker keyboard and layering', () => {
     await page.keyboard.press('Enter');
     expect((await changes()).at(-1)).toEqual(['three', 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg']);
     expect(await threeTrigger.textContent()).toContain('oc_…abcdeg');
+  });
+
+  it('keeps every ID suffix visible in a truncated multi-target label list', async () => {
+    const list = page.locator('#label-list');
+    const items = list.locator('.group-label-item');
+    expect(await items.count()).toBe(2);
+    const visibleSuffixWidths = await list.evaluate(el => {
+      const root = el.getBoundingClientRect();
+      return [...el.querySelectorAll('.group-label-id')].map(idEl => {
+        const range = document.createRange();
+        range.selectNodeContents(idEl);
+        const rect = range.getBoundingClientRect();
+        return Math.max(0, Math.min(rect.right, root.right) - Math.max(rect.left, root.left));
+      });
+    });
+    expect(visibleSuffixWidths).toHaveLength(2);
+    for (const width of visibleSuffixWidths) expect(width).toBeGreaterThan(20);
   });
 });
