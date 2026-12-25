@@ -270,13 +270,13 @@ describe('requestProviderAuth — Meego', () => {
     meego = { state: 'link', authUrl: MEEGO_URL, deliveryId: 'delivery-proof-1' };
     let current = true;
     deps.meegoLinkCurrent = vi.fn(() => current);
-    deps.deliver.mockImplementation(async (_text: string, _command: string, guard?: () => boolean) => {
+    deps.deliver.mockImplementation(async (_text: string, _command: string, _card?: string, guard?: () => boolean) => {
       current = false;
       return guard?.() === false ? 'cancelled_before_write' : 'dm';
     });
     expect((await ask('meego')).status).toBe('not_saved');
     expect(deps.deliver).toHaveBeenCalledOnce();
-    expect(deps.deliver.mock.calls[0][2]).toEqual(expect.any(Function));
+    expect(deps.deliver.mock.calls[0][3]).toEqual(expect.any(Function));
     expect(deps.meegoLinkDelivered).not.toHaveBeenCalled();
   });
 

@@ -211,7 +211,7 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
  */
 export function directOrEphemeral(
   sendDirect: (openId: string, text: string, linkCurrent?: () => boolean) => Promise<unknown>,
-  sendEphemeral?: (openId: string, cardJson: string) => Promise<unknown>,
+  sendEphemeral?: (openId: string, cardJson: string, linkCurrent?: () => boolean) => Promise<unknown>,
 ): (openId: string, text: string, linkCurrent?: () => boolean) => Promise<unknown> {
   return async (openId, text, linkCurrent) => {
     const current = linkCurrent;
@@ -220,7 +220,16 @@ export function directOrEphemeral(
       return current ? await sendDirect(openId, text, current) : await sendDirect(openId, text);
     } catch (error) {
       if (!sendEphemeral || current?.() === false) {
-        if (current?.() === false) throw new AuthLinkWriteCancelledError();
+        if (current?.() === false) {
+          const cancelled = new AuthLinkWriteCancelledError();
+          // The first DM write may already have been accepted. Preserve its
+          // uncertain outcome so this post-failure cancellation is not mistaken
+          // for a clean pre-write cancel that safely releases the dedup claim.
+          if (authorizationAttemptMayHaveCommitted(error)) {
+            markErrorWithPriorUncertainCardAttempt(cancelled);
+          }
+          throw cancelled;
+        }
         throw error;
       }
       try {

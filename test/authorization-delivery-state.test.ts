@@ -12,6 +12,7 @@ import {
   __resetUnattendedNoticesForTest,
   deliverUnattendedLapse,
   privateCardSender,
+  privateNoticeSender,
 } from '../src/core/capability-authorization.js';
 import { sendEphemeralCard, sendUserMessage } from '../src/im/lark/client.js';
 import { LarkApiError } from '../src/im/lark/lark-errors.js';
@@ -59,6 +60,29 @@ describe('authorization delivery state', () => {
     expect(await request()).toBe('undelivered');
     expect(direct).toHaveBeenCalledTimes(1);
     expect(sendDirect).not.toHaveBeenCalled();
+  });
+
+  it('retains text-DM uncertainty when the fence cancels before ephemeral', async () => {
+    let current = true;
+    direct.mockImplementationOnce(async () => {
+      current = false;
+      throw new Error('DM accepted; response lost');
+    });
+    const sendDirect = privateNoticeSender(
+      'cli_auth_state', { chatId: 'oc_auth_state', chatType: 'group' }, () => current,
+    );
+    const request = () => deliverUnattendedLapse({
+      appId: 'cli_auth_state', taskId: 'task_text_uncertain', taskName: 'nightly', openId: 'ou_auth_state',
+      locale: 'zh', botConfig, entries: [entry], sendDirect, chatId: 'oc_auth_state', isCurrent: () => true,
+    });
+
+    expect(await request()).toBe('undelivered');
+    expect(direct).toHaveBeenCalledTimes(1);
+    expect(ephemeral).not.toHaveBeenCalled();
+    // The retained unknown claim suppresses a duplicate DM on the next refusal.
+    current = true;
+    expect(await request()).toBe('undelivered');
+    expect(direct).toHaveBeenCalledTimes(1);
   });
 
   it('releases a definite availability refusal after the fallback is cancelled', async () => {

@@ -88,12 +88,24 @@ export function privateNoticeSender(appId: string, chat: { chatId?: string; chat
   function requireCurrent() {
     if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
   }
-  return directOrEphemeral(
-    async (to, text) => sendUserMessage(appId, to, text, 'text', undefined, undefined, { beforeWrite: requireCurrent }),
+  const sender = directOrEphemeral(
+    async (to, text, linkCurrent) => sendUserMessage(appId, to, text, 'text', undefined, undefined, {
+      beforeWrite: () => {
+        requireCurrent();
+        if (linkCurrent?.() === false) throw new AuthLinkWriteCancelledError();
+      },
+    }),
     chatId && chat.chatType !== 'p2p'
-      ? async (to, card) => sendEphemeralCard(appId, chatId, to, card, { beforeWrite: requireCurrent })
+      ? async (to, card, linkCurrent) => sendEphemeralCard(appId, chatId, to, card, {
+          beforeWrite: () => {
+            requireCurrent();
+            if (linkCurrent?.() === false) throw new AuthLinkWriteCancelledError();
+          },
+        })
       : undefined,
   );
+  return (to, text, linkCurrent) => sender(to, text, () =>
+    isCurrent?.() !== false && linkCurrent?.() !== false);
 }
 
 /** What an unattended refusal can ask botmux to notify about. */
