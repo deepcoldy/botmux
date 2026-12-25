@@ -1077,6 +1077,28 @@ function handle(request) {
       }
       return;
     }
+    if (behavior === 'steer-reject-commentary-pending') {
+      if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
+        reject(request.id, -32602, 'expectedTurnId does not match active turn');
+        return;
+      }
+      const { threadId, turnId } = activeTurn;
+      const text = 'buffered commentary note';
+      const item = { id: 'message-reject-commentary', type: 'agentMessage', phase: 'commentary', text };
+      // Commentary + thin completion then a DEFINITE steer rejection, in one
+      // chunk, while the root start response is still held (startResponsePending).
+      writeBatch([
+        { method: 'item/agentMessage/delta', params: { threadId, turnId, itemId: item.id, delta: text } },
+        { method: 'item/completed', params: { threadId, turnId, item } },
+        { method: 'turn/completed', params: { threadId, turn: { id: turnId, status: 'completed' } } },
+        { id: request.id, error: { code: -32601, message: 'active turn not steerable' } },
+      ]);
+      if (process.env.FAKE_CODEX_REJECT_MARKER) {
+        try { writeFileSync(process.env.FAKE_CODEX_REJECT_MARKER, '1'); } catch { /* best effort */ }
+      }
+      activeTurn = undefined;
+      return;
+    }
     if (behavior === 'steer-admit-reject-buffered' || behavior === 'steer-admit-reject-noncanon') {
       if (!activeTurn || request.params.expectedTurnId !== activeTurn.turnId) {
         reject(request.id, -32602, 'expectedTurnId does not match active turn');
@@ -1411,6 +1433,40 @@ function handle(request) {
     });
     // Small delay before the response so the runner observes turn/started (and
     // can steer) strictly before the start response returns.
+    if (startReleasePath) {
+      const release = setInterval(() => {
+        if (!existsSync(startReleasePath)) return;
+        clearInterval(release);
+        respond(request.id, { turn: { id: turnId } });
+      }, 10);
+      release.unref();
+    } else {
+      setTimeout(() => respond(request.id, { turn: { id: turnId } }), 120);
+    }
+    return;
+  }
+  if (behavior === 'steer-reject-commentary-pending') {
+    // Hold the root start response until release. The first pre-response steer
+    // gets commentary + thin completion + a definite -32601 rejection; the
+    // runner must NOT settle that buffered completion until the held response
+    // returns and the buffered commentary is replayed (lastNonFinalMessage guard).
+    const threadId = request.params.threadId;
+    const turnId = `turn-fake-${turnAttempt}`;
+    activeTurn = { threadId, turnId, outputSchema: request.params.outputSchema };
+    notify('turn/started', {
+      threadId,
+      turn: {
+        id: turnId,
+        status: 'inProgress',
+        itemsView: 'full',
+        items: [{
+          id: `user-${turnAttempt}`,
+          type: 'userMessage',
+          clientId: request.params.clientUserMessageId ?? null,
+          content: request.params.input,
+        }],
+      },
+    });
     if (startReleasePath) {
       const release = setInterval(() => {
         if (!existsSync(startReleasePath)) return;

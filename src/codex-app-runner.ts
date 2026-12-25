@@ -3005,7 +3005,11 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
       // settleSteeredCompletion would trust a foreign turn's items (wrong
       // attribution); the helper would instead no-op and strand the completion
       // (hang). Canonical → settle directly; non-canonical → bounded reconcile.
-      if (turn.completionSeen && turn.terminalCompletion) {
+      // When the start response is still pending, item notifications (including
+      // commentary) are buffered and only replayed in the response continuation;
+      // settling here would bypass that replay and miss the lastNonFinalMessage
+      // guard. Defer to the unified replay/settle path once the response resolves.
+      if (!turn.startResponsePending && turn.completionSeen && turn.terminalCompletion) {
         const bufferedId = typeof turn.terminalCompletion.id === 'string'
           ? turn.terminalCompletion.id
           : undefined;

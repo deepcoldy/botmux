@@ -4867,6 +4867,57 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it('defers steer-rejection settle until buffered commentary is replayed while start response pending', async () => {
+    // P2 (merged-tree review): the definite-rejection catch settled the buffered
+    // terminal without checking startResponsePending. Item notifications are
+    // still buffered pre-response, so the commentary lastNonFinalMessage guard
+    // was missing and the recorded commentary text shipped as the final. The
+    // pending response continuation must replay items first and suppress it.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-reject-commentary-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const rolloutPath = join(dir, 'rollout.jsonl');
+    writeFileSync(rolloutPath, taskComplete(1, 'buffered commentary note'));
+    const releaseStart = join(dir, 'release-start');
+    const rejectMarker = join(dir, 'reject-sent');
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-reject-commentary-pending', control.bootstrap.path, {
+      env: {
+        FAKE_CODEX_THREAD_PATH: rolloutPath,
+        FAKE_CODEX_START_RELEASE: releaseStart,
+        FAKE_CODEX_REJECT_MARKER: rejectMarker,
+      },
+    });
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(`legacy:${text}`, { text }, replyTurnId, true);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_rc_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow', 'om_rc_follow');
+      await waitFor(harness, () => existsSync(rejectMarker), 10_000);
+      // While the root response is still held, the rejection catch must NOT
+      // settle early (which would emit the commentary as the root final).
+      await new Promise(resolve => setTimeout(resolve, 800));
+      expect(control.finals.filter(f => f.turnId === 'om_rc_root')).toHaveLength(0);
+
+      writeFileSync(releaseStart, '1');
+      await waitFor(harness, () => control.finals.some(f => f.turnId === 'om_rc_root'));
+      const rootFinal = control.finals.find(f => f.turnId === 'om_rc_root');
+      expect(rootFinal?.content).toBe('');
+      expect(control.finals.map(f => f.content)).not.toContain('buffered commentary note');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('sends two ordered turn/steer requests, emits both acceptances, then one final', async () => {
     // PR #597 moved the runner's finals + lifecycle off terminal OSC onto the
     // signed control channel and serializes Lark turn/start requests (a queued
