@@ -72,6 +72,34 @@ function alive(pid: number): boolean {
   return identity !== null && !identity.startsWith('zombie|');
 }
 
+/**
+ * The process is gone (ENOENT) or an unreaped zombie (Z). A zombie has already
+ * closed its fds and can no longer hold a socket, but kill(pid, 0) keeps
+ * succeeding for it; the root-sweep cases also force `ps` to fail, so read the
+ * kernel state directly. Other read errors are not proof of exit.
+ */
+function processExited(pid: number): boolean {
+  let stat: string;
+  try {
+    stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return true;
+    throw error;
+  }
+  const state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+  return state === 'Z';
+}
+
+/** Bounded wait for a kill-server target to actually exit. */
+function waitForProcessExit(pid: number, timeoutMs: number): void {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (processExited(pid)) return;
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  }
+  expect(processExited(pid), `process pid ${pid} did not exit within ${timeoutMs}ms`).toBe(true);
+}
+
 describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
   it('reaps the original server pid when kill-server fails', () => {
     const dir = root('/tmp/bmx-reaper-kill-failure-');
@@ -318,6 +346,9 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
 
     const killed = spawnSync(realTmux!, ['-S', deadSocket, 'kill-server'], { stdio: 'ignore' });
     expect(killed.status).toBe(0);
+    // The client can return before the server process exits; sweeping in that
+    // window would still see the dead socket's holder.
+    waitForProcessExit(deadPid, 10_000);
     rmSync(liveSocket, { force: true });
 
     const previousPath = process.env.PATH;
@@ -338,6 +369,54 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(liveAliveAfterSweep).toBe(true);
     expect(alive(deadPid)).toBe(false);
   }, 20_000);
+
+  it('treats an unreaped zombie as exited in the kill-server wait', () => {
+    // A daemonized tmux server can be reparented to a subreaper that never
+    // reaps adopted orphans. kill(pid, 0) still succeeds for a Z process even
+    // though its fds are closed, so the exit wait must read /proc/<pid>/stat.
+    // Python deliberately does not waitpid(): the JS child watcher reaps a
+    // zombie spawned through shell->exec before the test can observe Z.
+    const dir = root('/tmp/bmx-reaper-zombie-exit-');
+    const receipt = join(dir, 'zombie.pid');
+    const parent = spawn('python3', ['-u', '-c', `import os, time
+pid = os.fork()
+if pid == 0:
+    os._exit(0)
+with open(${JSON.stringify(receipt)}, 'w') as f:
+    f.write(str(pid))
+time.sleep(60)
+`], { detached: true, stdio: 'ignore' });
+    children.add(parent);
+    let zombiePid = 0;
+    let state = '';
+    try {
+      const deadline = Date.now() + 10_000;
+      while (Date.now() < deadline) {
+        try {
+          zombiePid = Number(readFileSync(receipt, 'utf8').trim());
+        } catch { /* pid file not written yet */ }
+        if (zombiePid > 0) {
+          try {
+            const stat = readFileSync(`/proc/${zombiePid}/stat`, 'utf8');
+            state = stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3);
+          } catch (error) {
+            if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+          }
+          if (state === 'Z') break;
+        }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      expect(zombiePid).toBeGreaterThan(1);
+      // Positive control: the fixture really is an unreaped zombie, not a
+      // process that was reaped before the assertion.
+      expect(state).toBe('Z');
+      // Returns immediately for a zombie; a kill(pid, 0)-based wait would
+      // instead burn the full timeout and fail inside the helper.
+      waitForProcessExit(zombiePid, 2_000);
+    } finally {
+      try { process.kill(-parent.pid!, 'SIGKILL'); } catch { /* group already gone */ }
+    }
+  }, 15_000);
 
   it('root sweep retains an unidentified old holder beside a recognized replacement on the same socket', () => {
     // Unlink does not kill the old server, so a replacement can bind the same
