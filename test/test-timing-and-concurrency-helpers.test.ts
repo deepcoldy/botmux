@@ -1,6 +1,6 @@
 import { mkdtempSync, existsSync, mkdirSync, writeFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { execFileSync, spawn, type ChildProcess } from 'node:child_process';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { parseTestMsEnv } from '../src/utils/timing.js';
@@ -16,6 +16,7 @@ import {
   SUBMIT_POST_SESSION_START_GRACE_MS,
 } from '../src/services/submit-failure-diagnosis.js';
 import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
+import { tmuxFenceShimScript, realTmuxBinary } from './helpers/tmux-fence.js';
 import { killChildAndWaitExit } from './helpers/child-exit.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { TMUX_SERVER_LOG_BASENAME } from '../scripts/test-process-reaper.mjs';
@@ -289,36 +290,39 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
     const serverLog = join(root, TMUX_SERVER_LOG_BASENAME);
     const env: NodeJS.ProcessEnv = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog };
 
-    // Announcing client that stays alive through the late bind (~0.3s) and, like
-    // the fence shim monitor, appends a matching `done` once it exits. Without
-    // the completion record the new protocol treats the pending intent as
-    // outstanding until the startup cap (fail-closed).
-    const intentToken = 'fixture-token';
-    const client = spawn('bash', ['-c', [
-      'sleep 1',
-      `printf 'done\\t%s\\t%s\\t%s\\n' ${JSON.stringify(socket)} $$ ${JSON.stringify(intentToken)} >> ${JSON.stringify(serverLog)}`,
-    ].join('; ')], { stdio: 'ignore' });
-    writeFileSync(serverLog, `pending\t${socket}\t${client.pid}\t${intentToken}\n`);
+    // Use the production fence shim as the late binder: its pending token and
+    // monitor-written done belong to the SAME client process that starts the
+    // server, so an unrelated early completion record cannot let cleanup delete
+    // the root before the real late bind. The delayed real tmux sleeps only for
+    // start commands, keeping kill/probe spawns fast.
+    const realTmux = realTmuxBinary(env);
+    if (!realTmux) return; // covered by skipIf; keeps the path type-narrowed
+    const binDir = join(root, 'bin');
+    mkdirSync(binDir, { recursive: true });
+    const delayedReal = join(binDir, 'delayed-real-tmux');
+    writeFileSync(delayedReal, [
+      '#!/bin/sh',
+      'case "$1" in new-session|new|start-server|start) sleep 0.4 ;; esac',
+      `exec ${JSON.stringify(realTmux)} "$@"`,
+    ].join('\n'), { mode: 0o755 });
+    const shim = join(binDir, 'tmux');
+    writeFileSync(shim, tmuxFenceShimScript(delayedReal, [], join(root, 'denied.log'), serverLog), { mode: 0o755 });
+    env.PATH = `${binDir}${delimiter}${env.PATH ?? process.env.PATH ?? ''}`;
 
-    // The late binder runs in a SEPARATE process (cleanupPrivateTmuxRoot is
-    // synchronous and blocks the event loop between settle polls). It recreates
-    // the socket directory before binding, so under the old single-pass cleanup
-    // the root deletion at t≈0 is undone and the late server leaks alive.
-    const starter = spawn('bash', ['-c', `sleep 0.3; mkdir -p ${JSON.stringify(sockDir)}; exec tmux -S ${JSON.stringify(socket)} new-session -d -s anchor sleep 300`], {
-      env,
+    const lateClient = spawn(shim, ['-S', socket, 'new-session', '-d', '-s', 'anchor', 'sleep', '300'], {
+      env: { ...env, TMUX: undefined, TMUX_PANE: undefined },
       stdio: 'ignore',
       detached: true,
     });
-    starter.unref();
 
     let failures: string[] = [];
     try {
       failures = cleanupPrivateTmuxRoot(root, env, ['default']);
     } finally {
-      try { client.kill('SIGKILL'); } catch { /* already exited */ }
+      try { lateClient.kill('SIGKILL'); } catch { /* already exited */ }
     }
 
-    // Let the detached late-binder finish its start sequence; the settled
+    // Let the detached late binder finish its start sequence; the settled
     // cleanup has already reaped the server before returning, this wait only
     // closes scheduling gaps for the post-conditions.
     await new Promise(resolveWait => setTimeout(resolveWait, 1_200));
@@ -329,7 +333,7 @@ describe('cleanupPrivateTmuxRoot pending tmux intents (real tmux)', () => {
     // The reaped server must not answer on the socket.
     let stillServing = true;
     try {
-      execFileSync('tmux', ['-S', socket, 'display-message', '-p', '#{pid}'], { env, timeout: 3_000, stdio: 'ignore' });
+      execFileSync(realTmux, ['-S', socket, 'display-message', '-p', '#{pid}'], { env, timeout: 3_000, stdio: 'ignore' });
     } catch {
       stillServing = false;
     }
