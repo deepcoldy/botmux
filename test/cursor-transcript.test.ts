@@ -26,10 +26,15 @@ import {
   findCursorTranscriptByPid,
   unwrapCursorUserInput,
 } from '../src/services/cursor-transcript.js';
-import { readCursorInputMarker } from '../src/services/codex-transcript.js';
+import {
+  CODEX_CONNECTION_ERROR_CODE,
+  extractLastCodexTurn,
+  readCursorInputMarker,
+} from '../src/services/codex-transcript.js';
 import { baselineJsonlCursor } from '../src/services/jsonl-cursor.js';
 import { CodexBridgeQueue, CURSOR_BUSY_REFRESH_MAX_MS, STRUCTURED_SUBMIT_START_GRACE_MS } from '../src/services/codex-bridge-queue.js';
 import { spawnSyncTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 
 let dir: string;
 let path: string;
@@ -1540,12 +1545,41 @@ describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', 
   const providerError = "Request blocked We are unable to complete this request because it was blocked under the model provider's usage guidelines. Try a less sensitive prompt.";
   const errorFooter = JSON.stringify({ type: 'turn_ended', status: 'error', error: providerError });
 
-  function attach(q: CodexBridgeQueue, backendType: 'tmux' | 'hc', offset = 0): () => void {
-    let state: unknown;
+  function attach(
+    q: CodexBridgeQueue,
+    backendType: 'tmux' | 'hc',
+    offset = 0,
+    opts: { cursorInputMarkers?: boolean; filePath?: string } = {},
+  ): () => void {
+    const filePath = opts.filePath ?? path;
+    const scope: Record<string, unknown> = {
+      bridgeSpecFor: () => cursorBridgeSpec,
+      lastInitConfig: {
+        cliId: 'cursor',
+        adoptMode: false,
+        promptInjection: opts.cursorInputMarkers ? 'full' : 'none',
+      },
+      cursorHcLaunch: undefined,
+      cliSpawnGeneration: 1,
+      backend: undefined,
+      codexBridgeOffset: offset,
+      structuredBridgeIs: (id: string) => id === 'cursor',
+      structuredBridgeDriverState: undefined,
+      effectiveBackendType: backendType,
+      codexBridgeQueue: q,
+      nativeGoalSourcePath: undefined,
+      nativeGoalGeneration: undefined,
+      nativeGoalCardEnabled: () => false,
+    };
+    const ingestPath = loadWorkerFunction<(p: string, o: number) => {
+      events: ReturnType<typeof cursorBridgeSpec.drain>['events'];
+      newOffset: number;
+      state?: unknown;
+    }>('structuredBridgeIngestPath', scope);
     return () => {
-      const result = cursorBridgeSpec.drain(path, offset, { adoptMode: false, state, backendType });
-      offset = result.newOffset;
-      state = result.state;
+      const result = ingestPath(filePath, scope.codexBridgeOffset as number);
+      scope.codexBridgeOffset = result.newOffset;
+      scope.structuredBridgeDriverState = result.state ?? {};
       q.ingest(result.events);
     };
   }
@@ -1587,14 +1621,106 @@ describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', 
     expect(emitted(q)).toEqual([answered('next', 'answer three')]);
   });
 
-  it('closes the turn when the error footer lands in the same read as its tool steps', () => {
+  it('closes the turn when the error footer lands in the same read as its tool steps and classifies TLS errors', () => {
     const q = new CodexBridgeQueue();
     const ingest = attach(q, 'tmux');
     const prompt = 'A prompt whose turn fails after a tool step.';
     q.mark('mid-turn', prompt);
     writeFileSync(path, line(cursorUser(prompt)) + line(assistantStep('先看一下仓库结构', 'Grep')) + FOOTER_ERROR);
     ingest();
-    expect(emitted(q)).toEqual([expect.objectContaining({ turnId: 'mid-turn', terminalStatus: 'failed' })]);
+    expect(q.drainEmittable()).toEqual([expect.objectContaining({
+      turnId: 'mid-turn',
+      terminalStatus: 'failed',
+      terminalErrorCode: CODEX_CONNECTION_ERROR_CODE,
+    })]);
+  });
+
+  it('redacts secrets in the error footer summary', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const prompt = 'A prompt whose provider error echoes a credential.';
+    q.mark('secret', prompt);
+    const leaked = 'sk-1234567890abcdefghijklmnop';
+    writeFileSync(path, line(cursorUser(prompt)) + JSON.stringify({
+      type: 'turn_ended', status: 'error', error: `Upstream rejected key ${leaked}`,
+    }));
+    ingest();
+    const [done] = emitted(q);
+    expect(done).toMatchObject({ turnId: 'secret', terminalStatus: 'failed' });
+    expect(done?.terminalErrorSummary).not.toContain(leaked);
+  });
+
+  it('fails the turn when a usage record precedes the error footer in the same run', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const prompt = 'A prompt whose footer run starts with usage metadata.';
+    q.mark('usage', prompt);
+    const usage = JSON.stringify({ type: 'usage', input_tokens: 120, output_tokens: 0 }) + '\n';
+    writeFileSync(path, line(cursorUser(prompt)) + usage + errorFooter);
+    ingest();
+    expect(emitted(q)).toEqual([
+      { turnId: 'usage', finalText: '', terminalStatus: 'failed', terminalErrorSummary: providerError },
+    ]);
+  });
+
+  it('fails the turn on hc with markers when user line and error footer arrive in separate reads', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'hc', 0, { cursorInputMarkers: true });
+    const prompt = 'A marked hc prompt whose error footer arrives on the next poll.';
+    const marker = createCursorInputMarker();
+    const physical = appendCursorInputMarker(prompt, marker);
+    q.mark('hc-marked', prompt, undefined, undefined, { jsonlPath: path, offsetAtMark: 0 },
+      undefined, false, physical, marker);
+
+    writeFileSync(path, line(cursorUser(physical)));
+    ingest();
+    appendFileSync(path, errorFooter);
+    ingest();
+    expect(emitted(q)).toEqual([
+      { turnId: 'hc-marked', finalText: '', terminalStatus: 'failed', terminalErrorSummary: providerError },
+    ]);
+  });
+
+  it('does not leak an ambiguous raw-PTY error footer onto a later literal turn', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'hc');
+    const literal = '<task>\\\nRead the example project.';
+    q.mark('clean', '<task>\nRead the example project.');
+    q.mark('literal', literal);
+    // Ambiguous raw-PTY input (could be clean with soft-newline or literal) arrives with an error footer.
+    writeFileSync(path, line(cursorUser(literal)) + errorFooter);
+    ingest();
+    expect(emitted(q)).toEqual([]);
+    // Dropping the ambiguous head must not replay that error footer onto the literal turn.
+    q.dropPendingTurn('clean');
+    expect(emitted(q)).toEqual([]);
+    writeCursorTurn(path, turnBody(literal, 'literal real answer'));
+    ingest();
+    expect(emitted(q)).toEqual([answered('literal', 'literal real answer')]);
+  });
+
+  it('fails a turn whose user line and error footer arrive in the same read before mark()', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const prompt = 'A prompt flushed to disk before the worker records its mark.';
+    writeFileSync(path, line(cursorUser(prompt)) + errorFooter);
+    ingest();
+    q.mark('late-mark', prompt);
+    expect(emitted(q)).toEqual([
+      { turnId: 'late-mark', finalText: '', terminalStatus: 'failed', terminalErrorSummary: providerError },
+    ]);
+  });
+
+  it('still delivers a normal reply whose user line and answer span two reads before mark()', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const prompt = 'A prompt answered across two reads before mark().';
+    writeFileSync(path, line(cursorUser(prompt)));
+    ingest();
+    appendFileSync(path, line(assistantFinal('real answer')) + FOOTER_OK);
+    ingest();
+    q.mark('late-mark-ok', prompt);
+    expect(emitted(q)).toEqual([answered('late-mark-ok', 'real answer')]);
   });
 
   it.each(['tmux', 'hc'] as const)('does not pin an error footer from before attach on a later turn on %s', (backendType) => {
@@ -1610,6 +1736,129 @@ describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', 
     appendFileSync(path, line(assistantFinal('answer after attach')) + FOOTER_OK);
     ingest();
     expect(emitted(q)).toEqual([answered('next', 'answer after attach')]);
+  });
+
+  it.each(['tmux', 'hc'] as const)('does not pin a pre-attach error footer split across attach on %s', (backendType) => {
+    // Footer half-written at attach; finishes right after the first poll.
+    writeFileSync(path, line(cursorUser('A prompt whose error footer was mid-write at attach.')) + errorFooter.slice(0, 22));
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, backendType, baselineCursorTranscript(path)!.newOffset);
+    ingest();
+    appendFileSync(path, errorFooter.slice(22));
+    ingest();
+    const next = 'The first live prompt after attach.';
+    q.mark('next', next);
+    writeCursorTurn(path, line(cursorUser(next)), '');
+    ingest();
+    q.mark('queued', 'A prompt queued while the first one runs.');
+    appendFileSync(path, line(assistantFinal('live answer')) + FOOTER_OK);
+    ingest();
+    expect(emitted(q)).toEqual([answered('next', 'live answer')]);
+  });
+
+  it('does not pin an error footer from a turn already running before attach', () => {
+    writeFileSync(path, line(cursorUser('A turn already running before the worker attached.')));
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux', baselineCursorTranscript(path)!.newOffset);
+    ingest();
+    appendFileSync(path, errorFooter);
+    ingest();
+    const next = 'The first live prompt after the pre-attach turn failed.';
+    q.mark('next', next);
+    writeCursorTurn(path, line(cursorUser(next)), '');
+    ingest();
+    q.mark('queued', 'A prompt queued while the first one runs.');
+    appendFileSync(path, line(assistantFinal('live answer')) + FOOTER_OK);
+    ingest();
+    expect(emitted(q)).toEqual([answered('next', 'live answer')]);
+  });
+
+  it('does not pin a pre-attach error footer that lands after a pre-attach tool step', () => {
+    writeFileSync(path, line(cursorUser('A turn running tools before attach.')));
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux', baselineCursorTranscript(path)!.newOffset);
+    appendFileSync(path, line(assistantStep('继续检查', 'Shell')) + errorFooter);
+    ingest();
+    const next = 'The first live prompt after attach.';
+    q.mark('next', next);
+    writeCursorTurn(path, line(cursorUser(next)), '');
+    ingest();
+    q.mark('queued', 'A prompt queued while the first one runs.');
+    appendFileSync(path, line(assistantFinal('live answer')) + FOOTER_OK);
+    ingest();
+    expect(emitted(q)).toEqual([answered('next', 'live answer')]);
+  });
+
+  it('does not pin a pre-attach error footer when the first poll hits an empty read', () => {
+    writeFileSync(path, line(cursorUser('A turn whose footer appears after an empty poll.')));
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux', baselineCursorTranscript(path)!.newOffset);
+    ingest();
+    ingest();
+    appendFileSync(path, errorFooter);
+    ingest();
+    const next = 'The first live prompt after attach.';
+    q.mark('next', next);
+    writeCursorTurn(path, line(cursorUser(next)), '');
+    ingest();
+    q.mark('queued', 'A prompt queued while the first one runs.');
+    appendFileSync(path, line(assistantFinal('live answer')) + FOOTER_OK);
+    ingest();
+    expect(emitted(q)).toEqual([answered('next', 'live answer')]);
+  });
+
+  it('does not pin a late error footer from a turn retired by dropPendingTurn onto the next turn', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const retired = 'A turn retired by the watchdog before its error footer arrives.';
+    q.mark('retired', retired);
+    writeFileSync(path, line(cursorUser(retired)));
+    ingest();
+    q.dropPendingTurn('retired', undefined, true);
+    // Late footer of the retired turn lands while the queue is empty.
+    appendFileSync(path, errorFooter);
+    ingest();
+    const next = 'A fresh turn submitted after the retired one.';
+    q.mark('next', next);
+    writeCursorTurn(path, line(cursorUser(next)), '');
+    ingest();
+    q.mark('queued', 'A prompt queued while the fresh turn runs.');
+    appendFileSync(path, line(assistantFinal('fresh answer')) + FOOTER_OK);
+    ingest();
+    expect(emitted(q)).toEqual([answered('next', 'fresh answer')]);
+  });
+
+  it('does not pin an error footer from a rotated transcript onto an already-open queue turn', () => {
+    const q = new CodexBridgeQueue();
+    const ingestOld = attach(q, 'tmux');
+    const live = 'A turn still open on the old transcript.';
+    q.mark('live', live);
+    writeFileSync(path, line(cursorUser(live)));
+    ingestOld();
+
+    const rotatedPath = join(dir, 'rotated.jsonl');
+    writeFileSync(rotatedPath, line(cursorUser('An old failed turn in another chat.')) + errorFooter);
+    const ingestRotated = attach(q, 'tmux', baselineCursorTranscript(rotatedPath)!.newOffset, { filePath: rotatedPath });
+    ingestRotated();
+    expect(emitted(q)).toEqual([]);
+  });
+
+  it('still fails the next turn after an earlier turn ended with a success footer', () => {
+    const q = new CodexBridgeQueue();
+    const ingest = attach(q, 'tmux');
+    const first = 'A first prompt that succeeds.';
+    const second = 'A second prompt that fails.';
+    q.mark('first', first);
+    q.mark('second', second);
+    writeCursorTurn(path, turnBody(first, 'first answer'), FOOTER_OK);
+    ingest();
+    expect(emitted(q)).toEqual([answered('first', 'first answer')]);
+
+    writeCursorTurn(path, line(cursorUser(second)), errorFooter);
+    ingest();
+    expect(emitted(q)).toEqual([
+      { turnId: 'second', finalText: '', terminalStatus: 'failed', terminalErrorSummary: providerError },
+    ]);
   });
 
   it('does not report an error footer written after the turn already answered', () => {
@@ -1635,6 +1884,8 @@ describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', 
     ['success', FOOTER_OK],
     ['aborted', FOOTER_ABORTED],
     ['success-then-error', FOOTER_OK + FOOTER_ERROR],
+    ['success-then-error-no-newline', FOOTER_OK + FOOTER_ERROR.trimEnd()],
+    ['non-turn-ended-error-then-success', JSON.stringify({ type: 'metrics', status: 'error', error: 'ignored' }) + '\n' + FOOTER_OK],
   ])('leaves an unanswered turn open on a %s footer run', (_status, footer) => {
     const q = new CodexBridgeQueue();
     const ingest = attach(q, 'tmux');
@@ -1644,6 +1895,20 @@ describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', 
     ingest();
     expect(emitted(q)).toEqual([]);
     expect(q.peek()).toEqual([expect.objectContaining({ turnId: 'open', started: true })]);
+  });
+
+  it('skips an empty failed turn in /adopt preamble extraction and shows the last answered turn', () => {
+    writeFileSync(
+      path,
+      turnBody('Earlier question', 'Earlier real answer')
+        + line(cursorUser('Later blocked question'))
+        + errorFooter,
+    );
+    const { events } = drainCursorTranscript(path, 0, { adoptMode: true });
+    expect(extractLastCodexTurn(events)).toEqual({
+      userText: 'Earlier question',
+      assistantText: 'Earlier real answer',
+    });
   });
 });
 
