@@ -24991,11 +24991,17 @@ dialog select[multiple]:hover:not(:disabled):not(:where([data-plugin-dashboard-r
 }
 
 .bot-defaults-page .bd-mermaid .toggle-tx,
+.bot-defaults-page .bd-mermaid .ui-field-title,
 .bot-defaults-page .bd-mermaid .ui-field-title-text,
 .bot-defaults-page .bd-mermaid span[role=status] {
   min-width: 0;
   white-space: normal;
   overflow-wrap: anywhere;
+}
+/* FieldTitle 的 grid 轨道默认 max-content，长标题不会换行；把文本列改为可收缩。 */
+.bot-defaults-page .bd-mermaid .ui-field-title {
+  width: 100%;
+  grid-auto-columns: minmax(0, 1fr) auto;
 }
 .bot-defaults-page .bd-mermaid-inputs {
   display: grid;

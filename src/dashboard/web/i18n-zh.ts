@@ -4939,7 +4939,7 @@ export const zh = {
   'botDefaults.sectionCard': '任务卡片',
   'botDefaults.replyCardMermaidHelp': '默认关闭。需在 Linux 上按文档安装隔离的 Mermaid CLI 渲染环境（需要非特权用户命名空间与 bubblewrap）；环境缺失、沙箱不可用或渲染、上传超时时保留代码原文。适用于普通 botmux send 最终答复、自动转发和共享对话的助手正文；自定义卡片、文件沙盒与只读隔离会话不启用。',
   'botDefaults.replyCardMermaid': 'Mermaid 图表',
-  'botDefaults.replyCardMermaidTitle': '在飞书最终答复中显示图片',
+  'botDefaults.replyCardMermaidTitle': '在飞书最终答复中渲染 Mermaid 图表',
   'botDefaults.replyCardMermaidDescription': '只转换助手答复中的 Mermaid 代码块。原始对话不变，渲染或上传失败时保留源码。',
   'botDefaults.mermaidBlocked': '当前文件沙盒或只读隔离会话会跳过渲染。',
   'botDefaults.mermaidCheck': '检测依赖',

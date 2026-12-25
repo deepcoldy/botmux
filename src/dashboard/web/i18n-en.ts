@@ -4934,7 +4934,7 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.sectionCard': 'Task Cards',
   'botDefaults.replyCardMermaidHelp': 'Off by default. Requires the isolated Mermaid CLI renderer installed on Linux as documented (unprivileged user namespaces and bubblewrap). If the renderer is missing, the sandbox is unavailable, or rendering/upload times out, the source stays visible. Applies to ordinary botmux send final replies, automatic forwarding and shared-conversation assistant bodies; custom cards, file sandboxing and read-isolation sessions are excluded.',
   'botDefaults.replyCardMermaid': 'Mermaid diagrams',
-  'botDefaults.replyCardMermaidTitle': 'Render diagrams as images',
+  'botDefaults.replyCardMermaidTitle': 'Render Mermaid diagrams in final replies',
   'botDefaults.replyCardMermaidDescription': 'Only Mermaid blocks in the assistant’s final reply are converted. The transcript stays intact. Rendering or upload errors preserve the code.',
   'botDefaults.mermaidBlocked': 'Rendering is skipped in file sandbox and read-isolated sessions.',
   'botDefaults.mermaidCheck': 'Check dependencies',
