@@ -257,7 +257,7 @@ function hasFutureIntent(text: string): boolean {
   // Only explicit future modals are strong enough to override an observed
   // outcome. Narrative words such as 后续/随后 can describe past events.
   return /(?:我?会|将要|将会|即将|(?<!已)将|打算|计划(?!已))/.test(text)
-    || /\b(?:will|shall|going to|plan(?:s|ning)? to|intend to|soon(?!\s+after\b))\b/i.test(text);
+    || /\b(?:will|shall|going to|plan(?:s|ning)? to|intend to)\b/i.test(text);
 }
 
 function hasObservedOutcome(text: string): boolean {
@@ -272,9 +272,15 @@ function hasObservedOutcome(text: string): boolean {
 function isConditionalSentence(text: string): boolean {
   if (/[?？]|如果|假如|假设|是否|可能|也许|^若|倘若|如若|要是|一旦|只要/.test(text)) return true;
   if (/\b(?:if|unless|whether|may|might|would)\b/i.test(text) || /\bcould\b(?!\s+not\b)/i.test(text)) return true;
-  const temporal = /^(?:once|after|before|when|until|as soon as)\b/i.test(text)
-    || /[,;]\s*(?:once|after|before|when|until|as soon as)\b/i.test(text);
-  if (temporal && (hasFutureIntent(text) || !hasObservedOutcome(text))) return true;
+  const temporalMatch = /^(?:once|after|before|when|until|as soon as)\b/i.exec(text)
+    ?? /[,;]\s*(?:once|after|before|when|until|as soon as)\b/i.exec(text);
+  if (temporalMatch) {
+    if (hasFutureIntent(text)) {
+      const observedMain = temporalMatch.index === 0 ? text.split(/[,;]/, 1)[0]! : '';
+      if (!hasObservedOutcome(observedMain)) return true;
+    }
+    if (!hasObservedOutcome(text)) return true;
+  }
   const zhTemporal = /(?:^|[,，、\s])(?:通过|完成|结束|保存|回读|修复|合并|部署|构建|测试|打[包完])(?:之?后|以后)\s*(?:$|[,，、\s]|我?会|再|就|将|按|去|把|并|来|则|告诉|告知|说明|通知|回)/.test(text);
   if (zhTemporal && (hasFutureIntent(text) || !hasObservedOutcome(text))) return true;
   if (/(?:^|[,，、\s])(?:等|等待|等到)[^，,。；;]{1,30}(?:之?后|以后|再|才)/.test(text)) return true;
@@ -287,10 +293,10 @@ function isFutureOrPlanning(text: string): boolean {
     || /(?:预计|预期|有望)(?:会|将|要)?(?:在[^，,。；;!?！？]{0,10})?(?:完成|成功|通过|结束|合入|部署|更新|恢复|解决|修复|构建|运行|发布|开始|进行)/.test(text)
     || /会(?:完成|成功|通过|结束|合入|部署|更新|恢复|解决|修复|构建|运行|发布)/.test(text)) return true;
   if (/^(?:计划|准备)/.test(text) && /已|通过了|成功|完成|失败|结束|恢复|解决|合入|就绪/.test(text)) return false;
-  if (/\bplan to\b[^.]*\b(?:was|is|were|are|has been)\s+(?:approved|passed|verified|completed|complete|resolved|failed)\b/i.test(text)) return false;
+  if (/\bplan to\b[^.]*\b(?:failed|passed|completed|complete|deployed|approved|finished|ended)\b/i.test(text)) return false;
   return /^(?:准备|计划|将要|将|预计|稍后|待(?:会儿?)?|打算)/.test(text)
     || /^后续(?:我?会|将要|将会|即将|将|准备|计划|预计|打算)/.test(text)
-    || /\b(?:will|shall|going to|plan(?:s|ning)? to|intend to|soon(?!\s+after\b))\b/i.test(text);
+    || /\b(?:will|shall|going to|plan(?:s|ning)? to|intend to)\b/i.test(text);
 }
 
 function isCancelWaiting(prose: string): boolean {
@@ -380,7 +386,7 @@ function leadingCurrentDisplay(display: string, prose: string): string | undefin
 }
 
 function ongoingActivityDisplay(display: string, prose: string): string | undefined {
-  if (/(?<![未没尚还])已(?:经)?(?:开始|启动|发起|触发|进入|着手)/.test(prose)) return display;
+  if (/(?<![未没尚还])已(?:经)?(?:开始|启动|发起|触发|进入|着手)(?!的)/.test(prose)) return display;
   if (new RegExp(`${SUMMARY_ONGOING_VERB}中$`).test(prose) && !hasNegatedRunningSuffix(prose)) return display;
   if (/(?:进程)?也?在运行$|在跑$/.test(prose) && !hasNegatedRunningSuffix(prose)) return display;
   return undefined;
@@ -404,6 +410,10 @@ function classifySummaryClause(prepared: { display: string; prose: string }): Cl
   if (isCountSnapshot(prose)) return { kind: 'snapshot', display, prose };
   const waiting = extractWaiting(prose);
   if (waiting) return { kind: 'waiting', display: waiting.text, prose, waiting };
+  if (/^随后/.test(prose)) {
+    if (reportsBlocker(prose)) return { kind: 'blocker', display, prose };
+    if (reportsResult(prose)) return { kind: 'result', display, prose };
+  }
   const action = display.match(SUMMARY_ACTION_RE);
   if (action) {
     const actionProse = action[1]!.replace(/^(?:I\s+will|I['’]ll|we\s+will|we['’]ll|I\s+am\s+going\s+to|I['’]m\s+going\s+to)\b\s*/i, '');
@@ -638,8 +648,13 @@ function reportsNoRecurrence(text: string): boolean {
 function resolvesWait(text: string, target: string): boolean {
   const normalize = (value: string) => value.trim().toLowerCase().replace(/^(?:the|an?)\s+/, '');
   const expected = normalize(target);
-  if (/^(?:批准|审批|授权|approval|permission|review|评审)$/i.test(expected)
-    && /已(?:获(?:得)?|通过)?(?:批准|审批|授权)|\b(?:approved|approval (?:was )?(?:granted|received)|granted)\b/i.test(text)) return true;
+  if (/^(?:批准|审批|授权|approval|permission|review|评审)$/i.test(expected)) {
+    if (/\bnot\s+(?:approved|granted)\b|未(?:批准|授权)|拒绝/i.test(text)) return false;
+    const approval = text.match(/^(.+?)\s+(?:(?:is|are|was|were|has been|have been)\s+)?(?:approved|granted)$/i);
+    if (approval && expected === normalize(approval[1]!)) return true;
+    const zhApproval = text.match(/已(?:获(?:得)?|通过)?(批准|审批|授权)$/u);
+    if (zhApproval && expected === normalize(zhApproval[1]!)) return true;
+  }
 
   // Keep an explicit outcome in the match: a PR passing review isn't a merge.
   const zh = text.match(/^(.+?)\s*已(?:经)?(?:全部)?(通过|成功|合入|完成|就绪|恢复|解决|结束)了?$/u)
@@ -865,7 +880,7 @@ function blockerSegmentResolved(segment: string, result: string, inheritedSubjec
   const subject = extractTerminalSubject(result);
   if (subject === undefined) return false;
   if (!subject) return true;
-  if (/^(?:重跑|复跑|重试|rerun|retry|re-run|问题|故障|错误|异常)$/.test(subject)) return true;
+  if (/^(?:重跑|复跑|重试|rerun|retry|re-run)$/.test(subject)) return true;
   const retryBase = subject.replace(/(?:重试|重跑|复跑|重新运行|重新部署|rerun|re-run|retry)$/i, '').trim();
   const segmentSubject = blockerSegmentSubject(segment);
   if (retryBase && retryBase !== subject) {
@@ -901,8 +916,9 @@ function resolveBlockerText(blocker: string, result: string, en: boolean): strin
   const remaining: string[] = [];
   let inheritedSubject = '';
   for (const segment of segments) {
-    const ownSubject = blockerSegmentSubject(segment);
-    const effectiveInherited = ownSubject ? '' : inheritedSubject;
+    const causal = /^(?:因为|由于)/.test(segment);
+    const ownSubject = causal ? '' : blockerSegmentSubject(segment);
+    const effectiveInherited = causal ? inheritedSubject : ownSubject ? '' : inheritedSubject;
     if (!blockerSegmentResolved(segment, result, effectiveInherited)) remaining.push(segment);
     if (ownSubject) inheritedSubject = ownSubject;
   }
@@ -959,6 +975,8 @@ function currentResolvedByOutcome(currentIdentity: string, currentKey: string, o
 function hasObservedClosure(text: string): boolean {
   const closure = /已(?:经)?(?:全部|重新|均|都)*(?:关闭|取消|归档|完成|结束|解决|恢复|停止|通过|成功|合入|就绪)/.exec(text);
   if (!closure) return false;
+  const prefix = text.slice(0, closure.index);
+  if (/后/.test(prefix) && /失败|超时|报错|错误|异常|故障|\b(?:failed|timed out|blocked|denied)\b/i.test(prefix)) return false;
   const tail = text.slice(closure.index + closure[0].length)
     .replace(/(?:无|没有|未发现|未见|不再|没再|未再|已无)(?:任何|明显)?(?:发现)?(?:失败|超时|报错|错误|异常|故障)/g, '');
   return !/失败|超时|报错|错误|异常|故障|未能|没能|未通过|没有通过|未完成|中断|\b(?:failed|timed out|blocked|denied)\b/i.test(tail);
@@ -983,8 +1001,9 @@ function reportsResult(text: string): boolean {
   if (reportsNoRecurrence(text) || /没变|未变|未发现|未复现|没有复现|无法复现|没有重复|没有变化/.test(text)
     || /\b(?:could not|couldn't|unable to) reproduce\b/i.test(text)) return true;
   if (hasObservedClosure(text)) return true;
+  if (/\bnot\s+(?:completed|complete|deployed|passed|approved|finished|ended|successful|succeeded|done|ready)\b/i.test(text)) return false;
   if (/\bplanned\b[^.]*\b(?:completed|complete|deployed|passed|approved|finished|ended|successful|succeeded|done|ready)\b/i.test(text)) return true;
-  if (/\bplan to\b[^.]*\b(?:was|is|were|are|has been)\s+(?:approved|passed|verified|completed|complete|resolved|failed)\b/i.test(text)) return true;
+  if (/\bplan to\b[^.]*\b(?:passed|completed|complete|deployed|approved|finished|ended)\b/i.test(text)) return true;
   if (/未|还没|没有|并未|并非|无法|尚待|留给.{0,8}确认|待确认|待评审|需要(?:全部)?通过|没(?:有|能)?(?:全部|都)?通过|\b(?:not|never|pending|planned|plan to|going to)\b/i.test(text)) return false;
   if (/(?<![未没尚还])已(?:经)?(?:开始|启动|发起|触发|进入|着手)/.test(text) && !hasObservedOutcome(text)) return false;
   if (/^(?:正在|当前正在|目前正在|仍在|还在|继续)/.test(text)) return false;
