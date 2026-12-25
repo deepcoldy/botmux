@@ -336,9 +336,14 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
       turnId: 'om_fail_closed_m1',
     });
     let rejectWorktree!: (reason: AutoWorktreeFailClosedError) => void;
-    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockReturnValueOnce(
-      new Promise<{ dir: string }>((_resolve, reject) => { rejectWorktree = reject; }),
-    );
+    // Attach a no-op rejection handler up front: under loaded bun shards the
+    // run's await reaction can be scheduled after the rejection is reported as
+    // unhandled. The run still consumes the same rejection below.
+    const worktreeGate = new Promise<{ dir: string }>((_resolve, reject) => {
+      rejectWorktree = reject;
+    });
+    worktreeGate.catch(() => {});
+    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockReturnValueOnce(worktreeGate);
     const notify = vi.fn(async () => undefined);
     const run = runAutoWorktreeCommit({
       ds,
@@ -434,9 +439,11 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     });
     getBot(APP_ID).config.defaultWorkingDirAutoWorktreeNotify = false;
     let rejectWorktree!: (reason: AutoWorktreeFailClosedError) => void;
-    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockReturnValueOnce(
-      new Promise<{ dir: string }>((_resolve, reject) => { rejectWorktree = reject; }),
-    );
+    const worktreeGate = new Promise<{ dir: string }>((_resolve, reject) => {
+      rejectWorktree = reject;
+    });
+    worktreeGate.catch(() => {});
+    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockReturnValueOnce(worktreeGate);
     const notifyGate = deferred<void>();
     const notify = vi.fn(() => notifyGate.promise);
     const run = runAutoWorktreeCommit({
