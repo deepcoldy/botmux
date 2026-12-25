@@ -65,6 +65,8 @@ export interface UsageLedgerRecord {
   recoveryScanIno?: number;
   recoveryTokenAt?: number | null;
   recoveryPreviousAt?: number | null;
+  recoveryReplaying?: true;
+  recoveryNotice?: SessionTokenUsage['recoveryNotice'];
   /** Baseline reset epoch this delta was measured in — lets the ledger itself
    *  re-seed a lost baseline (crash recovery) without ambiguity. */
   epoch: number;
@@ -148,6 +150,8 @@ interface SessionBaseline {
   recoveryScanIno?: number;
   recoveryTokenAt?: number | null;
   recoveryPreviousAt?: number | null;
+  recoveryReplaying?: true;
+  recoveryNotice?: SessionTokenUsage['recoveryNotice'];
   /** True only for a non-billable pre-ownership recovery frontier. */
   recoveryAnchor?: true;
   ownedSince?: number;
@@ -276,6 +280,7 @@ function baselineFromLedger(
     return {};
   }
   let best: SessionBaseline | undefined;
+  const frontiers = new Map<string, SessionBaseline>();
   let ownedSince: number | undefined;
   let tornFiles: Set<string> | undefined;
   for (const name of files) {
@@ -306,7 +311,7 @@ function baselineFromLedger(
         }
         const latest = rec;
         const semanticsPresent = Object.prototype.hasOwnProperty.call(latest, 'inputTokenSemantics');
-        best = newerBaseline(best, normalizeBaseline({
+        const point = normalizeBaseline({
           inputTokens: finiteNum(latest.totalInputTokens),
           outputTokens: finiteNum(latest.totalOutputTokens),
           cacheReadTokens: finiteNum(latest.totalCacheReadTokens),
@@ -316,6 +321,8 @@ function baselineFromLedger(
           ...(typeof latest.nativeCheckpoint === 'string' ? { nativeCheckpoint: latest.nativeCheckpoint } : {}),
           ...(latest.recoveryAnchor === true ? {
             recoveryAnchor: true as const,
+            ...(latest.recoveryReplaying === true ? { recoveryReplaying: true as const } : {}),
+            ...(latest.recoveryNotice ? { recoveryNotice: latest.recoveryNotice } : {}),
             ...(typeof latest.ownedSince === 'number' && Number.isFinite(latest.ownedSince)
               ? { ownedSince: latest.ownedSince } : {}),
             ...(typeof latest.nativeOffset === 'number' && Number.isSafeInteger(latest.nativeOffset) && latest.nativeOffset >= 0
@@ -348,11 +355,29 @@ function baselineFromLedger(
             inputTokens: finiteNum(latest.totalInputTokens), outputTokens: finiteNum(latest.totalOutputTokens),
             cacheReadTokens: finiteNum(latest.totalCacheReadTokens), cacheCreateTokens: finiteNum(latest.totalCacheCreateTokens),
           }),
-        }, cliId));
+        }, cliId);
+        best = newerBaseline(best, point);
+        if (cliId === 'codex' && point?.recoveryAnchor && point.cliSessionId) {
+          frontiers.set(point.cliSessionId, newerBaseline(frontiers.get(point.cliSessionId), point)!);
+        }
       } catch {
         // Never infer a zero baseline from an incomplete scan or log raw rows.
         if (threadId) throw new Error(`Invalid usage record in ${name}`);
       }
+    }
+  }
+  // A crash after the first delta may leave the exact token checkpoint
+  // outside both the tail and the initial scan windows. Retain only the
+  // earlier seek coordinates, never its totals or pre-ownership status.
+  if (best?.cliSessionId && best.nativeCheckpoint && !best.recoveryAnchor) {
+    const hint = frontiers.get(best.cliSessionId);
+    if (hint && (hint.epoch ?? 0) < (best.epoch ?? 0)) {
+      best.recoveryScanOffset = hint.recoveryScanOffset;
+      best.recoveryScanLineOffset = hint.recoveryScanLineOffset;
+      best.recoveryScanCheckpoint = hint.recoveryScanCheckpoint;
+      best.recoveryScanDev = hint.recoveryScanDev;
+      best.recoveryScanIno = hint.recoveryScanIno;
+      best.recoveryNotice = hint.recoveryNotice;
     }
   }
   return { baseline: best, ownedSince, tornFiles };
@@ -815,6 +840,8 @@ function appendCodexRecoveryFrontier(
   frontier: {
     dev: number; ino: number; offset: number; lineOffset: number;
     checkpoint: string; model: string; at: Date | null; previousAt: number | null;
+    replaying?: true;
+    notice?: SessionTokenUsage['recoveryNotice'];
   },
   ownedSince: number,
   journalAt: Date,
@@ -851,6 +878,8 @@ function appendCodexRecoveryFrontier(
     recoveryScanDev: frontier.dev, recoveryScanIno: frontier.ino,
     recoveryTokenAt: frontier.at?.getTime() ?? null,
     recoveryPreviousAt: frontier.previousAt,
+    ...(frontier.replaying ? { recoveryReplaying: true as const } : {}),
+    ...(frontier.notice ? { recoveryNotice: frontier.notice } : {}),
     recoveryAnchor: true, ownedSince,
     cliSessionId: args.cliSessionId,
     // Every persisted frontier is a new recovery generation. Replaying the same
@@ -875,6 +904,8 @@ function appendCodexRecoveryFrontier(
     recoveryScanDev: frontier.dev, recoveryScanIno: frontier.ino,
     recoveryTokenAt: frontier.at?.getTime() ?? null,
     recoveryPreviousAt: frontier.previousAt,
+    ...(frontier.replaying ? { recoveryReplaying: true as const } : {}),
+    ...(frontier.notice ? { recoveryNotice: frontier.notice } : {}),
     model: frontier.model,
     inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
     totalInputTokens: cur.inputTokens, totalOutputTokens: cur.outputTokens,

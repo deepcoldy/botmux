@@ -912,13 +912,17 @@ describe('Codex thread changes inside a BotMux session', () => {
 
   function withTopic(run: (topic: {
     select: (id: string) => void; own: () => void; count: (input: number) => void;
-    flush: () => void; restart: () => void; anchor: () => void;
+    flush: () => void; restart: (loseState?: boolean) => void; anchor: () => void;
     events: () => ReturnType<typeof readLedgerRecords>;
   }) => void, startAnchored = false) {
     const root = mkdtempSync(join(tmpdir(), 'thread-boundary-'));
     const ledgerDir = join(root, 'ledger');
     const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'a' } } as any;
-    const restart = () => { __resetUsageLedgerMemoryForTest(); __resetSessionUsageCachesForTest(); };
+    const restart = (loseState = false) => {
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      if (loseState) rmSync(join(ledgerDir, 'state-default.json'), { force: true });
+    };
     const select = (id: string) => {
       ds.session.cliSessionId = id;
       paths.rollout = join(root, id + '.jsonl');
@@ -1385,4 +1389,197 @@ describe('Codex thread changes inside a BotMux session', () => {
       rmSync(root, { recursive: true, force: true });
     }
   });
+
+  function padRolloutTo(size: number) {
+    const chunk = ('{"type":"notice"}'.padEnd(65535) + '\n').repeat(16);
+    let remaining = size - statSync(paths.rollout).size;
+    while (remaining >= chunk.length) {
+      appendFileSync(paths.rollout, chunk);
+      remaining -= chunk.length;
+    }
+    if (remaining > 0) appendFileSync(paths.rollout, ' '.repeat(remaining - 1) + '\n');
+  }
+
+  it('resumes at the next segment when each of the two windows ends exactly at a file boundary', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b');
+      const first = paths.rollout;
+      count(100); padRolloutTo(MAX_USAGE_TRANSCRIPT_BYTES);
+      paths.rollout = join(first, '..', 'second.jsonl');
+      const second = paths.rollout;
+      count(104); padRolloutTo(MAX_USAGE_TRANSCRIPT_BYTES);
+      paths.rollout = join(first, '..', 'third.jsonl');
+      paths.segments = [first, second, paths.rollout];
+      own(); count(110); flush();
+      restart(true); flush(); restart(true); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 6]);
+    });
+  }, 30_000);
+
+  it('reads a token row split by the first window at the start of a continuation', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(100);
+      padRolloutTo(MAX_USAGE_TRANSCRIPT_BYTES - 30);
+      const first = paths.rollout;
+      paths.rollout = join(first, '..', 'next.jsonl');
+      paths.segments = [first, paths.rollout];
+      count(105); own(); count(110); flush();
+      restart(true); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 5]);
+    });
+  }, 30_000);
+
+  it('resumes more than two windows of unowned history after restart and state loss', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-owned-resume-'));
+    const ledgerDir = join(root, 'ledger');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'a' } } as any;
+    const opts = { ledgerDir, now: new Date('2026-01-03T00:01:00Z') };
+    const restart = () => {
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      rmSync(join(ledgerDir, 'state-default.json'), { force: true });
+    };
+    try {
+      paths.segments = [];
+      paths.rollout = join(root, 'a.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(110, 6, 10, 116, '2026-01-01T10:00:00Z') + '\n');
+      recordUsageForDaemonSession(ds, opts);
+      ds.session.cliSessionId = 'b';
+      paths.rollout = join(root, 'b.jsonl');
+      // The only baseline and the active model are in the first window.
+      writeFileSync(paths.rollout, '{"type":"turn_context","payload":{"model":"old-model"}}\n'
+        + nativeCountLine(100, 1, 0, 101, '2026-01-01T12:00:00Z') + '\n');
+      padRolloutTo(2 * MAX_USAGE_TRANSCRIPT_BYTES + 2 * 1024 * 1024);
+      recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-02T00:00:00Z') });
+      appendFileSync(paths.rollout, nativeCountLine(110, 2, 0, 112, '2026-01-03T00:00:00Z') + '\n');
+
+      expect(recordUsageForDaemonSession(ds, opts)).toBeNull();
+      expect(readLedgerRecords(ledgerDir).filter(r => !r.kind).map(r => r.inputTokens)).toEqual([100]);
+      restart();
+      expect(reconcileUsageForDaemonSession(ds, opts)).toMatchObject({
+        inputTokens: 10, outputTokens: 1, model: 'old-model', ts: '2026-01-03T00:00:00.000Z',
+      });
+      restart();
+      expect(recordUsageForDaemonSession(ds, opts)).toBeNull();
+      expect(readLedgerRecords(ledgerDir).filter(r => !r.kind).map(r => r.inputTokens)).toEqual([100, 10]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 30_000);
+
+  it('advances through multiple unowned prefixes across a reset, appends and a failed first write', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(400);
+      padRolloutTo(2 * MAX_USAGE_TRANSCRIPT_BYTES + 1024);
+      count(100);
+      padRolloutTo(4 * MAX_USAGE_TRANSCRIPT_BYTES + 1024);
+      own(); count(110); flush();
+      restart(); count(115); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50]);
+      restart(); withJournalUnavailable(flush);
+      restart(); flush(); restart(); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 10, 5]);
+    });
+  }, 30_000);
+
+  it.each(['same', 'next'])('rejects a changed unowned checkpoint when the %s segment grows', segment => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(100);
+      const first = paths.rollout;
+      const row = JSON.parse(readFileSync(first, 'utf8'));
+      if (segment === 'next') {
+        row.payload.extra = 'x'.repeat(70 * 1024);
+        writeFileSync(first, JSON.stringify(row) + '\n');
+        paths.rollout = join(first, '..', 'next.jsonl');
+        paths.segments = [first, paths.rollout];
+        writeFileSync(paths.rollout, '');
+      }
+      padRolloutTo(2 * MAX_USAGE_TRANSCRIPT_BYTES + 1024);
+      own(); count(110); flush();
+      row.payload.info.total_token_usage.input_tokens = 105;
+      writeFileSync(first, JSON.stringify(row) + '\n', { flag: 'r+' });
+      count(115); restart(true); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50]);
+      restart(); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 5, 5]);
+    });
+  }, 30_000);
+
+  it('preserves a state-only anchor when a switch needs multiple scans', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(100); padRolloutTo(2 * MAX_USAGE_TRANSCRIPT_BYTES + 1024);
+      own(); count(110); flush();
+      restart(true); flush();
+      select('a'); count(55); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([10, 5]);
+    }, true);
+  }, 30_000);
+
+  it('recognizes the replay of a pre-ownership reset beyond a saved prefix', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(200); count(50); count(100);
+      const history = readFileSync(paths.rollout);
+      padRolloutTo(2 * MAX_USAGE_TRANSCRIPT_BYTES + 1024);
+      appendFileSync(paths.rollout, history);
+      own(); count(110); flush();
+      restart(true); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 10]);
+    });
+  }, 30_000);
+
+  it('ignores a partial replay of older, lower counts in a continuation segment', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(50);
+      const early = readFileSync(paths.rollout);
+      count(100); padRolloutTo(2 * MAX_USAGE_TRANSCRIPT_BYTES + 1024);
+      const first = paths.rollout;
+      paths.rollout = join(first, '..', 'next.jsonl');
+      paths.segments = [first, paths.rollout];
+      writeFileSync(paths.rollout, early);
+      own(); count(110); flush();
+      restart(true); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 10]);
+    });
+  }, 30_000);
+
+  function appendOversizedNotice() {
+    appendFileSync(paths.rollout, '{"type":"notice","text":"');
+    const chunk = 'x'.repeat(1024 * 1024);
+    while (statSync(paths.rollout).size < 2 * MAX_USAGE_TRANSCRIPT_BYTES + chunk.length) {
+      appendFileSync(paths.rollout, chunk);
+    }
+    appendFileSync(paths.rollout, '"}\n');
+  }
+
+  it('continues past an oversized notice spanning more than two windows after an append', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(100);
+      appendOversizedNotice();
+      own(); count(110); flush();
+      count(115);
+      restart(true); flush(); restart(true); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 10, 5]);
+    });
+  }, 30_000);
+
+  it.each(['many', 'one'])('finds a partially committed switch outside the tail after state loss (%s notice)', notices => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(100);
+      if (notices === 'one') appendOversizedNotice();
+      else padRolloutTo(2 * MAX_USAGE_TRANSCRIPT_BYTES + 1024);
+      own(); count(110);
+      padRolloutTo(statSync(paths.rollout).size + 40 * 1024 * 1024);
+      count(118); flush(); restart(true);
+      const append = vi.mocked(appendFileSync);
+      const original = append.getMockImplementation()!;
+      append.mockImplementation((file, data, options) => {
+        if (JSON.parse(String(data)).inputTokens === 8) throw new Error('second append failed');
+        return original(file, data, options);
+      });
+      try { flush(); } finally { append.mockImplementation(original); }
+      expect(events().map(r => r.inputTokens)).toEqual([50, 10]);
+      restart(true); flush(); restart(true); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 10, 8]);
+    });
+  }, 30_000);
 });

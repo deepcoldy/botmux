@@ -72,7 +72,7 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
   nativeDev?: number;
   nativeIno?: number;
   /** Durable complete-line scan coordinates, distinct from the last token
-   *  checkpoint above. Present only on pre-ownership recovery anchors. */
+   *  checkpoint above. After a partial commit they are only a seek hint. */
   recoveryAnchor?: true;
   recoveryScanOffset?: number;
   recoveryScanLineOffset?: number;
@@ -81,6 +81,10 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
   recoveryScanIno?: number;
   recoveryTokenAt?: number | null;
   recoveryPreviousAt?: number | null;
+  recoveryReplaying?: true;
+  /** Partial progress inside a single non-token notice. The preceding
+   *  complete line remains the durable recovery checkpoint. */
+  recoveryNotice?: { offset: number; size: number; mtimeMs: number; ctimeMs: number };
   /** Offset of the model line active for this snapshot; never serialized. */
   nativeModelOffset?: number;
   /** True when the model dimension is degraded because the bounded Codex/TraeX
@@ -2143,6 +2147,29 @@ function findCodexCheckpointOffset(path: string, checkpoint: string): number | n
   }
 }
 
+/** Check the entire token line, including metadata larger than the normal
+ *  source-record cache limit. Never materialize the intervening history. */
+function codexTokenCheckpointAt(path: string, st: Stats, offset: number): string | null {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  const unchanged = (s: Stats) => s.isFile() && s.dev === st.dev && s.ino === st.ino && s.size === st.size
+    && s.mtimeMs === st.mtimeMs && s.ctimeMs === st.ctimeMs;
+  try {
+    if (!unchanged(fstatSync(fd))) return null;
+    const hash = createHash('sha256');
+    const buf = Buffer.alloc(CODEX_USAGE_SOURCE_RECORD_MAX_BYTES);
+    const end = Math.min(st.size, offset + MAX_USAGE_TRANSCRIPT_BYTES);
+    while (offset < end) {
+      const read = readSync(fd, buf, 0, Math.min(buf.length, end - offset), offset);
+      if (!read) return null;
+      const nl = buf.subarray(0, read).indexOf(0x0a);
+      hash.update(buf.subarray(0, nl < 0 ? read : nl));
+      if (nl >= 0) return unchanged(fstatSync(fd)) && unchanged(statSync(path)) ? hash.digest('hex') : null;
+      offset += read;
+    }
+    return null;
+  } finally { closeSync(fd); }
+}
+
 type UsageRecoveryPoints = Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> & {
   /** Furthest validated complete-line boundary in a capped, entirely
    *  pre-ownership scan. Non-enumerable so the API remains a point array. */
@@ -2150,6 +2177,8 @@ type UsageRecoveryPoints = Array<{ at: Date; usage: SessionTokenUsage; reset?: t
     dev: number; ino: number; offset: number; lineOffset: number;
     checkpoint: string; model: string;
     at: Date | null; previousAt: number | null; usage: SessionTokenUsage;
+    replaying?: true;
+    notice?: SessionTokenUsage['recoveryNotice'];
   };
 };
 
@@ -2163,6 +2192,7 @@ export function getSessionUsageRecovery(
   const fromOwnedThreadStart = fromOwnedThread && !previous.nativeCheckpoint;
   const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
   const equal = (a: SessionTokenUsage, b: SessionTokenUsage) => fields.every(k => a[k] === b[k]);
+  let rebuildPrefix = false;
   const recover = (paths: string[], resume?: {
     dev?: number; ino?: number; offset: number; line?: string; model: string;
     scanOffset?: number; scanLineOffset?: number; scanCheckpoint?: string;
@@ -2171,10 +2201,13 @@ export function getSessionUsageRecovery(
   }) => {
     const aggregate = newTokenUsageAggregate();
     const recovered: UsageRecoveryPoints = [];
-    let last = previous;
+    let last: SessionTokenUsage = rebuildPrefix ? {
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+      in: 0, out: 0, turns: 0, model: '',
+    } : previous;
     // A newly owned thread has no physical zero token_count checkpoint.
     // Its first delta must be read from the beginning, never from a stale cursor.
-    let anchored = fromOwnedThreadStart;
+    let anchored = fromOwnedThreadStart || rebuildPrefix;
     let previousAt: number | null = resume?.recoveryPreviousAt ?? null;
     let checkpoint: typeof cursor;
     let checkpointAt: number | null = resume?.recoveryTokenAt ?? null;
@@ -2183,11 +2216,26 @@ export function getSessionUsageRecovery(
     const seenCheckpoints = new Set<string>();
     let extraWindowAvailable = true;
     let scanResume = resume?.scanOffset !== undefined ? resume : undefined;
-    if (scanResume && previous.nativeCheckpoint) seenCheckpoints.add(previous.nativeCheckpoint);
-    for (const path of paths) {
+    // Several segments may end in byte-identical notices. Prefer the saved
+    // file when it still exists; only fall back to a replacement if it is gone.
+    const segmentFor = (dev?: number, ino?: number) => ino === undefined ? -1 : paths.findIndex(path => {
+      const st = statSync(path);
+      return st.dev === dev && st.ino === ino;
+    });
+    const savedSegment = segmentFor(scanResume?.scanDev, scanResume?.scanIno);
+    let replaying = !!scanResume && previous.recoveryReplaying === true;
+    if (scanResume && fromOwnedThread && previous.nativeCheckpoint) seenCheckpoints.add(previous.nativeCheckpoint);
+    const canCommit = () => anchored && !replaying && recovered.length > 0 && fields.every(k => last[k] <= current[k])
+      && (ownedSince === undefined || recovered[recovered.length - 1].at.getTime() >= ownedSince);
+    for (const [segment, path] of paths.entries()) {
+      if (scanResume && savedSegment >= 0 && segment !== savedSegment) continue;
       const st = statSync(path);
       let durableFromOffset: number | undefined;
       let durableModel: string | undefined;
+      let insideNotice = false;
+      let scannedFrontier: {
+        offset: number; lineOffset: number; checkpoint: string; model: string;
+      } | undefined;
       if (scanResume) {
         const candidate = scanResume;
         if (candidate.scanLineOffset === undefined || candidate.scanCheckpoint === undefined
@@ -2196,7 +2244,7 @@ export function getSessionUsageRecovery(
         let verified = false;
         let lineCount = 0;
         const verification = scanJsonlFromOffset(path, candidate.scanLineOffset, {
-          endOffset: candidate.scanOffset,
+          endOffset: candidate.scanOffset, expectedStat: st,
           onLine(line, offset) {
             lineCount += 1;
             verified = lineCount === 1 && offset === candidate.scanLineOffset
@@ -2206,11 +2254,43 @@ export function getSessionUsageRecovery(
         // A replacement inode is safe only when the persisted complete line is
         // byte-identical at the same coordinates. Otherwise try another segment.
         if (!verification || verification.newOffset !== candidate.scanOffset || !verified || lineCount !== 1) continue;
+        // A long run of identical notices may hide an in-place edit of the
+        // token count that supplied the baseline. Verify that line separately.
+        if (fromOwnedThread && previous.nativeCheckpoint && previous.nativeOffset !== undefined
+          && previous.nativeCheckpoint !== candidate.scanCheckpoint) {
+          const sameSegment = previous.nativeDev === candidate.scanDev && previous.nativeIno === candidate.scanIno;
+          const tokenSegment = sameSegment ? segment : segmentFor(previous.nativeDev, previous.nativeIno);
+          if (tokenSegment < 0 || tokenSegment > segment) return null;
+          const tokenPath = paths[tokenSegment];
+          const tokenStat = sameSegment ? st : statSync(tokenPath);
+          const token = codexTokenCheckpointAt(tokenPath, tokenStat, previous.nativeOffset);
+          if (!token) return null;
+          if (token !== previous.nativeCheckpoint) {
+            // Only rebuild a prefix on the original file. A changed replacement
+            // must not silently supersede an existing recovery anchor.
+            rebuildPrefix = tokenStat.dev === previous.nativeDev && tokenStat.ino === previous.nativeIno;
+            return null;
+          }
+        }
         durableFromOffset = candidate.scanOffset;
         durableModel = candidate.model;
+        const notice = previous.recoveryNotice;
+        scannedFrontier = {
+          offset: candidate.scanOffset, lineOffset: candidate.scanLineOffset,
+          checkpoint: candidate.scanCheckpoint, model: candidate.model,
+        };
+        if (notice && Number.isSafeInteger(notice.offset)
+          && notice.offset > candidate.scanOffset && notice.offset < st.size
+          && st.dev === candidate.scanDev && st.ino === candidate.scanIno
+          && st.size === notice.size && st.mtimeMs === notice.mtimeMs && st.ctimeMs === notice.ctimeMs) {
+          insideNotice = true;
+          durableFromOffset = notice.offset;
+        }
         scanResume = undefined;
         resume = undefined;
-        anchored = true;
+        // Once a billable checkpoint exists it must be rediscovered exactly.
+        anchored = fromOwnedThread;
+        if (durableFromOffset === st.size && segment + 1 < paths.length) continue;
       }
       if (resume?.dev !== undefined && (st.dev !== resume.dev || st.ino !== resume.ino)) return null;
       if (resume && !anchored && resume.line === undefined && resume.offset > st.size) continue;
@@ -2224,27 +2304,22 @@ export function getSessionUsageRecovery(
         if (historicalModel === null) return null;
         aggregate.model = historicalModel;
       }
-      let dropResidual = false;
+      let dropResidual = insideNotice;
       let residualDropped = false;
-      let scannedFrontier: {
-        offset: number; lineOffset: number; checkpoint: string; model: string;
-      } | undefined;
       while (true) {
         const scanEndOffset = Math.min(st.size, fromOffset + remainingScanBytes);
-        if (scanEndOffset <= fromOffset) {
-          return anchored && recovered.length > 0 && fields.every(k => last[k] <= current[k])
-            ? { recovered, checkpoint }
-            : null;
-        }
+        if (scanEndOffset <= fromOffset) return canCommit() ? { recovered, checkpoint } : null;
         const capped = scanEndOffset < st.size;
         const scannedBytes = scanEndOffset - fromOffset;
         remainingScanBytes -= scannedBytes;
         let skipSegment = false;
         const priorSegmentEnd = anchored ? previousAt : null;
-        const scan = scanJsonlFromOffset(path, fromOffset, { endOffset: scanEndOffset, onLine(line, offset) {
+        const scan = scanJsonlFromOffset(path, fromOffset, {
+          endOffset: scanEndOffset, expectedStat: fromOwnedThread ? st : undefined, onLine(line, offset) {
           if (dropResidual) {
             dropResidual = false;
-            residualDropped = true;
+            residualDropped = !insideNotice;
+            insideNotice = false;
             return;
           }
           if (invalid) return;
@@ -2288,6 +2363,16 @@ export function getSessionUsageRecovery(
             if (anchored) previousAt = ms;
             return;
           }
+          // Replayed counts can straddle a reset before the saved prefix.
+          // A higher old total needs the exact post-reset checkpoint again.
+          if (previous.recoveryAnchor && last === previous && ms !== null && previousAt !== null && ms < previousAt) {
+            if (fields.some(k => usage[k] > last[k])) replaying = true;
+            return;
+          }
+          if (replaying) {
+            if (usage.nativeCheckpoint !== last.nativeCheckpoint) { invalid = true; return; }
+            replaying = false;
+          }
           if (seenCheckpoints.has(usage.nativeCheckpoint)) {
             // A continuation may replay history across counter resets. Native row
             // identity, not cumulative totals, distinguishes replay from new usage.
@@ -2329,33 +2414,42 @@ export function getSessionUsageRecovery(
           break;
         }
         if (!scan || invalid) return null;
-        if (capped) {
+        const atBoundary = fromOwnedThread && !capped && remainingScanBytes === 0 && segment + 1 < paths.length;
+        if (capped || atBoundary) {
           // Commit only a proven prefix; its checkpoint advances baseline and
           // cursor together. If no checkpoint fits, allow ONE additional
           // bounded window rather than stranding the baseline forever.
           // A prefix entirely before adoption cannot advance the ledger.
-          if (anchored && recovered.length > 0 && fields.every(k => last[k] <= current[k])
-            && (ownedSince === undefined || recovered[recovered.length - 1].at.getTime() >= ownedSince)) {
-            return { recovered, checkpoint };
-          }
+          if (canCommit()) return { recovered, checkpoint };
+          const startsNotice = /^\s*\{\s*"type"\s*:\s*"notice"\s*[,}]/.test(scan.pendingTail.slice(0, 256));
           if (extraWindowAvailable) {
             extraWindowAvailable = false;
-            // Resume at the durable newline frontier when one exists. If the
-            // whole first window was one record, advance by its byte cap and
-            // drop only that residual leading fragment on the next pass.
-            dropResidual = scan.newOffset === fromOffset;
-            const nextFromOffset = scan.newOffset > fromOffset ? scan.newOffset : scanEndOffset;
+            if (atBoundary) {
+              remainingScanBytes = MAX_USAGE_TRANSCRIPT_BYTES;
+              break;
+            }
+            // An earlier segment may have used nearly the entire budget.
+            // Re-read a split first row from its start, even at byte zero.
+            dropResidual = scan.newOffset === fromOffset && (!fromOwnedThread || startsNotice || insideNotice);
+            if (dropResidual && startsNotice) insideNotice = true;
+            const nextFromOffset = dropResidual ? scanEndOffset : scan.newOffset;
             remainingScanBytes = scanEndOffset + MAX_USAGE_TRANSCRIPT_BYTES - nextFromOffset;
             fromOffset = nextFromOffset;
             continue;
           }
+          // A notice larger than both windows may have no newline at all
+          // after the checkpoint. Never skip a partial token or model row.
+          const notice = capped && (insideNotice || startsNotice)
+            ? { offset: scanEndOffset, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs } : undefined;
           if (ownedSince !== undefined && anchored && scannedFrontier && !residualDropped
-            && scannedFrontier.offset === scan.newOffset
+            && (insideNotice || scannedFrontier.offset === scan.newOffset)
             && (checkpointAt === null || checkpointAt < ownedSince)
-            && (recovered.length > 0 || previous.recoveryScanOffset === undefined
+            && (previousAt === null || previousAt < ownedSince)
+            && (notice || recovered.length > 0 || previous.recoveryScanOffset === undefined
               || st.dev !== previous.recoveryScanDev || st.ino !== previous.recoveryScanIno
-              || scannedFrontier.offset > previous.recoveryScanOffset)
-            && fields.every(k => last[k] <= current[k])) {
+              || scannedFrontier.offset > previous.recoveryScanOffset)) {
+            // A later pre-ownership reset can make last larger than current.
+            // Only billable points require the snapshot ceiling in canCommit.
             // The ownedSince gate above still prevents an early first-window
             // return. After the second window persist a byte frontier even when
             // no token_count appeared, retaining token and time state separately.
@@ -2366,6 +2460,8 @@ export function getSessionUsageRecovery(
                 checkpoint: scannedFrontier.checkpoint, model: scannedFrontier.model,
                 at: checkpointAt === null ? null : new Date(checkpointAt),
                 previousAt, usage: last,
+                ...(replaying ? { replaying: true as const } : {}),
+                notice,
               },
             });
             return { recovered, checkpoint };
@@ -2375,7 +2471,7 @@ export function getSessionUsageRecovery(
         break;
       }
     }
-    if (scanResume) return null;
+    if (scanResume || replaying) return null;
     if (!anchored || !equal(last, current)
       || (current.nativeCheckpoint && last.nativeCheckpoint !== current.nativeCheckpoint)) return null;
     return { recovered, checkpoint };
@@ -2409,7 +2505,7 @@ export function getSessionUsageRecovery(
         : ''
     ),
   } : undefined;
-  const ownedScanResume = fromOwnedThread && previous.recoveryAnchor
+  const scanHint = (fromOwnedThread ? previous.recoveryAnchor : previous.nativeCheckpoint)
     && previous.recoveryScanOffset !== undefined && previous.recoveryScanLineOffset !== undefined
     && previous.recoveryScanCheckpoint ? {
       offset: previous.nativeOffset ?? previous.recoveryScanLineOffset,
@@ -2423,11 +2519,17 @@ export function getSessionUsageRecovery(
       recoveryPreviousAt: previous.recoveryPreviousAt ?? null,
     } : undefined;
   try {
-    const result = ownedScanResume
-      ? recover(resolveSessionTranscriptPaths(q), ownedScanResume)
+    let result = fromOwnedThread && scanHint
+      ? recover(resolveSessionTranscriptPaths(q), scanHint)
       : (!fromOwnedThread && cursor && recover([path], cursor))
         || (offsetResume && recover(resolveSessionTranscriptPaths(q), offsetResume))
+        || (scanHint && recover(resolveSessionTranscriptPaths(q), scanHint))
         || recover(resolveSessionTranscriptPaths(q));
+    if (rebuildPrefix) {
+      result = recover(resolveSessionTranscriptPaths(q));
+      // A changed token row may replace a non-billable frontier only.
+      if (!result?.recovered.preOwnershipFrontier) return null;
+    }
     if (!result) return null;
     if (result.checkpoint) {
       if (usageRecoveryCursor.size >= USAGE_FILE_CACHE_MAX_ENTRIES && !usageRecoveryCursor.has(path)) {
