@@ -10110,7 +10110,7 @@ const ASK_HELP_BODY = [
   '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
   '  ask buttons --answerer-label <text>  指定答题人的显示名（需配合 --answerer，未授权点击时在 toast 中提示）',
   '  ask buttons --no-custom | --quick    关闭自定义输入；单选无预选时渲染为一击即提交的 quick 卡片',
-  '                                       默认不传，卡片保留自定义回复输入框；仅在明确只要点选时使用',
+  '                                       默认不传，保留自定义回复（Lark 为卡内输入框，企微为文字作答）；仅在明确只要点选时使用',
   '  ask buttons --no-text-reply          仅允许点击卡片作答，禁止话题文字回复自动结算并隐藏文字回复提示',
   '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
   '  ask buttons --no-wait               只登记卡片、确认送达后立即返回 pending JSON 并退出；作答后 daemon 经原会话续跑；长等待须同时给 --timeout 3600 或 0，否则仍按默认 300 秒超时',

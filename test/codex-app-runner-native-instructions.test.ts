@@ -197,9 +197,20 @@ describe('codex-app runner instructions in a native gateway core', () => {
     if (locale === 'zh') {
       expect(bare).toContain('短进度优先纯文本');
       expect(native).not.toContain('短进度优先纯文本');
+      // 原生网关为 Lark/企微共用：只能承诺频道中性的自定义回复能力，不能写死卡内输入框。
+      expect(native).toContain('自定义回复能力');
+      expect(native).not.toContain('输入框');
+      expect(bare).toContain('自定义回复输入框');
+      expect(native).toContain('不要自行加');
+      expect(bare).toContain('不要自行加');
     } else {
       expect(bare).toContain('Prefer plain text for short progress updates');
       expect(native).not.toContain('Prefer plain text for short progress updates');
+      expect(native).toContain('custom replies enabled');
+      expect(native).not.toContain('custom reply input');
+      expect(bare).toContain('custom reply input');
+      expect(native).toContain('omit --no-custom');
+      expect(bare).toContain('omit --no-custom');
     }
   });
 

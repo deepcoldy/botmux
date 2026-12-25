@@ -390,6 +390,8 @@ describe('botmux-ask skill 条件兜底（hook 优先 + 非 hook CLI 保留）',
     expect(ASK_SKILL).toContain('--no-custom');
     expect(ASK_SKILL).toContain('--quick');
     expect(ASK_SKILL).toContain('--layout row');
+    expect(ASK_SKILL).toContain('默认不要传');
+    expect(ASK_SKILL).toContain('只有用户明确要求只能一键点选');
     expect(ASK_SKILL).toContain('自定义回复输入框');
   });
 

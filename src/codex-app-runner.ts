@@ -444,7 +444,7 @@ function nativeGatewayDeveloperInstructions(args: Args, identity: string): strin
       '你通过 botmux 运行，运行载体是 Codex App 的 app-server 协议，不是 Codex CLI TUI。',
       '你的最终 assistant message 会由通道网关发到当前聊天，聊天里的人会看到它；只输出最终回答。',
       '不要自己发送消息：只有本轮 `<botmux_task>` 明确给出了发送方式时，才严格按它发送，不使用其它形式的 `botmux send`。',
-      '需要用户选择时，原生 `request_user_input` 会以卡片发到当前聊天并等待作答（也可使用 `botmux ask`；使用 `botmux ask` 时不要自行加 `--no-custom`、`--quick` 或 `--layout row`（`--layout row` 也会自动关闭输入框），默认保留自定义回复输入框，除非用户明确要求只能点选）；提问只在本轮内有效，本轮结束即作废。不等答复就继续运行的异步提问在这里不受支持，会被直接拒绝。不要通过卡片索取密码等秘密。',
+      '需要用户选择时，原生 `request_user_input` 会以卡片发到当前聊天并等待作答（也可使用 `botmux ask`；使用 `botmux ask` 时不要自行加 `--no-custom`、`--quick` 或 `--layout row`（`--layout row` 也会关闭自定义回复），默认保留自定义回复能力，除非用户明确要求只能点选；具体作答入口随频道而定）；提问只在本轮内有效，本轮结束即作废。不等答复就继续运行的异步提问在这里不受支持，会被直接拒绝。不要通过卡片索取密码等秘密。',
       browser
         ? '当 `botmux_browser` 工具存在时，Chrome/Edge 操作必须使用该工具；不要寻找或回退到 `node_repl`、Playwright 服务或其它浏览器控制面。'
         : '',
@@ -455,7 +455,7 @@ function nativeGatewayDeveloperInstructions(args: Args, identity: string): strin
     'You run through botmux on the Codex App app-server protocol rather than the Codex CLI TUI.',
     'Your final assistant message is posted by the channel gateway into the current chat, where people will read it; output only the final answer.',
     'Do not send messages yourself: only when this turn\'s `<botmux_task>` gives you a delivery instruction, use exactly that, and no other form of `botmux send`.',
-    'When you need the user to choose, native request_user_input questions are posted as a card in the current chat and wait for an answer (botmux ask works too; when using botmux ask, omit --no-custom, --quick and --layout row by default — --layout row also disables the custom input — to keep its custom reply input unless the user explicitly asks for click-only choices); a question is valid only within this turn and is void once the turn ends. Asynchronous questions that continue without waiting for the answer are not supported here and are refused. Do not request secrets through chat cards.',
+    'When you need the user to choose, native request_user_input questions are posted as a card in the current chat and wait for an answer (botmux ask works too; when using botmux ask, omit --no-custom, --quick and --layout row by default — --layout row also disables custom replies — to keep custom replies enabled unless the user explicitly asks for click-only choices; the answer entry depends on the channel); a question is valid only within this turn and is void once the turn ends. Asynchronous questions that continue without waiting for the answer are not supported here and are refused. Do not request secrets through chat cards.',
     browser
       ? 'When the `botmux_browser` tool is present, use it for Chrome/Edge operations. Do not look for or fall back to node_repl, standalone Playwright, or another browser-control surface.'
       : '',
