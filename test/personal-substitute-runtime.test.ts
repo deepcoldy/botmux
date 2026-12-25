@@ -170,6 +170,37 @@ describe('personal substitute trigger gate', () => {
     }).reason).toBe('signed_owner_message');
   });
 
+  it('recognizes the blockquote signature projection from post echoes', () => {
+    const quoted = mode({ ownerSendSignature: '— answered for owner' });
+    expect(gate({
+      mode: quoted,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai a previous answer> — answered for owner',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: quoted,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai a previous answer\n\n> — answered for owner',
+    }).reason).toBe('signed_owner_message');
+
+    const multiline = mode({ ownerSendSignature: '-- line one\n-- line two' });
+    expect(gate({
+      mode: multiline,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: 'answer> -- line one> -- line two',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: multiline,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: 'answer\n> -- line one\n> -- line two',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: multiline,
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: 'real request after signature\n> -- line one',
+    }).reason).not.toBe('signed_owner_message');
+  });
+
   it('uses the fixed default signature for self echoes without inheriting steward text', () => {
     expect(mode()).toMatchObject({ replyMode: 'quote', ownerSendSignature: '本条消息由AI回答' });
     expect(gate({

@@ -155,12 +155,12 @@ import { AutoWorktreeFailClosedError } from '../../services/default-worktree.js'
 import { attachedWorktreePaths, scrubWorktreeCardForAudience, scrubWorktreeNoticeText, worktreeNoticeRedacted } from '../../services/worktree-notice-privacy.js';
 import { loadFrozenCards, saveFrozenCards } from '../../services/frozen-card-store.js';
 import { resumeSuccessMessage } from '../../core/resume-result-message.js';
-import { cliSupportsCompactAction, cliSupportsSessionModelAction } from '../../core/passthrough-commands.js';
+import { cliSupportsCompactAction, cliSupportsSessionModelAction, modelPickUsesManagedRestart } from '../../core/passthrough-commands.js';
 import { coordinationModeIsPrimary } from '../../services/durable-coordination-runtime.js';
 import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
 import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
-import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
+import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, isEffectiveCodexRpcInputForRestart, latestModelForRespawn, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
@@ -7107,8 +7107,17 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (!ds.worker || ds.worker.killed) {
         return { toast: { type: 'warning', content: t('daemon.cmd_needs_active_cli', { cmd: '/model' }, loc) } };
       }
-      if (!cliSupportsSessionModelAction(sessionCliId(ds), { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
-        || (sessionCliId(ds) !== 'codex' && sessionCliId(ds) !== 'onlyloops' && !deps.deliverPassthroughCommand)) {
+      const cliId = sessionCliId(ds);
+      // Restart-applied model picks (Codex/OnlyLoops/TraeX terminal mode) never
+      // reach the raw `/model` transport, so a missing delivery seam must not
+      // reject them. Hybrid-RPC TraeX still needs the native write; resolve
+      // the mode from the same live source the restart IPC uses (the bot
+      // preference can be hot-toggled after spawn).
+      const modelPickRestartOnly = modelPickUsesManagedRestart(cliId, {
+        rpcHybrid: isEffectiveCodexRpcInputForRestart(ds),
+      });
+      if (!cliSupportsSessionModelAction(cliId, { dshRuntime: getBot(ds.larkAppId).config.dshRuntime })
+        || (!modelPickRestartOnly && !deps.deliverPassthroughCommand)) {
         return rejectPick('card.reply_actions.model_unsupported');
       }
       if (!sessionAcceptsDirectCommand(ds)) {
@@ -7124,7 +7133,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const worker = ds.worker;
       const workerGeneration = ds.workerGeneration;
       const sessionWorkerGeneration = ds.session.workerGeneration;
-      const cliId = sessionCliId(ds);
       const selection = await sessionModelPickerData(ds, { includeLoad: false });
       if (!selection.models.includes(slug) || !selection.canApply()) {
         return rejectPick('card.reply_actions.model_unsupported');
@@ -7178,6 +7186,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };
       const selectedEffort = ds.session.modelPin?.effort;
+      // Resolved AFTER the pin write: a TraeX Auto session's launch choice is
+      // the virtual `auto`, which forces terminal mode even when the bot's RPC
+      // preference is on; pinning a concrete model removes the auto policy and
+      // can make the very next resolution hybrid RPC. The restart IPC must carry
+      // the same post-pin answer, and it is frozen there for this restart.
+      let traexRpcHybrid = false;
+      let traexLaunchModel: string | null | undefined;
       if (cliId === 'onlyloops') {
         const live = await updateOnlyLoopsRuntimeConfig(ds);
         if (live.status === 'applied' || live.status === 'future_only') {
@@ -7227,6 +7242,55 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         logger.info(`[${tag(ds)}] reply-card menu: model pin ${slug} applying via managed restart`);
         return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
       }
+      if (cliId === 'traex') {
+        // Re-resolve AFTER the pin write (see selectedEffort note): the answer
+        // must be the post-pin launch mode the restart IPC will use.
+        traexRpcHybrid = isEffectiveCodexRpcInputForRestart(ds);
+        // Pure resolution only: requestSessionRestart records the launch model
+        // at dispatch time, after its previous-model snapshots, so a failed
+        // send can roll back to the generation that is still running.
+        try {
+          traexLaunchModel = latestModelForRespawn(ds, { record: false });
+        } catch {
+          traexLaunchModel = undefined;
+        }
+        if (!traexRpcHybrid) {
+          // TraeX applies the pin through the respawn argv (`traex resume
+          // --model <pin>`). The legacy `/model` write is redundant here and
+          // races the text/Enter submission window against worker teardown: a
+          // rejected write reports raw_input_write_failed even though the
+          // replacement process comes up with the pinned model. Freeze the
+          // terminal mode for this restart so a hot toggle during a deferred
+          // dispatch cannot flip the IPC to remote resume (which omits --model).
+          const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } }, { applyModelPinNow: true, codexRpcInput: false, model: traexLaunchModel });
+          if (!restart || restart.startFailure) {
+            return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
+          }
+          logger.info(`[${tag(ds)}] reply-card menu: traex model pin ${slug} applying via managed restart`);
+          return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
+        }
+        // Hybrid RPC: the `--remote resume` argv omits `--model` and TraeX has
+        // no settings/update pin channel yet, so the native `/model` write below
+        // is still required. Without a delivery seam the saved pin cannot be
+        // applied; roll it back (unless a concurrent action replaced it).
+        if (!deps.deliverPassthroughCommand) {
+          let rollbackFailed = false;
+          if (ds.session.modelPin === writtenPin) {
+            try {
+              writeSessionModelPin(ds, beforePin);
+            } catch (rollbackError) {
+              rollbackFailed = true;
+              logger.warn(`[${tag(ds)}] TraeX 卡片切模缺少透传接缝，回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+            }
+          }
+          if (rollbackFailed) {
+            return { toast: { type: 'warning', content: '模型固定已保存，但当前会话无法透传切换且回滚失败；请空闲后 /restart。' } };
+          }
+          return rejectPick('card.reply_actions.model_unsupported');
+        }
+      }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
       }
@@ -7248,9 +7312,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       } catch (err) {
         logger.warn(`[${tag(ds)}] model command delivery failed: ${String(err)}`);
       }
-      const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
-        if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
-      } });
+      // Hybrid-RPC TraeX freezes the post-pin RPC mode for this restart; other
+      // CLIs and live-resolved paths keep the existing call shape.
+      const restart = traexRpcHybrid
+        ? requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } }, { codexRpcInput: true, model: traexLaunchModel })
+        : requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } });
       if (!restart || restart.startFailure) {
         return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
       }

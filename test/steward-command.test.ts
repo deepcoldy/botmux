@@ -36,6 +36,26 @@ describe('botmux steward CLI', () => {
     expect(JSON.parse(f.stdout())).toEqual({ ok: true, messageId: 'om_sent' });
   });
 
+  it('parses tenant user_id and developer union_id as distinct cross-app mention identities', async () => {
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--mention', 'tenant_user_1:One', '--mention=on_two:Two', '--text', 'hello',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toMatchObject({
+      mentions: [{ userId: 'tenant_user_1', name: 'One' }, { unionId: 'on_two', name: 'Two' }],
+    });
+  });
+
+  it('explains the cross-app mention boundary on malformed identifiers without touching IPC', async () => {
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--mention', 'not valid:Target', '--text', 'hello',
+    ], f.deps)).toBe(2);
+    expect(f.stderr()).toContain('on_union_id');
+    expect(f.stderr()).toContain('ou_');
+    expect(f.resolveSession).not.toHaveBeenCalled();
+  });
+
   it('reads text from a content file or stdin without requiring a plugin', async () => {
     const file = fixture();
     expect(await runStewardCommand(['send-as-owner', '--chat-id', 'oc_target', '--content-file', 'message.txt'], file.deps)).toBe(0);
@@ -122,6 +142,9 @@ describe('botmux steward CLI', () => {
     const f = fixture();
     expect(await runStewardCommand(['--help'], f.deps)).toBe(0);
     expect(f.stdout()).toContain('send-as-owner');
+    expect(f.stdout()).toContain('user_id');
+    expect(f.stdout()).toContain('union_id');
+    expect(f.stdout()).toContain('open_id');
     expect(f.resolveSession).not.toHaveBeenCalled();
   });
 });
