@@ -8,15 +8,30 @@ import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { t } from '../src/i18n/index.js';
+import { AuthLinkWriteCancelledError } from '../src/core/auth-link-delivery.js';
+import { logger } from '../src/utils/logger.js';
+import { LarkApiError } from '../src/im/lark/lark-errors.js';
 
 vi.mock('../src/utils/user-token.js', () => ({
   resolveUserToken: vi.fn(async () => null),
   resolveUserTokenWithScopes: vi.fn(async () => null),
   generateAuthUrl: vi.fn(() => ({ authUrl: 'https://local-bot.example.test/authorize', state: 'local-state',
     expiresAt: Date.now() + 5 * 60_000 })),
+  trackAuthorizationCodeRequest: vi.fn((input: any) => ({
+    authUrl: input.authUrl,
+    expiresIn: Math.max(1, Math.ceil((input.expiresAt - Date.now()) / 1_000)),
+    scopes: ['offline_access', 'im:chat:read'],
+    flow: 'authorization_code' as const,
+    state: input.state,
+    poll: vi.fn(async () => ({ status: 'pending' as const })),
+  })),
   userTokenAuthState: vi.fn((): { state: string } => ({ state: 'needs-login' })),
   lookupAuthorizedUserName: vi.fn(() => undefined),
   isUsableOpenId: (openId: unknown) => typeof openId === 'string' && /^[A-Za-z0-9_-]{1,120}$/.test(openId),
+}));
+vi.mock('../src/core/user-authorization-card.js', () => ({
+  deliverUserAuthorizationCard: vi.fn(),
 }));
 let renewed: { cloudJwt: string; codeJwt?: string } | null = null;
 const bytedcliJwts = new Map<string, { cloudJwt: string; codeJwt?: string }>();
@@ -71,12 +86,13 @@ const { recallProvenIdentityContent, forgetProvenIdentityContent } = await impor
 const { parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { beginBytedcliLogin } = await import('../src/services/bytedcli-auth.js');
 const { beginLarkCliLogin } = await import('../src/services/lark-cli-auth.js');
-const { requestMeegoLogin, confirmMeegoLoginLinkDelivery, meegoLoginLinkStillCurrent, meegoLoginUrlStillCurrent } = await import('../src/services/meego-auth.js');
-const { requestUnattendedAuthorization, noticeUnattendedLapse, missingAuthorizationEntries, clearRestoredLapses, offerAuthorizationAtCreation, clearAuthorizationNoticesForUser, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
+const {requestMeegoLogin, confirmMeegoLoginLinkDelivery, meegoLoginLinkStillCurrent, meegoLoginUrlStillCurrent} = await import('../src/services/meego-auth.js');
+const { requestUnattendedAuthorization, noticeUnattendedLapse, deliverUnattendedLapse, missingAuthorizationEntries, clearRestoredLapses, offerAuthorizationAtCreation, clearAuthorizationNoticesForUser, __resetUnattendedNoticesForTest } = await import('../src/core/capability-authorization.js');
 const { __setPlatformCredentialDepsForTest } = await import('../src/core/platform-credential-source.js');
 const { __resetPlatformAuthorizationRequestForTest } = await import('../src/core/platform-authorization-request.js');
 const { __resetPlatformScopeFallbackForTest } = await import('../src/core/lark-scope-fallback.js');
-const { generateAuthUrl: generateBotAuthUrl } = await import('../src/utils/user-token.js');
+const { generateAuthUrl: generateBotAuthUrl, trackAuthorizationCodeRequest: trackBotAuthUrl } = await import('../src/utils/user-token.js');
+const { deliverUserAuthorizationCard: deliverBotOAuthCard } = await import('../src/core/user-authorization-card.js');
 const credentialRequestClient = await import('../src/platform/credential-request-client.js');
 const { renewExpiringBytedcliIdentities, forgetBytedcliIdentityRenewals } = await import('../src/core/bytedcli-identity-renewal.js');
 
@@ -91,6 +107,8 @@ beforeEach(async () => {
   __resetPlatformAuthorizationRequestForTest();
   __resetPlatformScopeFallbackForTest();
   vi.mocked(generateBotAuthUrl).mockClear();
+  vi.mocked(trackBotAuthUrl).mockClear();
+  vi.mocked(deliverBotOAuthCard).mockReset().mockResolvedValue({ delivery: 'dm_failed' });
   (await import('../src/services/person-directory.js')).__resetPersonDirectoryForTest();
   vi.mocked(beginBytedcliLogin).mockClear();
   vi.mocked(requestMeegoLogin).mockClear();
@@ -352,6 +370,10 @@ describe('unattended turns (scheduled and background)', () => {
 
   describe('the one private notice, with every missing authorization in it', () => {
     const send = vi.fn(async (_to: string, _text: string) => undefined);
+    const noticeBot = (caps: string[], source: 'local' | 'auto' | 'platform' = 'local') => ({
+      larkAppId: 'cli_bot', larkAppSecret: 'bot-secret', larkToolBinding: true,
+      triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, capabilities: caps, credentialSource: source }),
+    } as any);
     let platformRequest: ReturnType<typeof vi.spyOn>;
     beforeEach(() => {
       send.mockReset(); send.mockResolvedValue(undefined); __setPlatformCredentialDepsForTest(null); vi.mocked(beginBytedcliLogin).mockClear();
@@ -454,7 +476,7 @@ describe('unattended turns (scheduled and background)', () => {
 
     it('a failed send is retried at the next refusal', async () => {
       bytedcliJwts.clear();
-      send.mockRejectedValueOnce(new Error('down'));
+      send.mockRejectedValueOnce(new LarkApiError('private delivery refused', 230013));
       expect(await asked('bytedcli')).toBe('undelivered');
       expect(await asked('bytedcli')).toBe('delivered');
       expect(send).toHaveBeenCalledTimes(2);
@@ -524,9 +546,10 @@ describe('unattended turns (scheduled and background)', () => {
     it('an auto disabled-scope response delivers a local Bot OAuth link without another platform card', async () => {
       bindPlatform();
       platformRequest.mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['im:chat:read'] });
+      let originCurrent = true;
       const outcome = await noticeUnattendedLapse({
         appId: 'cli_bot', taskId: 't1', taskName: 'nightly', openId: ALICE, locale: 'zh', provider: 'lark-cli', url: null,
-        scopes: ['im:chat:read'], sendDirect: send,
+        scopes: ['im:chat:read'], sendDirect: send, isCurrent: () => originCurrent,
         botConfig: { larkAppId: 'cli_bot', larkAppSecret: 'bot-secret', larkToolBinding: true, triggerUserAuth: parseTriggerUserAuthConfig({
           enabled: true, capabilities: ['lark-user'], credentialSource: 'auto' }) } as any,
       });
@@ -535,6 +558,18 @@ describe('unattended turns (scheduled and background)', () => {
       expect(generateBotAuthUrl).toHaveBeenCalledWith(
         'cli_bot', 'bot-secret', 'feishu', ['im:chat:read'], ALICE, undefined, undefined,
       );
+      expect(trackBotAuthUrl).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+        appId: 'cli_bot', appSecret: 'bot-secret', openId: ALICE,
+        state: 'local-state', authUrl: 'https://local-bot.example.test/authorize',
+      }));
+      const tracked = vi.mocked(trackBotAuthUrl).mock.calls[0]![0];
+      expect(tracked.expiresAt).toBeGreaterThan(Date.now());
+      expect(tracked.isCurrent!()).toBe(true);
+      originCurrent = false;
+      expect(tracked.isCurrent!()).toBe(false);
+      originCurrent = true;
+      clearAuthorizationNoticesForUser(ALICE);
+      expect(tracked.isCurrent!()).toBe(false);
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0][1]).toContain('https://local-bot.example.test/authorize');
     });
@@ -734,6 +769,226 @@ describe('unattended turns (scheduled and background)', () => {
       await asked('lark-cli', { caps: ['lark-user'] });
       expect(send.mock.calls[0][1]).toContain('https://lark.example.test/device');
     });
+
+    it('delivers stateful Bot-app OAuth as a private dynamic card and keeps its dedup claim', async () => {
+      const authorization = {
+        authUrl: 'https://local-bot.example.test/authorize', state: 'a'.repeat(64),
+        expiresIn: 300, scopes: ['im:chat:read'], flow: 'authorization_code' as const,
+        poll: vi.fn(async () => ({ status: 'pending' as const })),
+      };
+      const sendCard = vi.fn(async () => 'om_static');
+      vi.mocked(deliverBotOAuthCard).mockResolvedValue({ delivery: 'dm', messageId: 'om_oauth' });
+      let originCurrent = true;
+      const entry = {
+        provider: 'lark-cli' as const, url: authorization.authUrl, authorization,
+        scopeFallback: true as const, expiresAt: Date.now() + 300_000,
+      };
+      const notice = () => deliverUnattendedLapse({
+        appId: 'cli_bot', taskId: 'oauth-card', taskName: 'nightly OAuth', openId: ALICE, locale: 'zh',
+        botConfig: noticeBot(['lark-user']), entries: [entry], scopes: ['im:chat:read'],
+        sendDirect: send, sendCard, chatId: 'oc_task', botName: 'Current bot', isCurrent: () => originCurrent,
+      });
+      expect(await notice()).toBe('delivered');
+      expect(await notice()).toBe('delivered');
+      expect(deliverBotOAuthCard).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(sendCard).not.toHaveBeenCalled();
+      const input = vi.mocked(deliverBotOAuthCard).mock.calls[0]![0];
+      expect(input).toMatchObject({
+        appId: 'cli_bot', botName: 'Current bot', openId: ALICE,
+        privateChat: false, chatId: 'oc_task', authorization,
+        successDetail: t('unattended.auth_success', undefined, 'zh'),
+      });
+      expect(input.notice).toContain('nightly OAuth');
+      expect(input.notice).toContain(t('auth_link.scope_fallback_notice', { scopes: 'im:chat:read' }, 'zh'));
+      await expect(input.replyText('must not become a group hint')).resolves.toBeUndefined();
+      expect(input.isCurrent!()).toBe(true);
+      originCurrent = false;
+      expect(input.isCurrent!()).toBe(false);
+      expect(() => input.beforeWrite!()).toThrow(AuthLinkWriteCancelledError);
+      originCurrent = true;
+      clearAuthorizationNoticesForUser(ALICE);
+      expect(input.isCurrent!()).toBe(false);
+      expect(() => input.beforeWrite!()).toThrow(AuthLinkWriteCancelledError);
+    });
+
+    it('adds another missing capability to the same dynamic OAuth notice', async () => {
+      const authorization = {
+        authUrl: 'https://local-bot.example.test/authorize', state: 'c'.repeat(64),
+        expiresIn: 300, scopes: ['im:chat:read'], flow: 'authorization_code' as const,
+        poll: vi.fn(async () => ({ status: 'pending' as const })),
+      };
+      const otherUrl = 'https://platform.example.test/credentials';
+      const entries = [
+        { provider: 'lark-cli' as const, url: authorization.authUrl, authorization, scopeFallback: true as const },
+        { provider: 'bytedcli' as const, url: otherUrl, platformLegacy: true as const },
+      ];
+      vi.mocked(deliverBotOAuthCard).mockResolvedValue({ delivery: 'dm', messageId: 'om_compound' });
+      const sendCard = vi.fn(async () => 'om_static');
+      expect(await deliverUnattendedLapse({
+        appId: 'cli_bot', taskId: 'oauth-compound', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        botConfig: noticeBot(['lark-user', 'bytecloud']), entries, sendDirect: send, sendCard,
+      })).toBe('delivered');
+      expect(deliverBotOAuthCard).toHaveBeenCalledTimes(1);
+      expect(vi.mocked(deliverBotOAuthCard).mock.calls[0]?.[0].additionalLinks).toEqual([
+        expect.objectContaining({ url: otherUrl }),
+      ]);
+      expect(send).not.toHaveBeenCalled();
+      expect(sendCard).not.toHaveBeenCalled();
+    });
+
+    it('rolls back a dynamic OAuth claim only when both card and private text fail', async () => {
+      const authorization = {
+        authUrl: 'https://local-bot.example.test/authorize', state: 'b'.repeat(64),
+        expiresIn: 300, scopes: [], flow: 'authorization_code' as const,
+        poll: vi.fn(async () => ({ status: 'pending' as const })),
+      };
+      const entry = { provider: 'lark-cli' as const, url: authorization.authUrl, authorization };
+      const notice = () => deliverUnattendedLapse({
+        appId: 'cli_bot', taskId: 'oauth-retry', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        botConfig: noticeBot(['lark-user']), entries: [entry], sendDirect: send,
+      });
+      // Provider errors deliberately echo an OAuth URL: logs must keep only a controlled label.
+      const sensitiveUrl = 'https://local-bot.example.test/authorize?state=must-not-leak';
+      const warn = vi.spyOn(logger, 'warn');
+      try {
+        vi.mocked(deliverBotOAuthCard).mockRejectedValueOnce(new LarkApiError(`card rejected: ${sensitiveUrl}`, 230099));
+        send.mockRejectedValueOnce(new LarkApiError(`private text rejected: ${sensitiveUrl}`, 230013));
+        expect(await notice()).toBe('undelivered');
+        expect(send).toHaveBeenCalledTimes(1);
+
+        vi.mocked(deliverBotOAuthCard).mockResolvedValueOnce({ delivery: 'ephemeral', messageId: 'om_retry' });
+        expect(await notice()).toBe('delivered');
+        expect(deliverBotOAuthCard).toHaveBeenCalledTimes(2);
+        expect(send).toHaveBeenCalledTimes(1);
+        expect(warn.mock.calls.map(call => String(call[0])).join('\n')).not.toContain(sensitiveUrl);
+      } finally {
+        warn.mockRestore();
+      }
+    });
+
+    it('treats dynamic dm_failed plus ordinary text failure as unknown without repeating the card', async () => {
+      const authorization = {
+        authUrl: 'https://local-bot.example.test/authorize', state: 'd'.repeat(64),
+        expiresIn: 300, scopes: [], flow: 'authorization_code' as const,
+        poll: vi.fn(async () => ({ status: 'pending' as const })),
+      };
+      const entry = { provider: 'lark-cli' as const, url: authorization.authUrl, authorization };
+      vi.mocked(deliverBotOAuthCard).mockResolvedValue({ delivery: 'dm_failed' });
+      send.mockRejectedValue(new Error('response lost'));
+      const notice = () => deliverUnattendedLapse({
+        appId: 'cli_bot', taskId: 'oauth-unknown', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        botConfig: noticeBot(['lark-user']), entries: [entry], sendDirect: send,
+      });
+      expect(await notice()).toBe('undelivered');
+      expect(await notice()).toBe('undelivered');
+      expect(deliverBotOAuthCard).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it('accepts private text after an unknown dynamic card outcome', async () => {
+      const authorization = {
+        authUrl: 'https://local-bot.example.test/authorize', state: 'e'.repeat(64),
+        expiresIn: 300, scopes: [], flow: 'authorization_code' as const,
+        poll: vi.fn(async () => ({ status: 'pending' as const })),
+      };
+      const entry = { provider: 'lark-cli' as const, url: authorization.authUrl, authorization };
+      vi.mocked(deliverBotOAuthCard).mockResolvedValue({ delivery: 'dm_failed' });
+      const notice = () => deliverUnattendedLapse({
+        appId: 'cli_bot', taskId: 'oauth-text-fallback', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        botConfig: noticeBot(['lark-user']), entries: [entry], sendDirect: send,
+      });
+      expect(await notice()).toBe('delivered');
+      expect(await notice()).toBe('delivered');
+      expect(deliverBotOAuthCard).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    });
+
+    it('does not add text after a proven pre-write card cancellation and retries the claim', async () => {
+      const authorization = {
+        authUrl: 'https://local-bot.example.test/authorize', state: 'f'.repeat(64),
+        expiresIn: 300, scopes: [], flow: 'authorization_code' as const,
+        poll: vi.fn(async () => ({ status: 'pending' as const })),
+      };
+      const entry = { provider: 'lark-cli' as const, url: authorization.authUrl, authorization };
+      vi.mocked(deliverBotOAuthCard).mockResolvedValue({ delivery: 'cancelled_before_write' });
+      const notice = () => deliverUnattendedLapse({
+        appId: 'cli_bot', taskId: 'oauth-cancelled', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        botConfig: noticeBot(['lark-user']), entries: [entry], sendDirect: send,
+      });
+      expect(await notice()).toBe('undelivered');
+      expect(await notice()).toBe('undelivered');
+      expect(deliverBotOAuthCard).toHaveBeenCalledTimes(2);
+      expect(send).not.toHaveBeenCalled();
+    });
+
+    it('uses private open_url cards for direct links, including a legacy platform page', async () => {
+      bindPlatform();
+      bytedcliJwts.clear();
+      const sendCard = vi.fn(async () => 'om_button');
+      platformRequest.mockResolvedValue({ ok: false, reason: 'not_deployed' });
+      expect(await requestUnattendedAuthorization({
+        appId: 'cli_bot', taskId: 'legacy-card', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        provider: 'bytedcli', sendDirect: send, sendCard,
+        botConfig: noticeBot(['bytecloud'], 'auto'),
+      })).toBe('delivered');
+      expect(platformRequest).toHaveBeenCalledTimes(1);
+      expect(send).not.toHaveBeenCalled();
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      const card = JSON.parse(sendCard.mock.calls[0]![1]);
+      expect(card.schema).toBe('2.0');
+      expect(card.body.elements[1].behaviors[0]).toMatchObject({
+        type: 'open_url', default_url: 'https://platform.example.test/credentials',
+      });
+      expect(JSON.stringify(card)).toContain(t('auth_link.platform_action_button', undefined, 'zh'));
+    });
+
+    it('keeps the Meego command hint on its button card and confirms only actual private delivery', async () => {
+      const sendCard = vi.fn(async () => 'om_meego_button');
+      vi.mocked(requestMeegoLogin).mockResolvedValue({
+        state: 'link', authUrl: 'https://meego.example.test/device-card', deliveryId: 'delivery-card',
+      });
+      const request = () => requestUnattendedAuthorization({
+        appId: 'cli_bot', taskId: 'meego-card', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        provider: 'meego', tenant: 'dcar', sendDirect: send, sendCard, botConfig: noticeBot(['meego']),
+      });
+      expect(await request()).toBe('delivered');
+      expect(await request()).toBe('delivered');
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      expect(confirmMeegoLoginLinkDelivery).toHaveBeenCalledExactlyOnceWith('delivery-card');
+      expect(send).not.toHaveBeenCalled();
+      expect(sendCard.mock.calls[0]![1]).toContain('/login meego dcar');
+      expect(sendCard.mock.calls[0]![1]).toContain(t('unattended.meego_completion_hint', { command: '/login meego dcar' }, 'zh'));
+    });
+
+    it('falls back to private text after a static card failure and retries a total failure', async () => {
+      bytedcliJwts.clear();
+      const sendCard = vi.fn(async () => { throw new LarkApiError('card rejected', 230099); });
+      const request = () => requestUnattendedAuthorization({
+        appId: 'cli_bot', taskId: 'static-retry', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        provider: 'bytedcli', sendDirect: send, sendCard, botConfig: noticeBot(['bytecloud']),
+      });
+      send.mockRejectedValueOnce(new LarkApiError('text rejected', 230013));
+      expect(await request()).toBe('undelivered');
+      expect(await request()).toBe('delivered');
+      expect(sendCard).toHaveBeenCalledTimes(2);
+      expect(send).toHaveBeenCalledTimes(2);
+      expect(send.mock.calls[1][1]).toContain('https://cloud.example.test/auth');
+    });
+
+    it('retains a static claim after response loss and keeps the next agent outcome undelivered', async () => {
+      bytedcliJwts.clear();
+      const sendCard = vi.fn(async () => { throw new Error('card accepted; response lost'); });
+      send.mockRejectedValue(new Error('text response lost'));
+      const request = () => requestUnattendedAuthorization({
+        appId: 'cli_bot', taskId: 'static-unknown', taskName: 'nightly', openId: ALICE, locale: 'zh',
+        provider: 'bytedcli', sendDirect: send, sendCard, botConfig: noticeBot(['bytecloud']),
+      });
+      expect(await request()).toBe('undelivered');
+      expect(await request()).toBe('undelivered');
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      expect(send).toHaveBeenCalledTimes(1);
+    });
   });
 
   it('a long scheduled run outlives the JWT: renewal rewrites the bytedcli identity and its bitscli companion', async () => {
@@ -837,10 +1092,10 @@ describe('unattended turns (scheduled and background)', () => {
     const send = vi.fn(async () => undefined);
     beforeEach(() => { send.mockClear(); __setPlatformCredentialDepsForTest(null); });
     afterEach(() => __setPlatformCredentialDepsForTest(null));
-    const offer = (caps: string[], source: 'local' | 'auto' = 'local') => offerAuthorizationAtCreation({
+    const offer = (caps: string[], source: 'local' | 'auto' = 'local', sendCard?: (openId: string, card: string) => Promise<unknown>) => offerAuthorizationAtCreation({
       botConfig: { larkAppId: 'cli_bot', larkAppSecret: 's', brand: 'feishu', larkToolBinding: true,
         triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, credentialSource: source, capabilities: caps }) } as any,
-      openId: ALICE, locale: 'zh', sendDirect: send,
+      openId: ALICE, locale: 'zh', sendDirect: send, ...(sendCard ? { sendCard } : {}),
     });
 
     it('missing ByteCloud credentials are still offered without starting Meego authorization', async () => {
@@ -849,6 +1104,18 @@ describe('unattended turns (scheduled and background)', () => {
       expect(send).toHaveBeenCalledTimes(1);
       expect(send.mock.calls[0]).toEqual([ALICE, expect.stringContaining('https://cloud.example.test/auth')]);
       expect(send.mock.calls[0][1]).not.toContain('https://meego.example.test/device');
+      expect(requestMeegoLogin).not.toHaveBeenCalled();
+    });
+
+    it('uses a private button card for a direct creation entry without starting Meego', async () => {
+      bytedcliJwts.clear();
+      const sendCard = vi.fn(async () => 'om_creation_card');
+      await offer(['bytecloud', 'meego'], 'local', sendCard);
+      expect(send).not.toHaveBeenCalled();
+      expect(sendCard).toHaveBeenCalledTimes(1);
+      const card = JSON.parse(sendCard.mock.calls[0]![1]);
+      expect(card.body.elements[0].content).toContain(t('creation.auth_entry', undefined, 'zh'));
+      expect(card.body.elements[1].behaviors[0].default_url).toBe('https://cloud.example.test/auth');
       expect(requestMeegoLogin).not.toHaveBeenCalled();
     });
 
@@ -997,7 +1264,7 @@ describe('unattended turns (scheduled and background)', () => {
 
     it('retries creation offer on next schedule creation when sendDirect fails', async () => {
       bytedcliJwts.clear();
-      send.mockRejectedValueOnce(new Error('network blip'));
+      send.mockRejectedValueOnce(new LarkApiError('private delivery refused', 230013));
       await offer(['bytecloud', 'meego']);
       expect(send).toHaveBeenCalledTimes(1);
 
