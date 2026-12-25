@@ -15,6 +15,7 @@ export interface TmuxServerDiscovery {
   holderSockets: Set<string>;
   unknownHolderSockets: Set<string>;
   scanErrors?: TmuxScanError[];
+  uninspectableHolderPids?: number[];
 }
 
 export interface TmuxScanError {
@@ -107,4 +108,10 @@ export declare function reapRegisteredTestProcesses(
   root: string,
   options?: ReapRegisteredProcessesOptions,
 ): ReapTestProcessesResult;
+export declare function classifyPresentSockets(
+  presentSockets: Set<string>,
+  holderSockets: Set<string>,
+  unknownHolderSockets: Set<string>,
+  uninspectableHolderCount: number,
+): void;
 export declare function resolveTmuxBinary(env?: NodeJS.ProcessEnv): string | null;

@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { once } from 'node:events';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
+  classifyPresentSockets,
   killPrivateTmuxServer,
   killPrivateTmuxServerSettled,
   parseLsofTmuxServers,
@@ -1252,5 +1253,29 @@ describe('test-process-reaper declaration drift', () => {
       expect(declarations).toMatch(new RegExp(`export declare (?:function|const) ${name}\\b`));
     }
     expect(typeof runtime.killPrivateTmuxServerSettled).toBe('function');
+  });
+});
+
+describe('present-socket ownership with uninspectable holders', () => {
+  it('keeps a path unknown even with a readable replacement when an EACCES holder exists', () => {
+    // Old unlinked EACCES holder + recognized replacement on the same path: the
+    // replacement must not mask the old holder's uncertainty.
+    const path = '/tmp/bmx-sock';
+    const unknown = new Set<string>();
+    classifyPresentSockets(new Set([path]), new Set([path]), unknown, 1);
+    expect([...unknown]).toEqual([path]);
+  });
+
+  it('adds nothing for a readable holder when there are no uninspectable pids', () => {
+    const path = '/tmp/bmx-sock';
+    const unknown = new Set<string>();
+    classifyPresentSockets(new Set([path]), new Set([path]), unknown, 0);
+    expect(unknown.size).toBe(0);
+  });
+
+  it('marks a present path unknown when it has no readable holder', () => {
+    const unknown = new Set<string>();
+    classifyPresentSockets(new Set(['/tmp/bmx-sock']), new Set(), unknown, 0);
+    expect(unknown.has('/tmp/bmx-sock')).toBe(true);
   });
 });

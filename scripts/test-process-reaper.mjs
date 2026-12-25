@@ -406,14 +406,25 @@ function discoverTmuxServers(sockets) {
       refs.set(`${pid}\t${socket}`, { pid, identity, socket });
     }
   }
-  // A target path still listed by /proc/net/unix but with no readable holder
-  // evidence must stay unknown (it may be held by one of the EACCES/foreign
-  // tmux pids). Paths absent from the table have no listener and are safe to
-  // clear even though unrelated foreign tmux processes could not be inspected.
-  for (const socket of inodeToSocket.values()) {
-    if (!holderSockets.has(socket)) unknownHolderSockets.add(socket);
-  }
+  // A target path still listed by /proc/net/unix with no readable holder must
+  // stay unknown. If ANY tmux pid was uninspectable, a readable replacement on
+  // the same path must NOT clear it either: the uninspectable pid may be the old
+  // unlinked holder whose deleted inode keeps the table entry. Absent paths have
+  // no listener and are safe despite foreign processes.
+  classifyPresentSockets(new Set(inodeToSocket.values()), holderSockets, unknownHolderSockets, uninspectableHolderPids.size);
   return { ok, refs: [...refs.values()], scanComplete, holderSockets, unknownHolderSockets, scanErrors, uninspectableHolderPids: [...uninspectableHolderPids] };
+}
+
+/** Ownership decision for sockets present in the unix table. When an
+ *  uninspectable holder exists, every present target socket stays unknown even
+ *  if a readable replacement holds the same path. Exported for deterministic
+ *  unit tests without requiring a real EACCES / non-dumpable process. */
+export function classifyPresentSockets(presentSockets, holderSockets, unknownHolderSockets, uninspectableHolderCount) {
+  for (const socket of presentSockets) {
+    if (!holderSockets.has(socket) || uninspectableHolderCount > 0) {
+      unknownHolderSockets.add(socket);
+    }
+  }
 }
 
 function reapingCandidates(registered, intents, discover = discoverTmuxServers) {
