@@ -337,7 +337,8 @@ function renderTodoLines(items: readonly TodoItem[], en: boolean): string[] {
   const end = MAX_INLINE_WINDOW_STEPS;
   lines.push(...tail.slice(0, end).map(item => renderTodoRow(item)));
   // Out-of-order plans can leave an early step pending while the active (or failed)
-  // step runs beyond the window: surface it below the window and fold hidden spans honestly.
+  // step runs beyond the window: surface them below the window and fold hidden
+  // spans honestly. A failure stays visible even when active steps are also shown.
   const extraIndices: number[] = [];
   for (let i = end; i < tail.length; i++) {
     if (tail[i]!.status === 'in_progress') {
@@ -345,10 +346,11 @@ function renderTodoLines(items: readonly TodoItem[], en: boolean): string[] {
       if (extraIndices.length >= MAX_EXTRA_SURFACED_STEPS) break;
     }
   }
-  if (extraIndices.length === 0) {
-    const failedIdx = tail.findIndex((item, idx) => idx >= end && item.failed);
-    if (failedIdx >= end) extraIndices.push(failedIdx);
+  const failedIdx = tail.findIndex((item, idx) => idx >= end && item.failed);
+  if (failedIdx >= end && !extraIndices.includes(failedIdx)) {
+    extraIndices.push(failedIdx);
   }
+  extraIndices.sort((a, b) => a - b);
   let cursor = end;
   for (const idx of extraIndices) {
     lines.push(...renderFoldedSpan(tail.slice(cursor, idx), en));

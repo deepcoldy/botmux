@@ -1039,10 +1039,11 @@ describe('long & out-of-order task list presentation and 30KB budget preservatio
     expect(mixedParsed.foldedSpans[0]).toMatchObject({ icon: '○', count: 3 });
     expect(mixedParsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
 
-    // Failed step hidden inside gap before the running step -> gap must flag ✕, never ✓.
+    // A failed step before the running step is surfaced itself; any later failed
+    // step left inside a folded tail must still mark that span with ✕, never ✓.
     const failedGapItems: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
-      status: i === 0 || i === 9 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
-      ...(i === 9 ? { failed: true as const } : {}),
+      status: i === 0 || i === 9 || i === 13 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      ...(i === 9 || i === 13 ? { failed: true as const } : {}),
       text: `FailGap-${i + 1}`,
     }));
     const failedGapMd = (buildTaskProgressElements(buildTodoSnapshot(failedGapItems), {
@@ -1052,8 +1053,9 @@ describe('long & out-of-order task list presentation and 30KB budget preservatio
     const failedGapParsed = parseRenderedTodoAccounting(failedGapMd.split('\n').slice(1));
     expect(failedGapParsed.accountedTotal).toBe(14);
     expect(failedGapMd).toContain("<text_tag color='red'>");
-    expect(failedGapParsed.foldedSpans[0]).toMatchObject({ icon: '✕', count: 3 });
+    expect(failedGapMd).toContain("<font color='red'>✕</font> <font color='red'>FailGap-10</font>");
     expect(failedGapMd).toContain("<font color='blue'>●</font> **FailGap-12**");
+    expect(failedGapParsed.foldedSpans[0]).toMatchObject({ icon: '✕', count: 2 });
 
     // Failed step past the window with no in_progress step -> failed step itself is surfaced directly.
     const surfacedFailureItems: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
