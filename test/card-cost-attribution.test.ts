@@ -285,6 +285,28 @@ describe('mixed-model cumulative cost attribution', () => {
     expect(estimateCostUsd(afterDelta, resolveCardPricingConfig())).toBeNull();
   });
 
+  it('recovers Codex cost after switching back to the usage model following a zero-delta replay', () => {
+    const transcript = join(tmpDir, 'mixed-switch-back-codex.jsonl');
+    const prefix = JSON.stringify({ type: 'session_meta', payload: { id: 'switch-back' } });
+    writeFileSync(transcript, [
+      prefix,
+      codexModel('gpt-5'),
+      codexTokenCount(1_000_000),
+      codexModel('gpt-5-mini'),
+      // Zero-delta duplicate leaves only the finalize-derived mismatch flag.
+      codexTokenCount(1_000_000),
+    ].join('\n') + '\n');
+    expect(readSessionTokenUsageFile(transcript, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    // Switch back to the model that prices the cumulative snapshot; the
+    // tracked replay re-derives attribution instead of latching the derived flag.
+    appendFileSync(transcript, `${codexModel('gpt-5')}\n`);
+    const recovered = readSessionTokenUsageFile(transcript, 'codex', { fresh: true })!;
+    expect(recovered.model).toBe('gpt-5');
+    expect(recovered.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(recovered, resolveCardPricingConfig())).toBe(1.25);
+  });
+
   function remoteReport(generation: number, model: string | undefined, input: number) {
     return normalizeRemoteRunnerUsageReport({
       generation, snapshot: { context: null, tokens: { in: input, out: 0 }, ...(model ? { model } : {}) },

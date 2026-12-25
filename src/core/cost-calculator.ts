@@ -1243,14 +1243,15 @@ function readCodexTokenAggregateCached(
   const sameOpenFileAsCache = !!cached
     && cached.dev === fdStat.dev
     && cached.ino === fdStat.ino;
-  // A bounded replay/tail/widen window cannot rederive mixed-model history
-  // that predates the window. Preserve the prior determination for the same
-  // file identity; the cached result also covers finalize-derived mismatches
-  // (`codexUsageModel !== model`) whose aggregate flag was not set yet.
-  const priorAttributionIncomplete = sameOpenFileAsCache && (
-    previousAgg?.modelAttributionIncomplete === true
-    || cached?.result?.modelAttributionIncomplete === true
-  );
+  // Tracked replay windows include the source lines needed to rederive the
+  // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
+  // latch (mixed-model history no bounded window can reconstruct) is carried
+  // across. Oversized tail/widen windows cannot reach older history: inherit
+  // the prior final determination as well, including its derived flag.
+  const priorAggregateAttributionIncomplete = sameOpenFileAsCache
+    && previousAgg?.modelAttributionIncomplete === true;
+  const priorAttributionIncomplete = priorAggregateAttributionIncomplete
+    || (sameOpenFileAsCache && cached?.result?.modelAttributionIncomplete === true);
   // A degraded entry whose model recovery failed on a read error must not take
   // the small tracked-replay window: that window only covers recent metric
   // sources and cannot reach the model line inside the back-scan region. Force
@@ -1348,10 +1349,11 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
-    if (priorAttributionIncomplete) {
+    if (priorAggregateAttributionIncomplete) {
       // The tracked window intentionally starts near the latest source lines;
       // it cannot rederive older mixed-model history. Preserve a prior positive
-      // determination across verified append-only replays.
+      // determination across verified append-only replays. Finalize-derived
+      // mismatches are rederived by the source offsets, so they are not latched.
       state.modelAttributionIncomplete = true;
       previewAgg.modelAttributionIncomplete = true;
     }
