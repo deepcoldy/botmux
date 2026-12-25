@@ -14,6 +14,7 @@ export const pluginSupervisorDir = () => join(botmuxHome(), 'plugin-supervisor')
 export const pluginSupervisorStatePath = () => join(pluginSupervisorDir(), 'state.json');
 export const pluginSupervisorDesiredPath = () => join(pluginSupervisorDir(), 'desired.json');
 export const pluginSupervisorResultPath = () => join(pluginSupervisorDir(), 'result.json');
+export const pluginSupervisorSwapJournalPath = () => join(pluginSupervisorDir(), 'update-handoff.json');
 export const pluginServiceName = (id: string) => `botmux-plugin-${assertValidPluginId(id)}`;
 
 /** Present only in hosts that enforce externalParentEnv at the final spawn
@@ -21,6 +22,18 @@ export const pluginServiceName = (id: string) => `botmux-plugin-${assertValidPlu
 export const PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE = 'external-env-inheritance-v1';
 /** Hosts that re-resolve spec.external.runtime before every actual spawn. */
 export const PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION = 'external-runtime-resolution-v1';
+/** Hosts that understand jsRuntime without treating it as a direct executable.
+ * v3.83.1 and earlier interpret EVERY truthy external.runtime as a shebang
+ * record, so JavaScript metadata must never use that field on the wire. */
+export const PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME = 'external-javascript-runtime-v1';
+
+export interface PluginJavaScriptRuntime {
+  resolveOnSpawn: 'javascript';
+  pluginId: string;
+  script: string;
+  args: string[];
+  baseConfigHash: string;
+}
 
 /** Bun reads BUN_BE_BUN before loading the entry. Remove that bootstrap-only
  * switch before plugin code runs, or nested botmux commands enter Bun's CLI.
@@ -49,14 +62,33 @@ export function readPluginSupervisorState() {
 }
 
 export interface PluginServiceSpec extends FleetBotSpec {
-  external: NonNullable<FleetBotSpec['external']>;
+  external: NonNullable<FleetBotSpec['external']> & {
+    /** Stable JavaScript launch inputs, ignored by legacy supervisors. */
+    jsRuntime?: PluginJavaScriptRuntime;
+  };
   watch?: { path: string; delayMs: number };
+}
+
+/** Normalize the short-lived v3.84.0 JavaScript wire record before republishing.
+ * Older supervisors safely ignore jsRuntime and execute the already-resolved
+ * command/args; new supervisors re-resolve those stable inputs at every spawn. */
+export function normalizePluginServiceSpec(spec: PluginServiceSpec): PluginServiceSpec {
+  const runtime = spec.external.runtime;
+  const historical = runtime?.resolveOnSpawn === 'javascript'
+    ? { ...runtime, resolveOnSpawn: 'javascript' as const }
+    : undefined;
+  if (!historical) return spec;
+  const { runtime: _legacy, ...external } = spec.external;
+  return {
+    ...spec,
+    external: { ...external, jsRuntime: spec.external.jsRuntime ?? historical },
+  };
 }
 
 export interface PluginSupervisorDesired {
   revision: string;
   target: string;
-  services: Record<string, { spec: PluginServiceSpec; running: boolean }>;
+  services: Record<string, { spec: PluginServiceSpec; running: boolean; intentRevision?: string }>;
 }
 
 export interface PluginSupervisorResult {
@@ -68,8 +100,7 @@ export interface PluginSupervisorResult {
 }
 
 /** Corrupt state is uncertainty, never evidence that a service is stopped. */
-export function readPluginSupervisorDesired(): PluginSupervisorDesired {
-  const file = pluginSupervisorDesiredPath();
+export function readPluginSupervisorDesired(file = pluginSupervisorDesiredPath()): PluginSupervisorDesired {
   if (!existsSync(file)) return { revision: '', target: '', services: {} };
   const value = JSON.parse(readFileSync(file, 'utf8')) as PluginSupervisorDesired;
   if (!value || typeof value.revision !== 'string' || typeof value.target !== 'string'
@@ -79,7 +110,8 @@ export function readPluginSupervisorDesired(): PluginSupervisorDesired {
   if (value.target) assertValidPluginId(value.target);
   for (const [id, item] of Object.entries(value.services)) {
     if (item?.spec?.name !== pluginServiceName(id) || !item.spec.external
-      || typeof item.running !== 'boolean' || typeof item.spec.external.command !== 'string') {
+      || typeof item.running !== 'boolean' || typeof item.spec.external.command !== 'string'
+      || (item.intentRevision !== undefined && typeof item.intentRevision !== 'string')) {
       throw new Error(`plugin_supervisor_invalid_spec:${id}`);
     }
     externalEnvInheritance(item.spec.external.envInheritance);

@@ -315,7 +315,7 @@ setInterval(() => { void convFd; }, 1_000);
         backendType: 'tmux', adoptMode: true, adoptTmuxTarget: 'agy-adopt:0.0', adoptCliPid, prompt: '',
         adoptRestoredFromMetadata: restored,
       } : {
-        backendType: 'pty', promptInjection: 'none',
+        backendType: 'tmux', promptInjection: 'none',
         prompt: 'ACTIVATION_UNIQUE_MARKER 请对比两种工具调用方式', turnId: 'om_initial',
       }),
       larkAppId: 'app_test', larkAppSecret: 'secret',

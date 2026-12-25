@@ -74,6 +74,28 @@ import video_v3_adopt_relay from '../../static/img/video-v3-adopt-relay.mp4';
 
 **Codex App 对话。** 如果 Bot 的 CLI 是 `codex-app`，`/adopt` 会改为列出 Codex App 的已有对话（「📱 选择要继续的 Codex App 对话」），选中后在话题里继续这条 thread；也可以 `/adopt <threadId>`（写 ID 前缀也行）。
 
+**按项目和对话名选择**
+
+在飞书发送 `/adopt 项目名 对话名`。项目名含空格时使用双引号，对话名可以包含空格。
+
+```text
+/adopt demo 搜索
+/adopt "mobile team" Checkout review
+```
+
+![在 demo 项目中查找“搜索”时的卡片与两个候选项](/img/codex-adopt-by-project.png)
+
+项目名对应开发机上的完整工作目录。在 `~/.botmux/codex-projects.json` 中维护映射，修改后下次查询生效。新建项目、重命名或移动目录后需要同步这份文件。
+
+```json
+[
+  { "name": "demo", "path": "/absolute/path/to/demo" },
+  { "name": "mobile team", "path": "/absolute/path/to/mobile" }
+]
+```
+
+项目名必须唯一。只查该目录下未归档的 Codex 对话，按对话标题匹配，忽略大小写。完整标题优先，找不到时再按连续文字匹配。匹配唯一时直接接入，重名时用下拉卡片选择，超过 50 个候选时需补充标题。卡片仅供发起人使用，重启后请重新查询。群内的其他成员可能看到候选标题和接入后的新对话，建议先用私聊。
+
 **共享接入开发机上的 Codex App（实验性）。** 想让飞书和桌面 Codex App 同时连着开发机上**同一个** App Server、同一条 thread，可以给 `cliId` 为 `codex` 或 `codex-app` 的 Bot 配上：
 
 ```json

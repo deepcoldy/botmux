@@ -12,12 +12,15 @@ import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import { extractListenerMessageText } from '../../services/message-listener.js';
 import { messageMentionsBot } from './message-parser.js';
 
-/** 断线（或进程停摆）超过它才补收。 */
+/** 运行中断线超过它才补收；进程启动后的第一遍不看它。启动补收里比它新的真人消息按实时消息处理。 */
 export const INGRESS_GAP_THRESHOLD_MS = 2 * 60_000;
 /** 断点左侧多扫的余量；断点右侧同宽的一段消息可能已经送达过。 */
 export const INGRESS_GAP_MARGIN_MS = 2 * 60_000;
 /** 一次补收最多回看这么久，更早的消息不再自动处理。 */
 export const INGRESS_GAP_MAX_WINDOW_MS = 24 * 60 * 60_000;
+
+/** 飞书没收到确认时最晚一档重推的间隔；比它新的消息还等得到重推。 */
+export const LARK_LAST_REPUSH_MS = 6 * 60 * 60_000;
 
 /** 断点写盘间隔；进程停摆时 healthyAt 最多落后这么久。 */
 export const INGRESS_GAP_FLUSH_MS = 30_000;
@@ -45,6 +48,8 @@ export interface IngressGapWindow {
   legacyEvidenceIncomplete?: boolean;
   /** 断点早于 24 小时上限，`since` 之前的消息没有扫。 */
   capped: boolean;
+  /** 进程启动后的第一遍补收：停机再短也扫。 */
+  startup?: true;
 }
 
 export type IngressGapDecision =
@@ -57,7 +62,8 @@ export type IngressGapDecision =
   | 'control-command'
   | 'already-replied'
   | 'deduped'
-  | 'dedup-expired';
+  | 'dedup-expired'
+  | 'identity-unresolved';
 
 export interface IngressGapVerdict {
   messageId: string;
@@ -182,8 +188,9 @@ export function planIngressGapWindow(
   now: number,
   liveSince?: number,
   legacyEvidenceIncomplete?: boolean,
+  startup?: boolean,
 ): IngressGapWindow | undefined {
-  if (outageFrom === undefined || now - outageFrom <= INGRESS_GAP_THRESHOLD_MS) return undefined;
+  if (outageFrom === undefined || (!startup && now - outageFrom <= INGRESS_GAP_THRESHOLD_MS)) return undefined;
   const wanted = outageFrom - INGRESS_GAP_MARGIN_MS;
   const since = Math.max(wanted, now - INGRESS_GAP_MAX_WINDOW_MS);
   return {
@@ -193,6 +200,7 @@ export function planIngressGapWindow(
     ...(liveSince !== undefined ? { liveSince } : {}),
     ...(legacyEvidenceIncomplete ? { legacyEvidenceIncomplete: true } : {}),
     capped: since > wanted,
+    ...(startup ? { startup: true as const } : {}),
   };
 }
 
@@ -253,6 +261,15 @@ export function classifyIngressGapMessages(input: {
    * 只决定交不交回原入口，是否真的接收仍由原入口判定。
    */
   mayContinueWithoutMention?: (message: any) => boolean;
+  /**
+   * 非本 bot 发出的 Bot 消息是否可能命中实时入口的授权 @、消息监听、定时任务触发或自动开工。
+   * 只决定交不交回原入口；真正的权限、卡片脚注、防环和触发结算仍由原入口执行。
+   * 缺省保持历史行为：所有 Bot 消息都按 bot-sender 跳过。
+   */
+  mayDispatchBotMessage?: (event: any) => boolean;
+  /** 恢复期只读详情增强视图；目前用于让卡片正文里的控制命令与文本同口径。
+   * 不得改写交回原入口的 event/message。 */
+  messageForControlCommand?: (event: any) => any;
 }): IngressGapVerdict[] {
   const repliedBy = new Map<string, string>();
   for (const event of input.events) {
@@ -271,13 +288,19 @@ export function classifyIngressGapMessages(input: {
       return verdict('outside-window');
     }
     if (message.deleted === true) return verdict('recalled');
-    if (sentByBot(event)) return verdict('bot-sender');
+    const botSender = sentByBot(event);
+    // 自身消息永远只是“已回复”证据；其它 Bot 也只放宽到实时入口确实可能接收的候选。
+    const botCandidate = botSender && !sentByThisBot(event, input.larkAppId, input.botOpenId)
+      && input.mayDispatchBotMessage?.(event) === true;
+    if (botSender && !botCandidate) return verdict('bot-sender');
     if ((message.message_type ?? message.msg_type) === 'system') return verdict('system');
     if (message.chat_type !== 'p2p' && !messageMentionsBot(message, input.larkAppId, input.botOpenId)
-        && !input.mayContinueWithoutMention?.(message)) {
+        && !botCandidate && !input.mayContinueWithoutMention?.(message)) {
       return verdict('not-mentioned');
     }
-    if (isControlCommand(message, input.isExecutedSlashCommand)) return verdict('control-command');
+    if (isControlCommand(input.messageForControlCommand?.(event) ?? message, input.isExecutedSlashCommand)) {
+      return verdict('control-command');
+    }
     const reply = repliedBy.get(messageId);
     if (reply) return { ...verdict('already-replied'), repliedBy: reply };
     if (input.isDeduped(messageId)) return verdict('deduped');

@@ -8,6 +8,8 @@ export interface DeploymentContinuation {
   caller: TrustedCaller;
   workerGeneration: number;
   consumedAt: number;
+  /** Only retained when the history match arrived before activation ACK. */
+  queuedActivationToken?: string;
   state: 'running' | 'claimed';
 }
 
@@ -37,6 +39,7 @@ export function deploymentContinuationCandidate(
 ): DeploymentContinuation | undefined {
   const value = session.deploymentContinuation;
   if (!deploymentContinuationEligible(session) || !value || value.state !== 'running'
+    || session.cancelledActivationTurnIds?.includes(value.turnId)
     || session.durablePrimaryInputCommits?.some(commit => commit.turnId === value.turnId)
     || typeof value.turnId !== 'string' || !value.turnId.startsWith('om_') || !value.nativeSessionId
     || !value.caller
@@ -60,6 +63,25 @@ export function setDeploymentContinuation(
   catch (error) { session.deploymentContinuation = previous; throw error; }
 }
 
+// A correctly attributed activation may checkpoint (or be stopped) before
+// its ACK. Claiming still requires the regular, fully drained queue gate.
+function checkpointEligible(session: Session, turnId: string, activationToken?: string): boolean {
+  if (!session.queuedActivationPending) return deploymentContinuationEligible(session);
+  return !!activationToken && session.queuedActivationToken === activationToken
+    && session.queuedActivationTurnId === turnId && session.queuedActivationDispatchAttempt === undefined
+    && session.queuedActivationRawInput === undefined
+    && deploymentContinuationEligible({ ...session, queuedActivationPending: false });
+}
+
+// A disconnect between the two IPC messages can leave the contract in
+// reconciliation. Its phase alone cannot settle a queue entry.
+export function deploymentActivationConsumed(session: Session, turnId?: string): boolean {
+  if (!session.queuedActivationPending || !turnId) return false;
+  const value = deploymentContinuationCandidate({ ...session, queuedActivationPending: false });
+  return value?.turnId === turnId && value.workerGeneration === session.workerGeneration
+    && checkpointEligible(session, turnId, value.queuedActivationToken);
+}
+
 export function cancelDeploymentContinuation(
   session: Session, persist: (previous: DeploymentContinuationRecord | undefined) => void,
   turnId?: string, allowUnrecorded = false,
@@ -68,7 +90,7 @@ export function cancelDeploymentContinuation(
   const target = turnId ?? current?.turnId;
   if (!target) return;
   if ((!current || current.state === 'cancelled')
-    && (!deploymentContinuationEligible(session) || !target.startsWith('om_'))) return;
+    && (!checkpointEligible(session, target, session.queuedActivationToken) || !target.startsWith('om_'))) return;
   if (current?.state === 'cancelled' && current.turnId === target) return;
   if (current && current.turnId !== target
     && (current.state !== 'cancelled' || !allowUnrecorded)) return;
@@ -116,7 +138,8 @@ export function recordDeploymentContinuation(
 ): boolean {
   const caller = context.caller;
   if (receipt.ordinaryInteractive !== true || receipt.proofKind !== 'codex_history_match' || !receipt.nativeSessionId
-    || !deploymentContinuationEligible(session) || context.rpc
+    || !checkpointEligible(session, receipt.turnId, receipt.queuedActivationToken) || context.rpc
+    || receipt.dispatchAttempt !== undefined || session.cancelledActivationTurnIds?.includes(receipt.turnId)
     || session.workerGeneration !== context.workerGeneration
     || (session.cliSessionId !== undefined && receipt.nativeSessionId !== session.cliSessionId)
     || session.durablePrimaryInputCommits?.some(commit => commit.turnId === receipt.turnId)
@@ -125,10 +148,13 @@ export function recordDeploymentContinuation(
     || caller.requestLarkAppId !== session.larkAppId
     || !caller.requestUserOpenId?.startsWith('ou_')
     || (session.deploymentContinuation?.turnId === receipt.turnId
-      && session.deploymentContinuation.state === 'cancelled')) return false;
+      && (session.deploymentContinuation.state === 'cancelled'
+        || (session.deploymentContinuation.state === 'claimed'
+          && session.deploymentContinuation.workerGeneration >= context.workerGeneration)))) return false;
   setDeploymentContinuation(session, {
     turnId: receipt.turnId, nativeSessionId: receipt.nativeSessionId,
     caller: { ...caller }, workerGeneration: context.workerGeneration,
+    ...(session.queuedActivationPending ? { queuedActivationToken: receipt.queuedActivationToken } : {}),
     consumedAt: Date.now(), state: 'running',
   }, persist);
   return true;

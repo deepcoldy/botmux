@@ -24,10 +24,12 @@ import {
 } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { initCompiledWiki, lintCompiledWiki } from '../src/core/wiki/index.js';
+import { parseWikiFrontmatter } from '../src/core/wiki/linter.js';
 import {
   __botMemoryCompilerBridge,
   abortBotMemoryCompile,
   addBotMemoryNote,
+  approveBotMemoryProposal,
   BOT_MEMORY_MAX_FILE_BYTES,
   BotMemoryError,
   compileBotMemory,
@@ -4361,6 +4363,106 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     }
   });
 
+  it('autoCompileArmed migration gate: legacy persisted enabled:true without autoCompileArmed is ignored by scheduler.tick() until explicitly armed (#5678)', async () => {
+    const legacyWiki = join(sandbox, 'legacy-unarmed-state-wiki');
+    mkdirSync(legacyWiki, { recursive: true });
+    initCompiledWiki(legacyWiki, { template: 'personal' });
+    execFileSync('git', ['-C', legacyWiki, 'init', '-b', 'main']);
+    execFileSync('git', ['-C', legacyWiki, 'config', 'user.email', 'test@example.com']);
+    execFileSync('git', ['-C', legacyWiki, 'config', 'user.name', 'Test']);
+    execFileSync('git', ['-C', legacyWiki, 'add', '.']);
+    execFileSync('git', ['-C', legacyWiki, 'commit', '-m', 'init legacy wiki']);
+    const headBefore = execFileSync('git', ['-C', legacyWiki, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim();
+
+    writeFileSync(
+      join(legacyWiki, 'inbox', '2026-12-21-unarmed-note.md'),
+      '---\ntitle: Unarmed State Note\n---\n\nMust not auto-distill from an unarmed legacy state file.\n',
+    );
+    setupBots([{
+      larkAppId: APP_ID,
+      larkAppSecret: 'sec',
+      name: 'UnarmedStateBot',
+      cliId: 'codex',
+      compiledWiki: { root: legacyWiki },
+    }]);
+
+    // Seed a legacy un-armed state file: enabled:true but NO autoCompileArmed flag.
+    // Older builds (intermediate PR builds and the released v3.82/v3.83 line) all
+    // wrote this shape, so the gate must not assume the state was never released.
+    mkdirSync(stateDir, { recursive: true });
+    const stateFile = join(
+      stateDir,
+      `bot-memory-state-${createHash('sha256').update(APP_ID).digest('hex').slice(0, 16)}.json`,
+    );
+    const seedUnarmed = () => {
+      writeFileSync(stateFile, JSON.stringify({
+        version: 1,
+        autoCompile: {
+          enabled: true,
+          scheduleMode: 'interval',
+          intervalMinutes: 60,
+          approvalMode: 'auto',
+        },
+        autoCompileUserDisabled: false,
+        processedInbox: [],
+        processedTraces: [],
+        lastCompiledAt: null,
+        lastError: null,
+        lastErrorAt: null,
+        lastResult: null,
+        runSeq: 0,
+        lastLint: { status: 'unknown', warnings: 0, errors: 0 },
+      }), 'utf8');
+    };
+    seedUnarmed();
+
+    // 1. Parsing ignores persisted enabled:true when autoCompileArmed !== true.
+    const preOv = await getBotMemoryOverview(APP_ID, makeOpts());
+    expect(preOv.autoCompile.enabled).toBe(false);
+    expect(preOv.autoCompile.scheduleMode).toBe('interval');
+    expect(preOv.autoCompile.approvalMode).toBe('auto');
+
+    // 2. scheduler.tick() MUST NOT invoke analyzer on the unarmed legacy state.
+    let analyzerCalls = 0;
+    const countingFactory: BotMemoryAnalyzerFactory = () => ({
+      analyze: async (sys, input, sig) => {
+        analyzerCalls += 1;
+        return createMockAnalyzer()({} as never).analyze(sys, input, sig);
+      },
+    });
+    const scheduler = startBotMemoryScheduler({
+      getAppId: () => APP_ID,
+      getDataDir: () => dataDir,
+      getHomeDir: () => fakeHome,
+      stateDir,
+      analyzerFactory: countingFactory,
+      pollIntervalMs: 60_000,
+    });
+    try {
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(0);
+      expect(execFileSync('git', ['-C', legacyWiki, 'rev-parse', 'HEAD'], { encoding: 'utf8' }).trim()).toBe(headBefore);
+      expect(existsSync(join(legacyWiki, 'inbox', '2026-12-21-unarmed-note.md'))).toBe(true);
+
+      // 3. Explicit updateBotMemorySettings({ autoCompile: { enabled: true } }) sets autoCompileArmed:true.
+      const updated = await updateBotMemorySettings(APP_ID, { autoCompile: { enabled: true } }, makeOpts());
+      expect(updated.autoCompile.enabled).toBe(true);
+      expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).autoCompileArmed).toBe(true);
+
+      // 4. Re-seed unarmed state and verify explicit enableBotMemory also arms autoCompileArmed:true.
+      seedUnarmed();
+      expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).autoCompile.enabled).toBe(false);
+      const armed = await enableBotMemory(APP_ID, {}, makeOpts());
+      expect(armed.autoCompile.enabled).toBe(true);
+      expect(__botMemoryCompilerBridge.readBotMemoryState(stateDir, APP_ID).autoCompileArmed).toBe(true);
+
+      await scheduler.tick();
+      expect(analyzerCalls).toBe(1);
+    } finally {
+      await scheduler.stop();
+    }
+  });
+
   it('Maintainer R1 #1 & R4-P1-05..08 & R4-P2-03: pre-commit crash recovery enables rollback & next compile, preserves user staged X & unknown journal files, rejects body-only trailer, and throws git_reset_failed', async () => {
     setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'CrashRecoveryR4Bot', cliId: 'codex' }]);
     const enabled = await enableDirectCompile();
@@ -4990,5 +5092,153 @@ describe('Bot memory LLM compiler (bot-memory-compiler)', () => {
     expect(truncated.addedLines).toBe(300);
     expect(Array.from(truncated.diffPreview).length).toBeLessThanOrEqual(200);
     expect(truncated.diffPreview).toContain('已截断');
+  });
+
+  it('auto-compile and manual proposal approval preserve optional v2 frontmatter fields on update', async () => {
+    setupBots([{ larkAppId: APP_ID, larkAppSecret: 'sec', name: 'V2RoundTripBot', cliId: 'codex' }]);
+    const enabled = await enableDirectCompile();
+    const wikiRoot = enabled.root!;
+
+    const successor = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'decision',
+        title: 'Alpha Gateway v2',
+        summary: 'Active replacement gateway',
+        body: 'Current gateway architecture.',
+      },
+      makeOpts(),
+    );
+    const page = await saveBotMemoryPage(
+      APP_ID,
+      {
+        category: 'decision',
+        title: 'Alpha Gateway v1',
+        summary: 'Legacy gateway decision',
+        body: 'Initial body before compile.',
+      },
+      makeOpts(),
+    );
+
+    const v2Frontmatter = [
+      '---',
+      'title: "Alpha Gateway v1"',
+      'type: decision',
+      'updated: 2026-12-21',
+      'summary: "Legacy gateway decision"',
+      'aliases:',
+      '  - "Alpha-GW-v1"',
+      '  - "OldGateway"',
+      'status: superseded',
+      `superseded_by: "${successor.path}"`,
+      'assumptions:',
+      '  - "Legacy proxy remains online until Q2"',
+      'review_after: 2027-06-30',
+      'owners:',
+      '  - "platform-team"',
+      'scope: "service:alpha-gateway"',
+      '---',
+      '',
+      'Initial body before compile.',
+      '',
+    ].join('\n');
+    writeFileSync(join(wikiRoot, ...page.path.split('/')), v2Frontmatter, 'utf8');
+
+    const assertV2Preserved = () => {
+      const raw = readFileSync(join(wikiRoot, ...page.path.split('/')), 'utf8');
+      const parsed = parseWikiFrontmatter(raw);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.data?.aliases).toEqual(['Alpha-GW-v1', 'OldGateway']);
+      expect(parsed.data?.status).toBe('superseded');
+      expect(parsed.data?.superseded_by).toBe(successor.path);
+      expect(parsed.data?.assumptions).toEqual(['Legacy proxy remains online until Q2']);
+      expect(parsed.data?.review_after).toBe('2027-06-30');
+      expect(parsed.data?.owners).toEqual(['platform-team']);
+      expect(parsed.data?.scope).toBe('service:alpha-gateway');
+      expect(lintCompiledWiki(wikiRoot).ok).toBe(true);
+    };
+
+    // 1. Auto-compile update path
+    const noteAuto = await addBotMemoryNote(
+      APP_ID,
+      { title: 'Auto compile update', body: 'Add migration date to Alpha Gateway v1.' },
+      makeOpts(),
+    );
+    await compileBotMemory(
+      APP_ID,
+      makeOpts({
+        analyzerFactory: () => ({
+          async analyze() {
+            return JSON.stringify({
+              operations: [
+                {
+                  action: 'update',
+                  targetPath: page.path,
+                  title: 'Alpha Gateway v1',
+                  summary: 'Legacy gateway decision (auto-compiled)',
+                  body: 'Auto-compiled body with migration date.',
+                  sources: [noteAuto.path],
+                },
+              ],
+              consumedInbox: [noteAuto.path],
+              consumedTraces: [],
+              skippedTraces: [],
+            });
+          },
+        }),
+      }),
+    );
+    assertV2Preserved();
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toContain(
+      `[superseded -> ${successor.path}] Legacy gateway decision (auto-compiled)`,
+    );
+
+    // 2. Manual proposal + approveBotMemoryProposal update path
+    await updateBotMemorySettings(
+      APP_ID,
+      { autoCompile: { enabled: false, approvalMode: 'manual' } },
+      makeOpts(),
+    );
+    const noteManual = await addBotMemoryNote(
+      APP_ID,
+      { title: 'Manual proposal update', body: 'Record final shutdown verification.' },
+      makeOpts(),
+    );
+    const staged = await compileBotMemory(
+      APP_ID,
+      makeOpts({
+        analyzerFactory: () => ({
+          async analyze() {
+            return JSON.stringify({
+              operations: [
+                {
+                  action: 'update',
+                  targetPath: page.path,
+                  title: 'Alpha Gateway v1',
+                  summary: 'Legacy gateway decision (approved)',
+                  body: 'Approved body after final shutdown verification.',
+                  sources: [noteManual.path],
+                },
+              ],
+              consumedInbox: [noteManual.path],
+              consumedTraces: [],
+              skippedTraces: [],
+            });
+          },
+        }),
+      }),
+    );
+    const proposal = staged.overview.pendingProposal;
+    expect(proposal).not.toBeNull();
+    const approved = await approveBotMemoryProposal(
+      APP_ID,
+      proposal!.id,
+      makeOpts({ resolvedBy: 'dashboard' }),
+    );
+    expect(approved.proposal.status).toBe('applied');
+    assertV2Preserved();
+    expect(readFileSync(join(wikiRoot, 'index.md'), 'utf8')).toContain(
+      `[superseded -> ${successor.path}] Legacy gateway decision (approved)`,
+    );
   });
 });

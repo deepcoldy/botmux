@@ -9,6 +9,15 @@ export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
 export const DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES = ['/ai', '!ai'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE = '本条消息由AI回答';
 
+/** Effective trigger tokens for storage projection and runtime admission.
+ * An explicit empty list is a supported "no prefix" policy and must survive
+ * every read; only a missing field falls back to the legacy defaults. */
+export function effectivePersonalSubstituteTriggerPrefixes(
+  config: Pick<PersonalSubstituteGlobalConfig, 'triggerPrefixes'> | undefined,
+): string[] {
+  return config?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+}
+
 export interface PersonalSubstituteDutyMode {
   enabled: boolean;
   /** Epoch milliseconds. At and after this instant the ordinary gates apply again. */
@@ -19,8 +28,18 @@ export interface PersonalSubstituteDutyMode {
 
 /** Machine-wide owner-identity substitute policy. Missing fields deliberately
  * stay missing on disk; runtime defaults live in personal-substitute-runtime. */
+export type PersonalSubstituteTransport = 'plugin' | 'platform';
+
+export function personalSubstituteTransport(
+  config: Pick<PersonalSubstituteGlobalConfig, 'transport'> | undefined,
+): PersonalSubstituteTransport {
+  return config?.transport ?? 'plugin';
+}
+
 export interface PersonalSubstituteGlobalConfig {
   enabled: boolean;
+  /** Owner-message transport. Missing is the legacy plugin bridge. */
+  transport?: PersonalSubstituteTransport;
   targetBotAppId?: string;
   enableGroup?: boolean;
   enableDm?: boolean;
@@ -52,7 +71,7 @@ export interface PersonalSubstituteGlobalConfig {
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
-  'enabled', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats',
+  'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats',
   'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
@@ -136,6 +155,8 @@ export function normalizePersonalSubstituteConfig(
   };
 
   read('enabled', typeof input.enabled === 'boolean' ? input.enabled : undefined, value => { out.enabled = value; });
+  read<'plugin' | 'platform'>('transport', input.transport === 'plugin' || input.transport === 'platform'
+    ? input.transport : undefined, value => { out.transport = value; });
   if (!('enabled' in input) && !strict) out.enabled = false;
   read('targetBotAppId', typeof input.targetBotAppId === 'string' && /^cli_[a-z0-9]+$/.test(input.targetBotAppId.trim())
     ? input.targetBotAppId.trim() : undefined, value => { out.targetBotAppId = value; });
@@ -239,14 +260,23 @@ export function validatePersonalSubstituteCommandConflicts(config: PersonalSubst
   if (config.pauseCommand && config.pauseCommand === config.resumeCommand) {
     throw new Error('personalSubstitute_pause_resume_conflict');
   }
-  const groupNeedsPrefix = config.enableGroup !== false && config.groupRequirePrefix !== false;
-  const dmNeedsPrefix = config.enableDm !== false && config.dmRequirePrefix !== false;
-  if ((groupNeedsPrefix || dmNeedsPrefix) && prefixes.length === 0) {
-    throw new Error('personalSubstitute_prefix_required');
+  // An explicit empty prefix list is a supported "no trigger prefix" policy:
+  // group mention / chat scope / pause gates still protect admission. The
+  // group/dmRequirePrefix preferences stay stored so re-adding prefixes makes
+  // them effective again without a second save in the advanced dialog.
+}
+
+const PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR = /[\s,，]+/u;
+
+/** Validate the raw Dashboard text before canonicalization can discard an
+ * invalid non-empty token and turn it into the explicit empty-list policy. */
+export function validatePersonalSubstitutePrefixText(text: string): void {
+  for (const token of text.split(PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR)) {
+    if (token && !normalizeToken(token)) throw new Error('personalSubstitute_trigger_conflict');
   }
 }
 
 /** Dashboard convenience: comma/whitespace separated text → canonical tokens. */
 export function parsePersonalSubstitutePrefixText(text: string): string[] {
-  return [...new Set(text.split(/[\s,，]+/u).map(normalizeToken).filter((value): value is string => !!value))];
+  return [...new Set(text.split(PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR).map(normalizeToken).filter((value): value is string => !!value))];
 }

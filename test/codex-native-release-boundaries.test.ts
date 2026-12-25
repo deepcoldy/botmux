@@ -22,7 +22,7 @@ vi.mock('../src/services/codex-app-threads.js', async original => ({
   setCodexAppThreadArchived: vi.fn(async () => undefined),
 }));
 const alive = (pid: number) => { try { process.kill(pid, 0); return true; } catch { return false; } };
-function row(): Session { return { sessionId: 'review-boundary-local', status: 'closed', cliId: 'codex', backendType: 'pty',
+function row(): Session { return { sessionId: 'review-boundary-local', status: 'closed', cliId: 'codex', backendType: 'tmux',
   larkAppId: 'review-boundary-bot', cliSessionId: 'mock-native',
   codexCleanupTarget: { threadId: 'mock-native', codexHome: '/tmp/fake-home', codexBin: '/tmp/fake-bin' } } as Session; }
 afterEach(() => { vi.restoreAllMocks(); vi.mocked(setCodexAppThreadArchived).mockReset(); __testOnly_resetBotTurnMutationGates(); });

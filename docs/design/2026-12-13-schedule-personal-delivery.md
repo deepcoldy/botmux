@@ -8,6 +8,8 @@
 
 `ScheduledTask.executionPosition` 是任务位置的权威值。每轮冻结接收目标、发送方式和渲染后的标题，历史轮次继续使用自己的快照；CLI 的 `--result-position` 在配置更新时转成任务位置。
 
+非静默个人任务使用话题发送时，未设置自定义标题的首条消息沿用群聊的任务开始通知，包含具体任务名称。静默个人任务无论选择哪种发送方式，都直接向所选用户发送结果，不创建标题消息或话题回复；执行会话仍按配置的位置隔离。直发方式随每轮结果路由持久化，历史元数据淘汰、重试和恢复后保持一致。
+
 自动续跑根据宿主持久记录的 `recoveryOfTurnId` 连接到原执行锚点，要求双方 taskId、runId 和轮次字段精确一致，并保留当前续跑的进程与权限证明。每次新话题模式的续跑沿用同一次执行的私聊话题。
 
 每位用户的话题根按 Bot、任务、用户、方式标识。每次新话题再加入 turnId；专属话题不加入 turnId 或执行 sessionId。发送前先保留不可清理的接受回执，根被飞书接受后先记录，再查询私聊 chatId，随后持久记录显式私聊话题标记，最后发送话题回复。话题落点独立于定期清理的发送回执。
@@ -38,6 +40,7 @@
 | P1 | 真实任务管理路由中，个人的完成、暂停、删除均查询虚拟群后返回 403；群聊对照成功 | 先校验准确任务与轮次，再校验创建人身份和管理员权限；查询后复核轮次、能力和 worker 代次 |
 | P1 | 创建人身份查询等待期间撤销管理员，路由仍调用 completeTask | 注入实时管理员读取函数，身份查询后重新读取权限 |
 | P1 | 真实恢复协调器生成新 UUID，个人新话题的身份准备拒绝合法续跑，enqueue 为 0 | 只接受持久化的同一次执行恢复关系；续跑继续原锚点和私聊话题 |
+| P2 | 非静默个人任务名超过标题预算，默认标题冻结时抛出 `invalid_schedule_result_delivery`，执行未入队；直发与静默对照可执行 | 生成的默认标题按 Unicode 码点截断到路由标题预算，长名称仍可执行和投递 |
 
 真实组件与可控时钟覆盖根接受后查询失败跨月恢复、标记落盘失败跨日恢复、等待期间取消、两轮周期与长查询交叠、专属话题跨月回执清理和部分目标失败重试。
 
@@ -60,3 +63,7 @@
 - UI 示例见 `docs-site/static/img/schedule-personal-delivery.png`。实际飞书私聊发送由用户在部署后的 Bot 上手测。
 - 部署执行 `bun run use:here`、`bun run daemon:restart`，各自触发的集成验收均为 20/20 通过。`bun run daemon:status` 确认三个 Bot 全部 online、飞书 connected，描述符的构建 ID 均为 `340f5ebb136984011468e09b509e3f51d224e6bf2a56bff7ddb1b0372cb721c4`。
 - 测试 Bot 已按参考 Bot 同步配置，223 项 scope 与 17 项事件对齐，平台配置无需变更。
+- 个人标题与静默直发：`bun run test test/scheduler-silent-execute.test.ts test/schedule-result-delivery.test.ts test/schedule-private-adversarial-delivery.test.ts test/schedule-result-route-store.test.ts test/schedule-result-auto-delivery.test.ts test/schedule-private-recovery.test.ts test/schedule-execution-position.test.ts test/schedule-topic-title.test.ts`：8 个文件、259 项通过；补充长名称用例后 `bun run test test/scheduler-silent-execute.test.ts`：182 项通过。新增用例在原实现复现 4 项失败，长名称探针在截断前复现两种话题模式无法入队。
+- 本机 Bun 1.4.4 的附加验证：结果投递与持久路由两个文件通过；执行入口文件因既有 `vi.mock` 的 `importOriginal` API 不可用而在收集阶段失败，需使用仓库钉的 Bun 1.5.0 复验。
+- 个人标题与静默直发异常复验：真实执行入口、持久结果路由、投递账本与可控时钟的 14 项探针通过。覆盖首位用户收到结果后暂停并次日恢复、部分用户拒绝后恢复、根接受后落盘失败并跨月恢复，以及首轮查询等待期间下一轮触发并修改名称、用户和静默配置；已送达用户不重复发送、话题根不重复创建、每轮保留自身快照。长名称截断前的失败证据与修复后的投递对照均已验证。
+- 个人标题与静默直发部署：`bun run switch:here` 的编译通过；测试实例运行配置漂移对齐后，`bun run use:here` 与 `bun run daemon:restart` 各自的部署验收均为 24/24 通过。三个 Bot 重启后均 online，运行构建 ID 与候选 `83d182c552fee4f64a2b9d29c3ca8e0b57ed61d324afae9e4e5886422b3b5beb` 一致；实际个人消息显示待飞书手测。

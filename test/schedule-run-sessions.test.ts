@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { Session } from '../src/types.js';
 import {
-  buildScheduleRunSessionIndex, chatRootIsBoundTopic, collectScheduleRunSessions,
+  withDeferredTopicBinding, buildScheduleRunSessionIndex, chatRootIsBoundTopic, collectScheduleRunSessions,
   projectScheduleRunSessions, refreshScheduleRunSession, safeCollectScheduleRunSessions,
   scheduleRunKey, scheduleRunSessionLocation,
 } from '../src/services/schedule-run-sessions.js';
@@ -83,6 +83,28 @@ describe('schedule execution session locations', () => {
     });
     expect(plain.kind).toBe('chat');
     expect(new URL(plain.href!).searchParams.get('openChatId')).toBe('oc_chat');
+  });
+
+  it('links only the exact deferred topic without changing the chat route', () => {
+    const row = { sessionId: 's1', chatId: 'oc_one', rootMessageId: 'om_root', scope: 'chat' as const };
+    const sidecar = {
+      ...row, larkAppId: 'cli_one', threadId: 'omt_daily', turnId: 'turn',
+      routingAnchor: 'anchor', createdAt: '2026-01-01T00:00:00Z',
+    };
+    const linked = withDeferredTopicBinding(row, sidecar, 'cli_one');
+    expect(linked.scope).toBe('chat');
+    const url = new URL(scheduleRunSessionLocation(linked).href!);
+    expect(url.searchParams.get('open_thread_id')).toBe('omt_daily');
+    expect(url.searchParams.get('open_chat_id')).toBe('oc_one');
+    for (const mismatch of [{ chatId: 'oc_other' }, { sessionId: 's2' }, { rootMessageId: 'om_other' }, { larkAppId: 'cli_other' }]) {
+      expect(withDeferredTopicBinding(row, { ...sidecar, ...mismatch }, 'cli_one')).toEqual(row);
+    }
+    for (const threadId of [undefined, 'om_root', 'omt_bad&extra=1']) {
+      const legacy = withDeferredTopicBinding(row, { ...sidecar, threadId }, 'cli_one');
+      expect(legacy.larkThreadId).toBeUndefined();
+      expect(scheduleRunSessionLocation(legacy)).toEqual({ kind: 'thread' });
+    }
+    expect(row).not.toHaveProperty('topicBound');
   });
 
   it('freezes topic-bound evidence at collection from a deferred run plus exact-root alias', () => {

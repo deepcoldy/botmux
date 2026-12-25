@@ -1,9 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-vi.mock('../src/adapters/backend/pty-backend.js', () => ({
-  PtyBackend: class MockPtyBackend {},
-}));
-
 vi.mock('../src/adapters/backend/tmux-pipe-backend.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/adapters/backend/tmux-pipe-backend.js')>()),
   TmuxPipeBackend: class MockTmuxPipeBackend {

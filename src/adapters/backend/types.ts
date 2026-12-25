@@ -9,11 +9,12 @@ import type {
   RemoteRunnerRecoveredTurn,
   RemoteRunnerTerminalHistorySnapshot,
   RemoteRunnerTrustedCaller,
+  RemoteRunnerTurnCotEntry,
   RemoteRunnerTurnTodos,
   RemoteRunnerUsageReport,
 } from './remote-runner-protocol.js';
 
-export type BackendType = 'pty' | 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc' | 'riff' | 'mojo' | 'remote-runner' | 'orca';
+export type BackendType = 'tmux' | 'herdr' | 'zellij' | 'zmx' | 'hc' | 'riff' | 'mojo' | 'remote-runner' | 'orca';
 
 export type HerdrBackendPlacement = 'workspace' | 'tab' | 'split';
 
@@ -367,6 +368,17 @@ export interface SpawnOpts {
   retryPaneAgentStart?: boolean;
   /** Herdr: CLI session id this launch resumes; panes already running it are closed first. */
   resumeCliSessionId?: string;
+  /**
+   * Called by a persistent backend ONLY on the ACTUAL fresh-process branch
+   * (after attach-vs-create is finally decided and before the new CLI process /
+   * layout is committed), with the final launch `bin`/`args`. A predicted
+   * reattach that the backend authoritatively downgrades to a fresh spawn must
+   * still pass this. The worker uses it to re-run strict extension validation so
+   * a prediction-based lenient pass cannot let an unvetted `--extension` ride a
+   * real fresh launch. Throwing aborts the fresh spawn before exec. Attach paths
+   * never call it (they ignore bin/args and rejoin the live pane).
+   */
+  validateFreshLaunch?: (input: { bin: string; args: string[] }) => void;
 }
 
 export type AmbiguousSubmissionRecoveryFailure =
@@ -538,6 +550,7 @@ export interface SessionBackend {
   /** Remote Runner external actor authorization request for the exact accepted
    * turn. Only RemoteRunnerBackend implements it; other backends are unchanged. */
   onExternalAuthorizationRequested?(cb: (turnId: string) => void): void;
+  onTurnCot?(cb: (turnId: string, entries: RemoteRunnerTurnCotEntry[], dispatchAttempt?: number) => void): void;
   /** Remote Runner `turn_activity`: the accepted turn just made a tool call of
    * this kind (a fixed code, never the command). Display-only. */
   onTurnActivity?(cb: (kind: string) => void): void;

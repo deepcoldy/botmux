@@ -248,6 +248,7 @@ describe('passthrough delivery is reported at the worker-accept boundary', () =>
     ds.session.replyTargets = Object.fromEntries(Array.from({ length: 32 }, (_, i) => [`turn-${i}`, { updatedAt: '2026-01-01T00:00:00.000Z' }]));
     ds.session.turnReplyContexts = Object.fromEntries(Array.from({ length: 256 }, (_, i) => [`turn-${i}`, { target: { mode: 'plain', chatId: ds.chatId } }])) as any;
     ds.session.replyTargetsPrunedThrough = '2025-01-01T00:00:00.000Z';
+    ds.session.replyTargetsEvictedAt = { 'turn-old': '2024-12-31T23:59:59.000Z' };
     ds.replyThreadAliases = ds.session.replyThreadAliases = { om_previous: { createdAt: '2026-01-01', lastUsedAt: '2026-01-01' } };
     ds.currentReplyTarget = ds.session.currentReplyTarget = { rootMessageId: 'om_previous', turnId: 'business', updatedAt: '2026-01-01' };
     const before = structuredClone(ds.session);

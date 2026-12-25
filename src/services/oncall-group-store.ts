@@ -15,6 +15,9 @@ export interface OncallGroupSource {
   answer: string;
   sessionId?: string;
   rootId?: string;
+  /** Actual destination acknowledged for this card, when captured at delivery.
+   * Never infer it from rootId/sessionAnchorId after the fact. */
+  deliveredTarget?: import('../core/reply-target.js').SessionReplyTarget;
   turnNumber?: number;
   acceptedAtMs?: number;
   cardJson?: string;

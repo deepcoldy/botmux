@@ -26,6 +26,8 @@ export interface PostJsonOptions {
   freshConnection?: boolean;
   /** 中止即销毁底层请求与连接（调用方的总时长上限靠它真正落地）。 */
   signal?: AbortSignal;
+  /** Optional response-byte ceiling for callers that accept remote documents. */
+  maxResponseBytes?: number;
 }
 
 function bindAbort(req: { destroy(err?: Error): unknown }, signal: AbortSignal | undefined): void {
@@ -36,7 +38,7 @@ function bindAbort(req: { destroy(err?: Error): unknown }, signal: AbortSignal |
 }
 
 export function postJson(url: string, body: unknown, opts: PostJsonOptions = {}): Promise<PostJsonResult> {
-  const { family, timeoutMs = 10_000, headers, freshConnection, signal } = opts;
+  const { family, timeoutMs = 10_000, headers, freshConnection, signal, maxResponseBytes } = opts;
   const u = new URL(url);
   const doRequest = u.protocol === 'https:' ? httpsRequest : httpRequest;
   const payload = Buffer.from(JSON.stringify(body), 'utf8');
@@ -53,8 +55,24 @@ export function postJson(url: string, body: unknown, opts: PostJsonOptions = {})
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
+        let total = 0;
+        let overflow = false;
+        res.on('data', (c: Buffer) => {
+          if (overflow) return;
+          total += c.length;
+          if (maxResponseBytes !== undefined && total > maxResponseBytes) {
+            overflow = true;
+            const error = new Error('response_too_large');
+            // Node does not consistently emit a request error when the final
+            // response chunk overflows. Settle explicitly; destroy only stops I/O.
+            reject(error);
+            req.destroy(error);
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
+          if (overflow) return;
           let json: unknown = {};
           try {
             json = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -93,7 +111,7 @@ export function deleteJson(url: string, opts: PostJsonOptions = {}): Promise<Pos
 }
 
 function requestJsonWithoutBody(method: 'GET' | 'DELETE', url: string, opts: PostJsonOptions): Promise<PostJsonResult> {
-  const { family, timeoutMs = 10_000, headers, freshConnection, signal } = opts;
+  const { family, timeoutMs = 10_000, headers, freshConnection, signal, maxResponseBytes } = opts;
   const u = new URL(url);
   const doRequest = u.protocol === 'https:' ? httpsRequest : httpRequest;
   return new Promise((resolve, reject) => {
@@ -110,8 +128,24 @@ function requestJsonWithoutBody(method: 'GET' | 'DELETE', url: string, opts: Pos
       },
       (res) => {
         const chunks: Buffer[] = [];
-        res.on('data', (c: Buffer) => chunks.push(c));
+        let total = 0;
+        let overflow = false;
+        res.on('data', (c: Buffer) => {
+          if (overflow) return;
+          total += c.length;
+          if (maxResponseBytes !== undefined && total > maxResponseBytes) {
+            overflow = true;
+            const error = new Error('response_too_large');
+            // Node does not consistently emit a request error when the final
+            // response chunk overflows. Settle explicitly; destroy only stops I/O.
+            reject(error);
+            req.destroy(error);
+            return;
+          }
+          chunks.push(c);
+        });
         res.on('end', () => {
+          if (overflow) return;
           let json: unknown = {};
           try {
             json = JSON.parse(Buffer.concat(chunks).toString('utf8'));

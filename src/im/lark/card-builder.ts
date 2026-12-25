@@ -1,9 +1,9 @@
 import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
-import type { DeliveryCardRow } from '../../core/message-delivery.js';
+import { messageDeliveryCliSupported, type DeliveryCardRow } from '../../core/message-delivery.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
 import { cliSupportsCompactAction } from '../../core/passthrough-commands.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
-import type { CliId, ResumableSession } from '../../adapters/cli/types.js';
+import { isClaudeFamilyCliId, type CliId, type ResumableSession } from '../../adapters/cli/types.js';
 import type { SandboxMode } from '../../adapters/cli/sandbox-mode.js';
 import { CLI_DISPLAY_NAMES, lookupCliDisplayName } from '../../adapters/cli/display-names.js';
 import { allowlistSandboxVerifiedClis } from '../../core/shared-bot-sandbox-advice.js';
@@ -55,6 +55,8 @@ import { supportsTaskSummary } from '../../services/task-progress-activity.js';
 import { buildCodexSummaryElements, buildTaskProgressElements, TASK_PROGRESS_STREAM_ELEMENT_ID } from './task-progress-elements.js';
 import { isTaskProgressSettled } from '../../services/session-task-progress.js';
 import { callbackButton, cardHeader, cardHeaderTemplateFirst, larkMdDiv, simpleCard, urlButton, wideCard } from './card-primitives.js';
+import { busyCloseNativeConfirm } from './close-busy-confirm.js';
+import type { SessionCloseBusyState } from '../../core/session-close-busy.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
 import { stuckPageSpec } from '../../core/stuck-page-catalog.js';
 import {
@@ -602,6 +604,13 @@ function directMultiUrl(url: string): Record<string, string> {
   };
 }
 
+function sessionHistoryButtonRow(url: string, locale?: Locale) {
+  return {
+    tag: 'action',
+    actions: [urlButton(t('card.btn.open_session_workspace', undefined, locale), 'default', directMultiUrl(url))],
+  };
+}
+
 /** Shared terminal multi-url behavior for streaming and dashboard cards. */
 export function terminalMultiUrl(url: string): Record<string, string> {
   return readGlobalConfigBestEffort().dashboard?.openTerminalInFeishu === true
@@ -641,7 +650,7 @@ function localCliButton(
 /**
  * Build a Feishu interactive card with terminal button + action buttons.
  * @param showManageButtons - When true, include restart & close buttons (used in the private write-link card — delivered as a "visible-to-you" ephemeral card in plain groups, or DM'd as fallback).
- * @param adoptMode - When true, the danger button reads "⏏ 断开" with action `disconnect` (only tears down botmux's bridge worker, leaves the user's tmux pane / Claude process alone). Mutually exclusive with `showManageButtons` (DM management isn't surfaced for adopt sessions). Without this flag the card uses the original "❌ 关闭会话" button which closes the underlying CLI — wrong for adopt where we never owned the CLI in the first place.
+ * @param adoptMode - When true, the danger button reads "⏏ 断开" with action `disconnect` (only tears down botmux's bridge worker, leaves the user's tmux pane / Claude process alone). The 'shared-client' variant also permits restarting the local TUI. Without this flag the card uses the original "❌ 关闭会话" button which closes the underlying CLI — wrong for adopt where we never owned the CLI in the first place.
  */
 export function buildSessionCard(
   sessionId: string,
@@ -650,16 +659,28 @@ export function buildSessionCard(
   title: string,
   cliId?: CliId,
   showManageButtons?: boolean,
-  adoptMode?: boolean,
+  adoptMode?: boolean | 'shared-client',
   locale?: Locale,
   localCliReady = false,
   runtimeDisplayName?: string,
   sessionSandbox?: SandboxMode,
   modelPin?: CardUsageSnapshot['modelPin'],
+  closeBusy?: SessionCloseBusyState,
+  /** Pin operator-only delivery intent onto close callbacks. Public static
+   *  fallback cards omit this and remain patchable in place. */
+  visibility?: 'private',
+  /** A noncanonical auxiliary card uses the direct close handler. Routing is
+   *  independent of whether close feedback is public or private. */
+  closeRoute?: 'direct-auxiliary',
 ): string {
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(cliId ?? 'claude-code');
   const effectiveCliId = cliId ?? 'claude-code';
-  const actionBase = { root_id: rootId, session_id: sessionId, cli_id: effectiveCliId };
+  const actionBase = {
+    root_id: rootId,
+    session_id: sessionId,
+    cli_id: effectiveCliId,
+    ...(visibility ? { visibility } : {}),
+  };
   const actions: any[] = [];
   if (terminalUrl) {
     actions.push(urlButton(
@@ -685,13 +706,20 @@ export function buildSessionCard(
   // rendered a live remote-destruction button on mojo cards (fourth-round
   // review, gate 1); the click handler also guards, this keeps the surface
   // honest.
-  if (showManageButtons && !adoptMode && !isRemoteCliId(effectiveCliId)) {
+  if (showManageButtons && adoptMode !== true && !isRemoteCliId(effectiveCliId)) {
     actions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
   }
   if (adoptMode) {
     actions.push(callbackButton(t('card.btn.disconnect', undefined, locale), 'danger', { action: 'disconnect', ...actionBase }));
   } else {
-    actions.push(callbackButton(t('card.btn.close_session', undefined, locale), 'danger', { action: 'close', ...actionBase }));
+    actions.push(callbackButton(
+      t('card.btn.close_session', undefined, locale),
+      'danger',
+      { action: 'close', ...actionBase,
+        ...(closeRoute === 'direct-auxiliary' ? { auxiliary_card: '1' } : {}),
+        ...(closeBusy ? { confirm_busy: '1' } : {}) },
+      closeBusy ? busyCloseNativeConfirm(closeBusy, locale) : undefined,
+    ));
   }
   if (modelPin && !adoptMode) actions.push(callbackButton('解除话题固定', 'default', {
     action: 'session_model_unpin', ...actionBase, expected_pin_set_at: modelPin.setAt,
@@ -1330,6 +1358,25 @@ function backgroundWaitCount(status: StreamStatus, label: boolean | StreamCardLa
   return label.backgroundTasks;
 }
 
+/** Close protection rendered from the SAME status/label snapshot as the card.
+ *  Backend close handling independently re-evaluates the live DaemonSession,
+ *  so an old idle card cannot bypass a newly-started turn or queued input. */
+function streamingCloseBusyState(
+  status: StreamStatus,
+  label: boolean | StreamCardLabel | undefined,
+): SessionCloseBusyState | undefined {
+  const waiting = waitingCardLabel(status, label);
+  const objectLabel = label && typeof label === 'object' ? label : undefined;
+  const mainTurn = status === 'starting' || status === 'working' || status === 'analyzing' || status === 'stalled'
+    || waiting?.reason === 'previous_turn';
+  const queuedInput = waiting?.reason === 'activation'
+    || !!(objectLabel && 'queuedMessages' in objectLabel && (objectLabel.queuedMessages ?? 0) > 0)
+    || !!(objectLabel && 'followUpQueued' in objectLabel && objectLabel.followUpQueued === true);
+  const backgroundTasks = backgroundWaitCount(status, label) ?? 0;
+  if (!mainTurn && !queuedInput && backgroundTasks === 0) return undefined;
+  return { mainTurn, queuedInput, backgroundTasks };
+}
+
 /** 冻结卡（FrozenCard）回读 idle 标签：新字段 `idleLabel` 优先；旧盘只有
  *  `silentIdle: true` 时按 'silent' 处理。结构化参数，避免 card-builder 反向依赖 core。 */
 export function frozenIdleLabel(fc: { idleLabel?: IdleCardLabel; silentIdle?: boolean }): IdleCardLabel | undefined {
@@ -1466,7 +1513,8 @@ function pushStreamBody(
     if (activity.queuedMessages !== undefined && activity.queuedMessages > 0) {
       parts.push(t('card.status.queued_messages', { count: activity.queuedMessages }, locale));
     }
-    if ((cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity') && (age ?? elapsedSeconds) >= 90) {
+    if ((cliId === 'codex-app' || cliId === 'codex' || cliId === 'antigravity' || isClaudeFamilyCliId(cliId))
+      && (age ?? elapsedSeconds) >= 90) {
       parts.push(t(activity.activity === 'tool' ? 'worker.codex_app.stage_tool_hint' : 'worker.codex_app.stage_silent_hint', undefined, locale));
     }
     elements.push({ tag: 'markdown', element_id: 'botmux_stream_activity', text_size: 'notation_small_v2',
@@ -1545,7 +1593,7 @@ function pushStreamBody(
       elements.push(...planElements);
     }
   }
-  if (status === 'working' && (cliId === 'codex-app' || cliId === 'codex' || cliId === 'traex')
+  if (status === 'working' && messageDeliveryCliSupported(cliId)
     && activity && typeof activity === 'object' && 'deliveries' in activity && activity.deliveries) {
     pushDeliveryRows(elements, activity.deliveries, locale);
   }
@@ -1596,7 +1644,7 @@ function pushStreamBody(
 export const STREAMING_CARD_PATCH_VERSION = '1';
 
 export function buildStreamingCard(
-  sessionId: string,
+  session: string | { sessionId: string; historyUrl?: string },
   rootId: string,
   terminalUrl: string,
   title: string,
@@ -1606,7 +1654,7 @@ export function buildStreamingCard(
   displayMode: DisplayMode = 'hidden',
   cardNonce?: string,
   imageKey?: string,
-  adoptMode?: boolean,
+  adoptMode?: boolean | 'shared-client',
   showTakeover?: boolean,
   locale?: Locale,
   usageLimit?: CliUsageLimitState,
@@ -1643,7 +1691,11 @@ export function buildStreamingCard(
   moreActionsPinned?: boolean,
   /** Display policy is kept separate from native usage facts. */
   footerPreferences?: ReplyFooterPreferences,
+  /** A close guard's live busy snapshot can include work not visible in the
+   *  screen label (for example daemon-buffered input on an idle screen). */
+  closeBusyOverride?: SessionCloseBusyState,
 ): string {
+  const { sessionId, historyUrl } = typeof session === 'string' ? { sessionId: session, historyUrl: undefined } : session;
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
   const actionBase = {
@@ -1657,6 +1709,7 @@ export function buildStreamingCard(
   const quietApp = effectiveCliId === 'codex-app' && status === 'stalled' && !startupFailureReason;
   const backgroundWait = backgroundWaitCount(status, silentIdle) !== undefined;
   const recoveryWait = recoveryWaitLabel(status, silentIdle) !== undefined;
+  const closeBusy = closeBusyOverride ?? streamingCloseBusyState(status, silentIdle);
 
   const elements: any[] = [];
 
@@ -1675,13 +1728,19 @@ export function buildStreamingCard(
   // 比 footer 少了绝对值。唯一不冗余的是「超阈值提醒」，已折进 footer 那一行
   // （见 cardUsageFooterSegment 的 compactHintThreshold）。
 
-  // ── Primary control row: high-frequency / dangerous actions only. The rest
-  //    move into the 「更多操作」 collapsible panel below, so narrow cards (e.g.
-  //    meeting chats) no longer render a dozen full-width buttons stacked into
-  //    one long vertical strip.
+  // ── Primary control row: the most important / high-frequency / dangerous
+  //    actions stay directly visible. The Web terminal entry is pinned to the
+  //    first position (product decision: it is the primary way to watch the
+  //    live CLI); its compact label keeps the row tight on narrow cards. The
+  //    remaining low-frequency controls move into the 「更多操作」 collapsible
+  //    panel below, so narrow cards (e.g. meeting chats) no longer render a
+  //    dozen full-width buttons stacked into one long vertical strip.
   const primaryActions: any[] = [];
   const hidden = new Set(hiddenButtons);
 
+  if (terminalUrl && !hidden.has('terminal')) {
+    primaryActions.push(urlButton(t('card.btn.terminal', undefined, locale), 'primary', terminalMultiUrl(terminalUrl)));
+  }
   if (effectiveCliId === 'codex-app' && !adoptMode && cardNonce && usage?.executionDetails) {
     const { token, count } = usage.executionDetails;
     const label = count ? t('card.btn.execution_tools', { count }, locale) : t('card.btn.execution_details', undefined, locale);
@@ -1724,7 +1783,7 @@ export function buildStreamingCard(
       }));
     });
   }
-  if (!adoptMode && !isRemoteCliId(effectiveCliId)) {
+  if (adoptMode !== true && !isRemoteCliId(effectiveCliId)) {
     primaryActions.push(callbackButton(t('card.btn.restart_cli', { cliName }, locale), 'default', { action: 'restart', ...actionBase }));
   }
   if (adoptMode) {
@@ -1735,12 +1794,18 @@ export function buildStreamingCard(
       primaryActions.push(callbackButton(t('card.btn.disconnect', undefined, locale), 'danger', { action: 'disconnect', ...actionBase }));
     }
   } else if (!hidden.has('close')) {
-    primaryActions.push(callbackButton(t('card.btn.close_session', undefined, locale), 'danger', { action: 'close', ...actionBase }));
+    primaryActions.push(callbackButton(
+      t('card.btn.close_session', undefined, locale),
+      'danger',
+      { action: 'close', ...actionBase, ...(closeBusy ? { confirm_busy: '1' } : {}) },
+      closeBusy ? busyCloseNativeConfirm(closeBusy, locale) : undefined,
+    ));
   }
   // layout 是飞书 action 模块的「窄屏自适应布局方式」，只在窄屏（实测卡宽约 330px 以下）
   // 生效；不设时窄屏把每个按钮拉成整行竖排。flow 让按钮按文字宽度横排、放不下才折行：
   // 手机上主区行数减少（中文工作中常见 4 行 → 2 行），桌面宽卡排法不变。不用 bisected：
-  // 等分半宽列放不下「打开 Web 终端」「Open Web Terminal」等标签，会被截断。
+  // 等分半宽列放不下「查看执行明细（N 条工具记录）」「重启 <CLI>」等标签，会被截断。
+  // 首位终端按钮刻意用精简文案「🖥️ 终端 / 🖥️ Terminal」，避免它成为最宽的那个标签。
   if (foldedLayout && primaryActions.length > 0) elements.push({ tag: 'action', layout: 'flow', actions: primaryActions });
   // The Advisor note (latest `/advisor` result, shown while no picker choice
   // is saved) sits right under the button row. Plain text: in the non-bare
@@ -1776,9 +1841,6 @@ export function buildStreamingCard(
     });
   }
   const morePanelButtons: any[] = [];
-  if (terminalUrl && !hidden.has('terminal')) {
-    morePanelButtons.push(urlButton(t('card.btn.open_terminal', undefined, locale), foldedLayout ? 'default' : 'primary', terminalMultiUrl(terminalUrl)));
-  }
   if (!hidden.has('output')) {
     morePanelButtons.push(callbackButton(
       t(displayMode === 'hidden' ? 'card.btn.show_output' : 'card.btn.hide_output', undefined, locale),
@@ -1827,6 +1889,19 @@ export function buildStreamingCard(
       { action: 'toggle_idle_compact', desired: idleCompact.enabled ? 'off' : 'on', ...actionBase },
     ));
   }
+  const followUpMode = effectiveCliId === 'codex-app' && !adoptMode && cardNonce
+    ? usage?.codexAppFollowUpMode : undefined;
+  if (followUpMode) {
+    const desired = followUpMode.mode === 'steer' ? 'queue' : 'steer';
+    morePanelButtons.push({
+      ...callbackButton(
+        t(followUpMode.groupLocked ? 'card.follow_up.group_locked' : `card.follow_up.switch_from_${followUpMode.mode}`, undefined, locale),
+        'default',
+        { action: 'set_codex_app_follow_up_mode', desired, revision: followUpMode.revision, ...actionBase },
+      ),
+      ...(followUpMode.groupLocked ? { disabled: true } : {}),
+    });
+  }
   // 缓存过期自动压缩（Kimi Code，core/kimi-cache-expiry.ts）：同样随 usage 快照到卡、
   // 跟随「压缩」的隐藏配置，按钮值带目标状态 desired。
   const kimiExpiryCompact = !adoptMode && !hidden.has('compact') ? usage?.kimiCacheExpiryAutoCompact : undefined;
@@ -1851,12 +1926,16 @@ export function buildStreamingCard(
   const pinNotice = modelPinText(usage?.modelPin);
   let foldedMorePanelElements: any[] | undefined;
   if (!foldedLayout) {
-    // Restore the pre-#3101 order without rebuilding callbacks: capability,
-    // visibility, nonce and durable desired-state guards remain identical.
+    // Classic (non-folded) layout keeps the historical flat ordering without
+    // rebuilding callbacks: capability, visibility, nonce and durable
+    // desired-state guards remain identical. The terminal entry is pinned to
+    // the first rank here too, matching the folded primary row's product rule
+    // (the Web terminal is the most important entry).
     const order = [
-      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot', 'terminal',
+      'terminal',
+      'open_execution_details', 'toggle_display', 'export_text', 'refresh_screenshot',
       'open_local_cli', 'retry_last_task', 'get_write_link', 'compact_session', 'run_card_command',
-      'toggle_idle_compact', 'toggle_kimi_expiry_compact', 'toggle_substitute',
+      'toggle_idle_compact', 'set_codex_app_follow_up_mode', 'toggle_kimi_expiry_compact', 'toggle_substitute',
       'stop_turn', 'takeover', 'disconnect', 'restart', 'close',
     ];
     const rank = (button: any): number => {
@@ -2022,6 +2101,8 @@ export function buildStreamingCard(
     }
   }
 
+  if (historyUrl) elements.push(sessionHistoryButtonRow(historyUrl, locale));
+
   // ── Writable terminal link (opt-in) ─────────────────────────────────────
   // When the bot enables `writableTerminalLinkInCard`, embed the token-bearing
   // link right in the card so anyone here can open a writable terminal without
@@ -2179,6 +2260,7 @@ export function buildPrivateSnapshotCard(
   locale?: Locale,
   usageLimit?: CliUsageLimitState,
   runtimeDisplayName?: string,
+  closeBusy?: SessionCloseBusyState,
 ): string {
   const effectiveCliId = cliId ?? 'claude-code';
   const cliName = runtimeDisplayName?.trim() || getCliDisplayName(effectiveCliId);
@@ -2228,7 +2310,12 @@ export function buildPrivateSnapshotCard(
       ),
     );
   }
-  actions.push(callbackButton(t('card.btn.close_session', undefined, locale), 'danger', { action: 'close', ...actionBase }));
+  actions.push(callbackButton(
+    t('card.btn.close_session', undefined, locale),
+    'danger',
+    { action: 'close', ...actionBase, ...(closeBusy ? { confirm_busy: '1' } : {}) },
+    closeBusy ? busyCloseNativeConfirm(closeBusy, locale) : undefined,
+  ));
   elements.push({ tag: 'action', actions });
   elements.push({
     tag: 'note',
@@ -4632,11 +4719,15 @@ function formatThreadUpdatedAt(ms: number | undefined, locale?: Locale): string 
   });
 }
 
-export function buildCodexAppThreadSelectCard(threads: CodexAppThreadSummary[], rootMessageId?: string, locale?: Locale): string {
+export function buildCodexAppThreadSelectCard(
+  threads: CodexAppThreadSummary[], rootMessageId?: string, locale?: Locale,
+  named?: { pickerId: string; project: string },
+): string {
   const options = threads.map((thread) => {
     const title = compactPlainText(thread.name || thread.preview || thread.threadId, 44);
-    const project = compactPlainText(thread.cwd.split('/').pop() || thread.cwd, 18);
-    const updated = formatThreadUpdatedAt(thread.updatedAtMs, locale);
+    const project = compactPlainText(named?.project || thread.cwd.split('/').pop() || thread.cwd, 18);
+    const time = formatThreadUpdatedAt(thread.updatedAtMs, locale);
+    const updated = named ? `${time} · ${thread.threadId.slice(-8)}` : time;
     return {
       text: { tag: 'plain_text' as const, content: `${title} · ${project} · ${updated}` },
       value: JSON.stringify({ threadId: thread.threadId }),
@@ -4654,7 +4745,7 @@ export function buildCodexAppThreadSelectCard(threads: CodexAppThreadSummary[], 
             tag: 'select_static',
             placeholder: { tag: 'plain_text', content: t('card.codex_app_thread.placeholder_select', undefined, locale) },
             options,
-            value: { key: 'codex_app_thread_select', root_id: rootMessageId ?? '' },
+            value: { key: 'codex_app_thread_select', root_id: rootMessageId ?? '', picker_id: named?.pickerId },
           },
         ],
       },

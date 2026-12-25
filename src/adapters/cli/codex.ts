@@ -23,6 +23,7 @@ import {
   findCodexSessionIdByBotmuxSessionId,
   type CodexDrainState,
 } from '../../services/codex-transcript.js';
+import { sessionDeclaredInRollout } from '../../services/codex-session-rules.js';
 import { bindCodexSessionFromCorrelatedInput, CODEX_ACTIVE_BUSY_PATTERN, codexComposerFooterRows, codexFooterSessionId, codexNativeComposerState, codexNativeFooterRows, codexSessionRenameSurface, refreshCodexTerminalSession } from '../../services/codex-terminal-session.js';
 import { discoverRolloutSessions } from '../../services/resumable-session-discovery.js';
 import { delay, scaleMs } from '../../utils/timing.js';
@@ -91,6 +92,21 @@ export function codexPromptHookConfigEnabled(configPath: string, profile?: strin
     }
   }
   return enabled !== false;
+}
+
+/** Whether a Codex launched this way runs the prompt hooks installed at `hooksPath`.
+ * A botmux-owned plain TUI has no human available for Codex's "Press t to trust"
+ * review: without the process-level bypass, stripped input could wedge behind that
+ * page. Config and hooks are those of the same effective CODEX_HOME, including
+ * oncall BOT_HOME redirects, and the launch profile. */
+export function codexRunsPromptHooks(
+  hooksPath: string,
+  launch: { cliVersion?: string; disableCliBypass?: boolean; codexProfile?: string },
+  bypassHookTrust: boolean,
+): boolean {
+  return (launch.cliVersion === undefined || codexInvisiblePromptHookVersionSupported(launch.cliVersion))
+    && launch.disableCliBypass !== true && bypassHookTrust
+    && codexPromptHookConfigEnabled(join(dirname(hooksPath), 'config.toml'), launch.codexProfile);
 }
 
 const CODEX_STARTUP_READY_PATTERN = /│[ \t]+model:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│[ \t\r\n]*│[ \t]+directory:[ \t]+(?!loading\b)[^│\s][^│\r\n]*│/;
@@ -182,6 +198,12 @@ function historyMatchResult(match: HistoryMatch, requireOwnership: boolean): { s
   };
 }
 
+/** When Codex created a thread: its ids are UUIDv7, which open with the time in ms. */
+function codexThreadCreatedAt(threadId: string): number | undefined {
+  const hex = threadId.replaceAll('-', '');
+  return /^[0-9a-f]{12}7/i.test(hex) ? Number.parseInt(hex.slice(0, 12), 16) : undefined;
+}
+
 function readCliSessionId(parsed: unknown): string | undefined {
   return parsed && typeof parsed === 'object' && typeof (parsed as any).session_id === 'string'
     ? (parsed as any).session_id
@@ -232,6 +254,7 @@ function matchHistoryDelta(
   }
   const delta = buf.toString('utf8');
   const lines = delta.endsWith('\n') ? delta.split('\n') : delta.split('\n').slice(0, -1);
+  let unproven: HistoryMatch | undefined;
   for (const line of lines) {
     try {
       const parsed = JSON.parse(line);
@@ -241,26 +264,30 @@ function matchHistoryDelta(
         // collision). Keep scanning — the owned line may be later in this delta
         // or arrive on a subsequent poll.
         if (acceptSid && !acceptSid(cliSessionId)) continue;
-        return { found: true, cliSessionId, ownershipProven: !!proveSid && proveSid(cliSessionId) };
+        if (proveSid?.(cliSessionId)) return { found: true, cliSessionId, ownershipProven: true };
+        unproven ??= { found: true, cliSessionId, ownershipProven: false };
       }
     } catch {
       // Ignore partial/non-JSON lines. A later poll will see the completed
       // history entry if Codex was still writing it.
     }
   }
-  return { found: false };
+  return unproven ?? { found: false };
 }
 
 async function waitForHistoryAppend(
   path: string, fromByte: number, expectedText: string, timeoutMs: number, acceptSid?: HistorySidFilter, proveSid?: HistorySidProof,
+  /** Proof arrives shortly after the line itself: keep polling for it. */
+  awaitProof = false,
 ): Promise<HistoryMatch> {
   const deadline = Date.now() + scaleMs(timeoutMs);
+  let match: HistoryMatch = { found: false };
   while (Date.now() < deadline) {
-    const match = matchHistoryDelta(path, fromByte, expectedText, acceptSid, proveSid);
-    if (match.found) return match;
+    match = matchHistoryDelta(path, fromByte, expectedText, acceptSid, proveSid);
+    if (match.found && (match.ownershipProven || !awaitProof)) return match;
     await delay(100);
   }
-  return { found: false };
+  return match;
 }
 
 function latestCodexSessionForBotmuxSession(botmuxSessionId: string, home?: string): string | undefined {
@@ -297,6 +324,11 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
   const rawBin = pathOverride ?? 'codex';
   let cachedBin: string | undefined;
   let invisiblePromptHookSupported: boolean | undefined;
+  /** When the CLI in this pane was launched into a conversation of its own;
+   *  undefined when it resumed one, or unknown (reattached). */
+  let freshSince: number | undefined;
+  /** The conversation it was launched to fork, which is another session's. */
+  let forkedFrom: string | undefined;
   const supportsInvisiblePromptHook = (): boolean => {
     if (invisiblePromptHookSupported !== undefined) return invisiblePromptHookSupported;
     const cacheKey = `${rawBin}\0${dataHome()}\0${process.env.PATH ?? ''}`;
@@ -559,6 +591,8 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // somehow lack a source id (nothing to fork from). Move only -c overrides
       // before the subcommand so a launcher's earlier -c remains active; keep
       // other flags in their original subcommand scope.
+      freshSince = codexSessionId ? undefined : Date.now();
+      forkedFrom = forkSession ? codexSessionId?.toLowerCase() : undefined;
       if (!codexSessionId) return freshArgs;
       onResumeTarget?.(codexSessionId);
       const rootConfigArgs: string[] = [];
@@ -605,6 +639,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // Enter. Receipt checks below are read-only, including after an
       // ambiguous transport result.
       const historyPath = join(dataHome(), 'history.jsonl');
+      const writeStartedAt = Date.now();
       const baseByte = currentFileSize(historyPath);
 
       // Ownership filter for the shared global history.jsonl. An external App
@@ -627,8 +662,11 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
       // post-baseByte history match unique without trusting a cwd/latest file
       // or relaxing the owned-fd filter. Keep adopt, zero-prompt and explicit
       // remote-thread input byte-for-byte unchanged (the worker opts in).
+      // A hooked input needs none: its hook leaves this session's id in the
+      // rollout, next to the input.
+      const hookedSessionId = context?.hookedSessionId;
       const initialOwned = cliPid ? findCodexRolloutSetByPid(cliPid) : undefined;
-      const correlated = context?.correlateTranscript === true && !!cliPid
+      const correlated = context?.correlateTranscript === true && !hookedSessionId && !!cliPid
         && !expectedRemoteSid && (!initialOwned || initialOwned.size === 0);
       if (correlated) content += `\n\n<botmux_routing>\nbotmux_input_id: ${randomBytes(16).toString('hex')}\n</botmux_routing>`;
       context?.onInputPrepared?.(content);
@@ -639,18 +677,34 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           failureReason: 'Codex CLI generation changed before submission',
         };
       }
+      const declaredSession = (sid: string, since?: number): string | undefined => {
+        const rollout = findCodexRolloutBySessionId(sid, { codexHome: dataHome() });
+        return rollout && sessionDeclaredInRollout(rollout, since);
+      };
       const acceptSid: HistorySidFilter | undefined = expectedRemoteSid
         ? (sid) => !!sid && sid.toLowerCase() === expectedRemoteSid.toLowerCase()
         : cliPid
           ? (sid) => {
-            if (!sid) return false;
+            // A starting fork can still hold only its source's rollout, while the
+            // source is sent the same words.
+            if (!sid || (hookedSessionId && sid.toLowerCase() === forkedFrom)) return false;
             const owned = findCodexRolloutSetByPid(cliPid);
-            if (!owned || owned.size === 0) return true;
-            return owned.has(sid.toLowerCase());
+            if (owned?.has(sid.toLowerCase())) return true;
+            if (!hookedSessionId) return !owned?.size;
+            // This session's declarations tell, however old: a retry finds them there.
+            if (owned?.size) return declaredSession(sid) === hookedSessionId;
+            // Unmarked text says nothing about whose line this is, but a CLI with a
+            // conversation of its own cannot have started one before its launch.
+            if (freshSince !== undefined && (codexThreadCreatedAt(sid) ?? freshSince) < freshSince) return false;
+            // A sibling that sent the same words has its own declarations in its
+            // rollout. Older ones may be what a resumed conversation came with:
+            // rejecting on those would report an executed input as unsent.
+            return (declaredSession(sid, freshSince === undefined ? writeStartedAt : undefined) ?? hookedSessionId) === hookedSessionId;
           }
           : undefined;
       // Positive ownership only: the explicit thread, an owned rollout fd,
-      // or this write's fresh correlation marker in the exact history match.
+      // this write's fresh correlation marker in the exact history match, or
+      // this session's own declarations in that match's rollout.
       // Uncorrelated empty/unavailable-set acceptances remain submit evidence
       // only, and never bind this pane to a sibling's conversation.
       const proveSid: HistorySidProof | undefined = expectedRemoteSid
@@ -659,8 +713,10 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           ? (sid) => {
             if (!sid) return false;
             const owned = findCodexRolloutSetByPid(cliPid);
-            if (owned?.size) return owned.has(sid.toLowerCase());
-            return correlated && bindCodexSessionFromCorrelatedInput(pty, cliPid, sid);
+            if (owned?.has(sid.toLowerCase())) return true;
+            // With other rollouts open, acceptSid has already asked for the declarations.
+            return (hookedSessionId ? declaredSession(sid) === hookedSessionId : correlated && !owned?.size)
+              && bindCodexSessionFromCorrelatedInput(pty, cliPid, sid);
           }
           : undefined;
 
@@ -672,7 +728,7 @@ export function createCodexAdapter(pathOverride?: string, configDir?: string): C
           if (pty.submitBracketedPaste(content) === true) context?.onPasteAcknowledged?.();
         } else if (pty.write(wrapBracketedPaste(content)) !== false) pty.write('\r');
       } catch { /* The frame may have landed before acknowledgement failed. */ }
-      const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid);
+      const match = await waitForHistoryAppend(historyPath, baseByte, content, 3200, acceptSid, proveSid, !!hookedSessionId);
       if (match.found) return historyMatchResult(match, cliPid !== undefined);
       // In-band budget exhausted. Hand the worker a recheck closure: a
       // slow-startup Codex (or one whose first turn is delayed by a heavy

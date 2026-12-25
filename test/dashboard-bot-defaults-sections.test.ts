@@ -6,6 +6,7 @@ import {
   BOT_PROFILE_SHARED_PARTS,
   BotAgentSection,
   CardBehaviorSection,
+  DocCommentEditSection,
   LarkToolBindingSection,
   LocalAddressSection,
   OncallProfileChip,
@@ -33,37 +34,30 @@ afterEach(async () => {
   vi.restoreAllMocks();
 });
 
-describe('WorkingDirSection trace shortcut', () => {
-  it.each([undefined, '/repo'])('opens recording settings without changing the ordinary directory mode (%s)', async defaultWorkingDir => {
-    const onOpenTraces = vi.fn();
-    const onOpenMemory = vi.fn();
+describe('WorkingDirSection advanced tool shortcuts', () => {
+  it.each([undefined, '/repo'])('omits trace and memory placeholders without changing the ordinary directory mode (%s)', async defaultWorkingDir => {
     const onOpenOncall = vi.fn();
     const patchBot = vi.fn();
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
-        bot: { larkAppId: 'app_trace', defaultWorkingDir }, onOpenTraces, onOpenMemory, onOpenOncall, patchBot, putCardPref: vi.fn(),
+        bot: { larkAppId: 'app_trace', defaultWorkingDir }, onOpenOncall, patchBot, putCardPref: vi.fn(),
       }));
     });
     activeRenderers.push(renderer);
-    await act(async () => renderer.root.findByProps({ 'data-action': 'open-traces' }).props.onClick());
-    expect(onOpenTraces).toHaveBeenCalledOnce();
-    await act(async () => renderer.root.findByProps({ 'data-action': 'open-memory' }).props.onClick());
-    expect(onOpenMemory).toHaveBeenCalledOnce();
+    expect(renderer.root.findAllByProps({ 'data-action': 'open-traces' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-action': 'open-memory' })).toHaveLength(0);
     expect(onOpenOncall).not.toHaveBeenCalled();
     expect(patchBot).not.toHaveBeenCalled();
     expect(renderer.root.findAllByProps({ 'data-input': 'oncallTraceDir' })).toHaveLength(0);
   });
 
-  it('keeps the long-term memory shortcut outside the inert workspace AgentManagedLock container', async () => {
-    const onOpenMemory = vi.fn();
+  it('does not reintroduce memory outside the inert workspace AgentManagedLock container', async () => {
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
         bot: { larkAppId: 'app_agent_locked', defaultWorkingDir: '/repo' },
         lock: { id: 'agent-1', name: 'Ops Agent', sections: ['workspace'] },
-        onOpenTraces: vi.fn(),
-        onOpenMemory,
         onOpenOncall: vi.fn(),
         patchBot: vi.fn(),
         putCardPref: vi.fn(),
@@ -73,9 +67,7 @@ describe('WorkingDirSection trace shortcut', () => {
     const lockBody = renderer.root.findByProps({ className: 'bd-agent-lock-body' });
     expect(lockBody.props.inert).toBe(true);
     expect(lockBody.findAllByProps({ 'data-action': 'open-memory' })).toHaveLength(0);
-    const memoryButton = renderer.root.findByProps({ 'data-action': 'open-memory' });
-    await act(async () => memoryButton.props.onClick());
-    expect(onOpenMemory).toHaveBeenCalledOnce();
+    expect(renderer.root.findAllByProps({ 'data-action': 'open-memory' })).toHaveLength(0);
   });
 });
 
@@ -715,5 +707,87 @@ describe('SharedBotSandboxAdvice, RoleSection help, & OncallProfileChip', () => 
     });
     activeRenderers.push(oldDaemonRenderer);
     expect(oldDaemonRenderer.root.findAll(n => n.props.dataInput === 'costDisplay')).toHaveLength(0);
+  });
+});
+
+describe('DocCommentEditSection', () => {
+  it('renders all 4 options, saves selection to /doc-comment-edit-policy, and rolls back on failure', async () => {
+    let failNext = false;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (failNext) {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ ok: false, error: 'boom' }) };
+      }
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, docCommentEditPolicy: parsed.docCommentEditPolicy }) };
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const patchBot = vi.fn();
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(DocCommentEditSection, {
+        bot: { larkAppId: 'app_doc' } as BotDefaultsRow,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+
+    const radio = (opt: string) => renderer.root.findByProps({ 'data-action': `doc-comment-edit-policy-${opt}` });
+    expect(radio('owner').props['aria-checked']).toBe(true);
+    expect(radio('allowed-users').props['aria-checked']).toBe(false);
+    expect(radio('doc-editors').props['aria-checked']).toBe(false);
+    expect(radio('always').props['aria-checked']).toBe(false);
+
+    await act(async () => { radio('doc-editors').props.onClick(); });
+    expect(patchBot).toHaveBeenCalledWith('app_doc', { docCommentEditPolicy: 'doc-editors' });
+    expect(fetcher).toHaveBeenCalledWith('/api/bots/app_doc/doc-comment-edit-policy', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ docCommentEditPolicy: 'doc-editors' }),
+    }));
+
+    // Failed save rolls back to previous value.
+    failNext = true;
+    patchBot.mockClear();
+    await act(async () => { radio('always').props.onClick(); });
+    expect(patchBot).toHaveBeenNthCalledWith(1, 'app_doc', { docCommentEditPolicy: 'always' });
+    expect(patchBot).toHaveBeenNthCalledWith(2, 'app_doc', { docCommentEditPolicy: 'owner' });
+  });
+
+  it('toggles docCommentNotifyOwner via /doc-comment-notify-owner and rolls back on failure', async () => {
+    let failNext = false;
+    const fetcher = vi.fn(async (_url: string, init?: RequestInit) => {
+      if (failNext) {
+        return { ok: false, status: 500, text: async () => JSON.stringify({ ok: false, error: 'boom' }) };
+      }
+      const parsed = JSON.parse(String(init?.body ?? '{}'));
+      return { ok: true, status: 200, text: async () => JSON.stringify({ ok: true, docCommentNotifyOwner: parsed.enabled }) };
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const patchBot = vi.fn();
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(DocCommentEditSection, {
+        bot: { larkAppId: 'app_doc_notify' } as BotDefaultsRow,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-doc-comment-notify-owner' });
+    expect(toggle().props.checked).toBe(true);
+
+    await act(async () => { toggle().props.onChange({ currentTarget: { checked: false } }); });
+    expect(patchBot).toHaveBeenCalledWith('app_doc_notify', { docCommentNotifyOwner: false });
+    expect(fetcher).toHaveBeenCalledWith('/api/bots/app_doc_notify/doc-comment-notify-owner', expect.objectContaining({
+      method: 'PUT',
+      body: JSON.stringify({ enabled: false }),
+    }));
+
+    failNext = true;
+    patchBot.mockClear();
+    await act(async () => { toggle().props.onChange({ currentTarget: { checked: false } }); });
+    expect(patchBot).toHaveBeenNthCalledWith(1, 'app_doc_notify', { docCommentNotifyOwner: false });
+    expect(patchBot).toHaveBeenNthCalledWith(2, 'app_doc_notify', { docCommentNotifyOwner: true });
   });
 });

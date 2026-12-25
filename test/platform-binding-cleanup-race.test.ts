@@ -126,7 +126,7 @@ describe('R6 request-alias pending cleanup generations', () => {
     if (!hooks) throw new Error('tunnel did not start');
 
     chmodSync(PLATFORM_PENDING_MACHINE_ID_PATH, 0o644);
-    hooks.onUnbound(binding);
+    hooks.onUnbound(readPlatformBindingByUrl(A)!);
     expect(readPlatformBindings()).toEqual([]);
     expect(readPendingPlatformRemovals()).toHaveLength(1);
     expect(readPendingPlatformRemovals()[0]).toMatchObject({
@@ -163,8 +163,9 @@ describe('R6 request-alias pending cleanup generations', () => {
     expect(resolvePendingPlatformMachineId(A, () => 'new-id')).toBe('new-id');
   });
 
-  it('durable retry keeps the operation request alias across a same-credential rebind', () => {
+  it('stops a durable retry at a same-credential replacement generation without losing its request alias', () => {
     upsertPlatformBinding({ platformUrl: A, machineId: 'S', requestMachineId: 'R', machineToken: 'T' });
+    const previous = readPlatformBindingByUrl(A)!;
     writeSecureHostFileSync(
       PLATFORM_PENDING_MACHINE_ID_PATH,
       JSON.stringify({ version: 1, entries: { [A]: 'R' } }),
@@ -189,9 +190,10 @@ describe('R6 request-alias pending cleanup generations', () => {
     });
     supervisor.reconcile();
     expect(readPendingPlatformRemovals()).toEqual([]);
-    expect(readPlatformBindings()).toEqual([]);
-    expect(pendingId()).toBeNull();
-    expect(resolvePendingPlatformMachineId(A, () => 'new-id')).toBe('new-id');
+    expect(readPlatformBindings()).toHaveLength(1);
+    expect(readPlatformBindingByUrl(A)?.bindingGeneration).toBeGreaterThan(previous.bindingGeneration!);
+    expect(pendingId()).toBe('R');
+    expect(resolvePendingPlatformMachineId(A, () => 'new-id')).toBe('S');
   });
 
   it('a legacy rebind learns the actual pending request alias instead of the server id', () => {
@@ -216,17 +218,16 @@ describe('R6 request-alias pending cleanup generations', () => {
       PLATFORM_PENDING_MACHINE_ID_PATH,
       JSON.stringify({ version: 1, entries: { [A]: 'R' } }),
     );
-    addPendingPlatformRemoval({
-      removalId: 'legacy-operation-without-alias',
-      platformUrl: A,
-      machineId: 'S',
-      machineToken: 'T',
-    });
     chmodSync(PLATFORM_PENDING_MACHINE_ID_PATH, 0o644);
     upsertPlatformBinding(
       { platformUrl: A, machineId: 'S', machineToken: 'T' },
       { pendingMachineId: 'S' },
     );
+    const current = readPlatformBindingByUrl(A)!;
+    addPendingPlatformRemoval({
+      ...current,
+      removalId: 'legacy-operation-without-alias',
+    });
     expect(readPlatformBindingByUrl(A)?.requestMachineId).toBeUndefined();
 
     chmodSync(PLATFORM_PENDING_MACHINE_ID_PATH, 0o600);

@@ -170,12 +170,11 @@ export type MessageTriggerNoticeKey =
   | 'schedule.message_trigger.queue_full'
   | 'schedule.message_trigger.refused';
 
-/** Tasks whose trigger matches this inbound bot message: group, sender and
- *  content filters (definition only; eligibility is re-checked on the
- *  authority row before firing). */
-export function matchMessageTriggerTasks(
+/** Sender/chat-only possibility used before a recovered card's content is
+ * hydrated. This never fires a task; exact admission still applies content. */
+export function matchMessageTriggerSenderTasks(
   tasks: readonly ScheduledTask[],
-  inbound: Pick<MessageTriggerInbound, 'chatId' | 'chatType' | 'sender' | 'content'>,
+  inbound: Pick<MessageTriggerInbound, 'chatId' | 'chatType' | 'sender'>,
 ): Array<{ task: ScheduledTask; senderId: string }> {
   if (inbound.chatType !== 'group') return [];
   const out: Array<{ task: ScheduledTask; senderId: string }> = [];
@@ -183,9 +182,19 @@ export function matchMessageTriggerTasks(
     const trigger = task.messageTrigger;
     if (!trigger || trigger.chatId !== inbound.chatId) continue;
     const senderId = messageTriggerSenderMatches(trigger, inbound.sender);
-    if (senderId && messageTriggerContentMatches(trigger, inbound.content)) out.push({ task, senderId });
+    if (senderId) out.push({ task, senderId });
   }
   return out;
+}
+
+/** Exact group, sender and content match. Eligibility is re-checked on the
+ * authority row before firing. */
+export function matchMessageTriggerTasks(
+  tasks: readonly ScheduledTask[],
+  inbound: Pick<MessageTriggerInbound, 'chatId' | 'chatType' | 'sender' | 'content'>,
+): Array<{ task: ScheduledTask; senderId: string }> {
+  return matchMessageTriggerSenderTasks(tasks, inbound)
+    .filter(({ task }) => messageTriggerContentMatches(task.messageTrigger!, inbound.content));
 }
 
 /** Why a matched task must not fire right now, or undefined when it may.

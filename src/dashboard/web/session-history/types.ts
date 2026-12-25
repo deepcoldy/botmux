@@ -211,6 +211,8 @@ export interface HistoryMessageItem {
 
 export interface HistoryState {
   sessionId: string;
+  source?: 'local';
+  hint?: 'local_history_unavailable';
   loading: boolean;
   loadingMore?: boolean;
   loadMoreFailed?: boolean;
@@ -232,6 +234,7 @@ export interface HistoryState {
   /** Daemon-only or otherwise cursor-less pages need one silent live revalidation. */
   needsRevalidate?: boolean;
   error?: string;
+  accessError?: { kind: 'sign-in'; loginUrl?: string } | { kind: 'forbidden' };
   staleHint?: { running: string; disk: string };
 }
 

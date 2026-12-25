@@ -1,4 +1,5 @@
 import './helpers/require-fenced-data-dir.js';
+import { readIndependentCapacityLedger } from './helpers/execution-capacity-sql-reader.js';
 import { createHash } from 'node:crypto';
 import type { ChildProcess } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
@@ -69,9 +70,27 @@ async function ready(predicate: () => boolean, why: string, bound = 30_000) {
 // the positive-timeout flake the condition wait removes.
 const NEGATIVE_OBSERVE_MS = 500;
 function sqlState(db: DatabaseSyncLike) {
-  if (!db.prepare("SELECT name FROM sqlite_master WHERE type='table' AND name='executing_session_capacity'").get()) return undefined;
-  const row = db.prepare('SELECT value FROM executing_session_capacity WHERE id=1').get() as { value: string } | undefined;
-  return row ? JSON.parse(row.value) : undefined;
+  return readIndependentCapacityLedger(db);
+}
+// DROP TRIGGER needs a write lock that the real receiver process can hold
+// briefly during rollback. On a saturated slot the immediate exec returned
+// SQLITE_BUSY from the finally cleanup and turned an otherwise-passing case red
+// (#6134 run 51604658380 bun 3/12 job 159501683923). Retry only lock errors,
+// bounded; any other SQLite error still fails loudly.
+function isSqliteBusy(error: unknown): boolean {
+  const detail = error as { code?: string; message?: string } | undefined;
+  return /SQLITE_BUSY|database is locked/i.test(`${detail?.code ?? ''} ${detail?.message ?? ''}`);
+}
+async function execSqlWithBusyRetry(db: DatabaseSyncLike, sql: string): Promise<void> {
+  for (let attempt = 0; attempt < 60; attempt += 1) {
+    try {
+      db.exec(sql);
+      return;
+    } catch (error) {
+      if (!isSqliteBusy(error) || attempt === 59) throw error;
+      await sleep(100);
+    }
+  }
 }
 function events() { return readJournal(join(runDir, 'journal.ndjson')); }
 function aPrepared(): ExecutionCapacityPreparation | undefined {
@@ -562,7 +581,7 @@ describe('scheduler withdrawal retry ownership', () => {
       await ready(() => hit, 'real committed create ACK');
       const prepared = aPrepared()!, before = hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')));
       writer = openDatabaseSyncOrThrow(join(receiver.sqliteDir, 'sessions.db'));
-      writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON executing_session_capacity WHEN instr(OLD.value, '${grant.token}') > 0 AND instr(NEW.value, '${grant.token}') = 0 BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
+      writer.exec(`CREATE TRIGGER withdraw_fault BEFORE UPDATE ON execution_capacity_records WHEN OLD.token = '${grant.token}' AND NEW.token IS NULL BEGIN SELECT RAISE(ABORT, 'WITHDRAW_RELEASE_FAULT'); END`);
       cut('cancel'); release();
       await ready(() => events().some(e => e.type === 'nodeCapacityAdmissionWithdrawn'), 'scheduling-only withdrawal audit');
       const duty = join(prepared.subject.attemptDir!, `execution-capacity-rollback-${hash(grant.token)}.json`);
@@ -570,14 +589,14 @@ describe('scheduler withdrawal retry ownership', () => {
       expect(JSON.parse(readFileSync(duty, 'utf8'))).toMatchObject({ status: 'pending', grant });
       expect(sqlState(observerB!)!.records[grant.subjectId].token).toBe(grant.token);
       expect(acquired).toEqual([]); expect(nativeStarts).toEqual([]);
-      writer.exec('DROP TRIGGER withdraw_fault'); writer.close(); writer = undefined;
+      await execSqlWithBusyRetry(writer, 'DROP TRIGGER withdraw_fault'); writer.close(); writer = undefined;
       await ready(() => !sqlState(observerB!)!.records[grant.subjectId].token, 'same-owner durable rollback retry');
       expect(await running).toMatchObject({ reason: 'terminal', runStatus: 'cancelled' });
       expect(events().filter(e => ['nodeDispatched', 'nodeWorkerFenceArmed', 'nodeAttemptDrained'].includes(e.type))).toEqual([]);
       expect(sqlState(observerB!)!.records[grant.subjectId].history).toMatchObject([{ id: grant.requestId, outcome: 'not_started' }]);
       expect(hash(readFileSync(join(prepared.subject.attemptDir!, 'execution-capacity-request.json')))).toBe(before);
       captureStartup('WITHDRAW-RETRY', prepared, { grant });
-    } finally { if (writer) { writer.exec('DROP TRIGGER IF EXISTS withdraw_fault'); writer.close(); } release?.(); }
+    } finally { if (writer) { await execSqlWithBusyRetry(writer, 'DROP TRIGGER IF EXISTS withdraw_fault'); writer.close(); } release?.(); }
   });
 });
 
@@ -621,19 +640,24 @@ describe('per-node remote acknowledgement progress', () => {
 describe('restored prefix visibility during periodic wake', () => {
   for (const kind of ['cancel', 'proposal'] as const) {
     it(`RESTORE-QUERY-${kind}: physically closed no-dispatch original must be observable as reconciliation rather than an active startup`, async () => {
-      let release!: () => void, hit = false, original!: CapacityGrant;
+      let release!: () => void, original!: CapacityGrant;
       let prepared!: ExecutionCapacityPreparation, acquisition!: LeaseAcquisition;
       const barrier = new Promise<void>(resolve => { release = resolve; });
+      const restoredOriginal = Promise.withResolvers<void>();
       enableRealRestorePrefix((grant, lease) => { original = grant; acquisition = lease; });
       reserveDelivery = async (p, grant) => {
         if (!grant.restoredLease) return;
-        prepared = p; hit = true; await barrier;
+        prepared = p; restoredOriginal.resolve(); await barrier;
       };
       let binding: AttemptLeaseBinding | undefined;
       try {
         const { runNode, provider } = await fixture(`independent0ef-query-${kind}`, ['A'], { hold: false, swapReceivers: true });
         const finalized = observeOriginalLeaseFinalizers(provider);
-        await ready(() => hit, 'independent real receiver restored original lease');
+        // This event includes a real receiver stop and cold restart, unlike the
+        // in-process conditions guarded by ready()'s 5s default. Await the event
+        // itself under this test's existing 20s deadline instead of inventing a
+        // second, shorter process-startup budget.
+        await restoredOriginal.promise;
         binding = { runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! };
         const file = join(binding.attemptDir, 'execution-capacity-request.json');
         const inputHash = hash(readFileSync(file));

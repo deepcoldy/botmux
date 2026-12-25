@@ -93,4 +93,25 @@ describe('prompt context claim client retry', () => {
     expect(blocked).toBeUndefined();
     expect(managedReq).toHaveBeenCalledTimes(1);
   });
+
+  it('says that the submission was reported from the moment a 404 says so, and not before', async () => {
+    const answers = [
+      { status: 404, body: { error: 'not_found' } },
+      { status: 404, body: { error: 'not_found', submissionReported: true } },
+      { status: 403, body: { error: 'origin_unproven' } },
+      { status: 404, body: { error: 'not_found' } },
+      { status: 200, body: { ok: true, envelope: 'ENV' } },
+    ];
+    const said: unknown[] = [];
+    const envelope = await claimPromptContextEnvelopeWithLiveOrigin({
+      fingerprint: 'a'.repeat(64),
+      readOrigin: () => ({ capability: 'c'.repeat(64) }),
+      request: async body => {
+        const { status, body: answer } = answers[said.push(body.submissionReported) - 1]!;
+        return new Response(JSON.stringify(answer), { status });
+      },
+    }, { now: () => 0, sleep: async () => {} });
+    expect(envelope).toBe('ENV');
+    expect(said).toEqual([undefined, undefined, true, true, true]);
+  });
 });

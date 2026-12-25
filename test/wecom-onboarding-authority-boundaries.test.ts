@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { createWecomQrAuthorization, type WecomQrAuthorization } from '../src/im/wecom/protocol/qr-auth.js';
-import { WecomDashboardSessions } from '../src/dashboard/wecom/sessions.js';
+import type { WecomConnectionDto } from '../src/im/wecom/contract/dashboard-dto.js';
 import { commitWecomConfiguration, parseWecomConfig, readWecomCredentialFile } from '../src/im/wecom/config/config.js';
 import { readWecomConfigPaths } from '../src/im/wecom/config/discovery.js';
 import { handleWecomOnboardingApi, WecomOnboardingManager, type WecomOnboardingOptions } from '../src/dashboard/wecom/onboarding.js';
@@ -41,17 +41,6 @@ const settled = (promise: Promise<unknown>) => promise.then(() => undefined, () 
  * chains in the code under test get to run without moving the fake clock.
  */
 const ioTurn = () => new Promise<void>(done => stat(tmpdir(), () => done()));
-/**
- * `eventually` for fake-timer tests. Bun's `vi.waitFor` only advances the fake clock
- * between polls and never yields to the event loop, so file I/O behind the polled
- * state would never complete there; poll across real I/O turns instead.
- */
-const eventuallyOnIo = async (check: () => void, rounds = 2000) => {
-  for (let round = 0; ; round++) {
-    try { check(); return; } catch (error) { if (round >= rounds) throw error; }
-    await ioTurn();
-  }
-};
 const json = (value: unknown) => new Response(JSON.stringify(value));
 const qrResponse = () => json({ data: { scode: 'private-scode', auth_url: 'https://work.weixin.qq.com/ai/qc/c?code=public' } });
 const successResponse = () => json({ data: { status: 'success', bot_info: { botid: 'draft-bot', secret: 'private-platform-secret' } } });
@@ -85,6 +74,43 @@ function fixture(extra: Partial<WecomOnboardingOptions> = {}) {
     authorize, pair, manager: connections(start, stop), waitForReady: async () => {}, ...extra,
   };
   return { root, options, authorize, pair, start, stop, service: new WecomOnboardingManager(options) };
+}
+
+type ReadinessRow = Pick<WecomConnectionDto, 'gateway' | 'connection' | 'desired'>;
+
+async function startReadinessPolling(row: ReadinessRow, coreSessions: NonNullable<WecomOnboardingOptions['coreSessions']>) {
+  const releaseFirstPoll = defer<void>();
+  const sendOnboardingTips = vi.fn(async () => true);
+  let started = false;
+  let lookups = 0;
+  const manager = connections(async () => { started = true; }, async () => ({}), async () => {
+    // The ownership check precedes start. Hold the first lookup after start so
+    // the readiness timer cannot be scheduled before we switch clocks.
+    if (started) {
+      lookups++;
+      if (lookups === 1) await releaseFirstPoll.promise;
+    }
+    return [{ id: f.service.list(actor)[0]?.connectionId, ownership: 'fleet', ...row }];
+  });
+  const f = fixture({ waitForReady: undefined, manager, coreSessions, sendOnboardingTips });
+  const job = await f.service.start({}, actor);
+  const snapshot = () => f.service.get(job.id, actor);
+  // Save and register the configuration on real time, including any lock waits.
+  // starting_bot alone is published before the start command has even run.
+  await eventually(() => expect(lookups, `first readiness lookup, status=${snapshot()?.status}`).toBeGreaterThan(0));
+  vi.useFakeTimers({ shouldClearNativeTimers: true }); // The job's expiry was armed on real time.
+  releaseFirstPoll.resolve();
+  await ioTurn();
+  expect(snapshot()?.status).toBe('starting_bot');
+
+  const poll = async () => {
+    const before = lookups;
+    await vi.advanceTimersToNextTimerAsync();
+    await ioTurn();
+    expect(lookups, 'next readiness lookup').toBeGreaterThan(before);
+    return snapshot();
+  };
+  return { poll, sendOnboardingTips };
 }
 
 afterEach(async () => {
@@ -208,72 +234,49 @@ describe('WeCom onboarding time and authority boundaries', () => {
   });
 
   it('does not mark launch completed with only a running process: authenticated connection and core health are both required', async () => {
-    vi.useFakeTimers();
-    let connection = 'unknown', gateway = 'running', coreReady = false;
-    const sendOnboardingTips = vi.fn(async () => true);
-    const f = fixture({ waitForReady: undefined, sendOnboardingTips, manager: connections(async () => ({}), async () => ({}), async () => [{ id: f.service.list(actor)[0]?.connectionId, gateway, connection, ownership: 'fleet' }]) });
-    const probe = vi.spyOn(WecomDashboardSessions.prototype, 'readyGateway').mockImplementation(async () =>
-      coreReady ? { instanceId: 'current', coreIdentity: 'core', port: 12345 } : undefined);
-    const job = await f.service.start({}, actor); await eventuallyOnIo(() => expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'));
-    // Each step runs exactly one 300 ms readiness poll; the I/O turn lets that poll finish before the check.
-    const poll = async () => { await vi.advanceTimersByTimeAsync(350); await ioTurn(); };
-    coreReady = true; await poll(); expect(f.service.get(job.id, actor)?.status).toBe('starting_bot'); expect(probe).not.toHaveBeenCalled();
-    connection = 'connected'; coreReady = false; await poll(); expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
-    gateway = 'starting'; coreReady = true; await poll(); expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
+    const row: ReadinessRow = { gateway: 'running', connection: 'unknown' };
+    let coreReady = false;
+    const probe = vi.fn(async () => coreReady ? { instanceId: 'current', coreIdentity: 'core', port: 12345 } : undefined);
+    const { poll, sendOnboardingTips } = await startReadinessPolling(row, { readyGateway: probe });
+
+    coreReady = true;
+    expect((await poll())?.status).toBe('starting_bot');
+    expect(probe).not.toHaveBeenCalled();
+
+    row.connection = 'connected';
+    coreReady = false;
+    expect((await poll())?.status).toBe('starting_bot');
+    expect(probe).toHaveBeenCalledOnce();
+
+    row.gateway = 'starting';
+    coreReady = true;
+    expect((await poll())?.status).toBe('starting_bot');
+
     // The HTTP health result is already in flight when a stop starts in the connection list.
     probe.mockImplementationOnce(async () => {
-      gateway = 'stopping';
+      row.gateway = 'stopping';
       return { instanceId: 'old', coreIdentity: 'core', port: 12344 };
     });
-    gateway = 'running'; await poll(); expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
+    row.gateway = 'running';
+    expect((await poll())?.status).toBe('starting_bot');
     expect(sendOnboardingTips).not.toHaveBeenCalled();
-    gateway = 'running'; await poll(); expect(f.service.get(job.id, actor)).toMatchObject({ status: 'completed', liveStarted: true });
+
+    row.gateway = 'running';
+    expect(await poll()).toMatchObject({ status: 'completed', liveStarted: true });
     expect(sendOnboardingTips).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ instanceId: 'current' }));
   });
 
   it('does not complete while desired state is stopped even if the process row is still connected', async () => {
-    vi.useFakeTimers();
-    let desired: 'running' | 'stopped' = 'stopped';
-    const sendOnboardingTips = vi.fn(async () => true);
-    let f!: ReturnType<typeof fixture>;
-    // The first connection lookup is startConnection's ownership check; the
-    // second is waitForReady's first poll. Gate on that repeatable boundary
-    // instead of polling for the starting_bot label: under a loaded bun shard
-    // the real-I/O pump can exhaust its round budget while the durable commit
-    // chain is still in flight, and accepting the earlier 'verifying' phase
-    // returns too soon for the fixed poll sequence to reach completion.
-    let connectionLookups = 0;
-    let readinessPollStarted = false;
-    const manager = connections(async () => ({}), async () => ({}), async () => [{
-      id: f.service.list(actor)[0]?.connectionId, gateway: 'running', connection: 'connected', ownership: 'fleet', desired,
-    }]);
-    const rawConnection = manager.connection.bind(manager);
-    manager.connection = async (id: string) => {
-      const row = await rawConnection(id);
-      connectionLookups += 1;
-      if (connectionLookups >= 2) readinessPollStarted = true;
-      return row;
-    };
-    f = fixture({ waitForReady: undefined, sendOnboardingTips, manager });
-    vi.spyOn(WecomDashboardSessions.prototype, 'readyGateway').mockResolvedValue({ instanceId: 'current', coreIdentity: 'core', port: 12345 });
-    const job = await f.service.start({}, actor);
-    // Pump both the fake clock and real I/O until the readiness loop has run its
-    // first lookup, so timer-gated retries and durable file work both settle.
-    for (let round = 0; !readinessPollStarted; round++) {
-      if (round >= 2000) throw new Error(`readiness loop never started, status=${f.service.get(job.id, actor)?.status}`);
-      await vi.advanceTimersByTimeAsync(25);
-      await ioTurn();
-    }
-    // Let the first stopped check park on its 300 ms readiness timer.
-    await ioTurn();
-    const poll = async () => { await vi.advanceTimersByTimeAsync(350); await ioTurn(); };
-    await poll();
-    await poll();
-    expect(f.service.get(job.id, actor)?.status).toBe('starting_bot');
+    const row: ReadinessRow = { gateway: 'running', connection: 'connected', desired: 'stopped' };
+    const { poll, sendOnboardingTips } = await startReadinessPolling(row, {
+      readyGateway: async () => ({ instanceId: 'current', coreIdentity: 'core', port: 12345 }),
+    });
+    expect((await poll())?.status).toBe('starting_bot');
+    expect((await poll())?.status).toBe('starting_bot');
     expect(sendOnboardingTips).not.toHaveBeenCalled();
-    desired = 'running';
-    await poll();
-    expect(f.service.get(job.id, actor)).toMatchObject({ status: 'completed', liveStarted: true });
+
+    row.desired = 'running';
+    expect(await poll()).toMatchObject({ status: 'completed', liveStarted: true });
     expect(sendOnboardingTips).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ instanceId: 'current' }));
   });
 

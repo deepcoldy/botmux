@@ -64,17 +64,17 @@ export function buildRelatedTopicsHint(tag: string, topics: readonly TopicSummar
 
 /** Remove the lowest-priority entries first. The caller's core blocks are not
  * inspected or modified; if even the empty catalog does not fit, omit it all. */
-export function fitRelatedTopicsHintToBudget(block: string, maxChars: number): string {
-  if (!block || maxChars <= 0) return '';
+export function fitRelatedTopicsHintToBudget(block: string, budget: number | ((candidate: string) => boolean)): string {
+  if (!block) return '';
+  const fits = typeof budget === 'number' ? (candidate: string) => candidate.length <= budget : budget;
   let lines = block.split('\n');
-  while (lines.length && lines.join('\n').length > maxChars) {
+  while (lines.length && !fits(lines.join('\n'))) {
     const index = lines.map((line, index) => line.startsWith('  <topic ') ? index : -1)
       .filter(index => index >= 0).at(-1);
     if (index === undefined) return '';
     lines = lines.filter((_, lineIndex) => lineIndex !== index);
   }
-  const result = lines.join('\n');
-  return result.length <= maxChars ? result : '';
+  return lines.join('\n');
 }
 
 /** Consume one tag-sequence watermark per eligible session. The lookup result

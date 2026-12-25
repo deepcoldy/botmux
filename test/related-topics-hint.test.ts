@@ -5,14 +5,14 @@ vi.mock('node:child_process', () => {
   const actual = require('node:child_process') as typeof import('node:child_process');
   return { ...actual, execFile: vi.fn(), execSync: vi.fn(() => ''), execFileSync: vi.fn(() => '') };
 });
-vi.mock('node-pty', () => ({ spawn: vi.fn() }));
+vi.mock('../src/utils/pty.js', () => ({ spawn: vi.fn() }));
 vi.mock('node:fs', () => {
   const memfs = require('memfs') as typeof import('memfs');
   return memfs.fs;
 });
 vi.mock('../src/config.js', () => ({
   config: { web: { externalHost: 'localhost' }, session: { dataDir: '/tmp/test-sessions' },
-    daemon: { backendType: 'pty', cliId: 'claude-code' } },
+    daemon: { backendType: 'tmux', cliId: 'claude-code' } },
 }));
 vi.mock('../src/im/lark/client.js', () => ({ downloadMessageResource: vi.fn(), listChatBotMembers: vi.fn(async () => []) }));
 const getBotMock = vi.fn(() => ({ config: { larkAppId: 'app_test', cliId: 'claude-code' } as Record<string, unknown> }));
@@ -34,7 +34,10 @@ vi.mock('../src/core/worker-pool.js', () => ({
   dshRuntimeForSession: vi.fn(), forkWorker: vi.fn(), killStalePids: vi.fn(), sweepDeadPidMarkers: vi.fn(),
   getActiveSessionsRegistry: (...args: unknown[]) => activeRegistryMock(...args), getCurrentCliVersion: vi.fn(() => '1.0.0'),
 }));
-vi.mock('../src/adapters/hook-installer.js', () => ({ hasInstalledPromptHookCached: vi.fn(() => true) }));
+vi.mock('../src/adapters/hook-installer.js', () => ({
+  hasInstalledPromptHookCached: vi.fn(() => true),
+  hasInstalledSessionRulesHookCached: vi.fn(() => false),
+}));
 vi.mock('../src/core/protected-http-egress.js', () => ({ collectProtectedHttpEgressPolicies: vi.fn(() => []) }));
 
 import { normalizeSessionTagConfig } from '../src/services/session-tag-config-validation.js';
@@ -47,7 +50,7 @@ import type { TopicSummary } from '../src/services/topic-search/query.js';
 import * as topicQuery from '../src/services/topic-search/query.js';
 import * as topicSources from '../src/services/topic-search/sources.js';
 import type { Session } from '../src/types.js';
-import { buildFollowUpCliInput, buildNewTopicCliInput } from '../src/core/session-manager.js';
+import { buildFollowUpCliInput, buildHookEnvelope, buildNewTopicCliInput } from '../src/core/session-manager.js';
 import { claimPromptContext, fingerprintPromptText, prefixOf } from '../src/services/prompt-context-store.js';
 
 const SESSION_ID = 'related-hook-session';
@@ -195,7 +198,7 @@ describe('related topic hint assembly', () => {
 
 describe('related topic prompt integration', () => {
   const openingArgs = (relatedTopics: string, mentions: Array<{ name: string; openId: string }> = []) => ({
-    relatedTopics, mentions, larkAppId: 'app_test', turnId: TURN_ID, sessionBackendType: 'pty' as const,
+    relatedTopics, mentions, larkAppId: 'app_test', turnId: TURN_ID, sessionBackendType: 'tmux' as const,
   });
 
   it('shrinks or omits related topics before a 7600+ character core envelope without inline fallback', () => {
@@ -213,6 +216,19 @@ describe('related topic prompt integration', () => {
     expect(envelope!.length).toBeGreaterThan(7600);
     expect((envelope!.match(/<mention /g) ?? []).length).toBe(70);
     expect(result.content).not.toContain('<user_message>');
+  });
+
+  it('yields topics to the Codex byte limit where Claude Code still has room', () => {
+    const core = `<botmux_reminder>${'提醒'.repeat(1550)}</botmux_reminder>`; // about 9.3k bytes, 3.1k characters
+    const related = buildRelatedTopicsHint('proj-a', Array.from({ length: 5 }, (_, i) => summary(`om_${i}`, `s_${i}`)));
+    const build = (cliId: string) => buildHookEnvelope(
+      [{ key: 'reminder', text: core }, { key: 'relatedTopics', text: related }],
+      new Set(['reminder', 'relatedTopics']), cliId);
+    expect(build('claude-code')).toBe(`${core}\n\n${related}`);
+    const codex = build('codex');
+    expect(codex.startsWith(core)).toBe(true);
+    expect(Buffer.byteLength(codex)).toBeLessThanOrEqual(10_000);
+    expect((codex.match(/<topic /g) ?? []).length).toBeLessThan(5);
   });
 
   it('uses the live session watermark in the production builder, including a later tag change', () => {

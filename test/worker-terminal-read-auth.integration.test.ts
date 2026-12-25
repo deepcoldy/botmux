@@ -11,7 +11,7 @@ import { dirname, join, resolve } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { WebSocket } from './helpers/node-ws.js';
 import { readJsonLines } from './helpers/read-json-lines.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { attachTargetPersistenceAck, spawnNodeTsScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import {
   deriveTerminalCardViewToken,
@@ -198,7 +198,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_terminal_auth',
       larkAppSecret: 'secret',
@@ -491,7 +491,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_view_central',
       larkAppSecret: 'secret',
@@ -587,7 +587,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_terminal_restart',
       larkAppSecret: 'secret',
@@ -767,7 +767,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_terminal_restored_card',
       larkAppSecret: 'secret',
@@ -842,6 +842,7 @@ setInterval(() => {}, 1_000);
       stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
     });
     children.add(child);
+    attachTargetPersistenceAck(child);
     child.stdout?.on('data', chunk => logs.push(chunk.toString()));
     child.stderr?.on('data', chunk => logs.push(chunk.toString()));
     child.send({
@@ -852,7 +853,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'claude-code',
       cliPathOverride: fakeCli,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_ws_race',
       larkAppSecret: 'secret',

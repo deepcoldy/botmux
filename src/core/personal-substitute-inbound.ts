@@ -1,4 +1,5 @@
 import { createHash } from 'node:crypto';
+import { getBot } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import {
   isPersonalSubstituteChatPaused,
@@ -17,24 +18,29 @@ import {
   type EffectiveSubstituteMode,
   type PersonalSubstituteGateResult,
 } from './personal-substitute-runtime.js';
-import type { PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
+import { personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
 } from './plugins/im-user-bridge/gateway.js';
-import type {
-  ImUserBridgeInboundIdentity,
-  ImUserBridgeInboundMessage,
-  ImUserBridgeInboundPollResponse,
+import {
+  PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+  truncateInboundTextForModel,
+  type ImUserBridgeInboundIdentity,
+  type ImUserBridgeInboundMessage,
+  type ImUserBridgeInboundPollResponse,
 } from './plugins/im-user-bridge/protocol.js';
 import type { RoutingContext } from '../im/lark/event-dispatcher.js';
+import { buildWorkflowGrillPrompt } from '../im/lark/workflow-slash-command.js';
 
 const DEDUP_TTL_MS = 10 * 60_000;
 const DEDUP_FALLBACK_BUCKET_MS = 60_000;
 const DEDUP_MAX_ENTRIES = 8_192;
+const PENDING_BATCH_DEFAULT_MAX_AGE_MS = 60_000;
 
 type DedupSource = 'bot-ws' | 'user-bridge';
-type DedupEntry = { expiresAt: number; sources: number; eventId?: string; owner?: symbol };
+type DedupSettlement = 'delivered' | 'ignored';
+type DedupEntry = { expiresAt: number; sources: number; eventId?: string; owner?: symbol; settlement?: DedupSettlement };
 type DedupInput = {
   larkAppId: string;
   source: DedupSource;
@@ -51,7 +57,7 @@ export interface PersonalSubstituteMessageDedupClaim {
   /** A different transport is still deciding whether this event is admitted. */
   duplicatePending: boolean;
   /** Settle every normal route outcome, including a policy denial. */
-  complete(): void;
+  complete(settlement?: DedupSettlement): void;
   /** Idempotently release only entries still owned by this exact claim. */
   release(): void;
 }
@@ -77,17 +83,31 @@ export class PersonalSubstituteMessageDedupLedger {
    * duplicates do not take ownership: their aliases remain part of the original
    * delivery's lease and are released together with it. */
   claimWithLease(input: DedupInput, now = Date.now()): PersonalSubstituteMessageDedupClaim {
+    return this.lease(input, now, false);
+  }
+
+  /** An ordinary Bot route may supersede a cross-transport copy that was fully
+   * evaluated but only denied by personal gates. A pending or actually delivered
+   * copy still wins, so WS fallback cannot double-deliver or swallow a turn. */
+  claimOrdinaryWithLease(input: DedupInput, now = Date.now()): PersonalSubstituteMessageDedupClaim {
+    return this.lease(input, now, true);
+  }
+
+  private lease(input: DedupInput, now: number, overrideIgnored: boolean): PersonalSubstituteMessageDedupClaim {
     const owner = Symbol('personal-substitute-message-claim');
-    const outcome = this.claimOwned(input, now, owner);
+    const outcome = this.claimOwned(input, now, owner, overrideIgnored);
     let active = outcome.claimed;
     if (active) this.pendingOwners.add(owner);
     return {
       claimed: outcome.claimed,
       duplicatePending: outcome.duplicatePending,
-      complete: () => {
+      complete: (settlement: DedupSettlement = 'delivered') => {
         if (!active) return;
         active = false;
         this.pendingOwners.delete(owner);
+        for (const entry of this.entries.values()) {
+          if (entry.owner === owner) entry.settlement = settlement;
+        }
       },
       release: () => {
         if (!active) return;
@@ -100,7 +120,7 @@ export class PersonalSubstituteMessageDedupLedger {
     };
   }
 
-  private claimOwned(input: DedupInput, now: number, owner: symbol): {
+  private claimOwned(input: DedupInput, now: number, owner: symbol, overrideIgnored: boolean): {
     claimed: boolean;
     duplicatePending: boolean;
   } {
@@ -115,28 +135,27 @@ export class PersonalSubstituteMessageDedupLedger {
       .update(input.text.replace(/\s+/gu, ' ').trim().toLowerCase()).digest('hex');
     const fallback = `fallback\0${input.larkAppId}\0${Math.floor(input.createdAtMs / DEDUP_FALLBACK_BUCKET_MS)}\0${fingerprint}`;
     const sourceBit = input.source === 'bot-ws' ? 1 : 2;
+    const isPending = (entry: DedupEntry) => entry.owner !== undefined && this.pendingOwners.has(entry.owner);
+    const canOverride = (entry: DedupEntry) => overrideIgnored && entry.settlement === 'ignored' && !isPending(entry);
     for (const key of ids) {
       const existing = this.entries.get(key);
-      if (existing && existing.expiresAt > now) {
-        return {
-          claimed: false,
-          duplicatePending: existing.owner !== undefined && this.pendingOwners.has(existing.owner),
-        };
+      if (existing && existing.expiresAt > now && !canOverride(existing)) {
+        return { claimed: false, duplicatePending: isPending(existing) };
       }
     }
     const previousFallback = this.entries.get(fallback);
     const distinctProviderEvent = !!(input.eventId && previousFallback?.eventId
       && input.eventId !== previousFallback.eventId);
-    if (previousFallback && previousFallback.expiresAt > now
+    if (previousFallback && previousFallback.expiresAt > now && !canOverride(previousFallback)
         && (previousFallback.sources & sourceBit) === 0 && !distinctProviderEvent) {
       previousFallback.sources |= sourceBit;
       previousFallback.expiresAt = now + DEDUP_TTL_MS;
       previousFallback.eventId ??= input.eventId;
-      for (const id of ids) this.set(id, { expiresAt: now + DEDUP_TTL_MS, sources: 3, owner: previousFallback.owner });
-      return {
-        claimed: false,
-        duplicatePending: previousFallback.owner !== undefined && this.pendingOwners.has(previousFallback.owner),
-      };
+      for (const id of ids) this.set(id, {
+        expiresAt: now + DEDUP_TTL_MS, sources: 3, owner: previousFallback.owner,
+        ...(previousFallback.settlement ? { settlement: previousFallback.settlement } : {}),
+      });
+      return { claimed: false, duplicatePending: isPending(previousFallback) };
     }
     const expiresAt = now + DEDUP_TTL_MS;
     for (const id of ids) this.set(id, { expiresAt, sources: 3, owner });
@@ -208,11 +227,13 @@ export interface PersonalSubstituteInboundAdmissionDeps {
   ownerSpokeAt?(chatIds: readonly string[]): number | undefined;
   noteOwnerSpoke?(chatIds: readonly string[], eventAt: number): void;
   setPaused?(chatIds: readonly string[], paused: boolean): void;
+  /** Selected-Bot identity in the authenticated bridge's own mention projection. */
+  isDirectBotMention?(message: ImUserBridgeInboundMessage): boolean;
   now?: () => number;
 }
 
 export type PersonalSubstituteInboundAdmission =
-  | { ok: false; reason: 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed'; gate?: PersonalSubstituteGateResult }
+  | { ok: false; reason: 'duplicate' | 'duplicate_pending' | 'external_blocked' | 'topic_disabled' | 'paused' | 'resumed' | 'ordinary_bot_mention'; gate?: PersonalSubstituteGateResult }
   | { ok: false; reason: PersonalSubstituteGateResult['reason']; gate: PersonalSubstituteGateResult }
   | {
       ok: true;
@@ -226,7 +247,7 @@ export type PersonalSubstituteInboundAdmission =
       /** Roll back only a delivery that failed before durable admission. */
       releaseClaim(): void;
       /** Settle every normal or post-admission outcome. */
-      completeClaim(): void;
+      completeClaim(settlement?: 'delivered' | 'ignored'): void;
     };
 
 function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], larkAppId: string): boolean {
@@ -306,12 +327,31 @@ export function admitPersonalSubstituteInboundMessage(input: {
       else for (const chatId of chatIds) setPersonalSubstituteChatPaused(larkAppId, chatId, false);
       return { ok: false, reason: 'resumed', gate };
     }
-    if (!gate.ok) return { ok: false, reason: gate.reason, gate };
+    // Direct @Bot is an ordinary identity decision on both transports. Only
+    // the new mentionless/unprefixed mode needs this guard; @Bot + @target
+    // remains an explicit substitute hand-off. Release rather than settle the
+    // bridge lease so the ordinary WS route can claim and deliver exactly once.
+    if (message.chatType === 'group'
+        && mode.personalSubstitute.requireMention === false
+        && mode.personalSubstitute.triggerPrefixes?.length === 0
+        && !targetMentioned
+        && deps.isDirectBotMention?.(message) === true) {
+      claim.release();
+      return { ok: false, reason: 'ordinary_bot_mention', gate };
+    }
+    if (!gate.ok) {
+      claim.complete('ignored');
+      return { ok: false, reason: gate.reason, gate };
+    }
     if (message.chatMode === 'topic' && mode.personalSubstitute.topicGroups === false) {
+      claim.complete('ignored');
       return { ok: false, reason: 'topic_disabled', gate };
     }
     const trust = personalSubstituteTrustAdmission(mode.personalSubstitute, { external: message.isExternal });
-    if (!trust.allow) return { ok: false, reason: 'external_blocked', gate };
+    if (!trust.allow) {
+      claim.complete('ignored');
+      return { ok: false, reason: 'external_blocked', gate };
+    }
 
     const replyMessageId = message.openMessageId ?? message.providerMessageId;
     const replyTarget = message.chatMode === 'topic'
@@ -394,6 +434,25 @@ export interface PersonalSubstituteInboundDeliveryOptions {
   log?: Pick<typeof logger, 'info'>;
 }
 
+/** Apply the bridge protocol cap only after full-text routing/classification.
+ * Other Bot/CLI ingress keeps its existing payload semantics. */
+export function capPersonalBridgeExecutionText(
+  ctx: Pick<RoutingContext, 'personalBridgeInbound'>,
+  text: string,
+): string {
+  return ctx.personalBridgeInbound === true
+    ? truncateInboundTextForModel(text, PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH)
+    : text;
+}
+
+/** Shared by both daemon workflow entries after the full goal was classified. */
+export function buildPersonalBridgeWorkflowPrompt(
+  ctx: Pick<RoutingContext, 'personalBridgeInbound'>,
+  goal: string,
+): string {
+  return capPersonalBridgeExecutionText(ctx, buildWorkflowGrillPrompt(goal));
+}
+
 /** Route one authenticated bridge message through the ordinary daemon ingress.
  * The claim is rolled back only when the route throws before its shared ingress
  * box records durable admission; post-admission UX failures must not requeue it. */
@@ -401,14 +460,22 @@ export function createPersonalSubstituteInboundDelivery(
   options: PersonalSubstituteInboundDeliveryOptions,
 ): (message: ImUserBridgeInboundMessage) => Promise<void> {
   const log = options.log ?? logger;
+  const isDirectBotMention = options.admissionDeps?.isDirectBotMention ?? ((message: ImUserBridgeInboundMessage) => {
+    try {
+      const botOpenId = getBot(options.larkAppId).botOpenId;
+      return !!botOpenId && message.mentions.some(mention => mention.openId === botOpenId);
+    } catch {
+      return false;
+    }
+  });
   return async (message) => {
     const mode = options.resolveMode();
-    if (!mode?.personalSubstitute) return;
+    if (!mode?.personalSubstitute || personalSubstituteTransport(mode.personalSubstitute) !== 'plugin') return;
     const admission = admitPersonalSubstituteInboundMessage({
       larkAppId: options.larkAppId,
       message,
       mode,
-      deps: options.admissionDeps,
+      deps: { ...options.admissionDeps, isDirectBotMention },
     });
     if (!admission.ok) {
       if (admission.reason === 'duplicate_pending') {
@@ -427,6 +494,8 @@ export function createPersonalSubstituteInboundDelivery(
       const messageId = message.openMessageId ?? message.providerMessageId;
       const chatId = admission.chatId;
       const gateText = stripLeadingMentionNames(message.text, message.mentions);
+      // Keep the full event through every daemon routing/classification pass.
+      // Only the post-classification execution payload is capped by the daemon.
       const data = personalSubstituteInboundLarkEvent(message);
       const topic = message.chatMode === 'topic';
       const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
@@ -439,7 +508,13 @@ export function createPersonalSubstituteInboundDelivery(
           ...(target.unionId ? { unionId: target.unionId } : {}),
         },
         disclosure: mode.disclosure ?? 'prefix',
-        promptText: admission.promptText,
+        // Classification/dedup/signature above used the full original text;
+        // cap only the model-facing prompt here so overflow cannot forge a
+        // control command or erase a trailing signature during admission.
+        promptText: truncateInboundTextForModel(
+          admission.promptText,
+          PLUGIN_IM_USER_BRIDGE_INBOUND_MAX_TEXT_LENGTH,
+        ),
         ...(admission.customPrompt ? { customPrompt: admission.customPrompt } : {}),
         personalSubstitute: true,
         personalEvidence: {
@@ -468,6 +543,11 @@ export function createPersonalSubstituteInboundDelivery(
         },
         ownerPolicy: {
           personal: true,
+          transport: mode.personalSubstitute.transport ?? 'plugin',
+          personalOwner: {
+            ...(target.openId ? { openId: target.openId } : {}),
+            ...(target.unionId ? { unionId: target.unionId } : {}),
+          },
           ...(mode.ownerSendSignature !== undefined ? { ownerSendSignature: mode.ownerSendSignature } : {}),
         },
       };
@@ -486,7 +566,10 @@ export function createPersonalSubstituteInboundDelivery(
           ? { replyRootId: admission.replyTarget.rootMessageId } : {}),
       };
       const ownsSession = options.ownsSession(anchor);
-      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) return;
+      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) {
+        admission.completeClaim('ignored');
+        return;
+      }
       if (ownsSession) await options.handleThreadReply(data, ctx);
       else await options.handleNewTopic(data, ctx);
     } catch (error) {
@@ -509,8 +592,19 @@ export interface PersonalSubstituteInboundPollerOptions {
   gateway?: ImUserBridgeGateway;
   waitSec?: number;
   reconcileIntervalMs?: number;
+  /** Max age (ms) to preserve an interrupted in-flight batch across a brief config epoch switch. */
+  pendingBatchMaxAgeMs?: number;
+  now?: () => number;
   sleep?(ms: number, signal: AbortSignal): Promise<boolean>;
   log?: Pick<typeof logger, 'info' | 'warn' | 'error'>;
+}
+
+interface PendingInboundBatch {
+  readonly pluginId: string;
+  readonly self: ImUserBridgeInboundIdentity;
+  readonly cursor: string;
+  readonly capturedAtMs: number;
+  messages: ImUserBridgeInboundMessage[];
 }
 
 function abortableDelay(ms: number, signal: AbortSignal): Promise<boolean> {
@@ -531,6 +625,8 @@ export class PersonalSubstituteInboundPoller {
   private readonly gateway: ImUserBridgeGateway;
   private readonly log: Pick<typeof logger, 'info' | 'warn' | 'error'>;
   private readonly delay: (ms: number, signal: AbortSignal) => Promise<boolean>;
+  private readonly now: () => number;
+  private readonly pendingBatchMaxAgeMs: number;
   private stopController?: AbortController;
   private iterationController?: AbortController;
   private running?: Promise<void>;
@@ -538,17 +634,25 @@ export class PersonalSubstituteInboundPoller {
   private configKey?: string;
   private generation = 0;
   private cursor = 'now';
+  private pendingBatch?: PendingInboundBatch;
 
   constructor(private readonly options: PersonalSubstituteInboundPollerOptions) {
     this.gateway = options.gateway ?? createImUserBridgeGateway();
     this.log = options.log ?? logger;
     this.delay = options.sleep ?? abortableDelay;
+    this.now = options.now ?? (() => Date.now());
+    const rawMaxAge = options.pendingBatchMaxAgeMs;
+    this.pendingBatchMaxAgeMs =
+      typeof rawMaxAge === 'number' && Number.isFinite(rawMaxAge) && rawMaxAge >= 0
+        ? rawMaxAge
+        : PENDING_BATCH_DEFAULT_MAX_AGE_MS;
   }
 
   start(): void {
     if (this.running) return;
     this.cursor = 'now';
     this.configKey = undefined;
+    this.pendingBatch = undefined;
     this.stopController = new AbortController();
     this.reconcileTimer = setInterval(() => this.reconcile(), this.options.reconcileIntervalMs ?? 1_000);
     this.reconcileTimer.unref?.();
@@ -565,13 +669,15 @@ export class PersonalSubstituteInboundPoller {
     if (this.reconcileTimer) clearInterval(this.reconcileTimer);
     this.reconcileTimer = undefined;
     await this.running;
+    this.pendingBatch = undefined;
   }
 
   reconcile(): void {
     let key = '';
     try {
       const personal = this.options.readConfig();
-      const active = isActivePersonalSubstitute(personal) && personal?.targetBotAppId === this.options.larkAppId;
+      const active = isActivePersonalSubstitute(personal) && personal?.targetBotAppId === this.options.larkAppId
+        && personalSubstituteTransport(personal) === 'plugin';
       key = active
         ? `${this.options.larkAppId}\0${[...new Set(this.options.enabledPluginIds())].sort().join('\0')}`
         : '';
@@ -597,6 +703,9 @@ export class PersonalSubstituteInboundPoller {
         failureGeneration = this.generation;
       }
       if (!this.configKey) {
+        if (this.pendingBatch && this.now() - this.pendingBatch.capturedAtMs > this.pendingBatchMaxAgeMs) {
+          this.pendingBatch = undefined;
+        }
         await this.delay(1_000, stopSignal);
         continue;
       }
@@ -606,6 +715,7 @@ export class PersonalSubstituteInboundPoller {
       this.iterationController = iteration;
       const onStop = () => iteration.abort();
       stopSignal.addEventListener('abort', onStop, { once: true });
+      let activeBatch: PendingInboundBatch | undefined;
       try {
         const snapshot = await this.gateway.probeStatus('lark', this.options.enabledPluginIds(), { signal: iteration.signal });
         if (stale()) continue;
@@ -620,40 +730,86 @@ export class PersonalSubstituteInboundPoller {
           continue;
         }
         const pluginId = ready[0].pluginId;
-        const outcome = await this.gateway.pollInbound('lark', {
-          platform: 'lark',
-          sessionId: `personal-substitute:${this.options.larkAppId}`,
-          since: this.cursor,
-          waitSec: this.options.waitSec ?? 20,
-          limit: 100,
-        }, {
-          enabledPluginIds: this.options.enabledPluginIds(),
-          bridgePluginId: pluginId,
-          signal: iteration.signal,
-        });
-        if (stale()) continue;
-        if (!outcome.ok) {
-          failures += 1;
-          this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound poll failed code=${outcome.code}`);
-          await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+
+        if (this.pendingBatch) {
+          const expired = this.now() - this.pendingBatch.capturedAtMs > this.pendingBatchMaxAgeMs;
+          if (expired || this.pendingBatch.pluginId !== pluginId) {
+            this.pendingBatch = undefined;
+          } else {
+            activeBatch = this.pendingBatch;
+          }
+        }
+
+        if (!activeBatch) {
+          const outcome = await this.gateway.pollInbound('lark', {
+            platform: 'lark',
+            sessionId: `personal-substitute:${this.options.larkAppId}`,
+            since: this.cursor,
+            waitSec: this.options.waitSec ?? 20,
+            limit: 100,
+          }, {
+            enabledPluginIds: this.options.enabledPluginIds(),
+            bridgePluginId: pluginId,
+            signal: iteration.signal,
+          });
+          if (stale()) continue;
+          if (!outcome.ok) {
+            failures += 1;
+            this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound poll failed code=${outcome.code}`);
+            await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+            continue;
+          }
+          const result: ImUserBridgeInboundPollResponse = outcome.result;
+          activeBatch = {
+            pluginId,
+            self: result.self,
+            cursor: result.cursor,
+            capturedAtMs: this.now(),
+            messages: [...result.messages],
+          };
+        }
+
+        while (activeBatch.messages.length > 0) {
+          if (stale()) break;
+          const message = activeBatch.messages[0]!;
+          await this.options.deliver(message, { pluginId: activeBatch.pluginId, self: activeBatch.self });
+          activeBatch.messages.shift();
+        }
+        // If a config epoch switch interrupted delivery mid-batch, never deliver
+        // further messages or commit the cursor inside the stale epoch. Carry the
+        // batch (remaining tail, or an already-fully-delivered watermark cursor)
+        // into the new epoch, bounded by pendingBatchMaxAgeMs and the same
+        // pluginId, so it resumes instead of resetting to 'now' and skipping
+        // messages that arrived after the batch cursor.
+        if (stale()) {
+          if (!stopSignal.aborted && activeBatch) {
+            this.pendingBatch = activeBatch;
+          }
           continue;
         }
-        const result: ImUserBridgeInboundPollResponse = outcome.result;
-        for (const message of result.messages) {
-          if (stale()) break;
-          await this.options.deliver(message, { pluginId, self: result.self });
-        }
-        // A disable/re-enable may have occurred while delivery was awaiting.
-        // Never start the next old message or commit the old batch cursor in a
-        // new configuration epoch. Only a fully delivered batch resets backoff.
-        if (stale()) continue;
-        this.cursor = result.cursor;
+        this.cursor = activeBatch.cursor;
+        this.pendingBatch = undefined;
         failures = 0;
       } catch (error) {
-        if (stale()) continue;
+        if (stale()) {
+          if (!stopSignal.aborted && activeBatch) {
+            this.pendingBatch = activeBatch;
+          }
+          continue;
+        }
         failures += 1;
         this.log.warn(`[personal-substitute:${this.options.larkAppId}] inbound delivery retry error=${error instanceof Error ? error.message : String(error)}`);
         await this.delay(Math.min(30_000, 1_000 * 2 ** Math.min(failures - 1, 5)), iteration.signal);
+        // An epoch switch can land while the backoff wait is in flight. The
+        // failed message stays at the head (shift runs only after a successful
+        // deliver), so hand the batch to the new epoch; otherwise reconcile's
+        // 'now' reset would skip every undelivered head message.
+        if (stale()) {
+          if (!stopSignal.aborted && activeBatch) {
+            this.pendingBatch = activeBatch;
+          }
+          continue;
+        }
       } finally {
         stopSignal.removeEventListener('abort', onStop);
         if (this.iterationController === iteration) this.iterationController = undefined;

@@ -75,6 +75,42 @@ describe('TurnReplyCardStore durable senderPluginId', () => {
     expect(getPersistedCardSenderPluginId(retry)).toBe('plugin-a');
   });
 
+  it('keeps the authoritative final owner when a duplicate final only repaints absorbed progress', async () => {
+    const store = preparedStore();
+    const patches: string[] = [];
+    const io = {
+      render: (record: { finalCard?: string; tools: Array<{ subject: string }> }) => JSON.stringify({
+        final: record.finalCard,
+        tools: record.tools.map(tool => tool.subject),
+      }),
+      beforeEffect: vi.fn(async () => undefined),
+      isWithdrawn: () => false,
+      send: vi.fn(async () => 'om_card_a'),
+      patch: vi.fn(async (_id: string, body: string) => { patches.push(body); }),
+    };
+    await store.update(key, {
+      kind: 'final', text: 'same answer', card: 'card-A', source: 'explicit', senderPluginId: 'plugin-a',
+    }, io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    expect(store.read(key)?.senderPluginId).toBe('plugin-a');
+
+    await store.absorbPendingTools(key, {
+      tools: [{ id: 'bg-owner', name: 'Bash', subject: 'ABSORBED_PROGRESS_ONLY' }],
+      activity: [{ kind: 'tool', id: 'bg-owner' }], allowWhileTerminal: true,
+    });
+    const retry = await store.update(key, {
+      kind: 'final', text: 'same answer', card: 'card-B', source: 'explicit', senderPluginId: 'plugin-b',
+    }, io);
+
+    expect(patches.at(-1)).toContain('card-A');
+    expect(patches.at(-1)).toContain('ABSORBED_PROGRESS_ONLY');
+    expect(patches.at(-1)).not.toContain('card-B');
+    expect(retry.record.finalCard).toBe('card-A');
+    expect(retry.record.senderPluginId).toBe('plugin-a');
+    expect(retry.delivery.senderPluginId).toBe('plugin-a');
+    expect(selectUnifiedTransportProvenanceOwner(retry, 'plugin-b')).toBe('plugin-a');
+  });
+
   it('does not persist an owner for plain (non-plugin) finals and fails closed', async () => {
     const store = preparedStore();
     const result = await store.update(
@@ -85,6 +121,42 @@ describe('TurnReplyCardStore durable senderPluginId', () => {
     expect(result.record.finalDelivered).toBe(true);
     expect(result.record.senderPluginId).toBeUndefined();
     expect(getPersistedCardSenderPluginId(result)).toBeUndefined();
+  });
+
+  it('fails closed when an ownerless duplicate final force-republishes absorbed progress', async () => {
+    const store = preparedStore();
+    const patch = vi.fn(async () => undefined);
+    const io = {
+      render: () => '{"body":"unchanged"}',
+      beforeEffect: vi.fn(async () => undefined),
+      isWithdrawn: () => false,
+      send: vi.fn(async () => 'om_plain'),
+      patch,
+    };
+    await store.update(key, {
+      kind: 'final', text: 'plain answer', card: 'card-plain', source: 'explicit',
+    }, io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+
+    await expect(store.update(key, {
+      kind: 'tools', tools: [], activity: [], allowWhileTerminal: true,
+    }, {
+      ...io,
+      forcePatch: true,
+      patch: vi.fn(async () => { throw new Error('force PATCH response lost'); }),
+    })).rejects.toThrow('force PATCH response lost');
+    expect(store.read(key)?.pendingPatch?.content).toBe(store.read(key)?.lastCard);
+    await store.absorbPendingTools(key, {
+      tools: [], activity: [], allowWhileTerminal: true,
+    });
+
+    const retry = await store.update(key, {
+      kind: 'final', text: 'plain answer', card: 'card-B', source: 'explicit', senderPluginId: 'plugin-b',
+    }, io);
+    expect(patch).toHaveBeenCalledOnce();
+    expect(retry.record.senderPluginId).toBeUndefined();
+    expect(retry.delivery.legacyReplayWithoutOwner).toBe(true);
+    expect(selectUnifiedTransportProvenanceOwner(retry, 'plugin-b')).toBeUndefined();
   });
 
   it('keeps the original owner when an accepted-create response is lost and the pendingCreate is replayed by another plugin', async () => {

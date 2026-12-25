@@ -48,7 +48,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({
   LoggerLevel: { info: 2 },
 }));
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(), onExit: vi.fn(), write: vi.fn(), resize: vi.fn(), kill: vi.fn(),
   })),
@@ -679,6 +679,7 @@ describe('principal lane production live acceptance', () => {
         userPrompt: 'retry head',
         title: 'retry head',
         cliInput: { content: 'retry head', resources: [] },
+        codexAppReceiveSteer: true,
         createdAt: new Date().toISOString(),
         resume: true,
         dispatchState: 'queued',
@@ -713,6 +714,9 @@ describe('principal lane production live acceptance', () => {
       { turnId: 'om_retry_follower', dispatchState: 'queued' },
     ]);
     expect(mocks.workerInputs.filter(row => row.turnId === 'om_retry_head')).toHaveLength(1);
+    expect(mocks.forkWorker).toHaveBeenLastCalledWith(c, expect.objectContaining({
+      content: 'retry head', codexAppReceiveSteer: true,
+    }), expect.objectContaining({ turnId: 'om_retry_head' }));
     expect(mocks.workerInputs.some(row => row.turnId === 'om_retry_follower')).toBe(false);
   }, 30_000);
 

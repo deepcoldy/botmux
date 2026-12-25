@@ -40,6 +40,7 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
     busyProbeRegion, stripAnsiScreenText: (text: string) => text,
     CURSOR_FOLLOW_UPS_PANEL,
     traexQuestionHoldsIdle: () => false, reattachedTurnStillOpen: () => false,
+    hasLiveAntigravityPendingTasks: () => false,
     hasStructuredLifecycleBlock: () => false,
     codexBridgeFallbackActive: () => false,
     codexBridgeQueue: { hasBlockingTurn: () => false },
@@ -57,7 +58,7 @@ function harness(options: { settle?: boolean; dbOnly?: boolean } = {}) {
   };
   scope.busyReadyDeferral.defer({ reason: 'busy-marker', source: 'initial', turnId: 'turn-1', dispatchAttempt: 1 });
   for (const name of ['cancelTurnTerminalReadyRecovery', 'markPromptReadyFromBusyProbe',
-    'handleBusyProbeSettleAbort', 'probeBusyPatternIdle', 'stopBusyPatternIdleProbe',
+    'deferBusyReady', 'handleBusyProbeSettleAbort', 'probeBusyPatternIdle', 'stopBusyPatternIdleProbe',
     'scheduleBusyPatternIdleProbe', 'maybeForceReadyOnStaleBusyMarker',
     'recoverDeferredPromptReadyAtTurnTerminal', 'stopReattachIdleProbe']) scope[name] = loadWorkerFunction(name, scope);
   scope.scheduleReattachIdleProbe = loadWorkerFunction('scheduleReattachIdleProbe', scope);
@@ -83,6 +84,27 @@ describe('terminal prompt-ready recovery', () => {
     // 历史状态已滚出检测窗口，正文里引用的 Working... 也不应阻塞输入。
     scope.screen = 'Working...\r\n' + 'output\r\n'.repeat(20)
       + 'The log said Working... and exited.\r\n>' + '\r\n'.repeat(28);
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('holds an Antigravity idle probe until its background task inventory drains', async () => {
+    const { scope } = harness();
+    let pending = true;
+    scope.cliAdapter = {
+      id: 'antigravity', busyPattern: /BUSY/, readyPattern: /COMPOSER/,
+      isSessionBusy: () => false,
+    };
+    scope.awaitingFirstPrompt = false;
+    scope.screen = 'COMPOSER';
+    scope.hasLiveAntigravityPendingTasks = () => pending;
+    scope.scheduleBusyPatternIdleProbe('Antigravity queued-message');
+
+    await vi.advanceTimersByTimeAsync(500);
+    expect(scope.markPromptReady).not.toHaveBeenCalled();
+    expect(scope.busyPatternIdleProbeTimer).not.toBeNull();
+
+    pending = false;
     await vi.advanceTimersByTimeAsync(500);
     expect(scope.markPromptReady).toHaveBeenCalledTimes(1);
   });
@@ -807,6 +829,48 @@ describe('terminal prompt-ready recovery', () => {
     expect(detector.programStatusHeldWorking()).toBe(false);
     expect(idleEdges).toEqual(['external']);
     expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
+  });
+
+  it('re-emits the skip log verbatim after a confirmed stale-working release and re-entry', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.onIdle(() => {});
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.deferPromptReadyWhileBusy = () => false;
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.isPromptReady = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal: undefined });
+    h.scope.hasLiveAntigravityPendingTasks = () => false;
+
+    const skipMessage = 'Antigravity post-submit idle probe skipped: program status authoritatively reports working';
+    const verbatimLogs = () => h.scope.log.mock.calls
+      .map(call => call[0]).filter(line => line === skipMessage);
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+
+    // Advance exactly to the stale-quiet boundary: the tick at 60s confirms the
+    // release and returns before the skip-log branch, so the throttle still
+    // carries the first episode's state.
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(verbatimLogs()).toHaveLength(1);
+
+    // Re-enter the same working reason for the same turn; the next tick is
+    // still inside the original 60s emit window but belongs to a new episode.
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(verbatimLogs()).toHaveLength(2);
   });
 
   it('never forces stale-busy fallback over an active OSC 7501 blocked dialog', async () => {

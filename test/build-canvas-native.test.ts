@@ -110,9 +110,10 @@ describe('canvas native resolution for the release matrix', () => {
     await expect(resolveCanvasSkiaNative('linux', 'x64', 'musl', { repoRoot: root, tempRoot: root })).rejects.toThrow(/has no skia.linux-x64-musl.node/);
   });
 
-  it('embeds canvas for Linux as well as darwin and infers host-build libc from node-pty', () => {
+  it('embeds canvas for Linux as well as darwin and infers host-build libc from the Bun executable', () => {
     const build = readFileSync(resolve(import.meta.dirname, '../scripts/build-bun-binary.mjs'), 'utf8');
     expect(build).not.toMatch(/platform === 'darwin' \? await resolveCanvasSkiaNative/);
-    expect(build).toMatch(/resolveCanvasSkiaNative\(platform, arch,.*nativeLibc\(ptyNode\)/);
+    expect(build).toMatch(/resolveCanvasSkiaNative\(platform, arch, hostLibc\)/);
+    expect(build).toMatch(/nativeLibc\(process\.execPath\)/);
   });
 });

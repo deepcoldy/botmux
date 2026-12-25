@@ -69,8 +69,10 @@ function isValidAllowlistUnitTestPath(normalized) {
 
 /**
  * Load and strictly validate `test/vitest-only-allowlist.json`.
- * Unlike the advisory timings table, a missing, unreadable, empty, or malformed
+ * Unlike the advisory timings table, a missing, unreadable, or malformed
  * allowlist MUST fail closed so CI can never silently skip Vitest-only tests.
+ * An empty array is the valid fully migrated state: Bun then owns every unit
+ * test, and the required Vitest shards explicitly pass with no collected files.
  */
 export function loadVitestOnlyAllowlist(path = VITEST_ONLY_ALLOWLIST_PATH) {
   let parsed;
@@ -81,8 +83,8 @@ export function loadVitestOnlyAllowlist(path = VITEST_ONLY_ALLOWLIST_PATH) {
       `failed to read Vitest-only allowlist at ${path}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
-  if (!Array.isArray(parsed) || parsed.length === 0) {
-    throw new Error(`Vitest-only allowlist at ${path} must be a non-empty JSON array of unit test paths`);
+  if (!Array.isArray(parsed)) {
+    throw new Error(`Vitest-only allowlist at ${path} must be a JSON array of unit test paths`);
   }
   const seen = new Set();
   const files = [];

@@ -28,13 +28,13 @@ export function listenerPreflightProblem(value?: ListenerPreflightConfig): strin
 }
 
 /** The isolated host must use the bot's local provider and credentials.
- * A wrapper, profile, pinned runtime or delegated identity can select another
- * provider. Those launches need explicit support before receiving message data. */
+ * Only native Codex has a file profile resolver. Keep other launch restrictions. */
 export function supportsListenerPreflight(bot: BotConfig): boolean {
   return (bot.cliId === 'codex' || bot.cliId === 'codex-app')
     && !bot.apiOnly && !bot.wrapperCli && !bot.cliLaunchMode
-    && !bot.cliRuntime && !bot.cliPathOverride && !bot.cliConfigDir && !bot.codexProfile
+    && !bot.cliRuntime && !bot.cliPathOverride && !bot.cliConfigDir
+    && (!bot.codexProfile || bot.cliId === 'codex')
     && !bot.existingAppServer && !bot.codexInstancePool?.enabled && bot.codexAuthSync !== 'isolated'
     && !bot.triggerUserAuth?.enabled && !bot.startupCommands?.length
-    && (!bot.backendType || ['pty', 'tmux', 'hc', 'herdr'].includes(bot.backendType));
+    && (!bot.backendType || ['tmux', 'hc', 'herdr'].includes(bot.backendType));
 }

@@ -14,7 +14,7 @@ import type { CompatibleFeedbackStore } from './feedback-storage-types.js';
  *  for a real instant sends neither, and the store falls back honestly. */
 export type PersistedTurnTerminal = Pick<
   Extract<WorkerToDaemon, { type: 'turn_terminal' }>,
-  'turnId' | 'dispatchAttempt' | 'status' | 'completedAtMs' | 'durationMs'
+  'turnId' | 'dispatchAttempt' | 'status' | 'completedAtMs' | 'durationMs' | 'nativeTurnId'
 >;
 
 /** Normalize the wire's epoch-ms timing into the store's column shape. Rejects
@@ -43,10 +43,12 @@ export async function persistTurnTerminal(input: {
   store?: CompatibleFeedbackStore;
 }): Promise<TurnCompletionEventPayload | undefined> {
   const store = input.store ?? await getSkillFeedbackStore(input.dataDir);
+  const normalizedNativeTurnId = input.terminal.nativeTurnId?.trim() || undefined;
   return store.recordTurnTerminal({
     botAppId: input.botAppId,
     sessionId: input.session.sessionId,
     turnId: input.terminal.turnId,
+    ...(normalizedNativeTurnId ? { nativeTurnId: normalizedNativeTurnId } : {}),
     dispatchAttempt: input.terminal.dispatchAttempt,
     status: input.terminal.status,
     ...turnTerminalTiming(input.terminal),
@@ -73,6 +75,8 @@ export interface EnqueueTurnTerminalInput {
   terminal: PersistedTurnTerminal;
   onError?: (error: unknown) => void;
   resolveStatusAtWrite?: ResolveTurnTerminalStatus;
+  /** Inject a store (tests / remote backends). Defaults to the local store. */
+  store?: CompatibleFeedbackStore;
   /** Test/tuning knobs. */
   retryBaseMs?: number;
   maxRetryMs?: number;
@@ -140,6 +144,10 @@ export function enqueueTurnTerminal(input: EnqueueTurnTerminalInput): Promise<vo
         `turn_terminal_status_conflict_enqueue:${input.terminal.turnId.slice(0, 12)}:`
         + `${existing.input.terminal.status}!=${input.terminal.status}`,
       ));
+      return existing.promise;
+    }
+    if (!existing.input.terminal.nativeTurnId?.trim() && input.terminal.nativeTurnId?.trim()) {
+      existing.input.terminal.nativeTurnId = input.terminal.nativeTurnId.trim();
     }
     return existing.promise;
   }
@@ -152,7 +160,12 @@ export function enqueueTurnTerminal(input: EnqueueTurnTerminalInput): Promise<vo
 
   let resolve!: () => void;
   const promise = new Promise<void>(r => { resolve = r; });
-  const item: PendingItem = { input, attempts: 0, promise, resolve };
+  const item: PendingItem = {
+    input: { ...input, terminal: { ...input.terminal } },
+    attempts: 0,
+    promise,
+    resolve,
+  };
   pending.set(key, item);
   // Kick off asynchronously so the caller's stack unwinds first (the store
   // resolve is async, and even the first attempt must not run inline).
@@ -179,11 +192,13 @@ async function attempt(key: string): Promise<void> {
   const maxAttempts = input.maxAttempts ?? 50;
   item.attempts += 1;
   try {
-    const store = await getSkillFeedbackStore(input.dataDir);
+    const store = input.store ?? await getSkillFeedbackStore(input.dataDir);
+    const sentNativeTurnId = input.terminal.nativeTurnId?.trim() || undefined;
     const result = await store.tryRecordTurnTerminal({
       botAppId: input.botAppId,
       sessionId: input.sessionId,
       turnId: input.terminal.turnId,
+      ...(sentNativeTurnId ? { nativeTurnId: sentNativeTurnId } : {}),
       dispatchAttempt: input.terminal.dispatchAttempt,
       status: input.terminal.status,
       ...turnTerminalTiming(input.terminal),
@@ -193,6 +208,14 @@ async function attempt(key: string): Promise<void> {
       // clear any failure-class tally so a past give-up cannot block a later
       // maintenance window for the rest of this process's lifetime.
       failedPersistence = 0;
+      // If a same-key duplicate supplied nativeTurnId while an earlier
+      // undefined-nativeTurnId write was in flight, run one idempotent
+      // follow-up write before settling so the late nativeTurnId is not lost.
+      if (!sentNativeTurnId && item.input.terminal.nativeTurnId?.trim()) {
+        item.attempts = 0;
+        queueMicrotask(() => { void attempt(key); });
+        return;
+      }
       finish(key);
       return;
     }

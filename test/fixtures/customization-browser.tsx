@@ -2,6 +2,7 @@
 // （与看板快照发布名册的方式一致），测试还可以经 window.__publishRoster 在页面打开期间改名册（看板轮询
 // 就是这样改的）；所有 /api/** 由测试里的 Playwright 路由交给真实的 handleCustomizationApi 应答
 // （见 dashboard-customization-scope.e2e.ts）。确认弹窗的根挂在 #root 之外，和应用外壳一样。
+import '../helpers/dashboard-i18n-register.js';
 import React from 'react';
 import {createRoot} from 'react-dom/client';
 import {CustomizationPage} from '../../src/dashboard/web/customization-page.js';

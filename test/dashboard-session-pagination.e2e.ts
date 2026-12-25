@@ -4,6 +4,7 @@ import { dirname } from 'node:path';
 import { build } from 'esbuild';
 import { chromium, type Browser, type Page } from 'playwright';
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it } from 'vitest';
+import { sessionHistoryRedirect } from '../src/core/session-history-route.js';
 import { selectSessionPage } from '../src/dashboard/session-pagination.js';
 import type { GuidanceView } from '../src/services/private-guidance.js';
 
@@ -32,8 +33,11 @@ describe('dashboard history pagination in Chromium', () => {
       stdin: { resolveDir: process.cwd(), loader: 'tsx', contents: `
         import { bootstrap, store } from './src/dashboard/web/store.ts';
         import { renderSessionsPage } from './src/dashboard/web/sessions-page.tsx';
+        import { ui } from './src/dashboard/web/ui.ts';
         class Stream { addEventListener() {} close() {} }
         window.EventSource = Stream;
+        ui.authed = location.search === '?operator';
+        if (ui.authed) ui.hostTerminal = true;
         renderSessionsPage(document.getElementById('root'));
         void bootstrap({ canReadSchedules: () => false });
         window.fixtureStore = store;
@@ -71,6 +75,90 @@ describe('dashboard history pagination in Chromium', () => {
   });
 
   afterEach(async () => { await page.close(); });
+
+  it.each([
+    { status: 401, headers: {}, hint: '请先登录后台', platformLogin: false },
+    { status: 401, headers: { 'x-botmux-login-url': 'https://login.example.test/open/machine' }, hint: '请先登录后台', platformLogin: true },
+    { status: 401, headers: { 'x-botmux-auth-scope': 'workbench' }, hint: '当前登录身份无权查看', platformLogin: false },
+    { status: 403, headers: {}, hint: '当前登录身份无权查看', platformLogin: false },
+  ])('offers the appropriate access guidance after a denied history request ($status, $hint)', async ({ status, headers, hint, platformLogin }) => {
+    await page.route('**/api/sessions/s-0001/history?*', route => route.fulfill({ status, headers: headers as Record<string, string> }));
+    await page.goto('http://pagination.test/#/sessions?history=s-0001');
+    const modal = page.locator('#history-modal');
+    await modal.getByRole('status').filter({ hasText: hint }).waitFor();
+    expect(await modal.getByText(`历史拉取失败: ${status}`).count()).toBe(0);
+    expect(await modal.locator('#history-assistant-input').count()).toBe(0);
+    const link = modal.getByRole('link', { name: '登录并返回本会话' });
+    if (platformLogin) {
+      const href = await link.getAttribute('href');
+      expect(href && new URL(href).searchParams.get('next')).toBe('/#/sessions?history=s-0001');
+    } else {
+      expect(await link.count()).toBe(0);
+      if (status === 401 && Object.keys(headers).length === 0) {
+        expect(await modal.getByText('botmux dashboard', { exact: false }).count()).toBe(1);
+      }
+    }
+  });
+
+  it.each([
+    { status: 401, hint: '请先登录后台' },
+    { status: 403, hint: '当前登录身份无权查看' },
+  ])('keeps access guidance after close and reopen for a $status denial', async ({ status, hint }) => {
+    await page.addInitScript(() => {
+      try { window.localStorage.setItem('botmux.dashboard.sessions.view', 'table'); } catch { /* noop */ }
+    });
+    await page.route('**/api/sessions/s-0001/history?*', route => route.fulfill({ status }));
+    await page.goto('http://pagination.test/#/sessions?history=s-0001');
+    const modal = page.locator('#history-modal');
+    await modal.getByRole('status').filter({ hasText: hint }).waitFor();
+
+    // Close the modal, then reopen the same session's history through the row
+    // drawer in the same document so the in-memory LRU is still populated.
+    await page.keyboard.press('Escape');
+    await expect.poll(() => new URL(page.url()).hash).toBe('#/sessions');
+    await page.locator('tr[data-id="s-0001"]').first().click();
+    const drawer = page.locator('#drawer');
+    await drawer.waitFor();
+    await drawer.locator('.drawer-more summary').click();
+    await page.locator('#history-drawer-btn').click();
+
+    // Denied state must not be served from the LRU (it is not cacheable), so
+    // the fresh 401/403 response restores the guidance instead of an empty page.
+    await modal.getByRole('status').filter({ hasText: hint }).waitFor();
+  });
+
+  it('opens history from the card URL and shows private chat only for an authorized viewer', async () => {
+    const guidanceRequests: string[] = [];
+    const destination = sessionHistoryRedirect('/session-history/s-0001');
+    expect(destination).toBeDefined();
+    await page.route('**/api/sessions/s-0001/history?*', route => route.fulfill({ json: { ok: true, messages: [] } }));
+    await page.route('**/api/im-user-bridge/status?*', route => route.fulfill({ json: {
+      ok: true, available: true, bridges: [{
+        pluginId: 'fixture-bridge', displayName: 'Fixture', platform: 'lark', ready: true, authenticated: true, capabilities: ['send'],
+      }],
+      sessionContext: { supported: true, platform: 'lark', scope: 'chat', chatType: 'group', canSend: true },
+    } }));
+    await page.route('**/api/sessions/s-0001/private-guidance', route => {
+      guidanceRequests.push(route.request().postDataJSON().op);
+      return route.fulfill({ json: emptyGuidance });
+    });
+    await page.goto(`http://pagination.test${destination}`);
+    await page.locator('#history-modal').waitFor();
+    expect(await page.locator('#history-assistant-input').count()).toBe(0);
+    expect(guidanceRequests).toEqual([]);
+    await page.goto(`http://pagination.test/?operator${destination!.slice(1)}`);
+    const composer = page.locator('#history-assistant-input');
+    await page.getByTestId('mode-assistant').waitFor();
+    await composer.waitFor();
+    expect(await page.getByTestId('mode-assistant').getAttribute('aria-selected')).toBe('true');
+    await expect.poll(() => guidanceRequests[0]).toBe('open');
+    expect(await page.locator('#drawer[open]').count()).toBe(0);
+    if (process.env.BOTMUX_SESSION_HISTORY_SCREENSHOT) {
+      await page.locator('#history-modal').screenshot({ path: process.env.BOTMUX_SESSION_HISTORY_SCREENSHOT });
+    }
+    await page.keyboard.press('Escape');
+    await expect.poll(() => new URL(page.url()).hash).toBe('#/sessions');
+  });
 
   it.each(['HTTP error', 'malformed success', 'repeated cursor'])('keeps earlier Feishu messages reachable after a %s', async failure => {
     const routePath = '**/api/sessions/s-0001/history?*';
@@ -354,7 +442,11 @@ describe('dashboard history pagination in Chromium', () => {
     await page.getByRole('searchbox').fill('monthly reconciliation');
     const match = page.getByText('Archived monthly reconciliation', { exact: true }).first();
     await match.waitFor({ timeout: 4000 });
-    expect(requests).toEqual(['?view=board', '?view=closed&q=monthly%20reconciliation']);
+    // The settled query drives both the closed-archive search (the behavior
+    // under test) and the independent server full-text content search.
+    await expect.poll(() => requests.filter(r => r.includes('view=content&q=monthly')).length).toBe(1);
+    expect(requests).toContain('?view=closed&q=monthly%20reconciliation');
+    expect(requests).toContain('?view=content&q=monthly%20reconciliation');
     expect(await page.evaluate(() => (window as unknown as { fixtureStore: { sessions: Map<string, unknown> } }).fixtureStore.sessions.size)).toBe(120);
     if (process.env.BOTMUX_ARCHIVE_SEARCH_SCREENSHOT) {
       const path = process.env.BOTMUX_ARCHIVE_SEARCH_SCREENSHOT;
@@ -375,7 +467,11 @@ describe('dashboard history pagination in Chromium', () => {
     // 路由命中经 CDP 异步记入 requests；负向断言前留落账窗口，否则门控失效时
     // 已发出的查询可能在断言之后才入数组，摘掉门控的变异会漏网。
     await new Promise(resolve => setTimeout(resolve, 500));
-    expect(requests).toEqual(['?view=board']);
+    // Table/default-open scope must NOT start the closed-archive search; this
+    // is the gate the test guards (a broken gate still emits view=closed).
+    // The independent full-text content search is not scope-gated and may run.
+    expect(requests.some(request => request.includes('view=closed'))).toBe(false);
+    expect(requests).toContain('?view=content&q=monthly%20reconciliation');
 
     await page.locator('.sect-sort-trigger[aria-label="机器人"]').click();
     await page.getByRole('option', { name: 'Fixture bot', exact: true }).click();
@@ -383,7 +479,10 @@ describe('dashboard history pagination in Chromium', () => {
     await page.getByRole('option', { name: '全部（含已关闭）', exact: true }).click();
     await page.getByText('Archived monthly reconciliation', { exact: true }).first().waitFor();
     expect(await page.getByText('Newer monthly reconciliation', { exact: true }).count()).toBe(0);
-    expect(requests).toEqual(['?view=board', '?view=closed&q=monthly%20reconciliation']);
+    // Opening the closed scope starts the archive search; the content search
+    // already ran for the same settled query and is not duplicated.
+    await expect.poll(() => requests.filter(request => request.includes('view=closed&q=monthly')).length).toBe(1);
+    expect(requests).toContain('?view=content&q=monthly%20reconciliation');
     await page.getByRole('button', { name: '加载更早的已关闭会话' }).click();
     await expect.poll(() => requests.at(-1)).toMatch(/^\?view=closed&cursor=/);
   });

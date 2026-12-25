@@ -837,11 +837,19 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
     { label: 'send', replyDelivery: 'send' as const, zeroPrompt: false },
     { label: 'transcript', replyDelivery: 'transcript' as const, zeroPrompt: false },
     { label: 'zero-prompt', replyDelivery: 'transcript' as const, zeroPrompt: true },
-  ])('$label: a structured needs-input final is always visible while routine Monitor waits keep their fold behavior', ({ replyDelivery, zeroPrompt }) => {
+  ].flatMap(mode => (['none', 'oai-mem-citation', 'trae-mem-citation'] as const).map(memoryTag => ({
+    ...mode,
+    label: memoryTag === 'none' ? mode.label : `${mode.label}+${memoryTag}`,
+    memoryTag,
+  }))))('$label: a structured needs-input final is always visible while routine Monitor waits keep their fold behavior', ({ replyDelivery, zeroPrompt, memoryTag }) => {
     const base = Date.now() + 1_000;
     const ev = makeTurnEvents(base);
     const question = 'CI credentials were rejected. Should I rotate the token?';
     const routineQuestionMark = 'CI is still running; next poll in 30s?';
+    const memorySuffix = memoryTag === 'none' ? '' : [
+      '', '', `<${memoryTag}>`, '<citation_entries>', 'MEMORY.md:10-12|note=[fixture]',
+      '</citation_entries>', '<rollout_ids>', '019c1234', '</rollout_ids>', `</${memoryTag}>`,
+    ].join('\n');
     for (const foldBackgroundUpdates of [false, true]) {
       const h = createHarness({ replyDelivery, zeroPrompt, foldBackgroundUpdates });
       h.queue.mark('om_main', 'watch credentials', base, 'watch credentials', 1);
@@ -858,9 +866,21 @@ describe('worker foldBackgroundUpdates: non-terminal Monitor mid-stream gating &
         ev.text('w-routine', 5_100, routineQuestionMark),
         ev.duration('d-routine', 5_200),
       ]);
+      if (foldBackgroundUpdates) {
+        for (const [index, silence] of ['BOTMUX_NOTHING_TO_SEND', 'BOTMUX_NO_REPLY'].entries()) {
+          const id = `w-silent-needs-input-${index}`;
+          const at = 5_300 + index * 200;
+          h.feed([
+            ev.notice(`n-${id}`, at, '<task-notification>\n<task-id>m1</task-id>\n<result>job still running</result>\n</task-notification>'),
+            ev.text(id, at + 50, `${question}\nBOTMUX_NEEDS_INPUT${memorySuffix}\n${silence}`),
+            ev.duration(`d-${id}`, at + 100),
+          ]);
+          expect(h.finals().some(msg => msg.turnId === `local-headless-${id}`)).toBe(false);
+        }
+      }
       h.feed([
         ev.notice('n-needs-input', 6_000, '<task-notification>\n<task-id>m1</task-id>\n<result>credential rejected; job still running</result>\n</task-notification>'),
-        ev.text('w-needs-input', 6_100, `${question}\nBOTMUX_NEEDS_INPUT`),
+        ev.text('w-needs-input', 6_100, `${question}\nBOTMUX_NEEDS_INPUT${memorySuffix}`),
         ev.duration('d-needs-input', 6_200),
       ]);
 

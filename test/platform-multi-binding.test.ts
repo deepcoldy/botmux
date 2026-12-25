@@ -166,7 +166,7 @@ describe('multi-platform binding store', () => {
     upsertPlatformBinding(binding(B, 'cccc3333dddd4444'), { expectedRevision: generation });
     expect(() => upsertPlatformBinding(binding(A, 'aaaa1111bbbb2222', 'late-token'), {
       expectedRevision: generation,
-    })).toThrow(/登录期间变化/);
+    })).toThrow(/绑定过程中变化/);
     expect(readPlatformBindingByUrl(A)?.machineToken).toBe('token-aaaa1111bbbb2222');
     expect(readPlatformBindings()).toHaveLength(2);
   });

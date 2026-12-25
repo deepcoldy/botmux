@@ -30,19 +30,20 @@ async function syncTarget(input: { sessionId: string; larkAppId: string; links: 
   return response.ok && result.ok === true && result.synced === true;
 }
 
-export async function runStewardBoardSyncPayload(payload: unknown): Promise<Record<string, unknown>> {
+export async function runStewardBoardSyncPayload(payload: unknown, cliId?: string): Promise<Record<string, unknown>> {
   if (!process.env.BOTMUX_LARK_APP_ID) return {};
   try {
     const { runStewardBoardSyncHook } = await import('./steward-board-sync-hook.js');
     let deadline: AbortSignal | undefined;
     return await runStewardBoardSyncHook(payload, process.env, {
       syncTarget: input => syncTarget(input, deadline ??= AbortSignal.timeout(3_000)),
+      cliId,
     });
   } catch { return {}; }
 }
 
 /** Lightweight standalone entry: stdout always contains one fail-open JSON response. */
-export async function runStewardBoardSyncCommand(): Promise<void> {
+export async function runStewardBoardSyncCommand(cliId?: string): Promise<void> {
   let result: Record<string, unknown> = {};
   try {
     if (!process.env.BOTMUX_LARK_APP_ID) {
@@ -58,7 +59,7 @@ export async function runStewardBoardSyncCommand(): Promise<void> {
       if (size > 4 * 1024 * 1024) break;
       chunks.push(bytes);
     }
-    if (size <= 4 * 1024 * 1024) result = await runStewardBoardSyncPayload(JSON.parse(Buffer.concat(chunks).toString('utf8')));
+    if (size <= 4 * 1024 * 1024) result = await runStewardBoardSyncPayload(JSON.parse(Buffer.concat(chunks).toString('utf8')), cliId);
   } catch { /* Malformed hook input never stops a CLI turn. */ }
   const { writeAndFlush } = await import('../cli/stdout-flush.js');
   try { await writeAndFlush(process.stdout, JSON.stringify(result) + '\n'); } catch { /* CLI may already have exited. */ }

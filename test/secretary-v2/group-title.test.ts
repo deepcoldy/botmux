@@ -38,6 +38,7 @@ function setup() {
   const deps = {
     dataDir,
     appId: APP,
+    canOperate: (openId: string) => openId === OWNER_OPEN,
     chatName: async (chatId: string) => names.get(chatId) ?? null,
     renameChat: async (chatId: string, newName: string, expectedOldName: string) => {
       renames.push({ chatId, newName, expected: expectedOldName });

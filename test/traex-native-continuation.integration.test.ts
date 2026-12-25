@@ -260,7 +260,7 @@ if (process.argv[2] === 'app-server') {
       cliPathOverride: fakeTraex,
       cliSessionId: nativeSessionId,
       resume: true,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       model: 'auto',
       traexAutoModel: {

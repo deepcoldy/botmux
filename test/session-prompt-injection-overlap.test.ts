@@ -134,6 +134,11 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       pool.setActiveSessionsRegistry(new Map([[sessionKey(row.rootMessageId, appId), ds]]));
       return { row, ds };
     }
+    function useHcBackend(f: ReturnType<typeof fixture>): void {
+      f.ds.initConfig = { ...f.ds.initConfig!, backendType: 'hc' };
+      f.row.backendType = 'hc';
+      store.updateSession(f.row);
+    }
 
     beforeEach(() => {
       dataDir = mkdtempSync(join(tmpdir(), 'prompt-overlap-p2-'));
@@ -248,11 +253,9 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       expect(saved.promptInjectionUpdate).toMatchObject({ state: 'applied', resume: false });
     });
 
-    it('does not fork a replacement PTY worker before the old worker exits', async () => {
+    it('forks only one hc replacement before the old worker exits', async () => {
       const f = fixture();
-      f.ds.initConfig = { ...f.ds.initConfig!, backendType: 'pty' };
-      f.row.backendType = 'pty';
-      store.updateSession(f.row);
+      useHcBackend(f);
       const old = f.ds.worker!;
       let oldExited = false;
       old.once('exit', () => { oldExited = true; });
@@ -260,10 +263,10 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       await pool.updateExistingSessionPromptInjection(appId, 'none');
       await tick();
 
-      expect(old.send).toHaveBeenCalledWith({ type: 'close' });
+      expect(old.send).toHaveBeenCalledWith({ type: 'suspend' });
       expect(oldExited).toBe(false);
       expect(old.killed).toBe(false);
-      expect(transport.spawn).toHaveBeenCalledTimes(0);
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
 
       old.emit('exit', 0);
       await tick();
@@ -288,28 +291,26 @@ describe('bulk prompt-injection update overlap boundaries', () => {
       expect(store.getSessionFresh(f.row.sessionId)?.promptInjectionUpdate).toMatchObject({ state: 'applied', resume: false });
     });
 
-    it('keeps the retirement barrier across reconciler ticks until the old PTY worker exits', async () => {
+    it('does not fork a duplicate hc replacement across reconciler ticks before the old worker exits', async () => {
       const f = fixture();
-      f.ds.initConfig = { ...f.ds.initConfig!, backendType: 'pty' };
-      f.row.backendType = 'pty';
-      store.updateSession(f.row);
+      useHcBackend(f);
       const old = f.ds.worker!;
 
       await pool.updateExistingSessionPromptInjection(appId, 'none');
-      // Drive into the kill branch and park on the close-fence barrier.
+      // Suspend revokes the old writer first; the successor may then reattach
+      // without waiting for the old process to die.
       await vi.advanceTimersByTimeAsync(0);
-      expect(old.send).toHaveBeenCalledWith({ type: 'close' });
-      expect(transport.spawn).toHaveBeenCalledTimes(0);
+      expect(old.send).toHaveBeenCalledWith({ type: 'suspend' });
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
 
-      // Advance past the 2s SIGTERM / 7s SIGKILL backstops and the 8s barrier
-      // cap without an exit event (the fake kill mocks do not emit exit).
+      // Later reconciler ticks must not fork another replacement while the old
+      // process is still exiting.
       await vi.advanceTimersByTimeAsync(9000);
-      // The generation fence must keep blocking replacement across later ticks.
       await tick();
       await tick();
-      expect(transport.spawn).toHaveBeenCalledTimes(0);
+      expect(transport.spawn).toHaveBeenCalledTimes(1);
 
-      // Exit proof for the precise old generation releases the shared fence.
+      // The precise old generation's late exit is harmless too.
       old.emit('exit', 0);
       await vi.advanceTimersByTimeAsync(0);
       await tick();

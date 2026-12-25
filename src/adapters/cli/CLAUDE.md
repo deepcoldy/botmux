@@ -22,4 +22,4 @@
 
 ⚠️ 注意与「读隔离/重定向」的交互：claude 家族 + codex + atomcode + qodercli 若 `supportsReadIsolation`，沙盒开启时 CLI 数据会被重定向到 BOT_HOME（`CLAUDE_CONFIG_DIR`/`CODEX_HOME`/`ATOMCODE_HOME`/`QODER_CONFIG_DIR`，qodercli 指向 `<BOT_HOME>/qoder`），此时 worker 会把落在**宿主原数据根之内**的 `authPaths` 丢弃（见 `authPathsSurvivingCliDataRedirect`）——避免把 CLI 根本不读的宿主目录（如整个 `~/.codex`、`~/.atomcode` 或 `~/.qoder` 的 history/sessions）暴露进沙盒；落在数据根之外的登录源（如 Seed/Relay 的 `~/.local/share/bytedcli`）才保留。qodercli 另有一个二进制 carve-out 特例：qodercli 常装在宿主 `~/.qoder/bin/qodercli/<version>` 下（`~/.local/bin/qodercli` 是指向它的 symlink），读隔离遮罩 `~/.qoder` 后 `execvp` 会失败，worker 会把 canonical 的 `<hostQoder>/bin` 以只读 `--ro-bind` 单独放回沙盒（见 `resolveQoderBinCarveOutPath`，仅当二进制确实在该 `bin` 树内且 `bin` 是真实目录），而 `.auth/`、`projects/`、`settings.json` 仍完全遮罩。新增声明 `authPaths` 的 claude 家族适配器需想清这条。
 
-验证手段：用 `prepareDirectSandbox` 生成真实 bwrap argv + `node-pty` 拉起真 CLI 跑 ≥90s，观察是否崩、并核对写入是否落到真实目录（见 `test/sandbox.test.ts` 的 symlink 回归用例）。
+验证手段：用 `prepareDirectSandbox` 生成真实 bwrap argv，再由 Bun.Terminal 拉起真 CLI 跑 ≥90s，观察是否崩、并核对写入是否落到真实目录（见 `test/sandbox.test.ts` 的 symlink 回归用例）。

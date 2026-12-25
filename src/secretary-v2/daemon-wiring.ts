@@ -4,8 +4,9 @@
  * 只读宿主状态，不改 botmux 原有链路的任何行为。
  */
 
-import { renameChat } from '../services/groups-store.js';
+import { listChats, renameChat } from '../services/groups-store.js';
 import {
+  InvalidSessionHistoryCursorError,
   findCurrentChatUserMembers,
   getChatName,
   getLarkErrorCode,
@@ -13,6 +14,7 @@ import {
   isBotInChat,
   listChatMessages,
   listCurrentChatBotMembers,
+  listSessionMessagesPage,
   listThreadMessagesWithContext,
   resolveCurrentChatBotOpenIdsByLarkAppIds,
   replyMessage,
@@ -27,6 +29,8 @@ import { listAllFederatedDeployments } from '../services/federation-store.js';
 import { FEDERATION_STALE_MS } from '../services/federation-roster.js';
 import { getSessionGroup } from '../services/session-groups-store.js';
 import { secretaryInboundFor, type SecretaryTurnFacts, type SecretaryV2HostDeps } from './host.js';
+import { readGroupContextPolicyFromStore } from './inbox.js';
+import { SecretaryV2Error } from './types.js';
 
 export function createSecretaryV2Deps(larkAppId: string, dataDir: string): SecretaryV2HostDeps {
   return {
@@ -48,6 +52,34 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
       return { messages: result.messages, verifiedThread: result.verifiedThread };
     },
     listGroupMessages: (chatId, limit) => listChatMessages(larkAppId, chatId, limit),
+    listAuthorizedCandidateChats: async (signal) => (await listChats(larkAppId, signal)).map(chat => ({
+      chatId: chat.chatId,
+      ...(chat.name ? { name: chat.name } : {}),
+      ...(chat.chatMode ? { chatMode: chat.chatMode } : {}),
+    })),
+    listMessagesPage: async ({ chatId, topicId, limit, pageToken }) => {
+      try {
+        const page = await listSessionMessagesPage(larkAppId, {
+          scope: topicId ? 'thread' : 'chat',
+          chatId,
+          ...(topicId ? { rootMessageId: topicId } : {}),
+          limit,
+          ...(pageToken ? { pageToken } : {}),
+        });
+        return {
+          messages: page.messages,
+          hasMore: page.hasMore,
+          ...(page.pageToken ? { pageToken: page.pageToken } : {}),
+          ...(topicId ? { verifiedThread: Boolean(page.threadId) } : {}),
+        };
+      } catch (error) {
+        if (error instanceof InvalidSessionHistoryCursorError) {
+          throw new SecretaryV2Error('secretary_invalid_status', 'invalid or expired --page-token');
+        }
+        throw error;
+      }
+    },
+    groupContextReadState: chatId => readGroupContextPolicyFromStore(chatId, dataDir),
     send: ({ chatId, topicId, text, uuid, beforeWrite }) => topicId
       // 话题里回复进线程；不带 groupContextAuthorOrigin，消息照常进群时间线、不算下级已读。
       ? replyMessage(larkAppId, topicId, text, 'text', true, uuid, { chatId }, { singleAttempt: true, beforeWrite })
@@ -95,6 +127,7 @@ export function createSecretaryV2Deps(larkAppId: string, dataDir: string): Secre
       const result = await renameChat(larkAppId, chatId, newName, { expectedOldName });
       return result.ok ? { ok: true as const } : { ok: false as const, error: result.error };
     },
+    get assistantMode() { return getBot(larkAppId).config.assistantMode === true; },
     canOperate: (openId, unionId) => canOperate(larkAppId, undefined, openId, unionId),
     messageText: message => {
       try { return parseApiMessage(message).content.trim(); } catch { return ''; }

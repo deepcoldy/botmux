@@ -18,6 +18,7 @@ import { afterEach, describe, it, expect, vi } from 'vitest';
 import { createElement } from 'react';
 import TestRenderer, { act } from 'react-test-renderer';
 import { confirm, promptText, ConfirmModalRoot } from '../src/dashboard/web/confirm-modal.js';
+import { ui } from '../src/dashboard/web/ui.js';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
 
@@ -25,7 +26,11 @@ import { confirm, promptText, ConfirmModalRoot } from '../src/dashboard/web/conf
 // 落到输入框）；node 环境没有 window，stub 成一个不真正调度的空实现即可——ref 恒
 // 为 null，回调即便执行也是 no-op。
 function withStubbedWindow(): void {
-  vi.stubGlobal('window', { requestAnimationFrame: (_cb: FrameRequestCallback) => 0 });
+  vi.stubGlobal('window', {
+    requestAnimationFrame: (_cb: FrameRequestCallback) => 0,
+    localStorage: { getItem: () => null, setItem() {}, removeItem() {} },
+  });
+  vi.stubGlobal('document', { documentElement: { lang: '' } });
 }
 
 afterEach(() => {
@@ -36,6 +41,10 @@ afterEach(() => {
     for (const r of mountedRoots) r.unmount();
   });
   mountedRoots.length = 0;
+  if (ui.locale !== 'zh') {
+    withStubbedWindow();
+    act(() => { ui.setLocale('zh'); });
+  }
   vi.unstubAllGlobals();
 });
 
@@ -216,5 +225,41 @@ describe('并发排队 — prompt / confirm 混排各自 resolve 正确类型', 
     typeInto(renderer, 'second');
     click(renderer, '确认');
     expect(await p2).toBe('second');
+  });
+});
+
+describe('ConfirmModalRoot — Dashboard i18n 默认按钮文案', () => {
+  it('切换英文 locale 时默认按钮渲染 Cancel / Confirm，切回中文恢复 取消 / 确认', async () => {
+    withStubbedWindow();
+    act(() => { ui.setLocale('en'); });
+    const renderer = mountRoot();
+    const pEn = enqueue(() => confirm({ title: 'Delete item', message: 'Proceed?' }));
+    expect(buttonByText(renderer, 'Cancel')).toBeDefined();
+    expect(buttonByText(renderer, 'Confirm')).toBeDefined();
+    click(renderer, 'Confirm');
+    expect(await pEn).toBe(true);
+
+    act(() => { ui.setLocale('zh'); });
+    const pZh = enqueue(() => confirm({ title: '删除项目', message: '继续？' }));
+    expect(buttonByText(renderer, '取消')).toBeDefined();
+    expect(buttonByText(renderer, '确认')).toBeDefined();
+    click(renderer, '取消');
+    expect(await pZh).toBe(false);
+  });
+
+  it('显式传入 cancelLabel / confirmLabel 优先于默认 i18n 文案', async () => {
+    withStubbedWindow();
+    act(() => { ui.setLocale('en'); });
+    const renderer = mountRoot();
+    const p = enqueue(() => confirm({
+      title: 'Stop',
+      message: 'Stop now?',
+      cancelLabel: 'Keep running',
+      confirmLabel: 'Stop now',
+    }));
+    expect(buttonByText(renderer, 'Keep running')).toBeDefined();
+    expect(buttonByText(renderer, 'Stop now')).toBeDefined();
+    click(renderer, 'Stop now');
+    expect(await p).toBe(true);
   });
 });

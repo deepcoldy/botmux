@@ -28,7 +28,8 @@ import { detectClaudeModels } from './claude-model-catalog.js';
 import { resolveCommand } from './registry.js';
 import { claudeCompactionHookCommand, claudeStopFailureHookCommand, hookCommandFor, sessionReadyHookCommand, statuslineHookCommand, userPromptHookCommand } from '../hook-command.js';
 import { buildAuditedClaudeHooks } from '../hook-installer.js';
-import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle } from './types.js';
+import type { CliAdapter, CliId, CliModelDetectionOptions, PtyHandle, SubmitRecheckResult } from './types.js';
+import { createClaudeQueuedSubmitProbe } from '../../services/claude-queued-submit.js';
 import {
   CLAUDE_STRIPPED_INVISIBLE_RE,
   findJsonlContainingFingerprint,
@@ -37,6 +38,7 @@ import {
   normaliseTranscriptFingerprintCandidateSet,
   stringifyUserContent,
 } from '../../services/claude-transcript.js';
+import { compareClaudeTranscriptActivity, type ClaudeTranscriptActivity } from '../../services/claude-transcript-activity.js';
 import { CLAUDE_REASONING_EFFORTS } from '../../services/codex-reasoning-effort.js';
 import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import { buildBotmuxSystemPromptText } from './shared-hints.js';
@@ -397,7 +399,7 @@ export function syncClaudeResumeTargetToCwd(
   }
   if (candidates.length === 0) return { targetPath, copied: false };
 
-  candidates.sort((a, b) => b.mtimeMs - a.mtimeMs || b.size - a.size || a.path.localeCompare(b.path));
+  candidates.sort((a, b) => compareClaudeTranscriptActivity(b, a) || a.path.localeCompare(b.path));
   const newest = candidates[0];
   if (newest.path === targetPath) return { targetPath, sourcePath: newest.path, copied: false };
 
@@ -693,21 +695,39 @@ function readClaudePidState(path: string): unknown {
   }
 }
 
+export interface ClaudePidJsonlResolveOptions {
+  /** An adopted pane's recorded cwd is the stable anchor when two copies are
+   *  byte-for-byte equally active. Managed cold resumes instead prefer the
+   *  launch cwd: syncClaudeResumeTargetToCwd has just mirrored the resume
+   *  source there, and worktree-state restoration may move only the pid cwd. */
+  preferPidCwdOnTie?: boolean;
+}
+
 /** Resolve Claude Code's authoritative current session id via
  *  ~/.claude/sessions/<pid>.json. Validates pid + sessionId UUID + cwd so a
  *  stale or unrelated pid file can't redirect us to the wrong jsonl. On Linux
  *  also matches procStart against /proc/<pid>/stat to reject PID reuse. If
  *  procStart is present but cannot be verified on Linux, fail closed; callers
  *  fall back to fingerprint detection. */
-export function resolveJsonlFromPid(pid: number, expectedCwd: string, dataDir: string = DEFAULT_CLAUDE_DATA_DIR): { path: string; cliSessionId: string } | null {
-  const resolved = resolveJsonlFromPidState(pid, expectedCwd, dataDir);
+export function resolveJsonlFromPid(pid: number, expectedCwd: string, dataDir: string = DEFAULT_CLAUDE_DATA_DIR, opts: ClaudePidJsonlResolveOptions = {}): { path: string; cliSessionId: string } | null {
+  const resolved = resolveJsonlFromPidState(pid, expectedCwd, dataDir, opts);
   return resolved === 'mid-rewrite' ? null : resolved;
+}
+
+function claudeTranscriptActivity(path: string): (ClaudeTranscriptActivity & { path: string }) | null {
+  try {
+    const stat = statSync(path);
+    if (!stat.isFile()) return null;
+    return { path, mtimeMs: stat.mtimeMs, size: stat.size };
+  } catch {
+    return null;
+  }
 }
 
 /** resolveJsonlFromPid, telling a record Claude is still rewriting past the
  *  re-reads ('mid-rewrite': an answer exists but cannot be read yet) apart
  *  from no usable answer at all (null). */
-export function resolveJsonlFromPidState(pid: number, expectedCwd: string, dataDir: string = DEFAULT_CLAUDE_DATA_DIR): { path: string; cliSessionId: string } | 'mid-rewrite' | null {
+export function resolveJsonlFromPidState(pid: number, expectedCwd: string, dataDir: string = DEFAULT_CLAUDE_DATA_DIR, opts: ClaudePidJsonlResolveOptions = {}): { path: string; cliSessionId: string } | 'mid-rewrite' | null {
   if (!Number.isInteger(pid) || pid <= 0) return null;
   const parsed: any = readClaudePidState(claudePidStatePath(pid, dataDir));
   if (parsed === PID_STATE_MID_REWRITE) return 'mid-rewrite';
@@ -735,11 +755,87 @@ export function resolveJsonlFromPidState(pid: number, expectedCwd: string, dataD
     }
   }
   if (!procStartVerified && realpathCwd(parsed.cwd) !== realpathCwd(expectedCwd)) return null;
-  // An in-session cwd change updates the pid record, not the transcript's original bucket.
-  const path = resolveClaudeJsonlPath(parsed.sessionId, parsed.cwd, dataDir)
-    ?? resolveClaudeJsonlPath(parsed.sessionId, expectedCwd, dataDir)
+
+  // An in-session cwd change updates the pid record, not necessarily the
+  // transcript's bucket. Worktree restoration can likewise chdir while Claude
+  // continues appending to the launch-cwd copy synced for --resume. When both
+  // buckets hold this sid, select by observed file activity instead of blindly
+  // preferring either cwd. Exact ties are stable: expected cwd for managed
+  // resumes, pid cwd for adopted panes.
+  const pidPath = resolveClaudeJsonlPath(parsed.sessionId, parsed.cwd, dataDir);
+  const expectedPath = resolveClaudeJsonlPath(parsed.sessionId, expectedCwd, dataDir);
+  let path = pidPath ?? expectedPath
     ?? claudeJsonlPathForSession(parsed.sessionId, parsed.cwd, dataDir);
+  if (pidPath && expectedPath && pidPath !== expectedPath) {
+    const pidActivity = claudeTranscriptActivity(pidPath);
+    const expectedActivity = claudeTranscriptActivity(expectedPath);
+    if (pidActivity && expectedActivity) {
+      const activityOrder = compareClaudeTranscriptActivity(pidActivity, expectedActivity);
+      path = activityOrder > 0 ? pidPath
+        : activityOrder < 0 ? expectedPath
+        : opts.preferPidCwdOnTie ? pidPath : expectedPath;
+    } else if (expectedActivity) {
+      path = expectedPath;
+    }
+  }
   return { path, cliSessionId: parsed.sessionId };
+}
+
+interface OpenClaudeSessionFiles {
+  sessionIds: string[];
+  /** Full paths from direct top-level transcript fds. Tasks fds intentionally
+   *  have no path here: they prove only a session id, not its project bucket. */
+  transcriptPaths: string[];
+}
+
+function probeOpenClaudeSessionFiles(pid: number, dataDir: string): OpenClaudeSessionFiles {
+  const empty: OpenClaudeSessionFiles = { sessionIds: [], transcriptPaths: [] };
+  if (!Number.isInteger(pid) || pid <= 0) return empty;
+  if (process.platform !== 'linux') return empty;
+  let entries: string[];
+  try {
+    entries = readdirSync(`/proc/${pid}/fd`);
+  } catch {
+    return empty;
+  }
+  const canonicalDataDir = realpathCwd(dataDir);
+  const tasksPrefixes = [...new Set([dataDir, canonicalDataDir])]
+    .map(root => join(root, 'tasks') + '/');
+  // The kernel returns realpath'd fd targets while callers may use a logical
+  // dataDir. Match both task roots, and likewise both config-dir basenames for
+  // direct transcript fds. Every prefix keeps its trailing slash boundary.
+  const projectsInfixes = [...new Set([basename(dataDir), basename(canonicalDataDir)])]
+    .map(name => `/${name}/projects/`);
+  const sessionIds = new Set<string>();
+  const transcriptPaths = new Set<string>();
+  for (const name of entries) {
+    let target: string;
+    try {
+      target = readlinkSync(`/proc/${pid}/fd/${name}`);
+    } catch {
+      continue;
+    }
+    const tasksPrefix = tasksPrefixes.find(prefix => target.startsWith(prefix));
+    if (tasksPrefix) {
+      const sid = target.slice(tasksPrefix.length).split('/')[0];
+      if (sid && SESSION_UUID_RE.test(sid)) sessionIds.add(sid);
+      continue;
+    }
+    if (!target.endsWith('.jsonl')) continue;
+    const projectsInfix = projectsInfixes.find(infix => target.includes(infix));
+    if (!projectsInfix) continue;
+    const projectsAt = target.lastIndexOf(projectsInfix);
+    if (projectsAt < 0) continue;
+    const base = target.split('/').pop() ?? '';
+    const sid = base.endsWith('.jsonl') ? base.slice(0, -'.jsonl'.length) : '';
+    if (!sid || !SESSION_UUID_RE.test(sid)) continue;
+    sessionIds.add(sid);
+    const relative = target.slice(projectsAt + projectsInfix.length);
+    // Never pin a subagent transcript as the main session. Only the exact
+    // <project-bucket>/<sid>.jsonl shape carries path-level session evidence.
+    if (relative.split('/').length === 2) transcriptPaths.add(target);
+  }
+  return { sessionIds: [...sessionIds], transcriptPaths: [...transcriptPaths] };
 }
 
 /** Linux-only: probe `/proc/<pid>/fd` for any signal that reveals Claude's
@@ -758,40 +854,14 @@ export function resolveJsonlFromPidState(pid: number, expectedCwd: string, dataD
  *  (typically by mtime of the corresponding jsonl). Returns [] on
  *  non-Linux platforms or if /proc lookup fails. */
 export function findOpenClaudeSessionIds(pid: number, dataDir: string = DEFAULT_CLAUDE_DATA_DIR): string[] {
-  if (!Number.isInteger(pid) || pid <= 0) return [];
-  if (process.platform !== 'linux') return [];
-  let entries: string[];
-  try {
-    entries = readdirSync(`/proc/${pid}/fd`);
-  } catch {
-    return [];
-  }
-  const tasksPrefix = join(dataDir, 'tasks') + '/';
-  // Substring (not absolute prefix) so a symlinked dataDir parent — e.g. a
-  // symlinked home — still matches the kernel-realpath'd fd target. Derived
-  // from dataDir's basename: `~/.claude` → `/.claude/projects/` (unchanged);
-  // Seed's `.../.claude-runtime` → `/.claude-runtime/projects/`.
-  const projectsInfix = `/${basename(dataDir)}/projects/`;
-  const out = new Set<string>();
-  for (const name of entries) {
-    let target: string;
-    try {
-      target = readlinkSync(`/proc/${pid}/fd/${name}`);
-    } catch {
-      continue;
-    }
-    if (target.startsWith(tasksPrefix)) {
-      const sid = target.slice(tasksPrefix.length).split('/')[0];
-      if (sid && SESSION_UUID_RE.test(sid)) out.add(sid);
-      continue;
-    }
-    if (target.endsWith('.jsonl') && target.includes(projectsInfix)) {
-      const base = target.split('/').pop() ?? '';
-      const sid = base.endsWith('.jsonl') ? base.slice(0, -'.jsonl'.length) : '';
-      if (sid && SESSION_UUID_RE.test(sid)) out.add(sid);
-    }
-  }
-  return [...out];
+  return probeOpenClaudeSessionFiles(pid, dataDir).sessionIds;
+}
+
+/** Direct, full transcript paths held open by this Claude process. Unlike a
+ *  tasks-derived session id, these preserve the actual project bucket and can
+ *  therefore arbitrate duplicate <sid>.jsonl copies without guessing. */
+export function findOpenClaudeTranscriptPaths(pid: number, dataDir: string = DEFAULT_CLAUDE_DATA_DIR): string[] {
+  return probeOpenClaudeSessionFiles(pid, dataDir).transcriptPaths;
 }
 
 /** The conversation a live Claude process itself declares, for its runtime
@@ -845,26 +915,11 @@ function findJsonlAcrossProjectsRoot(
   },
 ): string | null {
   if (fingerprint.length < CLAUDE_MIN_FALLBACK_FINGERPRINT_LEN) return null;
-  const primaryDir = dirname(searchPath);
-  const primary = findJsonlContainingFingerprint(primaryDir, fingerprint, {
+  return findJsonlContainingFingerprint(dirname(searchPath), fingerprint, {
     excludePath: searchPath,
+    searchAcrossProjects: true,
     ...options,
   });
-  if (primary) return primary;
-  const projectsRoot = dirname(primaryDir);
-  if (!existsSync(projectsRoot)) return null;
-  let siblings: string[];
-  try { siblings = readdirSync(projectsRoot); } catch { return null; }
-  for (const name of siblings) {
-    const sib = join(projectsRoot, name);
-    if (sib === primaryDir) continue;
-    const matched = findJsonlContainingFingerprint(sib, fingerprint, {
-      excludePath: searchPath,
-      ...options,
-    });
-    if (matched) return matched;
-  }
-  return null;
 }
 
 const COMPLETION_RE = /\u2733\s*(?:Worked|Crunched|Cogitated|Cooked|Churned|Saut[eé]ed|Baked|Brewed) for \d+[smh]/;
@@ -1104,10 +1159,7 @@ export interface ClaudeFamilyVariant {
  * transcripts all come from that dir and the global `~/.claude/settings.json`
  * (whose `env` and `model` outrank process env) is never read.
  *
- * Built through the same Claude-family variant seam relay/seed use, so every
- * path botmux derives from the data root — hook install target, transcripts,
- * pid state, `.claude.json` folder trust, MCP gateway entry — follows the
- * profile instead of silently pointing at `~/.claude`.
+ * 与 relay/seed 共用变体机制，hook、transcript、PID 状态、目录信任和旧网关清理都跟随 profile。
  */
 export function claudeConfigProfileVariant(configDir: string): Pick<ClaudeFamilyVariant, 'dataDir' | 'stateJsonPath' | 'spawnEnv' | 'authPaths' | 'resumeEnv'> {
   const dataDir = resolve(expandHomePath(configDir));
@@ -1126,19 +1178,14 @@ function expandHomePath(p: string): string {
 }
 
 /**
- * Strict MCP flags for an opted-in bot. The allowlist names servers defined
- * in the CLI config file (`mcpServers`); the botmux gateway server is always
- * added, from the installed entry when present, else synthesized from the
- * same definition the gateway installer writes. A named server with no
- * definition, or a malformed config file, throws: launching without it
- * would silently change which tools the session can reach.
+ * strict 模式的 botmux 是保留名，始终使用托管网关定义。
+ * 白名单里的其他 server 必须已定义，配置损坏或缺失定义时拒绝启动。
  */
 function strictMcpConfigArgs(
   stateJsonPath: string,
-  isolation: { strictMcpConfig?: boolean; allowedMcpServers?: string[] },
+  allowedMcpServers: string[] = [],
 ): string[] {
-  if (isolation.strictMcpConfig !== true) return [];
-  const names = [...new Set([...(isolation.allowedMcpServers ?? []).map((n) => n.trim()).filter(Boolean), 'botmux'])];
+  const names = [...new Set([...allowedMcpServers.map((n) => n.trim()).filter(Boolean), 'botmux'])];
   let installed: Record<string, unknown> = {};
   try {
     const parsed: unknown = JSON.parse(readFileSync(stateJsonPath, 'utf8'));
@@ -1161,6 +1208,10 @@ function strictMcpConfigArgs(
   // key instead of invoking Object.prototype's setter and vanishing from JSON.
   const servers: Record<string, unknown> = Object.create(null) as Record<string, unknown>;
   for (const name of names) {
+    if (name === 'botmux') {
+      servers[name] = botmuxGatewayServerConfig();
+      continue;
+    }
     // Own-property check is required: reading installed["__proto__"] on a
     // config without that server inherits Object.prototype (an object), which
     // would otherwise look like a valid definition and emit a bogus entry
@@ -1171,8 +1222,6 @@ function strictMcpConfigArgs(
         throw new Error(`claude-code MCP isolation: server "${name}" in ${stateJsonPath} is not an object`);
       }
       servers[name] = entry;
-    } else if (name === 'botmux') {
-      servers[name] = botmuxGatewayServerConfig();
     } else {
       throw new Error(`claude-code MCP isolation: allowed server "${name}" has no definition in ${stateJsonPath}`);
     }
@@ -1226,6 +1275,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
     // their existing blocking-page policy. No permission mode is changed.
     ...(variant.id === 'claude-code' ? { stuckPageFamily: 'claude' as const } : {}),
     mcpGateway: {
+      delivery: variant.id === 'claude-code' ? 'session-flag' : 'global-config',
       configPath: variant.stateJsonPath,
       format: 'claude-json',
     },
@@ -1307,7 +1357,7 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       return discoverClaudeFamilySessions(variant.dataDir, limit, exclude);
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation }) {
+    buildArgs({ sessionId, resume, resumeSessionId, onResumeTarget, forkSession, botName, botOpenId, larkAppId, locale, model, reasoningEffort, claudeAdvisor, disableCliBypass, cliVersion, skillPluginDir, skillSystemPrompt, wikiSystemPrompt, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, settingsEnv, settingsFilePath, claudeStateJsonPath, replyDelivery, solo, substituteReadOnly, leadOnly, promptInjection, promptCacheTtl, claudeCodeIsolation, mcpGatewayActive }) {
       const args: string[] = [];
       if (resume) {
         const target = resumeSessionId ?? sessionId;
@@ -1451,6 +1501,15 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // Guard plugin unavailable: fail closed rather than leave Bash unrestricted.
         if (!leadOnlyPluginDir) disallowedTools.push('Bash');
       }
+      // 紧随其后的 --disallowed-tools 结束 --mcp-config 的可变长参数列表。
+      if (variant.id === 'claude-code') {
+        if (substituteReadOnly === true || claudeCodeIsolation?.strictMcpConfig === true) {
+          const allowed = substituteReadOnly ? [] : claudeCodeIsolation?.allowedMcpServers;
+          args.push(...strictMcpConfigArgs(claudeStateJsonPath ?? variant.stateJsonPath, allowed));
+        } else if (mcpGatewayActive) {
+          args.push('--mcp-config', JSON.stringify({ mcpServers: { botmux: botmuxGatewayServerConfig() } }));
+        }
+      }
       args.push('--disallowed-tools', disallowedTools.join(','));
       // Enforcement is orthogonal to promptInjection: mount the guard plugin before the early return below.
       if (leadOnlyPluginDir) args.push('--plugin-dir', leadOnlyPluginDir);
@@ -1460,15 +1519,6 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       if (variant.id === 'claude-code' && supportsClaudeNativeWakeMod(cliVersion)) {
         const wakeMod = ensureClaudeWakeMod(CLAUDE_PLUGIN_DIR);
         if (wakeMod) args.push('--plugin-dir', wakeMod);
-      }
-      // Opt-in MCP isolation (bots.json `claudeCode.isolation`). Only for
-      // claude-code itself, never for family variants. The process-level
-      // --settings above is untouched: hooks still load from it.
-      const effectiveClaudeCodeIsolation = substituteReadOnly === true
-        ? { strictMcpConfig: true as const, allowedMcpServers: [] }
-        : claudeCodeIsolation;
-      if (variant.id === 'claude-code' && effectiveClaudeCodeIsolation) {
-        args.push(...strictMcpConfigArgs(claudeStateJsonPath ?? variant.stateJsonPath, effectiveClaudeCodeIsolation));
       }
       // Inject botmux's built-in skills as a plugin scoped to THIS session only.
       // Keeps them out of the user's global ~/.claude/skills so a standalone
@@ -1601,7 +1651,13 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           : { submitted };
         return failureReason ? { ...result, failureReason } : result;
       };
-      const recheck = (): boolean => {
+      const probeQueuedSubmit = createClaudeQueuedSubmitProbe({
+        writtenAtMs: Date.now(),
+        contentMatches: content => normaliseTranscriptFingerprintCandidateSet(content)
+          .candidates.some(submitPayloadMatches),
+      });
+      let queuedLooks = 0;
+      const recheck = (): SubmitRecheckResult => {
         if (!submitFullContent) return false;
         // Latest pid → path; covers post-failure rotations (/clear, /resume).
         if (pty.cliPid && pty.cliCwd) {
@@ -1628,6 +1684,14 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // the agent's next step when it is still running.
         const searchPath = currentPath ?? pty.claudeJsonlPath;
         if (!searchPath) return false;
+        const queued = probeQueuedSubmit(searchPath);
+        if (queued === 'absorbed') return true;
+        // The fan-out reads every recently written transcript, and a queue can
+        // hold for many rechecks: past the first few, run it every sixth time.
+        if (queued === 'queued') {
+          queuedLooks += 1;
+          if (queuedLooks > 3 && queuedLooks % 6 !== 0) return { submitted: false, maybeQueued: true };
+        }
         const matched = findJsonlAcrossProjectsRoot(searchPath, submitFullContent, {
           minMtimeMs: submitSearchMinMtime,
           minEventTimestampMs: submitSearchMinMtime,
@@ -1636,7 +1700,8 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
           includeQueuedCommandAttachments: true,
           candidateMatcher: submitPayloadMatches,
         });
-        return !!matched;
+        if (matched) return true;
+        return queued === 'queued' ? { submitted: false, maybeQueued: true } : false;
       };
       const unconfirmed = () => ({ ...buildResult(false), recheck });
       // Transport delimiters are not user input. Sanitizers can remove the

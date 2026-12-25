@@ -391,9 +391,15 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       try { deps.beginNewTurn(ds, args.prompt, turnId); } catch (err) {
         logger.warn(`[card-click-turn] beginNewTurn failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      rememberLastCliInput(ds, args.prompt, input, turnId);
-      markSessionActivity(ds, Date.now(), { human: true });
-      sessionStore.updateSession(ds.session);
+      try {
+        rememberLastCliInput(ds, args.prompt, input, turnId);
+        markSessionActivity(ds, Date.now(), { human: true });
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        // The worker already accepted this input. A bookkeeping failure must
+        // still acknowledge delivery so the card freezes without replaying it.
+        logger.warn(`[card-click-turn] post-delivery bookkeeping failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
       logger.info(`[card-click-turn] ${ds.session.sessionId.slice(0, 8)} turn ${turnId} sender=${senderOpenId}`);
       return { ok: true, turnId };
     } finally {

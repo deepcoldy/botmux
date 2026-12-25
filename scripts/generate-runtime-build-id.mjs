@@ -6,6 +6,9 @@ import {
   collectCompiledRuntimeEntries,
   computeRuntimeBuildId,
 } from '../dist/utils/runtime-build-id.js';
+import { assertSourceBuildAllowed } from './check-bun-version.mjs';
+
+assertSourceBuildAllowed();
 
 const projectRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const sourceRoot = join(projectRoot, 'src');

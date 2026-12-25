@@ -24,9 +24,10 @@
  * Real SQLite contract store and controller; the worker side is its messages.
  */
 import { afterEach, describe, expect, it } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { preparedOwner, reconcilePreparedWorker } from '../src/core/codex-app-reboot-recovery.js';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
@@ -69,12 +70,12 @@ function fixture() {
   const execution = (turnId = TURN) => store.executions(ref, turnId)[0]!;
   const final = (worker: WorkerRef, scope: { runtime?: RuntimeRef; execution?: ExecutionRef }, turnId = TURN) =>
     send(worker, { type: 'final_output', sessionId: ref.sessionId, turnId, content: 'the long-awaited answer', lastUuid: 'uuid-1' }, scope);
-  return { store, ref, controller, send, bind, execution, final };
+  return { ds, data, store, ref, controller, send, bind, execution, final };
 }
 
 /** Worker 1 runs the turn in the real CLI behind its launcher, then the
  *  daemon restarts: worker 1 is gone, the CLI keeps running. */
-function turnRunningAcrossRestart(opts: { workerLost?: boolean; startedUnderLauncher?: boolean } = {}) {
+function turnRunningAcrossRestart(opts: { beforeReplacement?: (s: ReturnType<typeof fixture>) => void; workerLost?: boolean; startedUnderLauncher?: boolean } = {}) {
   const s = fixture();
   const w1 = s.controller.bindWorker(1).worker;
   const r1 = s.bind(w1, 'b1', launcher);
@@ -94,6 +95,7 @@ function turnRunningAcrossRestart(opts: { workerLost?: boolean; startedUnderLaun
     expect(s.send(w1, { type: 'native_input_consumed', turnId: TURN }, { runtime: r2, execution })).toMatchObject({ kind: 'current' });
   }
   if (opts.workerLost !== false) s.controller.workerLost(w1);
+  opts.beforeReplacement?.(s);
   const w2 = s.controller.bindWorker(2).worker;
   return { ...s, w1, w2, r1, r2, turn: execution };
 }
@@ -413,5 +415,157 @@ describe('an opening turn whose input rode the spawn argv', () => {
     s.bind(s.w1, 'b2', { backend: 'tmux', physicalId: '3000000:222', proof: 'process_start' });
     expect(s.final(s.w1, { runtime: s.r1, execution: s.turn })).toEqual({ kind: 'reject', reason: 'execution_scope_unproven' });
     expect(s.execution().runtime).toBeUndefined();
+  });
+});
+
+function preparedFixture(s: ReturnType<typeof fixture>) {
+  const row = s.ds.session;
+  const caller = { requestLarkAppId: s.ref.appId, requestUserOpenId: 'ou_user', senderType: 'user' };
+  const sender = { replyTargetSenderOpenId: 'ou_user', replyTargetSenderIsBot: false };
+  Object.assign(row, {
+    cliId: 'codex-app', cliSessionId: NATIVE, backendType: 'tmux', workerGeneration: 1,
+    pid: 123, pidProcStart: NATIVE + ':145', lastCliInputTurnId: TURN,
+    replyTargets: { [TURN]: { senderOpenId: 'ou_user' } }, turnReplyContexts: { [TURN]: sender },
+    ordinaryTurnRecovery: { logicalTurnId: TURN, currentTurnId: TURN, continuationsStarted: 0,
+      status: 'running', retryInputs: { [TURN]: { trustedCaller: caller } } },
+    codexAppDispatchLedger: [{ state: 'prepared', turnId: TURN, dispatchId: 'dispatch', ...sender,
+      content: 'original action', replyTarget: { mode: 'thread' }, requesterOpenId: 'ou_user',
+      requesterIsBot: false, deliverySink: 'lark', codexAppSteerable: true,
+      codexAppInput: { clientUserMessageId: TURN, text: 'original action' } }],
+  });
+  const owner = preparedOwner(row)!;
+  delete row.pid;
+  delete row.pidProcStart;
+  const path = join(s.data, 'rollout.jsonl');
+  const write = (extra: object[] = [], client = TURN) => writeFileSync(path, [
+    { type: 'task_started', turn_id: 'native' },
+    { type: 'item_completed', turn_id: 'native', thread_id: NATIVE, item: { type: 'UserMessage', client_id: client } },
+    ...extra,
+  ].map(payload => JSON.stringify({ type: 'event_msg', payload }) + '\n').join(''));
+  write();
+  const deps = { live: false, boot: 'next-boot', allowed: () => true, rollout: () => path, persist: () => {} };
+  return { row, owner, caller, write, recover: (overrides: Partial<Parameters<typeof reconcilePreparedWorker>[3]> = {}) =>
+    reconcilePreparedWorker(row, s.controller, owner, { ...deps, ...overrides }) };
+}
+
+describe('Codex App daemon restore', () => {
+  it.each(['gone', 'exact', 'unverifiable'] as const)('requires a lost worker and the exact live CLI (%s)', status => {
+    const s = turnRunningAcrossRestart({ workerLost: false, beforeReplacement: f => {
+      preparedFixture(f).recover({ live: true, inspect: () => status === 'exact'
+        ? { status, pid: 123, processStart: NATIVE + ':145' } : { status } });
+    } });
+    s.bind(s.w2, 'b3', cliBare);
+    s.send(s.w2, { type: 'ready' }, {});
+    expect(s.store.authorizeExecutionObserver(s.ref, s.w2, s.turn)).toBe(false);
+    s.controller.bindRuntime('b3', s.w2, cliNative);
+    expect(s.store.authorizeExecutionObserver(s.ref, s.w2, s.turn)).toBe(status === 'gone');
+    expect(s.final(s.w2, { runtime: s.r2, execution: s.turn }).kind).toBe(status === 'gone' ? 'historical' : 'reject');
+  });
+
+  it('rolls back a failed claim and queues one fresh continuation without replay or steer', () => {
+    turnRunningAcrossRestart({ workerLost: false, beforeReplacement: f => {
+      const { row, caller, recover } = preparedFixture(f);
+      const before = structuredClone(row);
+      expect(() => recover({ persist: () => { throw Error('disk'); } })).toThrow('disk');
+      expect(row).toEqual(before);
+      let durable: typeof row | undefined;
+      expect(recover({ persist: () => { durable = structuredClone(row); } })).toEqual(caller);
+      const [entry] = durable!.codexAppDispatchLedger!;
+      expect(entry.turnId).not.toBe(TURN);
+      expect(entry.state).toBe('accepted');
+      expect(entry.content).not.toContain('original action');
+      expect(entry.codexAppSteerable).toBeUndefined();
+      expect(entry.codexAppInput?.clientUserMessageId).toBe(entry.turnId);
+      expect(durable!.ordinaryTurnRecovery).toMatchObject({ logicalTurnId: TURN, currentTurnId: entry.turnId, continuationsStarted: 1 });
+      expect(durable!.replyTargets![entry.turnId]).toEqual(before.replyTargets![TURN]);
+      expect(preparedOwner(durable!)).toBeUndefined();
+      expect(recover()).toBeUndefined();
+    } });
+  });
+
+  it('refuses stale, cancelled, unauthorized, ambiguous or completed work', () => {
+    turnRunningAcrossRestart({ workerLost: false, beforeReplacement: f => {
+      const { row, recover, write } = preparedFixture(f);
+      expect(recover({ boot: NATIVE })).toBeUndefined();
+      expect(recover({ allowed: () => false })).toBeUndefined();
+      row.cancelledActivationTurnIds = [TURN];
+      expect(recover()).toBeUndefined();
+      delete row.cancelledActivationTurnIds;
+      write([], 'om_other');
+      expect(recover()).toBeUndefined();
+      for (const extra of [{ type: 'task_complete' }, { type: 'turn_aborted' }, { type: 'task_started', turn_id: 'new' },
+        { type: 'agent_message', phase: 'final_answer' }]) {
+        write([extra]);
+        expect(recover()).toBeUndefined();
+      }
+      write();
+      row.workerGeneration = 2;
+      expect(recover()).toBeUndefined();
+    } });
+  });
+
+  // Every scope/trust exclusion is a fail-closed gate: mutating one fact away
+  // from the exact single human Lark turn must never claim a continuation.
+  it.each([
+    ['more than one ledger entry', (row: any) => row.codexAppDispatchLedger.push({ ...row.codexAppDispatchLedger[0], dispatchId: 'd2', state: 'accepted' })],
+    ['an explicit dispatch attempt', (row: any) => { row.codexAppDispatchLedger[0].dispatchAttempt = 2; }],
+    ['a queued activation token', (row: any) => { row.codexAppDispatchLedger[0].queuedActivationToken = 'tok'; }],
+    ['a cross-chat origin', (row: any) => { row.codexAppDispatchLedger[0].crossChatOrigin = { chatId: 'oc_other' }; }],
+    ['a VC meeting origin', (row: any) => { row.codexAppDispatchLedger[0].vcMeetingImTurnOrigin = { meetingId: 'm' }; }],
+    ['a non-Lark delivery sink', (row: any) => { row.codexAppDispatchLedger[0].deliverySink = 'http_wait'; }],
+    ['a bot requester', (row: any) => { row.codexAppDispatchLedger[0].requesterIsBot = true; }],
+    ['a steer target', (row: any) => { row.codexAppDispatchLedger[0].codexAppInput.steerTargetTurnId = 'om_other'; }],
+    ['a mismatched reply turn', (row: any) => { row.codexAppDispatchLedger[0].replyTurnId = 'om_other'; }],
+    ['no reply target', (row: any) => { delete row.codexAppDispatchLedger[0].replyTarget; }],
+    ['a queued todo row', (row: any) => { row.queued = true; }],
+    ['a pending activation', (row: any) => { row.queuedActivationPending = true; }],
+    ['a queued activation tail', (row: any) => { row.queuedActivationTail = [{ id: 'q' }]; }],
+    ['a readonly continuation', (row: any) => { row.readonlyTaskContinuation = { turnId: TURN }; }],
+    ['a deferred schedule run', (row: any) => { row.deferredScheduleRun = true; }],
+    ['a VC meeting receiver', (row: any) => { row.vcMeetingReceiver = true; }],
+    ['an external topicless trigger', (row: any) => { row.externalTriggerTopicless = true; }],
+    ['a workspace retirement', (row: any) => { row.workspaceRetirement = { operationId: 'op' }; }],
+    ['a principal lane', (row: any) => { row.principalLane = true; }],
+    ['a suspended cold resume', (row: any) => { row.suspendedColdResume = true; }],
+    ['an adopted session', (row: any) => { row.adoptedFrom = {}; }],
+    ['a non tmux/hc backend', (row: any) => { row.backendType = 'zmx'; }],
+    ['a cancelled recovery logical turn', (row: any) => { row.ordinaryTurnRecovery.cancelledByTurnId = true; }],
+    ['queued logical turns', (row: any) => { row.ordinaryTurnRecovery.queuedLogicalTurnIds = ['om_q']; }],
+    ['a silent logical turn', (row: any) => { row.ordinaryTurnRecovery.silentLogicalTurnIds = [TURN]; }],
+    ['a different logical turn id', (row: any) => { row.ordinaryTurnRecovery.logicalTurnId = 'om_other'; }],
+    ['a non-running recovery', (row: any) => { row.ordinaryTurnRecovery.status = 'backoff'; }],
+    ['an already-started continuation', (row: any) => { row.ordinaryTurnRecovery.continuationsStarted = 1; }],
+    ['a different last input turn', (row: any) => { row.lastCliInputTurnId = 'om_other'; }],
+    ['an already-recorded last turn', (row: any) => { row.lastTurn = { turnId: TURN }; }],
+    ['a missing reply target map', (row: any) => { delete row.replyTargets[TURN]; }],
+    ['a missing reply context map', (row: any) => { delete row.turnReplyContexts[TURN]; }],
+    ['a caller open id mismatch', (row: any) => { row.ordinaryTurnRecovery.retryInputs[TURN].trustedCaller.requestUserOpenId = 'ou_other'; }],
+    ['a ledger requester mismatch', (row: any) => { row.codexAppDispatchLedger[0].requesterOpenId = 'ou_other'; }],
+    ['a bot caller', (row: any) => { row.ordinaryTurnRecovery.retryInputs[TURN].trustedCaller.senderType = 'bot'; }],
+    ['a caller with a source', (row: any) => { row.ordinaryTurnRecovery.retryInputs[TURN].trustedCaller.source = 'schedule'; }],
+    ['a context sender mismatch', (row: any) => { row.turnReplyContexts[TURN].replyTargetSenderOpenId = 'ou_other'; }],
+  ])('refuses the scope/trust gate: %s', (_name, mutate) => {
+    turnRunningAcrossRestart({ workerLost: false, beforeReplacement: f => {
+      const fixture = preparedFixture(f);
+      mutate(fixture.row);
+      expect(fixture.recover()).toBeUndefined();
+    } });
+  });
+
+  it('refuses when a numeric dispatch attempt of the same turn already produced output or delivery', () => {
+    turnRunningAcrossRestart({ workerLost: false, beforeReplacement: f => {
+      const fixture = preparedFixture(f);
+      // The first (undefined-attempt) execution is still running; a retry
+      // attempt 1 already finalized and delivered before the restart.
+      const retry = f.store.admitExecution(f.ref, TURN, 1);
+      expect(retry.ref.dispatchAttempt).toBe(1);
+      f.store.rememberResultDelivery(
+        f.ref, TURN, 1,
+        { availability: 'final', completeness: 'final', content: 'already delivered answer' },
+        { channel: 'im', status: 'delivered', messages: [{ messageId: 'om_delivered_once', kind: 'primary' }] },
+      );
+      expect(f.store.executionsForTurn(f.ref, TURN)).toHaveLength(2);
+      expect(fixture.recover()).toBeUndefined();
+    } });
   });
 });

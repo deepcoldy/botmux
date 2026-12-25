@@ -62,6 +62,7 @@ vi.mock('../src/bot-registry.js', () => ({
 
 const chatManagersAddStub = vi.fn();
 
+import { getBotClient } from '../src/bot-registry.js';
 import {
   listChats,
   isInChat,
@@ -126,6 +127,28 @@ describe('groups-store wrappers', () => {
     const [chat] = await listChats('appA');
     expect(chat).not.toHaveProperty('groupMessageType');
     expect(chat.chatMode).toBe('group');
+  });
+
+  it('listChats forwards the abort signal and stops paging once aborted', async () => {
+    const ac = new AbortController();
+    let requestCount = 0;
+    const request = vi.fn(async () => {
+      requestCount += 1;
+      if (requestCount === 1) ac.abort(); // 提示预算在第一页后到期
+      return {
+        code: 0,
+        data: {
+          items: [{ chat_id: `c${requestCount}`, chat_status: 'normal' }],
+          has_more: requestCount < 3,
+          ...(requestCount === 1 ? { page_token: 't2' } : requestCount === 2 ? { page_token: 't3' } : {}),
+        },
+      };
+    });
+    vi.mocked(getBotClient).mockReturnValueOnce({ request } as unknown as ReturnType<typeof getBotClient>);
+    await expect(listChats('appA', ac.signal)).rejects.toThrow();
+    // 第一页请求带了 signal；abort 后不再发第二页。
+    expect(request.mock.calls[0]?.[0]?.signal).toBe(ac.signal);
+    expect(requestCount).toBe(1);
   });
 
   it('isInChat returns boolean', async () => {

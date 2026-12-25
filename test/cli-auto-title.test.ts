@@ -9,6 +9,7 @@ import {
   normalizeCliAutoTitle,
   pickClaudeAutoTitle,
   readLiveCliAutoTitle,
+  resolveNamedSessionTitle,
   resolveStreamingCardTitle,
 } from '../src/core/cli-auto-title.js';
 import { openDatabaseSyncNow } from '../src/services/sqlite-compat.js';
@@ -514,5 +515,69 @@ describe('createCliAutoTitlePoller', () => {
     expect(onChanged).not.toHaveBeenCalled();
 
     poller.dispose();
+  });
+});
+
+describe('resolveNamedSessionTitle', () => {
+  it('returns a manual title, then the current native CLI title, never the opening request', () => {
+    expect(resolveNamedSessionTitle({ title: '帮我看看这个报错', titleSource: 'initial' })).toBeUndefined();
+    expect(resolveNamedSessionTitle({ title: '帮我看看这个报错' })).toBeUndefined();
+    for (const titleSource of ['user', 'dashboard', 'agent'] as const) {
+      expect(resolveNamedSessionTitle({ title: 'my-session', titleSource, cliAutoTitle: 'auto' })).toBe('my-session');
+    }
+    expect(resolveNamedSessionTitle({ title: 'x', nativeSessionTitleUserDefined: true })).toBe('x');
+    const native = { title: '原始请求', titleSource: 'initial' as const, cliSessionId: 'n1' };
+    expect(resolveNamedSessionTitle({ ...native, cliAutoTitle: '[BotMux·Lark] 修复登录', cliTitleNativeSessionId: 'n1' })).toBe('修复登录');
+    // /clear、/resume 之后旧原生会话的标题不再算名字。
+    expect(resolveNamedSessionTitle({ ...native, cliAutoTitle: '修复登录', cliTitleNativeSessionId: 'n0' })).toBeUndefined();
+    expect(resolveNamedSessionTitle({ ...native, title: 'CLI 标题', titleSource: 'cli', cliTitleNativeSessionId: 'n1' })).toBe('CLI 标题');
+  });
+
+  it('keeps resolveStreamingCardTitle behavior on top of the shared resolver', () => {
+    expect(resolveStreamingCardTitle({ title: '原始请求' }, '本轮', 'claude', { autoTitle: true })).toBe('本轮');
+    expect(resolveStreamingCardTitle({ title: '改名', titleSource: 'user' }, '本轮', 'claude', { autoTitle: true })).toBe('改名');
+    expect(resolveStreamingCardTitle({ title: '改名', titleSource: 'user' }, '本轮', 'claude')).toBe('本轮');
+  });
+});
+
+describe('daemon footer session name', () => {
+  const session = { sessionId: 'a1b2c3d4-rest', larkAppId: 'cli_x', chatId: 'oc_x', chatType: 'p2p' as const,
+    scope: 'thread' as const, title: '接口改造', titleSource: 'user' as const };
+  const getBot = () => ({ config: { replyFooterSession: true } });
+  const aux = (scope: Record<string, unknown>, ds: Record<string, unknown>, turnId?: string) =>
+    loadWorkerPoolFunction<(ds: unknown, turnId?: string) => { sessionName?: string; shortSessionId?: string }>(
+      'auxiliaryReplyPresentation', { getBot, ...scope })(ds, turnId);
+
+  it('keeps the name for replies that stay in the session chat', () => {
+    expect(aux({}, { session })).toMatchObject({ shortSessionId: 'a1b2c3d4', sessionName: '接口改造' });
+  });
+
+  it('drops the name when this turn replies privately or to a scheduled result target, or when that is unknown', () => {
+    expect(aux({ privateReplyEnabled: () => true }, { session })).not.toHaveProperty('sessionName');
+    expect(aux({ privateReplyEnabled: () => { throw new Error('schedule_result_turn_invalid'); } }, { session }))
+      .not.toHaveProperty('sessionName');
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    const scheduled = { ...session, chatType: 'group', scheduledRun: { taskId: 'abcdef12', runId: 'r', turnId,
+      resultDelivery: { users: [], chats: ['oc_public_other'] } } };
+    const presentation = aux({}, { session: scheduled }, turnId);
+    expect(presentation).toMatchObject({ shortSessionId: 'a1b2c3d4' });
+    expect(presentation).not.toHaveProperty('sessionName');
+  });
+
+  it("judges by the card's own turn, not the session's current turn", () => {
+    // 定时任务注入在跑的会话时不改 currentTurnId，它仍是上一条人工消息。
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    const scheduled = { ...session, chatType: 'group', scheduledRun: { taskId: 'abcdef12', runId: 'r', turnId,
+      resultDelivery: { users: [], chats: ['oc_public_other'] } } };
+    const ds = { session: scheduled, currentTurnId: 'om_previous_human_turn' };
+    expect(aux({}, ds, turnId)).not.toHaveProperty('sessionName');
+    // 没有显式轮次时按 scopedReplyTo 的口径取 currentReplyTarget 的轮次。
+    expect(aux({}, { ...ds, currentReplyTarget: { turnId } })).not.toHaveProperty('sessionName');
+    expect(aux({}, ds, 'om_previous_human_turn')).toMatchObject({ sessionName: '接口改造' });
+    // 开关关闭时不去判断投递去向。
+    const privateReplyEnabled = vi.fn(() => false);
+    loadWorkerPoolFunction<(ds: unknown, turnId?: string) => unknown>('auxiliaryReplyPresentation',
+      { getBot: () => ({ config: {} }), privateReplyEnabled })(ds, turnId);
+    expect(privateReplyEnabled).not.toHaveBeenCalled();
   });
 });

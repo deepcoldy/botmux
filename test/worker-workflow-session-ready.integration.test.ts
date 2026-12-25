@@ -209,7 +209,7 @@ describe.skipIf(!tmuxAvailable)('v3 workflow worker — SessionStart readiness',
   }, 180_000);
 
   it('admits a quiet PTY composer already drawn before the hook returned, without a redraw', async () => {
-    const h = await startWorker({ runHook: true, backendType: 'pty', earlyComposer: true });
+    const h = await startWorker({ runHook: true, backendType: 'tmux', earlyComposer: true });
     const promptReadyAt = trackPromptReady(h);
     try {
       await waitFor(h, () => h.logs().includes('Ready gate armed'), 60_000, 'the ready gate');

@@ -10,6 +10,7 @@ import { parseAgentAliases, type AgentAlias } from './core/agent-template-select
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
+import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -126,6 +127,7 @@ import { shouldWarnDroppedReservedEnv } from './core/dropped-env-warn-latch.js';
 import { botEnvLayer } from './core/session-env.js';
 import { normalizeDispatchLaunchPolicy } from './core/dispatch-launch-contract.js';
 import { normalizeEnvPolicy, type EnvPolicy } from './core/env-policy.js';
+import { parseDocCommentEditPolicy, type DocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { normalizeCredentialsSourceDir } from './services/cli-credential-source.js';
 import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenance } from './core/config-dir.js';
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
@@ -1394,6 +1396,38 @@ export interface OncallChat {
 }
 
 /**
+ * Canonicalize raw `oncallChats` from bots.json / a committed RMW snapshot to
+ * the in-memory {@link OncallChat} shape: drop entries that are not objects
+ * with string `chatId`/`workingDir` and keep only those two fields (strips
+ * legacy extra keys). This is the single normalization boundary shared by
+ * `loadBotConfigs`, the mtime disk refresh, and post-commit memory publish, so
+ * a raw committed snapshot can never bypass loader filtering (#5885 review).
+ */
+export function normalizeOncallChats(raw: unknown): OncallChat[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OncallChat[] = [];
+  for (const c of raw) {
+    if (c && typeof c === 'object'
+      && typeof (c as { chatId?: unknown }).chatId === 'string'
+      && typeof (c as { workingDir?: unknown }).workingDir === 'string') {
+      out.push({ chatId: (c as { chatId: string }).chatId, workingDir: (c as { workingDir: string }).workingDir });
+    }
+  }
+  return out;
+}
+
+/**
+ * Canonicalize the auto-bind tombstone list to strings only. Mirrors the
+ * `loadBotConfigs` filter; a missing/non-array field normalizes to `[]` so a
+ * post-commit publish always represents the authoritative empty list instead
+ * of skipping the in-memory update (#5885 review).
+ */
+export function normalizeAutoboundChats(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is string => typeof x === 'string');
+}
+
+/**
  * Per-bot default for new group chats:
  *   - `enabled`     — when true, group chats first observed after `since` are
  *                     auto-bound to oncall on their first new-topic.
@@ -2155,6 +2189,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** LEGACY: extra read-deny paths — auto-migrated into sandboxPaths.deny. */
   readDenyExtraPaths?: string[];
   backendType?: BackendType;
+  /**
+   * Transient migration origin: set in memory when a bots.json/config entry still
+   * spells the retired `pty` backend (which normalizes to `hc`). Never written
+   * back to bots.json. Lets the spawn path preserve the legacy OSC-CLI → tmux
+   * preference after the spelling has been normalized away.
+   */
+  backendTypeMigratedFrom?: 'pty';
   /** Register this bot's hc sessions as tabs on the private core's Herdr layout. */
   hcHerdrTabs?: boolean;
   /**
@@ -2648,6 +2689,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
+  /** Show session cumulative token counts and cache hit rate in reply footers. Default off; display only. */
+  replyFooterTokens?: boolean;
+  /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
+  replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
@@ -2725,6 +2770,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   settledReplyCardProcessDelayMs?: number;
   /** Delay for cards that recall withdraws (no answer stays on the card). Default 10000 (10 s). */
   settledReplyCardRecallDelayMs?: number;
+  /**
+   * Unified reply cards: once a turn has run this long since its question, send the
+   * answer as its own message instead of editing it into the card already on screen,
+   * because Feishu does not notify for card edits. The card then stays behind as a
+   * short receipt with the collapsed activity. 0 always does; unset (default) never.
+   */
+  replyCardFinalAsNewMessageAfterMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
@@ -2785,6 +2837,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link disableStreamingCard} is on (no card to embed it in).
    */
   writableTerminalLinkInCard?: boolean;
+  sessionHistoryLinkInCard?: boolean;
   /**
    * Opt-in (default off): when a Codex / TRAE session sets a native goal, post
    * one goal status card in the conversation and update it in place (status,
@@ -3067,6 +3120,19 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   autoAvoidApproval?: boolean;
   /**
+   * 文档评论里 @ 本 bot 时允许直接修改文档正文的授权策略（默认 'owner'）：
+   *   - 'owner'：仅 bot owner 在评论里 @ 本 bot 时允许直接修改（默认）
+   *   - 'allowed-users'：本 bot 的允许名单成员（含 owner）在评论里 @ 本 bot 时允许直接修改
+   *   - 'doc-editors'：拥有该文档飞书编辑权限的评论人在评论里 @ 本 bot 时允许直接修改
+   *   - 'always'：任何人在评论里 @ 本 bot 时均允许直接修改
+   */
+  docCommentEditPolicy?: DocCommentEditPolicy;
+  /**
+   * 非 bot owner 在云文档评论里 @ 本 bot 时，是否先私信通知 bot owner（默认 true）。
+   * 设为 false 关闭该通知与通知失败拒答门禁，非 owner 评论直接响应。
+   */
+  docCommentNotifyOwner?: boolean;
+  /**
    * 允许 `botmux send --mention` @ 群内任意成员（用完整邮箱 / 手机号 / union_id /
    * open_id 指定），而不仅是本轮触发者（--mention-back）。默认 false：关闭时
    * --mention 只接受字面 open_id，传入邮箱等非 open_id 标识会被拒绝，避免模型
@@ -3088,6 +3154,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   substituteIntentPlugin?: string;
   /** Keep regular-group substitute conversations scoped to the source topic. */
   substituteTopicSessions?: boolean;
+  codexAppSubstituteSteer?: boolean;
   /**
    * 飞书文档评论监听（/watch-comment；/subscribe-lark-doc 也复用）新绑定的默认触发范围：
    *   • 'mention-only'（或 undefined）— 仅评论里 @bot 才触发（默认，防噪声）
@@ -4017,16 +4084,8 @@ function refreshRegisteredOncallChatsFromDisk(): void {
     const chats = new Map<string, OncallChat>();
     for (const entry of raw) {
       if (!entry || typeof entry.larkAppId !== 'string') continue;
-      const botChats: OncallChat[] = [];
-      if (Array.isArray(entry.oncallChats)) {
-        for (const chat of entry.oncallChats) {
-          if (chat && typeof chat.chatId === 'string' && typeof chat.workingDir === 'string') {
-            const normalized = { chatId: chat.chatId, workingDir: chat.workingDir };
-            botChats.push(normalized);
-            chats.set(normalized.chatId, normalized);
-          }
-        }
-      }
+      const botChats = normalizeOncallChats(entry.oncallChats);
+      for (const chat of botChats) chats.set(chat.chatId, chat);
       byAppId.set(entry.larkAppId, botChats);
     }
 
@@ -4509,11 +4568,15 @@ function maybeSynthesizeCoreOnlyConfig(env: NodeJS.ProcessEnv = process.env): Bo
   // configuration and passes the choice here); anything else fails instead of
   // falling back. The choice is limited to this synthetic apiOnly Bot and never
   // changes fleet defaults.
-  const coreBackend = env.BOTMUX_CORE_BACKEND;
+  const coreBackendRaw = env.BOTMUX_CORE_BACKEND;
+  const coreBackend = normalizeBackendType(coreBackendRaw);
   if (coreBackend !== undefined && !(CORE_ONLY_BACKENDS as readonly string[]).includes(coreBackend)) {
     throw new Error(`Core-only BOTMUX_CORE_BACKEND must be a supported session backend, got: ${coreBackend}`);
   }
-  if (coreBackend) entry.backendType = coreBackend;
+  // Pass the RAW spelling into the parser: for the retired `pty` it normalizes
+  // to hc AND records backendTypeMigratedFrom so the OSC-CLI redirect survives.
+  // Assigning the already-normalized `hc` here would erase that origin.
+  if (coreBackendRaw) entry.backendType = coreBackendRaw;
   if (env.BOTMUX_CORE_MODEL) entry.model = env.BOTMUX_CORE_MODEL;
   if (env.BOTMUX_CORE_CODEX_AUTH_SYNC === 'isolated') entry.codexAuthSync = 'isolated';
   // Route through the normal parser so the synthesized entry gets identical
@@ -5208,12 +5271,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let oncallChats: OncallChat[] | undefined;
     if (Array.isArray(entry.oncallChats)) {
-      oncallChats = entry.oncallChats
-        .filter((c: any) => c && typeof c.chatId === 'string' && typeof c.workingDir === 'string')
-        .map((c: any) => ({
-          chatId: c.chatId,
-          workingDir: c.workingDir,
-        }));
+      oncallChats = normalizeOncallChats(entry.oncallChats);
     }
 
     let allowedChatGroups: string[] | undefined;
@@ -5258,8 +5316,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let defaultOncallAutoboundChats: string[] | undefined;
     if (Array.isArray(entry.defaultOncallAutoboundChats)) {
-      defaultOncallAutoboundChats = entry.defaultOncallAutoboundChats
-        .filter((x: any): x is string => typeof x === 'string');
+      defaultOncallAutoboundChats = normalizeAutoboundChats(entry.defaultOncallAutoboundChats);
     }
 
     // Shared normalizer (with substitute-mode-store): keeps a disabled config's
@@ -5535,7 +5592,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     const normalizedQuotaFallbackChain = normalizeQuotaFallbackChainConfig(entry.quotaFallbackChain, {
       cliId: entryCliId,
       model,
-      backendType: typeof entry.backendType === 'string' ? entry.backendType : undefined,
+      backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5846,7 +5906,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ...(entry.sandboxNetworkPolicy !== undefined ? { sandboxNetworkPolicy: parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy) } : {}),
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
-      backendType: entry.backendType,
+      backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
@@ -5996,6 +6059,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
+      replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
@@ -6080,6 +6144,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.noCardChats.filter((x: any): x is string => typeof x === 'string' && x.trim().length > 0).map((x: string) => x.trim())
         : undefined,
       writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true || undefined,
+      sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
@@ -6196,9 +6261,15 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       soloGroupMentionBypass: entry.soloGroupMentionBypass === false ? false : undefined,
       autoAvoidApproval: entry.autoAvoidApproval === false ? false : undefined,
+      docCommentEditPolicy: (() => {
+        const p = parseDocCommentEditPolicy(entry.docCommentEditPolicy);
+        return p && p !== 'owner' ? p : undefined;
+      })(),
+      docCommentNotifyOwner: entry.docCommentNotifyOwner === false ? false : undefined,
       substituteMode,
       substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,
+      codexAppSubstituteSteer: entry.codexAppSubstituteSteer === true,
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,

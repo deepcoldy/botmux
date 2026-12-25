@@ -58,11 +58,15 @@ const children = new Set<ChildProcess>();
 const tempDirs = new Set<string>();
 const tmuxRoots = new Set<string>();
 
-afterEach(() => {
-  for (const child of children) {
-    if (child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
-  }
+afterEach(async () => {
+  const exited = [...children].map(child => {
+    if (child.exitCode !== null || child.signalCode !== null) return Promise.resolve();
+    const exit = once(child, 'exit');
+    child.kill('SIGKILL');
+    return exit;
+  });
   children.clear();
+  await Promise.all(exited);
   for (const root of tmuxRoots) {
     const env = privateTmuxEnv(root);
     for (const name of new Set(['default', preferredManagedTmuxSocket(env) ?? 'default'])) {
@@ -85,11 +89,12 @@ interface WorkerHandle {
   fakeBin: string;
 }
 
-function spawnIdentityWorker(opts: { apiOnly: boolean; backend?: 'pty' | 'tmux'; restartFrom?: WorkerHandle }): WorkerHandle {
+function spawnIdentityWorker(opts: { apiOnly: boolean; backend?: 'tmux'; restartFrom?: WorkerHandle }): WorkerHandle {
+  const backendType = opts.backend ?? 'tmux';
   const root = opts.restartFrom?.root
-    ?? mkdtempSync(opts.backend === 'tmux' ? '/tmp/bmx-first-turn-' : join(tmpdir(), 'botmux-first-turn-'));
+    ?? mkdtempSync(backendType === 'tmux' ? '/tmp/bmx-first-turn-' : join(tmpdir(), 'botmux-first-turn-'));
   tempDirs.add(root);
-  if (opts.backend === 'tmux') tmuxRoots.add(root);
+  if (backendType === 'tmux') tmuxRoots.add(root);
   const fakeCli = join(root, 'fake-dsh-tui');
   writeFileSync(fakeCli, '#!/bin/sh\nexec sleep 300\n');
   chmodSync(fakeCli, 0o755);
@@ -140,7 +145,7 @@ function spawnIdentityWorker(opts: { apiOnly: boolean; backend?: 'pty' | 'tmux';
     workingDir: root,
     cliId: 'dsh-tui',
     cliPathOverride: fakeCli,
-    backendType: opts.backend ?? 'pty',
+    backendType,
     prompt: '',
     turnId: 'first-turn',
     larkAppId: 'app_first_turn',

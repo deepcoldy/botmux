@@ -150,10 +150,12 @@ assert.equal(root.NATIVE_GATEWAY_PROTOCOL_VERSION, 1);
 assert.equal(protocol.NATIVE_GATEWAY_CORE_CREDENTIAL_ENV, 'BOTMUX_NATIVE_GATEWAY_CORE_CREDENTIAL');
 assert.equal(typeof client.NativeGatewayCoreClient, 'function');
 assert.equal(managed.generateNativeGatewayCoreCredential().length, 43);
-assert.equal(managed.nativeGatewayManagedCoreEnvironment({
+const legacyEnv = managed.nativeGatewayManagedCoreEnvironment({
   botId: 'local_cjs', cli: 'codex', backend: 'pty', workingDirectory: process.cwd(),
   stateDir: process.cwd(), port: 19400, webProxyBasePort: 19800,
-}, { BOTMUX_SESSION_ID: 'no', PATH: '/bin' }).BOTMUX_SESSION_ID, undefined);
+}, { BOTMUX_SESSION_ID: 'no', PATH: '/bin' });
+assert.equal(legacyEnv.BOTMUX_SESSION_ID, undefined);
+assert.equal(legacyEnv.BOTMUX_CORE_BACKEND, 'hc');
 assert.throws(() => require('@botmux-ai/native-gateway-sdk/internal/loopback'), { code: 'ERR_PACKAGE_PATH_NOT_EXPORTED' });
 console.log('[native-gateway-sdk] installed CJS smoke passed');
 `);
@@ -181,7 +183,7 @@ const options: NativeGatewayCoreClientOptions = {
 };
 const client = new NativeGatewayCoreClient(options);
 const settings: NativeGatewayManagedCoreSettings = {
-  botId: 'local_types', cli: 'codex', backend: 'pty', workingDirectory: '/tmp', stateDir: '/tmp/state',
+  botId: 'local_types', cli: 'codex', backend: 'hc', workingDirectory: '/tmp', stateDir: '/tmp/state',
   port: 19222, webProxyBasePort: 19800,
 };
 const request: TriggerRequest = {

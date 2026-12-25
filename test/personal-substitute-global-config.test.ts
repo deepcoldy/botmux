@@ -29,6 +29,7 @@ describe('personalSubstitute global persistence', () => {
   it('atomically replaces known fields while preserving future and unrelated keys', () => {
     const written = writePersonalSubstituteConfig({
       enabled: true,
+      transport: 'platform',
       targetBotAppId: 'cli_target',
       targets: [{ openId: 'ou_owner' }],
       triggerPrefixes: ['/ai', '!ai'],
@@ -40,6 +41,7 @@ describe('personalSubstitute global persistence', () => {
     const raw = JSON.parse(readFileSync(path, 'utf-8'));
     expect(raw.unknownTopLevel).toEqual({ keep: true });
     expect(raw.personalSubstitute.futureNested).toEqual({ keep: true });
+    expect(raw.personalSubstitute.transport).toBe('platform');
   });
 
   it('retains the valid unique target when a later hand edit is semantically invalid', () => {
@@ -98,6 +100,36 @@ describe('personalSubstitute global persistence', () => {
       enabled: true, targetBotAppId: 'cli_a', targets: [{ openId: 'ou_a' }], readOnlyTools: true,
     });
     expect(readGlobalConfig({ fresh: true }).personalSubstitute?.targetBotAppId).toBe('cli_a');
+  });
+
+  it('persists an explicit empty trigger prefix list through writes, fresh reads and strict cold reads', () => {
+    writePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      triggerPrefixes: [],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    });
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    expect(raw.personalSubstitute.triggerPrefixes).toEqual([]);
+
+    const fresh = readGlobalConfig({ fresh: true });
+    expect(fresh.personalSubstitute?.triggerPrefixes).toEqual([]);
+    const strict = readGlobalConfig({ fresh: true, strict: true });
+    expect(strict.personalSubstitute?.triggerPrefixes).toEqual([]);
+  });
+
+  it('keeps triggerPrefixes absent on disk when a legacy config omits it', () => {
+    writePersonalSubstituteConfig({
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      groupRequirePrefix: true,
+    });
+    const raw = JSON.parse(readFileSync(path, 'utf-8'));
+    expect(raw.personalSubstitute).not.toHaveProperty('triggerPrefixes');
+    expect(readGlobalConfig({ fresh: true }).personalSubstitute?.triggerPrefixes).toBeUndefined();
   });
 
   it('rejects an invalid enabled write without changing the last valid document', () => {

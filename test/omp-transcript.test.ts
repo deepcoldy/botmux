@@ -245,4 +245,116 @@ describe('drainOmpTranscript', () => {
     expect(reset.events.map(event => event.text)).toEqual(['new']);
     expect(reset.state.provisionalFinal).toBeUndefined();
   });
+
+  it('extracts redacted terminalErrorSummary and classifies terminalErrorCode from errorMessage', () => {
+    const rawError = 'Thinking loop detected: repeated cycle. Bearer sk-secret1234567890abcdef';
+    appendFileSync(PATH,
+      message('u1', null, 'user', text('hello'))
+      + message('a1', 'u1', 'assistant', [], {
+        stopReason: 'error',
+        errorMessage: rawError,
+      }));
+
+    const drained = drainOmpTranscript(PATH, 0);
+    const flushed = drainOmpTranscript(PATH, drained.newOffset, drained.state, {
+      flushTrailingFinal: true,
+    });
+    expect(flushed.events).toHaveLength(1);
+    expect(flushed.events[0]).toMatchObject({
+      kind: 'assistant_final',
+      text: '',
+      terminalStatus: 'failed',
+    });
+    expect(flushed.events[0]?.terminalErrorCode).toBe('codex_task_failed');
+    expect(flushed.events[0]?.terminalErrorSummary).toContain('Thinking loop detected');
+    expect(flushed.events[0]?.terminalErrorSummary).not.toContain('sk-secret1234567890abcdef');
+  });
+
+  it('retracts a provisional error when thinking-loop-redirect follows so quiet flush does not fail the turn', () => {
+    appendFileSync(PATH,
+      message('u1', null, 'user', text('solve task'))
+      + message('a1', 'u1', 'assistant', [], {
+        stopReason: 'error',
+        errorMessage: 'Thinking loop detected: Treating as a stream stall and retrying.',
+      })
+      + entry({
+        type: 'custom_message',
+        id: 'c1',
+        parentId: 'a1',
+        timestamp: TS,
+        customType: 'thinking-loop-redirect',
+        content: 'redirect',
+        display: false,
+      }));
+
+    const duringRetry = drainOmpTranscript(PATH, 0);
+    expect(duringRetry.events.map(event => event.kind)).toEqual(['user']);
+    expect(duringRetry.state.provisionalFinal).toBeUndefined();
+
+    // Quiet flush while OMP is in retry backoff must not emit the retracted error.
+    const quiet = drainOmpTranscript(PATH, duringRetry.newOffset, duringRetry.state, {
+      flushTrailingFinal: true,
+    });
+    expect(quiet.events).toEqual([]);
+
+    // Once OMP recovers and completes, emit the real final answer.
+    appendFileSync(PATH,
+      message('a2', 'c1', 'assistant', text('recovered answer'), { stopReason: 'stop' }));
+    const resumed = drainOmpTranscript(PATH, quiet.newOffset, quiet.state);
+    const finalFlush = drainOmpTranscript(PATH, resumed.newOffset, resumed.state, {
+      flushTrailingFinal: true,
+    });
+    expect(finalFlush.events).toMatchObject([{
+      kind: 'assistant_final',
+      text: 'recovered answer',
+    }]);
+    expect(finalFlush.events[0]?.terminalStatus).toBeUndefined();
+  });
+
+  it('keeps omp_turn_error without terminalErrorSummary when errorMessage is blank', () => {
+    appendFileSync(PATH,
+      message('u1', null, 'user', text('hello'))
+      + message('a1', 'u1', 'assistant', [], {
+        stopReason: 'error',
+        errorMessage: '   ',
+      }));
+
+    const drained = drainOmpTranscript(PATH, 0);
+    expect(drained.state.provisionalFinal?.event).toMatchObject({
+      kind: 'assistant_final',
+      terminalStatus: 'failed',
+      terminalErrorCode: 'omp_turn_error',
+    });
+    expect(drained.state.provisionalFinal?.event.terminalErrorSummary).toBeUndefined();
+  });
+
+  it('falls back to top-level entry.errorMessage when nested message.errorMessage is blank and classifies non-default error codes', () => {
+    appendFileSync(PATH,
+      message('u1', null, 'user', text('hello'))
+      + entry({
+        type: 'message',
+        id: 'a1',
+        parentId: 'u1',
+        timestamp: TS,
+        errorMessage: '503 Service Unavailable',
+        message: {
+          role: 'assistant',
+          content: [],
+          stopReason: 'error',
+          errorMessage: '   ',
+        },
+      }));
+
+    const drained = drainOmpTranscript(PATH, 0);
+    const flushed = drainOmpTranscript(PATH, drained.newOffset, drained.state, {
+      flushTrailingFinal: true,
+    });
+    expect(flushed.events).toHaveLength(1);
+    expect(flushed.events[0]).toMatchObject({
+      kind: 'assistant_final',
+      terminalStatus: 'failed',
+      terminalErrorCode: 'codex_upstream_error',
+    });
+    expect(flushed.events[0]?.terminalErrorSummary).toContain('503 Service Unavailable');
+  });
 });

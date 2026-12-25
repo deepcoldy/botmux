@@ -28,6 +28,7 @@ import {
   decidePromotedActivationMessageHandling,
   decideRawInputSubmissionReconciliation,
   isDurableArgvCliId,
+  isOrdinaryImExecutionConsumed,
   reconcileRemoteRecoveredTurnQueue,
   resolveQueuedActivationEffectiveTurn,
   shouldAdoptPidMarkerWithoutRetiringCurrent,
@@ -454,11 +455,11 @@ describe('Pre-write crash evidence boundary', () => {
   });
 });
 
-describe('Synchronous offline cold-restore settlement (missing pane / local PTY)', () => {
+describe('Synchronous offline cold-restore settlement (missing persistent backing / legacy local session)', () => {
   it('settles empty-tail non-queued local cold-restore offline with explicit-null dashboard patch and zero wasted cold-spawn', () => {
     const dataDir = createIsolatedDataDir();
     const session = makeSession({
-      backendType: 'pty',
+      backendType: undefined,
       queuedActivationPending: true,
       queuedActivationToken: 'tok-cold-empty',
       queuedActivationInput: { content: 'already submitted before pty died' },
@@ -493,7 +494,7 @@ describe('Synchronous offline cold-restore settlement (missing pane / local PTY)
   it('treats an all-cancelled tail after offline head settlement as drained, not quarantined', () => {
     const dataDir = createIsolatedDataDir();
     const session = makeSession({
-      backendType: 'pty',
+      backendType: undefined,
       queuedActivationPending: true,
       queuedActivationToken: 'tok-cold-cancelled-tail',
       queuedActivationInput: { content: 'submitted head' },
@@ -550,7 +551,7 @@ describe('Synchronous offline cold-restore settlement (missing pane / local PTY)
 
     // 2. Transient SQLite error during head clear rolls back journal and returns fallback_to_fork
     const s2 = makeSession({
-      backendType: 'pty',
+      backendType: undefined,
       queuedActivationPending: true,
       queuedActivationToken: 'tok-cold-err',
       queuedActivationInput: { content: 'head err' },
@@ -2925,7 +2926,7 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
 
     // 4. P2-2: mid-close guard in settleOfflineReconciledQueuedActivation & resolveQuarantinedForkPlan catch
     const sClosing = makeSession({
-      backendType: 'pty',
+      backendType: undefined,
       queuedActivationPending: true,
       queuedActivationToken: 'tok-closing',
       queuedActivationTurnId: 'om_closing_1',
@@ -2958,7 +2959,7 @@ describe('Production wiring & adversarial regression probes (P0/P1/P2)', () => {
     // 5. W2: real restoreActiveSessions settles reconciled local PTY row offline with ZERO forkWorker calls
     const restoreDir = createIsolatedDataDir('botmux-restore-w2-');
     const sRestore = makeSession({
-      backendType: 'pty',
+      backendType: undefined,
       queuedActivationPending: true,
       queuedActivationToken: 'tok-restore-w2',
       queuedActivationInput: { content: 'already submitted pty' },
@@ -3048,5 +3049,33 @@ describe('raw_input bundled follow-up image forwarding (skip already-submitted b
       'om_follow',
       expect.objectContaining({ displayText: 'deferred original text' }),
     );
+  });
+});
+
+describe('isOrdinaryImExecutionConsumed', () => {
+  it('treats beyond-submitting phases as consumption proof', () => {
+    for (const phase of ['accepted', 'running', 'waiting_input', 'blocked'] as const) {
+      expect(isOrdinaryImExecutionConsumed({ phase })).toBe(true);
+    }
+  });
+
+  it('does not treat queued/submitting/reconciling as consumed', () => {
+    for (const phase of ['queued', 'submitting', 'reconciling'] as const) {
+      expect(isOrdinaryImExecutionConsumed({ phase })).toBe(false);
+    }
+    expect(isOrdinaryImExecutionConsumed(undefined)).toBe(false);
+  });
+
+  it('requires native success for terminal-only consumption proof', () => {
+    for (const phase of ['succeeded', 'failed', 'cancelled'] as const) {
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'native_terminal' } })).toBe(phase === 'succeeded');
+      // Synthetic bridge head-of-line supersession means the turn never ran.
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'worker_superseded' } })).toBe(false);
+      // Non-native terminal evidence (continuation abandonment, future codes)
+      // and missing evidence stay fail-closed.
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'continuation_abandoned' } })).toBe(false);
+      expect(isOrdinaryImExecutionConsumed({ phase })).toBe(false);
+      expect(isOrdinaryImExecutionConsumed({ phase, terminal: { evidence: 'some_future_evidence' } })).toBe(false);
+    }
   });
 });

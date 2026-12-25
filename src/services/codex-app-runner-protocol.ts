@@ -14,6 +14,8 @@ export interface CodexAppRunnerInput {
    * an already-active Codex App turn. Missing/false ⇒ forced serial (start its
    * own turn only when the runner is idle). */
   codexAppSteerable?: true;
+  codexAppReceiveSteer?: true;
+  codexAppSubstituteKey?: string;
 }
 
 export interface CodexAppFinalMarker {
@@ -124,7 +126,7 @@ export function decodeCodexAppRunnerInput(line: string): CodexAppRunnerInput | u
   if (!isRecord(value) || value.type !== 'message' || typeof value.content !== 'string') {
     return undefined;
   }
-  const allowedKeys = new Set(['type', 'content', 'codexAppInput', 'replyTurnId', 'codexAppSteerable']);
+  const allowedKeys = new Set(['type', 'content', 'codexAppInput', 'replyTurnId', 'codexAppSteerable', 'codexAppReceiveSteer', 'codexAppSubstituteKey']);
   if (Object.keys(value).some(key => !allowedKeys.has(key))) return undefined;
   if (value.replyTurnId !== undefined && optionalLifecycleId(value.replyTurnId) === undefined) {
     return undefined;
@@ -132,7 +134,11 @@ export function decodeCodexAppRunnerInput(line: string): CodexAppRunnerInput | u
   // Explicit positive only: the wire carries `true` or omits the field. Any
   // other value is a malformed control line and rejects the whole input rather
   // than silently downgrading a steer authorization.
-  if (value.codexAppSteerable !== undefined && value.codexAppSteerable !== true) {
+  if ((value.codexAppSteerable !== undefined && value.codexAppSteerable !== true)
+    || (value.codexAppReceiveSteer !== undefined && value.codexAppReceiveSteer !== true)
+    || (value.codexAppSubstituteKey !== undefined && (typeof value.codexAppSubstituteKey !== 'string'
+      || !value.codexAppSubstituteKey || value.codexAppSteerable || value.codexAppReceiveSteer))
+    || (value.codexAppSteerable === true && value.codexAppReceiveSteer === true)) {
     return undefined;
   }
   if (value.codexAppInput !== undefined && !isCodexAppTurnInput(value.codexAppInput)) {
@@ -150,6 +156,8 @@ export function decodeCodexAppRunnerInput(line: string): CodexAppRunnerInput | u
     ...(codexAppInput ? { codexAppInput } : {}),
     ...(replyTurnId ? { replyTurnId } : {}),
     ...(value.codexAppSteerable === true ? { codexAppSteerable: true } : {}),
+    ...(typeof value.codexAppSubstituteKey === 'string' ? { codexAppSubstituteKey: value.codexAppSubstituteKey } : {}),
+    ...(value.codexAppReceiveSteer === true ? { codexAppReceiveSteer: true } : {}),
   };
 }
 

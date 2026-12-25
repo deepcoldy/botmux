@@ -173,6 +173,8 @@ import {
   commitCaptureIdentity,
   displayableStreamingCardImageKey,
   canExpectFreshStreamingScreenshot,
+  hasCurrentDurableRawInputDispatch,
+  hasCurrentDurableRawInputPreparation,
   buildStreamingCardJson,
 } from '../src/core/worker-pool.js';
 import { MessageWithdrawnError } from '../src/im/lark/client.js';
@@ -1794,6 +1796,106 @@ describe('Worker ready: set_display_mode re-sync', () => {
     expect(fakeWorker.send).not.toHaveBeenCalledWith(
       expect.objectContaining({ type: 'raw_input' }),
     );
+  });
+
+  it('retains same-generation durable raw IPC evidence after the one-shot buffer dequeues', async () => {
+    const fakeWorker = makeFakeWorker();
+    const ds = makeDs({
+      worker: fakeWorker,
+      pendingRawInput: '/goal durable raw replay fence',
+      pendingRawTurnId: 'om_durable_raw_turn',
+      pendingRawDurablePrimary: true,
+    } as Partial<DaemonSession>);
+
+    setupActiveWorkerHandlers(ds, fakeWorker);
+    fakeWorker.emit('message', { type: 'prompt_ready' });
+    await flush();
+
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingRawDurablePrimary).toBeUndefined();
+    expect(hasCurrentDurableRawInputDispatch(ds, 'om_durable_raw_turn')).toBe(true);
+    expect(ds.session.durablePrimaryInputCommits).toBeUndefined();
+
+    ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+    expect(hasCurrentDurableRawInputDispatch(ds, 'om_durable_raw_turn')).toBe(false);
+  });
+
+  it('does not record durable raw dispatch evidence when the worker rejects IPC', async () => {
+    const fakeWorker = makeFakeWorker();
+    fakeWorker.connected = false;
+    const ds = makeDs({
+      worker: fakeWorker,
+      pendingRawInput: '/goal rejected durable raw',
+      pendingRawTurnId: 'om_durable_raw_rejected',
+      pendingRawDurablePrimary: true,
+    } as Partial<DaemonSession>);
+
+    setupActiveWorkerHandlers(ds, fakeWorker);
+    fakeWorker.emit('message', { type: 'prompt_ready' });
+    await flush();
+
+    expect(hasCurrentDurableRawInputDispatch(ds, 'om_durable_raw_rejected')).toBe(false);
+    expect(ds.durableRawInputDispatches).toBeUndefined();
+    expect(ds.session.durablePrimaryInputCommits).toBeUndefined();
+  });
+
+  it('clears durable raw preparation without accepted evidence when identity preparation fails', async () => {
+    initWorkerPool({
+      sessionReply: sessionReplyMock,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: closeSessionMock,
+      prepareRawInputTurn: () => { throw new Error('identity preparation failed'); },
+    });
+    const fakeWorker = makeFakeWorker();
+    const ds = makeDs({
+      worker: fakeWorker,
+      pendingRawInput: '/goal prepare failure remains retryable',
+      pendingRawTurnId: 'om_durable_raw_prepare_failure',
+      pendingRawDurablePrimary: true,
+    } as Partial<DaemonSession>);
+
+    setupActiveWorkerHandlers(ds, fakeWorker);
+    fakeWorker.emit('message', { type: 'prompt_ready' });
+    await flush();
+
+    expect(ds.durableRawInputPreparation).toBeUndefined();
+    expect(hasCurrentDurableRawInputDispatch(ds, 'om_durable_raw_prepare_failure')).toBe(false);
+    expect(fakeWorker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
+  });
+
+  it('makes an old durable raw preparation inert immediately when the worker generation changes', async () => {
+    let releasePrepare!: () => void;
+    initWorkerPool({
+      sessionReply: sessionReplyMock,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: closeSessionMock,
+      prepareRawInputTurn: () => new Promise<void>(resolve => { releasePrepare = resolve; }),
+    });
+    const fakeWorker = makeFakeWorker();
+    const ds = makeDs({
+      worker: fakeWorker,
+      pendingRawInput: '/goal replaced during preparation',
+      pendingRawTurnId: 'om_durable_raw_replaced',
+      pendingRawDurablePrimary: true,
+    } as Partial<DaemonSession>);
+
+    setupActiveWorkerHandlers(ds, fakeWorker);
+    fakeWorker.emit('message', { type: 'prompt_ready' });
+    await flush();
+    expect(hasCurrentDurableRawInputPreparation(ds, 'om_durable_raw_replaced')).toBe(true);
+
+    ds.worker = makeFakeWorker();
+    ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+    ds.session.workerGeneration = ds.workerGeneration;
+    expect(hasCurrentDurableRawInputPreparation(ds, 'om_durable_raw_replaced')).toBe(false);
+    releasePrepare();
+    await flush();
+
+    expect(ds.durableRawInputPreparation).toBeUndefined();
+    expect(hasCurrentDurableRawInputDispatch(ds, 'om_durable_raw_replaced')).toBe(false);
+    expect(fakeWorker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'raw_input' }));
   });
 
   it('replays a restored raw opening with its durable token and releases only on the matching ACK', async () => {

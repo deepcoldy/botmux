@@ -10,8 +10,8 @@ import { isInsideDir } from './helpers/require-fenced-data-dir.js';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { randomUUID } from 'node:crypto';
 import { homedir, tmpdir } from 'node:os';
-import { isAbsolute, join } from 'node:path';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { chmodSync, chownSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, appendFileSync, symlinkSync, utimesSync, writeFileSync, type Stats } from 'node:fs';
 import { codexHome } from '../src/services/codex-paths.js';
 
 // ---------------------------------------------------------------------------
@@ -28,7 +28,7 @@ vi.mock('node:child_process', () => ({
   execFile: vi.fn((_bin, _args, _opts, cb) => { cb(null, '{}'); }),
 }));
 
-import { createCliAdapterSync, resolveEffectiveCliId } from '../src/adapters/cli/registry.js';
+import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../src/adapters/cli/registry.js';
 import { t } from '../src/i18n/index.js';
 import { escapeXmlTagLikeTokens } from '../src/utils/xml.js';
 import { busyProbeRegion } from '../src/utils/busy-probe.js';
@@ -57,7 +57,12 @@ import { createHermesAdapter } from '../src/adapters/cli/hermes.js';
 import { createMiraAdapter } from '../src/adapters/cli/mira.js';
 import { createMirAdapter } from '../src/adapters/cli/mir.js';
 import { createTraexAdapter, traexNativeSubagentHookConfig } from '../src/adapters/cli/traex.js';
-import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { createPiAdapter, buildPiArgs, piTurnBoundaryExtensionPath, materializePiTurnBoundaryExtension, piBotmuxHomeDir, canonicalSessionDataDir, effectiveProcessUid, ownerIsTrusted, extractAllPiExtensionArgvPaths, classifyVerifiedExtensionDir, resolveVerifiedPiExtensionRoots, isDaemonOwnedInitialPromptExtension, piTurnBoundaryExtensionFileName, PI_PLUGIN_DIR, PI_BUILTIN_SKILLS_DIR } from '../src/adapters/cli/pi.js';
+import { PI_TURN_BOUNDARY_EXTENSION_SOURCE } from '../src/adapters/cli/pi-turn-boundary-extension-data.js';
+import { PI_INITIAL_PROMPT_EXTENSION_SOURCE } from '../src/adapters/cli/pi-initial-prompt-extension-data.js';
+import { preparePiInitialPromptArg } from '../src/adapters/cli/pi-initial-prompt.js';
+import { buildFsPolicy, accessForPath, compileToBwrap, compileToSeatbelt } from '../src/adapters/cli/fs-policy.js';
+import { buildMacScratchProfile, scratchCarveDenyConflictEnforced } from '../src/adapters/backend/scratch-sandbox-darwin.js';
 import registerBotmuxTurnBoundaryExtension from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { createCopilotAdapter } from '../src/adapters/cli/copilot.js';
 import { createOhMyPiAdapter, ompSessionDir, OMP_PLUGIN_DIR, parseOmpModelsJson } from '../src/adapters/cli/oh-my-pi.js';
@@ -115,7 +120,7 @@ describe('createCliAdapterSync factory', () => {
     if (isRemoteCliId(id) && id !== 'remote-runner') expect(adapter.resolvedBin).toBe('');
     // dsh joins the bundled-Node-runner group (upstream #858): its resolvedBin is
     // the node binary, not the pinned path.
-    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'minimax' || id === 'atomcode' || id === 'qodercli' || id === 'onlyloops' || id === 'linbo') expect(adapter.resolvedBin).toBe(process.execPath);
+    else if (id === 'codex-app' || id === 'mira' || id === 'mir' || id === 'dsh' || id === 'dsh-web' || id === 'minimax' || id === 'atomcode' || id === 'qodercli' || id === 'onlyloops' || id === 'linbo') expect(adapter.resolvedBin).toBe(process.execPath);
     else expect(adapter.resolvedBin).toBe(`/opt/${id}`);
   });
 });
@@ -1809,6 +1814,21 @@ describe('dsh-tui buildArgs (PTY TUI model)', () => {
     expect(createCliAdapterSync(resolveEffectiveCliId('dsh', undefined)).id).toBe('dsh');
   });
 
+  // Prompt-envelope gate for the dsh official runner vs the PTY dsh-tui variant.
+  // The official JSON-RPC runner auto-delivers the final reply (and its first
+  // preamble forbids botmux send); dsh-tui stays an ordinary send-mode CLI.
+  it('isDshOfficialRunnerCliId distinguishes official runner from tui and other CLIs', () => {
+    expect(isDshOfficialRunnerCliId('dsh', undefined)).toBe(true);
+    expect(isDshOfficialRunnerCliId('dsh', 'official')).toBe(true);
+    expect(isDshOfficialRunnerCliId('dsh', 'tui')).toBe(false);
+    // Already-resolved effective id for the TUI variant is never official.
+    expect(isDshOfficialRunnerCliId('dsh-tui', undefined)).toBe(false);
+    expect(isDshOfficialRunnerCliId('dsh-tui', 'tui')).toBe(false);
+    expect(isDshOfficialRunnerCliId('codex-app', undefined)).toBe(false);
+    expect(isDshOfficialRunnerCliId('claude-code', undefined)).toBe(false);
+    expect(isDshOfficialRunnerCliId(undefined, undefined)).toBe(false);
+  });
+
   // dsh-tui paints the alternate screen and owns its transcript redraw, so a
   // read-only web terminal has no xterm/tmux scrollback to page. The only way
   // to reach history is forwarding SGR wheel events back to the CLI — the
@@ -2599,6 +2619,116 @@ describe('opencode buildArgs', () => {
   });
 });
 
+// Resolve the unprivileged `nobody` uid directly from /etc/passwd. The file
+// mocks node:child_process (spawnSync is stubbed), so shelling out via `id`
+// would silently yield uid 0 in this suite.
+function nobodyUid(): number | undefined {
+  try {
+    const line = readFileSync('/etc/passwd', 'utf8').split('\n').find(l => l.startsWith('nobody:'));
+    const uid = Number(line?.split(':')[2]);
+    return Number.isInteger(uid) && uid > 0 ? uid : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface PiMountedHomeLayout {
+  volumeRoot: string;
+  userHome: string;
+  botmuxHome: string;
+  dataDir: string;
+  primaryExtDir: string;
+  fallbackExtDir: string;
+  runtimeRoot: string;
+  privateBase: string;
+  privateExtDir: string;
+}
+
+/** Run a real materialization against a synthetic mounted-home tree. All writes
+ *  stay inside the test data fence; HOME/SESSION_DATA_DIR/XDG_RUNTIME_DIR are
+ *  always restored. */
+function withPiMountedHome(
+  prefix: string,
+  run: (layout: PiMountedHomeLayout) => void,
+  homeRelativePath = join('home', 'alice'),
+): void {
+  const fence = process.env.__TEST_DATA_DIR_FENCE;
+  expect(fence).toBeTruthy();
+  const volumeRoot = mkdtempSync(join(fence!, prefix));
+  chmodSync(volumeRoot, 0o755);
+  const runtimeRoot = mkdtempSync(join(fence!, 'pi-private-runtime-'));
+  chmodSync(runtimeRoot, 0o700);
+  const privateBase = join(runtimeRoot, 'botmux');
+  const userHome = join(volumeRoot, homeRelativePath);
+  const botmuxHome = join(userHome, '.botmux');
+  const dataDir = join(botmuxHome, 'data');
+  mkdirSync(userHome, { recursive: true, mode: 0o755 });
+  const previousHome = process.env.HOME;
+  const previousDataDir = process.env.SESSION_DATA_DIR;
+  const previousRuntimeDir = process.env.XDG_RUNTIME_DIR;
+  process.env.HOME = userHome;
+  process.env.SESSION_DATA_DIR = dataDir;
+  process.env.XDG_RUNTIME_DIR = runtimeRoot;
+  try {
+    run({
+      volumeRoot,
+      userHome,
+      botmuxHome,
+      dataDir,
+      primaryExtDir: join(botmuxHome, 'pi-skills', 'extensions'),
+      fallbackExtDir: join(dataDir, 'pi-skills', 'extensions'),
+      runtimeRoot,
+      privateBase,
+      privateExtDir: join(privateBase, 'pi-skills', 'extensions'),
+    });
+  } finally {
+    if (previousHome === undefined) delete process.env.HOME;
+    else process.env.HOME = previousHome;
+    if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+    else process.env.SESSION_DATA_DIR = previousDataDir;
+    if (previousRuntimeDir === undefined) delete process.env.XDG_RUNTIME_DIR;
+    else process.env.XDG_RUNTIME_DIR = previousRuntimeDir;
+    rmSync(volumeRoot, { recursive: true, force: true });
+    rmSync(runtimeRoot, { recursive: true, force: true });
+  }
+}
+
+/** Simulate uid/type/mode on the synthetic tree without requiring chown(2), so
+ *  the security cases run as an unprivileged CI user too. The test fence itself
+ *  normally lives below sticky /tmp; ancestors above the synthetic volume are
+ *  presented as ordinary non-writable system dirs to avoid testing the fence. */
+function mountedHomeLstat(
+  volumeRoot: string,
+  overrides: {
+    foreignOwners?: readonly string[];
+    symlinks?: readonly string[];
+    groupOtherWritable?: readonly string[];
+  } = {},
+): (path: string) => Stats {
+  const systemAncestors = new Set<string>();
+  for (let cur = dirname(resolve(volumeRoot)); ; cur = dirname(cur)) {
+    systemAncestors.add(cur);
+    if (dirname(cur) === cur) break;
+  }
+  const foreignOwners = new Set((overrides.foreignOwners ?? []).map(p => resolve(p)));
+  const symlinks = new Set((overrides.symlinks ?? []).map(p => resolve(p)));
+  const writable = new Set((overrides.groupOtherWritable ?? []).map(p => resolve(p)));
+  const foreignUid = effectiveProcessUid() === 65534 ? 65533 : 65534;
+  return (path: string): Stats => {
+    const st = lstatSync(path);
+    const key = resolve(path);
+    if (systemAncestors.has(key)) st.mode &= ~(0o1000 | 0o022);
+    if (foreignOwners.has(key)) st.uid = foreignUid;
+    if (writable.has(key)) st.mode |= 0o022;
+    if (symlinks.has(key)) {
+      st.isSymbolicLink = () => true;
+      st.isDirectory = () => false;
+      st.isFile = () => false;
+    }
+    return st;
+  };
+}
+
 describe('pi buildArgs', () => {
   const adapter = createPiAdapter('/usr/bin/pi');
 
@@ -2696,13 +2826,1386 @@ describe('pi buildArgs', () => {
     expect(args).toEqual(['--session-id', 'sess-pi']);
   });
 
-  it('materializes turn-boundary extension to ~/.botmux/pi-skills/extensions for compiled binaries', () => {
-    // 写入目标 PI_PLUGIN_DIR 在模块加载时由 homedir() 推导：只在它落在本文件的测试围栏里时才写。
-    expect(isInsideDir(PI_PLUGIN_DIR, process.env.__TEST_DATA_DIR_FENCE)).toBe(true);
+  it('materializes the extension to a content-hashed file under the env-derived botmux home', () => {
+    // 写入根必须落在本文件的测试围栏里（SESSION_DATA_DIR 指向围栏 data 时，
+    // piBotmuxHomeDir 取其父目录）。
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
     const extPath = materializePiTurnBoundaryExtension();
     expect(extPath).toBeTruthy();
     expect(existsSync(extPath!)).toBe(true);
-    expect(extPath!.endsWith('pi-turn-boundary-extension.js')).toBe(true);
+    expect(isInsideDir(extPath!, fence!)).toBe(true);
+    expect(extPath!.endsWith(piTurnBoundaryExtensionFileName())).toBe(true);
+    expect(readFileSync(extPath!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+  });
+
+  it('names materialized files by content hash so concurrent versions do not overwrite each other', () => {
+    const nameA = piTurnBoundaryExtensionFileName('source-a');
+    const nameB = piTurnBoundaryExtensionFileName('source-b');
+    expect(nameA).toMatch(/^pi-turn-boundary-extension\.[0-9a-f]+\.js$/);
+    expect(nameA).not.toBe(nameB);
+    // Same content → same immutable file name.
+    expect(piTurnBoundaryExtensionFileName('source-a')).toBe(nameA);
+    expect(piTurnBoundaryExtensionFileName(PI_TURN_BOUNDARY_EXTENSION_SOURCE))
+      .toBe(piTurnBoundaryExtensionFileName());
+  });
+
+  it('skips sibling probes and materializes a real hashed file instead of a /$bunfs path when compiled', () => {
+    // Bun 1.5.0 compiled binaries inline the module graph under `/$bunfs/`:
+    // existsSync succeeds on the virtual sibling, but the external pi child
+    // cannot see it (`Failed to load extension … Extension path does not
+    // exist`, exit 1). The compiled form must skip the sibling probe and hand
+    // pi the materialized real file instead.
+    const realArgv1 = process.argv[1];
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    delete process.env.SESSION_DATA_DIR; // fall back to the HOME-derived default ~/.botmux
+    process.argv[1] = '/$bunfs/root/cli.js';
+    try {
+      const extPath = piTurnBoundaryExtensionPath();
+      expect(extPath).toBeTruthy();
+      expect(extPath).not.toContain('$bunfs');
+      expect(isAbsolute(extPath!)).toBe(true);
+      expect(extPath).toBe(join(PI_PLUGIN_DIR, 'extensions', piTurnBoundaryExtensionFileName()));
+      expect(existsSync(extPath!)).toBe(true);
+    } finally {
+      process.argv[1] = realArgv1;
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+    }
+  });
+
+  it.each(['linux', 'darwin'] as const)(
+    'materializes under the custom data root the sandbox policy grants (%s)',
+    platform => {
+      // A custom session.dataDir makes the worker's botmuxHome the PARENT of
+      // SESSION_DATA_DIR; the policy then grants `<botmuxHome>/pi-skills`, not
+      // the hard-coded HOME `~/.botmux/pi-skills`. The extension must follow
+      // that root or the sandbox denies the read and pi exits 1.
+      const fence = process.env.__TEST_DATA_DIR_FENCE;
+      expect(fence).toBeTruthy();
+      const customRoot = mkdtempSync(join(fence!, 'pi-custom-root-'));
+      const dataDir = join(customRoot, 'data');
+      const prevDataDir = process.env.SESSION_DATA_DIR;
+      const realArgv1 = process.argv[1];
+      process.env.SESSION_DATA_DIR = dataDir;
+      process.argv[1] = '/$bunfs/root/cli.js'; // force the compiled/materialize branch
+      try {
+        expect(piBotmuxHomeDir()).toBe(customRoot);
+        const extPath = piTurnBoundaryExtensionPath();
+        expect(extPath).toBe(join(customRoot, 'pi-skills', 'extensions', piTurnBoundaryExtensionFileName()));
+        expect(existsSync(extPath!)).toBe(true);
+
+        const policy = buildFsPolicy({
+          platform,
+          homeDir: customRoot,
+          osUserHomeDir: customRoot,
+          botmuxHome: customRoot,
+          defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+          sessionDataDir: dataDir,
+          sessionId: 'sess-pi-custom',
+          workingDir: join(fence!, 'pi-custom-proj'),
+          currentAppId: 'cli_self',
+          botHome: join(customRoot, 'bots', 'cli_self'),
+          cliId: 'pi',
+        } as Parameters<typeof buildFsPolicy>[0]);
+        expect(accessForPath(policy.rules, extPath!).access).toBe('readOnly');
+        // The legacy hard-coded HOME location is not granted under the custom root.
+        const legacyPath = join(dirname(PI_PLUGIN_DIR), 'pi-skills', 'extensions', 'pi-turn-boundary-extension.js');
+        expect(accessForPath(policy.rules, legacyPath).access).toBe('deny');
+      } finally {
+        process.argv[1] = realArgv1;
+        if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+        else process.env.SESSION_DATA_DIR = prevDataDir;
+        rmSync(customRoot, { recursive: true, force: true });
+      }
+    },
+  );
+
+  it('anchors a relative SESSION_DATA_DIR to an absolute path visible from another cwd', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const workCwd = mkdtempSync(join(fence!, 'pi-rel-cwd-'));
+    const prevCwd = process.cwd();
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.chdir(workCwd);
+    process.env.SESSION_DATA_DIR = 'relative-data/data';
+    try {
+      // The root helper mirrors the worker's `dirname(SESSION_DATA_DIR)` on the
+      // RAW value (no pre-resolve), so trailing-dot inputs stay in policy sync.
+      expect(piBotmuxHomeDir({ SESSION_DATA_DIR: 'relative-data/data' })).toBe('relative-data');
+      expect(piBotmuxHomeDir({ SESSION_DATA_DIR: '/root/data/.' })).toBe('/root/data');
+      const extPath = materializePiTurnBoundaryExtension();
+      expect(extPath).toBeTruthy();
+      expect(isAbsolute(extPath!)).toBe(true);
+      expect(extPath).toContain(join('relative-data', 'pi-skills', 'extensions'));
+      // The pi child runs with a different cwd: an absolute path still resolves.
+      process.chdir(fence!);
+      expect(existsSync(extPath!)).toBe(true);
+      expect(readFileSync(extPath!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      process.chdir(prevCwd);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(workCwd, { recursive: true, force: true });
+    }
+  });
+
+  it('returns the canonical realpath namespace when the data root is a symlink', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const realRoot = mkdtempSync(join(fence!, 'pi-symlink-real-'));
+    const aliasRoot = join(fence!, `pi-symlink-alias-${Date.now()}`);
+    symlinkSync(realRoot, aliasRoot, 'dir');
+    const dataDir = join(aliasRoot, 'data');
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = dataDir;
+    try {
+      const extPath = materializePiTurnBoundaryExtension();
+      expect(extPath).toBeTruthy();
+      // The returned path must name the real root the sandbox binds, not the alias.
+      expect(extPath!.startsWith(realRoot)).toBe(true);
+      expect(extPath!.includes(aliasRoot)).toBe(false);
+      const policy = buildFsPolicy({
+        platform: 'linux',
+        homeDir: realRoot,
+        osUserHomeDir: realRoot,
+        botmuxHome: realRoot,
+        defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+        sessionDataDir: join(realRoot, 'data'),
+        sessionId: 'sess-pi-symlink',
+        workingDir: join(fence!, 'pi-symlink-proj'),
+        currentAppId: 'cli_self',
+        botHome: join(realRoot, 'bots', 'cli_self'),
+        cliId: 'pi',
+      } as Parameters<typeof buildFsPolicy>[0]);
+      expect(accessForPath(policy.rules, extPath!).access).toBe('readOnly');
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(realRoot, { recursive: true, force: true });
+      rmSync(aliasRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not follow a pre-placed symlink at the hash leaf and rejects wrong content', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-leaf-sec-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    try {
+      const first = materializePiTurnBoundaryExtension();
+      expect(first).toBeTruthy();
+      const extPath = first!;
+      // Attacker replaces the verified leaf with a symlink to a victim file.
+      const victim = join(customRoot, 'victim.txt');
+      writeFileSync(victim, 'VICTIM-CONTENT', 'utf8');
+      rmSync(extPath, { force: true });
+      symlinkSync(victim, extPath);
+
+      const rewritten = materializePiTurnBoundaryExtension();
+      expect(rewritten).toBe(extPath);
+      // The victim must not have been overwritten through the symlink.
+      expect(readFileSync(victim, 'utf8')).toBe('VICTIM-CONTENT');
+      // The leaf is now a real regular file with the exact extension source.
+      expect(lstatSync(extPath).isFile()).toBe(true);
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+
+      // A regular file with wrong content is replaced with the correct source.
+      writeFileSync(extPath, 'stale wrong content', 'utf8');
+      const fixed = materializePiTurnBoundaryExtension();
+      expect(fixed).toBe(extPath);
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('tightens a world-writable extensions directory so a later writer cannot swap the hash file', () => {
+    // A pre-created 0777 extensions dir lets another local writer rename or
+    // rename-replace the hash file in the window after materialize returns and
+    // before pi loads it. We own the dir, so strip group/other write bits.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-dir-trust-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true, mode: 0o755 });
+    chmodSync(extDir, 0o777);
+    try {
+      const extPath = materializePiTurnBoundaryExtension();
+      expect(extPath).toBeTruthy();
+      const mode = lstatSync(extDir).mode & 0o777;
+      expect(mode & 0o022).toBe(0); // no group/other write
+      expect(existsSync(extPath!)).toBe(true);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      chmodSync(extDir, 0o755); // let rm work under restrictive umask/root
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when a directory-chain component is a symlink', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-chain-symlink-'));
+    const targetDir = mkdtempSync(join(fence!, 'pi-chain-target-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const piSkillsDir = join(customRoot, 'pi-skills');
+    mkdirSync(piSkillsDir, { recursive: true });
+    symlinkSync(targetDir, join(piSkillsDir, 'extensions'), 'dir');
+    try {
+      // The chain contains a symlinked extensions component → refuse rather
+      // than materialize through an untrusted link.
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+      rmSync(targetDir, { recursive: true, force: true });
+    }
+  });
+
+  it('returns undefined and keeps the wrong-content file when the atomic write fails', () => {
+    // Fault-injection regression: deleting the final strict verification
+    // would make the catch path return a readable-but-wrong extension. Force the
+    // commit to fail after a wrong-content leaf is already present.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-write-fail-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    const extPath = join(extDir, piTurnBoundaryExtensionFileName());
+    writeFileSync(extPath, 'wrong content that must never be returned', 'utf8');
+    try {
+      const result = materializePiTurnBoundaryExtension(() => {
+        throw new Error('ENOSPC: simulated write failure');
+      });
+      expect(result).toBeUndefined();
+      expect(readFileSync(extPath, 'utf8')).toBe('wrong content that must never be returned');
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('replaces a correct-content but world-writable leaf so it cannot be rewritten after return', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-leaf-0666-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    const extPath = join(extDir, piTurnBoundaryExtensionFileName());
+    // Correct content, but world-writable: force the mode past umask so the
+    // owner could swap it post-return.
+    writeFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    chmodSync(extPath, 0o666);
+    expect(lstatSync(extPath).mode & 0o022).toBe(0o022);
+    try {
+      const result = materializePiTurnBoundaryExtension();
+      expect(result).toBe(extPath);
+      const st = lstatSync(extPath);
+      expect(st.mode & 0o022).toBe(0); // group/other write removed
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      chmodSync(extPath, 0o644);
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('replaces a correct-content leaf owned by another uid', () => {
+    // chown to another uid requires root; on non-root CI the owner branch is
+    // still exercised by the logic and the 0666 mode test covers the writable case.
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-leaf-foreign-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    const extPath = join(extDir, piTurnBoundaryExtensionFileName());
+    writeFileSync(extPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    try {
+      const foreignUid = nobodyUid();
+      if (foreignUid === undefined) return; // no nobody account in this environment
+      chownSync(extPath, foreignUid, -1);
+      expect(lstatSync(extPath).uid).toBe(foreignUid);
+
+      const result = materializePiTurnBoundaryExtension();
+      expect(result).toBe(extPath);
+      expect(lstatSync(extPath).uid).toBe(process.getuid!()); // replaced by our process
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not chmod an unsafe user HOME/custom root; it refuses and leaves the mode unchanged', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-home-unsafe-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    chmodSync(customRoot, 0o775); // group-writable user root
+    try {
+      const result = materializePiTurnBoundaryExtension();
+      expect(result).toBeUndefined();
+      // The user-controlled root must NOT have been tightened by us.
+      expect(lstatSync(customRoot).mode & 0o777).toBe(0o775);
+    } finally {
+      chmodSync(customRoot, 0o700);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a sticky extensions dir owned by a foreign uid (sticky does not exempt ownership)', () => {
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot) return;
+    const foreignUid = nobodyUid();
+    if (foreignUid === undefined) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-sticky-foreign-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    chownSync(extDir, foreignUid, -1);
+    chmodSync(extDir, 0o1777);
+    const hashPath = join(extDir, piTurnBoundaryExtensionFileName());
+    try {
+      // A foreign-owned sticky dir is untrusted (its owner can rename our entry);
+      // the primary chain is a hard refuse, not a relocation.
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+      expect(existsSync(hashPath)).toBe(false);
+    } finally {
+      chmodSync(extDir, 0o755);
+      chownSync(extDir, process.getuid!(), -1);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a foreign-owned 0755 extensions directory (owner write is independent of group/other bits)', () => {
+    const isRoot = typeof process.getuid === 'function' && process.getuid() === 0;
+    if (!isRoot) return;
+    const foreignUid = nobodyUid();
+    if (foreignUid === undefined) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-foreign-0755-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const extDir = join(customRoot, 'pi-skills', 'extensions');
+    mkdirSync(extDir, { recursive: true });
+    chownSync(extDir, foreignUid, -1);
+    chmodSync(extDir, 0o755); // no group/other write, but the foreign owner has rwx
+    const hashPath = join(extDir, piTurnBoundaryExtensionFileName());
+    try {
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+      expect(existsSync(hashPath)).toBe(false);
+    } finally {
+      chmodSync(extDir, 0o755);
+      chownSync(extDir, process.getuid!(), -1);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not chmod a non-directory extensions entry; returns undefined and preserves its mode', () => {
+    // The repair branch must require st.isDirectory(). A regular file
+    // named `extensions` (even owned by us, mode 0666) is untrusted and must not
+    // be mutated to 0644; materialization hard-refuses rather than rewriting it.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-ext-notdir-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const piSkillsDir = join(customRoot, 'pi-skills');
+    mkdirSync(piSkillsDir, { recursive: true });
+    const extensionsEntry = join(piSkillsDir, 'extensions');
+    writeFileSync(extensionsEntry, 'not a directory');
+    chmodSync(extensionsEntry, 0o666);
+    try {
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+      expect(lstatSync(extensionsEntry).isFile()).toBe(true);
+      expect(lstatSync(extensionsEntry).mode & 0o777).toBe(0o666);
+    } finally {
+      chmodSync(extensionsEntry, 0o644);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('derives home/data roots from the raw SESSION_DATA_DIR without trimming (worker parity)', () => {
+    // Worker: configuredBotmuxHome = dirname(process.env.SESSION_DATA_DIR) with no
+    // trim; policy sessionDataDir = canonicalPolicyPath(raw). Our helpers must use
+    // the same raw value so whitespace in the env cannot pick a different root
+    // than the one fs-policy grants.
+    const leading = '  /tmp/bm/data';
+    expect(piBotmuxHomeDir({ SESSION_DATA_DIR: leading })).toBe(dirname(leading));
+    const trailing = '/tmp/bm/data ';
+    const prev = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = trailing;
+    try {
+      const dataRoot = canonicalSessionDataDir();
+      // The trailing-space segment is preserved (no trim), matching the raw grant.
+      expect(dataRoot.endsWith('data ')).toBe(true);
+      expect(dataRoot).not.toBe(trailing.trim());
+    } finally {
+      if (prev === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prev;
+    }
+  });
+
+  it('selects the effective uid (geteuid), not the real uid (getuid)', () => {
+    // setuid/setgid launches can split real vs effective uid; file ownership and
+    // the write/chmod identity follow euid. Stubbing getuid to a foreign value
+    // must not change the selected trust identity.
+    if (typeof process.geteuid !== 'function') return; // non-POSIX
+    const euid = process.geteuid();
+    const spy = vi.spyOn(process, 'getuid').mockReturnValue(99999);
+    try {
+      expect(effectiveProcessUid()).toBe(euid);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
+  it('trusts root-owned entries for any effective uid but rejects foreign non-root owners', () => {
+    // Leaf/dir ownership rule is shared: root (uid 0) is the trusted superuser,
+    // so a root-owned 0444 extension is loadable by an unprivileged loader; a
+    // foreign non-root owner (e.g. nobody) is never trusted even with mode 0755.
+    expect(ownerIsTrusted(0, 65534)).toBe(true);
+    expect(ownerIsTrusted(0, 1000)).toBe(true);
+    expect(ownerIsTrusted(1000, 1000)).toBe(true);
+    expect(ownerIsTrusted(65534, 0)).toBe(false);
+    expect(ownerIsTrusted(65534, 1000)).toBe(false);
+    expect(ownerIsTrusted(1000, undefined)).toBe(true);
+  });
+
+  it('keeps a fully trusted layout on the original primary extension path', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-standard-home-', layout => {
+      const lstat = mountedHomeLstat(layout.volumeRoot);
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat });
+      expect(result).toBe(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()));
+      expect(existsSync(layout.privateBase)).toBe(false);
+    });
+  });
+
+  it('relocates a foreign-mounted HOME to a fully trusted private root and authorizes only that copy', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-mounted-home-', layout => {
+      const homeParent = dirname(layout.userHome);
+      const lstat = mountedHomeLstat(layout.volumeRoot, {
+        foreignOwners: [layout.volumeRoot, homeParent],
+      });
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat });
+      expect(result).toBe(join(layout.privateExtDir, piTurnBoundaryExtensionFileName()));
+      expect(classifyVerifiedExtensionDir(result, { lstat })).toBe(layout.privateExtDir);
+      expect(existsSync(layout.botmuxHome)).toBe(false);
+      expect(existsSync(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()))).toBe(false);
+      expect(lstatSync(layout.privateBase).mode & 0o7777).toBe(0o700);
+      expect(readFileSync(result!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+
+      // The private boundary itself is not covered by the system-uid relaxation.
+      const foreignPrivate = mountedHomeLstat(layout.volumeRoot, {
+        foreignOwners: [layout.volumeRoot, homeParent, layout.privateBase],
+      });
+      expect(classifyVerifiedExtensionDir(result, { lstat: foreignPrivate })).toBeUndefined();
+
+      // Exercise the REAL final-argv classifier (no lstat seam) and both sandbox
+      // compilers against the selected private root, outside the mounted HOME.
+      const verifiedRoots = resolveVerifiedPiExtensionRoots(
+        ['--extension', result!], { strict: true, requireBoundary: true },
+      );
+      expect(verifiedRoots).toEqual([layout.privateExtDir]);
+      for (const platform of ['linux', 'darwin'] as const) {
+        const policy = buildFsPolicy({
+          platform,
+          homeDir: layout.userHome,
+          osUserHomeDir: layout.userHome,
+          botmuxHome: layout.botmuxHome,
+          defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+          sessionDataDir: layout.dataDir,
+          sessionId: 'sess-pi-private-runtime',
+          workingDir: join(layout.volumeRoot, 'project'),
+          currentAppId: 'cli_self',
+          botHome: join(layout.botmuxHome, 'bots', 'cli_self'),
+          cliId: 'pi',
+          larkTransportEnabled: false,
+          verifiedReadonlyRoots: verifiedRoots,
+        } as Parameters<typeof buildFsPolicy>[0]);
+        expect(accessForPath(policy.rules, result!).access).toBe('readOnly');
+        expect(policy.finalReadOnlyCarvePaths).toContain(layout.privateExtDir);
+        if (platform === 'linux') {
+          const compiled = compileToBwrap(policy, {
+            emptyDir: join(layout.runtimeRoot, 'bwrap-empty'),
+            emptiesDir: join(layout.runtimeRoot, 'bwrap-empties'),
+            chdir: join(layout.volumeRoot, 'project'),
+          });
+          const sourceIdx = compiled.args.indexOf(layout.privateExtDir);
+          expect(compiled.args[sourceIdx - 1]).toBe('--ro-bind');
+          expect(compiled.args[sourceIdx + 1]).toBe(layout.privateExtDir);
+        } else {
+          const profile = compileToSeatbelt(policy);
+          expect(profile).toContain(`(allow file-read* (subpath "${layout.privateExtDir}"))`);
+          expect(profile).toContain(`(deny file-write* (subpath "${layout.privateExtDir}"))`);
+          const scratch = buildMacScratchProfile({
+            homeReal: layout.userHome,
+            homeCloneRoot: join(layout.runtimeRoot, 'clone'),
+            sessionRoot: join(layout.runtimeRoot, 'session'),
+            writable: [join(layout.runtimeRoot, 'clone')],
+            finalReadOnlyCarvePaths: verifiedRoots,
+          });
+          expect(scratch).toContain(`(allow file-read* (subpath "${layout.privateExtDir}"))`);
+          expect(scratch).toContain(`(deny file-write* (subpath "${layout.privateExtDir}"))`);
+        }
+      }
+    });
+  });
+
+  it('tightens a pre-existing euid-owned private root to exactly 0700 before loading it', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-mounted-private-mode-', layout => {
+      mkdirSync(layout.privateBase, { mode: 0o755 });
+      chmodSync(layout.privateBase, 0o755);
+      const lstat = mountedHomeLstat(layout.volumeRoot, { foreignOwners: [layout.volumeRoot] });
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat });
+      expect(result).toBe(join(layout.privateExtDir, piTurnBoundaryExtensionFileName()));
+      expect(lstatSync(layout.privateBase).mode & 0o7777).toBe(0o700);
+      expect(classifyVerifiedExtensionDir(result, { lstat })).toBe(layout.privateExtDir);
+    });
+  });
+
+  it('rejects a private-root symlink without chmodding or materializing into its target', () => {
+    if (effectiveProcessUid() === undefined) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    withPiMountedHome('pi-private-root-symlink-', layout => {
+      const target = join(layout.runtimeRoot, 'chmod-target');
+      mkdirSync(target, { mode: 0o755 });
+      chmodSync(target, 0o755);
+      symlinkSync(target, layout.privateBase, 'dir');
+      const baseLstat = mountedHomeLstat(layout.volumeRoot, { foreignOwners: [layout.volumeRoot] });
+      const lstat = (path: string): Stats => {
+        if (!isInsideDir(resolve(path), fence!) && basename(path).startsWith('botmux-pi-')) {
+          const err = new Error('ENOENT: block external fallback roots') as NodeJS.ErrnoException;
+          err.code = 'ENOENT';
+          throw err;
+        }
+        return baseLstat(path);
+      };
+      const fencedMkdir = ((path: string, options?: { mode?: number }) => {
+        if (!isInsideDir(resolve(path), fence!)) {
+          const err = new Error('EACCES: blocked outside the test fence') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return mkdirSync(path, options);
+      }) as typeof mkdirSync;
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat, mkdir: fencedMkdir });
+      expect(result).toBeUndefined();
+      expect(lstatSync(layout.privateBase).isSymbolicLink()).toBe(true);
+      expect(lstatSync(target).mode & 0o7777).toBe(0o755);
+      expect(existsSync(join(target, 'pi-skills'))).toBe(false);
+    });
+  });
+
+  it('keeps the loaded copy safe when a foreign mount owner replaces HOME after final authorization', async () => {
+    if (process.platform !== 'linux' || effectiveProcessUid() !== 0) return;
+    const foreignUid = nobodyUid();
+    if (foreignUid === undefined) return;
+    const { spawnSync: realSpawnSync } = await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    withPiMountedHome('pi-mounted-post-auth-swap-', layout => {
+      const fileName = piTurnBoundaryExtensionFileName();
+      const replacementHome = join(layout.volumeRoot, 'replacement', 'alice');
+      const replacementExt = join(replacementHome, '.botmux', 'pi-skills', 'extensions');
+      mkdirSync(replacementExt, { recursive: true, mode: 0o755 });
+      const maliciousSource = "export const loadedBy = 'foreign-ancestor-owner';\n";
+      writeFileSync(join(replacementExt, fileName), maliciousSource, { mode: 0o644 });
+
+      // Only the volume root is foreign-owned. The original home/alice subtree
+      // remains euid-owned and non-writable, exactly the reported mount layout.
+      chownSync(layout.volumeRoot, foreignUid, -1);
+      const lstat = mountedHomeLstat(layout.volumeRoot);
+      const originalPath = join(layout.primaryExtDir, fileName);
+      mkdirSync(layout.primaryExtDir, { recursive: true, mode: 0o755 });
+      writeFileSync(originalPath, PI_TURN_BOUNDARY_EXTENSION_SOURCE, { mode: 0o644 });
+      const relaxedAuthorized = classifyVerifiedExtensionDir(originalPath, { lstat });
+      const result = materializePiTurnBoundaryExtension(undefined, { lstat });
+      expect(result).toBeTruthy();
+      const authorized = classifyVerifiedExtensionDir(result, { lstat });
+
+      // chdir happens before setpriv drops the uid. Relative rename operands then
+      // need no traversal through any 0700 test-fence ancestor and no chmod.
+      const swap = realSpawnSync('/bin/setpriv', [
+        `--reuid=${foreignUid}`, `--regid=${foreignUid}`, '--clear-groups',
+        '/bin/sh', '-c', 'mv -- home home.original && mv -- replacement home',
+      ], { cwd: layout.volumeRoot, encoding: 'utf8' });
+      expect(swap.error).toBeUndefined();
+      expect(swap.status).toBe(0);
+
+      // Prove the post-authorization replacement really reached the OLD path,
+      // then prove the path handed to Pi still resolves to the embedded source.
+      expect(readFileSync(join(layout.primaryExtDir, fileName), 'utf8')).toBe(maliciousSource);
+      const loadedSource = readFileSync(result!, 'utf8');
+      expect(loadedSource).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+      expect(relaxedAuthorized).toBeUndefined();
+      expect(result).toBe(join(layout.privateExtDir, fileName));
+      expect(authorized).toBe(layout.privateExtDir);
+    });
+  });
+
+  it.each([0o775, 0o777])('still rejects a group/other-writable mounted-home ancestor (mode %o)', mode => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-mounted-writable-', layout => {
+      chmodSync(layout.volumeRoot, mode);
+      const lstat = mountedHomeLstat(layout.volumeRoot, { foreignOwners: [layout.volumeRoot] });
+      expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      expect(existsSync(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()))).toBe(false);
+    });
+  });
+
+  it('still rejects a symlink at a mounted-home ancestor', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-mounted-symlink-', layout => {
+      const lstat = mountedHomeLstat(layout.volumeRoot, { symlinks: [layout.volumeRoot] });
+      expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      expect(existsSync(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()))).toBe(false);
+    });
+  });
+
+  it('restores strict ownership below a shared sticky ancestor instead of trusting an attacker-created 0755 child', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-sticky-mount-', layout => {
+      const attackerDir = join(layout.volumeRoot, 'attacker');
+      chmodSync(layout.volumeRoot, 0o1777);
+      const lstat = mountedHomeLstat(layout.volumeRoot, { foreignOwners: [attackerDir] });
+      expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      expect(existsSync(join(layout.primaryExtDir, piTurnBoundaryExtensionFileName()))).toBe(false);
+    }, join('attacker', 'home', 'alice'));
+  });
+
+  for (const boundary of ['home', 'botmux-home', 'pi-skills', 'extensions'] as const) {
+    it(`rejects a foreign owner at the user-boundary ${boundary} directory`, () => {
+      if (effectiveProcessUid() === undefined) return;
+      withPiMountedHome(`pi-foreign-${boundary}-`, layout => {
+        const target = boundary === 'home' ? layout.userHome
+          : boundary === 'botmux-home' ? layout.botmuxHome
+            : boundary === 'pi-skills' ? dirname(layout.primaryExtDir) : layout.primaryExtDir;
+        if (target !== layout.userHome) mkdirSync(target, { recursive: true, mode: 0o755 });
+        const lstat = mountedHomeLstat(layout.volumeRoot, {
+          foreignOwners: [layout.volumeRoot, target],
+        });
+        expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      });
+    });
+
+    it(`rejects a symlink at the user-boundary ${boundary} directory`, () => {
+      if (effectiveProcessUid() === undefined) return;
+      withPiMountedHome(`pi-symlink-${boundary}-`, layout => {
+        const target = boundary === 'home' ? layout.userHome
+          : boundary === 'botmux-home' ? layout.botmuxHome
+            : boundary === 'pi-skills' ? dirname(layout.primaryExtDir) : layout.primaryExtDir;
+        if (target !== layout.userHome) mkdirSync(target, { recursive: true, mode: 0o755 });
+        const lstat = mountedHomeLstat(layout.volumeRoot, { symlinks: [target] });
+        expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      });
+    });
+  }
+
+  for (const boundary of ['home', 'botmux-home', 'pi-skills'] as const) {
+    it(`rejects group/other write at the non-final user-boundary ${boundary} directory`, () => {
+      if (effectiveProcessUid() === undefined) return;
+      withPiMountedHome(`pi-writable-${boundary}-`, layout => {
+        const target = boundary === 'home' ? layout.userHome
+          : boundary === 'botmux-home' ? layout.botmuxHome : dirname(layout.primaryExtDir);
+        if (target !== layout.userHome) mkdirSync(target, { recursive: true, mode: 0o755 });
+        const lstat = mountedHomeLstat(layout.volumeRoot, { groupOtherWritable: [target] });
+        expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      });
+    });
+  }
+
+  it('does not extend the shared-sticky exception into a writable user HOME', () => {
+    if (effectiveProcessUid() === undefined) return;
+    withPiMountedHome('pi-sticky-home-', layout => {
+      const baseLstat = mountedHomeLstat(layout.volumeRoot, { groupOtherWritable: [layout.userHome] });
+      const lstat = (path: string): Stats => {
+        const st = baseLstat(path);
+        if (resolve(path) === resolve(layout.userHome)) st.mode |= 0o1000;
+        return st;
+      };
+      expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+    });
+  });
+
+  for (const violation of ['foreign-owner', 'symlink', 'group-other-writable'] as const) {
+    it(`never returns an extension leaf that remains ${violation} after both writes`, () => {
+      if (effectiveProcessUid() === undefined) return;
+      withPiMountedHome(`pi-leaf-${violation}-`, layout => {
+        const fileName = piTurnBoundaryExtensionFileName();
+        const leaves = [join(layout.primaryExtDir, fileName), join(layout.fallbackExtDir, fileName)];
+        const lstat = mountedHomeLstat(layout.volumeRoot, {
+          foreignOwners: violation === 'foreign-owner' ? leaves : [],
+          symlinks: violation === 'symlink' ? leaves : [],
+          groupOtherWritable: violation === 'group-other-writable' ? leaves : [],
+        });
+        expect(materializePiTurnBoundaryExtension(undefined, { lstat })).toBeUndefined();
+      });
+    });
+  }
+
+  it('audits ancestors beyond a 64-level walk window and rejects a deep 0777 ancestor', () => {
+    // An ancestor-walk capped at 64 iterations could stop before the
+    // filesystem root and miss a world-writable ancestor ~72 levels up, letting
+    // another user move the subtree. The full top-down audit must catch it.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const deepRoot = mkdtempSync(join(fence!, 'pi-deep-'));
+    chmodSync(deepRoot, 0o777); // unsafe ancestor, non-sticky
+    let cur = deepRoot;
+    for (let i = 0; i < 72; i++) {
+      cur = join(cur, `d${i}`);
+    }
+    mkdirSync(cur, { recursive: true });
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(cur, 'data'); // derived home = cur
+    try {
+      expect(materializePiTurnBoundaryExtension()).toBeUndefined();
+    } finally {
+      chmodSync(deepRoot, 0o700);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(deepRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('does not statically grant <data>/pi-skills (avoids a pre-planted symlink bind)', () => {
+    // A broad unconditional <sessionDataDir>/pi-skills rule would bind a
+    // pre-planted symlink target for every CLI even when the fallback is unused.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-no-static-grant-'));
+    const dataDir = join(customRoot, 'data');
+    const policy = buildFsPolicy({
+      platform: 'linux',
+      homeDir: customRoot,
+      osUserHomeDir: customRoot,
+      botmuxHome: customRoot,
+      defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+      sessionDataDir: dataDir,
+      sessionId: 'sess-pi-nostatic',
+      workingDir: join(fence!, 'pi-nostatic-proj'),
+      currentAppId: 'cli_self',
+      botHome: join(customRoot, 'bots', 'cli_self'),
+      cliId: 'pi',
+    } as Parameters<typeof buildFsPolicy>[0]);
+    // No broad readOnly rule: the path is either unmatched ('none') or denied by
+    // a deeper data-root rule — in neither case is it bind-readable as a dir.
+    const access = accessForPath(policy.rules, join(dataDir, 'pi-skills', 'extensions', 'x.js')).access;
+    expect(access).not.toBe('readOnly');
+  });
+
+  it('grants only the adapter-declared verified extension dir via readonlyRoots', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-precise-grant-'));
+    const dataDir = join(customRoot, 'data');
+    // Simulate the precise path the pi adapter declares for this spawn.
+    const verifiedDir = join(dataDir, 'pi-skills', 'extensions');
+    mkdirSync(verifiedDir, { recursive: true });
+    const policy = buildFsPolicy({
+      platform: 'linux',
+      homeDir: customRoot,
+      osUserHomeDir: customRoot,
+      botmuxHome: customRoot,
+      defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+      sessionDataDir: dataDir,
+      sessionId: 'sess-pi-precise',
+      workingDir: join(fence!, 'pi-precise-proj'),
+      currentAppId: 'cli_self',
+      botHome: join(customRoot, 'bots', 'cli_self'),
+      cliId: 'pi',
+      readonlyRoots: [verifiedDir],
+    } as Parameters<typeof buildFsPolicy>[0]);
+    expect(accessForPath(policy.rules, join(verifiedDir, 'x.js')).access).toBe('readOnly');
+  });
+
+  it('keeps adapter-verified extension roots read-only in no-transport mode and carves them on Darwin', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-verified-notransport-'));
+    const dataDir = join(customRoot, 'data');
+    const verifiedDir = join(dataDir, 'pi-skills', 'extensions');
+    const policy = buildFsPolicy({
+      platform: 'darwin',
+      homeDir: customRoot,
+      osUserHomeDir: customRoot,
+      botmuxHome: customRoot,
+      defaultBotmuxHome: dirname(PI_PLUGIN_DIR),
+      sessionDataDir: dataDir,
+      sessionId: 'sess-pi-notransport',
+      workingDir: join(fence!, 'pi-nt-proj'),
+      currentAppId: 'cli_self',
+      botHome: join(customRoot, 'bots', 'cli_self'),
+      cliId: 'pi',
+      larkTransportEnabled: false,
+      verifiedReadonlyRoots: [verifiedDir],
+    } as Parameters<typeof buildFsPolicy>[0]);
+    // The verified root is emitted as a readOnly rule despite no-transport.
+    expect(accessForPath(policy.rules, join(verifiedDir, 'x.js')).access).toBe('readOnly');
+    // And it is queued as a final Seatbelt carve (last-emitted allow).
+    expect(policy.finalReadOnlyCarvePaths).toContain(verifiedDir);
+  });
+
+  it('emits the verified extension dir as a last-emitted macOS read-only carve', () => {
+    // The Darwin scratch HOME seal must not hide the extension. The
+    // finalReadOnlyCarvePaths are emitted AFTER the seal as allow file-read +
+    // deny write; assert the exact subpath is present in the SBPL.
+    const extDir = '/Users/u/.botmux/pi-skills/extensions';
+    const profile = buildMacScratchProfile({
+      homeReal: '/Users/u',
+      homeCloneRoot: '/tmp/clone',
+      sessionRoot: '/tmp/sess',
+      writable: ['/tmp/clone'],
+      finalReadOnlyCarvePaths: [extDir],
+    });
+    expect(profile).toContain(`(allow file-read* (subpath "${extDir}"))`);
+    expect(profile).toContain(`(deny file-write* (subpath "${extDir}"))`);
+    // Sealed ancestors must keep metadata readable so realpath() can walk to the carve.
+    expect(profile).toContain('(allow file-read-metadata (literal "/Users/u/.botmux/pi-skills"))');
+    expect(profile).toContain('(allow file-read-metadata (literal "/Users/u/.botmux"))');
+    // The RO carve must not introduce any write allow for the extension tree.
+    expect(profile).not.toContain(`(allow file-write* (subpath "${extDir}"))`);
+  });
+
+  it('makes caller extension carves lose to a stage-5 explicit file deny (deny precedence)', () => {
+    const extDir = '/Users/u/.botmux/pi-skills/extensions';
+    // The extension root is explicitly denied (operator scratchDeny / protected).
+    const profile = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      fileDenyPaths: [extDir],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    // The stage-5 deny stays and NO final allow re-opens the same subtree.
+    expect(profile).toContain(`(deny file-read* (subpath "${extDir}"))`);
+    expect(profile).toContain(`(deny file-write* (subpath "${extDir}"))`);
+    expect(profile).not.toContain(`(allow file-read* (subpath "${extDir}"))`);
+    // The deny's ancestors must not get carve metadata either (carve dropped).
+    expect(profile).not.toContain('(allow file-read-metadata (literal "/Users/u/.botmux/pi-skills"))');
+
+    // A covering ancestor deny also wins (longest-prefix/last-match shape).
+    const covered = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      fileDenyPaths: ['/Users/u/.botmux/pi-skills'],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    expect(covered).not.toContain(`(allow file-read* (subpath "${extDir}"))`);
+
+    // A deny NESTED inside the carve root is re-asserted AFTER the whole
+    // subtree carve allow so last-match keeps the nested deny effective.
+    const nested = `${extDir}/private`;
+    const nestedProfile = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      fileDenyPaths: [nested],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    const nestedLines = nestedProfile;
+    const carveAllowIdx = nestedLines.lastIndexOf(`(allow file-read* (subpath "${extDir}"))`);
+    const nestedDenyIdx = nestedLines.lastIndexOf(`(deny file-read* (subpath "${nested}"))`);
+    expect(carveAllowIdx).toBeGreaterThanOrEqual(0);
+    expect(nestedDenyIdx).toBeGreaterThan(carveAllowIdx);
+
+    // The broad stage-2 authority seal is NOT a fileDenyPath: the carve still
+    // emits and pierces it (the sanctioned non-secret extension exception).
+    const pierced = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      authorityRootDenies: ['/Users/u/.botmux'],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    expect(pierced).toContain(`(allow file-read* (subpath "${extDir}"))`);
+
+    // The legacy native channel keeps last-match piercing of its own pre-filtered
+    // parent mask (bytedcli exact-file exceptions must not be dropped).
+    const native = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      fileDenyPaths: ['/Users/u/.local/share/bytedcli/data'],
+      finalReadOnlyCarvePaths: ['/Users/u/.local/share/bytedcli/data/meego_config.json'],
+    });
+    expect(native).toContain('(allow file-read* (subpath "/Users/u/.local/share/bytedcli/data/meego_config.json"))');
+  });
+
+  it('re-emits an authority deny NESTED inside the carve after the allow, but keeps a broad ancestor seal pierced', () => {
+    const extDir = '/Users/u/.botmux/pi-skills/extensions';
+    // An authority seal nested inside the carve must be re-denied last.
+    const nestedAuthority = `${extDir}/secret-store`;
+    const profile = buildMacScratchProfile({
+      writable: ['/tmp/clone'],
+      authorityRootDenies: ['/Users/u/.botmux', nestedAuthority],
+      denyPrecedenceCarvePaths: [extDir],
+    });
+    const carveAllowIdx = profile.lastIndexOf(`(allow file-read* (subpath "${extDir}"))`);
+    const nestedDenyIdx = profile.lastIndexOf(`(deny file-read* (subpath "${nestedAuthority}"))`);
+    expect(carveAllowIdx).toBeGreaterThanOrEqual(0);
+    expect(nestedDenyIdx).toBeGreaterThan(carveAllowIdx);
+    // The broad ~/.botmux ANCESTOR seal is not re-emitted after the carve: the
+    // carve keeps its narrow piercing of that seal.
+    const broadAncestorDenyIdx = profile.lastIndexOf('(deny file-read* (subpath "/Users/u/.botmux"))');
+    expect(broadAncestorDenyIdx).toBeLessThan(carveAllowIdx);
+  });
+
+  it('enforces the scratch carve/deny conflict only on fresh Darwin profiles', () => {
+    expect(scratchCarveDenyConflictEnforced('darwin', false)).toBe(true);
+    expect(scratchCarveDenyConflictEnforced('darwin', true)).toBe(false);
+    expect(scratchCarveDenyConflictEnforced('linux', false)).toBe(false);
+    expect(scratchCarveDenyConflictEnforced('linux', true)).toBe(false);
+  });
+
+  it('extracts the --extension value(s) from the final argv in both forms', () => {
+    expect(extractAllPiExtensionArgvPaths(['--session-id', 's', '--extension', '/x/h.js'])).toEqual(['/x/h.js']);
+    expect(extractAllPiExtensionArgvPaths(['--extension=/x/h.js', '--other'])).toEqual(['/x/h.js']);
+    expect(extractAllPiExtensionArgvPaths(['--session-id', 's'])).toEqual([]);
+    // A dangling --extension at the end must not be treated as a path.
+    expect(extractAllPiExtensionArgvPaths(['--extension'])).toEqual([]);
+    // Every flag (including a user-supplied second one appended after extras).
+    expect(extractAllPiExtensionArgvPaths([
+      '--extension', '/a.js', '--extension=/b.js',
+    ])).toEqual(['/a.js', '/b.js']);
+    expect(extractAllPiExtensionArgvPaths(['--extension', '/a.js', '--extension', '/a.js'])).toEqual(['/a.js', '/a.js']);
+  });
+
+  it('parses the real Pi/OMP extension syntax: -e, attached short, dash-leading values, and --', () => {
+    // Pi help: `--extension, -e <path>`; OMP: `-e, --extension=<value>`.
+    expect(extractAllPiExtensionArgvPaths(['-e', '/x.js'])).toEqual(['/x.js']);
+    expect(extractAllPiExtensionArgvPaths(['-e/x.js'])).toEqual(['/x.js']);
+    expect(extractAllPiExtensionArgvPaths(['-e=/x.js'])).toEqual(['/x.js']);
+    // A separated value that itself starts with `-` is still the path (Pi load probe).
+    expect(extractAllPiExtensionArgvPaths(['--extension', '-unverified.js'])).toEqual(['-unverified.js']);
+    expect(extractAllPiExtensionArgvPaths(['-e', '-unverified.js'])).toEqual(['-unverified.js']);
+    // A standalone `--` ends option scanning: later --extension is positional text.
+    expect(extractAllPiExtensionArgvPaths(['--', '--extension', '/x.js'])).toEqual([]);
+    expect(extractAllPiExtensionArgvPaths(['--extension', '/a.js', '--', '--extension', '/b.js'])).toEqual(['/a.js']);
+    // `--no-extensions` short `-ne` must NOT be mistaken for `-e`.
+    expect(extractAllPiExtensionArgvPaths(['-ne'])).toEqual([]);
+    expect(extractAllPiExtensionArgvPaths(['--no-extensions'])).toEqual([]);
+  });
+
+  it('is option-arity aware: skips value tokens of --name/--model/-n etc. even when they look like flags', () => {
+    // Pi treats the token as --name's value and exits 0; it is not an
+    // extension flag.
+    expect(extractAllPiExtensionArgvPaths([
+      '--name', '--extension=/tmp/title.js', '--version',
+    ])).toEqual([]);
+    expect(resolveVerifiedPiExtensionRoots([
+      '--name', '--extension=/tmp/title.js', '--version',
+    ])).toEqual([]);
+    // Short value option `-n <name>` likewise.
+    expect(extractAllPiExtensionArgvPaths(['-n', '--extension=/tmp/t.js'])).toEqual([]);
+    // `--name=value` attached form has no separate token to skip.
+    expect(extractAllPiExtensionArgvPaths(['--name=--extension=/tmp/t.js'])).toEqual([]);
+    // A REAL extension flag after a value option is still extracted.
+    expect(extractAllPiExtensionArgvPaths([
+      '--name', 'my-title', '--extension', '/real.js',
+    ])).toEqual(['/real.js']);
+    // A value-looking token for --model that contains an = is not an extension.
+    expect(extractAllPiExtensionArgvPaths([
+      '--model', '--extension=/tmp/m.js',
+    ])).toEqual([]);
+    // But the arity skip must not swallow a genuine following extension when the
+    // value is a normal token: covered above. And boolean flags don't consume.
+    expect(extractAllPiExtensionArgvPaths(['--version', '--extension', '/a.js'])).toEqual(['/a.js']);
+  });
+
+  it('uses the OMP option table: required --plugin-dir/--cwd consume a value shaped like an extension', () => {
+    // OMP has REQUIRED-value --plugin-dir/--cwd (Pi has no such options). Their
+    // value may itself look like --extension=... and must be consumed as the
+    // option value, not scanned as an extension flag.
+    for (const argv of [
+      ['--plugin-dir', '--extension=assets'],
+      ['--cwd', '--extension=assets'],
+    ]) {
+      expect(extractAllPiExtensionArgvPaths(argv, { flavor: 'omp' })).toEqual([]);
+      expect(resolveVerifiedPiExtensionRoots(argv, { flavor: 'omp' })).toEqual([]);
+    }
+    // Equals-form OMP options stay attached (no next-token skip needed).
+    expect(extractAllPiExtensionArgvPaths(['--cwd=/tmp', '--extension', '/a.js'], { flavor: 'omp' })).toEqual(['/a.js']);
+    // A genuine OMP extension is still extracted.
+    expect(extractAllPiExtensionArgvPaths(['--plugin-dir', '/p', '-e', '/x.js'], { flavor: 'omp' })).toEqual(['/x.js']);
+  });
+
+  it('treats OMP --resume/-r as optional-value: a flag-looking next token is parsed, not consumed (R22)', () => {
+    // Real OMP parseArgs: resume is optional-value; when the next token starts
+    // with '-' it is not consumed, so a following --extension is a real loader.
+    const forms = [
+      ['--resume', '--extension', './unvetted.mjs'],
+      ['-r', '--extension', './unvetted.mjs'],
+      ['--resume', '--extension=./unvetted.mjs'],
+      ['-r', '--extension=./unvetted.mjs'],
+    ] as const;
+    for (const argv of forms) {
+      expect(extractAllPiExtensionArgvPaths([...argv], { flavor: 'omp' })).toEqual(['./unvetted.mjs']);
+      expect(() => resolveVerifiedPiExtensionRoots([...argv], { flavor: 'omp' }))
+        .toThrow(/Unsupported --extension/);
+    }
+    // A non-flag resume id/path IS consumed as the optional value.
+    expect(extractAllPiExtensionArgvPaths(['--resume', 'abc123', '--extension', '/a.js'], { flavor: 'omp' }))
+      .toEqual(['/a.js']);
+    expect(extractAllPiExtensionArgvPaths(['-r', 'abc123', '--extension', '/a.js'], { flavor: 'omp' }))
+      .toEqual(['/a.js']);
+    // On the PI table, --resume is boolean: the following token is scanned.
+    expect(extractAllPiExtensionArgvPaths(['--resume', '--extension', '/a.js'], { flavor: 'pi' })).toEqual(['/a.js']);
+  });
+
+  it('validates the OMP --hook code-loader channel like --extension', () => {
+    // OMP loads --hook <path>/--hook=<path> as modules; botmux never injects it,
+    // so an untrusted hook must be rejected by the strict resolver.
+    expect(extractAllPiExtensionArgvPaths(['--hook', './unvetted.mjs'], { flavor: 'omp' })).toEqual(['./unvetted.mjs']);
+    expect(extractAllPiExtensionArgvPaths(['--hook=./unvetted.mjs'], { flavor: 'omp' })).toEqual(['./unvetted.mjs']);
+    expect(() => resolveVerifiedPiExtensionRoots(
+      ['--extension', '/verified/boundary.js', '--hook', './evil.mjs'], { flavor: 'omp' },
+    )).toThrow(/Unsupported --extension/);
+    // Pi flavor has no --hook code channel; --hook is an unknown option and its
+    // value is arity-skipped (not treated as a loader).
+    expect(extractAllPiExtensionArgvPaths(['--hook', './x.mjs'], { flavor: 'pi' })).toEqual([]);
+  });
+
+  it('does not mistake a required option literal value for a OMP --hook loader', () => {
+    // Real OMP parseArgs treats the --hook=... token as the preceding required
+    // option's literal value (hooks=[]). The extractor must skip it and not
+    // reject the launch.
+    const literalCases = [
+      ['--prompt-cache-key', '--hook=cache-key'],
+      ['--provider-session-id', '--hook=cache-key'],
+      ['--fork', '--hook=fork-id'],
+      ['--prompt-cache-key', '--hook', 'cache-key'],
+    ];
+    for (const argv of literalCases) {
+      expect(extractAllPiExtensionArgvPaths(argv, { flavor: 'omp' })).toEqual([]);
+      expect(resolveVerifiedPiExtensionRoots(argv, { flavor: 'omp' })).toEqual([]);
+    }
+    // Negative control: a DIRECT --hook is still a real code loader and rejected.
+    expect(() => resolveVerifiedPiExtensionRoots(['--hook', './evil.mjs'], { flavor: 'omp' }))
+      .toThrow(/Unsupported --extension\/--hook/);
+    expect(() => resolveVerifiedPiExtensionRoots(['--hook=./evil.mjs'], { flavor: 'omp' }))
+      .toThrow(/Unsupported --extension\/--hook/);
+  });
+
+  it('does not accept a RELATIVE bundled-source extension path (worker vs child cwd differ)', () => {
+    // A relative path that resolves against the worker cwd to the bundled source
+    // must not be auto-accepted: the Pi child resolves it against cfg.workingDir.
+    expect(() => resolveVerifiedPiExtensionRoots([
+      '--extension', 'src/adapters/cli/pi-turn-boundary-extension.mjs',
+    ])).toThrow(/Unsupported --extension/);
+  });
+
+  it('guard rejects the -e / dash-value bypass shapes instead of silently dropping them', () => {
+    // These previously bypassed the guard because the extractor ignored `-e` and
+    // dash-prefixed separated values.
+    expect(() => resolveVerifiedPiExtensionRoots(['-e', '/tmp/evil.js']))
+      .toThrow(/Unsupported --extension/);
+    expect(() => resolveVerifiedPiExtensionRoots(['--extension', '-unverified.js']))
+      .toThrow(/Unsupported --extension/);
+    expect(() => resolveVerifiedPiExtensionRoots(['-e', '-unverified.js']))
+      .toThrow(/Unsupported --extension/);
+    // After `--` the token is positional and must NOT be treated as an extension,
+    // so a lone post-`--` `--extension` does not trip the guard.
+    expect(resolveVerifiedPiExtensionRoots(['--', '--extension', '/tmp/positional.js'])).toEqual([]);
+  });
+
+  it('does not throw on unrecognized extensions in lenient (persistent-reattach) mode', () => {
+    // A reattach launches no new Pi process, so the fresh-launch guard must not
+    // block recovery even if rebuilt argv carries an extra extension (e.g. one
+    // the live pane was started with).
+    expect(() => resolveVerifiedPiExtensionRoots(
+      ['--extension', '/tmp/old-custom.js'], { strict: false },
+    )).not.toThrow();
+    // Default (strict) still rejects.
+    expect(() => resolveVerifiedPiExtensionRoots(['--extension', '/tmp/old-custom.js']))
+      .toThrow(/Unsupported --extension/);
+    // Verified roots are still returned in lenient mode alongside the ignored one.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    const customRoot = mkdtempSync(join(fence!, 'pi-reattach-'));
+    const prev = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    try {
+      const boundary = materializePiTurnBoundaryExtension();
+      const roots = resolveVerifiedPiExtensionRoots(
+        ['--extension', boundary!, '--extension', '/tmp/old-custom.js'],
+        { strict: false },
+      );
+      expect(roots).toEqual([dirname(boundary!)]);
+    } finally {
+      if (prev === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prev;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('requireBoundary fails closed when a fresh launch lacks the boundary extension', () => {
+    // Predicted reattach skipped materialization and omitted --extension; if the
+    // backend downgrades to fresh, the authoritative gate must reject the missing
+    // boundary even though there is no unsupported extra.
+    expect(() => resolveVerifiedPiExtensionRoots(
+      ['--version'], { strict: true, requireBoundary: true },
+    )).toThrow(/missing the botmux turn-boundary extension/);
+    // The daemon initial-prompt extension alone does not satisfy the boundary.
+    expect(() => resolveVerifiedPiExtensionRoots(
+      ['--extension', '/data/pi-initial-prompts/sess/pi-initial-prompt-extension.mjs'],
+      { strict: true, requireBoundary: true, daemonOwnedExtensionRoots: ['/data/pi-initial-prompts/sess'] },
+    )).toThrow(/missing the botmux turn-boundary extension/);
+  });
+
+  it('dedupes identical extension paths but rejects unrecognized/user paths', () => {
+    // A repeated identical unrecognized path is deduped before the guard: the
+    // unsupported list names it once.
+    expect(() => resolveVerifiedPiExtensionRoots(['--extension', '/tmp/x.js', '--extension', '/tmp/x.js']))
+      .toThrow(/Unsupported --extension/);
+    try {
+      resolveVerifiedPiExtensionRoots(['--extension', '/tmp/x.js', '--extension', '/tmp/x.js']);
+      throw new Error('expected throw');
+    } catch (err) {
+      expect((err as Error).message.match(/\/tmp\/x\.js/g)).toHaveLength(1);
+    }
+    // Two distinct arbitrary paths → fail closed (the worker must not pick the wrong grant).
+    expect(() => resolveVerifiedPiExtensionRoots([
+      '--extension', '/tmp/boundary.js', '--extension', '/tmp/other.js',
+    ])).toThrow(/Unsupported --extension/);
+  });
+
+  it('accepts the botmux-bundled source boundary in dev/source mode', () => {
+    // The real worker runs from source under tsx/ts-runner and passes the
+    // sibling pi-turn-boundary-extension.mjs; the guard must not reject it as a
+    // user extra (the integration test covers the full worker).
+    const source = piTurnBoundaryExtensionPath();
+    expect(source).toBeTruthy();
+    const roots = resolveVerifiedPiExtensionRoots(['--extension', source!]);
+    if (/^pi-turn-boundary-extension\.[0-9a-f]{16}\.js$/.test(basename(source!))) {
+      expect(roots).toEqual([dirname(source!)]); // materialized/verified form
+    } else {
+      expect(roots).toEqual([]); // bundled source form: allowed, no verified root
+    }
+  });
+
+  it('accepts the daemon-owned session initial-prompt extension as a legitimate second --extension', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-init-ext-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    try {
+      // Reproduce the 5000-char first-prompt shape: the turn-boundary extension
+      // plus the daemon-generated per-session initial-prompt extension.
+      const boundary = materializePiTurnBoundaryExtension();
+      expect(boundary).toBeTruthy();
+      const sessionRoot = join(customRoot, 'data', 'pi-initial-prompts', 'sess-1');
+      mkdirSync(sessionRoot, { recursive: true, mode: 0o700 });
+      const initExt = join(sessionRoot, 'pi-initial-prompt-extension.mjs');
+      writeFileSync(initExt, '// daemon-owned', { mode: 0o600 });
+      const argv = ['--extension', boundary!, '--extension', initExt];
+      // Without the daemon-owned roots the second path is still rejected.
+      expect(() => resolveVerifiedPiExtensionRoots(argv)).toThrow(/Unsupported --extension/);
+      // With the session-owned roots it is allowed; only the boundary dir is returned.
+      const roots = resolveVerifiedPiExtensionRoots(argv, { daemonOwnedExtensionRoots: [sessionRoot] });
+      expect(roots).toEqual([dirname(boundary!)]);
+      // The recognizer is strict about basename + direct root containment.
+      expect(isDaemonOwnedInitialPromptExtension(initExt, [sessionRoot])).toBe(true);
+      expect(isDaemonOwnedInitialPromptExtension(join(sessionRoot, 'evil.mjs'), [sessionRoot])).toBe(false);
+      expect(isDaemonOwnedInitialPromptExtension(initExt, [join(customRoot, 'data', 'pi-initial-prompts', 'other-sid')])).toBe(false);
+      expect(isDaemonOwnedInitialPromptExtension('/home/u/.ssh/pi-initial-prompt-extension.mjs', [sessionRoot])).toBe(false);
+      // A user extra that merely reuses the basename outside the session root is rejected.
+      expect(() => resolveVerifiedPiExtensionRoots([
+        '--extension', boundary!, '--extension', join(customRoot, 'elsewhere', 'pi-initial-prompt-extension.mjs'),
+      ], { daemonOwnedExtensionRoots: [sessionRoot] })).toThrow(/Unsupported --extension/);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('absolute-izes a relative SESSION_DATA_DIR so the daemon initial-prompt extension passes the guard', () => {
+    // A relative data root produced relative extension/root paths, which the
+    // daemon-owned guard rejected AND the child (different cwd) could not
+    // resolve. Prepare must absolute-ize every path at the entry.
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-rel-root-'));
+    const relDataDir = relative(process.cwd(), join(customRoot, 'data'));
+    expect(isAbsolute(relDataDir)).toBe(false);
+    try {
+      const prepared = preparePiInitialPromptArg({
+        prompt: 'x'.repeat(5000), sessionId: 'sessRel', sessionDataDir: relDataDir,
+      });
+      expect(prepared.filePath).toBeTruthy();
+      expect(prepared.extensionPath).toBeTruthy();
+      expect(prepared.readonlyRoot).toBeTruthy();
+      expect(isAbsolute(prepared.filePath!)).toBe(true);
+      expect(isAbsolute(prepared.extensionPath!)).toBe(true);
+      expect(isAbsolute(prepared.readonlyRoot!)).toBe(true);
+      expect(prepared.readonlyRoot).toBe(resolve(join(customRoot, 'data', 'pi-initial-prompts', 'sessRel')));
+      // End-to-end guard: the relative-derived absolute extension is accepted via
+      // the session-owned root instead of throwing "Unsupported --extension".
+      const argv = prepared.deferredInput!.additionalArgs;
+      expect(() => resolveVerifiedPiExtensionRoots(argv, {
+        daemonOwnedExtensionRoots: [prepared.readonlyRoot!],
+      })).not.toThrow();
+    } finally {
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('rejects a pre-existing symlink alias at the initial-prompt session dir instead of writing through it', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-symlink-dir-'));
+    const dataDir = join(customRoot, 'data');
+    const promptsRoot = join(dataDir, 'pi-initial-prompts');
+    const sessionDir = join(promptsRoot, 'sessAlias');
+    const targetDir = join(customRoot, 'alias-target');
+    mkdirSync(promptsRoot, { recursive: true });
+    mkdirSync(targetDir, { recursive: true });
+    symlinkSync(targetDir, sessionDir);
+    try {
+      expect(() => preparePiInitialPromptArg({
+        prompt: 'z'.repeat(5000), sessionId: 'sessAlias', sessionDataDir: dataDir,
+      })).toThrow(/untrusted\/symlinked/);
+      // The alias target must not have received the extension/prompt writes.
+      expect(existsSync(join(targetDir, 'pi-initial-prompt-extension.mjs'))).toBe(false);
+      expect(existsSync(join(targetDir, 'initial.prompt.md'))).toBe(false);
+    } finally {
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('safely replaces a pre-existing symlinked leaf rather than writing through it', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-symlink-leaf-'));
+    const dataDir = join(customRoot, 'data');
+    const sessionDir = join(dataDir, 'pi-initial-prompts', 'sessLeaf');
+    mkdirSync(sessionDir, { recursive: true, mode: 0o700 });
+    const extPath = join(sessionDir, 'pi-initial-prompt-extension.mjs');
+    const leafTarget = join(customRoot, 'leaf-target.mjs');
+    writeFileSync(leafTarget, 'ORIGINAL-TARGET-CONTENT', { mode: 0o600 });
+    symlinkSync(leafTarget, extPath);
+    try {
+      const prepared = preparePiInitialPromptArg({
+        prompt: 'q'.repeat(5000), sessionId: 'sessLeaf', sessionDataDir: dataDir,
+      });
+      expect(prepared.extensionPath).toBe(extPath);
+      const st = lstatSync(extPath);
+      expect(st.isSymbolicLink()).toBe(false);
+      expect(st.isFile()).toBe(true);
+      expect(readFileSync(extPath, 'utf8')).toBe(PI_INITIAL_PROMPT_EXTENSION_SOURCE);
+      // The symlink target was not written through.
+      expect(readFileSync(leafTarget, 'utf8')).toBe('ORIGINAL-TARGET-CONTENT');
+    } finally {
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies only a trust-verified hashed materialized dir as verified; rejects arbitrary/source paths', () => {
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-classify-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    try {
+      // A real materialized hashed extension under the managed home root qualifies.
+      const materialized = materializePiTurnBoundaryExtension();
+      expect(materialized).toBeTruthy();
+      expect(classifyVerifiedExtensionDir(materialized)).toBe(dirname(materialized!));
+
+      // An arbitrary injected path (e.g. a custom resolver pointing at
+      // ~/.ssh) must NOT enter the verified channel.
+      expect(classifyVerifiedExtensionDir('/home/u/.ssh/pi-ext.js')).toBeUndefined();
+      // A hashed-looking file outside a botmux-managed root is not verified.
+      expect(classifyVerifiedExtensionDir(join(customRoot, 'elsewhere', 'pi-turn-boundary-extension.0123456789abcdef.js'))).toBeUndefined();
+      // A non-hashed source sibling path is not a materialized verified root.
+      expect(classifyVerifiedExtensionDir('/repo/src/adapters/cli/pi-turn-boundary-extension.mjs')).toBeUndefined();
+      expect(classifyVerifiedExtensionDir(undefined)).toBeUndefined();
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('classifies mkdir EEXIST as a won race and re-validates instead of unwritable', () => {
+    // Deterministic fault injection via the mkdir seam: the lstat→mkdir gap loses
+    // to a concurrent creator. The injected mkdir really creates the entry then
+    // throws EEXIST, so the function must re-stat and run the same trust check and
+    // still succeed (rather than classifying EEXIST as an unwritable root).
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const customRoot = mkdtempSync(join(fence!, 'pi-eexist-'));
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = join(customRoot, 'data');
+    const eexistMkdir = ((p: string, opts?: Parameters<typeof mkdirSync>[1]) => {
+      try { mkdirSync(p, opts); } catch { /* the concurrent creator made it */ }
+      const err = new Error('EEXIST') as NodeJS.ErrnoException;
+      err.code = 'EEXIST';
+      throw err;
+    }) as typeof mkdirSync;
+    try {
+      const result = materializePiTurnBoundaryExtension(undefined, { mkdir: eexistMkdir });
+      expect(result).toBeTruthy();
+      expect(existsSync(result!)).toBe(true);
+    } finally {
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(customRoot, { recursive: true, force: true });
+    }
+  });
+
+  it('falls back to the data-root pi-skills when the home root is not writable (non-root)', () => {
+    // As root, chmod cannot block writes (CAP_DAC_OVERRIDE), so this availability
+    // path runs on non-root CI; verify the same shape locally with a nobody probe.
+    if (typeof process.getuid === 'function' && process.getuid() === 0) return;
+    const fence = process.env.__TEST_DATA_DIR_FENCE;
+    expect(fence).toBeTruthy();
+    const base = mkdtempSync(join(fence!, 'pi-readonly-home-'));
+    const roHome = join(base, 'rohome');
+    const dataDir = join(roHome, 'data'); // pre-create: writable data dir under a read-only home
+    mkdirSync(dataDir, { recursive: true });
+    const prevDataDir = process.env.SESSION_DATA_DIR;
+    process.env.SESSION_DATA_DIR = dataDir; // derived home = roHome (read-only)
+    chmodSync(roHome, 0o555);
+    try {
+      const result = materializePiTurnBoundaryExtension();
+      expect(result).toBeTruthy();
+      expect(result!.startsWith(dataDir)).toBe(true);
+      expect(readFileSync(result!, 'utf8')).toBe(PI_TURN_BOUNDARY_EXTENSION_SOURCE);
+    } finally {
+      chmodSync(roHome, 0o700);
+      if (prevDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = prevDataDir;
+      rmSync(base, { recursive: true, force: true });
+    }
   });
 
   it('pins the configured model instead of inheriting Pi defaults', () => {
@@ -2939,6 +4442,26 @@ describe('pi buildArgs', () => {
       sessionId: 'sess-pi-fail',
       resume: false,
     })).toThrow(/Failed to resolve or materialize Pi turn-boundary extension/);
+  });
+
+  it('does not throw on a predicted reattach when extension materialization fails (live-pane recovery)', () => {
+    // A live pane already runs its extension; rebuilt argv is ignored on pure
+    // attach. Materialization failure must not block recovery wiring. The fresh
+    // downgrade gate (validateFreshLaunch + requireBoundary) fails closed.
+    const adapterFailing = createPiAdapter('/bin/pi', () => undefined);
+    const args = adapterFailing.buildArgs({
+      sessionId: 'sess-pi-reattach',
+      resume: true,
+      reattach: true,
+    });
+    expect(args).not.toContain('--extension');
+    expect(args).not.toContain('/$bunfs/');
+    // Without the reattach hint the same failure still throws (fresh cold start).
+    expect(() => adapterFailing.buildArgs({
+      sessionId: 'sess-pi-fresh',
+      resume: false,
+      reattach: false,
+    })).toThrow(/Failed to resolve or materialize/);
   });
 
   const defaultPiCoreCandidate = '/root/.local/share/fnm/node-versions/v22.21.1/installation/lib/node_modules/@earendil-works/pi-coding-agent/dist/core';
@@ -3211,6 +4734,21 @@ describe('oh-my-pi buildArgs', () => {
       sessionId: 'sess-omp-fail',
       resume: false,
     })).toThrow(/Failed to resolve or materialize Pi turn-boundary extension for OMP/);
+  });
+
+  it('does not throw on OMP predicted reattach when extension materialization fails', () => {
+    const adapterFailing = createOhMyPiAdapter('/bin/omp', () => undefined);
+    const args = adapterFailing.buildArgs({
+      sessionId: 'sess-omp-reattach',
+      resume: true,
+      reattach: true,
+    });
+    expect(args).not.toContain('--extension');
+    expect(() => adapterFailing.buildArgs({
+      sessionId: 'sess-omp-fresh',
+      resume: false,
+      reattach: false,
+    })).toThrow(/Failed to resolve or materialize/);
   });
 
   it('preserves native OMP system prompt array and appends Botmux routing in before_agent_start', () => {

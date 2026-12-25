@@ -3,7 +3,7 @@ import type { Pool, PoolClient, QueryResultRow } from 'pg';
 import { feedbackPostgresPool, ensurePostgresFeedbackSchema } from './feedback-postgres-schema.js';
 import type { PostgresCredential } from './feedback-doas-token.js';
 import type { FeedbackStore, PostgresTarget } from './feedback-storage-types.js';
-import { resolveTurnTerminalWrite, type ResolveTurnTerminalStatus, type RecordTurnDeliveryInput, type RecordTurnTerminalInput, type TurnCompletionEventPayload } from './skill-feedback-store.js';
+import { resolveTurnTerminalWrite, backfillExistingTurnCompletionNativeTurnId, type ResolveTurnTerminalStatus, type RecordTurnDeliveryInput, type RecordTurnTerminalInput, type TurnCompletionEventPayload } from './skill-feedback-store.js';
 import { normalizeFeedbackPolicy } from './feedback-policy.js';
 import { effectiveWebhookDestinations, type FeedbackEventEnvelope, type FeedbackWebhookDestination } from './feedback-outbox.js';
 import { validateFeedbackEventCursor, type FeedbackEventCursor, type SequencedFeedbackEvent } from './feedback-event-stream.js';
@@ -70,7 +70,7 @@ class PostgresFeedbackStore implements FeedbackStore {
     const result = (await client.query('SELECT content_hash,content_ref FROM responses WHERE response_id=$1', [row.response_id])).rows[0];
     const values: Row = {};
     for (const key of [
-      'delivery_id', 'response_id', 'bot_app_id', 'session_id', 'turn_id', 'native_session_id', 'platform',
+      'delivery_id', 'response_id', 'bot_app_id', 'session_id', 'turn_id', 'native_session_id', 'native_turn_id', 'platform',
       'platform_app_id', 'platform_message_id', 'dispatch_attempt', 'chat_id', 'topic_root_id', 'scope',
       'workflow_id', 'task_id', 'parent_task_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort',
       'skill_name', 'skill_version', 'card_mode', 'status', 'completed_at', 'level', 'requester_subject_id', 'created_at',
@@ -141,8 +141,9 @@ class PostgresFeedbackStore implements FeedbackStore {
         usage_json: json(input.usage), webhook_destinations_json: json(input.webhookDestinations),
         correlation_discriminator: input.correlationDiscriminator ?? '',
       };
-      for (const column of ['bot_app_id', 'session_id', 'turn_id', 'native_session_id', 'dispatch_attempt', 'chat_id', 'topic_root_id', 'scope', 'workflow_id', 'task_id', 'parent_task_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'card_mode', 'status', 'duration_ms', 'completed_at']) {
-        row[column] = (input as unknown as Row)[camel(column)] ?? null;
+      for (const column of ['bot_app_id', 'session_id', 'turn_id', 'native_session_id', 'native_turn_id', 'dispatch_attempt', 'chat_id', 'topic_root_id', 'scope', 'workflow_id', 'task_id', 'parent_task_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'card_mode', 'status', 'duration_ms', 'completed_at']) {
+        const value = (input as unknown as Row)[camel(column)];
+        row[column] = column === 'native_turn_id' && typeof value === 'string' ? (value.trim() || null) : (value ?? null);
       }
       await this.insert(client, 'deliveries', row);
       const winner = (await client.query('SELECT * FROM deliveries WHERE delivery_id=$1', [deliveryId])).rows[0];
@@ -160,7 +161,14 @@ class PostgresFeedbackStore implements FeedbackStore {
       if (!write) return undefined;
       input = write;
       if (previous && previous.status !== input.status) throw new Error('turn_terminal_status_conflict');
-      await this.insert(client, 'turn_terminals', { bot_app_id: input.botAppId, session_id: input.sessionId, turn_id: input.turnId, dispatch_attempt: input.dispatchAttempt ?? 0, status: input.status, completed_at: input.completedAt ?? new Date().toISOString(), completed_at_estimated: input.completedAt === undefined ? 1 : 0, duration_ms: input.durationMs ?? null, usage_json: json(input.usage) });
+      const nativeTurnId = input.nativeTurnId?.trim() || null;
+      await this.insert(client, 'turn_terminals', { bot_app_id: input.botAppId, session_id: input.sessionId, turn_id: input.turnId, dispatch_attempt: input.dispatchAttempt ?? 0, status: input.status, completed_at: input.completedAt ?? new Date().toISOString(), completed_at_estimated: input.completedAt === undefined ? 1 : 0, duration_ms: input.durationMs ?? null, usage_json: json(input.usage), native_turn_id: nativeTurnId });
+      if (nativeTurnId !== null) {
+        if (previous) {
+          await client.query('UPDATE turn_terminals SET native_turn_id=COALESCE(native_turn_id,$5) WHERE bot_app_id=$1 AND session_id=$2 AND turn_id=$3 AND dispatch_attempt=$4 AND native_turn_id IS NULL', [...identity, nativeTurnId]);
+        }
+        await client.query('UPDATE deliveries SET native_turn_id=COALESCE(native_turn_id,$5) WHERE bot_app_id=$1 AND session_id=$2 AND turn_id=$3 AND COALESCE(dispatch_attempt,0)=$4 AND native_turn_id IS NULL', [...identity, nativeTurnId]);
+      }
       const rows = (await client.query('SELECT delivery_id FROM deliveries WHERE bot_app_id=$1 AND session_id=$2 AND turn_id=$3 AND COALESCE(dispatch_attempt,0)=$4 ORDER BY created_at,delivery_id', identity)).rows;
       let payload: TurnCompletionEventPayload | undefined;
       for (const row of rows) payload = await this.reconcile(client, row.delivery_id) ?? payload;
@@ -180,21 +188,58 @@ class PostgresFeedbackStore implements FeedbackStore {
       await this.insert(client, 'feedback_outbox', { outbox_id: stableId('out', envelope.eventId, destination.id), event_id: envelope.eventId, destination_id: destination.id, destination_json: json(destination), status: 'pending', attempts: 0, next_attempt_at: Date.parse(envelope.time) || Date.now(), created_at: envelope.time });
     }
   }
+  /** Advance only the cursor revision of an event corrected in place. The write
+   *  order transaction serializes the counter with other event producers. */
+  private async reviseFeedbackEventStream(client: PoolClient, eventId: string): Promise<void> {
+    // The stream/counter tables are created lazily by readFeedbackEventsAfter.
+    // A webhook-only deployment with no cursor consumer may never have created
+    // them; skipping the revision is safe because the first later read backfills
+    // every feedback_event, including this correction. Without this guard the
+    // missing relation would throw and roll back the whole correction txn.
+    const streamReg = (await client.query(`SELECT to_regclass('feedback_event_stream') AS reg`)).rows[0]?.reg;
+    if (!streamReg) return;
+    const existing = (await client.query('SELECT sequence FROM feedback_event_stream WHERE event_id=$1', [eventId])).rows[0];
+    if (!existing) return;
+    const revision = (await client.query('UPDATE feedback_event_stream_counter SET value=value+1 WHERE singleton=1 RETURNING value')).rows[0].value;
+    await client.query('DELETE FROM feedback_event_stream WHERE event_id=$1', [eventId]);
+    await client.query('INSERT INTO feedback_event_stream(sequence,event_id) VALUES($1,$2)', [revision, eventId]);
+  }
   private async reconcile(client: PoolClient, deliveryId: string): Promise<TurnCompletionEventPayload | undefined> {
-    const row = (await client.query(`SELECT d.*,r.content_hash,r.content_ref,t.status terminal_status,t.completed_at terminal_completed_at,t.completed_at_estimated,t.duration_ms terminal_duration_ms,t.usage_json terminal_usage_json
+    const row = (await client.query(`SELECT d.*,r.content_hash,r.content_ref,t.status terminal_status,t.completed_at terminal_completed_at,t.completed_at_estimated,t.duration_ms terminal_duration_ms,t.usage_json terminal_usage_json,t.native_turn_id terminal_native_turn_id
       FROM deliveries d JOIN responses r ON r.response_id=d.response_id JOIN turn_terminals t ON t.bot_app_id=d.bot_app_id AND t.session_id=d.session_id AND t.turn_id=d.turn_id AND t.dispatch_attempt=COALESCE(d.dispatch_attempt,0) WHERE d.delivery_id=$1`, [deliveryId])).rows[0];
     if (!row) return undefined;
     const existing = (await client.query('SELECT payload_json FROM turn_completion_events WHERE delivery_id=$1', [deliveryId])).rows[0];
-    if (existing) return decode(existing.payload_json);
+    if (existing) {
+      const completionPayload = decode(existing.payload_json) as TurnCompletionEventPayload;
+      const feedbackRow = (await client.query('SELECT payload_json FROM feedback_events WHERE event_id=$1', [completionPayload.eventId])).rows[0];
+      const feedbackEventPayload = feedbackRow ? decode(feedbackRow.payload_json) as FeedbackEventEnvelope : undefined;
+      const corrected = backfillExistingTurnCompletionNativeTurnId(
+        completionPayload, feedbackEventPayload, row.native_turn_id || row.terminal_native_turn_id,
+      );
+      if (corrected.completionPayload !== completionPayload) {
+        await client.query(`UPDATE turn_completion_events SET payload_json=$2 WHERE delivery_id=$1
+          AND NULLIF(BTRIM(COALESCE(payload_json::jsonb #>> '{nativeTurnId}','')),'') IS NULL`, [deliveryId, json(corrected.completionPayload)]);
+      }
+      if (corrected.feedbackEventPayload !== feedbackEventPayload) {
+        await client.query(`UPDATE feedback_events SET payload_json=$2 WHERE event_id=$1
+          AND NULLIF(BTRIM(COALESCE(payload_json::jsonb #>> '{data,nativeTurnId}','')),'') IS NULL`, [completionPayload.eventId, json(corrected.feedbackEventPayload)]);
+      }
+      if (corrected.completionPayload !== completionPayload || corrected.feedbackEventPayload !== feedbackEventPayload) {
+        await this.reviseFeedbackEventStream(client, completionPayload.eventId);
+      }
+      return corrected.completionPayload;
+    }
+    const effectiveNativeTurnId = row.native_turn_id || row.terminal_native_turn_id || null;
     const payload: Row = { type: 'turn.completed', version: 1, eventId: stableId('evt', deliveryId, row.terminal_status), time: row.terminal_completed_at, status: row.terminal_status, deliveryId, contentHash: row.content_hash };
-    for (const column of ['platform', 'platform_message_id', 'platform_app_id', 'bot_app_id', 'session_id', 'turn_id', 'content_ref', 'native_session_id', 'chat_id', 'topic_root_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'workflow_id', 'task_id', 'parent_task_id']) {
+    for (const column of ['platform', 'platform_message_id', 'platform_app_id', 'bot_app_id', 'session_id', 'turn_id', 'content_ref', 'native_session_id', 'native_turn_id', 'chat_id', 'topic_root_id', 'cli_id', 'cli_version', 'model', 'reasoning_effort', 'skill_name', 'skill_version', 'workflow_id', 'task_id', 'parent_task_id']) {
       if (row[column]) payload[camel(column)] = row[column];
     }
+    if (effectiveNativeTurnId) payload.nativeTurnId = effectiveNativeTurnId;
     if (row.dispatch_attempt != null) payload.dispatchAttempt = row.dispatch_attempt;
     if (row.completed_at_estimated) payload.completedAtEstimated = true;
     if (row.terminal_duration_ms != null || row.duration_ms != null) payload.durationMs = numeric(row.terminal_duration_ms ?? row.duration_ms);
     if (row.terminal_usage_json || row.usage_json) payload.usage = decode(row.terminal_usage_json ?? row.usage_json);
-    await client.query('UPDATE deliveries SET status=$1,duration_ms=COALESCE($2,duration_ms),usage_json=COALESCE($3,usage_json),completed_at=$4 WHERE delivery_id=$5', [row.terminal_status, row.terminal_duration_ms, row.terminal_usage_json, row.terminal_completed_at, deliveryId]);
+    await client.query('UPDATE deliveries SET status=$1,duration_ms=COALESCE($2,duration_ms),usage_json=COALESCE($3,usage_json),completed_at=$4,native_turn_id=COALESCE(native_turn_id,$5) WHERE delivery_id=$6', [row.terminal_status, row.terminal_duration_ms, row.terminal_usage_json, row.terminal_completed_at, row.terminal_native_turn_id ?? null, deliveryId]);
     await this.insert(client, 'turn_completion_events', { event_id: payload.eventId, delivery_id: deliveryId, event_type: 'turn.completed', version: 1, payload_json: json(payload), created_at: payload.time });
     await this.event(client, payload as TurnCompletionEventPayload, deliveryId, decode(row.webhook_destinations_json) ?? []);
     return payload as TurnCompletionEventPayload;

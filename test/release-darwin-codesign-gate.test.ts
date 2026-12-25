@@ -46,7 +46,8 @@ const SMOKE = stripJsComments(read('scripts/smoke-bun-binary.mjs'));
 const BUILD = stripJsComments(read('scripts/build-bun-binary.mjs'));
 const STABLE_SIGN = stripHashComments(read('scripts/sign-macos-cli-binaries.sh'));
 const EMBED_PLUGIN = stripJsComments(read('scripts/bun-native-embed-plugin.mjs'));
-const PTY_SMOKE = stripJsComments(read('src/cli/pty-smoke.ts'));
+const TERMINAL_SMOKE = stripJsComments(read('src/cli/terminal-smoke.ts'));
+const HC_SMOKE = stripJsComments(read('src/cli/hc-smoke.ts'));
 const CLI = stripJsComments(read('src/cli.ts'));
 const CLI_ENTITLEMENTS = read('build/entitlements.mac.plist');
 const STALE_APPROVAL = stripHashComments(read('.github/workflows/cancel-stale-release-approvals.yml'));
@@ -69,13 +70,13 @@ const gte = (a: string, b: string) => {
 };
 
 /** First Bun version known to write a valid darwin ad-hoc signature (#39837).
- *  A FLOOR, not the pin: package.json may be ahead (it is — 1.4.4), and this
+ *  A FLOOR, not the pin: package.json may be ahead (it is — 1.5.0), and this
  *  only has to stay at or below it. Deliberately NOT bumped in lockstep, so the
  *  assertion below keeps testing "the pin carries the fix" instead of restating
  *  whatever the pin currently happens to be.
  *  ⚠️ ONLY for the HOST arch — see the build-bun-binary.mjs suite below: 1.4.1
- *  still writes an invalid signature when cross-compiling darwin-x64, and 1.4.2,
- *  1.4.3 and 1.4.4 re-measured identically, so this pin is necessary but NOT sufficient. */
+ *  still writes an invalid signature when cross-compiling darwin-x64, and 1.4.2
+ *  through 1.5.0 re-measured identically, so this pin is necessary but NOT sufficient. */
 const FIRST_GOOD_BUN = '1.4.1';
 
 describe('release.yml — every darwin binary is codesign-verified before it ships', () => {
@@ -160,7 +161,7 @@ describe('build-bun-binary.mjs — re-signs darwin output, because the bun pin i
    * darwin-arm64" and its test only compiles --target=bun-darwin-arm64; nothing
    * upstream covers x86_64. So bumping the pin again does NOT close this, and
    * these assertions exist so nobody deletes the re-sign after reading
-   * "we're already on 1.4.4".
+   * "the Bun pin is already new enough".
    *
    * RE-MEASURED the same way when the pin moved 1.4.1 → 1.4.2 (1.4.0 as a
    * control, so the check is known to discriminate between versions):
@@ -173,6 +174,8 @@ describe('build-bun-binary.mjs — re-signs darwin output, because the bun pin i
    * RE-MEASURED again when the pin moved 1.4.3 → 1.4.4 (1.4.3 as the control,
    * reproducing the line above exactly):
    *   1.4.4 → arm64 VALID   (21599/21599)  x64 INVALID (2/23777, incl. slot 0)
+   * RE-MEASURED on the 1.5.0 JIT cross-compiler with the same page-hash probe:
+   *   1.5.0 → arm64 VALID   (33793/33793)  x64 INVALID (2/36507, incl. slot 0)
    */
   it('ad-hoc re-signs with codesign --force --sign -', () => {
     // #39764 reports --remove-signature and BUN_NO_CODESIGN_MACHO_BINARY=1 as NOT
@@ -229,12 +232,14 @@ describe('stable releases — Developer ID identity survives CLI binary replacem
   it('replaces the darwin artifact only after both binaries are signed and smoked', () => {
     const sign = signJob.indexOf('scripts/sign-macos-cli-binaries.sh dist-bin');
     const generalSmoke = signJob.indexOf('node scripts/smoke-bun-binary.mjs dist-bin/botmux-darwin-arm64');
-    const ptySmoke = signJob.indexOf('dist-bin/botmux-darwin-arm64 __pty-smoke');
+    const terminalSmoke = signJob.indexOf('dist-bin/botmux-darwin-arm64 __terminal-smoke');
+    const hcSmoke = signJob.indexOf('dist-bin/botmux-darwin-arm64 __hc-smoke');
     const replace = signJob.indexOf('overwrite: true');
     expect(sign).toBeGreaterThan(-1);
     expect(generalSmoke).toBeGreaterThan(sign);
-    expect(ptySmoke).toBeGreaterThan(generalSmoke);
-    expect(replace).toBeGreaterThan(ptySmoke);
+    expect(terminalSmoke).toBeGreaterThan(generalSmoke);
+    expect(hcSmoke).toBeGreaterThan(terminalSmoke);
+    expect(replace).toBeGreaterThan(hcSmoke);
     expect(signJob).toContain('name: bun-binaries-darwin');
     expect(signJob).toMatch(/overwrite:\s*true/);
   });
@@ -287,19 +292,22 @@ describe('stable releases — Developer ID identity survives CLI binary replacem
     expect(STABLE_SIGN).toContain('shasum -a 256 "$binary_name" > "$binary_name.sha256"');
   });
 
-  // 源码结构护栏(K1)：编译态单文件二进制里 node-pty 的 spawn-helper 是内嵌后落盘的，发版 smoke 必须经由
-  // 内嵌原生模块真正 fork 一次才能证明它可用；这是二进制形态的约束，只在 tag 发版时才会被执行到。
-  it('uses a native PTY probe that reaches the embedded spawn-helper without tty.ReadStream', () => {
-    expect(CLI).toContain("case '__pty-smoke'");
-    expect(PTY_SMOKE).toContain("loadNativeModule('pty')");
-    expect(PTY_SMOKE).toContain('loaded.module.fork(');
-    expect(PTY_SMOKE).not.toMatch(/\bpty\.spawn\(/);
-    expect(PTY_SMOKE).not.toContain('createRequire');
-    expect(PTY_SMOKE).not.toMatch(/resolve\(['"]node-pty\/lib\/utils\.js/);
-    expect(EMBED_PLUGIN).toContain('materializeSpawnHelper()');
-    expect(EMBED_PLUGIN).toContain('ensurePrivateDirectory(root, uid)');
-    expect(EMBED_PLUGIN).toContain("writeFileSync(temp, bytes, { mode: 0o700 })");
-    expect(EMBED_PLUGIN).toContain('return { dir, helperPath, module: ptyNative }');
+  // 源码结构护栏(K1)：编译态单文件二进制没有磁盘 dist/ 或 node_modules。发版 smoke 必须在二进制内
+  // 真正创建 Bun.Terminal，并释放、校验、执行内嵌 herdr-core；这里只守 CLI 与内嵌资产的编译态接线。
+  it('executes Bun.Terminal and the embedded herdr-core through compiled-binary-only smoke commands', () => {
+    expect(CLI).toContain("case '__terminal-smoke'");
+    expect(CLI).toContain("await import('./cli/terminal-smoke.js')");
+    expect(TERMINAL_SMOKE).toContain("from '../utils/pty.js'");
+    expect(TERMINAL_SMOKE).toContain('runBunTerminalSmoke');
+    expect(TERMINAL_SMOKE).toContain('encoding: null');
+    expect(CLI).toContain("case '__hc-smoke'");
+    expect(CLI).toContain("await import('./cli/hc-smoke.js')");
+    expect(HC_SMOKE).toContain('materializeEmbeddedHc()');
+    expect(HC_SMOKE).toContain('probeHcAvailability');
+    expect(EMBED_PLUGIN).toMatch(/hc-embedded-asset/);
+    expect(EMBED_PLUGIN).toContain("with { type: 'file' }");
+    expect(EMBED_PLUGIN).toContain('export const hcEmbeddedAsset = {');
+    expect(EMBED_PLUGIN).toContain('thirdPartyNotices:');
   });
 
   it('never lets the stale-approval sweep cancel a release-blocking stable signing run', () => {
@@ -382,9 +390,9 @@ describe('ci.yml — darwin is gated on PRs, not only at release', () => {
   });
 
   it('EXECUTES the host-arch binary through the shared smoke script', () => {
-    // Running it is what proves the embedded darwin native LOADS: node-pty dlopens
-    // pty.node at module scope and needs its macOS spawn-helper sidecar, which no
-    // linux leg can exercise.
+    // Running it proves the compiled darwin runtime starts and its embedded assets
+    // load; the explicit terminal and hc smoke commands exercise the two runtime
+    // paths that no linux leg can execute on a real macOS terminal.
     expect(job).toMatch(/node scripts\/smoke-bun-binary\.mjs/);
   });
 
@@ -436,9 +444,9 @@ describe('skia native gate — release AND the PR darwin job enforce the same se
    * The sentinel is ONE constant, used verbatim in both workflows, and chosen so
    * the gate cannot silently self-defeat:
    *   • `SkBitmap` — measured 3 hits in the pinned skia (darwin-x64/arm64 AND
-   *     linux), 0 in node-pty / rolldown / lightningcss / sharp and the Bun
-   *     runtime. This is the ONLY string that is both present in a stripped
-   *     release .node and absent everywhere else.
+   *     linux), 0 in rolldown / lightningcss / sharp and the Bun runtime. This is
+   *     the ONLY string that is both present in a stripped release .node and
+   *     absent everywhere else.
    *   • NOT `Create Custom GC ThreadsafeFunction` — a generic napi-rs runtime
    *     string that rolldown and lightningcss also carry (1 hit each). Embedding
    *     any second napi-rs native would make a MISSING skia grep-match anyway,

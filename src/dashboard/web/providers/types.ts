@@ -5,9 +5,10 @@
 // descriptor 声明，页面与 ⌘K 命令面板读同一份。
 import type { StreamingCardButtonId } from '../../../im/lark/streaming-card-buttons.js';
 
-/** Built-ins keep their literal names; installed Dashboard plugins use their
- * validated pluginId. Unknown plugin providers receive no optional capabilities. */
-export type ProviderId = 'lark' | 'wecom' | 'dingtalk' | (string & {});
+/** Built-ins keep their literal names; installed Dashboard plugins (including
+ * DingTalk) use their validated pluginId. Unknown plugin providers receive no
+ * optional capabilities. */
+export type ProviderId = 'lark' | 'wecom' | (string & {});
 
 /**
  * `providerOf()` 的结果：认得的平台，或显式的「未知」。未知平台不授予任何可选能力；
@@ -42,7 +43,7 @@ export interface ProviderDeploymentCapabilities {
 export type CardBehaviorField =
   | 'replyCardMode' | 'disableStreamingCard' | 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji' | 'suppressResumeSuccessNotice' | 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand' | 'goalStatusCard'
   | 'cotEnabled' | 'cotShowThinking' | 'replyCardShowTools' | 'replyCardNativeCot' | 'pinStreamingCard'
-  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage'
+  | 'replyFooterEnabled' | 'replyFooterBrand' | 'replyFooterConsole' | 'replyFooterModel' | 'replyFooterEffortSource' | 'replyFooterUsage' | 'replyFooterTokens' | 'replyFooterTemplate'
   | 'replyFooterRecipients' | 'replyFooterSession' | 'replyFooterCompact' | 'replyFooterVoice' | 'showReplyTiming' | 'usageDisplay'
   | 'writableTerminalLinkInCard' | 'replyCardActions' | 'privateCard' | 'taskProgressInCard';
 

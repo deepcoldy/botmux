@@ -16,6 +16,7 @@ import { deleteMessage, updateMessage } from '../src/im/lark/client.js';
 import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services/turn-reply-card.js';
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 
 vi.mock('../src/config.js', () => ({ config: { session: { dataDir: '' } } }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
@@ -34,13 +35,33 @@ const DELAY = 60_000;
 const NOW = 1_000_000_000;
 const answer = '运行时答复';
 
+const realSetTimeout = globalThis.setTimeout;
 async function yieldIO() { for (let i = 0; i < 10; i++) await stat(tmpdir()); }
 // 定时器回调不等 settle 跑完（fire-and-forget），所以除了等 p 本身，还要等到点触发的 settle 全部落定。
+// 高负载下 Bun I/O 线程池可能短时落后于热 dentry 缓存的 stat(tmpdir())：
+// 前 40 轮保持零真实睡眠快路径，之后穿插真实 5ms 让渡并按真实墙钟上界（15s）收敛，
+// 避免 300 轮紧循环在几十毫秒内耗尽并误报 clock drain timed out（#5854）。
 async function drain<T>(p: Promise<T>): Promise<T> {
   let done = false; const watched = p.finally(() => { done = true; });
   const settled = () => done && __testOnlySettledReplyCardProcessInFlight() === 0;
-  for (let i = 0; i < 300 && !settled(); i++) { await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
-  if (!settled()) throw new Error('clock drain timed out');
+  const startedAt = performance.now();
+  const maxWallMs = 15_000;
+  let iterations = 0;
+  for (; iterations < 2_000 && !settled(); iterations++) {
+    await yieldIO();
+    await vi.advanceTimersByTimeAsync(50);
+    if (settled()) break;
+    if (iterations >= 40) {
+      if (performance.now() - startedAt >= maxWallMs) break;
+      await new Promise<void>(resolve => realSetTimeout(resolve, 5));
+    }
+  }
+  if (!settled()) {
+    throw new Error(
+      `clock drain timed out (done=${done}, inFlight=${__testOnlySettledReplyCardProcessInFlight()}, ` +
+      `iterations=${iterations}, elapsedMs=${Math.round(performance.now() - startedAt)})`,
+    );
+  }
   return watched;
 }
 
@@ -115,6 +136,26 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
     expect(hasPanel(card)).toBe(false); expect(card).toContain(answer);
     expect(deleteMessage).not.toHaveBeenCalled();
     expect(store.read(key)).toMatchObject({ processSettled: 'stripped' });
+  });
+
+  it('strip does not reintroduce the session name on a cross-topic card', async () => {
+    const NAME = '跨话题会话名';
+    bot.config.replyFooterSession = true;
+    setMode('strip');
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: answer,
+      presentation: replyFooterPresentation({ replyFooterSession: true }, key.sessionId, NAME) });
+    await store.update(key, { kind: 'final', text: answer, card: named, source: 'explicit' }, io);
+    const record = store.read(key)!;
+    record.deliveredTarget = { mode: 'quote', rootMessageId: 'om_other_topic_msg' };
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    await terminal();
+    vi.mocked(updateMessage).mockClear();
+    await drain(vi.advanceTimersByTimeAsync(DELAY + 1_000));
+    expect(updateMessage).toHaveBeenCalledTimes(1);
+    const card = vi.mocked(updateMessage).mock.calls[0][2] as string;
+    expect(card).not.toContain(NAME);
+    expect(card).toContain('sid: session_');
+    expect(hasPanel(card)).toBe(false);
   });
 
   it('recall withdraws a card whose answer was sent as its own message', async () => {
@@ -204,12 +245,14 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
     writeFileSync(file, before);
     vi.mocked(updateMessage).mockClear();
     // 晚到答复持有存储锁、尚未落盘时，短延迟到点：settle 只能排在锁后面等；之后答复落盘、放锁。
-    await drain(withFileLock(file, async () => {
+    // 持锁期间由回调自行推进假时钟，放锁后再 drain，避免外层 drain 并发抢推假时钟导致锁等待提前超时。
+    await withFileLock(file, async () => {
       await vi.advanceTimersByTimeAsync(5_000 + 1_000);
       for (let i = 0; i < 20; i++) { await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
       expect(__testOnlySettledReplyCardProcessInFlight()).toBe(1);
       writeFileSync(file, after);
-    }));
+    });
+    await drain(Promise.resolve());
     expect(deleteMessage).not.toHaveBeenCalled(); expect(updateMessage).not.toHaveBeenCalled();
     expect(store.read(key)!.processSettled).toBeUndefined();
     await drain(vi.advanceTimersByTimeAsync(DELAY));
@@ -295,12 +338,13 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
     vi.mocked(updateMessage).mockClear();
     const file = (store as any).path(key) as string;
     // 到点时卡还没转交人工；settle 排在锁后面等的时候，转交成功落盘。
-    await drain(withFileLock(file, async () => {
+    await withFileLock(file, async () => {
       await vi.advanceTimersByTimeAsync(DELAY + 1_000);
       for (let i = 0; i < 20; i++) { await yieldIO(); await vi.advanceTimersByTimeAsync(50); }
       expect(__testOnlySettledReplyCardProcessInFlight()).toBe(1);
       handOffToHuman();
-    }));
+    });
+    await drain(Promise.resolve());
     expect(updateMessage).not.toHaveBeenCalled();
     expect(store.read(key)!.processSettled).toBeUndefined();
   });
@@ -332,11 +376,11 @@ describe('settledReplyCardProcess scheduling and restart catch-up', () => {
       writeFileSync(file, before);
       vi.mocked(updateMessage).mockClear();
       let sweeping!: Promise<void>;
-      await drain(withFileLock(file, async () => {
+      await withFileLock(file, async () => {
         sweeping = sweepSettledReplyCardProcess(key.larkAppId);
         await yieldIO();
         writeFileSync(file, after);
-      }));
+      });
       await drain(sweeping);
       expect(store.read(key)?.processSettled).toBeUndefined();
       expect(updateMessage).not.toHaveBeenCalled(); expect(deleteMessage).not.toHaveBeenCalled();

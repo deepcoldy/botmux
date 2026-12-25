@@ -21,7 +21,6 @@ afterEach(() => {
   ui.authed = false;
   publishProviderRoster('lark', 0);
   publishProviderRoster('wecom', 0);
-  publishProviderRoster('dingtalk', 0);
 });
 
 it('provider=wecom 旧 Working Directory 深链不迁移到 Oncall 区块，字段保留给行内落点', () => {

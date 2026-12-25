@@ -47,11 +47,16 @@ export async function patchPublishedGroupCard(
   appId: string, chatId: string, messageId: string, content: string, rootId?: string,
   groupContextAuthorOrigin?: GroupContextDeliveryBinding,
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>,
+  options?: { maxRateLimitRetries?: number },
 ): Promise<void> {
   // Carry the caller's ownership fence through the composite option so it runs
   // at the same post-lookup position as the pre-sharing write guard, while the
   // PATCH acknowledgement is still returned.
-  const receipt = await updateMessage(appId, messageId, content, { returnAcknowledgement: true, ...(beforeWrite ? { beforeWrite } : {}) });
+  const receipt = await updateMessage(appId, messageId, content, {
+    returnAcknowledgement: true,
+    ...(beforeWrite ? { beforeWrite } : {}),
+    ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
+  });
   const sharing = getGroupContextSettings(appId, chatId);
   if (!sharing.enabled || sharing.mode === 'progress') return;
   // A patch cannot move a message. Some callers only know the session routing

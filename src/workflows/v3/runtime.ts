@@ -80,10 +80,10 @@ export async function runWorkflow(
     }
     if (selectors.size || recoveryReceivers.size || closedRecovery.length) {
       const { botmuxExecutionCapacityPort, createBotmuxExecutionCapacityPort, routeExecutionCapacityPorts, v3ExecutionCapacityEnabled } = await import('./botmux-execution-capacity.js');
-      const { executionCapacityOwnedBotId, readExecutionCapacityState } = await import('../../services/session-store.js');
+      const { executionCapacityOwnedBotId, readExecutionCapacityRecord } = await import('../../services/session-store.js');
       for (const { prepared } of closedRecovery) {
         const app = prepared.subject.receiverBot;
-        if (executionCapacityOwnedBotId() === app && !readExecutionCapacityState(app)?.records[prepared.subject.subjectId]?.token
+        if (executionCapacityOwnedBotId() === app && !readExecutionCapacityRecord(app, prepared.subject.subjectId)?.token
           && !readExecutionCapacitySettlement({ runId: dag.runId, attemptId: prepared.subject.attemptId!, attemptDir: prepared.subject.attemptDir! })) continue;
         recoveryReceivers.add(app);
       }

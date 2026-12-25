@@ -77,7 +77,7 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
   if (command.type === 'hello') {
     emit({
       type: 'hello', requestId: command.requestId, provider: 'takeover-provider',
-      capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery'],
+      capabilities: ['start','resume','turn','cancel','detach','reattach','status','turn_recovery','turn_cot'],
     });
   } else if (command.type === 'resume') {
     const state = command.state;
@@ -93,6 +93,11 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     };
     const progress = { protocol, version, type: 'progress', turnId: 'om_turn_survived', content: 'still running' };
     process.stdout.write(JSON.stringify(ready) + '\\n' + JSON.stringify(progress) + '\\n');
+    emit({ type: 'turn_cot', turnId: 'om_turn_survived', dispatchAttempt: 8, entries: [
+      { kind: 'thinking', id: 'step', text: 'Checking totals' },
+      { kind: 'tool_call', id: 'lookup', name: 'Lookup' },
+      { kind: 'tool_result', id: 'lookup' },
+    ] });
     const releaseTimer = setInterval(() => {
       if (!fs.existsSync(${JSON.stringify(releaseRecoveredFinalPath)})) return;
       clearInterval(releaseTimer);
@@ -269,6 +274,14 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
         status: 'completed',
       }),
     ]));
+    expect(messages.filter(message => message.type === 'thinking_update')).toEqual([expect.objectContaining({
+      sessionId: 'sid-remote-takeover', turnId: 'om_turn_survived', dispatchAttempt: 8,
+      entries: [
+        { kind: 'thinking', text: 'Checking totals' },
+        { kind: 'tool_call', id: 'lookup', name: 'Lookup', args: '' },
+        { kind: 'tool_result', id: 'lookup', result: '' },
+      ],
+    })]);
     expect(messages).toContainEqual(expect.objectContaining({
       type: 'link_ref_restore_mode',
       sessionId: 'sid-remote-takeover',
@@ -532,8 +545,14 @@ readline.createInterface({ input: process.stdin, crlfDelay: Infinity }).on('line
     await waitFor(
       () => messages.some(message => message.type === 'turn_terminal'
         && message.turnId === 'om_turn_after_worker_restart'
-        && message.status === 'completed'),
-      () => `remote runner resume turn did not complete\n${logs.join('')}\n${JSON.stringify(messages)}`,
+        && message.status === 'completed')
+        // `provider.mjs` writes `status: busy` and `final` in the same stdout
+        // flush, so the worker's `onFinal` IPC (`turn_terminal`) can arrive
+        // ahead of the post-`submitTurn` microtask IPC (`turn_input_committed`).
+        // Wait for both IPC frames before asserting (#5756).
+        && messages.some(message => message.type === 'turn_input_committed'
+          && message.turnId === 'om_turn_after_worker_restart'),
+      () => `remote runner resume turn did not complete with deferred ACK\n${logs.join('')}\n${JSON.stringify(messages)}`,
     );
     const commands = readFileSync(commandsPath, 'utf8')
       .trim()

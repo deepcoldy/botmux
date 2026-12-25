@@ -109,14 +109,99 @@ describe('P1 requestSessionRestart without a live worker', () => {
     paneMocks.deferSpawn.mockReset().mockImplementation(() => { paneEvents.push('fork'); return true; });
   });
 
-  async function restartWithoutWorker(extra: Record<string, unknown> = {}) {
+  async function restartWithoutWorker(extra: Record<string, unknown> = {}, source: 'slash' | 'cli_crash' = 'slash') {
     const { requestSessionRestart, __testOnly_resetRestartCoordinator } = await import('../src/core/worker-pool.js');
     __testOnly_resetRestartCoordinator();
     const ds: any = { session: { sessionId: `null-reattach-${Math.random()}` }, larkAppId: 'cli_app', hasHistory: true, ...extra };
-    const result = requestSessionRestart(ds, { source: 'slash', notify: vi.fn(async () => {}) } as any);
+    const result = requestSessionRestart(ds, { source, notify: vi.fn(async () => {}) } as any);
     __testOnly_resetRestartCoordinator();
     return result;
   }
+
+  it.each([
+      { cliId: 'codex', existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+      { cliId: 'antigravity', sharedServer: { transport: 'agy-connect', serverFile: '/tmp/server', home: '/tmp' } },
+    ])('only replaces the owned $cliId pane', async binding => {
+    const session = { ...binding, sessionId: 'local-client', cliSessionId: 'native-id' };
+    await restartWithoutWorker({ session });
+    expect(paneEvents).toEqual(['kill', 'probe', 'fork']);
+    paneEvents.length = 0;
+    const refused = await restartWithoutWorker({ session: { ...session, adoptedFrom: { source: 'tmux' } } });
+    expect(refused?.startFailure).toBeDefined();
+    expect(paneEvents).toEqual([]);
+    paneEvents.length = 0;
+    probes = ['exists', 'exists'];
+    expect((await restartWithoutWorker({ session }))?.startFailure).toBeDefined();
+    expect(paneEvents).not.toContain('fork');
+  });
+
+  it.each([
+    { existingAppServerEndpoint: '   ' },
+    { existingAppServerEndpoint: 'unix:///tmp/codex.sock', cliSessionId: '' },
+    { existingAppServerEndpoint: 'unix:///tmp/codex.sock', adoptedFrom: { source: 'tmux' } },
+    { existingAppServerEndpoint: 'unix:///tmp/codex.sock' },
+  ])('does not dispatch or lower readiness for invalid or mismatched bindings', async patch => {
+    const worker = { killed: false, send: vi.fn() };
+    const ds = {
+      worker, workerReady: true, cliReady: true,
+      session: { sessionId: 'invalid', cliId: 'codex', cliSessionId: 'id', ...patch },
+      larkAppId: 'cli_app',
+      initConfig: { cliId: 'codex', cliSessionId: 'id', existingAppServerEndpoint: 'unix:///tmp/other.sock' },
+    };
+    const { requestSessionRestart } = await import('../src/core/worker-pool.js');
+    const result = requestSessionRestart(ds as any, { source: 'slash', notify: vi.fn() });
+    expect(result?.startFailure).toBeDefined();
+    expect(ds.workerReady && ds.cliReady).toBe(true);
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(paneEvents).toEqual([]);
+  });
+
+  it('sends one operator restart without changing shared launch settings', async () => {
+    const { requestSessionRestart, __testOnly_resetRestartCoordinator } = await import('../src/core/worker-pool.js');
+    const worker = { killed: false, send: vi.fn() };
+    const ds: any = { worker, larkAppId: 'cli_app', session: {
+      sessionId: 'shared-client', cliId: 'codex', cliSessionId: 'native-id', existingAppServerEndpoint: 'unix:///tmp/codex.sock',
+    } };
+    try {
+      for (const source of ['card', 'slash'] as const) {
+        const result = requestSessionRestart(ds, { source, notify: vi.fn() });
+        expect(result?.startFailure).toBeUndefined();
+      }
+      expect(worker.send).toHaveBeenCalledTimes(1);
+      expect(worker.send).toHaveBeenCalledWith({
+        type: 'restart', attemptId: expect.any(String), reason: 'operator',
+      });
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('refuses automatic restart sources for a verified shared client', async () => {
+    const { requestSessionRestart, __testOnly_resetRestartCoordinator } = await import('../src/core/worker-pool.js');
+    for (const source of ['cli_crash', 'account_rotation', 'cwd_move'] as const) {
+      __testOnly_resetRestartCoordinator();
+      const worker = { killed: false, send: vi.fn() };
+      const ds: any = { worker, larkAppId: 'cli_app', session: {
+        sessionId: `shared-auto-${source}`, cliId: 'codex', cliSessionId: 'native-id',
+        existingAppServerEndpoint: 'unix:///tmp/codex.sock',
+      } };
+      const result = requestSessionRestart(ds, { source, notify: vi.fn() } as any);
+      expect(result?.startFailure, source).toBeDefined();
+      expect(worker.send, source).not.toHaveBeenCalled();
+    }
+    __testOnly_resetRestartCoordinator();
+  });
+
+  it('refuses a shared binding with no session id before touching the pane', async () => {
+    const refused = await restartWithoutWorker({
+      session: {
+        sessionId: 'shared-no-id', cliId: 'codex', cliSessionId: '',
+        existingAppServerEndpoint: 'unix:///tmp/codex.sock',
+      },
+    });
+    expect(refused?.startFailure).toBeDefined();
+    expect(paneEvents).toEqual([]);
+  });
 
   it('kills and confirms the live pane gone before the fresh fork', async () => {
     const result = await restartWithoutWorker();
@@ -144,7 +229,7 @@ describe('P1 requestSessionRestart without a live worker', () => {
   });
 
   it('never kills an adopted pane or a session without a persistent target', async () => {
-    await restartWithoutWorker({ adoptedFrom: { source: 'tmux', tmuxTarget: 'dev:1.2', cliId: 'claude-code', cwd: '/tmp' } });
+    await restartWithoutWorker({ adoptedFrom: { source: 'tmux', tmuxTarget: 'dev:1.2', cliId: 'claude-code', cwd: '/tmp' } }, 'cli_crash');
     expect(paneEvents).toEqual(['fork']);
     paneEvents.length = 0;
     paneTarget.current = undefined;

@@ -10,6 +10,7 @@
  */
 import { CARD_CLICK_TURN_ACTION, CARD_CLICK_TURN_MAX_EDITED_PROMPT_CHARS } from '../../services/card-click-turn.js';
 import { REPLY_CARD_FOOTER_ELEMENT_ID } from './reply-card-footer-signature.js';
+import { escapeAnswerText } from './ask-card-look.js';
 
 export const NEXT_STEP_ELEMENT_ID = 'botmux_next_step';
 /** Marks a card-click turn started from this row (unsigned: it only selects
@@ -24,6 +25,7 @@ export interface NextStepButton {
   payload: string;
   sig: string;
   editable?: true;
+  sent?: true;
 }
 
 function label(text: string): { label: string; shortened: boolean } {
@@ -36,6 +38,7 @@ function label(text: string): { label: string; shortened: boolean } {
 export function buildNextStepElement(next: NextStepButton, locale?: 'zh' | 'en'): Record<string, unknown> {
   const en = locale === 'en';
   const shown = label(next.text);
+  if (next.sent) return buildSentNextStepElement(next.text, locale);
   if (next.editable) {
     return {
       tag: 'form', element_id: NEXT_STEP_ELEMENT_ID, name: 'botmux_next_step',
@@ -92,6 +95,31 @@ export function buildNextStepElement(next: NextStepButton, locale?: 'zh' | 'en')
 }
 
 const FOOTER_ROW_IDS = new Set(['botmux_reply_actions', REPLY_CARD_FOOTER_ELEMENT_ID]);
+
+/** Replace only the exact suggestion that was successfully submitted. */
+export function submittedNextStepElement(
+  cardJson: string, payload: unknown, sig: unknown, prompt: string, locale?: 'zh' | 'en',
+): Record<string, unknown> | undefined {
+  let card: any;
+  try { card = JSON.parse(cardJson); } catch { return undefined; }
+  const row = card?.schema === '2.0' && Array.isArray(card.body?.elements)
+    ? card.body.elements.find((element: any) => element?.element_id === NEXT_STEP_ELEMENT_ID) : undefined;
+  const matches = (node: any): boolean => {
+    if (!node || typeof node !== 'object') return false;
+    if (node.action === CARD_CLICK_TURN_ACTION && node.payload === payload && node.sig === sig) return true;
+    return Object.values(node).some(child => Array.isArray(child) ? child.some(matches) : matches(child));
+  };
+  if (!row || !matches(row)) return undefined;
+  return buildSentNextStepElement(prompt, locale);
+}
+
+function buildSentNextStepElement(prompt: string, locale?: 'zh' | 'en'): Record<string, unknown> {
+  return {
+    tag: 'collapsible_panel', element_id: NEXT_STEP_ELEMENT_ID, expanded: true,
+    header: { title: { tag: 'plain_text', content: locale === 'en' ? 'Next step · Sent' : '下一步 · 已发送' } },
+    elements: [{ tag: 'markdown', content: escapeAnswerText(prompt) }],
+  };
+}
 
 export type NextStepPlacement =
   | { kind: 'present' }

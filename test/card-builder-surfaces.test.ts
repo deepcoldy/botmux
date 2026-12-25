@@ -292,7 +292,7 @@ describe('streaming execution activity', () => {
     expect(card.header.template).toBe('blue');
   });
 
-  it.each(['codex-app', 'codex'] as const)('shows the quiet hint on the original %s card at 90 seconds since progress', cli => {
+  it.each(['codex-app', 'codex', 'claude-code'] as const)('shows the quiet hint on the original %s card at 90 seconds since progress', cli => {
     const render = (age: number) => buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
       undefined, undefined, false, false, 'zh', undefined, undefined, false, undefined, undefined, undefined,
       { activity: 'tool', elapsedSeconds: 180, progressAgeSeconds: age });
@@ -302,7 +302,7 @@ describe('streaming execution activity', () => {
     expect(render(0)).not.toContain(hint);
   });
 
-  it.each(['codex-app', 'codex'] as const)('uses a compact elapsed time and only reports observed %s progress', cli => {
+  it.each(['codex-app', 'codex', 'claude-code'] as const)('uses a compact elapsed time and only reports observed %s progress', cli => {
     const line = (age?: number, locale: 'zh' | 'en' = 'zh', elapsedSeconds = 222) => {
       const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
         undefined, undefined, false, false, locale, undefined, undefined, false, undefined, undefined, undefined,
@@ -341,6 +341,30 @@ describe('streaming execution activity', () => {
       expect(JSON.stringify(render('idle', cli))).not.toContain('botmux_delivery');
     }
     expect(JSON.stringify(render('working', 'pi'))).not.toContain('botmux_delivery');
+  });
+
+  it.each(['zh', 'en'] as const)('shows the selected follow-up mode on the live Codex App card (%s)', locale => {
+    const modeButton = (mode: 'queue' | 'steer', groupLocked = false, cli: 'codex-app' | 'codex' = 'codex-app', nonce?: string) => {
+      const card = JSON.parse(buildStreamingCard('s', 'om_root', '', 'task', '', 'working', cli, 'hidden',
+        nonce, undefined, false, false, locale, undefined, undefined, false,
+        { context: null, tokens: null, codexAppFollowUpMode: { mode, revision: 7, groupLocked } }));
+      return card.elements
+        .filter((element: any) => element.tag === 'collapsible_panel')
+        .flatMap((element: any) => element.elements)
+        .flatMap((row: any) => row.columns ?? [])
+        .flatMap((column: any) => column.elements)
+        .find((element: any) => element.value?.action === 'set_codex_app_follow_up_mode');
+    };
+    expect(modeButton('steer', false, 'codex-app', 'nonce')).toMatchObject({
+      text: { content: t('card.follow_up.switch_from_steer', undefined, locale) },
+      value: { desired: 'queue', revision: 7, card_nonce: 'nonce', session_id: 's' },
+    });
+    expect(modeButton('queue', false, 'codex-app', 'nonce')).toMatchObject({ value: { desired: 'steer' } });
+    expect(modeButton('queue', true, 'codex-app', 'nonce')).toMatchObject({
+      text: { content: t('card.follow_up.group_locked', undefined, locale) }, disabled: true,
+    });
+    expect(modeButton('steer', false, 'codex', 'nonce')).toBeUndefined();
+    expect(modeButton('steer')).toBeUndefined();
   });
 
   it('renders delivery rows alongside a background task label', () => {

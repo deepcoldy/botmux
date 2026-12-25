@@ -14,13 +14,21 @@
 // 对齐命令用官方安装脚本而不是 `bun upgrade`：前者能指定版本（后者只会升到最新，可能越过
 // pin），且是解压到同目录再 `mv` 换 inode，fleet 正跑着的 bun 进程不受影响；bun 已在 PATH
 // 上时它在改 shell rc 之前就退出。
-import { readFileSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 
 function parse(version) {
   const m = /^(\d+)\.(\d+)\.(\d+)/.exec(version ?? '');
   return m ? m.slice(1, 4).map(Number) : undefined;
+}
+
+export function assertSourceBuildAllowed() {
+  if (existsSync(new URL('../.botmux-runtime.json', import.meta.url))) {
+    const error = new Error('拒绝在已发布运行目录内构建：请在开发 checkout 构建，再部署新副本。');
+    error.code = 'PERSISTENT_RUNTIME_BUILD';
+    throw error;
+  }
 }
 
 /** 告警文案；版本一致、或任一方解析不出时返回 undefined。 */
@@ -60,6 +68,13 @@ export function warnIfBunVersionDrifts() {
 // 「只提醒，永不连累调用方」，任何方式 import/执行它都必须静默 exit 0。
 try {
   if (process.argv[1] && realpathSync(process.argv[1]) === fileURLToPath(import.meta.url)) {
+    assertSourceBuildAllowed();
     warnIfBunVersionDrifts();
   }
-} catch { /* argv[1] 不可解析：不按自执处理即可 */ }
+} catch (error) {
+  if (error?.code === 'PERSISTENT_RUNTIME_BUILD') {
+    console.error(error.message);
+    process.exitCode = 1;
+  }
+  // argv[1] 不可解析：不按自执处理即可。
+}

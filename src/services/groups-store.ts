@@ -35,16 +35,19 @@ export interface ChatBrief {
  * List chats the given bot is a member of, draining pagination internally.
  * Uses /open-apis/im/v1/chats.
  */
-export async function listChats(larkAppId: string): Promise<ChatBrief[]> {
+export async function listChats(larkAppId: string, signal?: AbortSignal): Promise<ChatBrief[]> {
   const client = getBotClient(larkAppId);
   const out: ChatBrief[] = [];
   let pageToken: string | undefined;
   do {
+    // 调用方（如秘书 inbox 的 1.5s 提示预算）超时后必须能停止翻页，不能把
+    // 后续所有群页继续拉完。signal 同时透传给在途请求以取消当前 HTTP。
+    signal?.throwIfAborted();
     const res: any = await larkGet(client, '/open-apis/im/v1/chats', {
       page_size: 100,
       user_id_type: 'open_id',
       ...(pageToken ? { page_token: pageToken } : {}),
-    });
+    }, signal ? { signal } : undefined);
     if (res.code !== 0 && res.code !== undefined) {
       throw new Error(`Failed to list chats: ${res.msg} (code: ${res.code})`);
     }

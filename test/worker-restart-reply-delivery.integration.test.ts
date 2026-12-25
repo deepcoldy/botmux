@@ -45,7 +45,7 @@ setInterval(()=>{},1000);
   };
   try {
     child.send!({ type: 'init', sessionId: randomUUID(), chatId: 'oc_test', rootMessageId: 'om_root',
-      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'pty', prompt: '',
+      workingDir: dataDir, cliId: 'pi', cliPathOverride: fakeCli, backendType: 'tmux', prompt: '',
       larkAppId: 'cli_current_app', larkAppSecret: 'test-only-secret', locale: 'zh', replyDelivery: 'transcript' });
     await waitFor(1);
     expect(lines().length, logs).toBe(1);
