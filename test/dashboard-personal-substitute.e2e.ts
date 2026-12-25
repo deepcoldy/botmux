@@ -227,17 +227,26 @@ describe('AI Twin settings visual evidence', () => {
 });
 
 describe('AI Twin dual-transport visual evidence', () => {
-  it.each([
-    { scenario: 'platform-ready', state: 'ready', follow: true, supported: true, authorized: true, image: 'ai-twin-platform-ready.png' },
-    { scenario: 'platform-follow-off', state: 'ready', follow: false, supported: true, authorized: true, image: 'ai-twin-platform-follow-off.png' },
-    { scenario: 'platform-unauthorized', state: 'degraded', follow: false, supported: true, authorized: false, image: 'ai-twin-platform-unauthorized.png' },
-    { scenario: 'platform-unsupported', state: 'degraded', follow: false, supported: false, authorized: false, image: 'ai-twin-platform-unsupported.png' },
-  ])('renders $scenario with live probe and follow state', async ({ scenario, state, follow, supported, authorized, image }) => {
-    const page = await browser.newPage({ viewport: { width: 1500, height: 1200 }, reducedMotion: 'reduce' });
+  const scenarios = [
+    { scenario: 'platform-ready', state: 'ready', follow: true, supported: true, authorized: true, ownerComplete: true },
+    { scenario: 'platform-missing-identity', state: 'degraded', follow: false, supported: true, authorized: false, ownerComplete: false },
+    { scenario: 'platform-unauthorized', state: 'degraded', follow: false, supported: true, authorized: false, ownerComplete: true },
+    { scenario: 'platform-probe-failed', state: 'degraded', follow: false, supported: false, authorized: false, ownerComplete: true },
+    { scenario: 'platform-unsupported', state: 'degraded', follow: false, supported: false, authorized: false, ownerComplete: true },
+  ] as const;
+  const cases = scenarios.flatMap(scenario => (['light', 'dark'] as const).flatMap(theme => [
+    { ...scenario, theme, label: 'desktop', width: 1440, height: 1200 },
+    { ...scenario, theme, label: 'narrow', width: 420, height: 1000 },
+  ]));
+
+  it.each(cases)('renders $scenario without overflow in $theme $label', async testCase => {
+    const { scenario, state, follow, supported, authorized, ownerComplete, theme, label, width, height } = testCase;
+    const page = await browser.newPage({ viewport: { width, height }, reducedMotion: 'reduce' });
     const errors: string[] = [];
     page.on('pageerror', error => errors.push(error.message));
     try {
       await page.goto(`${origin}/?scenario=${scenario}`);
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
       await forceAllContentVisible(page);
       const card = page.locator('#settings-personal-substitute');
       const platform = page.locator(`[data-testid="personal-substitute-platform"][data-platform-state="${state}"]`);
@@ -246,30 +255,57 @@ describe('AI Twin dual-transport visual evidence', () => {
       expect(await platform.getAttribute('data-platform-deployed')).toBe('true');
       expect(await platform.getAttribute('data-send-as-user')).toBe(String(supported));
       expect(await platform.getAttribute('data-user-authorized')).toBe(String(authorized));
+      expect(await platform.getAttribute('data-owner-identity-complete')).toBe(String(ownerComplete));
       expect(await platform.textContent()).toContain('不覆盖无 Bot 群和个人私聊');
       expect(await page.locator('[data-testid="personal-substitute-bridge"]').count()).toBe(0);
       expect(await page.locator('[data-testid="personal-substitute-owner-follow"]').getAttribute('data-enabled')).toBe(String(follow));
       if (!follow) expect(await page.locator('[data-testid="personal-substitute-follow-open"]').isVisible()).toBe(true);
       if (!authorized) expect(await page.locator('[data-testid="personal-substitute-save"]').isDisabled()).toBe(true);
-      if (scenario === 'platform-unauthorized') {
+      if (scenario === 'platform-unauthorized' || scenario === 'platform-missing-identity') {
         expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').getAttribute('href'))
           .toBe('https://platform.example/credentials?scope=im%3Amessage.send_as_user');
+        expect(await page.locator('[data-testid="personal-substitute-platform-recheck"]').isVisible()).toBe(true);
+      }
+      if (scenario === 'platform-missing-identity') {
+        expect(await page.locator('[data-testid="personal-substitute-owner-identify"]').isVisible()).toBe(true);
+        expect(await page.locator('[data-testid="personal-substitute-owner-advanced"]').isVisible()).toBe(true);
+        const labelBox = await page.locator('[data-probe="owner-identity"] .personal-substitute-platform-probe-header > span').boundingBox();
+        expect(labelBox?.height).toBeLessThan(60);
+      }
+      if (scenario === 'platform-probe-failed') {
+        expect(await page.locator('[data-testid="personal-substitute-platform-retry"]').isVisible()).toBe(true);
+        expect(await page.locator('[data-testid="personal-substitute-platform-error"]').textContent()).toContain('invalid_response');
+        expect(await platform.textContent()).not.toContain('平台授权应用未开通 im:message.send_as_user');
       }
       if (scenario === 'platform-unsupported') {
         expect(await page.locator('[data-testid="personal-substitute-platform-authorize"]').count()).toBe(0);
       }
-      const geometry = await card.evaluate(element => ({
-        width: element.clientWidth,
-        scrollWidth: element.scrollWidth,
-        pageWidth: document.documentElement.clientWidth,
-        pageScrollWidth: document.documentElement.scrollWidth,
-      }));
+      const geometry = await card.evaluate(element => {
+        const rows = [...element.querySelectorAll<HTMLElement>('.personal-substitute-platform-probe > div')];
+        const status = element.querySelector<HTMLElement>('.personal-substitute-platform-status')!;
+        return {
+          width: element.clientWidth,
+          scrollWidth: element.scrollWidth,
+          pageWidth: document.documentElement.clientWidth,
+          pageScrollWidth: document.documentElement.scrollWidth,
+          statusOverflow: status.scrollWidth > status.clientWidth + 1,
+          rowOverflow: rows.some(row => row.scrollWidth > row.clientWidth + 1),
+          actionOverflow: [...element.querySelectorAll<HTMLElement>('.personal-substitute-platform-actions')]
+            .some(actions => actions.scrollWidth > actions.clientWidth + 1),
+          scopeWhiteSpace: getComputedStyle(element.querySelector('[data-probe="send"] code')!).whiteSpace,
+        };
+      });
       expect(geometry.scrollWidth).toBeLessThanOrEqual(geometry.width + 1);
       expect(geometry.pageScrollWidth).toBeLessThanOrEqual(geometry.pageWidth + 1);
+      expect(geometry.statusOverflow).toBe(false);
+      expect(geometry.rowOverflow).toBe(false);
+      expect(geometry.actionOverflow).toBe(false);
+      expect(geometry.scopeWhiteSpace).toBe('nowrap');
       const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
       if (output) {
         mkdirSync(output, { recursive: true });
-        await card.screenshot({ path: join(output, image) });
+        await platform.screenshot({ path: join(output, `ai-twin-status-${scenario}-${theme}-${label}.png`), animations: 'disabled' });
+        await card.screenshot({ path: join(output, `ai-twin-${scenario}-${theme}-${label}.png`), animations: 'disabled' });
       }
       expect(errors).toEqual([]);
     } finally {
