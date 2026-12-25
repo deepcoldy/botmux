@@ -297,6 +297,13 @@ function isMetaAction(prose: string): boolean {
   const zhMeta = ZH_META_VERB_RE.exec(prose);
   if (zhMeta) {
     const before = prose.slice(0, zhMeta.index);
+    const after = prose.slice(zhMeta.index + zhMeta[0].length);
+    // Engineering predicates can follow the reporting noun ("将说明文档更新")
+    // or a coordination ("解释失败原因并修复问题"). An unrestricted suffix
+    // scan would misread nouns in "解释文档更新的原因" as actions.
+    const coordinatedEngineering = new RegExp(`(?:并|并且|然后|再|同时)\\s*${ZH_ENGINEERING_VERB_RE.source}`).test(after);
+    const postposedEngineering = /(?:把|将)[^，,。；;]*(?:说明|总结|描述|回复|报告)[^，,。；;]*(?:更新|修改|同步|整理|保存|生成|删除)(?:为|到|至|了)?[^，,。；;]*$/.test(prose);
+    if (coordinatedEngineering || postposedEngineering) return false;
     // "把测试结果分开说明" names the object of reporting; "测试" there is
     // not an engineering action performed in the clause.
     const reportingObject = /(?:把|将)[^，,。；;]*(?:分开|逐一|详细|简单)?\s*(?:说明|解释|汇报|通知|回复|总结|告知|告诉|提醒|描述)/.test(prose);
@@ -305,6 +312,8 @@ function isMetaAction(prose: string): boolean {
   const enMeta = EN_META_VERB_RE.exec(prose);
   if (enMeta) {
     const before = prose.slice(0, enMeta.index);
+    const after = prose.slice(enMeta.index + enMeta[0].length);
+    if (/\b(?:and|then)\s+(?:fix|update|write|edit|create|delete|remove|run|deploy|commit|push|merge|release|install|configure|save|sync|implement)\b/i.test(after)) return false;
     if (!EN_ENGINEERING_VERB_RE.test(before)) return true;
   }
   return false;
@@ -334,6 +343,14 @@ function ongoingActivityDisplay(display: string, prose: string): string | undefi
   return undefined;
 }
 
+function hasTerminalOutcomeAfterStart(text: string): boolean {
+  const start = /(?<![未没尚还])已(?:经)?(?:开始|启动|发起|触发|进入|着手)/.exec(text);
+  if (!start) return false;
+  const tail = text.slice(start.index + start[0].length);
+  return /(?:通过|成功|完成|结束|恢复|解决|合入|就绪|失败|超时|报错|错误|异常|中断|停了)/.test(tail)
+    || /\b(?:passed|failed|completed|complete|finished|ended|resolved|recovered|fixed|merged|succeeded|done|ready|timed out)\b/i.test(tail);
+}
+
 function classifySummaryClause(prepared: { display: string; prose: string }): ClassifiedSummaryClause {
   const { display, prose } = prepared;
   if (Array.from(display).length > SUMMARY_CLAUSE_MAX_CHARS || display.includes('…')) return { kind: 'ignored', display, prose };
@@ -348,15 +365,24 @@ function classifySummaryClause(prepared: { display: string; prose: string }): Cl
     const compact = compactAction(actionProse);
     return compact ? { kind: 'next', display: compact, prose } : { kind: 'ignored', display, prose };
   }
-  if (reportsBlocker(prose)) return { kind: 'blocker', display, prose };
   const current = leadingCurrentDisplay(display, prose);
   const ongoing = ongoingActivityDisplay(display, prose);
-  const terminal = reportsResult(prose);
-  if ((current !== undefined || ongoing !== undefined) && !terminal) {
-    return { kind: 'current', display, prose, currentDisplay: current ?? ongoing! };
+  const activity = current ?? ongoing;
+  // Aspect is the primary signal: "testing the fixed build" is still current,
+  // while "started and succeeded" states a terminal outcome after the start.
+  if (activity !== undefined && !(ongoing !== undefined && hasTerminalOutcomeAfterStart(prose))) {
+    return { kind: 'current', display, prose, currentDisplay: activity };
   }
-  if (terminal) return { kind: 'result', display, prose };
+  if (reportsBlocker(prose)) return { kind: 'blocker', display, prose };
+  if (reportsResult(prose)) return { kind: 'result', display, prose };
   return { kind: 'neutral', display, prose };
+}
+
+function appendBlockerText(blocker: string, addition: string, en: boolean): string {
+  if (!addition) return blocker;
+  if (!blocker) return addition;
+  if (splitBlockerSegments(blocker).includes(addition)) return blocker;
+  return blocker + (en ? ', ' : '，') + addition;
 }
 
 /** Extract stated outcomes across updates. Only the newest update can say
@@ -403,7 +429,7 @@ function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolAc
         currentKey = extractActivitySubject(unit.prose) || extractTerminalSubject(unit.prose) || '';
         break;
       case 'blocker':
-        blocker = unit.display;
+        blocker = appendBlockerText(blocker, unit.display, en);
         if (current && currentResolvedByOutcome(current, currentKey, unit.prose, unit.display)) {
           current = '';
           currentKey = '';
@@ -413,7 +439,7 @@ function summarizeUpdates(updates: readonly string[], en: boolean, tool?: ToolAc
         freshResult = true;
         const resolvedWait = waiting && resolvesWait(unit.prose, waiting.target);
         if (resolvedWait) waiting = undefined;
-        blocker = resolveBlockerText(blocker, unit.prose);
+        blocker = resolveBlockerText(blocker, unit.prose, en);
         if (current && currentResolvedByOutcome(current, currentKey, unit.prose, unit.display)) {
           current = '';
           currentKey = '';
@@ -529,7 +555,7 @@ function resolvesWait(text: string, target: string): boolean {
     const subject = normalize(zh[1]!);
     return expected === subject || expected === subject + zh[2] || expected === subject + ' ' + zh[2];
   }
-  const en = text.match(/^(.+?)\s+(?:(?:is|was|has|has been)\s+)?(?:completed|merged|done|passed|ready|resolved|recovered|approved|granted)$/i);
+  const en = text.match(/^(.+?)\s+(?:(?:is|are|was|were|has|have|has been|have been)\s+)?(?:now\s+)?(?:completed|complete|finished|ended|merged|done|passed|ready|resolved|recovered|approved|granted)$/i);
   return !!en && expected === normalize(en[1]!);
 }
 
@@ -540,7 +566,7 @@ function canonicalResolutionSubject(raw: string): string {
     .replace(/^(?:已经?|现在|目前|刚刚|终于)\s*/, '')
     .replace(/^(?:(?:修复|重跑|复跑|重试|重新运行|重新部署)后\s*)+/, '')
     .replace(/^(?:重新|再次|再度)\s*/, '')
-    .replace(/(?:\s+(?:has|have|was|is|now))+\s*$/, '')
+    .replace(/(?:\s+(?:has|have|had|was|were|is|are|now))+\s*$/, '')
     .trim();
 }
 
@@ -565,15 +591,21 @@ function subjectsMatch(left: string, right: string): boolean {
 
 function extractActivitySubject(text: string): string {
   const value = text.trim();
+  const zhStarted = value.match(/^(.{0,40}?)已(?:经)?(?:开始|启动|发起|触发|进入|着手)([\u4e00-\u9fa5A-Za-z0-9_#.\- ]{0,24})$/u);
+  if (zhStarted) {
+    const subject = zhStarted[1]?.trim() || zhStarted[2]?.trim();
+    if (subject) return normalizeSubjectKey(subject);
+  }
   const zhPrefix = value.match(/^(.{1,24}?)(?:正在|仍在|还在|继续)(?:运行|跑|检查|核对|查看|验证|测试|构建|部署|排查|修复|处理|执行)?/);
   if (zhPrefix?.[1]?.trim()) return normalizeSubjectKey(zhPrefix[1]);
   const zhRunning = value.match(/^(.{1,24}?)(?:进程)?(?:也?在运行|在跑)$/);
   if (zhRunning?.[1]?.trim()) return normalizeSubjectKey(zhRunning[1]);
   const zhMiddle = value.match(/^(.{1,24}?)中$/);
   if (zhMiddle?.[1]?.trim()) return normalizeSubjectKey(zhMiddle[1]);
-  const zhObject = value.match(new RegExp(`^(?:在)?(?:${SUMMARY_ONGOING_ACTION})([\\u4e00-\\u9fa5A-Za-z0-9_#.\\- ]{1,24})$`));
+  const zhLeading = value.replace(/^(?:当前|目前)?(?:正在|仍在|还在|继续)\s*/, '');
+  const zhObject = zhLeading.match(new RegExp(`^(?:在)?(?:${SUMMARY_ONGOING_ACTION})([\\u4e00-\\u9fa5A-Za-z0-9_#.\\- ]{1,24})$`));
   if (zhObject?.[1]?.trim()) return normalizeSubjectKey(zhObject[1]);
-  const zhAction = value.match(new RegExp(`^(?:在)?(${SUMMARY_ONGOING_ACTION})`));
+  const zhAction = zhLeading.match(new RegExp(`^(?:在)?(${SUMMARY_ONGOING_ACTION})`));
   if (zhAction?.[1]) return normalizeSubjectKey(zhAction[1]);
 
   const enSubject = value.match(new RegExp(`^(.{1,40}?)\\s+(?:is|are|was|were)\\s+(?:now\\s+|still\\s+)?(?:${SUMMARY_EN_ACTIVITY})\\b`, 'i'));
@@ -585,15 +617,21 @@ function extractActivitySubject(text: string): string {
   return '';
 }
 
-function extractTerminalSubject(text: string): string {
+function extractTerminalSubject(text: string): string | undefined {
   const zhDone = text.match(/^(.*?)已(?:经)?(?:全部|重新)?(?:恢复|解决|修复|通过|成功|完成|合入|就绪|结束)/u);
   const zhSuffix = zhDone ? undefined
     : text.match(/^(.*?)(?:均|都|全部|重新|再次|终于)?(?:通过|成功|恢复|解决|修复|就绪|完成|结束)(?:了)?$/u);
   const zhFailure = text.match(/^(.*?)(?:没有通过|未通过|未完成|失败|超时|报错|错误|异常|故障|问题|中断|停了|停止)(?:了)?$/u);
   const zh = zhDone ?? zhSuffix ?? zhFailure;
   if (zh?.[1] !== undefined) return canonicalResolutionSubject(zh[1]);
+  const enNegative = text.match(/^(.*?)\s+(?:(?:is|are|was|were)\s+)?(?:not\s+pass(?:ing|ed)?|did\s+not\s+pass)\b/i);
+  if (enNegative?.[1] !== undefined) return canonicalResolutionSubject(enNegative[1]);
   const en = text.match(/^(.*?)\s+(?:\b(?:has|have|is|was|are|were)\s+)?(?:now\s+)?\b(?:recovered|resolved|fixed|passed|did pass|succeeded|completed|complete|finished|ended|merged|deployed|done|ready|failed|timed out|stopped|interrupted)\b/i);
-  return en?.[1] ? canonicalResolutionSubject(en[1]) : '';
+  if (en?.[1] !== undefined) return canonicalResolutionSubject(en[1]);
+  // An explicitly subjectless recovery is different from an unrecognized
+  // outcome. Only the former may resolve a blocker without a subject match.
+  if (/^(?:(?:now|finally|successfully)\s+)*(?:recovered|resolved|fixed|passed|did pass|succeeded|completed|complete|finished|ended|merged|deployed|done|ready)$/i.test(text.trim())) return '';
+  return undefined;
 }
 
 function failureRoots(text: string): string[] {
@@ -612,23 +650,59 @@ function failureRoots(text: string): string[] {
   return [...roots];
 }
 
+function extractNonRecurrenceSubject(text: string): string | undefined {
+  const zh = text.match(/^(.*?)(?:没(?:有)?|未|不)(?:再(?:次)?)?(?:出现|复现|发生|超时|失败|报错)/u);
+  if (zh?.[1] !== undefined) return canonicalResolutionSubject(zh[1]);
+  const en = text.match(/^(.*?)\b(?:no\s+(?:more|further)|no\s+longer|not\s+(?:seen|reproduced|occurring)\s+again|never\s+(?:reproduced|recurred))\b/i);
+  if (en?.[1] !== undefined) return canonicalResolutionSubject(en[1]);
+  return undefined;
+}
+
+function splitBlockerSegments(blocker: string): string[] {
+  return blocker.split(/\s*(?:，|,|、|；|;|并且|而且|以及|同时|且)\s*/u)
+    .flatMap(segment => {
+      const parts = segment.trim().split(/\s+and\s+/i);
+      if (parts.length <= 1) return [segment.trim()].filter(Boolean);
+      const out: string[] = [];
+      let current = parts.shift()!;
+      for (const part of parts) {
+        // Split independent English failure clauses, not noun phrases such as
+        // "build and test failed". Both sides must be failures in their own right.
+        if (reportsBlocker(current) && reportsBlocker(part)) {
+          out.push(current);
+          current = part;
+        } else {
+          current += ' and ' + part;
+        }
+      }
+      out.push(current);
+      return out;
+    })
+    .map(segment => segment.trim()).filter(Boolean);
+}
+
 function blockerSegmentResolved(segment: string, result: string, inheritedSubject = ''): boolean {
   if (reportsNoRecurrence(result)) {
     const resultRoots = failureRoots(result);
     const segmentRoots = failureRoots(segment);
-    return resultRoots.some(root => segmentRoots.includes(root));
+    if (!resultRoots.some(root => segmentRoots.includes(root))) return false;
+    const resultSubject = extractNonRecurrenceSubject(result);
+    if (resultSubject === undefined) return false;
+    if (!resultSubject) return true;
+    return subjectsMatch(resultSubject, segment)
+      || (!!inheritedSubject && subjectsMatch(resultSubject, inheritedSubject));
   }
   const subject = extractTerminalSubject(result);
+  if (subject === undefined) return false;
   if (!subject) return true;
   if (/^(?:重跑|复跑|重试|rerun|retry|re-run|问题|故障|错误|异常)$/.test(subject)) return true;
   return subjectsMatch(subject, segment)
     || (!!inheritedSubject && subjectsMatch(subject, inheritedSubject));
 }
 
-function resolveBlockerText(blocker: string, result: string): string {
+function resolveBlockerText(blocker: string, result: string, en: boolean): string {
   if (!blocker) return '';
-  const segments = blocker.split(/\s*(?:，|,|、|；|;|并且|而且|以及|同时|且)\s*/u)
-    .map(segment => segment.trim()).filter(Boolean);
+  const segments = splitBlockerSegments(blocker);
   if (segments.length <= 1) {
     return blockerSegmentResolved(blocker, result) ? '' : blocker;
   }
@@ -642,7 +716,7 @@ function resolveBlockerText(blocker: string, result: string): string {
     if (!blockerSegmentResolved(segment, result, effectiveInherited)) remaining.push(segment);
     if (ownSubject) inheritedSubject = ownSubject;
   }
-  return remaining.length === segments.length ? blocker : remaining.join('，');
+  return remaining.length === segments.length ? blocker : remaining.join(en ? ', ' : '，');
 }
 
 function currentResolvedByOutcome(currentDisplay: string, currentKey: string, outcomeProse: string, outcomeDisplay: string): boolean {
@@ -670,7 +744,7 @@ function reportsResult(text: string): boolean {
   if (/(?<![未没尚还])已(?:经)?(?:开始|启动|发起|触发|进入|着手)/.test(text) && !hasObservedOutcome(text)) return false;
   if (/^(?:正在|当前正在|目前正在|仍在|还在|继续)/.test(text)) return false;
   if (/已|通过了|(?:测试|检查|校验|验证|构建|编译|单测|用例|评审|部署|回读|模拟|合并|CI|checklist|build|tests?|checks?)\s*(?:均|都|全部)?通过(?:了)?$|成功|一致|确认了|发现了|完成了?$|结束了?$|就绪$/i.test(text)) return true;
-  return /\b(?:identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|complete|merged|deployed|saved|updated|pushed|created|deleted|finished|succeeded|cleared|done|ready)\b/i.test(text);
+  return /\b(?:identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|complete|merged|deployed|saved|updated|pushed|created|deleted|finished|ended|succeeded|cleared|done|ready)\b/i.test(text);
 }
 
 function escapeCardInline(raw: string): string {

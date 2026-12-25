@@ -893,6 +893,8 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     '我会解释测试失败的原因。',
     '我会汇报验证结果。',
     '我会把测试结果分开说明。',
+    '我会解释文档更新的原因。',
+    '我会汇报代码合并的结果。',
     'I will explain the test failure.',
   ])('classifies reporting about engineering objects as meta narration: %s', note => {
     const en = note.startsWith('I ');
@@ -907,6 +909,72 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
   it('does not split thousands separators into clauses', () => {
     expect(codexProgressSummary(null, ['started', '1,000 tests passed.'], true))
       .toBe('Task summary\n✓ Results · 1,000 tests passed');
+  });
+
+  it('distinguishes unrecognized outcomes from an explicit subjectless recovery', () => {
+    for (const update of ['部署失败。Checklist 已保存。', '测试失败。文档已更新。', '部署失败。我已提交代码。']) {
+      const summary = codexProgressSummary(null, ['开始。', update], false)!;
+      expect(summary).toContain('⚠ 阻碍');
+      expect(summary).toContain('✓ 结果');
+    }
+    expect(codexProgressSummary(null, ['开始。', '部署失败。已成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 已成功');
+  });
+
+  it.each([
+    ['正在排查失败原因。', false, '▶ 当前 · 排查失败原因'],
+    ['正在修复部署失败。', false, '▶ 当前 · 修复部署失败'],
+    ['I am testing the fixed build.', true, '▶ Now · testing the fixed build'],
+  ])('keeps explicit ongoing aspect ahead of outcome words in its object: %s', (update, en, row) => {
+    const summary = codexProgressSummary(null, [en ? 'started' : '开始。', update], en)!;
+    expect(summary.split('\n').slice(1)).toEqual([row]);
+  });
+
+  it('resolves non-recurrence only for the matching subject and failure type', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署失败且测试失败。部署没再失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试失败\n✓ 结果 · 部署没再失败');
+    expect(codexProgressSummary(null, ['开始。', '部署超时且测试超时。部署没再超时。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试超时\n✓ 结果 · 部署没再超时');
+    expect(codexProgressSummary(null, ['started',
+      'Tests failed and deployment timed out. Tests had no more failures.'], true))
+      .toBe('Task summary\n⚠ Blocked · deployment timed out\n✓ Results · Tests had no more failures');
+  });
+
+  it.each([
+    ['部署已开始。部署成功。', false, '✓ 结果 · 部署成功'],
+    ['正在运行测试。测试失败。', false, '⚠ 阻碍 · 测试失败'],
+    ['The tests are running. The tests are not passing.', true, '⚠ Blocked · The tests are not passing'],
+  ])('clears current for every recognized activity and terminal shape: %s', (update, en, row) => {
+    const summary = codexProgressSummary(null, [en ? 'started' : '开始。', update], en)!;
+    expect(summary.split('\n').slice(1)).toEqual([row]);
+  });
+
+  it.each([
+    'Waiting for the build. The build is complete.',
+    'Waiting for CI. CI is now complete.',
+    'Waiting for the build. The build ended.',
+  ])('clears an English waiting dependency at a terminal outcome: %s', update => {
+    const summary = codexProgressSummary(null, ['started', update], true)!;
+    expect(summary).toContain('✓ Results');
+    expect(summary).not.toContain('○ Waiting');
+  });
+
+  it('retains engineering actions that follow or accompany reporting language', () => {
+    expect(codexProgressSummary(null, ['开始。', '我会将说明文档更新。'], false))
+      .toBe('任务总结\n○ 下一步 · 将说明文档更新');
+    expect(codexProgressSummary(null, ['开始。', '我会解释失败原因并修复问题。'], false))
+      .toBe('任务总结\n○ 下一步 · 解释失败原因并修复问题');
+    expect(codexProgressSummary(null, ['started', 'I will explain and fix it.'], true))
+      .toBe('Task summary\n○ Next · explain and fix it');
+  });
+
+  it('accumulates independent contrastive blockers and resolves them by subject', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署失败，但测试也失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署失败，测试也失败');
+    expect(codexProgressSummary(null, ['开始。', '部署失败，但测试也失败。部署完成。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试也失败\n✓ 结果 · 部署完成');
+    expect(codexProgressSummary(null, ['started', 'Deployment failed, but tests failed too.'], true))
+      .toBe('Task summary\n⚠ Blocked · Deployment failed, tests failed too');
   });
 
   it('retains completed rows in the expanded long plan and flags failed subtasks in its header', () => {
