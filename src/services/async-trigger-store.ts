@@ -196,12 +196,22 @@ function loadStrict(sessionId: string): AsyncTriggerFile {
   return { ownerLarkAppId: data.ownerLarkAppId, latestTriggerId: data.latestTriggerId, results: data.results ?? {} };
 }
 
-function save(sessionId: string, file: AsyncTriggerFile): void {
+/** A well-formed file can still hold a malformed entry; writers must fail
+ *  closed (throw → caller logs / propagates) instead of rewriting it. */
+function assertWritableEntry(sessionId: string, triggerId: string, prev: unknown): void {
+  if (prev !== undefined && !isValidPersistedResult(prev)) {
+    throw new Error(`corrupt async-trigger result (invalid shape) for ${sessionId}/${triggerId}`);
+  }
+}
+
+function save(sessionId: string, file: AsyncTriggerFile): boolean {
   ensureDir();
   try {
     atomicWriteFileSync(getFilePath(sessionId), JSON.stringify(file, null, 2), { followTargetSymlink: false });
+    return true;
   } catch (err) {
     logger.debug(`Failed to persist async trigger results for ${sessionId}: ${err}`);
+    return false;
   }
 }
 
@@ -314,6 +324,7 @@ export function recordCompleted(
       const file = loadStrict(sessionId);
       if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) return;
       const prev = file.results[triggerId];
+      assertWritableEntry(sessionId, triggerId, prev);
       // An acknowledged explicit interrupt is the caller-selected terminal
       // boundary. A late transcript final may have been emitted concurrently
       // with Ctrl+C, but must not rewrite the externally observed cancellation.
@@ -329,8 +340,9 @@ export function recordCompleted(
         ...(usage ? { usage } : {}),
       };
       if (!file.latestTriggerId) file.latestTriggerId = triggerId;
-      save(sessionId, file);
-      if (!wasTerminal && file.ownerLarkAppId) {
+      // Only notify once the terminal state is actually persisted.
+      const saved = save(sessionId, file);
+      if (saved && !wasTerminal && file.ownerLarkAppId) {
         transition = {
           ownerLarkAppId: file.ownerLarkAppId,
           sessionId,
@@ -441,6 +453,7 @@ export function recordCompletedStrict(
     if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) throw new Error('async_trigger_owner_mismatch');
     if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
     const prev = file.results[triggerId];
+    assertWritableEntry(sessionId, triggerId, prev);
     if ((prev?.absorbedIntoTurnId || (prev?.status === 'completed' && prev.absorbedTurnIds))
       && gatewayMergedTurnsEnabled()) return 'terminal' as const;
     // An acknowledged explicit interrupt is the caller-selected terminal
@@ -540,6 +553,7 @@ export function recordSteerParked(
       const file = loadStrict(sessionId);
       if (file.ownerLarkAppId && file.ownerLarkAppId !== ownerLarkAppId) return;
       const prev = file.results[triggerId];
+      assertWritableEntry(sessionId, triggerId, prev);
       if (prev && prev.status !== 'pending') return;
       if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
       file.results[triggerId] = {
@@ -668,6 +682,7 @@ export function recordFailedStrict(
       throw new Error(`recordFailedStrict owner mismatch: file owned by ${file.ownerLarkAppId}, caller ${ownerLarkAppId}`);
     }
     const prev = file.results[triggerId];
+    assertWritableEntry(sessionId, triggerId, prev);
     if (prev?.status === 'completed') return 'already_completed' as const; // completed is stronger — keep it
     if (prev?.status === 'interrupted') return 'written_failed' as const;
     // An explicit worker terminal is stronger than a later worker-exit
@@ -727,6 +742,7 @@ export function recordTerminalFailureStrict(
       throw new Error(`recordTerminalFailureStrict owner mismatch: file owned by ${file.ownerLarkAppId}, caller ${ownerLarkAppId}`);
     }
     const prev = file.results[triggerId];
+    assertWritableEntry(sessionId, triggerId, prev);
     if (prev?.status === 'completed') return 'already_completed' as const;
     if (prev?.status === 'interrupted') return 'written_failed' as const;
     const alreadyFailed = prev?.status === 'failed';
@@ -819,6 +835,7 @@ export function recordInterruptedStrict(
       throw new Error(`recordInterruptedStrict owner mismatch: file owned by ${file.ownerLarkAppId}, caller ${ownerLarkAppId}`);
     }
     const prev = file.results[triggerId];
+    assertWritableEntry(sessionId, triggerId, prev);
     if (prev?.status === 'completed') return 'already_completed' as const;
     if (prev?.status === 'interrupted') return 'written_failed' as const;
     const wasTerminal = isTerminalStatus(prev?.status);
