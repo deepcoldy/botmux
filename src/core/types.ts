@@ -480,8 +480,8 @@ export interface DaemonSession {
   /** In-memory cancellation state for a pending pre-worker opening request
    *  stopped during `worktreeCreating` / `pendingRepoCommitInFlight`. */
   pendingOpeningStop?: import('./pending-opening-stop.js').PendingOpeningStopState;
-  /** One-shot pre-admission receipt preserved across clearing `pendingOpeningStop`
-   *  when the commit settles before the blocked stop handler acquires admission. */
+  /** Per-stop pre-admission receipts preserved across clearing `pendingOpeningStop`
+   *  when the commit settles before blocked stop handlers acquire admission. */
   pendingOpeningStopReceipt?: import('./pending-opening-stop.js').PendingOpeningStopReceipt;
   pendingPrompt?: string;        // original user message to send after repo is selected
   /** First admission time of the pending opening/coalesced follow-up batch.

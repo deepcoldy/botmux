@@ -1004,14 +1004,17 @@ export async function commitRepoSelection(
         || ds.pendingOpeningStop?.setupMeta?.mode === 'auto_worktree';
 
       const finishCancelledOpening = async (expectedTurnId?: string) => {
-        const promote = hasPendingQueuedActivationTail(ds.session)
-          ? (await import('../../core/worker-pool.js')).promoteQueuedActivationTail
-          : () => false;
+        const workerPool = hasPendingQueuedActivationTail(ds.session)
+          ? await import('../../core/worker-pool.js')
+          : undefined;
+        const promote = workerPool?.promoteQueuedActivationTail ?? (() => false);
         const outcome = await settleCancelledPendingOpeningInCommit(ds, {
           expectedTurnId,
           pinWorkingDir: pinDir,
           ensureSessionWhiteboard,
           prepareTurn,
+          canPrepareTurn: (target, turnId) =>
+            workerPool?.canPrepareQueuedActivationTailTurn(target, turnId) ?? false,
           isStillCurrent: () => sessionStillActive() && ds.session.sessionId === commitGenSessionId,
           isCodexApp: effectiveCliId === 'codex-app',
           wasAutoWorktree,
@@ -1687,9 +1690,22 @@ export async function runAutoWorktreeCommit(deps: {
       const restoredCancelledAutoWorktree = !preparationTurnId
         && ds.session.pendingRepoSetup?.mode === 'auto_worktree'
         && (ds.session.cancelledActivationTurnIds?.length ?? 0) > 0;
-      const cancelledOnly = (isPendingOpeningCancelled(ds, preparationTurnId) || restoredCancelledAutoWorktree)
+      const cancelledPreparation = isPendingOpeningCancelled(ds, preparationTurnId)
+        || restoredCancelledAutoWorktree;
+      const cancelledOnly = cancelledPreparation
         && !hasBufferedPendingOpening(ds)
         && !hasPendingQueuedActivationTail(ds.session);
+      const locale = localeForBot(larkAppId);
+      const stage = t(`worktree.failure_stage.${e.stage ?? 'unknown'}`, undefined, locale);
+      const cause = e.cause ?? 'sandbox';
+      const errorSummary = e.stderrSummary || e.reason;
+      const failureMessage = cause === 'bot_config'
+        ? t('worktree.auto_fail_closed_policy', { stage, error: errorSummary }, locale)
+        : cause === 'unknown'
+          ? t('worktree.auto_fail_closed_unknown', { stage, error: errorSummary }, locale)
+          : redactPaths
+            ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
+            : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
       logger.warn(`[${tag(ds)}] auto-worktree fail-closed (${e.cause}, stage=${e.stage}, reason=${e.reasonCode}, session refused): ${e.reason}`);
       if (cancelledOnly && worktreeStageVisible && preparationTurnId) {
         try {
@@ -1705,17 +1721,6 @@ export async function runAutoWorktreeCommit(deps: {
       }
       if (!cancelledOnly) {
         try {
-          const locale = localeForBot(larkAppId);
-          const stage = t(`worktree.failure_stage.${e.stage ?? 'unknown'}`, undefined, locale);
-          const cause = e.cause ?? 'sandbox';
-          const errorSummary = e.stderrSummary || e.reason;
-          const message = cause === 'bot_config'
-            ? t('worktree.auto_fail_closed_policy', { stage, error: errorSummary }, locale)
-            : cause === 'unknown'
-              ? t('worktree.auto_fail_closed_unknown', { stage, error: errorSummary }, locale)
-              : redactPaths
-                ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
-                : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
           // If the preparing card was published, terminalize THAT card with the
           // refusal (one message) instead of leaving it stuck on "preparing" and
           // posting a second text notice. Fall back to the text notice when no
@@ -1724,14 +1729,14 @@ export async function runAutoWorktreeCommit(deps: {
           if (worktreeStageVisible && preparationTurnId && !isPendingOpeningCancelled(ds, preparationTurnId)) {
             try {
               const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
-              const safeMessage = scrubForAudience(message, baseDir, ...attachedWorktreePaths(e));
+              const safeMessage = scrubForAudience(failureMessage, baseDir, ...attachedWorktreePaths(e));
               cardSettled = await settleTurnReplyPreparationStage(ds, preparationTurnId, anchor, safeMessage, {
                 owns: () => ds.pendingRepo === true,
               });
             } catch { cardSettled = false; }
           }
           if (!cardSettled && ds.pendingRepo) {
-            await notifyForAudience(message, baseDir, ...attachedWorktreePaths(e));
+            await notifyForAudience(failureMessage, baseDir, ...attachedWorktreePaths(e));
           }
         } catch { /* notices are best-effort — never mask the refusal */ }
       }
@@ -1746,6 +1751,22 @@ export async function runAutoWorktreeCommit(deps: {
       if (!ds.pendingRepo) {
         logger.info(`[${tag(ds)}] auto-worktree fail-closed cleanup skipped — pendingRepo consumed during notice (session taken over): ${e.reason}`);
         return;
+      }
+      const hasRecoverableSuccessor = (): boolean => hasBufferedPendingOpening(ds)
+        || hasPendingQueuedActivationTail(ds.session);
+      if ((isPendingOpeningCancelled(ds, preparationTurnId) || restoredCancelledAutoWorktree)
+        && hasRecoverableSuccessor()) {
+        // A replacement or queued successor arrived while the cancelled card /
+        // failure notice was awaiting. It is no longer the cancelled-only session
+        // observed above; never close that newer durable work with M1's cleanup.
+        if (cancelledOnly) {
+          try {
+            await notifyForAudience(failureMessage, baseDir, ...attachedWorktreePaths(e));
+            await notifyForAudience(t('daemon.choose_repo_no_card', undefined, locale));
+          } catch { /* notices are best-effort */ }
+        }
+        if (!ds.pendingRepo) return;
+        if (hasRecoverableSuccessor()) return;
       }
       ds.pendingRepo = false;
       ds.pendingRepoCommitInFlight = false;

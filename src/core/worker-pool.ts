@@ -28181,6 +28181,40 @@ function pruneCancelledQueuedActivationTail(ds: DaemonSession): void {
   }
 }
 
+function orderedQueuedActivationTail(ds: DaemonSession) {
+  const cancelledTurnIds = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  return [...(ds.session.queuedActivationTail ?? [])]
+    .filter(entry => !cancelledTurnIds.has(entry.turnId))
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+}
+
+function nextQueuedActivationTailHead(ds: DaemonSession) {
+  return orderedQueuedActivationTail(ds)[0];
+}
+
+function canAdmitQueuedActivationTailHead(
+  ds: DaemonSession,
+  head: NonNullable<DaemonSession['session']['queuedActivationTail']>[number],
+): boolean {
+  // A reclaim queued for this generation means the entry was handed to the
+  // replacement runtime. Never prepare or promote it onto the CLI being retired.
+  if (head.ownerRuntime === 'new' && installReclaimPendingForCurrentGeneration(ds)) return false;
+  // owner 可能在 tail 落盘后、ACK promotion 前改变。必须在任何身份准备或
+  // journal 移动之前拒绝，不能让旧 principal 的材料发布到新主人的会话。
+  return assistantLiveInputAdmission(ds, head.turnId, { context: 'queued activation promotion' });
+}
+
+/** Identity-preparation preflight for the exact head that
+ * promoteQueuedActivationTail will re-check before its atomic write. */
+export function canPrepareQueuedActivationTailTurn(ds: DaemonSession, turnId: string): boolean {
+  if (ds.session.status !== 'active') return false;
+  if (!retryCancelledActivationPersistence(ds)) return false;
+  if (ds.session.queuedActivationPending) return false;
+  const head = nextQueuedActivationTailHead(ds);
+  if (!head || head.turnId !== turnId) return false;
+  return canAdmitQueuedActivationTailHead(ds, head);
+}
+
 /** Promote the oldest durable activation successor into a fresh tokened
  * journal and (for Codex App) its single accepted-ledger owner in one store
  * update, then hand it to the current worker. The tail is never shifted merely
@@ -28198,21 +28232,13 @@ export function promoteQueuedActivationTail(
   }
   if (opts.send !== false
     && (!ds.worker || ds.worker.killed)) return false;
-  const ordered = [...(ds.session.queuedActivationTail ?? [])]
-    .filter(entry => !cancelledTurnIds.has(entry.turnId))
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const ordered = orderedQueuedActivationTail(ds);
   const head = ordered[0];
   if (!head) {
     pruneCancelledQueuedActivationTail(ds);
     return false;
   }
-  // A reclaim queued for this generation means the entry was handed to the
-  // replacement runtime. Never promote it onto the CLI being retired: the old
-  // process would otherwise accept work that must run on the new binary.
-  if (head.ownerRuntime === 'new' && installReclaimPendingForCurrentGeneration(ds)) return false;
-  // owner 可能在 tail 落盘后、ACK promotion 前改变。必须在移动 journal 之前拒绝，
-  // 否则旧会话会把新主人的输入推进成自己的下一个持久化回合。
-  if (!assistantLiveInputAdmission(ds, head.turnId, { context: 'queued activation promotion' })) return false;
+  if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
 
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
   const priorTail = ds.session.queuedActivationTail?.map(entry => ({

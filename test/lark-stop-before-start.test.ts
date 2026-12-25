@@ -126,6 +126,7 @@ vi.mock('../src/core/worker-pool.js', async () => {
     }),
     forkWorker: (...args: any[]) => forkWorkerMock(...args),
     promoteQueuedActivationTail: (...args: any[]) => promoteQueuedActivationTailMock(...args),
+    canPrepareQueuedActivationTailTurn: vi.fn(() => true),
     sendWorkerInput: vi.fn(() => true),
     sendWorkerSessionInput: (...args: any[]) => sendWorkerSessionInputMock(...args),
     stopActiveWorkerTurn: (...args: any[]) => stopActiveWorkerTurnMock(...args),
@@ -860,6 +861,185 @@ describe('Feishu stop-before-start during pre-worker preparation', () => {
     expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
     expect(stopActiveWorkerTurnMock).not.toHaveBeenCalled();
     expect(ds.pendingRepoCommitInFlight).toBe(false);
+  });
+
+  it('keeps duplicate pre-admission /stop messages idempotent for the cancelled opening', async () => {
+    installTailPromoter();
+    const ds = makePendingDs({
+      pendingTurnId: 'om_turn_repo_dup',
+      sessionOverrides: {
+        pendingRepoSetup: {
+          mode: 'picker', linkRefMode: 'disabled', prompt: 'fix failing build', turnId: 'om_turn_repo_dup',
+        },
+        queuedActivationTail: [{
+          id: 'tail-repo-dup-b', order: 1, turnId: 'om_turn_repo_dup_b',
+          userPrompt: 'User B queued behind picker', enqueuedAt: Date.now(),
+          cliInput: { content: '<followup>User B queued behind picker</followup>' },
+        }] as any,
+      },
+    });
+    const realRepoDir = mkdtempSync(join(tmpdir(), 'botmux-stop-repo-dup-'));
+    tempDirs.push(realRepoDir);
+    const deps = makeDeps(ds);
+    const botsGate = deferred<any[]>();
+    getAvailableBotsMock.mockReturnValueOnce(botsGate.promise);
+    forkWorkerMock.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+
+    const repoCmd = handleCommand('/repo', ROOT_ID, makeLarkMsg(`/repo ${realRepoDir}`, 'om_repo_dup_cmd'), deps, APP_ID);
+    await vi.waitFor(() => expect(getAvailableBotsMock).toHaveBeenCalledTimes(1));
+    const eligibility = {
+      effectiveCliId: 'claude-code', isRemoteRunner: false, isRemoteCli: false,
+      isRemoteBackend: false, isSessionTransferring: false,
+    };
+    expect(markPendingOpeningStopBeforeAdmission(ds, {
+      ...eligibility, cancelledByMessageId: 'om_stop_repo_dup_1',
+    })).toBe(true);
+    expect(markPendingOpeningStopBeforeAdmission(ds, {
+      ...eligibility, cancelledByMessageId: 'om_stop_repo_dup_2',
+    })).toBe(true);
+    expect(ds.pendingOpeningStop?.cancelledByMessageIds).toEqual([
+      'om_stop_repo_dup_1', 'om_stop_repo_dup_2',
+    ]);
+    const stop1 = withBotTurnAdmission(APP_ID, () =>
+      handleCommand('/stop', ROOT_ID, makeLarkMsg('/stop', 'om_stop_repo_dup_1'), deps, APP_ID));
+    const stop2 = withBotTurnAdmission(APP_ID, () =>
+      handleCommand('/stop', ROOT_ID, makeLarkMsg('/stop', 'om_stop_repo_dup_2'), deps, APP_ID));
+
+    botsGate.resolve([]);
+    await Promise.all([repoCmd, stop1, stop2]);
+
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    expect(forkWorkerMock.mock.calls[0]?.[2]?.turnId).toBe('om_turn_repo_dup_b');
+    expect(sendWorkerSessionInputMock).not.toHaveBeenCalled();
+    expect(stopActiveWorkerTurnMock).not.toHaveBeenCalled();
+    expect(ds.pendingOpeningStopReceipt).toBeUndefined();
+  });
+
+  it('lets a new stop during promoted-tail preparation interrupt only that promoted turn', async () => {
+    const ds = makePendingDs({
+      pendingPrompt: undefined,
+      pendingTurnId: undefined,
+      pendingOpeningStop: { turnId: 'om_turn_original_cancelled', committed: true },
+      sessionOverrides: {
+        queuedPrompt: undefined,
+        pendingRepoSetup: { mode: 'picker', linkRefMode: 'disabled', prompt: '' },
+        cancelledActivationTurnIds: ['om_turn_original_cancelled'],
+        queuedActivationTail: [{
+          id: 'tail-prepare-stop', order: 1, turnId: 'om_turn_tail_prepare_stop',
+          userPrompt: 'User B promoted request', enqueuedAt: Date.now(),
+          cliInput: { content: '<followup>User B promoted request</followup>' },
+        }] as any,
+      },
+    });
+    const deps = makeDeps(ds);
+    const prepareGate = deferred<void>();
+    const prepareTurn = vi.fn(() => prepareGate.promise);
+    promoteQueuedActivationTailMock.mockImplementation((target: DaemonSession) => {
+      const head = target.session.queuedActivationTail?.shift();
+      if (!head) return false;
+      target.session.queuedActivationTail = undefined;
+      target.session.queued = false;
+      target.session.queuedActivationPending = true;
+      target.session.queuedActivationInput = head.cliInput;
+      target.session.queuedActivationTurnId = head.turnId;
+      target.pendingPrompt = head.cliInput.content;
+      target.initialStartPending = true;
+      return true;
+    });
+    forkWorkerMock.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+
+    const commit = commitRepoSelection({
+      ds, rootId: ROOT_ID, larkAppId: APP_ID, operatorOpenId: OWNER,
+      activeSessions: deps.activeSessions, sessionReply: deps.sessionReply, prepareTurn,
+    }, '/worktrees/wt-tail-prepare-stop', 'wt-tail-prepare-stop', { suppressConfirmReply: true });
+    await vi.waitFor(() => expect(prepareTurn).toHaveBeenCalledWith(ds, 'om_turn_tail_prepare_stop'));
+
+    // Before promotion there is no opening buffer to pre-cancel. The stop waits
+    // for admission, then interrupts M2 rather than being swallowed as `unknown`.
+    expect(markPendingOpeningStopBeforeAdmission(ds, {
+      effectiveCliId: 'claude-code', isRemoteRunner: false, isRemoteCli: false,
+      isRemoteBackend: false, isSessionTransferring: false,
+      cancelledByMessageId: 'om_stop_tail_prepare',
+    })).toBe(false);
+    const stop = withBotTurnAdmission(APP_ID, () =>
+      handleCommand('/stop', ROOT_ID, makeLarkMsg('/stop', 'om_stop_tail_prepare'), deps, APP_ID));
+    prepareGate.resolve();
+    await Promise.all([commit, stop]);
+
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    expect(forkWorkerMock.mock.calls[0]?.[2]?.turnId).toBe('om_turn_tail_prepare_stop');
+    expect(sendWorkerSessionInputMock).toHaveBeenCalledTimes(1);
+    expect(sendWorkerSessionInputMock.mock.calls[0]?.[1]).toEqual({ type: 'term_action', key: 'ctrlc' });
+  });
+
+  it('retains the exact tail payload and turnId when promoted identity preparation rejects', async () => {
+    const ds = makePendingDs({
+      pendingPrompt: undefined,
+      pendingTurnId: undefined,
+      pendingOpeningStop: { turnId: 'om_turn_prepare_reject_original', committed: true },
+      sessionOverrides: {
+        queuedPrompt: undefined,
+        pendingRepoSetup: { mode: 'picker', linkRefMode: 'disabled', prompt: '' },
+        cancelledActivationTurnIds: ['om_turn_prepare_reject_original'],
+        queuedActivationTail: [{
+          id: 'tail-prepare-reject', order: 1, turnId: 'om_turn_prepare_reject_tail',
+          userPrompt: 'Exact promoted payload', enqueuedAt: Date.now(),
+          cliInput: { content: '<followup>Exact promoted payload</followup>' },
+        }] as any,
+      },
+    });
+    const deps = makeDeps(ds);
+    promoteQueuedActivationTailMock.mockImplementation((target: DaemonSession) => {
+      const head = target.session.queuedActivationTail?.shift();
+      if (!head) return false;
+      target.session.queuedActivationTail = undefined;
+      target.session.queued = false;
+      target.session.queuedActivationPending = true;
+      target.session.queuedActivationInput = head.cliInput;
+      target.session.queuedActivationTurnId = head.turnId;
+      target.pendingPrompt = head.cliInput.content;
+      target.initialStartPending = true;
+      return true;
+    });
+    const prepareTurn = vi.fn()
+      .mockRejectedValueOnce(new Error('transient identity failure'))
+      .mockResolvedValue(undefined);
+    const commitDeps = {
+      ds, rootId: ROOT_ID, larkAppId: APP_ID, operatorOpenId: OWNER,
+      activeSessions: deps.activeSessions, sessionReply: deps.sessionReply, prepareTurn,
+    };
+    await expect(commitRepoSelection(
+      commitDeps, '/worktrees/wt-prepare-reject', 'wt-prepare-reject', { suppressConfirmReply: true },
+    )).rejects.toThrow('transient identity failure');
+
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+    expect(promoteQueuedActivationTailMock).not.toHaveBeenCalled();
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.session.pendingRepoSetup).toMatchObject({ mode: 'picker', prompt: '' });
+    expect(ds.session.queuedActivationPending).toBeUndefined();
+    expect(ds.session.queuedActivationTail?.map(entry => entry.turnId)).toEqual([
+      'om_turn_prepare_reject_tail',
+    ]);
+
+    forkWorkerMock.mockReturnValue(true);
+    await expect(commitRepoSelection(
+      commitDeps, '/worktrees/wt-prepare-reject', 'wt-prepare-reject', { suppressConfirmReply: true },
+    )).resolves.toBe(true);
+
+    expect(prepareTurn).toHaveBeenCalledTimes(2);
+    expect(prepareTurn).toHaveBeenNthCalledWith(1, ds, 'om_turn_prepare_reject_tail');
+    expect(prepareTurn).toHaveBeenNthCalledWith(2, ds, 'om_turn_prepare_reject_tail');
+    expect(forkWorkerMock).toHaveBeenCalledTimes(1);
+    const [, retriedInput, retriedOpts] = forkWorkerMock.mock.calls[0] as any[];
+    expect({ content: retriedInput?.content, turnId: retriedOpts?.turnId }).toEqual({
+      content: '<followup>Exact promoted payload</followup>', turnId: 'om_turn_prepare_reject_tail',
+    });
   });
 
   it('preserves a legitimately queued turn from another user and rejects duplicate Stop attempts', async () => {

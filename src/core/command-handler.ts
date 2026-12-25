@@ -5483,15 +5483,18 @@ export async function handleCommand(
             const hadOpeningAtStart = hasBufferedPendingOpening(current);
 
             const finishCancelledOpening = async (expectedTurnId?: string) => {
-              const promote = hasPendingQueuedActivationTail(current.session)
-                ? (await import('./worker-pool.js')).promoteQueuedActivationTail
-                : () => false;
+              const workerPool = hasPendingQueuedActivationTail(current.session)
+                ? await import('./worker-pool.js')
+                : undefined;
+              const promote = workerPool?.promoteQueuedActivationTail ?? (() => false);
               const { ensureSessionWhiteboard } = await import('./session-manager.js');
               const outcome = await settleCancelledPendingOpeningInCommit(current, {
                 expectedTurnId,
                 pinWorkingDir: pinDir,
                 ensureSessionWhiteboard,
                 prepareTurn: deps.prepareTurn,
+                canPrepareTurn: (target, turnId) =>
+                  workerPool?.canPrepareQueuedActivationTailTurn(target, turnId) ?? false,
                 isStillCurrent: () => current.session.status === 'active'
                   && [...activeSessions.values()].find(candidate => candidate.session.sessionId === targetSessionId) === current,
                 isCodexApp: effectiveCliId === 'codex-app',

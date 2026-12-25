@@ -436,7 +436,7 @@ import {
   clearPendingOpeningStopOnReplacement,
   clearPendingOpeningStopState,
   hasPendingQueuedActivationTail,
-  isPendingOpeningStopEligible,
+  canMarkPendingOpeningStopBeforeAdmission,
   markPendingOpeningStopBeforeAdmission,
 } from './core/pending-opening-stop.js';
 import { handleCodexCapacityRetry, settleCodexCapacityFallback } from './core/codex-capacity-fallback.js';
@@ -32285,7 +32285,7 @@ function noteInboundStopBeforeAdmission(
       isSessionTransferring: isSessionTransferring(ds),
     };
     const canCancelSwitch = hasActiveSwitch && canStopCancelQuotaFallbackSwitch(ds, stopEligibility);
-    const canCancelPreStart = hasPendingPreStart && isPendingOpeningStopEligible(ds, stopEligibility);
+    const canCancelPreStart = hasPendingPreStart && canMarkPendingOpeningStopBeforeAdmission(ds, stopEligibility);
     if (!canCancelSwitch && !canCancelPreStart) {
       return false;
     }

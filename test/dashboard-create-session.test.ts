@@ -786,6 +786,57 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     });
   });
 
+  it('restores the durable setup owner when a crash interrupts cancelled-tail promotion', async () => {
+    const { settleCancelledPendingOpeningInCommit } = await import('../src/core/pending-opening-stop.js');
+    const session: Session = {
+      sessionId: 'pending-stop-crash-window', chatId: CHAT, rootMessageId: CHAT,
+      scope: 'chat', larkAppId: APP, title: 'stopped opening', status: 'active',
+      createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      cliId: 'claude-code', workingDir: '/tmp', queued: true,
+      pendingRepoSetup: { mode: 'auto_worktree', prompt: '', baseDir: '/tmp' },
+      cancelledActivationTurnIds: ['om_cancelled_opening'],
+      queuedActivationTail: [{
+        id: 'tail-after-crash', order: 1, turnId: 'om_tail_after_crash',
+        userPrompt: 'TAIL_MUST_RECOVER', cliInput: { content: 'TAIL_MUST_RECOVER' },
+      }],
+    };
+    let durable = structuredClone(session);
+    store.set(session.sessionId, structuredClone(session));
+    vi.mocked(sessionStore.updateSession).mockImplementation((next: Session) => {
+      durable = structuredClone(next);
+      store.set(next.sessionId, structuredClone(next));
+    });
+    const ds = {
+      session, larkAppId: APP, chatId: CHAT, scope: 'chat', workingDir: '/tmp',
+      worker: null, pendingRepo: true, worktreeCreating: true,
+      pendingOpeningStop: { turnId: 'om_cancelled_opening', committed: true },
+    } as unknown as DaemonSession;
+
+    await expect(settleCancelledPendingOpeningInCommit(ds, {
+      expectedTurnId: 'om_cancelled_opening',
+      pinWorkingDir: () => { ds.workingDir = '/worktrees/finished'; ds.session.workingDir = '/worktrees/finished'; },
+      ensureSessionWhiteboard: () => {},
+      canPrepareTurn: () => true,
+      isStillCurrent: () => true,
+      isCodexApp: false,
+      promoteQueuedActivationTail: () => { throw new Error('SIMULATED_PROCESS_CRASH'); },
+      forkWorker: () => true,
+      markInitialUserTurnPending: () => {},
+      publishAttentionPatch: () => {},
+    })).rejects.toThrow('SIMULATED_PROCESS_CRASH');
+
+    store.clear();
+    store.set(durable.sessionId, structuredClone(durable));
+    runAutoWorktreeCommitMock.mockClear();
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+
+    expect(runAutoWorktreeCommitMock).toHaveBeenCalledWith(expect.objectContaining({
+      baseDir: '/tmp', prompt: '',
+    }));
+    expect(active.get(sessionKey(CHAT, APP))?.pendingRepo).toBe(true);
+  });
+
   it('isolates a historical same-anchor protected loser so one collision cannot abort daemon restart', async () => {
     const incumbent: Session = {
       sessionId: 'canonical-pending-owner',
