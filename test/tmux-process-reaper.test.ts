@@ -406,12 +406,16 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     const clientPid = 999998;
     const token = 'late-token';
     let calls = 0;
+    let pendingWritten = false;
+    let doneWritten = false;
     const discovery = () => {
       calls += 1;
-      if (calls === 2) {
+      if (calls === 2 && !pendingWritten) {
+        pendingWritten = true;
         appendFileSync(logPath, `pending\t${socket}\t${clientPid}\t${token}\n`);
       }
-      if (calls >= 4) {
+      if (calls >= 4 && !doneWritten) {
+        doneWritten = true;
         appendFileSync(logPath, `done\t${socket}\t${clientPid}\t${token}\n`);
       }
       const unknown = calls < 3;
@@ -479,6 +483,90 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(result.tmuxFailed).toEqual([]);
     expect(result.ok).toBe(true);
     expect(calls).toBeGreaterThanOrEqual(4);
+  });
+
+  it('runs another kill pass when pending+done complete inside the final window', () => {
+    // Kimi review 6510862121 P2-1: the parsed intent map erases the consumed
+    // pair, but the raw log generation changed; a late client may have started
+    // a replacement server, so the wrapper must not return on the clean snapshot.
+    const dir = root('/tmp/bmx-reaper-gen-done-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const logPath = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(logPath, '');
+    const clientPid = 999996;
+    const token = 'gen-done-token';
+    let calls = 0;
+    const discovery = () => {
+      calls += 1;
+      if (calls === 2) {
+        appendFileSync(logPath, `pending\t${socket}\t${clientPid}\t${token}\n`);
+        appendFileSync(logPath, `done\t${socket}\t${clientPid}\t${token}\n`);
+      }
+      return {
+        ok: true,
+        refs: [],
+        scanComplete: true,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: new Set<string>(),
+        scanErrors: [],
+        uninspectableHolderPids: [],
+        listenerSockets: [],
+        presentSockets: [],
+      };
+    };
+
+    const result = killPrivateTmuxServerSettled('/bin/true', socket, {
+      env: process.env,
+      registryRoot: dir,
+      reconcileDeadlineMs: 10_000,
+      discoverTmuxServers: discovery,
+    });
+
+    expect(result.tmuxFailed).toEqual([]);
+    expect(result.ok).toBe(true);
+    // One extra final pass after the generation change (initial + gen pass).
+    expect(calls).toBeGreaterThanOrEqual(3);
+  });
+
+  it('keeps a late legacy intent written after the grace window as startup_unsettled', () => {
+    // Kimi review 6510862121 P2-2: a pid-less pending record arriving after
+    // the 2s grace must re-enter terminal handling instead of being silently
+    // ignored because the stale outer snapshot had no legacy intent.
+    const dir = root('/tmp/bmx-reaper-late-legacy-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    const logPath = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(logPath, '');
+    let calls = 0;
+    const discovery = () => {
+      calls += 1;
+      if (calls === 2) {
+        // Wait past the global legacy grace before publishing the new record.
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 2100);
+        appendFileSync(logPath, `pending\t${socket}\t\tlate-legacy-token\n`);
+      }
+      return {
+        ok: true,
+        refs: [],
+        scanComplete: true,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: new Set<string>(),
+        scanErrors: [],
+        uninspectableHolderPids: [],
+        listenerSockets: [],
+        presentSockets: [],
+      };
+    };
+
+    const result = killPrivateTmuxServerSettled('/bin/true', socket, {
+      env: process.env,
+      registryRoot: dir,
+      reconcileDeadlineMs: 10_000,
+      discoverTmuxServers: discovery,
+    });
+
+    expect(result.ok).toBe(false);
+    expect(result.tmuxFailed.map(row => row.identity)).toContain('startup_unsettled');
+    expect(calls).toBeGreaterThanOrEqual(3);
   });
 
   it('corroborates inspection_unknown in the root sweep before keeping the fence', () => {

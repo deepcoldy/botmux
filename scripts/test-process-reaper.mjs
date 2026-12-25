@@ -273,6 +273,25 @@ function registeredServerIntents(root) {
   return intents;
 }
 
+/**
+ * Content fingerprint of every registry/intent log under `root`. The parsed
+ * intent map erases a pending+done pair once the token is consumed, so a
+ * generation counter over raw lines is needed to notice that a client
+ * completed a whole start cycle after the wrapper's snapshot and may have
+ * bound a replacement server.
+ */
+function registrySignature(root) {
+  const parts = [];
+  for (const file of registryFiles(root, TMUX_SERVER_LOG_BASENAME).sort()) {
+    try {
+      parts.push(`${file}:${readFileSync(file, 'utf8')}`);
+    } catch {
+      parts.push(`${file}:missing`);
+    }
+  }
+  return parts.join('\n');
+}
+
 function inspectLsofTmuxServers(output, sockets, identityForPid = testProcessIdentity) {
   const refs = new Map();
   const holderSockets = new Set();
@@ -676,6 +695,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   const start = Date.now();
   let settled = pass.handled;
   let waitedForOutstanding = false;
+  let generationDeadline = 0;
   result = reconcileSocketInspection(result, tmux, socket, env, undefined, pass.eligibleSockets);
   for (;;) {
     const intents = registeredServerIntents(registryRoot);
@@ -692,6 +712,11 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
     );
     if (stillStarting) waitedForOutstanding = true;
     if (!stillStarting) {
+      // Snapshot the raw log generation BEFORE this branch's passes. A client
+      // can complete pending+done in the gap and bind a replacement server;
+      // the parsed intent map then shows nothing, so only the raw fingerprint
+      // detects the new generation and forces another kill pass below.
+      const genBefore = registrySignature(registryRoot);
       // A completed intent writes done only after the real client has exited;
       // the final kill/discovery below therefore cannot be overtaken by that
       // client's later startup. An expired legacy intent has no such proof.
@@ -717,12 +742,10 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
       // The registry is append-only and a delayed client can write a new
       // pending intent after the snapshot above. Every rescan must re-read it:
       // an outstanding late client means the outer wait loop owns the cap.
-      const intentOutstanding = () => {
-        const fresh = registeredServerIntents(registryRoot).get(socket);
-        if (!fresh) return false;
-        return fresh.clients.length > 0
-          || (fresh.legacy && Date.now() - start < LEGACY_INTENT_GRACE_MS);
-      };
+      const intentOutstanding = fresh => !!fresh && (
+        fresh.clients.length > 0
+        || (fresh.legacy && Date.now() - start < LEGACY_INTENT_GRACE_MS)
+      );
       let lateIntent = false;
       while (result.tmuxFailed.some(isUnknown) && Date.now() < settleDeadline) {
         sleep(HOLDER_SETTLE_POLL_MS);
@@ -733,16 +756,31 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
           tmux, socket, env, settleDeadline - Date.now(), settlePass.eligibleSockets,
         );
         if (settlePass.handled) settled = true;
-        if (intentOutstanding()) { lateIntent = true; break; }
+        if (intentOutstanding(registeredServerIntents(registryRoot).get(socket))) {
+          lateIntent = true;
+          break;
+        }
       }
-      // Also honor an intent that arrived after the last rescan while the
-      // result was already clean (the while body then never ran).
-      if (!lateIntent && intentOutstanding()) lateIntent = true;
-      if (lateIntent) {
+      // Final fresh parse: covers an intent written after the last rescan and
+      // a completed pending+done generation that no longer parses as outstanding.
+      const freshIntent = registeredServerIntents(registryRoot).get(socket);
+      if (lateIntent || intentOutstanding(freshIntent)) {
         waitedForOutstanding = true;
         continue;
       }
-      if (intent?.legacy && elapsed >= LEGACY_INTENT_GRACE_MS) {
+      const generationChanged = registrySignature(registryRoot) !== genBefore;
+      if (generationChanged) {
+        // A new registry generation (late start cycle or expired legacy
+        // record) arrived during the passes. Re-enter the outer phase so the
+        // final kill/discovery runs against the new server and the terminal
+        // legacy verdict uses the fresh intent, not the stale snapshot.
+        waitedForOutstanding = true;
+        if (generationDeadline === 0) generationDeadline = Date.now() + settleBudgetMs;
+        if (Date.now() < generationDeadline) continue;
+        result.tmuxFailed.push({ pid: 0, identity: 'startup_unsettled', socket });
+        break;
+      }
+      if (freshIntent?.legacy && Date.now() - start >= LEGACY_INTENT_GRACE_MS) {
         result.tmuxFailed.push({ pid: 0, identity: 'startup_unsettled', socket });
       }
       break;
