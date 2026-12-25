@@ -528,6 +528,47 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(calls).toBeGreaterThanOrEqual(3);
   });
 
+  it('always runs a final kill pass after the intent phase even when already settled', () => {
+    // Kimi review 6510923820: a replacement pending+done can complete between
+    // the intent snapshot and the generation baseline while settled is true.
+    // The final kill/discovery must run unconditionally after the baseline.
+    const dir = root('/tmp/bmx-reaper-final-pass-');
+    const socket = join(dir, 'tmux-0', 'botmux');
+    writeFileSync(join(dir, TMUX_SERVER_LOG_BASENAME), '');
+    const sleeper = spawn('sleep', ['30'], { stdio: 'ignore' });
+    children.add(sleeper);
+    const pid = sleeper.pid!;
+    const identity = testProcessIdentity(pid)!;
+    let calls = 0;
+    const discovery = () => {
+      calls += 1;
+      return {
+        ok: true,
+        refs: calls === 1 ? [{ pid, identity, socket }] : [],
+        scanComplete: true,
+        holderSockets: new Set<string>(),
+        unknownHolderSockets: new Set<string>(),
+        scanErrors: [],
+        uninspectableHolderPids: [],
+        listenerSockets: [],
+        presentSockets: [],
+      };
+    };
+
+    const result = killPrivateTmuxServerSettled('/bin/true', socket, {
+      env: process.env,
+      registryRoot: dir,
+      reconcileDeadlineMs: 10_000,
+      discoverTmuxServers: discovery,
+    });
+
+    expect(result.tmuxFailed).toEqual([]);
+    expect(result.ok).toBe(true);
+    // Initial pass plus the mandatory phase-close final pass.
+    expect(calls).toBeGreaterThanOrEqual(2);
+    expect(processExited(pid)).toBe(true);
+  });
+
   it('keeps a late legacy intent written after the grace window as startup_unsettled', () => {
     // Kimi review 6510862121 P2-2: a pid-less pending record arriving after
     // the 2s grace must re-enter terminal handling instead of being silently

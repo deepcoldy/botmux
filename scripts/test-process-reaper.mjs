@@ -712,24 +712,20 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
     );
     if (stillStarting) waitedForOutstanding = true;
     if (!stillStarting) {
-      // Snapshot the raw log generation BEFORE this branch's passes. A client
-      // can complete pending+done in the gap and bind a replacement server;
-      // the parsed intent map then shows nothing, so only the raw fingerprint
-      // detects the new generation and forces another kill pass below.
+      // Establish the generation baseline immediately before a mandatory
+      // final kill/discovery pass. This pass is unconditional even when the
+      // original server was already settled: a replacement can complete its
+      // pending+done cycle in the gap between the intent snapshot above and
+      // this baseline (the parsed map then shows nothing), and only a pass
+      // executed after the baseline can reap that late server.
       const genBefore = registrySignature(registryRoot);
-      // A completed intent writes done only after the real client has exited;
-      // the final kill/discovery below therefore cannot be overtaken by that
-      // client's later startup. An expired legacy intent has no such proof.
-      // If another client kept the socket outstanding after an earlier server
-      // was reaped, this final pass also catches that client's replacement.
-      if (!settled || waitedForOutstanding) {
-        const finalPass = killSocketOnce(tmux, socket, options, registryRoot);
-        lastDetail = finalPass.detail;
-        result = reconcileSocketInspection(
-          finalPass.result,
-          tmux, socket, env, undefined, finalPass.eligibleSockets,
-        );
-      }
+      const finalPass = killSocketOnce(tmux, socket, options, registryRoot);
+      lastDetail = finalPass.detail;
+      settled = settled || finalPass.handled;
+      result = reconcileSocketInspection(
+        finalPass.result,
+        tmux, socket, env, undefined, finalPass.eligibleSockets,
+      );
       // A `tmux kill-server` return can precede process/fd teardown, and a
       // loaded pool can make the ps identity probe or the unix table lag. The
       // first scan can therefore leave inspection_unknown even when the server
