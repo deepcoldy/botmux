@@ -67,6 +67,8 @@ export interface UsageLedgerRecord {
   recoveryPreviousAt?: number | null;
   recoveryReplaying?: true;
   recoveryNotice?: SessionTokenUsage['recoveryNotice'];
+  /** Monotonic per-thread recovery append order, independent of native ts. */
+  recoveryGeneration?: number;
   /** Baseline reset epoch this delta was measured in — lets the ledger itself
    *  re-seed a lost baseline (crash recovery) without ambiguity. */
   epoch: number;
@@ -152,6 +154,8 @@ interface SessionBaseline {
   recoveryPreviousAt?: number | null;
   recoveryReplaying?: true;
   recoveryNotice?: SessionTokenUsage['recoveryNotice'];
+  /** Monotonic per-thread recovery append order, independent of native ts. */
+  recoveryGeneration?: number;
   /** True only for a non-billable pre-ownership recovery frontier. */
   recoveryAnchor?: true;
   ownedSince?: number;
@@ -280,7 +284,9 @@ function baselineFromLedger(
     return {};
   }
   let best: SessionBaseline | undefined;
+  let bestFile: string | undefined;
   const frontiers = new Map<string, SessionBaseline>();
+  const frontierFiles = new Map<string, string>();
   let ownedSince: number | undefined;
   let tornFiles: Set<string> | undefined;
   for (const name of files) {
@@ -323,6 +329,8 @@ function baselineFromLedger(
             recoveryAnchor: true as const,
             ...(latest.recoveryReplaying === true ? { recoveryReplaying: true as const } : {}),
             ...(latest.recoveryNotice ? { recoveryNotice: latest.recoveryNotice } : {}),
+            ...(typeof latest.recoveryGeneration === 'number' && Number.isSafeInteger(latest.recoveryGeneration)
+              && latest.recoveryGeneration > 0 ? { recoveryGeneration: latest.recoveryGeneration } : {}),
             ...(typeof latest.ownedSince === 'number' && Number.isFinite(latest.ownedSince)
               ? { ownedSince: latest.ownedSince } : {}),
             ...(typeof latest.nativeOffset === 'number' && Number.isSafeInteger(latest.nativeOffset) && latest.nativeOffset >= 0
@@ -356,9 +364,17 @@ function baselineFromLedger(
             cacheReadTokens: finiteNum(latest.totalCacheReadTokens), cacheCreateTokens: finiteNum(latest.totalCacheCreateTokens),
           }),
         }, cliId);
-        best = newerBaseline(best, point);
+        const nextBest = newerBaseline(best, point, bestFile === name);
+        if (nextBest === point) bestFile = name;
+        best = nextBest;
         if (cliId === 'codex' && point?.recoveryAnchor && point.cliSessionId) {
-          frontiers.set(point.cliSessionId, newerBaseline(frontiers.get(point.cliSessionId), point)!);
+          const previous = frontiers.get(point.cliSessionId);
+          const sameLedgerFile = frontierFiles.get(point.cliSessionId) === name;
+          const newer = newerBaseline(previous, point, sameLedgerFile);
+          if (newer !== previous) {
+            frontiers.set(point.cliSessionId, newer!);
+            frontierFiles.set(point.cliSessionId, name);
+          }
         }
       } catch {
         // Never infer a zero baseline from an incomplete scan or log raw rows.
@@ -383,13 +399,28 @@ function baselineFromLedger(
   return { baseline: best, ownedSince, tornFiles };
 }
 
-/** Of two baseline candidates, pick the newer: higher epoch wins; within an
- *  epoch totals are monotonic, so the larger sum wins. Identity-only checkpoint
- *  advances bump the epoch, so cyclic path switches and equal timestamps still
- *  get a total ordering without a clock-based tie-break. */
-function newerBaseline(a: SessionBaseline | undefined | null, b: SessionBaseline | undefined | null): SessionBaseline | undefined {
+/** Of two baseline candidates, pick the newer. Recovery anchors use their
+ *  durable generation/epoch and journal order because reset totals can shrink.
+ *  Ordinary baselines use higher epoch first, then monotonic totals. Identity-only
+ *  checkpoint advances bump the epoch, giving cyclic switches a total order. */
+function newerBaseline(
+  a: SessionBaseline | undefined | null,
+  b: SessionBaseline | undefined | null,
+  sameLedgerFile = false,
+): SessionBaseline | undefined {
   if (!a) return b ?? undefined;
   if (!b) return a;
+  if (a.recoveryAnchor && b.recoveryAnchor && a.cliSessionId === b.cliSessionId) {
+    // Recovery totals can shrink across resets. Prefer the durable generation,
+    // then epoch and journal order, never the larger token sum.
+    const generationA = a.recoveryGeneration ?? 0;
+    const generationB = b.recoveryGeneration ?? 0;
+    if (generationA !== generationB) return generationA > generationB ? a : b;
+    const recoveryEpochA = a.epoch ?? 0;
+    const recoveryEpochB = b.epoch ?? 0;
+    if (recoveryEpochA !== recoveryEpochB) return recoveryEpochA > recoveryEpochB ? a : b;
+    return sameLedgerFile ? b : a;
+  }
   const ea = a.epoch ?? 0;
   const eb = b.epoch ?? 0;
   if (ea !== eb) return ea > eb ? a : b;
@@ -863,6 +894,7 @@ function appendCodexRecoveryFrontier(
   }
   // Flush displaced manual anchors before replacing the current topic baseline.
   journalCodexAnchors(dir, args, current);
+  const generation = (prev.recoveryGeneration ?? 0) + 1;
   const models = normalizeModelTokenUsage(cur.models, cur);
   const baseline: SessionBaseline = {
     inputTokens: cur.inputTokens, outputTokens: cur.outputTokens,
@@ -878,6 +910,7 @@ function appendCodexRecoveryFrontier(
     recoveryScanDev: frontier.dev, recoveryScanIno: frontier.ino,
     recoveryTokenAt: frontier.at?.getTime() ?? null,
     recoveryPreviousAt: frontier.previousAt,
+    recoveryGeneration: generation,
     ...(frontier.replaying ? { recoveryReplaying: true as const } : {}),
     ...(frontier.notice ? { recoveryNotice: frontier.notice } : {}),
     recoveryAnchor: true, ownedSince,
@@ -904,6 +937,7 @@ function appendCodexRecoveryFrontier(
     recoveryScanDev: frontier.dev, recoveryScanIno: frontier.ino,
     recoveryTokenAt: frontier.at?.getTime() ?? null,
     recoveryPreviousAt: frontier.previousAt,
+    recoveryGeneration: generation,
     ...(frontier.replaying ? { recoveryReplaying: true as const } : {}),
     ...(frontier.notice ? { recoveryNotice: frontier.notice } : {}),
     model: frontier.model,

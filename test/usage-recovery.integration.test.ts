@@ -1582,4 +1582,206 @@ describe('Codex thread changes inside a BotMux session', () => {
       expect(events().map(r => r.inputTokens)).toEqual([50, 10, 8]);
     });
   }, 30_000);
+
+  it('settles a complete small-prefix rebuild after the original token row changes', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-small-rebuild-'));
+    const ledgerDir = join(root, 'ledger');
+    const rollout = join(root, 'rollout.jsonl');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'b' } } as any;
+    const original = nativeCountLine(100, 1, 0, 101, '2026-01-01T00:00:00Z');
+    const notice = JSON.stringify({ type: 'notice', text: 'unchanged scan anchor' });
+    const post = nativeCountLine(110, 2, 0, 112, '2026-01-03T00:00:00Z');
+    const hash = (line: string) => createHash('sha256').update(line).digest('hex');
+    try {
+      paths.segments = [];
+      paths.rollout = rollout;
+      writeFileSync(rollout, original + '\n' + notice + '\n' + post + '\n');
+      const st = statSync(rollout);
+      const ownedSince = Date.parse('2026-01-02T00:00:00Z');
+      recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date(ownedSince) });
+      const originalEnd = Buffer.byteLength(original) + 1;
+      const noticeEnd = originalEnd + Buffer.byteLength(notice) + 1;
+      writeFileSync(join(ledgerDir, 'state-default.json'), JSON.stringify({ v: 2, sessions: { topic: {
+        inputTokens: 100, outputTokens: 1, cacheReadTokens: 0, cacheCreateTokens: 0,
+        inputTokenSemantics: 'uncached', recordedAt: new Date(ownedSince).toISOString(),
+        model: '', nativeCheckpoint: hash(original), nativeOffset: 0,
+        nativeDev: st.dev, nativeIno: st.ino,
+        recoveryAnchor: true, ownedSince, epoch: 1, cliSessionId: 'b',
+        recoveryScanOffset: noticeEnd, recoveryScanLineOffset: originalEnd,
+        recoveryScanCheckpoint: hash(notice), recoveryScanDev: st.dev, recoveryScanIno: st.ino,
+        recoveryTokenAt: Date.parse('2026-01-01T00:00:00Z'), recoveryPreviousAt: null,
+      } } }));
+
+      // Rewrite only the original token row in place. Rebuilding from zero must
+      // use the changed pre-ownership total (105), not the stale one (100).
+      writeFileSync(rollout, nativeCountLine(105, 1, 0, 106, '2026-01-01T00:00:00Z')
+        + '\n' + notice + '\n' + post + '\n');
+      expect(statSync(rollout).ino).toBe(st.ino);
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      let settled = reconcileUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:01:00Z') });
+      if (!settled) {
+        // A safe two-phase implementation may persist a new non-billable anchor
+        // first. It must still settle on the next process-like retry.
+        __resetUsageLedgerMemoryForTest();
+        __resetSessionUsageCachesForTest();
+        settled = reconcileUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:02:00Z') });
+      }
+      expect(settled).toMatchObject({ cliSessionId: 'b', inputTokens: 5, outputTokens: 1 });
+      const records = readLedgerRecords(ledgerDir);
+      expect(records.filter(r => !r.kind).map(r => r.inputTokens)).toEqual([5]);
+      expect(new Set(records.map(r => r.recordId)).size).toBe(records.length);
+
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:03:00Z') })).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(records.length);
+    } finally {
+      paths.segments = [];
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('continues past an oversized event_msg payload notice', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(100);
+      appendFileSync(paths.rollout, '{"payload":{"type":"notice"},"type":"event_msg","timestamp":"2026-01-01T00:00:00Z","text":"');
+      const chunk = 'x'.repeat(1024 * 1024);
+      while (statSync(paths.rollout).size < 2 * MAX_USAGE_TRANSCRIPT_BYTES + chunk.length) {
+        appendFileSync(paths.rollout, chunk);
+      }
+      appendFileSync(paths.rollout, '"}\n');
+      own(); count(110); flush();
+      count(115);
+      restart(true); flush(); restart(true); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 10, 5]);
+    });
+  }, 30_000);
+
+  it('does not mistake nested metadata for a top-level notice', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(100);
+      appendFileSync(paths.rollout, '{"type":"turn_context","meta":{"type":"notice","text":"');
+      const chunk = 'x'.repeat(1024 * 1024);
+      while (statSync(paths.rollout).size < 2 * MAX_USAGE_TRANSCRIPT_BYTES + chunk.length) {
+        appendFileSync(paths.rollout, chunk);
+      }
+      appendFileSync(paths.rollout, '"},"payload":{"model":"native-model"}}\n');
+      own(); count(110); flush();
+      restart(true); flush();
+      // Nested notice metadata must not turn an otherwise unskippable model
+      // row into a notice whose residual bytes can be discarded.
+      expect(events().map(r => r.inputTokens)).toEqual([50]);
+    });
+  }, 30_000);
+
+  it('does not let payload notice supersede the top-level record type', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(100);
+      appendFileSync(paths.rollout, '{"payload":{"type":"notice","model":"native-model"},"type":"turn_context","text":"');
+      const chunk = 'x'.repeat(1024 * 1024);
+      while (statSync(paths.rollout).size < 2 * MAX_USAGE_TRANSCRIPT_BYTES + chunk.length) {
+        appendFileSync(paths.rollout, chunk);
+      }
+      appendFileSync(paths.rollout, '"}\n');
+      own(); count(110); flush();
+      restart(true); flush();
+      // A small payload object followed by top-level turn_context must not be
+      // reclassified as event_msg notice merely because payload.type is notice.
+      expect(events().map(r => r.inputTokens)).toEqual([50]);
+    });
+  }, 30_000);
+
+  it.each(['same journal', 'backdated journal', 'active anchor'])('uses the latest reset frontier rather than the higher stale totals for a crash hint (%s)', scenario => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-reset-frontier-hint-'));
+    const ledgerDir = join(root, 'ledger');
+    const rollout = join(root, 'rollout.jsonl');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'b' } } as any;
+    const hash = (line: string) => createHash('sha256').update(line).digest('hex');
+    const ownedSince = Date.parse('2026-01-01T12:00:00Z');
+    try {
+      paths.segments = [];
+      paths.rollout = rollout;
+      const beforeReset = nativeCountLine(400, 4, 0, 404, '2026-01-01T00:00:00Z');
+      const afterReset = nativeCountLine(100, 1, 0, 101, '2026-01-01T01:00:00Z');
+      const committed = nativeCountLine(110, 2, 0, 112, '2026-01-02T00:00:00Z');
+      const current = nativeCountLine(118, 3, 0, 121, '2026-01-03T00:00:00Z');
+      writeFileSync(rollout, beforeReset + '\n');
+      const firstScanOffset = statSync(rollout).size;
+      padRolloutTo(2 * MAX_USAGE_TRANSCRIPT_BYTES + 1024);
+      const secondTokenOffset = statSync(rollout).size;
+      appendFileSync(rollout, afterReset + '\n');
+      const secondScanOffset = statSync(rollout).size;
+      padRolloutTo(statSync(rollout).size + 40 * 1024 * 1024);
+      appendFileSync(rollout, committed + '\n');
+      padRolloutTo(statSync(rollout).size + 40 * 1024 * 1024);
+      appendFileSync(rollout, current + '\n');
+      const st = statSync(rollout);
+      recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date(ownedSince) });
+      const frontier = (recordId: string, total: number, output: number, tokenOffset: number, scanOffset: number, line: string, ts: string, generation?: number) => ({
+        v: 2, kind: 'checkpoint', recoveryAnchor: true, ownedSince,
+        inputTokenSemantics: 'uncached', recordId, ts, epoch: 1,
+        ...(generation ? { recoveryGeneration: generation } : {}),
+        sessionId: 'topic', cliId: 'codex', cliSessionId: 'b',
+        nativeCheckpoint: hash(line), nativeOffset: tokenOffset,
+        nativeDev: st.dev, nativeIno: st.ino,
+        recoveryScanOffset: scanOffset, recoveryScanLineOffset: tokenOffset,
+        recoveryScanCheckpoint: hash(line), recoveryScanDev: st.dev, recoveryScanIno: st.ino,
+        recoveryTokenAt: Date.parse(ts), recoveryPreviousAt: Date.parse(ts), model: '',
+        inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+        totalInputTokens: total, totalOutputTokens: output,
+        totalCacheReadTokens: 0, totalCacheCreateTokens: 0,
+      });
+      const committedRecord = {
+        v: 2, inputTokenSemantics: 'uncached', recordId: 'committed-delta', ts: '2026-01-02T00:00:00Z',
+        epoch: 2, sessionId: 'topic', cliId: 'codex', cliSessionId: 'b',
+        nativeCheckpoint: hash(committed), model: '',
+        inputTokens: 10, outputTokens: 1, cacheReadTokens: 0, cacheCreateTokens: 0,
+        totalInputTokens: 110, totalOutputTokens: 2, totalCacheReadTokens: 0, totalCacheCreateTokens: 0,
+      };
+      const rows = [
+        frontier('stale-high-frontier', 400, 4, 0, firstScanOffset, beforeReset, '2026-01-01T00:00:00Z',
+          scenario !== 'same journal' ? 1 : undefined),
+        frontier('latest-reset-frontier', 100, 1, secondTokenOffset, secondScanOffset, afterReset, '2026-01-01T01:00:00Z',
+          scenario !== 'same journal' ? 2 : undefined),
+        ...(scenario === 'active anchor' ? [] : [committedRecord]),
+      ];
+      if (scenario !== 'same journal') {
+        appendFileSync(join(ledgerDir, 'usage-2026-02-02.jsonl'), JSON.stringify(rows[0]) + '\n');
+        appendFileSync(join(ledgerDir, 'usage-2026-02-01.jsonl'), rows.slice(1).map(row => JSON.stringify(row)).join('\n') + '\n');
+      } else {
+        appendFileSync(join(ledgerDir, 'usage-2026-01-01.jsonl'), rows.map(row => JSON.stringify(row)).join('\n') + '\n');
+      }
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      const first = reconcileUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:01:00Z') });
+      if (scenario === 'active anchor' && first?.inputTokens === 10) {
+        __resetUsageLedgerMemoryForTest();
+        __resetSessionUsageCachesForTest();
+        expect(reconcileUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:02:00Z') }))
+          .toMatchObject({ cliSessionId: 'b', inputTokens: 8, outputTokens: 1 });
+      } else {
+        expect(first).toMatchObject({ cliSessionId: 'b', inputTokens: 8, outputTokens: 1 });
+      }
+      const records = readLedgerRecords(ledgerDir);
+      expect(records.filter(r => !r.kind).sort((a, b) => a.ts.localeCompare(b.ts))
+        .map(r => r.inputTokens)).toEqual([10, 8]);
+      expect(new Set(records.map(r => r.recordId)).size).toBe(records.length);
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      expect(recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-03T00:02:00Z') })).toBeNull();
+      expect(readLedgerRecords(ledgerDir)).toHaveLength(records.length);
+    } finally {
+      paths.segments = [];
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      rmSync(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

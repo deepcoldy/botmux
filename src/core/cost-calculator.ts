@@ -2170,6 +2170,113 @@ function codexTokenCheckpointAt(path: string, st: Stats, offset: number): string
   } finally { closeSync(fd); }
 }
 
+function isCodexNoticePrefix(tail: string): boolean {
+  const source = tail.slice(0, 512);
+  let index = 0;
+  let topType = '';
+  let payloadType = '';
+
+  function skipWhitespace(): void {
+    while (index < source.length && /\s/.test(source[index])) index += 1;
+  }
+
+  function readString(): string | null {
+    if (source[index] !== '"') return null;
+    index += 1;
+    let value = '';
+    while (index < source.length) {
+      const ch = source[index++];
+      if (ch === '"') return value;
+      if (ch !== '\\') {
+        value += ch;
+        continue;
+      }
+      if (index >= source.length) return null;
+      const escaped = source[index++];
+      if (escaped === 'u') {
+        const hex = source.slice(index, index + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+        value += String.fromCharCode(parseInt(hex, 16));
+        index += 4;
+        continue;
+      }
+      const escapes: Record<string, string> = {
+        '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t',
+      };
+      if (!(escaped in escapes)) return null;
+      value += escapes[escaped];
+    }
+    return null;
+  }
+
+  function skipValue(): boolean {
+    skipWhitespace();
+    const ch = source[index];
+    if (ch === '"') return readString() !== null;
+    if (ch === '{') return readObject('nested');
+    if (ch === '[') return readArray();
+    const literal = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(source.slice(index));
+    if (!literal) return false;
+    index += literal[0].length;
+    return true;
+  }
+
+  function readArray(): boolean {
+    skipWhitespace();
+    if (source[index++] !== '[') return false;
+    skipWhitespace();
+    if (source[index] === ']') { index += 1; return true; }
+    while (index < source.length) {
+      if (!skipValue()) return false;
+      skipWhitespace();
+      const ch = source[index++];
+      if (ch === ']') return true;
+      if (ch !== ',') return false;
+      skipWhitespace();
+    }
+    return false;
+  }
+
+  function readObject(path: 'top' | 'payload' | 'nested'): boolean {
+    skipWhitespace();
+    if (source[index++] !== '{') return false;
+    skipWhitespace();
+    if (source[index] === '}') { index += 1; return true; }
+    while (index < source.length) {
+      const key = readString();
+      if (key === null) return false;
+      skipWhitespace();
+      if (source[index++] !== ':') return false;
+      skipWhitespace();
+      if (path === 'top' && key === 'payload' && source[index] === '{') {
+        if (!readObject('payload')) return false;
+        if (topType === 'event_msg' && payloadType === 'notice') return true;
+      } else if (path !== 'nested' && key === 'type') {
+        const value = readString();
+        if (value === null) return false;
+        if (path === 'top') {
+          topType = value;
+          if (value === 'notice') return true;
+          if (value !== 'event_msg') return false;
+          if (payloadType === 'notice') return true;
+        } else {
+          payloadType = value;
+          if (topType === 'event_msg' && value === 'notice') return true;
+        }
+      } else if (!skipValue()) return false;
+      skipWhitespace();
+      const ch = source[index++];
+      if (ch === '}') return true;
+      if (ch !== ',') return false;
+      skipWhitespace();
+    }
+    return false;
+  }
+
+  skipWhitespace();
+  return readObject('top') && (topType === 'notice' || (topType === 'event_msg' && payloadType === 'notice'));
+}
+
 type UsageRecoveryPoints = Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> & {
   /** Furthest validated complete-line boundary in a capped, entirely
    *  pre-ownership scan. Non-enumerable so the API remains a point array. */
@@ -2421,7 +2528,7 @@ export function getSessionUsageRecovery(
           // bounded window rather than stranding the baseline forever.
           // A prefix entirely before adoption cannot advance the ledger.
           if (canCommit()) return { recovered, checkpoint };
-          const startsNotice = /^\s*\{\s*"type"\s*:\s*"notice"\s*[,}]/.test(scan.pendingTail.slice(0, 256));
+          const startsNotice = isCodexNoticePrefix(scan.pendingTail);
           if (extraWindowAvailable) {
             extraWindowAvailable = false;
             if (atBoundary) {
@@ -2527,8 +2634,9 @@ export function getSessionUsageRecovery(
         || recover(resolveSessionTranscriptPaths(q));
     if (rebuildPrefix) {
       result = recover(resolveSessionTranscriptPaths(q));
-      // A changed token row may replace a non-billable frontier only.
-      if (!result?.recovered.preOwnershipFrontier) return null;
+      // A changed original token row is superseded only by a pass that starts
+      // from zero, never by the old baseline. The ledger still has to apply
+      // ownedSince to every recovered point before it can bill any of them.
     }
     if (!result) return null;
     if (result.checkpoint) {
