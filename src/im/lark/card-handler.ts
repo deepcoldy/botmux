@@ -1454,6 +1454,7 @@ export async function commitRepoSelection(
           || !validateWorkingDir(dirPath, locTarget).ok) return false;
         const prior = {
           runtimeDir: ds.workingDir, workingDir: ds.session.workingDir,
+          workingDirSource: ds.session.workingDirSource,
           riffRepoDirs: ds.session.riffRepoDirs, modelPin: ds.session.modelPin,
         };
         const writeOptions = topicStart.model ? { modelPinWrite: true as const } : undefined;
@@ -1475,6 +1476,7 @@ export async function commitRepoSelection(
           if (!accepted) {
             ds.workingDir = prior.runtimeDir;
             ds.session.workingDir = prior.workingDir;
+            ds.session.workingDirSource = prior.workingDirSource;
             ds.session.riffRepoDirs = prior.riffRepoDirs;
             ds.session.modelPin = prior.modelPin;
             if (saved) sessionStore.updateSession(ds.session, writeOptions);

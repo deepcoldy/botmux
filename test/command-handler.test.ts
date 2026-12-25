@@ -9644,6 +9644,28 @@ describe('handleCommand', () => {
 
 
 
+    it('rolls back the prior workingDirSource when a `/repo <name>` launch is rejected', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(scanMultipleProjects).mockReturnValue([
+        { name: 'homelab', path: '/home/testuser/homelab', branch: 'main' },
+      ]);
+      const priorDir = '/home/testuser/prior-default';
+      const ds = makeDaemonSession({ pendingRepo: true, pendingPrompt: '', worker: null, workingDir: priorDir });
+      ds.session.workingDir = priorDir;
+      ds.session.workingDirSource = 'bot-default';
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockReturnValueOnce(false);
+
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo homelab'), deps, LARK_APP_ID);
+
+      // The failed selection must restore both the path and its source so a
+      // rejected launch does not permanently pin a default-following session.
+      expect(ds.workingDir).toBe(priorDir);
+      expect(ds.session.workingDir).toBe(priorDir);
+      expect(ds.session.workingDirSource).toBe('bot-default');
+      expect(ds.pendingRepo).toBe(true);
+    });
+
     it('`/repo here` starts a pending session in its already-pinned current directory', async () => {
       const ds = makeDaemonSession({
         pendingRepo: true,

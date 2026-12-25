@@ -5702,6 +5702,7 @@ export async function handleCommand(
             const priorSelection = selection ? {
               runtimeDir: current.workingDir,
               sessionDir: current.session.workingDir,
+              sessionDirSource: current.session.workingDirSource,
               riffRepoDirs: current.session.riffRepoDirs,
             } : undefined;
             let selectionWriteAttempted = false;
@@ -5747,6 +5748,7 @@ export async function handleCommand(
               if (selectionWriteAttempted && !launchAccepted && priorSelection) {
                 current.workingDir = priorSelection.runtimeDir;
                 current.session.workingDir = priorSelection.sessionDir;
+                current.session.workingDirSource = priorSelection.sessionDirSource;
                 current.session.riffRepoDirs = priorSelection.riffRepoDirs;
                 sessionStore.updateSession(current.session);
               }
