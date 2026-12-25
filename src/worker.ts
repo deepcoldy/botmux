@@ -3339,7 +3339,7 @@ async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessio
   // Retry at the other edge of that race, after the bare binding is on the
   // wire. The attested publication supplies nativeSessionId and cannot recurse.
   if (!nativeSessionId && !identity.nativeSessionId && identity.proof === 'process_start'
-      && lastInitConfig?.cliId === 'codex-app' && codexAppControlProven) {
+      && isCodexAppCliId(lastInitConfig?.cliId) && codexAppControlProven) {
     restoreCodexAppContractNativeSession();
   }
 }
