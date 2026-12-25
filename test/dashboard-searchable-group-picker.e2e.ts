@@ -33,6 +33,10 @@ describe('SearchableGroupPicker keyboard and layering', () => {
             { chatId: 'oc_cccccccccccccccccccccccccc444444', name: '核心基础设施与生产发布协同群' },
             { chatId: 'oc_bbbbbbbbbbbbbbbbbbbbbbbbbb555555', name: '运维告警群' },
           ];
+          const midGroups = [
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa1abcdef', name: '同名群' },
+          ];
           window.changes = [];
 
           function Fixture() {
@@ -40,6 +44,7 @@ describe('SearchableGroupPicker keyboard and layering', () => {
             const [multi, setMulti] = useState([]);
             const [chips, setChips] = useState(['oc_alpha']);
             const [dup, setDup] = useState('oc_cccccccccccccccccccccccccc444444');
+            const [mid, setMid] = useState('oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef');
             const dialogRef = useRef(null);
             useEffect(() => { dialogRef.current?.showModal(); }, []);
             const record = (name, value) => window.changes.push([name, value]);
@@ -58,6 +63,13 @@ describe('SearchableGroupPicker keyboard and layering', () => {
                 placeholder="选择群" searchPlaceholder="搜索群" emptyLabel="无匹配"
                 selectedCountLabel={n => '已选 ' + n}
                 onChange={v => { record('dup', v); setDup(v); }} />
+              <div style={{ width: 240 }}>
+                <SearchableGroupPicker id="mid" label="中段碰撞" groups={midGroups}
+                  value={mid}
+                  placeholder="选择群" searchPlaceholder="搜索群" emptyLabel="无匹配"
+                  selectedCountLabel={n => '已选 ' + n}
+                  onChange={v => { record('mid', v); setMid(v); }} />
+              </div>
               <dialog ref={dialogRef} id="modal" style={{ width: 420 }}>
                 <SearchableGroupPicker id="in-dialog" label="弹窗内" groups={groups} value={chips} multiple
                   placeholder="选择" searchPlaceholder="搜索群" emptyLabel="无匹配"
@@ -278,5 +290,37 @@ describe('SearchableGroupPicker keyboard and layering', () => {
     await page.keyboard.press('Enter');
     expect((await changes()).at(-1)).toEqual(['dup', 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa222222']);
     expect(await dupTrigger.textContent()).toBe('发布值班群 (oc_…222222)');
+  });
+
+  it('keeps the distinguishing middle segment visible when suffix compactions collide in a narrow trigger', async () => {
+    const midTrigger = page.locator('#mid');
+    expect(await midTrigger.textContent()).toContain('oc_…0abcdef');
+
+    // The differing character sits inside the fixed prefix/suffix collision;
+    // it must not be clipped by the trigger's overflow:hidden.
+    const visibleWidth = await midTrigger.evaluate(btn => {
+      const clip = btn.querySelector('span:first-child') as HTMLElement;
+      const idEl = btn.querySelector('.group-label-id') as HTMLElement;
+      const pos = idEl.textContent!.indexOf('0abcdef');
+      const range = document.createRange();
+      range.setStart(idEl.firstChild!, pos);
+      range.setEnd(idEl.firstChild!, pos + 1);
+      const charRect = range.getBoundingClientRect();
+      const clipRect = clip.getBoundingClientRect();
+      return Math.max(0, Math.min(charRect.right, clipRect.right) - Math.max(charRect.left, clipRect.left));
+    });
+    expect(visibleWidth).toBeGreaterThan(5);
+
+    await openPicker('mid');
+    const texts = await visibleOptions().allTextContents();
+    expect(texts.some(t => t.includes('oc_…0abcdef'))).toBe(true);
+    expect(texts.some(t => t.includes('oc_…1abcdef'))).toBe(true);
+
+    // Choosing the second group still submits the raw chatId.
+    await page.locator('#mid-search').fill('1abcdef');
+    await expect.poll(() => visibleOptions().count()).toBe(1);
+    await page.keyboard.press('Enter');
+    expect((await changes()).at(-1)).toEqual(['mid', 'oc_aaaaaaaaaaaaaaaaaaaaaaaa1abcdef']);
+    expect(await midTrigger.textContent()).toContain('oc_…1abcdef');
   });
 });

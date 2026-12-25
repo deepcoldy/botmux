@@ -100,8 +100,19 @@ describe('group-disambiguation helpers', () => {
       { chatId: sameSuffixA, name: 'Launch' },
       { chatId: sameSuffixB, name: 'Launch' },
     ]);
-    expect(formatDisambiguatedGroupLabel(suffixCollision, sameSuffixA)).toBe(`Launch (${sameSuffixA})`);
-    expect(formatDisambiguatedGroupLabel(suffixCollision, sameSuffixB)).toBe(`Launch (${sameSuffixB})`);
+    expect(formatDisambiguatedGroupLabel(suffixCollision, sameSuffixA)).toBe('Launch (oc_…1abcdef)');
+    expect(formatDisambiguatedGroupLabel(suffixCollision, sameSuffixB)).toBe('Launch (oc_…2abcdef)');
+
+    // Same prefix and same last-6 suffix, differing only in the middle: the
+    // expanded tail keeps the first differing character near the visible edge.
+    const midA = 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef';
+    const midB = 'oc_aaaaaaaaaaaaaaaaaaaaaaaa1abcdef';
+    const midCollision = buildGroupLabelMap([
+      { chatId: midA, name: 'Launch' },
+      { chatId: midB, name: 'Launch' },
+    ]);
+    expect(formatDisambiguatedGroupLabel(midCollision, midA)).toBe('Launch (oc_…0abcdef)');
+    expect(formatDisambiguatedGroupLabel(midCollision, midB)).toBe('Launch (oc_…1abcdef)');
   });
 
   it('excludes synthetic sentinel options from duplicate-name collisions', () => {
@@ -111,6 +122,24 @@ describe('group-disambiguation helpers', () => {
     ]);
     expect(formatDisambiguatedGroupLabel(map, '__steward_default__')).toBe('默认任务群');
     expect(formatDisambiguatedGroupLabel(map, DUP_A)).toBe('默认任务群');
+  });
+
+  it('does not duplicate the id in the tooltip when a group name equals its chatId', () => {
+    const id = 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa111111';
+    const map = buildGroupLabelMap([{ chatId: id, name: id }]);
+    expect(resolveGroupLabelParts(map, id).tooltip).toBe(id);
+    expect(resolveGroupLabelParts(map, id, id).tooltip).toBe(id);
+  });
+
+  it('keeps an explicit caller name ahead of the roster-cache name while retaining the disambiguator', () => {
+    const map = buildGroupLabelMap([
+      { chatId: DUP_A, name: '旧群名' },
+      { chatId: DUP_B, name: '旧群名' },
+    ]);
+    const parts = resolveGroupLabelParts(map, DUP_A, '新群名');
+    expect(parts.name).toBe('新群名');
+    expect(parts.text).toBe(`新群名 (${parts.disambiguator})`);
+    expect(parts.tooltip).toBe(`新群名 · ${DUP_A}`);
   });
 });
 
@@ -230,6 +259,29 @@ describe('Dashboard Feishu group pickers & confirmed target displays', () => {
     expect(presA?.summary).toBe('发布值班群 (oc_…111111)');
     expect(presB?.summary).toBe('发布值班群 (oc_…222222)');
     expect(presC?.summary).toBe('运维告警群');
+  });
+
+  it('keeps a schedule row stored display name when the roster cache holds an older name', async () => {
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (url.startsWith('/api/groups')) {
+        return jsonRes({
+          bots: BOTS,
+          chats: [
+            { chatId: DUP_A, name: '旧群名' },
+            { chatId: DUP_B, name: '旧群名' },
+          ],
+        });
+      }
+      return jsonRes({ ok: true });
+    }));
+    await loadNameMaps({ force: true });
+    const tr = createDashboardTranslator('zh');
+    const presentation = scheduleChatPresentation(
+      { id: 'renamed', chatId: DUP_A, chatIds: [DUP_A], chatDisplayName: '新群名' } as never,
+      tr,
+    );
+    expect(presentation?.summary).toBe('新群名 (oc_…111111)');
+    expect(presentation?.title).toBe(`新群名 · ${DUP_A}`);
   });
 
   it('distinguishes duplicate-name fixed targets in ConnectorsPage picker and saved list', async () => {

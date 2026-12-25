@@ -48,6 +48,44 @@ export function compactChatId(chatId: string): string {
 }
 
 /**
+ * When fixed prefix/suffix compactions collide, expand the visible suffix
+ * until each ID in the group is unique. Showing the whole ID would put the
+ * distinguishing middle segment far from the start, where a narrow trigger
+ * clips it; the expanded tail keeps the first differing character near the
+ * visible `oc_…` prefix while staying short.
+ */
+function distinguishingTokenById(ids: ReadonlyArray<string>): Map<string, string> {
+  const tokens = new Map<string, string>();
+  let suffixLen = COMPACT_SUFFIX_LEN;
+  const maxLen = Math.max(...ids.map(id => id.length));
+  while (suffixLen <= maxLen) {
+    const suffixes = ids.map(id => (id.length <= suffixLen ? id : id.slice(-suffixLen)));
+    if (new Set(suffixes).size === ids.length) {
+      ids.forEach((id, index) => {
+        const suffix = suffixes[index]!;
+        tokens.set(
+          id,
+          id.length <= suffixLen
+            ? id
+            : `${id.slice(0, COMPACT_PREFIX_LEN)}…${suffix}`,
+        );
+      });
+      return tokens;
+    }
+    suffixLen += 1;
+  }
+  // Distinct full IDs are unique at maxLen; unreachable for a deduped Set.
+  for (const id of ids) tokens.set(id, id);
+  return tokens;
+}
+
+function composeTooltip(name: string, chatId: string): string {
+  if (!chatId) return name;
+  if (!name || name === chatId || isSyntheticGroupSentinel(chatId)) return name || chatId;
+  return `${name} · ${chatId}`;
+}
+
+/**
  * Build a `chatId → GroupLabelParts` lookup across the FULL candidate group
  * list (always call BEFORE applying search filters so a query matching only one
  * of two duplicate-name groups still disambiguates it).
@@ -85,9 +123,12 @@ export function buildGroupLabelMap(
     if (ids.size <= 1) continue;
     const list = [...ids];
     const compacts = list.map(compactChatId);
-    const useFull = new Set(compacts).size !== list.length;
-    for (let i = 0; i < list.length; i++) {
-      disambiguatorById.set(list[i]!, useFull ? list[i]! : compacts[i]!);
+    if (new Set(compacts).size === list.length) {
+      list.forEach((id, index) => disambiguatorById.set(id, compacts[index]!));
+    } else {
+      for (const [id, token] of distinguishingTokenById(list)) {
+        disambiguatorById.set(id, token);
+      }
     }
   }
 
@@ -98,7 +139,7 @@ export function buildGroupLabelMap(
       continue;
     }
     const disambiguator = disambiguatorById.get(chatId);
-    const tooltip = isSyntheticGroupSentinel(chatId) ? name : `${name} · ${chatId}`;
+    const tooltip = composeTooltip(name, chatId);
     if (disambiguator) {
       out.set(chatId, {
         name,
@@ -123,12 +164,24 @@ export function resolveGroupLabelParts(
   fallbackName?: string | null,
 ): GroupLabelParts {
   const id = String(chatId ?? '').trim();
+  const trimmedFallback = typeof fallbackName === 'string' ? fallbackName.trim() : '';
   const hit = id ? labelMap.get(id) : undefined;
-  if (hit && (hit.name || !fallbackName?.trim())) return hit;
-  const trimmed = typeof fallbackName === 'string' ? fallbackName.trim() : '';
-  if (!trimmed) return { name: '', text: id, tooltip: id };
-  const tooltip = isSyntheticGroupSentinel(id) || !id ? trimmed : `${trimmed} · ${id}`;
-  return { name: trimmed, text: trimmed, tooltip };
+  // An explicit caller-supplied name (e.g. a schedule row's stored display
+  // name) keeps its historical precedence over the roster cache; the
+  // disambiguator still comes from the full-roster map. Callers that pass the
+  // same name used to build the map get identical results.
+  if (trimmedFallback) {
+    const disambiguator = hit?.disambiguator;
+    return {
+      name: trimmedFallback,
+      disambiguator,
+      text: disambiguator ? `${trimmedFallback} (${disambiguator})` : trimmedFallback,
+      tooltip: composeTooltip(trimmedFallback, id),
+    };
+  }
+  if (hit) return hit;
+  if (!id) return { name: '', text: '', tooltip: '' };
+  return { name: '', text: id, tooltip: id };
 }
 
 export function formatDisambiguatedGroupLabel(
