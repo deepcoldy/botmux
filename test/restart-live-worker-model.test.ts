@@ -432,6 +432,33 @@ describe('TraeX model-pin restart carrier and effective RPC mode', () => {
     expect(isEffectiveCodexRpcInputForRestart(ds)).toBe(true);
   });
 
+  it('resolves terminal while Auto is active but hybrid after a concrete pin is written', () => {
+    // Auto policy forces terminal mode even with the RPC preference on; the
+    // resolver must be re-evaluated after the card writes the concrete pin.
+    getBotMock.mockReturnValue({ config: {
+      cliId: 'traex', codexRpcInput: true, model: 'auto',
+      traexAutoModel: { enabled: true, models: ['auto-a', 'm-concrete'] },
+    } });
+    const { ds } = makeDs({ cliId: 'traex' });
+    expect(isEffectiveCodexRpcInputForRestart(ds)).toBe(false);
+    writeSessionModelPin(ds, { model: 'm-concrete', source: 'card', setBy: 'owner', setAt: '2026-12-25T00:00:00.000Z' });
+    expect(isEffectiveCodexRpcInputForRestart(ds)).toBe(true);
+  });
+
+  it('freezes the card-decided RPC mode into the restart IPC despite a live toggle', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    requestSessionRestart(ds, observer(), { applyModelPinNow: true, codexRpcInput: true });
+    expect(send.mock.calls[0][0]).toMatchObject({ codexRpcInput: true });
+  });
+
+  it('freezes the terminal mode into the IPC even when the live preference is RPC', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: true } });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    requestSessionRestart(ds, observer(), { applyModelPinNow: true, codexRpcInput: false });
+    expect(send.mock.calls[0][0]).toMatchObject({ codexRpcInput: false });
+  });
+
   it('emits --model on terminal resume argv but omits it on hybrid RPC remote resume', () => {
     const adapter = createTraexAdapter();
     const common = {

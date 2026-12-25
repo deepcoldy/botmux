@@ -7177,20 +7177,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       if (freshStrict && !freshStrict.includes(slug)) {
         return { toast: { type: 'warning', content: t('card.models.changed', undefined, loc) } };
       }
-      // Re-resolve the TraeX RPC mode after the model-discovery await: the bot
-      // preference can hot-toggle during that window, and requestSessionRestart
-      // reads the same live value when building the IPC. Validate the transport
-      // before persisting the pin so a late terminal→hybrid flip cannot leave a
-      // saved pin with neither the native `/model` write nor a restart to apply
-      // it. No await sits between this check and the branch below, so the value
-      // stays valid there.
-      let traexRestartOnly = false;
-      if (cliId === 'traex') {
-        traexRestartOnly = !isEffectiveCodexRpcInputForRestart(ds);
-        if (!traexRestartOnly && !deps.deliverPassthroughCommand) {
-          return rejectPick('card.reply_actions.model_unsupported');
-        }
-      }
       const beforePin = ds.session.modelPin ? { ...ds.session.modelPin } : undefined;
       try {
         writeSessionModelPin(ds, { model: slug, source: 'card', setBy: operatorOpenId, setAt: new Date().toISOString() });
@@ -7199,6 +7185,12 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const view = resolveSessionModelPinView(ds, getBot(ds.larkAppId).config);
       if (view?.shadowedBy) return { toast: { type: 'warning', content: modelPinText(view) + '；本次未透传或重启 CLI。' } };
       const selectedEffort = ds.session.modelPin?.effort;
+      // Resolved AFTER the pin write: a TraeX Auto session's launch choice is
+      // the virtual `auto`, which forces terminal mode even when the bot's RPC
+      // preference is on; pinning a concrete model removes the auto policy and
+      // can make the very next resolution hybrid RPC. The restart IPC must carry
+      // the same post-pin answer, and it is frozen there for this restart.
+      let traexRpcHybrid = false;
       if (cliId === 'onlyloops') {
         const live = await updateOnlyLoopsRuntimeConfig(ds);
         if (live.status === 'applied' || live.status === 'future_only') {
@@ -7248,24 +7240,46 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         logger.info(`[${tag(ds)}] reply-card menu: model pin ${slug} applying via managed restart`);
         return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
       }
-      if (cliId === 'traex' && traexRestartOnly) {
-        // TraeX applies the pin through the respawn argv (`traex resume
-        // --model <pin>`). The legacy `/model` write is redundant here and
-        // races the text/Enter submission window against worker teardown: a
-        // rejected write reports raw_input_write_failed even though the
-        // replacement process comes up with the pinned model. Use the single
-        // restart path. Hybrid RPC falls through to the native write below
-        // (its remote-resume argv omits the model and it has no pin settings
-        // update channel yet). The mode was re-resolved and the seam checked
-        // before the pin was persisted.
-        const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
-          if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
-        } }, { applyModelPinNow: true });
-        if (!restart || restart.startFailure) {
-          return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
+      if (cliId === 'traex') {
+        // Re-resolve AFTER the pin write (see selectedEffort note): the answer
+        // must be the post-pin launch mode the restart IPC will use.
+        traexRpcHybrid = isEffectiveCodexRpcInputForRestart(ds);
+        if (!traexRpcHybrid) {
+          // TraeX applies the pin through the respawn argv (`traex resume
+          // --model <pin>`). The legacy `/model` write is redundant here and
+          // races the text/Enter submission window against worker teardown: a
+          // rejected write reports raw_input_write_failed even though the
+          // replacement process comes up with the pinned model. Freeze the
+          // terminal mode for this restart so a hot toggle during a deferred
+          // dispatch cannot flip the IPC to remote resume (which omits --model).
+          const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } }, { applyModelPinNow: true, codexRpcInput: false });
+          if (!restart || restart.startFailure) {
+            return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
+          }
+          logger.info(`[${tag(ds)}] reply-card menu: traex model pin ${slug} applying via managed restart`);
+          return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
         }
-        logger.info(`[${tag(ds)}] reply-card menu: traex model pin ${slug} applying via managed restart`);
-        return { toast: { type: 'success', content: `已固定到本话题：${slug}${selectedEffort ? ` · ${selectedEffort}` : '（未固定推理强度）'}，正在重启 CLI 应用` } };
+        // Hybrid RPC: the `--remote resume` argv omits `--model` and TraeX has
+        // no settings/update pin channel yet, so the native `/model` write below
+        // is still required. Without a delivery seam the saved pin cannot be
+        // applied; roll it back (unless a concurrent action replaced it).
+        if (!deps.deliverPassthroughCommand) {
+          let rollbackFailed = false;
+          if (ds.session.modelPin === writtenPin) {
+            try {
+              writeSessionModelPin(ds, beforePin);
+            } catch (rollbackError) {
+              rollbackFailed = true;
+              logger.warn(`[${tag(ds)}] TraeX 卡片切模缺少透传接缝，回滚话题 pin 失败: ${String(rollbackError instanceof Error ? rollbackError.message : rollbackError)}`);
+            }
+          }
+          if (rollbackFailed) {
+            return { toast: { type: 'warning', content: '模型固定已保存，但当前会话无法透传切换且回滚失败；请空闲后 /restart。' } };
+          }
+          return rejectPick('card.reply_actions.model_unsupported');
+        }
       }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
@@ -7288,9 +7302,15 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       } catch (err) {
         logger.warn(`[${tag(ds)}] model command delivery failed: ${String(err)}`);
       }
-      const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
-        if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
-      } });
+      // Hybrid-RPC TraeX freezes the post-pin RPC mode for this restart; other
+      // CLIs and live-resolved paths keep the existing call shape.
+      const restart = traexRpcHybrid
+        ? requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } }, { codexRpcInput: true })
+        : requestSessionRestart(ds, { source: 'card', notify: async status => {
+            if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
+          } });
       if (!restart || restart.startFailure) {
         return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
       }

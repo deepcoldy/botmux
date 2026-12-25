@@ -661,7 +661,7 @@ describe('reply_model_pick action', () => {
       expect(deps.sessionReply).not.toHaveBeenCalled();
       expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
       expect(requestSessionRestartMock).toHaveBeenCalledWith(
-        ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true },
+        ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false },
       );
       // Pin persistence precedes the restart request.
       expect(writeSessionModelPinMock.mock.invocationCallOrder[0])
@@ -708,9 +708,10 @@ describe('reply_model_pick action', () => {
     expect(effectiveRpcInputMock).toHaveBeenCalledWith(ds);
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(deliver.mock.calls[0][1]).toBe('/model sonnet');
-    // Legacy path: no applyModelPinNow intent (the restart argv cannot carry it).
+    // Legacy path: no applyModelPinNow intent (the restart argv cannot carry it),
+    // but the post-pin hybrid mode is frozen into the IPC for this restart.
     expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
-    expect(requestSessionRestartMock.mock.calls[0][2]).toBeUndefined();
+    expect(requestSessionRestartMock.mock.calls[0][2]).toEqual({ codexRpcInput: true });
   });
 
   it('re-resolves RPC mode after model discovery so a mid-discovery toggle is honored', async () => {
@@ -726,22 +727,46 @@ describe('reply_model_pick action', () => {
     expect(result.toast.type).toBe('success');
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(deliver.mock.calls[0][1]).toBe('/model sonnet');
-    expect(requestSessionRestartMock.mock.calls[0][2]).toBeUndefined();
+    expect(requestSessionRestartMock.mock.calls[0][2]).toEqual({ codexRpcInput: true });
   });
 
-  it('rejects a terminal→hybrid toggle without the seam before persisting the pin', async () => {
+  it('rolls back the pin when a terminal→hybrid toggle leaves no passthrough seam', async () => {
     enableMenu('traex');
     // The guard saw terminal mode and skipped the seam requirement; RPC flips
-    // on during discovery. The pre-write recheck must refuse instead of saving
-    // a pin that neither the native write nor the restart can apply.
+    // on during discovery. The post-write recheck finds hybrid without a seam,
+    // so the just-written pin is rolled back and no restart is requested.
     effectiveRpcInputMock
       .mockReturnValueOnce(false)
       .mockReturnValueOnce(true);
     const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
     const result = await handleCardAction(pickData('sonnet'), depsWith(ds), LARK_APP_ID);
     expect(result.toast.type).toBe('warning');
-    expect(writeSessionModelPinMock).not.toHaveBeenCalled();
+    expect(writeSessionModelPinMock).toHaveBeenCalledTimes(2);
+    expect(writeSessionModelPinMock.mock.calls[1][1]).toBeUndefined();
+    expect(ds.session.modelPin).toBeUndefined();
     expect(requestSessionRestartMock).not.toHaveBeenCalled();
+  });
+
+  it('resolves the mode after the pin write so Auto→concrete keeps the native write', async () => {
+    enableMenu('traex');
+    // The real resolver reports terminal while the virtual `auto` choice is
+    // active and hybrid after a concrete pin is written. A stateful mock
+    // mirrors that post-pin transition: the decision must not be frozen from
+    // the pre-pin Auto state, and the hybrid mode is frozen into the IPC.
+    effectiveRpcInputMock.mockImplementation((sessionDs: any) => Boolean(sessionDs.session.modelPin));
+    const ds = makeDs({ sessionOverrides: { cliId: 'traex' } });
+    const deliver = vi.fn(() => true);
+    const result = await handleCardAction(pickData('sonnet'), depsWith(ds, deliver), LARK_APP_ID);
+    expect(result.toast.type).toBe('success');
+    expect(deliver).toHaveBeenCalledTimes(1);
+    expect(deliver.mock.calls[0][1]).toBe('/model sonnet');
+    // The authoritative mode resolution must happen after the pin write (the
+    // first call is the pre-await guard; the second is the post-pin decision).
+    expect(writeSessionModelPinMock.mock.invocationCallOrder[0])
+      .toBeLessThan(effectiveRpcInputMock.mock.invocationCallOrder[1]);
+    expect(requestSessionRestartMock).toHaveBeenCalledWith(
+      ds, expect.objectContaining({ source: 'card' }), { codexRpcInput: true },
+    );
   });
 
   it('honors a hybrid→terminal toggle after discovery and uses the restart-only path', async () => {
@@ -758,7 +783,7 @@ describe('reply_model_pick action', () => {
     expect(deliver).not.toHaveBeenCalled();
     expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
     expect(requestSessionRestartMock).toHaveBeenCalledWith(
-      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true },
+      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false },
     );
   });
 
@@ -1064,7 +1089,7 @@ describe('/models shortcut', () => {
     expect(deliver).not.toHaveBeenCalled();
     expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
     expect(requestSessionRestartMock).toHaveBeenCalledWith(
-      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true },
+      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false },
     );
   });
 

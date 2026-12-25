@@ -14072,6 +14072,13 @@ export interface SessionRestartOptions {
    *  as TraeX consume the same pin through the resolved restart launch model.
    *  Ordinary restarts otherwise restore the session's persisted settings. */
   applyModelPinNow?: boolean;
+  /** Freeze the effective hybrid-RPC mode (`codexRpcInput`) carried on this
+   *  restart IPC. Callers that chose the delivery path from a post-pin decision
+   *  (the reply-card model pick) pass the resolved boolean so a hot toggle
+   *  between the decision and a deferred dispatch (bootstrap FIFO / primary
+   *  checkpoint flush) cannot split the chosen `/model` transport from the
+   *  launch argv. Omit to resolve the live preference at dispatch time. */
+  codexRpcInput?: boolean;
   topicEffort?: import('../utils/traex-session-effort.js').TraexTopicEffortRestart;
   /** Explicit general restart only: authorize one generation-scoped replay of
    *  activations still lacking submission evidence. Never set for model/effort,
@@ -14401,7 +14408,7 @@ export function requestSessionRestart(
                 ...(opts.topicEffort ? { topicEffort: opts.topicEffort } : {}),
                 ...restartQoderPatch,
                 traexAutoModel: opts.topicEffort ? null : latestTraexAutoModelForRespawn(ds),
-                ...(opts.topicEffort ? {} : { codexRpcInput: latestCodexRpcInputForRespawn(ds),
+                ...(opts.topicEffort ? {} : { codexRpcInput: opts.codexRpcInput ?? latestCodexRpcInputForRespawn(ds),
                   larkToolBinding: latestLarkToolBindingForRespawn(ds),
                   triggerUserAuth: latestTriggerUserAuthForRespawn(ds),
                   replyDelivery: latestReplyDeliveryForRespawn(ds, restartEnv),
