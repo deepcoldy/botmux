@@ -249,4 +249,40 @@ describe('worker probeBusyPatternIdle skip-log throttling', () => {
 
     expect(logs).toEqual([message, message, message]);
   });
+
+  it('keys the throttle by CLI spawn generation so a replacement CLI re-emits the first skip log', () => {
+    const logs: string[] = [];
+    const message = 'test idle probe skipped: program status authoritatively reports blocked';
+    const scope: Record<string, any> = {
+      cliAdapter: { id: 'generic-test-cli', isSessionBusy: () => false },
+      backend: {},
+      sessionId: 'sess-1',
+      lastSpawnEffectiveCliSessionId: 'cid-1',
+      cliSpawnGeneration: 1,
+      currentBotmuxTurnId: 'turn-1',
+      currentBotmuxDispatchAttempt: 1,
+      isPromptReady: false,
+      awaitingFirstPrompt: false,
+      backendScreenRevision: 1,
+      log: (msg: string) => { logs.push(msg); },
+      traexQuestionHoldsIdle: () => false,
+      hasLiveAntigravityPendingTasks: () => false,
+      programStatusHoldReasonForBusyProbe: () => 'blocked',
+      cliProcessAliveProbe: () => () => true,
+      backendScreenEvidenceIsAuthoritativeForMutation: () => true,
+    };
+    const probeBusyPatternIdle = loadWorkerFunction<(source: string, be: unknown) => boolean>(
+      'probeBusyPatternIdle', scope,
+    );
+
+    probeBusyPatternIdle('test', scope.backend);
+    probeBusyPatternIdle('test', scope.backend);
+    expect(logs).toEqual([message]);
+
+    // killCli + respawn bumps cliSpawnGeneration even though turn identity and
+    // reason stay the same; the replacement CLI must get its first log.
+    scope.cliSpawnGeneration = 2;
+    probeBusyPatternIdle('test', scope.backend);
+    expect(logs).toEqual([message, message]);
+  });
 });

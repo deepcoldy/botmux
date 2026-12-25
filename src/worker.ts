@@ -50503,6 +50503,7 @@ function checkStaleProgramStatus(): void {
     if (isTraexNative) retryTraexStale({ bounded: !traexOwnedPostCloseAnchor });
     return;
   }
+  idleProbeSkipLogThrottle.reset();
   // The release marks idle on the detector; retire the TRAE OSC-only marker so
   // the worker does not keep suppressing idle behind a now-released hold.
   if (isTraexNative) traexNativeContinuation.notePromptReady();
@@ -50581,6 +50582,7 @@ function checkRunnerIdleRecovery(turnId?: string): void {
     return;
   }
   if (!detector.releaseStaleProgramStatus()) return;
+  idleProbeSkipLogThrottle.reset();
   log(`[program-status] ${cliId} runner final${turnId ? ` turn=${turnId.slice(0, 12)}` : ''} settled but no idle report arrived within ${RUNNER_PROGRAM_STATUS_RECOVERY_MS}ms and the prompt is rendered — bounded recovery released the held working`);
 }
 
@@ -50627,11 +50629,13 @@ function warnPromptReadySkipped(reason: PromptReadySkipReason, detail?: string):
   log(`WARN prompt-ready suppressed (reason=${reason}${detail ? `; ${detail}` : ''})`);
 }
 
-/** Log repetitive `idle probe skipped` messages on state/source/turn change or
- *  at most once every 60s while the same hold persists. First emission stays
- *  verbatim; subsequent periodic emissions carry the suppressed repeat count. */
+/** Log repetitive `idle probe skipped` messages on state/source/turn/generation
+ *  change or at most once every 60s while the same hold persists. First emission
+ *  stays verbatim; subsequent periodic emissions carry the suppressed repeat
+ *  count. Confirmed hold releases call reset() so the next episode logs fresh. */
 function logIdleProbeSkipped(source: string, reasonKey: string, message: string): void {
-  const key = `${source}\u0000${reasonKey}\u0000${currentBotmuxTurnId ?? '-'}\u0000${currentBotmuxDispatchAttempt ?? 0}`;
+  const key = `${source}\u0000${reasonKey}\u0000${currentBotmuxTurnId ?? '-'}`
+    + `\u0000${currentBotmuxDispatchAttempt ?? 0}\u0000${cliSpawnGeneration}`;
   const decision = idleProbeSkipLogThrottle.record(key);
   if (!decision.emit) return;
   log(decision.suppressed > 0 ? `${message} (suppressed ${decision.suppressed} repeats)` : message);
@@ -50812,6 +50816,7 @@ function probeBusyPatternIdle(
       if (releaseCheck.release) {
         if (!be.settleCurrentScreen) {
           if (detector?.releaseStaleProgramStatus?.() === true) {
+            idleProbeSkipLogThrottle.reset();
             log(`[program-status] ${source}: Antigravity working held ${Math.round(releaseCheck.quietMs / 1000)}s `
               + 'with silent OSC/PTY on a clean idle composer — treating lost terminal report as idle');
             // If `onIdle` → `markPromptReady` was synchronously vetoed (e.g.
@@ -50832,6 +50837,7 @@ function probeBusyPatternIdle(
             }
             const recheck = evaluateStaleAntigravityWorking(Date.now());
             if (recheck.release && detector?.releaseStaleProgramStatus?.() === true) {
+              idleProbeSkipLogThrottle.reset();
               log(`[program-status] ${source}: Antigravity working held ${Math.round(recheck.quietMs / 1000)}s `
                 + 'with silent OSC/PTY on a settled idle composer — treating lost terminal report as idle');
               // On snapshot-only backends `onIdle('external')` runs an async
@@ -62210,6 +62216,7 @@ function killCli(opts: {
   stopBusyPatternIdleProbe();
   cancelTurnTerminalReadyRecovery();
   busyReadyDeferral.reset();
+  idleProbeSkipLogThrottle.reset();
   if (typeof frozenCliEscalation !== 'undefined') frozenCliEscalation.reset(true);
   stopStructuredStartGraceRecheck();
   stopSpawnArgvTurnStartFailOpen();
