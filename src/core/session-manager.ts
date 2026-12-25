@@ -228,6 +228,13 @@ async function resumeRestoredPendingRepoSetup(
   const setup = ds.session.pendingRepoSetup;
   if (!setup || ds.session.queuedActivationPending || !ds.pendingRepo) return;
   const anchor = sessionAnchorId(ds);
+  if (setup.requiresConfirmation) {
+    const { publishTopicStartCard } = await import('../im/lark/topic-start-card.js');
+    const { replyMessage } = await import('../im/lark/client.js');
+    await publishTopicStartCard(ds, activeSessions, (root, content, msgType = 'text') =>
+      replyMessage(ds.larkAppId, root, content, msgType, true));
+    return;
+  }
   const notify = async (content: string): Promise<unknown> => {
     const { sendMessage, replyMessage } = await import('../im/lark/client.js');
     return ds.scope === 'thread'

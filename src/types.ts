@@ -2978,6 +2978,17 @@ export interface QueuedActivationTailEntry {
 export interface PendingRepoSetup {
   acceptedInput?: AcceptedCommandInput;
   mode: 'picker' | 'auto_worktree';
+  /** A new Lark topic is waiting for an explicit startup form submission. */
+  requiresConfirmation?: true;
+  /** Keep a completed checkout available when the first worker admission fails. */
+  preparedWorktree?: {
+    sources: string[];
+    requestedBranch?: string;
+    creation: import('./services/git-worktree.js').WorktreeCreation;
+    repoDirs?: string[];
+    /** Exact per-repository branches to publish before a Riff retry; absent only in records written before this field existed. */
+    worktrees?: Array<{ path: string; branch: string }>;
+  };
   linkRefMode?: import('./services/link-ref-types.js').LinkRefMode;
   prompt: string;
   rawInput?: string;

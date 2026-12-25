@@ -507,6 +507,7 @@ import {
 import { hasProtectedSessionMutationOwnership } from './core/session-mutation-guard.js';
 import { delay } from './utils/timing.js';
 import { BoundedMap } from './utils/bounded-map.js';
+import { lastRepoScan } from './core/repo-scan-cache.js';
 import { checkAllowedChatGroupsConfig } from './services/allowed-chat-groups.js';
 import type { CliTurnPayload, CrossPrincipalInterruption, CrossPrincipalInterruptionDeliveryAudit, CrossPrincipalInterruptionMessage, PrincipalLaneQueuedTurn, Session, TrustedCaller, VcMeetingImTurnOrigin, TurnParticipant, LarkMention } from './types.js';
 import { ensureCjkFontsInstalled } from './utils/font-installer.js';
@@ -710,6 +711,7 @@ import {
 } from './services/schedule-until-done.js';
 import { scanMultipleProjects } from './services/project-scanner.js';
 import { buildQuotaExhaustedCard, buildRepoSelectCard, buildStreamingCard, getCliDisplayName } from './im/lark/card-builder.js';
+import { publishTopicStartCard, topicStartCanChooseModel } from './im/lark/topic-start-card.js';
 import { codexServiceTierBadge } from './services/codex-service-tier.js';
 import { sessionConfiguredRuntimeDisplayName } from './core/cli-runtime-display.js';
 import { isLocalCliOpenReady } from './services/local-cli-opener.js';
@@ -5334,12 +5336,6 @@ async function resolveGroupChatNameForOncallTrace(
   }
 }
 
-// Cache last /repo scan results per chat for /repo <number> fallback.
-// Bounded: this is a transient picker cache keyed by chatId (unbounded over a
-// long-lived daemon's chat set), so cap it instead of retaining one
-// ProjectInfo[] per chat forever.
-const lastRepoScan: Map<string, import('./services/project-scanner.js').ProjectInfo[]> =
-  new BoundedMap(500);
 const cliVersionCache = new Map<string, { version: string; lastCheckAt: number }>();
 const VERSION_CHECK_INTERVAL = 60_000; // cache 1 min
 
@@ -31028,6 +31024,11 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
   return cardMessageId;
 }
 
+function shouldConfirmTopicWithoutRepositories(ds: DaemonSession): boolean {
+  return ds.session.pendingRepoSetup?.requiresConfirmation === true
+    && !!ds.session.ownerOpenId && !ds.session.modelPin && topicStartCanChooseModel(ds);
+}
+
 function coldStartPassthroughCommands(larkAppId: string, cliId?: string): ReadonlySet<string> {
   const disabled = resolveBotDisabledPassthroughCommands(larkAppId);
   return new Set(resolveAdapterDefaultPassthroughCommands(larkAppId, cliId).filter(c => !disabled.has(c)));
@@ -31765,6 +31766,7 @@ async function startInitialPassthroughSession(args: {
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
+      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...lifecycleWorktree,
       turnId: messageId,
@@ -31815,6 +31817,11 @@ async function startInitialPassthroughSession(args: {
   if (missingDir) {
     // 已 durable staging（picker，含 rawInput）且通过放弃闸：缺目录选仓卡接管投递。
     onDurablyAdmitted?.();
+    if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      ds.initialStartPending = false;
+      await publishTopicStartCard(ds, activeSessions, sessionReply);
+      return;
+    }
     await publishMissingStartDirPicker(ds, missingDir);
     announcePendingRepoSession(ds);
     return;
@@ -31822,12 +31829,16 @@ async function startInitialPassthroughSession(args: {
   const scanDirs = getProjectScanDirs(ds).filter(d => existsSync(d));
   const projects = scanDirs.length > 0 ? scanMultipleProjects(scanDirs, 3, repoPickerScanOptions()) : [];
   let repoCardDegraded = false;
-  if (projects.length > 0) {
+  if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds)) {
     ds.initialStartPending = false; // pendingRepo/card now owns buffering
-    lastRepoScan.set(chatId, projects);
+    if (projects.length > 0) lastRepoScan.set(chatId, projects);
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
     //（重发会在 pendingRepo 缓冲里再入一份）。
     onDurablyAdmitted?.();
+    if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      await publishTopicStartCard(ds, activeSessions, sessionReply, { projects });
+      return;
+    }
     const cardJson = buildRepoSelectCard(projects, getSessionWorkingDir(ds), anchor, localeForBot(larkAppId), getBot(larkAppId).config.worktreeMultiPicker, undefined, recentRepoChoices(ds, projects));
     let repoCardMessageId: string | undefined;
     try {
@@ -33764,15 +33775,18 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       prefetchedRepoProjects = scanDirs.length > 0
         ? scanMultipleProjects(scanDirs, 3, repoPickerScanOptions())
         : [];
-      if (prefetchedRepoProjects.length === 0 && !topicHeaderIdleStart) {
-        await sessionReply(
-          anchor,
-          tr('daemon.force_topic_ready', undefined, localeForBot(larkAppId)),
-          'text',
-          larkAppId,
-        );
-        return;
-      }
+    }
+  }
+
+  const bareTopicWithoutRepositories = prefetchedRepoProjects?.length === 0 && !topicHeaderIdleStart;
+  if (bareTopicWithoutRepositories && forceTopic) {
+    const canConfirm = scope === 'thread' && !!ownerOpenIdForSession;
+    if (canConfirm && (explicit || selfBotForHeader.config.feishuMentionAgent)) {
+      cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
+    }
+    if (!canConfirm || !topicStartCanChooseModel({ larkAppId, session: { cliLaunchSnapshot } })) {
+      await sessionReply(anchor, tr('daemon.force_topic_ready', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      return;
     }
   }
 
@@ -33809,11 +33823,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     );
     return;
   }
-  // Bare `/t` headers skipped eager resolution above; reaching here means this
-  // path creates the Session (repo picker with projects, or a header carrying
-  // session state), so resolve the entry Agent exactly once now. The ready-only
-  // bare-`/t` returns (pinned cwd / no project) already exited without parsing it.
-  if (forceTopic && cliLaunchSnapshot === undefined && selfBotForHeader.config.feishuMentionAgent) {
+  // Resolve the entry Agent for bare `/t` reaching session creation. The empty
+  // repository case already resolved it to check model selection support.
+  if (!bareTopicWithoutRepositories && forceTopic && cliLaunchSnapshot === undefined && selfBotForHeader.config.feishuMentionAgent) {
     cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
   }
   const rootIdForStore = scope === 'thread' ? anchor : replyAnchorId;
@@ -33933,7 +33945,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     pendingTurnId: replyAnchorId,
     ...(scope === 'thread' && replyAnchorId !== anchor ? { openingDisplayTurnId: replyAnchorId } : {}),
     pendingTrustedCaller: trustedCaller,
-    pendingCodexAppText: codexAppVisibleText,
+    pendingCodexAppText: isBareForceTopic && !codexAppVisibleText.trim() ? undefined : codexAppVisibleText,
     pendingAcceptedInput: ctx.acceptedInput,
     pendingCodexAppApplicationContext: codexAppApplicationContext || undefined,
     pendingCodexAppMessageContext: codexAppMessageContext,
@@ -34012,6 +34024,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
+      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...(forceTopicMode === 'worktree' ? { force: true } : {}),
       ...(sharedWorktree ? { ...sharedWorktree, reuseExisting: true } : {}),
@@ -34107,6 +34120,11 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (missingDir) {
     // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
     markIngressAdmitted(ctx);
+    if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      ds.initialStartPending = false;
+      await publishTopicStartCard(ds, activeSessions, sessionReply);
+      return;
+    }
     await publishMissingStartDirPicker(ds, missingDir);
     announcePendingRepoSession(ds);
     return;
@@ -34119,12 +34137,16 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     }
   }
   let repoCardPublished = false;
-  if (projects.length > 0) {
+  if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(ds)) {
     ds.initialStartPending = false; // pendingRepo/card now owns buffering
-    lastRepoScan.set(chatId, projects);
+    if (projects.length > 0) lastRepoScan.set(chatId, projects);
     // 已 durable staging（picker）且通过放弃闸；接下来卡片发送失败不得诱导重发
     //（重发会在 pendingRepo 缓冲里再入一份）。
     markIngressAdmitted(ctx);
+    if (ds.session.pendingRepoSetup?.requiresConfirmation) {
+      await publishTopicStartCard(ds, activeSessions, sessionReply, { projects });
+      return;
+    }
     const currentCwd = getSessionWorkingDir(ds);
     const cardJson = buildRepoSelectCard(projects, currentCwd, anchor, localeForBot(larkAppId), getBot(larkAppId).config.worktreeMultiPicker, undefined, recentRepoChoices(ds, projects));
     let repoCardMessageId: string | undefined;
@@ -37723,7 +37745,9 @@ async function handleThreadReplyAdmittedInner(
       markIngressAdmitted(ctx);
       const pendingReplyKey = ds.worktreeCreating
         ? 'daemon.worktree_building_wait'
-        : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
+        : ds.session.pendingRepoSetup?.requiresConfirmation
+          ? ds.repoCardMessageId ? 'card.topic_start.waiting' : 'card.topic_start.reopen'
+          : ds.repoCardMessageId ? 'daemon.choose_repo_first' : 'daemon.choose_repo_no_card';
       await sessionReply(anchor, tr(pendingReplyKey, undefined, localeForBot(larkAppId)), 'text', larkAppId);
       return;
     }
@@ -38063,6 +38087,7 @@ async function handleThreadReplyAdmittedInner(
     if (newDs.pendingRepo) {
       stageClaimedPendingRepoSetup(activeSessions, newDs, {
         mode: autoWt ? 'auto_worktree' : 'picker',
+        ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
         ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
         turnId: parsed.messageId,
       });
@@ -38114,6 +38139,11 @@ async function handleThreadReplyAdmittedInner(
     if (missingDir) {
       // 已 durable staging（picker）且通过放弃闸：缺目录选仓卡接管投递。
       markIngressAdmitted(ctx);
+      if (newDs.session.pendingRepoSetup?.requiresConfirmation) {
+        newDs.initialStartPending = false;
+        await publishTopicStartCard(newDs, activeSessions, sessionReply);
+        return;
+      }
       await publishMissingStartDirPicker(newDs, missingDir);
       announcePendingRepoSession(newDs);
       return;
@@ -38124,11 +38154,15 @@ async function handleThreadReplyAdmittedInner(
       projects = scanMultipleProjects(scanDirs2, 3, repoPickerScanOptions());
     }
     let repoCardPublished = false;
-    if (projects.length > 0) {
+    if (projects.length > 0 || shouldConfirmTopicWithoutRepositories(newDs)) {
       newDs.initialStartPending = false; // pendingRepo/card now owns buffering
-      lastRepoScan.set(autoCreateChatId, projects);
+      if (projects.length > 0) lastRepoScan.set(autoCreateChatId, projects);
       // 已 durable staging（picker）且通过放弃闸；卡片发送失败不得诱导重发。
       markIngressAdmitted(ctx);
+      if (newDs.session.pendingRepoSetup?.requiresConfirmation) {
+        await publishTopicStartCard(newDs, activeSessions, sessionReply, { projects });
+        return;
+      }
       const currentCwd = getSessionWorkingDir(newDs);
       const cardJson = buildRepoSelectCard(projects, currentCwd, anchor, localeForBot(larkAppId), getBot(larkAppId).config.worktreeMultiPicker, undefined, recentRepoChoices(newDs, projects));
       let repoCardMessageId: string | undefined;
@@ -39327,6 +39361,16 @@ export interface ThreadSlashContext {
   botSteerRequested?: boolean;
 }
 
+function pendingTopicRepoRecoveryByOwner(
+  ds: DaemonSession | undefined,
+  senderOpenId: string | undefined,
+  cmd: string,
+): boolean {
+  return cmd === '/repo' && !!ds && ds.session.status === 'active'
+    && ds.pendingRepo === true && ds.session.pendingRepoSetup?.requiresConfirmation === true
+    && !!senderOpenId && senderOpenId === ds.session.ownerOpenId;
+}
+
 async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   const { ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent, routingChatId, chatType, chatId, senderOpenId, senderUnionId, teamTrustUnionId, teamTrustAppId, isBotSenderType, isForeignBotSender, substituteTrigger, getThreadSender, botSteerRequested } = slash;
   ctx.acceptedInput = undefined;
@@ -39898,7 +39942,11 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
       // (see spawn-path gate above). Denies chat-granted users management commands.
       // canRunDaemonCommand：canTalkDaemonCommands 名单内的命令降到 canTalk，
       // 与 new-topic 路径的统一闸同款（未配置时与 canOperate 全等）。
-      if (!canRunDaemonCommand(larkAppId, effectiveThreadChatId, senderOpenId, teamTrustUnionId, cmd, senderUnionId, chatType, isBotSenderType || isForeignBotSender, isBotSenderType, teamTrustAppId)) {
+      // 会话级窄例外：新话题启动表单发卡失败后，talk-only 发起人只能用自己的
+      // `/repo` 重开该 pending 表单。active-map 命中与 owner 等值由 helper 逐项约束；
+      // 后续仍由 command-handler 解析目录并走现有发卡身份校验，不放开其它管理命令。
+      if (!pendingTopicRepoRecoveryByOwner(existingDs, senderOpenId, cmd)
+        && !canRunDaemonCommand(larkAppId, effectiveThreadChatId, senderOpenId, teamTrustUnionId, cmd, senderUnionId, chatType, isBotSenderType || isForeignBotSender, isBotSenderType, teamTrustAppId)) {
         invocationDeps.sessionReply(anchor, tr('daemon.cmd_allowed_users_only', { cmd }, localeForBot(larkAppId)), 'text', larkAppId);
         return true;
       }

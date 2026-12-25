@@ -822,6 +822,9 @@ vi.mock('../src/services/oncall-store.js', () => ({
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
   canOperate: vi.fn(() => true),
   canOperateBotSender: vi.fn((...args: any[]) => canOperate(...args)),
+  canRunDaemonCommand: vi.fn((appId: string, chatId: string | undefined, openId: string | undefined, unionId: string | undefined,
+    _cmd: string, _memberUnionId?: string, _chatType?: string, botSender?: boolean) =>
+    botSender ? canOperateBotSender(appId, chatId, openId, unionId) : canOperate(appId, chatId, openId, unionId)),
   canTalk: vi.fn(() => true),
   // cross-ref bot 兜底腿默认 false（人类）；个别用例翻成 true 模拟「事件没盖
   // app/bot、但 open_id 已在 peer 互导表里」的 bot。

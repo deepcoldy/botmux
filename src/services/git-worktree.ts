@@ -320,6 +320,15 @@ async function resolveMainWorktree(dir: string): Promise<string> {
   return first ? first.slice('worktree '.length) : dir;
 }
 
+/** Read the branch currently checked out in a linked worktree. Detached HEAD and
+ * local Git probe failures return undefined; callers must not guess a branch
+ * from an aggregate display label. Used to recover legacy multi-worktree
+ * pending records that predate exact per-repository branch persistence. */
+export async function readWorktreeCurrentBranch(worktreePath: string): Promise<string | undefined> {
+  const branch = await tryGit(['branch', '--show-current'], resolve(worktreePath), 5_000);
+  return branch?.trim() || undefined;
+}
+
 async function reuseCompatibleWorktree(
   repo: string,
   worktreePath: string,

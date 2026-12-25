@@ -12,7 +12,7 @@ import { mkdtempSync, mkdirSync, renameSync, rmSync, existsSync, realpathSync, s
 import { join, parse, relative } from 'node:path';
 import { homedir, tmpdir } from 'node:os';
 
-import { createRepoWorktree, createRepoWorktreeAndCommit, removeCleanWorktree, removeRepoWorktree, resolveDeletedWorktreeOrigin, resolveWorktreePathForBranch, restoreDeletedWorktree, slugFromWorktreeText, worktreeRootFor, worktreeSafetyStatus, worktreeTargetPath } from '../src/services/git-worktree.js';
+import { createRepoWorktree, createRepoWorktreeAndCommit, readWorktreeCurrentBranch, removeCleanWorktree, removeRepoWorktree, resolveDeletedWorktreeOrigin, resolveWorktreePathForBranch, restoreDeletedWorktree, slugFromWorktreeText, worktreeRootFor, worktreeSafetyStatus, worktreeTargetPath } from '../src/services/git-worktree.js';
 import { localWorktreeSlugFromContext } from '../src/services/worktree-slug-ai.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { FileLockTimeoutError, withFileLock } from '../src/utils/file-lock.js';
@@ -142,6 +142,7 @@ describe('createRepoWorktree', () => {
     expect(res.baseRef).toBe('origin/master');
     expect(res.path).toBe(join(tempRoot, 'proj-feat-foo'));
     expect(git(res.path, 'rev-parse', '--abbrev-ref', 'HEAD')).toBe('feat/foo');
+    await expect(readWorktreeCurrentBranch(res.path)).resolves.toBe('feat/foo');
   });
 
   it('uses an explicit worktree path when provided', async () => {

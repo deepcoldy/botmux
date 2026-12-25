@@ -115,6 +115,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     // replacement and no forward seed).
     autoCreateTitle:(options.replaceOpening ? '' : 'new ticket').substring(0, 50),
     ownerOpenId:'ou_real_sender',
+    isBareForceTopic:false,
     threadTrustedCaller:verifiedCaller,
   }) : newTopic({
     openingPostMention,
@@ -129,6 +130,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_real_sender',isBotSenderType:false,
     botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
     ownerOpenIdForSession:'ou_real_sender',initialTurnTitle:'test',topicSpec:undefined,
+    isBareForceTopic:false,
     trustedCaller:verifiedCaller,
     // The sliced new-topic ds literal builds the Codex App steer facts with the
     // bot-to-bot serial policy (PR #4762 wiring). The eval runs the real pure
@@ -453,6 +455,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
       config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_real_sender',isBotSenderType:false,
       botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
       ownerOpenIdForSession:'ou_real_sender',initialTurnTitle:'test',topicSpec:undefined,
+    isBareForceTopic:false,
       trustedCaller:{requestLarkAppId:'test-app',requestUserOpenId:'ou_real_sender',senderType:'user'},
       resolveBotToBotSerialInput,
       readGlobalConfig:()=>({}),
@@ -488,6 +491,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
       config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_alice',isBotSenderType:false,
       botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
       ownerOpenIdForSession:'ou_owner',initialTurnTitle:'test',topicSpec:undefined,
+      isBareForceTopic:false,
       trustedCaller:{requestLarkAppId:'test-app',requestUserOpenId:'ou_alice',senderType:'user'},
       resolveBotToBotSerialInput,
       readGlobalConfig:()=>({}),

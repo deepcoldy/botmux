@@ -197,7 +197,7 @@ import { setChatStreamingCardPin } from '../services/pin-streaming-card-mode-sto
 import { setCotMode } from '../services/cot-mode-store.js';
 import { updateBotCardPrefs } from '../services/card-prefs-store.js';
 import { handleCotThinkingUpdate } from '../im/lark/cot-message.js';
-import { canOperate, canOperateBotSender, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
+import { canOperate, canOperateBotSender, canRunDaemonCommand, canTalk, isKnownPeerBot, isPlatformTeamBotTrustedForReceiver, loginRecoveryStillAllowed } from '../im/lark/event-dispatcher.js';
 import { IDLE_AUTO_COMPACT_MIN_CONTEXT_TOKENS, applyIdleAutoCompactSetting, idleAutoCompactMinutes, isIdleAutoCompactEnabled, parseIdleAutoCompactCommand } from './idle-auto-compact.js';
 import { buildSafeInsightReport } from '../services/insight/report.js';
 import type { SafeInsightReport } from '../services/insight/types.js';
@@ -2871,6 +2871,34 @@ function canOperateForCommandMessage(larkAppId: string, chatId: string | undefin
     : canOperate(larkAppId, chatId, message.senderId, message.senderUnionId);
 }
 
+/** Re-run the exact `/repo` route authority when a pending text selection commits.
+ * The pending-owner exception is limited to the confirmation-form generation;
+ * trusted bot/sibling and human membership legs reuse the ingress-narrowed
+ * operate context instead of being re-derived into a narrower human decision. */
+export function canRunPendingRepoSelection(
+  ds: DaemonSession,
+  message: LarkMessage,
+  operateContext?: ScheduleOperateContext,
+): boolean {
+  const actorOpenId = operateContext?.openId ?? message.senderId;
+  if (ds.session.status === 'active' && ds.pendingRepo
+    && ds.session.pendingRepoSetup?.requiresConfirmation === true
+    && !!actorOpenId && actorOpenId === ds.session.ownerOpenId) return true;
+  const larkStampedBot = message.senderType === 'app' || message.senderType === 'bot';
+  const botSender = operateContext?.botSender
+    ?? (larkStampedBot || isKnownPeerBot(config.session.dataDir, ds.larkAppId, message.senderId));
+  const trustedUnion = operateContext
+    ? operateContext.trustUnionId
+    : botSender ? message.senderUnionId : undefined;
+  const senderAppId = operateContext
+    ? operateContext.trustAppId
+    : larkStampedBot ? message.senderAppId : undefined;
+  return canRunDaemonCommand(
+    ds.larkAppId, ds.chatId, actorOpenId, trustedUnion, '/repo', message.senderUnionId,
+    ds.chatType, botSender, larkStampedBot, senderAppId,
+  );
+}
+
 /** The existing exact confirmation retirement/receipt path is also used before
  * receiver birth admission. A retired input never authorizes a new actor or run. */
 export async function reconcileRetiredEffortTaskInput(
@@ -5484,6 +5512,43 @@ export async function handleCommand(
           break;
         }
         const repoArg = resetOnlyLoops ? '' : message.content.replace(/^\/repo\s*/i, '').trim();
+        const currentRepoScanChoices = () => {
+          if (!ds) return undefined;
+          return ds.pendingRepo && ds.session.pendingRepoSetup?.requiresConfirmation
+            ? ds.topicStartRepoChoices
+            : lastRepoScan.get(ds.chatId);
+        };
+        if (ds?.pendingRepo && ds.session.pendingRepoSetup?.requiresConfirmation) {
+          if (ds.initialStartPending || ds.worktreeCreating || ds.pendingRepoCommitInFlight) {
+            await replyHere(t('cmd.repo.worktree_in_progress', undefined, loc));
+            break;
+          }
+          if (resetOnlyLoops || /^wt(?:\s|$)/i.test(repoArg)) {
+            await replyHere(t('card.topic_start.waiting', undefined, loc));
+            break;
+          }
+          if (/^\d+$/.test(repoArg) && !currentRepoScanChoices()?.length) {
+            await replyHere(t('cmd.repo.no_prior_scan', undefined, loc));
+            break;
+          }
+          const selectedPath = !repoArg ? undefined
+            : /^here$/i.test(repoArg) ? getSessionWorkingDir(ds)
+            : /^\d+$/.test(repoArg) ? currentRepoScanChoices()?.[Number(repoArg) - 1]?.path
+            : resolveRepoSelection(repoArg, getProjectScanDirs(ds))?.path;
+          if (repoArg && !selectedPath) {
+            await replyHere(t('cmd.repo.path_not_found', { arg: repoArg }, loc));
+            break;
+          }
+          // A bare /repo has no explicit destination, so reopen the startup form.
+          // A resolved number/path is already an intentional selection: preserve
+          // the published direct-start command semantics and fall through to the
+          // existing commit path below without adding a model override.
+          if (!repoArg) {
+            const { publishTopicStartCard } = await import('../im/lark/topic-start-card.js');
+            await publishTopicStartCard(ds, activeSessions, sessionReply);
+            break;
+          }
+        }
         // #4961: repo/worktree switches close the old session and post a closed
         // card (old cwd + resume command) and teardown errors into the same
         // anchor. Compute the audience decision once for the whole /repo flow;
@@ -5531,17 +5596,17 @@ export async function handleCommand(
           const targetSessionId = ds!.session.sessionId;
           let claimedInitialUserTurn: DaemonSession | undefined;
           let initialUserTurnAccepted = false;
+          let authorizationDenied = false;
+          let launchRejected = false;
           const started = await withBotTurnMutation(ds!.larkAppId, async () => {
             const current = [...activeSessions.values()].find(
               candidate => candidate.session.sessionId === targetSessionId
                 && candidate.session.status === 'active',
             );
             if (!current || current !== ds || !current.pendingRepo) return false;
-            if (selection) {
-              current.workingDir = selection.path;
-              current.session.workingDir = selection.path;
-              current.session.riffRepoDirs = selection.riffRepoDirs;
-              sessionStore.updateSession(current.session);
+            if (!canRunPendingRepoSelection(current, message, scheduleOperateContext)) {
+              authorizationDenied = true;
+              return false;
             }
             const selfBot = getBot(current.larkAppId);
             const botCfg = selfBot.config;
@@ -5564,6 +5629,10 @@ export async function handleCommand(
               if (current.session.status !== 'active'
                 || [...activeSessions.values()].find(candidate => candidate.session.sessionId === targetSessionId) !== current
                 || !current.pendingRepo) return false;
+              if (!canRunPendingRepoSelection(current, message, scheduleOperateContext)) {
+                authorizationDenied = true;
+                return false;
+              }
               // This commit is about to construct the actual opening (also when
               // a raw cold start carries it as pendingFollowUpInput). Claim before
               // construction; the mutation-wide finally returns it on any failure.
@@ -5625,32 +5694,62 @@ export async function handleCommand(
             // markInitialUserTurnPending below.
             const emptyStart = !pendingRawInput && !hasBufferedInput;
             if (!emptyStart && pendingTurnId) await deps.prepareTurn?.(current, pendingTurnId);
-            // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
-            // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
-            if (!emptyStart && !pendingRawInput && pendingTurnId) {
-              recordTurnExplicitMention(current, pendingTurnId, current.pendingInlineMention === true || messageMentionsBot(
-                { mentions: current.pendingMentions },
-                current.larkAppId,
-                selfBot.botOpenId,
-              ));
+            if (!canRunPendingRepoSelection(current, message, scheduleOperateContext)) {
+              authorizationDenied = true;
+              return false;
             }
-            const forkAccepted = forkWorker(
-              current,
-              pendingRawInput ? '' : wrappedInput
-                ? {
-                    ...wrappedInput,
-                    ...(typeof current.pendingPromptEnqueuedAt === 'number'
-                      && Number.isFinite(current.pendingPromptEnqueuedAt) && current.pendingPromptEnqueuedAt >= 0
-                      ? { enqueuedAt: current.pendingPromptEnqueuedAt }
-                      : {}),
-                  }
-                : '',
-              !emptyStart && !pendingRawInput && pendingTurnId ? {
-                turnId: pendingTurnId,
-                ...(current.pendingTrustedCaller ? { trustedCaller: current.pendingTrustedCaller } : {}),
-              } : false,
-            ) !== false;
-            if (!forkAccepted) return false;
+            const priorSelection = selection ? {
+              runtimeDir: current.workingDir,
+              sessionDir: current.session.workingDir,
+              riffRepoDirs: current.session.riffRepoDirs,
+            } : undefined;
+            let selectionWriteAttempted = false;
+            let launchAccepted = false;
+            try {
+              if (selection) {
+                selectionWriteAttempted = true;
+                current.workingDir = selection.path;
+                current.session.workingDir = selection.path;
+                current.session.riffRepoDirs = selection.riffRepoDirs;
+                sessionStore.updateSession(current.session);
+              }
+              // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
+              // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
+              if (!emptyStart && !pendingRawInput && pendingTurnId) {
+                recordTurnExplicitMention(current, pendingTurnId, current.pendingInlineMention === true || messageMentionsBot(
+                  { mentions: current.pendingMentions },
+                  current.larkAppId,
+                  selfBot.botOpenId,
+                ));
+              }
+              launchAccepted = forkWorker(
+                current,
+                pendingRawInput ? '' : wrappedInput
+                  ? {
+                      ...wrappedInput,
+                      ...(typeof current.pendingPromptEnqueuedAt === 'number'
+                        && Number.isFinite(current.pendingPromptEnqueuedAt) && current.pendingPromptEnqueuedAt >= 0
+                        ? { enqueuedAt: current.pendingPromptEnqueuedAt }
+                        : {}),
+                    }
+                  : '',
+                !emptyStart && !pendingRawInput && pendingTurnId ? {
+                  turnId: pendingTurnId,
+                  ...(current.pendingTrustedCaller ? { trustedCaller: current.pendingTrustedCaller } : {}),
+                } : false,
+              ) !== false;
+              if (!launchAccepted) {
+                launchRejected = true;
+                return false;
+              }
+            } finally {
+              if (selectionWriteAttempted && !launchAccepted && priorSelection) {
+                current.workingDir = priorSelection.runtimeDir;
+                current.session.workingDir = priorSelection.sessionDir;
+                current.session.riffRepoDirs = priorSelection.riffRepoDirs;
+                sessionStore.updateSession(current.session);
+              }
+            }
             initialUserTurnAccepted = true;
             current.pendingRepo = false;
             current.pendingRepoCommitInFlight = true;
@@ -5695,7 +5794,16 @@ export async function handleCommand(
               releaseInitialUserTurn(claimedInitialUserTurn);
             }
           });
-          if (!started) return false;
+          if (!started) {
+            if (authorizationDenied) {
+              await replyHere(t('daemon.cmd_allowed_users_only', { cmd: '/repo' }, loc));
+            } else if (launchRejected) {
+              // A live refusal of this still-pending launch is actionable; a
+              // replaced/closed generation remains a silent stale operation.
+              await replyHere(t('card.topic_start.failed', undefined, loc));
+            }
+            return false;
+          }
           try {
             try {
               await sessionReply(rootId, replyText);
@@ -6224,7 +6332,7 @@ export async function handleCommand(
         // Numeric arg → pick by 1-based index from the last scan.
         if (repoArg && ds && /^\d+$/.test(repoArg)) {
           const repoIndex = parseInt(repoArg, 10);
-          const cached = lastRepoScan.get(ds.chatId);
+          const cached = currentRepoScanChoices();
           if (!cached || cached.length === 0) {
             await sessionReply(rootId, t('cmd.repo.no_prior_scan', undefined, loc));
             break;
