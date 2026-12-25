@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import {
   CodexNotifierEventStore,
   CodexNotifierEventValidationError,
@@ -429,20 +430,64 @@ describe('buildCodexCompletionCard', () => {
     expect(card.header.template).toBe(template);
   });
 
-  it('uses plain text and strips control characters from displayed fields', () => {
+  it('renders Markdown preview with headings, tables and code blocks instead of raw plain_text', () => {
+    const card = JSON.parse(buildCodexCompletionCard({
+      ...validEvent('markdown'),
+      finalPreview: [
+        '## 修复结论',
+        '',
+        '- **状态**：已完成',
+        '',
+        '| 模块 | 结果 |',
+        '| --- | --- |',
+        '| card.ts | 通过 |',
+        '',
+        '```ts',
+        'export const ok = true;',
+        '```',
+      ].join('\n'),
+    }));
+    expect(card.config.width_mode).toBe('fill');
+    const aiHeaderIdx = card.body.elements.findIndex((el: any) => el.tag === 'markdown' && el.content === '📝 **AI 回复**');
+    expect(aiHeaderIdx).toBeGreaterThan(-1);
+    const buttonRowIdx = card.body.elements.findIndex((el: any) => el.tag === 'column_set');
+    const bodyElements = card.body.elements.slice(aiHeaderIdx + 1, buttonRowIdx);
+    expect(bodyElements.length).toBeGreaterThan(0);
+    expect(bodyElements.some((el: any) => el.tag === 'table')).toBe(true);
+    expect(bodyElements.some((el: any) => el.tag === 'markdown' && String(el.content).includes('**状态**' ))).toBe(true);
+    expect(bodyElements.some((el: any) => el.tag === 'markdown' && String(el.content).includes('export const ok = true;'))).toBe(true);
+    expect(bodyElements.some((el: any) => el.tag === 'div' && el.text?.tag === 'plain_text')).toBe(false);
+  });
+
+  it('strips control characters, mention tags and markdown images from displayed fields', () => {
     const card = JSON.parse(buildCodexCompletionCard({
       ...validEvent(),
       title: '<at id=all></at>\n伪造通知',
       cwd: '/tmp\u0000/project',
-      finalPreview: '第一行\u0000\n第二行',
+      finalPreview: '第一行\u0000\n第二行 <at id=all></at> <at id=ou_123> ![img](img_v3_invalid)',
     }));
     const serialized = JSON.stringify(card);
-    const body = card.body.elements.find((element: any) => element.element_id === 'main_content').text;
-    expect(body.tag).toBe('plain_text');
-    expect(body.lines).toBe(30);
-    expect(body.content).toBe('第一行 \n第二行');
+    const body = card.body.elements.find((element: any) => element.element_id === 'main_content');
+    expect(body.tag).toBe('markdown');
+    expect(body.content).toContain('第一行');
+    expect(body.content).toContain('第二行');
     expect(serialized).not.toContain('\u0000');
     expect(serialized).not.toContain('<at id=all>');
+    expect(serialized).not.toContain('<at id=ou_123>');
+    expect(serialized).not.toContain('![img](img_v3_invalid)');
+    expect(body.content).toContain('[Image omitted]');
+    expect(card.body.elements.some((el: any) => el.tag === 'img')).toBe(false);
+  });
+
+  it('fits oversized markdown tables within Feishu 30KB card request budget', () => {
+    const rows = Array.from({ length: 180 }, (_, idx) => `| row_${idx} | ${'x'.repeat(16)} | ${'y'.repeat(16)} |`);
+    const tableMarkdown = ['| col_a | col_b | col_c |', '| --- | --- | --- |', ...rows].join('\n');
+    const event = { ...validEvent('oversized-table'), finalPreview: tableMarkdown.slice(0, 6500) };
+    const serialized = buildCodexCompletionCard(event, { platform: 'darwin' });
+    const bytes = turnReplyCardRequestBytes(serialized, 'ou_'.padEnd(35, '0'), codexNotifierMessageUuid(event.eventId));
+    expect(bytes).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(serialized);
+    expect(card.body.elements.some((el: any) => el.tag === 'column_set')).toBe(true);
   });
 });
 
