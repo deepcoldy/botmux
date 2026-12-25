@@ -5,25 +5,25 @@ import {
   resolveDocCommentReactionConfig,
   resolvePendingDocCommentReactionType,
 } from '../src/core/doc-comment-reaction.js';
-import { DONE_REACTION_EMOJI_TYPE, RECEIVED_REACTION_EMOJI_TYPE } from '../src/core/pending-response.js';
+import { DONE_REACTION_EMOJI_TYPE } from '../src/core/pending-response.js';
 
 describe('doc-comment reaction config & completion planner', () => {
-  it('defaults to IM reaction defaults when bot config omits reaction fields', () => {
+  it('defaults to document-comment reaction defaults when bot config omits reaction fields', () => {
     expect(resolveDocCommentReactionConfig(undefined)).toEqual({
       silent: false,
-      receivedEmoji: RECEIVED_REACTION_EMOJI_TYPE,
+      receivedEmoji: LEGACY_DOC_COMMENT_REACTION_TYPE,
       doneEmoji: DONE_REACTION_EMOJI_TYPE,
     });
   });
 
-  it('trims custom IM emoji codes while preserving case and silent flags', () => {
+  it('trims custom Drive-compatible emoji codes while preserving case and silent flags', () => {
     expect(resolveDocCommentReactionConfig({
       silentTurnReactions: true,
-      receivedReactionEmoji: '  OnIt  ',
+      receivedReactionEmoji: '  THINKING  ',
       doneReactionEmoji: '  THANKS ',
     })).toEqual({
       silent: true,
-      receivedEmoji: 'OnIt',
+      receivedEmoji: 'THINKING',
       doneEmoji: 'THANKS',
     });
 
@@ -33,7 +33,18 @@ describe('doc-comment reaction config & completion planner', () => {
       doneReactionEmoji: '',
     }, { forceSilent: true })).toEqual({
       silent: true,
-      receivedEmoji: RECEIVED_REACTION_EMOJI_TYPE,
+      receivedEmoji: LEGACY_DOC_COMMENT_REACTION_TYPE,
+      doneEmoji: DONE_REACTION_EMOJI_TYPE,
+    });
+  });
+
+  it('falls back when shared IM emoji codes are not valid Drive comment reactions', () => {
+    expect(resolveDocCommentReactionConfig({
+      receivedReactionEmoji: 'GoGoGo',
+      doneReactionEmoji: 'GoGoGo',
+    })).toEqual({
+      silent: false,
+      receivedEmoji: LEGACY_DOC_COMMENT_REACTION_TYPE,
       doneEmoji: DONE_REACTION_EMOJI_TYPE,
     });
   });

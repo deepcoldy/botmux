@@ -1113,7 +1113,7 @@ export function chunkCommentText(text: string, max = DOC_COMMENT_MAX_CHARS): str
 // ─── Reaction（文档评论状态指示器）──────────────────────────────────────────
 
 /**
- * 给评论回复加 reaction（如收到时的 GoGoGo / 自定义 receivedReactionEmoji、
+ * 给评论回复加 reaction（如收到时的 Typing / 受 Drive 枚举支持的自定义 receivedReactionEmoji、
  * 完成时的 DONE / 自定义 doneReactionEmoji、或丢弃时的 ERROR）。
  *
  * 用户在文档评论里 @bot 后，bot 立即给那条回复加「已收到」emoji，让用户知道

@@ -40265,7 +40265,7 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
 
       sub = currentDocSubscriptionForDelivery(larkAppId, sub);
 
-      // 沿用 IM 表情配置给用户评论加「已收到」reaction（默认 GoGoGo），让评论者知道 bot 正在处理。
+      // 沿用 IM 表情配置给用户评论加「已收到」reaction（文档评论默认 Typing，仅接受 Drive 枚举），让评论者知道 bot 正在处理。
       // 若开启 silentTurnReactions 或添加失败，显式记录 reactionType = '' 以区分升级前未落盘的旧 Typing 目标。
       if (userReplyId) {
         const { silent: silentDocReactions, receivedEmoji } = resolveDocCommentReactionConfigForApp(

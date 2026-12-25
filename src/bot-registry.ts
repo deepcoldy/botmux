@@ -2796,15 +2796,19 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   hideClosedCardResumeCommand?: boolean;
   /**
    * Feishu emoji_type for the "received" turn reaction in card-off sessions and document comments.
-   * Undefined → default GoGoGo (冲!). Free-form string; a bad emoji_type just
-   * silently fails to attach (addReaction is best-effort).
+   * IM chats default to GoGoGo; document comments default to Typing because Drive
+   * comment reactions use a separate enum. Invalid Drive codes fall back to Typing.
+   * Free-form string; a bad emoji_type in IM just silently fails to attach
+   * (addReaction is best-effort).
    */
   receivedReactionEmoji?: string;
   /**
-   * Feishu emoji_type for the "done" turn reaction in card-off sessions and document comments. Undefined → default DONE (✅).
+   * Feishu emoji_type for the "done" turn reaction in card-off sessions and document comments.
+   * Undefined → default DONE (✅); invalid Drive comment codes fall back to DONE.
    * Set this EQUAL to receivedReactionEmoji to keep the marker visually
    * unchanged on turn-end — useful for CLIs whose idle detection can fire early
    * (e.g. Pi during model-thinking gaps), where a premature ✅ would mislead.
+   * The code must be valid for the destination platform's reaction enum.
    */
   doneReactionEmoji?: string;
   /**

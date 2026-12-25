@@ -5616,7 +5616,7 @@ describe('document comment canonical ownership and single-flight delivery', () =
     removeDocSubscription(config.session.dataDir, APP, fileToken);
   });
 
-  it('follows IM receivedReactionEmoji and silentTurnReactions on document comment admission', async () => {
+  it('uses Drive-compatible receivedReactionEmoji and silentTurnReactions on document comment admission', async () => {
     const fileToken = `doc-reaction-cfg-${Date.now()}`;
     const sub = docSub(fileToken);
     const ds = seedThreadSession(sub.sessionAnchor, 'reaction config');
@@ -5635,16 +5635,23 @@ describe('document comment canonical ownership and single-flight delivery', () =
       botCfg.silentTurnReactions = false;
       await expect(handleDocComment(docCtx(sub, 'default-emoji'))).resolves.toBe(true);
       expect(addSpy).toHaveBeenLastCalledWith(
-        APP, { fileToken, fileType: 'docx' }, 'comment-default-emoji', 'reply-default-emoji', 'GoGoGo',
+        APP, { fileToken, fileType: 'docx' }, 'comment-default-emoji', 'reply-default-emoji', 'Typing',
       );
-      expect(ds.session.docCommentTargets?.['reply-default-emoji']?.reactionType).toBe('GoGoGo');
+      expect(ds.session.docCommentTargets?.['reply-default-emoji']?.reactionType).toBe('Typing');
 
-      botCfg.receivedReactionEmoji = 'OnIt';
+      botCfg.receivedReactionEmoji = 'THINKING';
       await expect(handleDocComment(docCtx(sub, 'custom-emoji'))).resolves.toBe(true);
       expect(addSpy).toHaveBeenLastCalledWith(
-        APP, { fileToken, fileType: 'docx' }, 'comment-custom-emoji', 'reply-custom-emoji', 'OnIt',
+        APP, { fileToken, fileType: 'docx' }, 'comment-custom-emoji', 'reply-custom-emoji', 'THINKING',
       );
-      expect(ds.session.docCommentTargets?.['reply-custom-emoji']?.reactionType).toBe('OnIt');
+      expect(ds.session.docCommentTargets?.['reply-custom-emoji']?.reactionType).toBe('THINKING');
+
+      botCfg.receivedReactionEmoji = 'GoGoGo';
+      await expect(handleDocComment(docCtx(sub, 'im-only-emoji'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-im-only-emoji', 'reply-im-only-emoji', 'Typing',
+      );
+      expect(ds.session.docCommentTargets?.['reply-im-only-emoji']?.reactionType).toBe('Typing');
 
       addSpy.mockClear();
       botCfg.silentTurnReactions = true;

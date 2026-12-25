@@ -220,8 +220,8 @@ describe('real CLI document-comment reply routing', () => {
 
   it('keeps an identical tenant-owned received and done emoji unchanged on document replies', () => {
     const result = runSend({
-      bot: { receivedReactionEmoji: 'GoGoGo', doneReactionEmoji: 'GoGoGo' },
-      session: { docCommentTargets: { [target.turnId]: { ...target, reactionType: 'GoGoGo', reactionIdentity: 'tenant' } } },
+      bot: { receivedReactionEmoji: 'THUMBSUP', doneReactionEmoji: 'THUMBSUP' },
+      session: { docCommentTargets: { [target.turnId]: { ...target, reactionType: 'THUMBSUP', reactionIdentity: 'tenant' } } },
     });
     expect(result.status, result.stderr).toBe(0);
     expect(result.requests).toHaveLength(1);

@@ -1,10 +1,50 @@
 import { getBot, type BotConfig } from '../bot-registry.js';
 import type { DocCommentReactionIdentity } from '../im/lark/doc-comment.js';
-import { DONE_REACTION_EMOJI_TYPE, RECEIVED_REACTION_EMOJI_TYPE } from './pending-response.js';
+import { DONE_REACTION_EMOJI_TYPE } from './pending-response.js';
 import { readReactionEmoji } from './reaction-emoji.js';
 
 /** Legacy reaction emoji used before document comments followed IM reaction config. */
 export const LEGACY_DOC_COMMENT_REACTION_TYPE = 'Typing';
+
+/**
+ * Drive comment reactions use a separate platform enum from IM message reactions.
+ * The Drive API accepts arbitrary strings and persists broken reactions, so
+ * shared IM codes such as GoGoGo must be validated before they are sent here.
+ */
+const DRIVE_COMMENT_REACTION_TYPES = new Set([
+  'ANGRY', 'APPLAUSE', 'ATTENTION', 'AWESOME', 'BEAR', 'BEER', 'BETRAYED', 'BIGKISS',
+  'BLACKFACE', 'BLUBBER', 'BLUSH', 'BOMB', 'CAKE', 'CHUCKLE', 'CLAP', 'CLEAVER',
+  'COMFORT', 'CRAZY', 'CRY', 'CUCUMBER', 'DETERGENT', 'DIZZY', 'DONE', 'DONNOTGO',
+  'DROOL', 'DROWSY', 'DULL', 'DULLSTARE', 'EATING', 'EMBARRASSED', 'ENOUGH', 'ERROR',
+  'EYESCLOSED', 'FACEPALM', 'FINGERHEART', 'FISTBUMP', 'FOLLOWME', 'FROWN', 'GIFT', 'GLANCE',
+  'GOODJOB', 'HAMMER', 'HAUGHTY', 'HEADSET', 'HEART', 'HEARTBROKEN', 'HIGHFIVE', 'HUG',
+  'HUSKY', 'INNOCENTSMILE', 'JIAYI', 'JOYFUL', 'KISS', 'LAUGH', 'LIPS', 'LOL',
+  'LOOKDOWN', 'LOVE', 'MONEY', 'MUSCLE', 'NOSEPICK', 'OBSESSED', 'OK', 'PARTY',
+  'PETRIFIED', 'POOP', 'PRAISE', 'PROUD', 'PUKE', 'RAINBOWPUKE', 'ROSE', 'SALUTE',
+  'SCOWL', 'SHAKE', 'SHHH', 'SHOCKED', 'SHOWOFF', 'SHY', 'SICK', 'SILENT',
+  'SKULL', 'SLAP', 'SLEEP', 'SLIGHT', 'SMART', 'SMILE', 'SMIRK', 'SMOOCH',
+  'SMUG', 'SOB', 'SPEECHLESS', 'SPITBLOOD', 'STRIVE', 'SWEAT', 'TEARS', 'TEASE',
+  'TERROR', 'THANKS', 'THINKING', 'THUMBSUP', 'TOASTED', 'TONGUE', 'TRICK', 'UPPERLEFT',
+  'WAIL', 'WAVE', 'WELLDONE', 'WHAT', 'WHIMPER', 'WINK', 'WITTY', 'WOW',
+  'WRONGED', 'XBLUSH', 'YAWN', 'YEAH', 'FIREWORKS', 'BULL', 'CALF', 'AWESOMEN',
+  '2021', 'CANDIEDHAWS', 'REDPACKET', 'FORTUNE', 'LUCK', 'FIRECRACKER', 'Yes', 'No',
+  'Get', 'LGTM', 'Lemon', 'EatingFood', 'Hundred', 'MinusOne', 'ThumbsDown', 'Fire',
+  'OKR', 'Drumstick', 'BubbleTea', 'Loudspeaker', 'Pin', 'Coffee', 'Alarm', 'Trophy',
+  'Music', 'Typing', 'Pepper', 'CheckMark', 'CrossMark',
+]);
+
+export function isSupportedDocCommentReactionType(value: string): boolean {
+  return DRIVE_COMMENT_REACTION_TYPES.has(value);
+}
+
+function resolveDriveCommentReaction(
+  value: unknown,
+  fallback: string,
+): string {
+  const emoji = readReactionEmoji(value);
+  if (!emoji) return fallback;
+  return isSupportedDocCommentReactionType(emoji) ? emoji : fallback;
+}
 
 export interface DocCommentReactionConfig {
   silent: boolean;
@@ -29,7 +69,8 @@ export interface DocCommentCompletionReactionPlan {
  *
  * Unlike IM chats, document comment threads never render a live streaming card,
  * so reactions are not gated on `disableStreamingCard`; only `silentTurnReactions`
- * (or an explicit silent session) suppresses them.
+ * (or an explicit silent session) suppresses them. Configured codes that are not
+ * valid Drive comment reaction types fall back to the document-comment defaults.
  */
 export function resolveDocCommentReactionConfig(
   botConfig?: Pick<BotConfig, 'silentTurnReactions' | 'receivedReactionEmoji' | 'doneReactionEmoji'>,
@@ -37,8 +78,14 @@ export function resolveDocCommentReactionConfig(
 ): DocCommentReactionConfig {
   return {
     silent: options?.forceSilent === true || botConfig?.silentTurnReactions === true,
-    receivedEmoji: readReactionEmoji(botConfig?.receivedReactionEmoji) ?? RECEIVED_REACTION_EMOJI_TYPE,
-    doneEmoji: readReactionEmoji(botConfig?.doneReactionEmoji) ?? DONE_REACTION_EMOJI_TYPE,
+    receivedEmoji: resolveDriveCommentReaction(
+      botConfig?.receivedReactionEmoji,
+      LEGACY_DOC_COMMENT_REACTION_TYPE,
+    ),
+    doneEmoji: resolveDriveCommentReaction(
+      botConfig?.doneReactionEmoji,
+      DONE_REACTION_EMOJI_TYPE,
+    ),
   };
 }
 
