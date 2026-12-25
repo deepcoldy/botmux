@@ -10160,6 +10160,29 @@ export function createLarkEventDispatcherRuntime(
         // target lists cannot synthesize a turn and must not silence normal Bot.
         && substituteCfg.targets.some(target => !target.appId && !!(target.openId || target.userId || target.unionId))
         && isUnprefixedMentionlessCandidate(substituteCfg.personalSubstitute);
+      if (personalMentionlessUnprefixedCandidate) {
+        // A missing trigger conflates policy rejection with an owner echo. Check
+        // the same authenticated identity, persisted message id and signature
+        // projection before either direct-Bot or fallback ordinary routing can
+        // claim the event. This must stay silent in either arrival order.
+        const echoText = stripLeadingMentions(
+          (extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? [],
+        ).trim();
+        const echoSignatureText = extractPostSignatureText(message) ?? echoText;
+        const identity = {
+          openId: sender?.sender_id?.open_id,
+          userId: sender?.sender_id?.user_id,
+          unionId: sender?.sender_id?.union_id,
+          senderType: sender?.sender_type,
+        };
+        let stewardSignature: string | undefined;
+        try { stewardSignature = getBot(larkAppId).config.steward?.ownerSendSignature; } catch { /* config lookup already gated */ }
+        if (isPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId)
+            || isSignedPersonalSubstituteMessage(substituteCfg, identity, echoSignatureText, stewardSignature)) {
+          logger.info(`[personal-substitute:${larkAppId}] owner echo kept silent before ordinary routing msg=${messageId}`);
+          return;
+        }
+      }
       const configuredIntentPlugin = getBot(larkAppId).config.substituteIntentPlugin;
       const intentPlugin = substituteMention && configuredIntentPlugin;
       const auditSubstituteRoute = (reason: SubstituteRouteReason, ignored = false) => {

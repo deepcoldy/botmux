@@ -247,7 +247,7 @@ export type PersonalSubstituteInboundAdmission =
       /** Roll back only a delivery that failed before durable admission. */
       releaseClaim(): void;
       /** Settle every normal or post-admission outcome. */
-      completeClaim(): void;
+      completeClaim(settlement?: 'delivered' | 'ignored'): void;
     };
 
 function defaultEcho(chatIds: readonly string[], messageIds: readonly string[], larkAppId: string): boolean {
@@ -344,10 +344,14 @@ export function admitPersonalSubstituteInboundMessage(input: {
       return { ok: false, reason: gate.reason, gate };
     }
     if (message.chatMode === 'topic' && mode.personalSubstitute.topicGroups === false) {
+      claim.complete('ignored');
       return { ok: false, reason: 'topic_disabled', gate };
     }
     const trust = personalSubstituteTrustAdmission(mode.personalSubstitute, { external: message.isExternal });
-    if (!trust.allow) return { ok: false, reason: 'external_blocked', gate };
+    if (!trust.allow) {
+      claim.complete('ignored');
+      return { ok: false, reason: 'external_blocked', gate };
+    }
 
     const replyMessageId = message.openMessageId ?? message.providerMessageId;
     const replyTarget = message.chatMode === 'topic'
@@ -562,7 +566,10 @@ export function createPersonalSubstituteInboundDelivery(
           ? { replyRootId: admission.replyTarget.rootMessageId } : {}),
       };
       const ownsSession = options.ownsSession(anchor);
-      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) return;
+      if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) {
+        admission.completeClaim('ignored');
+        return;
+      }
       if (ownsSession) await options.handleThreadReply(data, ctx);
       else await options.handleNewTopic(data, ctx);
     } catch (error) {
