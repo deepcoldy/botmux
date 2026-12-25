@@ -313,7 +313,7 @@ import {
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { supportsTaskSummary } from './services/task-progress-activity.js';
-import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress, replyCardPlanStart } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -19180,7 +19180,7 @@ async function cmdSend(
                 larkAppId: appId,
                 sessionId: sid,
                 cliId,
-                planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                planSinceMs: replyCardPlanStart(cliId, record, hidden),
                 turnStartedAtMs: replyCardTurnStartedAtMs(record),
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,

@@ -1,5 +1,5 @@
 import type { DaemonToWorker, WorkerToDaemon } from '../types.js';
-import { isCodexAppCliId } from '../adapters/cli/types.js';
+import { isClaudeFamilyCliId, isCodexAppCliId } from '../adapters/cli/types.js';
 import type { DaemonSession } from './types.js';
 import { cliWaitDeliveryKind } from './wait-dispatch.js';
 
@@ -109,14 +109,8 @@ type AttemptHighWater = number | typeof ATTEMPTLESS_HIGH_WATER;
 // persistence (the fence is a display-side, generation-scoped projection).
 let deliveryAdmissionSeq = 0;
 
-/** Claude Code family shares one adapter/transcript bridge (claudeDataDir), so
- *  its mid-turn absorption proof (`claude_transcript_user_record`) applies to
- *  every variant. */
-const CLAUDE_FAMILY_CLI_IDS: ReadonlySet<string> = new Set(['claude-code', 'seed', 'relay', 'genius']);
-
 export function messageDeliveryCliSupported(cli: string | undefined): boolean {
-  return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex'
-    || (cli !== undefined && CLAUDE_FAMILY_CLI_IDS.has(cli));
+  return isCodexAppCliId(cli) || cli === 'codex' || cli === 'traex' || isClaudeFamilyCliId(cli);
 }
 
 function current(ds: DaemonSession): DeliveryView | undefined {

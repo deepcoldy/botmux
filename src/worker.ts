@@ -864,7 +864,7 @@ import type {
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
 import { classifyToolActivity, supportsTaskSummary } from './services/task-progress-activity.js';
-import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
+import { normalizeCodexAppCotMarker, boundedPublicCommentary } from './services/codex-app-cot.js';
 import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { dshTestReadyFlushBarrierContent } from './services/dsh-test-barrier.js';
@@ -969,7 +969,7 @@ import {
   transcriptTurnFailedWithoutOutput,
 } from './core/failed-turn-rewind.js';
 import { pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './core/rewind-backup-retention.js';
-import { isCodexAppCliId, isCodexFamilyCliId, type StructuredBridgeDrainResult, type StructuredBridgeSpec } from './adapters/cli/types.js';
+import { isClaudeFamilyCliId, isCodexAppCliId, isCodexFamilyCliId, type StructuredBridgeDrainResult, type StructuredBridgeSpec } from './adapters/cli/types.js';
 import type { CliAdapter, CliLaunchNotice, CliLaunchResolution, PtyHandle, SessionRenameSurface, SubmitGuard, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
 import { decideSessionRenameSettlement, sessionRenameWriteFailureAction, shouldRecoverUnconfirmedSessionRename } from './core/session-rename-settlement.js';
 import { codexRestrictedGateOptionPresent, codexRestrictedGateReadyToConfirm, detectCliStartupBlocker, screenMayShowCredential, startupBlockerKey, type CliStartupBlocker } from './core/cli-startup-blocker.js';
@@ -19193,6 +19193,7 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // leave this signal; terminal spinners and process heartbeats never count.
   if (lastInitConfig?.cliId === 'traex'
     || isCodexAppCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'antigravity'
+    || isClaudeFamilyCliId(lastInitConfig?.cliId)
     || (lastInitConfig?.cliId === 'doubao' && cliAdapter?.runnerFramedInput === true)
     || lastInitConfig?.cliId === 'codex'
     || (lastInitConfig?.cliId === 'onlyloops' && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
@@ -19484,7 +19485,22 @@ function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn
   const entries = typeof claudeCotNarrationBuffer !== 'undefined'
     ? claudeCotNarrationBuffer.push(turnKey, rawEntries)
     : rawEntries;
-  if (entries.length > 0) observeCotEntries(entries, target);
+  if (entries.length > 0) {
+    if (isClaudeFamilyCliId(lastInitConfig?.cliId)) {
+      for (const entry of entries) {
+        if (entry.kind !== 'text') continue;
+        const text = boundedPublicCommentary(entry.text);
+        if (!text) continue;
+        send({
+          type: 'codex_commentary',
+          turnId: target.turnId,
+          ...(target.dispatchAttempt === undefined ? {} : { dispatchAttempt: target.dispatchAttempt }),
+          text,
+        });
+      }
+    }
+    observeCotEntries(entries, target);
+  }
 }
 
 /** Per folded turn: the live trigger's state (takeAbsorbedReplyCandidates). */

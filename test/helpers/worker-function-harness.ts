@@ -60,7 +60,9 @@ import { larkTransportEnabled } from '../../src/core/types.js';
 import { larkToolIdentityEnabled } from '../../src/core/lark-tool-binding.js';
 import { CompactCodexProgress, cotToolExitCode } from '../../src/services/codex-app-progress.js';
 import { isCodexFamilyCliId } from '../../src/adapters/cli/types.js';
+import { isClaudeFamilyCliId } from '../../src/adapters/cli/types.js';
 import { isCodexAppCliId } from '../../src/adapters/cli/types.js';
+import { boundedPublicCommentary } from '../../src/services/codex-app-cot.js';
 import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason } from '../../src/core/substitute-mode-policy.js';
 import { readPluginRegistry } from '../../src/services/plugin-registry-store.js';
 import { applyCursorOpeningPromptMarker, createCursorOpeningPromptMarker, cursorOpeningBridgeMarkInput, prepareCursorManagedWrite } from '../../src/adapters/cli/cursor.js';
@@ -580,6 +582,8 @@ function defaultScopedWorkerState(scope: Record<string, unknown>, key: string | 
   if (key === 'classifyToolActivity') return classifyToolActivity;
   // Real CLI-family predicate for extracted IPC cases; explicit scope stubs win.
   if (key === 'isCodexAppCliId') return (scope.isCodexAppCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isCodexAppCliId;
+  if (key === 'isClaudeFamilyCliId') return (scope.isClaudeFamilyCliId as ((id: string | null | undefined) => boolean) | undefined) ?? isClaudeFamilyCliId;
+  if (key === 'boundedPublicCommentary') return boundedPublicCommentary;
   if (key === 'antigravityNativeQuotaLog') return scope.antigravityNativeQuotaLog;
   if (key === 'antigravityFoldedReconcilePending') return scope.antigravityFoldedReconcilePending;
   if (key === 'ANTIGRAVITY_FOLDED_RECONCILE_INITIAL_DELAY_MS') return 50;
