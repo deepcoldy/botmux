@@ -13019,6 +13019,7 @@ import {
   resolveShowUsageQuota,
   resolveCostDisplay,
   DEFAULT_COST_DISPLAY,
+  resolveBotPricingOverrides,
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
@@ -13700,16 +13701,9 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
  *  secret）覆盖到注册表上——每次本地重载后必须把 env bot 重新注册回去压轴。 */
 let envPinnedRiffBot: import('./bot-registry.js').BotConfig | null = null;
 
-/** 从 bot 配置读取原始 pricing 覆盖块；沙盒内注册表不可读时回退 worker 透传的 env 快照。 */
+/** 从 bot 配置读取原始 pricing 覆盖块；未加载注册表时回退磁盘 bots.json，沙盒不可读时回退 worker 透传的 env 快照。 */
 function resolvePricingOverridesForCli(larkAppId: string): PricingOverrides | undefined {
-  try {
-    const fromRegistry = getBot(larkAppId)?.config?.pricing;
-    if (fromRegistry) return fromRegistry;
-  } catch { /* sandbox / unknown bot */ }
-  if (process.env.BOTMUX_LARK_APP_ID === larkAppId) {
-    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
-  }
-  return undefined;
+  return resolveBotPricingOverrides(larkAppId);
 }
 
 function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { session: SessionData; botConfig: import('./bot-registry.js').BotConfig } | null {
