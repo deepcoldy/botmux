@@ -27263,6 +27263,20 @@ function buildReservedInitialInput(
   const openingReplyContext = openingTurnId && !ds.pendingRawInput
     ? ds.session.turnReplyContexts?.[openingTurnId]
     : undefined;
+  const openingMessageLocation = openingReplyContext?.sourceMessageId
+    ? buildInboundMessageLocation({
+      messageId: openingReplyContext.sourceMessageId,
+      // A chat-scope reply target can be a main-timeline quote or a substitute
+      // anchor. Only a message carrying thread_id (inThread) is a real topic;
+      // thread-scope sessions always use their frozen topic root.
+      sessionTopicRootId: openingReplyContext.target.mode !== 'plain'
+        && (ds.scope === 'thread' || openingReplyContext.inThread === true)
+        ? openingReplyContext.target.rootMessageId
+        : undefined,
+      opensTopic: openingReplyContext.target.mode === 'plain' && openingReplyContext.inThread === true,
+      crossChatOrigin: openingReplyContext.crossChatOrigin,
+    })
+    : undefined;
   if (openingTurnId && ds.pendingStructuredOpeningTurnId && ds.pendingFollowUpTurnIds?.length) {
     try {
       mergeStagedSessionTurnInputs(config.session.dataDir, ds.session.sessionId, openingTurnId,
@@ -27287,15 +27301,7 @@ function buildReservedInitialInput(
     {
       larkAppId: ds.larkAppId,
       chatId: ds.chatId,
-      messageLocation: openingReplyContext?.sourceMessageId
-        ? buildInboundMessageLocation({
-          messageId: openingReplyContext.sourceMessageId,
-          sessionTopicRootId: openingReplyContext.target.mode === 'thread'
-            ? openingReplyContext.target.rootMessageId : undefined,
-          opensTopic: openingReplyContext.target.mode === 'plain' && openingReplyContext.inThread === true,
-          crossChatOrigin: openingReplyContext.crossChatOrigin,
-        })
-        : undefined,
+      messageLocation: openingMessageLocation,
       whiteboardId: ds.session.whiteboardId,
       substituteTrigger: ds.pendingSubstituteTrigger,
       displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
