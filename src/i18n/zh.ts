@@ -1061,6 +1061,7 @@ export const messages: Record<string, string> = {
   'unattended.how_bytecloud': '请在和我的私聊里发 /login bytedcli 完成授权。',
   'unattended.how_lark': '请在和我的私聊里发 /login 完成授权。',
   'unattended.how_meego': '请在和我的私聊里发 /login meego 完成登录。',
+  'unattended.meego_not_saved': 'botmux: 任务「{task}」需要的 Meego 登录已经由你授权成功，但这台机器没有把登录存上，命令未执行。这不是你的操作问题，也不会再自动发送授权链接。已记录日志，请联系机器人管理员处理；修复后可在私聊中发送 {command} 重新登录。',
   'unattended.meego_completion_hint': '完成页面授权后通常会在数秒内自动生效；若仍未生效，可在与我的私聊中发送 {command} 完成确认。',
   'creation.auth_entry': 'botmux: 有一个定时任务会在无人值守时以你本人的身份调用下列能力，但你还没有授权。请现在完成授权，否则任务运行时相应的命令会被拒绝：',
   'unattended.run_label': '无人值守的运行',

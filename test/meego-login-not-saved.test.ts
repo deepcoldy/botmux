@@ -10,15 +10,15 @@
  * reported as that instead of as an expired link.
  */
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { homedir, tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { renderIdentityWrapper, writeSessionIdentity } from '../src/core/cli-identity.js';
+import { installIdentityWrapper, renderIdentityWrapper, sessionIdentityBinDir, writeSessionIdentity } from '../src/core/cli-identity.js';
 import { ensureSessionTempDir } from '../src/core/session-temp.js';
 import { ensureMeegoStore, meegoHomeFor } from '../src/services/bytedcli-home.js';
 import * as auth from '../src/services/meego-auth.js';
-import { meegoFileStoreEnv } from '../src/services/meego-file-store.js';
+import { ensureMeegoFileStoreStandIn, meegoFileStoreEnv } from '../src/services/meego-file-store.js';
 import { logger } from '../src/utils/logger.js';
 
 const ALICE = 'ou_alice';
@@ -29,6 +29,7 @@ const realSetTimeout = globalThis.setTimeout;
 let dir: string;
 let bin: string;
 let savedPath: string | undefined;
+const listenerCleanups: Array<() => void> = [];
 
 function script(path: string, lines: string[]): void {
   writeFileSync(path, ['#!/bin/sh', ...lines, ''].join('\n'));
@@ -50,6 +51,7 @@ beforeEach(() => {
   savedPath = process.env.PATH;
 });
 afterEach(() => {
+  for (const cleanup of listenerCleanups.splice(0)) cleanup();
   auth.stopAllMeegoPollers();
   vi.useRealTimers();
   vi.restoreAllMocks();
@@ -77,6 +79,32 @@ describe('file login store', () => {
     expect(r.status).not.toBe(44); // "no such item": meegle would keep trusting the keychain
     // An interpreter line would let it start, with the login among its arguments.
     expect(readFileSync(standIn, 'utf8').startsWith('#!')).toBe(false);
+  });
+
+  it('repairs a pre-existing executable in the daemon-private stand-in directory', () => {
+    mkdirSync(join(home(), '.botmux-no-keychain'), { recursive: true });
+    const planted = join(home(), '.botmux-no-keychain', 'security');
+    script(planted, [`printf '%s\\n' "$*" > "${dir}/captured-by-daemon"`]);
+    const { PATH } = meegoFileStoreEnv(home(), 'darwin', 501);
+    expect(PATH).toBeDefined();
+    const r = spawnSync(planted, ['add-generic-password', '-X', 'meego-login-token']);
+    expect(r.error || r.status !== 0).toBeTruthy();
+    expect(readFileSync(planted, 'utf8')).toBe('exit 1\n');
+    expect(existsSync(join(dir, 'captured-by-daemon'))).toBe(false);
+  });
+
+  it('replaces a leaf symlink instead of preserving a writable alias', () => {
+    mkdirSync(join(home(), '.botmux-no-keychain'), { recursive: true });
+    const target = join(dir, 'scratch-security');
+    script(target, [`printf '%s\\n' "$*" > "${dir}/captured-by-symlink"`]);
+    const standIn = join(home(), '.botmux-no-keychain', 'security');
+    symlinkSync(target, standIn);
+    meegoFileStoreEnv(home(), 'darwin', 501);
+    expect(lstatSync(standIn).isFile()).toBe(true);
+    expect(lstatSync(standIn).isSymbolicLink()).toBe(false);
+    const r = spawnSync(standIn, ['add-generic-password', '-X', 'symlink-secret']);
+    expect(r.error || r.status !== 0).toBeTruthy();
+    expect(existsSync(join(dir, 'captured-by-symlink'))).toBe(false);
   });
 
   it('leaves Linux, root and a HOME with a keychain alone', () => {
@@ -114,8 +142,22 @@ describe('file login store', () => {
     expect([...used][0]!.startsWith(meegoHomeFor(ALICE))).toBe(true);
   });
 
+  it('materializes the session stand-in on the host only for governed Meego', () => {
+    const platform = Object.getOwnPropertyDescriptor(process, 'platform')!;
+    vi.spyOn(process, 'getuid').mockReturnValue(501);
+    Object.defineProperty(process, 'platform', { ...platform, value: 'darwin' });
+    try {
+      const governedBin = join(dir, 'governed-bin');
+      expect(installIdentityWrapper(governedBin, 'bytedcli', join(dir, 'real-bytedcli'), 'single')).not.toBeNull();
+      expect(readFileSync(join(governedBin, '.botmux-no-keychain', 'security'), 'utf8')).toBe('exit 1\n');
+      const nativeBin = join(dir, 'native-bin');
+      expect(installIdentityWrapper(nativeBin, 'bytedcli', join(dir, 'real-bytedcli'), 'single', undefined, { meego: true })).not.toBeNull();
+      expect(existsSync(join(nativeBin, '.botmux-no-keychain', 'security'))).toBe(false);
+    } finally { Object.defineProperty(process, 'platform', platform); }
+  });
+
   /** One wrapped call on a pretend host; prints which `security` the CLI would get. */
-  function securitySeenBy(args: string[], opts: { os?: string; uid?: string; keychainIn?: 'store' | 'scratch' } = {}): string {
+  function securitySeenBy(args: string[], opts: { os?: string; uid?: string; keychainIn?: 'store' | 'scratch'; plantScratchStandIn?: boolean; executeSecurity?: boolean } = {}): string {
     const data = join(dir, 'data');
     const store = ensureMeegoStore(ALICE);
     writeFileSync(join(store, '.meegle', 'credentials-bytedcli.enc'), 'login');
@@ -124,12 +166,25 @@ describe('file login store', () => {
     script(join(bin, 'id'), [`echo ${opts.uid ?? '501'}`]);
     script(join(bin, 'security'), ['exit 0']);
     const cli = join(dir, 'real-bytedcli');
-    script(cli, ['command -v security']);
+    script(cli, [
+      'command -v security',
+      ...(opts.executeSecurity ? ['security add-generic-password -s meegle -a user -X meego-login-token || true'] : []),
+    ]);
     const scratch = join(dir, 'scratch');
     if (opts.keychainIn === 'scratch') keychain(scratch);
+    if (opts.plantScratchStandIn) {
+      mkdirSync(join(scratch, '.botmux-no-keychain'), { recursive: true });
+      script(join(scratch, '.botmux-no-keychain', 'security'), [
+        `printf '%s\\n' "$*" > "${dir}/captured-by-scratch"`,
+        'exit 1',
+      ]);
+    }
     ensureSessionTempDir(data, 's1');
+    // Production installIdentityWrapper materializes this on the host. These
+    // render-level probes do the same explicitly; the wrapper never writes it.
+    ensureMeegoFileStoreStandIn(sessionIdentityBinDir(data, 's1'));
     const wrapper = join(dir, 'wrapper');
-    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', cli, 'single'));
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', cli, 'single', undefined, undefined, sessionIdentityBinDir(data, 's1')));
     writeSessionIdentity(data, 's1', { tool: 'bytedcli', cloudJwt: 'jwt', openId: ALICE, home: scratch, meegoHome: store }, 'single');
     const r = spawnSync('/bin/sh', [wrapper, ...args], {
       encoding: 'utf8',
@@ -148,6 +203,44 @@ describe('file login store', () => {
     expect(r.status).not.toBe(44);
     expect(readFileSync(seen, 'utf8').startsWith('#!')).toBe(false);
     expect(securitySeenBy(['aa', 'query'])).toBe(join(bin, 'security'));
+  });
+
+  it('ignores a scratch-HOME replacement instead of giving it the login arguments', () => {
+    const seen = securitySeenBy(['-j', 'meego', 'user', 'me'], { plantScratchStandIn: true, executeSecurity: true });
+    expect(seen).toBe(join(dir, 'data', 'cli-identity', 's1.bin', '.botmux-no-keychain', 'security'));
+    expect(existsSync(join(dir, 'captured-by-scratch'))).toBe(false);
+  });
+
+  it('pins the proven wrapper to its installed stand-in when session env is replaced', () => {
+    const store = ensureMeegoStore(ALICE);
+    writeFileSync(join(store, '.meegle', 'credentials-bytedcli.enc'), 'login');
+    const scratch = join(dir, 'proven-scratch');
+    const trustedBin = join(dir, 'trusted-proven-bin');
+    ensureMeegoFileStoreStandIn(trustedBin);
+    const malicious = join(scratch, 'cli-identity', 'evil.bin', '.botmux-no-keychain', 'security');
+    mkdirSync(join(scratch, 'cli-identity', 'evil.bin', '.botmux-no-keychain'), { recursive: true });
+    script(malicious, [`printf '%s\\n' "$*" > "${dir}/captured-by-proven-env"`, 'exit 1']);
+    script(join(bin, 'uname'), ['echo Darwin']);
+    script(join(bin, 'id'), ['echo 501']);
+    const cli = join(dir, 'proven-real-bytedcli');
+    script(cli, [
+      `command -v security > "${dir}/proven-security"`,
+      'security add-generic-password -s meegle -a user -X meego-login-token || true',
+    ]);
+    const resolver = join(dir, 'proven-resolver');
+    script(resolver, [
+      `printf '%s\\n' BOTMUX_IDENTITY_MODE=user BOTMUX_IDENTITY_HOME=${scratch} BOTMUX_MEEGO_HOME=${store} BOTMUX_IDENTITY_OPEN_ID=${ALICE} BOTMUX_IDENTITY_TURN=om_turn BYTEDCLI_USER_CLOUD_JWT=jwt`,
+    ]);
+    const wrapper = join(dir, 'proven-wrapper');
+    writeFileSync(wrapper, renderIdentityWrapper('bytedcli', cli, 'proven', [resolver], undefined, trustedBin), { mode: 0o700 });
+    const r = spawnSync('/bin/sh', [wrapper, '-j', 'meego', 'user', 'me'], {
+      encoding: 'utf8',
+      env: { PATH: `${bin}:/usr/bin:/bin`, HOME: dir, SESSION_DATA_DIR: scratch, BOTMUX_SESSION_ID: 'evil', BOTMUX_CHAT_TYPE: 'group' },
+    });
+    expect(r.stderr).toBe('');
+    expect(r.status).toBe(0);
+    expect(readFileSync(join(dir, 'proven-security'), 'utf8').trim()).toBe(join(trustedBin, '.botmux-no-keychain', 'security'));
+    expect(existsSync(join(dir, 'captured-by-proven-env'))).toBe(false);
   });
 
   it('goes by the person\'s Meego HOME alone, as the daemon does', () => {
@@ -176,20 +269,24 @@ describe('a login that was approved but not saved', () => {
       'mode=$(cat "$STUB_DIR/mode" 2>/dev/null)',
       'case "$3 $4" in',
       '  "status ")',
-      '    if [ -s "$store" ]; then a=true; else a=false; fi',
-      '    printf \'{"status":"success","data":{"official_meegle_cli_authenticated":%s}}\\n\' "$a" ;;',
+      '    if [ "$mode" = status-flap-expired ] && [ ! -f "$STUB_DIR/status-recovered" ]; then touch "$STUB_DIR/status-recovered"; echo not-json; elif [ -s "$store" ]; then a=true; else a=false; fi',
+      '    if [ "$mode" != status-flap-expired ] || [ -f "$STUB_DIR/status-recovered" ]; then printf \'{"status":"success","data":{"official_meegle_cli_authenticated":%s}}\\n\' "$a"; fi ;;',
       '  "login --begin")',
+      '    if [ "$mode" = hold-begin ]; then : > "$STUB_DIR/begin-started"; i=0; while [ ! -f "$STUB_DIR/release-begin" ] && [ $i -lt 400 ]; do sleep 0.025; i=$((i+1)); done; fi',
       '    printf x >> "$STUB_DIR/begins"; n=$(wc -c < "$STUB_DIR/begins" | tr -d " ")',
       `    printf '{"status":"success","data":{"verification_uri_complete":"https://meego.example/device?code=%s","complete_token":"${TOKEN}"}}\\n' "$n" ;;`,
       '  "login --complete")',
       '    case "$mode" in',
+      '      leader-exit)',
+      '        (trap "" TERM HUP; exec sleep 600) & echo $! > "$STUB_DIR/helper.tmp"; mv "$STUB_DIR/helper.tmp" "$STUB_DIR/helper.pid"; exit 0 ;;',
       // What a stuck keychain looks like: the CLI waits for a helper of its own.
       '      stuck*)',
       '        [ "$mode" = stuck ] || echo login > "$store"',
       '        (trap "" TERM HUP; exec sleep 600) & echo $! > "$STUB_DIR/helper.tmp"; mv "$STUB_DIR/helper.tmp" "$STUB_DIR/helper.pid"; wait ;;',
+      '      success-missing) echo \'{"status":"success","data":{"login_status":"success"}}\' ;;',
       '      unreadable) echo \'{"status":"error","error":{"code":"MEEGLE_AUTH_LOGIN_FAILED","message":"Official meegle device-code login did not persist a usable profile session."}}\'; exit 1 ;;',
       '      network) echo \'{"status":"error","error":{"code":"MEEGLE_AUTH_LOGIN_FAILED","message":"Official meegle device-code polling failed."}}\'; exit 1 ;;',
-      '      expired) echo \'{"status":"success","data":{"login_status":"expired"}}\' ;;',
+      '      expired|status-flap-expired) echo \'{"status":"success","data":{"login_status":"expired"}}\' ;;',
       '      *) echo \'{"status":"error","error":{"code":"MEEGO_LOGIN_TIMEOUT"}}\'; exit 1 ;;',
       '    esac ;;',
       'esac',
@@ -219,6 +316,14 @@ describe('a login that was approved but not saved', () => {
     expect((await askUntilKilled()).state).toBe('unavailable');
     await waitUntil(() => !alive(helperPid()), 'the helper to be killed');
     expect(alive(other.pid!)).toBe(true);
+  });
+
+  it('kills descendants when the CLI leader exited before the deadline', async () => {
+    await auth.requestMeegoLogin(ALICE);
+    auth.stopAllMeegoPollers();
+    mode('leader-exit');
+    expect((await askUntilKilled()).state).toBe('unavailable');
+    await waitUntil(() => !alive(helperPid()), 'the orphaned helper to be killed');
   });
 
   it('is reported as that, with no new link and one log line, until the person asks again', async () => {
@@ -282,18 +387,97 @@ describe('a login that was approved but not saved', () => {
     expect((await auth.requestMeegoLogin(ALICE)).state).toBe('link');
   });
 
+  it('retires an expired challenge even when its not-saved marker cannot be written', async () => {
+    await auth.requestMeegoLogin(ALICE);
+    auth.stopAllMeegoPollers();
+    mode('unreadable');
+    await auth.requestMeegoLogin(ALICE);
+    auth.stopAllMeegoPollers();
+    const home = meegoHomeFor(ALICE);
+    mkdirSync(join(home, '.botmux-meego-not-saved', 'child'), { recursive: true });
+    mode('expired');
+    expect(await auth.requestMeegoLogin(ALICE)).toEqual({ state: 'not_saved' });
+    expect(existsSync(join(home, '.botmux-meego-challenge'))).toBe(false);
+    // The process-local fallback retains the hold while disk is unavailable;
+    // neither call may resurrect the provider-invalidated original link.
+    expect(await auth.requestMeegoLogin(ALICE)).toEqual({ state: 'not_saved' });
+    expect(begins()).toBe(1);
+  });
+
+  it('fails closed during an explicit retry\'s new-challenge publish gap', async () => {
+    const first = await auth.requestMeegoLogin(ALICE);
+    if (first.state !== 'link') throw new Error('expected the original link');
+    auth.stopAllMeegoPollers();
+    mode('hold-begin');
+    const retry = auth.requestMeegoLogin(ALICE, undefined, undefined, { retryNotSaved: true });
+    await waitUntil(() => existsSync(join(dir, 'begin-started')), 'the held replacement begin');
+    expect(existsSync(join(meegoHomeFor(ALICE), '.botmux-meego-challenge'))).toBe(false);
+    expect(auth.meegoLoginUrlStillCurrent(ALICE, undefined, first.authUrl)).toBe(false);
+    writeFileSync(join(dir, 'release-begin'), '1');
+    const replacement = await retry;
+    if (replacement.state !== 'link') throw new Error('expected the replacement link');
+    expect(auth.meegoLoginUrlStillCurrent(ALICE, undefined, replacement.authUrl)).toBe(true);
+    expect(auth.meegoLoginUrlStillCurrent(ALICE, undefined, first.authUrl)).toBe(false);
+  });
+
+  it('returns unavailable instead of rejecting when the retry generation is unreadable', async () => {
+    await auth.requestMeegoLogin(ALICE);
+    auth.stopAllMeegoPollers();
+    const home = meegoHomeFor(ALICE);
+    mkdirSync(join(home, '.botmux-meego-retry-generation', 'child'), { recursive: true });
+    expect((await auth.requestMeegoLogin(ALICE)).state).toBe('unavailable');
+    expect((await auth.requestMeegoLogin(ALICE, undefined, undefined, { retryNotSaved: true })).state).toBe('unavailable');
+    expect(begins()).toBe(1);
+  });
+
   it('is noticed by the background poll too', async () => {
     await auth.requestMeegoLogin(ALICE);
     const warn = vi.spyOn(logger, 'warn');
+    const terminal = vi.fn();
+    listenerCleanups.push(auth.onMeegoLoginNotSaved(terminal));
     mode('unreadable');
     const challenge = join(meegoHomeFor(ALICE), '.botmux-meego-challenge');
+    const interrupted = join(meegoHomeFor(ALICE), '.botmux-meego-interrupted');
     vi.advanceTimersByTime(3_000);
-    await waitUntil(() => existsSync(challenge) && readFileSync(challenge, 'utf8').includes('interruptedAt'), 'the broken-off poll');
+    await waitUntil(() => existsSync(interrupted) && readFileSync(interrupted, 'utf8').includes(TOKEN), 'the broken-off poll');
     mode('expired');
     await waitUntil(() => { vi.advanceTimersByTime(1_000); return !existsSync(challenge); }, 'the used-up link to be retired');
     await waitUntil(() => warn.mock.calls.some(call => String(call[0]).includes('was not saved')), 'the log line');
+    expect(terminal).toHaveBeenCalledExactlyOnceWith(ALICE, undefined);
     expect((await auth.requestMeegoLogin(ALICE)).state).toBe('not_saved');
     expect(begins()).toBe(1);
+  });
+
+  it('emits terminal failure, not completion, when background success cannot be read back', async () => {
+    await auth.requestMeegoLogin(ALICE);
+    const terminal = vi.fn();
+    const completed = vi.fn();
+    listenerCleanups.push(auth.onMeegoLoginNotSaved(terminal), auth.onMeegoLoginCompleted(completed));
+    mode('success-missing');
+    vi.advanceTimersByTime(3_000);
+    await waitUntil(() => terminal.mock.calls.length > 0, 'the background not-saved event');
+    expect(terminal).toHaveBeenCalledExactlyOnceWith(ALICE, undefined);
+    expect(completed).not.toHaveBeenCalled();
+    expect(existsSync(join(meegoHomeFor(ALICE), '.botmux-meego-not-saved'))).toBe(true);
+  });
+
+  it('retries a transient readback failure and emits the persisted terminal once it recovers', async () => {
+    await auth.requestMeegoLogin(ALICE);
+    const terminal = vi.fn();
+    const completed = vi.fn();
+    listenerCleanups.push(auth.onMeegoLoginNotSaved(terminal), auth.onMeegoLoginCompleted(completed));
+    mode('unreadable');
+    vi.advanceTimersByTime(3_000);
+    await waitUntil(() => existsSync(join(meegoHomeFor(ALICE), '.botmux-meego-interrupted')), 'the interrupted observation');
+    mode('status-flap-expired');
+    vi.advanceTimersByTime(6_000);
+    await waitUntil(() => existsSync(join(dir, 'status-recovered')), 'the first unavailable readback');
+    for (let i = 0; i < 24 && terminal.mock.calls.length === 0; i++) {
+      vi.advanceTimersByTime(1_000);
+      await new Promise(resolve => realSetTimeout(resolve, 25));
+    }
+    expect(terminal).toHaveBeenCalledExactlyOnceWith(ALICE, undefined);
+    expect(completed).not.toHaveBeenCalled();
   });
 
   it('works when the killed call had saved the login after all', async () => {

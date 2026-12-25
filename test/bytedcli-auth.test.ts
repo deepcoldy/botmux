@@ -30,9 +30,12 @@ let replies: Array<{ code: number; stdout?: string; stderr?: string }> = [];
 
 vi.mock('node:child_process', () => ({
   spawn: vi.fn((_cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
-    const status = args[0] === 'auth' && args[1] === 'status';
+    // Production supervises the real CLI via `runtime -e <source> bytedcli …`;
+    // the mock keeps asserting the real invocation, not the supervisor prefix.
+    const actualArgs = args[0] === '-e' ? args.slice(3) : args;
+    const status = actualArgs[0] === 'auth' && actualArgs[1] === 'status';
     if (status) statusCalls.push({ home: opts?.env?.HOME, identity: opts?.env?.BYTECLOUD_AUTH_AS });
-    else calls.push({ args, home: opts?.env?.HOME });
+    else calls.push({ args: actualArgs, home: opts?.env?.HOME });
     const reply = status ? (statuses.get(opts?.env?.HOME ?? '') ?? { code: 0, stdout: envelope({ authenticated: false }) })
       : replies.shift() ?? { code: 0, stdout: '' };
     const child = new EventEmitter() as EventEmitter & {

@@ -1064,6 +1064,7 @@ export const messages: Record<string, string> = {
   'unattended.how_bytecloud': 'Send /login bytedcli in a private chat with me. ',
   'unattended.how_lark': 'Send /login in a private chat with me. ',
   'unattended.how_meego': 'Send /login meego in a private chat with me. ',
+  'unattended.meego_not_saved': 'botmux: you approved the Meego login needed by task "{task}", but this host could not save it, so the command did not run. Your approval worked; no new link will be sent automatically. The failure is in the log—please ask a bot admin to inspect it. After the host is fixed, send {command} in a direct message to log in again.',
   'unattended.meego_completion_hint': 'Approval usually takes effect automatically within a few seconds; if not, send {command} in a direct message with me to finish.',
   'creation.auth_entry': 'botmux: a scheduled task will use your identity for the capabilities below while running unattended, but you have not authorized them yet. Please authorize now, or the commands will be refused when the task runs:',
   'unattended.run_label': 'an unattended run',

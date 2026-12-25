@@ -31,7 +31,8 @@
  * login, Botmux starts the device flow automatically; after the person opens
  * that link, the next retry completes the saved challenge before minting JWTs.
  */
-import { spawn, type ChildProcess } from 'node:child_process';
+import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
+import type { Readable, Writable } from 'node:stream';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -266,15 +267,11 @@ export interface BytedcliResult {
   stderr: string;
 }
 
-/**
- * Kill a child started with `detached` (so it leads its own process group)
- * together with everything it started. Without the group a helper it waits on,
- * such as a stuck `security`, stays behind for good.
- *
- * Only while the leader has not been reaped: until then its pid, and so the
- * group id, cannot belong to anyone else. A leader that already exited is left
- * alone, as its number may have been handed out again.
- */
+/** The supervisor remains the process-group leader until the parent has
+ * reaped the real CLI's output or reached its deadline. Its PGID therefore
+ * cannot disappear and be reused while cleanup may still need it. This cleanup
+ * covers only that owned group; a descendant that calls setsid deliberately
+ * leaves it and is outside the process-group cleanup contract. */
 function killOwnGroup(child: ChildProcess): void {
   if ((child.exitCode ?? child.signalCode ?? null) !== null) return;
   if (child.pid && process.platform !== 'win32') {
@@ -282,6 +279,37 @@ function killOwnGroup(child: ChildProcess): void {
   }
   child.kill('SIGKILL');
 }
+
+/** Eval-compatible with both Node and Bun, including a standalone Bun binary.
+ * argv[1..] is the real bytedcli invocation. fd 3 reports the real exit and fd 4
+ * releases the supervisor. Closing the supervisor's own stdout/stderr after the
+ * real exit leaves pipe lifetime to any descendants, while it stays alive on fd 4. */
+const BYTEDCLI_SUPERVISOR_SOURCE = String.raw`
+const { spawn } = require('node:child_process');
+const fs = require('node:fs');
+const argv = process.argv.slice(1);
+let reported = false;
+let exitCode = 1;
+const report = (code, message) => {
+  if (reported) return;
+  reported = true;
+  exitCode = typeof code === 'number' ? code : 1;
+  try { fs.writeSync(3, JSON.stringify({ code: exitCode, message }) + '\n'); } catch {}
+  try { fs.closeSync(1); fs.closeSync(2); } catch {}
+};
+const real = spawn(argv[0], argv.slice(1), {
+  env: process.env,
+  stdio: ['ignore', 'inherit', 'inherit'],
+  detached: false,
+});
+real.once('error', error => report(1, error.message));
+real.once('exit', code => report(code));
+const release = fs.createReadStream(null, { fd: 4 });
+release.once('end', () => process.exit(exitCode));
+// Bun may finish its event loop when only an idle fs ReadStream remains. Keep
+// the group leader alive until the parent explicitly releases or kills it.
+setInterval(() => {}, 60_000);
+`;
 
 /**
  * Run `bytedcli` as one person.
@@ -313,42 +341,83 @@ export async function runBytedcliInHome(
   ]) delete env[key];
   Object.assign(env, { HOME: home, BYTECLOUD_AUTH_AS: 'user', BYTEDCLI_NO_AUTO_UPGRADE: '1' }, extraEnv);
   return await new Promise<BytedcliResult>(resolve => {
-    const child = spawn('bytedcli', args, {
+    const child = spawn(process.execPath, ['-e', BYTEDCLI_SUPERVISOR_SOURCE, 'bytedcli', ...args], {
       env,
-      stdio: ['ignore', 'pipe', 'pipe'],
-      // Its own process group, so a kill takes its descendants (killOwnGroup).
+      stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
+      // The supervisor leads this group until finish() releases or kills it.
       detached: process.platform !== 'win32',
-    });
+    }) as ChildProcessWithoutNullStreams;
+    const control = child.stdio?.[3] as Readable | undefined;
+    const release = child.stdio?.[4] as Writable | undefined;
     let stdout = '';
     let stderr = '';
     let settled = false;
     let timedOut = false;
+    let realExitCode: number | null | undefined;
+    let stdoutEnded = false;
+    let stderrEnded = false;
+    let controlText = '';
     const finish = (ok: boolean) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', abort);
+      if (!timedOut && signal?.aborted !== true && realExitCode !== undefined) {
+        release?.end();
+        // The real CLI and all of its output are done. Stop only the supervisor
+        // so the parent has no lingering child handle; do not kill other members
+        // of the group during a normal successful completion.
+        child.kill('SIGTERM');
+      }
       resolve({ ok, stdout, stderr });
+    };
+    const finishRealExit = () => {
+      if (realExitCode === undefined || !stdoutEnded || !stderrEnded) return;
+      finish(!timedOut && realExitCode === 0);
     };
     const abort = () => {
       killOwnGroup(child);
       child.stdout.destroy(); child.stderr.destroy();
+      control?.destroy(); release?.destroy();
       finish(false);
     };
     const timer = setTimeout(() => {
       timedOut = true;
       killOwnGroup(child);
       stderr += `\n${TIMEOUT_MARKER}`;
-      // A descendant can retain the pipes after the CLI exits; do not wait for close.
-      child.stdout.destroy();
-      child.stderr.destroy();
+      // A descendant can retain the pipes after the real CLI exits; the
+      // supervisor still owns the group and lets us end it without waiting.
+      child.stdout.destroy(); child.stderr.destroy();
+      control?.destroy(); release?.destroy();
       finish(false);
     }, BYTEDCLI_TIMEOUT_MS);
     child.stdout.on('data', d => { stdout += String(d); });
     child.stderr.on('data', d => { stderr += String(d); });
-    // A missing binary lands here, not on a non-zero exit.
+    child.stdout.once('end', () => { stdoutEnded = true; finishRealExit(); });
+    child.stderr.once('end', () => { stderrEnded = true; finishRealExit(); });
+    control?.on('data', chunk => {
+      controlText += String(chunk);
+      for (;;) {
+        const newline = controlText.indexOf('\n');
+        if (newline < 0) break;
+        const line = controlText.slice(0, newline);
+        controlText = controlText.slice(newline + 1);
+        try {
+          const report = JSON.parse(line) as { code?: unknown; message?: unknown };
+          if (typeof report.code !== 'number') continue;
+          realExitCode = report.code;
+          if (typeof report.message === 'string' && report.message) stderr += `\n${report.message}`;
+          finishRealExit();
+        } catch { /* supervisor control is not provider output */ }
+      }
+    });
+    // A missing supervisor binary lands here, not on a non-zero exit.
     child.on('error', err => { stderr += `\n${err.message}`; finish(false); });
-    child.on('close', code => finish(!timedOut && code === 0));
+    child.on('close', code => {
+      // Test doubles and an unexpectedly dead supervisor have no control channel.
+      if (realExitCode === undefined) finish(!timedOut && code === 0);
+      else { stdoutEnded = true; stderrEnded = true; finishRealExit(); }
+    });
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();
   });

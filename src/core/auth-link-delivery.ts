@@ -157,12 +157,16 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
 export function directOrEphemeral(
   sendDirect: (openId: string, text: string) => Promise<unknown>,
   sendEphemeral?: (openId: string, cardJson: string) => Promise<unknown>,
-): (openId: string, text: string) => Promise<unknown> {
-  return async (openId, text) => {
+): (openId: string, text: string, isCurrent?: () => boolean) => Promise<unknown> {
+  return async (openId, text, isCurrent) => {
+    if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
     try {
       return await sendDirect(openId, text);
     } catch (error) {
-      if (!sendEphemeral) throw error;
+      if (!sendEphemeral || isCurrent?.() === false) {
+        if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
+        throw error;
+      }
       return sendEphemeral(openId, authLinkCard(text));
     }
   };

@@ -499,7 +499,7 @@ import { meegoAuthorizationContinuation } from './meego-authorization-continuati
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
 import { sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { extractLarkBusinessCode } from '../im/lark/lark-errors.js';
-import { confirmMeegoLoginLinkDelivery, requestMeegoLogin } from '../services/meego-auth.js';
+import { confirmMeegoLoginLinkDelivery, meegoLoginLinkStillCurrent, meegoLoginUrlStillCurrent, requestMeegoLogin } from '../services/meego-auth.js';
 import { MEEGO_TENANTS, type MeegoTenant } from '../services/bytedcli-home.js';
 import { completeBytedcliLogin, describeBytedcliAuth, pendingBytedcliChallenge, startBytedcliLogin } from '../services/bytedcli-auth.js';
 import { safeRequirementUrl } from './dispatch-task-tree.js';
@@ -8461,6 +8461,9 @@ async function handleProviderAuthRequest(
   // and a completion event firing before registration must be reconciled.
   const humanAtBaseline = ds.lastHumanMessageAt;
   const authRequestStartedAt = Date.now();
+  const meegoEventBaseline = autoContinue
+    ? meegoAuthorizationContinuation.eventBaseline(openId, tenant as MeegoTenant | undefined, ds.larkAppId)
+    : undefined;
   // The verified botActorOwner promotion and the credential route must stay
   // current across the async auth request; a stale authority fails closed.
   const providerAuthorizationStillCurrent = () => botActorOwnerExecutionStillCurrent()
@@ -8479,6 +8482,8 @@ async function handleProviderAuthRequest(
       return providerAuthorizationStillCurrent() ? request : supersededMeegoRequest();
     },
     meegoLinkDelivered: confirmMeegoLoginLinkDelivery,
+    meegoLinkCurrent: meegoLoginLinkStillCurrent,
+    meegoUrlCurrent: meegoLoginUrlStillCurrent,
     sharedLoginConsent: {
       granted: () => sharedLoginConsented(ds.larkAppId, openId),
       declined: () => sharedLoginDeclined(ds.larkAppId, openId),
@@ -8499,8 +8504,8 @@ async function handleProviderAuthRequest(
       // before writing; an invalidated promotion becomes `superseded` there.
       currentPolicy: () => providerAuthorizationStillCurrent() ? currentPolicy() : undefined,
     }),
-    deliver: (content, command) => authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
-      provider as AuthProvider, published, providerAuthorizationStillCurrent)(content, command),
+    deliver: (content, command, linkCurrent) => authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
+      provider as AuthProvider, published, () => providerAuthorizationStillCurrent() && linkCurrent?.() !== false)(content, command),
     isCurrent: providerAuthorizationStillCurrent,
   });
   if (!providerAuthorizationStillCurrent()) {
@@ -8520,6 +8525,7 @@ async function handleProviderAuthRequest(
       turnId: origin.turnId,
       humanAt: humanAtBaseline,
       since: authRequestStartedAt,
+      ...(meegoEventBaseline ? { eventBaseline: meegoEventBaseline } : {}),
       channel: result.continuationChannel === 'shared-consent-click' ? 'shared-consent-click' : 'meego-login-event',
     });
     // If a newer human input landed during the request window the wait is not
