@@ -10581,6 +10581,120 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     }));
   });
 
+  it('personalSubstitute: empty prefixes with mention disabled hard-silence rejected ordinary candidates', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [], keywords: ['urgent'],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary answer' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it('personalSubstitute: empty prefixes with mention disabled route admitted text without stripping a token', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: expect.objectContaining({
+        personalSubstitute: true,
+        promptText: 'ordinary question',
+        target: expect.objectContaining({ openId: 'ou_sub' }),
+      }),
+    }));
+  });
+
+  it('personalSubstitute: empty prefixes still keep the normal Bot route when mention is required', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: true, triggerPrefixes: [],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary chat' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: empty prefixes in a per-chat-disabled group keep the normal Bot route', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [],
+    };
+    mockIsSubstituteEnabledForChat.mockReturnValue(false);
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary chat' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: empty prefixes in an excluded chat keep the normal Bot route', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [], excludedChats: ['chat-001'],
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_owned', content: JSON.stringify({ text: 'ordinary chat' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleThreadReply).toHaveBeenCalledWith(event, expect.objectContaining({
+      substituteTrigger: undefined,
+    }));
+  });
+
+  it('personalSubstitute: empty prefixes back off in an owned topic when active-topic trigger is off', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      requireMention: false, triggerPrefixes: [], topicActiveSessionTrigger: false,
+    };
+    handlers.isSessionOwner.mockReturnValue(true);
+    mockGetChatMode.mockResolvedValue('topic');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, rootId: 'om_topic_root', threadId: 'om_topic_root',
+      content: JSON.stringify({ text: 'ordinary question' }),
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
   it('personalSubstitute: prefix without the required mention keeps its normal Bot route', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {

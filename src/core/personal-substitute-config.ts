@@ -9,6 +9,15 @@ export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
 export const DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES = ['/ai', '!ai'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE = '本条消息由AI回答';
 
+/** Effective trigger tokens for storage projection and runtime admission.
+ * An explicit empty list is a supported "no prefix" policy and must survive
+ * every read; only a missing field falls back to the legacy defaults. */
+export function effectivePersonalSubstituteTriggerPrefixes(
+  config: Pick<PersonalSubstituteGlobalConfig, 'triggerPrefixes'> | undefined,
+): string[] {
+  return config?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+}
+
 export interface PersonalSubstituteDutyMode {
   enabled: boolean;
   /** Epoch milliseconds. At and after this instant the ordinary gates apply again. */
@@ -251,11 +260,10 @@ export function validatePersonalSubstituteCommandConflicts(config: PersonalSubst
   if (config.pauseCommand && config.pauseCommand === config.resumeCommand) {
     throw new Error('personalSubstitute_pause_resume_conflict');
   }
-  const groupNeedsPrefix = config.enableGroup !== false && config.groupRequirePrefix !== false;
-  const dmNeedsPrefix = config.enableDm !== false && config.dmRequirePrefix !== false;
-  if ((groupNeedsPrefix || dmNeedsPrefix) && prefixes.length === 0) {
-    throw new Error('personalSubstitute_prefix_required');
-  }
+  // An explicit empty prefix list is a supported "no trigger prefix" policy:
+  // group mention / chat scope / pause gates still protect admission. The
+  // group/dmRequirePrefix preferences stay stored so re-adding prefixes makes
+  // them effective again without a second save in the advanced dialog.
 }
 
 /** Dashboard convenience: comma/whitespace separated text → canonical tokens. */

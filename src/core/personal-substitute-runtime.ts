@@ -4,7 +4,7 @@ import { logger } from '../utils/logger.js';
 import { normalizeOwnerSendSignature } from './owner-send-signature.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
-  DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
+  effectivePersonalSubstituteTriggerPrefixes,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 
@@ -170,7 +170,7 @@ export function matchPersonalSubstitutePrefix(
   configuredPrefixes?: string[],
 ): PersonalSubstitutePrefixMatch | undefined {
   const text = rawText.trimStart();
-  const prefixes = configuredPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+  const prefixes = effectivePersonalSubstituteTriggerPrefixes({ triggerPrefixes: configuredPrefixes });
   for (const prefix of [...prefixes].sort((a, b) => b.length - a.length)) {
     if (!text.toLowerCase().startsWith(prefix.toLowerCase())) continue;
     const rest = text.slice(prefix.length);
@@ -178,6 +178,22 @@ export function matchPersonalSubstitutePrefix(
     return { prefix, text: rest.trimStart() };
   }
   return undefined;
+}
+
+/** Group policy with the @mention requirement explicitly disabled and an
+ * explicitly empty prefix list: every supported message is a mentionless
+ * personal-substitute candidate. A missing triggerPrefixes field keeps the
+ * legacy defaults and therefore never enters this mode. Admission is still
+ * decided by {@link evaluatePersonalSubstituteGate}; callers must hard-silence
+ * a rejected candidate instead of letting it fall through to ordinary Bot
+ * routing (parity with an explicit prefix candidate). */
+export function isUnprefixedMentionlessCandidate(
+  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes'>,
+): boolean {
+  return config.requireMention === false
+    && config.enableGroup !== false
+    && Array.isArray(config.triggerPrefixes)
+    && config.triggerPrefixes.length === 0;
 }
 
 export function isPersonalSubstituteDutyActive(
@@ -288,7 +304,11 @@ export function evaluatePersonalSubstituteGate(
   const ownerSender = isPersonalSubstituteOwnerSender(mode, sender);
   if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
 
-  const prefix = matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
+  // An explicit empty list disables prefix matching; a missing field keeps the
+  // legacy defaults. group/dmRequirePrefix are preferences that only apply
+  // while at least one trigger prefix is configured.
+  const effectivePrefixes = effectivePersonalSubstituteTriggerPrefixes(config);
+  const prefix = matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
   if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned) {
@@ -298,9 +318,9 @@ export function evaluatePersonalSubstituteGate(
   const dutyPrefixBypass = input.chatType === 'group'
     ? dutyActive && config.dutyMode?.allowMentionWithoutPrefix === true && input.targetMentioned
     : dutyActive && config.dutyMode?.allowDmWithoutPrefix === true;
-  const prefixRequired = input.chatType === 'group'
+  const prefixRequired = effectivePrefixes.length > 0 && (input.chatType === 'group'
     ? config.groupRequirePrefix !== false
-    : config.dmRequirePrefix !== false;
+    : config.dmRequirePrefix !== false);
   if (prefixRequired && !prefix && !trusted && !dutyPrefixBypass) {
     return denied('prefix_required', false, dutyActive);
   }

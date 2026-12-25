@@ -126,6 +126,7 @@ import {
   evaluatePersonalSubstituteGate,
   isPersonalSubstituteOwnerSender,
   isSignedPersonalSubstituteMessage,
+  isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
@@ -10137,6 +10138,15 @@ export function createLarkEventDispatcherRuntime(
           stripLeadingMentions((extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? []).trim(),
           substituteCfg.personalSubstitute.triggerPrefixes,
         );
+      // Explicitly disabling both @mention and prefix requirements makes every
+      // supported group message an intent candidate. Gate rejection must stay
+      // hard-silent like the prefix candidate above, rather than fall through
+      // to ordinary Bot routing (keywords/pause/scope must remain effective).
+      const personalMentionlessUnprefixedCandidate = chatType === 'group'
+        && substituteCfg?.personalSubstitute !== undefined
+        && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
+        && !substituteMention
+        && isUnprefixedMentionlessCandidate(substituteCfg.personalSubstitute);
       const configuredIntentPlugin = getBot(larkAppId).config.substituteIntentPlugin;
       const intentPlugin = substituteMention && configuredIntentPlugin;
       const auditSubstituteRoute = (reason: SubstituteRouteReason, ignored = false) => {
@@ -10255,10 +10265,19 @@ export function createLarkEventDispatcherRuntime(
       }
       // A global personal rule that did not admit this candidate must not fall
       // through to an owned/ambient session and produce a Bot reply. Direct
-      // @this-Bot requests retain their ordinary route.
+      // @this-Bot requests retain their ordinary route. The unprefixed
+      // mentionless candidate is only silenced where the substitute lane is
+      // actually active (allowed chat, per-chat on, supported chat mode), so
+      // blocklisted/disabled chats keep their ordinary Bot routing. Note this
+      // also fails OPEN when chat-mode resolution errors: substituteChatMode
+      // stays undefined, whereas an explicit prefix candidate stays fail-closed
+      // because the user typed a personal trigger token.
       if (substituteCfg?.personalSubstitute && !substituteTrigger && !explicitlyMentionedThisBot
           && sender?.sender_type === 'user'
-          && chatType === 'group' && (!!substituteMention || personalMentionlessPrefixCandidate)) {
+          && chatType === 'group'
+          && (!!substituteMention
+            || personalMentionlessPrefixCandidate
+            || (personalMentionlessUnprefixedCandidate && !!substituteChatMode))) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
         return;
       }

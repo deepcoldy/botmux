@@ -683,6 +683,10 @@ export function PersonalSubstituteSettingsEditor(props: {
     }
     return options;
   }, [draft.botOptions, draft.targetBotAppId]);
+  // The textarea keeps one raw string element; an empty/whitespace-only edit is
+  // semantically "no prefix", so judge by the same token parser used on save.
+  const hasTriggerPrefixes = parsePersonalSubstitutePrefixText(draft.triggerPrefixes.join('\n')).length > 0;
+  const groupPrefixEffective = hasTriggerPrefixes && draft.groupRequirePrefix;
   const advancedSummary = [
     tr(draft.replyMode === 'quote'
       ? 'settings.personalSubstituteReplyModeQuote'
@@ -692,11 +696,13 @@ export function PersonalSubstituteSettingsEditor(props: {
       : draft.chatScope === 'blocklist'
         ? 'settings.personalSubstituteChatScopeBlocklist'
         : 'settings.personalSubstituteChatScopeAllShort'),
-    tr(draft.requireMention && draft.groupRequirePrefix
+    tr(draft.requireMention && groupPrefixEffective
       ? 'settings.personalSubstituteAdvancedMentionPrefix'
       : draft.requireMention
-        ? 'settings.personalSubstituteAdvancedMention'
-        : draft.groupRequirePrefix
+        ? (hasTriggerPrefixes
+          ? 'settings.personalSubstituteAdvancedMention'
+          : 'settings.personalSubstituteAdvancedMentionOnly')
+        : groupPrefixEffective
           ? 'settings.personalSubstituteAdvancedPrefix'
           : 'settings.personalSubstituteAdvancedNoMentionPrefix'),
     tr(draft.readOnlyTools
@@ -1429,8 +1435,22 @@ export function PersonalSubstituteSettingsEditor(props: {
           <legend>{tr('settings.personalSubstituteTriggersGroup')}</legend>
           <p className="settings-help">{tr('settings.personalSubstituteTriggersGroupHelp')}</p>
           <ToggleRow title={tr('settings.personalSubstituteRequireMention')} checked={draft.requireMention} disabled={controlsDisabled} dataAction="personal-substitute-require-mention" onChange={requireMention => patch({ requireMention })} />
-          <ToggleRow title={tr('settings.personalSubstituteGroupPrefix')} checked={draft.groupRequirePrefix} disabled={controlsDisabled} dataAction="personal-substitute-group-prefix" onChange={groupRequirePrefix => patch({ groupRequirePrefix })} />
-          <ToggleRow title={tr('settings.personalSubstituteDmPrefix')} checked={draft.dmRequirePrefix} disabled={controlsDisabled} dataAction="personal-substitute-dm-prefix" onChange={dmRequirePrefix => patch({ dmRequirePrefix })} />
+          <ToggleRow
+            title={tr('settings.personalSubstituteGroupPrefix')}
+            checked={groupPrefixEffective}
+            disabled={controlsDisabled || !hasTriggerPrefixes}
+            description={hasTriggerPrefixes ? undefined : tr('settings.personalSubstitutePrefixToggleEmptyHelp')}
+            dataAction="personal-substitute-group-prefix"
+            onChange={groupRequirePrefix => patch({ groupRequirePrefix })}
+          />
+          <ToggleRow
+            title={tr('settings.personalSubstituteDmPrefix')}
+            checked={hasTriggerPrefixes && draft.dmRequirePrefix}
+            disabled={controlsDisabled || !hasTriggerPrefixes}
+            description={hasTriggerPrefixes ? undefined : tr('settings.personalSubstitutePrefixToggleEmptyHelp')}
+            dataAction="personal-substitute-dm-prefix"
+            onChange={dmRequirePrefix => patch({ dmRequirePrefix })}
+          />
           {listField('keywords', tr('settings.personalSubstituteKeywords'), tr('settings.personalSubstituteKeywordsHelp'))}
         </fieldset>
 
