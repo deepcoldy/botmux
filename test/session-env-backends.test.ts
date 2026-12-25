@@ -67,6 +67,21 @@ describe('buildBotmuxEnvAssignments', () => {
     expect(argv).not.toContain('BOTMUX_SESSION_ID=not-configurable');
   });
 
+  it('transports host-pinned global config into managed panes and strict child env', () => {
+    const configPath = '/srv/fleet/global-config.json';
+    const argv = buildBotmuxEnvAssignments({
+      BOTMUX_GLOBAL_CONFIG_FILE: configPath,
+      SESSION_DATA_DIR: '/srv/fleet/data',
+    });
+    expect(argv).toContain(`BOTMUX_GLOBAL_CONFIG_FILE=${configPath}`);
+
+    const child = buildSessionChildEnv({
+      PATH: '/bin',
+      BOTMUX_GLOBAL_CONFIG_FILE: configPath,
+    }, { mode: 'strict' });
+    expect(child.BOTMUX_GLOBAL_CONFIG_FILE).toBe(configPath);
+  });
+
   it('honors host-authorized protected removals even for reserved keys', () => {
     const argv = buildBotmuxEnvAssignments(
       { BOTMUX_PROTECTED_SECRET_FD: '3', KEEP: 'base' },

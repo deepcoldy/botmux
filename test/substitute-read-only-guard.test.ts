@@ -100,6 +100,17 @@ describe('substitute local read guard', () => {
     expect(substituteReadOnlyLocalReadAllowed({
       tool_name: 'Glob', tool_input: { path: fleetDir, pattern: 'bots.json' }, cwd: work,
     }, fleetEnv)).toBe(false);
+
+    const botsTmp = join(fleetDir, 'bots.json.tmp');
+    const globalTmp = join(fleetDir, `global-config.json.${process.pid}.tmp`);
+    writeFileSync(botsTmp, '{"bots":[]}');
+    writeFileSync(globalTmp, '{}');
+    expect(substituteReadOnlyLocalReadAllowed(read(botsTmp), fleetEnv)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed(read(globalTmp), fleetEnv)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({
+      tool_name: 'Glob', tool_input: { path: fleetDir, pattern: 'bots.json.tmp' }, cwd: work,
+    }, fleetEnv)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed(read(join(fleetDir, 'unrelated.json')), fleetEnv)).toBe(true);
   });
 
   it('fails closed for malformed file input and never changes unrelated tool policy', () => {

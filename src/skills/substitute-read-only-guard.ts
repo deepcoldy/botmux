@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { botmuxShellCommand } from '../adapters/hook-command.js';
 import { resolvePathThroughSymlinksOrNearest } from '../adapters/cli/read-isolation.js';
 import { BOTS_CONFIG_ENV } from '../core/config-dir.js';
@@ -17,6 +17,20 @@ interface GuardInput {
 
 function covers(root: string, candidate: string): boolean {
   return candidate === root || candidate.startsWith(root.endsWith('/') ? root : `${root}/`);
+}
+
+interface ConfigAuthority {
+  lexical: string;
+  canonical: string;
+}
+
+/** Atomic-write temp files and backups share the registry/global config stem. */
+function isConfigSidecar(candidate: string, configPath: string): boolean {
+  const configName = basename(configPath);
+  const candidateName = basename(candidate);
+  return dirname(candidate) === dirname(configPath)
+    && candidateName !== configName
+    && candidateName.startsWith(configName);
 }
 
 function canonical(path: string): string {
@@ -95,14 +109,18 @@ export function substituteReadOnlyLocalReadAllowed(
   if (targeted === null || !dataDir) return false;
   const cwd = typeof input.cwd === 'string' && input.cwd ? input.cwd : process.cwd();
   try {
+    const configAuthorities: ConfigAuthority[] = [env[BOTS_CONFIG_ENV], env.BOTMUX_GLOBAL_CONFIG_FILE]
+      .filter((value): value is string => typeof value === 'string' && !!value.trim())
+      .map(value => {
+        const lexical = isAbsolute(value.trim()) ? resolve(value.trim()) : resolve(cwd, value.trim());
+        return { lexical, canonical: canonical(lexical) };
+      });
     const protectedRoots = [...new Set([
       canonical(resolve(dataDir)),
       canonical(join(home, '.botmux')),
       // Multi-fleet deployments can pin the registry and global config outside
       // the default data/home roots; the child receives those exact paths.
-      ...[env[BOTS_CONFIG_ENV], env.BOTMUX_GLOBAL_CONFIG_FILE]
-        .filter((value): value is string => typeof value === 'string' && !!value.trim())
-        .map(value => canonical(isAbsolute(value) ? resolve(value) : resolve(cwd, value))),
+      ...configAuthorities.map(config => config.canonical),
     ])];
     const candidate = canonical(targeted?.candidate ?? resolve(cwd));
     const lexicalCandidate = targeted?.candidate ?? resolve(cwd);
@@ -127,6 +145,9 @@ export function substituteReadOnlyLocalReadAllowed(
     }
     if (targeted?.recursive
       && protectedRoots.some(root => covers(root, candidate) || covers(candidate, root))) return false;
+    if (configAuthorities.some(config =>
+      isConfigSidecar(candidate, config.canonical)
+      || isConfigSidecar(lexicalCandidate, config.lexical))) return false;
     return !protectedRoots.some(root => covers(root, candidate));
   } catch {
     return false;
