@@ -5860,7 +5860,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       }));
     }
 
-    function zeroPromptDs(initiator: { openId: string; isBot: boolean }): DaemonSession {
+    function zeroPromptDs(initiator: { openId: string; isBot?: boolean }): DaemonSession {
       const ds = makeDs();
       ds.session.cliId = 'pi';
       ds.session.promptInjection = 'none';
@@ -5883,6 +5883,48 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     }
 
     const ats = (card: string) => [...card.matchAll(/<at id=([^>]+)><\/at>/g)].map(m => m[1]);
+
+    it.each([
+      { openId: 'ou_peer_bot', isBot: true },
+      { openId: 'ou_human', isBot: false },
+      { openId: 'ou_unknown', isBot: undefined },
+    ])('only reminds a human on an empty completion notice (isBot=$isBot)', async initiator => {
+      const { card, onZeroPromptFinal } = await deliver(zeroPromptDs(initiator), '⚠️ Empty output', {
+        emptyCompletedNotice: true,
+      });
+
+      expect(ats(card)).toEqual(initiator.isBot === false ? [initiator.openId] : []);
+      expect(onZeroPromptFinal).not.toHaveBeenCalled();
+    });
+
+    it('drops the footer mention for an unclassified outputControl requester on an empty notice', async () => {
+      // An outputControl/handoff actor whose bot-ness cannot be proven must not
+      // reach the footer as a raw open_id: a bot behind that id would be woken
+      // by the diagnostic. The turnReplyContext path already blanks unknown
+      // evidence, so this pins the control-sourced recipient branch.
+      const unknownOpenId = 'ou_unknown_control_actor';
+      const onZeroPromptFinal = vi.fn(async () => {});
+      const sessionReply = vi.fn(async () => 'om_reply');
+      initWorkerPool({ sessionReply, onZeroPromptFinal, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      ds.session.cliId = 'pi';
+      ds.session.promptInjection = 'none';
+      const controlTarget = { mode: 'thread' as const, rootMessageId: 'om_root' };
+      const control: any = {
+        record: { sink: { kind: 'im', context: { target: controlTarget, requesterOpenId: unknownOpenId }, chatId: ds.chatId, chatType: ds.chatType } },
+        owns: () => true,
+        freezeTransport: (_key: string, proposed: unknown) => proposed,
+        effect: vi.fn(),
+      };
+      const { __testOnly_deliverFinalOutput: deliverControl } = await import('../src/core/worker-pool.js') as any;
+      deliverControl(ds, { ...finalOutputMsg(), emptyCompletedNotice: true }, 'tag', 0,
+        undefined, control.owns, controlTarget, undefined, undefined, undefined, undefined, control);
+      await vi.advanceTimersByTimeAsync(10);
+
+      expect(sessionReply).toHaveBeenCalledTimes(1);
+      expect(ats(String(sessionReply.mock.calls[0][1]))).toEqual([]);
+      expect(onZeroPromptFinal).not.toHaveBeenCalled();
+    });
 
     it.each([false, true])(
       'keeps the initiating peer bot @ on an ordinary om_* reply (managed origin retained=%s)',

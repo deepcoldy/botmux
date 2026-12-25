@@ -26,7 +26,7 @@ vi.mock('../src/utils/logger.js', () => ({
   logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
 }));
 
-import { getChatContext, getChatModeStrict, getChatMode } from '../src/im/lark/client.js';
+import { getChatContext, getChatModeStrict, getChatMode, getChatReadOnlyMetadata, listChatUserMembersPage } from '../src/im/lark/client.js';
 
 const ok = (data: any) => ({ code: 0, msg: 'success', data });
 
@@ -132,5 +132,37 @@ describe('getChatContext', () => {
       mode: 'unknown',
       fetchStatus: 'ok',
     });
+  });
+});
+
+describe('host-owned current chat reads', () => {
+  it('returns strict metadata from one GET and rejects unknown external/mode facts', async () => {
+    mockRequest.mockResolvedValueOnce(ok({
+      name: '  Current group  ', description: '  Current description  ', chat_mode: 'group', group_message_type: 'thread',
+      external: true, user_count: 3, bot_count: 1,
+    }));
+    await expect(getChatReadOnlyMetadata('app', 'oc_current')).resolves.toEqual({
+      name: 'Current group', description: 'Current description', chatMode: 'topic', external: true, userCount: 3, botCount: 1,
+    });
+    expect(mockRequest).toHaveBeenCalledWith({ method: 'GET', url: '/open-apis/im/v1/chats/oc_current', params: {} });
+
+    mockRequest.mockResolvedValueOnce(ok({ chat_mode: 'group' }));
+    await expect(getChatReadOnlyMetadata('app', 'oc_unknown')).rejects.toThrow('chat_read_only_metadata_unknown');
+  });
+
+  it('fetches exactly one bounded member page with strict pagination', async () => {
+    mockRequest.mockResolvedValueOnce(ok({
+      items: [{ member_id: 'ou_one', name: ' One ' }, { member_id: 'ou_two' }], has_more: true, page_token: 'next-token',
+    }));
+    await expect(listChatUserMembersPage('app', 'oc_current', { limit: 500, pageToken: 'current-token' })).resolves.toEqual({
+      members: [{ openId: 'ou_one', name: 'One' }, { openId: 'ou_two' }], nextPageToken: 'next-token',
+    });
+    expect(mockRequest).toHaveBeenCalledWith({
+      method: 'GET', url: '/open-apis/im/v1/chats/oc_current/members',
+      params: { member_id_type: 'open_id', page_size: '100', page_token: 'current-token' },
+    });
+
+    mockRequest.mockResolvedValueOnce(ok({ items: [], has_more: true, page_token: 'current-token' }));
+    await expect(listChatUserMembersPage('app', 'oc_current', { pageToken: 'current-token' })).rejects.toThrow('invalid next page token');
   });
 });

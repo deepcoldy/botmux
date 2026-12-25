@@ -213,6 +213,7 @@ interface QueuedInput {
    * control line's `codexAppSteerable`. */
   codexAppSteerable?: true;
   codexAppReceiveSteer?: true;
+  codexAppSubstituteKey?: string;
   upgradeSteerToken?: string;
   /** Wall-clock at which the runner dequeued this control line. Used as the real
    * final's startedAtMs for a multi-member steered group so an early
@@ -2667,9 +2668,10 @@ function canSteer(turn: ActiveTurn, head: QueuedInput, mode?: 'operator-batch' |
     && turn.canonicalNativeTurnId !== undefined
     && turn.accepted !== undefined
     && turn.accepted.length > 0
+    && turn.accepted[0].input.codexAppSubstituteKey === head.codexAppSubstituteKey
     && (mode === 'operator-batch' || (codexAppRootCanReceiveSteer(turn.accepted[0].input)
       && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId, isDutyTurn(turn.accepted[0].replyTurnId),
-        mode === 'upgrade-root' || head.codexAppSteerable === true)))
+        mode === 'upgrade-root' || head.codexAppSteerable === true || !!head.codexAppSubstituteKey)))
     && (!head.codexAppInput?.steerTargetTurnId || !!turn.accepted[0].clientUserMessageId);
 }
 

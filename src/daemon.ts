@@ -36,7 +36,7 @@ import { InternalTaskRuntimeStore } from './core/internal-task-runtime-store.js'
 import { admitInternalTaskMessage, resolveInternalTaskSource, validInternalTaskIngressConfig } from './services/internal-task-protocol.js';
 import { InternalTaskInboxStore } from './core/internal-task-inbox-store.js';
 import { installCredentialRecovery } from './core/credential-recovery.js';
-import { codexAppSteerFields, computeCodexAppSteerable } from './utils/codex-app-steerable.js';
+import { codexAppAdmissionPolicy, codexAppSteerFields, computeCodexAppSteerable } from './utils/codex-app-steerable.js';
 import { isDutyTurn } from './utils/duty-turn.js';
 import { streamingCardSession } from './core/session-history-link.js';
 import { settleGroupJoinStatusForTerminal } from './core/group-join-status-card.js';
@@ -27323,8 +27323,12 @@ function buildReservedInitialInput(
     },
   );
   // R5-B1-1: COPY the frozen new-topic steer authorization onto the opening
-  // payload — never inferred here. Only an explicit upstream `true` carries over.
-  Object.assign(built, codexAppSteerFields({ codexAppSteerable: ds.pendingCodexAppSteerable, codexAppReceiveSteer: ds.pendingCodexAppReceiveSteer }));
+  // payload — never infer the sender or substitute from prompt text.
+  Object.assign(built, codexAppSteerFields({
+    codexAppSteerable: ds.pendingCodexAppSteerable,
+    codexAppReceiveSteer: ds.pendingCodexAppReceiveSteer,
+    codexAppSubstituteKey: ds.pendingCodexAppSubstituteKey,
+  }));
   if (typeof ds.pendingPromptEnqueuedAt === 'number'
     && Number.isFinite(ds.pendingPromptEnqueuedAt) && ds.pendingPromptEnqueuedAt >= 0) {
     built.enqueuedAt = ds.pendingPromptEnqueuedAt;
@@ -27348,6 +27352,7 @@ function clearInitialStartBuffers(ds: DaemonSession): void {
   ds.pendingSender = undefined;
   ds.pendingCodexAppSteerable = undefined;
   ds.pendingCodexAppReceiveSteer = undefined;
+  ds.pendingCodexAppSubstituteKey = undefined;
   ds.pendingLinkRefMode = undefined;
   ds.pendingFollowUps = undefined;
   ds.pendingFollowUpTurnId = undefined;
@@ -33750,6 +33755,31 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     && !resolveEffectiveSubstituteMode(larkAppId)?.disableControlCard
     && !session.substituteControlCardSent;
 
+  const openingSteer = codexAppAdmissionPolicy({
+    // R7-B1: positive real-human gate — senderType must be 'user' AND not a
+    // known peer bot (cross-ref fallback, matching the thread twin's foreign-bot
+    // definition; an anomalous/missing sender_type from a known peer must not
+    // be authorized). controlRewrite reflects the ACTUAL v3-grill trigger, not
+    // a hardcoded false — a rewritten /workflow prompt stays serial.
+    humanSender: parsed.senderType === 'user'
+      && !isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
+    adopted: false,
+    isForeignBot: isBotSenderType
+      || isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
+    isBotSenderType,
+    explicitBotSteer: botSteerDirective.requested,
+    // Operator switch OFF (per-bot override > global default-on): ordinary
+    // foreign-bot messages may steer the brand-new Codex App opening turn,
+    // mirroring the thread-reply twin; all safety gates below still apply.
+    allowForeignBotSteer: !resolveBotToBotSerialInput(botCfg, readGlobalConfig()),
+    substituteTrigger: !!substituteTrigger,
+    codexAppSubstituteSteer: botCfg.codexAppSubstituteSteer,
+    controlRewrite: !!newTopicGrill,
+    messageListener: !!messageListener,
+    vcMeetingReceiver: false,
+    vcMeetingImTurnOrigin: !!ctx.vcMeetingImTurnOrigin,
+    crossChatFollowUp: !!ctx.crossChatThreadFollowUp,
+  }, senderOpenId, substituteTrigger);
   const ds: DaemonSession = {
     session,
     worker: null,
@@ -33783,37 +33813,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     pendingSubstituteTrigger: substituteTrigger,
     pendingSubstituteControlCard: shouldSendSubstituteControlCard,
     pendingSender: newTopicSender,
-    // Freeze steer authorization into the NEW-TOPIC opening metadata from
-    // inbound source facts (the same helper the follow-up twin uses). The two
-    // allowed lanes are a plain human turn and a foreign bot carrying the
-    // explicit, language-neutral `@steer` directive; ordinary bot traffic is serial.
-    // A brand-new session has no VC receiver yet; foreign-bot maps to the bot-sender
-    // fact here. buildReservedInitialInput COPIES this onto the opening payload;
-    // forkReservedInitialSession never infers it.
-    ...(computeCodexAppSteerable({
-      // R7-B1: positive real-human gate — senderType must be 'user' AND not a
-      // known peer bot (cross-ref fallback, matching the thread twin's foreign-bot
-      // definition; an anomalous/missing sender_type from a known peer must not
-      // be authorized). controlRewrite reflects the ACTUAL v3-grill trigger, not
-      // a hardcoded false — a rewritten /workflow prompt stays serial.
-      humanSender: parsed.senderType === 'user'
-        && !isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
-      adopted: false,
-      isForeignBot: isBotSenderType
-        || isKnownPeerBot(config.session.dataDir, larkAppId, senderOpenId),
-      isBotSenderType,
-      explicitBotSteer: botSteerDirective.requested,
-      // Operator switch OFF (per-bot override > global default-on): ordinary
-      // foreign-bot messages may steer the brand-new Codex App opening turn,
-      // mirroring the thread-reply twin; all safety gates below still apply.
-      allowForeignBotSteer: !resolveBotToBotSerialInput(botCfg, readGlobalConfig()),
-      substituteTrigger: !!substituteTrigger,
-      controlRewrite: !!newTopicGrill,
-      messageListener: !!messageListener,
-      vcMeetingReceiver: false,
-      vcMeetingImTurnOrigin: !!ctx.vcMeetingImTurnOrigin,
-      crossChatFollowUp: !!ctx.crossChatThreadFollowUp,
-    }) ? { pendingCodexAppSteerable: true as const } : {}),
+    pendingCodexAppSteerable: openingSteer.codexAppSteerable,
+    pendingCodexAppSubstituteKey: openingSteer.codexAppSubstituteKey,
     ownerOpenId: ownerOpenIdForSession,
     currentTurnTitle: initialTurnTitle,
     workingDir: pinnedWorkingDir,
@@ -37303,12 +37304,13 @@ async function handleThreadReplyAdmittedInner(
     explicitBotSteer: botSteerRequested,
     allowForeignBotSteer: !botToBotSerialInputEnabled,
     substituteTrigger: !!substituteTrigger,
+    codexAppSubstituteSteer: getBot(larkAppId).config.codexAppSubstituteSteer,
     controlRewrite: !!threadGrill || !!ctx.completionProposalContinuation,
     messageListener: !!ctx.messageListener,
     vcMeetingReceiver: ds?.session.vcMeetingReceiver !== undefined,
     vcMeetingImTurnOrigin: !!ctx.vcMeetingImTurnOrigin,
     crossChatFollowUp: !!ctx.crossChatThreadFollowUp,
-  });
+  }, substituteTrigger);
 
   // A TRAE install-change reclaim in flight means the live worker is the CLI
   // being retired. Any input arriving now belongs to the replacement runtime:
@@ -37489,6 +37491,7 @@ async function handleThreadReplyAdmittedInner(
         // steer authorization so the repo-selected opening isn't forced-serial.
         ds.pendingCodexAppSteerable = steerPolicy.codexAppSteerable;
         ds.pendingCodexAppReceiveSteer = steerPolicy.codexAppReceiveSteer;
+        ds.pendingCodexAppSubstituteKey = steerPolicy.codexAppSubstituteKey;
         const existingSetup = ds.session.pendingRepoSetup;
         stagePendingRepoSetup(ds, {
           mode: existingSetup?.mode ?? 'picker',
@@ -37833,6 +37836,7 @@ async function handleThreadReplyAdmittedInner(
       // helper is also used by bot-added / scheduler / system bootstrap).
       pendingCodexAppSteerable: steerPolicy.codexAppSteerable,
       pendingCodexAppReceiveSteer: steerPolicy.codexAppReceiveSteer,
+      pendingCodexAppSubstituteKey: steerPolicy.codexAppSubstituteKey,
       ownerOpenId,
       currentTurnTitle: autoCreateTitle,
       workingDir: pinnedWorkingDir,
