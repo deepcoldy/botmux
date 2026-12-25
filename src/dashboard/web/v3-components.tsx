@@ -921,6 +921,7 @@ function RoundMiniDag(props: {
 }
 
 export function TerminalSlot(props: { runId: string; node: RunNodeView | null }): React.JSX.Element {
+  useT(); // re-render on locale change so the locale-bearing signature rebuilds the panel HTML
   const ref = useRef<HTMLDivElement | null>(null);
   const renderedSignatureRef = useRef<string | null>(null);
   const signature = props.node ? `${props.runId}|${props.node.id}|${nodeTerminalSignature(props.node)}` : null;

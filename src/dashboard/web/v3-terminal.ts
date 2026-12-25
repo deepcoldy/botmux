@@ -8,7 +8,7 @@
  */
 import type { RunNodeView } from '../../workflows/v3/ops-projection.js';
 import { XTERM_VENDOR_ASSETS, xtermVendorRootUrl } from '../../core/xterm-vendor-assets.js';
-import { t } from './ui.js';
+import { t, ui } from './ui.js';
 import { WEB_TERMINAL_APPEARANCE } from '../../core/web-terminal-appearance.js';
 
 export type NodeTerminalRenderKind = 'live' | 'replay' | 'empty';
@@ -19,11 +19,13 @@ export interface NodeTerminalRender {
   html: string;
 }
 
-/** Signature of a node's terminal-relevant inputs. React keeps the iframe DOM
- *  mounted across polling ticks unless this value, prefixed by node id, changes. */
+/** Signature of a node's terminal-relevant inputs plus the dashboard locale:
+ *  the panel HTML (including the replay srcdoc) is rebuilt imperatively, so a
+ *  language switch must change the signature to remount it. React keeps the
+ *  iframe DOM mounted across polling ticks unless this value changes. */
 export function nodeTerminalSignature(node: RunNodeView): string {
   const wt = node.webTerminal;
-  return `${wt?.status ?? '-'}|${wt?.sessionId ?? '-'}|${wt?.webPort ?? '-'}|${node.hasPtyLog ? '1' : '0'}`;
+  return `${ui.locale}|${wt?.status ?? '-'}|${wt?.sessionId ?? '-'}|${wt?.webPort ?? '-'}|${node.hasPtyLog ? '1' : '0'}`;
 }
 
 export function renderNodeTerminal(container: HTMLElement, runId: string, node: RunNodeView): void {

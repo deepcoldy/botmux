@@ -257,7 +257,7 @@ function NodeDetail(props: {
         <code className="v3r-nodeid">{node.id}</code>
         <span className={`v3r-pill st-${node.status} ds-${status}`}>
           <i className="dot" />
-          {V3_DISPLAY_LABEL[status]}{status === 'needsHuman' ? `（${V3_NODE_LABEL[node.status]}）` : ''}
+          {V3_DISPLAY_LABEL[status]}{status === 'needsHuman' ? tr('workflow.v3m.paren', { text: V3_NODE_LABEL[node.status] }) : ''}
         </span>
       </div>
       {node.goal ? <p className="v3r-goal">{node.goal}</p> : null}

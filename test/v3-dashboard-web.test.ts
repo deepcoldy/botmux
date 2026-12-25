@@ -31,7 +31,7 @@ import {
   nodeTerminalSignature,
 } from '../src/dashboard/web/v3-terminal.js';
 import type { RunNodeView, RunSummary, RunView } from '../src/workflows/v3/ops-projection.js';
-import { DagNode, NodeExecution, NodeInterventions, V3CancelButton, V3Legend } from '../src/dashboard/web/v3-components.js';
+import { DagNode, NodeExecution, NodeInterventions, NodeErrorLine, RevisionHistory, V3CancelButton, V3Legend } from '../src/dashboard/web/v3-components.js';
 import './helpers/dashboard-i18n-register.js';
 import { createDashboardTranslator } from '../src/dashboard/web/i18n.js';
 import { ui } from '../src/dashboard/web/ui.js';
@@ -568,13 +568,24 @@ describe('v3 shared components follow the dashboard locale', () => {
       state.translate = createDashboardTranslator('en');
       const running = node({
         status: 'running',
+        startedAt: 1000,
         hasPtyLog: true,
-        attempts: [{ n: 1, startedAt: 0, status: 'running' } as any],
+        bot: { name: 'Main Bot', cliId: 'claude' } as any,
+        attempts: [
+          { attemptId: 'a1', startedAt: 1000, endedAt: 3000, outcome: 'failed' },
+          { attemptId: 'a2', startedAt: 4000 },
+        ] as any,
       });
       const now = 7000;
       const card = renderToStaticMarkup(React.createElement('svg', null,
         React.createElement(DagNode, { box: { node: running, x: 0, y: 0, width: 200, height: 66 }, generatedAt: now, selected: false, onSelect: vi.fn() })));
+      // Positive controls: the fixture must actually render execution rows,
+      // otherwise a no-CJK assertion on the empty root is vacuous.
       const detail = renderToStaticMarkup(React.createElement(NodeExecution, { node: running, generatedAt: now }));
+      expect(detail).toContain('Executor');
+      expect(detail).toContain('Elapsed');
+      expect(detail).toContain('Attempt 1');
+      expect(detail).toContain('Failed');
       const markup = [card, detail, nodeStatusLine(running, now), formatV3Duration(7000)];
       for (const html of markup) expect(html).not.toMatch(cjk);
       const replay = buildNodeTerminalRender('r', running);
@@ -582,7 +593,46 @@ describe('v3 shared components follow the dashboard locale', () => {
       const starting = buildNodeTerminalRender('r', node({ webTerminal: { status: 'live', sessionId: 's', webPort: 0 } as any }));
       for (const r of [replay, empty, starting]) expect(r.html).not.toMatch(cjk);
       expect(empty.html).toContain('No terminal record');
+      expect(starting.html).toContain('Terminal is starting');
       expect(buildReplayTerminalSrcdoc('/x', 'r / n')).not.toMatch(cjk);
+    } finally {
+      Object.assign(state, previous);
+    }
+  });
+
+  it('covers interventions, revision history, error line and locale-aware terminal signatures', () => {
+    const state = ui as any;
+    const previous = { locale: state.locale, translate: state.translate };
+    const cjk = /[\u4e00-\u9fff]/;
+    try {
+      state.locale = 'en';
+      state.translate = createDashboardTranslator('en');
+      const interventions = renderToStaticMarkup(React.createElement(NodeInterventions, {
+        node: node({ interventions: [{ at: 0, kind: 'handedToHuman', by: 'initiator', reason: 'need login' }] as any }),
+      }));
+      expect(interventions).toContain('Automatic handling');
+      expect(interventions).toContain('Handed to a person');
+      expect(interventions).toContain('Initiator');
+      expect(interventions).not.toMatch(cjk);
+
+      const revision = renderToStaticMarkup(React.createElement(RevisionHistory, {
+        revision: { current: 2, history: [{ revision: 2, at: 0, by: 'mainBot', state: 'applied', confirmed: true, summary: 's' }] } as any,
+      }));
+      expect(revision).toContain('Flow version');
+      expect(revision).toContain('Applied');
+      expect(revision).not.toMatch(cjk);
+
+      const errorLine = renderToStaticMarkup(React.createElement(NodeErrorLine, {
+        node: node({ status: 'blocked', errorClass: 'AUTH_REQUIRED', errorCode: 'X' }),
+      }));
+      expect(errorLine).toContain('Reason:');
+      expect(errorLine).not.toMatch(cjk);
+
+      const signatureNode = node({ webTerminal: { status: 'live', sessionId: 's', webPort: 1 } as any });
+      expect(nodeTerminalSignature(signatureNode)).toContain('en');
+      state.locale = 'zh';
+      state.translate = createDashboardTranslator('zh');
+      expect(nodeTerminalSignature(signatureNode)).toContain('zh');
     } finally {
       Object.assign(state, previous);
     }
