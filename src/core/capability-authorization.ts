@@ -13,7 +13,7 @@ import { t, type Locale } from '../i18n/index.js';
 import type { BotConfig } from '../bot-registry.js';
 import { beginBytedcliLogin, describeBytedcliAuth } from '../services/bytedcli-auth.js';
 import { beginLarkCliLogin, describeLarkCliAuth } from '../services/lark-cli-auth.js';
-import { confirmMeegoLoginLinkDelivery, onMeegoChallengeGone, onMeegoLoginCompleted, requestMeegoLogin } from '../services/meego-auth.js';
+import { confirmMeegoLoginLinkDelivery, meegoLoginLinkStillCurrent, meegoLoginUrlStillCurrent, onMeegoChallengeGone, onMeegoLoginCompleted, onMeegoLoginNotSaved, requestMeegoLogin } from '../services/meego-auth.js';
 import { sharedLoginConsented, sharedLoginDeclined } from '../services/shared-login-consent.js';
 import { SHARED_LOGIN_CONSENT_ACTION, sharedLoginConsentCard } from '../im/lark/shared-login-consent-card.js';
 import { hasMeegoLogin, type MeegoTenant } from '../services/bytedcli-home.js';
@@ -50,7 +50,7 @@ import type { ScheduledTask } from '../types.js';
 import { meegoLoginCommand } from './provider-auth-request.js';
 import { hasReason, NOT_AUTHORIZED_REASONS } from './refusal-reasons.js';
 
-type SendDirect = (openId: string, text: string) => Promise<unknown>;
+type SendDirect = (openId: string, text: string, linkCurrent?: () => boolean) => Promise<unknown>;
 
 /** Provider errors may quote the entire submitted card, including its OAuth URL. */
 function authorizationErrorLabel(error: unknown): string {
@@ -554,6 +554,8 @@ interface AuthorizationEntryDeliveryArgs {
   sendCard?: SendDirect;
   isCurrent?: () => boolean;
   isEntryCurrent: (provider: UnattendedProvider) => boolean;
+  /** Meego failed-generation fence, folded into the compound notice writes. */
+  meegoLinkCurrent?: () => boolean;
 }
 
 function authorizationEntryNotice(args: AuthorizationEntryDeliveryArgs, entry: AuthorizationEntry): string {
@@ -637,6 +639,7 @@ async function deliverAuthorizationEntries(
   const primary = currentEntries[0]!;
   const dynamicOAuth = currentEntries.find(entry => entry.provider === 'lark-cli' && !!entry.authorization?.state);
   const current = () => args.isCurrent?.() !== false
+    && args.meegoLinkCurrent?.() !== false
     && currentEntries.every(entry => args.isEntryCurrent(entry.provider));
   const settle = (outcome: AuthorizationEntryDeliveryOutcome): void => {
     if (outcome === 'delivered') result.delivered.push(...currentEntries);
@@ -703,7 +706,14 @@ async function deliverAuthorizationEntries(
     return result;
   }
   try {
-    await args.sendDirect(args.openId, authorizationEntriesText(args, currentEntries));
+    const text = authorizationEntriesText(args, currentEntries);
+    await (args.meegoLinkCurrent
+      ? args.sendDirect(args.openId, text, args.meegoLinkCurrent)
+      : args.sendDirect(args.openId, text));
+    if (args.meegoLinkCurrent?.() === false) {
+      settle('confirmed_undelivered');
+      return result;
+    }
     settle('delivered');
   } catch (error) {
     logger.warn(`[unattended-auth] private authorization text not delivered: ${authorizationErrorLabel(error)}`);
@@ -753,6 +763,11 @@ onMeegoLoginCompleted((openId, tenant) => {
 onMeegoChallengeGone((openId, tenant) => {
   // Reject an in-flight notice containing the retired challenge while keeping
   // the existing lapse rate limit for subsequent replacement links.
+  clearAuthorizationNoticeRecords(openId, 'meego', noticeTenantKey('meego', tenant), false);
+});
+onMeegoLoginNotSaved((openId, tenant) => {
+  // A terminal host-side failure supersedes every in-flight link notice. Its
+  // dedicated unattended text contains no URL and has independent dedup state.
   clearAuthorizationNoticeRecords(openId, 'meego', noticeTenantKey('meego', tenant), false);
 });
 
@@ -826,8 +841,11 @@ export async function deliverUnattendedLapse(args: {
   noticeGeneration?: NoticeGenerationSnapshot;
   /** Called only when the private notice actually carried the Meego URL. */
   onMeegoLinkDelivered?: () => void;
+  /** Persistent failed-generation fence for the Meego URL, checked again at each
+   *  direct/ephemeral provider write and before confirming its delivery. */
+  meegoLinkCurrent?: () => boolean;
 }): Promise<UnattendedNoticeOutcome> {
-  if (args.isCurrent?.() === false) return 'undelivered';
+  if (args.isCurrent?.() === false || args.meegoLinkCurrent?.() === false) return 'undelivered';
   const { appId, taskId, openId, locale, entries } = args;
   const generation = args.noticeGeneration ?? snapshotNoticeGeneration(openId);
   const now = Date.now();
@@ -902,7 +920,7 @@ export async function deliverUnattendedLapse(args: {
     else rollback(e);
   }
   if (!currentRest.length) return outcome;
-  if (args.isCurrent?.() === false) {
+  if (args.isCurrent?.() === false || args.meegoLinkCurrent?.() === false) {
     for (const e of currentRest) rollback(e);
     return 'undelivered';
   }
@@ -912,6 +930,7 @@ export async function deliverUnattendedLapse(args: {
     ...(args.scopes ? { scopes: args.scopes } : {}), ...(args.tenant ? { tenant: args.tenant } : {}),
     sendDirect: args.sendDirect, ...(args.sendCard ? { sendCard: args.sendCard } : {}),
     ...(args.isCurrent ? { isCurrent: args.isCurrent } : {}),
+    ...(args.meegoLinkCurrent ? { meegoLinkCurrent: args.meegoLinkCurrent } : {}),
     isEntryCurrent: provider => noticeGenerationCurrent(generation, provider, noticeTenantKey(provider, args.tenant)),
   }, currentRest);
   for (const entry of unknown) {
@@ -923,6 +942,12 @@ export async function deliverUnattendedLapse(args: {
     }
   }
   for (const entry of failed) rollback(entry);
+  // A host-side Meego save failure invalidates the whole compound notice; the
+  // caller turns this into the dedicated not-saved notice.
+  if (args.meegoLinkCurrent?.() === false) {
+    for (const e of currentRest) rollback(e);
+    return 'undelivered';
+  }
   if (delivered.some(e => e.provider === 'meego' && !!e.url)) args.onMeegoLinkDelivered?.();
   if (failed.length || hasUnknownOutcome()) {
     logger.warn(`[unattended-auth] lapse notice not confirmed for: ${[...failed, ...unknown].map(e => e.provider).join(', ')}`);
@@ -949,6 +974,42 @@ export function clearRestoredLapses(args: {
   for (const { tool, state } of args.outcomes) if (state === 'user') clearUnattendedLapse(args.appId, args.taskId, args.openId, tool);
 }
 
+const MEEGO_NOT_SAVED_NOTICE = 'meego-not-saved-v1';
+
+/** Terminal host-side save failure: notify privately without minting or
+ * including another link. Claims use the same generation fences as lapse notices. */
+async function offerUnattendedNotSaved(args: {
+  appId: string; taskId: string; taskName: string; openId: string; locale: Locale | undefined;
+  tenant?: MeegoTenant; sendDirect: SendDirect; isCurrent?: () => boolean;
+}): Promise<UnattendedNoticeOutcome> {
+  const { appId, taskId, openId } = args;
+  const tenant = noticeTenantKey('meego', args.tenant);
+  const generation = snapshotNoticeGeneration(openId);
+  const key = lapseKey(appId, taskId, openId, 'meego', tenant);
+  const now = Date.now();
+  const last = lastSent.get(key);
+  if (last?.marker === MEEGO_NOT_SAVED_NOTICE && now - last.at < LINK_NOTICE_INTERVAL_MS) return 'delivered';
+  const record: LastSentRecord = { marker: MEEGO_NOT_SAVED_NOTICE, at: now, openId, provider: 'meego', tenant };
+  lastSent.set(key, record);
+  const rollback = () => { if (lastSent.get(key) === record) lastSent.delete(key); };
+  if (args.isCurrent?.() === false || !noticeGenerationCurrent(generation, 'meego', tenant)) {
+    rollback();
+    return 'undelivered';
+  }
+  const text = t('unattended.meego_not_saved', {
+    task: args.taskName, command: meegoLoginCommand(args.tenant),
+  }, args.locale);
+  try {
+    await args.sendDirect(openId, text);
+    if (!noticeGenerationCurrent(generation, 'meego', tenant)) rollback();
+    return 'delivered';
+  } catch (error) {
+    rollback();
+    logger.warn(`[unattended-auth] Meego not-saved notice not delivered: ${error instanceof Error ? error.message : String(error)}`);
+    return 'undelivered';
+  }
+}
+
 /**
  * The daemon's answer to a refusal in an unattended run: nothing interactive,
  * answered at once. `ready` when the person does have credentials (no notice),
@@ -970,6 +1031,7 @@ export async function requestUnattendedAuthorization(args: {
   if (provider === 'meego') {
     const login = await requestMeegoLogin(openId, args.tenant, args.appId);
     if (login.state === 'unavailable') return 'unavailable';
+    if (login.state === 'not_saved') return await offerUnattendedNotSaved(args);
     if (login.state === 'ready' && !sharedLoginConsented(args.appId, openId)) return await offerUnattendedConsent(args);
     if (login.state === 'ready') { clearUnattendedLapse(args.appId, args.taskId, openId, provider, args.tenant); return 'ready'; }
     url = login.authUrl;
@@ -981,10 +1043,19 @@ export async function requestUnattendedAuthorization(args: {
     clearUnattendedLapse(args.appId, args.taskId, openId, provider);
     return 'ready';
   }
-  return await noticeUnattendedLapse({
-    ...args, url,
-    ...(meegoDeliveryId ? { onMeegoLinkDelivered: () => confirmMeegoLoginLinkDelivery(meegoDeliveryId) } : {}),
+  const meegoLinkCurrent = provider === 'meego'
+    ? () => meegoDeliveryId
+      ? meegoLoginLinkStillCurrent(meegoDeliveryId)
+      : meegoLoginUrlStillCurrent(openId, args.tenant, url ?? '')
+    : undefined;
+  const outcome = await noticeUnattendedLapse({
+    ...args, url, meegoLinkCurrent,
+    ...(meegoDeliveryId ? {
+      onMeegoLinkDelivered: () => confirmMeegoLoginLinkDelivery(meegoDeliveryId),
+    } : {}),
   });
+  if (meegoLinkCurrent?.() === false) return await offerUnattendedNotSaved(args);
+  return outcome;
 }
 
 /** The person is logged in to Meego through another bot but has not let this one use it: ask them, at most hourly per task. */
@@ -1025,6 +1096,7 @@ export async function noticeUnattendedLapse(args: {
   botName?: string;
   isCurrent?: () => boolean;
   onMeegoLinkDelivered?: () => void;
+  meegoLinkCurrent?: () => boolean;
 }): Promise<UnattendedNoticeOutcome> {
   const noticeGeneration = snapshotNoticeGeneration(args.openId);
   const entries = await missingAuthorizationEntries(args.botConfig, args.openId, {

@@ -210,14 +210,19 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
  * keep its retry state.
  */
 export function directOrEphemeral(
-  sendDirect: (openId: string, text: string) => Promise<unknown>,
+  sendDirect: (openId: string, text: string, linkCurrent?: () => boolean) => Promise<unknown>,
   sendEphemeral?: (openId: string, cardJson: string) => Promise<unknown>,
-): (openId: string, text: string) => Promise<unknown> {
-  return async (openId, text) => {
+): (openId: string, text: string, linkCurrent?: () => boolean) => Promise<unknown> {
+  return async (openId, text, linkCurrent) => {
+    const current = linkCurrent;
+    if (current?.() === false) throw new AuthLinkWriteCancelledError();
     try {
-      return await sendDirect(openId, text);
+      return current ? await sendDirect(openId, text, current) : await sendDirect(openId, text);
     } catch (error) {
-      if (!sendEphemeral) throw error;
+      if (!sendEphemeral || current?.() === false) {
+        if (current?.() === false) throw new AuthLinkWriteCancelledError();
+        throw error;
+      }
       try {
         return await sendEphemeral(openId, authLinkCard(text));
       } catch (fallbackError) {
