@@ -7,6 +7,7 @@ import {
   antigravityConversationTitle,
   createAntigravitySharedServerBinding,
   discoverAntigravityCliServer,
+  isMatchingAntigravityServerExe,
   redactDiscoveredAntigravityServer,
   resolveAntigravityServerFilePath,
   resolveAntigravitySharedStateDir,
@@ -313,6 +314,159 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
       platform: 'win32',
       isProcessAlive: () => true,
       readStartIdentity: () => 'win-id',
+    }).port).toBe(13733);
+  });
+
+  it('matches exact, deleted, and same-directory in-place upgraded .old Linux executables while rejecting cross-dir, unrelated, or malformed names', () => {
+    const expected = '/home/user/.local/bin/agy';
+
+    // Positive cases
+    expect(isMatchingAntigravityServerExe('/home/user/.local/bin/agy', expected)).toBe(true);
+    expect(isMatchingAntigravityServerExe('/opt/antigravity/bin/agy', expected)).toBe(true);
+    expect(isMatchingAntigravityServerExe('/home/user/.local/bin/agy (deleted)', expected)).toBe(true);
+    expect(isMatchingAntigravityServerExe('/home/user/.local/bin/agy.1234567890123456789.old', expected)).toBe(true);
+    expect(isMatchingAntigravityServerExe('/home/user/.local/bin/agy.1234567890123456789.old (deleted)', expected)).toBe(true);
+    expect(isMatchingAntigravityServerExe('/home/user/.local/bin/agy.0.old', expected)).toBe(true);
+    // Expected basename containing regex metacharacters (e.g. dot) is matched literally
+    expect(isMatchingAntigravityServerExe('/opt/bin/agy-1.6.12345.old', '/opt/bin/agy-1.6')).toBe(true);
+    expect(isMatchingAntigravityServerExe('/opt/bin/agy-1X6.12345.old', '/opt/bin/agy-1.6')).toBe(false);
+
+    // Symlinked parent directory (e.g. symlinked home dir -> real storage dir)
+    const realBinDir = join(tempHome, 'real-home', '.local', 'bin');
+    const otherBinDir = join(tempHome, 'other-bin');
+    mkdirSync(realBinDir, { recursive: true });
+    mkdirSync(otherBinDir, { recursive: true });
+    const symlinkHome = join(tempHome, 'link-home');
+    symlinkSync(join(tempHome, 'real-home'), symlinkHome);
+    const symlinkExpectedExe = join(symlinkHome, '.local', 'bin', 'agy');
+    expect(isMatchingAntigravityServerExe(
+      join(realBinDir, 'agy.1234567890123456789.old'),
+      symlinkExpectedExe,
+    )).toBe(true);
+    expect(isMatchingAntigravityServerExe(
+      `${join(realBinDir, 'agy.1234567890123456789.old')} (deleted)`,
+      symlinkExpectedExe,
+    )).toBe(true);
+    expect(isMatchingAntigravityServerExe(
+      join(otherBinDir, 'agy.1234567890123456789.old'),
+      symlinkExpectedExe,
+    )).toBe(false);
+
+    // Negative cases: PID-reuse defense must reject cross-directory .old, unrelated binaries, and malformed suffixes
+    expect(isMatchingAntigravityServerExe('/tmp/agy.123.old', '/opt/agy')).toBe(false);
+    const rejected = [
+      '/usr/bin/bash',
+      '/usr/bin/bash (deleted)',
+      '/tmp/agy.123.old',
+      '/opt/antigravity/bin/agy.0.old',
+      '/home/user/.local/bin/other.12345.old',
+      '/home/user/.local/bin/other.12345.old (deleted)',
+      '/home/user/.local/bin/agy2.12345.old',
+      '/home/user/.local/bin/myagy.12345.old',
+      '/home/user/.local/bin/agy.backup',
+      '/home/user/.local/bin/agy.old',
+      '/home/user/.local/bin/agy..old',
+      '/home/user/.local/bin/agy.12345.old.extra',
+      '/home/user/.local/bin/agy.12345.old2',
+      '/home/user/.local/bin/agy.12345.OLD',
+      '/home/user/.local/bin/agy.abc.old',
+      '/home/user/.local/bin/agy.123abc.old',
+      '/home/user/.local/bin/agy.12.34.old',
+      '/home/user/.local/bin/agy.-123.old',
+      '/home/user/.local/bin/agy. 123.old',
+      '/home/user/.local/bin/agy.123.old.456.old',
+      '/home/user/.local/bin/agy (deleted).12345.old',
+      '/home/user/.local/bin/agy.12345.old (deleted) (deleted)',
+      '',
+      ' (deleted)',
+    ];
+    for (const candidate of rejected) {
+      expect(isMatchingAntigravityServerExe(candidate, expected), candidate).toBe(false);
+    }
+    expect(isMatchingAntigravityServerExe('/home/user/.local/bin/agy.12345.old', '')).toBe(false);
+    expect(isMatchingAntigravityServerExe('/.12345.old', '/')).toBe(false);
+  });
+
+  it('attests Linux /proc/<pid>/exe during discovery for in-place .old upgrades and rejects mismatched PIDs', () => {
+    const realBinDir = join(tempHome, 'real-home', '.local', 'bin');
+    const otherBinDir = join(tempHome, 'other-bin');
+    mkdirSync(realBinDir, { recursive: true });
+    mkdirSync(otherBinDir, { recursive: true });
+    const symlinkHome = join(tempHome, 'link-home');
+    symlinkSync(join(tempHome, 'real-home'), symlinkHome);
+    const symlinkExpectedExe = join(symlinkHome, '.local', 'bin', 'agy');
+
+    writeServerFile(tempHome, {
+      schemaVersion: 1,
+      protocolVersion: 1,
+      pid: process.pid,
+      port: 13733,
+      csrfToken: 'valid-token',
+      mode: 'local',
+      version: '1.6.1',
+      exePath: symlinkExpectedExe,
+    });
+
+    const acceptedExeLinks = [
+      symlinkExpectedExe,
+      `${symlinkExpectedExe} (deleted)`,
+      join(symlinkHome, '.local', 'bin', 'agy.1234567890123456789.old'),
+      `${join(symlinkHome, '.local', 'bin', 'agy.1234567890123456789.old')} (deleted)`,
+      join(realBinDir, 'agy.1234567890123456789.old'),
+      `${join(realBinDir, 'agy.1234567890123456789.old')} (deleted)`,
+    ];
+    for (const exeLink of acceptedExeLinks) {
+      const discovered = discoverAntigravityCliServer({
+        home: tempHome,
+        platform: 'linux',
+        isProcessAlive: () => true,
+        readStartIdentity: () => 'start-id-1',
+        readExeLink: () => exeLink,
+      });
+      expect(discovered.port, exeLink).toBe(13733);
+    }
+
+    const rejectedExeLinks = [
+      '/usr/bin/bash',
+      '/tmp/agy.123.old',
+      join(otherBinDir, 'agy.1234567890123456789.old'),
+      join(realBinDir, 'other.12345.old'),
+      join(realBinDir, 'agy.backup'),
+      join(realBinDir, 'agy.12345.old.extra'),
+      join(realBinDir, 'agy..old'),
+      join(realBinDir, 'agy.abc.old'),
+      '',
+      ' (deleted)',
+    ];
+    for (const exeLink of rejectedExeLinks) {
+      expect(() => discoverAntigravityCliServer({
+        home: tempHome,
+        platform: 'linux',
+        isProcessAlive: () => true,
+        readStartIdentity: () => 'start-id-1',
+        readExeLink: () => exeLink,
+      }), exeLink || '<empty>').toThrow(/executable mismatch/);
+    }
+
+    // Unreadable / unavailable /proc/<pid>/exe (e.g. undefined or EACCES/ENOENT) stays non-fatal
+    expect(discoverAntigravityCliServer({
+      home: tempHome,
+      platform: 'linux',
+      isProcessAlive: () => true,
+      readStartIdentity: () => 'start-id-1',
+      readExeLink: () => undefined,
+    }).port).toBe(13733);
+
+    expect(discoverAntigravityCliServer({
+      home: tempHome,
+      platform: 'linux',
+      isProcessAlive: () => true,
+      readStartIdentity: () => 'start-id-1',
+      readExeLink: () => {
+        const err = new Error('EACCES') as NodeJS.ErrnoException;
+        err.code = 'EACCES';
+        throw err;
+      },
     }).port).toBe(13733);
   });
 });

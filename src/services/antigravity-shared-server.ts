@@ -10,7 +10,7 @@
  * - All RPC calls strictly use `loopbackFetch` against `http://127.0.0.1:<port>`.
  */
 
-import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync } from 'node:fs';
+import { closeSync, constants, fstatSync, openSync, readFileSync, readlinkSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { loopbackFetch } from '../core/loopback-fetch.js';
@@ -73,6 +73,67 @@ export interface DiscoverAntigravityServerOptions {
   platform?: NodeJS.Platform;
   isProcessAlive?: (pid: number) => boolean;
   readStartIdentity?: (pid: number) => string | undefined;
+  readExeLink?: (pid: number) => string | undefined;
+}
+
+const LINUX_DELETED_SUFFIX = ' (deleted)';
+
+function stripLinuxDeletedSuffix(path: string): string {
+  return path.endsWith(LINUX_DELETED_SUFFIX)
+    ? path.slice(0, -LINUX_DELETED_SUFFIX.length)
+    : path;
+}
+
+function sameExecutableDirectory(
+  liveExe: string,
+  expectedExePath: string,
+  resolveRealpath: (path: string) => string = realpathSync,
+): boolean {
+  const liveDir = dirname(resolve(liveExe));
+  const expectedDir = dirname(resolve(expectedExePath));
+  if (liveDir === expectedDir) return true;
+  try {
+    return resolveRealpath(liveDir) === resolveRealpath(expectedDir);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Check whether a Linux `/proc/<pid>/exe` link target matches the `exePath`
+ * recorded in `cli-server.json`.
+ *
+ * Accepts:
+ * - Exact resolved path or basename match (after stripping a single trailing
+ *   `" (deleted)"` suffix from an unlinked executable).
+ * - In-place self-upgrade renames in the same directory (resolved via path
+ *   or realpath for symlinked parent directories) of the form
+ *   `<basename>.<digits>.old` (including `<basename>.<digits>.old (deleted)`
+ *   if the renamed binary was subsequently unlinked).
+ *
+ * Rejects unrelated binaries, cross-directory `.old` paths, and malformed
+ * suffixes to preserve PID-reuse attestation.
+ */
+export function isMatchingAntigravityServerExe(
+  rawLiveExe: string,
+  expectedExePath: string,
+  resolveRealpath: (path: string) => string = realpathSync,
+): boolean {
+  if (!expectedExePath) return false;
+  const liveExe = stripLinuxDeletedSuffix(rawLiveExe);
+  if (!liveExe) return false;
+  const expectedBase = basename(expectedExePath);
+  if (!expectedBase) return false;
+  if (resolve(liveExe) === resolve(expectedExePath)) return true;
+  const liveBase = basename(liveExe);
+  if (liveBase === expectedBase) return true;
+  const prefix = `${expectedBase}.`;
+  const suffix = '.old';
+  if (liveBase.length <= prefix.length + suffix.length) return false;
+  if (!liveBase.startsWith(prefix) || !liveBase.endsWith(suffix)) return false;
+  const stamp = liveBase.slice(prefix.length, -suffix.length);
+  if (!/^[0-9]+$/.test(stamp)) return false;
+  return sameExecutableDirectory(liveExe, expectedExePath, resolveRealpath);
 }
 
 export function resolveAntigravityServerFilePath(
@@ -307,14 +368,17 @@ function discoverAntigravityCliServerInner(
     : undefined;
 
   // On live Linux hosts, when exePath is recorded, verify /proc/<pid>/exe does
-  // not point to an unrelated recycled binary (ignore " (deleted)" suffix from
-  // in-place upgrades).
-  if (platform === 'linux' && exePath && !opts.readStartIdentity) {
+  // not point to an unrelated recycled binary (tolerating " (deleted)" and
+  // same-directory "<basename>.<digits>.old" from in-place upgrades).
+  if (platform === 'linux' && exePath && (opts.readExeLink || !opts.readStartIdentity)) {
+    const readExe = opts.readExeLink ?? ((targetPid: number) => readlinkSync(`/proc/${targetPid}/exe`));
     try {
-      const liveExe = readlinkSync(`/proc/${pid}/exe`).replace(/ \(deleted\)$/, '');
-      if (liveExe && resolve(liveExe) !== resolve(exePath) && basename(liveExe) !== basename(exePath)) {
+      const rawLiveExe = readExe(pid);
+      if (rawLiveExe !== undefined && !isMatchingAntigravityServerExe(rawLiveExe, exePath)) {
+        const liveExe = stripLinuxDeletedSuffix(rawLiveExe);
+        const found = (liveExe ? basename(liveExe) : '') || 'unknown';
         throw new Error(
-          `Antigravity shared server pid ${pid} executable mismatch (expected ${basename(exePath)}, found ${basename(liveExe)})`,
+          `Antigravity shared server pid ${pid} executable mismatch (expected ${basename(exePath)}, found ${found})`,
         );
       }
     } catch (err) {
