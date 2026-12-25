@@ -4,7 +4,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
 import { getBotCardPrefs, updateBotCardPrefs } from '../src/services/card-prefs-store.js';
-import { applyConfigField, findConfigField } from '../src/services/bot-config-store.js';
+import { applyConfigField, coerceConfigValue, findConfigField } from '../src/services/bot-config-store.js';
 import {
   broadcastFoldBackgroundUpdatesToWorkers,
   registerFoldBackgroundUpdatesChangeHandler,
@@ -307,6 +307,20 @@ describe('replyCardMermaid preference', () => {
     await updateBotCardPrefs('cli_mermaid_one', { replyCardMermaid: false });
     expect(f.read()[0]).not.toHaveProperty('replyCardMermaid');
     expect(getBot('cli_mermaid_one').config.replyCardMermaid).toBeUndefined();
+  });
+
+  it.each([
+    ['replyCardMermaidMaxDiagrams', 12, 33],
+    ['replyCardMermaidTimeoutSeconds', 22, 0],
+    ['replyCardMermaidCacheHours', 0, -1],
+  ] as const)('validates and saves %s through /botconfig', async (key, value, invalid) => {
+    fixture();
+    const field = findConfigField(key)!;
+    expect(coerceConfigValue(field, String(invalid)).ok).toBe(false);
+    expect(coerceConfigValue(field, String(value))).toMatchObject({ ok: true, value });
+    expect((await applyConfigField('cli_mermaid_one', field, value)).ok).toBe(true);
+    expect(getBotCardPrefs('cli_mermaid_one')[key]).toBe(value);
+    expect(getBotCardPrefs('cli_mermaid_two')[key]).not.toBe(value);
   });
 
   it('supports the /botconfig field spec round trip', async () => {

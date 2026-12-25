@@ -396,7 +396,22 @@ Dashboard「Bot 配置 → 回复风格」可以调整：是否给 agent 注入�
 
 ### 在最终答复中显示 Mermaid 图（Linux） {#reply-mermaid}
 
-在 `bots.json` 的目标机器人条目中设置 `"replyCardMermaid": true`，重启后生效。默认关闭。启用后，飞书最终答复里的顶层 `mermaid` 代码块会在原位置显示为可预览的 PNG。适用于普通话题的 `botmux send --response-kind final`、自动转发的答复和 Codex App 共享对话中的助手正文。保留会话原文、引用的提问、进度消息和普通代码块。自定义卡、文件沙盒与只读隔离会话不启用此转换。
+在 Dashboard 的 **Bot 配置 → 消息卡片 → 任务卡片 → Mermaid 图表** 中，点「检测依赖」会在本机沙箱里试绘内置示例，不读取对话、不上传图片。开关即时保存。修改三个整数后点「保存参数」，下一次生成答复时生效，无需重启。
+
+![Mermaid 配置示例](/img/reply-mermaid-settings-zh.png)
+
+也可以在 `bots.json` 中手动编辑目标机器人，重启 Botmux 后生效。
+
+也可以用 `/botconfig set` 修改下列字段，例如 `/botconfig set replyCardMermaidMaxDiagrams 8`。
+
+| 配置项 | 默认值 | 范围 |
+| --- | --- | --- |
+| `replyCardMermaid` | `false` | `true` 或 `false` |
+| `replyCardMermaidMaxDiagrams` | 4 | 1–32，每条答复中不同图表的数量上限 |
+| `replyCardMermaidTimeoutSeconds` | 10 | 1–60 秒，整条答复共用，含上传 |
+| `replyCardMermaidCacheHours` | 168 | 0–720 小时，0 跳过缓存读写 |
+
+启用后，飞书最终答复里的顶层 `mermaid` 代码块会在原位置显示为可预览的 PNG。适用于普通话题的 `botmux send --response-kind final`、自动转发的答复和 Codex App 共享对话中的助手正文。保留会话原文、引用的提问、进度消息和普通代码块。自定义卡、文件沙盒与只读隔离会话不启用此转换。
 
 ````markdown
 ```mermaid
@@ -419,7 +434,7 @@ PUPPETEER_CACHE_DIR="$PWD/browser" PUPPETEER_SKIP_CHROME_DOWNLOAD=true \
   npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
 ```
 
-渲染器使用独立网络和文件系统，仅挂载系统运行库、字体、Node 与专用渲染环境，保留 Chrome 沙箱。不要在渲染目录放凭据或项目数据。没有可用沙箱时保留源码。使用白底、2 倍缩放，每轮答复最多渲染 4 个不同的图，每图上限 16 KiB，同一数据目录最多并行渲染 2 个。包含外部资源、配置指令、未闭合或嵌套的代码块保持原样。渲染或上传失败、超出 10 秒总等待时间时保留对应源码。独立缓存 `mermaid-images/` 按应用与图内容区分，最多复用 7 天，仅保存摘要、到期时间与飞书图片键。`--dry-run` 不执行渲染或上传。
+渲染器使用独立网络和文件系统，仅挂载系统运行库、字体、Node 与专用渲染环境，保留 Chrome 沙箱。不要在渲染目录放凭据或项目数据。没有可用沙箱时保留源码。使用白底、2 倍缩放，每图上限 16 KiB，同一数据目录最多并行渲染 2 个。相同图表只计一次。超过上限的图、包含外部资源或配置指令的图、未闭合或嵌套的代码块保持原样。渲染失败、上传失败或超时的图保留源码。独立缓存 `mermaid-images/` 按应用与图内容区分，仅保存摘要、时间戳和飞书图片键。缩短有效期也会限制旧缓存。关闭缓存不会删除已上传的图片。`--dry-run` 不执行渲染或上传。
 
 ### 在消息里画图表（vega-lite）
 

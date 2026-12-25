@@ -44,13 +44,13 @@ describe('real CLI send into a running reply card', () => {
     if (process.platform !== 'linux') return;
     const root = mkdtempSync(join(tmpdir(), 'reply-mermaid-'));
     const dataDir = join(root, 'data');
-    const content = '~~~mermaid\ngraph LR\nA --> B\n~~~';
+    const content = '~~~mermaid\ngraph LR\nA --> B\n~~~\n~~~mermaid\ngraph LR\nA --> C\n~~~';
     try {
       mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
       writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
         larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified',
-        ...(enabled ? { replyCardMermaid: true } : {}),
+        ...(enabled ? { replyCardMermaid: true, replyCardMermaidMaxDiagrams: 1 } : {}),
       }]));
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
         ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
@@ -78,6 +78,7 @@ describe('real CLI send into a running reply card', () => {
         } else {
           expect(record.finalText).toBe(content);
           expect(record.finalCard?.includes('img_v3_diagram')).toBe(enabled);
+          expect(record.finalCard).toContain('A --> C');
         }
       }
     } finally { rmSync(root, { recursive: true, force: true }); }

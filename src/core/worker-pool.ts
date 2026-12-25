@@ -49327,8 +49327,10 @@ function deliverFinalOutput(
         const displayText = sanitizeLocalAddressText(renderedAssistantText,
           localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
         renderedAssistantText = await renderReplyMermaid(displayText, {
+          get settings() { return getBot(ds.larkAppId).config; },
           appId: ds.larkAppId, dataDir: config.session.dataDir,
-          owns: () => isStillOwned() && ds.session.status !== 'closed',
+          owns: () => isStillOwned() && ds.session.status !== 'closed' && !replyCardSandboxBlocked(ds)
+            && getBot(ds.larkAppId).config.replyCardMermaid === true,
           upload: (png, signal) => uploadImage(ds.larkAppId, png, { sensitive: true, signal }),
         });
       }

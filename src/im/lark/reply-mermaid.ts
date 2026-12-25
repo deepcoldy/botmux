@@ -1,17 +1,19 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdir, readFile } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { access, mkdir, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import MarkdownIt from 'markdown-it';
 import { detectImageFormat } from '../../core/attachment-image-format.js';
+import { mermaidSettings, type MermaidInput } from '../../services/reply-mermaid-settings.js';
 import { atomicWriteFile } from '../../utils/atomic-write.js';
 import { FileLockTimeoutError, withFileLock } from '../../utils/file-lock.js';
 import { FEISHU_IMG_KEY } from './card-markdown-image-references.js';
 
 const parser = new MarkdownIt({ html: false, linkify: false });
-const WEEK = 7 * 24 * 60 * 60 * 1000;
+const HOUR = 3_600_000;
+const LEGACY_TTL = 7 * 24 * HOUR;
 const MAX_PNG = 8 * 1024 * 1024;
 
 interface MermaidOptions {
@@ -20,15 +22,21 @@ interface MermaidOptions {
   upload: (png: Buffer, signal: AbortSignal) => Promise<string>;
   owns: () => boolean;
   render?: (source: string, signal: AbortSignal) => Promise<Buffer>;
+  settings?: MermaidInput;
   timeoutMs?: number;
+}
+
+function rendererPaths() {
+  const root = join(homedir(), '.local', 'share', 'mermaid-cli');
+  const bwrap = existsSync('/usr/bin/bwrap') ? '/usr/bin/bwrap' : join(root, 'bin', 'bwrap');
+  return { root, bwrap };
 }
 
 /** Untrusted diagrams. No network, no host home/workspace, no shell, no
  * inherited credentials, no writable bind mounts. Never retry outside bwrap.
  * Only a dedicated installation and system runtime/fonts enter the namespace. */
 export function renderMermaidPng(source: string, signal: AbortSignal): Promise<Buffer> {
-  const root = join(homedir(), '.local', 'share', 'mermaid-cli');
-  const bwrap = existsSync('/usr/bin/bwrap') ? '/usr/bin/bwrap' : join(root, 'bin', 'bwrap');
+  const { root, bwrap } = rendererPaths();
   const args = [
     '--unshare-all', '--die-with-parent', '--new-session', '--clearenv',
     // Chrome refuses to start as root even inside a namespace; run as an
@@ -68,17 +76,57 @@ async function withRendererSlot(dir: string, signal: AbortSignal, run: () => Pro
   }
 }
 
-async function imageFor(source: string, opts: MermaidOptions, signal: AbortSignal): Promise<string | undefined> {
+// One probe per daemon at a time, using the same renderer slots as real replies.
+// Only fixed status codes reach the Dashboard. No diagram, path, stderr or credentials.
+type ProbeResult = { status: 'ready' | 'unsupported' | 'missing' | 'busy' | 'failed' | 'timeout'; missing: string[] };
+let probe: Promise<ProbeResult> | undefined;
+export function checkMermaidDependencies(dataDir: string): Promise<ProbeResult> {
+  if (probe) return probe;
+  probe = probeRenderer(dataDir).finally(() => { probe = undefined; });
+  return probe;
+}
+
+async function probeRenderer(dataDir: string): Promise<ProbeResult> {
+  const missing: string[] = [];
+  if (process.platform !== 'linux') return { status: 'unsupported', missing };
+  const { root, bwrap } = rendererPaths();
+  for (const [name, file] of [
+    ['Node.js', '/usr/bin/node'], ['bubblewrap', bwrap],
+    ['Mermaid CLI', join(root, 'node_modules/.bin/mmdc')], ['Chrome', join(root, 'browser')],
+  ] as const) {
+    try { await access(file, constants.X_OK); } catch { missing.push(name); }
+  }
+  if (missing.length) return { status: 'missing', missing };
+  const signal = AbortSignal.timeout(8_000);
+  try {
+    const dir = join(dataDir, 'mermaid-images');
+    await mkdir(dir, { recursive: true, mode: 0o700 });
+    const png = await withRendererSlot(dir, signal, () => renderMermaidPng('graph LR\nA[开始] --> B[完成]', signal));
+    if (signal.aborted) return { status: 'timeout', missing };
+    if (!png) return { status: 'busy', missing };
+    return { status: detectImageFormat(png)?.extension === '.png' ? 'ready' : 'failed', missing };
+  } catch {
+    return { status: signal.aborted ? 'timeout' : 'failed', missing };
+  }
+}
+
+async function imageFor(source: string, opts: MermaidOptions, signal: AbortSignal, ttl: number): Promise<string | undefined> {
   const dir = join(opts.dataDir, 'mermaid-images');
   // Direct-mapped slots bound cache size even across short-lived CLI sends.
   // Only cache the digest, expiry and image key, never the source or PNG.
   const hash = createHash('sha256').update(JSON.stringify([1, opts.appId, source])).digest('hex');
   const path = join(dir, hash.slice(0, 3) + '.json');
-  try {
-    const entry = JSON.parse(await readFile(path, 'utf8'));
-    if (entry.hash === hash && entry.expires > Date.now() && typeof entry.key === 'string'
-      && FEISHU_IMG_KEY.test(entry.key)) return entry.key;
-  } catch { /* missing or damaged entry */ }
+  if (ttl > 0) {
+    try {
+      const entry = JSON.parse(await readFile(path, 'utf8'));
+      // A shorter setting also limits existing entries. Older entries had a fixed 7-day TTL.
+      const created = entry.created ?? (entry.expires - LEGACY_TTL);
+      const now = Date.now();
+      if (entry.hash === hash && Number.isFinite(created) && Number.isFinite(entry.expires)
+        && created <= now && now < Math.min(entry.expires, created + ttl)
+        && typeof entry.key === 'string' && FEISHU_IMG_KEY.test(entry.key)) return entry.key;
+    } catch { /* missing or damaged entry */ }
+  }
   if (signal.aborted || !opts.owns()) return;
   await mkdir(dir, { recursive: true, mode: 0o700 });
   const png = await withRendererSlot(dir, signal, () => (opts.render ?? renderMermaidPng)(source, signal));
@@ -86,8 +134,13 @@ async function imageFor(source: string, opts: MermaidOptions, signal: AbortSigna
     || signal.aborted || !opts.owns()) return;
   const key = await opts.upload(png, signal);
   if (signal.aborted || !opts.owns() || !FEISHU_IMG_KEY.test(key)) return;
-  await atomicWriteFile(path, JSON.stringify({ hash, key, expires: Date.now() + WEEK }),
-    { mode: 0o600, followTargetSymlink: false }).catch(() => {});
+  // Disabling the cache while the renderer is busy also prevents a late write.
+  const writeTtl = Math.min(ttl, mermaidSettings(opts.settings).replyCardMermaidCacheHours * HOUR);
+  if (writeTtl > 0) {
+    const created = Date.now();
+    await atomicWriteFile(path, JSON.stringify({ hash, key, created, expires: created + writeTtl }),
+      { mode: 0o600, followTargetSymlink: false }).catch(() => {});
+  }
   return key;
 }
 
@@ -98,9 +151,10 @@ export async function renderReplyMermaid(markdown: string, opts: MermaidOptions)
   // computed with different boundaries to the original string.
   if (process.platform !== 'linux' || !/mermaid/i.test(markdown) || markdown.length > 128 * 1024
     || /\r(?!\n)/.test(markdown)) return markdown;
+  const limits = mermaidSettings(opts.settings);
   const controller = new AbortController();
   const { signal } = controller;
-  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? 10_000);
+  const timer = setTimeout(() => controller.abort(), opts.timeoutMs ?? limits.replyCardMermaidTimeoutSeconds * 1000);
   try {
     const lines = markdown.split(/(?<=\n)/);
     const ranges: { start: number; end: number; source: string }[] = [];
@@ -113,7 +167,7 @@ export async function renderReplyMermaid(markdown: string, opts: MermaidOptions)
       if (!close.startsWith(token.markup) || close !== token.markup[0]!.repeat(close.length)
         || !source.trim() || Buffer.byteLength(source) > 16 * 1024
         || /^\s*---|%%\s*\{|(?:https?|file|data|javascript):|<\s*(?:img|image|script|iframe)\b/i.test(source)) continue;
-      if (!results.has(source) && results.size >= 4) continue;
+      if (!results.has(source) && results.size >= limits.replyCardMermaidMaxDiagrams) continue;
       results.set(source, undefined);
       ranges.push({ start, end, source });
     }
@@ -122,7 +176,7 @@ export async function renderReplyMermaid(markdown: string, opts: MermaidOptions)
     const worker = async () => {
       for (const source of queue) {
         if (signal.aborted) return;
-        const key = await imageFor(source, opts, signal).catch(() => undefined);
+        const key = await imageFor(source, opts, signal, limits.replyCardMermaidCacheHours * HOUR).catch(() => undefined);
         if (!signal.aborted) results.set(source, key);
       }
     };

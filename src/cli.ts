@@ -18999,6 +18999,7 @@ async function cmdSend(
         && !sendTopLevel && targetChatId.startsWith('oc_') && /mermaid/i.test(text)
         && getBot(appId).config.replyCardMermaid === true
           ? await renderReplyMermaid(text, {
+              settings: getBot(appId).config,
               appId, dataDir: resolveDataDir(), owns: () => true,
               upload: async (png, signal) => {
                 await revalidateIsolatedOriginBeforeEffect();

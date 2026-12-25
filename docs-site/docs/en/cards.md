@@ -396,7 +396,22 @@ In the Dashboard under "Bot config → Reply Style" you can set whether the five
 
 ### Mermaid diagrams in final replies (Linux) {#reply-mermaid}
 
-Set `"replyCardMermaid": true` on the target bot in `bots.json` and restart Botmux. The default is off. A top-level `mermaid` fence becomes an inline PNG at the same position in the final Feishu reply. This covers ordinary `botmux send --response-kind final` replies, automatic forwarding and assistant answers synced from the Codex App. The original conversation, quoted question, progress messages and ordinary code stay intact. Custom cards and sessions with file sandboxing or read isolation are excluded.
+Open **Dashboard → Bot Config → Message cards → Task Cards → Mermaid diagrams** for a Feishu bot. Use **Check dependencies** to render a built-in sample inside the local sandbox. Nothing is uploaded and the test doesn't use a conversation. The switch saves immediately. Change the three integer fields and select **Save limits**. The new settings apply to subsequent replies without restarting.
+
+![Mermaid controls with example settings](/img/reply-mermaid-settings-en.png)
+
+You can also set these fields in the target bot's `bots.json` entry and restart Botmux.
+
+The same keys are available through `/botconfig set`, for example `/botconfig set replyCardMermaidMaxDiagrams 8`.
+
+| Field | Default | Accepted values |
+| --- | --- | --- |
+| `replyCardMermaid` | `false` | `true` or `false` |
+| `replyCardMermaidMaxDiagrams` | 4 | 1–32 distinct diagrams per reply |
+| `replyCardMermaidTimeoutSeconds` | 10 | 1–60 seconds total, including uploads |
+| `replyCardMermaidCacheHours` | 168 | 0–720 hours. Set to 0 to bypass cache reads and writes |
+
+A top-level `mermaid` fence becomes an inline PNG at the same position in the final Feishu reply. This covers ordinary `botmux send --response-kind final` replies, automatic forwarding and assistant answers synced from the Codex App. The original conversation, quoted question, progress messages and ordinary code stay intact. Custom cards and sessions with file sandboxing or read isolation are excluded.
 
 Install a dedicated renderer under the account running Botmux. The host needs unprivileged Linux user namespaces, bubblewrap at `/usr/bin/bwrap`, Node at `/usr/bin/node` ≥ 22.13 (the renderer executes that exact path; another Node on PATH is not used), Chrome runtime libraries and fonts. This example uses Node 22. Running Botmux as root is supported: the renderer runs as an unprivileged uid inside the namespace while Chrome sandboxing stays enabled.
 
@@ -407,7 +422,7 @@ PUPPETEER_CACHE_DIR="$PWD/browser" PUPPETEER_SKIP_CHROME_DOWNLOAD=true \
   npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
 ```
 
-The renderer runs without external networking, with only the system runtime, fonts, Node and dedicated installation mounted. Chrome sandboxing stays enabled. Keep credentials and projects out of the renderer directory. If sandboxing is unavailable, the source stays visible. PNGs use a white background and 2× scale. Each answer can render up to four unique diagrams of 16 KiB each, with two concurrent renders per data directory. Nested or unfinished fences, configuration directives and external resource references stay as code. Rendering failures, upload failures and the 10-second overall deadline preserve the affected source. The separate `mermaid-images/` cache stores only a digest, expiry and Feishu image key, scoped by app and diagram for up to seven days. Dry runs skip rendering and uploads.
+The renderer runs without external networking, with only the system runtime, fonts, Node and dedicated installation mounted. Chrome sandboxing stays enabled. Keep credentials and projects out of the renderer directory. If sandboxing is unavailable, the source stays visible. PNGs use a white background and 2× scale. The renderer accepts up to 16 KiB per diagram with two concurrent renders per data directory. Repeated diagrams count once. Extra diagrams, nested or unfinished fences, configuration directives and external references stay as code. A failed render or upload, or a timeout, leaves the affected source in place. The app-scoped `mermaid-images/` cache stores a digest, timestamps and a Feishu image key. Shorter lifetimes also apply to existing entries. Disabling the cache does not delete uploaded images. Dry runs skip rendering and uploads.
 
 ### Charts in messages (vega-lite)
 
