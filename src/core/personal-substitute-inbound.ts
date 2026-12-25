@@ -19,6 +19,10 @@ import {
 } from './personal-substitute-runtime.js';
 import { personalSubstituteTransport, type PersonalSubstituteGlobalConfig } from './personal-substitute-config.js';
 import {
+  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionRoutingAnchor,
+} from './personal-substitute-session-lane.js';
+import {
   createImUserBridgeGateway,
   type ImUserBridgeGateway,
 } from './plugins/im-user-bridge/gateway.js';
@@ -314,7 +318,11 @@ export function admitPersonalSubstituteInboundMessage(input: {
     if (message.chatMode === 'topic' && mode.personalSubstitute.topicGroups === false) {
       return { ok: false, reason: 'topic_disabled', gate };
     }
-    const trust = personalSubstituteTrustAdmission(mode.personalSubstitute, { external: message.isExternal });
+    const trust = personalSubstituteTrustAdmission(
+      mode.personalSubstitute,
+      { external: message.isExternal },
+      { ownerSender },
+    );
     if (!trust.allow) return { ok: false, reason: 'external_blocked', gate };
 
     const replyMessageId = message.openMessageId ?? message.providerMessageId;
@@ -456,6 +464,8 @@ export function createPersonalSubstituteInboundDelivery(
       const topic = message.chatMode === 'topic';
       const scope: RoutingContext['scope'] = topic ? 'thread' : 'chat';
       const anchor = topic ? admission.replyTarget.rootMessageId ?? messageId : chatId;
+      const sessionLane = personalSubstituteSessionLaneForReadOnly(admission.readOnly);
+      const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(anchor, sessionLane);
       const substituteTrigger: NonNullable<RoutingContext['substituteTrigger']> = {
         target: {
           ...(target.name ? { name: target.name } : {}),
@@ -473,6 +483,7 @@ export function createPersonalSubstituteInboundDelivery(
         ),
         ...(admission.customPrompt ? { customPrompt: admission.customPrompt } : {}),
         personalSubstitute: true,
+        sessionLane,
         personalEvidence: {
           chatType: message.chatType,
           targetMentioned: message.mentions.some(mention => mention.isSelf === true
@@ -513,6 +524,7 @@ export function createPersonalSubstituteInboundDelivery(
         chatType: message.chatType,
         scope,
         anchor,
+        runtimeRoutingAnchor,
         larkAppId: options.larkAppId,
         substituteTrigger,
         personalBridgeInbound: true,
@@ -521,7 +533,7 @@ export function createPersonalSubstituteInboundDelivery(
         ...(!topic && admission.replyTarget.mode !== 'plain' && admission.replyTarget.rootMessageId
           ? { replyRootId: admission.replyTarget.rootMessageId } : {}),
       };
-      const ownsSession = options.ownsSession(anchor);
+      const ownsSession = options.ownsSession(runtimeRoutingAnchor);
       if (topic && ownsSession && mode.personalSubstitute.topicActiveSessionTrigger === false) return;
       if (ownsSession) await options.handleThreadReply(data, ctx);
       else await options.handleNewTopic(data, ctx);

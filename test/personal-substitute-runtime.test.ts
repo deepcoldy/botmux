@@ -54,18 +54,29 @@ describe('personal substitute target identity revalidation', () => {
 });
 
 describe('personal substitute external-chat trust', () => {
-  it('silently refuses external/unknown evidence by default', () => {
-    expect(personalSubstituteTrustAdmission(personal(), { external: true })).toEqual({ allow: false });
+  it('silently refuses external/unknown evidence by default for owner and other senders', () => {
+    for (const ownerSender of [true, false]) {
+      expect(personalSubstituteTrustAdmission(personal(), { external: true }, { ownerSender })).toEqual({ allow: false });
+    }
   });
 
-  it('uses the full read-only preset internally and forces the cropped set externally', () => {
-    expect(personalSubstituteTrustAdmission(personal(), { external: false })).toEqual({ allow: true, readOnly: true });
-    expect(personalSubstituteTrustAdmission(personal({ allowExternal: true }), { external: true }))
-      .toEqual({ allow: true, readOnly: true });
-    expect(personalSubstituteTrustAdmission(personal({ allowExternal: true, readOnlyTools: false }), { external: true }))
-      .toEqual({ allow: true, readOnly: true });
-    expect(personalSubstituteTrustAdmission(personal({ allowExternal: true, readOnlyTools: false }), { external: false }))
-      .toEqual({ allow: true, readOnly: false });
+  it.each([
+    { external: false, ownerSender: true, readOnlyTools: true, readOnly: false },
+    { external: false, ownerSender: true, readOnlyTools: false, readOnly: false },
+    { external: false, ownerSender: false, readOnlyTools: true, readOnly: true },
+    { external: false, ownerSender: false, readOnlyTools: false, readOnly: false },
+    { external: true, ownerSender: true, readOnlyTools: true, readOnly: true },
+    { external: true, ownerSender: true, readOnlyTools: false, readOnly: true },
+    { external: true, ownerSender: false, readOnlyTools: true, readOnly: true },
+    { external: true, ownerSender: false, readOnlyTools: false, readOnly: true },
+  ])('applies the trust matrix: external=$external owner=$ownerSender readOnlyTools=$readOnlyTools', (
+    { external, ownerSender, readOnlyTools, readOnly },
+  ) => {
+    expect(personalSubstituteTrustAdmission(
+      personal({ allowExternal: true, readOnlyTools }),
+      { external },
+      { ownerSender },
+    )).toEqual({ allow: true, readOnly });
   });
 });
 

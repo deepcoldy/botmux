@@ -3071,7 +3071,7 @@ export const zh = {
   'settings.personalSubstituteSignature': 'AI 分身末尾签名（可选）',
   'settings.personalSubstituteSignatureHelp': '默认填入明确的 AI 回复签名，用于识别桥接回流的本人消息并避免误判为真人在场；清空后保存表示不附加签名。',
   'settings.personalSubstituteReadOnlyTools': '强制只读工具模式',
-  'settings.personalSubstituteReadOnlyToolsHelp': '默认开启。只允许审核过的只读工具，硬禁文件写入与 Bash/shell；实际支持情况取决于目标 Bot 的 CLI。',
+  'settings.personalSubstituteReadOnlyToolsHelp': '默认开启。开启后对他人触发强制启用只读工具沙箱；外群无论由谁触发都强制只读。owner 本人在内部群或私聊触发时不受此限制，并使用与他人只读会话严格隔离的独立会话。沙箱只允许审核过的只读工具，硬禁文件写入与 Bash/shell；实际支持情况取决于目标 Bot 的 CLI。',
   'settings.personalSubstituteExternalReadOnlyHelp': '外部群或 external 状态未知时会进一步裁掉跨会话私聊、内部文档与通讯录读取，仅保留当前上下文、联网只读和文件只读。',
   'settings.personalSubstituteReadOnlyTargetWarning': '所选 Bot 的 CLI 不支持强制只读。若要开启代答，请先选择支持的 CLI 或明确关闭只读；不要把它视为已经存在的安全边界。',
   'settings.personalSubstituteTargetRequired': '开启 AI 分身前必须先选择目标 Bot。',

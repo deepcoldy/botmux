@@ -4,7 +4,8 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { t } from '../src/i18n/index.js';
-import type { DaemonSession } from '../src/core/types.js';
+import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { Session } from '../src/types.js';
 import type { DurableJson, InboxClaim, SessionLease } from '../src/services/durable-coordination.js';
 import { SqliteDurableCoordinationStore } from '../src/services/sqlite-durable-coordination.js';
@@ -542,6 +543,78 @@ describe('durable Lark session control runtime', () => {
       await facade.stop();
       await store.close();
     }
+  });
+
+  it.each([
+    { lane: 'unrestricted', action: 'close' },
+    { lane: 'unrestricted', action: 'resume' },
+    { lane: 'read-only', action: 'close' },
+    { lane: 'read-only', action: 'resume' },
+  ] as const)('resolves and settles $action cards for a $lane personal session', async ({ lane, action }) => {
+    const dir = mkdtempSync(join(tmpdir(), `botmux-control-personal-${action}-`));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    const runtimeKey = sessionKey(personalSubstituteSessionRoutingAnchor('om_root', lane), 'cli_test');
+    const wrap = (current: Session): DaemonSession => ({
+      session: current, larkAppId: 'cli_test', chatId: current.chatId, chatType: 'group',
+      scope: 'thread', streamCardId: 'om_card',
+    }) as DaemonSession;
+    let persisted = session({
+      status: action === 'close' ? 'active' : 'closed',
+      ...(action === 'resume' ? { closedAt: '2026-10-09T00:01:00.000Z' } : {}),
+      personalSubstituteSessionLane: lane,
+    });
+    let active = action === 'close' ? wrap(persisted) : undefined;
+    await admitDurableLarkSession({ facade, message: message(), session: persisted });
+    expect(await store.readSession(sessionKey('om_root', 'cli_test'))).toBeUndefined();
+    expect(canonicalPrimarySession(await store.readSession(runtimeKey))?.sessionId).toBe('session-1');
+
+    const closeSession = vi.fn(async () => {
+      persisted = { ...persisted, status: 'closed', closedAt: '2026-10-09T00:01:00.000Z' };
+      active = undefined;
+      return { ok: true, outcome: 'closed' as const, alreadyClosed: false };
+    });
+    const resumeSession = vi.fn(async () => {
+      persisted = { ...persisted, status: 'active', closedAt: undefined };
+      active = wrap(persisted);
+      return { ok: true as const, ds: active };
+    });
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test', privateCard: false, store, facade: () => facade,
+      listActiveSessions: () => active ? [active] : [], findActiveSession: () => active,
+      listPersistedSessions: () => [persisted], getPersistedSession: () => persisted,
+      materializeClosedSession: value => { persisted = structuredClone(value); return persisted; },
+      canOperate: () => true, closeSession, resumeSession,
+      buildClosedCard: () => '{"header":{"title":"closed"}}',
+      buildActiveCard: () => '{"header":{"title":"active"}}',
+      buildPendingCard: pending => JSON.stringify({ pending }),
+      closeResidualText: () => 'residual', closeRefusedText: error => error,
+      resumeRefusedText: error => error, now: () => 10,
+    });
+    const input = control(action);
+    await expect(runtime.authorizeBeforeAck(input.data)).resolves.toBe(true);
+    await expect(runtime.pendingCardBeforeAck(input.data)).resolves.toEqual({ pending: action });
+    const resolved = await runtime.resolve(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    });
+    expect(resolved.kind).toBe('target');
+
+    const dispatch = createDurableSessionControlDispatch({
+      store, sessionOwnerId: facade.ownerId, resolve: runtime.resolve,
+    });
+    await expect(dispatch(input.control, {
+      claim: input.claim, signal: new AbortController().signal,
+    })).resolves.toEqual({ kind: 'settled' });
+    expect(closeSession).toHaveBeenCalledTimes(action === 'close' ? 1 : 0);
+    expect(resumeSession).toHaveBeenCalledTimes(action === 'resume' ? 1 : 0);
+    expect(parseDurablePrimarySessionRecord((await store.readSession(runtimeKey))!)).toMatchObject({
+      session: { sessionId: 'session-1', status: action === 'close' ? 'closed' : 'active' },
+      controls: [{ action, operationId: input.control.operationId }],
+    });
+    expect(await store.readSession(sessionKey('om_root', 'cli_test'))).toBeUndefined();
+    await facade.stop();
+    await store.close();
   });
 
   it('closes one owned Session, commits canonical state, and enqueues an idempotent card update', async () => {

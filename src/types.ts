@@ -1411,6 +1411,9 @@ export interface Session {
   /** Dedicated read-only substitute session launch contract. Never inferred for
    * an existing unrestricted session. */
   substituteReadOnly?: import('./core/substitute-mode-policy.js').SubstituteReadOnlySessionMarker;
+  /** Persisted internal routing lane for a global personal-substitute process.
+   * Never use this virtual anchor as a Lark reply/send destination. */
+  personalSubstituteSessionLane?: import('./core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
   /** Restricted substitute sessions freeze transcript delivery: replyAsOwner
    * must not bypass its bridge, and read-only mode cannot invoke botmux send
    * once Bash is denied. */
@@ -2223,6 +2226,8 @@ export interface SubstituteTrigger {
   disclosure?: 'prefix' | 'none';
   /** Daemon-resolved launch policy for this exact substitute admission. */
   readOnly?: import('./core/substitute-mode-policy.js').SubstituteReadOnlyTurnPolicy;
+  /** Internal activeSessions lane; never a visible Lark delivery target. */
+  sessionLane?: import('./core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
   replyAsOwner?: boolean;
   /** Personal global trigger only: prefix-free user text and operator policy. */
   promptText?: string;

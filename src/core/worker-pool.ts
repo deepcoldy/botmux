@@ -1815,7 +1815,7 @@ import {
   activeSessionKey,
   sessionKey,
   sessionAnchorId,
-  storedSessionAnchorId,
+  storedRuntimeSessionAnchorId,
   isDocNativeSession,
   isHttpVirtualSession,
   isHeadlessSessionChatId,
@@ -21221,7 +21221,7 @@ function persistedActiveSessionKey(
   // normal chat anchor — this must stay in lockstep with activeSessionKey()
   // (core/types.ts) so a restored meeting row re-registers at the SAME slot the
   // live path uses. The vcMeetingReceiver marker is delivery metadata only.
-  return sessionKey(storedSessionAnchorId(session), larkAppId);
+  return sessionKey(storedRuntimeSessionAnchorId(session), larkAppId);
 }
 
 /**
