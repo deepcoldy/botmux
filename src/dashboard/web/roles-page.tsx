@@ -1264,7 +1264,7 @@ export function RolesPage(props: { tab: RolesTab }) {
                     ariaLabel={tr('roles.applyToGroup')}
                     disabled={groups.length === 0}
                     label={selectedApplyGroupId
-                      ? formatDisambiguatedGroupLabel(groupLabelMap, selectedApplyGroupId, selectedApplyGroup?.name)
+                      ? renderGroupLabel(resolveGroupLabelParts(groupLabelMap, selectedApplyGroupId, selectedApplyGroup?.name))
                       : tr('roles.noChats')}
                     value={selectedApplyGroupId ?? ''}
                     options={groups.map(group => ({

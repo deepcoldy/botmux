@@ -623,7 +623,15 @@ describe('Dashboard Feishu group pickers & confirmed target displays', () => {
 
     const applyDropdown = renderer!.root.findAllByType(DropdownMenu)
       .find(node => node.props.id === 'roles-profile-apply-group')!;
-    expect(applyDropdown.props.label).toBe('发布值班群 (oc_…111111)');
+    const labelText = (node: unknown): string => {
+      if (node == null || typeof node === 'boolean') return '';
+      if (typeof node === 'string' || typeof node === 'number') return String(node);
+      if (Array.isArray(node)) return node.map(labelText).join('');
+      const children = (node as React.ReactElement).props?.children;
+      return labelText(children);
+    };
+    expect(labelText(applyDropdown.props.label)).toBe('发布值班群 (oc_…111111)');
+    expect(labelText(applyDropdown.props.label)).toContain('oc_…111111');
     expect(applyDropdown.props.options).toEqual([
       { value: DUP_A, label: '发布值班群 (oc_…111111)' },
       { value: DUP_B, label: '发布值班群 (oc_…222222)' },

@@ -16068,7 +16068,15 @@ main:has(.whiteboards-page) {
 }
 
 .roles-profile-apply-controls .roles-apply-group-menu .sect-sort-value {
-  max-width: calc(100% - 44px);
+  display: inline-flex;
+  align-items: baseline;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.roles-profile-apply-controls .roles-apply-group-menu .sect-sort-value .group-label-disambiguated {
+  max-width: 100%;
 }
 
 .roles-profile-apply-bot {
