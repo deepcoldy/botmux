@@ -141,6 +141,73 @@ export class BusyReadyLogThrottle {
   }
 }
 
+export const IDLE_PROBE_SKIP_LOG_INTERVAL_MS = 60_000;
+
+export interface IdleProbeSkipLogThrottleOptions {
+  /** Minimum interval between repeated identical skip logs. Default 60s. */
+  intervalMs?: number;
+  now?: () => number;
+}
+
+export interface IdleProbeSkipLogDecision {
+  emit: boolean;
+  /** Number of identical skipped ticks suppressed since the previous emission. */
+  suppressed: number;
+}
+
+/**
+ * State-change + periodic throttle for repetitive `idle probe skipped` logs
+ * inside the busy-pattern probe loop (which ticks every few seconds while an
+ * agent is running).
+ *
+ * - First skip for a given key (source + reason + turn/attempt) always emits
+ *   immediately with `suppressed: 0` so logs stay exact and tests observe the
+ *   first hold immediately.
+ * - Any change in key (state/source/turn change) or explicit `reset()` emits
+ *   immediately with `suppressed: 0`.
+ * - Identical repeats within `intervalMs` (default 60s) are suppressed and
+ *   counted; once `intervalMs` elapses, one summary heartbeat emits carrying
+ *   the suppressed repeat count.
+ * - Wall-clock backward jumps (`now < lastEmitAt`) reset the window and emit
+ *   rather than silencing logs indefinitely.
+ */
+export class IdleProbeSkipLogThrottle {
+  private lastKey: string | null = null;
+  private lastEmitAt = Number.NEGATIVE_INFINITY;
+  private suppressed = 0;
+  private readonly intervalMs: number;
+  private readonly now: () => number;
+
+  constructor(opts: IdleProbeSkipLogThrottleOptions = {}) {
+    this.intervalMs = opts.intervalMs ?? IDLE_PROBE_SKIP_LOG_INTERVAL_MS;
+    this.now = opts.now ?? (() => Date.now());
+  }
+
+  record(key: string): IdleProbeSkipLogDecision {
+    const now = this.now();
+    if (this.lastKey !== key || now < this.lastEmitAt) {
+      this.lastKey = key;
+      this.lastEmitAt = now;
+      this.suppressed = 0;
+      return { emit: true, suppressed: 0 };
+    }
+    if (now - this.lastEmitAt < this.intervalMs) {
+      this.suppressed += 1;
+      return { emit: false, suppressed: this.suppressed };
+    }
+    const prevSuppressed = this.suppressed;
+    this.lastEmitAt = now;
+    this.suppressed = 0;
+    return { emit: true, suppressed: prevSuppressed };
+  }
+
+  reset(): void {
+    this.lastKey = null;
+    this.lastEmitAt = Number.NEGATIVE_INFINITY;
+    this.suppressed = 0;
+  }
+}
+
 /**
  * Whether an aborted busy-probe settle must re-arm the probe loop.
  *
