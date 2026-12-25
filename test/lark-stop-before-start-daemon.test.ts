@@ -91,9 +91,18 @@ import {
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as daemonActiveSessions,
+  __testOnly_clearPendingRepoStateForNotifierAdopt as clearPendingRepoStateForNotifierAdopt,
   __testOnly_handleThreadReply as daemonHandleThreadReply,
 } from '../src/daemon.js';
-import { runAutoWorktreeCommit, commitRepoSelection } from '../src/im/lark/card-handler.js';
+import {
+  runAutoWorktreeCommit,
+  commitRepoSelection,
+  handleCardAction,
+  noteCardStopBeforeAdmission,
+} from '../src/im/lark/card-handler.js';
+import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { updateTurnReplyPreparationStage } from '../src/core/turn-reply-card.js';
+import { localeForBot, t } from '../src/i18n/index.js';
 import { AutoWorktreeFailClosedError } from '../src/services/default-worktree.js';
 import {
   canPrepareQueuedActivationTailTurn,
@@ -640,5 +649,619 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
       { turnId: 'om_sub_m4_alice_other', substituteKey: aliceKey, steerable: undefined },
       { turnId: 'om_sub_m5_bob_plain', substituteKey: undefined, steerable: true },
     ]);
+  });
+
+  it('upgrades the first promoted tail turn to a full new-topic opening with original identity/resources while keeping M3 as a FIFO follow-up', async () => {
+    const userB = 'ou_user_b_open_upgrade';
+    const userC = 'ou_user_c_fifo_followup';
+    const peerBotOpenId = 'ou_peer_bot_open_upgrade';
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      allowedUsers: [OWNER, userB, userC],
+      defaultWorkingDir: '/repos/alpha',
+      defaultWorkingDirAutoWorktree: true,
+      replyCardMode: 'unified',
+    } as any);
+    sessionManagerMocks.getAvailableBots.mockResolvedValue([
+      { name: 'PeerBot', displayName: 'PeerBot', openId: peerBotOpenId },
+    ]);
+
+    const rootId = 'om_root_open_upgrade';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-open-upgrade',
+      turnId: 'om_open_m1_upgrade',
+      worktreeCreating: true,
+    });
+    ds.session.cliId = 'codex';
+    sessionStore.updateSession(ds.session);
+
+    // User B sends M2 with a mention; User C sends M3 strictly behind M2.
+    await daemonHandleThreadReply(
+      {
+        sender: { sender_type: 'user', sender_id: { open_id: userB } },
+        message: {
+          message_id: 'om_m2_open_upgrade',
+          root_id: rootId,
+          parent_id: rootId,
+          chat_id: CHAT_ID,
+          chat_type: 'group',
+          message_type: 'text',
+          content: JSON.stringify({ text: '@_user_1 please inspect build logs' }),
+          mentions: [{ key: '@_user_1', id: { open_id: peerBotOpenId }, name: 'PeerBot' }],
+          create_time: String(Date.now()),
+        },
+      },
+      makeCtx(rootId, 'om_m2_open_upgrade'),
+    );
+    await daemonHandleThreadReply(
+      makeTextEvent(rootId, 'om_m3_fifo_followup', userC, 'third turn stays follow-up'),
+      makeCtx(rootId, 'om_m3_fifo_followup'),
+    );
+
+    // Simulate an attachment captured on M2's openingSource (as parsed from image/file message).
+    const m2Tail = ds.session.queuedActivationTail?.find(e => e.turnId === 'om_m2_open_upgrade');
+    expect(m2Tail?.openingSource?.sender?.openId).toBe(userB);
+    m2Tail!.openingSource = {
+      ...m2Tail!.openingSource,
+      attachments: [{ type: 'image', name: 'build-err.png', path: '/tmp/build-err.png' }],
+    };
+    sessionStore.updateSession(ds.session);
+
+    // Stop M1, then commit repo selection.
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+    workerPoolMocks.forkWorker.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+
+    await commitRepoSelection(
+      {
+        ds, rootId, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/worktrees/wt-open-upgrade',
+      'wt-open-upgrade',
+      { suppressConfirmReply: true },
+    );
+
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    const [, forkedInput, forkedTurnOpts] = workerPoolMocks.forkWorker.mock.calls[0]!;
+    expect(forkedInput.isFollowUp).not.toBe(true);
+    expect(forkedInput.content).toContain('<botmux_routing>');
+    expect(forkedInput.content).toContain('<botmux_builtin_skills>');
+    expect(forkedInput.content).toContain('please inspect build logs');
+    expect(forkedInput.content).toContain(`open_id="${userB}"`);
+    expect(forkedInput.content).toContain('PeerBot');
+    expect(forkedInput.content).toContain('/tmp/build-err.png');
+    expect(forkedInput.content).not.toContain('initial request');
+    expect(forkedTurnOpts?.turnId).toBe('om_m2_open_upgrade');
+    expect(forkedTurnOpts?.trustedCaller?.requestUserOpenId).toBe(userB);
+
+    // Negative control: M3 remains queued behind M2 as an ordinary follow-up with User C's identity.
+    expect(ds.session.queuedActivationTail?.map(e => ({
+      turnId: e.turnId,
+      isFollowUp: e.cliInput.isFollowUp,
+      caller: e.cliInput.trustedCaller?.requestUserOpenId,
+    }))).toEqual([
+      { turnId: 'om_m3_fifo_followup', isFollowUp: true, caller: userC },
+    ]);
+  });
+
+  it('rebuilds Codex App clean opening sidecar & preserves substitute key and attachments across SQLite reload', async () => {
+    const bob = 'ou_bob_codex_app_upgrade';
+    const targetOwner = 'ou_target_codex_app_upgrade';
+    const bobKey = JSON.stringify([bob, null, targetOwner, null, null]);
+    const subTrigger = {
+      target: { openId: targetOwner },
+      observedMention: { openId: targetOwner },
+    } as any;
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex-app',
+      allowedUsers: [OWNER, bob],
+      defaultWorkingDir: '/repos/alpha',
+      defaultWorkingDirAutoWorktree: true,
+      codexAppCleanInput: true,
+      codexAppSubstituteSteer: true,
+    } as any);
+    sessionManagerMocks.getAvailableBots.mockResolvedValue([
+      { name: 'HelperBot', displayName: 'HelperBot', openId: 'ou_helper_bot' },
+    ]);
+
+    const rootId = 'om_root_codex_app_upgrade';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-codex-app-upgrade',
+      turnId: 'om_open_codex_m1',
+      worktreeCreating: true,
+    });
+    ds.session.cliId = 'codex-app';
+    sessionStore.updateSession(ds.session);
+
+    await daemonHandleThreadReply(
+      makeTextEvent(rootId, 'om_m2_codex_upgrade', bob, '@owner inspect codex app screenshot'),
+      { ...makeCtx(rootId, 'om_m2_codex_upgrade'), substituteTrigger: subTrigger },
+    );
+    const m2Entry = ds.session.queuedActivationTail![0]!;
+    m2Entry.openingSource = {
+      ...m2Entry.openingSource,
+      attachments: [{ type: 'image', name: 'ui.png', path: '/tmp/ui.png' }],
+    };
+    sessionStore.updateSession(ds.session);
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+
+    // Reload from SQLite to simulate a daemon restart before commit.
+    sessionStore.init(APP_ID);
+    const reloaded = sessionStore.getSession(ds.session.sessionId)!;
+    expect(reloaded.queuedActivationTail?.[0]?.openingSource?.attachments?.[0]?.path).toBe('/tmp/ui.png');
+    ds.session = reloaded;
+
+    workerPoolMocks.forkWorker.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+    await commitRepoSelection(
+      {
+        ds, rootId, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/worktrees/wt-codex-upgrade',
+      'wt-codex-upgrade',
+      { suppressConfirmReply: true },
+    );
+
+    expect(ds.session.queuedActivationInput?.isFollowUp).not.toBe(true);
+    expect(ds.session.queuedActivationInput?.codexAppSubstituteKey).toBe(bobKey);
+    expect(ds.session.queuedActivationInput?.content).toContain('<available_bots');
+    expect(ds.session.queuedActivationInput?.content).toContain('HelperBot');
+    expect(ds.session.queuedActivationInput?.content).toContain('<substitute_trigger>');
+    expect(ds.session.queuedActivationInput?.content).toContain('/tmp/ui.png');
+    expect(ds.session.queuedActivationInput?.codexAppInput?.localImages).toEqual([
+      expect.objectContaining({ path: '/tmp/ui.png' }),
+    ]);
+    const ledgerEntry = ds.session.codexAppDispatchLedger?.find(e => e.turnId === 'om_m2_codex_upgrade');
+    expect(ledgerEntry?.codexAppSubstituteKey).toBe(bobKey);
+    expect(ledgerEntry?.content).toContain('<available_bots');
+    expect(ledgerEntry?.codexAppInput?.localImages).toEqual([
+      expect.objectContaining({ path: '/tmp/ui.png' }),
+    ]);
+  });
+
+  it('does not double-wrap M2 or lose turnId when forkWorker throws after tail promotion (both with empty tail and with later M3 in FIFO)', async () => {
+    const userB = 'ou_user_b_retry';
+    const userC = 'ou_user_c_retry';
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'codex',
+      allowedUsers: [OWNER, userB, userC],
+      defaultWorkingDir: '/repos/alpha',
+      defaultWorkingDirAutoWorktree: true,
+    } as any);
+
+    // Case A: M2 is the ONLY tail entry -> after promotion queuedActivationTail is empty ->
+    // forkWorker throws -> retry MUST still route to the promoted journal (not empty-start or double-wrap).
+    const rootSolo = 'om_root_fork_throw_solo';
+    const dsSolo = createPendingDaemonSession(rootSolo, {
+      sessionId: 'sess-fork-throw-solo',
+      turnId: 'om_open_m1_fork_throw_solo',
+      worktreeCreating: true,
+    });
+    dsSolo.session.cliId = 'codex';
+    sessionStore.updateSession(dsSolo.session);
+
+    await daemonHandleThreadReply(
+      makeTextEvent(rootSolo, 'om_m2_fork_throw_solo', userB, 'Solo M2 retry exact'),
+      makeCtx(rootSolo, 'om_m2_fork_throw_solo'),
+    );
+    expect(commitPendingOpeningCancellation(dsSolo).cancelled).toBe(true);
+
+    workerPoolMocks.forkWorker
+      .mockImplementationOnce(() => { throw new Error('worker spawn failed solo'); })
+      .mockImplementationOnce((target: DaemonSession) => {
+        target.worker = { killed: false, send: vi.fn() } as any;
+        return true;
+      });
+
+    await expect(commitRepoSelection(
+      {
+        ds: dsSolo, rootId: rootSolo, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/repos/alpha',
+      'alpha',
+      { suppressConfirmReply: true },
+    )).rejects.toThrow('worker spawn failed solo');
+
+    expect(dsSolo.pendingRepo).toBe(true);
+    expect(dsSolo.pendingPrompt).toBeUndefined();
+    expect(dsSolo.session.queuedActivationTail).toBeUndefined();
+    expect(dsSolo.session.queuedActivationPending).toBe(true);
+
+    const soloRetried = await commitRepoSelection(
+      {
+        ds: dsSolo, rootId: rootSolo, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/repos/alpha',
+      'alpha',
+      { suppressConfirmReply: true },
+    );
+    expect(soloRetried).toBe(true);
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    const [, soloFirstPrompt, soloFirstOpts] = workerPoolMocks.forkWorker.mock.calls[0]!;
+    const [, soloSecondPrompt, soloSecondOpts] = workerPoolMocks.forkWorker.mock.calls[1]!;
+    expect(soloSecondPrompt.content).toBe(soloFirstPrompt.content);
+    expect(soloSecondPrompt.content.match(/<user_message>/g)?.length).toBe(1);
+    expect(soloSecondOpts?.turnId).toBe('om_m2_fork_throw_solo');
+    expect(soloSecondOpts?.turnId).toBe(soloFirstOpts?.turnId);
+    expect(dsSolo.pendingRepo).toBe(false);
+
+    // Case B: M3 arrives between forkWorker throw and retry -> M3 stays strictly behind M2 in FIFO.
+    workerPoolMocks.forkWorker.mockReset();
+    const rootId = 'om_root_fork_throw_retry';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-fork-throw-retry',
+      turnId: 'om_open_m1_fork_throw',
+      worktreeCreating: true,
+    });
+    ds.session.cliId = 'codex';
+    sessionStore.updateSession(ds.session);
+
+    await daemonHandleThreadReply(
+      makeTextEvent(rootId, 'om_m2_fork_throw', userB, 'M2 must not be double wrapped'),
+      makeCtx(rootId, 'om_m2_fork_throw'),
+    );
+    expect(commitPendingOpeningCancellation(ds).cancelled).toBe(true);
+
+    workerPoolMocks.forkWorker
+      .mockImplementationOnce(() => { throw new Error('worker spawn failed'); })
+      .mockImplementationOnce((target: DaemonSession) => {
+        target.worker = { killed: false, send: vi.fn() } as any;
+        return true;
+      });
+
+    await expect(commitRepoSelection(
+      {
+        ds, rootId, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/repos/alpha',
+      'alpha',
+      { suppressConfirmReply: true },
+    )).rejects.toThrow('worker spawn failed');
+
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.initialStartPending).toBe(false);
+    expect(ds.session.queued).toBe(false);
+    expect(ds.session.queuedActivationPending).toBe(true);
+    expect(ds.session.queuedActivationTurnId).toBe('om_m2_fork_throw');
+
+    // M3 arriving before the retry MUST queue strictly behind the already-promoted M2.
+    await daemonHandleThreadReply(
+      makeTextEvent(rootId, 'om_m3_behind_promoted', userC, 'M3 arrives before retry'),
+      makeCtx(rootId, 'om_m3_behind_promoted'),
+    );
+    expect(ds.pendingPrompt).toBeUndefined();
+    expect(ds.session.queued).toBe(false);
+    expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['om_m3_behind_promoted']);
+
+    // Retry commitRepoSelection with a new target dir: replays exact M2 payload & turnId.
+    const retried = await commitRepoSelection(
+      {
+        ds, rootId, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/repos/beta',
+      'beta',
+      { suppressConfirmReply: true },
+    );
+
+    expect(retried).toBe(true);
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    const [, firstPrompt, firstOpts] = workerPoolMocks.forkWorker.mock.calls[0]!;
+    const [, secondPrompt, secondOpts] = workerPoolMocks.forkWorker.mock.calls[1]!;
+    expect(secondPrompt.content).toBe(firstPrompt.content);
+    expect(secondPrompt.content.match(/<user_message>/g)?.length).toBe(1);
+    expect(secondOpts?.turnId).toBe('om_m2_fork_throw');
+    expect(secondOpts?.turnId).toBe(firstOpts?.turnId);
+    expect(secondOpts?.trustedCaller?.requestUserOpenId).toBe(userB);
+    expect(ds.workingDir).toBe('/repos/beta');
+    expect(ds.pendingRepo).toBe(false);
+    expect(ds.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['om_m3_behind_promoted']);
+  });
+
+  it('does not let a late pre-admission /stop or card stop_turn interrupt a notifier-adopted worker, while a new /stop after adoption still interrupts', async () => {
+    const rootId = 'om_root_adopt_late_stop';
+    const ds = createPendingDaemonSession(rootId, {
+      sessionId: 'sess-adopt-late-stop',
+      turnId: 'om_open_adopt_m1',
+      pendingRepoCommitInFlight: true,
+    });
+    const store = new TurnReplyCardStore(config.session.dataDir);
+    await store.prepare(
+      { larkAppId: APP_ID, sessionId: ds.session.sessionId, turnId: 'om_open_adopt_m1' },
+      { mode: 'unified', chatId: CHAT_ID, rootId },
+    );
+    clientMocks.replyMessage.mockResolvedValueOnce('om_prep_card_adopt');
+    await updateTurnReplyPreparationStage(ds, 'om_open_adopt_m1', 'worktree_preparing', rootId);
+
+    const gate = deferred<void>();
+    const mutation = withBotTurnMutation(APP_ID, async () => { await gate.promise; });
+
+    // Pre-admission /stop AND pre-admission stop_turn both register against M1 while mutation is held.
+    const lateSlashStop = daemonHandleThreadReply(
+      makeTextEvent(rootId, 'om_stop_late_adopt', OWNER, '/stop'),
+      makeCtx(rootId, 'om_stop_late_adopt'),
+    );
+    const cardEvent = {
+      operator: { open_id: OWNER },
+      action: {
+        value: {
+          action: 'stop_turn',
+          session_id: ds.session.sessionId,
+          root_id: rootId,
+          lark_app_id: APP_ID,
+          chat_id: CHAT_ID,
+          reply_card_turn_id: 'om_open_adopt_m1',
+        },
+      },
+      context: { open_message_id: 'om_prep_card_adopt' },
+    };
+    expect(noteCardStopBeforeAdmission(cardEvent, daemonActiveSessions, APP_ID)).toBe(true);
+    await vi.waitFor(() => expect(ds.pendingOpeningStop?.cancelledByMessageIds).toContain('om_stop_late_adopt'));
+
+    // Notifier adoption clears pendingRepo and attaches a live adopted worker before stops wake.
+    clearPendingRepoStateForNotifierAdopt(ds);
+    ds.worker = { killed: false, send: vi.fn() } as any;
+    ds.session.cliSessionId = 'adopted-live-thread';
+
+    gate.resolve();
+    await Promise.all([mutation, lateSlashStop]);
+
+    const cardRes = await handleCardAction(
+      cardEvent,
+      {
+        activeSessions: daemonActiveSessions,
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getActiveCount: () => daemonActiveSessions.size,
+        lastRepoScan: new Map(),
+      },
+      APP_ID,
+    );
+
+    expect(workerPoolMocks.sendWorkerSessionInput).not.toHaveBeenCalled();
+    expect(cardRes?.toast?.type).toBe('warning');
+    expect(ds.pendingOpeningStopReceipt).toBeUndefined();
+
+    // Negative control: a brand-new /stop sent AFTER adoption DOES interrupt the adopted live worker.
+    await daemonHandleThreadReply(
+      makeTextEvent(rootId, 'om_stop_after_adopt', OWNER, '/stop'),
+      makeCtx(rootId, 'om_stop_after_adopt'),
+    );
+    expect(workerPoolMocks.sendWorkerSessionInput).toHaveBeenCalledTimes(1);
+    expect(workerPoolMocks.sendWorkerSessionInput).toHaveBeenCalledWith(
+      ds,
+      expect.objectContaining({ type: 'term_action', key: 'ctrlc' }),
+    );
+  });
+
+  it('does not falsely confirm stop or wedge pendingRepo when no-tail commit persistence fails with SQLITE_BUSY, and recovers on retry', async () => {
+    const loc = localeForBot(APP_ID);
+    const stoppedCopy = t('cmd.stop.stopped', undefined, loc);
+
+    // Case A: Uncommitted pre-admission /stop with no tail hits SQLITE_BUSY during commitRepoSelection.
+    const rootA = 'om_root_notail_busy_a';
+    const dsA = createPendingDaemonSession(rootA, {
+      sessionId: 'sess-notail-busy-a',
+      turnId: 'om_open_notail_a',
+    });
+    dsA.repoCardMessageId = 'om_repo_card_notail_a';
+
+    const botsGate = deferred<any[]>();
+    sessionManagerMocks.getAvailableBots.mockReturnValueOnce(botsGate.promise);
+    const commitA = commitRepoSelection(
+      {
+        ds: dsA, rootId: rootA, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/repos/alpha',
+      'alpha',
+      { suppressConfirmReply: true },
+    );
+    await vi.waitFor(() => expect(sessionManagerMocks.getAvailableBots).toHaveBeenCalledTimes(1));
+
+    const stopA = daemonHandleThreadReply(
+      makeTextEvent(rootA, 'om_stop_notail_a', OWNER, '/stop'),
+      makeCtx(rootA, 'om_stop_notail_a'),
+    );
+    await vi.waitFor(() => expect(dsA.pendingOpeningStop?.cancelledByMessageIds).toContain('om_stop_notail_a'));
+
+    const updateSpyA = vi.spyOn(sessionStore, 'updateSession').mockImplementationOnce(() => {
+      throw new Error('SQLITE_BUSY');
+    });
+    botsGate.resolve([]);
+    const commitResA = await commitA;
+    await stopA;
+    updateSpyA.mockRestore();
+
+    expect(commitResA).toBe(false);
+    expect(dsA.pendingRepo).toBe(true);
+    expect(dsA.pendingPrompt).toBe('initial request');
+    expect(dsA.repoCardMessageId).toBe('om_repo_card_notail_a');
+    expect(dsA.session.pendingRepoSetup?.turnId).toBe('om_open_notail_a');
+    const repliesA = clientMocks.replyMessage.mock.calls.map(c => String(c[2] ?? ''));
+    expect(repliesA.some(text => text.includes(stoppedCopy))).toBe(false);
+
+    // Case B: Already-committed stop (during worktreeCreating) with no tail hits SQLITE_BUSY on final pin;
+    // in-memory state rolls back to match disk and a subsequent retry cleanly settles idle.
+    const rootB = 'om_root_notail_busy_b';
+    const dsB = createPendingDaemonSession(rootB, {
+      sessionId: 'sess-notail-busy-b',
+      turnId: 'om_open_notail_b',
+      worktreeCreating: true,
+    });
+    expect(commitPendingOpeningCancellation(dsB).cancelled).toBe(true);
+    dsB.worktreeCreating = false;
+
+    const updateSpyB = vi.spyOn(sessionStore, 'updateSession').mockImplementationOnce(() => {
+      throw new Error('SQLITE_BUSY');
+    });
+    await expect(commitRepoSelection(
+      {
+        ds: dsB, rootId: rootB, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/worktrees/wt-notail-b',
+      'wt-notail-b',
+      { suppressConfirmReply: true },
+    )).rejects.toThrow('SQLITE_BUSY');
+    updateSpyB.mockRestore();
+
+    expect(dsB.pendingRepo).toBe(true);
+    expect(dsB.workingDir).toBe('/repos/alpha');
+    expect(dsB.session.pendingRepoSetup?.mode).toBe('auto_worktree');
+
+    const retryResB = await commitRepoSelection(
+      {
+        ds: dsB, rootId: rootB, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/worktrees/wt-notail-b',
+      'wt-notail-b',
+      { suppressConfirmReply: true },
+    );
+    expect(retryResB).toBe(false);
+    expect(dsB.pendingRepo).toBe(false);
+    expect(dsB.workingDir).toBe('/worktrees/wt-notail-b');
+    expect(dsB.session.pendingRepoSetup).toBeUndefined();
+    expect(dsB.session.initialUserTurnPending).toBe(true);
+    expect(workerPoolMocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('surfaces error and /repo recovery guidance when non-forced default auto-worktree fails with a surviving tail or replacement, while keeping cancelledOnly silent', async () => {
+    // 1) Non-forced (force: false) generic failure with cancelled M1 + surviving tail M2
+    const rootTail = 'om_root_wt_err_tail';
+    const dsTail = createPendingDaemonSession(rootTail, {
+      sessionId: 'sess-wt-err-tail',
+      turnId: 'om_wt_err_m1',
+    });
+    let rejectWt1!: (err: Error) => void;
+    const wtGate1 = new Promise<{ dir: string }>((_resolve, reject) => { rejectWt1 = reject; });
+    wtGate1.catch(() => {});
+    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockReturnValueOnce(wtGate1);
+    const notifyTail = vi.fn(async () => undefined);
+
+    const runTail = runAutoWorktreeCommit({
+      ds: dsTail, anchor: rootTail, larkAppId: APP_ID, baseDir: '/repos/alpha',
+      title: 'initial request', prompt: 'initial request', operatorOpenId: OWNER,
+      activeSessions: daemonActiveSessions, notify: notifyTail, force: false,
+    });
+    await vi.waitFor(() => expect(defaultWorktreeMocks.maybeCreateDefaultWorktree).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(clientMocks.replyMessage).toHaveBeenCalledTimes(1));
+
+    await daemonHandleThreadReply(
+      makeTextEvent(rootTail, 'om_wt_err_m2', OWNER, 'M2 survives default worktree failure'),
+      makeCtx(rootTail, 'om_wt_err_m2'),
+    );
+    expect(commitPendingOpeningCancellation(dsTail).cancelled).toBe(true);
+
+    rejectWt1(new Error('git worktree lock busy'));
+    await runTail;
+
+    expect(dsTail.pendingRepo).toBe(true);
+    expect(dsTail.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['om_wt_err_m2']);
+    const tailNotices = notifyTail.mock.calls.map(c => String(c[0]));
+    expect(tailNotices.some(msg => msg.includes('git worktree lock busy'))).toBe(true);
+    expect(tailNotices.some(msg => msg.includes('/repo'))).toBe(true);
+
+    // Recovery via /repo / commitRepoSelection succeeds for M2.
+    workerPoolMocks.forkWorker.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+    await commitRepoSelection(
+      {
+        ds: dsTail, rootId: rootTail, larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      '/repos/alpha',
+      'alpha',
+      { suppressConfirmReply: true },
+    );
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[2]?.turnId).toBe('om_wt_err_m2');
+
+    // 2) Non-forced generic failure where replacement M2 arrives while settling M1's cancelled card
+    clientMocks.replyMessage.mockClear();
+    const rootRep = 'om_root_wt_err_rep';
+    const dsRep = createPendingDaemonSession(rootRep, {
+      sessionId: 'sess-wt-err-rep',
+      turnId: 'om_wt_rep_m1',
+    });
+    let rejectWt2!: (err: Error) => void;
+    const wtGate2 = new Promise<{ dir: string }>((_resolve, reject) => { rejectWt2 = reject; });
+    wtGate2.catch(() => {});
+    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockReturnValueOnce(wtGate2);
+    const notifyRep = vi.fn(async () => undefined);
+
+    const runRep = runAutoWorktreeCommit({
+      ds: dsRep, anchor: rootRep, larkAppId: APP_ID, baseDir: '/repos/alpha',
+      title: 'initial request', prompt: 'initial request', operatorOpenId: OWNER,
+      activeSessions: daemonActiveSessions, notify: notifyRep, force: false,
+    });
+    await vi.waitFor(() => expect(defaultWorktreeMocks.maybeCreateDefaultWorktree).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(clientMocks.replyMessage).toHaveBeenCalledTimes(1));
+    expect(commitPendingOpeningCancellation(dsRep).cancelled).toBe(true);
+
+    const patchGate = deferred<void>();
+    clientMocks.updateMessage.mockImplementationOnce(() => patchGate.promise);
+    rejectWt2(new Error('worktree hook failed'));
+    await vi.waitFor(() => expect(clientMocks.updateMessage).toHaveBeenCalledTimes(1));
+
+    await daemonHandleThreadReply(
+      makeTextEvent(rootRep, 'om_wt_rep_m2', OWNER, 'replacement M2 arrives mid-patch'),
+      makeCtx(rootRep, 'om_wt_rep_m2'),
+    );
+    patchGate.resolve();
+    await runRep;
+
+    expect(dsRep.pendingRepo).toBe(true);
+    expect(dsRep.pendingPrompt).toBe('replacement M2 arrives mid-patch');
+    const repNotices = notifyRep.mock.calls.map(c => String(c[0]));
+    expect(repNotices.some(msg => msg.includes('worktree hook failed'))).toBe(true);
+    expect(repNotices.some(msg => msg.includes('/repo'))).toBe(true);
+
+    // 3) Negative control: non-forced generic failure with cancelledOnly (no tail, no replacement) stays silent
+    clientMocks.replyMessage.mockClear();
+    const rootSilent = 'om_root_wt_err_silent';
+    const dsSilent = createPendingDaemonSession(rootSilent, {
+      sessionId: 'sess-wt-err-silent',
+      turnId: 'om_wt_silent_m1',
+    });
+    let rejectWt3!: (err: Error) => void;
+    const wtGate3 = new Promise<{ dir: string }>((_resolve, reject) => { rejectWt3 = reject; });
+    wtGate3.catch(() => {});
+    defaultWorktreeMocks.maybeCreateDefaultWorktree.mockReturnValueOnce(wtGate3);
+    const notifySilent = vi.fn(async () => undefined);
+
+    const runSilent = runAutoWorktreeCommit({
+      ds: dsSilent, anchor: rootSilent, larkAppId: APP_ID, baseDir: '/repos/alpha',
+      title: 'initial request', prompt: 'initial request', operatorOpenId: OWNER,
+      activeSessions: daemonActiveSessions, notify: notifySilent, force: false,
+    });
+    await vi.waitFor(() => expect(defaultWorktreeMocks.maybeCreateDefaultWorktree).toHaveBeenCalledTimes(3));
+    await vi.waitFor(() => expect(clientMocks.replyMessage).toHaveBeenCalledTimes(1));
+    expect(commitPendingOpeningCancellation(dsSilent).cancelled).toBe(true);
+
+    rejectWt3(new Error('transient git error'));
+    await runSilent;
+
+    expect(dsSilent.pendingRepo).toBe(false);
+    expect(dsSilent.session.initialUserTurnPending).toBe(true);
+    expect(notifySilent).not.toHaveBeenCalled();
   });
 });

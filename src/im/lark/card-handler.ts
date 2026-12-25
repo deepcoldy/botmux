@@ -1692,9 +1692,10 @@ export async function runAutoWorktreeCommit(deps: {
         && (ds.session.cancelledActivationTurnIds?.length ?? 0) > 0;
       const cancelledPreparation = isPendingOpeningCancelled(ds, preparationTurnId)
         || restoredCancelledAutoWorktree;
-      const cancelledOnly = cancelledPreparation
-        && !hasBufferedPendingOpening(ds)
-        && !hasPendingQueuedActivationTail(ds.session);
+      const hasRecoverableFailClosedWork = (): boolean => hasBufferedPendingOpening(ds)
+        || ds.session.queuedActivationPending === true
+        || hasPendingQueuedActivationTail(ds.session);
+      const cancelledOnly = cancelledPreparation && !hasRecoverableFailClosedWork();
       const locale = localeForBot(larkAppId);
       const stage = t(`worktree.failure_stage.${e.stage ?? 'unknown'}`, undefined, locale);
       const cause = e.cause ?? 'sandbox';
@@ -1707,7 +1708,7 @@ export async function runAutoWorktreeCommit(deps: {
             ? t('worktree.auto_fail_closed_safe', { error: e.reason }, locale)
             : t('worktree.auto_fail_closed', { dir: baseDir, error: e.reason }, locale);
       logger.warn(`[${tag(ds)}] auto-worktree fail-closed (${e.cause}, stage=${e.stage}, reason=${e.reasonCode}, session refused): ${e.reason}`);
-      if (cancelledOnly && worktreeStageVisible && preparationTurnId) {
+      if (cancelledPreparation && worktreeStageVisible && preparationTurnId) {
         try {
           const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
           await settleTurnReplyPreparationStage(
@@ -1752,21 +1753,20 @@ export async function runAutoWorktreeCommit(deps: {
         logger.info(`[${tag(ds)}] auto-worktree fail-closed cleanup skipped — pendingRepo consumed during notice (session taken over): ${e.reason}`);
         return;
       }
-      const hasRecoverableSuccessor = (): boolean => hasBufferedPendingOpening(ds)
-        || hasPendingQueuedActivationTail(ds.session);
       if ((isPendingOpeningCancelled(ds, preparationTurnId) || restoredCancelledAutoWorktree)
-        && hasRecoverableSuccessor()) {
-        // A replacement or queued successor arrived while the cancelled card /
-        // failure notice was awaiting. It is no longer the cancelled-only session
-        // observed above; never close that newer durable work with M1's cleanup.
-        if (cancelledOnly) {
-          try {
+        && hasRecoverableFailClosedWork()) {
+        // A replacement, promoted journal, or queued successor exists (either
+        // before the refusal or arriving while settling M1's card). Never close
+        // that newer durable work with M1's cleanup, and always show the user
+        // how to recover with /repo since no picker card exists.
+        try {
+          if (cancelledOnly) {
             await notifyForAudience(failureMessage, baseDir, ...attachedWorktreePaths(e));
-            await notifyForAudience(t('daemon.choose_repo_no_card', undefined, locale));
-          } catch { /* notices are best-effort */ }
-        }
+          }
+          await notifyForAudience(t('daemon.choose_repo_no_card', undefined, locale));
+        } catch { /* notices are best-effort */ }
         if (!ds.pendingRepo) return;
-        if (hasRecoverableSuccessor()) return;
+        if (hasRecoverableFailClosedWork()) return;
       }
       ds.pendingRepo = false;
       ds.pendingRepoCommitInFlight = false;
@@ -1786,9 +1786,12 @@ export async function runAutoWorktreeCommit(deps: {
     const restoredCancelledAutoWorktree = !preparationTurnId
       && ds.session.pendingRepoSetup?.mode === 'auto_worktree'
       && (ds.session.cancelledActivationTurnIds?.length ?? 0) > 0;
-    const cancelledOnly = (isPendingOpeningCancelled(ds, preparationTurnId) || restoredCancelledAutoWorktree)
-      && !hasBufferedPendingOpening(ds)
-      && !hasPendingQueuedActivationTail(ds.session);
+    const cancelledPreparation = isPendingOpeningCancelled(ds, preparationTurnId)
+      || restoredCancelledAutoWorktree;
+    const hasRecoverableWork = (): boolean => hasBufferedPendingOpening(ds)
+      || ds.session.queuedActivationPending === true
+      || hasPendingQueuedActivationTail(ds.session);
+    const cancelledOnly = cancelledPreparation && !hasRecoverableWork();
     // No recovery fork here: forking with an empty prompt would DROP the buffered
     // first turn (pendingPrompt lives only in-memory, not the message queue). Leave
     // the session pending and give the user explicit command-based recovery even
@@ -1809,7 +1812,7 @@ export async function runAutoWorktreeCommit(deps: {
         } catch { /* best-effort card settle */ }
       }
       if (!ds.pendingRepo) return;
-      if (hasBufferedPendingOpening(ds) || hasPendingQueuedActivationTail(ds.session)) {
+      if (hasRecoverableWork()) {
         // A replacement opening or follow-up arrived while settling the old card.
         // Leave pendingRepo intact and surface the worktree error cleanly.
       } else {
@@ -1851,10 +1854,22 @@ export async function runAutoWorktreeCommit(deps: {
           { phase: 'ambiguous', owns: () => ds.pendingRepo === true },
         );
       } catch { preparationSettled = false; }
+    } else if (cancelledPreparation && !cancelledOnly && worktreeStageVisible && preparationTurnId && ds.pendingRepo) {
+      try {
+        const { settleTurnReplyPreparationStage } = await import('../../core/turn-reply-card.js');
+        await settleTurnReplyPreparationStage(
+          ds,
+          preparationTurnId,
+          anchor,
+          t('cmd.stop.stopped', undefined, localeForBot(larkAppId)),
+          { phase: 'cancelled', existingOnly: true },
+        );
+      } catch { /* best-effort card settle */ }
     }
-    if (force && ds.pendingRepo) {
-      // 显式 worktree（`/tw` 或头部 `/repo wt`）失败 fail closed：会话停在 pendingRepo，而这条
-      // 路径从没发过选仓卡，所以把下一步说清楚——在话题内发 `/repo …` 选仓即可，消息已暂存。
+    if ((force || (cancelledPreparation && hasRecoverableWork())) && ds.pendingRepo) {
+      // 显式 worktree（`/tw` 或头部 `/repo wt`）失败，或默认 auto-worktree 在原开场取消后仍保留了
+      // 替代/排队请求：会话停在 pendingRepo，而这条路径从没发过选仓卡，所以把错误与下一步说清楚
+      // ——在话题内发 `/repo …` 选仓即可，消息已暂存。
       // （不提示「重发 /tw」：thread 入口不识别生命周期别名，那样发会被当普通输入暂存。）
       try {
         // Same known-path list as the fail-closed branch: baseDir (which may

@@ -436,10 +436,10 @@ import {
 } from './core/quota-fallback-switch-cancel.js';
 import {
   clearPendingOpeningStopOnReplacement,
-  clearPendingOpeningStopState,
   hasPendingQueuedActivationTail,
   canMarkPendingOpeningStopBeforeAdmission,
   markPendingOpeningStopBeforeAdmission,
+  transferPendingOpeningStopReceipt,
 } from './core/pending-opening-stop.js';
 import { handleCodexCapacityRetry, settleCodexCapacityFallback } from './core/codex-capacity-fallback.js';
 import { isSilentScheduledTurn } from './core/silent-schedule-turns.js';
@@ -10316,7 +10316,10 @@ function clearPendingRepoStateForNotifierAdopt(ds: DaemonSession): void {
   ds.pendingRepo = false;
   ds.pendingRepoCommitInFlight = false;
   ds.worktreeCreating = false;
-  clearPendingOpeningStopState(ds);
+  // Preserve pre-admission stop receipts targeting the retired pre-start
+  // opening so waking /stop or stop_turn handlers settle as stale/no-op
+  // instead of falling through to interrupt the newly adopted live worker.
+  transferPendingOpeningStopReceipt(ds);
   ds.repoCardMessageId = undefined;
   ds.pendingPrompt = undefined;
   ds.pendingPromptEnqueuedAt = undefined;
@@ -37483,8 +37486,9 @@ async function handleThreadReplyAdmittedInner(
       const hasOpening = (ds.pendingPrompt?.trim().length ?? 0) > 0
         || (ds.pendingAttachments?.length ?? 0) > 0
         || !!ds.pendingRawInput
+        || ds.session.queuedActivationPending === true
         || hasPendingQueuedActivationTail(ds.session);
-      ds.session.queued = true;
+      if (!ds.session.queuedActivationPending) ds.session.queued = true;
       if (!hasOpening) {
         // A bare /repo placeholder (or a worktree-preparing session whose opening
         // was cancelled with no queued tail) has no N yet. This inbound becomes
@@ -37555,9 +37559,11 @@ async function handleThreadReplyAdmittedInner(
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(traexRpcContext ? { traexRpcContext } : {}),
         });
-        ds.session.queuedPrompt ??= ds.pendingPrompt;
-        ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
-        ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+        if (!ds.session.queuedActivationPending) {
+          ds.session.queuedPrompt ??= ds.pendingPrompt;
+          ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
+          ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+        }
         // R5-B1-1: freeze steer authorization onto the pending-repo follower tail.
         Object.assign(exactFollowUp, steerPolicy);
         if (turnTrustedCaller) exactFollowUp.trustedCaller = turnTrustedCaller;
@@ -37568,6 +37574,19 @@ async function handleThreadReplyAdmittedInner(
           cliInput: exactFollowUp,
           turnId: parsed.messageId,
           explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
+          openingSource: {
+            ...(attachments.length > 0 ? { attachments } : {}),
+            ...(parsed.mentions?.length ? { mentions: parsed.mentions } : {}),
+            ...(followUpSender ? { sender: followUpSender } : {}),
+            ...(substituteTrigger ? { substituteTrigger } : {}),
+            ...(ctx.acceptedInput ? { acceptedInput: ctx.acceptedInput } : {}),
+            ...(parsed.content !== undefined ? { codexAppText: parsed.content } : {}),
+            ...(codexAppApplicationContext ? { codexAppApplicationContext } : {}),
+            ...(codexAppMessageContext ? { codexAppMessageContext } : {}),
+            linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
+            ...(ds.soloSession !== undefined ? { solo: ds.soloSession } : {}),
+            ...(traexRpcContext ? { traexRpcContextEnabled: true } : {}),
+          },
         });
         if (!admitted) {
           markIngressAdmitted(ctx);

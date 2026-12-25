@@ -1,5 +1,5 @@
 import type { DaemonSession } from './types.js';
-import type { CliTurnPayload, PendingRepoSetup, Session } from '../types.js';
+import type { CliTurnPayload, PendingRepoSetup, QueuedActivationTailEntry, Session } from '../types.js';
 import * as sessionStore from '../services/session-store.js';
 
 export type PendingRepoSetupMeta = Pick<
@@ -59,16 +59,26 @@ export function hasPendingQueuedActivationTail(
   return (session.queuedActivationTail ?? []).some(entry => !cancelled.has(entry.turnId));
 }
 
+function hasRecoverablePromotedActivation(
+  session: Pick<Session, 'queuedActivationPending' | 'queuedActivationInput' | 'queuedActivationTurnId' | 'cancelledActivationTurnIds'>,
+): boolean {
+  if (session.queuedActivationPending !== true || !session.queuedActivationInput) return false;
+  if (session.queuedActivationTurnId && (session.cancelledActivationTurnIds ?? []).includes(session.queuedActivationTurnId)) {
+    return false;
+  }
+  return true;
+}
+
 /** The same deterministic head selected by promoteQueuedActivationTail. Preparing
  * its identity before promotion keeps a preparation failure from consuming the
  * durable FIFO entry or its exact payload. */
-function nextPendingQueuedActivationTurnId(
+function nextPendingQueuedActivationHead(
   session: Pick<Session, 'queuedActivationTail' | 'cancelledActivationTurnIds'>,
-): string | undefined {
+): QueuedActivationTailEntry | undefined {
   const cancelled = new Set(session.cancelledActivationTurnIds ?? []);
   return [...(session.queuedActivationTail ?? [])]
     .filter(entry => !cancelled.has(entry.turnId))
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))[0]?.turnId;
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id))[0];
 }
 
 export function pendingOpeningTurnId(ds: DaemonSession): string | undefined {
@@ -223,6 +233,7 @@ export function shouldSettleCancelledOpeningInCommit(
   hadOpening: boolean,
   turnId?: string,
 ): boolean {
+  if (hasRecoverablePromotedActivation(ds.session)) return true;
   if (hadOpening) {
     return isPendingOpeningCancelled(ds, turnId);
   }
@@ -235,6 +246,47 @@ export function shouldSettleCancelledOpeningInCommit(
     return true;
   }
   return false;
+}
+
+function clearBufferedPendingOpeningFields(
+  ds: DaemonSession,
+  targetTurnId: string | undefined,
+): void {
+  ds.pendingPrompt = undefined;
+  ds.pendingPromptEnqueuedAt = undefined;
+  ds.pendingTurnId = undefined;
+  if (!targetTurnId || ds.openingDisplayTurnId === targetTurnId) {
+    ds.openingDisplayTurnId = undefined;
+  }
+  if (!targetTurnId || ds.pendingStructuredOpeningTurnId === targetTurnId) {
+    ds.pendingStructuredOpeningTurnId = undefined;
+  }
+  ds.pendingRawInput = undefined;
+  ds.pendingRawInputEnqueuedAt = undefined;
+  ds.pendingRawTurnId = undefined;
+  ds.pendingRawDurablePrimary = undefined;
+  ds.pendingCodexAppText = undefined;
+  ds.pendingAcceptedInput = undefined;
+  ds.pendingCodexAppApplicationContext = undefined;
+  ds.pendingCodexAppMessageContext = undefined;
+  ds.pendingAttachments = undefined;
+  ds.pendingInlineMention = undefined;
+  ds.pendingMentions = undefined;
+  ds.pendingSubstituteTrigger = undefined;
+  ds.pendingSubstituteControlCard = undefined;
+  ds.pendingSender = undefined;
+  ds.pendingTrustedCaller = undefined;
+  ds.pendingCodexAppSteerable = undefined;
+  ds.pendingCodexAppReceiveSteer = undefined;
+  ds.pendingCodexAppSubstituteKey = undefined;
+  ds.pendingFollowUps = undefined;
+  ds.pendingFollowUpTurnId = undefined;
+  ds.pendingFollowUpTurnIds = undefined;
+  ds.pendingCodexAppFollowUps = undefined;
+  ds.pendingCodexAppFollowUpContexts = undefined;
+  ds.pendingCodexAppFollowUpGateAccepted = undefined;
+  ds.pendingChatContext = undefined;
+  ds.pendingGroupJoinContext = undefined;
 }
 
 /**
@@ -323,41 +375,7 @@ export function commitPendingOpeningCancellation(
     return { cancelled: false };
   }
 
-  ds.pendingPrompt = undefined;
-  ds.pendingPromptEnqueuedAt = undefined;
-  ds.pendingTurnId = undefined;
-  if (!targetTurnId || ds.openingDisplayTurnId === targetTurnId) {
-    ds.openingDisplayTurnId = undefined;
-  }
-  if (!targetTurnId || ds.pendingStructuredOpeningTurnId === targetTurnId) {
-    ds.pendingStructuredOpeningTurnId = undefined;
-  }
-  ds.pendingRawInput = undefined;
-  ds.pendingRawInputEnqueuedAt = undefined;
-  ds.pendingRawTurnId = undefined;
-  ds.pendingRawDurablePrimary = undefined;
-  ds.pendingCodexAppText = undefined;
-  ds.pendingAcceptedInput = undefined;
-  ds.pendingCodexAppApplicationContext = undefined;
-  ds.pendingCodexAppMessageContext = undefined;
-  ds.pendingAttachments = undefined;
-  ds.pendingInlineMention = undefined;
-  ds.pendingMentions = undefined;
-  ds.pendingSubstituteTrigger = undefined;
-  ds.pendingSubstituteControlCard = undefined;
-  ds.pendingSender = undefined;
-  ds.pendingTrustedCaller = undefined;
-  ds.pendingCodexAppSteerable = undefined;
-  ds.pendingCodexAppReceiveSteer = undefined;
-  ds.pendingCodexAppSubstituteKey = undefined;
-  ds.pendingFollowUps = undefined;
-  ds.pendingFollowUpTurnId = undefined;
-  ds.pendingFollowUpTurnIds = undefined;
-  ds.pendingCodexAppFollowUps = undefined;
-  ds.pendingCodexAppFollowUpContexts = undefined;
-  ds.pendingCodexAppFollowUpGateAccepted = undefined;
-  ds.pendingChatContext = undefined;
-  ds.pendingGroupJoinContext = undefined;
+  clearBufferedPendingOpeningFields(ds, targetTurnId);
 
   ds.pendingOpeningStop = {
     ...(ds.pendingOpeningStop ?? {}),
@@ -365,36 +383,38 @@ export function commitPendingOpeningCancellation(
     committed: true,
     ...(setupMeta ? { setupMeta } : {}),
   };
+  if (!keepSetupForRecovery && !ds.worktreeCreating && !ds.pendingRepoCommitInFlight) {
+    ds.pendingRepo = false;
+    ds.initialStartPending = false;
+    transferPendingOpeningStopReceipt(ds);
+  }
   return { cancelled: true, turnId: targetTurnId };
 }
 
 /**
  * Preserve any unconsumed pre-admission receipt on `ds.pendingOpeningStopReceipt`
  * before clearing `ds.pendingOpeningStop` (so a blocked stop click or `/stop`
- * waking after `withBotTurnMutation` still receives its stop confirmation while
- * the session itself is clean for promoted tail or subsequent turns).
+ * waking after `withBotTurnMutation` or takeover still receives its safe
+ * confirmation/no-op while the session itself is clean for promoted tail,
+ * subsequent turns, or an adopted live worker).
  */
 export function transferPendingOpeningStopReceipt(ds: DaemonSession): void {
   const stop = ds.pendingOpeningStop;
   if (!stop) return;
   if ((stop.cancelledByCardInputs?.length ?? 0) > 0 || (stop.cancelledByMessageIds?.length ?? 0) > 0) {
-    ds.pendingOpeningStopReceipt = {
+    const nextEntry: PendingOpeningStopReceipt = {
       turnId: stop.turnId,
       committed: stop.committed,
       ...(stop.cancelledByCardInputs?.length ? { cancelledByCardInputs: [...stop.cancelledByCardInputs] } : {}),
       ...(stop.cancelledByMessageIds?.length ? { cancelledByMessageIds: [...stop.cancelledByMessageIds] } : {}),
     };
+    ds.pendingOpeningStopReceipt = [...(ds.pendingOpeningStopReceipt ?? []), nextEntry];
   }
   ds.pendingOpeningStop = undefined;
 }
 
 export function clearPendingOpeningStopOnReplacement(ds: DaemonSession): void {
   transferPendingOpeningStopReceipt(ds);
-}
-
-export function clearPendingOpeningStopState(ds: DaemonSession): void {
-  ds.pendingOpeningStop = undefined;
-  ds.pendingOpeningStopReceipt = undefined;
 }
 
 export function consumePreAdmissionCardStop(
@@ -409,15 +429,21 @@ export function consumePreAdmissionCardStop(
     active.cancelledByCardInputs!.splice(activeIndex, 1);
     return { matched: true, turnId, committed };
   }
-  const receipt = ds.pendingOpeningStopReceipt;
-  const receiptIndex = receipt?.cancelledByCardInputs?.indexOf(input) ?? -1;
-  if (receipt && receiptIndex >= 0) {
-    const { turnId, committed } = receipt;
-    receipt.cancelledByCardInputs!.splice(receiptIndex, 1);
-    if (!receipt.cancelledByCardInputs!.length && !receipt.cancelledByMessageIds?.length) {
-      ds.pendingOpeningStopReceipt = undefined;
+  const receipts = ds.pendingOpeningStopReceipt;
+  if (receipts) {
+    for (let i = 0; i < receipts.length; i++) {
+      const receipt = receipts[i]!;
+      const receiptIndex = receipt.cancelledByCardInputs?.indexOf(input) ?? -1;
+      if (receiptIndex >= 0) {
+        const { turnId, committed } = receipt;
+        receipt.cancelledByCardInputs!.splice(receiptIndex, 1);
+        if (!receipt.cancelledByCardInputs!.length && !receipt.cancelledByMessageIds?.length) {
+          receipts.splice(i, 1);
+        }
+        if (receipts.length === 0) ds.pendingOpeningStopReceipt = undefined;
+        return { matched: true, turnId, committed };
+      }
     }
-    return { matched: true, turnId, committed };
   }
   return { matched: false, committed: false };
 }
@@ -434,17 +460,163 @@ export function consumePreAdmissionMessageStop(
     active.cancelledByMessageIds!.splice(activeIndex, 1);
     return { matched: true, turnId, committed };
   }
-  const receipt = ds.pendingOpeningStopReceipt;
-  const receiptIndex = receipt?.cancelledByMessageIds?.indexOf(messageId) ?? -1;
-  if (receipt && receiptIndex >= 0) {
-    const { turnId, committed } = receipt;
-    receipt.cancelledByMessageIds!.splice(receiptIndex, 1);
-    if (!receipt.cancelledByMessageIds!.length && !receipt.cancelledByCardInputs?.length) {
-      ds.pendingOpeningStopReceipt = undefined;
+  const receipts = ds.pendingOpeningStopReceipt;
+  if (receipts) {
+    for (let i = 0; i < receipts.length; i++) {
+      const receipt = receipts[i]!;
+      const receiptIndex = receipt.cancelledByMessageIds?.indexOf(messageId) ?? -1;
+      if (receiptIndex >= 0) {
+        const { turnId, committed } = receipt;
+        receipt.cancelledByMessageIds!.splice(receiptIndex, 1);
+        if (!receipt.cancelledByMessageIds!.length && !receipt.cancelledByCardInputs?.length) {
+          receipts.splice(i, 1);
+        }
+        if (receipts.length === 0) ds.pendingOpeningStopReceipt = undefined;
+        return { matched: true, turnId, committed };
+      }
     }
-    return { matched: true, turnId, committed };
   }
   return { matched: false, committed: false };
+}
+
+function shouldUpgradeTailHeadToOpening(
+  ds: DaemonSession,
+  head: QueuedActivationTailEntry,
+): boolean {
+  if (ds.hasHistory || ds.session.cliSessionId) return false;
+  return head.cliInput.isFollowUp === true || head.openingSource !== undefined;
+}
+
+async function fetchAvailableBotsForPromotedOpening(
+  ds: DaemonSession,
+): Promise<Array<{ name: string; displayName: string; openId: string }>> {
+  try {
+    const { getAvailableBots } = await import('./session-manager.js');
+    return await getAvailableBots(ds.larkAppId, ds.chatId);
+  } catch {
+    return [];
+  }
+}
+
+async function buildPromotedOpeningCliInput(
+  ds: DaemonSession,
+  head: QueuedActivationTailEntry,
+  availableBots: Array<{ name: string; displayName: string; openId: string }>,
+): Promise<CliTurnPayload | undefined> {
+  const { getBot } = await import('../bot-registry.js');
+  let selfBot: ReturnType<typeof getBot>;
+  try {
+    selfBot = getBot(ds.larkAppId);
+  } catch {
+    return undefined;
+  }
+  const botCfg = selfBot.config;
+  const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+  const [
+    { buildNewTopicCliInput },
+    { sessionCliPathOverride },
+    { plannedOpeningBackendType },
+    { sessionPromptInjection },
+    { localeForBot },
+    { removePromptContextForTurn },
+    { codexAppSteerFields },
+  ] = await Promise.all([
+    import('./session-manager.js'),
+    import('./cli-selection-snapshot.js'),
+    import('./opening-backend.js'),
+    import('./prompt-injection.js'),
+    import('../i18n/index.js'),
+    import('../services/prompt-context-store.js'),
+    import('../utils/codex-app-steerable.js'),
+  ]);
+
+  if (head.turnId) {
+    removePromptContextForTurn(ds.session.sessionId, head.turnId);
+  }
+
+  const source = head.openingSource;
+  const prior = head.cliInput;
+  const rebuilt = buildNewTopicCliInput(
+    head.userPrompt,
+    ds.session.sessionId,
+    effectiveCliId,
+    sessionCliPathOverride(ds.session, botCfg),
+    source?.attachments,
+    source?.mentions,
+    availableBots,
+    undefined,
+    { name: selfBot.botName, openId: selfBot.botOpenId },
+    localeForBot(ds.larkAppId),
+    source?.sender,
+    {
+      larkAppId: ds.larkAppId,
+      chatId: ds.chatId,
+      whiteboardId: ds.session.whiteboardId,
+      substituteTrigger: source?.substituteTrigger,
+      displayText: prior.displayText ?? source?.codexAppText,
+      codexAppText: source?.codexAppText,
+      acceptedInput: source?.acceptedInput,
+      codexAppApplicationContext: source?.codexAppApplicationContext,
+      codexAppMessageContext: source?.codexAppMessageContext,
+      linkRefMode: prior.linkRefs?.mode,
+      linkRefSourceType: source?.linkRefSourceType,
+      trustedCaller: prior.trustedCaller,
+      solo: source?.solo ?? ds.soloSession,
+      selfMention: { name: selfBot.botName, openId: selfBot.botOpenId },
+      ...(source?.traexRpcContextEnabled ? { traexRpcContextEnabled: true } : {}),
+      larkToolResume: false,
+      turnId: head.turnId,
+      sessionBackendType: plannedOpeningBackendType(ds, effectiveCliId, botCfg),
+      promptInjection: sessionPromptInjection(ds),
+    },
+  );
+
+  let mergedCodexAppInput: CliTurnPayload['codexAppInput'];
+  if (prior.codexAppInput) {
+    if (rebuilt.codexAppInput) {
+      mergedCodexAppInput = {
+        ...rebuilt.codexAppInput,
+        ...(!rebuilt.codexAppInput.localImages?.length && prior.codexAppInput.localImages?.length
+          ? { localImages: prior.codexAppInput.localImages.map(img => ({ ...img })) }
+          : {}),
+        ...(prior.codexAppInput.steerTargetTurnId && !rebuilt.codexAppInput.steerTargetTurnId
+          ? { steerTargetTurnId: prior.codexAppInput.steerTargetTurnId }
+          : {}),
+        ...(prior.codexAppInput.clientUserMessageId && !rebuilt.codexAppInput.clientUserMessageId
+          ? { clientUserMessageId: prior.codexAppInput.clientUserMessageId }
+          : {}),
+      };
+    } else {
+      mergedCodexAppInput = prior.codexAppInput;
+    }
+  }
+
+  const localImages = rebuilt.localImages?.length
+    ? rebuilt.localImages
+    : prior.localImages?.length
+      ? [...prior.localImages]
+      : undefined;
+
+  return {
+    content: rebuilt.content,
+    ...(rebuilt.displayText
+      ? { displayText: rebuilt.displayText }
+      : prior.displayText
+        ? { displayText: prior.displayText }
+        : {}),
+    ...(rebuilt.compactRole ? { compactRole: rebuilt.compactRole } : {}),
+    ...(rebuilt.hookEnvelope ? { hookEnvelope: rebuilt.hookEnvelope } : {}),
+    ...(mergedCodexAppInput ? { codexAppInput: mergedCodexAppInput } : {}),
+    ...(localImages ? { localImages } : {}),
+    ...(prior.linkRefs
+      ? { linkRefs: prior.linkRefs }
+      : rebuilt.linkRefs
+        ? { linkRefs: rebuilt.linkRefs }
+        : {}),
+    ...codexAppSteerFields(prior),
+    ...(prior.trustedCaller ? { trustedCaller: prior.trustedCaller } : {}),
+    ...(prior.trustedController ? { trustedController: prior.trustedController } : {}),
+  };
 }
 
 export type CancelledPendingOpeningCommitOutcome =
@@ -457,7 +629,9 @@ export type CancelledPendingOpeningCommitOutcome =
  * before `forkWorker` ran (either during `maybeCreateDefaultWorktree` or
  * pre-admission while `withBotTurnMutation` awaited `getAvailableBots` /
  * `prepareTurn`). Never forks the cancelled opening turn; promotes the oldest
- * legitimately queued follow-up turn in `queuedActivationTail` if one exists,
+ * legitimately queued follow-up turn in `queuedActivationTail` if one exists
+ * (upgrading it to a full new-topic opening on a brand-new session), replays
+ * an already-promoted activation journal cleanly if a prior `forkWorker` threw,
  * or leaves the session cleanly idle with `initialUserTurnPending` set.
  */
 export async function settleCancelledPendingOpeningInCommit(
@@ -483,8 +657,173 @@ export async function settleCancelledPendingOpeningInCommit(
     publishAttentionPatch: (ds: DaemonSession) => void;
   },
 ): Promise<CancelledPendingOpeningCommitOutcome> {
+  const forkPromotedJournal = (cancelledTurnId: string | undefined): CancelledPendingOpeningCommitOutcome => {
+    const promotedInput = ds.session.queuedActivationInput!;
+    const promotedTurnId = ds.session.queuedActivationTurnId;
+    const sourceMessageId = opts.wasAutoWorktree && promotedTurnId
+      ? ds.session.turnReplyContexts?.[promotedTurnId]?.sourceMessageId
+      : undefined;
+    const forkInput = opts.isCodexApp ? '' : promotedInput;
+    const forkTurnOpts = {
+      resume: ds.session.queuedActivationResume ?? false,
+      ...(promotedTurnId ? { turnId: promotedTurnId } : {}),
+      ...(ds.session.queuedActivationDispatchAttempt !== undefined
+        ? { dispatchAttempt: ds.session.queuedActivationDispatchAttempt }
+        : {}),
+      ...(promotedInput.trustedCaller
+        ? { trustedCaller: promotedInput.trustedCaller }
+        : {}),
+    };
+    const forkOptions = sourceMessageId && promotedTurnId && opts.observeAutoWorktreeReaction
+      ? opts.observeAutoWorktreeReaction(ds, sourceMessageId, promotedTurnId)
+      : undefined;
+    let forkAccepted: boolean;
+    try {
+      forkAccepted = (forkOptions !== undefined
+        ? opts.forkWorker(ds, forkInput, forkTurnOpts, forkOptions)
+        : opts.forkWorker(ds, forkInput, forkTurnOpts)) !== false;
+    } catch (err) {
+      // Clear the promoted prompt mirror and initialStartPending so a retry
+      // via commitRepoSelection / /repo re-enters the promoted-journal path
+      // directly without double-wrapping or losing turnId.
+      ds.pendingPrompt = undefined;
+      ds.pendingPromptEnqueuedAt = undefined;
+      ds.initialStartPending = false;
+      opts.publishAttentionPatch(ds);
+      throw err;
+    }
+    ds.pendingPrompt = undefined;
+    ds.pendingPromptEnqueuedAt = undefined;
+    ds.pendingRepo = false;
+    ds.initialStartPending = forkAccepted ? ds.session.queuedActivationPending === true : false;
+    opts.publishAttentionPatch(ds);
+    return { kind: 'promoted_tail', cancelledTurnId, forkAccepted };
+  };
+
   let cancelledTurnId = ds.pendingOpeningStop?.turnId ?? opts.expectedTurnId;
-  if ((ds.pendingOpeningStop && !ds.pendingOpeningStop.committed) || hasBufferedPendingOpening(ds)) {
+  const needsCancel = (ds.pendingOpeningStop !== undefined && !ds.pendingOpeningStop.committed)
+    || hasBufferedPendingOpening(ds);
+
+  // Path 1: A prior attempt already promoted the tail head into the durable
+  // activation journal, then forkWorker threw before clearing pendingRepo.
+  // Replay that exact promoted journal without re-promoting or re-wrapping.
+  if (!needsCancel && hasRecoverablePromotedActivation(ds.session)) {
+    const priorWorkingDir = ds.workingDir;
+    const priorSessionWorkingDir = ds.session.workingDir;
+    const priorRiffRepoDirs = ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined;
+    opts.pinWorkingDir();
+    try {
+      sessionStore.updateSession(ds.session);
+    } catch (err) {
+      ds.workingDir = priorWorkingDir;
+      ds.session.workingDir = priorSessionWorkingDir;
+      ds.session.riffRepoDirs = priorRiffRepoDirs;
+      throw err;
+    }
+    transferPendingOpeningStopReceipt(ds);
+    const promotedTurnId = ds.session.queuedActivationTurnId;
+    opts.ensureSessionWhiteboard(ds);
+    if (promotedTurnId) await opts.prepareTurn?.(ds, promotedTurnId);
+    if (!opts.isStillCurrent() || (ds.worker && !ds.worker.killed)
+      || !hasRecoverablePromotedActivation(ds.session)) {
+      return { kind: 'aborted' };
+    }
+    return forkPromotedJournal(cancelledTurnId);
+  }
+
+  const hasTail = hasPendingQueuedActivationTail(ds.session);
+
+  // Path 2: No queued tail — atomically persist cancellation (if pending),
+  // workingDir pin, setup cleanup, and initialUserTurnPending in ONE store
+  // write. Any persistence error rolls back all in-memory fields without
+  // transferring a false committed stop receipt or wedging pendingRepo.
+  if (!hasTail) {
+    let targetTurnId = cancelledTurnId;
+    if (needsCancel) {
+      if (ds.session.status !== 'active' || !ds.pendingRepo || (ds.worker && !ds.worker.killed)) {
+        return { kind: 'aborted' };
+      }
+      const activeTurnId = pendingOpeningTurnId(ds);
+      targetTurnId = activeTurnId ?? ds.pendingOpeningStop?.turnId;
+      if (opts.expectedTurnId !== undefined && targetTurnId !== opts.expectedTurnId) {
+        return { kind: 'aborted' };
+      }
+      if (!hasBufferedPendingOpening(ds) && !ds.pendingOpeningStop) {
+        return { kind: 'aborted' };
+      }
+      if (targetTurnId) cancelledTurnId = targetTurnId;
+    }
+
+    const priorWorkingDir = ds.workingDir;
+    const priorSession = {
+      workingDir: ds.session.workingDir,
+      riffRepoDirs: ds.session.riffRepoDirs ? [...ds.session.riffRepoDirs] : undefined,
+      queued: ds.session.queued,
+      queuedPrompt: ds.session.queuedPrompt,
+      queuedCodexAppText: ds.session.queuedCodexAppText,
+      queuedCodexAppMessageContext: ds.session.queuedCodexAppMessageContext,
+      pendingRepoSetup: ds.session.pendingRepoSetup,
+      cancelledActivationTurnIds: ds.session.cancelledActivationTurnIds
+        ? [...ds.session.cancelledActivationTurnIds]
+        : undefined,
+      initialUserTurnPending: ds.session.initialUserTurnPending,
+    };
+
+    if (needsCancel && targetTurnId) {
+      ds.session.cancelledActivationTurnIds = [
+        ...new Set([...(ds.session.cancelledActivationTurnIds ?? []), targetTurnId]),
+      ];
+    }
+    opts.pinWorkingDir();
+    ds.session.pendingRepoSetup = undefined;
+    ds.session.queued = false;
+    ds.session.queuedPrompt = undefined;
+    ds.session.queuedCodexAppText = undefined;
+    ds.session.queuedCodexAppMessageContext = undefined;
+    if (!ds.adoptedFrom) ds.session.initialUserTurnPending = true;
+
+    try {
+      sessionStore.updateSession(ds.session);
+    } catch (err) {
+      ds.workingDir = priorWorkingDir;
+      ds.session.workingDir = priorSession.workingDir;
+      ds.session.riffRepoDirs = priorSession.riffRepoDirs;
+      ds.session.queued = priorSession.queued;
+      ds.session.queuedPrompt = priorSession.queuedPrompt;
+      ds.session.queuedCodexAppText = priorSession.queuedCodexAppText;
+      ds.session.queuedCodexAppMessageContext = priorSession.queuedCodexAppMessageContext;
+      ds.session.pendingRepoSetup = priorSession.pendingRepoSetup;
+      ds.session.cancelledActivationTurnIds = priorSession.cancelledActivationTurnIds;
+      ds.session.initialUserTurnPending = priorSession.initialUserTurnPending;
+      if (needsCancel) {
+        if (ds.pendingOpeningStop && !ds.pendingOpeningStop.committed) {
+          ds.pendingOpeningStop = undefined;
+        }
+        return { kind: 'aborted' };
+      }
+      throw err;
+    }
+
+    if (needsCancel) {
+      clearBufferedPendingOpeningFields(ds, targetTurnId);
+      ds.pendingOpeningStop = {
+        ...(ds.pendingOpeningStop ?? {}),
+        turnId: targetTurnId,
+        committed: true,
+      };
+    }
+    transferPendingOpeningStopReceipt(ds);
+    opts.markInitialUserTurnPending(ds);
+    ds.pendingRepo = false;
+    ds.initialStartPending = false;
+    opts.publishAttentionPatch(ds);
+    return { kind: 'cancelled_idle', cancelledTurnId };
+  }
+
+  // Path 3: Queued tail exists — commit M1 cancellation (retaining stripped
+  // setup on disk until promotion succeeds), prepare the head, upgrade it to a
+  // full opening when this session has never started, promote atomically, then fork.
+  if (needsCancel) {
     const res = commitPendingOpeningCancellation(
       ds,
       opts.expectedTurnId ? { expectedTurnId: opts.expectedTurnId } : undefined,
@@ -494,22 +833,7 @@ export async function settleCancelledPendingOpeningInCommit(
   }
 
   opts.pinWorkingDir();
-  const hasTail = hasPendingQueuedActivationTail(ds.session);
   transferPendingOpeningStopReceipt(ds);
-
-  if (!hasTail) {
-    ds.session.pendingRepoSetup = undefined;
-    ds.session.queued = false;
-    ds.session.queuedPrompt = undefined;
-    ds.session.queuedCodexAppText = undefined;
-    ds.session.queuedCodexAppMessageContext = undefined;
-    opts.markInitialUserTurnPending(ds);
-    sessionStore.updateSession(ds.session);
-    ds.pendingRepo = false;
-    ds.initialStartPending = false;
-    opts.publishAttentionPatch(ds);
-    return { kind: 'cancelled_idle', cancelledTurnId };
-  }
 
   const finishPromotionRefused = (): CancelledPendingOpeningCommitOutcome => {
     ds.pendingRepo = false;
@@ -529,7 +853,8 @@ export async function settleCancelledPendingOpeningInCommit(
   // Prepare the exact next head BEFORE consuming it. A rejection therefore
   // leaves both the stripped setup and the durable tail intact for an exact
   // retry, instead of rebuilding an already-promoted payload as a new opening.
-  const preparedTurnId = nextPendingQueuedActivationTurnId(ds.session);
+  const preparedHead = nextPendingQueuedActivationHead(ds.session);
+  const preparedTurnId = preparedHead?.turnId;
   if (preparedTurnId && !opts.canPrepareTurn(ds, preparedTurnId)) {
     return finishPromotionRefused();
   }
@@ -539,12 +864,48 @@ export async function settleCancelledPendingOpeningInCommit(
     return { kind: 'aborted' };
   }
 
+  let upgradedHead: QueuedActivationTailEntry | undefined;
+  let priorHeadCliInput: CliTurnPayload | undefined;
+  if (preparedHead && shouldUpgradeTailHeadToOpening(ds, preparedHead)) {
+    const availableBots = await fetchAvailableBotsForPromotedOpening(ds);
+    if (!opts.isStillCurrent() || (ds.worker && !ds.worker.killed)) {
+      return { kind: 'aborted' };
+    }
+    const liveHead = nextPendingQueuedActivationHead(ds.session);
+    if (!liveHead || liveHead.id !== preparedHead.id || liveHead.turnId !== preparedHead.turnId) {
+      return { kind: 'aborted' };
+    }
+    const upgradedInput = await buildPromotedOpeningCliInput(ds, liveHead, availableBots);
+    if (!opts.isStillCurrent() || (ds.worker && !ds.worker.killed)) {
+      return { kind: 'aborted' };
+    }
+    if (upgradedInput) {
+      upgradedHead = liveHead;
+      priorHeadCliInput = liveHead.cliInput;
+      liveHead.cliInput = upgradedInput;
+    }
+  }
+
   // The promoter persists setup removal together with the tokened head. Keeping
   // a separate write here would leave a crash window with neither a setup owner
   // nor a promoted journal for the durable tail.
+  const priorPendingRepoSetup = ds.session.pendingRepoSetup;
+  const priorInitialUserTurnPending = ds.session.initialUserTurnPending;
   ds.session.pendingRepoSetup = undefined;
-  const promoted = opts.promoteQueuedActivationTail(ds, { send: false });
+  delete ds.session.initialUserTurnPending;
+  let promoted = false;
+  try {
+    promoted = opts.promoteQueuedActivationTail(ds, { send: false });
+  } catch (err) {
+    if (upgradedHead && priorHeadCliInput) upgradedHead.cliInput = priorHeadCliInput;
+    ds.session.pendingRepoSetup = priorPendingRepoSetup;
+    ds.session.initialUserTurnPending = priorInitialUserTurnPending;
+    throw err;
+  }
   if (!promoted || !ds.session.queuedActivationPending || !ds.session.queuedActivationInput) {
+    if (upgradedHead && priorHeadCliInput) upgradedHead.cliInput = priorHeadCliInput;
+    ds.session.pendingRepoSetup = priorPendingRepoSetup;
+    ds.session.initialUserTurnPending = priorInitialUserTurnPending;
     return finishPromotionRefused();
   }
 
@@ -552,34 +913,13 @@ export async function settleCancelledPendingOpeningInCommit(
   if (preparedTurnId && promotedTurnId !== preparedTurnId) {
     // No inbound can reorder the tail under the mutation lease, but fail closed
     // if a custom promoter ever selects a different, unprepared head.
+    ds.pendingPrompt = undefined;
+    ds.pendingPromptEnqueuedAt = undefined;
     ds.pendingRepo = false;
     ds.initialStartPending = true;
     opts.publishAttentionPatch(ds);
     return { kind: 'aborted' };
   }
 
-  const sourceMessageId = opts.wasAutoWorktree && promotedTurnId
-    ? ds.session.turnReplyContexts?.[promotedTurnId]?.sourceMessageId
-    : undefined;
-  const forkInput = opts.isCodexApp ? '' : ds.session.queuedActivationInput;
-  const forkTurnOpts = {
-    resume: false,
-    ...(promotedTurnId ? { turnId: promotedTurnId } : {}),
-    ...(ds.session.queuedActivationDispatchAttempt !== undefined
-      ? { dispatchAttempt: ds.session.queuedActivationDispatchAttempt }
-      : {}),
-    ...(ds.session.queuedActivationInput.trustedCaller
-      ? { trustedCaller: ds.session.queuedActivationInput.trustedCaller }
-      : {}),
-  };
-  const forkOptions = sourceMessageId && promotedTurnId && opts.observeAutoWorktreeReaction
-    ? opts.observeAutoWorktreeReaction(ds, sourceMessageId, promotedTurnId)
-    : undefined;
-  const forkAccepted = (forkOptions !== undefined
-    ? opts.forkWorker(ds, forkInput, forkTurnOpts, forkOptions)
-    : opts.forkWorker(ds, forkInput, forkTurnOpts)) !== false;
-  ds.pendingRepo = false;
-  ds.initialStartPending = forkAccepted ? ds.session.queuedActivationPending === true : false;
-  opts.publishAttentionPatch(ds);
-  return { kind: 'promoted_tail', cancelledTurnId, forkAccepted };
+  return forkPromotedJournal(cancelledTurnId);
 }

@@ -28325,6 +28325,7 @@ export function promoteQueuedActivationTail(
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
   const priorTail = ds.session.queuedActivationTail?.map(entry => ({
     ...entry,
+    ...(entry.openingSource ? { openingSource: structuredClone(entry.openingSource) } : {}),
     cliInput: {
       ...entry.cliInput,
       ...(entry.cliInput.codexAppInput
@@ -28710,6 +28711,7 @@ export function admitQueuedActivationTail(
     id: fifoReservation.id,
     order: fifoReservation.order,
     ...entry,
+    ...(entry.openingSource ? { openingSource: structuredClone(entry.openingSource) } : {}),
     enqueuedAt: typeof entry.enqueuedAt === 'number' && Number.isFinite(entry.enqueuedAt) && entry.enqueuedAt >= 0
       ? entry.enqueuedAt
       : Date.now(),

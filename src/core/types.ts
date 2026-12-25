@@ -481,8 +481,9 @@ export interface DaemonSession {
    *  stopped during `worktreeCreating` / `pendingRepoCommitInFlight`. */
   pendingOpeningStop?: import('./pending-opening-stop.js').PendingOpeningStopState;
   /** Per-stop pre-admission receipts preserved across clearing `pendingOpeningStop`
-   *  when the commit settles before blocked stop handlers acquire admission. */
-  pendingOpeningStopReceipt?: import('./pending-opening-stop.js').PendingOpeningStopReceipt;
+   *  when the commit settles or takeover clears pendingRepo before blocked stop
+   *  handlers acquire admission. */
+  pendingOpeningStopReceipt?: import('./pending-opening-stop.js').PendingOpeningStopReceipt[];
   pendingPrompt?: string;        // original user message to send after repo is selected
   /** First admission time of the pending opening/coalesced follow-up batch.
    *  In-memory only; restored legacy buffers without a stamp report null oldest. */
