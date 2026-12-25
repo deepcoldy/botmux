@@ -331,6 +331,7 @@ beforeEach(() => {
   isSessionRestartInFlightMock.mockReset().mockReturnValue(false);
   effectiveRpcInputMock.mockReset().mockReturnValue(false);
   requestSessionRestartMock.mockClear();
+  latestModelForRespawnMock.mockClear();
 
   vi.mocked(canOperate).mockReset().mockReturnValue(true);
   vi.mocked(getBot).mockReset().mockReturnValue({
@@ -662,6 +663,7 @@ describe('reply_model_pick action', () => {
       expect(deliver).not.toHaveBeenCalled();
       expect(deps.sessionReply).not.toHaveBeenCalled();
       expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
+      expect(latestModelForRespawnMock).toHaveBeenCalledWith(ds, { record: false });
       expect(requestSessionRestartMock).toHaveBeenCalledWith(
         ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false, model: 'sonnet' },
       );

@@ -13443,7 +13443,7 @@ function sessionMojoBlockEnv(ds: DaemonSession): Record<string, string> {
  */
 export function latestModelForRespawn(
   ds: DaemonSession,
-  opts: { applyModelPinNow?: boolean } = {},
+  opts: { applyModelPinNow?: boolean; record?: boolean } = {},
 ): string | null | undefined {
   let botCfg: Parameters<typeof resolveSessionLaunchModel>[1];
   try {
@@ -13458,8 +13458,10 @@ export function latestModelForRespawn(
   ).model;
   // An in-worker respawn IS a launch, so the rule-3 record must converge here
   // too — otherwise `/restart` starts B while the record still says A, and a
-  // later CLI hot-switch pulls A back out of the record.
-  recordLaunchModel(ds, model);
+  // later CLI hot-switch pulls A back out of the record. Callers that need the
+  // value before the restart's own pre-snapshot (card transport decision) pass
+  // `record: false` and let requestSessionRestart record at dispatch time.
+  if (opts.record !== false) recordLaunchModel(ds, model);
   return model ?? null;
 }
 
@@ -14275,11 +14277,20 @@ export function requestSessionRestart(
         const previousSessionModel = ds.session.model;
         const previousInitModel = ds.initConfig?.model;
         const applyPin = opts.applyModelPinNow && ds.session.cliId === 'codex' ? ds.session.modelPin : undefined;
-        const model = sharedClient ? undefined
-          : opts.topicEffort?.model
-            ?? (opts.model !== undefined
-              ? opts.model
-              : latestModelForRespawn(ds, { applyModelPinNow: !!applyPin }));
+        let model: string | null | undefined;
+        if (sharedClient) {
+          model = undefined;
+        } else if (opts.topicEffort?.model != null) {
+          model = opts.topicEffort.model;
+        } else if (opts.model !== undefined) {
+          // The caller resolved this value without recording (card transport
+          // decision). Record it here, after the previous-model snapshots above,
+          // so a failed send rolls the record back to the generation still live.
+          recordLaunchModel(ds, opts.model ?? undefined);
+          model = opts.model;
+        } else {
+          model = latestModelForRespawn(ds, { applyModelPinNow: !!applyPin });
+        }
         const hadClearedAntigravityEffort = ds.antigravityEffortClearedForRespawn === true;
         const pinEffort = sharedClient ? {} : latestPinEffortForRespawn(ds, applyPin ? model ?? undefined : undefined, { deferAntigravityReassertClear: true });
         const reassertedAntigravityEffort = hadClearedAntigravityEffort && pinEffort.reasoningEffort !== undefined && pinEffort.reasoningEffort !== null;

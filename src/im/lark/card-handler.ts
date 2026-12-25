@@ -7245,6 +7245,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
         // Re-resolve AFTER the pin write (see selectedEffort note): the answer
         // must be the post-pin launch mode the restart IPC will use.
         traexRpcHybrid = isEffectiveCodexRpcInputForRestart(ds);
+        // Pure resolution only: requestSessionRestart records the launch model
+        // at dispatch time, after its previous-model snapshots, so a failed
+        // send can roll back to the generation that is still running.
+        try {
+          traexLaunchModel = latestModelForRespawn(ds, { record: false });
+        } catch {
+          traexLaunchModel = undefined;
+        }
         if (!traexRpcHybrid) {
           // TraeX applies the pin through the respawn argv (`traex resume
           // --model <pin>`). The legacy `/model` write is redundant here and
@@ -7255,7 +7263,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // dispatch cannot flip the IPC to remote resume (which omits --model).
           const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
             if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
-          } }, { applyModelPinNow: true, codexRpcInput: false, model: latestModelForRespawn(ds, {}) });
+          } }, { applyModelPinNow: true, codexRpcInput: false, model: traexLaunchModel });
           if (!restart || restart.startFailure) {
             return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
           }
@@ -7281,7 +7289,6 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           }
           return rejectPick('card.reply_actions.model_unsupported');
         }
-        traexLaunchModel = latestModelForRespawn(ds, {});
       }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
