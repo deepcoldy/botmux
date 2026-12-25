@@ -114,9 +114,14 @@ describe('requestProviderAuth — Meego', () => {
     const r = await ask('meego');
     expect(r).toMatchObject({ status: 'delivered', delivery: 'dm' });
     expect(deps.deliver).toHaveBeenCalledTimes(1);
-    const [text, command] = deps.deliver.mock.calls[0];
+    const [text, command, card] = deps.deliver.mock.calls[0];
     expect(text).toContain(MEEGO_URL);
     expect(command).toBe('/login meego');
+    const interactive = JSON.parse(card);
+    expect(interactive.schema).toBe('2.0');
+    const button = interactive.body.elements.find((element: any) => element.tag === 'button');
+    expect(button.behaviors).toEqual([{ type: 'open_url', default_url: MEEGO_URL }]);
+    expect(interactive.body.elements[0].content).not.toContain(MEEGO_URL);
     expect(r.message).not.toContain(MEEGO_URL);
     expect(r.message).not.toMatch(/https?:\/\//);
   });
@@ -265,9 +270,13 @@ describe('requestProviderAuth — ByteCloud', () => {
   it('not authorized: the link goes to the person, with /login bytedcli as the private fallback', async () => {
     const r = await ask('bytedcli');
     expect(r.status).toBe('delivered');
-    const [text, command] = deps.deliver.mock.calls[0];
+    const [text, command, card] = deps.deliver.mock.calls[0];
     expect(text).toContain(BYTED_URL);
     expect(command).toBe('/login bytedcli');
+    const interactive = JSON.parse(card);
+    const button = interactive.body.elements.find((element: any) => element.tag === 'button');
+    expect(button.behaviors).toEqual([{ type: 'open_url', default_url: BYTED_URL }]);
+    expect(interactive.body.elements[0].content).not.toContain(BYTED_URL);
     expect(r.message).not.toContain(BYTED_URL);
   });
 

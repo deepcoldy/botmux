@@ -1,5 +1,5 @@
 import type { Locale } from '../i18n/index.js';
-import { deliverAuthLink, type AuthLinkDelivery, type OutOfRangeEscalation } from './auth-link-delivery.js';
+import { AuthLinkWriteCancelledError, deliverAuthLink, type AuthLinkDelivery, type OutOfRangeEscalation } from './auth-link-delivery.js';
 import { sessionAuthRequests } from './session-auth-requests.js';
 import {
   handleCallbackUrlDetailed,
@@ -9,6 +9,7 @@ import {
   type UserAuthorizationRequest,
 } from '../utils/user-token.js';
 import { logger } from '../utils/logger.js';
+import { redactAuthorizationLogDetail } from '../utils/authorization-log.js';
 import { consumeBoundBotOAuthCallback } from './bound-oauth-callback.js';
 import {
   deleteEphemeralCard,
@@ -57,7 +58,14 @@ const TEXT = {
     missing: '飞书未授予以下权限', review: '应用新版本仍在企业审核，权限需审核通过后才会生效。',
     denied: '这张授权卡不属于当前账号，或已经失效。', invalid: '请粘贴这张授权卡对应、带 code 和 state 的完整回调链接。',
     submitted: '回调链接已提交', switched: '已改用本机回调，请使用新链接授权。',
-    scopeLabels: { 'im:message:readonly': '读取你收到的消息', offline_access: '保持授权并自动续期', 'im:chat:read': '读取群聊信息', 'im:resource': '读取消息中的文件与图片', 'im:message.send_as_user': '以你的身份发送消息（高敏）' } as Record<string, string>,
+    scopeLabels: {
+      'im:message:readonly': '读取你收到的消息', offline_access: '保持授权并自动续期',
+      'im:chat:read': '读取群聊信息', 'im:chat.members:write_only': '邀请机器人加入你所在的群', 'im:chat': '读取群信息并管理群成员',
+      'im:resource': '读取消息中的文件与图片', 'im:message.send_as_user': '以你的身份发送消息（高敏）',
+      'docs:document.subscription': '订阅文档评论动态', 'docs:event:subscribe': '订阅云文档事件',
+      'docs:document.comment:read': '读取文档评论', 'docs:document.comment:create': '创建和回复文档评论',
+      'wiki:wiki:readonly': '读取知识库文档信息',
+    } as Record<string, string>,
   },
   en: {
     title: 'Lark user authorization', purpose: (bot: string) => `Bot: **${bot}** requests access to Lark as you.`,
@@ -73,7 +81,14 @@ const TEXT = {
     missing: 'Lark did not grant these permissions', review: 'The app version is still under tenant review; these permissions become available only after approval.',
     denied: 'This authorization card belongs to another account or is no longer valid.', invalid: 'Paste the complete callback URL for this card, including its matching code and state.',
     submitted: 'Callback URL submitted', switched: 'Switched to loopback. Use the new link to authorize.',
-    scopeLabels: { 'im:message:readonly': 'Read messages sent to you', offline_access: 'Keep authorization and renew it automatically', 'im:chat:read': 'Read chat information', 'im:resource': 'Read message files and images', 'im:message.send_as_user': 'Send messages as you (sensitive)' } as Record<string, string>,
+    scopeLabels: {
+      'im:message:readonly': 'Read messages sent to you', offline_access: 'Keep authorization and renew it automatically',
+      'im:chat:read': 'Read chat information', 'im:chat.members:write_only': 'Invite the bot to groups you belong to', 'im:chat': 'Read chats and manage group members',
+      'im:resource': 'Read message files and images', 'im:message.send_as_user': 'Send messages as you (sensitive)',
+      'docs:document.subscription': 'Subscribe to document comment updates', 'docs:event:subscribe': 'Subscribe to cloud document events',
+      'docs:document.comment:read': 'Read document comments', 'docs:document.comment:create': 'Create and reply to document comments',
+      'wiki:wiki:readonly': 'Read wiki document information',
+    } as Record<string, string>,
   },
 };
 
@@ -100,6 +115,8 @@ export function buildUserAuthorizationCard(input: {
   locale?: Locale;
   /** Why this local Bot-app authorization is being used after a platform refusal. */
   notice?: string;
+  /** Override the success hint when the user must retry explicitly. */
+  successDetail?: string;
   terminal?: Terminal;
   error?: string;
   canRetry?: boolean;
@@ -117,7 +134,7 @@ export function buildUserAuthorizationCard(input: {
   ];
   if (input.notice) elements.push({ tag: 'markdown', content: `<font color='grey'>${input.notice}</font>` });
   if (terminal?.kind === 'success') {
-    elements.push({ tag: 'markdown', content: `**${L.done}**\n${L.doneDetail}` });
+    elements.push({ tag: 'markdown', content: `**${L.done}**\n${input.successDetail ?? L.doneDetail}` });
     if (terminal.detail) elements.push({ tag: 'markdown', content: terminal.detail });
   } else {
     elements.push({ tag: 'markdown', content: `<font color='grey'>${L.validity}</font>` });
@@ -161,6 +178,7 @@ interface CardRecord {
   openId: string;
   locale?: Locale;
   notice?: string;
+  successDetail?: string;
   authorization: UserAuthorizationRequest;
   expiresAt: number;
   delivery: AuthLinkDelivery;
@@ -202,6 +220,7 @@ function recoveryBinding(record: CardRecord, status: 'active' | 'success' = 'act
     openId: record.openId,
     ...(record.locale ? { locale: record.locale } : {}),
     ...(record.notice ? { notice: record.notice } : {}),
+    ...(record.successDetail ? { successDetail: record.successDetail } : {}),
     messageId: record.messageId,
     ...(record.chatId ? { chatId: record.chatId } : {}),
     delivery: record.delivery,
@@ -221,7 +240,7 @@ function persistRecovery(record: CardRecord, status: 'active' | 'success' = 'act
     // A missing/stale durable binding fails closed on the next click. Never turn
     // a completed OAuth grant into a failure merely because its retry metadata
     // could not be updated.
-    logger.warn(`[user-oauth-card] recovery binding persist failed: ${error instanceof Error ? error.message : String(error)}`);
+    logger.warn(`[user-oauth-card] recovery binding persist failed: ${redactForLog(error)}`);
   }
 }
 
@@ -253,7 +272,7 @@ function runRecoveryCompletion(
           return;
         }
       } catch (error) {
-        logger.warn(`[user-oauth-card] completion continuation failed: ${error instanceof Error ? error.message : String(error)}`);
+        logger.warn(`[user-oauth-card] completion continuation failed: ${redactForLog(error)}`);
       }
       if (!current() || attempt === RECOVERY_COMPLETION_MAX_ATTEMPTS) return;
       // A terminal success card has no poll watcher left. Keep a short bounded
@@ -280,6 +299,7 @@ function cardJson(record: CardRecord): string {
   return JSON.stringify(buildUserAuthorizationCard({
     appId: record.appId, botName: record.botName, openId: record.openId, locale: record.locale,
     ...(record.notice ? { notice: record.notice } : {}),
+    ...(record.successDetail ? { successDetail: record.successDetail } : {}),
     authorization: record.authorization, ...(record.terminal ? { terminal: record.terminal } : {}),
     ...(record.error ? { error: record.error } : {}), canRetry: !!record.restart,
     ...(record.recoveryId ? { cardId: record.recoveryId } : {}),
@@ -328,7 +348,7 @@ async function settle(record: CardRecord, terminal: Terminal, patch = true): Pro
   try {
     if (patch) {
       try { await patchRecord(record); }
-      catch (error) { logger.warn(`[user-oauth-card] terminal update failed: ${error instanceof Error ? error.message : String(error)}`); }
+      catch (error) { logger.warn(`[user-oauth-card] terminal update failed: ${redactForLog(error)}`); }
     }
     if (record.disposed || record.authorization !== settledAuthorization) return;
     persistRecovery(record, terminal.kind === 'success' ? 'success' : 'active');
@@ -345,7 +365,7 @@ async function settle(record: CardRecord, terminal: Terminal, patch = true): Pro
 
 function schedule(record: CardRecord): void {
   stop(record);
-  if (record.disposed || record.terminal || record.delivery === 'platform_dm') return;
+  if (record.disposed || record.terminal) return;
   activeRecords.add(record);
   const tick = async () => {
     const state = record.authorization.state;
@@ -372,6 +392,8 @@ export interface DeliverUserAuthorizationCardInput {
   openId: string;
   locale?: Locale;
   notice?: string;
+  /** Success action for flows whose original operation must be retried explicitly. */
+  successDetail?: string;
   privateChat: boolean;
   authorization: UserAuthorizationRequest;
   chatId?: string;
@@ -379,6 +401,10 @@ export interface DeliverUserAuthorizationCardInput {
   replyCard: (card: string) => Promise<string>;
   outOfRange?: () => OutOfRangeEscalation;
   isCurrent?: () => boolean;
+  /** Extra provider-write fence for DM/ephemeral fallback. Inline replyCard owns its transport. */
+  beforeWrite?: () => void | Promise<void>;
+  /** Private retry command used when every private delivery path fails. */
+  privateCommand?: string;
   restart?: (previous: UserAuthorizationRequest, delivery: AuthLinkDelivery) => Promise<UserAuthorizationRequest>;
   /** Opt in to durable restart. The registered feature handler owns policy and scope. */
   recovery?: UserAuthorizationCardRecoveryDescriptor;
@@ -398,6 +424,7 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
   const record: CardRecord = {
     appId: input.appId, botName: input.botName, openId: input.openId, ...(input.locale ? { locale: input.locale } : {}),
     ...(input.notice ? { notice: input.notice } : {}),
+    ...(input.successDetail ? { successDetail: input.successDetail } : {}),
     authorization: input.authorization, expiresAt: Date.now() + input.authorization.expiresIn * 1_000,
     delivery: input.privateChat ? 'inline' : 'dm', messageId: '',
     ...(input.chatId ? { chatId: input.chatId } : {}), ...(input.isCurrent ? { isCurrent: input.isCurrent } : {}),
@@ -447,7 +474,7 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
       // An inline reply can be unavailable on a restored/malformed session or
       // fail independently of OAuth issuance. Retry the SAME card privately;
       // never mint another grant or expose its URL to the agent.
-      logger.warn(`[user-oauth-card] inline delivery failed; trying private DM: ${error instanceof Error ? error.message : String(error)}`);
+      logger.warn(`[user-oauth-card] inline delivery failed; trying private DM: ${redactForLog(error)}`);
     }
   }
   if (!delivery) {
@@ -457,6 +484,15 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
     // final failure notice are issued outside that fence. The generation never
     // changes outside the test-only reset, so production is unaffected.
     const generationCurrent = () => generation === resetGeneration && input.isCurrent?.() !== false;
+    const beforeWrite = input.beforeWrite ? async () => {
+      if (!generationCurrent()) throw new AuthLinkWriteCancelledError();
+      await input.beforeWrite!();
+    } : undefined;
+    const sendDirectCard = async (openId: string) => {
+      record.messageId = beforeWrite
+        ? await sendUserMessage(input.appId, openId, card, 'interactive', undefined, undefined, { beforeWrite })
+        : await sendUserMessage(input.appId, openId, card, 'interactive');
+    };
     delivery = await deliverAuthLink({
       privateChat: false,
       openId: input.openId,
@@ -467,22 +503,29 @@ export async function deliverUserAuthorizationCard(input: DeliverUserAuthorizati
         if (generation !== resetGeneration) return;
         return input.replyText(text);
       },
-      sendDirect: async openId => { record.messageId = await sendUserMessage(input.appId, openId, card, 'interactive'); },
+      sendDirect: sendDirectCard,
+      sendDirectCard,
       ...(input.chatId ? { sendEphemeral: async (openId, ephemeralCard) => {
-        record.messageId = await sendEphemeralCard(input.appId, input.chatId!, openId, ephemeralCard);
+        record.messageId = beforeWrite
+          ? await sendEphemeralCard(input.appId, input.chatId!, openId, ephemeralCard, { beforeWrite })
+          : await sendEphemeralCard(input.appId, input.chatId!, openId, ephemeralCard);
       } } : {}),
       ...(input.outOfRange ? { outOfRange: input.outOfRange } : {}),
+      ...(input.privateCommand ? { privateCommand: input.privateCommand } : {}),
       isCurrent: generationCurrent,
     });
   }
   record.delivery = delivery;
-  if ((delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral') && record.messageId) {
+  const deliveredCard = (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral') && !!record.messageId;
+  // Platform relay is text-only and has no messageId to PATCH, but device-code
+  // grants still need their poll loop to exchange and save the eventual token.
+  if (deliveredCard || delivery === 'platform_dm') {
     if (generation !== resetGeneration) {
       record.disposed = true;
       return { delivery, ...(record.messageId ? { messageId: record.messageId } : {}) };
     }
     if (input.authorization.state) cards.set(input.authorization.state, record);
-    persistRecovery(record);
+    if (deliveredCard) persistRecovery(record);
     schedule(record);
   }
   return { delivery, ...(record.messageId ? { messageId: record.messageId } : {}) };
@@ -531,31 +574,7 @@ function checkActionValue(value: unknown): ActionValueGate {
   return 'ok';
 }
 
-/**
- * Sanitize an error detail before logging: never emit full URLs (they carry
- * code/state) or OAuth credential parameters, and cap the length.
- *
- * Layers (order matters):
- *  1. whole http(s) URLs -> [url] (query code/state go with them);
- *  2. credential-ish `key=value` pairs WITHOUT requiring a `?`/`&` prefix, so
- *     bare `state=…` / `client_assertion=…` in free-form messages are caught;
- *     long names are listed before their suffixes;
- *  3. bare 64-hex tokens (OAuth state / recovery card id appear as filesystem
- *     file names in e.g. ENOENT messages, with no `state=` prefix);
- *  4. collapse control chars / newlines to prevent log injection.
- */
-function redactForLog(detail: unknown): string {
-  const text = detail instanceof Error ? detail.message : String(detail);
-  return text
-    .replace(/https?:\/\/[^\s"'<>\\]+/gi, '[url]')
-    .replace(
-      /\b(client_assertion|access_token|refresh_token|id_token|app_secret|client_secret|assertion|password|secret|token|code|state)=[^&\s"']*/gi,
-      '$1=[redacted]',
-    )
-    .replace(/\b[0-9a-f]{64}\b/gi, '[redacted-hex]')
-    .replace(/[\r\n\t]+/g, ' ')
-    .slice(0, 200);
-}
+const redactForLog = redactAuthorizationLogDetail;
 
 /** Structured denial log: app/action/reason only — never state, URL or token. */
 function logActionDenied(larkAppId: string, action: string, reason: string): void {
@@ -655,6 +674,7 @@ function recordFromRecovery(
   const record: CardRecord = {
     appId: binding.appId, botName: binding.botName, openId: binding.openId,
     ...(binding.locale ? { locale: binding.locale } : {}), ...(binding.notice ? { notice: binding.notice } : {}),
+    ...(binding.successDetail ? { successDetail: binding.successDetail } : {}),
     authorization, expiresAt, delivery: binding.delivery, messageId: binding.messageId,
     ...(binding.chatId ? { chatId: binding.chatId } : {}),
     recoveryId: binding.cardId, recovery: binding.recovery, recoveryHandler: handler,

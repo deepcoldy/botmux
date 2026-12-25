@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { deliverAuthLink, directOrEphemeral } from '../src/core/auth-link-delivery.js';
+import { addAuthLinkButtons, authLinkButtonCard, deliverAuthLink, directOrEphemeral } from '../src/core/auth-link-delivery.js';
 import { LarkApiError } from '../src/im/lark/lark-errors.js';
 import { t } from '../src/i18n/index.js';
 import { logger } from '../src/utils/logger.js';
@@ -22,6 +22,44 @@ describe('deliverAuthLink', () => {
     expect(await deliverAuthLink({ privateChat: true, openId: 'ou_a', text: LINK, ...h, locale: 'zh' })).toBe('inline');
     expect(h.inPlace).toEqual([LINK]);
     expect(h.direct).toEqual([]);
+  });
+
+  it('1:1 chat: uses the interactive transport when a card is supplied', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const replyCardInPlace = vi.fn(async () => 'om_inline_card');
+    expect(await deliverAuthLink({ privateChat: true, openId: 'ou_a', text: LINK, card, replyCardInPlace, ...h, locale: 'zh' })).toBe('inline');
+    expect(replyCardInPlace).toHaveBeenCalledWith(card);
+    expect(h.inPlace).toEqual([]);
+    expect(h.direct).toEqual([]);
+  });
+
+  it('group: sends the card by DM and keeps its URL out of the public hint', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const sendDirectCard = vi.fn(async () => 'om_dm_card');
+    expect(await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, card, sendDirectCard, ...h, locale: 'zh' })).toBe('dm');
+    expect(sendDirectCard).toHaveBeenCalledWith('ou_a', card);
+    expect(h.direct).toEqual([]);
+    expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+
+  it('group: a compatibility text DM keeps the text delivery hint', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    expect(await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, card, ...h, locale: 'zh' })).toBe('dm');
+    expect(h.direct).toEqual([['ou_a', LINK]]);
+    expect(h.inPlace).toEqual([t('auth_link.sent_privately', undefined, 'zh')]);
+  });
+
+  it('group: reuses the same button card for requester-only ephemeral fallback', async () => {
+    const h = harness(async () => { throw new Error('230013'); });
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const sendDirectCard = vi.fn(async () => { throw new Error('230013'); });
+    const sendEphemeral = vi.fn(async () => 'om_ephemeral');
+    expect(await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, card, sendDirectCard, sendEphemeral, ...h, locale: 'zh' })).toBe('ephemeral');
+    expect(sendEphemeral).toHaveBeenCalledWith('ou_a', card);
+    expect(h.inPlace.join('')).not.toContain(LINK);
   });
 
   it('group: DMs the initiator, the group only hears that it was sent', async () => {
@@ -226,6 +264,38 @@ describe('deliverAuthLink: Feishu rejects what the bot sent', () => {
     for (const key of ['auth_link.dm_failed', 'auth_link.request_dm_failed_agent', 'provider_auth.undeliverable']) {
       expect(t(key, { command: '/login', provider: 'Meego' }, locale)).not.toMatch(/申请|apply for/);
     }
+  });
+});
+
+describe('authLinkButtonCard', () => {
+  it('renders a schema 2 open_url button without exposing the URL as body text', () => {
+    const card = JSON.parse(authLinkButtonCard({
+      title: 'ByteCloud authorization', text: 'Complete this private login.', url: LINK,
+      buttonText: 'Authorize', footer: 'Return after approval.',
+    }));
+    expect(card.schema).toBe('2.0');
+    expect(card.header.title.content).toBe('ByteCloud authorization');
+    expect(card.body.elements[0].content).not.toContain(LINK);
+    expect(card.body.elements[1].behaviors).toEqual([{ type: 'open_url', default_url: LINK }]);
+    expect(card.body.elements[2].content).toContain('Return after approval.');
+  });
+
+  it('adds another authorization without dropping either private destination', () => {
+    const other = 'https://accounts.example/authorize?state=other';
+    const card = JSON.parse(addAuthLinkButtons(authLinkButtonCard({
+      title: 'Authorize', text: 'Primary capability', url: LINK, buttonText: 'Authorize',
+    }), [{ text: 'Additional capability', buttonText: 'Authorize additional', url: other }]));
+    const buttons = card.body.elements.filter((element: any) => element.tag === 'button');
+    expect(buttons.map((button: any) => button.behaviors[0].default_url)).toEqual([LINK, other]);
+    for (const element of card.body.elements) {
+      if (element.tag === 'markdown') expect(element.content).not.toMatch(/https?:\/\//);
+    }
+  });
+
+  it('rejects non-web authorization destinations', () => {
+    expect(() => authLinkButtonCard({ title: 'x', text: 'x', url: 'javascript:alert(1)', buttonText: 'x' })).toThrow('protocol');
+    const card = authLinkButtonCard({ title: 'x', text: 'x', url: LINK, buttonText: 'x' });
+    expect(() => addAuthLinkButtons(card, [{ text: 'x', buttonText: 'x', url: 'javascript:alert(1)' }])).toThrow('protocol');
   });
 });
 

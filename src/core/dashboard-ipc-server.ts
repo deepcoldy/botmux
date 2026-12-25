@@ -156,6 +156,7 @@ import { networkPolicyWarnings, proxyEnvKeys } from './sandbox-network-policy.js
 import { join, resolve as resolvePath } from 'node:path';
 import { updateDispatchRegistry } from './dispatch-registry.js';
 import { logger } from '../utils/logger.js';
+import { redactAuthorizationLogDetail } from '../utils/authorization-log.js';
 import type { DurableLarkOutboxTarget } from '../services/durable-lark-outbox.js';
 import { cliAuthBind, loadDashboardSecret, verifyHmac } from '../dashboard/auth.js';
 import { UnsafeHostAuthorityFileError } from '../platform/secure-host-file.js';
@@ -491,7 +492,7 @@ import { isProcessAlive, isSessionStopped } from './session-liveness.js';
 import { isWithinScratchPruneGrace, sessionListDisposition } from '../cli/session-list-liveness.js';
 import { isRemoteBackendType, isRemoteCliId, isSuspendableBackendType } from './persistent-backend.js';
 import { updateMessage, sendUserMessage, sendEphemeralCard, isCurrentBotInChat, lookupMessageChatId } from '../im/lark/client.js';
-import { deliverAuthLink, authLinkCard, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
+import { deliverAuthLink, authLinkCard, addAuthLinkButtons, AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
 import { deliverUserAuthorizationCard } from './user-authorization-card.js';
 import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { requestBytedcliActorAuthorization } from './bytedcli-actor-authorization.js';
@@ -8081,6 +8082,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         url: (resolved.reason === 'platform' ? resolved.authorizeUrl : undefined) ?? null, ...task,
         isCurrent: credentialRequestStillCurrent,
         sendDirect: privateNoticeSender(bot.larkAppId, { chatId: targetChatId, chatType: ds?.chatType }, credentialRequestStillCurrent),
+        sendCard: privateCardSender(bot.larkAppId, { chatId: targetChatId, chatType: ds?.chatType }, credentialRequestStillCurrent),
+        chatId: targetChatId, botName: effectiveBotDisplayName(getBot(bot.larkAppId)),
       });
       return jsonRes(res, 403, {
         ok: false, error: `${unattendedRefusalText(outcome, 'lark-user', locale)}\n${reasonTag('unattended')}`,
@@ -8271,6 +8274,7 @@ async function handleProviderAuthRequest(
       ...unattendedTask(ds.larkAppId, ds.session.sessionId, turnId, loc),
       sendDirect: privateNoticeSender(ds.larkAppId, ds),
       sendCard: privateCardSender(ds.larkAppId, ds),
+      chatId: ds.chatId, botName: effectiveBotDisplayName(getBot(ds.larkAppId)),
     });
     return jsonRes(res, 200, { ok: true, provider, status, message: status === 'undelivered' || status === 'platform_undelivered'
       ? unattendedRefusalText(status, provider === 'meego' ? 'meego' : capabilityOfTool(provider as TriggerUserAuthTool), loc)
@@ -8500,8 +8504,8 @@ async function handleProviderAuthRequest(
       // before writing; an invalidated promotion becomes `superseded` there.
       currentPolicy: () => providerAuthorizationStillCurrent() ? currentPolicy() : undefined,
     }),
-    deliver: (content, command) => authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
-      provider as AuthProvider, published, providerAuthorizationStillCurrent)(content, command),
+    deliver: (content, command, card) => authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
+      provider as AuthProvider, published, providerAuthorizationStillCurrent)(content, command, card),
     isCurrent: providerAuthorizationStillCurrent,
   });
   if (!providerAuthorizationStillCurrent()) {
@@ -8567,7 +8571,7 @@ export async function requestBrokerActorAuthorization(
         return state === 'unknown' ? 'unknown' : state === 'authorized';
       },startBytedcliLogin,
     },
-    deliver:(text,command,isCurrent)=>authLinkDeliverer(ds,getBot(ds.larkAppId).config,openId,'bytedcli',undefined,isCurrent,true)(text,command),
+    deliver:(text,command,isCurrent,card)=>authLinkDeliverer(ds,getBot(ds.larkAppId).config,openId,'bytedcli',undefined,isCurrent,true)(text,command,card),
     platformOutcome:(asked,isCurrent)=>platformCardOutcome(ds,asked,isCurrent),
   });
 }
@@ -8619,14 +8623,19 @@ export async function platformCardOutcome(
 export function authLinkDeliverer(
   ds: DaemonSession, cfg: ReturnType<typeof getBot>['config'], openId: string, provider: AuthProvider | 'lark-cli',
   published: PublishedIdentity, isCurrent?: () => boolean, directCard = false,
-): (text: string, privateCommand: string) => Promise<AuthLinkDelivery> {
+): (text: string, privateCommand: string, card?: string) => Promise<AuthLinkDelivery> {
   const loc = localeForBot(ds.larkAppId);
   const privateChat = ds.chatType === 'p2p' && !directCard;
   const beforeWrite = () => { if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError(); };
-  return async (text, privateCommand) => {
-    const others = (await missingAuthorizationEntries(cfg, openId, { except: provider, ...(published ? { published } : {}) }).catch(() => []))
+  return async (text, privateCommand, card?: string) => {
+    const otherEntries = (await missingAuthorizationEntries(cfg, openId, { except: provider, ...(published ? { published } : {}) }).catch(() => []))
       .flatMap(({ provider: other, url }) => url
-        ? [t('auth_link.also_needed', { capability: other === 'meego' ? 'meego' : capabilityOfTool(other), url }, loc)] : []);
+        ? [{ url, capability: other === 'meego' ? 'meego' : capabilityOfTool(other) }] : []);
+    const others = otherEntries.map(({ capability, url }) => t('auth_link.also_needed', { capability, url }, loc));
+    const deliveredCard = card ? addAuthLinkButtons(card, otherEntries.map(({ capability, url }) => ({
+      text: t('auth_link.also_needed_card', { capability }, loc),
+      buttonText: t('auth_link.action_button', undefined, loc), url,
+    }))) : undefined;
     return deliverAuthLink({
       privateChat,
       openId,
@@ -8634,13 +8643,20 @@ export function authLinkDeliverer(
       locale: loc,
       privateCommand,
       replyInPlace: content => replyInSession(ds, content, isCurrent),
+      ...(deliveredCard ? {
+        card: deliveredCard,
+        replyCardInPlace: (content: string) => replyInSession(ds, content, isCurrent, 'interactive'),
+        sendDirectCard: (to: string, cardJson: string) => sendUserMessage(ds.larkAppId, to, cardJson,
+          'interactive', undefined, undefined, { beforeWrite }),
+      } : {}),
       sendDirect: (to, content) => sendUserMessage(ds.larkAppId, to,directCard ? authLinkCard(content) : content,
         directCard ? 'interactive' : 'text',undefined,undefined,{beforeWrite}),
       ...(privateChat ? {} : { sendEphemeral: (to: string, card: string) => sendEphemeralCard(ds.larkAppId, ds.chatId, to, card,{beforeWrite}) }),
       outOfRange: () => outOfRangeEscalation(ds.larkAppId, openId, isCurrent),
       isCurrent,
     }).catch(err => {
-      logger.warn(`[session-auth] session=${ds.session.sessionId} provider=${provider} link not delivered: ${err instanceof Error ? err.message : String(err)}`);
+      if (err instanceof AuthLinkWriteCancelledError) return 'cancelled_before_write' as const;
+      logger.warn(`[session-auth] session=${ds.session.sessionId} provider=${provider} link not delivered: ${redactAuthorizationLogDetail(err)}`);
       return 'dm_failed' as const;
     });
   };
@@ -8690,7 +8706,7 @@ async function deliverPlatformAuthorization(
 async function replyInSession(ds: DaemonSession, text: string, isCurrent?: () => boolean, msgType = 'text'): Promise<string> {
   if (ds.scope === 'chat' && ds.chatId) {
     const mode = await getChatMode(ds.larkAppId, ds.chatId, { forceRefresh: true });
-    if (isCurrent?.() === false) throw new Error('authorization context changed');
+    if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
     return mode === 'topic' && ds.session.rootMessageId
       ? replyMessage(ds.larkAppId, ds.session.rootMessageId, text, msgType, true)
       : sendMessage(ds.larkAppId, ds.chatId, text, msgType);
@@ -9167,6 +9183,8 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         ...unattendedTask(ds.larkAppId, ds.session.sessionId, identityTurnId, loc),
         isCurrent: current,
         sendDirect: privateNoticeSender(ds.larkAppId, ds, current),
+        sendCard: privateCardSender(ds.larkAppId, ds, current),
+        chatId: ds.chatId, botName: effectiveBotDisplayName(getBot(ds.larkAppId)),
       };
       // After scope fallback the exact tracked local request is already minted.
       // Do not reassemble platform entries and request a second, different link.
@@ -9262,7 +9280,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
             if (unattendedTurn) {
               const page = platformAuthorizeUrl(platformBindingUrlForTransport(cfg.larkTransport));
               if (other.kind === 'legacy') {
-                if (page) scopeFallbackOtherEntries = [{ provider: 'bytedcli', url: page }];
+                if (page) scopeFallbackOtherEntries = [{ provider: 'bytedcli', url: page, platformLegacy: true }];
               } else if (other.kind !== 'sent') {
                 scopeFallbackOtherFailed = true;
                 scopeFallbackOtherToolsMessage = t('provider_auth.platform_tool_unavailable',
@@ -9448,7 +9466,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
     if (unattendedTurn) {
       const localEntries = scopeFallbackScopes.length > 0
         ? [{ provider: 'lark-cli' as const, url: authorization.authUrl, scopeFallback: true as const,
-          expiresAt: Date.now() + authorization.expiresIn * 1_000 }, ...scopeFallbackOtherEntries] : undefined;
+          expiresAt: Date.now() + authorization.expiresIn * 1_000, authorization }, ...scopeFallbackOtherEntries] : undefined;
       const outcome = await deliverUnattendedEntry(authorization.authUrl, isAuthorizationValid, localEntries);
       if (outcome !== 'delivered') {
         sessionAuthRequests.get(requestId)?.dispose();

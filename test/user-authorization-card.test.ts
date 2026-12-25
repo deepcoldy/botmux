@@ -32,6 +32,7 @@ import {
   registerUserAuthorizationCardRecoveryHandler,
   __testOnly_resetUserAuthorizationCards,
 } from '../src/core/user-authorization-card.js';
+import { AuthLinkWriteCancelledError } from '../src/core/auth-link-delivery.js';
 import { readUserAuthorizationCardRecovery } from '../src/core/user-authorization-card-recovery.js';
 import { sessionAuthRequests } from '../src/core/session-auth-requests.js';
 import {
@@ -84,12 +85,13 @@ async function deliver(auth = authorization(), restart?: () => Promise<UserAutho
   return { replyCard, replyText };
 }
 
-async function deliverRecoverable(auth = authorization()) {
+async function deliverRecoverable(auth = authorization(), successDetail?: string) {
   recoveryAuthorizations.set(auth.state!, auth);
   const replyCard = vi.fn(async () => 'om_card');
   await deliverUserAuthorizationCard({
     appId: APP, botName: 'Test bot', openId: USER, locale: 'zh', privateChat: true,
     authorization: auth, replyText: vi.fn(), replyCard,
+    ...(successDetail ? { successDetail } : {}),
     recovery: { kind: RECOVERY_KIND, payload: { requested: ['im:chat:read'] } },
   });
   const cardId = /"card_id":"([a-f0-9]{64})"/.exec(replyCard.mock.calls[0]?.[0] ?? '')?.[1];
@@ -212,6 +214,16 @@ describe('user authorization Card 2.0', () => {
     expect(body).not.toContain(USER_OAUTH_SUBMIT_ACTION);
   });
 
+  it('uses the caller-provided completion action instead of the default success detail', () => {
+    const input = { appId: APP, botName: 'Test bot', openId: USER, authorization: authorization(), locale: 'zh' as const };
+    const custom = buildUserAuthorizationCard({ ...input, terminal: { kind: 'success' }, successDetail: 'RESEND_THE_ORIGINAL_MESSAGE' });
+    const standard = buildUserAuthorizationCard({ ...input, terminal: { kind: 'success' } });
+    const customDetail = (custom.body as { elements: Array<{ content?: string }> }).elements[1]?.content;
+    const standardDetail = (standard.body as { elements: Array<{ content?: string }> }).elements[1]?.content;
+    expect(customDetail).toContain('RESEND_THE_ORIGINAL_MESSAGE');
+    expect(customDetail).not.toBe(standardDetail);
+  });
+
   it('renders a required callback input and submit action in loopback mode', () => {
     const card = buildUserAuthorizationCard({
       appId: APP, botName: 'Test bot', openId: USER, authorization: authorization(STATE, true), locale: 'zh',
@@ -238,6 +250,23 @@ describe('user authorization Card 2.0', () => {
     expect(publicText).not.toContain('https://accounts.feishu.cn');
   });
 
+  it('keeps polling a relayed device-code grant without a card message to patch', async () => {
+    vi.useFakeTimers();
+    vi.mocked(sendUserMessage).mockRejectedValueOnce(Object.assign(new Error('outside availability'), { code: 230013 }));
+    const device = { ...authorization(), flow: 'device_code' as const, state: undefined };
+    vi.mocked(device.poll).mockResolvedValue({ status: 'ready', token: 'device-token' });
+    const relayViaPlatform = vi.fn(async () => 'sent' as const);
+    const result = await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: false,
+      authorization: device, replyText: vi.fn(), replyCard: vi.fn(),
+      outOfRange: () => ({ botName: 'Test bot', relayViaPlatform, notifyAdmins: async () => false }),
+    });
+    expect(result.delivery).toBe('platform_dm');
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(device.poll).toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
+  });
+
   it('falls back to a private DM of the same card when inline delivery fails', async () => {
     const replyText = vi.fn(async () => 'om_notice');
     const result = await deliverUserAuthorizationCard({
@@ -248,6 +277,41 @@ describe('user authorization Card 2.0', () => {
     expect(result).toMatchObject({ delivery: 'dm', messageId: 'om_dm' });
     expect(sendUserMessage).toHaveBeenCalledWith(APP, USER, expect.stringContaining(STATE), 'interactive');
     expect(replyText).toHaveBeenCalledWith(expect.not.stringContaining('https://accounts.feishu.cn'));
+  });
+
+  it('redacts a reflected authorization URL from inline-fallback diagnostics', async () => {
+    const reflected = `https://errors.test/card?code=oauth-secret&state=${STATE}`;
+    const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    const result = await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: true,
+      authorization: authorization(), replyText: vi.fn(),
+      replyCard: vi.fn(async () => { throw new Error(`provider echoed ${reflected}`); }),
+    });
+    expect(result.delivery).toBe('dm');
+    expect(warn.mock.calls.flatMap(call => call.map(String)).join('\n')).not.toContain(reflected);
+    expect(warn.mock.calls.flatMap(call => call.map(String)).join('\n')).not.toContain('oauth-secret');
+    warn.mockRestore();
+  });
+
+  it('rechecks the provider fence after an inline failure and a queued DM wait', async () => {
+    let allowed = true;
+    const replyText = vi.fn(async () => 'om_notice');
+    vi.mocked(sendUserMessage).mockImplementationOnce(async (...args: any[]) => {
+      // Simulate a gate wait: the origin disappears before the provider write.
+      allowed = false;
+      await args[6].beforeWrite();
+      return 'om_dm';
+    });
+    const result = await deliverUserAuthorizationCard({
+      appId: APP, botName: 'Test bot', openId: USER, privateChat: true,
+      authorization: authorization(), replyText,
+      replyCard: vi.fn(async () => { throw new Error('inline unavailable'); }),
+      isCurrent: () => allowed,
+      beforeWrite: () => { if (!allowed) throw new AuthLinkWriteCancelledError(); },
+    });
+    expect(result.delivery).toBe('cancelled_before_write');
+    expect(replyText).not.toHaveBeenCalled();
+    expect(updateMessage).not.toHaveBeenCalled();
   });
 
   it('rejects a non-owner and never exchanges their pasted callback', async () => {
@@ -391,6 +455,19 @@ describe('user authorization Card 2.0', () => {
     const replay = await handleUserAuthorizationCardAction(recoveryAction(cardId), APP);
     expect(replay.toast.type).toBe('error');
     expect(recoveryRestart).toHaveBeenCalledOnce();
+  });
+
+  it('retains an explicit post-authorization action across daemon restart', async () => {
+    vi.useFakeTimers();
+    const original = authorization();
+    vi.mocked(original.poll).mockResolvedValue({ status: 'ready', token: 'ready-after-restart' });
+    const { cardId } = await deliverRecoverable(original, 'RESEND_THE_DOCUMENT_COMMAND');
+    expect(readUserAuthorizationCardRecovery(cardId)?.successDetail).toBe('RESEND_THE_DOCUMENT_COMMAND');
+
+    __testOnly_resetUserAuthorizationCards();
+    expect(restoreUserAuthorizationCards()).toBe(1);
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('RESEND_THE_DOCUMENT_COMMAND');
   });
 
   it('keeps the replacement watcher alive when a stale terminal patch settles after rebind', async () => {

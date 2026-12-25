@@ -59,7 +59,7 @@ import { MEEGO_TENANTS, type MeegoTenant } from '../services/bytedcli-home.js';
 import { meegoLoginCommand } from './provider-auth-request.js';
 import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLarkCliHome } from '../services/lark-cli-auth.js';
 import { sessionLarkToolBound } from './lark-tool-binding.js';
-import { deliverAuthLink } from './auth-link-delivery.js';
+import { authLinkButtonCard, deliverAuthLink } from './auth-link-delivery.js';
 import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor } from './platform-authorization-request.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
@@ -328,6 +328,18 @@ function generateLocalAuthorization(cfg: BotConfig, requested: string[], openId?
   return cfg.clientAssertion
     ? generateAuthUrl(...base, cfg.clientAssertion)
     : generateAuthUrl(...base);
+}
+
+function credentialRouteStillCurrent(
+  appId: string,
+  capability: TriggerUserAuthCredentialSourceCapability,
+  governed: boolean,
+  source: TriggerUserAuthCredentialSource,
+): boolean {
+  try {
+    const live = getBot(appId).config.triggerUserAuth;
+    return capabilityOn(live, capability) === governed && credentialSourceOf(live, capability) === source;
+  } catch { return false; }
 }
 
 function trackLocalLoginCard(
@@ -2079,6 +2091,65 @@ function loginPromptLines(
         t('cmd.login.step3', undefined, loc),
       ]),
   ];
+}
+
+/** Shared by /login and /subscribe-lark-doc after each has checked its sender.
+ * The caller owns the policy snapshot; this helper owns the identical tracking,
+ * private delivery and durable recovery wiring so scoped flows cannot drift. */
+async function deliverLocalOAuthCard(input: {
+  cfg: BotConfig;
+  openId: string;
+  authorization: ReturnType<typeof generateLocalAuthorization>;
+  requested: string[];
+  governed: boolean;
+  source: TriggerUserAuthCredentialSource;
+  locale?: Locale;
+  privateChat: boolean;
+  chatId?: string;
+  chatType?: 'p2p' | 'group';
+  notice?: string;
+  successDetail?: string;
+  privateCommand?: string;
+  isCurrent: () => boolean;
+  replyText: (text: string) => Promise<unknown>;
+  replyCard: (card: string) => Promise<string>;
+}): Promise<void> {
+  const { cfg, authorization, openId } = input;
+  const tracked = trackAuthorizationCodeRequest({
+    appId: cfg.larkAppId,
+    appSecret: cfg.larkAppSecret,
+    brand: normalizeBrand(cfg.brand),
+    openId,
+    state: authorization.state,
+    authUrl: authorization.authUrl,
+    ...(authorization.expiresAt !== undefined ? { expiresAt: authorization.expiresAt } : {}),
+    isCurrent: input.isCurrent,
+    ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
+    ...(cfg.clientAssertion ? { clientAssertion: cfg.clientAssertion } : {}),
+  });
+  await deliverUserAuthorizationCard({
+    appId: cfg.larkAppId,
+    botName: effectiveBotDisplayName(getBot(cfg.larkAppId)),
+    openId,
+    locale: input.locale,
+    ...(input.notice ? { notice: input.notice } : {}),
+    ...(input.successDetail ? { successDetail: input.successDetail } : {}),
+    privateChat: input.privateChat,
+    authorization: tracked,
+    ...(input.chatId ? { chatId: input.chatId } : {}),
+    replyText: input.replyText,
+    replyCard: input.replyCard,
+    outOfRange: () => outOfRangeEscalation(cfg.larkAppId, openId),
+    isCurrent: input.isCurrent,
+    ...(input.privateCommand ? { privateCommand: input.privateCommand } : {}),
+    recovery: {
+      kind: LOCAL_LOGIN_CARD_RECOVERY_KIND,
+      payload: {
+        requested: [...input.requested], governed: input.governed, source: input.source,
+        ...(input.chatType ? { chatType: input.chatType } : {}),
+      },
+    },
+  });
 }
 
 async function bytedcliLoginStatus(openId: string | undefined): Promise<'authorized' | 'unauthorized' | 'unavailable'> {
@@ -6981,60 +7052,52 @@ export async function handleCommand(
         // group member opening someone else's link would authorize as THEMSELVES.
         const loginChatId = ds?.chatId ?? message.chatId;
         const loginChatType = ds?.chatType ?? message.chatType;
-        const authLinkReply = (text: string, privateCommand = '/login') => deliverAuthLink({
+        const authLinkReply = (
+          text: string,
+          privateCommand = '/login',
+          options: { card?: string; isCurrent?: () => boolean } = {},
+        ) => deliverAuthLink({
           privateChat: loginChatType === 'p2p',
           openId: isUsableOpenId(loginOpenId) ? loginOpenId : undefined,
           text,
           replyInPlace: content => sessionReply(rootId, content),
           sendDirect: (openId, content) => sendUserMessage(botCfg2.larkAppId, openId, content),
+          ...(options.card ? {
+            card: options.card,
+            replyCardInPlace: card => sessionReply(rootId, card, 'interactive'),
+            sendDirectCard: (openId, card) => sendUserMessage(botCfg2.larkAppId, openId, card, 'interactive'),
+          } : {}),
           ...(loginChatId ? { sendEphemeral: (openId: string, card: string) => sendEphemeralCard(botCfg2.larkAppId, loginChatId, openId, card) } : {}),
           outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, loginOpenId),
           locale: loc,
           privateCommand,
+          ...(options.isCurrent ? { isCurrent: options.isCurrent } : {}),
         });
         const localOAuthCardReply = async (
-          authUrl: string,
-          state: string,
+          authorization: ReturnType<typeof generateLocalAuthorization>,
           requested: string[],
           titleKey: 'cmd.login.title' | 'cmd.login.scope_title' | 'cmd.login.tags_title' = 'cmd.login.title',
         ) => {
           // Without a verified sender there is no safe interactive-card owner.
           // Keep the legacy per-app flow and its existing paste-back instructions.
           if (!isUsableOpenId(loginOpenId)) {
-            await authLinkReply(loginPromptLines(authUrl, loc, titleKey).join('\n'));
+            await authLinkReply(loginPromptLines(authorization.authUrl, loc, titleKey).join('\n'));
             return;
           }
-          const openId = loginOpenId;
-          const track = (url: string, oauthState: string) => trackAuthorizationCodeRequest({
-            appId: botCfg2.larkAppId,
-            appSecret: botCfg2.larkAppSecret,
-            brand: normalizeBrand(botCfg2.brand),
-            openId,
-            state: oauthState,
-            authUrl: url,
-            isCurrent: () => loginSourceStillCurrent('lark-user'),
-            ...(botCfg2.openApiBaseUrl ? { openApiBaseUrl: botCfg2.openApiBaseUrl } : {}),
-            ...(botCfg2.clientAssertion ? { clientAssertion: botCfg2.clientAssertion } : {}),
-          });
-          await deliverUserAuthorizationCard({
-            appId: botCfg2.larkAppId,
-            botName: effectiveBotDisplayName(getBot(botCfg2.larkAppId)),
-            openId,
+          await deliverLocalOAuthCard({
+            cfg: botCfg2,
+            openId: loginOpenId,
+            authorization,
+            requested,
+            governed: larkGoverned,
+            source: larkSource,
             locale: loc,
             privateChat: loginChatType === 'p2p',
-            authorization: track(authUrl, state),
             ...(loginChatId ? { chatId: loginChatId } : {}),
+            ...(loginChatType ? { chatType: loginChatType } : {}),
+            isCurrent: () => loginSourceStillCurrent('lark-user'),
             replyText: content => sessionReply(rootId, content),
             replyCard: card => sessionReply(rootId, card, 'interactive'),
-            outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, openId),
-            isCurrent: () => loginSourceStillCurrent('lark-user'),
-            recovery: {
-              kind: LOCAL_LOGIN_CARD_RECOVERY_KIND,
-              payload: {
-                requested: [...requested], governed: larkGoverned, source: larkSource,
-                ...(loginChatType ? { chatType: loginChatType } : {}),
-              },
-            },
           });
         };
         // Sessions on the managed lark-cli binding authorize the receiving app;
@@ -7080,13 +7143,13 @@ export async function handleCommand(
         // source. With split sources, also handle the local provider.
         const localLarkAlongsidePlatform = subCmd === '' && includePlatformBytedcli && larkGoverned && !platformLark;
         const localBytedcliAlongsidePlatform = subCmd === '' && includePlatformLark && bytedcliGoverned && !platformBytedcli;
-        const loginSourceStillCurrent = (capability: TriggerUserAuthCredentialSourceCapability) => {
-          try {
-            const live = getBot(botCfg2.larkAppId).config.triggerUserAuth;
-            return capabilityOn(live, capability) === (capability === 'lark-user' ? larkGoverned : bytedcliGoverned)
-              && credentialSourceOf(live, capability) === (capability === 'lark-user' ? larkSource : bytedcliSource);
-          } catch { return false; }
-        };
+        const loginSourceStillCurrent = (capability: TriggerUserAuthCredentialSourceCapability) =>
+          credentialRouteStillCurrent(
+            botCfg2.larkAppId,
+            capability,
+            capability === 'lark-user' ? larkGoverned : bytedcliGoverned,
+            capability === 'lark-user' ? larkSource : bytedcliSource,
+          );
         const replyPolicyChanged = () => sessionReply(rootId, t('cmd.login.policy_changed', undefined, loc));
         // `/login meego [dcar]` — the person's Meego login, kept once per person
         // for every session of this bot. Independent of where ByteCloud
@@ -7112,11 +7175,23 @@ export async function handleCommand(
           // The person asked this bot for Meego themselves: that is their consent
           // to it using the login they share across bots.
           grantSharedLoginConsent(botCfg2.larkAppId, loginOpenId);
+          const meegoCurrent = () => {
+            try { return capabilityOn(getBot(botCfg2.larkAppId).config.triggerUserAuth, 'meego'); }
+            catch { return false; }
+          };
           const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId);
           if (login.state === 'link') {
-            await authLinkReply([
-              t('auth_link.meego_title', undefined, loc), login.authUrl, '', t('auth_link.meego_footer', undefined, loc),
-            ].join('\n'), meegoLoginCommand(tenant));
+            const title = t('auth_link.meego_title', undefined, loc);
+            const footer = t('auth_link.meego_footer', undefined, loc);
+            const text = [title, login.authUrl, '', footer].join('\n');
+            const card = authLinkButtonCard({
+              title: t('auth_link.action_required_title', undefined, loc),
+              text: t('auth_link.meego_card_body', undefined, loc),
+              url: login.authUrl,
+              buttonText: t('auth_link.action_button', undefined, loc),
+              footer,
+            });
+            await authLinkReply(text, meegoLoginCommand(tenant), { card, isCurrent: meegoCurrent });
           } else {
             await sessionReply(rootId, login.state === 'ready'
               ? t('cmd.login.meego_ready', undefined, loc)
@@ -7175,13 +7250,21 @@ export async function handleCommand(
               const which = [includePlatformLark ? 'lark-cli' : '', includePlatformBytedcli ? 'bytedcli' : ''].filter(Boolean).join(' / ');
               const provider = [includePlatformLark ? t('trigger_user_auth.provider_lark', undefined, loc) : '',
                 includePlatformBytedcli ? 'ByteCloud' : ''].filter(Boolean).join(' / ');
-              await authLinkReply([
-                t('cmd.login.platform_title', undefined, loc), '',
-                t('cmd.login.platform_step1', { provider }, loc),
-                platformCredsUrl, '',
-                t('cmd.login.platform_step2', undefined, loc), '',
-                t('cmd.login.platform_note', { tool: which }, loc),
-              ].join('\n'), wantsBytedcli ? '/login bytedcli' : '/login');
+              const title = t('cmd.login.platform_title', undefined, loc);
+              const step1 = t('cmd.login.platform_step1', { provider }, loc);
+              const step2 = t('cmd.login.platform_step2', undefined, loc);
+              const note = t('cmd.login.platform_note', { tool: which }, loc);
+              const text = [title, '', step1, platformCredsUrl, '', step2, '', note].join('\n');
+              const card = authLinkButtonCard({
+                title,
+                text: step1,
+                url: platformCredsUrl,
+                buttonText: t('auth_link.platform_action_button', undefined, loc),
+                footer: [step2, note].join('\n\n'),
+              });
+              await authLinkReply(text, wantsBytedcli ? '/login bytedcli' : '/login', {
+                card, isCurrent: platformLoginCurrent,
+              });
             }
           }
           if (!localLarkAlongsidePlatform && !localBytedcliAlongsidePlatform) break;
@@ -7189,8 +7272,8 @@ export async function handleCommand(
 
         if (larkBound && ((subCmd === '' && !localBytedcliAlongsidePlatform) || subCmd === 'lark')) {
           if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
-          const { authUrl, state } = generateLocalAuthorization(botCfg2, [], loginOpenId);
-          await localOAuthCardReply(authUrl, state, []);
+          const authorization = generateLocalAuthorization(botCfg2, [], loginOpenId);
+          await localOAuthCardReply(authorization, []);
           break;
         }
 
@@ -7287,16 +7370,21 @@ export async function handleCommand(
               await sessionReply(rootId, t('cmd.login.lark_begin_failed', { detail: 'lark-cli has no provisioned issuer app on the server' }, loc));
               break;
             }
-            await authLinkReply([
-              t('cmd.login.lark_title', undefined, loc),
-              '',
-              t('cmd.login.lark_step1', undefined, loc),
-              started.authUrl,
-              '',
-              t('cmd.login.lark_step2', undefined, loc),
-              '',
-              t('cmd.login.lark_note', undefined, loc),
-            ].join('\n'));
+            const title = t('cmd.login.lark_title', undefined, loc);
+            const step1 = t('cmd.login.lark_step1', undefined, loc);
+            const step2 = t('cmd.login.lark_step2', undefined, loc);
+            const note = t('cmd.login.lark_note', undefined, loc);
+            const text = [title, '', step1, started.authUrl, '', step2, '', note].join('\n');
+            const card = authLinkButtonCard({
+              title,
+              text: t('cmd.login.lark_card_step1', undefined, loc),
+              url: started.authUrl,
+              buttonText: t('auth_link.action_button', undefined, loc),
+              footer: [step2, note].join('\n\n'),
+            });
+            await authLinkReply(text, '/login lark', {
+              card, isCurrent: () => loginSourceStillCurrent('lark-user'),
+            });
           } else {
             await sessionReply(rootId, t('cmd.login.no_credentials', undefined, loc));
           }
@@ -7329,8 +7417,8 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.scope_unknown', { scopes: unknown.join(' ') }, loc));
             break;
           }
-          const { authUrl: scopedUrl, state: scopedState } = generateLocalAuthorization(botCfg2, requested, loginOpenId);
-          await localOAuthCardReply(scopedUrl, scopedState, requested, 'cmd.login.scope_title');
+          const scopedAuthorization = generateLocalAuthorization(botCfg2, requested, loginOpenId);
+          await localOAuthCardReply(scopedAuthorization, requested, 'cmd.login.scope_title');
           break;
         }
 
@@ -7377,34 +7465,40 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.bytedcli_begin_failed', { detail: started.detail }, loc));
             break;
           }
-          await authLinkReply([
-            t('cmd.login.bytedcli_title', undefined, loc),
-            '',
-            t('cmd.login.bytedcli_step1', undefined, loc),
-            started.challenge.authUrl,
-            '',
-            t('cmd.login.bytedcli_step2', undefined, loc),
-            '',
-            t('cmd.login.bytedcli_note', undefined, loc),
-          ].join('\n'), '/login bytedcli');
+          const title = t('cmd.login.bytedcli_title', undefined, loc);
+          const step1 = t('cmd.login.bytedcli_step1', undefined, loc);
+          const step2 = t('cmd.login.bytedcli_step2', undefined, loc);
+          const note = t('cmd.login.bytedcli_note', undefined, loc);
+          const authUrl = started.challenge.authUrl;
+          const text = [title, '', step1, authUrl, '', step2, '', note].join('\n');
+          const card = authLinkButtonCard({
+            title,
+            text: t('cmd.login.bytedcli_card_step1', undefined, loc),
+            url: authUrl,
+            buttonText: t('auth_link.action_button', undefined, loc),
+            footer: [step2, note].join('\n\n'),
+          });
+          await authLinkReply(text, '/login bytedcli', {
+            card, isCurrent: () => loginSourceStillCurrent('bytecloud'),
+          });
           break;
         }
         // `/login tags` — 会话群侧边栏分组（feed group）专项授权：追加
         // im:feed_group_v1 scope（与 /subscribe-lark-doc 的专项 scope 同款模式，
         // 不污染通用 /login）。授权完成后 feed-group 标签模式全自动挂载。
         if (subCmd === 'tags' || subCmd === 'tag' || subCmd === '标签') {
-          const { authUrl: tagAuthUrl, state: tagAuthState } = generateLocalAuthorization(
+          const tagAuthorization = generateLocalAuthorization(
             botCfg2, FEED_GROUP_OAUTH_SCOPES, loginOpenId,
           );
-          await localOAuthCardReply(tagAuthUrl, tagAuthState, FEED_GROUP_OAUTH_SCOPES, 'cmd.login.tags_title');
+          await localOAuthCardReply(tagAuthorization, FEED_GROUP_OAUTH_SCOPES, 'cmd.login.tags_title');
           break;
         }
         if (larkPlatformOnly) {
           await sessionReply(rootId, t('cmd.login.provider_usage', undefined, loc));
           break;
         }
-        const { authUrl, state } = generateLocalAuthorization(botCfg2, [], loginOpenId);
-        await localOAuthCardReply(authUrl, state, []);
+        const authorization = generateLocalAuthorization(botCfg2, [], loginOpenId);
+        await localOAuthCardReply(authorization, []);
         break;
       }
 
@@ -7441,19 +7535,51 @@ export async function handleCommand(
 
         if (!arg) { await sessionReply(rootId, t('cmd.subdoc.usage', undefined, loc)); break; }
 
-        // 旧流程：文档 scope 不污染通用 /login；缺少时由本命令发专用 OAuth 链接。
+        // 文档 scope 不污染通用 /login；缺少时由本命令发专用 OAuth 卡。
         const subCfg = getBot(larkAppId).config;
+        const docChatId = ds.chatId ?? message.chatId;
+        const docChatType = ds.chatType ?? message.chatType;
+        const docGoverned = capabilityOn(subCfg.triggerUserAuth, 'lark-user');
+        const docSource = credentialSourceOf(subCfg.triggerUserAuth, 'lark-user');
+        const docAuthorizationCurrent = () => credentialRouteStillCurrent(
+          subCfg.larkAppId, 'lark-user', docGoverned, docSource,
+        );
         const replyDocLogin = async () => {
-          const { authUrl } = generateLocalAuthorization(subCfg, DOC_COMMENT_OAUTH_SCOPES, message.senderId);
-          await deliverAuthLink({
-            privateChat: (ds.chatType ?? message.chatType) === 'p2p',
-            openId: isUsableOpenId(message.senderId) ? message.senderId : undefined,
-            text: loginPromptLines(authUrl, loc, 'cmd.subdoc.need_login').join('\n'),
-            replyInPlace: content => sessionReply(rootId, content),
-            sendDirect: (openId, content) => sendUserMessage(subCfg.larkAppId, openId, content),
-            outOfRange: () => outOfRangeEscalation(subCfg.larkAppId, message.senderId),
+          const authorization = generateLocalAuthorization(subCfg, DOC_COMMENT_OAUTH_SCOPES, message.senderId);
+          const openId = message.senderId;
+          if (!isUsableOpenId(openId)) {
+            // A card must have a verified owner. Preserve the old per-app text
+            // flow; in a group deliverAuthLink still refuses to expose the URL.
+            await deliverAuthLink({
+              privateChat: docChatType === 'p2p',
+              openId: undefined,
+              text: loginPromptLines(authorization.authUrl, loc, 'cmd.subdoc.need_login').join('\n'),
+              replyInPlace: content => sessionReply(rootId, content),
+              sendDirect: (openId, content) => sendUserMessage(subCfg.larkAppId, openId, content),
+              outOfRange: () => outOfRangeEscalation(subCfg.larkAppId, message.senderId),
+              locale: loc,
+              privateCommand: '/subscribe-lark-doc',
+              isCurrent: docAuthorizationCurrent,
+            });
+            return;
+          }
+          await deliverLocalOAuthCard({
+            cfg: subCfg,
+            openId,
+            authorization,
+            requested: DOC_COMMENT_OAUTH_SCOPES,
+            governed: docGoverned,
+            source: docSource,
             locale: loc,
+            notice: t('cmd.subdoc.need_login_card', undefined, loc),
+            successDetail: t('cmd.subdoc.auth_success', undefined, loc),
             privateCommand: '/subscribe-lark-doc',
+            privateChat: docChatType === 'p2p',
+            ...(docChatId ? { chatId: docChatId } : {}),
+            ...(docChatType ? { chatType: docChatType } : {}),
+            isCurrent: docAuthorizationCurrent,
+            replyText: content => sessionReply(rootId, content),
+            replyCard: card => sessionReply(rootId, card, 'interactive'),
           });
         };
         // Keyed by the sender: the authorize link this command hands out is

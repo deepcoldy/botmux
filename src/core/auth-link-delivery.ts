@@ -52,8 +52,12 @@ export interface AuthLinkDeliveryInput {
   replyInPlace: (text: string) => Promise<unknown>;
   /** Send a direct message to `openId`. */
   sendDirect: (openId: string, text: string) => Promise<unknown>;
-  /** Optional interactive card used for DM/ephemeral delivery. Platform relay
-   *  remains text-only and still receives `text`. */
+  /** Optional interactive in-place/DM transports. Supplying `card` without the
+   * corresponding card transport retains the legacy text delivery. */
+  replyCardInPlace?: (cardJson: string) => Promise<unknown>;
+  sendDirectCard?: (openId: string, cardJson: string) => Promise<unknown>;
+  /** Optional interactive card used for in-place/DM/ephemeral delivery.
+   * Platform relay remains text-only and still receives `text`. */
   card?: string;
   /** Send `cardJson` to `openId` only, inside the current group. */
   sendEphemeral?: (openId: string, cardJson: string) => Promise<unknown>;
@@ -70,7 +74,8 @@ export interface AuthLinkDeliveryInput {
 export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<AuthLinkDelivery> {
   if (input.privateChat) {
     if (input.isCurrent?.() === false) return 'cancelled_before_write';
-    await input.replyInPlace(input.text);
+    if (input.card && input.replyCardInPlace) await input.replyCardInPlace(input.card);
+    else await input.replyInPlace(input.text);
     return 'inline';
   }
   // A failed write has an unknown outcome. Only cancellation before the first
@@ -107,9 +112,12 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     const openId = input.openId;
     // The link reached the person; failing to say so in the group must not
     // turn into "I could not message you".
-    const direct = await attempt(() => input.sendDirect(openId, input.text));
+    const directCard = !!input.card && !!input.sendDirectCard;
+    const direct = await attempt(() => directCard
+      ? input.sendDirectCard!(openId, input.card!)
+      : input.sendDirect(openId, input.text));
     if (direct === 'sent') {
-      await input.replyInPlace(t('auth_link.sent_privately', undefined, input.locale)).catch(() => undefined);
+      await input.replyInPlace(t(directCard ? 'auth_link.card_sent_privately' : 'auth_link.sent_privately', undefined, input.locale)).catch(() => undefined);
       return 'dm';
     }
     if (direct === 'cancelled') return 'cancelled_before_write';
@@ -127,7 +135,7 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     if (input.sendEphemeral) {
       const ephemeral = await attempt(() => input.sendEphemeral!(openId, input.card ?? authLinkCard(input.text)));
       if (ephemeral === 'sent') {
-        await input.replyInPlace(t('auth_link.sent_ephemeral', undefined, input.locale)).catch(() => undefined);
+        await input.replyInPlace(t(input.card ? 'auth_link.card_sent_ephemeral' : 'auth_link.sent_ephemeral', undefined, input.locale)).catch(() => undefined);
         return 'ephemeral';
       }
     }
@@ -174,4 +182,56 @@ export function authLinkCard(text: string): string {
     config: { wide_screen_mode: true },
     elements: [{ tag: 'markdown', content: text }],
   });
+}
+
+/** A static, private authorization card for providers without a local OAuth
+ * poll/recovery flow. Only http(s) destinations can become an open_url button. */
+export function authLinkButtonCard(input: {
+  title: string;
+  text: string;
+  url: string;
+  buttonText: string;
+  footer?: string;
+}): string {
+  const target = new URL(input.url);
+  if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('invalid authorization URL protocol');
+  const elements: unknown[] = [
+    { tag: 'markdown', content: input.text },
+    {
+      tag: 'button', type: 'primary', width: 'fill',
+      text: { tag: 'plain_text', content: input.buttonText },
+      behaviors: [{ type: 'open_url', default_url: input.url }],
+    },
+  ];
+  if (input.footer) elements.push({ tag: 'markdown', content: `<font color='grey'>${input.footer}</font>` });
+  return JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'fill' },
+    header: { title: { tag: 'plain_text', content: input.title }, template: 'blue' },
+    body: { direction: 'vertical', elements },
+  });
+}
+
+/** Add other privately delivered authorization entries to an existing Card 2.0.
+ * Every destination receives the same http(s) validation as the primary button. */
+export function addAuthLinkButtons(
+  cardJson: string,
+  links: ReadonlyArray<{ text: string; buttonText: string; url: string }>,
+): string {
+  if (!links.length) return cardJson;
+  const card = JSON.parse(cardJson) as { schema?: string; body?: { elements?: unknown[] } };
+  if (card.schema !== '2.0' || !Array.isArray(card.body?.elements)) throw new Error('invalid authorization card structure');
+  for (const link of links) {
+    const target = new URL(link.url);
+    if (target.protocol !== 'https:' && target.protocol !== 'http:') throw new Error('invalid authorization URL protocol');
+    card.body!.elements!.push(
+      { tag: 'markdown', content: link.text },
+      {
+        tag: 'button', type: 'primary', width: 'fill',
+        text: { tag: 'plain_text', content: link.buttonText },
+        behaviors: [{ type: 'open_url', default_url: link.url }],
+      },
+    );
+  }
+  return JSON.stringify(card);
 }

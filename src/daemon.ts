@@ -832,6 +832,33 @@ import { createChatWithUuid, transferChatOwner } from './services/groups-store.j
 
 let activeSuperAgentService: SuperAgentService | null = null;
 
+/** Cancellation is terminal for this turn: no legacy text may follow it. */
+async function offerDaemonResourceDownloadAuthorization(input: {
+  appId: string;
+  senderOpenId?: string;
+  chatId: string;
+  privateChat: boolean;
+  anchor: string;
+  kind: ResourceDownloadAuthorizationKind;
+  isCurrent?: () => boolean;
+}): Promise<ResourceDownloadAuthorizationStatus> {
+  try {
+    return await offerResourceDownloadAuthorization({
+      appId: input.appId,
+      senderOpenId: input.senderOpenId,
+      chatId: input.chatId,
+      privateChat: input.privateChat,
+      kind: input.kind,
+      replyText: text => sessionReply(input.anchor, text, 'text', input.appId),
+      replyCard: card => sessionReply(input.anchor, card, 'interactive', input.appId),
+      ...(input.isCurrent ? { isCurrent: input.isCurrent } : {}),
+    });
+  } catch {
+    // The caller retains the legacy /login notice for any unexpected UI error.
+    return 'unavailable';
+  }
+}
+
 /** Super-Agent 对话模式统一入站分流（Fast Path 直通 + 统一全局 Router 跨群汇聚，含延迟附件下载透传）。 */
 async function tryDispatchSuperAgentInbound(
   ctx: Parameters<typeof markIngressAdmitted>[0],
@@ -869,10 +896,26 @@ async function tryDispatchSuperAgentInbound(
     : hasResources
       ? async () => {
           const assistantSpawn = resolveAssistantSpawn(input.larkAppId, input.chatId, input.chatType, input.senderOpenId);
-          const { attachments } = assistantSpawn.kind === 'owner'
+          const downloaded = assistantSpawn.kind === 'owner'
             ? await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId, assistantSpawn.openId)
             : await downloadResources(input.larkAppId, input.messageId, input.resources!, input.senderOpenId);
-          return formatResolved(attachments);
+          if (downloaded.needLogin) {
+            const authorization = await offerDaemonResourceDownloadAuthorization({
+              appId: input.larkAppId,
+              senderOpenId: input.senderOpenId,
+              chatId: input.chatId,
+              privateChat: input.chatType === 'p2p',
+              anchor: ctx.runtimeRoutingAnchor ?? ctx.anchor,
+              kind: 'attachment',
+              isCurrent: () => crossChatFollowUpIsCurrent(ctx),
+            });
+            if (authorization === 'unavailable') {
+              await sessionReply(ctx.runtimeRoutingAnchor ?? ctx.anchor,
+                tr('daemon.download_failed_need_login', undefined, localeForBot(input.larkAppId)), 'text', input.larkAppId)
+                .catch(() => undefined);
+            }
+          }
+          return formatResolved(downloaded.attachments);
         }
       : undefined;
 
@@ -972,6 +1015,7 @@ import { loadFrozenCards, saveFrozenCards } from './services/frozen-card-store.j
 import { resolvePassthroughCommands, resolveAdapterDefaultPassthroughCommands, resolveBotDisabledPassthroughCommands, classifyBlockedPassthroughCommand, classifyBlockedLeadingInvocation, classifyPassthroughRequiresArgs, formatBlockedPassthroughReply, cancelQueuedForks, drainQueuedForks, isPendingForkTopic, handleCommand, reconcileRetiredEffortTaskInput, handleCardCommand, handleCotCommand, handleTermLinkCommand } from './core/command-handler.js';
 import { cardCommandQueueEdges } from './core/card-command-queue.js';
 import { restoreUserAuthorizationCards } from './core/user-authorization-card.js';
+import { offerResourceDownloadAuthorization, type ResourceDownloadAuthorizationKind, type ResourceDownloadAuthorizationStatus } from './core/resource-download-authorization.js';
 import { claudeAdvisorEdges } from './core/claude-advisor-apply.js';
 import { resolveSessionEnv } from './core/session-env-resolve.js';
 
@@ -1100,7 +1144,7 @@ import {
 import { advanceDeferredScheduleReplay } from './core/deferred-schedule-replay.js';
 import { markScheduleRunLogDelivered } from './services/schedule-run-log-store.js';
 import { backfillOwnerUnionId, createScheduleIdentityClaims, resolveScheduledRunIdentity, type ScheduledRunIdentity } from './core/schedule-identity-claim.js';
-import { offerAuthorizationAtCreation, clearRestoredLapses, privateNoticeSender, privateCardSender, unattendedTask } from './core/capability-authorization.js';
+import { offerAuthorizationAtCreation, scheduleCreationAuthorizationFence, clearRestoredLapses, privateNoticeSender, privateCardSender, unattendedTask } from './core/capability-authorization.js';
 import { stopAllMeegoPollers } from './services/meego-auth.js';
 import { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUnattendedIdentityTurnId } from './core/workflow-event-turn.js';
 import { resolveRunAs, resolveWebhookUserIdentity } from './core/run-as.js';
@@ -32463,6 +32507,7 @@ async function resolveForwardSeedForTurn(
   larkAppId: string,
   numberer: ImgNumberer,
   audioReply: (text: string) => Promise<string>,
+  audioAuthorization: (senderOpenId?: string) => Promise<ResourceDownloadAuthorizationStatus>,
 ): Promise<{
   content: string;
   resources: MessageResource[];
@@ -32489,6 +32534,7 @@ async function resolveForwardSeedForTurn(
       seedResult.parsed.content,
       audioReply,
       seedResult.parsed.senderId,
+      { requestAuthorization: () => audioAuthorization(seedResult.parsed.senderId) },
     );
     if (audioOutcome.kind === 'transcribed') {
       seedResult.parsed.content = audioOutcome.text;
@@ -32949,12 +32995,22 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     logger.debug(`[message-listener] silent task kept audio notice local: ${text}`);
     return Promise.resolve('');
   };
+  const newTopicAudioAuthorization = (senderOpenId?: string) => offerDaemonResourceDownloadAuthorization({
+    appId: larkAppId,
+    senderOpenId,
+    chatId,
+    privateChat: chatType === 'p2p',
+    anchor,
+    kind: 'audio',
+    isCurrent: () => crossChatFollowUpIsCurrent(ctx),
+  });
   if (ctx.forwardSeedData) {
     const resolvedSeed = await resolveForwardSeedForTurn(
       ctx.forwardSeedData,
       larkAppId,
       numberer,
       newTopicAudioReply,
+      newTopicAudioAuthorization,
     );
     forwardSeedMentions = resolvedSeed.mentions;
     forwardSeedContent = resolvedSeed.content;
@@ -32992,6 +33048,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       // A silent listener task keeps transcription progress and failures out of the source group.
       newTopicAudioReply,
       parsed.senderId,
+      { requestAuthorization: () => newTopicAudioAuthorization(parsed.senderId) },
     );
     if (audioOutcome.kind === 'transcribed') {
       parsed.content = audioOutcome.text;
@@ -33448,7 +33505,19 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     parsed.attachments = attachments;
   }
   if (needLogin) {
-    sessionReply(anchor, tr('daemon.download_failed_need_login', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+    const authorization = await offerDaemonResourceDownloadAuthorization({
+      appId: larkAppId,
+      senderOpenId,
+      chatId,
+      privateChat: chatType === 'p2p',
+      anchor,
+      kind: 'attachment',
+      isCurrent: () => crossChatFollowUpIsCurrent(ctx),
+    });
+    if (authorization === 'unavailable') {
+      await sessionReply(anchor, tr('daemon.download_failed_need_login', undefined, localeForBot(larkAppId)), 'text', larkAppId)
+        .catch(() => undefined);
+    }
   }
 
   // First-turn quote-reply: when the user @s the bot via Lark's "quote" UI as
@@ -35897,6 +35966,17 @@ async function handleThreadReplyAdmittedInner(
   let followupMentions: import('./types.js').LarkMention[] | undefined;
   const threadAudioReply = (text: string) =>
     replyMessage(larkAppId, scope === 'chat' ? ctx.messageId : anchor, text, 'text');
+  const threadInboundAuthorizationCurrent = () => crossChatFollowUpIsCurrent(ctx)
+    && (effortSessionIsCurrent?.() ?? true);
+  const threadAudioAuthorization = (senderOpenId?: string) => offerDaemonResourceDownloadAuthorization({
+    appId: larkAppId,
+    senderOpenId,
+    chatId: ctxChatId,
+    privateChat: ctxChatType === 'p2p',
+    anchor,
+    kind: 'audio',
+    isCurrent: threadInboundAuthorizationCurrent,
+  });
   if (!prepared && !replay) {
     const numberer = createImgNumberer();
     let forwardSeedResources: MessageResource[] = [];
@@ -35907,6 +35987,7 @@ async function handleThreadReplyAdmittedInner(
         larkAppId,
         numberer,
         threadAudioReply,
+        threadAudioAuthorization,
       );
       forwardSeedMentions = resolvedSeed.mentions;
       forwardSeedContent = resolvedSeed.content;
@@ -35989,6 +36070,7 @@ async function handleThreadReplyAdmittedInner(
       parsed.content,
       threadAudioReply,
       parsed.senderId,
+      { requestAuthorization: () => threadAudioAuthorization(parsed.senderId) },
     );
     if (audioOutcome.kind === 'transcribed') {
       parsed.content = audioOutcome.text;
@@ -37172,7 +37254,19 @@ async function handleThreadReplyAdmittedInner(
       parsed.attachments = attachments;
     }
     if (downloaded.needLogin) {
-      sessionReply(anchor, tr('daemon.download_failed_need_login', undefined, localeForBot(effectiveAppId)), 'text', effectiveAppId);
+      const authorization = await offerDaemonResourceDownloadAuthorization({
+        appId: effectiveAppId,
+        senderOpenId: inboundSenderOpenId,
+        chatId: ctxChatId ?? data?.message?.chat_id ?? '',
+        privateChat: (ctxChatType ?? data?.message?.chat_type) === 'p2p',
+        anchor,
+        kind: 'attachment',
+        isCurrent: threadInboundAuthorizationCurrent,
+      });
+      if (authorization === 'unavailable') {
+        await sessionReply(anchor, tr('daemon.download_failed_need_login', undefined, localeForBot(effectiveAppId)), 'text', effectiveAppId)
+          .catch(() => undefined);
+      }
     }
   }
 
@@ -46042,6 +46136,9 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       && identityStorageModelForDaemonSession(ds) === 'proven';
     const identityTurnId = ds?.managedTurnOrigin?.identityTurnId ?? creatingTurn?.turnId;
     const botConfig = getBot(appId).config;
+    const creationAuthorizationCurrent = scheduleCreationAuthorizationFence({
+      appId, task, botConfig, liveBotConfig: () => getBot(appId).config,
+    });
     const requestContext = sameTurn && ds && creatingTurn && identityTurnId
       && botConfig.larkTransport?.mode !== 'hosted' ? {
       sessionId: creatingTurn.sessionId,
@@ -46058,7 +46155,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         }) : undefined;
       await offerAuthorizationAtCreation({
         botConfig, openId: runnerOpenId,
-        locale: localeForBot(appId), sendDirect: privateNoticeSender(appId, task), sendCard: privateCardSender(appId, task),
+        locale: localeForBot(appId),
+        sendDirect: privateNoticeSender(appId, task, creationAuthorizationCurrent),
+        sendCard: privateCardSender(appId, task, creationAuthorizationCurrent),
+        chatId: task.chatId, botName: effectiveBotDisplayName(getBot(appId)),
+        isCurrent: creationAuthorizationCurrent,
         ...(sameTurn ? { published: tool => recallProvenIdentityContent(config.session.dataDir, creatingTurn!.sessionId, identityTurnId!, tool) } : {}),
         ...(requestContext ? { requestContext: { ...requestContext, inPlaceDelivery } } : {}),
       });
