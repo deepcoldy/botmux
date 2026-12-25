@@ -263,6 +263,50 @@ describe.skipIf(!available)('Supabase SQL RPC on disposable PostgreSQL', () => {
     expect(await call('settleFeedbackOutboxDelivered', [other.outboxId, 'new', 204, '2026-11-01'])).toBe(true);
   });
 
+  it('corrects late native IDs in existing events without requeuing delivered outbox', async () => {
+    const { call } = await fixture();
+    const delivered = await call('recordTurnDelivery', [{ ...turn, turnId: 'delivered-late-native', platformMessageId: 'delivered-late-native' }]);
+    await call('recordTurnTerminal', [{ ...turn, turnId: 'delivered-late-native', status: 'completed' }]);
+    const initialCursor = (await call('readFeedbackEventsAfter', [{ after: 0, limit: 1 }]))[0].sequence;
+    const initialClaims = await call('claimFeedbackOutbox', [{ now: Date.now() + 1000, limit: 1, claimToken: 'before-late-native' }]);
+    expect(initialClaims).toHaveLength(1);
+    expect(initialClaims[0].event.data.nativeTurnId).toBeUndefined();
+    expect(await call('settleFeedbackOutboxDelivered', [initialClaims[0].outboxId, 'before-late-native', 200, new Date().toISOString()])).toBe(true);
+    const corrected = await call('recordTurnTerminal', [{ ...turn, turnId: 'delivered-late-native', status: 'completed', nativeTurnId: 'nt-delivered-late' }]);
+    expect(corrected.nativeTurnId).toBe('nt-delivered-late');
+    expect(await call('findDeliveryById', [delivered.deliveryId])).toMatchObject({ nativeTurnId: 'nt-delivered-late' });
+    let outbox = await call('listFeedbackOutbox');
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]).toMatchObject({ outboxId: initialClaims[0].outboxId, status: 'delivered', attempts: 1 });
+    expect(outbox[0].event.data.nativeTurnId).toBe('nt-delivered-late');
+    expect(await call('claimFeedbackOutbox', [{ now: Date.now() + 2000, limit: 10, claimToken: 'no-duplicate-delivery' }])).toEqual([]);
+    const revision = await call('readFeedbackEventsAfter', [{ after: initialCursor, limit: 10 }]);
+    expect(revision).toHaveLength(1);
+    expect(revision[0].sequence).toBeGreaterThan(initialCursor);
+    expect(revision[0]).toMatchObject({ event: { eventId: initialClaims[0].event.eventId, data: { nativeTurnId: 'nt-delivered-late' } } });
+    const revisionCursor = revision[0].sequence;
+    await call('recordTurnTerminal', [{ ...turn, turnId: 'delivered-late-native', status: 'completed', nativeTurnId: 'nt-must-not-overwrite' }]);
+    expect((await call('listTurnCompletionEvents')).find((event: any) => event.deliveryId === delivered.deliveryId).payload.nativeTurnId).toBe('nt-delivered-late');
+    expect(await call('readFeedbackEventsAfter', [{ after: revisionCursor, limit: 10 }])).toEqual([]);
+
+    const pending = await call('recordTurnDelivery', [{ ...turn, turnId: 'pending-late-native', platformMessageId: 'pending-late-native' }]);
+    await call('recordTurnTerminal', [{ ...turn, turnId: 'pending-late-native', status: 'completed' }]);
+    const initialPending = (await call('listFeedbackOutbox')).find((row: any) => row.event.data.deliveryId === pending.deliveryId);
+    expect(initialPending.event.data.nativeTurnId).toBeUndefined();
+    await call('recordTurnTerminal', [{ ...turn, turnId: 'pending-late-native', status: 'completed', nativeTurnId: 'nt-pending-late' }]);
+    const completion = (await call('listTurnCompletionEvents')).find((event: any) => event.deliveryId === pending.deliveryId);
+    expect(completion.payload.nativeTurnId).toBe('nt-pending-late');
+    const envelope = (await call('listFeedbackEvents')).find((event: any) => event.eventId === completion.eventId);
+    expect(envelope.data.nativeTurnId).toBe('nt-pending-late');
+    outbox = await call('listFeedbackOutbox');
+    expect(outbox).toHaveLength(2);
+    expect(outbox.find((row: any) => row.outboxId === initialPending.outboxId)).toMatchObject({ status: 'pending', attempts: 0 });
+    const correctedClaims = await call('claimFeedbackOutbox', [{ now: Date.now() + 3000, limit: 10, claimToken: 'after-late-native' }]);
+    expect(correctedClaims).toHaveLength(1);
+    expect(correctedClaims[0].outboxId).toBe(initialPending.outboxId);
+    expect(correctedClaims[0].event.data.nativeTurnId).toBe('nt-pending-late');
+  });
+
   it('rolls back revisions, stream and outbox together on an invalid destination', async () => {
     const { call } = await fixture();
     const delivery = await call('recordTurnDelivery', [turn]);

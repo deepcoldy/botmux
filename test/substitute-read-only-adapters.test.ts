@@ -63,6 +63,32 @@ describe('substitute read-only CLI enforcement', () => {
       'PermissionRequest', 'PreCompact', 'PreToolUse', 'SessionStart', 'StopFailure', 'UserPromptSubmit',
     ]);
     expect(settings).not.toHaveProperty('env');
+    const guard = settings.hooks.PreToolUse.find((group: any) => group.matcher === 'Read|Grep|Glob|NotebookRead');
+    expect(guard).toBeDefined();
+    expect(guard.hooks[0].onFailure).toBe('block');
+    expect(guard.hooks[0].command).toContain('substitute-read-only-guard');
     expect(args.join('\n')).not.toContain('fixture-secret');
+  });
+
+  it('advertises the host read tools instead of loading shell-command built-in skills', () => {
+    const adapter = createClaudeCodeAdapter('/usr/bin/claude');
+    const ordinary = adapter.buildArgs({ ...BASE });
+    const substitute = adapter.buildArgs({ ...BASE, substituteReadOnly: true });
+    const ordinaryPrompt = flag(ordinary, '--append-system-prompt')!;
+    const substitutePrompt = flag(substitute, '--append-system-prompt')!;
+    expect(substitutePrompt).not.toBe(ordinaryPrompt);
+    for (const tool of ['mcp__botmux__botmux_history', 'mcp__botmux__botmux_quoted', 'mcp__botmux__botmux_chat_info']) {
+      expect(substitutePrompt).toContain(tool);
+    }
+    const pluginDirs = (args: string[]) => args.flatMap((arg, index) => arg === '--plugin-dir' ? [args[index + 1]!] : []);
+    expect(pluginDirs(ordinary)).not.toEqual(pluginDirs(substitute));
+    expect(pluginDirs(substitute)).toEqual([]);
+  });
+
+  it('keeps the path guard active when prompt injection is disabled', () => {
+    const args = createClaudeCodeAdapter('/usr/bin/claude').buildArgs({ ...BASE, substituteReadOnly: true, promptInjection: 'none' });
+    expect(args).not.toContain('--append-system-prompt');
+    const settings = JSON.parse(flag(args, '--settings')!);
+    expect(settings.hooks.PreToolUse.some((group: any) => group.matcher === 'Read|Grep|Glob|NotebookRead')).toBe(true);
   });
 });

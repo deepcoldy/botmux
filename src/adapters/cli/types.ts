@@ -141,10 +141,15 @@ export interface WriteInputContext {
    * An exact post-write history match then proves ownership even when the OS
    * sandbox prevents reading the CLI's open rollout file descriptors. */
   correlateTranscript?: true;
+  /** Codex: this input's hook delivers the fixed declarations of the named
+   *  botmux session. Their record in the rollout proves ownership instead of a
+   *  marker typed into the user's message. */
+  hookedSessionId?: string;
   trustedCaller?: TrustedCaller;
   /** codex-app only: this turn is authorized to steer into an active turn. */
   codexAppSteerable?: true;
   codexAppReceiveSteer?: true;
+  codexAppSubstituteKey?: string;
   /** A recovered busy runner may only steer this input, never start it. */
   upgradeSteerToken?: string;
   /** Optional local image file paths for runner adapters that load and encode
@@ -1827,4 +1832,8 @@ export function isCodexAppCliId(cliId: string | null | undefined): cliId is 'cod
 /** Codex 家族（官方 codex TUI 与 Codex App runner 共用同一份 rollout / CODEX_HOME / service tier 语义）。 */
 export function isCodexFamilyCliId(cliId: string | null | undefined): cliId is 'codex' | 'codex-app' {
   return cliId === 'codex' || cliId === 'codex-app';
+}
+/** Claude Code 家族（claude-code 及其共用 Claude JSONL / claudeDataDir 桥的变体）。 */
+export function isClaudeFamilyCliId(cliId: string | null | undefined): cliId is 'claude-code' | 'seed' | 'relay' | 'genius' {
+  return cliId === 'claude-code' || cliId === 'seed' || cliId === 'relay' || cliId === 'genius';
 }

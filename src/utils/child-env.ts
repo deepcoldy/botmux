@@ -378,6 +378,10 @@ export const INVOKER_TERMINAL_ENV_KEYS = [
   // CI / agent-harness flags
   'CI',
   'CODEX_CI',
+  // The thread whose shell this is. Handed on to a session, it makes the hooks of
+  // the session's own Codex take that for one nested in the thread
+  // (user-prompt-hook-command.ts).
+  'CODEX_THREAD_ID',
   // Non-interactive pager pins agent shells export for their own subcommands
   'PAGER',
   'GIT_PAGER',
@@ -834,6 +838,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   //    (BOTS_CONFIG is the TOP of the registry precedence chain — a stale value
   //    silently redirects the child to a foreign registry).
   'BOTS_CONFIG',
+  // Host-owned global config path (config.json by default, but deployments can
+  // pin another file). The substitute file guard needs the exact external path
+  // in tmux/hc panes and strict child env, not just the default HOME location.
+  'BOTMUX_GLOBAL_CONFIG_FILE',
   'BOTMUX_ROOT_MESSAGE_ID',
   // Session owner (standard name; `__OWNER_OPEN_ID` above is the legacy
   // channel). Custom CLI wrappers read it for per-user permission isolation.
@@ -1525,6 +1533,7 @@ const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([
   // an already-running server — this is what heals a fleet whose tmux server
   // was born from a poisoned daemon without waiting for the server to die.
   ...CLAUDE_SESSION_MARKER_ENV_KEYS,
+  'CODEX_THREAD_ID',
 ]);
 
 /**

@@ -2,6 +2,12 @@ import { useEffect, useMemo, useRef, useState } from 'react';
 import { GRANT_DURATION_OPTIONS } from '../../services/grant-policy.js';
 import type { GroupChat, GroupMemberBot } from './groups-api.js';
 import { loadGroupMemberDisplays, type GroupMemberDisplay } from './roles.js';
+import {
+  globalGrantCommittedSubjects,
+  globalGrantPartialSuccesses,
+  isGlobalGrantEndpointMissing,
+  parseGlobalGrantItems,
+} from './global-grants-ui.js';
 import { toast } from './toast.js';
 
 type Tr = (key: string, values?: Record<string, string | number>) => string;
@@ -13,6 +19,9 @@ const NAMES_IN_TOAST = 3;
 const QUOTA_OPTIONS = ['1', '3', '5', '10', '20', '50', '100', '1000', 'unlimited'] as const;
 
 type BlockedState = { raw: string[]; resolved: string[] };
+type GlobalGrantLoadResult =
+  | { status: 'ok'; ids: Set<string> }
+  | { status: 'unsupported' | 'error' };
 
 /**
  * 群成员精确授权 / 整群授权 / 黑名单的 per-bot 管理面。
@@ -33,15 +42,27 @@ export function MemberAccessSection(props: {
   const [loadError, setLoadError] = useState(false);
   const [loadAttempt, setLoadAttempt] = useState(0);
   const [granted, setGranted] = useState<Set<string>>(() => new Set());
+  const [globalGranted, setGlobalGranted] = useState<Set<string>>(() => new Set());
+  const [globalReadState, setGlobalReadState] = useState<'loading' | 'ok' | 'unsupported' | 'error'>('loading');
   const [blocked, setBlocked] = useState<BlockedState>({ raw: [], resolved: [] });
   const [search, setSearch] = useState('');
   const [selected, setSelected] = useState<Set<string>>(() => new Set());
+  const [scopeOption, setScopeOption] = useState<'chat' | 'global'>('chat');
   const [quotaOption, setQuotaOption] = useState<string>('3');
   const [durationOption, setDurationOption] = useState<string>(String(GRANT_DURATION_OPTIONS[0]));
   const [busy, setBusy] = useState(false);
   // 挂载即加载：群管理抽屉在「成员权限」页签首次打开时才挂载本组件，
   // 所以打开抽屉本身不会打 members-display / 黑名单 / readback 请求。
   const seqRef = useRef(0);
+  const loadIdentityRef = useRef('');
+  // Independent generation for every global read/write+refresh operation. It
+  // prevents an older bot's slow response from replacing the selected bot's rows.
+  const globalSeqRef = useRef(0);
+  // Data-version for the grant/blocked slices loaded by loadAll. Any successful
+  // local write (chat grant, global grant/revoke, block/unblock) advances it so an
+  // in-flight full-retry snapshot fetched before the write cannot overwrite the
+  // newer local state (Kimi P2 review 6496302731 #3).
+  const dataVersionRef = useRef(0);
 
   useEffect(() => {
     if (!members.some(member => member.larkAppId === appId)) {
@@ -50,23 +71,39 @@ export function MemberAccessSection(props: {
   }, [members, appId]);
 
   useEffect(() => {
+    const identity = `${appId}\n${chat.chatId}`;
     if (!appId) {
+      loadIdentityRef.current = '';
       setDisplays(null);
       setGranted(new Set());
+      setGlobalGranted(new Set());
+      setGlobalReadState('loading');
       setBlocked({ raw: [], resolved: [] });
       setSelected(new Set());
       return;
     }
+    const identityChanged = loadIdentityRef.current !== identity;
+    loadIdentityRef.current = identity;
     const seq = ++seqRef.current;
-    setDisplays(null);
+    if (identityChanged) {
+      setDisplays(null);
+      setGranted(new Set());
+      setGlobalGranted(new Set());
+      setBlocked({ raw: [], resolved: [] });
+      setSelected(new Set());
+      setSearch('');
+      setBusy(false);
+    }
+    // Retry keeps the last known grants visible until a new authoritative read succeeds.
     setLoadError(false);
-    setGranted(new Set());
-    setBlocked({ raw: [], resolved: [] });
-    setSelected(new Set());
-    setSearch('');
+    setGlobalReadState('loading');
     void loadAll(seq, appId);
 
     async function loadAll(seq: number, currentAppId: string): Promise<void> {
+      // 代际必须在任何 await 之前分配：否则 members/blocked 请求窗口内发起的写会先
+      // 推进 globalSeq，随后这里再自增会把较新的成功写响应误判为过期（Kimi P2 #2）。
+      const dataVersion = dataVersionRef.current;
+      const globalGeneration = ++globalSeqRef.current;
       try {
         const [memberList, blockedState] = await Promise.all([
           loadGroupMemberDisplays(currentAppId, chat.chatId),
@@ -74,16 +111,28 @@ export function MemberAccessSection(props: {
         ]);
         if (seq !== seqRef.current) return;
         setDisplays(memberList);
-        setBlocked(blockedState);
-        const active = await readbackGranted(currentAppId, chat.chatId, memberList);
+        // blocked 快照只在没有更新的写落地时才允许覆盖。
+        if (dataVersion === dataVersionRef.current) setBlocked(blockedState);
+        const [active, activeGlobal] = await Promise.all([
+          readbackGranted(currentAppId, chat.chatId, memberList),
+          loadGlobalGranted(currentAppId),
+        ]);
         if (seq !== seqRef.current) return;
-        setGranted(active);
+        // granted/global 同样要过数据版本与 global 代际，防止预写快照回盖新写。
+        if (dataVersion === dataVersionRef.current && globalGeneration === globalSeqRef.current) {
+          setGranted(active);
+          if (activeGlobal.status === 'ok') setGlobalGranted(activeGlobal.ids);
+          setGlobalReadState(activeGlobal.status);
+        }
       } catch {
         if (seq !== seqRef.current) return;
         setLoadError(true);
       }
     }
-    return () => { seqRef.current++; };
+    return () => {
+      seqRef.current++;
+      globalSeqRef.current++;
+    };
   }, [appId, chat.chatId, loadAttempt]);
 
   const blockedSet = useMemo(() => new Set(blocked.resolved), [blocked]);
@@ -118,6 +167,16 @@ export function MemberAccessSection(props: {
     });
   }
 
+  async function refreshGlobalGrants(currentAppId: string): Promise<void> {
+    const operationSeq = seqRef.current;
+    const generation = ++globalSeqRef.current;
+    const result = await loadGlobalGranted(currentAppId);
+    if (operationSeq !== seqRef.current || generation !== globalSeqRef.current) return;
+    // Errors retain the optimistic/last-known set; only a valid response replaces it.
+    if (result.status === 'ok') setGlobalGranted(result.ids);
+    setGlobalReadState(result.status);
+  }
+
   async function grantSelected(): Promise<void> {
     if (disabled || busy) return;
     const ids = [...selected];
@@ -126,8 +185,72 @@ export function MemberAccessSection(props: {
       toast(tr('grantAdmin.tooMany'), { kind: 'warning' });
       return;
     }
+    const operationSeq = seqRef.current;
+    let globalGeneration: number | undefined;
     setBusy(true);
     try {
+      if (scopeOption === 'global') {
+        const currentAppId = appId;
+        globalGeneration = ++globalSeqRef.current;
+        const r = await fetch(`/api/bots/${encodeURIComponent(currentAppId)}/grants/global`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({
+            operation: 'grant',
+            receiverLarkAppId: appId,
+            subjectOpenIds: ids,
+            quota: quotaOption,
+            durationMs: durationOption,
+          }),
+        });
+        const body = await r.json().catch(() => ({}));
+        if (operationSeq !== seqRef.current || globalGeneration !== globalSeqRef.current) return;
+        if (r.ok && body.ok) {
+          const committed = globalGrantCommittedSubjects(body, new Set(ids));
+          const subjectIds = committed.map(row => row.subjectOpenId);
+          setGlobalGranted(cur => new Set([...cur, ...subjectIds]));
+          dataVersionRef.current++;
+          setSelected(new Set());
+          toast(tr('grantAdmin.grantGlobalOk', { count: subjectIds.length || ids.length }), { kind: 'success' });
+          return;
+        }
+        const partial = globalGrantPartialSuccesses(body, new Set(ids));
+        if (partial.length > 0) {
+          const partialIds = partial.map(row => row.subjectOpenId);
+          setGlobalGranted(cur => new Set([...cur, ...partialIds]));
+          dataVersionRef.current++;
+          unselect(partialIds);
+        }
+        // Reconcile every uncertain failure in the background, not only explicit partial.
+        void refreshGlobalGrants(currentAppId);
+        if (partial.length > 0) {
+          const partialIds = partial.map(row => row.subjectOpenId);
+          toast(tr('grantAdmin.grantGlobalPartial', {
+            succeeded: partialIds.length,
+            remaining: ids.length - partialIds.length,
+          }), { kind: 'warning' });
+          return;
+        }
+        const invalid: string[] = Array.isArray(body.invalidSubjectOpenIds)
+          ? body.invalidSubjectOpenIds.map((id: unknown) => String(id))
+          : [];
+        if (body.error === 'receiver_cannot_be_subject') {
+          unselect(invalid);
+          toast(tr('grantAdmin.selfNotGrantable'), { kind: 'warning' });
+          return;
+        }
+        if (body.error === 'receiver_owner_missing') {
+          toast(tr('grantAdmin.receiverOwnerMissing'), { kind: 'warning' });
+          return;
+        }
+        if (isGlobalGrantEndpointMissing(r.status, body)) {
+          toast(tr('grantAdmin.globalDaemonTooOld'), { kind: 'warning' });
+          return;
+        }
+        toast(`${tr('grantAdmin.grantFailed')}: ${body.error ?? r.status}`, { kind: 'error' });
+        return;
+      }
+
       const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/chat`, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
@@ -144,6 +267,7 @@ export function MemberAccessSection(props: {
       if (r.ok && body.ok) {
         const subjectIds = (body.subjects ?? []).map((s: any) => String(s.subjectOpenId));
         setGranted(cur => new Set([...cur, ...subjectIds]));
+        dataVersionRef.current++;
         setSelected(new Set());
         toast(tr('grantAdmin.grantOk', { count: subjectIds.length || ids.length }), { kind: 'success' });
         return;
@@ -183,9 +307,57 @@ export function MemberAccessSection(props: {
       }
       toast(`${tr('grantAdmin.grantFailed')}: ${body.error ?? r.status}`, { kind: 'error' });
     } catch (err) {
+      if (globalGeneration !== undefined) {
+        if (operationSeq !== seqRef.current || globalGeneration !== globalSeqRef.current) return;
+        void refreshGlobalGrants(appId);
+      }
       toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
     } finally {
-      setBusy(false);
+      if (operationSeq === seqRef.current) setBusy(false);
+    }
+  }
+
+  async function revokeRowGlobal(openId: string): Promise<void> {
+    if (disabled || busy) return;
+    const operationSeq = seqRef.current;
+    const generation = ++globalSeqRef.current;
+    const currentAppId = appId;
+    setBusy(true);
+    try {
+      const r = await fetch(`/api/bots/${encodeURIComponent(currentAppId)}/grants/global`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          operation: 'revoke',
+          receiverLarkAppId: currentAppId,
+          subjectOpenIds: [openId],
+        }),
+      });
+      const body = await r.json().catch(() => ({}));
+      if (operationSeq !== seqRef.current || generation !== globalSeqRef.current) return;
+      if (r.ok && body.ok) {
+        setGlobalGranted(cur => {
+          const next = new Set(cur);
+          next.delete(openId);
+          return next;
+        });
+        dataVersionRef.current++;
+        void refreshGlobalGrants(currentAppId);
+        toast(tr('grantAdmin.revokeGlobalOk'), { kind: 'success' });
+      } else {
+        void refreshGlobalGrants(currentAppId);
+        if (body.error === 'would_open_bot') {
+          toast(tr('grantAdmin.wouldOpenBot'), { kind: 'warning' });
+        } else {
+          toast(`${tr('grantAdmin.revokeGlobalFailed')}: ${body.error ?? r.status}`, { kind: 'error' });
+        }
+      }
+    } catch (err) {
+      if (operationSeq !== seqRef.current || generation !== globalSeqRef.current) return;
+      void refreshGlobalGrants(currentAppId);
+      toast(`Network error: ${err instanceof Error ? err.message : String(err)}`, { kind: 'error' });
+    } finally {
+      if (operationSeq === seqRef.current) setBusy(false);
     }
   }
 
@@ -261,6 +433,7 @@ export function MemberAccessSection(props: {
     const body = await r.json().catch(() => ({}));
     if (r.ok && body.ok) {
       setBlocked({ raw: body.raw ?? [], resolved: body.resolved ?? [] });
+      dataVersionRef.current++;
       toast(block ? tr('blocked.rowBlockOk') : tr('blocked.rowUnblockOk'), { kind: 'success' });
     } else if (r.status === 409 || body.error === 'cannot_block_admin') {
       toast(tr('blocked.conflict'), { kind: 'warning' });
@@ -304,6 +477,12 @@ export function MemberAccessSection(props: {
           <button type="button" disabled={busy} onClick={() => setLoadAttempt(n => n + 1)}>{tr('grantAdmin.retryLoad')}</button>
         </p>
       ) : null}
+      {globalReadState === 'unsupported' || globalReadState === 'error' ? (
+        <p className="hint-warn-inline" role="alert" data-global-read-error={globalReadState}>
+          {tr(globalReadState === 'unsupported' ? 'grantAdmin.globalDaemonTooOld' : 'grantAdmin.globalLoadFailed')}{' '}
+          <button type="button" disabled={busy} onClick={() => setLoadAttempt(n => n + 1)}>{tr('grantAdmin.retryLoad')}</button>
+        </p>
+      ) : null}
       {displays === null && !loadError ? <p className="empty">{tr('grantAdmin.loading')}</p> : null}
 
       {displays !== null ? (
@@ -329,11 +508,13 @@ export function MemberAccessSection(props: {
                   member={member}
                   checked={selected.has(member.openId)}
                   granted={granted.has(member.openId)}
+                  globalGranted={globalGranted.has(member.openId)}
                   blocked={blockedSet.has(member.openId)}
                   disabled={disabled || busy}
                   tr={tr}
                   onToggle={toggleMember}
                   onSetBlocked={setRowBlocked}
+                  onRevokeGlobal={revokeRowGlobal}
                 />
               ))}
             </div>
@@ -341,6 +522,18 @@ export function MemberAccessSection(props: {
         })}
 
         <div className="g-member-access-controls">
+          <label>
+            {tr('grantAdmin.scope')}{' '}
+            <select
+              data-action="scope-select"
+              value={scopeOption}
+              disabled={disabled || busy}
+              onChange={ev => setScopeOption(ev.currentTarget.value === 'global' ? 'global' : 'chat')}
+            >
+              <option value="chat">{tr('grantAdmin.scopeChat')}</option>
+              <option value="global">{tr('grantAdmin.scopeGlobal')}</option>
+            </select>
+          </label>
           <label>
             {tr('grantAdmin.quota')}{' '}
             <select
@@ -411,11 +604,13 @@ function MemberRow(props: {
   member: GroupMemberDisplay;
   checked: boolean;
   granted: boolean;
+  globalGranted: boolean;
   blocked: boolean;
   disabled: boolean;
   tr: Tr;
   onToggle(openId: string, checked: boolean): void;
   onSetBlocked(openId: string, block: boolean): void;
+  onRevokeGlobal(openId: string): void;
 }) {
   const { member, tr } = props;
   const isSelf = member.self === true;
@@ -436,9 +631,18 @@ function MemberRow(props: {
         <strong>{member.name || member.openId}</strong>
         {member.name ? <small>({member.openId})</small> : null}
         {isSelf ? <small> · {tr('grantAdmin.selfTag')}</small> : null}
+        {props.globalGranted ? <small className="hint-ok"> · {tr('grantAdmin.globalGrantedTag')}</small> : null}
         {props.granted ? <small className="hint-ok"> · {tr('grantAdmin.grantedTag')}</small> : null}
         {props.blocked ? <small className="hint-warn-inline"> · {tr('blocked.rowBlockedTag')}</small> : null}
       </span>
+      {props.globalGranted ? (
+        <button
+          type="button"
+          data-action="row-revoke-global"
+          disabled={props.disabled}
+          onClick={() => void props.onRevokeGlobal(member.openId)}
+        >{tr('grantAdmin.revokeGlobal')}</button>
+      ) : null}
       {props.blocked ? (
         <button
           type="button"
@@ -496,4 +700,17 @@ async function readbackGranted(
     }
   }
   return active;
+}
+
+async function loadGlobalGranted(appId: string): Promise<GlobalGrantLoadResult> {
+  try {
+    const r = await fetch(`/api/bots/${encodeURIComponent(appId)}/grants/global`, { method: 'GET' });
+    const body = await r.json().catch(() => ({}));
+    if (isGlobalGrantEndpointMissing(r.status, body)) return { status: 'unsupported' };
+    const items = parseGlobalGrantItems(body);
+    if (!r.ok || items === undefined) return { status: 'error' };
+    return { status: 'ok', ids: new Set(items.map(item => item.openId)) };
+  } catch {
+    return { status: 'error' };
+  }
 }

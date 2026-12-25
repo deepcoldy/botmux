@@ -64,6 +64,41 @@ it.each(['codex', 'codex-app', 'traex', 'antigravity'])('only exposes allowliste
   }
 });
 
+it.each(['claude-code', 'seed', 'relay', 'genius'])('reports allowlisted Claude tool activity for %s without leaking inputs', cliId => {
+  const w = worker();
+  w.lastInitConfig = { cliId };
+  const turn = { turnId: 'om_live', dispatchAttempt: 2 };
+  for (const [name, args, label] of [
+    ['Bash', JSON.stringify({ command: 'gh pr checks 123 --secret' }), 'ci'],
+    ['Bash', '{"command":"cd repo && bun run build"}', 'build'],
+    ['Bash', '{"command":"bun test private"}', 'test'],
+    ['Bash', '{"command":"git diff -- private"}', 'changes'],
+    ['Read', '{"file_path":"/secret"}', 'read'],
+    ['Grep', '{"pattern":"secret"}', 'read'],
+    ['Glob', '{"pattern":"secret"}', 'read'],
+    ['Edit', '{"file_path":"/secret"}', 'edit'],
+    ['Write', '{"file_path":"/secret"}', 'edit'],
+    ['MultiEdit', '{"file_path":"/secret"}', 'edit'],
+    ['NotebookEdit', '{"notebook_path":"/secret"}', 'edit'],
+    ['WebSearch', '{"query":"secret"}', 'search'],
+    ['Bash', '{"command":"echo bun test"}', undefined],
+    ['Bash', '{broken', undefined],
+  ]) {
+    w.observeCotEntries([{ kind: 'tool_call', id: 'id', name, args }], turn);
+    expect(w.send).toHaveBeenLastCalledWith({
+      ...turn, type: 'turn_progress', stage: 'tool_started',
+      ...(label ? { toolActivity: label } : {}),
+    });
+  }
+  expect(JSON.stringify(w.send.mock.calls)).not.toMatch(/secret|private|repo|bun test|git diff/);
+  w.observeCotEntries([{ kind: 'tool_result', id: 'id', result: 'secret output' }], turn);
+  w.observeCotEntries([{ kind: 'thinking', text: 'secret reasoning' }], turn);
+  expect(w.send.mock.calls.slice(-2)).toEqual([
+    [{ ...turn, type: 'turn_progress', stage: 'tool_returned' }],
+    [{ ...turn, type: 'turn_progress', stage: 'model_output' }],
+  ]);
+});
+
 it.each(['codex-app', 'antigravity'])('reports only redacted activity stages for %s', cliId => {
   const w = worker();
   w.lastInitConfig = { cliId };

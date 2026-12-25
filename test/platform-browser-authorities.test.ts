@@ -29,6 +29,7 @@ function bindTo(platformUrl: string | null): void {
   readSecureHostFileSync.mockReset();
   readSecureHostFileSync.mockImplementation((filePath: string) =>
     String(filePath).endsWith('platform-binding-revision')
+      || String(filePath).endsWith('platform-binding-metadata-revision')
       ? null
       : platformUrl === null
         ? null
@@ -73,6 +74,7 @@ describe('platformBrowserAuthorities', () => {
     readSecureHostFileSync.mockReset();
     readSecureHostFileSync.mockImplementation((filePath: string) =>
       String(filePath).endsWith('platform-binding-revision')
+        || String(filePath).endsWith('platform-binding-metadata-revision')
         ? null
         : JSON.stringify({ platformUrl: 'not a url', machineId: MACHINE_ID, machineToken: 'tkn' }),
     );

@@ -305,6 +305,18 @@ describe('personal substitute settings projection', () => {
       { openId: 'ou_owner_b', name: 'Owner B' },
     ]);
 
+    const enrichedAutomatic = value({
+      targetBotAppId: 'cli_a',
+      targets: [{ openId: 'ou_owner_a', unionId: 'on_resolved_same_owner', name: 'Owner A' }],
+      botOptions: [
+        { ...botOptions[0]!, defaultOwnerTarget: { openId: 'ou_owner_a', name: 'Owner A' } },
+        botOptions[1]!,
+      ],
+    });
+    expect(retargetPersonalSubstituteSettings(enrichedAutomatic, 'cli_b').targets).toEqual([
+      { openId: 'ou_owner_b', name: 'Owner B' },
+    ]);
+
     const resolvedAutomatic = value({
       targetBotAppId: 'cli_a',
       targets: [{ openId: 'ou_owner_a', unionId: 'on_shared_owner', name: 'Owner A' }],
@@ -460,9 +472,8 @@ describe('PersonalSubstituteSettingsEditor', () => {
     expect(fetcher.mock.calls.every(call => String(call[0]).startsWith('/api/settings/personal-substitute/platform-status'))).toBe(true);
   });
 
-  it('blocks platform enablement when any reachable owner lacks a tenant-stable identity', async () => {
-    // The platform's unscoped bit deliberately cannot stand in for a person.
-    vi.stubGlobal('fetch', vi.fn(async () => platformResponse({ userAuthorizedSendAsUser: true }, false)));
+  it('blocks platform enablement when any reachable owner lacks a tenant-stable identity and offers direct actions', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => platformResponse({ userAuthorizedSendAsUser: false }, false)));
     const { renderer, onSave } = await mountEditor(value({
       enabled: true, transport: 'platform', targets: [{ openId: 'ou_owner_without_union' }],
     }));
@@ -474,8 +485,324 @@ describe('PersonalSubstituteSettingsEditor', () => {
     );
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('platformIdentity');
     expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
-    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-platform-authorize' })).toHaveLength(0);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-owner-identify' })).toBeTruthy();
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-owner-advanced' })).toBeTruthy();
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-authorize' }).props.href)
+      .toBe('https://platform.example/credentials?scope=im%3Amessage.send_as_user');
     expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('automatically fills the automatic owner Union ID through the target Bot and re-probes authorization', async () => {
+    const platformUrls: string[] = [];
+    const resolutions: unknown[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        platformUrls.push(url);
+        const complete = url.includes('unionId=on_owner');
+        return platformResponse(complete ? {} : { userAuthorizedSendAsUser: false }, complete);
+      }
+      if (url.endsWith('/substitute-targets/resolve')) {
+        resolutions.push(JSON.parse(String(init?.body)));
+        return Response.json({ ok: true, resolution: {
+          input: 'ou_owner', ok: true, openId: 'ou_owner', unionId: 'on_owner', name: 'Owner',
+        } });
+      }
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      transport: 'platform',
+      targets: [],
+      defaultOwnerTarget: null,
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_owner' },
+      }],
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+
+    expect(resolutions).toEqual([{ target: { openId: 'ou_owner' } }]);
+    expect(platformUrls, JSON.stringify(platformUrls)).toContain('/api/settings/personal-substitute/platform-status?appId=cli_target&unionId=');
+    expect(platformUrls, JSON.stringify(platformUrls)).toContain('/api/settings/personal-substitute/platform-status?appId=cli_target&unionId=on_owner');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('ready');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(false);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave.mock.calls[0][0].targets).toEqual([{ openId: 'ou_owner', unionId: 'on_owner', name: 'Owner' }]);
+  });
+
+  it('preserves a manual display-name edit when automatic Union ID resolution finishes late', async () => {
+    let completeResolution!: (response: Response) => void;
+    const resolutionResponse = new Promise<Response>(resolve => { completeResolution = resolve; });
+    let resolutionCalls = 0;
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/substitute-targets/resolve')) {
+        resolutionCalls += 1;
+        return resolutionResponse;
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        const complete = url.includes('unionId=on_owner');
+        return platformResponse(complete ? {} : { userAuthorizedSendAsUser: false }, complete);
+      }
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      transport: 'platform',
+      targets: [],
+      defaultOwnerTarget: null,
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_owner', name: 'Original name' },
+      }],
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(resolutionCalls).toBe(1);
+    openAdvanced(renderer);
+    await act(async () => renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.name' }).props.onChange({
+      currentTarget: { value: 'Manual name' },
+    }));
+    await act(async () => {
+      completeResolution(Response.json({ ok: true, resolution: {
+        input: 'ou_owner', ok: true, openId: 'ou_owner', unionId: 'on_owner', name: 'Server name',
+      } }));
+      await resolutionResponse;
+      await new Promise(resolve => setTimeout(resolve, 20));
+    });
+
+    expect(renderer.root.findByProps({ 'data-input': 'personalSubstitute.targets.0.name' }).props.value).toBe('Manual name');
+    closeAdvanced(renderer);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('ready');
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave.mock.calls[0][0].targets).toEqual([{ openId: 'ou_owner', unionId: 'on_owner', name: 'Manual name' }]);
+  });
+
+  it.each([
+    ['conflicting', { unionId: 'on_new' }],
+    ['missing', {}],
+  ])('keeps the existing Union ID when same Open ID resolution is %s', async (_label, resolutionExtra) => {
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        return platformResponse();
+      }
+      if (url.endsWith('/substitute-targets/resolve')) {
+        return Response.json({ ok: true, resolution: {
+          input: 'ou_owner', ok: true, openId: 'ou_owner', name: 'Server name', ...resolutionExtra,
+        } });
+      }
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      transport: 'platform',
+      targets: [{ openId: 'ou_owner', unionId: 'on_old', name: 'Owner' }],
+    }));
+    openAdvanced(renderer);
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-testid': 'personal-substitute-target-resolve-0' }).props.onClick();
+    });
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(false);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave.mock.calls[0][0].targets).toEqual([
+      { openId: 'ou_owner', unionId: 'on_old', name: 'Server name' },
+    ]);
+  });
+
+  it('retries automatic Union ID resolution after owner refresh and after the Bot returns online', async () => {
+    const resolveCalls: unknown[] = [];
+    const fetcher = vi.fn(async (input: RequestInfo | URL) => {
+      const url = String(input);
+      if (url.endsWith('/substitute-targets/resolve')) {
+        resolveCalls.push(url);
+        return Response.json({ ok: true, resolution: {
+          input: 'ou_owner', ok: false, reason: 'resolve_failed',
+        } });
+      }
+      if (url === '/api/settings') {
+        return Response.json({ settings: { personalSubstitute: automaticOwnerValue('ou_owner') } });
+      }
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        return platformResponse({ userAuthorizedSendAsUser: false }, false);
+      }
+      return bridgeResponse([]);
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      transport: 'platform',
+      targets: [],
+      defaultOwnerTarget: null,
+      botOptions: [{
+        larkAppId: 'cli_target', botName: 'Owner Bot', cliId: 'claude-code', online: true,
+        legacyReplyAsOwner: false, readOnlySupported: true,
+        defaultOwnerTarget: { openId: 'ou_owner' },
+      }],
+    }));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(resolveCalls).toHaveLength(1);
+
+    openAdvanced(renderer);
+    await act(async () => {
+      await renderer.root.findByProps({ 'data-action': 'refresh-personal-substitute-owner' }).props.onClick();
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(resolveCalls).toHaveLength(2);
+
+    const offlineValue = { ...automaticOwnerValue('ou_owner', false), transport: 'platform' as const };
+    await act(async () => {
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: offlineValue, disabled: false, saving: false, onSave: vi.fn(), onMigrationComplete: vi.fn(),
+      }));
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    const onlineValue = { ...automaticOwnerValue('ou_owner', true), transport: 'platform' as const };
+    await act(async () => {
+      renderer.update(React.createElement(PersonalSubstituteSettingsEditor, {
+        value: onlineValue, disabled: false, saving: false, onSave: vi.fn(), onMigrationComplete: vi.fn(),
+      }));
+    });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(resolveCalls).toHaveLength(3);
+  });
+
+  it('reports a failed probe as unknown rather than unsupported and retries to readiness', async () => {
+    let attempts = 0;
+    const fetcher = vi.fn(async () => {
+      attempts += 1;
+      return attempts === 1
+        ? platformResponse({ reason: 'timeout', sendAsUserSupported: false, userAuthorizedSendAsUser: false })
+        : platformResponse();
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const { renderer } = await mountEditor(value({
+      enabled: true, transport: 'platform', targets: [{ unionId: 'on_owner' }],
+    }));
+    const failed = renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' });
+    expect(failed.props['data-platform-state']).toBe('degraded');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-error' }).children.join(''))
+      .toContain('timeout');
+    expect(JSON.stringify(renderer.toJSON())).not.toContain('平台授权应用未开通 im:message.send_as_user');
+    expect(renderer.root.findByProps({ 'data-probe': 'send' }).findByProps({
+      className: 'personal-substitute-platform-badge',
+    }).children.join('')).toBe('探测失败');
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-retry' }).props.onClick());
+    expect(attempts).toBe(2);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('ready');
+    expect(renderer.root.findAllByProps({ 'data-testid': 'personal-substitute-platform-error' })).toHaveLength(0);
+  });
+
+  it('rechecks authorization manually and on throttled focus/visibility return until save unlocks', async () => {
+    let now = 10_000;
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    let attempts = 0;
+    const fetcher = vi.fn(async () => {
+      attempts += 1;
+      return platformResponse({ userAuthorizedSendAsUser: attempts >= 4 });
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const windowListeners = new Map<string, () => void>();
+    const documentListeners = new Map<string, () => void>();
+    const removeWindowListener = vi.fn((event: string) => { windowListeners.delete(event); });
+    const removeDocumentListener = vi.fn((event: string) => { documentListeners.delete(event); });
+    vi.stubGlobal('window', {
+      addEventListener: vi.fn((event: string, listener: () => void) => { windowListeners.set(event, listener); }),
+      removeEventListener: removeWindowListener,
+    });
+    vi.stubGlobal('document', {
+      visibilityState: 'visible',
+      addEventListener: vi.fn((event: string, listener: () => void) => { documentListeners.set(event, listener); }),
+      removeEventListener: removeDocumentListener,
+    });
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: false, transport: 'platform', targets: [{ unionId: 'on_owner' }],
+    }));
+    expect(attempts).toBe(1);
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-recheck' }).props.onClick());
+    expect(attempts).toBe(2);
+    await act(async () => renderer.root.findByProps({ 'data-action': 'toggle-personal-substitute' }).props.onChange({ currentTarget: { checked: true } }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(true);
+
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform-authorize' }).props.onClick());
+    expect(windowListeners.has('focus')).toBe(true);
+    expect(documentListeners.has('visibilitychange')).toBe(true);
+    await act(async () => documentListeners.get('visibilitychange')?.());
+    expect(attempts).toBe(3);
+    await act(async () => windowListeners.get('focus')?.());
+    expect(attempts).toBe(3); // Same return burst is throttled.
+
+    now += 501;
+    await act(async () => windowListeners.get('focus')?.());
+    expect(attempts).toBe(4);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('ready');
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.disabled).toBe(false);
+    expect(removeWindowListener).toHaveBeenCalledWith('focus', expect.any(Function));
+    expect(removeDocumentListener).toHaveBeenCalledWith('visibilitychange', expect.any(Function));
+    await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
+    expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ enabled: true, transport: 'platform' }));
+  });
+
+  it('drops late A-B-A authorization responses so an old success cannot replace the latest denial', async () => {
+    const pending: Array<{
+      url: string;
+      signal: AbortSignal | null;
+      resolve(response: Response): void;
+    }> = [];
+    const fetcher = vi.fn((input: RequestInfo | URL, init?: RequestInit) => {
+      const url = String(input);
+      if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+        return new Promise<Response>(resolve => pending.push({
+          url, signal: init?.signal ?? null, resolve,
+        }));
+      }
+      return Promise.resolve(bridgeResponse([]));
+    });
+    vi.stubGlobal('fetch', fetcher);
+    const botOptions = [
+      { larkAppId: 'cli_a', botName: 'A', cliId: 'claude-code', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+      { larkAppId: 'cli_b', botName: 'B', cliId: 'codex', online: true, legacyReplyAsOwner: false, readOnlySupported: true },
+    ];
+    const { renderer } = await mountEditor(value({
+      enabled: true, transport: 'platform', targetBotAppId: 'cli_a', targets: [{ unionId: 'on_owner' }], botOptions,
+    }));
+    const finish = async (index: number, response: Response) => {
+      await act(async () => {
+        pending[index]!.resolve(response);
+        await new Promise(resolve => setTimeout(resolve, 0));
+      });
+    };
+    expect(pending.map(request => request.url)).toEqual([
+      '/api/settings/personal-substitute/platform-status?appId=cli_a&unionId=on_owner',
+    ]);
+    const selector = renderer.root.findByProps({ 'data-testid': 'personal-substitute-target' });
+    await act(async () => selector.props.onChange({ currentTarget: { value: 'cli_b' } }));
+    await act(async () => selector.props.onChange({ currentTarget: { value: 'cli_a' } }));
+    expect(pending.map(request => request.url)).toEqual([
+      '/api/settings/personal-substitute/platform-status?appId=cli_a&unionId=on_owner',
+      '/api/settings/personal-substitute/platform-status?appId=cli_b&unionId=on_owner',
+      '/api/settings/personal-substitute/platform-status?appId=cli_a&unionId=on_owner',
+    ]);
+    expect(pending[0]?.signal?.aborted).toBe(true);
+    expect(pending[1]?.signal?.aborted).toBe(true);
+    expect(pending[2]?.signal?.aborted).toBe(false);
+
+    await finish(2, platformResponse({ userAuthorizedSendAsUser: false }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' }).props['data-platform-state']).toBe('degraded');
+    await finish(1, platformResponse({ userAuthorizedSendAsUser: true }));
+    await finish(0, platformResponse({ userAuthorizedSendAsUser: true }));
+
+    const current = renderer.root.findByProps({ 'data-testid': 'personal-substitute-platform' });
+    expect(current.props['data-platform-state']).toBe('degraded');
+    expect(current.props['data-user-authorized']).toBe(false);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation']).toBe('platformAuthorization');
   });
 
   it('renders capability-probed plugin readiness and sign-in details without baking in a plugin id', async () => {
@@ -720,6 +1047,93 @@ describe('PersonalSubstituteSettingsEditor', () => {
     closeAdvanced(renderer);
     await act(async () => renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' }).props.onClick());
     expect(onSave.mock.calls[0][0]).toMatchObject({ chatScope: 'blocklist', customPrompt: 'Advanced draft' });
+  });
+
+  it('preserves an explicit empty prefix list while still defaulting a missing field', () => {
+    expect(parsePersonalSubstituteSettings({ triggerPrefixes: [] }).triggerPrefixes).toEqual([]);
+    expect(parsePersonalSubstituteSettings({}).triggerPrefixes).toEqual(['/ai', '!ai']);
+    expect(personalSubstituteConfigForSave(
+      parsePersonalSubstituteSettings({ triggerPrefixes: [] }),
+    ).triggerPrefixes).toEqual([]);
+  });
+
+  it('saves an explicit empty prefix list, summarizes "@ only", and dims the prefix toggles without losing preferences', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+    }));
+    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
+    expect(prefixInput.props.value).toBe('/ai\n!ai');
+
+    act(() => prefixInput.props.onChange({ currentTarget: { value: '' } }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-summary' }).children.join(' '))
+      .toContain('仅 @');
+
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(save.props.disabled).toBe(false);
+    await act(async () => save.props.onClick());
+    expect(onSave).toHaveBeenCalledTimes(1);
+    expect(onSave.mock.calls[0][0]).toMatchObject({
+      triggerPrefixes: [],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    });
+
+    openAdvanced(renderer);
+    const groupInput = renderer.root.findByProps({ 'data-action': 'personal-substitute-group-prefix' });
+    const dmInput = renderer.root.findByProps({ 'data-action': 'personal-substitute-dm-prefix' });
+    expect(groupInput.props.checked).toBe(false);
+    expect(groupInput.props.disabled).toBe(true);
+    expect(dmInput.props.checked).toBe(false);
+    expect(dmInput.props.disabled).toBe(true);
+    const hint = groupInput.parent.findAllByType('small')
+      .map(node => node.children.join('')).join(' ');
+    expect(hint).toContain('尚未填写触发前缀');
+
+    // Re-entering a prefix re-enables both switches with their stored preference.
+    act(() => prefixInput.props.onChange({ currentTarget: { value: '/ai' } }));
+    expect(groupInput.props.checked).toBe(true);
+    expect(groupInput.props.disabled).toBe(false);
+    expect(dmInput.props.checked).toBe(true);
+    expect(dmInput.props.disabled).toBe(false);
+    expect(groupInput.parent.findAllByType('small')).toHaveLength(0);
+
+    closeAdvanced(renderer);
+    await act(async () => save.props.onClick());
+    expect(onSave.mock.calls[1][0]).toMatchObject({ triggerPrefixes: ['/ai'] });
+  });
+
+  it.each([
+    { label: 'a single invalid token', raw: 'x'.repeat(33) },
+    { label: 'an invalid token mixed with a valid prefix', raw: `/ai\n${'x'.repeat(33)}` },
+  ])('rejects $label instead of silently saving a different prefix policy', async ({ raw }) => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer, onSave } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+    }));
+    const prefixInput = renderer.root.findByProps({ 'data-testid': 'personal-substitute-triggerPrefixes' });
+    act(() => prefixInput.props.onChange({ currentTarget: { value: raw } }));
+
+    const save = renderer.root.findByProps({ 'data-testid': 'personal-substitute-save' });
+    expect(save.props.disabled).toBe(true);
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-validation' }).props['data-validation'])
+      .toBe('commands');
+    await act(async () => save.props.onClick());
+    expect(onSave).not.toHaveBeenCalled();
+  });
+
+  it('summarizes no @ or prefix requirement when mention is off and the prefix list is empty', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => bridgeResponse([])));
+    const { renderer } = await mountEditor(value({
+      enabled: true,
+      targets: [{ openId: 'ou_owner' }],
+      requireMention: false,
+      triggerPrefixes: [],
+    }));
+    expect(renderer.root.findByProps({ 'data-testid': 'personal-substitute-advanced-summary' }).children.join(' '))
+      .toContain('无需 @/前缀');
   });
 
   it('edits controlled fields locally and saves the complete known config once', async () => {

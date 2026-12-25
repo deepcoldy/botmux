@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import MarkdownIt from 'markdown-it';
 import { describe, expect, it } from 'vitest';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { extractInteractiveCardReplyText } from '../src/im/lark/card-reply-text.js';
@@ -12,7 +16,8 @@ import {
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import type { SessionTaskProgressSnapshot } from '../src/services/session-task-progress.js';
-import type { TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
+import type { TodoItem } from '../src/services/todo-state.js';
+import { TurnReplyCardStore, type TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 
 function sampleRunningProgress(): SessionTaskProgressSnapshot {
   return {
@@ -732,6 +737,692 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(codexProgressSummary(null, ['checking', '\x60echo tests passed\x60'], true)).toBeUndefined();
   });
 
+  it('separates ongoing activity, completed facts and meta narration within one update', () => {
+    const notes = [
+      '我会先核对清单，再保存描述并等 CI 回读。通过后按计划打移动端包。',
+      'Checklist 已保存，本地脚本校验通过。一项权限说明留给评审确认。正在等这次保存触发的远端检查。',
+      '远端 Checklist 已通过。移动端安装包 `1.2.3` 已开始构建，使用同步主分支后的 SDK 提交。静态检查还有一项失败，我会把它和 Checklist 的结果分开说明。',
+    ];
+    const summary = codexProgressSummary(null, notes, false)!;
+    const rows = summary.split('\n').slice(1);
+    expect(rows.find(row => row.startsWith('⚠'))).toContain('静态检查');
+    expect(rows.find(row => row.startsWith('▶'))).toContain('移动端安装包 1.2.3 已开始构建，使用同步主分支后的 SDK 提交');
+    expect(rows.find(row => row.startsWith('✓'))).toContain('远端 Checklist 已通过');
+    expect(rows.find(row => row.startsWith('✓'))).not.toContain('已开始构建');
+    expect(summary).not.toContain('下一步');
+    expect(summary).not.toContain('等待');
+    for (const values of cardSummaryValues(notes)) {
+      expect(values.find(value => value.includes('远端 Checklist 已通过'))).not.toContain('已开始构建');
+      expect(values.some(value => value.includes('分开说明'))).toBe(false);
+    }
+  });
+
+  it.each([
+    ['我已经开始部署。', '已经开始部署'],
+    ['我在检查日志。', '检查日志'],
+    ['我还在查日志。', '查日志'],
+    ['远端 CI 还在跑。', '远端 CI 还在跑'],
+  ])('keeps ongoing narration in the current row: %s', (update, current) => {
+    const summary = codexProgressSummary(null, ['开始。', update], false)!;
+    expect(summary.split('\n')).toContain(`▶ 当前 · ${current}`);
+    expect(summary).not.toMatch(/✓ 结果|○ 等待/);
+  });
+
+  it('separates simultaneous activity from an outcome and drops stale activity once its subject fails', () => {
+    const mixed = codexProgressSummary(null, ['开始。', '测试正在运行，编译成功。'], false)!;
+    expect(mixed).toContain('▶ 当前 · 测试正在运行');
+    expect(mixed).toContain('✓ 结果 · 编译成功');
+    const failed = codexProgressSummary(null, ['开始。', '正在部署，部署失败。'], false)!;
+    expect(failed).toBe('任务总结\n⚠ 阻碍 · 部署失败');
+  });
+
+  it.each([
+    '我会把结果和清单分开说明。',
+    '我会解释为什么失败。',
+    'I will explain the result.',
+    'I will update the docs once CI passes.',
+    '如果测试通过，我会发布。',
+    '等 CI 通过后我会发布。',
+  ])('never turns meta narration or conditions into a next step: %s', note => {
+    const summary = codexProgressSummary(null, ['开始。', note], false) ?? '';
+    expect(summary).not.toMatch(/下一步|✓ 结果|⚠ 阻碍|○ 等待/);
+  });
+
+  it.each([
+    ['部署失败。重新部署成功。', '重新部署成功'],
+    ['部署失败，但重跑已通过。', '重跑已通过'],
+    ['测试失败，修复后测试全部通过。', '修复后测试全部通过'],
+    ['部署失败，但重跑后重新部署成功。', '重跑后重新部署成功'],
+  ])('retires a blocker once a follow-up outcome resolves it: %s', (update, result) => {
+    const summary = codexProgressSummary(null, ['开始。', update], false)!;
+    expect(summary).toBe(`任务总结\n✓ 结果 · ${result}`);
+  });
+
+  it('keeps waiting targets clean and ignores plans attached to a pending dependency', () => {
+    expect(codexProgressSummary(null, ['开始。', '我还在等这次保存触发的远端检查。'], false))
+      .toBe('任务总结\n○ 等待 · 这次保存触发的远端检查');
+    expect(codexProgressSummary(null, ['开始。', '我已经在等 CI 了。'], false))
+      .toBe('任务总结\n○ 等待 · CI');
+    expect(codexProgressSummary(null, ['开始。', '已经提交，正在等评审。'], false))
+      .toBe('任务总结\n○ 等待 · 评审\n✓ 结果 · 已经提交');
+    const conditional = codexProgressSummary(null, ['开始。', '等待评审，评审通过后我会合并。'], false)!;
+    expect(conditional).toBe('任务总结\n○ 等待 · 评审');
+    expect(conditional).not.toMatch(/下一步|合并/);
+  });
+
+  it('reads a remaining-count snapshot as progress rather than a blocker', () => {
+    expect(codexProgressSummary(null, ['开始。', '还剩 2 项未完成。'], false))
+      .toBe('任务总结\n✓ 结果 · 还剩 2 项未完成');
+    expect(codexProgressSummary(null, ['开始。', '还需 2 项检查未完成。'], false))
+      .toBe('任务总结\n✓ 结果 · 还需 2 项检查未完成');
+  });
+
+  it('handles English waiting, retries, negative findings and mixed results/next steps', () => {
+    expect(codexProgressSummary(null, ['started', 'We are still waiting for CI.'], true))
+      .toBe('Task summary\n○ Waiting · CI');
+    expect(codexProgressSummary(null, ['started', 'Waiting for the review. Review approved. Merging now.'], true))
+      .toMatch(/▶ Now · Merging now[\s\S]*✓ Results · Review approved/);
+    expect(codexProgressSummary(null, ['started', 'Waiting for the review. Review approved. Merging now.'], true))
+      .not.toContain('○ Waiting');
+    expect(codexProgressSummary(null, ['started', 'Deployment failed, but the retry succeeded.'], true))
+      .toBe('Task summary\n✓ Results · the retry succeeded');
+    expect(codexProgressSummary(null, ['started', 'Next I will verify the output.'], true))
+      .toBe('Task summary\n○ Next · verify the output');
+    expect(codexProgressSummary(null, ['started', 'I have verified the output and I will update the docs.'], true))
+      .toBe('Task summary\n✓ Results · verified the output\n○ Next · update the docs');
+    for (const [outcome, results] of [
+      ['The build is now complete', 'The build is now complete'],
+      ['I could not reproduce the issue', 'could not reproduce the issue'],
+      ['No more timeouts occurred', 'No more timeouts occurred'],
+    ]) {
+      expect(codexProgressSummary(null, ['started', outcome], true)).toBe(`Task summary\n✓ Results · ${results}`);
+    }
+  });
+
+  it('keeps unresolved failure segments when only one symptom stops recurring', () => {
+    const notes = ['开始。', '部署超时且测试失败。超时没再出现。'];
+    expect(codexProgressSummary(null, notes, false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试失败\n✓ 结果 · 超时没再出现');
+    for (const values of cardSummaryValues(notes)) {
+      expect(values).toEqual(['测试失败', '超时没再出现']);
+    }
+  });
+
+  it.each([
+    ['部署失败且测试失败。部署没再失败。', false, '测试失败', '部署没再失败'],
+    ['部署超时且测试超时。部署没再超时。', false, '测试超时', '部署没再超时'],
+    ['Tests failed and deployment timed out. Tests had no more failures.', true, 'deployment timed out', 'Tests had no more failures'],
+  ])('only clears the named subject and failure type when one stops recurring: %s', (update, en, blocker, result) => {
+    const title = en ? 'Task summary' : '任务总结';
+    expect(codexProgressSummary(null, ['started', update], en))
+      .toBe(`${title}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+  });
+
+  it.each([
+    ['测试正在运行。测试全部通过。', false, '✓ 结果 · 测试全部通过'],
+    ['测试正在运行。测试失败。', false, '⚠ 阻碍 · 测试失败'],
+    ['The tests are running. Tests failed.', true, '⚠ Blocked · Tests failed'],
+    ['部署已开始。部署成功。', false, '✓ 结果 · 部署成功'],
+    ['部署已开始。部署失败。', false, '⚠ 阻碍 · 部署失败'],
+    ['正在运行测试。测试失败。', false, '⚠ 阻碍 · 测试失败'],
+    ['The tests are running. The tests are not passing.', true, '⚠ Blocked · The tests are not passing'],
+  ])('clears the same-subject current row after a terminal update: %s', (update, en, row) => {
+    const summary = codexProgressSummary(null, ['started', update], en)!;
+    expect(summary.split('\n').slice(1)).toEqual([row]);
+  });
+
+  it.each([
+    ['我会将说明文档更新。', '将说明文档更新'],
+    ['我会解释失败原因并修复问题。', '解释失败原因并修复问题'],
+  ])('keeps a real engineering action after reporting-like wording: %s', (update, next) => {
+    expect(codexProgressSummary(null, ['开始。', update], false))
+      .toBe(`任务总结\n○ 下一步 · ${next}`);
+  });
+
+  it.each([
+    ['部署失败。Checklist 已保存。', false, '部署失败', 'Checklist 已保存'],
+    ['测试失败。文档已更新。', false, '测试失败', '文档已更新'],
+    ['部署失败。我已提交代码。', false, '部署失败', '已提交代码'],
+    ['部署失败。已完成文档更新。', false, '部署失败', '已完成文档更新'],
+  ])('keeps a blocker when an unrelated ordinary result has no terminal subject: %s', (update, en, blocker, result) => {
+    expect(codexProgressSummary(null, ['开始。', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+  });
+
+  it.each([
+    ['Tests failed. Integration tests passed.', true, 'Tests failed', 'Integration tests passed'],
+    ['测试失败。集成测试已通过。', false, '测试失败', '集成测试已通过'],
+    ['Deployment failed. Production deployment succeeded.', true, 'Deployment failed', 'Production deployment succeeded'],
+  ])('does not resolve a broader blocker with a more specific subject: %s', (update, en, blocker, result) => {
+    expect(codexProgressSummary(null, ['started', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+  });
+
+  it.each([
+    ['正在排查失败原因。', false, '排查失败原因'],
+    ['正在修复部署失败。', false, '修复部署失败'],
+    ['I am testing the fixed build.', true, 'testing the fixed build'],
+    ['已开始排查部署失败原因。', false, '已开始排查部署失败原因'],
+    ['已开始修复部署失败。', false, '已开始修复部署失败'],
+  ])('treats explicit ongoing activity with failure or result nouns as current: %s', (update, en, current) => {
+    expect(codexProgressSummary(null, ['开始。', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '▶ Now' : '▶ 当前'} · ${current}`);
+  });
+
+  it.each(['CI 未在运行。', 'CI 已不在运行。', 'CI 没有在跑。', 'CI 已不在运行中。'])('does not show negated running state as current: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false)).toBeUndefined();
+  });
+
+  it.each([
+    ['部署失败，但测试也失败。', '部署失败，但测试也失败'],
+    ['Deployment failed, but tests also failed.', 'Deployment failed, but tests also failed'],
+    ['Deployment failed but tests also failed.', 'Deployment failed but tests also failed'],
+  ])('keeps independent blockers joined by contrastive connectors: %s', (update, blocker) => {
+    const en = update.startsWith('Deployment');
+    expect(codexProgressSummary(null, ['开始。', update], en))
+      .toBe(`${en ? 'Task summary\n⚠ Blocked' : '任务总结\n⚠ 阻碍'} · ${blocker}`);
+  });
+
+  it('resolves one of two contrastive blockers without dropping the other', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署失败，但测试也失败。测试已通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署失败\n✓ 结果 · 测试已通过');
+    expect(codexProgressSummary(null, ['开始。', '部署失败，但测试也失败。部署完成。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试也失败\n✓ 结果 · 部署完成');
+  });
+
+  it.each([
+    ['Tests failed and deployment was denied. Tests passed.', true, 'deployment was denied', 'Tests passed'],
+    ['Tests failed and deployment timed out. Tests passed.', true, 'deployment timed out', 'Tests passed'],
+  ])('splits independent blocker predicates joined by English and: %s', (update, en, blocker, result) => {
+    expect(codexProgressSummary(null, ['started', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+  });
+
+  it.each([
+    ['部署失败。部署完成。', false, '部署完成'],
+    ['部署失败。已成功。', false, '已成功'],
+    ['测试失败。全部测试已通过。', false, '全部测试已通过'],
+    ['后续测试已通过。', false, '后续测试已通过'],
+    ['Build failed. The build is now complete.', true, 'The build is now complete'],
+    ['Tests failed. No more failures occurred.', true, 'No more failures occurred'],
+    ['Tests failed. All tests passed.', true, 'All tests passed'],
+  ])('resolves a blocker from completion or non-recurrence: %s', (update, en, result) => {
+    const title = en ? 'Task summary' : '任务总结';
+    const label = en ? 'Results' : '结果';
+    const summary = codexProgressSummary(null, ['started', update], en)!;
+    expect(summary).toBe(`${title}\n✓ ${label} · ${result}`);
+    expect(summary).not.toContain(en ? 'Blocked' : '阻碍');
+  });
+
+  it('keeps a blocker against predicted non-recurrence', () => {
+    expect(codexProgressSummary(null, ['started', 'Tests failed. No more failures are expected.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed');
+    expect(codexProgressSummary(null, ['started', 'Tests failed. No more failures are likely.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed');
+  });
+
+  it.each([
+    ['等待测试。测试结束了。', false, '测试结束了'],
+    ['等待 CI。CI 恢复了。', false, 'CI 恢复了'],
+    ['等待 CI。CI 解决了。', false, 'CI 解决了'],
+    ['等待 CI。CI 合入了。', false, 'CI 合入了'],
+    ['Waiting for the build. The build is complete.', true, 'The build is complete'],
+    ['Waiting for the build. The build is finished.', true, 'The build is finished'],
+    ['Waiting for the build. The build ended.', true, 'The build ended'],
+    ['Waiting for the build. The build is now complete.', true, 'The build is now complete'],
+    ['Waiting for CI. CI is now complete.', true, 'CI is now complete'],
+  ])('clears a waiting dependency when the dependency ends: %s', (update, en, result) => {
+    const summary = codexProgressSummary(null, ['started', update], en)!;
+    expect(summary).toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+    expect(summary).not.toMatch(/等待|Waiting/);
+  });
+
+  it('resolves blocker, waiting and current per atomic result before merging result text', () => {
+    expect(codexProgressSummary(null, ['开始。', '测试失败，部署失败。测试已通过，部署已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试已通过，部署已通过');
+    expect(codexProgressSummary(null, ['开始。', '测试正在运行。部署失败。测试已通过，部署已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试已通过，部署已通过');
+  });
+
+  it('keeps an explicit success result when a start marker is in the same clause', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署已开始并成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 部署已开始并成功');
+  });
+
+  it.each([
+    ['修复后 CI 通过。', false, '修复后 CI 通过'],
+    ['修复后已将代码合入。', false, '修复后已将代码合入'],
+    ['After the fix, CI passed.', true, 'After the fix, CI passed'],
+    ['Once fixed, the build passed.', true, 'Once fixed, the build passed'],
+  ])('keeps an observed outcome after a temporal clause: %s', (update, en, result) => {
+    expect(codexProgressSummary(null, ['started', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n✓ ${en ? 'Results' : '结果'} · ${result}`);
+  });
+
+  it('does not treat a temporal adverb as future planning for an observed failure', () => {
+    expect(codexProgressSummary(null, ['started', 'The build failed soon after deployment.'], true))
+      .toBe('Task summary\n⚠ Blocked · The build failed soon after deployment');
+  });
+
+  it.each([
+    '我会解释测试失败的原因。',
+    '我会汇报验证结果。',
+    '我会把测试结果分开说明。',
+    '我会解释文档更新的原因。',
+    '我会汇报代码合并的结果。',
+    'I will explain the test failure.',
+  ])('classifies reporting about engineering objects as meta narration: %s', note => {
+    const en = note.startsWith('I ');
+    expect(codexProgressSummary(null, ['started', note], en)).toBeUndefined();
+  });
+
+  it('still extracts a real engineering action containing a reporting noun', () => {
+    expect(codexProgressSummary(null, ['开始。', '我会更新测试说明文档。'], false))
+      .toBe('任务总结\n○ 下一步 · 更新测试说明文档');
+    expect(codexProgressSummary(null, ['started', 'I will explain and fix it.'], true))
+      .toBe('Task summary\n○ Next · explain and fix it');
+  });
+
+  it('does not split thousands separators into clauses', () => {
+    expect(codexProgressSummary(null, ['started', '1,000 tests passed.'], true))
+      .toBe('Task summary\n✓ Results · 1,000 tests passed');
+  });
+
+  it('uses the object of a verb-first completion instead of treating it as a generic recovery', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署失败。已完成文档更新。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署失败\n✓ 结果 · 已完成文档更新');
+    expect(codexProgressSummary(null, ['开始。', '部署失败。已完成部署。'], false))
+      .toBe('任务总结\n✓ 结果 · 已完成部署');
+    expect(codexProgressSummary(null, ['开始。', '部署失败。已成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 已成功');
+  });
+
+  it('does not let a more specific outcome resolve a broader test subject', () => {
+    expect(codexProgressSummary(null, ['started', 'Tests failed. Integration tests passed.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed\n✓ Results · Integration tests passed');
+    expect(codexProgressSummary(null, ['开始。', '测试失败。集成测试通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试失败\n✓ 结果 · 集成测试通过');
+    expect(codexProgressSummary(null, ['开始。', '移动端安装包已开始构建。移动端安装包构建成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 移动端安装包构建成功');
+  });
+
+  it.each([
+    '等待 CI。CI 恢复了。',
+    '等待 CI。CI 解决了。',
+    '等待 CI，CI 恢复了。',
+    '等待文档。文档通过。',
+    '等待文档，文档通过。',
+  ])('clears waiting for every supported recovery shape: %s', update => {
+    const summary = codexProgressSummary(null, ['开始。', update], false)!;
+    expect(summary).toContain('✓ 结果');
+    expect(summary).not.toContain('○ 等待');
+  });
+
+  it('resolves each atomic result before coalescing their display', () => {
+    expect(codexProgressSummary(null, ['开始。', '测试失败，部署失败。测试已通过，部署已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试已通过，部署已通过');
+    expect(codexProgressSummary(null, ['开始。', '测试失败，部署失败，测试已通过，部署已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试已通过，部署已通过');
+    expect(codexProgressSummary(null, ['开始。', '测试失败，部署失败。测试已通过，文档已更新。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署失败\n✓ 结果 · 测试已通过，文档已更新');
+  });
+
+  it.each(['CI 未在运行。', 'CI 已不在运行。'])('does not report a negated running state as current: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false) ?? '').not.toContain('▶ 当前');
+  });
+
+  it('does not treat predicted non-recurrence as an observed recovery', () => {
+    expect(codexProgressSummary(null, ['started', 'Tests failed. No more failures are expected.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed');
+    expect(codexProgressSummary(null, ['started', 'Tests failed. No more failures occurred.'], true))
+      .toBe('Task summary\n✓ Results · No more failures occurred');
+  });
+
+  it('distinguishes narrative follow-up outcomes from explicit future plans', () => {
+    expect(codexProgressSummary(null, ['开始。', '后续测试已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 后续测试已通过');
+    expect(codexProgressSummary(null, ['开始。', '后续将完成。'], false)).toBeUndefined();
+  });
+
+  it.each([
+    '已开始排查部署失败原因。',
+    '已开始修复部署失败。',
+  ])('keeps started investigation and repair as current: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false))
+      .toBe(`任务总结\n▶ 当前 · ${update.slice(0, -1)}`);
+  });
+
+  it('splits independent English blockers before resolving one of them', () => {
+    expect(codexProgressSummary(null, ['started',
+      'Tests failed and deployment was denied. Tests passed.'], true))
+      .toBe('Task summary\n⚠ Blocked · deployment was denied\n✓ Results · Tests passed');
+  });
+
+  it('does not equate different actions on the same subject', () => {
+    expect(codexProgressSummary(null, ['开始。', 'CI 测试失败。CI 部署成功。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · CI 测试失败\n✓ 结果 · CI 部署成功');
+    expect(codexProgressSummary(null, ['开始。', 'CI 测试失败。CI 测试通过。'], false))
+      .toBe('任务总结\n✓ 结果 · CI 测试通过');
+  });
+
+  it('keeps different failure types on the same subject until each is resolved', () => {
+    expect(codexProgressSummary(null, ['开始。', '测试失败，但测试超时。测试超时没再出现。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试失败\n✓ 结果 · 测试超时没再出现');
+    expect(codexProgressSummary(null, ['开始。', '测试失败，但测试超时。测试没再失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试超时\n✓ 结果 · 测试没再失败');
+    expect(codexProgressSummary(null, ['开始。', '测试失败，但测试超时。测试超时已解决。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试失败\n✓ 结果 · 测试超时已解决');
+    expect(codexProgressSummary(null, ['开始。', '测试失败，但测试超时。测试已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试已通过');
+  });
+
+  it.each([
+    'No more failures should occur.',
+    'No more failures are unlikely.',
+  ])('rejects modal predictions as observed non-recurrence: %s', prediction => {
+    expect(codexProgressSummary(null, ['started', `Tests failed. ${prediction}`], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed');
+  });
+
+  it('does not clear current through display substring containment', () => {
+    expect(codexProgressSummary(null, ['开始。', '正在部署。部署文档已更新。'], false))
+      .toBe('任务总结\n▶ 当前 · 部署\n✓ 结果 · 部署文档已更新');
+    expect(codexProgressSummary(null, ['开始。', '正在部署。部署成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 部署成功');
+  });
+
+  it('resolves coalesced current activities independently', () => {
+    expect(codexProgressSummary(null, ['开始。', '正在测试，正在部署。测试通过。'], false))
+      .toBe('任务总结\n▶ 当前 · 部署\n✓ 结果 · 测试通过');
+    expect(codexProgressSummary(null, ['开始。', '正在测试。正在部署。测试通过。'], false))
+      .toBe('任务总结\n▶ 当前 · 部署\n✓ 结果 · 测试通过');
+    expect(codexProgressSummary(null, ['开始。', '正在测试，正在部署。部署成功。'], false))
+      .toBe('任务总结\n▶ 当前 · 测试\n✓ 结果 · 部署成功');
+    expect(codexProgressSummary(null, ['开始。', '正在测试，正在部署。测试通过，部署成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试通过，部署成功');
+  });
+
+  it('preserves observed outcomes before an English future coordination', () => {
+    expect(codexProgressSummary(null, ['started', 'Build passed and deployment will start.'], true))
+      .toBe('Task summary\n✓ Results · Build passed');
+    expect(codexProgressSummary(null, ['started', 'Tests failed. Build passed and deployment will start.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed\n✓ Results · Build passed');
+    expect(codexProgressSummary(null, ['started', 'Tests failed and deployment will retry.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed');
+  });
+
+  it('resolves subjects containing thousands separators', () => {
+    expect(codexProgressSummary(null, ['started', '1,000 tests failed. 1,000 tests passed.'], true))
+      .toBe('Task summary\n✓ Results · 1,000 tests passed');
+  });
+
+  it('canonicalizes started verb-object work against its terminal subject', () => {
+    expect(codexProgressSummary(null, ['开始。', '已开始构建移动端安装包。移动端安装包构建成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 移动端安装包构建成功');
+    expect(codexProgressSummary(null, ['开始。', '已开始构建移动端安装包。测试通过。'], false))
+      .toBe('任务总结\n▶ 当前 · 已开始构建移动端安装包\n✓ 结果 · 测试通过');
+  });
+
+  it.each(['重跑全部通过。', '复跑全部通过。', '回归全部通过。'])('keeps retry and regression outcomes: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false))
+      .toBe(`任务总结\n✓ 结果 · ${update.slice(0, -1)}`);
+  });
+
+  it.each(['CI 没有在运行。', 'CI 没有在跑。'])('rejects 没有 running negation as current: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false) ?? '').not.toContain('▶ 当前');
+  });
+
+  it('rejects predictive modals even when an observation participle is present', () => {
+    expect(codexProgressSummary(null, ['started', 'Tests failed. No more failures should be reported.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed');
+  });
+
+  it('scopes non-recurrence to the named component instead of resolving globally', () => {
+    expect(codexProgressSummary(null, ['started',
+      'Tests failed and deployment failed. No more failures occurred in tests.'], true))
+      .toBe('Task summary\n⚠ Blocked · deployment failed\n✓ Results · No more failures occurred in tests');
+  });
+
+  it.each([
+    '等待文档。文档通过，无需修改。',
+    '等待文档。无需修改，文档通过。',
+  ])('keeps atomic outcome semantics separate from neutral display text: %s', update => {
+    const summary = codexProgressSummary(null, ['开始。', update], false)!;
+    expect(summary).toContain('✓ 结果');
+    expect(summary).not.toContain('○ 等待');
+  });
+
+  it('distinguishes concurrent actions on the same object', () => {
+    expect(codexProgressSummary(null, ['开始。', '正在测试 CI，正在部署 CI。CI 测试通过。'], false))
+      .toBe('任务总结\n▶ 当前 · 部署 CI\n✓ 结果 · CI 测试通过');
+    expect(codexProgressSummary(null, ['开始。', '正在测试 CI，正在部署 CI。CI 部署成功。'], false))
+      .toBe('任务总结\n▶ 当前 · 测试 CI\n✓ 结果 · CI 部署成功');
+  });
+
+  it('derives a resolution key for current activity outside the fixed verb list', () => {
+    expect(codexProgressSummary(null, ['开始。', '正在验收。验收已完成。'], false))
+      .toBe('任务总结\n✓ 结果 · 验收已完成');
+  });
+
+  it('keeps an observed result after a future-first coordination', () => {
+    expect(codexProgressSummary(null, ['started',
+      'Tests failed. Deployment will start and build passed.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed\n✓ Results · build passed');
+    expect(codexProgressSummary(null, ['started', 'Deployment will start and build passed.'], true))
+      .toBe('Task summary\n✓ Results · build passed');
+  });
+
+  it.each([
+    'We are testing the build. Build passed.',
+    "We're testing the build. Build passed.",
+    'I have been testing the build. Build passed.',
+    'Testing the build. Build passed.',
+  ])('extracts English activity subjects through pronouns and bare gerunds: %s', update => {
+    expect(codexProgressSummary(null, ['started', update], true))
+      .toBe('Task summary\n✓ Results · Build passed');
+  });
+
+  it.each([
+    ['等待 CI。CI 成功。', false],
+    ['等待 CI。CI 全部通过。', false],
+    ['Waiting for CI. CI succeeded.', true],
+  ])('clears waiting for additional terminal predicates: %s', (update, en) => {
+    const summary = codexProgressSummary(null, [en ? 'started' : '开始。', update], en)!;
+    expect(summary).toContain(en ? '✓ Results' : '✓ 结果');
+    expect(summary).not.toMatch(/○ 等待|○ Waiting/);
+  });
+
+  it('keeps independent observed status and current activity across and', () => {
+    expect(codexProgressSummary(null, ['started', 'Tests failed and deployment is running.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed\n▶ Now · deployment is running');
+    expect(codexProgressSummary(null, ['started', 'Build passed and CI is running.'], true))
+      .toBe('Task summary\n▶ Now · CI is running\n✓ Results · Build passed');
+    expect(codexProgressSummary(null, ['started', 'Tests passed and deployment failed.'], true))
+      .toBe('Task summary\n⚠ Blocked · deployment failed\n✓ Results · Tests passed');
+  });
+
+  it('resolves qualified and retry outcomes without broad substring matching', () => {
+    expect(codexProgressSummary(null, ['开始。', 'CI 检查失败。CI 已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · CI 已通过');
+    expect(codexProgressSummary(null, ['started', 'Deployment failed. the deployment retry succeeded.'], true))
+      .toBe('Task summary\n✓ Results · the deployment retry succeeded');
+  });
+
+  it('resolves current and blocker atoms independently across sentences', () => {
+    expect(codexProgressSummary(null, ['开始。', '测试正在运行。部署失败，测试失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署失败，测试失败');
+    expect(codexProgressSummary(null, ['开始。', '测试正在运行，部署正在运行。测试失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 测试失败\n▶ 当前 · 部署正在运行');
+  });
+
+  it('keeps explicit terminal stop and closure as results', () => {
+    expect(codexProgressSummary(null, ['开始。', '旧服务已停止运行。'], false))
+      .toBe('任务总结\n✓ 结果 · 旧服务已停止运行');
+    expect(codexProgressSummary(null, ['开始。', '未完成的旧任务已关闭。'], false))
+      .toBe('任务总结\n✓ 结果 · 未完成的旧任务已关闭');
+    expect(codexProgressSummary(null, ['started', 'The plan to deploy was approved.'], true))
+      .toBe('Task summary\n✓ Results · The plan to deploy was approved');
+    expect(codexProgressSummary(null, ['started', 'I verified the output and plan to deploy.'], true))
+      .toBe('Task summary\n✓ Results · verified the output');
+  });
+
+  it('resolves verb-only failures and generic outcomes against current activity', () => {
+    expect(codexProgressSummary(null, ['开始。', '正在构建前端。构建失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 构建失败');
+    expect(codexProgressSummary(null, ['开始。', '正在部署。成功了。'], false))
+      .toBe('任务总结\n✓ 结果 · 成功了');
+    expect(codexProgressSummary(null, ['开始。', '正在部署。失败了。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 失败了');
+  });
+
+  it('does not hide a later failure behind an earlier closure', () => {
+    const summary = codexProgressSummary(null, ['开始。', '部署已完成后测试失败。'], false)!;
+    expect(summary).toContain('⚠ 阻碍');
+    expect(summary).not.toContain('✓ 结果');
+    expect(codexProgressSummary(null, ['开始。', '部署已完成并未能通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署已完成并未能通过');
+    expect(codexProgressSummary(null, ['开始。', '部署已完成后测试超时。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署已完成后测试超时');
+    expect(codexProgressSummary(null, ['开始。', '问题已解决无异常。'], false))
+      .toBe('任务总结\n✓ 结果 · 问题已解决无异常');
+  });
+
+  it.each(['CI 将会完成。', 'CI 将完成。', 'CI 预计完成。', 'CI shall be updated.'])('rejects subject-first future outcomes: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], update.startsWith('CI shall'))).toBeUndefined();
+  });
+
+  it.each(['计划将会完成。', '计划将在稍后完成。'])('rejects future plans even with planning nouns: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false)).toBeUndefined();
+  });
+
+  it('keeps observed outcomes with planning nouns or planned subjects', () => {
+    expect(codexProgressSummary(null, ['开始。', '计划已失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 计划已失败');
+    expect(codexProgressSummary(null, ['开始。', '准备已完成。'], false))
+      .toBe('任务总结\n✓ 结果 · 准备已完成');
+    expect(codexProgressSummary(null, ['started', 'Planned deployment completed.'], true))
+      .toBe('Task summary\n✓ Results · Planned deployment completed');
+    expect(codexProgressSummary(null, ['started', 'Planned deployment was deployed.'], true))
+      .toBe('Task summary\n✓ Results · Planned deployment was deployed');
+    expect(codexProgressSummary(null, ['started', 'Planned deployment was successful.'], true))
+      .toBe('Task summary\n✓ Results · Planned deployment was successful');
+  });
+
+  it('limits approval-based waiting resolution to approval targets', () => {
+    expect(codexProgressSummary(null, ['started', 'Waiting for deployment. Deployment approved.'], true))
+      .toBe('Task summary\n○ Waiting · deployment\n✓ Results · Deployment approved');
+    expect(codexProgressSummary(null, ['started', 'Waiting for approval. Approval granted.'], true))
+      .toBe('Task summary\n✓ Results · Approval granted');
+    expect(codexProgressSummary(null, ['started', 'Waiting for review. Review approved.'], true))
+      .toBe('Task summary\n✓ Results · Review approved');
+  });
+
+  it('recognizes qualified success and negated terminal predicates after started', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署已开始并取得成功。'], false))
+      .toBe('任务总结\n✓ 结果 · 部署已开始并取得成功');
+    expect(codexProgressSummary(null, ['开始。', '部署已开始并未能通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署已开始并未能通过');
+  });
+
+  it.each(['CI 未在测试中。', 'CI 未在构建中。', 'CI 已不在检查中。'])('rejects negated activity nouns as current: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false)).toBeUndefined();
+  });
+
+  it.each([
+    ['仍在失败。', '仍在失败'],
+    ['仍在超时。', '仍在超时'],
+    ['仍在失败中。', '仍在失败中'],
+    ['仍在报错。', '仍在报错'],
+  ])('treats persistent failure as a blocker rather than current work: %s', (update, blocker) => {
+    expect(codexProgressSummary(null, ['开始。', update], false))
+      .toBe(`任务总结\n⚠ 阻碍 · ${blocker}`);
+  });
+
+  it('resolves permission blockers only for matching recovery subjects', () => {
+    expect(codexProgressSummary(null, ['开始。', '权限不足。权限已恢复。'], false))
+      .toBe('任务总结\n✓ 结果 · 权限已恢复');
+    expect(codexProgressSummary(null, ['开始。', '权限不足。测试通过。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 权限不足\n✓ 结果 · 测试通过');
+    expect(codexProgressSummary(null, ['开始。', '未授权。授权已恢复。'], false))
+      .toBe('任务总结\n✓ 结果 · 授权已恢复');
+    expect(codexProgressSummary(null, ['started', 'Permission denied. Permission granted.'], true))
+      .toBe('Task summary\n✓ Results · Permission granted');
+  });
+
+  it.each([
+    'Checking on CI. CI passed.',
+    'Looking at logs. Logs passed.',
+    'Searching for CI. CI passed.',
+  ])('strips phrasal verb prepositions from English activity subjects: %s', update => {
+    expect(codexProgressSummary(null, ['started', update], true))
+      .toBe('Task summary\n✓ Results · ' + update.split('. ')[1]!.replace(/\.$/, ''));
+  });
+
+  it('requires a positive, matching approval outcome to clear waiting', () => {
+    expect(codexProgressSummary(null, ['started', 'Waiting for approval. Approval not granted.'], true))
+      .toBe('Task summary\n○ Waiting · approval');
+    expect(codexProgressSummary(null, ['started', 'Waiting for review. CI approved.'], true))
+      .toBe('Task summary\n○ Waiting · review\n✓ Results · CI approved');
+    expect(codexProgressSummary(null, ['started', 'Waiting for review. Review approved.'], true))
+      .toBe('Task summary\n✓ Results · Review approved');
+  });
+
+  it('handles planned and plan-to negation before terminal exceptions', () => {
+    expect(codexProgressSummary(null, ['started', 'Planned deployment was not completed.'], true))
+      .toBeUndefined();
+    expect(codexProgressSummary(null, ['started', 'The plan to deploy failed.'], true))
+      .toBe('Task summary\n⚠ Blocked · The plan to deploy failed');
+    expect(codexProgressSummary(null, ['started', 'Planned deployment completed.'], true))
+      .toBe('Task summary\n✓ Results · Planned deployment completed');
+  });
+
+  it('does not hide a different subject failure behind a later closure', () => {
+    const summary = codexProgressSummary(null, ['开始。', '测试失败后部署已完成。'], false)!;
+    expect(summary).toContain('⚠ 阻碍');
+    expect(summary).not.toContain('✓ 结果');
+    expect(codexProgressSummary(null, ['开始。', '此前失败的测试已全部通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 此前失败的测试已全部通过');
+  });
+
+  it('preserves observed main clauses around future plans', () => {
+    expect(codexProgressSummary(null, ['started', 'After CI passed, I will deploy.'], true))
+      .toBe('Task summary\n✓ Results · After CI passed\n○ Next · deploy');
+    expect(codexProgressSummary(null, ['started', 'I will update docs once CI passes.'], true))
+      .toBeUndefined();
+  });
+
+  it('inherits the preceding failure subject for causal segments', () => {
+    expect(codexProgressSummary(null, ['开始。', 'CI 失败，因为构建超时。CI 已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · CI 已通过');
+    expect(codexProgressSummary(null, ['开始。', 'CI 失败，因为构建超时。部署成功。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · CI 失败，因为构建超时\n✓ 结果 · 部署成功');
+  });
+
+  it('does not clear unrelated blockers for a generic error recovery', () => {
+    expect(codexProgressSummary(null, ['开始。', '部署失败且权限不足。错误已解决。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 部署失败且权限不足\n✓ 结果 · 错误已解决');
+    expect(codexProgressSummary(null, ['开始。', '部署失败。部署已解决。'], false))
+      .toBe('任务总结\n✓ 结果 · 部署已解决');
+  });
+
+  it('treats started as attributive rather than ongoing when followed by 的', () => {
+    expect(codexProgressSummary(null, ['开始。', '已启动的构建失败。'], false))
+      .toBe('任务总结\n⚠ 阻碍 · 已启动的构建失败');
+    expect(codexProgressSummary(null, ['开始。', '已启动构建。'], false))
+      .toBe('任务总结\n▶ 当前 · 已启动构建');
+  });
+
+  it('does not treat soon or 随后 alone as future intent', () => {
+    expect(codexProgressSummary(null, ['started', 'The build passed soon afterwards.'], true))
+      .toBe('Task summary\n✓ Results · The build passed soon afterwards');
+    expect(codexProgressSummary(null, ['started', 'The build will fail soon afterwards.'], true))
+      .toBeUndefined();
+    expect(codexProgressSummary(null, ['开始。', '随后测试已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 随后测试已通过');
+    expect(codexProgressSummary(null, ['开始。', '随后我会部署。'], false))
+      .toBe('任务总结\n○ 下一步 · 部署');
+  });
+
   it('retains completed rows in the expanded long plan and flags failed subtasks in its header', () => {
     const progress = sampleRunningProgress();
     progress.children[0].state = 'failed';
@@ -940,5 +1631,550 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(panel.header.title.content).toContain('子任务异常');
     expect(panel.header.title.content).toContain('1/1');
     expect(panel.header.title.content).not.toContain('子任务已完成');
+  });
+});
+
+function buildTodoSnapshot(items: TodoItem[]): SessionTaskProgressSnapshot {
+  const done = items.filter((item) => item.status === 'completed').length;
+  return {
+    todos: {
+      total: items.length,
+      done,
+      remaining: items.length - done,
+      hasInProgress: items.some((item) => item.status === 'in_progress'),
+      items,
+    },
+    children: [],
+  };
+}
+
+/** Count visible step rows + folded counts from rendered task-progress body lines. */
+function parseRenderedTodoAccounting(bodyLines: readonly string[]): {
+  visibleRows: number;
+  foldedSpans: Array<{ icon: '✓' | '○' | '✕'; count: number; line: string }>;
+  accountedTotal: number;
+} {
+  let visibleRows = 0;
+  const foldedSpans: Array<{ icon: '✓' | '○' | '✕'; count: number; line: string }> = [];
+  for (const line of bodyLines) {
+    const plain = line.replace(/<[^>]+>/g, '').trim();
+    const zhFold = plain.match(/^(✓|○|✕)\s*(?:已完成前?|前序|另有)\s*(\d+)\s*步/);
+    const enFold = plain.match(/^(✓|○|✕)\s*(?:Completed first\s+)?(\d+)\s+(?:completed|more|earlier)\s+steps?/i)
+      ?? plain.match(/^(✓|○|✕)\s*Completed first\s+(\d+)\s+steps?/i);
+    const match = zhFold ?? enFold;
+    if (match) {
+      foldedSpans.push({ icon: match[1] as '✓' | '○' | '✕', count: Number(match[2]), line });
+    } else {
+      visibleRows += 1;
+    }
+  }
+  const accountedTotal = visibleRows + foldedSpans.reduce((sum, span) => sum + span.count, 0);
+  return { visibleRows, foldedSpans, accountedTotal };
+}
+
+describe('long & out-of-order task list presentation and 30KB budget preservation', () => {
+  it('folds out-of-order long plans while keeping early pending context, the running step, and honest folded counts on both Card 2.0 and Card 1.0', () => {
+    const items: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      text: `Step-${i + 1}`,
+    }));
+    const progress = buildTodoSnapshot(items);
+
+    for (const locale of ['zh', 'en'] as const) {
+      for (const schemaVersion of ['2.0', '1.0'] as const) {
+        const elements = buildTaskProgressElements(progress, {
+          elementId: schemaVersion === '2.0' ? TASK_PROGRESS_TURN_ELEMENT_ID : TASK_PROGRESS_STREAM_ELEMENT_ID,
+          collapsed: false,
+          locale,
+          schemaVersion,
+        });
+        const md = elements.find((el) => el.tag === 'markdown') as { content: string };
+        const bodyLines = md.content.split('\n').slice(1);
+        const { visibleRows, foldedSpans, accountedTotal } = parseRenderedTodoAccounting(bodyLines);
+
+        // Must fold long out-of-order list instead of dumping all 14 rows inline.
+        expect(bodyLines.length).toBeLessThan(items.length);
+        // Accounting must cover every single step exactly once.
+        expect(accountedTotal).toBe(14);
+        expect(visibleRows).toBeGreaterThan(0);
+
+        // Early pending step and the active step past the window both remain visible.
+        expect(md.content).toContain('Step-1');
+        expect(md.content).toContain("<font color='blue'>●</font> **Step-12**");
+
+        // Steps 9-11 are all completed -> folded with ✓ and count 3; Steps 13-14 are pending -> folded with ○ and count 2.
+        expect(foldedSpans).toHaveLength(2);
+        expect(foldedSpans[0]).toMatchObject({ icon: '✓', count: 3 });
+        expect(foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+      }
+    }
+  });
+
+  it('never marks a folded span as completed when it hides a pending or failed step, and surfaces a failed step outside the window', () => {
+    // Pending step hidden inside gap before the running step -> gap must use ○, never ✓.
+    const mixedGapItems: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 || i === 8 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      text: `Task-${i + 1}`,
+    }));
+    const mixedMd = (buildTaskProgressElements(buildTodoSnapshot(mixedGapItems), {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+    const mixedParsed = parseRenderedTodoAccounting(mixedMd.split('\n').slice(1));
+    expect(mixedParsed.accountedTotal).toBe(14);
+    expect(mixedMd).toContain("<font color='blue'>●</font> **Task-12**");
+    expect(mixedParsed.foldedSpans[0]).toMatchObject({ icon: '○', count: 3 });
+    expect(mixedParsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+
+    // A failed step before the running step is surfaced itself; any later failed
+    // step left inside a folded tail must still mark that span with ✕, never ✓.
+    const failedGapItems: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 || i === 9 || i === 13 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      ...(i === 9 || i === 13 ? { failed: true as const } : {}),
+      text: `FailGap-${i + 1}`,
+    }));
+    const failedGapMd = (buildTaskProgressElements(buildTodoSnapshot(failedGapItems), {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'en',
+    })[0] as { content: string }).content;
+    const failedGapParsed = parseRenderedTodoAccounting(failedGapMd.split('\n').slice(1));
+    expect(failedGapParsed.accountedTotal).toBe(14);
+    expect(failedGapMd).toContain("<text_tag color='red'>");
+    expect(failedGapMd).toContain("<font color='red'>✕</font> <font color='red'>FailGap-10</font>");
+    expect(failedGapMd).toContain("<font color='blue'>●</font> **FailGap-12**");
+    expect(failedGapParsed.foldedSpans[0]).toMatchObject({ icon: '✕', count: 2 });
+
+    // Failed step past the window with no in_progress step -> failed step itself is surfaced directly.
+    const surfacedFailureItems: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 ? 'pending' : i < 11 ? 'completed' : 'pending',
+      ...(i === 11 ? { failed: true as const } : {}),
+      text: `Broken-${i + 1}`,
+    }));
+    const surfacedFailureMd = (buildTaskProgressElements(buildTodoSnapshot(surfacedFailureItems), {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+    const surfacedParsed = parseRenderedTodoAccounting(surfacedFailureMd.split('\n').slice(1));
+    expect(surfacedParsed.accountedTotal).toBe(14);
+    expect(surfacedFailureMd).toContain("<font color='red'>✕</font> <font color='red'>Broken-12</font>");
+    expect(surfacedParsed.foldedSpans[0]).toMatchObject({ icon: '✓', count: 3 });
+    expect(surfacedParsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+  });
+
+  it('preserves stopped and turn-ended neutral status on folded long out-of-order plans without falsely reporting done or live', () => {
+    const items: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      text: `StoppedStep-${i + 1}`,
+    }));
+    const progress = buildTodoSnapshot(items);
+
+    for (const phase of ['cancelled', 'completed'] as const) {
+      for (const locale of ['zh', 'en'] as const) {
+        const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ phase }), {
+          showProcess: true, showToolResults: false, canStop: false, taskProgress: progress, locale,
+        }));
+        const plan = card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID);
+        expect(plan?.tag).toBe('markdown');
+        const [header, ...bodyLines] = (plan.content as string).split('\n');
+        expect(header).toContain("<text_tag color='neutral'>");
+        expect(header).not.toContain("color='blue'");
+        expect(header).not.toContain("color='green'");
+        expect(header).toContain('10/14');
+        const parsed = parseRenderedTodoAccounting(bodyLines);
+        expect(parsed.accountedTotal).toBe(14);
+        expect(bodyLines.length).toBeLessThan(14);
+        expect(plan.content).toContain('StoppedStep-12');
+        expect(parsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+      }
+    }
+  });
+
+  it('keeps task progress visible when the collapsed activity panel exceeds 30KB and patches the card when switching active steps under the same status text', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'turn-reply-long-plan-'));
+    try {
+      const store = new TurnReplyCardStore(dir);
+      const key = { larkAppId: 'cli_test', sessionId: 'sess_long', turnId: 'om_turn_long' };
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_chat_1', rootId: 'om_root_1' });
+
+      const makePlan = (activeIdx: number) => buildTodoSnapshot(
+        Array.from({ length: 14 }, (_, i) => ({
+          status: i === 0 ? 'pending' : i < activeIdx ? 'completed' : i === activeIdx ? 'in_progress' : 'pending',
+          text: `LongStep-${i + 1}：执行模块验证与回归检查`,
+        })),
+      );
+      const tools = Array.from({ length: 40 }, (_, i) => ({
+        id: `tool_${i}`,
+        name: 'Bash',
+        subject: `check-${i}`,
+        completed: true,
+        result: `result-${i}: ` + 'x'.repeat(750),
+      }));
+
+      let currentPlan = makePlan(11); // LongStep-12 active
+      const sentCards: string[] = [];
+      const io = {
+        beforeEffect: () => {},
+        send: async (body: string) => { sentCards.push(body); return 'om_card_long'; },
+        patch: async (_id: string, body: string) => { sentCards.push(body); },
+        isWithdrawn: () => false,
+        render: (rec: TurnReplyCardRecord) => buildTurnReplyCard(rec, {
+          showProcess: true,
+          showToolResults: true,
+          canStop: true,
+          taskProgress: currentPlan,
+          locale: 'zh',
+        }),
+      };
+
+      await store.update(key, { kind: 'start' }, io);
+      await store.update(key, { kind: 'tools', tools }, io);
+      const afterStep12 = sentCards.at(-1)!;
+      expect(turnReplyCardRequestBytes(afterStep12, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      const card12 = JSON.parse(afterStep12);
+      const plan12 = card12.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID);
+      expect(plan12?.content).toContain("<font color='blue'>●</font> **LongStep-12");
+      expect(card12.body.elements.some((e: any) => e.element_id === 'botmux_turn_process')).toBe(true);
+
+      // Switch from Step 12 to Step 13 under the exact same status line and tool list.
+      currentPlan = makePlan(12); // LongStep-13 active
+      const step13Result = await store.update(key, { kind: 'tools', tools }, io);
+      expect(step13Result.delivery?.action).toBe('patched');
+      const afterStep13 = sentCards.at(-1)!;
+      expect(turnReplyCardRequestBytes(afterStep13, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      const card13 = JSON.parse(afterStep13);
+      const plan13 = card13.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID);
+      expect(plan13?.content).toContain("<font color='blue'>●</font> **LongStep-13");
+
+      // Codex long summary (34 steps + 40 tools) also stays visible within 30KB.
+      const codexPlan = buildTodoSnapshot(
+        Array.from({ length: 34 }, (_, i) => ({
+          status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+          text: `CodexStep-${i + 1}：执行长链路检查`,
+        })),
+      );
+      const codexRaw = buildTurnReplyCard(makeTurnRecord({ tools }), {
+        showProcess: true,
+        showToolResults: true,
+        canStop: true,
+        codexSummary: true,
+        taskProgress: codexPlan,
+        locale: 'zh',
+      });
+      expect(turnReplyCardRequestBytes(codexRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      const codexCard = JSON.parse(codexRaw);
+      const codexVisible = codexCard.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID);
+      expect(codexVisible).toBeTruthy();
+      expect(JSON.stringify(codexVisible)).toContain('CodexStep-12');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('degrades to a compact task-progress view on tight ~29KB cards instead of dropping via an oversized panel, and still drops cleanly when no space remains', () => {
+    const outOfOrderPlan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `CompactStep-${i + 1}：执行核心模块验证与回归测试项`,
+      })),
+    );
+    const inOrderPlan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `OrderedStep-${i + 1}：执行核心模块验证与回归测试项`,
+      })),
+    );
+
+    const tightText = '正文内容。'.repeat(1870);
+    const tightFinal = JSON.stringify(createReplyCard([{ tag: 'markdown', content: tightText }]));
+    const tightOutOfOrderRaw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard: tightFinal, finalText: tightText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: outOfOrderPlan, locale: 'zh' },
+    );
+    expect(turnReplyCardRequestBytes(tightOutOfOrderRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const tightOutOfOrderPlanEl = JSON.parse(tightOutOfOrderRaw).body.elements.find(
+      (e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID,
+    );
+    expect(tightOutOfOrderPlanEl?.tag).toBe('markdown');
+    const [tightHeader, ...tightLines] = (tightOutOfOrderPlanEl.content as string).split('\n');
+    expect(tightHeader).toContain("<text_tag color='neutral'>");
+    expect(tightHeader).toContain('10/14');
+    expect(tightOutOfOrderPlanEl.content).toContain('CompactStep-12');
+    const tightParsed = parseRenderedTodoAccounting(tightLines);
+    expect(tightParsed.accountedTotal).toBe(14);
+    // Step 1 is pending, so the leading folded span must be ○ (never ✓).
+    expect(tightParsed.foldedSpans[0]).toMatchObject({ icon: '○', count: 11 });
+    expect(tightParsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+
+    // When all 11 earlier steps truly completed and space only fits compact mode (~500B spare),
+    // compact fallback uses ✓ for the leading completed span.
+    const compactOnlyText = '正文内容。'.repeat(1905);
+    const compactOnlyFinal = JSON.stringify(createReplyCard([{ tag: 'markdown', content: compactOnlyText }]));
+    const tightInOrderRaw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard: compactOnlyFinal, finalText: compactOnlyText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: inOrderPlan, locale: 'zh' },
+    );
+    expect(turnReplyCardRequestBytes(tightInOrderRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const tightInOrderPlanEl = JSON.parse(tightInOrderRaw).body.elements.find(
+      (e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID,
+    );
+    const tightInOrderParsed = parseRenderedTodoAccounting((tightInOrderPlanEl.content as string).split('\n').slice(1));
+    expect(tightInOrderParsed.accountedTotal).toBe(14);
+    expect(tightInOrderParsed.foldedSpans[0]).toMatchObject({ icon: '✓', count: 11 });
+    expect(tightInOrderPlanEl.content).toContain('OrderedStep-12');
+
+    // Compact mode also bounds many subtasks while surfacing failed & running children first.
+    const compactChildrenProgress: SessionTaskProgressSnapshot = {
+      todos: outOfOrderPlan.todos,
+      children: [
+        { kind: 'subagent', id: 'c1', title: '子任务已完成1', state: 'done' },
+        { kind: 'subagent', id: 'c2', title: '子任务失败项', state: 'failed' },
+        { kind: 'subagent', id: 'c3', title: '子任务已完成2', state: 'done' },
+        { kind: 'subagent', id: 'c4', title: '子任务运行中', state: 'running' },
+        { kind: 'subagent', id: 'c5', title: '子任务已回报', state: 'reported' },
+      ],
+    };
+    const compactChildrenEl = buildTaskProgressElements(compactChildrenProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      compact: true,
+      locale: 'zh',
+    })[0] as { content: string };
+    expect(compactChildrenEl.content).toContain('子任务失败项');
+    expect(compactChildrenEl.content).toContain('子任务运行中');
+    expect(compactChildrenEl.content).toContain('另有 3 个已结束子任务');
+    expect(compactChildrenEl.content).not.toContain('子任务已完成1');
+
+    // History & quote extractors still strip the folded/compact task-progress block completely.
+    expect(JSON.stringify(projectGroupContextCard(tightOutOfOrderRaw, { botmuxSender: true })) ?? '')
+      .not.toContain('CompactStep-12');
+    expect(extractInteractiveCardReplyText(JSON.parse(tightOutOfOrderRaw)) ?? '')
+      .not.toContain('CompactStep-12');
+
+    // Streaming Card (Card 1.0) keeps the active step in the compact summary and
+    // retains the complete out-of-order plan in the collapsed details panel.
+    const streamRaw = buildStreamingCard('sess_1', 'om_root_1', '', '长任务', '', 'working', 'claude-code', 'hidden',
+      'nonce1', undefined, false, false, 'zh', undefined, undefined, false,
+      { context: null, tokens: null, taskProgress: outOfOrderPlan });
+    const streamElements = JSON.parse(streamRaw).elements;
+    const streamPlanEl = streamElements.find((e: any) => e.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
+    expect(streamPlanEl?.tag).toBe('div');
+    expect(streamPlanEl.text.content).toContain('CompactStep-12');
+    const streamDetailEl = streamElements.find((e: any) => e.element_id === `${TASK_PROGRESS_STREAM_ELEMENT_ID}_details`);
+    expect(streamDetailEl?.tag).toBe('collapsible_panel');
+    const streamLines = (streamDetailEl.elements[0].content as string).split('\n');
+    expect(streamLines.length).toBe(14);
+    expect(streamLines.join('\n')).toContain('CompactStep-1');
+    expect(streamLines.join('\n')).toContain('CompactStep-12');
+    expect(parseRenderedTodoAccounting(streamLines).accountedTotal).toBe(14);
+
+    // Ultra-full final card with <150 bytes remaining drops task progress cleanly rather than overflowing.
+    const ultraText = '正文内容。'.repeat(1920);
+    const ultraFinal = JSON.stringify(createReplyCard([{ tag: 'markdown', content: ultraText }]));
+    const ultraBaseRaw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard: ultraFinal, finalText: ultraText }),
+      { showProcess: false, showToolResults: false, canStop: false, locale: 'zh' },
+    );
+    expect(turnReplyCardRequestBytes(ultraBaseRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const ultraRaw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard: ultraFinal, finalText: ultraText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: outOfOrderPlan, locale: 'zh' },
+    );
+    expect(turnReplyCardRequestBytes(ultraRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(JSON.parse(ultraRaw).body.elements.some((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID)).toBe(false);
+  });
+
+  it('guarantees active-step visibility, exact step accounting, and honest completion icons across every status combination of 1..9 steps', () => {
+    const statuses: Array<TodoItem['status']> = ['pending', 'in_progress', 'completed'];
+    // Exhaustive over lengths 1..7 and 9 (crossing the 8-step window boundary; 22,962 plans total).
+    for (const len of [1, 2, 3, 4, 5, 6, 7, 9]) {
+      const totalCombos = 3 ** len;
+      for (let mask = 0; mask < totalCombos; mask++) {
+        const items: TodoItem[] = [];
+        let m = mask;
+        let firstActive = -1;
+        for (let i = 0; i < len; i++) {
+          const status = statuses[m % 3]!;
+          m = Math.floor(m / 3);
+          if (status === 'in_progress' && firstActive === -1) firstActive = i;
+          items.push({ status, text: `S${i + 1}` });
+        }
+        const md = (buildTaskProgressElements(buildTodoSnapshot(items), {
+          elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+          locale: 'zh',
+        })[0] as { content: string }).content;
+        const bodyLines = md.split('\n').slice(1);
+        const parsed = parseRenderedTodoAccounting(bodyLines);
+        expect(parsed.accountedTotal).toBe(len);
+        if (firstActive >= 0) {
+          expect(md).toContain(`**S${firstActive + 1}**`);
+        }
+        // Any ✓ folded span must only appear when at least `count` items are actually completed.
+        const totalCompleted = items.filter((it) => it.status === 'completed').length;
+        const doneFolded = parsed.foldedSpans.filter((s) => s.icon === '✓').reduce((sum, s) => sum + s.count, 0);
+        expect(doneFolded).toBeLessThanOrEqual(totalCompleted);
+      }
+    }
+  });
+
+  it('keeps next-step and recap chrome when compact plan needs the remaining card budget', () => {
+    const plan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `ChromeStep-${i + 1}`,
+      })),
+    );
+    const finalText = '正文内容。'.repeat(1859);
+    const finalCard = JSON.stringify(createReplyCard([{ tag: 'markdown', content: finalText }]));
+    const raw = buildTurnReplyCard(
+      makeTurnRecord({
+        phase: 'completed',
+        progress: [],
+        finalCard,
+        finalText,
+        nextStep: { text: '下一步', payload: 'next', sig: 'sig' },
+        recap: { markdown: '本轮回顾内容' },
+      }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: plan, locale: 'zh' },
+    );
+
+    expect(turnReplyCardRequestBytes(raw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(raw);
+    expect(card.body.elements.some((e: any) => e.element_id === 'botmux_next_step')).toBe(true);
+    expect(card.body.elements.some((e: any) => e.element_id === 'botmux_turn_recap')).toBe(true);
+  });
+
+  it('closes an inline code span clipped by compact rendering so it cannot swallow the next row', () => {
+    const plan = buildTodoSnapshot([
+      ...Array.from({ length: 11 }, (_, i) => ({ status: 'completed' as const, text: `done-${i + 1}` })),
+      { status: 'in_progress' as const, text: `\`${'a'.repeat(100)}\`` },
+      { status: 'pending' as const, failed: true as const, text: 'FAIL_ROW `x` END' },
+      { status: 'pending' as const, text: 'tail' },
+    ]);
+    const md = (buildTaskProgressElements(plan, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      compact: true,
+      locale: 'en',
+    })[0] as { content: string }).content;
+    const body = md.split('\n').slice(1).join('\n');
+    const inline = new MarkdownIt().parse(body, {}).find(token => token.type === 'inline');
+    const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+    expect(codeSpans.length).toBeGreaterThan(0);
+    expect(codeSpans.every(token => !token.content.includes('FAIL_ROW'))).toBe(true);
+    expect(codeSpans.some(token => token.content.includes('FAIL_ROW'))).toBe(false);
+  });
+
+  it.each([false, true])('preserves Windows paths inside code spans in normal and compact rendering (compact=%s)', (compact) => {
+    for (const delimiter of ['`', '``']) {
+      const plan = buildTodoSnapshot(Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        ...(i === 12 ? { failed: true as const } : {}),
+        text: i === 11 ? `${delimiter}C:\\${delimiter}`
+          : i === 12 ? 'FAIL_ROW `x` END'
+            : `PathStep-${i + 1}`,
+      })));
+      const md = (buildTaskProgressElements(plan, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+        locale: 'en',
+        ...(compact ? { compact: true } : {}),
+      })[0] as { content: string }).content;
+      const body = md.split('\n').slice(1).join('\n');
+      const inline = new MarkdownIt().parse(body, {}).find(token => token.type === 'inline');
+      const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+      expect(codeSpans.some(token => token.content === 'C:\\')).toBe(true);
+      expect(codeSpans.every(token => !token.content.includes('FAIL_ROW'))).toBe(true);
+    }
+  });
+
+  it.each([false, true])('keeps mixed backtick runs intact without truncation (compact=%s)', (compact) => {
+    const mixedCode = '``a`b`';
+    const plan = buildTodoSnapshot(Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      ...(i === 12 ? { failed: true as const } : {}),
+      text: i === 11 ? mixedCode : i === 12 ? 'FAIL_ROW `x` END' : `MixedStep-${i + 1}`,
+    })));
+    const md = (buildTaskProgressElements(plan, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'en',
+      ...(compact ? { compact: true } : {}),
+    })[0] as { content: string }).content;
+    const body = md.split('\n').slice(1).join('\n');
+    const inline = new MarkdownIt().parse(body, {}).find(token => token.type === 'inline');
+    const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+    expect(codeSpans.map(token => token.content).sort()).toEqual(['b', 'x']);
+    expect(codeSpans.every(token => !token.content.includes('FAIL_ROW'))).toBe(true);
+  });
+
+  it('reserves a compact child slot for a running child even when two failed children exist', () => {
+    const progress: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [
+        { kind: 'subagent', id: 'c1', title: '失败子任务一', state: 'failed' },
+        { kind: 'subagent', id: 'c2', title: '失败子任务二', state: 'failed' },
+        { kind: 'subagent', id: 'c3', title: '运行中子任务', state: 'running' },
+      ],
+    };
+    const md = (buildTaskProgressElements(progress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      compact: true,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+
+    expect(md).toContain('失败子任务一');
+    expect(md).toContain('运行中子任务');
+    expect(md).toContain('另有 1 个子任务（含异常）');
+    expect(md).not.toContain('失败子任务二');
+  });
+
+  it('bounds compact child titles in both short and selected-child layouts', () => {
+    const longTitle = '超长子任务标题'.repeat(30);
+    const shortChildren: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [{ kind: 'subagent', id: 'c1', title: longTitle, state: 'running' }],
+    };
+    const selectedChildren: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [
+        { kind: 'subagent', id: 'c1', title: '已完成', state: 'done' },
+        { kind: 'subagent', id: 'c2', title: longTitle, state: 'failed' },
+        { kind: 'subagent', id: 'c3', title: '运行中', state: 'running' },
+      ],
+    };
+
+    for (const progress of [shortChildren, selectedChildren]) {
+      const md = (buildTaskProgressElements(progress, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+        compact: true,
+        locale: 'zh',
+      })[0] as { content: string }).content;
+      expect(md).not.toContain(longTitle);
+      expect(Array.from(md).length).toBeLessThan(1_200);
+    }
+  });
+
+  it('keeps the compact plan when long child titles are bounded near the card byte limit', () => {
+    const plan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `ChildBudgetStep-${i + 1}`,
+      })),
+    );
+    plan.children = [
+      { kind: 'subagent', id: 'c1', title: '长标题'.repeat(70), state: 'failed' },
+      { kind: 'subagent', id: 'c2', title: '运行中子任务', state: 'running' },
+      { kind: 'subagent', id: 'c3', title: '已完成子任务', state: 'done' },
+    ];
+    const finalText = '正文内容。'.repeat(1859);
+    const finalCard = JSON.stringify(createReplyCard([{ tag: 'markdown', content: finalText }]));
+    const raw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard, finalText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: plan, locale: 'zh' },
+    );
+
+    expect(turnReplyCardRequestBytes(raw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(raw);
+    expect(card.body.elements.some((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID)).toBe(true);
+    expect(JSON.stringify(card)).not.toContain('长标题'.repeat(70));
   });
 });

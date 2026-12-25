@@ -2770,6 +2770,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   settledReplyCardProcessDelayMs?: number;
   /** Delay for cards that recall withdraws (no answer stays on the card). Default 10000 (10 s). */
   settledReplyCardRecallDelayMs?: number;
+  /**
+   * Unified reply cards: once a turn has run this long since its question, send the
+   * answer as its own message instead of editing it into the card already on screen,
+   * because Feishu does not notify for card edits. The card then stays behind as a
+   * short receipt with the collapsed activity. 0 always does; unset (default) never.
+   */
+  replyCardFinalAsNewMessageAfterMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
@@ -3147,6 +3154,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   substituteIntentPlugin?: string;
   /** Keep regular-group substitute conversations scoped to the source topic. */
   substituteTopicSessions?: boolean;
+  codexAppSubstituteSteer?: boolean;
   /**
    * 飞书文档评论监听（/watch-comment；/subscribe-lark-doc 也复用）新绑定的默认触发范围：
    *   • 'mention-only'（或 undefined）— 仅评论里 @bot 才触发（默认，防噪声）
@@ -5585,7 +5593,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       cliId: entryCliId,
       model,
       backendType: normalizeBackendType(entry.backendType),
-      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5897,7 +5907,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
       backendType: normalizeBackendType(entry.backendType),
-      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
@@ -6047,6 +6059,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
+      replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
@@ -6256,6 +6269,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       substituteMode,
       substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,
+      codexAppSubstituteSteer: entry.codexAppSubstituteSteer === true,
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,

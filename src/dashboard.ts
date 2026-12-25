@@ -292,7 +292,7 @@ import { validateNewBotWorkingDir } from './core/working-dir.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, effectivePersonalSubstituteTriggerPrefixes } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -509,9 +509,12 @@ import {
   readPlatformBindings,
   readPlatformBindingByUrl,
   addPendingPlatformRemoval,
+  addPendingPlatformRemovals,
   removePendingPlatformRemoval,
   readPendingPlatformRemovals,
   removePlatformBinding,
+  onPlatformBindingAuthScopeChange,
+  platformBindingAuthScopeOrigin,
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
@@ -900,7 +903,7 @@ function dashboardRequestIdentity(
     actorHeader: req.headers['x-botmux-actor'],
     scopesHeader: req.headers['x-botmux-scopes'],
     platformMachineId: platformBinding?.machineId ?? null,
-    platformUrl: platformBinding?.platformUrl ?? null,
+    platformUrl: resolution.authScopePlatformUrl ?? platformBinding?.platformUrl ?? null,
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
@@ -2754,7 +2757,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
       disableControlCard: personalSubstitute?.disableControlCard === true,
       requireMention: personalSubstitute?.requireMention !== false,
-      triggerPrefixes: personalSubstitute?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES],
+      triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
       dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
@@ -11042,12 +11045,15 @@ const platformTunnels = new PlatformTunnelSupervisor({
   pendingStore: {
     load: readPendingPlatformRemovals,
     add: addPendingPlatformRemoval,
+    addAll: addPendingPlatformRemovals,
     remove: removePendingPlatformRemoval,
   },
   onBindingRemoved: revokeRemovedPlatformBinding,
+  isPrimary: binding => readPlatformBinding()?.platformUrl === binding.platformUrl,
   signature: binding => JSON.stringify({
     machineId: binding.machineId,
     machineToken: binding.machineToken,
+    bindingGeneration: binding.bindingGeneration ?? 0,
     name: binding.name,
     primary: readPlatformBinding()?.platformUrl === binding.platformUrl,
   }),
@@ -11070,6 +11076,8 @@ const platformTunnels = new PlatformTunnelSupervisor({
     let secondaryTeamSyncRev = '';
     const handle = startPlatformTunnelClient({
       binding,
+      representedBindings: hooks.representedBindings,
+      onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,
@@ -11090,6 +11098,11 @@ const platformTunnels = new PlatformTunnelSupervisor({
     return handle;
   },
   log: (message, error) => logger.warn(`[platform-tunnel] ${message}: ${error instanceof Error ? error.message : String(error ?? '')}`),
+});
+onPlatformBindingAuthScopeChange(({ previous, next }) => {
+  if (platformBindingAuthScopeOrigin(previous) !== platformBindingAuthScopeOrigin(next)) {
+    revokeRemovedPlatformBinding(previous);
+  }
 });
 onPlatformClientDefaultsChange(() => {
   void broadcastOpenApiTransportReload();

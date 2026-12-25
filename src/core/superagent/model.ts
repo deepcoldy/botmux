@@ -271,6 +271,8 @@ export interface SuperAgentCliRequest {
   title?: string;
   brief?: string;
   message?: string;
+  /** route --owner-edit-doc <docId>：Owner 在当前回合明确授权编辑的目标文档 token。 */
+  ownerEditDocumentId?: string;
   workerAppId?: string;
   workerChatId?: string;
   /** 显式指定本次路由的来源入口群（统一全局 Router 模式下原路回发回执卡与 relay）。 */

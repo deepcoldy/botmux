@@ -2837,7 +2837,7 @@ export function SessionsPage(): React.JSX.Element {
 
   const closeSession = useCallback(async (row: any, closeBtn?: HTMLButtonElement): Promise<boolean> => {
     if (!sessionSupports(row, 'close')) return false;
-    if (!await confirm({ title: '关闭会话', message: t('sessions.closeConfirm'), danger: true })) return false;
+    if (!await confirm({ title: t('sessions.close'), message: t('sessions.closeConfirm'), danger: true })) return false;
     if (closeBtn) closeBtn.disabled = true;
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
@@ -2918,7 +2918,7 @@ export function SessionsPage(): React.JSX.Element {
   const restartSession = useCallback(async (row: any, restartBtn?: HTMLButtonElement): Promise<boolean> => {
     if (!sessionSupports(row, 'restart')) return false;
     if (restartCooldownIds.current.has(row.sessionId)) return false;
-    if (!await confirm({ title: '重启会话', message: restartConfirmMessage(row), danger: true })) return false;
+    if (!await confirm({ title: t('sessions.restartConfirmTitle'), message: restartConfirmMessage(row), danger: true })) return false;
     if (restartBtn) restartBtn.disabled = true;
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/restart`, { method: 'POST', ...providerMutationOptions(row) });
@@ -3042,7 +3042,7 @@ export function SessionsPage(): React.JSX.Element {
     const targets = selectedRows.filter(row => sessionSupports(row, 'close'));
     const ids = targets.map(row => row.sessionId);
     if (ids.length === 0) return;
-    if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
+    if (!await confirm({ title: t('sessions.close'), message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
     const confirmed = new Set<string>();

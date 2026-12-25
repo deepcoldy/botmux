@@ -98,7 +98,8 @@ vi.mock('../src/skills/installer.js', () => ({
 }));
 
 vi.mock('../src/adapters/cli/registry.js', () => ({
-  createCliAdapterSync: vi.fn(),
+  createCliAdapterSync: vi.fn((id: string) => ['seed', 'relay', 'genius'].includes(id)
+    ? { claudeDataDir: `/nonexistent-botmux-test/${id}` } : undefined),
 }));
 
 vi.mock('../src/adapters/cli/claude-code.js', () => ({
@@ -426,6 +427,23 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(JSON.stringify(streamCardLabel(ds) ?? {})).not.toContain('run tests');
   });
 
+  it('projects Claude mid-turn absorption on the matching live card without an extra chat reply', async () => {
+    const { ds, worker, reply } = setup('p2p', 'claude-code', false, false, {
+      streamCardReplyTargetKey: 'thread:om_original',
+    });
+    beginDelivery(ds, { type: 'message', turnId: 'om_next', content: 'raw prompt' },
+      'thread:om_original', 'run tests');
+    const emit = (event: object) => worker.emit('message', { turnId: 'om_next', ...event });
+    emit({ type: 'type_ahead_queued', writeId: 'w' });
+    emit({ type: 'type_ahead_delivered', writeId: 'w', delivery: { channel: 'adapter-write' } });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'written', preview: 'run tests' }] });
+    emit({ type: 'native_input_consumed', proofKind: 'claude_transcript_user_record', absorbedIntoTurnId: 'om_turn' });
+    await advance(1);
+    expect(streamCardLabel(ds)).toMatchObject({ deliveries: [{ state: 'acceptedInTurn' }] });
+    expect(reply).not.toHaveBeenCalled();
+  });
+
   it('keeps delivery rows visible with background tasks', () => {
     const { ds } = setup('p2p', 'codex-app', false, false, {
       streamCardReplyTargetKey: 'thread:om_original', backgroundTaskCount: 1,
@@ -520,7 +538,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(h.reply).toHaveBeenCalledTimes(2);
   });
 
-  it.each(['codex-app', 'codex', 'traex'] as const)('keeps %s activity within the active, visible attempt', cli => {
+  it.each(['codex-app', 'codex', 'traex', 'claude-code', 'seed', 'relay', 'genius'] as const)('keeps %s activity within the active, visible attempt', cli => {
     const h = setup('p2p', cli, false, false, { currentTurnId: 'om_turn' });
     h.start();
     const snapshot = () => getDaemonStreamingCardUsageSnapshot(h.ds, cli);
@@ -537,7 +555,7 @@ describe('CLI progress timer at actual worker IPC seam', () => {
     expect(snapshot().toolActivity).toBeUndefined();
     emit('tool_started', 'untrusted text');
     expect(snapshot().toolActivity).toBeUndefined();
-    if (cli === 'traex') {
+    if (cli === 'traex' || cli === 'claude-code' || cli === 'seed' || cli === 'relay' || cli === 'genius') {
       h.worker.emit('message', { type: 'codex_commentary', turnId: 'om_turn', text: '已确认复现路径' });
       expect(snapshot().commentary).toEqual(['已确认复现路径']);
     }

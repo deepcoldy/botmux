@@ -230,6 +230,54 @@ describe('renderQuotedMessage: interactive', () => {
     expect(out.content).toContain('[图片 1]');
     expect(out.resources).toEqual([{ type: 'image', key: 'img_card', name: 'img_card.jpg' }]);
   });
+
+  it('preserves href-map links, interactive_container open_url, button targets, images, and Format A card_link through quoted merged resolution', async () => {
+    const { resolveMergedCardContent } = await import('../src/im/lark/message-parser.js');
+    const formatA = {
+      title: '引用发布卡',
+      card_link: { url: 'https://example.invalid/article/quoted?ref=1' },
+      elements: [[
+        { tag: 'text', text: '简要正文' },
+        { tag: 'button', text: '打开发布单', type: 'primary' },
+      ]],
+    };
+    const formatB = {
+      schema: '2.0',
+      header: { title: { tag: 'plain_text', content: '引用发布卡' } },
+      body: {
+        elements: [
+          {
+            tag: 'markdown',
+            content: '请看[说明]($doc)',
+            href: { doc: { url: '', pc_url: 'https://docs.example.invalid/spec' } },
+          },
+          { tag: 'img', img_key: 'img_quoted_card', alt: { tag: 'plain_text', content: '架构图' } },
+          {
+            tag: 'interactive_container',
+            behaviors: [{ type: 'open_url', default_url: 'https://example.invalid/container/1' }],
+            elements: [{ tag: 'markdown', content: '点击卡片项' }],
+          },
+          {
+            tag: 'button',
+            text: { tag: 'plain_text', content: '打开发布单' },
+            behaviors: [{ type: 'open_url', default_url: 'https://deploy.example.invalid/99' }],
+          },
+        ],
+      },
+    };
+    getMessageDetailMock.mockImplementation(async (_app: string, _id: string, opts?: { userCardContent?: boolean }) => ({
+      items: [{ body: { content: JSON.stringify(opts?.userCardContent === false ? formatA : formatB) } }],
+    }));
+
+    const out = await renderQuotedMessage('app_x', rawMessage('interactive', formatA), noExpand, resolveMergedCardContent);
+    expect(out.content).toContain('[卡片: 引用发布卡]');
+    expect(out.content).toContain('[卡片链接: https://example.invalid/article/quoted?ref=1]');
+    expect(out.content).toContain('请看[说明](https://docs.example.invalid/spec)');
+    expect(out.content).toContain('[图片 1: 架构图]');
+    expect(out.content).toContain('点击卡片项\n[链接: https://example.invalid/container/1]');
+    expect(out.content).toContain('[打开发布单](https://deploy.example.invalid/99)');
+    expect(out.resources).toEqual([{ type: 'image', key: 'img_quoted_card', name: 'img_quoted_card.jpg' }]);
+  });
 });
 
 describe('renderQuotedMessage: merge_forward', () => {

@@ -78,8 +78,12 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       expect(effectHooks.beforeProviderEffect).toHaveBeenCalledOnce();
       expect(effectHooks.providerRequestStarted).toHaveBeenCalledOnce();
       expect(effectHooks.providerRequestNotDelivered).not.toHaveBeenCalled();
-      const body = deps.post.mock.calls[0][1] as { content: string };
-      expect(JSON.parse(body.content).text).toBe('answer\n\n本条消息由AI回答');
+      const body = deps.post.mock.calls[0][1] as { msg_type: string; content: string };
+      expect(body.msg_type).toBe('post');
+      expect(JSON.parse(body.content).zh_cn.content).toEqual([
+        [{ tag: 'text', text: 'answer', un_escape: true }],
+        [{ tag: 'md', text: '> 本条消息由AI回答' }],
+      ]);
       expect(isPersonalSubstituteOwnerMessage('cli_target', 'oc_group', 'om_platform')).toBe(true);
 
       await sendSubstituteOwnerFinal({
@@ -89,11 +93,47 @@ describe('platform owner-answer dispatch through the shared final-output path', 
         platform: deps,
       });
       const secondBody = deps.post.mock.calls[1][1] as { content: string };
-      expect(JSON.parse(secondBody.content).text.match(/本条消息由AI回答/gu)).toHaveLength(1);
+      const secondContent = JSON.parse(secondBody.content).zh_cn.content;
+      expect(secondContent).toEqual([
+        [{ tag: 'text', text: 'answer', un_escape: true }],
+        [{ tag: 'md', text: '> 本条消息由AI回答' }],
+      ]);
+      expect(JSON.stringify(secondContent).split('本条消息由AI回答')).toHaveLength(2);
+
+      await sendSubstituteOwnerFinal({
+        ...BASE,
+        text: 'unsigned',
+        ownerPolicy: { ...POLICY, ownerSendSignature: '' },
+        platform: deps,
+      });
+      const thirdBody = deps.post.mock.calls[2][1] as { msg_type: string; content: string };
+      expect(thirdBody.msg_type).toBe('text');
+      expect(JSON.parse(thirdBody.content)).toEqual({ text: 'unsigned' });
     } finally {
       vi.unstubAllEnvs();
       rmSync(directory, { recursive: true, force: true });
     }
+  });
+
+  it('preserves explicit inline mentions through the real default-signed personal reply path', async () => {
+    const deps = platformDeps();
+    await sendSubstituteOwnerFinal({
+      ...BASE,
+      text: 'before <at user_id="on_target">Target</at> after\n&lt;at user_id="on_literal"&gt;literal&lt;/at&gt;',
+      ownerPolicy: POLICY,
+      gateway: forbiddenGateway(),
+      platform: deps,
+    });
+    const body = deps.post.mock.calls[0][1] as { msg_type: string; content: string };
+    expect(body.msg_type).toBe('post');
+    expect(JSON.parse(body.content).zh_cn.content).toEqual([
+      [
+        { tag: 'text', text: 'before ', un_escape: true },
+        { tag: 'at', user_id: 'on_target' },
+        { tag: 'text', text: ' after\n&lt;at user_id="on_literal"&gt;literal&lt;/at&gt;', un_escape: true },
+      ],
+      [{ tag: 'md', text: '> 本条消息由AI回答' }],
+    ]);
   });
 
   it('fails closed on owner reauthorization without calling either Lark or a plugin fallback', async () => {

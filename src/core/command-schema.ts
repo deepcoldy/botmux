@@ -259,6 +259,24 @@ const PRE_ROUTING_COMMANDS: ReadonlySet<string> = new Set([
   '/substitute', '/reply-mode', '/workflow', '/template', '/invite',
 ]);
 
+export interface NativeMenuPreRoutingCommandSpec {
+  readonly name: string;
+  readonly helpKey: string;
+}
+
+/**
+ * High-frequency pre-routing commands (intercepted before slash routing) that
+ * should also be exposed in Feishu's native `/` menu catalog. Every name here
+ * must be registered in `PRE_ROUTING_COMMANDS` and have a bilingual `help.*` key.
+ */
+export const NATIVE_MENU_PRE_ROUTING_COMMANDS: readonly NativeMenuPreRoutingCommandSpec[] = [
+  { name: '/grant', helpKey: 'help.grant' },
+  { name: '/revoke', helpKey: 'help.revoke' },
+  { name: '/summary', helpKey: 'help.summary' },
+  { name: '/reply-mode', helpKey: 'help.reply_mode' },
+  { name: '/mention-mode', helpKey: 'help.mention_mode' },
+];
+
 /**
  * Every slash token Botmux itself owns: table names and aliases (including
  * CLI-specific ones such as `/effort`), the topic-header commands and the

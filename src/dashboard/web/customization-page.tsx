@@ -7,7 +7,17 @@ import { setLeaveGuard } from './leave-guard.js';
 import { copyText } from './clipboard.js';
 import { useProviderRoster } from './provider-roster.js';
 import { controlCsrfHeaders } from './control-csrf.js';
-import { useT } from './react-hooks.js';
+import { useT, useDashboardLocale } from './react-hooks.js';
+import {
+  CUSTOMIZATION_BLOCK_LABEL_EN,
+  CUSTOMIZATION_BLOCK_HINT_EN,
+  CUSTOMIZATION_FRAGMENT_LABEL_EN,
+  CUSTOMIZATION_GATE_NOTE_EN,
+  CUSTOMIZATION_CHANNEL_TITLE_EN,
+  CUSTOMIZATION_WECOM_STAGE_BLURB_EN,
+  CUSTOMIZATION_SKILL_DESCRIPTION_EN,
+  customizationMetaText,
+} from './customization-meta-en.js';
 import {
   CustomizationScenarioSelector,
   DEFAULT_CUSTOMIZATION_SCENARIO,
@@ -67,11 +77,36 @@ interface CustomizationSnapshotPayload {
   history: Snapshot[];
 }
 
-const FALLBACK_STAGES: StageMeta[] = [
-  { id: 'new', label: '会话开始', blurb: '新会话首轮注入的系统提示 / 开场 prompt，每个会话只发一次。两套路径（系统提示 / Shell）覆盖全部 CLI。' },
-  { id: 'followup', label: '每条新消息', blurb: '会话中每条后续消息附加的 Per-Turn 上下文（系统提醒、附件/提及、白板、记忆等）。' },
-  { id: 'send', label: '发送之后', blurb: '模型执行 botmux send 之后，在终端回显里读到的反馈文案。' },
-];
+function fallbackStages(tr: ReturnType<typeof useT>): StageMeta[] {
+  return [
+    { id: 'new', label: tr('customization.stage.new.label'), blurb: tr('customization.stage.new.blurb') },
+    { id: 'followup', label: tr('customization.stage.followup.label'), blurb: tr('customization.stage.followup.blurb') },
+    { id: 'send', label: tr('customization.stage.send.label'), blurb: tr('customization.stage.send.blurb') },
+  ];
+}
+
+const STAGE_I18N_KEYS: Record<StageId, { label: string; blurb: string }> = {
+  new: { label: 'customization.stage.new.label', blurb: 'customization.stage.new.blurb' },
+  followup: { label: 'customization.stage.followup.label', blurb: 'customization.stage.followup.blurb' },
+  send: { label: 'customization.stage.send.label', blurb: 'customization.stage.send.blurb' },
+};
+
+/** The API serves canonical zh stage metadata; re-localize by stable id only
+ *  for the English UI so the normal (non-fallback) path is translated while zh
+ *  keeps the server values verbatim (and any test/custom metadata). WeCom stage
+ *  blurbs differ from Feishu and are translated per scope. Unknown ids pass
+ *  through. */
+export function localizeStages(stages: StageMeta[], tr: ReturnType<typeof useT>, uiLocale: string, scope: Scope): StageMeta[] {
+  if (uiLocale !== 'en') return stages;
+  return stages.map((s) => {
+    const keys = STAGE_I18N_KEYS[s.id];
+    if (!keys) return s;
+    const blurb = scope === 'wecom'
+      ? (CUSTOMIZATION_WECOM_STAGE_BLURB_EN[s.id] ?? tr(keys.blurb))
+      : tr(keys.blurb);
+    return { ...s, label: tr(keys.label), blurb };
+  });
+}
 
 function belongsToStage(frag: Fragment, stage: StageId): boolean {
   return frag.stage === stage || (frag.stages ?? []).includes(stage);
@@ -105,16 +140,20 @@ function rowLocale(frag: Fragment, locale: string): string {
   return frag.fixedLocale ?? locale;
 }
 
-function rel(ts: string): string {
+export function formatCustomizationRelTime(
+  ts: string,
+  tr: ReturnType<typeof useT>,
+  nowMs: number = Date.now(),
+): string {
   const t = Date.parse(ts);
   if (!t) return ts || '-';
-  const sec = Math.max(0, Math.floor((Date.now() - t) / 1000));
-  if (sec < 60) return `${sec}s 前`;
+  const sec = Math.max(0, Math.floor((nowMs - t) / 1000));
+  if (sec < 60) return tr('customization.rel.seconds', { n: sec });
   const min = Math.floor(sec / 60);
-  if (min < 60) return `${min}m 前`;
+  if (min < 60) return tr('customization.rel.minutes', { n: min });
   const h = Math.floor(min / 60);
-  if (h < 24) return `${h}h 前`;
-  return `${Math.floor(h / 24)}d 前`;
+  if (h < 24) return tr('customization.rel.hours', { n: h });
+  return tr('customization.rel.days', { n: Math.floor(h / 24) });
 }
 
 // ─── Fragment editor ─────────────────────────────────────────────────────────
@@ -137,7 +176,15 @@ function FragmentRow(props: {
   onActivate?: (key: string) => void;
 }) {
   const { frag, scope, onDirtyChange } = props;
+  const tr = useT();
+  const uiLocale = useDashboardLocale();
   const locale = rowLocale(frag, props.locale);
+  // Catalog metadata names follow the Dashboard UI language, not the body
+  // editing locale tab (which defaults to zh).
+  const fragLabel = customizationMetaText(CUSTOMIZATION_FRAGMENT_LABEL_EN, frag.key, frag.label, uiLocale);
+  const gateLabel = frag.gateLabel
+    ? customizationMetaText(CUSTOMIZATION_GATE_NOTE_EN, frag.key, frag.gateLabel, uiLocale)
+    : undefined;
   const ls = frag.locales[locale] ?? { factory: '', override: null };
   const savedValue = ls.override ?? ls.factory;
   const modified = ls.override !== null;
@@ -172,7 +219,7 @@ function FragmentRow(props: {
       props.onDraftChange?.(frag.key, undefined);
       setEditing(false);
     } catch (e: any) {
-      props.onError(e?.message ?? '保存失败');
+      props.onError(e?.message ?? tr('customization.error.saveFailed'));
     } finally {
       setBusy(false);
     }
@@ -189,7 +236,7 @@ function FragmentRow(props: {
         body: JSON.stringify({ key: frag.key, value }),
       });
       props.onSaved(res.snapshot);
-    } catch (e: any) { props.onError(e?.message ?? '保存失败'); }
+    } catch (e: any) { props.onError(e?.message ?? tr('customization.error.saveFailed')); }
     finally {
       props.onConditionDraftChange?.(frag.key, undefined);
       setConditionDraft(undefined);
@@ -237,16 +284,16 @@ function FragmentRow(props: {
       <div className="cz-frag-inner">
         <div className="cz-frag-top">
           {props.stageTag ? <span className="cz-stage-tag">{props.stageTag}</span> : null}
-          <span className="cz-frag-label">{frag.label}</span>
+          <span className="cz-frag-label">{fragLabel}</span>
           <code className="cz-frag-key">{frag.key}</code>
           <span className="cz-frag-badges">
-            {props.active !== undefined ? <span className={`cz-chip ${props.active ? 'cz-chip-active' : 'cz-chip-inactive'}`}>{props.active ? '当前场景生效' : '当前场景未生效'}</span> : null}
-            {modified ? <span className="cz-chip cz-chip-mod">已修改</span> : null}
-            {frag.fixedLocale ? <span className="cz-chip cz-chip-ph" title="这条只按这个语言渲染，切换语言不影响">仅 {frag.fixedLocale.toUpperCase()}</span> : null}
-            {frag.kind === 'placeholder' ? <span className="cz-chip cz-chip-ph">占位符 {(frag.placeholders ?? []).map(p => `{${p}}`).join(' ')}</span> : null}
+            {props.active !== undefined ? <span className={`cz-chip ${props.active ? 'cz-chip-active' : 'cz-chip-inactive'}`}>{props.active ? tr('customization.fragment.active') : tr('customization.fragment.inactive')}</span> : null}
+            {modified ? <span className="cz-chip cz-chip-mod">{tr('customization.fragment.modified')}</span> : null}
+            {frag.fixedLocale ? <span className="cz-chip cz-chip-ph" title={tr('customization.fragment.fixedLocaleTitle')}>{tr('customization.fragment.fixedLocaleBadge', { locale: frag.fixedLocale.toUpperCase() })}</span> : null}
+            {frag.kind === 'placeholder' ? <span className="cz-chip cz-chip-ph">{tr('customization.fragment.placeholderBadge', { tokens: (frag.placeholders ?? []).map(p => `{${p}}`).join(' ') })}</span> : null}
             {frag.kind === 'conditional' ? (
               <span className="cz-chip cz-chip-cond">
-                条件行
+                {tr('customization.fragment.conditionalLabel')}
                 <select
                   className="cz-cond-select"
                   disabled={busy}
@@ -256,30 +303,30 @@ function FragmentRow(props: {
                     void toggleCond(v === 'default' ? null : v === 'on');
                   }}
                 >
-                  <option value="default">跟随默认</option>
-                  <option value="on">强制显示</option>
-                  <option value="off">强制隐藏</option>
+                  <option value="default">{tr('customization.fragment.condDefault')}</option>
+                  <option value="on">{tr('customization.fragment.condForceOn')}</option>
+                  <option value="off">{tr('customization.fragment.condForceOff')}</option>
                 </select>
               </span>
             ) : null}
-            {modified ? <button className="cz-link cz-link-reset" disabled={busy} onClick={() => void save(null)}>恢复出厂</button> : null}
+            {modified ? <button className="cz-link cz-link-reset" disabled={busy} onClick={() => void save(null)}>{tr('customization.fragment.resetFactory')}</button> : null}
           </span>
         </div>
-        {frag.gateLabel ? <div className="cz-gate">注入条件：{frag.gateLabel}</div> : null}
+        {gateLabel ? <div className="cz-gate">{tr('customization.fragment.gatePrefix', { gate: gateLabel })}</div> : null}
         {props.active === false && props.inactiveReason ? <div className="cz-inactive-reason"><span>{props.inactiveReason}</span>
-          {props.onScenarioPreview && scenarioPatchForFragment(frag.key, frag.block) ? <button type="button" className="cz-link" onClick={() => props.onScenarioPreview?.(frag)}>切到此场景预览</button> : null}
+          {props.onScenarioPreview && scenarioPatchForFragment(frag.key, frag.block) ? <button type="button" className="cz-link" onClick={() => props.onScenarioPreview?.(frag)}>{tr('customization.fragment.jumpScenario')}</button> : null}
         </div> : null}
         {editing ? (
           <div className="cz-edit">
             {frag.kind === 'placeholder' && (frag.placeholders ?? []).length > 0 ? (
               <div className="cz-tokens">
-                <span className="cz-tokens-cap">变量（点击插入光标处）：</span>
+                <span className="cz-tokens-cap">{tr('customization.fragment.tokensLabel')}</span>
                 {(frag.placeholders ?? []).map(p => (
                   <button
                     key={p}
                     type="button"
                     className="cz-token"
-                    title="复制变量名"
+                    title={tr('customization.fragment.tokenCopyTitle')}
                     onClick={() => void insertToken(p)}
                     onContextMenu={e => { e.preventDefault(); void copyText(`{${p}}`); }}
                   >
@@ -292,13 +339,13 @@ function FragmentRow(props: {
               commitDraft(e.target.value);
             }} autoFocus />
             <div className="cz-edit-actions">
-              <button className="cz-btn cz-btn-primary" disabled={busy} onClick={() => void save(draft)}>保存</button>
-              <button className="cz-btn cz-btn-ghost" disabled={busy} onClick={() => { setDraft(ls.override ?? ls.factory); props.onDraftChange?.(frag.key, undefined); setEditing(false); }}>取消</button>
-              {frag.kind === 'placeholder' ? <span className="cz-hint">保留 {(frag.placeholders ?? []).map(p => `{${p}}`).join('、')} 才能保存（右键变量可复制）</span> : null}
+              <button className="cz-btn cz-btn-primary" disabled={busy} onClick={() => void save(draft)}>{tr('customization.action.save')}</button>
+              <button className="cz-btn cz-btn-ghost" disabled={busy} onClick={() => { setDraft(ls.override ?? ls.factory); props.onDraftChange?.(frag.key, undefined); setEditing(false); }}>{tr('customization.action.cancel')}</button>
+              {frag.kind === 'placeholder' ? <span className="cz-hint">{tr('customization.fragment.placeholderHint', { tokens: (frag.placeholders ?? []).map(p => `{${p}}`).join(tr('customization.fragment.placeholderSep')) })}</span> : null}
             </div>
           </div>
         ) : (
-          <div className="cz-frag-text" onClick={() => setEditing(true)} title="点击编辑">
+          <div className="cz-frag-text" onClick={() => setEditing(true)} title={tr('customization.fragment.clickToEdit')}>
             {ls.override ?? ls.factory}
             <span className="cz-edit-hint">✎</span>
           </div>
@@ -327,11 +374,18 @@ function BlockGroup(props: {
   onScenarioPreview?: (frag: Fragment) => void;
   onActivate?: (key: string) => void;
 }) {
+  const uiLocale = useDashboardLocale();
+  const blockLabel = props.meta
+    ? customizationMetaText(CUSTOMIZATION_BLOCK_LABEL_EN, props.blockId, props.meta.label, uiLocale)
+    : props.blockId;
+  const blockHint = props.meta?.hint
+    ? customizationMetaText(CUSTOMIZATION_BLOCK_HINT_EN, props.blockId, props.meta.hint, uiLocale)
+    : undefined;
   return (
     <div className="cz-block">
       <div className="cz-block-label">
-        <span className="cz-block-tag">{props.meta?.label ?? props.blockId}</span>
-        {props.meta?.hint ? <span className="cz-block-hint">{props.meta.hint}</span> : null}
+        <span className="cz-block-tag">{blockLabel}</span>
+        {blockHint ? <span className="cz-block-hint">{blockHint}</span> : null}
         <span className="cz-block-line" />
       </div>
       {props.fragments.map(f => (
@@ -399,14 +453,15 @@ function FragmentBlockList(props: FragmentListProps) {
 }
 
 function InactiveFragmentDrawer(props: FragmentListProps & { scenarioKey: string }) {
+  const tr = useT();
   const [open, setOpen] = useState(false);
   useEffect(() => setOpen(false), [props.scenarioKey]);
   return (
     <div className="cz-inactive-drawer">
       <button type="button" className="cz-inactive-toggle" aria-expanded={open} onClick={() => setOpen(value => !value)}>
         <span className={`cz-caret${open ? ' cz-caret-open' : ''}`}>▶</span>
-        当前场景未注入的其余分支 / 条件片段（{props.fragments.length} 条）
-        <span>默认折叠</span>
+        {tr('customization.inactive.toggle', { count: props.fragments.length })}
+        <span>{tr('customization.inactive.collapsedHint')}</span>
       </button>
       {open ? <div className="cz-inactive-body"><FragmentBlockList {...props} /></div> : null}
     </div>
@@ -422,6 +477,9 @@ function SkillRowView(props: {
   onDirtyChange?: (id: string, dirty: boolean) => void;
 }) {
   const { skill, onDirtyChange } = props;
+  const tr = useT();
+  const uiLocale = useDashboardLocale();
+  const skillDescription = customizationMetaText(CUSTOMIZATION_SKILL_DESCRIPTION_EN, skill.name, skill.description, uiLocale);
   const savedValue = skill.override ?? skill.factory;
   const [open, setOpen] = useState(false);
   const [draft, setDraft] = useState(savedValue);
@@ -448,7 +506,7 @@ function SkillRowView(props: {
         if (row) setDraft(row.override ?? row.factory);
       }
       props.onSaved(snapshot);
-    } catch (e: any) { props.onError(e?.message ?? '保存失败'); }
+    } catch (e: any) { props.onError(e?.message ?? tr('customization.error.saveFailed')); }
     finally { setBusy(false); }
   };
 
@@ -457,14 +515,14 @@ function SkillRowView(props: {
       <div className="cz-skill-head" onClick={() => setOpen(o => !o)}>
         <span className={`cz-caret${open ? ' cz-caret-open' : ''}`}>▶</span>
         <code className="cz-skill-name">{skill.name}</code>
-        <span className="cz-skill-desc">{skill.description}</span>
+        <span className="cz-skill-desc">{skillDescription}</span>
         <span className="cz-skill-badges">
-          {skill.disabled ? <span className="cz-chip cz-chip-off">已停用</span>
-            : skill.override !== null ? <span className="cz-chip cz-chip-mod">正文已改</span>
-              : <span className="cz-chip cz-chip-factory">出厂默认</span>}
-          {skill.override !== null ? <button className="cz-link cz-link-reset" disabled={busy} onClick={e => { e.stopPropagation(); void put({ body: null }); }}>恢复正文</button> : null}
+          {skill.disabled ? <span className="cz-chip cz-chip-off">{tr('customization.skill.disabled')}</span>
+            : skill.override !== null ? <span className="cz-chip cz-chip-mod">{tr('customization.skill.modified')}</span>
+              : <span className="cz-chip cz-chip-factory">{tr('customization.skill.factory')}</span>}
+          {skill.override !== null ? <button className="cz-link cz-link-reset" disabled={busy} onClick={e => { e.stopPropagation(); void put({ body: null }); }}>{tr('customization.skill.resetBody')}</button> : null}
           <button className={`cz-link${skill.disabled ? '' : ' cz-link-danger'}`} disabled={busy} onClick={e => { e.stopPropagation(); void put({ disabled: !skill.disabled }); }}>
-            {skill.disabled ? '启用' : '停用'}
+            {skill.disabled ? tr('customization.skill.enable') : tr('customization.skill.disable')}
           </button>
         </span>
       </div>
@@ -472,8 +530,8 @@ function SkillRowView(props: {
         <div className="cz-skill-body">
           <textarea className="cz-textarea cz-skill-textarea" value={draft} onChange={e => setDraft(e.target.value)} readOnly={busy} disabled={skill.disabled} rows={12} />
           <div className="cz-edit-actions">
-            <button className="cz-btn cz-btn-primary" disabled={busy || skill.disabled} onClick={() => void put({ body: draft })}>保存正文覆盖</button>
-            <span className="cz-hint">留空并保存 = 用出厂默认；完整 SKILL.md（frontmatter + 正文）</span>
+            <button className="cz-btn cz-btn-primary" disabled={busy || skill.disabled} onClick={() => void put({ body: draft })}>{tr('customization.skill.saveBody')}</button>
+            <span className="cz-hint">{tr('customization.skill.bodyHint')}</span>
           </div>
         </div>
       ) : null}
@@ -484,6 +542,7 @@ function SkillRowView(props: {
 // ─── Import modal ────────────────────────────────────────────────────────────
 
 function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (snap: CustomizationSnapshotPayload) => void; onError: (m: string) => void }) {
+  const tr = useT();
   const [json, setJson] = useState('');
   const [preview, setPreview] = useState<any>(null);
   const [pending, setPending] = useState<'preview' | 'apply' | 'file' | null>(null);
@@ -507,7 +566,7 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
         body: JSON.stringify({ json, apply }),
       });
       if (apply) {
-        if (res?.applied !== true) throw new Error('服务端未确认导入，请核对当前配置');
+        if (res?.applied !== true) throw new Error(tr('customization.import.unconfirmed'));
         props.onApplied(res.snapshot);
         if (version === revision.current) props.onClose();
       } else if (version === revision.current) {
@@ -516,7 +575,7 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
     } catch (e: any) {
       // 过期预览响应属于已被替换的输入，必须静默；确认导入是已发出的写操作，
       // 弹窗即使已关闭（卸载 cleanup 会递增 revision），失败结果也要交给页面提示。
-      if (apply || version === revision.current) props.onError(e?.message ?? '导入失败');
+      if (apply || version === revision.current) props.onError(e?.message ?? tr('customization.import.failed'));
     } finally {
       if (version === revision.current) setPending(null);
     }
@@ -544,7 +603,7 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
       if (seq !== fileReadSeq.current || revision.current !== baseRevision) return;
       setPreview(previousPreview);
       setPending(null);
-      props.onError('文件读取失败，请重新选择文件或直接粘贴 bundle JSON');
+      props.onError(tr('customization.import.fileReadFailed'));
     };
     reader.readAsText(f);
   };
@@ -552,20 +611,26 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
   return (
     <div className="cz-mask" onClick={e => { if (e.target === e.currentTarget) props.onClose(); }}>
       <div className="cz-modal">
-        <header><h3>导入 bundle</h3><button className="cz-x" onClick={props.onClose}>×</button></header>
+        <header><h3>{tr('customization.import.title')}</h3><button className="cz-x" onClick={props.onClose}>×</button></header>
         <div className="cz-modal-body">
           <label
             className="cz-drop"
             onDragOver={e => e.preventDefault()}
             onDrop={e => { e.preventDefault(); const f = e.dataTransfer.files[0]; if (f) onFile(f); }}
           >
-            拖入 .json 文件，或点此选择
+            {tr('customization.import.dropHint')}
             <input type="file" disabled={pending === 'apply'} accept=".json,application/json" style={{ display: 'none' }} onChange={e => { const f = e.target.files?.[0]; if (f) onFile(f); }} />
           </label>
-          <textarea className="cz-textarea" placeholder="或直接粘贴 bundle JSON…" value={json} rows={6} disabled={pending === 'apply'} onChange={e => edit(e.target.value)} />
+          <textarea className="cz-textarea" placeholder={tr('customization.import.pastePlaceholder')} value={json} rows={6} disabled={pending === 'apply'} onChange={e => edit(e.target.value)} />
           {preview ? (
             <div className="cz-diff">
-              <div className="cz-diff-sum">新增 {preview.summary.adds} · 替换 {preview.summary.replaces} · 停用 {preview.summary.disables} · 移除 {preview.summary.removes} · 无变化 {preview.summary.unchanged}</div>
+              <div className="cz-diff-sum">{tr('customization.import.diffSummary', {
+                adds: preview.summary.adds,
+                replaces: preview.summary.replaces,
+                disables: preview.summary.disables,
+                removes: preview.summary.removes,
+                unchanged: preview.summary.unchanged,
+              })}</div>
               {preview.diff.map((d: any, i: number) => (
                 <div key={i} className={`cz-diff-row cz-diff-${d.action}`}>
                   <span className="cz-diff-mark">{d.action === 'add' ? '＋' : d.action === 'replace' ? '↻' : d.action === 'disable' ? '⊘' : d.action === 'remove' ? '－' : '＝'}</span>
@@ -579,10 +644,10 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
           ) : null}
         </div>
         <footer>
-          <button className="cz-btn cz-btn-ghost" onClick={props.onClose}>取消</button>
+          <button className="cz-btn cz-btn-ghost" onClick={props.onClose}>{tr('customization.action.cancel')}</button>
           {preview
-            ? <button className="cz-btn cz-btn-primary" disabled={!!pending} onClick={() => void doPreview(true)}>确认导入（先存快照）</button>
-            : <button className="cz-btn cz-btn-primary" disabled={!!pending || !json.trim()} onClick={() => void doPreview(false)}>预览差异</button>}
+            ? <button className="cz-btn cz-btn-primary" disabled={!!pending} onClick={() => void doPreview(true)}>{tr('customization.import.confirmBtn')}</button>
+            : <button className="cz-btn cz-btn-primary" disabled={!!pending || !json.trim()} onClick={() => void doPreview(false)}>{tr('customization.import.previewBtn')}</button>}
         </footer>
       </div>
     </div>
@@ -592,6 +657,7 @@ function ImportModal(props: { scope: Scope; onClose: () => void; onApplied: (sna
 // ─── Page ──────────────────────────────────────────────────────────────────
 
 export function CustomizationPage() {
+  const tr = useT();
   // The platform switch exists only while the deployment has a WeCom connection;
   // without one the page is the Feishu page, request for request.
   const { hasWecomBots } = useProviderRoster();
@@ -613,9 +679,9 @@ export function CustomizationPage() {
       setErrorByScope(prev => { const next = { ...prev }; delete next[target]; return next; });
     } catch (e: any) {
       if (mutations.current[target] !== seen) return;
-      setErrorByScope(prev => ({ ...prev, [target]: e?.message ?? '加载失败' }));
+      setErrorByScope(prev => ({ ...prev, [target]: e?.message ?? tr('customization.error.loadFailed') }));
     }
-  }, []);
+  }, [tr]);
   useEffect(() => { void load(scope); }, [load, scope]);
 
   const commit = useCallback((target: Scope, snap: CustomizationSnapshotPayload) => {
@@ -650,6 +716,7 @@ function ScopedCustomization(props: {
 }) {
   const { scope, hasWecomBots, data, loadErr } = props;
   const tr = useT();
+  const uiLocale = useDashboardLocale();
   const [toast, setToast] = useState<string | null>(null);
   const [locale, setLocale] = useState<string>('zh');
   const [tab, setTab] = useState<TabId>('new');
@@ -756,26 +823,26 @@ function ScopedCustomization(props: {
   const onError = useCallback((m: string) => flash(`⚠ ${m}`), [flash]);
   const onSaved = useCallback((snap: CustomizationSnapshotPayload) => {
     setData(snap);
-    flash(scope === 'wecom' ? '已保存 · 企业微信下一轮即生效' : '已保存 · 下个会话即生效');
-  }, [flash, setData, scope]);
+    flash(scope === 'wecom' ? tr('customization.toast.savedWecom') : tr('customization.toast.savedFeishu'));
+  }, [flash, setData, scope, tr]);
 
   const post = async (path: string, body?: unknown) => {
     try {
       const res = await requestJson(czPath(path, scope), { method: 'POST', headers: czJsonHeaders(scope), body: body ? JSON.stringify(body) : undefined });
       if (res.snapshot) setData(res.snapshot);
       return res;
-    } catch (e: any) { onError(e?.message ?? '操作失败'); }
+    } catch (e: any) { onError(e?.message ?? tr('customization.error.operationFailed')); }
   };
 
   const setEnabled = async (enabled: boolean) => {
     try {
       const res = await requestJson(czPath('/api/customization/enabled', scope), { method: 'PUT', headers: czJsonHeaders(scope), body: JSON.stringify({ enabled }) });
       setData(res.snapshot);
-      flash(enabled ? '自定义已启用' : '自定义已停用（覆盖保留）');
-    } catch (e: any) { onError(e?.message ?? '操作失败'); }
+      flash(enabled ? tr('customization.toast.enabled') : tr('customization.toast.disabled'));
+    } catch (e: any) { onError(e?.message ?? tr('customization.error.operationFailed')); }
   };
 
-  const stages = data?.stages?.length ? data.stages : FALLBACK_STAGES;
+  const stages = data?.stages?.length ? localizeStages(data.stages, tr, uiLocale, scope) : fallbackStages(tr);
   const blockMeta = useMemo(() => new Map((data?.blocks ?? []).map(b => [b.id, b])), [data]);
   const stageLabel = useMemo(() => new Map(stages.map(s => [s.id, s.label])), [stages]);
 
@@ -799,7 +866,9 @@ function ScopedCustomization(props: {
     if (!q) return null;
     return (data?.fragments ?? []).filter(f => {
       const ls = f.locales[rowLocale(f, locale)] ?? { factory: '', override: null };
+      const enLabel = CUSTOMIZATION_FRAGMENT_LABEL_EN[f.key] ?? '';
       return f.label.toLowerCase().includes(q)
+        || enLabel.toLowerCase().includes(q)
         || f.key.toLowerCase().includes(q)
         || (ls.override ?? ls.factory).toLowerCase().includes(q);
     });
@@ -858,7 +927,7 @@ function ScopedCustomization(props: {
         setPreviewError(null);
       } catch (error: any) {
         if (revision !== previewRevision.current || controller.signal.aborted) return;
-        setPreviewError(error?.message ?? '预览失败');
+        setPreviewError(error?.message ?? tr('customization.error.previewFailed'));
       } finally {
         if (revision === previewRevision.current) setPreviewLoading(false);
       }
@@ -902,8 +971,8 @@ function ScopedCustomization(props: {
   const scopeTabs = hasWecomBots ? (
     <>
       <style>{SCOPE_CSS}</style>
-      <div className="cz-scope-tabs" role="tablist" aria-label="平台">
-        {([['feishu', '飞书'], ['wecom', '企业微信']] as const).map(([id, label]) => (
+      <div className="cz-scope-tabs" role="tablist" aria-label={tr('customization.scope.ariaLabel')}>
+        {([['feishu', tr('customization.scope.feishu')], ['wecom', tr('customization.scope.wecom')]] as const).map(([id, label]) => (
           <button
             key={id}
             type="button"
@@ -919,11 +988,11 @@ function ScopedCustomization(props: {
     </>
   ) : null;
 
-  if (loadErr) return <div className="cz-page">{scopeTabs}<div className="cz-error">加载失败：{loadErr}</div></div>;
+  if (loadErr) return <div className="cz-page">{scopeTabs}<div className="cz-error">{tr('customization.error.loadFailedDetail', { error: loadErr })}</div></div>;
   if (!data) {
     return hasWecomBots
-      ? <section className="cz-page">{scopeTabs}<LoadingState label="加载自定义配置…" /></section>
-      : <LoadingState label="加载自定义配置…" />;
+      ? <section className="cz-page">{scopeTabs}<LoadingState label={tr('customization.loading')} /></section>
+      : <LoadingState label={tr('customization.loading')} />;
   }
 
   const activeStage = stages.find(s => s.id === activeTab);
@@ -936,13 +1005,15 @@ function ScopedCustomization(props: {
   const inactiveFragments = currentPreview ? stageFragments.filter(fragment => !activeKeySet.has(fragment.key)) : [];
   const activeChannelGroups: Array<{ id: string; label: string; kind: 'system-prompt' | 'hook-additional-context' | 'pty-inline' | 'terminal-echo'; fragments: Fragment[] }> = currentPreview
     ? currentPreview.channels.map(item => ({
-      id: item.id, label: item.label, kind: item.channelKind,
+      id: item.id,
+      label: customizationMetaText(CUSTOMIZATION_CHANNEL_TITLE_EN, item.label, item.label, uiLocale),
+      kind: item.channelKind,
       fragments: item.fragmentKeys.map(key => fragmentByKey.get(key)).filter((fragment): fragment is Fragment => !!fragment),
     })).filter(group => group.fragments.length > 0)
-    : [{ id: 'all', label: '全部片段（等待场景判定）', kind: 'pty-inline', fragments: activeFragments }];
+    : [{ id: 'all', label: tr('customization.channel.allPending'), kind: 'pty-inline', fragments: activeFragments }];
   const groupedActiveKeys = new Set(activeChannelGroups.flatMap(group => group.fragments.map(fragment => fragment.key)));
   const ungrouped = activeFragments.filter(fragment => !groupedActiveKeys.has(fragment.key));
-  if (ungrouped.length) activeChannelGroups.push({ id: 'other', label: '其他生效片段', kind: 'pty-inline', fragments: ungrouped });
+  if (ungrouped.length) activeChannelGroups.push({ id: 'other', label: tr('customization.channel.otherActive'), kind: 'pty-inline', fragments: ungrouped });
   const fragmentListShared: Omit<FragmentListProps, 'fragments' | 'stageTagFor'> = {
     blockMeta, locale, scope, onSaved, onError, onDirtyChange: reportDirty,
     activityFor, draftOverrides, onDraftChange: changeDraft, onConditionDraftChange: changeConditionDraft,
@@ -957,23 +1028,23 @@ function ScopedCustomization(props: {
 
       <div className="cz-head">
         <div>
-          <h1>自定义中心</h1>
+          <h1>{tr('customization.title')}</h1>
           {wecom
-            ? <p>调优企业微信会话里 botmux 内置的框架 prompt：网关每轮写进任务块的说明，以及专用 core 注入的片段。改动对所有企业微信连接生效，<b>下一轮 / 下一个会话即生效，无需重启</b>；随时可逐项恢复出厂或整体回滚。</p>
-            : <p>调优 botmux 内置的框架 prompt 与内置 skill。所有改动<b>下一个会话即生效，无需重启 daemon</b>；随时可逐项恢复出厂或整体回滚。</p>}
+            ? <p>{tr('customization.subtitleWecomPrefix')}<b>{tr('customization.subtitleWecomStrong')}</b>{tr('customization.subtitleWecomSuffix')}</p>
+            : <p>{tr('customization.subtitleFeishuPrefix')}<b>{tr('customization.subtitleFeishuStrong')}</b>{tr('customization.subtitleFeishuSuffix')}</p>}
         </div>
       </div>
 
       {scopeTabs}
-      {wecom ? <p className="cz-scope-note">角色与业务提示词在各企业微信连接的 Bot 配置里设置；这里只调 botmux 内置的框架文案，与飞书那套互不影响。</p> : null}
+      {wecom ? <p className="cz-scope-note">{tr('customization.scopeNoteWecom')}</p> : null}
 
       {/* master switch */}
       <div className="cz-master">
         <div className="cz-master-txt">
-          <b>{wecom ? '启用企业微信自定义' : '启用自定义'}</b>
+          <b>{wecom ? tr('customization.master.enableWecom') : tr('customization.master.enableFeishu')}</b>
           <span>{wecom
-            ? '只作用于企业微信连接；关闭后这套覆盖立即停用、但不删除。飞书那套不受影响。'
-            : '关闭后所有覆盖立即停用、但不删除——排查「是不是我改的 prompt 导致的」时一键回到出厂行为。'}</span>
+            ? tr('customization.master.descWecom')
+            : tr('customization.master.descFeishu')}</span>
         </div>
         <label className="toggle-row cz-master-switch">
           <input type="checkbox" checked={data.enabled} onChange={e => void setEnabled(e.currentTarget.checked)} />
@@ -1004,7 +1075,7 @@ function ScopedCustomization(props: {
                 className={`cz-stage-tab${activeTab === 'skills' ? ' cz-stage-tab-on' : ''}`}
                 onClick={() => { if (activeTab !== 'skills') switchWithGuard(() => setTab('skills')); }}
               >
-                内置 Skill
+                {tr('customization.tab.skills')}
                 {skillsModified > 0 ? <span className="cz-tab-badge">{skillsModified}</span> : null}
               </button>
             </>
@@ -1023,29 +1094,29 @@ function ScopedCustomization(props: {
               <input
                 className="cz-search"
                 type="search"
-                placeholder="搜索提示词名称 / key / 文案…"
+                placeholder={tr('customization.search.placeholder')}
                 value={query}
                 onChange={e => setQuery(e.target.value)}
               />
             </>
           ) : <div className="cz-toolbar-spacer" />}
           <div className="cz-toolbar-spacer" />
-          <button className="cz-btn cz-btn-ghost" onClick={() => setShowHistory(h => !h)}>历史 / 回滚 ({data.history.length})</button>
-          <a className="cz-btn cz-btn-ghost" href={czPath('/api/customization/export', scope)} download>导出 bundle</a>
-          <button className="cz-btn cz-btn-ghost" onClick={() => setShowImport(true)}>导入 bundle</button>
-          <button className="cz-btn cz-btn-danger" onClick={async () => { if (await ask({ title: '全部恢复出厂', message: wecom ? '把企业微信这套 prompt 覆盖全部恢复出厂？飞书那套不受影响；会先存快照，可回滚撤回。' : '把所有 prompt/skill 覆盖恢复出厂？会先存快照，可回滚撤回。', danger: true, confirmLabel: '恢复出厂' })) { await post('/api/customization/reset-all'); flash('已全部恢复出厂'); } }}>全部恢复出厂</button>
+          <button className="cz-btn cz-btn-ghost" onClick={() => setShowHistory(h => !h)}>{tr('customization.toolbar.history', { count: data.history.length })}</button>
+          <a className="cz-btn cz-btn-ghost" href={czPath('/api/customization/export', scope)} download>{tr('customization.toolbar.export')}</a>
+          <button className="cz-btn cz-btn-ghost" onClick={() => setShowImport(true)}>{tr('customization.toolbar.import')}</button>
+          <button className="cz-btn cz-btn-danger" onClick={async () => { if (await ask({ title: tr('customization.toolbar.resetAll'), message: wecom ? tr('customization.resetAll.messageWecom') : tr('customization.resetAll.messageFeishu'), danger: true, confirmLabel: tr('customization.fragment.resetFactory') })) { await post('/api/customization/reset-all'); flash(tr('customization.toast.resetAllDone')); } }}>{tr('customization.toolbar.resetAll')}</button>
         </div>
 
         {showHistory ? (
           <div className="cz-section">
-            <header><span className="cz-dot" /><h2>改动历史</h2><span className="cz-sub">回滚本身也存快照，非破坏式</span></header>
+            <header><span className="cz-dot" /><h2>{tr('customization.history.title')}</h2><span className="cz-sub">{tr('customization.history.sub')}</span></header>
             <div className="cz-section-body">
-              {data.history.length === 0 ? <div className="cz-hint">（暂无历史）</div> : data.history.map(s => (
+              {data.history.length === 0 ? <div className="cz-hint">{tr('customization.history.empty')}</div> : data.history.map(s => (
                 <div key={s.id} className="cz-hist-row">
-                  <span className="cz-hist-when">{rel(s.at)}</span>
+                  <span className="cz-hist-when">{formatCustomizationRelTime(s.at, tr)}</span>
                   <span className="cz-hist-label">{s.label}</span>
-                  <span className="cz-hist-sum">prompt {s.summary.promptKeys} · skill {s.summary.skills} · {s.summary.enabled ? 'on' : 'off'}</span>
-                  <button className="cz-link" onClick={async () => { if (await ask({ title: '回滚快照', message: '回滚到此快照？回滚本身也会存快照，非破坏式。', confirmLabel: '回滚' })) { await post('/api/customization/rollback', { id: s.id }); flash('已回滚'); } }}>回滚到此</button>
+                  <span className="cz-hist-sum">{tr('customization.history.summary', { prompts: s.summary.promptKeys, skills: s.summary.skills, state: s.summary.enabled ? 'on' : 'off' })}</span>
+                  <button className="cz-link" onClick={async () => { if (await ask({ title: tr('customization.history.rollbackTitle'), message: tr('customization.history.rollbackMessage'), confirmLabel: tr('customization.history.rollbackConfirm') })) { await post('/api/customization/rollback', { id: s.id }); flash(tr('customization.toast.rolledBack')); } }}>{tr('customization.history.rollbackBtn')}</button>
                 </div>
               ))}
             </div>
@@ -1065,18 +1136,18 @@ function ScopedCustomization(props: {
               pathSummary={currentPreview?.pathSummary}
               loading={previewLoading}
             />
-            <div className="cz-mobile-workbench-tabs" role="tablist" aria-label="工作区">
-              <button type="button" role="tab" aria-selected={mobilePane === 'edit'} onClick={() => setMobilePane('edit')}>编辑片段</button>
-              <button type="button" role="tab" aria-selected={mobilePane === 'preview'} onClick={() => setMobilePane('preview')}>最终效果</button>
+            <div className="cz-mobile-workbench-tabs" role="tablist" aria-label={tr('customization.workbench.ariaLabel')}>
+              <button type="button" role="tab" aria-selected={mobilePane === 'edit'} onClick={() => setMobilePane('edit')}>{tr('customization.workbench.editTab')}</button>
+              <button type="button" role="tab" aria-selected={mobilePane === 'preview'} onClick={() => setMobilePane('preview')}>{tr('customization.workbench.previewTab')}</button>
             </div>
             <div className="cz-workbench">
               <div className={`cz-editor-pane${mobilePane === 'preview' ? ' cz-narrow-hidden' : ''}`}>
                 {!searching && activeStage ? <p className="cz-stage-blurb">{activeStage.blurb}</p> : null}
                 {searching ? (
                   <div className="cz-section">
-                    <header><span className="cz-dot" /><h2>搜索结果</h2><span className="cz-sub">{searchResults!.length} 条匹配（跨全部阶段；当前语言 {locale.toUpperCase()}）</span></header>
+                    <header><span className="cz-dot" /><h2>{tr('customization.search.title')}</h2><span className="cz-sub">{tr('customization.search.sub', { count: searchResults!.length, locale: locale.toUpperCase() })}</span></header>
                     <div className="cz-section-body">
-                      {searchResults!.length === 0 ? <div className="cz-hint">没有匹配的提示词。</div> : <FragmentBlockList
+                      {searchResults!.length === 0 ? <div className="cz-hint">{tr('customization.search.empty')}</div> : <FragmentBlockList
                         {...fragmentListShared}
                         fragments={searchResults!}
                         stageTagFor={fragment => stageLabel.get(fragment.stage) ?? fragment.stage}
@@ -1086,13 +1157,13 @@ function ScopedCustomization(props: {
                 ) : (
                   <>
                     <div className="cz-section cz-active-section">
-                      <header><span className="cz-dot" /><h2>当前场景实际注入的片段（{activeFragments.length} 条）</h2><span className="cz-sub">按真实通道与注入顺序</span></header>
+                      <header><span className="cz-dot" /><h2>{tr('customization.active.title', { count: activeFragments.length })}</h2><span className="cz-sub">{tr('customization.active.sub')}</span></header>
                       <div className="cz-section-body">
-                        {activeFragments.length === 0 ? <div className="cz-hint">当前场景没有框架片段注入。</div> : activeChannelGroups.map(group => (
+                        {activeFragments.length === 0 ? <div className="cz-hint">{tr('customization.active.empty')}</div> : activeChannelGroups.map(group => (
                           <div className="cz-active-channel" key={group.id} data-active-channel={group.id}>
                             <div className="cz-active-channel-head">
-                              {group.id !== 'all' ? <span className={`cz-channel-badge cz-channel-${group.kind}`}>{channelBadge(group.kind)}</span> : null}
-                              <b>{group.label}</b><span>{group.fragments.length} 条</span>
+                              {group.id !== 'all' ? <span className={`cz-channel-badge cz-channel-${group.kind}`}>{channelBadge(group.kind, tr)}</span> : null}
+                              <b>{group.label}</b><span>{tr('customization.active.count', { count: group.fragments.length })}</span>
                             </div>
                             <FragmentBlockList {...fragmentListShared} fragments={group.fragments} />
                           </div>
@@ -1108,14 +1179,14 @@ function ScopedCustomization(props: {
                   </>
                 )}
                 <div className="cz-legend">
-                  <span><i className="cz-sq cz-sq-editable" />可编辑：点击就地改</span>
-                  <span><i className="cz-sq cz-sq-conditional" />条件行：下拉决定是否注入</span>
-                  <span className="cz-chip cz-chip-ph" style={{ fontSize: 10 }}>{'{占位符}'}</span> 删不得，保存时校验
-                  <span className="cz-hint">「注入条件」说明该文案何时出现；改文案不影响注入开关</span>
+                  <span><i className="cz-sq cz-sq-editable" />{tr('customization.legend.editable')}</span>
+                  <span><i className="cz-sq cz-sq-conditional" />{tr('customization.legend.conditional')}</span>
+                  <span className="cz-chip cz-chip-ph" style={{ fontSize: 10 }}>{tr('customization.legend.placeholderChip')}</span> {tr('customization.legend.placeholderDesc')}
+                  <span className="cz-hint">{tr('customization.legend.gateHint')}</span>
                 </div>
                 {wecom
-                  ? <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如回复发送方式那一行），但机器人可能因此无法把回复发回企业微信。拿不准就点「恢复出厂」。</div>
-                  : <div className="cz-callout">⚠ 逃生阀：可以删掉命脉指令（如 <code>botmux send</code>），但机器人可能因此无法把回复发回飞书。拿不准就点「恢复出厂」。</div>}
+                  ? <div className="cz-callout">{tr('customization.callout.wecom')}</div>
+                  : <div className="cz-callout">{tr('customization.callout.feishuPrefix')}<code>botmux send</code>{tr('customization.callout.feishuSuffix')}</div>}
               </div>
               <CustomizationPreviewPanel
                 preview={currentPreview}
@@ -1131,8 +1202,8 @@ function ScopedCustomization(props: {
           /* skills tab */
           <div className="cz-section">
             <header>
-              <span className="cz-dot" /><h2>内置 Skill 覆盖</h2>
-              <span className="cz-sub">{data.skills.length} 个内置技能 · {skillsModified} 个已改/停用</span>
+              <span className="cz-dot" /><h2>{tr('customization.skills.title')}</h2>
+              <span className="cz-sub">{tr('customization.skills.sub', { total: data.skills.length, modified: skillsModified })}</span>
             </header>
             <div className="cz-section-body">
               {data.skills.map(s => <SkillRowView key={s.name} skill={s} onSaved={onSaved} onError={onError} onDirtyChange={reportDirty} />)}

@@ -6,6 +6,7 @@
  */
 import { getBot, getOwnerOpenId } from '../bot-registry.js';
 import { republishResolvedAllowedUsersDescriptor } from '../bot-registry.js';
+import { botHasConfiguredAllowlist } from '../core/bot-allowlist.js';
 import { rmwBotEntry } from './config-store.js';
 import { mutateBotEntryAndGrantState, mutateGrantState } from './grant-state-store.js';
 import { objectGrantTx, parseGrantKey, type GrantTx } from './grant-state.js';
@@ -39,6 +40,54 @@ function applyGrantExpiry(tx: GrantTx, grantKey: string, expiresAt: number | und
 export function getGrantExpiresAt(larkAppId: string, grantKey: string): number | undefined {
   const rec = getBot(larkAppId).config.grantExpiryState?.[grantKey];
   return typeof rec?.expiresAt === 'number' ? rec.expiresAt : undefined;
+}
+
+type GlobalRemovalTxResult = { removed: boolean; changed: boolean; wouldOpenBot: boolean };
+
+/**
+ * Remove one global grant and its quota/expiry in the current transaction.
+ *
+ * Every caller must run under mutateBotEntryAndGrantState: `entry` is the latest
+ * locked bots.json snapshot for the non-grant anchors, while tx.globalList() is
+ * the latest backend snapshot for globalGrants. If this is the final restriction
+ * anchor, keep the member AND its exhausted/expired state untouched. Removing
+ * only the quota/expiry would accidentally turn a retained grant into unlimited
+ * or permanent access; removing the member would open talk + operate to everyone.
+ */
+function removeGlobalGrantTx(
+  larkAppId: string,
+  entry: any,
+  tx: GrantTx,
+  openId: string,
+): GlobalRemovalTxResult {
+  const currentGlobal = tx.globalList();
+  if (currentGlobal.includes(openId)) {
+    const remainingGlobal = currentGlobal.filter(id => id !== openId);
+    // 锁内/事务提交快照（磁盘 + 授权库）：判定提交后的持久态不会 open。
+    const diskCandidate = {
+      ...getBot(larkAppId).config,
+      allowedUsers: entry.allowedUsers,
+      allowedChatGroups: entry.allowedChatGroups,
+      ownerOpenId: entry.ownerOpenId,
+      p2pOpen: entry.p2pOpen,
+      globalGrants: remainingGlobal,
+    };
+    // 本进程 live 快照：另一写者可能已把锚点（含新的 globalGrants 成员）落盘但尚未
+    // 回放进内存。live 的 global 名单必须独立从 live config 删除目标，不能复用事务
+    // remainingGlobal——否则 disk-only 的新成员会被误当成 live 锚点（Kimi P2 6496440015）。
+    const liveConfig = getBot(larkAppId).config;
+    const liveGlobal = Array.isArray(liveConfig.globalGrants) ? liveConfig.globalGrants : [];
+    const liveCandidate = { ...liveConfig, globalGrants: liveGlobal.filter(id => id !== openId) };
+    if (!botHasConfiguredAllowlist({ config: diskCandidate })
+      || !botHasConfiguredAllowlist({ config: liveCandidate })) {
+      return { removed: false, changed: false, wouldOpenBot: true };
+    }
+  }
+  const qk = globalQuotaKey(openId);
+  const removed = tx.globalRemove(openId);
+  const qChanged = tx.quotaSet(qk, null);
+  const expiryChanged = tx.expirySet(qk, null);
+  return { removed, changed: removed || qChanged || expiryChanged, wouldOpenBot: false };
 }
 
 /** 把目标 open_id 映射回 allowedUsers 里的 raw 条目（可能是 email，也可能就是 open_id）。 */
@@ -117,20 +166,27 @@ export async function removeChatGrant(
 
 /**
  * scope-aware talk-only 移除：删 globalGrants 中的 openId + 其 global quota 记录。
- * talk-only，不碰 allowedUsers，无 would_open_bot 守卫（清空它不放大 operate）。
+ * talk-only，不碰 allowedUsers。
+ *
+ * P1 权限放大守卫：当 globalGrants 是 bot 唯一的限制态锚点（allowedUsers /
+ * allowedChatGroups / ownerOpenId / p2pOpen 均空）时，删空会让 botHasConfiguredAllowlist()
+ * 变 false，evaluateTalk 与 canOperate 都回退到「空名单=open」，等于全员可对话/操作。
+ * 故在同一把 RMW/事务锁内按撤销后的候选配置判定，会翻成 open 就不写并返回
+ * would_open_bot（与 revokeGrant 的 allowedUsers 守卫同义）；批量/并发由锁内判定覆盖。
  */
 export async function removeGlobalGrant(
   larkAppId: string, openId: string,
 ): Promise<{ ok: true; removed: boolean } | Fail> {
   try { getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
-  const qk = globalQuotaKey(openId);
-  const r = await mutateGrantState<{ removed: boolean }>(larkAppId, (tx) => {
-    const removed = tx.globalRemove(openId);
-    const qChanged = tx.quotaSet(qk, null);
-    const expiryChanged = tx.expirySet(qk, null);
-    return { write: removed || qChanged || expiryChanged, result: { removed } };
+  const r = await mutateBotEntryAndGrantState<{ removed: boolean } | { guard: 'would_open_bot' }>(larkAppId, (entry, tx) => {
+    const removal = removeGlobalGrantTx(larkAppId, entry, tx, openId);
+    if (removal.wouldOpenBot) {
+      return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
+    }
+    return { entryChanged: false, grantsChanged: removal.changed, result: { removed: removal.removed } };
   });
   if (!r.ok) return r;
+  if ('guard' in r.result) return { ok: false, reason: r.result.guard };
   logger.info(`[grant:${larkAppId}] -global ${openId} (quota exhausted/heal)`);
   return { ok: true, removed: r.result.removed };
 }
@@ -148,17 +204,25 @@ export async function removeExpiredGrant(
 ): Promise<{ ok: true; removed: boolean } | Fail> {
   try { getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const grantKey = scope === 'chat' ? chatQuotaKey(chatId!, openId) : globalQuotaKey(openId);
-  const r = await mutateGrantState<{ removed: boolean }>(larkAppId, (tx) => {
+  const r = await mutateBotEntryAndGrantState<{ removed: boolean } | { guard: 'would_open_bot' }>(larkAppId, (entry, tx) => {
     const current = tx.expiryGet(grantKey);
     if (current !== observedExpiresAt || current > now) {
-      return { write: false, result: { removed: false } };
+      return { entryChanged: false, grantsChanged: false, result: { removed: false } };
     }
-    const removed = scope === 'chat' ? tx.chatRemove(chatId!, openId) : tx.globalRemove(openId);
+    if (scope === 'global') {
+      const removal = removeGlobalGrantTx(larkAppId, entry, tx, openId);
+      if (removal.wouldOpenBot) {
+        return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
+      }
+      return { entryChanged: false, grantsChanged: removal.changed, result: { removed: removal.removed } };
+    }
+    const removed = tx.chatRemove(chatId!, openId);
     const qChanged = tx.quotaSet(grantKey, null);
     const expiryChanged = tx.expirySet(grantKey, null);
-    return { write: removed || qChanged || expiryChanged, result: { removed } };
+    return { entryChanged: false, grantsChanged: removed || qChanged || expiryChanged, result: { removed } };
   });
   if (!r.ok) return r;
+  if ('guard' in r.result) return { ok: false, reason: r.result.guard };
   if (r.result.removed) logger.info(`[grant:${larkAppId}] expired ${grantKey}`);
   return { ok: true, removed: r.result.removed };
 }
@@ -217,7 +281,7 @@ export async function consumeQuota(
   type Res = { tracked: boolean; allow: boolean; exhausted: boolean; used: number; limit: number };
   const initLimitRaw = typeof defaultLimit === 'number' && Number.isInteger(defaultLimit) && defaultLimit > 0 ? defaultLimit : 0;
   const now = expiredGrant?.now ?? Date.now();
-  const r = await mutateGrantState<Res>(larkAppId, (tx) => {
+  const r = await mutateBotEntryAndGrantState<Res>(larkAppId, (entry, tx) => {
     // grantCleared: 事务内是否真的清掉了整条 grant（CAS 命中）；清掉了就必须落盘。
     let grantCleared = false;
     // 交集原子清理（收口在同一个事务，基于**事务内快照**而非陈旧 evaluate 观察值决策）：
@@ -235,12 +299,22 @@ export async function consumeQuota(
         // 当前 expiry 确已过期 → 原子清整条 grant，回落 default
         if (expiredGrant.scope === 'chat' && expiredGrant.chatId) {
           tx.chatRemove(expiredGrant.chatId, expiredGrant.openId);
+          tx.quotaSet(quotaKey, null);
+          tx.expirySet(quotaKey, null);
+          grantCleared = true;
         } else if (expiredGrant.scope === 'global') {
-          tx.globalRemove(expiredGrant.openId);
+          const removal = removeGlobalGrantTx(larkAppId, entry, tx, expiredGrant.openId);
+          if (removal.wouldOpenBot) {
+            // 到期记录必须留下来维持限制态；本条不得转入 oncall/default 放行。
+            const rec = tx.quotaGet(quotaKey);
+            return {
+              entryChanged: false,
+              grantsChanged: false,
+              result: { tracked: true, allow: false, exhausted: true, used: rec?.used ?? 0, limit: rec?.limit ?? 0 },
+            };
+          }
+          grantCleared = removal.changed;
         }
-        tx.quotaSet(quotaKey, null);
-        tx.expirySet(quotaKey, null);
-        grantCleared = true;
       } else {
         // 当前无 expiry（永久 / 已被整条清）或 expiry 在未来（已续期）→ grant 仍 live 或该用户已
         // 非成员：靠**当前是否仍是成员**决定是否抑制 default。
@@ -254,21 +328,22 @@ export async function consumeQuota(
     }
     const rec = tx.quotaGet(quotaKey);
     if (!rec) {
-      if (!initLimit) return { write: grantCleared, result: { tracked: false, allow: true, exhausted: false, used: 0, limit: 0 } };
+      if (!initLimit) return { entryChanged: false, grantsChanged: grantCleared, result: { tracked: false, allow: true, exhausted: false, used: 0, limit: 0 } };
       // 懒初始化：defaultLimit 生效，首次命中即 used=1
       tx.quotaSet(quotaKey, { limit: initLimit, used: 1 });
-      return { write: true, result: { tracked: true, allow: true, exhausted: 1 >= initLimit, used: 1, limit: initLimit } };
+      return { entryChanged: false, grantsChanged: true, result: { tracked: true, allow: true, exhausted: 1 >= initLimit, used: 1, limit: initLimit } };
     }
     if (rec.used >= rec.limit) {
-      return { write: false, result: { tracked: true, allow: false, exhausted: true, used: rec.used, limit: rec.limit } };
+      return { entryChanged: false, grantsChanged: false, result: { tracked: true, allow: false, exhausted: true, used: rec.used, limit: rec.limit } };
     }
     const used = rec.used + 1;
     tx.quotaSet(quotaKey, { ...rec, used });
-    return { write: true, result: { tracked: true, allow: true, exhausted: used >= rec.limit, used, limit: rec.limit } };
+    return { entryChanged: false, grantsChanged: true, result: { tracked: true, allow: true, exhausted: used >= rec.limit, used, limit: rec.limit } };
   });
   if (!r.ok) throw new Error(`consumeQuota RMW failed: ${r.reason}`);
   // 已提交的成员/额度改动已按操作回放进内存；未写盘的「已超额」也把内存额度对齐到持久层快照。
-  if (r.result.tracked) {
+  // limit=0 是最后 global 锚点到期的 fail-closed 拒绝标记，不能写成非法 quota 记录。
+  if (r.result.tracked && r.result.limit > 0) {
     const tx = objectGrantTx(bot.config);
     const current = tx.quotaGet(quotaKey);
     tx.quotaSet(quotaKey, {
@@ -290,10 +365,10 @@ export async function consumeDispatchLaunchQuotaOnce(
   const { larkAppId, quotaKey, receiptId, sourceOpenId, grantChatId } = input;
   getBot(larkAppId); // throw → 调用方 fail-closed
   const chargedAt = new Date().toISOString();
-  const r = await mutateGrantState<{ allow: boolean }>(larkAppId, (tx) => {
+  const r = await mutateBotEntryAndGrantState<{ allow: boolean }>(larkAppId, (entry, tx) => {
     const existing = tx.receiptGet(receiptId);
     if (existing && typeof existing.allow === 'boolean') {
-      return { write: false, result: { allow: existing.allow } };
+      return { entryChanged: false, grantsChanged: false, result: { allow: existing.allow } };
     }
     const rec = tx.quotaGet(quotaKey);
     const chatGrantMatches = grantChatId !== undefined
@@ -309,15 +384,16 @@ export async function consumeDispatchLaunchQuotaOnce(
       if (quota.used >= quota.limit) {
         if (quotaKey.startsWith('chat:') && grantChatId) {
           tx.chatRemove(grantChatId, sourceOpenId);
+          tx.quotaSet(quotaKey, null);
+          tx.expirySet(quotaKey, null);
         } else if (quotaKey.startsWith('global:')) {
-          tx.globalRemove(sourceOpenId);
+          // If this is the last anchor, retain the now-exhausted quota record.
+          removeGlobalGrantTx(larkAppId, entry, tx, sourceOpenId);
         }
-        tx.quotaSet(quotaKey, null);
-        tx.expirySet(quotaKey, null);
       }
     }
     tx.receiptSet(receiptId, { allow, chargedAt });
-    return { write: true, result: { allow } };
+    return { entryChanged: false, grantsChanged: true, result: { allow } };
   });
   if (!r.ok) throw new Error(`dispatch launch quota RMW failed: ${r.reason}`);
   return { allow: r.result.allow };
@@ -343,19 +419,20 @@ export async function consumeCollabAdmissionOnce(
   const { larkAppId, receiptId, quotaKey, sourceOpenId, reason } = input;
   getBot(larkAppId); // throw → 调用方 fail-closed
   const chargedAt = new Date().toISOString();
-  const r = await mutateGrantState<{ allow: boolean; used: number; chargedAt: string; reason?: string; quotaKey?: string }>(larkAppId, (tx) => {
+  const r = await mutateBotEntryAndGrantState<{ allow: boolean; used: number; chargedAt: string; reason?: string; quotaKey?: string }>(larkAppId, (entry, tx) => {
     const existing = tx.receiptGet(receiptId);
     if (existing && typeof existing.allow === 'boolean') {
       // G2：命中早退回放完整持久回执（含 chargedAt/reason/quotaKey），不拼接当前输入。
       return {
-        write: false,
+        entryChanged: false,
+        grantsChanged: false,
         result: { allow: existing.allow, used: existing.used ?? 0, chargedAt: existing.chargedAt, reason: existing.reason, quotaKey: existing.quotaKey },
       };
     }
     // 免额度：无 quotaKey → 直接放行，写 used=0 回执。
     if (!quotaKey) {
       tx.receiptSet(receiptId, { allow: true, chargedAt, used: 0, reason, quotaKey: undefined });
-      return { write: true, result: { allow: true, used: 0, chargedAt, reason, quotaKey: undefined } };
+      return { entryChanged: false, grantsChanged: true, result: { allow: true, used: 0, chargedAt, reason, quotaKey: undefined } };
     }
     // G1：来源 scope 由 quotaKey 决定，不靠 grantChatId 是否存在。
     const scope = parseGrantKey(quotaKey);
@@ -375,15 +452,15 @@ export async function consumeCollabAdmissionOnce(
       if (quota.used >= quota.limit) {
         if (scope?.scope === 'chat') {
           tx.chatRemove(scope.chatId, sourceOpenId);
+          tx.quotaSet(quotaKey, null);
+          tx.expirySet(quotaKey, null);
         } else if (scope?.scope === 'global') {
-          tx.globalRemove(sourceOpenId);
+          removeGlobalGrantTx(larkAppId, entry, tx, sourceOpenId);
         }
-        tx.quotaSet(quotaKey, null);
-        tx.expirySet(quotaKey, null);
       }
     }
     tx.receiptSet(receiptId, { allow, chargedAt, used, reason, quotaKey });
-    return { write: true, result: { allow, used, chargedAt, reason, quotaKey } };
+    return { entryChanged: false, grantsChanged: true, result: { allow, used, chargedAt, reason, quotaKey } };
   });
   if (!r.ok) throw new Error(`collab admission quota RMW failed: ${r.reason}`);
   return { allow: r.result.allow, used: r.result.used, chargedAt: r.result.chargedAt, reason: r.result.reason, quotaKey: r.result.quotaKey };
@@ -402,18 +479,19 @@ export async function consumeCollabKickoffOnce(
   const { larkAppId, receiptId, quotaKey, sourceOpenId, reason } = input;
   getBot(larkAppId); // throw → 调用方 fail-closed
   const chargedAt = new Date().toISOString();
-  const r = await mutateGrantState<{ allow: boolean; used: number; chargedAt: string; reason?: string; quotaKey?: string }>(larkAppId, (tx) => {
+  const r = await mutateBotEntryAndGrantState<{ allow: boolean; used: number; chargedAt: string; reason?: string; quotaKey?: string }>(larkAppId, (entry, tx) => {
     const existing = tx.receiptGet(receiptId);
     if (existing && typeof existing.allow === 'boolean') {
       return {
-        write: false,
+        entryChanged: false,
+        grantsChanged: false,
         result: { allow: existing.allow, used: existing.used ?? 0, chargedAt: existing.chargedAt, reason: existing.reason, quotaKey: existing.quotaKey },
       };
     }
     // 免额度：无 quotaKey → 直接放行，写 used=0 回执。
     if (!quotaKey) {
       tx.receiptSet(receiptId, { allow: true, chargedAt, used: 0, reason, quotaKey: undefined });
-      return { write: true, result: { allow: true, used: 0, chargedAt, reason, quotaKey: undefined } };
+      return { entryChanged: false, grantsChanged: true, result: { allow: true, used: 0, chargedAt, reason, quotaKey: undefined } };
     }
     // 来源 scope 由 quotaKey 决定（chat/global），与 consumeCollabAdmissionOnce 一致。
     const scope = parseGrantKey(quotaKey);
@@ -433,15 +511,15 @@ export async function consumeCollabKickoffOnce(
       if (quota.used >= quota.limit) {
         if (scope?.scope === 'chat') {
           tx.chatRemove(scope.chatId, sourceOpenId);
+          tx.quotaSet(quotaKey, null);
+          tx.expirySet(quotaKey, null);
         } else if (scope?.scope === 'global') {
-          tx.globalRemove(sourceOpenId);
+          removeGlobalGrantTx(larkAppId, entry, tx, sourceOpenId);
         }
-        tx.quotaSet(quotaKey, null);
-        tx.expirySet(quotaKey, null);
       }
     }
     tx.receiptSet(receiptId, { allow, chargedAt, used, reason, quotaKey });
-    return { write: true, result: { allow, used, chargedAt, reason, quotaKey } };
+    return { entryChanged: false, grantsChanged: true, result: { allow, used, chargedAt, reason, quotaKey } };
   });
   if (!r.ok) throw new Error(`collab kickoff quota RMW failed: ${r.reason}`);
   return { allow: r.result.allow, used: r.result.used, chargedAt: r.result.chargedAt, reason: r.result.reason, quotaKey: r.result.quotaKey };
@@ -509,9 +587,8 @@ export async function removeAllowedChatGroup(
 
 /**
  * 彻底撤销：同一次读改写内删 chatGrants[chatId]、全局 allowedUsers（email 反查）与
- * globalGrants（全局对话授权）。bots.json 后端下三支同一次落盘；SQLite 后端下授权事务嵌在
- * bots.json 锁内先提交（见 mutateBotEntryAndGrantState）。三重防开放守卫只约束 allowedUsers 这一支（operate/owner 安全），
- * chatGrants / globalGrants 是 talk-only，删空不会让 bot 对所有人开放 operate，无需守卫：
+ * bots.json 后端下三支同一次落盘；SQLite 后端下授权事务嵌在 bots.json 锁内先提交（见 mutateBotEntryAndGrantState）。
+ * allowedUsers 与 globalGrants 都有锁内防开放守卫：任一者是最后一个限制态锚点时都不能删到 open。
  *   #2  禁止撤销当前 owner 本人（否则 owner 身份会漂移到别人）。
  *   R2#3 移除后运行时 resolvedAllowedUsers 不能变空（catch 未解析 email 导致 resolved 空）。
  *   R3#3 在 RMW 锁内按最新磁盘 entry 再判一次（catch 并发写把 allowlist 删空）。
@@ -538,23 +615,23 @@ export async function revokeGrant(
     if (willRemoveGlobal && rawList.filter(u => u !== rawEntry).length === 0) {
       return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
     }
+    const globalRemoval = removeGlobalGrantTx(larkAppId, entry, tx, openId);
+    if (globalRemoval.wouldOpenBot) {
+      return { entryChanged: false, grantsChanged: false, result: { guard: 'would_open_bot' as const } };
+    }
     const chat = tx.chatRemove(chatId, openId);
     let global = false;
     if (willRemoveGlobal) {
       entry.allowedUsers = rawList.filter((u: string) => u !== rawEntry);
       global = true;
     }
-    // 全局对话授权（talk-only）：从 globalGrants 移除 open_id。与 allowedUsers 无关，
-    // 因此不受 would_open_bot 守卫约束（清空它只是收回对话权，不会让 bot 对所有人开放 operate）。
-    const globalTalk = tx.globalRemove(openId);
-    // 手动 /revoke 一并清两 scope 的额度与有效期记录（与三支授权同一次读改写）。
+    const globalTalk = globalRemoval.removed;
+    // 手动 /revoke 一并清本群额度与有效期；global 两支已由共享守卫清理或保留。
     const qChat = tx.quotaSet(chatQuotaKey(chatId, openId), null);
-    const qGlobal = tx.quotaSet(globalQuotaKey(openId), null);
     const eChat = tx.expirySet(chatQuotaKey(chatId, openId), null);
-    const eGlobal = tx.expirySet(globalQuotaKey(openId), null);
     return {
       entryChanged: global,
-      grantsChanged: chat || globalTalk || qChat || qGlobal || eChat || eGlobal,
+      grantsChanged: chat || globalRemoval.changed || qChat || eChat,
       result: { chat, global, globalTalk },
     };
   });

@@ -2,7 +2,7 @@ import { getMessageThreadId, listChatMessagesUntil } from '../im/lark/client.js'
 import { getBotOpenId } from '../bot-registry.js';
 import { readGroupProgress, saveGroupCount, type ProgressCursor } from './group-context-progress.js';
 import { parseApiMessage, createImgNumberer, extractResources, cardContentHasUpgradeFallback, resolveMergedCardContent, structuredMentionRefs, rawPlaceholderText, postMentionRefs } from '../im/lark/message-parser.js';
-import { GROUP_CONTEXT_CARD_CONTENT_VERSION, isRuntimeOnlyLegacyCard } from '../im/lark/group-context-card.js';
+import { GROUP_CONTEXT_CARD_CONTENT_VERSION, analyzeLegacyCard, isRuntimeOnlyLegacyCard } from '../im/lark/group-context-card.js';
 import { projectObservedGroupContextCard } from './group-context-card-source.js';
 import { getGroupContextSettings } from './group-context-settings-store.js';
 import { getGroupContextMessage, upsertGroupContextMessage } from './group-context-store.js';
@@ -203,9 +203,17 @@ async function countSince(request: GroupContextTurnRequest, threadId: string | u
         }
         continue;
       }
+      const legacyCardAnalysis = analyzeLegacyCard(detail.structuredContent);
       if (isGroupContextNoise(resolved) || isPureLegacyRuntimeStatus(resolved)
         || isRuntimeOnlyLegacyCard(detail.structuredContent)) continue;
-      if (resolved.needsCardProjection || isUnavailableGroupContextCard(resolved) || cardContentHasUpgradeFallback(resolved.text)) {
+      // An unknown labeled action is not proven runtime chrome. The structural
+      // analyzer marks it explicitly; text heuristics still see the status
+      // prefix, so count the card instead of reporting an unverified interval.
+      const unknownActionOnly = Boolean(
+        legacyCardAnalysis?.unknownAction && !legacyCardAnalysis.authored,
+      );
+      if (resolved.needsCardProjection || cardContentHasUpgradeFallback(resolved.text)
+        || (isUnavailableGroupContextCard(resolved) && !unknownActionOnly)) {
         throw new Error('Unverified card');
       }
     }
