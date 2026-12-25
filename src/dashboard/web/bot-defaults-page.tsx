@@ -15628,7 +15628,9 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
             ? { substituteIntentPlugin: body.substituteIntentPlugin || undefined }
             : {}),
           ...(body.codexAppSubstituteSteer !== undefined
-            ? { codexAppSubstituteSteer: body.codexAppSubstituteSteer }
+            // Default-off is persisted as absent (store deletes false); mirror
+            // that so the row never carries a defined false key.
+            ? { codexAppSubstituteSteer: body.codexAppSubstituteSteer === true ? true : undefined }
             : {}),
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
