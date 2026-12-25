@@ -38,3 +38,13 @@ it('switches models without reusing stale display names and respects missing or 
     expect(personalReplyPolicy(unchanged, { usage })).toBe(unchanged);
   }
 });
+
+it.each(['raw', 'expanded'])('keeps mentions inert in %s text fallback', kind => {
+  const tag = '<at user_id="all">all</at>';
+  const original = '1 < 2 ' + (kind === 'raw' ? tag.repeat(4100) : tag + 'line\n'.repeat(6000));
+  const message = substituteOwnerMessage(original);
+  expect(message.msg_type).toBe('text');
+  const { text } = JSON.parse(message.content);
+  expect(/<\/?at\b/i.test(text)).toBe(false);
+  expect(text.replaceAll('\u200b', '') === original).toBe(true);
+});

@@ -356,6 +356,10 @@ export class OutputDeliveryJournal {
 }
 
 const journals = new Map<string, OutputDeliveryJournal>();
+export function hasOutputDeliveryJournal(dataDir: string, appId: string): boolean {
+  return isOutputJournalAppId(appId) && existsSync(join(dataDir, 'output-delivery-journals', `${appId}.db`));
+}
+
 export function outputDeliveryJournal(dataDir: string, appId: string): OutputDeliveryJournal {
   const key = `${dataDir}:${appId}`;
   let journal = journals.get(key);

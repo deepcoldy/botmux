@@ -185,7 +185,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
 });
 
 it.each([{ ignoredSenderOpenIds: ['ou_owner'] }, { ignoreMentionsBetweenTargets: true },
-  { ownerCommandChats: [] }, { excludedChats: ['oc_group'] }, { enableGroup: false }])(
+  { ownerCommandEnabled: false }, { ownerCommandChats: [] }, { excludedChats: ['oc_group'] }, { enableGroup: false }])(
   'suppresses a platform owner command revoked during grant %j', async change => {
     const deps = platformDeps();
     const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_group'] };

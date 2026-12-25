@@ -9760,7 +9760,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     expect(personalRuntimeFixture.noteOwner).toHaveBeenCalled();
   });
 
-  it('personalSubstitute: suppresses a native bot signature before receipt without swallowing manual mentions', async () => {
+  it.each(['live', 'disabled', 'retargeted'])('suppresses native signature echoes but allows manual mentions (%s)', async change => {
     setupBotState({ botOpenId: MY_OPEN_ID, cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
@@ -9780,26 +9780,33 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       await capturedHandlers['im.message.receive_v1'](event);
       await flushEventWork();
     };
+    if (change !== 'live') {
+      personalRuntimeFixture.echo = true;
+      personalRuntimeFixture.global = change === 'disabled' ? undefined
+        : { ...personalRuntimeFixture.global, targetBotAppId: 'cli_other' };
+    }
     await send(MY_OPEN_ID, true);
     await send('@_bot', true);
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+    personalRuntimeFixture.echo = false;
     await send(MY_OPEN_ID, false);
     expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
   });
 
-  it('personalSubstitute: accepts a scoped owner command without a mention and preserves real evidence', async () => {
+  it.each([false, true])('freezes scoped owner command evidence with leading colleague mention=%s', async leading => {
     setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
     personalRuntimeFixture.global = {
       enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
       transport: 'platform', groupRequirePrefix: false, readOnlyTools: true,
-      requireMention: true, ownerCommandChats: ['oc_hall'], ownerPresencePauseMinutes: 5,
+      requireMention: !leading, ownerCommandChats: ['oc_hall'], ownerPresencePauseMinutes: 5,
       explicitPrefixBypassesPresencePause: false,
     };
     mockGetChatMode.mockResolvedValue('group');
     const event = makeUserMessageEvent({
       senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_command',
-      content: JSON.stringify({ text: '！介绍下自己' }), mentions: [],
+      content: JSON.stringify({ text: leading ? '@_other ！介绍下自己' : '！介绍下自己' }),
+      mentions: leading ? [{ key: '@_other', name: 'Other', id: { open_id: 'ou_other' } }] : [],
     });
     await capturedHandlers['im.message.receive_v1'](event);
     await flushEventWork();

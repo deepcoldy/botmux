@@ -75,10 +75,15 @@ function signatureRows(signature: string, bot?: { openId?: string; name?: string
 }
 
 export function substituteOwnerMessage(text: string, signature?: string, bot?: { openId?: string; name?: string }) {
-  const fallback = { msg_type: 'text', content: JSON.stringify({ text }) };
+  // Lark interprets at tags even in plain text. Break the tag invisibly,
+  // leaving comparisons, code and the normal rich post untouched.
+  const fallback = () => ({
+    msg_type: 'text',
+    content: JSON.stringify({ text: text.replace(/<(?=\/?at\b)/gi, '<\u200b') }),
+  });
   // Bound formatting overhead before the provider request. Never replay a
   // failed post as text: an ambiguous response may already have delivered it.
-  if (Buffer.byteLength(text) > 100_000) return fallback;
+  if (Buffer.byteLength(text) > 100_000) return fallback();
   const suffix = signature?.trim();
   const body = text.trimEnd();
   // Parse the frozen signature separately, even after an unclosed code fence.
@@ -86,5 +91,5 @@ export function substituteOwnerMessage(text: string, signature?: string, bot?: {
     ? [...paragraphs(body.slice(0, -suffix.length - 1)), ...signatureRows(suffix, bot)]
     : paragraphs(body);
   const content = JSON.stringify({ zh_cn: { content: rows } });
-  return rows.length && Buffer.byteLength(content) <= 120_000 ? { msg_type: 'post', content } : fallback;
+  return rows.length && Buffer.byteLength(content) <= 120_000 ? { msg_type: 'post', content } : fallback();
 }

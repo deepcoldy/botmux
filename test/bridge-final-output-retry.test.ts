@@ -201,6 +201,7 @@ import {
   sendWorkerInput,
   __testOnly_resetOrdinaryImDeliveries,
   setActiveSessionsRegistry,
+  __testOnly_pumpFinalOutputHandoffs,
 } from '../src/core/worker-pool.js';
 import { MessageWithdrawnError, MessageUpdateExpiredError } from '../src/im/lark/client.js';
 import { markRetryAttempt } from '../src/services/failed-turn-retry.js';
@@ -572,7 +573,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     } finally { journal.close(); }
   });
 
-  function durableOwnerFixture(scope: 'chat' | 'thread', sessionReply: ReturnType<typeof vi.fn>) {
+  function durableOwnerFixture(scope: 'chat' | 'thread', sessionReply: ReturnType<typeof vi.fn>, required = false) {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
     ds.scope = scope;
@@ -594,14 +595,15 @@ describe('Bridge final_output delivery (P2 retry)', () => {
         larkAppId: 'app_test', larkAppSecret: 'secret',
         cliId: scope === 'thread' ? 'codex-app' : 'claude-code', substituteMode: { replyAsOwner: true },
       },
-      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+      resolvedAllowedUsers: required ? ['ou_sender'] : [], botOpenId: 'ou_bot', botName: 'TestBot',
     } as any);
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
     const output = { ...finalOutputMsg(), sessionId: ds.session.sessionId };
     const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
     const journal = new OutputDeliveryJournal(config.session.dataDir, ds.larkAppId);
     const record = journal.accept(outputSnapshot(ds.larkAppId, output), {
-      kind: 'im', context: { target } as any, chatId: ds.chatId, chatType: 'group',
+      kind: 'im', context: { target, ...(required ? { sourceMessageId: output.turnId, requesterOpenId: 'ou_sender' } : {}) } as any,
+      ...(required ? { recoverEmptyReply: true, answerRequired: true } : {}), chatId: ds.chatId, chatType: 'group',
     });
     return { ds, output, target, journal, record };
   }
@@ -704,6 +706,34 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       setActiveSessionsRegistry(undefined);
       fixture.journal.close();
     }
+  });
+
+  it.each(['direct', 'cold'])('reconciles deferred owner failure after %s recovery despite a write failure', async mode => {
+    const reply = vi.fn().mockResolvedValue('om_notice');
+    const { ds, journal, record } = durableOwnerFixture('chat', reply, true);
+    const finish = vi.spyOn(OutputDeliveryJournal.prototype, 'finishImDeliveryTerminal')
+      .mockImplementationOnce(() => { throw new Error('interrupted terminal write'); });
+    try {
+      const { sessionId, turnId } = record.output;
+      journal.rememberImDeliveryTerminal({ sessionId, turnId, senderOpenId: 'ou_sender', chatId: ds.chatId });
+      const lease = journal.newOwner();
+      expect(journal.claim(record.id, lease)).toBe(true);
+      journal.recordOwnerSendFailure(record.id, lease, 'owner_not_authorized');
+      journal.block(record.id, lease, 'notice_retry');
+      await vi.advanceTimersByTimeAsync(25_000);
+      if (mode === 'cold') ds.worker = null;
+      else __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      await __testOnly_pumpFinalOutputHandoffs();
+      await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+      expect(journal.pendingImDeliveryTerminals(sessionId, turnId)).toHaveLength(1);
+      // The live feature is off. Only retry the frozen terminal, never the notice.
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(reply).toHaveBeenCalledOnce();
+      expect(substituteOwnerMocks.send).not.toHaveBeenCalled();
+      expect(journal.read(record.id)?.state).toBe('settled');
+      await vi.waitFor(() => expect(journal.pendingImDeliveryTerminals(sessionId, turnId)).toHaveLength(0));
+    } finally { finish.mockRestore(); setActiveSessionsRegistry(undefined); journal.close(); }
   });
 
   it('recovers only the auxiliary notice after a workerless restart without producer evidence', async () => {

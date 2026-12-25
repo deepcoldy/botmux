@@ -602,7 +602,7 @@ import { readBridgeTurnJournal } from '../services/bridge-turn-journal.js';
 import { isHumanInboundTurnId, setFinalOutputOriginRecorder } from './reply-target.js';
 import { durableImRepliesEnabled } from '../bot-registry.js';
 import { outputSnapshot } from '../services/universal-output-handoff.js';
-import { nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
+import { hasOutputDeliveryJournal, nativeFinalPublicationContent, outputDeliveryJournal, __testOnly_closeOutputDeliveryJournals, type OutputDeliveryJournal, type OutputDeliveryRecord, type OutputReceipt, type OutputSink } from '../services/output-delivery-journal.js';
 import { recordSubstituteRouteReply } from '../services/substitute-route-audit.js';
 import { OutputDeliveryCoordinator, OutputDeliveryTerminalError, type OutputDeliveryControl } from '../services/output-delivery-coordinator.js';
 import { TurnSendLedger, FinalPublicationUnknownError } from '../services/turn-send-ledger.js';
@@ -2848,7 +2848,9 @@ async function pumpFinalOutputHandoffs(): Promise<void> {
   if (!callbacks) return;
   for (const appId of new Set([...listActiveSessions().map(ds => ds.larkAppId), ...(callbacks.larkAppId ? [callbacks.larkAppId] : []), ...[...finalOutputHandoffHosts.values()].map(host => host.store.appId)])) {
     try {
-      if (getBot(appId).config.imEmptyReplyRecovery === true) {
+      // A settings change stops new admissions, not previously frozen terminals.
+      // Retry interrupted writes even after the associated output has settled.
+      if (hasOutputDeliveryJournal(config.session.dataDir, appId)) {
         await reconcileImDeliveryTerminals(outputDeliveryJournal(config.session.dataDir, appId));
       }
     } catch (error) { logger.warn('[im-delivery] Pending terminal lookup deferred: ' + String(error)); }
@@ -2948,7 +2950,12 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
           // Only a live native processor may advance the FIFO and ACK.
           return stored.output.codexAppSettlement ? undefined : receipt;
         },
-        settled: removeProducerCopy,
+        settled: settled => {
+          if (settled.sink.kind === 'im' && settled.sink.recoverEmptyReply) {
+            void reconcileImDeliveryTerminals(journal, settled.output.sessionId, settled.output.turnId, ds);
+          }
+          removeProducerCopy(settled);
+        },
         error: error => logger.warn(`[${tag(ds)}] Cold owner-failure recovery: ${String(error)}`),
       });
       continue;
@@ -35274,8 +35281,11 @@ function setupWorkerHandlers(
   };
   const journal = ds.initConfig?.finalOutputHandoff?.version === 2 ? outputDeliveryJournal(config.session.dataDir, ds.larkAppId) : undefined;
   const coordinator = journal ? new OutputDeliveryCoordinator(journal) : undefined;
-  const runOutput = async (record: OutputDeliveryRecord): Promise<void> => {
-    if (!journal || !coordinator) return;
+  const runOutput = async (record: OutputDeliveryRecord, direct?: {
+    journal: OutputDeliveryJournal; coordinator: OutputDeliveryCoordinator;
+  }): Promise<void> => {
+    const completionJournal = direct?.journal ?? journal;
+    if (!completionJournal) return;
     // Claim authority tracks live worker generation only. Structural sink
     // mismatches (channel/private-reply policy/HTTP owner gone) must be
     // classified INSIDE process so they become terminal `rejected`, instead of
@@ -35288,7 +35298,7 @@ function setupWorkerHandlers(
       if (!authority() || record.sink.kind !== 'im' || !record.sink.answerRequired
         || !ds.requiredReplyCotHolds?.has(requiredReplyCotHoldKey(turnId, dispatchAttempt))) return;
       const display = requiredReplyDisplayDecision(ds, { type: 'turn_terminal', sessionId: ds.session.sessionId,
-        turnId, dispatchAttempt, status: 'completed' }, journal);
+        turnId, dispatchAttempt, status: 'completed' }, completionJournal);
       const nonInternalRejection = record.state === 'rejected' && record.reason !== INTERNAL_BRIDGE_FINAL_REJECTION;
       const status = display.hasReply ? 'completed' as const
         : nonInternalRejection || display.missing ? 'failed' as const : undefined;
@@ -35304,6 +35314,31 @@ function setupWorkerHandlers(
           .catch(error => logger.warn(`[${t}] output reply-card terminal: ${error.message}`));
       }
     };
+    const reconcileSettledImOutput = (record: OutputDeliveryRecord): void => {
+      if (record.sink.kind !== 'im') return;
+      if (record.sink.recoverEmptyReply) {
+        void reconcileImDeliveryTerminals(completionJournal, record.output.sessionId, record.output.turnId, ds);
+      }
+      // The last suppressed sibling can release an exact-turn required reply hold.
+      if (record.receipt?.status === 'suppressed') reconcileRequiredReplyDisplayAfterOutput(record);
+    };
+    if (direct) {
+      // Direct/V1 owns ordinary delivery. Only resume a durable failure notice
+      // here, without entering the V2 producer ACK or generic native settlement.
+      if (!record.ownerSendFailure || record.sink.kind !== 'im') return;
+      await direct.coordinator.deliver(record, {
+        owns: authority,
+        process: async (record, control) => {
+          if (record.sink.kind !== 'im') return undefined;
+          assertFrozenImDeliveryAllowed(ds, record.sink);
+          return processFinalOutput(record.output, control);
+        },
+        settled: reconcileSettledImOutput,
+        error: error => logger.warn(`[${t}] Direct owner-failure recovery remains durable: ${String(error)}`),
+      });
+      return;
+    }
+    if (!journal || !coordinator) return;
     await coordinator.deliver(record, {
       owns: authority,
       process: async (record, control) => {
@@ -35357,9 +35392,7 @@ function setupWorkerHandlers(
       settled: async record => {
         const reusedImFinal = record.receipt?.owner === REUSED_IM_FINAL_RECEIPT;
         const internalBridgeText = reusedImFinal || record.receipt?.owner === INTERNAL_BRIDGE_FINAL_REJECTION;
-        if (record.sink.kind === 'im' && record.sink.recoverEmptyReply) {
-          void reconcileImDeliveryTerminals(journal, record.output.sessionId, record.output.turnId, ds);
-        }
+        reconcileSettledImOutput(record);
         const requiredReplyDelivered = record.sink.kind === 'im' && record.sink.answerRequired === true
           && record.receipt?.status === 'delivered' && !!record.receipt.messageId
           && !record.output.turnFailed && !record.output.emptyCompletedNotice;
@@ -35373,11 +35406,6 @@ function setupWorkerHandlers(
           if (!cotSettled && hasCompletedTurn(ds, turnId, dispatchAttempt)) {
             finalizeCotMessage(ds, turnId, 'completed', dispatchAttempt);
           }
-        } else if (record.receipt?.status === 'suppressed') {
-          // A suppressed sibling is terminal evidence too: once it removes the
-          // last in-flight output, an earlier internal rejection can finally
-          // settle the exact required-reply hold instead of waiting forever.
-          reconcileRequiredReplyDisplayAfterOutput(record);
         }
         if (sessionController && record.origin?.scope.execution) {
           sessionController.store.apply(sessionController.ref, { type: 'execution_output', execution: record.origin.scope.execution,
@@ -35460,24 +35488,8 @@ function setupWorkerHandlers(
     universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: runOutput });
   } else {
     const directJournal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
-    const directCoordinator = new OutputDeliveryCoordinator(directJournal);
-    // Direct/V1 already owns its ordinary delivery lifecycle. The 5s pump only
-    // adopts an owner failure whose terminal marker is already durable; it can
-    // replay the auxiliary notice (and native FIFO settlement), never a fresh
-    // unanswered output. Keep the same worker/session authority as V2.
-    universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: async record => {
-      if (!record.ownerSendFailure || record.sink.kind !== 'im') return;
-      await directCoordinator.deliver(record, {
-        owns: () => ownsWorkerSession() && !isSessionTransferring(ds),
-        process: async (record, control) => {
-          if (record.sink.kind !== 'im') return undefined;
-          assertFrozenImDeliveryAllowed(ds, record.sink);
-          return processFinalOutput(record.output, control);
-        },
-        settled: () => {},
-        error: error => logger.warn(`[${t}] Direct owner-failure recovery remains durable: ${String(error)}`),
-      });
-    } });
+    const direct = { journal: directJournal, coordinator: new OutputDeliveryCoordinator(directJournal) };
+    universalOutputProcessors.set(outputProcessorKey(ds), { worker, run: record => runOutput(record, direct) });
   }
 
   const traexModelReadContext = (requestedCliBin?: string): {
