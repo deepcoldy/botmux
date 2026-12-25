@@ -435,6 +435,88 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     }
   }, 20_000);
 
+  it('keeps startup_unsettled when another unknown holder keeps re-sweeping after the cap', () => {
+    // Review P1: the startup-cap verdict is terminal. The holder-settle loop
+    // rebuilds tmuxFailed from discovery, so an unrelated temporary holder T
+    // keeps the loop sweeping after the cap and would erase the verdict for a
+    // live pending client S that binds only later. The root must still be
+    // retained while S's client is alive.
+    const dir = root('/tmp/bmx-reaper-startup-overlap-');
+    const socketT = join(dir, 'tmux-0', 't');
+    const socketS = join(dir, 'tmux-0', 's');
+    mkdirSync(dirname(socketT), { recursive: true });
+    const holderScript = (socket: string, bindDelayMs: number, exitAfterMs: number) => `
+      const net = require('node:net');
+      require('node:fs').writeFileSync('/proc/self/comm', 'tmux: server');
+      const server = net.createServer(() => {});
+      setTimeout(() => server.listen(${JSON.stringify(socket)}, () => {
+        if (${exitAfterMs} > 0) {
+          setTimeout(() => server.close(() => process.exit(0)), ${exitAfterMs});
+        }
+      }), ${bindDelayMs});
+    `;
+    // T is an unidentified holder that releases after the startup cap; S's
+    // announcing client stays alive and binds only after the sweep loop ends.
+    const holderT = spawn(process.execPath, ['-e', holderScript(socketT, 0, 1500)], { stdio: 'ignore' });
+    const lateS = spawn(process.execPath, ['-e', holderScript(socketS, 3000, 0)], { stdio: 'ignore' });
+    children.add(holderT);
+    children.add(lateS);
+    try {
+      const tableDeadline = Date.now() + 5_000;
+      while (Date.now() < tableDeadline) {
+        try {
+          if (readFileSync('/proc/net/unix', 'utf8').includes(socketT)) break;
+        } catch { /* /proc is always present on Linux */ }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      expect(readFileSync('/proc/net/unix', 'utf8')).toContain(socketT);
+      const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+      writeFileSync(serverLog,
+        `pending\t${socketT}\t${holderT.pid}\npending\t${socketS}\t${lateS.pid}\n`);
+      const fakeBin = join(dir, 'fakebin');
+      mkdirSync(fakeBin, { recursive: true });
+      writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+
+      const previousPath = process.env.PATH;
+      let result: ReturnType<typeof reapRegisteredTestProcesses>;
+      try {
+        process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+        result = reapRegisteredTestProcesses(dir, {
+          tmux: realTmux!,
+          startupCapMs: 1_000,
+          reconcileDeadlineMs: 8_000,
+        });
+      } finally {
+        process.env.PATH = previousPath;
+      }
+
+      const startupRows = result.tmuxFailed.filter(
+        ref => ref.identity === 'startup_unsettled' && ref.socket === socketS,
+      );
+      expect(startupRows).toHaveLength(1);
+      expect(processExited(lateS.pid!)).toBe(false);
+
+      // The late bind really happens after the sweep returned: the alive
+      // client was not settled, so reporting success would leak its server.
+      const bindDeadline = Date.now() + 6_000;
+      let bound = false;
+      while (Date.now() < bindDeadline) {
+        try {
+          if (readFileSync('/proc/net/unix', 'utf8').includes(socketS)) {
+            bound = true;
+            break;
+          }
+        } catch { /* /proc is always present on Linux */ }
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+      }
+      expect(bound).toBe(true);
+    } finally {
+      for (const holder of [holderT, lateS]) {
+        if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+      }
+    }
+  }, 20_000);
+
   it('root sweep clears a dead socket but retains an unlinked live holder when identity inspection fails', () => {
     // A missing socket pathname is not proof of process death: Linux can keep
     // the original /proc/net/unix path and the server fd after unlink. Force ps

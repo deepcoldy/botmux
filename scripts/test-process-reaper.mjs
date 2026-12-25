@@ -652,17 +652,22 @@ const HOLDER_SETTLE_POLL_MS = 25;
  * Sweep a registry/fence root: reap discovered tmux servers and sandbox
  * processes, then corroborate unproven socket inspection states.
  * @param {string} root registry/fence root to sweep
- * @param {{ tmux?: string | null; env?: NodeJS.ProcessEnv; reconcileDeadlineMs?: number }} [options]
+ * @param {{ tmux?: string | null; env?: NodeJS.ProcessEnv; reconcileDeadlineMs?: number; startupCapMs?: number }} [options]
  *   Optional real tmux binary used by the socket-probe reconciliation in the
  *   kill wrappers. The Bun runner resolves it from its own PATH; the in-child
  *   fence helper passes the binary behind its refusing shim explicitly.
  *   `reconcileDeadlineMs` is the shared bounded wait for a just-killed holder to
  *   release its socket (default 30s); tests use a short bound for the
- *   fail-closed live-server case.
+ *   fail-closed live-server case. `startupCapMs` bounds the pending-client wait
+ *   (default 15s) and is injectable for deterministic overlap tests.
  */
 export function reapRegisteredTestProcesses(root, options = {}) {
   const registered = registeredServers(root);
   const intents = registeredServerIntents(root);
+  const parsedStartupCap = Number(options.startupCapMs);
+  const startupCapMs = Number.isSafeInteger(parsedStartupCap) && parsedStartupCap > 0
+    ? parsedStartupCap
+    : INTENT_STARTUP_CAP_MS;
   // A client may have detached its server without binding the socket yet. A
   // fixed window lost that race on a loaded CI host: the server came up after
   // the wait and outlived the run. Wait as long as the announcing client is
@@ -674,6 +679,12 @@ export function reapRegisteredTestProcesses(root, options = {}) {
   const settled = new Set();
   let candidates;
   let tmuxFailed;
+  // Terminal verdicts from the startup phase that later sweeps must not erase:
+  // sweep() rebuilds tmuxFailed from discovery, so without this a cap-time
+  // startup_unsettled row vanishes when the holder-settle loop runs another
+  // sweep on an unrelated socket and the root is reported clean while a live
+  // pending client can still bind late.
+  const startupFailures = new Map();
   const sweep = () => {
     candidates = reapingCandidates(registered, intents);
     for (const ref of candidates.discoveredRefs) settled.add(ref.socket);
@@ -696,9 +707,13 @@ export function reapRegisteredTestProcesses(root, options = {}) {
       if (candidates.pending.some(socket => !settled.has(socket))) sweep();
       break;
     }
-    if (now - start >= INTENT_STARTUP_CAP_MS) {
-      // Never report success over a server that may still appear.
-      tmuxFailed.push(...starting.map(socket => ({ pid: 0, identity: 'startup_unsettled', socket })));
+    if (now - start >= startupCapMs) {
+      // Never report success over a server that may still appear. Save the
+      // verdict separately because later holder-settle sweeps rebuild
+      // tmuxFailed and would otherwise erase it.
+      const rows = starting.map(socket => ({ pid: 0, identity: 'startup_unsettled', socket }));
+      for (const row of rows) startupFailures.set(row.socket, row);
+      tmuxFailed.push(...rows);
       break;
     }
     sleep(25);
@@ -761,6 +776,17 @@ export function reapRegisteredTestProcesses(root, options = {}) {
         reconciled = reconcileSocketInspection(reconciled, tmux, socket, env, remainingMs);
       }
       tmuxFailed = reconciled.tmuxFailed;
+    }
+  }
+  // Restore the startup-cap verdicts after every sweep/probe has rebuilt the
+  // list. A socket that already carries a final failure row is covered; for
+  // every other capped socket (e.g. the late binder whose holder released
+  // during the settle wait) re-attach startup_unsettled so callers keep the
+  // root instead of deleting evidence while its announcing client is alive.
+  if (startupFailures.size > 0) {
+    const failedSockets = new Set(tmuxFailed.map(ref => ref.socket));
+    for (const [socket, row] of startupFailures) {
+      if (!failedSockets.has(socket)) tmuxFailed.push(row);
     }
   }
   return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining };
