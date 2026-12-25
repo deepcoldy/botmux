@@ -288,6 +288,18 @@ describe('parseStatuslinePayload (Antigravity)', () => {
     }, NOW)!;
     expect(slugOnlyOrchestratorCarbon.sevenDayPercent).toBeCloseTo(7, 6);
 
+    // Helium is a recognized codename: prefer its own sub-bucket over the `pro` tier bucket.
+    const heliumBucket = parseStatuslinePayload({
+      product: 'antigravity',
+      model: { id: 'gemini-helium-high' },
+      quota: {
+        'gemini-helium-weekly': { remaining_fraction: 0.3, reset_time: RESET_7D_ISO },
+        'gemini-pro-weekly': { remaining_fraction: 0.2, reset_time: RESET_7D_ISO },
+        'gemini-weekly': AGY_QUOTA['gemini-weekly'],
+      },
+    }, NOW)!;
+    expect(heliumBucket.sevenDayPercent).toBeCloseTo(70, 6);
+
     // Active sibling bucket must not be shadowed by an expired 100% sibling bucket
     const activeOverExpired = parseStatuslinePayload({
       product: 'antigravity',
@@ -510,6 +522,9 @@ describe('isStatuslineModelCompatible', () => {
     expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Orchestrator (Argon)')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Gemini Carbon (High)')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'gemini-2.5-pro', 'gemini-3-pro')).toBe(false);
+    // Only pure numeric generation tokens between `gemini` and a codename are stripped;
+    // a tier token in that position must keep the slug fail-closed.
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-neon', 'Gemini Neon (High)')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'Claude Sonnet 5.5 (High)', 'claude-opus-5-5-high')).toBe(false);
   });
 
