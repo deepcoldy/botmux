@@ -318,6 +318,11 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
 
     const killed = spawnSync(realTmux!, ['-S', deadSocket, 'kill-server'], { stdio: 'ignore' });
     expect(killed.status).toBe(0);
+    // The client can return before the server process exits; sweeping in that
+    // window would still see the dead socket's holder. `ps` is broken, ask the kernel.
+    const deadGone = () => { try { process.kill(deadPid, 0); return false; } catch { return true; } };
+    for (let i = 0; i < 400 && !deadGone(); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+    expect(deadGone()).toBe(true);
     rmSync(liveSocket, { force: true });
 
     const previousPath = process.env.PATH;
