@@ -669,6 +669,55 @@ describe('ManageDialog — body stream failures are network errors, not HTTP 200
     }
   });
 
+  it('disband: complete non-JSON bodies (401 HTML, empty 204) do not crash on respBody.ok', async () => {
+    vi.mocked(confirm).mockResolvedValueOnce(true);
+    vi.mocked(toast).mockClear();
+    const nonJson = (status: number): any => ({
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => { throw new SyntaxError('Unexpected token <'); },
+    });
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url.endsWith('/disband')) return nonJson(204);
+      return json({ ok: true });
+    }));
+    const { renderer } = renderDialog();
+    try {
+      await act(async () => renderer.root.findByProps({ id: 'g-disband-btn' }).props.onClick());
+      await flush();
+      const message = vi.mocked(toast).mock.lastCall?.[0] as string | undefined;
+      expect(message).toBeTruthy();
+      expect(message).not.toContain('Cannot read properties');
+      expect(message).toContain('HTTP 204');
+    } finally {
+      await act(async () => renderer.unmount());
+      vi.mocked(confirm).mockResolvedValue(false);
+    }
+  });
+
+  it('disband: a 401 HTML body is reported with the unauthorized copy, not a TypeError', async () => {
+    vi.mocked(confirm).mockResolvedValueOnce(true);
+    vi.mocked(toast).mockClear();
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url.endsWith('/disband')) {
+        return { ok: false, status: 401, json: async () => { throw new SyntaxError('<html>'); } };
+      }
+      return json({ ok: true });
+    }));
+    const { renderer } = renderDialog();
+    try {
+      await act(async () => renderer.root.findByProps({ id: 'g-disband-btn' }).props.onClick());
+      await flush();
+      const message = vi.mocked(toast).mock.lastCall?.[0] as string | undefined;
+      expect(message).toBeTruthy();
+      expect(message).not.toContain('Cannot read properties');
+      expect(message).toContain(tr('errors.unauthorized'));
+    } finally {
+      await act(async () => renderer.unmount());
+      vi.mocked(confirm).mockResolvedValue(false);
+    }
+  });
+
   it('disband: every stream break is collected as a network error line', async () => {
     vi.mocked(confirm).mockResolvedValueOnce(true);
     vi.mocked(toast).mockClear();

@@ -1842,7 +1842,7 @@ export function ManageDialog(props: {
         }
         const respBody: any = read.body;
         if (!isMounted()) return;
-        if (respBody.ok) {
+        if (respBody?.ok) {
           const closed = (respBody.closedSessions ?? []) as any[];
           const failed = closed.filter(c => !c.ok).length;
           const ok = closed.length - failed;

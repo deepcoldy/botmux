@@ -14,8 +14,13 @@ vi.mock('../src/dashboard/web/sessions-kanban.js', async importOriginal => ({
 vi.mock('../src/dashboard/web/groups-api.js', () => ({
   fetchGroupsNamesSnapshot: vi.fn(async () => ({ bots: [], chats: [] })),
 }));
+vi.mock('../src/dashboard/web/toast.js', () => ({
+  toast: vi.fn(),
+  ToastStack: () => null,
+}));
 
 import { SessionsPage, requestSessionLocate } from '../src/dashboard/web/sessions-page.js';
+import { toast } from '../src/dashboard/web/toast.js';
 import { workbenchSessionTitle } from '../src/dashboard/web/agent-workbench-model.js';
 import { publishProviderRoster } from '../src/dashboard/web/provider-roster.js';
 import { store } from '../src/dashboard/web/store.js';
@@ -314,5 +319,71 @@ describe('requestSessionLocate body-read classification', () => {
     })));
     const result = await requestSessionLocate('s1', {});
     expect(result).toEqual({ ok: false, failure: 'http', status: 404, body: { ok: false, error: 'session_not_found' } });
+  });
+});
+
+describe('requestSessionLocate workbench scope', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('surfaces the workbench-only 401 scope for caller guidance', async () => {
+    const headers = { get: (name: string) => (name.toLowerCase() === 'x-botmux-auth-scope' ? 'workbench' : null) };
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false, status: 401, headers, json: async () => ({}),
+    })));
+    const result = await requestSessionLocate('s1', {});
+    expect(result.failure).toBe('http');
+    if (result.failure === 'http') {
+      expect(result.status).toBe(401);
+      expect(result.workbenchDenial).toBeTruthy();
+    }
+  });
+
+  it('does not mark ordinary dashboard 401 as workbench denial', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false, status: 401,
+      headers: { get: () => null }, json: async () => ({}),
+    })));
+    const result = await requestSessionLocate('s1', {});
+    expect(result).toEqual({ ok: false, failure: 'http', status: 401, body: {}, workbenchDenial: undefined });
+  });
+});
+
+describe('locateSession visible 401 guidance', () => {
+  async function mountWithLocateScope(scope: string | null) {
+    vi.mocked(toast).mockClear();
+    stubBrowser();
+    (globalThis.document as any).querySelector = () => null;
+    store.replaceSnapshot([{
+      sessionId: 's1', status: 'working', workerPid: 1, cliId: 'codex',
+      title: 't', capabilities: { locate: true },
+    }], null);
+    vi.stubGlobal('fetch', vi.fn(async (url: string) => {
+      if (String(url).includes('/locate')) {
+        return {
+          ok: false, status: 401,
+          headers: { get: (h: string) => (h.toLowerCase() === 'x-botmux-auth-scope' ? scope : null) },
+          json: async () => ({}),
+        };
+      }
+      return new Response('{}', { status: 404 });
+    }));
+    await act(async () => { renderer = TestRenderer.create(React.createElement(SessionsPage)); });
+    const holder = renderer!.root.findAll(n => typeof (n.props as any)?.locateSession === 'function')[0];
+    expect(holder, 'locateSession prop holder').toBeTruthy();
+    return holder.props.locateSession as (row: any) => Promise<boolean>;
+  }
+
+  it('toasts workbench-only guidance for a workbench-scoped 401', async () => {
+    const locate = await mountWithLocateScope('workbench');
+    let ok: boolean | undefined;
+    await act(async () => { ok = await locate({ sessionId: 's1', capabilities: { locate: true } }); });
+    expect(ok).toBe(false);
+    expect(toast).toHaveBeenCalledWith(expect.stringContaining(t('loadFailure.workbenchOnly')), { kind: 'error' });
+  });
+
+  it('stays silent for an ordinary Dashboard 401 (global login overlay handles it)', async () => {
+    const locate = await mountWithLocateScope(null);
+    await act(async () => { await locate({ sessionId: 's1', capabilities: { locate: true } }); });
+    expect(toast).not.toHaveBeenCalled();
   });
 });

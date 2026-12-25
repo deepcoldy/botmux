@@ -100,7 +100,7 @@ import { selectHistoryPreloadCandidates, SESSION_HISTORY_IDLE_PRELOAD_LIMIT } fr
 import type { HistoryReaction, HistoryState } from './session-history/types.js';
 export { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
-import { LoadFailureNotice, loadFailureText, readActionJson, type LoadFailure } from './load-failure.js';
+import { LoadFailureNotice, loadFailureText, readActionJson, workbenchScopeDenialText, type LoadFailure } from './load-failure.js';
 import {
   filterMentionBots,
   findMentionTrigger,
@@ -550,11 +550,20 @@ function CopyButton(props: { value: string }): React.JSX.Element {
 export type SessionLocateResult =
   | { ok: true }
   | { ok: false; failure: 'network' }
-  | { ok: false; failure: 'http'; status: number; body: unknown };
+  | {
+    ok: false;
+    failure: 'http';
+    status: number;
+    body: unknown;
+    /** 401 + x-botmux-auth-scope: workbench 时的窄身份引导文案；普通 Dashboard 401 为 undefined。 */
+    workbenchDenial?: string;
+  };
 
 /**
  * POST /locate 并分类结果。响应体下载断流（HTTP 头已到、body 中断）归为
  * network，避免调用方用 `.json().catch(() => ({}))` 把它误报成 HTTP 200。
+ * workbench 窄身份 401 单独保留文案：全局 fetch 守卫对该 scope 返回 ignore，
+ * 不会弹登录浮层，调用方的 toast 是唯一反馈来源。
  */
 export async function requestSessionLocate(
   sessionId: string,
@@ -565,7 +574,13 @@ export async function requestSessionLocate(
   if (read.kind === 'network') return { ok: false, failure: 'network' };
   const body = read.body as any;
   if (r.ok && body?.ok) return { ok: true };
-  return { ok: false, failure: 'http', status: r.status, body };
+  return {
+    ok: false,
+    failure: 'http',
+    status: r.status,
+    body,
+    workbenchDenial: workbenchScopeDenialText(r),
+  };
 }
 
 function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
@@ -2852,9 +2867,15 @@ export function SessionsPage(): React.JSX.Element {
         toast(`${t('sessions.locateFailed')}: ${loadFailureText({ kind: 'network' })}`, { kind: 'error' });
         return false;
       }
-      if (result.status !== 401) {
-        toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, result.body, result.status)}`, { kind: 'error' });
+      if (result.status === 401) {
+        // 普通 Dashboard 401 由全局 fetch 守卫弹登录浮层，这里不重复提示；
+        // Workbench 窄身份 401 被全局守卫 ignore，必须在此给出换管理登录的指引。
+        if (result.workbenchDenial) {
+          toast(`${t('sessions.locateFailed')}: ${result.workbenchDenial}`, { kind: 'error' });
+        }
+        return false;
       }
+      toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, result.body, result.status)}`, { kind: 'error' });
       return false;
     } catch (e) {
       toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
