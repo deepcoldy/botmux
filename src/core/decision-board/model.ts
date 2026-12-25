@@ -901,7 +901,7 @@ const CUSTOM_HEADING: Record<Locale, string> = { zh: '## owner 的自定义规�
 export interface StewardGuideOptions {
   /** 当前 bot 已启用、声明 Lark send 能力且有 MCP 入口的用户桥插件。 */
   ownerSendMcpPluginIds?: readonly string[];
-  /** 已绑定的平台明确支持 send_as_user；仅在没有用户桥时使用。 */
+  /** 平台应用支持 send_as_user，且当前 owner 已完成用户级授权；仅在没有用户桥时使用。 */
   ownerSendPlatformSupported?: boolean;
 }
 
@@ -915,9 +915,12 @@ const OWNER_SEND_DEFAULT_RULE: Record<Locale, string> = {
 function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | undefined, options: StewardGuideOptions): string {
   const pluginIds = [...new Set(options.ownerSendMcpPluginIds ?? [])].sort((a, b) => a.localeCompare(b));
   const platformOwnerSend = pluginIds.length === 0 && options.ownerSendPlatformSupported === true;
-  const ownerSendAvailable = pluginIds.length > 0 || platformOwnerSend;
+  const ownerSendAvailable = cfg?.enabled === true && (pluginIds.length > 0 || platformOwnerSend);
+  // A signature is only an attribute of an actually available owner-send lane.
+  // It must never manufacture bridge guidance for a disabled/non-Steward bot or
+  // for a platform whose application/user authorization is absent.
+  if (!ownerSendAvailable) return text;
   const signature = normalizeOwnerSendSignature(cfg?.ownerSendSignature ?? '');
-  if (!ownerSendAvailable && !signature) return text;
   const plugins = pluginIds.map(id => `\`${id}\``).join(locale === 'en' ? ', ' : '、');
   const bridgeRule = pluginIds.length
     ? locale === 'en'
@@ -928,9 +931,9 @@ function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | u
     : platformOwnerSend
       ? locale === 'en'
         ? `- Direct replies to the owner in the steward chat remain ordinary bot replies.
-- To post to another chat or thread as the owner without a user-bridge plugin, use \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`. Use \`--reply-to <om_...>\` for a quoted reply and add \`--thread\` for a thread reply; \`--mention <open_id:name>\` adds an explicit mention. Reuse \`--client-request-id\` when retrying an uncertain send. Never use \`botmux send\` as a substitute for owner identity.`
+- To post to another chat or thread as the owner without a user-bridge plugin, use \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`. Use \`--reply-to <om_...>\` for a quoted reply and add \`--thread\` for a thread reply; \`--mention <union_id|user_id:name>\` adds an explicit mention (tenant user_id is stable across apps; union_id is stable within one developer). Reuse \`--client-request-id\` when retrying an uncertain send. Never use \`botmux send\` as a substitute for owner identity.`
         : `- 在管家群里直接回复 owner 仍然是普通 bot 回复。
-- 不装用户桥插件、要以 owner 身份发往其他群或话题时，用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`；引用回复加 \`--reply-to <om_...>\`，话题内回复再加 \`--thread\`，显式 @ 用 \`--mention <open_id:名字>\`。发送结果不确定的重试必须沿用同一个 \`--client-request-id\`。不要用 \`botmux send\` 代替 owner 身份。`
+- 不装用户桥插件、要以 owner 身份发往其他群或话题时，用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`；引用回复加 \`--reply-to <om_...>\`，话题内回复再加 \`--thread\`，显式 @ 用 \`--mention <union_id|user_id:名字>\`（user_id 在同租户跨应用稳定，union_id 在同一开发商内稳定）。发送结果不确定的重试必须沿用同一个 \`--client-request-id\`。不要用 \`botmux send\` 代替 owner 身份。`
       : '';
   const readRule = platformOwnerSend
     ? locale === 'en'
