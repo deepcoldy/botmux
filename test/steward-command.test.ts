@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
-import { runStewardCommand, type StewardCommandDeps } from '../src/cli/steward-command.js';
+import { runStewardCommand, STEWARD_IPC_TIMEOUT_MS, type StewardCommandDeps } from '../src/cli/steward-command.js';
+import { OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS } from '../src/core/owner-platform-send.js';
 
 function fixture(response: { status?: number; body: Record<string, unknown> } = { body: { ok: true, messageId: 'om_sent' } }) {
   let stdout = '';
@@ -34,6 +35,47 @@ describe('botmux steward CLI', () => {
       clientRequestId: 'generated-request-id',
     }, expect.any(AbortSignal));
     expect(JSON.parse(f.stdout())).toEqual({ ok: true, messageId: 'om_sent' });
+  });
+
+  it('parses bot display names, including colons, into the isolated bot mention identity', async () => {
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--mention', 'bot:  值班机器人  ',
+      '--mention', 'bot:CI:Alert', '--text', 'hello',
+    ], f.deps)).toBe(0);
+    expect(f.post.mock.calls[0]![2]).toMatchObject({
+      mentions: [
+        { botName: '值班机器人', name: '值班机器人' },
+        { botName: 'CI:Alert', name: 'CI:Alert' },
+      ],
+    });
+  });
+
+  it('rejects bot mentions on replies before touching IPC', async () => {
+    const f = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--reply-to', 'om_root',
+      '--mention', 'bot:Bot', '--text', 'hello',
+    ], f.deps)).toBe(2);
+    expect(f.resolveSession).not.toHaveBeenCalled();
+    expect(f.post).not.toHaveBeenCalled();
+  });
+
+  it('rejects empty bot names and cli_ app IDs before touching IPC', async () => {
+    for (const spec of ['bot:', 'bot:   ', 'bot:bad\nname', `bot:${'B'.repeat(201)}`]) {
+      const f = fixture();
+      expect(await runStewardCommand([
+        'send-as-owner', '--chat-id', 'oc_target', '--mention', spec, '--text', 'hello',
+      ], f.deps)).toBe(2);
+      expect(f.stderr()).toContain('bot:机器人名');
+      expect(f.resolveSession).not.toHaveBeenCalled();
+    }
+    const appId = fixture();
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--mention', 'cli_xxx:Bot', '--text', 'hello',
+    ], appId.deps)).toBe(2);
+    expect(appId.stderr()).toContain('bot:<机器人名>');
+    expect(appId.resolveSession).not.toHaveBeenCalled();
   });
 
   it('parses tenant user_id and developer union_id as distinct cross-app mention identities', async () => {
@@ -126,6 +168,41 @@ describe('botmux steward CLI', () => {
     ], f.deps)).toBe(1);
     expect(JSON.parse(f.stdout())).toEqual({
       ok: false, error: 'lark_send_network', status: 502, providerAttempted: true, outcomeUnknown: true,
+      clientRequestId: 'generated-request-id',
+    });
+  });
+
+  it('marks malformed IPC send verdicts as uncertain while preserving the retry key', async () => {
+    for (const response of [
+      new Response('not-json', { status: 502, headers: { 'content-type': 'text/plain' } }),
+      Response.json({}, { status: 200 }),
+      new Response(null, { status: 204 }),
+    ]) {
+      const f = fixture();
+      f.post.mockResolvedValueOnce(response);
+      expect(await runStewardCommand([
+        'send-as-owner', '--chat-id', 'oc_target', '--text', 'body',
+        '--client-request-id', 'retry-key', '--json',
+      ], f.deps)).toBe(1);
+      expect(JSON.parse(f.stdout())).toEqual({
+        ok: false, error: `http_${response.status}`, status: response.status,
+        outcomeUnknown: true, clientRequestId: 'retry-key',
+      });
+    }
+  });
+
+  it('keeps the daemon send deadline below the CLI IPC wait', () => {
+    expect(OWNER_PLATFORM_SEND_TOTAL_TIMEOUT_MS).toBeLessThan(STEWARD_IPC_TIMEOUT_MS);
+  });
+
+  it('marks an IPC timeout as an uncertain send and preserves the retry key', async () => {
+    const f = fixture();
+    f.post.mockRejectedValueOnce(new Error('TimeoutError'));
+    expect(await runStewardCommand([
+      'send-as-owner', '--chat-id', 'oc_target', '--text', 'body', '--json',
+    ], f.deps)).toBe(1);
+    expect(JSON.parse(f.stdout())).toEqual({
+      ok: false, error: 'steward_ipc_unavailable', outcomeUnknown: true,
       clientRequestId: 'generated-request-id',
     });
   });

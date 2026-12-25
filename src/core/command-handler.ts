@@ -48,7 +48,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
-import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getStrictOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
@@ -59,7 +59,7 @@ import { MEEGO_TENANTS, type MeegoTenant } from '../services/bytedcli-home.js';
 import { meegoLoginCommand } from './provider-auth-request.js';
 import { beginLarkCliLogin, completeLarkCliLogin, pendingLarkCliChallenge, hasLarkCliHome } from '../services/lark-cli-auth.js';
 import { sessionLarkToolBound } from './lark-tool-binding.js';
-import { deliverAuthLink } from './auth-link-delivery.js';
+import { authLinkButtonCard, deliverAuthLink } from './auth-link-delivery.js';
 import { outOfRangeEscalation } from './auth-link-escalation.js';
 import { askPlatformToAuthorize, platformAuthorizationReplyAnchorFor } from './platform-authorization-request.js';
 import { unknownLarkUserScopes } from './lark-user-scope-validation.js';
@@ -220,7 +220,7 @@ import {
 } from '../services/role-profile-store.js';
 import type { LarkMessage, FrozenSessionReplyTarget, ScheduleExecutionPosition, CliTurnPayload } from '../types.js';
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
-import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
+import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, storedRuntimeSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
 import type { DaemonSession } from './types.js';
 import { t, localeForBot, promptOverride, type Locale } from '../i18n/index.js';
 import { agentManagedNoteSuffix } from '../services/agent-managed-config-note.js';
@@ -249,6 +249,7 @@ import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflig
 export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
+import { buildConnectionCards } from './connections-command.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import {
   configuredRuntimeDisplayName,
@@ -328,6 +329,18 @@ function generateLocalAuthorization(cfg: BotConfig, requested: string[], openId?
   return cfg.clientAssertion
     ? generateAuthUrl(...base, cfg.clientAssertion)
     : generateAuthUrl(...base);
+}
+
+function credentialRouteStillCurrent(
+  appId: string,
+  capability: TriggerUserAuthCredentialSourceCapability,
+  governed: boolean,
+  source: TriggerUserAuthCredentialSource,
+): boolean {
+  try {
+    const live = getBot(appId).config.triggerUserAuth;
+    return capabilityOn(live, capability) === governed && credentialSourceOf(live, capability) === source;
+  } catch { return false; }
 }
 
 function trackLocalLoginCard(
@@ -1106,6 +1119,12 @@ async function closedCardConfirmed(receipt: Promise<boolean>): Promise<boolean> 
 export interface CommandHandlerDeps {
   /** Source entry, independent of a shared session or newly created topic. */
   invocationContext?: 'new-topic' | 'thread';
+  /** Daemon-internal registry identity for this invocation. Replies and Lark
+   * placement continue to use visibleAnchor; runtimeAnchor is lookup-only. */
+  invocationSessionRouting?: {
+    visibleAnchor: string;
+    runtimeAnchor: string;
+  };
   activeSessions: Map<string, DaemonSession>;
   /** Narrow test/embedding seam for the shared-adopt transition. Production
    *  callers omit this and use the authoritative worker-pool forkWorker. */
@@ -1148,6 +1167,22 @@ export interface CommandHandlerDeps {
    *  gets. `activation_pending`: an earlier message is still being submitted. */
   deliverCliCommand?: (ds: DaemonSession, command: string, message: LarkMessage) =>
     'delivered' | 'activation_pending' | 'rejected';
+}
+
+function commandSessionRuntimeAnchor(
+  deps: CommandHandlerDeps,
+  visibleRootId: string,
+): string {
+  const routing = deps.invocationSessionRouting;
+  return routing?.visibleAnchor === visibleRootId ? routing.runtimeAnchor : visibleRootId;
+}
+
+function commandSessionKey(
+  deps: CommandHandlerDeps,
+  visibleRootId: string,
+  larkAppId: string,
+): string {
+  return sessionKey(commandSessionRuntimeAnchor(deps, visibleRootId), larkAppId);
 }
 
 // ─── Schedule command ────────────────────────────────────────────────────────
@@ -1795,7 +1830,15 @@ async function handleScheduleCommand(
   // Natural language: /schedule 每日17:50给我"帮我看看AI新闻"
   const parsed = scheduler.parseNaturalSchedule(trimmed);
   if (parsed) {
-    const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
+    const ds = larkAppId ? activeSessions.get(commandSessionKey(deps, rootId, larkAppId)) : undefined;
+    // ScheduledTask currently persists only the visible chat/root. A personal
+    // lane would therefore execute later in an unrelated legacy session, with
+    // no read-only or privilege-lane proof. Fail closed at creation until the
+    // durable task contract carries that identity end to end.
+    if (ds?.session.personalSubstituteSessionLane) {
+      await sessionReply(rootId, t('schedule.personal_lane_unsupported', undefined, loc));
+      return;
+    }
     const workingDir = resolveScheduleWorkingDir(ds, chatId, larkAppId);
     const capturedScope: 'thread' | 'chat' = ds?.scope === 'chat' ? 'chat' : 'thread';
     const capturedRootMessageId = capturedScope === 'thread' ? rootId : undefined;
@@ -2081,6 +2124,65 @@ function loginPromptLines(
   ];
 }
 
+/** Shared by /login and /subscribe-lark-doc after each has checked its sender.
+ * The caller owns the policy snapshot; this helper owns the identical tracking,
+ * private delivery and durable recovery wiring so scoped flows cannot drift. */
+async function deliverLocalOAuthCard(input: {
+  cfg: BotConfig;
+  openId: string;
+  authorization: ReturnType<typeof generateLocalAuthorization>;
+  requested: string[];
+  governed: boolean;
+  source: TriggerUserAuthCredentialSource;
+  locale?: Locale;
+  privateChat: boolean;
+  chatId?: string;
+  chatType?: 'p2p' | 'group';
+  notice?: string;
+  successDetail?: string;
+  privateCommand?: string;
+  isCurrent: () => boolean;
+  replyText: (text: string) => Promise<unknown>;
+  replyCard: (card: string, beforeWrite: () => void | Promise<void>) => Promise<string>;
+}): Promise<void> {
+  const { cfg, authorization, openId } = input;
+  const tracked = trackAuthorizationCodeRequest({
+    appId: cfg.larkAppId,
+    appSecret: cfg.larkAppSecret,
+    brand: normalizeBrand(cfg.brand),
+    openId,
+    state: authorization.state,
+    authUrl: authorization.authUrl,
+    ...(authorization.expiresAt !== undefined ? { expiresAt: authorization.expiresAt } : {}),
+    isCurrent: input.isCurrent,
+    ...(cfg.openApiBaseUrl ? { openApiBaseUrl: cfg.openApiBaseUrl } : {}),
+    ...(cfg.clientAssertion ? { clientAssertion: cfg.clientAssertion } : {}),
+  });
+  await deliverUserAuthorizationCard({
+    appId: cfg.larkAppId,
+    botName: effectiveBotDisplayName(getBot(cfg.larkAppId)),
+    openId,
+    locale: input.locale,
+    ...(input.notice ? { notice: input.notice } : {}),
+    ...(input.successDetail ? { successDetail: input.successDetail } : {}),
+    privateChat: input.privateChat,
+    authorization: tracked,
+    ...(input.chatId ? { chatId: input.chatId } : {}),
+    replyText: input.replyText,
+    replyCard: input.replyCard,
+    outOfRange: () => outOfRangeEscalation(cfg.larkAppId, openId),
+    isCurrent: input.isCurrent,
+    ...(input.privateCommand ? { privateCommand: input.privateCommand } : {}),
+    recovery: {
+      kind: LOCAL_LOGIN_CARD_RECOVERY_KIND,
+      payload: {
+        requested: [...input.requested], governed: input.governed, source: input.source,
+        ...(input.chatType ? { chatType: input.chatType } : {}),
+      },
+    },
+  });
+}
+
 async function bytedcliLoginStatus(openId: string | undefined): Promise<'authorized' | 'unauthorized' | 'unavailable'> {
   if (!openId) return 'unauthorized';
   try { return await hasBytedcliHome(openId) ? 'authorized' : 'unauthorized'; }
@@ -2340,7 +2442,7 @@ export async function handleCardCommand(
     return;
   }
 
-  const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
+  const ds = deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId));
   const sub = content.replace(/^\/card\s*/i, '').trim().toLowerCase();
   const botConfig = getBot(larkAppId).config;
   const managedReplyMode = botConfig.replyCardMode && botConfig.replyCardMode !== 'legacy'
@@ -2464,7 +2566,7 @@ export async function handleCotCommand(
   const masterOn = (() => {
     try {
       const cfg = getBot(larkAppId).config;
-      const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
+      const ds = deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId));
       const unified = ds?.currentTurnId ? replyCardModeFor(ds) !== 'legacy' : cfg.replyCardMode === 'unified';
       return cfg.cotEnabled !== false || (unified && cfg.replyCardNativeCot === true);
     } catch { return false; }
@@ -2514,7 +2616,7 @@ export async function handleCotCommand(
     return;
   }
   if (sub === 'show') {
-    const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
+    const ds = deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId));
     if (!ds) {
       await replyNoSession(reply, loc);
       return;
@@ -2596,7 +2698,7 @@ export async function handleTermLinkCommand(
     return;
   }
 
-  const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
+  const ds = deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId));
   if (!ds) {
     await reply(t('cmd.term.no_session', undefined, loc));
     return;
@@ -2718,7 +2820,7 @@ function isPrincipalLaneShadowRow(s: import('../types.js').Session): boolean {
 function latestClosedSessionAt(anchor: string): import('../types.js').Session | undefined {
   return sessionStore.listSessions()
     .filter(s => s.status === 'closed'
-      && storedSessionAnchorId(s) === anchor
+      && storedRuntimeSessionAnchorId(s) === anchor
       && !isPrincipalLaneShadowRow(s)
       && !!(s.cliSessionId || s.lastCliInput || s.lastUserPrompt))
     .sort((a, b) => Date.parse(b.closedAt ?? b.createdAt) - Date.parse(a.closedAt ?? a.createdAt))[0];
@@ -2785,7 +2887,7 @@ export async function reconcileRetiredEffortTaskInput(
   const worker = ds.worker, workerGeneration = ds.workerGeneration;
   const generation = ds.session.workerGeneration, nativeId = ds.session.cliSessionId, sessionId = ds.session.sessionId;
   const committed = ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
-  const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
+  const current = () => deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
     && ds.session.workerGeneration === generation
     && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
@@ -2990,7 +3092,7 @@ export async function drainQueuedForks(
         const sourceSession = ds.session;
         const sourceIsCurrent = () => queuedForks.get(ds) === queue
           && ds.session === sourceSession && ds.session.status === 'active'
-          && deps.activeSessions.get(sessionKey(rootId, appId)) === ds;
+          && deps.activeSessions.get(commandSessionKey(deps, rootId, appId)) === ds;
         if (!sourceIsCurrent()) { queue.requests.delete(id); continue; }
         if (isForkSourceBusy(ds)) return;
         const unavailable = await checkForkSourceMessage(appId, id);
@@ -3321,9 +3423,11 @@ export async function handleCommand(
   // that thread (resolveSessionReplyTarget turnId gate) instead of leaking a
   // plain top-level message.
   let replyAttemptFailed = false;
-  const sessionReply = async (rid: string, content: string, msgType?: string) => {
+  const sessionReplyWithOptions = async (rid: string, content: string, msgType: string | undefined, opts?: WorkerSessionReplyOptions) => {
     try {
-      const result = await deps.sessionReply(rid, content, msgType, larkAppId, message.messageId);
+      const result = opts
+        ? await deps.sessionReply(rid, content, msgType, larkAppId, message.messageId, opts)
+        : await deps.sessionReply(rid, content, msgType, larkAppId, message.messageId);
       replyAttemptFailed = false;
       return result;
     } catch (replyErr) {
@@ -3331,8 +3435,10 @@ export async function handleCommand(
       throw replyErr;
     }
   };
+  const sessionReply = (rid: string, content: string, msgType?: string) =>
+    sessionReplyWithOptions(rid, content, msgType);
   const replyHere: GuardReply = (content) => sessionReply(rootId, content);
-  const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
+  const ds = larkAppId ? activeSessions.get(commandSessionKey(deps, rootId, larkAppId)) : undefined;
   const logTag = ds ? tag(ds) : rootId.substring(0, 12);
   const loc: Locale = localeForBot(ds?.larkAppId ?? larkAppId);
   const chatType = ds?.chatType ?? message.chatType;
@@ -3392,7 +3498,7 @@ export async function handleCommand(
           const result = await resendSessionTagCard(ds, {
             sessionReply: (rid, content, msgType) => sessionReply(rid, content, msgType),
             sessionGone: () => ds.session.status === 'closed'
-              || activeSessions.get(sessionKey(rootId, ds.larkAppId)) !== ds,
+              || activeSessions.get(commandSessionKey(deps, rootId, ds.larkAppId)) !== ds,
           });
           await sessionReply(rootId, result.ok
             ? t('cmd.tag.resent', { messageId: result.messageId ?? '' }, loc)
@@ -3490,7 +3596,7 @@ export async function handleCommand(
           const hotWorker = ds.worker;
           const hotGeneration = ds.workerGeneration;
           const hotNativeId = ds.session.cliSessionId;
-          const stillAuthorized = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+          const stillAuthorized = () => activeSessions.get(commandSessionKey(deps, rootId, larkAppId!)) === ds
             && ds.worker === hotWorker && ds.workerGeneration === hotGeneration
             && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
             && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message);
@@ -3609,7 +3715,7 @@ export async function handleCommand(
             if (status === 'in_progress' || status === 'cancelled') return;
             // Keep delivery ordered even if restart beats the initial IM reply.
             await saving?.catch(() => undefined);
-            if (pinCliId === 'codex-app' && (activeSessions.get(sessionKey(rootId, ds.larkAppId)) !== ds
+            if (pinCliId === 'codex-app' && (activeSessions.get(commandSessionKey(deps, rootId, ds.larkAppId)) !== ds
               || ds.session.status !== 'active' || ds.worker !== hotWorker || hotWorker?.killed
               || ds.workerGeneration !== hotGeneration || ds.session.modelPin?.setAt !== writtenPin?.setAt
               || ds.session.modelPin?.model !== writtenPin?.model || ds.session.modelPin?.effort !== writtenPin?.effort)) return;
@@ -3692,7 +3798,7 @@ export async function handleCommand(
         const ready = () => worker && !worker.killed && ds.worker === worker
           && ds.session.workerGeneration === generation && ds.session.cliSessionId === nativeThread
           && !ds.pendingRepo && !ds.initialStartPending && !ds.session.queuedActivationPending
-          && !isSessionTransferring(ds) && activeSessions.get(sessionKey(rootId, ds.larkAppId)) === ds;
+          && !isSessionTransferring(ds) && activeSessions.get(commandSessionKey(deps, rootId, ds.larkAppId)) === ds;
         if (!ready() || !deps.admitTaskPrompt || !deps.submitQueuedMessage) {
           await sessionReply(rootId, t('cmd.queue.not_ready', undefined, loc));
           break;
@@ -3767,7 +3873,7 @@ export async function handleCommand(
         })) break;
         let delivered = false;
         try {
-          const current = activeSessions.get(sessionKey(rootId, ds.larkAppId)) === ds
+          const current = activeSessions.get(commandSessionKey(deps, rootId, ds.larkAppId)) === ds
             && ds.worker === worker && ds.session.workerGeneration === workerGeneration
             && ds.session.cliSessionId === nativeSessionId;
           if (current && await markCodexAppBtwQuotaDispatched(ds.larkAppId, message.messageId)) {
@@ -3820,7 +3926,7 @@ export async function handleCommand(
         const nativeId = ds.session.cliSessionId;
         const replay = task ? deps.effortTaskReplay : undefined;
         const confirmation = replay ? findEffortTaskConfirmation(ds.session, message.messageId) : undefined;
-        const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+        const current = () => activeSessions.get(commandSessionKey(deps, rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
           && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
@@ -4000,7 +4106,7 @@ export async function handleCommand(
         const hotWorker = ds.worker;
         const hotGeneration = ds.workerGeneration;
         const hotNativeId = ds.session.cliSessionId;
-        const stillAuthorized = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+        const stillAuthorized = () => activeSessions.get(commandSessionKey(deps, rootId, larkAppId!)) === ds
           && ds.worker === hotWorker
           && ds.workerGeneration === hotGeneration
           && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
@@ -4941,6 +5047,32 @@ export async function handleCommand(
         break;
       }
 
+
+      case '/connections': {
+        // Cross-chat titles and links belong only in the owner's private chat.
+        if (!larkAppId || chatType !== 'p2p' || (message.chatType && message.chatType !== 'p2p')
+          || message.senderType !== 'user' || !message.senderId || message.senderId !== getStrictOwnerOpenId(larkAppId)
+          || isKnownPeerBot(config.session.dataDir, larkAppId, message.senderId)) {
+          await replyHere(t('cmd.connections.denied', undefined, loc));
+          break;
+        }
+        // A primary replica has only its own inventory and cannot handle /detach.
+        if (coordinationModeIsPrimary()) {
+          await replyHere(t('cmd.connections.primary_unsupported', undefined, loc));
+          break;
+        }
+        let cards: string[];
+        try {
+          cards = await buildConnectionCards(larkAppId, activeSessions, normalizeBrand(getBot(larkAppId).config.brand), loc);
+        } catch {
+          logger.warn('[/connections] failed to load shared connections');
+          await replyHere(t('cmd.connections.unavailable', undefined, loc));
+          break;
+        }
+        if (!cards.length) await replyHere(t('cmd.connections.empty', undefined, loc));
+        for (const card of cards) await sessionReply(rootId, card, 'interactive');
+        break;
+      }
 
       case '/detach':
       case '/disconnect': {
@@ -6981,60 +7113,52 @@ export async function handleCommand(
         // group member opening someone else's link would authorize as THEMSELVES.
         const loginChatId = ds?.chatId ?? message.chatId;
         const loginChatType = ds?.chatType ?? message.chatType;
-        const authLinkReply = (text: string, privateCommand = '/login') => deliverAuthLink({
+        const authLinkReply = (
+          text: string,
+          privateCommand = '/login',
+          options: { card?: string; isCurrent?: () => boolean } = {},
+        ) => deliverAuthLink({
           privateChat: loginChatType === 'p2p',
           openId: isUsableOpenId(loginOpenId) ? loginOpenId : undefined,
           text,
           replyInPlace: content => sessionReply(rootId, content),
           sendDirect: (openId, content) => sendUserMessage(botCfg2.larkAppId, openId, content),
+          ...(options.card ? {
+            card: options.card,
+            replyCardInPlace: (card, beforeWrite) => sessionReplyWithOptions(rootId, card, 'interactive', { beforeWrite }),
+            sendDirectCard: (openId, card) => sendUserMessage(botCfg2.larkAppId, openId, card, 'interactive'),
+          } : {}),
           ...(loginChatId ? { sendEphemeral: (openId: string, card: string) => sendEphemeralCard(botCfg2.larkAppId, loginChatId, openId, card) } : {}),
           outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, loginOpenId),
           locale: loc,
           privateCommand,
+          ...(options.isCurrent ? { isCurrent: options.isCurrent } : {}),
         });
         const localOAuthCardReply = async (
-          authUrl: string,
-          state: string,
+          authorization: ReturnType<typeof generateLocalAuthorization>,
           requested: string[],
           titleKey: 'cmd.login.title' | 'cmd.login.scope_title' | 'cmd.login.tags_title' = 'cmd.login.title',
         ) => {
           // Without a verified sender there is no safe interactive-card owner.
           // Keep the legacy per-app flow and its existing paste-back instructions.
           if (!isUsableOpenId(loginOpenId)) {
-            await authLinkReply(loginPromptLines(authUrl, loc, titleKey).join('\n'));
+            await authLinkReply(loginPromptLines(authorization.authUrl, loc, titleKey).join('\n'));
             return;
           }
-          const openId = loginOpenId;
-          const track = (url: string, oauthState: string) => trackAuthorizationCodeRequest({
-            appId: botCfg2.larkAppId,
-            appSecret: botCfg2.larkAppSecret,
-            brand: normalizeBrand(botCfg2.brand),
-            openId,
-            state: oauthState,
-            authUrl: url,
-            isCurrent: () => loginSourceStillCurrent('lark-user'),
-            ...(botCfg2.openApiBaseUrl ? { openApiBaseUrl: botCfg2.openApiBaseUrl } : {}),
-            ...(botCfg2.clientAssertion ? { clientAssertion: botCfg2.clientAssertion } : {}),
-          });
-          await deliverUserAuthorizationCard({
-            appId: botCfg2.larkAppId,
-            botName: effectiveBotDisplayName(getBot(botCfg2.larkAppId)),
-            openId,
+          await deliverLocalOAuthCard({
+            cfg: botCfg2,
+            openId: loginOpenId,
+            authorization,
+            requested,
+            governed: larkGoverned,
+            source: larkSource,
             locale: loc,
             privateChat: loginChatType === 'p2p',
-            authorization: track(authUrl, state),
             ...(loginChatId ? { chatId: loginChatId } : {}),
-            replyText: content => sessionReply(rootId, content),
-            replyCard: card => sessionReply(rootId, card, 'interactive'),
-            outOfRange: () => outOfRangeEscalation(botCfg2.larkAppId, openId),
+            ...(loginChatType ? { chatType: loginChatType } : {}),
             isCurrent: () => loginSourceStillCurrent('lark-user'),
-            recovery: {
-              kind: LOCAL_LOGIN_CARD_RECOVERY_KIND,
-              payload: {
-                requested: [...requested], governed: larkGoverned, source: larkSource,
-                ...(loginChatType ? { chatType: loginChatType } : {}),
-              },
-            },
+            replyText: content => sessionReply(rootId, content),
+            replyCard: (card, beforeWrite) => sessionReplyWithOptions(rootId, card, 'interactive', { beforeWrite }),
           });
         };
         // Sessions on the managed lark-cli binding authorize the receiving app;
@@ -7080,13 +7204,13 @@ export async function handleCommand(
         // source. With split sources, also handle the local provider.
         const localLarkAlongsidePlatform = subCmd === '' && includePlatformBytedcli && larkGoverned && !platformLark;
         const localBytedcliAlongsidePlatform = subCmd === '' && includePlatformLark && bytedcliGoverned && !platformBytedcli;
-        const loginSourceStillCurrent = (capability: TriggerUserAuthCredentialSourceCapability) => {
-          try {
-            const live = getBot(botCfg2.larkAppId).config.triggerUserAuth;
-            return capabilityOn(live, capability) === (capability === 'lark-user' ? larkGoverned : bytedcliGoverned)
-              && credentialSourceOf(live, capability) === (capability === 'lark-user' ? larkSource : bytedcliSource);
-          } catch { return false; }
-        };
+        const loginSourceStillCurrent = (capability: TriggerUserAuthCredentialSourceCapability) =>
+          credentialRouteStillCurrent(
+            botCfg2.larkAppId,
+            capability,
+            capability === 'lark-user' ? larkGoverned : bytedcliGoverned,
+            capability === 'lark-user' ? larkSource : bytedcliSource,
+          );
         const replyPolicyChanged = () => sessionReply(rootId, t('cmd.login.policy_changed', undefined, loc));
         // `/login meego [dcar]` — the person's Meego login, kept once per person
         // for every session of this bot. Independent of where ByteCloud
@@ -7112,14 +7236,27 @@ export async function handleCommand(
           // The person asked this bot for Meego themselves: that is their consent
           // to it using the login they share across bots.
           grantSharedLoginConsent(botCfg2.larkAppId, loginOpenId);
-          const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId);
+          const meegoCurrent = () => {
+            try { return capabilityOn(getBot(botCfg2.larkAppId).config.triggerUserAuth, 'meego'); }
+            catch { return false; }
+          };
+          const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId, { retryNotSaved: true });
           if (login.state === 'link') {
-            await authLinkReply([
-              t('auth_link.meego_title', undefined, loc), login.authUrl, '', t('auth_link.meego_footer', undefined, loc),
-            ].join('\n'), meegoLoginCommand(tenant));
+            const title = t('auth_link.meego_title', undefined, loc);
+            const footer = t('auth_link.meego_footer', undefined, loc);
+            const text = [title, login.authUrl, '', footer].join('\n');
+            const card = authLinkButtonCard({
+              title: t('auth_link.action_required_title', undefined, loc),
+              text: t('auth_link.meego_card_body', undefined, loc),
+              url: login.authUrl,
+              buttonText: t('auth_link.action_button', undefined, loc),
+              footer,
+            });
+            await authLinkReply(text, meegoLoginCommand(tenant), { card, isCurrent: meegoCurrent });
           } else {
             await sessionReply(rootId, login.state === 'ready'
               ? t('cmd.login.meego_ready', undefined, loc)
+              : login.state === 'not_saved' ? t('cmd.login.meego_not_saved', { command: meegoLoginCommand(tenant) }, loc)
               : t('provider_auth.unavailable', { provider: 'Meego', detail: login.detail }, loc));
           }
           break;
@@ -7175,13 +7312,21 @@ export async function handleCommand(
               const which = [includePlatformLark ? 'lark-cli' : '', includePlatformBytedcli ? 'bytedcli' : ''].filter(Boolean).join(' / ');
               const provider = [includePlatformLark ? t('trigger_user_auth.provider_lark', undefined, loc) : '',
                 includePlatformBytedcli ? 'ByteCloud' : ''].filter(Boolean).join(' / ');
-              await authLinkReply([
-                t('cmd.login.platform_title', undefined, loc), '',
-                t('cmd.login.platform_step1', { provider }, loc),
-                platformCredsUrl, '',
-                t('cmd.login.platform_step2', undefined, loc), '',
-                t('cmd.login.platform_note', { tool: which }, loc),
-              ].join('\n'), wantsBytedcli ? '/login bytedcli' : '/login');
+              const title = t('cmd.login.platform_title', undefined, loc);
+              const step1 = t('cmd.login.platform_step1', { provider }, loc);
+              const step2 = t('cmd.login.platform_step2', undefined, loc);
+              const note = t('cmd.login.platform_note', { tool: which }, loc);
+              const text = [title, '', step1, platformCredsUrl, '', step2, '', note].join('\n');
+              const card = authLinkButtonCard({
+                title,
+                text: step1,
+                url: platformCredsUrl,
+                buttonText: t('auth_link.platform_action_button', undefined, loc),
+                footer: [step2, note].join('\n\n'),
+              });
+              await authLinkReply(text, wantsBytedcli ? '/login bytedcli' : '/login', {
+                card, isCurrent: platformLoginCurrent,
+              });
             }
           }
           if (!localLarkAlongsidePlatform && !localBytedcliAlongsidePlatform) break;
@@ -7189,8 +7334,8 @@ export async function handleCommand(
 
         if (larkBound && ((subCmd === '' && !localBytedcliAlongsidePlatform) || subCmd === 'lark')) {
           if (!loginSourceStillCurrent('lark-user')) { await replyPolicyChanged(); break; }
-          const { authUrl, state } = generateLocalAuthorization(botCfg2, [], loginOpenId);
-          await localOAuthCardReply(authUrl, state, []);
+          const authorization = generateLocalAuthorization(botCfg2, [], loginOpenId);
+          await localOAuthCardReply(authorization, []);
           break;
         }
 
@@ -7287,16 +7432,21 @@ export async function handleCommand(
               await sessionReply(rootId, t('cmd.login.lark_begin_failed', { detail: 'lark-cli has no provisioned issuer app on the server' }, loc));
               break;
             }
-            await authLinkReply([
-              t('cmd.login.lark_title', undefined, loc),
-              '',
-              t('cmd.login.lark_step1', undefined, loc),
-              started.authUrl,
-              '',
-              t('cmd.login.lark_step2', undefined, loc),
-              '',
-              t('cmd.login.lark_note', undefined, loc),
-            ].join('\n'));
+            const title = t('cmd.login.lark_title', undefined, loc);
+            const step1 = t('cmd.login.lark_step1', undefined, loc);
+            const step2 = t('cmd.login.lark_step2', undefined, loc);
+            const note = t('cmd.login.lark_note', undefined, loc);
+            const text = [title, '', step1, started.authUrl, '', step2, '', note].join('\n');
+            const card = authLinkButtonCard({
+              title,
+              text: t('cmd.login.lark_card_step1', undefined, loc),
+              url: started.authUrl,
+              buttonText: t('auth_link.action_button', undefined, loc),
+              footer: [step2, note].join('\n\n'),
+            });
+            await authLinkReply(text, '/login lark', {
+              card, isCurrent: () => loginSourceStillCurrent('lark-user'),
+            });
           } else {
             await sessionReply(rootId, t('cmd.login.no_credentials', undefined, loc));
           }
@@ -7329,8 +7479,8 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.scope_unknown', { scopes: unknown.join(' ') }, loc));
             break;
           }
-          const { authUrl: scopedUrl, state: scopedState } = generateLocalAuthorization(botCfg2, requested, loginOpenId);
-          await localOAuthCardReply(scopedUrl, scopedState, requested, 'cmd.login.scope_title');
+          const scopedAuthorization = generateLocalAuthorization(botCfg2, requested, loginOpenId);
+          await localOAuthCardReply(scopedAuthorization, requested, 'cmd.login.scope_title');
           break;
         }
 
@@ -7377,34 +7527,40 @@ export async function handleCommand(
             await sessionReply(rootId, t('cmd.login.bytedcli_begin_failed', { detail: started.detail }, loc));
             break;
           }
-          await authLinkReply([
-            t('cmd.login.bytedcli_title', undefined, loc),
-            '',
-            t('cmd.login.bytedcli_step1', undefined, loc),
-            started.challenge.authUrl,
-            '',
-            t('cmd.login.bytedcli_step2', undefined, loc),
-            '',
-            t('cmd.login.bytedcli_note', undefined, loc),
-          ].join('\n'), '/login bytedcli');
+          const title = t('cmd.login.bytedcli_title', undefined, loc);
+          const step1 = t('cmd.login.bytedcli_step1', undefined, loc);
+          const step2 = t('cmd.login.bytedcli_step2', undefined, loc);
+          const note = t('cmd.login.bytedcli_note', undefined, loc);
+          const authUrl = started.challenge.authUrl;
+          const text = [title, '', step1, authUrl, '', step2, '', note].join('\n');
+          const card = authLinkButtonCard({
+            title,
+            text: t('cmd.login.bytedcli_card_step1', undefined, loc),
+            url: authUrl,
+            buttonText: t('auth_link.action_button', undefined, loc),
+            footer: [step2, note].join('\n\n'),
+          });
+          await authLinkReply(text, '/login bytedcli', {
+            card, isCurrent: () => loginSourceStillCurrent('bytecloud'),
+          });
           break;
         }
         // `/login tags` — 会话群侧边栏分组（feed group）专项授权：追加
         // im:feed_group_v1 scope（与 /subscribe-lark-doc 的专项 scope 同款模式，
         // 不污染通用 /login）。授权完成后 feed-group 标签模式全自动挂载。
         if (subCmd === 'tags' || subCmd === 'tag' || subCmd === '标签') {
-          const { authUrl: tagAuthUrl, state: tagAuthState } = generateLocalAuthorization(
+          const tagAuthorization = generateLocalAuthorization(
             botCfg2, FEED_GROUP_OAUTH_SCOPES, loginOpenId,
           );
-          await localOAuthCardReply(tagAuthUrl, tagAuthState, FEED_GROUP_OAUTH_SCOPES, 'cmd.login.tags_title');
+          await localOAuthCardReply(tagAuthorization, FEED_GROUP_OAUTH_SCOPES, 'cmd.login.tags_title');
           break;
         }
         if (larkPlatformOnly) {
           await sessionReply(rootId, t('cmd.login.provider_usage', undefined, loc));
           break;
         }
-        const { authUrl, state } = generateLocalAuthorization(botCfg2, [], loginOpenId);
-        await localOAuthCardReply(authUrl, state, []);
+        const authorization = generateLocalAuthorization(botCfg2, [], loginOpenId);
+        await localOAuthCardReply(authorization, []);
         break;
       }
 
@@ -7441,19 +7597,51 @@ export async function handleCommand(
 
         if (!arg) { await sessionReply(rootId, t('cmd.subdoc.usage', undefined, loc)); break; }
 
-        // 旧流程：文档 scope 不污染通用 /login；缺少时由本命令发专用 OAuth 链接。
+        // 文档 scope 不污染通用 /login；缺少时由本命令发专用 OAuth 卡。
         const subCfg = getBot(larkAppId).config;
+        const docChatId = ds.chatId ?? message.chatId;
+        const docChatType = ds.chatType ?? message.chatType;
+        const docGoverned = capabilityOn(subCfg.triggerUserAuth, 'lark-user');
+        const docSource = credentialSourceOf(subCfg.triggerUserAuth, 'lark-user');
+        const docAuthorizationCurrent = () => credentialRouteStillCurrent(
+          subCfg.larkAppId, 'lark-user', docGoverned, docSource,
+        );
         const replyDocLogin = async () => {
-          const { authUrl } = generateLocalAuthorization(subCfg, DOC_COMMENT_OAUTH_SCOPES, message.senderId);
-          await deliverAuthLink({
-            privateChat: (ds.chatType ?? message.chatType) === 'p2p',
-            openId: isUsableOpenId(message.senderId) ? message.senderId : undefined,
-            text: loginPromptLines(authUrl, loc, 'cmd.subdoc.need_login').join('\n'),
-            replyInPlace: content => sessionReply(rootId, content),
-            sendDirect: (openId, content) => sendUserMessage(subCfg.larkAppId, openId, content),
-            outOfRange: () => outOfRangeEscalation(subCfg.larkAppId, message.senderId),
+          const authorization = generateLocalAuthorization(subCfg, DOC_COMMENT_OAUTH_SCOPES, message.senderId);
+          const openId = message.senderId;
+          if (!isUsableOpenId(openId)) {
+            // A card must have a verified owner. Preserve the old per-app text
+            // flow; in a group deliverAuthLink still refuses to expose the URL.
+            await deliverAuthLink({
+              privateChat: docChatType === 'p2p',
+              openId: undefined,
+              text: loginPromptLines(authorization.authUrl, loc, 'cmd.subdoc.need_login').join('\n'),
+              replyInPlace: content => sessionReply(rootId, content),
+              sendDirect: (openId, content) => sendUserMessage(subCfg.larkAppId, openId, content),
+              outOfRange: () => outOfRangeEscalation(subCfg.larkAppId, message.senderId),
+              locale: loc,
+              privateCommand: '/subscribe-lark-doc',
+              isCurrent: docAuthorizationCurrent,
+            });
+            return;
+          }
+          await deliverLocalOAuthCard({
+            cfg: subCfg,
+            openId,
+            authorization,
+            requested: DOC_COMMENT_OAUTH_SCOPES,
+            governed: docGoverned,
+            source: docSource,
             locale: loc,
+            notice: t('cmd.subdoc.need_login_card', undefined, loc),
+            successDetail: t('cmd.subdoc.auth_success', undefined, loc),
             privateCommand: '/subscribe-lark-doc',
+            privateChat: docChatType === 'p2p',
+            ...(docChatId ? { chatId: docChatId } : {}),
+            ...(docChatType ? { chatType: docChatType } : {}),
+            isCurrent: docAuthorizationCurrent,
+            replyText: content => sessionReply(rootId, content),
+            replyCard: (card, beforeWrite) => sessionReplyWithOptions(rootId, card, 'interactive', { beforeWrite }),
           });
         };
         // Keyed by the sender: the authorize link this command hands out is
@@ -7793,7 +7981,7 @@ export async function handleCommand(
           const session = target
             ? sessionStore.getOwnedSession(target)
               ?? sessionStore.listSessions().find(s => s.cliSessionId === target)
-            : latestClosedSessionAt(rootId);
+            : latestClosedSessionAt(commandSessionRuntimeAnchor(deps, rootId));
           if (!session) {
             await sessionReply(rootId, t(target ? 'cmd.adopt.resume_not_found' : 'cmd.resume.none', undefined, loc));
             return;
@@ -7804,7 +7992,7 @@ export async function handleCommand(
           }
           // 路由把命令空壳当作「无会话」认领了 /resume；恢复/复制前先清掉占位，
           // 否则原地恢复会因锚点被占而失败。真会话（有对话历史、排队、选仓等）不动。
-          const placeholder = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
+          const placeholder = larkAppId ? activeSessions.get(commandSessionKey(deps, rootId, larkAppId)) : undefined;
           if (placeholder && isResumeRecoveryPlaceholder(placeholder)) {
             await closeWorkerPoolSession(placeholder.session.sessionId);
           }
@@ -8040,6 +8228,7 @@ export async function handleCommand(
           ds
             ? sessionConfiguredRuntimeDisplayName(ds.session, getBot(ds.larkAppId).config.cliRuntime)
             : configuredRuntimeDisplayName(botCfgForAdopt?.cliRuntime),
+          ds?.session.sessionId,
         );
         await sessionReply(rootId, cardJson, 'interactive');
         break;
@@ -9514,7 +9703,7 @@ export async function handleCommand(
           // A close/replacement may finish while a fork attempt is in flight.
           // Never let that old operation enqueue itself into the successor.
           if (ds.session !== forkSourceSession || ds.session.status !== 'active'
-            || deps.activeSessions.get(sessionKey(rootId, forkAppId)) !== ds) return;
+            || deps.activeSessions.get(commandSessionKey(deps, rootId, forkAppId)) !== ds) return;
           const added = enqueueFork(ds, { rootId, message, deps, nativeSessionId: expectedSourceCliSessionId, attempt, replyTarget });
           if (!added || queuedFork) return;
           const text = t('cmd.fork.queued', undefined, loc);
@@ -9859,6 +10048,7 @@ export async function handleCommand(
         const card = buildQuotePickerCard(
           topics, chatId, rootId, operatorOpenId, loc, undefined, followUpToken, 'public',
           currentContainerIds.filter(Boolean).join(','),
+          ds?.session.sessionId,
         );
         // 回在用户敲 /quote 的地方，而不是 sessionReply 决定的落点。chat-scope
         // 群里 sessionReply 会把卡片发到群顶层（或当前 turn 的话题），都可能不是
@@ -10048,6 +10238,7 @@ export async function handleCommand(
           t('help.tabs', undefined, loc),
           t('help.quote', undefined, loc),
           t('help.sessions', undefined, loc),
+          t('help.connections', undefined, loc),
           t('help.dashboard', undefined, loc),
           t('help.dash', undefined, loc),
           t('help.issue', undefined, loc),
@@ -10212,7 +10403,7 @@ async function handleCodexAppAdoptCommand(
     }
     if (!senderId) return;
     const pickerId = rememberNamedPicker(sourceSession, senderId, query, threads);
-    const card = buildCodexAppThreadSelectCard(threads, rootId, loc, { pickerId, project: query.project });
+    const card = buildCodexAppThreadSelectCard(threads, rootId, loc, { pickerId, project: query.project }, ds.session.sessionId);
     await sessionReply(rootId, card, 'interactive');
     return;
   }
@@ -10237,7 +10428,7 @@ async function handleCodexAppAdoptCommand(
     return;
   }
 
-  const cardJson = buildCodexAppThreadSelectCard(threads, rootId, loc);
+  const cardJson = buildCodexAppThreadSelectCard(threads, rootId, loc, undefined, ds.session.sessionId);
   await sessionReply(rootId, cardJson, 'interactive');
 }
 
@@ -10612,7 +10803,7 @@ async function handleAntigravitySharedAdoptCommand(
     return;
   }
 
-  const cardJson = buildAntigravitySharedConvSelectCard(conversations, rootId, loc);
+  const cardJson = buildAntigravitySharedConvSelectCard(conversations, rootId, loc, ds.session.sessionId);
   await sessionReply(rootId, cardJson, 'interactive');
 }
 

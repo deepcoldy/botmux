@@ -37,11 +37,13 @@ import { botAvatarHtml, botOrbStyle, chatAvatarUrlFor } from './ui.js';
 import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
+import { formatDashboardActionError } from './dashboard-action-error.js';
 import { FeedGroupPicker } from './feed-group-picker.js';
 import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed-groups.js';
 import {
   dashboardAuthDenialText,
   loadFailureText,
+  readActionJson,
   readJsonBody,
   workbenchScopeDenialText,
 } from './load-failure.js';
@@ -497,8 +499,8 @@ export function CreateDialog(props: {
         // workbench scope 由响应头权威标识，断流也保留工作台指引；其余按网络失败。
         const workbenchText = workbenchScopeDenialText(r);
         setError(workbenchText
-          ? { title: '创建失败', reason: workbenchText }
-          : { title: '网络错误', reason: loadFailureText({ kind: 'network' }) });
+          ? { title: tr('groups.createFailedTitle'), reason: workbenchText }
+          : { title: tr('groups.networkErrorTitle'), reason: loadFailureText({ kind: 'network' }) });
         setSubmitting(false);
         return;
       }
@@ -517,11 +519,14 @@ export function CreateDialog(props: {
         }
         setSuccess({ ...respBody, roleCopy });
       } else {
-        setError({ title: '创建失败', reason: dashboardAuthDenialText(r, parsed) ?? respBody.error ?? `HTTP ${r.status}` });
+        setError({
+          title: tr('groups.createFailedTitle'),
+          reason: dashboardAuthDenialText(r, parsed) ?? formatDashboardActionError(tr, respBody, r.status),
+        });
         setSubmitting(false);
       }
     } catch (err) {
-      setError({ title: '网络错误', reason: err });
+      setError({ title: tr('groups.networkErrorTitle'), reason: formatDashboardActionError(tr, err) });
       setSubmitting(false);
     }
   }
@@ -787,10 +792,10 @@ export function AddBotsDialog(props: {
         }
         setSummary({ result });
       } else {
-        setError({ title: '响应异常', reason: JSON.stringify(respBody) });
+        setError({ title: tr('groups.addBotsFailedTitle'), reason: formatDashboardActionError(tr, respBody, r.status) });
       }
     } catch (err) {
-      setError({ title: '网络错误', reason: err });
+      setError({ title: tr('groups.networkErrorTitle'), reason: formatDashboardActionError(tr, err) });
     } finally {
       setSubmitting(false);
     }
@@ -1727,7 +1732,7 @@ export function ManageDialog(props: {
   async function leaveSelected(): Promise<void> {
     if (!isAlive() || leavePending.current) return;
     const selected = [...leaveSelection];
-    if (selected.length === 0) { toast('至少选一个机器人', { kind: 'warning' }); return; }
+    if (selected.length === 0) { toast(tr('groups.leavePickBot'), { kind: 'warning' }); return; }
     leavePending.current = true;
     setLeaving(true);
     try {
@@ -1745,10 +1750,15 @@ export function ManageDialog(props: {
         body: JSON.stringify({ larkAppIds: checked }),
       });
       if (!isMounted()) return;
-      const respBody = await r.json();
+      const read = await readActionJson(r);
+      if (read.kind === 'network') {
+        toast(tr('groups.leaveUnconfirmed', { reason: loadFailureText({ kind: 'network' }) }), { kind: 'error' });
+        return;
+      }
+      const respBody: any = read.body;
       if (!isMounted()) return;
       if (!r.ok || !Array.isArray(respBody?.result)) {
-        toast(`退出群聊未获确认：${respBody?.error ?? `HTTP ${r.status}`}`, { kind: 'error' });
+        toast(tr('groups.leaveUnconfirmed', { reason: formatDashboardActionError(tr, respBody, r.status) }), { kind: 'error' });
         return;
       }
       const confirmed = new Set<string>();
@@ -1756,13 +1766,13 @@ export function ManageDialog(props: {
       const lines = checked.map(appId => {
         const matches = respBody.result.filter((row: any) => row?.larkAppId === appId);
         const x = matches.length === 1 ? matches[0] : undefined;
-        if (!x || typeof x.ok !== 'boolean') return `${appId}: 未获确认`;
-        if (!x.ok) return `${appId}: 失败 (${x.error ?? 'unknown'})`;
+        if (!x || typeof x.ok !== 'boolean') return tr('groups.leaveBotUnconfirmed', { bot: appId });
+        if (!x.ok) return tr('groups.leaveBotFailed', { bot: appId, reason: formatDashboardActionError(tr, x.error) });
         confirmed.add(appId);
         if (x.closedSessions != null && (!Array.isArray(x.closedSessions)
           || x.closedSessions.some((row: any) => typeof row?.ok !== 'boolean'))) {
           cleanupWarning = true;
-          return `${appId}: OK（关联会话的关闭结果未获确认）`;
+          return tr('groups.leaveBotSessionsUnconfirmed', { bot: appId });
         }
         const closed = (x.closedSessions ?? []) as any[];
         const failed = closed.filter(c => !c.ok).length;
@@ -1772,11 +1782,14 @@ export function ManageDialog(props: {
         const residuals = closed.filter(c => c.ok && c.residual)
           .map(c => describeCloseResidual(c.residual));
         if (failed || residuals.length) cleanupWarning = true;
+        const failedPart = failed ? tr('groups.leaveClosedFailedPart', { failed }) : '';
+        const residualPart = residuals.length
+          ? tr('groups.leaveClosedResidualPart', { count: residuals.length, detail: residuals.join(', ') })
+          : '';
         const note = closed.length === 0
           ? ''
-          : `（关闭 ${ok} 个会话${failed ? `，${failed} 个失败` : ''}`
-            + `${residuals.length ? `，${residuals.length} 个有残留需人工清理：${residuals.join(', ')}` : ''}）`;
-        return `${x.larkAppId}: OK${note}`;
+          : tr('groups.leaveClosedNote', { ok, failedPart, residualPart });
+        return tr('groups.leaveBotOk', { bot: x.larkAppId, note });
       }).join('\n');
       const complete = confirmed.size === checked.length;
       toast(lines, { kind: complete && !cleanupWarning ? 'success' : confirmed.size ? 'warning' : 'error' });
@@ -1790,11 +1803,11 @@ export function ManageDialog(props: {
       try {
         await props.onReloadGroups({ force: true });
       } catch {
-        if (isMounted()) toast('群列表刷新失败，请手动刷新。', { kind: 'warning' });
+        if (isMounted()) toast(tr('groups.reloadFailed'), { kind: 'warning' });
       }
       if (isMounted() && complete) props.onClose();
     } catch (err) {
-      if (isMounted()) toast('退出群聊未获确认：' + err, { kind: 'error' });
+      if (isMounted()) toast(tr('groups.leaveUnconfirmed', { reason: formatDashboardActionError(tr, err) }), { kind: 'error' });
     } finally {
       leavePending.current = false;
       if (isMounted()) setLeaving(false);
@@ -1822,32 +1835,40 @@ export function ManageDialog(props: {
           body: JSON.stringify({ larkAppId: member.larkAppId }),
         });
         if (!isMounted()) return;
-        const respBody = await r.json();
+        const read = await readActionJson(r);
+        if (read.kind === 'network') {
+          errs.push(`${member.botName ?? member.larkAppId}: ${loadFailureText({ kind: 'network' })}`);
+          continue;
+        }
+        const respBody: any = read.body;
         if (!isMounted()) return;
-        if (respBody.ok) {
+        if (respBody?.ok) {
           const closed = (respBody.closedSessions ?? []) as any[];
           const failed = closed.filter(c => !c.ok).length;
           const ok = closed.length - failed;
           const residuals = closed.filter(c => c.ok && c.residual)
             .map(c => describeCloseResidual(c.residual));
+          const failedPart = failed ? tr('groups.disbandClosedFailedPart', { failed }) : '';
+          const residualPart = residuals.length
+            ? tr('groups.disbandClosedResidualPart', { count: residuals.length, detail: residuals.join(', ') })
+            : '';
           const closedNote = closed.length === 0
             ? ''
-            : `\n关闭了 ${ok} 个会话${failed ? `，${failed} 个会话关闭失败` : ''}`
-              + `${residuals.length ? `\n⚠️ ${residuals.length} 个有残留需人工清理：${residuals.join(', ')}` : ''}。`;
-          toast(`已解散（由 ${member.botName ?? member.larkAppId} 执行）${closedNote}`, { kind: 'success' });
+            : tr('groups.disbandClosedNote', { ok, failedPart, residualPart });
+          toast(tr('groups.disbandSuccess', { bot: member.botName ?? member.larkAppId, note: closedNote }), { kind: 'success' });
           await props.onReloadGroups({ force: true });
           if (!isMounted()) return;
           props.onClose();
           return;
         }
-        errs.push(`${member.botName ?? member.larkAppId}: ${respBody.error ?? r.status}`);
+        errs.push(`${member.botName ?? member.larkAppId}: ${formatDashboardActionError(tr, respBody, r.status)}`);
       } catch (err) {
         if (!isAlive()) return;
-        errs.push(`${member.botName ?? member.larkAppId}: ${err}`);
+        errs.push(`${member.botName ?? member.larkAppId}: ${formatDashboardActionError(tr, err)}`);
       }
     }
     if (!isAlive()) return;
-    toast(`所有在群机器人均无法解散：\n${errs.join('\n')}\n\n建议改用「退出群聊」。`, { kind: 'error' });
+    toast(tr('groups.disbandAllFailed', { errors: errs.join('\n') }), { kind: 'error' });
   }
 
   // 所有标签页常驻挂载、只切 hidden：切标签不丢未保存的输入，也不重复发起各行的首屏请求。

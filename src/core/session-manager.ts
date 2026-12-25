@@ -140,6 +140,7 @@ import {
   sessionKey,
   sessionAnchorId,
   storedSessionAnchorId,
+  storedRuntimeSessionAnchorId,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
@@ -163,7 +164,7 @@ import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
 import { currentNextStepTurnId, nextStepReplyStartedAt } from './reply-card-turn-ownership.js';
-import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName } from './attachment-path.js';
+import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName, STRICT_ATTACHMENTS_ROOT_ENV } from './attachment-path.js';
 import { resolveRegularGroupMode } from '../services/chat-reply-mode-store.js';
 import { beginReplyTargetTurn, pickTurnReplyTarget } from './reply-target.js';
 import { readDeferredTopicBinding, removeDeferredTopicBinding } from './deferred-topic-binding.js';
@@ -809,7 +810,9 @@ export async function downloadResources(
       // attachment. They can see what they just posted, and the download is
       // attributed to them rather than to whoever happens to be logged in.
       await downloadMessageResource(larkAppId, resMessageId, res.key, res.type, savePath, senderOpenId,
-        { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(), ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
+        { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(),
+          ...(process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' ? { realRootAnchor: config.session.dataDir } : {}),
+          ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
       const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key };
       // Sniffing is best-effort: a successfully downloaded attachment must remain available.
       try {
@@ -821,6 +824,11 @@ export async function downloadResources(
     } catch (err: any) {
       // Per-failure log stays at info to aid retries.
       logger.info(`Failed to download ${res.type} ${res.key}: ${err.message}`);
+      // A strict substitute root is a security boundary, not an optional
+      // best-effort bucket: containment/symlink/provider failures must reach the
+      // structured MCP error path instead of looking like "no attachments".
+      // Missing user authorization retains the existing needLogin DTO below.
+      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' && !(err instanceof UserTokenMissingError)) throw err;
       // Only prompt /login when the token is genuinely missing or rejected
       // (UserTokenMissingError). A plain download failure — cross-tenant /
       // card-image / withdrawn resource that 4xx/5xx's even WITH a valid token
@@ -4942,6 +4950,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
         continue;
       }
       restoredRuntimeRoutingAnchor = hydrated.runtimeRoutingAnchor;
+    } else if (session.personalSubstituteSessionLane) {
+      // Personal-substitute lanes need no external hydration: their durable
+      // privilege lane and visible session anchor fully determine the same
+      // virtual registry key that authenticated admission selected.
+      restoredRuntimeRoutingAnchor = storedRuntimeSessionAnchorId(session);
     }
     // New worker generation ⇒ no registered preview port. Runs before every
     // branch below (adopt / queued / ordinary / close / quarantine — including
@@ -6308,7 +6321,7 @@ export async function takeOverDurableActiveRemoteSession(
   if (unsupported) return { ok: false, error: 'unsupported_session', detail: unsupported };
   const expectedAppId = canonical.larkAppId!;
   const expectedSessionId = canonical.sessionId;
-  const expectedAnchor = storedSessionAnchorId(canonical);
+  const expectedAnchor = storedRuntimeSessionAnchorId(canonical);
   const key = sessionKey(expectedAnchor, expectedAppId);
 
   return withActiveSessionKeyLock(activeSessions, key, async () => {
@@ -6346,7 +6359,7 @@ export async function takeOverDurableActiveRemoteSession(
       && (!session.larkAppId || session.larkAppId === expectedAppId)
       && (session.scope === 'chat' ? 'chat' : 'thread')
         === (canonical.scope === 'chat' ? 'chat' : 'thread')
-      && storedSessionAnchorId(session) === expectedAnchor,
+      && storedRuntimeSessionAnchorId(session) === expectedAnchor,
     );
     if (localConflict) {
       return {
@@ -6377,7 +6390,7 @@ export async function takeOverDurableActiveRemoteSession(
     const persisted = sessionStore.getOwnedSession(expectedSessionId);
     if (!persisted || persisted.status !== 'active'
         || persisted.larkAppId !== expectedAppId
-        || storedSessionAnchorId(persisted) !== expectedAnchor) {
+        || storedRuntimeSessionAnchorId(persisted) !== expectedAnchor) {
       return {
         ok: false,
         error: 'materialization_failed',
@@ -6419,6 +6432,7 @@ export async function takeOverDurableActiveRemoteSession(
       lastCodexAppInput: persisted.lastCodexAppInput,
       replyThreadAliases: persisted.replyThreadAliases,
       currentReplyTarget: persisted.currentReplyTarget,
+      ...(persisted.personalSubstituteSessionLane ? { runtimeRoutingAnchor: expectedAnchor } : {}),
       suppressRecoveryCard: true,
     };
     messageQueue.ensureQueue(expectedAnchor);
@@ -6528,7 +6542,7 @@ export async function resumeSession(
 
   const scope: 'thread' | 'chat' = session.scope === 'chat' ? 'chat' : 'thread';
   const larkAppId = session.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '';
-  const anchor = storedSessionAnchorId(session);
+  const anchor = storedRuntimeSessionAnchorId(session);
   const key = sessionKey(anchor, larkAppId);
 
   return withActiveSessionKeyLock(activeSessions, key, async () => {
@@ -6616,7 +6630,7 @@ export async function resumeSession(
     // otherwise a disk-only legacy anchor can be ghosted by the resumed row.
     && (!s.larkAppId || s.larkAppId === larkAppId)
     && (s.scope === 'chat' ? 'chat' : 'thread') === scope
-    && storedSessionAnchorId(s) === anchor,
+    && storedRuntimeSessionAnchorId(s) === anchor,
   );
   const realConflict = conflicts.find(s =>
     hasProtectedSessionMutationOwnership(s)
@@ -6720,6 +6734,7 @@ export async function resumeSession(
     lastCodexAppInput: session.lastCodexAppInput,
     replyThreadAliases: session.replyThreadAliases,
     currentReplyTarget: session.currentReplyTarget,
+    ...(session.personalSubstituteSessionLane ? { runtimeRoutingAnchor: anchor } : {}),
     // A Remote Runner resume is only provisionally active until its rebuilt
     // provider generation publishes a durable remoteSessionId. Do not let the
     // worker's ready/screen events overwrite the still-canonical closed card;

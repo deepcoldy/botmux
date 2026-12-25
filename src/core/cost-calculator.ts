@@ -402,6 +402,7 @@ function usageKindForCli(cliId: SessionTokenUsageQuery['cliId']): UsageKind {
     case 'claude-code':
     case 'seed':
     case 'relay':
+    case 'genius':
       return 'claude';
     case 'codex':
     // TRAE rollouts are byte-identical to Codex (see traex-transcript.ts):
@@ -2529,7 +2530,7 @@ export function getSessionCompactionObservation(q: SessionTokenUsageQuery): Sess
       ? readCodexCompactionObservation(transcript.path, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES, fresh: true })
       : null;
   }
-  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay') {
+  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay' || q.cliId === 'genius') {
     const read = readSessionUsage({ ...q, verifyContent: true });
     return read?.compactionCountUnavailable
       ? null
@@ -2617,9 +2618,9 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     tokens: read?.result ?? null,
     turnTokens,
     // Compact-order signal is only folded for the Claude transcript dialect
-    // (claude-code / seed / relay); omit it for other CLIs so their snapshot
+    // (claude-code / seed / relay / genius); omit it for other CLIs so their snapshot
     // shape stays exactly as before.
-    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay')
+    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay' || q.cliId === 'genius')
       ? { contextCompactResetPending: agg.lastCompactBoundaryOrdinal > agg.lastContextUsageOrdinal }
       : {}),
     // Grok exposes a stable user-facing primaryModelId in signals.json.

@@ -50,6 +50,7 @@ export function createOwnerGroupFollower(deps: OwnerGroupFollowDependencies) {
   const store = new OwnerGroupFollowStore(deps.dataDir, deps.appId);
   const now = deps.now ?? Date.now;
   let running = false, stopped = false, nextPollAt = 0;
+  let wakeRequested = false;
   let controller: AbortController | undefined;
   const scopeOf = (context: OwnerGroupFollowContext) => `${context.brand}:${context.ownerOpenId ?? ''}`;
   function changed(): void {
@@ -228,13 +229,32 @@ export function createOwnerGroupFollower(deps: OwnerGroupFollowDependencies) {
         if (error instanceof OwnerGroupFollowError && error.authorization) await notice(undefined, error.issue);
       }
     } finally {
+      const trailingWake = wakeRequested;
+      wakeRequested = false;
       nextPollAt = signal.aborted ? 0 : now() + (deps.context().config?.pollIntervalSeconds ?? 60) * 1000;
       running = false;
       controller = undefined;
+      if (trailingWake && !stopped) {
+        // A completed grant may race any await in the current scan. Do not let
+        // this scan's ordinary backoff erase the explicit wake, and coalesce
+        // all completions arriving while it was running into one fresh scan.
+        nextPollAt = 0;
+        await tick();
+      }
     }
   }
   return {
     tick,
-    stop() { stopped = true; controller?.abort(); unregister(); },
+    /** Run outside the ordinary poll schedule; coalesce with an active scan. */
+    async wake(): Promise<void> {
+      if (stopped) return;
+      nextPollAt = 0;
+      if (running) {
+        wakeRequested = true;
+        return;
+      }
+      await tick();
+    },
+    stop() { stopped = true; wakeRequested = false; controller?.abort(); unregister(); },
   };
 }

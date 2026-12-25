@@ -2,6 +2,7 @@
  * talks to the real daemon IPC route (authorization, journal, sessionReply).
  * Only the Lark provider and the orchestrator daemon transport are replaced. */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { spawn, type ChildProcess } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -44,9 +45,11 @@ import { UNDELIVERED_REPORT_RELAY_REASON_TEXT } from '../src/core/report-session
 import { deliverWithDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
 import { recordDispatchInputCommit } from '../src/core/dispatch.js';
 import { loadOrCreateDispatchReportBindingSecret } from '../src/core/dispatch-report-binding.js';
+import { readProcessStartIdentity } from '../src/core/session-marker.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
-import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { openCodeServiceFixture } from './helpers/opencode2-service.js';
+import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 
 const APP = 'cli_report_fallback';
 const CHAT = 'oc_report_fallback';
@@ -152,12 +155,198 @@ async function runReport(args: string[], withTurnContext = false) {
     failure: line(result.stderr, '{"success":false'), cliWrites };
 }
 
+function writeLiveSessionMarker(dataDir: string, pid: number, sessionId: string, turnId: string, dispatchAttempt: number): void {
+  const procStart = readProcessStartIdentity(pid);
+  if (!procStart) throw new Error(`no process start identity for marker pid ${pid}`);
+  const markersDir = join(dataDir, '.botmux-cli-pids');
+  mkdirSync(markersDir, { recursive: true });
+  writeFileSync(join(markersDir, String(pid)), JSON.stringify({ sessionId, turnId, dispatchAttempt, procStart }));
+}
+
+async function collectChild(child: ChildProcess): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((done, reject) => {
+    let stdout = '';
+    let stderr = '';
+    let settled = false;
+    const timer = setTimeout(() => {
+      child.kill('SIGTERM');
+      if (!settled) {
+        settled = true;
+        reject(new Error('report child timed out'));
+      }
+    }, 30_000);
+    child.stdout?.on('data', chunk => { stdout += chunk; });
+    child.stderr?.on('data', chunk => { stderr += chunk; });
+    child.once('error', error => {
+      clearTimeout(timer);
+      if (!settled) { settled = true; reject(error); }
+    });
+    child.once('close', status => {
+      clearTimeout(timer);
+      if (!settled) { settled = true; done({ status, stdout, stderr }); }
+    });
+  });
+}
+
 describe('botmux report relay fallback, CLI to daemon (#2262)', () => {
   const registryEntry = () => {
     const all = JSON.parse(readFileSync(join(data, 'orchestrate-dispatch.json'), 'utf8')) as Record<string, any>;
     return all[ROOT] as Record<string, unknown>;
   };
   const refreshCalls = () => mocks.fetch.mock.calls.filter(call => call[1] === '/api/dispatch-tree/refresh');
+
+  it.skipIf(process.platform !== 'linux')(
+    'routes an opencode2 shared-service report by its live native session, rejecting bare and stale-turn claims',
+    async () => {
+      ds.session.cliId = 'opencode2';
+      ds.session.cliSessionId = 'ses_native2';
+      const sourceRow = { ...ds.session, status: 'active' };
+      const ambientRow = { ...sourceRow, sessionId: 'ambient-a', cliId: 'claude-code',
+        cliSessionId: undefined, rootMessageId: 'om_ambient', title: 'stale service owner' };
+      seedPersistedSessionRows(data, APP, { source: sourceRow, 'ambient-a': ambientRow });
+
+      await bindKickoff(2);
+      ds.managedTurnOrigin = { capability: CAP, turnId: 'om_kickoff', dispatchAttempt: 2 };
+
+      const home = join(sandbox, 'opencode-home');
+      // A host shared-service tool shell is trusted by the daemon IPC only
+      // through the 0600 host secret under its own HOME, as in production.
+      mkdirSync(join(home, '.botmux'), { recursive: true });
+      writeFileSync(join(home, '.botmux', '.dashboard-secret'), 'test-ipc-secret', { mode: 0o600 });
+      const service = openCodeServiceFixture(home, data);
+      const thinClient = service.thinClient('source');
+      const markerPath = join(data, '.botmux-cli-pids', String(process.pid));
+      const cliEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) =>
+        !key.startsWith('BOTMUX_') && !['BOTS_CONFIG', 'SESSION_DATA_DIR', 'OPENCODE_SESSION_ID'].includes(key)));
+      const botsConfig = join(sandbox, 'bots.json');
+      writeFileSync(botsConfig, '[]');
+
+      const makeScript = (args: string[], run: number): { path: string; sendsPath: string } => {
+        const path = join(sandbox, `opencode-report-${run}.ts`);
+        const sendsPath = join(sandbox, `opencode-report-${run}-sends.json`);
+        const registryUrl = pathToFileURL(resolve('src/bot-registry.ts')).href;
+        const cliUrl = pathToFileURL(resolve('src/cli.ts')).href;
+        writeFileSync(path, `
+          import { writeFileSync } from 'node:fs';
+          void (async () => {
+            const { registerBot } = await import(${JSON.stringify(registryUrl)});
+            const state = registerBot({ larkAppId: ${JSON.stringify(APP)}, larkAppSecret: 'test-secret', cliId: 'opencode2', allowedUsers: [] });
+            const sends = [];
+            state.client.request = async () => { throw new Error('Unexpected provider request'); };
+            for (const method of ['create', 'reply']) {
+              state.client.im.v1.message[method] = async request => {
+                sends.push({ method, request }); writeFileSync(${JSON.stringify(sendsPath)}, JSON.stringify(sends));
+                return { code: 0, data: { message_id: 'om_cli_copy' } };
+              };
+            }
+            process.argv = ['node', 'botmux', 'report', ...${JSON.stringify(args)}];
+            await import(${JSON.stringify(cliUrl)});
+          })().catch(error => { console.error(error); process.exit(1); });
+        `);
+        return { path, sendsPath };
+      };
+
+      const runResult = async (result: { status: number | null; stdout: string; stderr: string }, sendsPath: string) => {
+        const line = (text: string, prefix: string) => {
+          const found = text.split('\n').find(entry => entry.startsWith(prefix));
+          return found ? JSON.parse(found) : undefined;
+        };
+        let cliWrites: unknown[] = [];
+        try { cliWrites = JSON.parse(readFileSync(sendsPath, 'utf8')); } catch { /* no direct Lark write */ }
+        return { ...result, output: line(result.stdout, '{"success":true'),
+          failure: line(result.stderr, '{"success":false'), cliWrites };
+      };
+
+      try {
+        if (!thinClient.pid) throw new Error('OpenCode thin client did not start');
+        writeLiveSessionMarker(data, process.pid, 'ambient-a', 'turn_ambient_a', 1);
+        writeLiveSessionMarker(data, thinClient.pid, 'source', 'om_kickoff', 2);
+
+        const args = ['--dispatch-root', ROOT, '--dispatch-kickoff', 'om_kickoff', 'Done'];
+        const firstScript = makeScript(args, 1);
+        const firstTool = service.tool(firstScript.path, [], {
+          ...cliEnv,
+          BOTS_CONFIG: botsConfig,
+          BOTMUX_DAEMON_IPC_PORT: String(server.port),
+          BOTMUX_LARK_APP_ID: APP,
+          BOTMUX_SESSION_ID: 'ambient-a',
+          BOTMUX_TURN_ID: 'turn_ambient_a',
+          BOTMUX_DISPATCH_ATTEMPT: '1',
+          OPENCODE_SESSION_ID: 'ses_native2',
+        });
+        const first = await runResult(await collectChild(spawn(firstTool.command, firstTool.args, {
+          ...firstTool.options, stdio: ['ignore', 'pipe', 'pipe'],
+        })), firstScript.sendsPath);
+        expect(first.status, first.stderr).toBe(0);
+        expect(first.output).toMatchObject({ success: true, delivery: 'orchestrator-session', reportedTo: 'lead' });
+        expect(mocks.fetch.mock.calls.filter(call => call[1] === '/api/trigger')).toHaveLength(1);
+        const trigger = JSON.parse(String(mocks.fetch.mock.calls.find(call => call[1] === '/api/trigger')?.[2]?.body));
+        expect(trigger.target).toMatchObject({ botId: 'cli_lead', sessionId: 'lead' });
+        expect(trigger.envelope.payload).toMatchObject({ dispatchRoot: ROOT, sourceSessionId: 'source' });
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(mocks.send).not.toHaveBeenCalled();
+        expect(first.cliWrites).toEqual([]);
+
+        // A native id and even a unique live thin-client marker are not enough
+        // to claim shared-service identity from an unrelated process.
+        rmSync(markerPath, { force: true });
+        mocks.fetch.mockClear(); mocks.reply.mockReset().mockResolvedValue('om_fallback');
+        mocks.send.mockReset().mockResolvedValue('om_top');
+        const bareHome = join(sandbox, 'bare-home');
+        mkdirSync(bareHome);
+        const bareScript = makeScript(args, 2);
+        const bareEnv: NodeJS.ProcessEnv = {
+          ...cliEnv, HOME: bareHome, USERPROFILE: bareHome, SESSION_DATA_DIR: data, BOTS_CONFIG: botsConfig,
+          XDG_STATE_HOME: join(bareHome, '.local/state'), XDG_CACHE_HOME: join(bareHome, '.cache'),
+          BOTMUX_DAEMON_IPC_PORT: String(server.port), BOTMUX_LARK_APP_ID: APP,
+          OPENCODE_SESSION_ID: 'ses_native2',
+        };
+        const bare = await runResult(await collectChild(spawnTsScript(bareScript.path, [], {
+          cwd: resolve(), env: bareEnv, stdio: ['ignore', 'pipe', 'pipe'],
+        })), bareScript.sendsPath);
+        expect(bare.status, bare.stderr).toBe(1);
+        expect(bare.stderr).toContain('无法推断 session-id');
+        expect(mocks.fetch.mock.calls.filter(call => call[1] === '/api/trigger')).toHaveLength(0);
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(mocks.send).not.toHaveBeenCalled();
+        expect(bare.cliWrites).toEqual([]);
+
+        // Rotate the daemon's live turn and invalidate the old accepted-kickoff
+        // receipt. The still-live thin-client marker names the old turn; the
+        // report relay must fail stale before writing to either destination.
+        ds.managedTurnOrigin = { capability: CAP, turnId: 'om_daemon_new', dispatchAttempt: 3 };
+        ds.session.dispatchInputReceipts = {};
+        const staleScript = makeScript(args, 3);
+        const staleTool = service.tool(staleScript.path, [], {
+          ...cliEnv,
+          BOTS_CONFIG: botsConfig,
+          BOTMUX_DAEMON_IPC_PORT: String(server.port),
+          BOTMUX_LARK_APP_ID: APP,
+          BOTMUX_SESSION_ID: 'ambient-a',
+          BOTMUX_TURN_ID: 'turn_ambient_a',
+          BOTMUX_DISPATCH_ATTEMPT: '1',
+          OPENCODE_SESSION_ID: 'ses_native2',
+        });
+        const stale = await runResult(await collectChild(spawn(staleTool.command, staleTool.args, {
+          ...staleTool.options, stdio: ['ignore', 'pipe', 'pipe'],
+        })), staleScript.sendsPath);
+        expect(stale.status, stale.stderr).toBe(1);
+        expect(stale.stderr).toMatch(/turn_provenance_stale|turn.*stale/i);
+        expect(mocks.fetch.mock.calls.filter(call => call[1] === '/api/trigger')).toHaveLength(0);
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(mocks.send).not.toHaveBeenCalled();
+        expect(stale.cliWrites).toEqual([]);
+      } finally {
+        rmSync(markerPath, { force: true });
+        if (thinClient.exitCode === null && thinClient.signalCode === null) {
+          const closed = new Promise<void>(resolve => thinClient.once('close', () => resolve()));
+          thinClient.kill('SIGTERM');
+          await closed;
+        }
+      }
+    },
+    90_000,
+  );
 
   afterEach(() => {
     delete process.env.BOTMUX_DISPATCH_TASK_TREE_CARD_ENABLED;
