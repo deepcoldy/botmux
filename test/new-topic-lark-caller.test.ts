@@ -7,6 +7,7 @@ import { executionDisplayTurnId } from '../src/core/session-execution-activity.j
 import { retainQueuedActivationRawInput } from '../src/core/pending-repo-journal.js';
 import { resolveQueuedActivationEffectiveTurn } from '../src/services/queued-activation-reconcile.js';
 import { resolveBotToBotSerialInput } from '../src/core/bot-to-bot-serial-input.js';
+import { codexAppAdmissionPolicy } from '../src/utils/codex-app-steerable.js';
 function stripTypeScriptTypes(source: string, _options?: unknown) {
   return ts.transpileModule(source, {compilerOptions: {target: ts.ScriptTarget.ES2022}}).outputText;
 }
@@ -33,10 +34,16 @@ const worker = readFileSync(join(sourceRoot, 'src/worker.ts'), 'utf8');
 const pool = readFileSync(join(sourceRoot, 'src/core/worker-pool.ts'), 'utf8');
 const ipc = readFileSync(join(sourceRoot, 'src/core/dashboard-ipc-server.ts'), 'utf8');
 const gateway = readFileSync(join(sourceRoot, 'src/core/gateway-turn-caller.ts'), 'utf8');
-const dsStart = daemon.indexOf('  const ds: DaemonSession = {', daemon.indexOf('const initialTurnTitle = (messageListener?.replyCardTitle'));
-assert(dsStart > 0);
-const dsSource = daemon.slice(dsStart, daemon.indexOf('\n  };', dsStart) + 5);
-const newTopic = new Function('deps', 'with(deps){' + stripTypeScriptTypes(dsSource, { mode: 'transform' }) + '; return ds;}');
+const dsLiteralStart = daemon.indexOf('  const ds: DaemonSession = {', daemon.indexOf('const initialTurnTitle = (messageListener?.replyCardTitle'));
+assert(dsLiteralStart > 0);
+// The steer policy is computed into `openingSteer` immediately above the ds
+// literal (codex-app substitute scope); include that real statement so the
+// executed slice stays self-contained. Callers may still stub the policy seam.
+const openingSteerStart = daemon.lastIndexOf('  const openingSteer = codexAppAdmissionPolicy(', dsLiteralStart);
+const dsStart = openingSteerStart > 0 ? openingSteerStart : dsLiteralStart;
+const dsSource = daemon.slice(dsStart, daemon.indexOf('\n  };', dsLiteralStart) + 5);
+const newTopic = new Function('deps', 'var codexAppAdmissionPolicy = deps.codexAppAdmissionPolicy || function () { return {}; };'
+  + 'with(deps){' + stripTypeScriptTypes(dsSource, { mode: 'transform' }) + '; return ds;}');
 // handleThreadReplyAdmitted auto-create literal (a message landing without a
 // live session builds THIS session; its auto-worktree deferred fork can only
 // read the caller off the ds literal, exactly like the new-topic twin above).
@@ -100,6 +107,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
     autoCreateSender:{openId:'ou_real_sender',type:'user'},steerPolicy:{},
     autoCreateAcceptedInput:undefined,
+    autoCreateRuntimeRoutingAnchor:options.runtimeRoutingAnchor,
     // The sliced newDs literal reads the hoisted `autoCreateTitle` local (shared
     // with createSession / currentTurnTitle / startAutoWorktreePending). The eval
     // only binds this fixture's deps, so supply the same truncated title derived
@@ -130,6 +138,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     readGlobalConfig: () => ({}),
   });
   assert(Number.isFinite(ds.pendingPromptEnqueuedAt), 'opening admission records its queue timestamp');
+  assert.equal(ds.runtimeRoutingAnchor, options.runtimeRoutingAnchor, 'auto-create keeps the runtime routing slot');
   assert.equal(gatewayCaller(ds,turnId),'ou_real_sender','exact reply target knows sender before worker publication');
   // Caller must come from the real initializer, never from the fixture.
 
@@ -301,7 +310,10 @@ describe('new topic caller through auto worktree and Lark user gateway', () => {
     await runCase('takeover', {takeover:true});
   });
   it('keeps the first human caller when a thread reply auto-creates the session', async () => {
-    await runCase('auto-create worktree', {autoCreate:true});
+    await runCase('auto-create worktree', {
+      autoCreate:true,
+      runtimeRoutingAnchor:'om_root::personal-substitute:read-only',
+    });
   });
   it('denies an auto-created turn that has no trusted caller', async () => {
     await runCase('auto-create callerless', {autoCreate:true, anonymous:true});
@@ -418,10 +430,11 @@ describe('new topic caller through auto worktree and Lark user gateway', () => {
   });
 });
 
-// 行为断言（非文本断言）：这里执行的是从 src/daemon.ts 抽出的真实新话题 ds
-// 字面量表达式（与上面 12 个用例同一 harness），只把 computeCodexAppSteerable
-// 换成捕获桩、全局读取换成空层；钉住 PR #4762 在新话题入口把三态配置解析结果
-// 接到 allowForeignBotSteer 传参。把生产调用点传参固定为 false 时本块咬红。
+// 行为断言（非文本断言）：这里执行的是从 src/daemon.ts 抽出的真实新话题
+// ds 字面量表达式（与上面 12 个用例同一 harness，含其上方的 openingSteer
+// 策略计算），只把 codexAppAdmissionPolicy 换成捕获桩、全局读取换成空层；
+// 钉住 PR #4762 在新话题入口把三态配置解析结果接到 allowForeignBotSteer
+// 传参。把生产调用点传参固定为 false 时本块咬红。
 describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex App steer facts', () => {
   function evalNewTopicWithSteerCapture(botCfg: Record<string, unknown>) {
     const captured: any[] = [];
@@ -435,7 +448,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
       codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
       parsed:{senderType:'user',mentions:[]},substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
       newTopicSender:{openId:'ou_real_sender'},
-      computeCodexAppSteerable:(facts:any)=>{ captured.push(facts); return false; },
+      codexAppAdmissionPolicy:(facts:any)=>{ captured.push(facts); return { codexAppSteerable: false }; },
       isKnownPeerBot:()=>false,
       config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_real_sender',isBotSenderType:false,
       botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
@@ -455,5 +468,31 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
   it('defaults allowForeignBotSteer=false when no layer configures the switch (legacy ON)', () => {
     const { facts } = evalNewTopicWithSteerCapture({});
     assert.equal(facts.allowForeignBotSteer, false);
+  });
+
+  it.each([undefined, false, true])('scopes new substitute turns only when opted in (%s)', enabled => {
+    const key = '["ou_alice",null,"ou_owner",null,null]';
+    const ds = newTopic({
+      openingPostMention,
+      session: {sessionId:'test-session', status:'active', cliId:'codex-app', createdAt:new Date().toISOString(),
+        replyTargets: { firstTurn: { senderOpenId:'ou_alice' } }},
+      larkAppId:'test-app',chatId:'test-chat',chatType:'group',scope:'thread',now:Date.now(),
+      cliVersionCache:new Map(),cliRuntimeVersionKey:()=>'',botCfg:{codexAppSubstituteSteer:enabled},pinnedWorkingDir:'/test/base',autoWt:true,
+      promptContent:'@owner 继续',replyAnchorId:'firstTurn',anchor:'firstTurn',codexAppVisibleText:undefined,
+      codexAppApplicationContext:undefined,codexAppMessageContext:undefined,attachments:[],
+      parsed:{senderType:'user',mentions:[]},
+      substituteTrigger:{ target: { openId: 'ou_owner' }, observedMention: { openId: 'ou_owner' } },shouldSendSubstituteControlCard:false,
+      newTopicSender:{openId:'ou_alice'},
+      codexAppAdmissionPolicy,
+      isKnownPeerBot:()=>false,
+      config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_alice',isBotSenderType:false,
+      botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
+      ownerOpenIdForSession:'ou_owner',initialTurnTitle:'test',topicSpec:undefined,
+      trustedCaller:{requestLarkAppId:'test-app',requestUserOpenId:'ou_alice',senderType:'user'},
+      resolveBotToBotSerialInput,
+      readGlobalConfig:()=>({}),
+    });
+    assert.equal(ds.pendingCodexAppSubstituteKey, enabled ? key : undefined);
+    assert.equal(ds.pendingCodexAppSteerable, undefined);
   });
 });

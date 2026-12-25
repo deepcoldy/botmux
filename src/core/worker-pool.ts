@@ -1771,7 +1771,7 @@ import { isBotMentionEntry, knownBotOpenIdsFromCrossRef, type BotMentionEntry } 
 import { emitSessionLifecycleHook, emitSessionStateTransitionHook } from '../services/session-lifecycle-hooks.js';
 import { offerSessionTagOnSpawn } from '../services/session-tag.js';
 import { anchorUsageForDaemonSession, recordOwnershipForDaemonSession, recordUsageForDaemonSession, reconcileUsageForDaemonSession } from '../services/usage-ledger.js';
-import { isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
+import { isClaudeFamilyCliId, isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import { isStructuredBridgeAdoptCli, isStructuredBridgeLifecycleBlockingCli } from '../services/structured-bridge-clis.js';
 import { hasTurnTerminalCapability, hasStructuredBridgeTurnTerminal } from '../services/turn-terminal-capability.js';
 import { ensureGatewayEntry, removeOwnedClaudeGateway } from './plugins/mcp/gateway-installer.js';
@@ -1816,7 +1816,7 @@ import {
   activeSessionKey,
   sessionKey,
   sessionAnchorId,
-  storedSessionAnchorId,
+  storedRuntimeSessionAnchorId,
   isDocNativeSession,
   isHttpVirtualSession,
   isHeadlessSessionChatId,
@@ -21293,7 +21293,7 @@ function persistedActiveSessionKey(
   // normal chat anchor — this must stay in lockstep with activeSessionKey()
   // (core/types.ts) so a restored meeting row re-registers at the SAME slot the
   // live path uses. The vcMeetingReceiver marker is delivery metadata only.
-  return sessionKey(storedSessionAnchorId(session), larkAppId);
+  return sessionKey(storedRuntimeSessionAnchorId(session), larkAppId);
 }
 
 /**
@@ -24910,6 +24910,8 @@ export async function transferSession(
   //                 the same anchor.
   ds.session.chatId = targetChatId;
   ds.session.rootMessageId = targetRootMessageId;
+  // The native topic ID belongs to the old routing anchor, even within the same chat.
+  delete ds.session.larkThreadId;
   ds.session.scope = targetScope;
   ds.session.chatType = targetChatType;
   ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
@@ -24937,6 +24939,13 @@ export async function transferSession(
   forgetPublishedStreamingCardIdentity(ds);
   forgetStreamCardDisplayTarget(ds);
   rehomeReplyTargetState(ds);
+  // Personal lanes derive their process-isolation key from the visible route.
+  // Relay changed that route, so retaining the old explicit anchor would leave
+  // the live worker registered at the source while destination turns spawn a
+  // second process. Principal-lane virtual anchors keep their existing rules.
+  if (ds.session.personalSubstituteSessionLane) {
+    ds.runtimeRoutingAnchor = storedRuntimeSessionAnchorId(ds.session);
+  }
 
   sessionStore.updateSession(ds.session);
 
@@ -25716,6 +25725,7 @@ function acceptCodexAppDispatch(
     queuedActivationToken?: string;
     codexAppSteerable?: true;
     codexAppReceiveSteer?: true;
+    codexAppSubstituteKey?: string;
     linkRefMode?: 'observe' | 'enabled';
   },
   turnId: string | undefined,
@@ -26727,9 +26737,9 @@ function capacityColdForkPayload(
   payload: string | CliTurnPayload,
   inputOptions: CapacityRequest['inputOptions'],
 ): string | CliTurnPayload {
-  const { codexAppSteerable, codexAppReceiveSteer } = codexAppSteerFields(inputOptions ?? {});
-  return codexAppSteerable || codexAppReceiveSteer
-    ? { ...(typeof payload === 'string' ? { content: payload } : payload), codexAppSteerable, codexAppReceiveSteer }
+  const policy = codexAppSteerFields(inputOptions ?? {});
+  return codexAppRootCanReceiveSteer(policy)
+    ? { ...(typeof payload === 'string' ? { content: payload } : payload), ...policy }
     : payload;
 }
 function collectLiveExecutionWorkers(appId: string): Array<{ sessionId: string; generation?: number; backgroundTasks?: number; pid?: number; procStart?: string }> {
@@ -27431,6 +27441,7 @@ function sendWorkerInputUnmetered(
      * serial runner may steer this turn into an active one. */
     codexAppSteerable?: true;
     codexAppReceiveSteer?: true;
+    codexAppSubstituteKey?: string;
     /** Explicit Remote Runner in-turn steer authorization. */
     activeTurnSteer?: true;
     /** With `activeTurnSteer`: open_id of whoever actually sent the steer. */
@@ -36588,7 +36599,8 @@ function setupWorkerHandlers(
         break;
       }
       case 'codex_commentary': {
-        if (!ownsLifecycleMutation() || (!isCodexAppCliId(effectiveCliId) && effectiveCliId !== 'traex')
+        if (!ownsLifecycleMutation()
+          || (!isCodexAppCliId(effectiveCliId) && effectiveCliId !== 'traex' && !isClaudeFamilyCliId(effectiveCliId))
           || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
         // A accepted note is a discrete state edge: request a stateChange
         // repaint even when the working-only usage timer gate is closed
@@ -49390,7 +49402,7 @@ function deliverFinalOutput(
       const zeroPromptFooterRecipient = zeroPromptReply && requesterEvidence === 'unknown'
         ? undefined
         : requesterOpenId;
-      const zeroPromptAddressed = zeroPromptReply && msg.turnFailed !== true
+      const zeroPromptAddressed = zeroPromptReply && msg.turnFailed !== true && msg.emptyCompletedNotice !== true
         ? addressZeroPromptReply(ds, renderedAssistantText,
           zeroPromptBodyInitiator, zeroPromptFooterRecipient,
           reportInsteadOfAt ? effectiveRequesterOpenId : undefined, t, msg.turnId)
@@ -49401,7 +49413,8 @@ function deliverFinalOutput(
       const zeroPromptBodyWakeDelivered = zeroPromptAddressed !== undefined && !reportInsteadOfAt
         && ds.chatType !== 'p2p' && zeroPromptBodyInitiator !== null
         && zeroPromptBodyInitiator.isBot !== false;
-      const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId : requesterOpenId;
+      const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId
+        : msg.emptyCompletedNotice ? zeroPromptFooterRecipient : requesterOpenId;
       // Stdout-runner CLIs cannot issue an explicit `botmux send`. Preserve
       // their deliberate dispatcher wakeup as a body mention; the signed footer
       // remains human-only and the receiver can safely reject legacy footer-only
@@ -50352,7 +50365,7 @@ function deliverFinalOutput(
       if (preparedListenerReply?.kind === 'send' || preparedListenerReply?.kind === 'succeeded') {
         finishVcMeetingImReply(config.session.dataDir, preparedListenerReply.ref, messageId);
       }
-      if (!managedReceiver && (!msg.kind || msg.kind === 'bridge')
+      if (!managedReceiver && !msg.emptyCompletedNotice && (!msg.kind || msg.kind === 'bridge')
         && sessionPromptInjection(ds) === 'none' && (!zeroPromptBodyWakeOnActualCard || !!explicit)) {
         // A real @ already returns this result to the initiating bot. Do not
         // also inject an HTTP report and make it process the same result twice.

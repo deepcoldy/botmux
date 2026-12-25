@@ -385,6 +385,66 @@ describe('backups next to a transcript, registered when a cut wrote them', () =>
     expect(await sweepRewindBackups(dataDir, { now: NOW })).toEqual([backup]);
   });
 
+  it.each([false, true])('recovers an interrupted withdrawal without another cut (withoutProc=%s)', async withoutProc => {
+    const dataDir = tempDir();
+    const { dir } = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    let fresh = '';
+    await sweepRewindBackups(dataDir, {
+      now: NOW, withoutProc,
+      afterUnregister: () => {
+        fresh = seedBackup(dir, NOW, 'removed');
+        throw new Error('interrupted before re-registration');
+      },
+    });
+    expect(existsSync(fresh)).toBe(true);
+    expect(await sweepRewindBackups(dataDir, { now: NOW + 8 * DAY, withoutProc })).toEqual([fresh]);
+    expect(markers(dataDir)).toEqual([]);
+  });
+
+  it('retries a failed registration while the new backup is still young', async () => {
+    const dataDir = tempDir();
+    const { dir } = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    const [name] = markers(dataDir);
+    const marker = join(dataDir, 'rewind-backup-places', name!);
+    let fresh = '';
+    await sweepRewindBackups(dataDir, {
+      now: NOW,
+      afterUnregister: () => {
+        fresh = seedBackup(dir, NOW, 'removed');
+        mkdirSync(marker); // Block the atomic write at its destination.
+      },
+    });
+    rmSync(marker, { recursive: true });
+    await sweepRewindBackups(dataDir, { now: NOW + HOUR });
+    expect(markers(dataDir)).toEqual([name]);
+    expect(readFileSync(marker, 'utf8')).toBe(resolve(dir));
+    expect(existsSync(fresh)).toBe(true);
+  });
+
+  it.each([false, true])('never finalizes in a replacement registry (withoutProc=%s)', async withoutProc => {
+    const dataDir = tempDir();
+    const { dir } = registeredPlace(dataDir, NOW - 30 * DAY);
+    ageMarkers(dataDir, NOW - 2 * HOUR);
+    const places = join(dataDir, 'rewind-backup-places');
+    const other = tempDir();
+    let pending = '';
+    await sweepRewindBackups(dataDir, {
+      now: NOW, withoutProc,
+      afterUnregister: () => {
+        seedBackup(dir, NOW, 'removed');
+        pending = markers(dataDir)[0]!;
+        writeFileSync(join(other, pending), 'keep');
+        renameSync(places, join(dataDir, 'moved'));
+        symlinkSync(other, places);
+      },
+    });
+    expect(lstatSync(places).isSymbolicLink()).toBe(true);
+    expect(readdirSync(other)).toEqual([pending]);
+    expect(readFileSync(join(other, pending), 'utf8')).toBe('keep');
+  });
+
   it('a place registered again within the hour stays registered though it holds no backups yet', async () => {
     const dataDir = tempDir();
     const { dir, backup } = registeredPlace(dataDir, NOW - 30 * DAY);

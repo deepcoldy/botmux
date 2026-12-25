@@ -3,7 +3,7 @@ import type { DurableCoordinationStore, DurableJson } from '../services/durable-
 import type { SessionContractSnapshot } from '../services/session-contract-store.js';
 import type { Session } from '../types.js';
 import { successorPrimarySessionValue } from '../services/durable-session-primary.js';
-import { sessionKey, storedSessionAnchorId } from './types.js';
+import { sessionKey, storedRuntimeSessionAnchorId } from './types.js';
 
 const primaryFacades = new Map<string, {
   facade: DurableSessionFacade;
@@ -24,7 +24,7 @@ export function sessionContractPrimary(appId: string) { return primaryFacades.ge
  * lane before allowing an IPC command or a user-visible state effect. */
 export async function commitPrimarySessionContract(session: Session, snapshot: SessionContractSnapshot, expectedRevision: number): Promise<void> {
   const primary = primaryFacades.get(snapshot.session.ref.appId); if (!primary) return;
-  const key = sessionKey(storedSessionAnchorId(session), snapshot.session.ref.appId);
+  const key = sessionKey(storedRuntimeSessionAnchorId(session), snapshot.session.ref.appId);
   const checkpoint = { sessionRuntimeContract: snapshot, sessionLifecycle: snapshot.session.lifecycle,
     sessionContractRevision: snapshot.session.revision,
     status: snapshot.session.lifecycle === 'closed' ? 'closed' as const : 'active' as const };

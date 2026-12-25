@@ -1,4 +1,5 @@
 import type { TurnSpeaker } from './turn-speakers.js';
+import { personalSubstituteSessionRoutingAnchor } from './personal-substitute-session-lane.js';
 import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -270,10 +271,11 @@ export interface DaemonSession {
   larkAppId: string;
   chatId: string;
   /**
-   * Daemon-internal routing identity for one validated principal lane.
+   * Daemon-internal routing identity for a validated principal lane or a
+   * privilege-separated personal-substitute lane.
    *
-   * This is deliberately in-memory and is populated only after the durable
-   * principal-lane binding has passed the authority/materialization checks.
+   * Principal-lane values are populated only after durable authority checks;
+   * personal values follow the authenticated admission's frozen launch policy.
    * It may be a virtual value, so it must never be handed to a Lark send API.
    * `sessionAnchorId()` remains the visible delivery anchor; registry/lock/
    * worker-liveness ownership uses `runtimeSessionAnchorId()` instead.
@@ -592,6 +594,7 @@ export interface DaemonSession {
    * bot-added / scheduler / system bootstrap) never infers it. */
   pendingCodexAppSteerable?: true;
   pendingCodexAppReceiveSteer?: true;
+  pendingCodexAppSubstituteKey?: string;
   /** LinkRef mode frozen when a pending-repository opening was admitted. */
   pendingLinkRefMode?: import('../services/link-ref-types.js').LinkRefMode;
   pendingFollowUps?: string[];         // buffered follow-up messages (enriched) sent while waiting for repo selection
@@ -1910,6 +1913,20 @@ export function storedSessionAnchorId(
     ?? (session.scope === 'chat' ? session.chatId : session.rootMessageId);
 }
 
+/** Resolve a persisted personal-substitute session's internal routing identity
+ * without constructing a DaemonSession. Principal lanes deliberately keep the
+ * legacy stored anchor here: their virtual runtime authority must be hydrated
+ * and validated before it can be installed on DaemonSession.
+ * This function never returns a visible Lark destination for a personal lane. */
+export function storedRuntimeSessionAnchorId(
+  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane'>,
+): string {
+  const visibleAnchor = storedSessionAnchorId(session);
+  return session.personalSubstituteSessionLane
+    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, session.personalSubstituteSessionLane)
+    : visibleAnchor;
+}
+
 /** Principal-lane-only routing identity. Do not use this as a Lark send target:
  * the value may be virtual and has no corresponding message/chat in Lark. */
 export function principalLaneRoutingAnchorId(
@@ -1920,12 +1937,16 @@ export function principalLaneRoutingAnchorId(
 
 /** Resolve the daemon's live ownership anchor. Principal-lane sessions receive
  * an explicit virtual anchor only after their durable authority is validated;
- * every legacy/non-lane session falls back byte-for-byte to sessionAnchorId().
+ * personal-substitute lanes derive theirs from the persisted privilege marker.
+ * Every other session falls back byte-for-byte to sessionAnchorId().
  * Never use this return value as a Lark reply/send target. */
 export function runtimeSessionAnchorId(
   ds: Pick<DaemonSession, 'runtimeRoutingAnchor' | 'session' | 'scope' | 'chatId'>,
 ): string {
-  return ds.runtimeRoutingAnchor ?? sessionAnchorId(ds);
+  const visibleAnchor = sessionAnchorId(ds);
+  return ds.runtimeRoutingAnchor ?? (ds.session.personalSubstituteSessionLane
+    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
+    : visibleAnchor);
 }
 
 /** Storage key for the daemon-owned activeSessions map. A validated principal

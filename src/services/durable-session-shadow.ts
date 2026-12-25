@@ -1,5 +1,5 @@
 import type { Session } from '../types.js';
-import { sessionKey, storedSessionAnchorId } from '../core/types.js';
+import { sessionKey, storedRuntimeSessionAnchorId } from '../core/types.js';
 import type { DurableJson } from './durable-coordination.js';
 
 export const DURABLE_SESSION_SHADOW_PROJECTION_VERSION = 1 as const;
@@ -28,7 +28,7 @@ export function durableSessionShadowProjection(session: Session): {
 } {
   const sessionId = session.sessionId?.trim();
   const larkAppId = session.larkAppId?.trim();
-  const anchorId = storedSessionAnchorId(session)?.trim();
+  const anchorId = storedRuntimeSessionAnchorId(session)?.trim();
   if (!sessionId || sessionId.length > 256) {
     throw new Error('durable Session shadow requires a bounded sessionId');
   }

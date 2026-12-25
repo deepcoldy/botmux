@@ -711,6 +711,12 @@ describe('getSessionTokenUsage', () => {
     }
   });
 
+  it('reads genius usage through the Claude dialect under its adapter data dir', () => {
+    setupJsonl(assistantLine({ input: 100, output: 50 }));
+    const usage = getSessionTokenUsage({ cliId: 'genius', sessionId: 's1', cwd: '/tmp', fresh: true });
+    expect(usage).toMatchObject({ inputTokens: 100, outputTokens: 50, turns: 1 });
+  });
+
   it('reports Codex token_count totals without double-counting cached input', () => {
     vi.mocked(findCodexSessionIdByBotmuxSessionId).mockReturnValue('codex-sid');
     vi.mocked(findCodexRolloutBySessionId).mockReturnValue('/home/testuser/.codex/sessions/rollout-codex-sid.jsonl');
@@ -1601,6 +1607,258 @@ describe('getSessionTokenUsage', () => {
       turns: 2,
       model: 'claude-sonnet-4-20250514',
     });
+  });
+
+  it('ignores leading zero-usage <synthetic> placeholder when attributing a single real Claude model', () => {
+    const lineWithId = (id: string, model: string, input: number, output: number, cacheRead = 0, cacheCreate = 0) =>
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id,
+          model,
+          usage: {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: cacheRead,
+            cache_creation_input_tokens: cacheCreate,
+          },
+        },
+      });
+    setupJsonl([
+      lineWithId('msg_syn_0', '<synthetic>', 0, 0, 0, 0),
+      lineWithId('msg_real_1', 'claude-sonnet-4-20250514', 100, 50, 10, 5),
+    ].join('\n'));
+
+    expect(getSessionCost('s-syn-single', '/tmp')).toEqual({
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 10,
+      cacheCreateTokens: 5,
+      model: 'claude-sonnet-4-20250514',
+      turns: 2,
+    });
+
+    const usage = getSessionTokenUsage({
+      cliId: 'claude-code',
+      sessionId: 's-syn-single',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(usage).toEqual({
+      in: 115,
+      out: 50,
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 10,
+      cacheCreateTokens: 5,
+      model: 'claude-sonnet-4-20250514',
+      turns: 2,
+    });
+    expect(usage).not.toHaveProperty('models');
+    expect(usage?.modelAttributionIncomplete).toBeUndefined();
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's-syn-single',
+      cwd: '/tmp',
+      fresh: true,
+      pricing: { usdCny: DEFAULT_USD_CNY },
+    });
+    expect(snap.tokens?.model).toBe('claude-sonnet-4-20250514');
+    // (100*3 + 50*15 + 10*0.3 + 5*3.75) / 1e6 * 7.2 = 0.0077166
+    expect(snap.costCny).toBeCloseTo(0.0077166, 7);
+  });
+
+  it('ignores a leading zero-usage non-synthetic model when attributing the first real usage', () => {
+    setupJsonl([
+      assistantLine({ input: 0, output: 0, cacheRead: 0, cacheCreate: 0, model: 'claude-haiku-4' }),
+      assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5, model: 'claude-sonnet-4-20250514' }),
+    ].join('\n'));
+
+    const usage = getSessionTokenUsage({
+      cliId: 'claude-code',
+      sessionId: 's-zero-haiku',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(usage?.model).toBe('claude-sonnet-4-20250514');
+    expect(usage?.modelAttributionIncomplete).toBeUndefined();
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's-zero-haiku',
+      cwd: '/tmp',
+      fresh: true,
+      pricing: { usdCny: DEFAULT_USD_CNY },
+    });
+    // Must price at claude-sonnet-4 rates ($3/$15/$0.3/$3.75), not claude-haiku-4 ($1/$5/$0.1/$1.25).
+    expect(snap.costCny).toBeCloseTo(0.0077166, 7);
+  });
+
+  it('excludes leading zero-usage <synthetic> from multi-model breakdowns', () => {
+    setupJsonl([
+      assistantLine({ input: 0, output: 0, cacheRead: 0, cacheCreate: 0, model: '<synthetic>' }),
+      assistantLine({ input: 100, output: 20, model: 'claude-sonnet-4-5' }),
+      assistantLine({ input: 200, output: 40, model: 'claude-opus-4-1' }),
+    ].join('\n'));
+
+    const usage = getSessionTokenUsage({
+      cliId: 'claude-code',
+      sessionId: 's-syn-multi',
+      cwd: '/tmp',
+      fresh: true,
+    });
+    expect(usage?.model).toBe('claude-sonnet-4-5');
+    expect(usage?.modelAttributionIncomplete).toBeUndefined();
+    expect(usage?.models).toEqual([
+      { model: 'claude-opus-4-1', inputTokens: 200, outputTokens: 40, cacheReadTokens: 0, cacheCreateTokens: 0 },
+      { model: 'claude-sonnet-4-5', inputTokens: 100, outputTokens: 20, cacheReadTokens: 0, cacheCreateTokens: 0 },
+    ]);
+  });
+
+  it('fails closed without locking <synthetic> when a <synthetic> entry carries positive usage', () => {
+    setupJsonl([
+      assistantLine({ input: 120, output: 30, model: '<synthetic>' }),
+    ].join('\n'));
+
+    const alone = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's-syn-pos-alone',
+      cwd: '/tmp',
+      fresh: true,
+      pricing: { usdCny: DEFAULT_USD_CNY },
+    });
+    expect(alone.tokens).toMatchObject({
+      inputTokens: 120,
+      outputTokens: 30,
+      model: '',
+      modelAttributionIncomplete: true,
+    });
+    expect(alone.costCny).toBeUndefined();
+
+    __resetSessionUsageCachesForTest();
+    setupJsonl([
+      assistantLine({ input: 50, output: 10, model: '<synthetic>' }),
+      assistantLine({ input: 100, output: 20, model: 'claude-sonnet-4-20250514' }),
+    ].join('\n'));
+
+    const mixedSingle = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's-syn-pos-mixed',
+      cwd: '/tmp',
+      fresh: true,
+      pricing: { usdCny: DEFAULT_USD_CNY },
+    });
+    expect(mixedSingle.tokens).toMatchObject({
+      inputTokens: 150,
+      outputTokens: 30,
+      model: 'claude-sonnet-4-20250514',
+      modelAttributionIncomplete: true,
+    });
+    expect(mixedSingle.tokens?.models?.some(m => m.model === '<synthetic>')).toBeFalsy();
+    expect(mixedSingle.costCny).toBeUndefined();
+
+    __resetSessionUsageCachesForTest();
+    setupJsonl([
+      assistantLine({ input: 50, output: 10, model: '<synthetic>' }),
+      assistantLine({ input: 100, output: 20, model: 'claude-sonnet-4-5' }),
+      assistantLine({ input: 200, output: 40, model: 'claude-opus-4-1' }),
+    ].join('\n'));
+
+    const mixedMulti = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's-syn-pos-multi',
+      cwd: '/tmp',
+      fresh: true,
+      pricing: { usdCny: DEFAULT_USD_CNY },
+    });
+    expect(mixedMulti.tokens).toMatchObject({
+      inputTokens: 350,
+      outputTokens: 70,
+      model: 'claude-sonnet-4-5',
+      modelAttributionIncomplete: true,
+    });
+    expect(mixedMulti.tokens?.models).toBeUndefined();
+    expect(mixedMulti.costCny).toBeUndefined();
+  });
+
+  it('does not mark attribution incomplete for a zero-usage entry missing model', () => {
+    setupJsonl([
+      JSON.stringify({
+        type: 'assistant',
+        message: { usage: { input_tokens: 0, output_tokens: 0, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 } },
+      }),
+      assistantLine({ input: 100, output: 50, cacheRead: 10, cacheCreate: 5, model: 'claude-sonnet-4-20250514' }),
+    ].join('\n'));
+
+    const snap = getSessionUsageSnapshot({
+      cliId: 'claude-code',
+      sessionId: 's-zero-no-model',
+      cwd: '/tmp',
+      fresh: true,
+      pricing: { usdCny: DEFAULT_USD_CNY },
+    });
+    expect(snap.tokens?.model).toBe('claude-sonnet-4-20250514');
+    expect(snap.tokens?.modelAttributionIncomplete).toBeUndefined();
+    expect(snap.costCny).toBeCloseTo(0.0077166, 7);
+  });
+
+  it('preserves message.id deduplication alongside <synthetic> entries', () => {
+    const block = (id: string, model: string, input: number, output: number, cacheRead = 0, cacheCreate = 0) =>
+      JSON.stringify({
+        type: 'assistant',
+        message: {
+          id,
+          model,
+          usage: {
+            input_tokens: input,
+            output_tokens: output,
+            cache_read_input_tokens: cacheRead,
+            cache_creation_input_tokens: cacheCreate,
+          },
+        },
+      });
+    setupJsonl([
+      block('msg_syn_dup', '<synthetic>', 0, 0),
+      block('msg_real_dup', 'claude-sonnet-4-20250514', 100, 50, 10, 5),
+      block('msg_real_dup', 'claude-sonnet-4-20250514', 100, 50, 10, 5),
+      block('msg_real_2', 'claude-sonnet-4-20250514', 200, 80),
+    ].join('\n'));
+
+    expect(getSessionTokenUsage({
+      cliId: 'claude-code',
+      sessionId: 's-syn-dedup',
+      cwd: '/tmp',
+      fresh: true,
+    })).toEqual({
+      in: 315,
+      out: 130,
+      inputTokens: 300,
+      outputTokens: 130,
+      cacheReadTokens: 10,
+      cacheCreateTokens: 5,
+      turns: 3,
+      model: 'claude-sonnet-4-20250514',
+    });
+  });
+
+  it.each(['relay', 'seed'] as const)('skips leading zero-usage <synthetic> for shared Claude-family CLI %s', (cliId) => {
+    delete process.env.CLAUDE_CONFIG_DIR;
+    setupJsonl([
+      assistantLine({ input: 0, output: 0, model: '<synthetic>' }),
+      assistantLine({ input: 100, output: 50, model: 'ark/relay-code' }),
+    ].join('\n'));
+
+    const usage = getSessionTokenUsage({ cliId, sessionId: `s-${cliId}-syn`, cwd: '/tmp', fresh: true });
+    expect(usage).toMatchObject({
+      inputTokens: 100,
+      outputTokens: 50,
+      model: 'ark/relay-code',
+      turns: 2,
+    });
+    expect(usage?.modelAttributionIncomplete).toBeUndefined();
+    const readPaths = vi.mocked(readFileSync).mock.calls.map((c) => String(c[0]));
+    expect(readPaths.some((p) => p.startsWith(`${FORK_DATA_DIR}/projects/`))).toBe(true);
   });
 });
 

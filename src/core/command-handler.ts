@@ -48,7 +48,7 @@ import { isDeepStrictEqual } from 'node:util';
 import { join, resolve, basename } from 'node:path';
 import { config } from '../config.js';
 import { buildTerminalUrl } from './terminal-url.js';
-import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
+import { getBot, getAllBots, getBotOpenId, getOwnerOpenId, getStrictOwnerOpenId, getConfiguredOwnerOpenId, findOncallChat, effectiveDefaultWorkingDir, effectiveBotDisplayName, loadBotConfigs, type BotConfig } from '../bot-registry.js';
 import { resolveAtomcodeAdoptEnv } from './session-env-resolve.js';
 import { triggerUserAuthApplies, credentialSourceOf, capabilityOn, type TriggerUserAuthCredentialSourceCapability, type TriggerUserAuthCredentialSource } from '../services/trigger-user-auth.js';
 import { platformCredentialsUrl } from '../platform/credential-grant-client.js';
@@ -220,7 +220,7 @@ import {
 } from '../services/role-profile-store.js';
 import type { LarkMessage, FrozenSessionReplyTarget, ScheduleExecutionPosition, CliTurnPayload } from '../types.js';
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
-import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
+import { activeSessionKey, sessionKey, sessionAnchorId, storedSessionAnchorId, storedRuntimeSessionAnchorId, principalLaneRoutingAnchorId, markRepoCardConsumed } from './types.js';
 import type { DaemonSession } from './types.js';
 import { t, localeForBot, promptOverride, type Locale } from '../i18n/index.js';
 import { agentManagedNoteSuffix } from '../services/agent-managed-config-note.js';
@@ -249,6 +249,7 @@ import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflig
 export { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { acquireChatDeletionGuardSync } from '../services/chat-deletion-guard.js';
 import { rehomeReplyTargetState, inheritTurnReplyRouting } from './reply-target.js';
+import { buildConnectionCards } from './connections-command.js';
 import { blocksAdoptRestart, isSharedAdoptSession } from './shared-adopt.js';
 import {
   configuredRuntimeDisplayName,
@@ -1106,6 +1107,12 @@ async function closedCardConfirmed(receipt: Promise<boolean>): Promise<boolean> 
 export interface CommandHandlerDeps {
   /** Source entry, independent of a shared session or newly created topic. */
   invocationContext?: 'new-topic' | 'thread';
+  /** Daemon-internal registry identity for this invocation. Replies and Lark
+   * placement continue to use visibleAnchor; runtimeAnchor is lookup-only. */
+  invocationSessionRouting?: {
+    visibleAnchor: string;
+    runtimeAnchor: string;
+  };
   activeSessions: Map<string, DaemonSession>;
   /** Narrow test/embedding seam for the shared-adopt transition. Production
    *  callers omit this and use the authoritative worker-pool forkWorker. */
@@ -1148,6 +1155,22 @@ export interface CommandHandlerDeps {
    *  gets. `activation_pending`: an earlier message is still being submitted. */
   deliverCliCommand?: (ds: DaemonSession, command: string, message: LarkMessage) =>
     'delivered' | 'activation_pending' | 'rejected';
+}
+
+function commandSessionRuntimeAnchor(
+  deps: CommandHandlerDeps,
+  visibleRootId: string,
+): string {
+  const routing = deps.invocationSessionRouting;
+  return routing?.visibleAnchor === visibleRootId ? routing.runtimeAnchor : visibleRootId;
+}
+
+function commandSessionKey(
+  deps: CommandHandlerDeps,
+  visibleRootId: string,
+  larkAppId: string,
+): string {
+  return sessionKey(commandSessionRuntimeAnchor(deps, visibleRootId), larkAppId);
 }
 
 // ─── Schedule command ────────────────────────────────────────────────────────
@@ -1795,7 +1818,15 @@ async function handleScheduleCommand(
   // Natural language: /schedule 每日17:50给我"帮我看看AI新闻"
   const parsed = scheduler.parseNaturalSchedule(trimmed);
   if (parsed) {
-    const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
+    const ds = larkAppId ? activeSessions.get(commandSessionKey(deps, rootId, larkAppId)) : undefined;
+    // ScheduledTask currently persists only the visible chat/root. A personal
+    // lane would therefore execute later in an unrelated legacy session, with
+    // no read-only or privilege-lane proof. Fail closed at creation until the
+    // durable task contract carries that identity end to end.
+    if (ds?.session.personalSubstituteSessionLane) {
+      await sessionReply(rootId, t('schedule.personal_lane_unsupported', undefined, loc));
+      return;
+    }
     const workingDir = resolveScheduleWorkingDir(ds, chatId, larkAppId);
     const capturedScope: 'thread' | 'chat' = ds?.scope === 'chat' ? 'chat' : 'thread';
     const capturedRootMessageId = capturedScope === 'thread' ? rootId : undefined;
@@ -2340,7 +2371,7 @@ export async function handleCardCommand(
     return;
   }
 
-  const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
+  const ds = deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId));
   const sub = content.replace(/^\/card\s*/i, '').trim().toLowerCase();
   const botConfig = getBot(larkAppId).config;
   const managedReplyMode = botConfig.replyCardMode && botConfig.replyCardMode !== 'legacy'
@@ -2464,7 +2495,7 @@ export async function handleCotCommand(
   const masterOn = (() => {
     try {
       const cfg = getBot(larkAppId).config;
-      const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
+      const ds = deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId));
       const unified = ds?.currentTurnId ? replyCardModeFor(ds) !== 'legacy' : cfg.replyCardMode === 'unified';
       return cfg.cotEnabled !== false || (unified && cfg.replyCardNativeCot === true);
     } catch { return false; }
@@ -2514,7 +2545,7 @@ export async function handleCotCommand(
     return;
   }
   if (sub === 'show') {
-    const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
+    const ds = deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId));
     if (!ds) {
       await replyNoSession(reply, loc);
       return;
@@ -2596,7 +2627,7 @@ export async function handleTermLinkCommand(
     return;
   }
 
-  const ds = deps.activeSessions.get(sessionKey(rootId, larkAppId));
+  const ds = deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId));
   if (!ds) {
     await reply(t('cmd.term.no_session', undefined, loc));
     return;
@@ -2718,7 +2749,7 @@ function isPrincipalLaneShadowRow(s: import('../types.js').Session): boolean {
 function latestClosedSessionAt(anchor: string): import('../types.js').Session | undefined {
   return sessionStore.listSessions()
     .filter(s => s.status === 'closed'
-      && storedSessionAnchorId(s) === anchor
+      && storedRuntimeSessionAnchorId(s) === anchor
       && !isPrincipalLaneShadowRow(s)
       && !!(s.cliSessionId || s.lastCliInput || s.lastUserPrompt))
     .sort((a, b) => Date.parse(b.closedAt ?? b.createdAt) - Date.parse(a.closedAt ?? a.createdAt))[0];
@@ -2785,7 +2816,7 @@ export async function reconcileRetiredEffortTaskInput(
   const worker = ds.worker, workerGeneration = ds.workerGeneration;
   const generation = ds.session.workerGeneration, nativeId = ds.session.cliSessionId, sessionId = ds.session.sessionId;
   const committed = ds.session.durablePrimaryInputCommits?.some(proof => proof.turnId === message.messageId);
-  const current = () => deps.activeSessions.get(sessionKey(rootId, larkAppId)) === ds
+  const current = () => deps.activeSessions.get(commandSessionKey(deps, rootId, larkAppId)) === ds
     && ds.session.sessionId === sessionId && ds.worker === worker && ds.workerGeneration === workerGeneration
     && ds.session.workerGeneration === generation
     && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && nativeId === undefined) || ds.session.cliSessionId === nativeId)
@@ -2990,7 +3021,7 @@ export async function drainQueuedForks(
         const sourceSession = ds.session;
         const sourceIsCurrent = () => queuedForks.get(ds) === queue
           && ds.session === sourceSession && ds.session.status === 'active'
-          && deps.activeSessions.get(sessionKey(rootId, appId)) === ds;
+          && deps.activeSessions.get(commandSessionKey(deps, rootId, appId)) === ds;
         if (!sourceIsCurrent()) { queue.requests.delete(id); continue; }
         if (isForkSourceBusy(ds)) return;
         const unavailable = await checkForkSourceMessage(appId, id);
@@ -3332,7 +3363,7 @@ export async function handleCommand(
     }
   };
   const replyHere: GuardReply = (content) => sessionReply(rootId, content);
-  const ds = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
+  const ds = larkAppId ? activeSessions.get(commandSessionKey(deps, rootId, larkAppId)) : undefined;
   const logTag = ds ? tag(ds) : rootId.substring(0, 12);
   const loc: Locale = localeForBot(ds?.larkAppId ?? larkAppId);
   const chatType = ds?.chatType ?? message.chatType;
@@ -3392,7 +3423,7 @@ export async function handleCommand(
           const result = await resendSessionTagCard(ds, {
             sessionReply: (rid, content, msgType) => sessionReply(rid, content, msgType),
             sessionGone: () => ds.session.status === 'closed'
-              || activeSessions.get(sessionKey(rootId, ds.larkAppId)) !== ds,
+              || activeSessions.get(commandSessionKey(deps, rootId, ds.larkAppId)) !== ds,
           });
           await sessionReply(rootId, result.ok
             ? t('cmd.tag.resent', { messageId: result.messageId ?? '' }, loc)
@@ -3490,7 +3521,7 @@ export async function handleCommand(
           const hotWorker = ds.worker;
           const hotGeneration = ds.workerGeneration;
           const hotNativeId = ds.session.cliSessionId;
-          const stillAuthorized = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+          const stillAuthorized = () => activeSessions.get(commandSessionKey(deps, rootId, larkAppId!)) === ds
             && ds.worker === hotWorker && ds.workerGeneration === hotGeneration
             && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
             && canOperateForCommandMessage(ds.larkAppId, ds.chatId, message);
@@ -3609,7 +3640,7 @@ export async function handleCommand(
             if (status === 'in_progress' || status === 'cancelled') return;
             // Keep delivery ordered even if restart beats the initial IM reply.
             await saving?.catch(() => undefined);
-            if (pinCliId === 'codex-app' && (activeSessions.get(sessionKey(rootId, ds.larkAppId)) !== ds
+            if (pinCliId === 'codex-app' && (activeSessions.get(commandSessionKey(deps, rootId, ds.larkAppId)) !== ds
               || ds.session.status !== 'active' || ds.worker !== hotWorker || hotWorker?.killed
               || ds.workerGeneration !== hotGeneration || ds.session.modelPin?.setAt !== writtenPin?.setAt
               || ds.session.modelPin?.model !== writtenPin?.model || ds.session.modelPin?.effort !== writtenPin?.effort)) return;
@@ -3692,7 +3723,7 @@ export async function handleCommand(
         const ready = () => worker && !worker.killed && ds.worker === worker
           && ds.session.workerGeneration === generation && ds.session.cliSessionId === nativeThread
           && !ds.pendingRepo && !ds.initialStartPending && !ds.session.queuedActivationPending
-          && !isSessionTransferring(ds) && activeSessions.get(sessionKey(rootId, ds.larkAppId)) === ds;
+          && !isSessionTransferring(ds) && activeSessions.get(commandSessionKey(deps, rootId, ds.larkAppId)) === ds;
         if (!ready() || !deps.admitTaskPrompt || !deps.submitQueuedMessage) {
           await sessionReply(rootId, t('cmd.queue.not_ready', undefined, loc));
           break;
@@ -3767,7 +3798,7 @@ export async function handleCommand(
         })) break;
         let delivered = false;
         try {
-          const current = activeSessions.get(sessionKey(rootId, ds.larkAppId)) === ds
+          const current = activeSessions.get(commandSessionKey(deps, rootId, ds.larkAppId)) === ds
             && ds.worker === worker && ds.session.workerGeneration === workerGeneration
             && ds.session.cliSessionId === nativeSessionId;
           if (current && await markCodexAppBtwQuotaDispatched(ds.larkAppId, message.messageId)) {
@@ -3820,7 +3851,7 @@ export async function handleCommand(
         const nativeId = ds.session.cliSessionId;
         const replay = task ? deps.effortTaskReplay : undefined;
         const confirmation = replay ? findEffortTaskConfirmation(ds.session, message.messageId) : undefined;
-        const current = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+        const current = () => activeSessions.get(commandSessionKey(deps, rootId, larkAppId!)) === ds
           && ds.worker === worker && ds.workerGeneration === workerGeneration
           && ds.session.workerGeneration === generation
           && (((cliId === 'atomcode' || cliId === 'qodercli' || cliId === 'onlyloops') && nativeId === undefined) || ds.session.cliSessionId === nativeId) && ds.session.status === 'active';
@@ -4000,7 +4031,7 @@ export async function handleCommand(
         const hotWorker = ds.worker;
         const hotGeneration = ds.workerGeneration;
         const hotNativeId = ds.session.cliSessionId;
-        const stillAuthorized = () => activeSessions.get(sessionKey(rootId, larkAppId!)) === ds
+        const stillAuthorized = () => activeSessions.get(commandSessionKey(deps, rootId, larkAppId!)) === ds
           && ds.worker === hotWorker
           && ds.workerGeneration === hotGeneration
           && (hotNativeId === undefined || ds.session.cliSessionId === hotNativeId)
@@ -4941,6 +4972,32 @@ export async function handleCommand(
         break;
       }
 
+
+      case '/connections': {
+        // Cross-chat titles and links belong only in the owner's private chat.
+        if (!larkAppId || chatType !== 'p2p' || (message.chatType && message.chatType !== 'p2p')
+          || message.senderType !== 'user' || !message.senderId || message.senderId !== getStrictOwnerOpenId(larkAppId)
+          || isKnownPeerBot(config.session.dataDir, larkAppId, message.senderId)) {
+          await replyHere(t('cmd.connections.denied', undefined, loc));
+          break;
+        }
+        // A primary replica has only its own inventory and cannot handle /detach.
+        if (coordinationModeIsPrimary()) {
+          await replyHere(t('cmd.connections.primary_unsupported', undefined, loc));
+          break;
+        }
+        let cards: string[];
+        try {
+          cards = await buildConnectionCards(larkAppId, activeSessions, normalizeBrand(getBot(larkAppId).config.brand), loc);
+        } catch {
+          logger.warn('[/connections] failed to load shared connections');
+          await replyHere(t('cmd.connections.unavailable', undefined, loc));
+          break;
+        }
+        if (!cards.length) await replyHere(t('cmd.connections.empty', undefined, loc));
+        for (const card of cards) await sessionReply(rootId, card, 'interactive');
+        break;
+      }
 
       case '/detach':
       case '/disconnect': {
@@ -7112,7 +7169,7 @@ export async function handleCommand(
           // The person asked this bot for Meego themselves: that is their consent
           // to it using the login they share across bots.
           grantSharedLoginConsent(botCfg2.larkAppId, loginOpenId);
-          const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId);
+          const login = await requestMeegoLogin(loginOpenId, tenant, botCfg2.larkAppId, { retryNotSaved: true });
           if (login.state === 'link') {
             await authLinkReply([
               t('auth_link.meego_title', undefined, loc), login.authUrl, '', t('auth_link.meego_footer', undefined, loc),
@@ -7120,6 +7177,7 @@ export async function handleCommand(
           } else {
             await sessionReply(rootId, login.state === 'ready'
               ? t('cmd.login.meego_ready', undefined, loc)
+              : login.state === 'not_saved' ? t('cmd.login.meego_not_saved', { command: meegoLoginCommand(tenant) }, loc)
               : t('provider_auth.unavailable', { provider: 'Meego', detail: login.detail }, loc));
           }
           break;
@@ -7793,7 +7851,7 @@ export async function handleCommand(
           const session = target
             ? sessionStore.getOwnedSession(target)
               ?? sessionStore.listSessions().find(s => s.cliSessionId === target)
-            : latestClosedSessionAt(rootId);
+            : latestClosedSessionAt(commandSessionRuntimeAnchor(deps, rootId));
           if (!session) {
             await sessionReply(rootId, t(target ? 'cmd.adopt.resume_not_found' : 'cmd.resume.none', undefined, loc));
             return;
@@ -7804,7 +7862,7 @@ export async function handleCommand(
           }
           // 路由把命令空壳当作「无会话」认领了 /resume；恢复/复制前先清掉占位，
           // 否则原地恢复会因锚点被占而失败。真会话（有对话历史、排队、选仓等）不动。
-          const placeholder = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
+          const placeholder = larkAppId ? activeSessions.get(commandSessionKey(deps, rootId, larkAppId)) : undefined;
           if (placeholder && isResumeRecoveryPlaceholder(placeholder)) {
             await closeWorkerPoolSession(placeholder.session.sessionId);
           }
@@ -8040,6 +8098,7 @@ export async function handleCommand(
           ds
             ? sessionConfiguredRuntimeDisplayName(ds.session, getBot(ds.larkAppId).config.cliRuntime)
             : configuredRuntimeDisplayName(botCfgForAdopt?.cliRuntime),
+          ds?.session.sessionId,
         );
         await sessionReply(rootId, cardJson, 'interactive');
         break;
@@ -9514,7 +9573,7 @@ export async function handleCommand(
           // A close/replacement may finish while a fork attempt is in flight.
           // Never let that old operation enqueue itself into the successor.
           if (ds.session !== forkSourceSession || ds.session.status !== 'active'
-            || deps.activeSessions.get(sessionKey(rootId, forkAppId)) !== ds) return;
+            || deps.activeSessions.get(commandSessionKey(deps, rootId, forkAppId)) !== ds) return;
           const added = enqueueFork(ds, { rootId, message, deps, nativeSessionId: expectedSourceCliSessionId, attempt, replyTarget });
           if (!added || queuedFork) return;
           const text = t('cmd.fork.queued', undefined, loc);
@@ -9859,6 +9918,7 @@ export async function handleCommand(
         const card = buildQuotePickerCard(
           topics, chatId, rootId, operatorOpenId, loc, undefined, followUpToken, 'public',
           currentContainerIds.filter(Boolean).join(','),
+          ds?.session.sessionId,
         );
         // 回在用户敲 /quote 的地方，而不是 sessionReply 决定的落点。chat-scope
         // 群里 sessionReply 会把卡片发到群顶层（或当前 turn 的话题），都可能不是
@@ -10048,6 +10108,7 @@ export async function handleCommand(
           t('help.tabs', undefined, loc),
           t('help.quote', undefined, loc),
           t('help.sessions', undefined, loc),
+          t('help.connections', undefined, loc),
           t('help.dashboard', undefined, loc),
           t('help.dash', undefined, loc),
           t('help.issue', undefined, loc),
@@ -10212,7 +10273,7 @@ async function handleCodexAppAdoptCommand(
     }
     if (!senderId) return;
     const pickerId = rememberNamedPicker(sourceSession, senderId, query, threads);
-    const card = buildCodexAppThreadSelectCard(threads, rootId, loc, { pickerId, project: query.project });
+    const card = buildCodexAppThreadSelectCard(threads, rootId, loc, { pickerId, project: query.project }, ds.session.sessionId);
     await sessionReply(rootId, card, 'interactive');
     return;
   }
@@ -10237,7 +10298,7 @@ async function handleCodexAppAdoptCommand(
     return;
   }
 
-  const cardJson = buildCodexAppThreadSelectCard(threads, rootId, loc);
+  const cardJson = buildCodexAppThreadSelectCard(threads, rootId, loc, undefined, ds.session.sessionId);
   await sessionReply(rootId, cardJson, 'interactive');
 }
 
@@ -10612,7 +10673,7 @@ async function handleAntigravitySharedAdoptCommand(
     return;
   }
 
-  const cardJson = buildAntigravitySharedConvSelectCard(conversations, rootId, loc);
+  const cardJson = buildAntigravitySharedConvSelectCard(conversations, rootId, loc, ds.session.sessionId);
   await sessionReply(rootId, cardJson, 'interactive');
 }
 

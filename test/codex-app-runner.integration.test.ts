@@ -1,3 +1,4 @@
+import { codexAppAdmissionPolicy } from '../src/utils/codex-app-steerable.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   chmodSync,
@@ -758,7 +759,8 @@ function readRequests(logPath: string): Array<Record<string, any>> {
 
 async function exerciseRunner(opts: {
   version: string;
-  behavior?: 'persistent-fork' | 'lost-terminal-after-answer' | 'lost-terminal' | 'lost-final' | 'lost-final-multiple-users' | 'lost-final-commentary-last' | 'foreign-final' | 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
+  rollout?: string;
+  behavior?: 'unphased' | 'lost-terminal-unphased' | 'persistent-fork' | 'lost-terminal-after-answer' | 'lost-terminal' | 'lost-final' | 'lost-final-multiple-users' | 'lost-final-commentary-last' | 'foreign-final' | 'success' | 'capability-error' | 'generic-error' | 'capacity-error' | 'retry-exhausted-429' | 'quoted-429' | 'failed-no-error' | 'osc-injection' | 'empty-final' | 'start-response-last';
   includeMissingImage?: boolean;
   includeSidecar?: boolean;
   turnCount?: number;
@@ -790,10 +792,17 @@ async function exerciseRunner(opts: {
     ],
     clientUserMessageId: 'om_integration_123',
   };
+  const rolloutPath = join(dir, 'rollout.jsonl');
+  if (opts.rollout !== undefined) writeFileSync(rolloutPath, opts.rollout);
   const harness = startRunner(
     fakeCodex, dir, logPath, opts.version, opts.behavior ?? 'success', control.bootstrap.path,
-    opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] }
-      : opts.behavior?.startsWith('lost-terminal') ? { env: { BOTMUX_TEST_STALL_MS: '200' } } : {},
+    {
+      ...(opts.behavior === 'persistent-fork' ? { threadId: 'parent', extraArgs: ['--fork-thread'] } : {}),
+      env: {
+        ...(opts.behavior?.startsWith('lost-terminal') ? { BOTMUX_TEST_STALL_MS: '200' } : {}),
+        ...(opts.rollout !== undefined ? { FAKE_CODEX_THREAD_PATH: rolloutPath } : {}),
+      },
+    },
   );
 
   try {
@@ -879,6 +888,57 @@ it.each(['same-id', 'bad-parent', 'ephemeral', 'missing-id'] as const)('native p
     await control.close();
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+function taskComplete(turn: number, text: string | null): string {
+  return JSON.stringify({
+    type: 'event_msg', payload: { type: 'task_complete', turn_id: `turn-fake-${turn}`, last_agent_message: text },
+  }) + '\n';
+}
+
+it('uses only the matching task_complete for unphased messages and preserves terminal progress', async () => {
+  const rollout = taskComplete(1, 'BOTMUX_NOTHING_TO_SEND') + taskComplete(2, '最终答复') + taskComplete(3, 'another turn');
+  const { finals, output } = await exerciseRunner({ version: '0.179.0', behavior: 'unphased', rollout, turnCount: 2 });
+  expect(finals.map(f => f.content)).toEqual(['BOTMUX_NOTHING_TO_SEND', '最终答复']);
+  expect(output).toContain('Checking logs.');
+  expect(output).toContain('Checking results.');
+});
+
+it.each([
+  ['missing', undefined],
+  ['empty', taskComplete(1, null)],
+  ['incomplete', taskComplete(1, 'partial').slice(0, -1)],
+  ['foreign', taskComplete(2, 'foreign')],
+] as const)('never substitutes unphased progress for a %s final', async (_name, rollout) => {
+  const { final } = await exerciseRunner({ version: '0.179.0', behavior: 'unphased', rollout });
+  expect(final.content).toBe('');
+});
+
+it('prefers the recorded terminal over an earlier final_answer item', async () => {
+  const { final } = await exerciseRunner({ version: '0.179.0', rollout: taskComplete(1, 'recorded answer') });
+  expect(final.content).toBe('recorded answer');
+});
+
+it('keeps a streamed final_answer when the matching terminal record is blank', async () => {
+  // Older Codex builds can leave task_complete.last_agent_message empty while
+  // the app-server still delivered a non-empty final_answer item. The durable
+  // blank record must not wipe the answer that already streamed.
+  const { final } = await exerciseRunner({ version: '0.179.0', rollout: taskComplete(1, null) });
+  expect(final.content).toBe('fake answer 1');
+});
+
+it('recovers a lost completion with matching unphased history and task_complete', async () => {
+  const { final, requests } = await exerciseRunner({
+    version: '0.179.0', behavior: 'lost-terminal-unphased', rollout: taskComplete(1, 'verified reply'),
+  });
+  expect(final.content).toBe('verified reply');
+  expect(requests.filter(r => r.method === 'turn/start')).toHaveLength(1);
+  expect(requests.filter(r => r.method === 'thread/turns/list')).toHaveLength(1);
+});
+
+it('does not replace a failed turn with a recorded answer', async () => {
+  const { final } = await exerciseRunner({ version: '0.179.0', behavior: 'capacity-error', rollout: taskComplete(1, 'ignored') });
+  expect(final.content).toContain('Selected model is at capacity');
 });
 
 it.each(['lost-terminal-after-answer', 'lost-terminal', 'lost-final', 'foreign-final'] as const)('native empty reply readback %s never replays a turn', async behavior => {
@@ -1458,8 +1518,11 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       writeFileSync(join(dir, '.botmux-origin-capability.json'), JSON.stringify({
         sessionId: SESSION_ID, capability: 'a'.repeat(64), turnId: 'om_async_input', dispatchAttempt: 1, ipcPort: port,
       }), { mode: 0o600 });
+      const rolloutPath = join(dir, 'rollout.jsonl');
+      if (outcome === 'overlap') writeFileSync(rolloutPath, taskComplete(1, 'Independent work completed'));
       harness = startRunner(fakeCodex, dir, logPath, '0.162.1', `async-user-input-${outcome}`, control.bootstrap.path, {
         env: { BOTMUX_SEND_RELAY: dir, BOTMUX_ORIGIN_CHANNEL_ID: '', SESSION_DATA_DIR: dir,
+          ...(outcome === 'overlap' ? { FAKE_CODEX_THREAD_PATH: rolloutPath } : {}),
           BOTMUX_LARK_APP_ID: 'app-test', BOTMUX_CHAT_ID: 'oc_test', BOTMUX_ROOT_MESSAGE_ID: 'om_test',
           BOTMUX_WORKFLOW: outcome === 'workflow' ? '1' : '0' },
       });
@@ -1524,7 +1587,7 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
               expect(control.markers.filter(m => m.kind === 'commentary').map(m => m.payload)).toEqual([
                 { turnId: 'om_async_input', entries: [{ kind: 'text', text: 'Independent work completed' }] },
               ]);
-              expect(control.finals[0].content).toBe('Example: Which environment?\nPPE (Recommended) / Production END EXAMPLE\nIndependent work completed');
+              expect(control.finals[0].content).toBe('');
               // The final came over the control socket; stdout has its own pipe.
               await waitFor(harness, () => harness.stdout.includes('END EXAMPLE'));
               expect(harness.stdout.match(/END EXAMPLE/g)).toHaveLength(1);
@@ -2719,6 +2782,85 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       if (mode === 'mixed private') {
         expect(control.finals.slice(1, 3).map(f => [f.turnId, f.content])).toEqual(prefix.map(id => [id, 'botmux:guided:' + id]));
       }
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps a scoped substitute follow-up eligible after upgrade-steer reauthentication', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-upgrade-steer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'steer-group-history-match', control.bootstrap.path);
+    const key = JSON.stringify(['ou_alice', null, 'ou_owner', null, null]);
+    const send = (id: string, policy: Parameters<typeof encodeRunnerInput>[3]) => {
+      const frame = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id, policy);
+      harness.child.stdin.write(CONTROL_PREFIX + frame + '\r');
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => !state.busy));
+      send('om_root', { substituteKey: key });
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      await control.restartEndpoint();
+      await waitFor(harness, () => control.authCount === 2 && control.states.at(-1)?.activeReplyTurnId === 'om_root');
+      const token = control.states.at(-1)!.upgradeSteerV1;
+      expect(token).toMatch(/^[a-f0-9]{64}$/);
+      // The fixed adapter forwards the scoped key together with the
+      // reauthentication token on the upgrade_steer wire frame.
+      send('om_follow', { upgradeSteerToken: token!, substituteKey: key });
+      await waitFor(harness, () => control.finals.length >= 2);
+      expect(readRequests(logPath).filter(r => r.method === 'turn/steer')).toHaveLength(1);
+      expect(control.finals[1].errorCode).toBeUndefined();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never merges a different-target or direct follow-up that carries the root token', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-upgrade-wrong-key-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'steer-group-history-match', control.bootstrap.path);
+    const keyA = JSON.stringify(['ou_alice', null, 'ou_owner', null, null]);
+    const keyB = JSON.stringify(['ou_alice', null, 'ou_other', null, null]);
+    const send = (id: string, policy: Parameters<typeof encodeRunnerInput>[3]) => {
+      const frame = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id, policy);
+      harness.child.stdin.write(CONTROL_PREFIX + frame + '\r');
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => !state.busy));
+      send('om_root', { substituteKey: keyA });
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      await control.restartEndpoint();
+      await waitFor(harness, () => control.authCount === 2 && control.states.at(-1)?.activeReplyTurnId === 'om_root');
+      const token = control.states.at(-1)!.upgradeSteerV1;
+      expect(token).toMatch(/^[a-f0-9]{64}$/);
+      const steerCount = () => readRequests(logPath).filter(r => r.method === 'turn/steer').length;
+      // A wrong-key frame is rejected synchronously by the strict key gate on
+      // enqueue; settle long enough for any (incorrect) async steer RPC to land.
+      const settle = () => new Promise(resolve => setTimeout(resolve, 2500));
+      // A different target key must not ride the root's token into the turn.
+      send('om_other_target', { upgradeSteerToken: token!, substituteKey: keyB });
+      await settle();
+      expect(steerCount()).toBe(0);
+      // A key-less direct frame carrying the same token is likewise refused.
+      send('om_direct', { upgradeSteerToken: token! });
+      await settle();
+      expect(steerCount()).toBe(0);
+      // The root alone remains the only native turn; neither intruder merged.
+      expect(readRequests(logPath).filter(r => r.method === 'turn/start')).toHaveLength(1);
     } finally {
       await stopChild(harness.child);
       await control.close();
@@ -4601,6 +4743,52 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     expect(result.output).not.toContain('forged marker output');
   });
 
+  it.each([
+    ['same sender and target', 'alice', 'owner', true],
+    ['same app-only target', 'alice', 'cli_one', true, 'cli_one'],
+    ['different app-only target', 'alice', 'cli_two', false, 'cli_one'],
+    ['different sender', 'bob', 'owner', false],
+    ['different target', 'alice', 'other', false],
+    ['direct follow-up', 'alice', '', false],
+    ['direct opening', 'alice', 'owner', false, ''],
+  ] as const)('routes substitute turns with %s', async (_, sender, target, merge, rootTarget = 'owner') => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-steer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', merge ? 'steer' : 'delayed-first', control.bootstrap.path);
+    const send = (id: string, user: string, owner: string) => {
+      const identity = owner.startsWith('cli_') ? { appId: owner } : { openId: owner };
+      const policy = codexAppAdmissionPolicy({
+        humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false,
+        explicitBotSteer: false, codexAppSubstituteSteer: true, substituteTrigger: !!owner, controlRewrite: false,
+        messageListener: false, vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
+      }, user, owner ? { target: identity, observedMention: identity } : undefined);
+      const line = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
+        policy.codexAppSubstituteKey ? { substituteKey: policy.codexAppSubstituteKey } : policy.codexAppSteerable);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${line}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('om_root', 'alice', rootTarget);
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('om_second', sender, target);
+      if (merge) send('om_third', sender, target);
+      await waitFor(harness, () => control.finals.length === (merge ? 3 : 2));
+      expect(readRequests(logPath).map(r => r.method).filter(m => m === 'turn/start' || m === 'turn/steer'))
+        .toEqual(merge ? ['turn/start', 'turn/steer', 'turn/steer'] : ['turn/start', 'turn/start']);
+      expect(control.finals.filter(f => f.content).map(f => f.turnId))
+        .toEqual(merge ? ['om_third'] : ['om_root', 'om_second']);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each(['om_follow_1', 'trg_owner_fixture'])('steers follow-up %s and a Lark reply into one native turn with ordered finals', async firstFollowUp => {
     // Blocking 1 (ordered steer): unlike the Goal-continuation path, here inputs
     // #2 and #3 arrive while input #1's own turn/start is still OPEN (no final
@@ -4675,6 +4863,283 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       expect(accepted.map(a => a.replyTurnId)).toEqual([firstFollowUp, 'om_follow_2']);
       // No forged final OSC leaked to stdout (finals stay out of band).
       expect(harness.stdout.match(/\x1b\]777;botmux:final:/g)).toBeNull();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('recovers an unphased final for an ordered steer group from the recorded terminal', async () => {
+    // Regression: a thin canonical turn/completed (no full items) with an
+    // unphased agent message leaves settleSteeredCompletion with lastIndex -1.
+    // The removed allAgentText concat used to supply the answer; the durable
+    // task_complete record must now do so for the LAST group member.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-steer-unphased-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const rolloutPath = join(dir, 'rollout.jsonl');
+    writeFileSync(rolloutPath, taskComplete(1, 'unphased group answer'));
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-unphased', control.bootstrap.path, {
+      env: { FAKE_CODEX_THREAD_PATH: rolloutPath },
+    });
+
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(
+        `legacy:${text}`,
+        { text, additionalContext: { botmux_sender: { kind: 'untrusted', value: 'Alice' } } },
+        replyTurnId,
+        true,
+      );
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow one', 'om_follow_1');
+      send('follow two', 'om_follow_2');
+
+      await waitFor(harness, () => control.finals.length === 3
+        && control.states.filter(state => state.busy === false).length >= 2);
+
+      expect(control.finals).toEqual([
+        expect.objectContaining({ turnId: 'om_root', content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: 'om_follow_1', content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: 'om_follow_2', content: 'unphased group answer' }),
+      ]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed when the outer canonical id and inner turn id differ', async () => {
+    // P2-1: the caller proves attribution from the outer params.turnId, but
+    // the recorded lookup must not trust a conflicting inner turn.id. A rollout
+    // holding another turn's text must never be delivered under the canonical
+    // marker; the inconsistent terminal settles empty.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-steer-id-mismatch-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const rolloutPath = join(dir, 'rollout.jsonl');
+    writeFileSync(rolloutPath, taskComplete(1, 'canonical answer') + taskComplete(2, 'foreign turn answer'));
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-id-mismatch', control.bootstrap.path, {
+      env: { FAKE_CODEX_THREAD_PATH: rolloutPath },
+    });
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(`legacy:${text}`, { text }, replyTurnId, true);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow one', 'om_follow_1');
+      send('follow two', 'om_follow_2');
+      await waitFor(harness, () => control.finals.length === 3);
+      expect(control.finals[2].turnId).toBe('om_follow_2');
+      expect(control.finals[2].content).toBe('');
+      expect(control.finals.map(f => f.content)).not.toContain('foreign turn answer');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('replays buffered commentary before settling a steered group recorded final', async () => {
+    // P2-2: commentary + thin completion arrive while the start response is
+    // held (buffered notifications). Settlement must replay item state first so
+    // the commentary-only ending is suppressed by lastNonFinalMessage.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-steer-buffered-commentary-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const rolloutPath = join(dir, 'rollout.jsonl');
+    writeFileSync(rolloutPath, taskComplete(1, 'buffered commentary note'));
+    const releaseStart = join(dir, 'release-start');
+    const completionMarker = join(dir, 'completion-sent');
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-commentary-buffered', control.bootstrap.path, {
+      env: {
+        FAKE_CODEX_THREAD_PATH: rolloutPath,
+        FAKE_CODEX_START_RELEASE: releaseStart,
+        FAKE_CODEX_COMPLETION_MARKER: completionMarker,
+      },
+    });
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(`legacy:${text}`, { text }, replyTurnId, true);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow one', 'om_follow_1');
+      send('follow two', 'om_follow_2');
+      // The fake emitted commentary + completion while the start response is held.
+      await waitFor(harness, () => existsSync(completionMarker), 10_000);
+      writeFileSync(releaseStart, '1');
+      await waitFor(harness, () => control.finals.length === 3);
+      expect(control.finals).toEqual([
+        expect.objectContaining({ turnId: 'om_root', content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: 'om_follow_1', content: '', disposition: 'steer_superseded' }),
+        expect.objectContaining({ turnId: 'om_follow_2', content: '' }),
+      ]);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps the recorded terminal authoritative over a buffered streamed final_answer', async () => {
+    // Ordering/priority: after replay-first, a buffered final_answer sets
+    // finalText, but the durable task_complete text is the terminal authority
+    // for a thin group settle and must win when the two differ.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-steer-priority-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const rolloutPath = join(dir, 'rollout.jsonl');
+    writeFileSync(rolloutPath, taskComplete(1, 'recorded answer'));
+    const releaseStart = join(dir, 'release-start');
+    const completionMarker = join(dir, 'completion-sent');
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-commentary-buffered', control.bootstrap.path, {
+      env: {
+        FAKE_CODEX_THREAD_PATH: rolloutPath,
+        FAKE_CODEX_START_RELEASE: releaseStart,
+        FAKE_CODEX_COMPLETION_MARKER: completionMarker,
+        FAKE_STEER_BUFFERED_PHASE: 'final_answer',
+        FAKE_STEER_STREAMED_TEXT: 'streamed answer',
+      },
+    });
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(`legacy:${text}`, { text }, replyTurnId, true);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow one', 'om_follow_1');
+      send('follow two', 'om_follow_2');
+      await waitFor(harness, () => existsSync(completionMarker), 10_000);
+      writeFileSync(releaseStart, '1');
+      await waitFor(harness, () => control.finals.length === 3);
+      expect(control.finals[2]).toMatchObject({ turnId: 'om_follow_2', content: 'recorded answer' });
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('defers steer-rejection settle until buffered commentary is replayed while start response pending', async () => {
+    // P2 (merged-tree review): the definite-rejection catch settled the buffered
+    // terminal without checking startResponsePending. Item notifications are
+    // still buffered pre-response, so the commentary lastNonFinalMessage guard
+    // was missing and the recorded commentary text shipped as the final. The
+    // pending response continuation must replay items first and suppress it.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-reject-commentary-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const rolloutPath = join(dir, 'rollout.jsonl');
+    writeFileSync(rolloutPath, taskComplete(1, 'buffered commentary note'));
+    const releaseStart = join(dir, 'release-start');
+    const rejectMarker = join(dir, 'reject-sent');
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-reject-commentary-pending', control.bootstrap.path, {
+      env: {
+        FAKE_CODEX_THREAD_PATH: rolloutPath,
+        FAKE_CODEX_START_RELEASE: releaseStart,
+        FAKE_CODEX_REJECT_MARKER: rejectMarker,
+      },
+    });
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(`legacy:${text}`, { text }, replyTurnId, true);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_rc_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow', 'om_rc_follow');
+      await waitFor(harness, () => existsSync(rejectMarker), 10_000);
+      // While the root response is still held, the rejection catch must NOT
+      // settle early (which would emit the commentary as the root final).
+      await new Promise(resolve => setTimeout(resolve, 800));
+      expect(control.finals.filter(f => f.turnId === 'om_rc_root')).toHaveLength(0);
+
+      writeFileSync(releaseStart, '1');
+      await waitFor(harness, () => control.finals.some(f => f.turnId === 'om_rc_root'));
+      const rootFinal = control.finals.find(f => f.turnId === 'om_rc_root');
+      expect(rootFinal?.content).toBe('');
+      expect(control.finals.map(f => f.content)).not.toContain('buffered commentary note');
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('still reconciles a non-canonical rejection completion while start response pending', async () => {
+    // P2 (review follow-up): gating the whole completion branch on
+    // startResponsePending stranded the non-canonical / missing-id completion.
+    // Only the canonical settle is deferred; non-canonical must immediately run
+    // bounded-history reconcile, which finds no match and fails closed instead
+    // of hanging after the held root response is released.
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-codex-reject-noncanon-pending-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const releaseStart = join(dir, 'release-start');
+    const rejectMarker = join(dir, 'reject-sent');
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.179.0', 'steer-reject-commentary-pending', control.bootstrap.path, {
+      env: {
+        FAKE_CODEX_START_RELEASE: releaseStart,
+        FAKE_CODEX_REJECT_MARKER: rejectMarker,
+        FAKE_STEER_NONCANON: '1',
+      },
+    });
+    const send = (text: string, replyTurnId: string) => {
+      const encoded = encodeRunnerInput(`legacy:${text}`, { text }, replyTurnId, true);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${encoded}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('root', 'om_ncp_root');
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('follow', 'om_ncp_follow');
+      await waitFor(harness, () => existsSync(rejectMarker), 10_000);
+      // Non-canonical reconcile must start even while the root response is held.
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'thread/turns/list'), 15_000);
+      writeFileSync(releaseStart, '1');
+      await waitFor(harness, () => control.finals.some(f => f.turnId === 'om_ncp_root'), 20_000);
+      const rootFinal = control.finals.find(f => f.turnId === 'om_ncp_root');
+      expect(rootFinal?.content).toContain('identity conflict');
     } finally {
       await stopChild(harness.child);
       await control.close();

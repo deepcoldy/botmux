@@ -23,6 +23,7 @@ import { estimateCostUsd, type ResolvedModelPricing, type TokenUsagePricingInput
 import {
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
+  SYNTHETIC_MODEL_PLACEHOLDER,
   type TranscriptEvent,
 } from '../services/claude-transcript.js';
 import { __resetCodexCompactionCountForTest, readCodexCompactionCount, readCodexCompactionObservation } from '../services/codex-compaction-count.js';
@@ -401,6 +402,7 @@ function usageKindForCli(cliId: SessionTokenUsageQuery['cliId']): UsageKind {
     case 'claude-code':
     case 'seed':
     case 'relay':
+    case 'genius':
       return 'claude';
     case 'codex':
     // TRAE rollouts are byte-identical to Codex (see traex-transcript.ts):
@@ -520,8 +522,10 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
   const hasPositiveUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0;
   if (hasPositiveUsage) {
     agg.latestUsageAtMs = entryTimestampMs(entry);
-    const entryModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    const rawModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    const entryModel = rawModel && rawModel !== SYNTHETIC_MODEL_PLACEHOLDER ? rawModel : '';
     if (entryModel) {
+      if (!agg.model) agg.model = entryModel;
       const previous = agg.modelTotals.get(entryModel);
       agg.modelTotals.set(entryModel, {
         model: entryModel,
@@ -549,7 +553,6 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
     agg.latestContextAtMs = entryTimestampMs(entry);
     agg.lastContextUsageOrdinal = agg.lineOrdinal;
   }
-  if (!agg.model && typeof msg.model === 'string') agg.model = msg.model;
   agg.turns++;
 }
 
@@ -2527,7 +2530,7 @@ export function getSessionCompactionObservation(q: SessionTokenUsageQuery): Sess
       ? readCodexCompactionObservation(transcript.path, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES, fresh: true })
       : null;
   }
-  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay') {
+  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay' || q.cliId === 'genius') {
     const read = readSessionUsage({ ...q, verifyContent: true });
     return read?.compactionCountUnavailable
       ? null
@@ -2615,9 +2618,9 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     tokens: read?.result ?? null,
     turnTokens,
     // Compact-order signal is only folded for the Claude transcript dialect
-    // (claude-code / seed / relay); omit it for other CLIs so their snapshot
+    // (claude-code / seed / relay / genius); omit it for other CLIs so their snapshot
     // shape stays exactly as before.
-    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay')
+    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay' || q.cliId === 'genius')
       ? { contextCompactResetPending: agg.lastCompactBoundaryOrdinal > agg.lastContextUsageOrdinal }
       : {}),
     // Grok exposes a stable user-facing primaryModelId in signals.json.

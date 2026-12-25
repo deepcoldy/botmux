@@ -18,7 +18,7 @@ import {
 import { RunnerControlWriter } from './adapters/cli/runner-control-channel.js';
 import { BRIDGE_NOTHING_TO_SEND_SENTINEL } from './services/bridge-fallback-gate.js';
 import { CODEX_APP_ACTIVE_WRITER_EXIT_CODE } from './services/codex-app-runner-protocol.js';
-import { CODEX_RATE_LIMIT_ERROR_CODE } from './services/codex-transcript.js';
+import { CODEX_RATE_LIMIT_ERROR_CODE, findCodexRolloutBySessionId, readCodexTurnFinal } from './services/codex-transcript.js';
 import { codexAppTurnFailureCode } from './services/codex-app-failure.js';
 import { captureCodexAppProcessIdentity, type CodexAppProcessIdentity } from './services/codex-app-process-attestation.js';
 import {
@@ -128,9 +128,9 @@ interface ActiveTurn {
   startedAtMs: number;
   lastActivityMarkerAtMs: number;
   finalText: string;
+  lastNonFinalMessage?: string;
   failureCode?: string;
   userInputFailure?: string;
-  allAgentText: string;
   itemText: Map<string, string>;
   asyncItemIds: Set<string>;
   knownAgentItemIds: Set<string>;
@@ -213,6 +213,7 @@ interface QueuedInput {
    * control line's `codexAppSteerable`. */
   codexAppSteerable?: true;
   codexAppReceiveSteer?: true;
+  codexAppSubstituteKey?: string;
   upgradeSteerToken?: string;
   /** Wall-clock at which the runner dequeued this control line. Used as the real
    * final's startedAtMs for a multi-member steered group so an early
@@ -872,6 +873,7 @@ connectControlSocket();
 
 let client!: AppServerClient;
 let threadId = args.threadId;
+let threadRolloutPath: string | undefined;
 let pendingThreadTitle: { threadId: string; name?: string; attempts: number; writing?: boolean } | undefined;
 let titleWritesStopped = false;
 const browserBroker = args.browserFamily
@@ -1120,7 +1122,6 @@ function makeTurn(clientUserMessageId: string | undefined, requestKind: 'start' 
     lastActivityMarkerAtMs: 0,
     serverStarted: false,
     finalText: '',
-    allAgentText: '',
     itemText: new Map(),
     asyncItemIds: new Set(),
     knownAgentItemIds: new Set(),
@@ -1663,6 +1664,18 @@ function isProvenTerminalCompactTurn(turn: JsonObject): boolean {
   return turn?.status === 'completed' || turn?.status === 'failed' || turn?.status === 'interrupted';
 }
 
+function recordedTurnAnswer(nativeTurnId: string): string | undefined {
+  if (!threadId || !nativeTurnId) return undefined;
+  const path = threadRolloutPath || findCodexRolloutBySessionId(threadId);
+  return path ? readCodexTurnFinal(path, nativeTurnId) : undefined;
+}
+
+function isConfirmedAnswer(item: JsonObject, nativeTurnId: string): boolean {
+  return item?.type === 'agentMessage' && item.delivery !== 'async' && item.questions == null
+    && typeof item.text === 'string' && !!item.text.trim()
+    && (item.phase === 'final_answer' || (item.phase == null && item.text === recordedTurnAnswer(nativeTurnId)));
+}
+
 /** Rebuild only from content causally after the exact user item. Never reuse
  * streamed text from a different native turn during identity reconciliation. */
 function rebuildReconciledFinal(turn: JsonObject, userItemIndex: number): string {
@@ -1672,6 +1685,8 @@ function rebuildReconciledFinal(turn: JsonObject, userItemIndex: number): string
   );
   if (finalAnswers.length > 0) return String(finalAnswers.at(-1)?.text ?? '');
   if (turn?.error?.message) return `Codex App turn failed: ${String(turn.error.message)}`;
+  const last = following.at(-1);
+  if (turn.status === 'completed' && isConfirmedAnswer(last, turn.id)) return last.text;
   return '';
 }
 
@@ -1689,15 +1704,47 @@ function applyNativeFailure(turn: ActiveTurn, nativeTurn: JsonObject): void {
   }
 }
 
+/**
+ * Apply the durable `task_complete.last_agent_message` when a terminal
+ * notification carries no full items to rebuild the answer from. Shared by the
+ * single-turn settle and the thin canonical steered-group settle: one ordered
+ * steer group is a single native turn whose terminal record is the group's last
+ * answer. `provenTurnId` is the identity the caller already matched against the
+ * canonical id (the outer `params.turnId` / bound native id). The rollout is
+ * read by THAT id, never the unverified inner `nativeTurn.id`; when both are
+ * present and disagree the payload is inconsistent and we fail closed (leave any
+ * streamed answer, never ship another turn's recorded text). Commentary/async
+ * endings are suppressed, and a blank record must not erase a non-empty
+ * `final_answer` that already streamed (older Codex builds).
+ */
+function applyRecordedTurnFinal(turn: ActiveTurn, nativeTurn: JsonObject, provenTurnId?: string): void {
+  if (nativeTurn?.error) return;
+  if (nativeTurn.status !== undefined && nativeTurn.status !== 'completed') return;
+  const innerId = typeof nativeTurn?.id === 'string' ? nativeTurn.id : '';
+  const expectedId = typeof provenTurnId === 'string' && provenTurnId
+    ? provenTurnId
+    : (typeof turn.nativeTurnId === 'string' ? turn.nativeTurnId : '');
+  if (innerId && expectedId && innerId !== expectedId) {
+    writeLine(`[codex-app] terminal turn id mismatch (canonical ${expectedId}, payload ${innerId}); ignoring recorded final`);
+    return;
+  }
+  const queryId = expectedId || innerId;
+  if (!queryId) return;
+  const recorded = recordedTurnAnswer(queryId);
+  if (recorded === undefined || recorded === turn.lastNonFinalMessage) return;
+  if (recorded.trim() !== '' || turn.finalText.trim() === '') turn.finalText = recorded;
+}
+
 function completeActiveTurnFromNative(turn: ActiveTurn, nativeTurn: JsonObject, exactIndex?: number): void {
   if (activeTurn !== turn || turn.completed || !isTerminalNativeTurn(nativeTurn)) return;
   if (exactIndex !== undefined) {
     turn.finalText = rebuildReconciledFinal(nativeTurn, exactIndex);
-    turn.allAgentText = '';
     turn.itemText.clear();
     turn.knownAgentItemIds.clear();
   } else if (nativeTurn?.error?.message && !turn.finalText) {
     turn.finalText = `Codex App turn failed: ${String(nativeTurn.error.message)}`;
+  } else if (!nativeTurn.error && (nativeTurn.status === 'completed' || nativeTurn.status === undefined)) {
+    applyRecordedTurnFinal(turn, nativeTurn, turn.nativeTurnId);
   }
   applyNativeFailure(turn, nativeTurn);
   if (typeof nativeTurn?.id === 'string') {
@@ -1728,7 +1775,6 @@ function reportIdentityConflict(turn: ActiveTurn, observedNativeTurnId?: string,
   // the session "busy" forever. Emit one explicit error final under the stable
   // client turn id; never reuse untrusted native text.
   turn.finalText = `Codex App turn failed: ${message}`;
-  turn.allAgentText = '';
   turn.itemText.clear();
   turn.knownAgentItemIds.clear();
   if (turn.nativeTurnId && nativeActiveTurnId === turn.nativeTurnId) {
@@ -2159,11 +2205,14 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
   }
 
   const item = params.item;
+  if (msg.method === 'item/completed' && item?.type === 'agentMessage') {
+    // Codex can record an explicit commentary-only ending as last_agent_message.
+    turn.lastNonFinalMessage = item.phase === 'commentary' || item.delivery === 'async' ? item.text : undefined;
+  }
   if (msg.method === 'item/completed' && item?.type === 'agentMessage' && item.delivery === 'async') {
     const id = String(item.id);
     turn.asyncItemIds.add(id);
     turn.itemText.delete(id);
-    turn.allAgentText = [...turn.itemText.values()].join('');
     // Plain async notices and async questions share the same delivery tag.
     // Only an item with a question payload belongs to the ask broker.
     if (item.questions != null) {
@@ -2209,7 +2258,6 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
     const itemId = String(params.itemId ?? '');
     if (turn.asyncItemIds.has(itemId)) return;
     turn.itemText.set(itemId, (turn.itemText.get(itemId) ?? '') + delta);
-    turn.allAgentText = [...turn.itemText.values()].join('');
     // If started is missing, wait for completed to identify delivery before
     // displaying it. An async question must never leak through a delta first.
     if (turn.knownAgentItemIds.has(itemId)) output.display(delta);
@@ -2227,8 +2275,6 @@ function handleNotification(msg: JsonObject, replayedAfterResponse = false): voi
       if (!turn.knownAgentItemIds.has(id)) output.display(String(turn.itemText.get(id) ?? item.text ?? ''));
       turn.knownAgentItemIds.add(id);
       if (item.phase === 'final_answer') turn.finalText = String(item.text ?? '');
-      else if (!turn.itemText.has(id) && item.text) turn.itemText.set(id, String(item.text));
-      turn.allAgentText = [...turn.itemText.values()].join('');
     }
     return;
   }
@@ -2369,6 +2415,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
         throw new Error(`Strict resume expected thread ${threadId}, received ${resumedThreadId}`);
       }
       threadId = resumedThreadId;
+      threadRolloutPath = resumed.thread.path;
       currentModel = resumed.model;
       // Resume restores the original provider. Only an explicit session pin
       // may replace its settings, before the first turn can be dispatched.
@@ -2469,6 +2516,7 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
   }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
   const startedThreadId = String(started.thread.id);
   threadId = startedThreadId;
+  threadRolloutPath = started.thread.path;
   currentModel = started.model;
   args.resumePin = undefined;
   threadReady = true;
@@ -2667,9 +2715,10 @@ function canSteer(turn: ActiveTurn, head: QueuedInput, mode?: 'operator-batch' |
     && turn.canonicalNativeTurnId !== undefined
     && turn.accepted !== undefined
     && turn.accepted.length > 0
+    && turn.accepted[0].input.codexAppSubstituteKey === head.codexAppSubstituteKey
     && (mode === 'operator-batch' || (codexAppRootCanReceiveSteer(turn.accepted[0].input)
       && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId, isDutyTurn(turn.accepted[0].replyTurnId),
-        mode === 'upgrade-root' || head.codexAppSteerable === true)))
+        mode === 'upgrade-root' || head.codexAppSteerable === true || !!head.codexAppSubstituteKey)))
     && (!head.codexAppInput?.steerTargetTurnId || !!turn.accepted[0].clientUserMessageId);
 }
 
@@ -2731,9 +2780,16 @@ function settleSteeredCompletion(turn: ActiveTurn, nativeTurn: JsonObject): void
   if (verdict.lastIndex >= 0) {
     // Rebuild the real answer from the LAST accepted member's user item.
     turn.finalText = rebuildReconciledFinal(nativeTurn, verdict.lastIndex);
-    turn.allAgentText = '';
     turn.itemText.clear();
     turn.knownAgentItemIds.clear();
+  } else {
+    // Thin canonical completion without full items (verifyGroupSubsequence
+    // returns lastIndex -1). The canonical id is already proven by the caller;
+    // recover the group's last answer from the durable task_complete record so
+    // an unphased terminal message is not lost now that the all-agent-text
+    // concatenation fallback is gone. Pass the proven canonical id (not the
+    // inner payload id) so an inner/outer id mismatch fails closed.
+    applyRecordedTurnFinal(turn, nativeTurn, turn.canonicalNativeTurnId ?? turn.nativeTurnId);
   }
   turn.terminalCompletion = nativeTurn;
   applyNativeFailure(turn, nativeTurn);
@@ -2796,7 +2852,6 @@ async function reconcileSteeredGroupFromHistory(
     if (matches.length === 1) {
       const { turn: matched, lastIndex } = matches[0];
       turn.finalText = rebuildReconciledFinal(matched, lastIndex);
-      turn.allAgentText = '';
       turn.itemText.clear();
       turn.knownAgentItemIds.clear();
       turn.terminalCompletion = matched;
@@ -2970,12 +3025,20 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
       // settleSteeredCompletion would trust a foreign turn's items (wrong
       // attribution); the helper would instead no-op and strand the completion
       // (hang). Canonical → settle directly; non-canonical → bounded reconcile.
+      // When the start response is still pending, item notifications (including
+      // commentary) are buffered and only replayed in the response continuation;
+      // settling the CANONICAL completion here would bypass that replay and miss
+      // the lastNonFinalMessage guard, so defer it to the continuation. The
+      // non-canonical / missing-id branch must still run bounded-history reconcile
+      // immediately (the continuation's resume path no-ops once the rejected
+      // steer leaves accepted.length === 1), otherwise the turn hangs with the
+      // completion stranded in terminalCompletion.
       if (turn.completionSeen && turn.terminalCompletion) {
         const bufferedId = typeof turn.terminalCompletion.id === 'string'
           ? turn.terminalCompletion.id
           : undefined;
         if (bufferedId !== undefined && bufferedId === turn.canonicalNativeTurnId) {
-          settleSteeredCompletion(turn, turn.terminalCompletion);
+          if (!turn.startResponsePending) settleSteeredCompletion(turn, turn.terminalCompletion);
         } else {
           void reconcileSteeredGroupFromHistory(turn, bufferedId);
         }
@@ -3057,7 +3120,7 @@ function finalizeAcceptedGroup(turn: ActiveTurn): void {
     if (!turn.knownAgentItemIds.has(id) && !turn.asyncItemIds.has(id)) output.display(text);
   }
   const cancelled = turn.failureCode === 'cancelled';
-  const finalText = cancelled ? '' : (turn.userInputFailure || turn.finalText || turn.allAgentText).trim();
+  const finalText = cancelled ? '' : (turn.userInputFailure || turn.finalText).trim();
   const completedAtMs = Date.now();
   const lastIndex = group.length - 1;
   for (let index = 0; index < group.length; index++) {
@@ -3110,8 +3173,9 @@ async function readNativeAnswer(tid: string, turn: ActiveTurn) {
     const users = row.items.filter((item: JsonObject) => item?.type === 'userMessage');
     const last = row.items.at(-1);
     if (users.length === 1 && (!turn.clientUserMessageId || users[0].clientId === turn.clientUserMessageId)
-      && last?.type === 'agentMessage' && last.phase === 'final_answer' && last.delivery !== 'async'
-      && last.questions == null && typeof last.text === 'string' && last.text.trim()) return { row, text: last.text };
+      && isConfirmedAnswer(last, row.id)) {
+      return { row, text: last.text };
+    }
   }
 }
 
@@ -3265,7 +3329,7 @@ async function runTurn(message: QueuedInput): Promise<void> {
         turn.pendingCompletions.length = 0;
         turn.pendingNotifications.length = 0;
         turn.finalText = '';
-        turn.allAgentText = '';
+        turn.lastNonFinalMessage = undefined;
         turn.itemText.clear();
         turn.knownAgentItemIds.clear();
         writeLine('[codex-app] captured native turn completed before steer acceptance; starting the same client-id input as a new turn');
@@ -3395,17 +3459,25 @@ async function runTurn(message: QueuedInput): Promise<void> {
     && ((turn.accepted?.length ?? 0) > 1
       || turn.identityProof === 'exact_started'
       || turn.identityProof === 'exact_completed');
+  // Replay buffered item/progress notifications BEFORE settling the buffered
+  // completion. A commentary item (and its lastNonFinalMessage guard) or a
+  // streamed final_answer may have arrived while the start/steer response was
+  // pending and been held in pendingNotifications; settling first would read
+  // the recorded terminal without that state and could wrongly ship a
+  // commentary-only ending. pendingNotifications never contains turn/completed
+  // (that branch buffers into terminalCompletion/pendingCompletions), so replay
+  // cannot settle twice.
+  const pendingNotifications = turn.pendingNotifications.splice(0);
+  for (const notification of pendingNotifications) {
+    const notificationTurnId = notification.params?.turnId ?? notification.params?.turn?.id;
+    if (notificationTurnId === turn.nativeTurnId) handleNotification(notification, true);
+  }
   // A group may have received a non-canonical completion in the same stdout
   // read as its start/steer response. With both RPC barriers clear, reconcile
   // it before the single-root compatibility path below.
   resumeBufferedGroupCompletion(turn);
   if (settleBufferedCanonical) {
     settleSteeredCompletion(turn, turn.terminalCompletion!);
-  }
-  const pendingNotifications = turn.pendingNotifications.splice(0);
-  for (const notification of pendingNotifications) {
-    const notificationTurnId = notification.params?.turnId ?? notification.params?.turn?.id;
-    if (notificationTurnId === turn.nativeTurnId) handleNotification(notification, true);
   }
   const pendingCompletions = turn.pendingCompletions.splice(0);
   if (pendingCompletions.length > 0 && !turn.completed) {
