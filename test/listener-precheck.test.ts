@@ -1600,4 +1600,49 @@ describe('dispatchHumanMessageViaHandlers precheck integration', () => {
       derivePrecheckReplyUuid(payloadBig.ctx.larkAppId, 'om_big_1'),
     );
   });
+
+  it('uses the sending bot Lark brand for sidebar links in precheck cards', async () => {
+    const { mergeDashboardConfig, invalidateGlobalConfigCache } = await import('../src/global-config.js');
+    const { sidebarWebUrlAppLink } = await import('../src/im/lark/lark-hosts.js');
+    const appId = 'cli_precheck_lark';
+    const target = 'https://code.example.com/pr/9';
+    const script = writeScript(
+      'lark-sidebar-reply.mjs',
+      `process.stdout.write(JSON.stringify({ action: 'reply_and_skip', kind: 'repeat', reply_text: ${JSON.stringify(`See [PR #9](${target})`)} }) + '\\n');`,
+    );
+    const precheck: MessageListenerPrecheckConfig = { enabled: true, command: [process.execPath, script], timeoutMs: 2500 };
+    registerBot({
+      larkAppId: appId,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      brand: 'lark',
+      globalMessageListener: { enabled: true, prompt: 'Inspect inbound card', replyMode: 'thread', precheck },
+    } as any);
+    mergeDashboardConfig({ sidebarLinkDomains: ['code.example.com'] });
+    invalidateGlobalConfigCache();
+    try {
+      const replyMock = vi.fn(async () => 'om_lark_sidebar');
+      const payload = makeListenerPayload({
+        larkAppId: appId,
+        messageId: 'om_lark_sidebar_1',
+        precheck,
+      });
+      await __testOnly_dispatchHumanMessageViaHandlers(
+        appId,
+        makeAdmittingHandlers(),
+        payload,
+        0,
+        undefined,
+        { resolveNonsupportMessage: async () => {}, replyMessage: replyMock },
+      );
+      expect(replyMock).toHaveBeenCalledTimes(1);
+      const card = String((replyMock.mock.calls[0] as unknown as any[])[2]);
+      expect(card).toContain(sidebarWebUrlAppLink(target, 'lark'));
+      expect(card).not.toContain('applink.feishu.cn');
+    } finally {
+      mergeDashboardConfig({ sidebarLinkDomains: undefined });
+      invalidateGlobalConfigCache();
+      __testOnly_resetBotRegistry();
+    }
+  });
 });

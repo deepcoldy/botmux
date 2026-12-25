@@ -2458,4 +2458,41 @@ describe('AG-UI event ordering and tool call parent binding', () => {
     const all = request.mock.calls.filter(([r]) => r.method === 'PUT').flatMap(([r]) => r.data.events as any[]);
     expect(all.some(e => e.event_type === 'TOOL_CALL_RESULT' && e.content.includes('tc_29'))).toBe(true);
   });
+
+  it('rewrites configured sidebar link domains in CoT thinking/text before protocol-safe chunking', async () => {
+    const { mergeDashboardConfig, invalidateGlobalConfigCache } = await import('../src/global-config.js');
+    const { sidebarWebUrlAppLink } = await import('../src/im/lark/lark-hosts.js');
+    vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true, brand: 'lark' } } as any);
+    try {
+      mergeDashboardConfig({ sidebarLinkDomains: ['.internal.example'] });
+      invalidateGlobalConfigCache();
+      const target = 'https://ci.internal.example/jobs/42';
+      // Exceed Feishu's external 4096-byte event ceiling before URL expansion:
+      // multiple events remain necessary even if the internal chunk budget moves.
+      const longText = `${'a'.repeat(5000)} see ${target} and https://example.org/foo_bar`;
+      const ds = makeDs();
+      handleCotThinkingUpdate(ds, upd([think(longText), say(`Done [job](${target})`)]));
+      await flush();
+
+      const events = pushedEvents();
+      const reasoningDeltas = events.filter(e => e.type === 'REASONING_MESSAGE_CONTENT');
+      expect(reasoningDeltas.length).toBeGreaterThanOrEqual(2);
+      for (const e of reasoningDeltas) {
+        expect(Buffer.byteLength(JSON.stringify(e.content), 'utf8')).toBeLessThanOrEqual(4096);
+      }
+      const joinedReasoning = reasoningDeltas.map(e => e.content.delta).join('');
+      const expectedAppLink = sidebarWebUrlAppLink(target, 'lark');
+      expect(joinedReasoning).toContain(expectedAppLink);
+      // Non-matching URL stays raw in CoT (onlySidebar mode).
+      expect(joinedReasoning).toContain('https://example.org/foo_bar');
+
+      const textDelta = events.filter(e => e.type === 'TEXT_MESSAGE_CONTENT').map(e => e.content.delta).join('');
+      expect(textDelta).toBe(`Done [job](${expectedAppLink})`);
+    } finally {
+      mergeDashboardConfig({ sidebarLinkDomains: undefined });
+      invalidateGlobalConfigCache();
+      vi.mocked(getBot).mockReturnValue({ config: { cotEnabled: true } } as any);
+    }
+  });
 });
+

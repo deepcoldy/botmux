@@ -4,11 +4,12 @@ import { deliverPublishedReport, type ReportDeliveryResponse } from './report-pu
 import { buildMarkdownCard } from '../im/lark/md-card.js';
 import { replyFooterPresentation } from '../services/reply-card-render.js';
 import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
+import type { Brand } from '../im/lark/lark-hosts.js';
 
 /** 报告保留无品牌、无收件人的布局，短 ID 归属实际发卡会话。 */
-export function buildReportCard(content: string, sessionId: string, preferences: ReplyFooterPreferences): string {
+export function buildReportCard(content: string, sessionId: string, preferences: ReplyFooterPreferences & { brand?: Brand }): string {
   return buildMarkdownCard(content, undefined, '', undefined, undefined, 'filesystem', undefined,
-    replyFooterPresentation(normalizeReplyFooter(preferences), sessionId));
+    replyFooterPresentation(normalizeReplyFooter(preferences), sessionId), preferences.brand);
 }
 
 export const REPORT_SOURCE_REPLY_ROUTE = '/api/report-source-reply';
@@ -25,7 +26,7 @@ interface ReplyDependencies {
   dataDir: string;
   secret: string;
   selfLarkAppId: string;
-  footerPreferences: ReplyFooterPreferences;
+  footerPreferences: ReplyFooterPreferences & { brand?: Brand };
   session(id: string): SourceSession | undefined;
   publish(cardJson: string, target: { sessionId: string; chatId: string; rootMessageId: string; uuid: string; beforeWrite(): void }): Promise<string>;
   remember(reference: ReportReplyReference, sessionId: string): Promise<void>;

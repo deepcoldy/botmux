@@ -112,6 +112,7 @@ vi.mock('../src/core/daemon-ipc-auth.js', async (importOriginal) => {
 
 vi.mock('../src/global-config.js', () => ({
   readGlobalConfig: vi.fn(() => ({})),
+  readGlobalConfigBestEffort: vi.fn(() => ({})),
   readRawGlobalSessionEnv: vi.fn(() => undefined),
   // The empty machine config has no raw secret names to redact. Keep title
   // admission's real isolation checks active instead of failing on a missing mock export.

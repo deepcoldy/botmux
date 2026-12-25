@@ -105,6 +105,7 @@ vi.mock('../src/global-config.js', () => ({
   // substituteCardControlFor resolves the machine-wide personal-substitute
   // snapshot; an empty document keeps the legacy per-bot path in these tests.
   readGlobalConfig: vi.fn(() => ({})),
+  readGlobalConfigBestEffort: vi.fn(() => ({})),
 }));
 
 vi.mock('../src/platform/binding.js', () => ({

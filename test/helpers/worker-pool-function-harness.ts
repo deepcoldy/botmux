@@ -58,6 +58,18 @@ import { resolveStaleWindowLaunchModel } from '../../src/core/card-runtime-ident
 import { cancelQuotaFallbackChainSwitch } from '../../src/core/quota-fallback-switch-cancel.js';
 import { noteNextStepDirectSubmit } from '../../src/core/reply-card-turn-ownership.js';
 import { checkFinalOnlyRouterDelivery } from '../../src/core/superagent/final-delivery-guard.js';
+import { getBotBrand } from '../../src/bot-registry.js';
+
+/** Partial bot-registry mocks can omit getBotBrand; accessing the missing mock
+ * export throws even under typeof, so resolve it defensively. */
+function resolveHarnessBotBrand(): (larkAppId: string | undefined) => string {
+  try {
+    if (typeof getBotBrand === 'function') return getBotBrand;
+  } catch {
+    // Missing mock export — inert default for sliced worker-pool closures.
+  }
+  return () => 'feishu';
+}
 
 /** deliverFinalOutput's protected final gate reads `config.session.dataDir` and
  * constructs ProtectedResultStore. Sliced closures do not load module imports,
@@ -118,7 +130,7 @@ const WORKER_POOL_WEAK_CONTAINERS: Record<string, () => WeakMap<object, any> | W
   latestWorkerRestartEpisodes: () => new WeakMap<object, number>(),
 };
 
-function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
+export function resolvePoolDependency(scope: Record<string, any>, key: string | symbol): unknown {
   if (key in scope) return scope[key as string];
   if (key === 'beginDelivery') return beginDelivery;
   if (key === 'observeDelivery') return observeDelivery;
@@ -204,6 +216,12 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'fallbackTurnId') return fallbackTurnId;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'auxiliaryReplyPresentation') return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  // PR #6230's card builders read the sending bot brand; sliced worker-pool
+  // functions erase the bot-registry import. Use the test mock when the module
+  // exports one and a feishu default otherwise.
+  if (key === 'getBotBrand') {
+    return resolveHarnessBotBrand();
+  }
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
   if (key === 'handoffAntigravityBackgroundDelivery') return handoffAntigravityBackgroundDelivery;

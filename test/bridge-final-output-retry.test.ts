@@ -223,7 +223,7 @@ import {
 import { listVcMeetingActions } from '../src/services/vc-meeting-action-store.js';
 import { listVcMeetingListenerMessageIds } from '../src/services/vc-meeting-listener-message-store.js';
 import { getSessionUsageSnapshot } from '../src/core/cost-calculator.js';
-import { getBot, getBotClient, getOwnerOpenId, resolveBrandLabel, resolveReplyDelivery, resolveUsageDisplay } from '../src/bot-registry.js';
+import { getBot, getBotBrand, getBotClient, getOwnerOpenId, resolveBrandLabel, resolveReplyDelivery, resolveUsageDisplay } from '../src/bot-registry.js';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import {
   clearMessageListenerRunPreviewStore,
@@ -2435,6 +2435,35 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
     await vi.advanceTimersByTimeAsync(10);
     expect(String(sessionReply.mock.calls[0][1])).not.toContain('ou_admin_human');
+  });
+
+  it('uses the sending bot Lark brand for sidebar links in ordinary final_output cards', async () => {
+    const { mergeDashboardConfig, invalidateGlobalConfigCache } = await import('../src/global-config.js');
+    const { sidebarWebUrlAppLink } = await import('../src/im/lark/lark-hosts.js');
+    const target = 'https://code.example.com/pr/9';
+    vi.mocked(getBot).mockReturnValue({
+      config: { larkAppId: 'app_test', larkAppSecret: 'secret', cliId: 'claude-code', brand: 'lark' },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    vi.mocked(getBotBrand).mockReturnValue('lark');
+    mergeDashboardConfig({ sidebarLinkDomains: ['code.example.com'] });
+    invalidateGlobalConfigCache();
+    try {
+      const sessionReply = vi.fn(async () => 'om_lark_sidebar');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const ds = makeDs();
+      const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+      __testOnly_deliverFinalOutput(ds, { ...finalOutputMsg(), content: `See [PR #9](${target})` }, 'tag', 0);
+      await vi.advanceTimersByTimeAsync(10);
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalled());
+      const card = String(sessionReply.mock.calls[0][1]);
+      expect(card).toContain(sidebarWebUrlAppLink(target, 'lark'));
+      expect(card).not.toContain('applink.feishu.cn');
+    } finally {
+      mergeDashboardConfig({ sidebarLinkDomains: undefined });
+      invalidateGlobalConfigCache();
+      vi.mocked(getBotBrand).mockReset();
+    }
   });
 
   it.each(['claude-code', 'codex'])('adds an independent Oncall button on the %s final delivery path', async cliId => {
