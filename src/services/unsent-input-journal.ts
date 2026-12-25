@@ -58,13 +58,18 @@ interface SavedUnsentInput {
 }
 
 export function isUnsentInputReplayable(item: PendingCliInput): boolean {
+  return !item.queuedActivationToken && isPlainCliInput(item);
+}
+
+/** An activation token changes who may replay an input, not its contents.
+ * Native receipt classification also needs this check before activation ACK. */
+export function isPlainCliInput(item: PendingCliInput): boolean {
   return item.dispatchAttempt === undefined
     && !item.noReplay
     && !item.durablePrimaryInbox
     && !item.vcMeetingImTurnOrigin
     && !item.codexAppInput
     && !item.codexAppDispatchId
-    && !item.queuedActivationToken
     && !item.taskContinuation
     && !item.mojoLivePatch
     && typeof item.content === 'string'

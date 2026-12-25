@@ -51,11 +51,20 @@ it('persists per-bot/per-group changes, reloads them, and clears without affecti
 
 it('persists and reloads Antigravity effort and refuses unsupported levels without changing disk', async () => {
   registry.loadBotConfigs().forEach(cfg => registry.registerBot(cfg));
-  await expect(setGroupDefaultModels('app-a', 'oc_agy', { antigravity: { model: 'gemini-4-argon-high', reasoningEffort: 'high' } })).resolves.toMatchObject({ ok: true });
-  expect(registry.loadBotConfigs()[0].groupDefaultModels?.oc_agy).toEqual({ antigravity: { model: 'gemini-4-argon-high', reasoningEffort: 'high' } });
+  // Unsuffixed base models honor standalone low/medium/high; the fixture must use
+  // one rather than a tier id that encodes the level in the model name.
+  await expect(setGroupDefaultModels('app-a', 'oc_agy', { antigravity: { model: 'gemini-4-neon', reasoningEffort: 'high' } })).resolves.toMatchObject({ ok: true });
+  expect(registry.loadBotConfigs()[0].groupDefaultModels?.oc_agy).toEqual({ antigravity: { model: 'gemini-4-neon', reasoningEffort: 'high' } });
   const before = readFileSync(configPath, 'utf8');
   await expect(setGroupDefaultModels('app-a', 'oc_agy', { antigravity: { reasoningEffort: 'max' } })).resolves.toEqual({ ok: false, reason: 'unsupported_reasoning_effort' });
   expect(readFileSync(configPath, 'utf8')).toBe(before);
+
+  // A hyphenated tier id encodes the tier itself: an explicit standalone effort
+  // is rejected by the capability table and must not touch disk.
+  const tierBefore = readFileSync(configPath, 'utf8');
+  await expect(setGroupDefaultModels('app-a', 'oc_tier', { antigravity: { model: 'gemini-4-argon-high', reasoningEffort: 'high' } })).resolves.toEqual({ ok: false, reason: 'unsupported_reasoning_effort' });
+  expect(readFileSync(configPath, 'utf8')).toBe(tierBefore);
+  expect(JSON.parse(readFileSync(configPath, 'utf8'))[0].groupDefaultModels?.oc_tier).toBeUndefined();
 });
 
 it('R20: 群默认 Claude 模型写入复用 settings replace 名单，名单外值拒绝且不落盘', async () => {

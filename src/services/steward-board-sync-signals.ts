@@ -121,18 +121,78 @@ function larkWrite(args: string[]): boolean {
     : !!args[2] && WRITE_VERBS.has(args[2].split('_')[0]!);
 }
 
+const SHELL_TOOL_NAMES = new Set(['Bash', 'Shell', 'run_terminal_command', 'exec_command', 'shell', 'shell_command']);
+const FAILED_STATUSES = new Set(['error', 'failed', 'failure', 'aborted', 'rejected', 'timeout']);
+const NON_ZERO_EXIT_PREFIX = /^(?:Process exited with code\s+|Exit code:\s*|Command exited with non-zero code:\s*)([1-9]\d*)\b/;
+
+function parseJsonObjectIfString(raw: unknown): Record<string, unknown> {
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (trimmed.startsWith('{')) {
+      try { return hookObject(JSON.parse(trimmed)); } catch { return {}; }
+    }
+    return {};
+  }
+  return hookObject(raw);
+}
+
+function hasFailureIndicator(records: ReadonlyArray<Record<string, unknown>>, rawTexts: ReadonlyArray<unknown> = []): boolean {
+  if (records.some(result =>
+    result.error || result.success === false || result.isError === true || result.is_error === true || result.interrupted === true
+    || FAILED_STATUSES.has(String(result.status))
+    || ['exitCode', 'exit_code'].some(key => result[key] !== undefined && result[key] !== null && Number(result[key]) !== 0))) {
+    return true;
+  }
+  return rawTexts.some(raw => typeof raw === 'string' && NON_ZERO_EXIT_PREFIX.test(raw.trimStart()));
+}
+
+function extractShellInvocation(payload: Record<string, unknown>): { commandLine: string; cwd: string } | null {
+  const defaultCwd = typeof payload.cwd === 'string' && payload.cwd ? payload.cwd : '/';
+  const call = hookObject(payload.toolCall);
+  if (Object.keys(call).length > 0) {
+    const args = hookObject(call.args);
+    const failed = hasFailureIndicator([payload, call, hookObject(payload.toolResult), hookObject(payload.result), hookObject(call.result)]);
+    if (failed || call.name !== 'run_command' || args.RunInBackground === true || typeof args.CommandLine !== 'string') return null;
+    return { commandLine: args.CommandLine, cwd: typeof args.Cwd === 'string' && args.Cwd ? args.Cwd : defaultCwd };
+  }
+  const toolName = typeof payload.tool_name === 'string' ? payload.tool_name
+    : typeof payload.toolName === 'string' ? payload.toolName : '';
+  if (toolName) {
+    if (!SHELL_TOOL_NAMES.has(toolName)) return null;
+    const toolInput = hookObject(payload.tool_input ?? payload.toolInput);
+    if (toolInput.run_in_background === true || toolInput.background === true) return null;
+    const commandLine = typeof toolInput.command === 'string' ? toolInput.command
+      : typeof toolInput.cmd === 'string' ? toolInput.cmd : undefined;
+    if (!commandLine) return null;
+    const toolOutput = parseJsonObjectIfString(payload.tool_output);
+    // Cursor BackgroundShell emits `{ shell_id, pid }` under tool_name='Shell'.
+    if (typeof toolOutput.shell_id === 'string' && toolOutput.shell_id.length > 0) return null;
+    const toolResponse = parseJsonObjectIfString(payload.tool_response);
+    const toolResult = parseJsonObjectIfString(payload.toolResult);
+    const result = parseJsonObjectIfString(payload.result);
+    if (hasFailureIndicator([payload, toolResponse, toolResult, toolOutput, result], [payload.tool_response, payload.toolResult, payload.tool_output])) {
+      return null;
+    }
+    const cwd = typeof toolInput.cwd === 'string' && toolInput.cwd ? toolInput.cwd
+      : typeof toolInput.workdir === 'string' && toolInput.workdir ? toolInput.workdir : defaultCwd;
+    return { commandLine, cwd };
+  }
+  if (payload.hook_event_name === 'afterShellExecution' && typeof payload.command === 'string') {
+    if (hasFailureIndicator([payload], [payload.output])) return null;
+    return { commandLine: payload.command, cwd: defaultCwd };
+  }
+  return null;
+}
+
 export function stewardBoardHookSignals(payload: Record<string, unknown>, chat: string, stewardChat?: string, privateChatPending = false): {
   flags: BoardHookSignals; targets: Array<{ chatId: string; rootMessageId: string }>;
 } {
-  const call = hookObject(payload.toolCall), args = hookObject(call.args);
   const empty = { flags: {}, targets: [] };
-  const failed = [payload, call, hookObject(payload.toolResult), hookObject(payload.result), hookObject(call.result)].some(result =>
-    result.error || result.success === false || result.isError === true || ['error', 'failed', 'failure'].includes(String(result.status))
-    || ['exitCode', 'exit_code'].some(key => result[key] !== undefined && Number(result[key]) !== 0));
-  if (failed || call.name !== 'run_command' || args.RunInBackground === true || typeof args.CommandLine !== 'string') return empty;
+  const invocation = extractShellInvocation(payload);
+  if (!invocation) return empty;
   const flags: BoardHookSignals = {};
   const targets = new Map<string, { chatId: string; rootMessageId: string }>();
-  for (const command of commands(args.CommandLine)) {
+  for (const command of commands(invocation.commandLine)) {
     let argv = command.argv;
     if (basename(argv[0] ?? '') === 'rtk') argv = argv.slice(['proxy', 'err', 'test'].includes(argv[1] ?? '') ? 2 : 1);
     if (argv.length < 2 || argv.includes('--help') || argv.includes('-h')) continue;
@@ -151,7 +211,7 @@ export function stewardBoardHookSignals(payload: Record<string, unknown>, chat: 
     else {
       const final = option(rest, '--response-kind') === 'final';
       if (!final && !root) continue;
-      const body = sendBody(rest, command.heredoc, typeof args.Cwd === 'string' ? args.Cwd : typeof payload.cwd === 'string' ? payload.cwd : '/');
+      const body = sendBody(rest, command.heredoc, invocation.cwd);
       if (final) { flags.sentFinal = true; if (SIGNAL.test(body)) flags.finalSuggestsStateChange = true; }
       reassign = (!!stewardChat || privateChatPending) && target !== stewardChat && ASSIGNMENT.test(body);
     }

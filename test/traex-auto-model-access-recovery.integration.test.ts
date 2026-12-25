@@ -12,7 +12,7 @@ import { killChildAndWaitExit } from './helpers/child-exit.js';
 
 useTraexAutoModelIntegrationCleanup();
 
-describe("TraeX auto-model access recovery real Worker and PTY", () => {
+describe("TraeX auto-model access recovery real Worker and tmux", () => {
   it.each([
     { message: 'Model access temporarily restricted.', effort: undefined, withContract: false, exhaustLast: false },
     { message: 'The model is experiencing high traffic, please try again later (3004)', effort: 'high' as const, withContract: false, exhaustLast: false },

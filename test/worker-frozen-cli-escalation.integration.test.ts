@@ -32,6 +32,7 @@ import { afterEach, describe, expect, it } from 'vitest';
 import { SOURCE_WORKER_LOAD_TIMEOUT_MS, spawnLoadedSourceWorker } from './helpers/source-worker-boot.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { cursorProjectSlug } from '../src/services/cursor-transcript.js';
+import { killWorkerTmuxSession } from './helpers/worker-tmux-session.js';
 
 const FAST_TIMING = {
   BOTMUX_TEST_BUSY_READY_FALLBACK_MS: '2000',
@@ -45,6 +46,9 @@ const CLAUDE_STALE_SCREEN = [
   '\x1b[2J\x1b[H',
   'Fake Claude Code',
   '',
+  // tmux captures all 50 rows, including trailing blanks. The busy fallback
+  // probes only the bottom region, where a real full-screen CLI draws these.
+  ...Array.from({ length: 42 }, () => ''),
   '─'.repeat(48),
   '❯ ',
   '─'.repeat(48),
@@ -62,6 +66,7 @@ interface Generation {
 
 const roots: string[] = [];
 const children: ChildProcess[] = [];
+const tmuxSessions = new Set<string>();
 
 function scrubbedEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
@@ -93,13 +98,14 @@ async function startWorker(opts: {
     stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
   });
   children.push(child);
+  tmuxSessions.add(`bmx-${sessionId.slice(0, 8)}`);
   child.on('message', m => messages.push({ at: Date.now(), msg: m as WorkerToDaemon }));
   child.stdout?.on('data', c => logs.push(c.toString()));
   child.stderr?.on('data', c => logs.push(c.toString()));
   await loaded.catch((error: Error) => { throw new Error(`${error.message}\n${logs.join('')}`); });
   child.send({
     type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_root',
-    workingDir: dataDir, cliId, cliPathOverride: fakeCli, backendType: 'pty',
+    workingDir: dataDir, cliId, cliPathOverride: fakeCli, backendType: 'tmux',
     prompt: '', larkAppId: 'app_test', larkAppSecret: 'secret',
     ...(cliSessionId ? { cliSessionId } : {}), ...(resume ? { resume: true } : {}),
     ...(promptInjection ? { promptInjection } : {}),
@@ -138,6 +144,8 @@ afterEach(async () => {
     setTimeout(done, 3_000);
   })));
   children.length = 0;
+  for (const session of tmuxSessions) killWorkerTmuxSession(session);
+  tmuxSessions.clear();
   for (const r of roots) rmSync(r, { recursive: true, force: true });
   roots.length = 0;
 });
@@ -162,7 +170,7 @@ process.stdout.write(SCREEN);
 process.stdin.on('data', chunk => { try { fs.appendFileSync(${JSON.stringify(stdinLog)}, chunk); } catch {} });
 setInterval(() => {}, 1_000);
 `);
-    const sid = `frozen-claude-${randomUUID()}`;
+    const sid = `${randomUUID().slice(0, 8)}-frozen-claude`;
     const g = await startWorker({
       fakeCli, root, dataDir, sessionId: sid, cliId: 'claude-code',
       env: { ...FAST_TIMING, BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS: '1000' },
@@ -228,7 +236,7 @@ setTimeout(() => {
 }, ${healthyAt});
 setInterval(() => {}, 1_000);
 `);
-    const sid = `frozen-cursor-${randomUUID()}`;
+    const sid = `${randomUUID().slice(0, 8)}-frozen-cursor`;
     const g = await startWorker({
       fakeCli, root, dataDir, sessionId: sid, cliId: 'cursor', cliSessionId: chatId, resume: true,
       promptInjection: 'none',
@@ -264,7 +272,13 @@ setInterval(() => {}, 1_000);
     mkdirSync(dataDir, { recursive: true });
     const stdinLog = join(root, 'stdin.log');
     const fakeCli = join(root, 'fake-codebuddy');
-    const screen = ['\x1b[2J\x1b[H', 'Fake CodeBuddy', '', 'esc to stop', '>', ''].join('\r\n');
+    const screen = [
+      '\x1b[2J\x1b[H', 'Fake CodeBuddy', '',
+      ...Array.from({ length: 43 }, () => ''),
+      // A real busy spinner sits in the bottom status region above the empty
+      // composer. With tmux's 50-row capture, top-of-screen text is not probed.
+      '✶ Waking… (1s · waiting for model · esc to stop)', '>', '',
+    ].join('\r\n');
     writeNodeFakeCli(fakeCli, `
 const fs = require('node:fs');
 if (process.argv.includes('--version')) { console.log('1.0.0'); process.exit(0); }
@@ -277,7 +291,7 @@ try { process.stdin.setRawMode && process.stdin.setRawMode(true); } catch {}
 process.stdin.on('data', chunk => fs.appendFileSync(${JSON.stringify(stdinLog)}, chunk));
 setInterval(() => {}, 1_000);
 `);
-    const sid = `frozen-codebuddy-${randomUUID()}`;
+    const sid = `${randomUUID().slice(0, 8)}-frozen-codebuddy`;
     const g = await startWorker({
       fakeCli, root, dataDir, sessionId: sid, cliId: 'codebuddy',
       env: {
@@ -318,7 +332,7 @@ process.stdout.write(${JSON.stringify(CLAUDE_STALE_SCREEN)});
 process.stdin.on('data', chunk => { try { fs.appendFileSync(${JSON.stringify(stdinLog)}, chunk); } catch {} });
 setInterval(() => {}, 1_000);
 `);
-    const sid = `frozen-claude-empty-${randomUUID()}`;
+    const sid = `${randomUUID().slice(0, 8)}-frozen-claude-empty`;
     const g = await startWorker({
       fakeCli, root, dataDir, sessionId: sid, cliId: 'claude-code', promptInjection: 'none',
       env: { ...FAST_TIMING, BOTMUX_TEST_FROZEN_CLI_WRITE_QUIET_MS: '1000' },

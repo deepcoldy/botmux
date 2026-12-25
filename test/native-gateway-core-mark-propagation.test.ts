@@ -11,7 +11,6 @@ import { buildBotWorkerEnv, buildSessionChildEnv, type EnvPolicy } from '../src/
 import {
   gatewayMergedTurnsEnabled, isCoreOnlyEnv, isNativeGatewayCoreEnv, NATIVE_GATEWAY_MERGED_TURNS_ENV,
 } from '../src/core/runtime-mode.js';
-import { dingtalkManagedCoreEnvironment } from '../src/im/dingtalk/config/managed-core-env.js';
 import { wecomManagedCoreEnvironment } from '../src/im/wecom/config/managed-core-env.js';
 import { nativeGatewayManagedCoreEnvironment } from '../packages/native-gateway-sdk/src/managed-core.js';
 import { scrubCoreOnlyServiceEnv } from '../src/utils/child-env.js';
@@ -30,6 +29,7 @@ const POLICIES: ReadonlyArray<[string, EnvPolicy | undefined]> = [
 describe('the native gateway core mark', () => {
   it('marks the core daemon the managed-core launcher starts', () => {
     expect(isNativeGatewayCoreEnv(coreDaemonEnv)).toBe(true);
+    expect(coreDaemonEnv.BOTMUX_CORE_BACKEND).toBe('hc');
     expect(gatewayMergedTurnsEnabled(coreDaemonEnv)).toBe(true);
   });
 
@@ -46,14 +46,11 @@ describe('the native gateway core mark', () => {
     expect(gatewayMergedTurnsEnabled(worker)).toBe(true);
   });
 
-  it.each(POLICIES)('DingTalk and SDK cores never inherit the WeCom opt-in (%s)', (_label, policy) => {
-    const dingtalk = dingtalkManagedCoreEnvironment({ managedCore }, coreDaemonEnv);
+  it.each(POLICIES)('SDK cores never inherit the WeCom opt-in (%s)', (_label, policy) => {
     const plugin = nativeGatewayManagedCoreEnvironment({ ...managedCore, webProxyBasePort: 19800 }, coreDaemonEnv);
-    for (const env of [dingtalk, plugin]) {
-      expect(isNativeGatewayCoreEnv(env)).toBe(true);
-      expect(gatewayMergedTurnsEnabled(env)).toBe(false);
-      expect(gatewayMergedTurnsEnabled(buildBotWorkerEnv(env, policy))).toBe(false);
-    }
+    expect(isNativeGatewayCoreEnv(plugin)).toBe(true);
+    expect(gatewayMergedTurnsEnabled(plugin)).toBe(false);
+    expect(gatewayMergedTurnsEnabled(buildBotWorkerEnv(plugin, policy))).toBe(false);
   });
 
   it.each(POLICIES)('stops at the CLI boundary, while the core-only mode itself may pass (%s)', (_label, policy) => {

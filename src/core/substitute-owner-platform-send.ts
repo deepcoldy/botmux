@@ -1,0 +1,63 @@
+import type { BotConfig } from '../bot-registry.js';
+import type { FrozenSessionReplyTarget, SubstituteOwnerTurnPolicy } from '../types.js';
+import {
+  ownerPlatformMessageUuid,
+  sendOwnerTextViaPlatform,
+  type OwnerPlatformSendDeps,
+  type OwnerPlatformSendOutcome,
+} from './owner-platform-send.js';
+
+export interface SubstituteOwnerPlatformSendInput {
+  bot: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'openApiBaseUrl' | 'larkTransport'>;
+  ownerPolicy: SubstituteOwnerTurnPolicy;
+  sessionId: string;
+  chatId: string;
+  target: FrozenSessionReplyTarget;
+  /** Raw body; the shared platform sender applies the signature exactly once. */
+  text: string;
+  ownerSendSignature?: string;
+  attachments?: readonly unknown[];
+  clientRequestId: string;
+  signal?: AbortSignal;
+  /** Hard Lark POST budget; injectable for timeout regression tests. */
+  timeoutMs?: number;
+  /** Revalidate turn/config authority before asking for a credential. */
+  beforeGrant(): void;
+  /** The journal's exact external-effect boundary, called after the grant. */
+  beforeSend(): void;
+}
+
+export type SubstituteOwnerPlatformSendDeps = OwnerPlatformSendDeps;
+export type SubstituteOwnerPlatformSendOutcome = OwnerPlatformSendOutcome;
+
+/** Backwards-compatible name for the shared deterministic provider uuid. */
+export function substituteOwnerPlatformUuid(clientRequestId: string): string {
+  return ownerPlatformMessageUuid(clientRequestId);
+}
+
+/** Personal Substitute keeps its frozen turn/reply policy; the actual grant,
+ * uuid construction and OpenAPI transport live in owner-platform-send.ts so
+ * Steward and Substitute cannot drift into separate send implementations. */
+export async function sendSubstituteOwnerPlatform(
+  input: SubstituteOwnerPlatformSendInput,
+  overrides: Partial<SubstituteOwnerPlatformSendDeps> = {},
+): Promise<SubstituteOwnerPlatformSendOutcome> {
+  return sendOwnerTextViaPlatform({
+    bot: input.bot,
+    owner: input.ownerPolicy.personalOwner,
+    sessionId: input.sessionId,
+    target: {
+      chatId: input.chatId,
+      ...(input.target.mode !== 'plain' ? { replyToMessageId: input.target.rootMessageId ?? null } : {}),
+      ...(input.target.mode === 'thread' ? { replyInThread: true } : {}),
+    },
+    text: input.text,
+    ...(input.ownerSendSignature !== undefined ? { ownerSendSignature: input.ownerSendSignature } : {}),
+    ...(input.attachments?.length ? { attachments: input.attachments } : {}),
+    clientRequestId: input.clientRequestId,
+    ...(input.signal ? { signal: input.signal } : {}),
+    ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
+    beforeGrant: input.beforeGrant,
+    beforeSend: input.beforeSend,
+  }, overrides);
+}

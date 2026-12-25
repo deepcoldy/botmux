@@ -37,7 +37,7 @@ describe('Bot configuration grouped settings', () => {
   const capability = (id: string) => renderer!.root.findByProps({ 'data-bd-cap': id });
   const switchFor = (id: string) => capability(id).findByProps({ role: 'switch' });
 
-  it('renders the three shortcuts, six real capability states and detailed destinations', async () => {
+  it('renders the three shortcuts and four capability states without memory or traces cards', async () => {
     const props = overviewProps();
     vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(url.endsWith('/feishu-mention-agent')
       ? { agent: { cli: 'codex' }, aliases: [] } : { ok: true, role: 'Review code', injectMode: 'once' })));
@@ -49,9 +49,11 @@ describe('Bot configuration grouped settings', () => {
       }));
     });
     const surface = renderer!.root.findByProps({ 'data-bd-cap-surface': true });
-    const ids = ['memory', 'traces', 'sandbox', 'cards', 'oncall', 'mention'];
+    const ids = ['sandbox', 'cards', 'oncall', 'mention'];
     expect(surface.findAllByProps({ className: 'bd-cap-cell' }).map(row => row.props['data-bd-cap'])).toEqual(ids);
-    expect(ids.map(id => switchFor(id).props['aria-checked'])).toEqual([true, true, true, false, true, true]);
+    expect(ids.map(id => switchFor(id).props['aria-checked'])).toEqual([true, false, true, true]);
+    expect(surface.findAllByProps({ 'data-bd-cap': 'memory' })).toHaveLength(0);
+    expect(surface.findAllByProps({ 'data-bd-cap': 'traces' })).toHaveLength(0);
     expect(surface.findAllByType('svg').every(icon => icon.props.stroke === 'currentColor')).toBe(true);
     const quick = renderer!.root.findByProps({ 'data-bd-quick-strip': true });
     expect(quick.findAllByProps({ className: 'bd-qs-v' })[0].children.join('')).toContain('Codex · gpt-5');
@@ -60,17 +62,16 @@ describe('Bot configuration grouped settings', () => {
     expect(props.onLocate.mock.calls).toEqual([['agent'], ['working-dir'], ['role']]);
     props.onLocate.mockClear();
     act(() => ids.forEach(id => capability(id).findByProps({ className: 'bd-link-act' }).props.onClick()));
-    expect(props.onTabChange.mock.calls).toEqual([['memory'], ['cards'], ['oncall']]);
-    expect(props.onLocate.mock.calls).toEqual([['oncall-traces', 'ocTrace.record'], ['sandbox'], ['agent', 'entryAgent.feishu']]);
+    expect(props.onTabChange.mock.calls).toEqual([['cards'], ['oncall']]);
+    expect(props.onLocate.mock.calls).toEqual([['sandbox'], ['agent', 'entryAgent.feishu']]);
     act(() => renderer!.root.findByProps({ 'data-action': 'overview-open-advanced' }).props.onClick());
     expect(props.onLocate).toHaveBeenLastCalledWith('agent', 'botDefaults.advancedDisclosureTitle');
   });
 
-  it('saves trace, sandbox and card switches through their existing APIs and routes unconfigured traces to setup', async () => {
+  it('saves sandbox and card switches through their existing APIs', async () => {
     const props = overviewProps();
     const fetch = vi.fn(async (url: string, init?: RequestInit) => {
       if (init?.method !== 'PUT') return Response.json({});
-      if (url.endsWith('/traces')) return Response.json({ ok: true, defaultOncall: { enabled: false, traceScope: 'all_chats' } });
       return Response.json({ ok: true, sandbox: true, mode: 'oncall' });
     });
     vi.stubGlobal('fetch', fetch);
@@ -80,31 +81,20 @@ describe('Bot configuration grouped settings', () => {
         ...props, bot: { ...bot, defaultOncall: { enabled: false, traceDir: '/traces', traceScope: 'all_chats' } },
       }));
     });
-    expect(switchFor('traces').props['aria-checked']).toBe(true);
-    await act(async () => switchFor('traces').props.onClick());
+    expect(renderer.root.findAllByProps({ 'data-bd-cap': 'traces' })).toHaveLength(0);
     await act(async () => switchFor('sandbox').props.onClick());
     await act(async () => switchFor('cards').props.onClick());
     expect(fetch.mock.calls.filter(([, init]) => init?.method === 'PUT').map(([url, init]) => [url, JSON.parse(String(init?.body))])).toEqual([
-      ['/api/bots/test-bot/oncall-self-improvement/traces', { traceDir: '', days: 0, confirmExpiry: false }],
       ['/api/bots/test-bot/sandbox', { mode: 'oncall' }],
     ]);
     expect(props.patchBot.mock.calls).toEqual([
-      ['test-bot', { defaultOncall: { enabled: false, traceScope: 'all_chats' } }],
       ['test-bot', { sandbox: true, sandboxMode: 'oncall', effectiveSandboxMode: null }],
     ]);
     expect(props.putCardPref).toHaveBeenCalledWith({ disableStreamingCard: true });
-    for (const defaultOncall of [
-      { enabled: false, traceDir: '/retained', traceScope: 'oncall_only' as const },
-      { enabled: true, traceDir: '   ' },
-    ]) {
-      await act(async () => renderer!.update(createElement(BotOverviewPanel, { ...props, locked: true, bot: { ...bot, defaultOncall } })));
-      expect(switchFor('traces').props['aria-checked']).toBe(false);
-      await act(async () => switchFor('traces').props.onClick());
-      expect(props.onLocate).toHaveBeenLastCalledWith('oncall-traces', 'ocTrace.record');
-    }
+    await act(async () => renderer!.update(createElement(BotOverviewPanel, { ...props, locked: true, bot })));
     await act(async () => switchFor('sandbox').props.onClick());
     expect(props.onLocate).toHaveBeenLastCalledWith('sandbox');
-    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(2);
+    expect(fetch.mock.calls.filter(([, init]) => init?.method === 'PUT')).toHaveLength(1);
     act(() => renderer!.root.findByProps({ 'data-action': 'overview-open-advanced' }).props.onClick());
     expect(props.onTabChange).toHaveBeenLastCalledWith('advanced');
   });
@@ -243,7 +233,7 @@ describe('Bot directory navigation', () => {
 
   afterEach(() => {
     vi.mocked(confirm).mockClear();
-    publishProviderRosters({ lark: 1, wecom: 0, dingtalk: 0 });
+    publishProviderRosters({ lark: 1, wecom: 0 });
   });
 
   it('uses the directory only for the route without detail parameters', () => {
@@ -283,7 +273,7 @@ describe('Bot directory navigation', () => {
       notifiedHash = location.hash;
       await act(async () => events.dispatchEvent(Object.assign(new Event('hashchange'), { oldURL })));
     };
-    publishProviderRosters({ lark: 1, wecom: 0, dingtalk: 0 });
+    publishProviderRosters({ lark: 1, wecom: 0 });
     vi.stubGlobal('fetch', vi.fn(async (input: unknown) => {
       const url = String(input);
       const response = url === '/api/bots' ? { bots: directoryBots }
@@ -291,6 +281,8 @@ describe('Bot directory navigation', () => {
           ok: true, enabled: true, source: 'bot', root: '/wiki', entries: [],
           stats: { pageCount: 0, inboxCount: 0, pendingTraceCount: 0, lastCompiledAt: null },
           autoCompile: { enabled: false, intervalMinutes: 60 },
+        } : url.endsWith('/session-env') ? {
+          ok: true, scope: 'bot', rows: [], reserved: { keys: [], prefixes: [] }, redactedHostKeys: [], conflicts: [],
         } : { ok: true };
       return new Response(JSON.stringify(response));
     }));
@@ -349,6 +341,15 @@ describe('Bot directory navigation', () => {
     expect(rows()).toHaveLength(2);
     expect(nav.route).not.toHaveBeenCalled();
     expect(nav.replaceState).not.toHaveBeenCalled();
+  });
+
+  it('shows migration guidance for a legacy DingTalk link and lets the selector leave it', async () => {
+    const nav = await mountDirectory(`${listHash}?provider=dingtalk&bot=legacy`);
+    expect(renderer!.root.findByProps({ 'data-dingtalk-migration': true })).toBeDefined();
+    await act(async () => selector()?.props.onChange('lark:cli_beta'));
+    expect(nav.location.hash).toBe(secondBotHash);
+    expect(renderer!.root.findAllByProps({ 'data-dingtalk-migration': true })).toEqual([]);
+    expect(selector()?.props.value).toBe('lark:cli_beta');
   });
 
   it('keeps detail actions and summary together with their respective headers', async () => {
@@ -452,28 +453,25 @@ describe('Bot directory navigation', () => {
     expect(extractSectionRailTitle(mockHeading)).toBe('工作目录');
   });
 
-  it.each([['zh', '长期记忆'], ['en', 'Long-term memory']] as const)(
-    'uses plain language for the common memory entry in %s',
-    (locale, title) => {
-      const tr = createDashboardTranslator(locale);
-      expect(tr('botDefaults.compiledWikiEntry')).toBe(title);
-      expect(tr('botDefaults.compiledWikiEntryHelp')).not.toMatch(/Compiled Wiki|L1/i);
-    },
-  );
-
-  it('keeps a cancelled memory draft and returns after confirmation', async () => {
-    const detailHash = `${listHash}?bot=test-bot&tab=memory`;
-    const nav = await mountDirectory(detailHash);
-    const panel = renderer!.root.findByProps({ id: 'bd-panel-memory' });
-    const add = panel.findAllByType('button').find(button => button.children.includes(t('botMemory.add')))!;
+  it('keeps a cancelled memory draft after canonicalizing the legacy memory route, and returns after confirmation', async () => {
+    const legacyHash = `${listHash}?bot=test-bot&tab=memory`;
+    const detailHash = `${listHash}?bot=test-bot&tab=advanced`;
+    const nav = await mountDirectory(legacyHash);
+    expect(nav.location.hash).toBe(detailHash);
+    const panel = renderer!.root.findByProps({ id: 'bd-panel-advanced' });
+    const memory = panel.findByProps({ id: 'bd-section-bot-memory' });
+    const disclosure = memory.findByProps({ 'data-bd-advanced-tool': 'bot-memory' });
+    await act(async () => disclosure.props.onToggle({ currentTarget: { open: true } }));
+    expect(panel.findByProps({ 'data-bd-advanced-tool': 'bot-memory' }).props.open).toBe(true);
+    const add = memory.findAllByType('button').find(button => button.children.includes(t('botMemory.add')))!;
     await act(async () => add.props.onClick());
-    await act(async () => panel.findByType('textarea').props.onChange({ target: { value: 'Unsaved note' } }));
+    await act(async () => memory.findByType('textarea').props.onChange({ target: { value: 'Unsaved note' } }));
     expect(pendingLeavePrompt()).not.toBeNull();
 
     vi.mocked(confirm).mockResolvedValueOnce(false);
     await goToDirectory();
     expect(nav.location.hash).toBe(detailHash);
-    expect(panel.findByType('textarea').props.value).toBe('Unsaved note');
+    expect(memory.findByType('textarea').props.value).toBe('Unsaved note');
     expect(confirm).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ title: t('botMemory.discard'), danger: true }));
 
     await goToDirectory();
@@ -507,15 +505,13 @@ describe('Bot directory navigation', () => {
         bot: { ...bot, defaultWorkingDir: '/repo' },
         patchBot: vi.fn(),
         putCardPref: vi.fn(),
-        onOpenTraces: vi.fn(),
-        onOpenMemory: vi.fn(),
       }));
     });
     const saveWd = () => renderer!.root.findByProps({ 'data-action': 'save-working-dir' });
     expect(saveWd().props['data-state']).toBe('clean');
     expect(saveWd().props.disabled).toBe(false);
-    expect(renderer!.root.findByProps({ 'data-action': 'open-traces' })).toBeDefined();
-    expect(renderer!.root.findByProps({ 'data-action': 'open-memory' })).toBeDefined();
+    expect(renderer!.root.findAllByProps({ 'data-action': 'open-traces' })).toHaveLength(0);
+    expect(renderer!.root.findAllByProps({ 'data-action': 'open-memory' })).toHaveLength(0);
     await act(async () => renderer!.root.findByProps({ 'data-input': 'workingDir' }).props.onChange({ currentTarget: { value: '/repo-next' } }));
     expect(saveWd().props['data-state']).toBeUndefined();
     await act(async () => renderer!.root.findByProps({ 'data-input': 'workingDir' }).props.onChange({ currentTarget: { value: '/repo' } }));

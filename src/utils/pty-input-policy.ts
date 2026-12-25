@@ -22,29 +22,45 @@ export function isTypeAheadBlockedByBypass(
   return adapter?.id === 'antigravity' && disableCliBypass === true;
 }
 
+/** True when Antigravity is attached to a shared App Server (`agy-connect`).
+ *  Shared-server mode forbids concurrent overlapping turns (including mid-turn
+ *  type-ahead, `@steer`, and back-to-back writes): any PTY submit while a turn
+ *  is active trips `antigravity_shared_turn_overlap` and poisons attribution
+ *  for both turns. Force strict serial delivery until authoritative idle. */
+export function isTypeAheadBlockedByAntigravitySharedServer(
+  adapter: { readonly id?: string } | undefined,
+  sharedServerTransport: string | undefined,
+): boolean {
+  return adapter?.id === 'antigravity' && sharedServerTransport === 'agy-connect';
+}
+
 /** Shared decisions for an incoming message and the active queue drain. */
 export function resolvePtyInputPolicy(
   adapter: Pick<CliAdapter, 'supportsTypeAhead' | 'postTerminalPromptFence'> & { readonly id?: string },
   authoritativeScreen: boolean,
   runtimeTypeAheadReady = false,
-  runtimeTypeAheadBlocked: boolean | { disableCliBypass?: boolean } = false,
+  runtimeTypeAheadBlocked: boolean | { disableCliBypass?: boolean; sharedServerTransport?: string } = false,
 ): { supportsTypeAhead: boolean; allowBackToBackWrites: boolean } {
   // A viewport-fenced adapter may park input only where that fence can run.
   // ZMX history can contain stale scrollback, so retain serial delivery there.
   // Adapters without this opt-in preserve their existing backend behavior.
   // When runtimeTypeAheadBlocked is true (antigravity launched with
-  // disableCliBypass: true, where Enter approves a permission dialog), force
-  // supportsTypeAhead to false so flushPending, sendToPty, and
-  // decideHardTimeoutAction all fall back to serial delivery.
+  // disableCliBypass: true, where Enter approves a permission dialog, or
+  // attached to a shared App Server where overlapping turns are forbidden),
+  // force supportsTypeAhead to false so flushPending, sendToPty, and
+  // decideHardTimeoutAction all fall back to serial delivery. Shared-server
+  // mode also disables back-to-back writes so queued turns drain one at a time.
+  const sharedServerBlocked = typeof runtimeTypeAheadBlocked === 'object' && runtimeTypeAheadBlocked !== null
+    && isTypeAheadBlockedByAntigravitySharedServer(adapter, runtimeTypeAheadBlocked.sharedServerTransport);
   const blocked = typeof runtimeTypeAheadBlocked === 'boolean'
     ? runtimeTypeAheadBlocked
-    : isTypeAheadBlockedByBypass(adapter, runtimeTypeAheadBlocked.disableCliBypass);
+    : isTypeAheadBlockedByBypass(adapter, runtimeTypeAheadBlocked.disableCliBypass) || sharedServerBlocked;
   const supportsTypeAhead = !blocked
     && (adapter.supportsTypeAhead === true || runtimeTypeAheadReady)
     && (adapter.postTerminalPromptFence !== true || authoritativeScreen);
   return {
     supportsTypeAhead,
-    allowBackToBackWrites: adapter.postTerminalPromptFence !== true || supportsTypeAhead,
+    allowBackToBackWrites: !sharedServerBlocked && (adapter.postTerminalPromptFence !== true || supportsTypeAhead),
   };
 }
 

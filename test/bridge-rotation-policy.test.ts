@@ -78,6 +78,43 @@ describe('evaluatePidResolverPullback', () => {
     });
     expect(r).toEqual({ suppress: false, clearStale: true });
   });
+
+  it('same sid in another bucket ⇒ does not pull an actively newer transcript back to a frozen copy', () => {
+    const r = evaluatePidResolverPullback({
+      resolvedCliSessionId: FRESH_CLEAR_SID,
+      resolvedPath: `/projects/old/${FRESH_CLEAR_SID}.jsonl`,
+      currentBridgeJsonlPath: CURRENT_PATH,
+      currentBridgeActivity: { mtimeMs: 2_000, size: 100 },
+      resolvedActivity: { mtimeMs: 1_000, size: 500 },
+      stalePidStateSessionId: undefined,
+    });
+    expect(r).toEqual({ suppress: true, clearStale: false });
+  });
+
+  it('same sid with a more active resolved copy ⇒ allows the self-healing switch', () => {
+    const r = evaluatePidResolverPullback({
+      resolvedCliSessionId: FRESH_CLEAR_SID,
+      resolvedPath: `/projects/active/${FRESH_CLEAR_SID}.jsonl`,
+      currentBridgeJsonlPath: CURRENT_PATH,
+      currentBridgeActivity: { mtimeMs: 1_000, size: 100 },
+      resolvedActivity: { mtimeMs: 2_000, size: 100 },
+      stalePidStateSessionId: undefined,
+    });
+    expect(r).toEqual({ suppress: false, clearStale: false });
+  });
+
+  it('same sid and identical file activity ⇒ leaves the resolver tie-break free to self-heal', () => {
+    const activity = { mtimeMs: 1_000, size: 100 };
+    const r = evaluatePidResolverPullback({
+      resolvedCliSessionId: FRESH_CLEAR_SID,
+      resolvedPath: `/projects/expected/${FRESH_CLEAR_SID}.jsonl`,
+      currentBridgeJsonlPath: CURRENT_PATH,
+      currentBridgeActivity: activity,
+      resolvedActivity: activity,
+      stalePidStateSessionId: undefined,
+    });
+    expect(r).toEqual({ suppress: false, clearStale: false });
+  });
 });
 
 describe('sessionIdFromJsonlPath', () => {
@@ -355,6 +392,66 @@ describe('decideFingerprintSwitch', () => {
     });
     const r = decideFingerprintSwitch(input);
     expect(r).toEqual({ action: 'no-match' });
+  });
+});
+
+describe('cross-project same-session fingerprint recovery', () => {
+  const SID = 'aaaaaaaa-1111-4222-8333-444444444444';
+  const CURRENT = `/projects/current/${SID}.jsonl`;
+  const FROZEN = `/projects/a-frozen/${SID}.jsonl`;
+  const ACTIVE = `/projects/b-active/${SID}.jsonl`;
+  const base = {
+    contentFingerprint: 'pending worktree turn',
+    contentNormalized: 'pending worktree turn',
+    knownSessionIds: new Set([SID]),
+    cliProvenSessionIds: new Set([SID]),
+    currentPath: CURRENT,
+    findSubstring: () => null,
+    findExact: () => [],
+  };
+
+  it('chooses the unique most-active duplicate instead of the first bucket name', () => {
+    const decision = decideFingerprintSwitch({
+      ...base,
+      findSameSidAcrossProjects: () => [FROZEN, ACTIVE],
+      readActivity: path => path === ACTIVE
+        ? { mtimeMs: 2_000, size: 120 }
+        : { mtimeMs: 1_000, size: 100 },
+    });
+    expect(decision).toEqual({ action: 'switch', path: ACTIVE, reason: 'same-sid-cross-project' });
+  });
+
+  it('abstains when equal-activity duplicates have no safe unique winner', () => {
+    const decision = decideFingerprintSwitch({
+      ...base,
+      findSameSidAcrossProjects: () => [FROZEN, ACTIVE],
+      readActivity: () => ({ mtimeMs: 1_000, size: 100 }),
+    });
+    expect(decision).toEqual({
+      action: 'abstain', reason: 'ambiguous-same-sid-buckets', candidates: [FROZEN, ACTIVE],
+    });
+  });
+
+  it('does not let a cli-proven sid override another live session\'s ownership across buckets', () => {
+    let scans = 0;
+    const decision = decideFingerprintSwitch({
+      ...base,
+      readForeignSessionIds: () => new Set([SID]),
+      findSameSidAcrossProjects: () => { scans += 1; return [ACTIVE]; },
+    });
+    expect(decision).toEqual({ action: 'no-match' });
+    expect(scans).toBe(1);
+  });
+
+  it('does not read foreign ownership when no cross-bucket candidate exists', () => {
+    let foreignReads = 0;
+    const decision = decideFingerprintSwitch({
+      ...base,
+      readForeignSessionIds: () => { foreignReads += 1; return new Set(); },
+      findSameSidAcrossProjects: () => [],
+    });
+    expect(decision).toEqual({ action: 'no-match' });
+    expect(foreignReads).toBe(0);
   });
 });
 

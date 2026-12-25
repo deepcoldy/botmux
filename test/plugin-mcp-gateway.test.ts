@@ -14,6 +14,7 @@ import { installLocalPlugin } from '../src/core/plugins/install.js';
 import {
   bindGatewayInputLifecycle,
   PluginMcpGateway,
+  resolveBunMcpCommand,
   resolveGatewayEnvironment,
   runReconnectingMcpRelay,
 } from '../src/core/plugins/mcp/gateway.js';
@@ -82,6 +83,32 @@ describe('plugin MCP Gateway', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     rmSync(home, { recursive: true, force: true });
+  });
+
+  it('resolves literal Bun MCP commands for PATH, Bun, JIT standalone, and AOT hosts', () => {
+    const script = '/plugin/mcp/server.js';
+    expect(resolveBunMcpCommand('bun', [script], {
+      standalone: false, aot: false, bun: false, executable: '/host/node',
+    })).toEqual({ command: 'bun', args: [script] });
+    expect(resolveBunMcpCommand('bun', [script], {
+      standalone: false, aot: false, bun: true, executable: '/host/bun',
+    })).toEqual({ command: '/host/bun', args: [script] });
+    expect(resolveBunMcpCommand('bun', [script], {
+      standalone: true, aot: false, bun: true, executable: '/host/botmux',
+    })).toEqual({ command: '/host/botmux', args: [script], env: { BUN_BE_BUN: '1' } });
+    expect(resolveBunMcpCommand('bun', [script, '--port', '1'], {
+      standalone: true, aot: false, bun: true, executable: '/host/botmux', preloadPath: '/home/u/.botmux/plugin-supervisor/service-preload.cjs',
+    })).toEqual({
+      command: '/host/botmux',
+      args: ['--preload', '/home/u/.botmux/plugin-supervisor/service-preload.cjs', script, '--port', '1'],
+      env: { BUN_BE_BUN: '1' },
+    });
+    expect(resolveBunMcpCommand('bun', [script], {
+      standalone: true, aot: true, bun: true, executable: '/host/botmux',
+    })).toEqual({ command: '/host/botmux', args: ['__external-service', '--no-dotenv', script] });
+    expect(resolveBunMcpCommand('node', [script], {
+      standalone: true, aot: false, bun: true, executable: '/host/botmux',
+    })).toEqual({ command: 'node', args: [script] });
   });
 
   it('applies a configured downstream tool timeout without changing the default', () => {
@@ -291,6 +318,11 @@ describe('plugin MCP Gateway', () => {
       Object.entries(process.env).filter((entry): entry is [string, string] => entry[1] !== undefined),
     );
     delete env.SESSION_DATA_DIR;
+    // Tests spawning a fresh standalone Gateway must not become relays for the
+    // Botmux session that happens to run the test process. Managed-relay cases
+    // explicitly add both variables back after spreading this environment.
+    delete env[MCP_GATEWAY_SOCKET_ENV];
+    delete env[MCP_GATEWAY_REQUIRED_ENV];
     return {
       ...env,
       HOME: home,

@@ -532,6 +532,55 @@ describe('schedule precondition compact editor', () => {
     expect(textContent(result)).toContain(tr('schedules.form.errWorkingDirUnavailable'));
   });
 
+  it('maps invalid_working_dir to the localized message for a new task test', async () => {
+    vi.mocked(fetch).mockResolvedValue({
+      ok: false,
+      status: 400,
+      json: vi.fn().mockResolvedValue({
+        ok: false, result: 'error', errorCode: 'invalid_working_dir', error: 'raw', durationMs: 0,
+      }),
+    } as unknown as Response);
+    const form = await renderForm(null);
+    form.setEnabled(true);
+    form.setScript('printf 1');
+    form.fillNewRequiredFields();
+
+    await act(async () => {
+      form.testButton().props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+
+    const result = form.root.findByProps({ className: 'schedule-precondition-test-result is-error' });
+    expect(textContent(result)).toContain(tr('schedules.form.errInvalidWorkingDir'));
+  });
+
+  it('clears the previous test result when the target chat changes', async () => {
+    vi.mocked(fetch).mockResolvedValue({
+      ok: true,
+      status: 200,
+      json: vi.fn().mockResolvedValue({ ok: true, result: 'pass', additionalPrompt: false, durationMs: 5 }),
+    } as unknown as Response);
+    const form = await renderForm(null);
+    form.setEnabled(true);
+    form.setScript('printf 1');
+    form.fillNewRequiredFields();
+
+    await act(async () => {
+      form.testButton().props.onClick();
+      await Promise.resolve();
+      await Promise.resolve();
+    });
+    expect(form.root.findAllByProps({ className: 'schedule-precondition-test-result is-pass' }).length).toBeGreaterThan(0);
+
+    act(() => form.root.findByProps({ className: 'schedule-chat-picker-trigger' }).props.onClick());
+    act(() => form.root.findAllByType('label')
+      .find(node => String(node.props.title ?? '').includes('oc_precondition_layout'))!
+      .findByType('input').props.onChange({ currentTarget: { checked: false } }));
+
+    expect(form.root.findAllByProps({ className: 'schedule-precondition-test-result is-pass' })).toHaveLength(0);
+  });
+
   it('shows the complete test error code and exit detail', async () => {
     vi.mocked(fetch).mockResolvedValue({
       ok: true,

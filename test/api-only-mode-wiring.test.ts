@@ -24,6 +24,13 @@ import * as userToken from '../src/utils/user-token.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { spawnSyncTsScript } from './helpers/ts-runner.js';
 
+const coreOnlyDaemon = vi.hoisted(() => ({
+  startDaemon: async () => {},
+}));
+vi.mock('../src/daemon.js', () => ({
+  startDaemon: () => coreOnlyDaemon.startDaemon(),
+}));
+
 /**
  * API-only (core-only / headless) bot mode and no-Feishu-transport sessions.
  *
@@ -131,6 +138,7 @@ describe('no-transport sessions on the daemon IPC surface', () => {
     for (const [label, chatId, appId] of [
       ['HTTP virtual chat on a normal bot', 'http_async_nt', 'app_normal'],
       ['CLI headless chat on a normal bot', 'headless_hl_11111111-1111-4111-8111-111111111111', 'app_normal'],
+      ['private scheduled chat on a normal bot', 'schedule-private:abcdef12:run', 'app_normal'],
       ['apiOnly bot in a real-looking chat', 'oc_real_nt', 'local_riff'],
     ] as const) {
       find.mockReturnValue(activeSession(chatId, appId));
@@ -149,7 +157,8 @@ describe('no-transport sessions on the daemon IPC surface', () => {
       expect(await project.json(), label).toMatchObject({ ok: false, error: 'no_feishu_transport' });
       const history = await fetch(`${base}/history`);
       expect(history.status, label).toBe(200);
-      expect(await history.json(), label).toMatchObject({ ok: true, messages: [], hint: 'no_feishu_transport' });
+      expect(await history.json(), label).toMatchObject({ ok: true, messages: [],
+        hint: chatId.startsWith('schedule-private:') ? 'local_history_unavailable' : 'no_feishu_transport' });
     }
     expect(renameChat).not.toHaveBeenCalled();
   });
@@ -389,8 +398,8 @@ describe('core-only entrypoint', () => {
     const before = { ...process.env };
     let envAtStart: NodeJS.ProcessEnv | undefined;
     const exit = vi.spyOn(process, 'exit').mockImplementation((() => undefined) as never);
+    coreOnlyDaemon.startDaemon = async () => { envAtStart = { ...process.env }; };
     vi.resetModules();
-    vi.doMock('../src/daemon.js', () => ({ startDaemon: async () => { envAtStart = { ...process.env }; } }));
     try {
       Object.assign(process.env, {
         HOME: home,
@@ -415,7 +424,7 @@ describe('core-only entrypoint', () => {
       expect(envAtStart!.BOTMUX_WORKER_HOST).toBeUndefined();
       expect(exit).not.toHaveBeenCalled();
     } finally {
-      vi.doUnmock('../src/daemon.js');
+      coreOnlyDaemon.startDaemon = async () => {};
       for (const k of Object.keys(process.env)) if (!(k in before)) delete process.env[k];
       Object.assign(process.env, before);
       rmSync(home, { recursive: true, force: true });

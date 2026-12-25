@@ -235,6 +235,118 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(replyText).not.toContain('解析飞书卡片与 Transcript 结构');
   });
 
+  it.each([
+    ['cancelled'],
+    ['failed'],
+    ['ambiguous'],
+    ['superseded'],
+  ] as const)('terminal %s tag leads with the same phase label as the card status line', (phase) => {
+    const progress = sampleRunningProgress();
+    progress.children = [];
+    const render = (locale: 'zh' | 'en') => {
+      const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ phase }), {
+        showProcess: true, showToolResults: false, canStop: false, taskProgress: progress, locale,
+      }));
+      const status = card.body.elements.find((e: any) => e.element_id === 'botmux_turn_status')?.content ?? '';
+      const plan = card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID).content.split('\n')[0];
+      const statusLabel = status.match(/\*\*([^*]+)\*\*/)?.[1]?.trim() ?? '';
+      const tag = plan.match(/<text_tag color='([a-z]+)'>([\s\S]*?)<\/text_tag>/);
+      return { statusLabel, color: tag?.[1] ?? '', tagText: tag?.[2] ?? '' };
+    };
+    for (const locale of ['zh', 'en'] as const) {
+      const { statusLabel, color, tagText } = render(locale);
+      expect(statusLabel).toBeTruthy();
+      expect(color).toBe('neutral');
+      // The tag state follows the same phase label the card header already shows.
+      expect(tagText.startsWith(`${statusLabel} · `)).toBe(true);
+      expect(tagText).toContain('2/4');
+    }
+  });
+
+  it('completed with unfinished steps renders a neutral ended tag instead of the live blue tag', () => {
+    const progress = sampleRunningProgress();
+    progress.children = [];
+    for (const locale of ['zh', 'en'] as const) {
+      const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ phase: 'completed' }), {
+        showProcess: true, showToolResults: false, canStop: false, taskProgress: progress, locale,
+      }));
+      const statusLabel = (card.body.elements.find((e: any) => e.element_id === 'botmux_turn_status')?.content ?? '').match(/\*\*([^*]+)\*\*/)?.[1]?.trim() ?? '';
+      const plan = card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID).content.split('\n')[0];
+      expect(plan).toContain("<text_tag color='neutral'>");
+      expect(plan).not.toContain("color='blue'");
+      expect(plan).toContain('2/4');
+      // The header says "completed"; the progress tag separately says the turn ended
+      // while steps remain, so its leading label is not the header's completion word.
+      const tagLabel = plan.match(/<text_tag color='neutral'>([^·]+?)\s*·/)?.[1]?.trim() ?? '';
+      expect(tagLabel).toBeTruthy();
+      expect(tagLabel).not.toBe(statusLabel);
+    }
+  });
+
+  it('keeps the live working tag blue while the turn is not terminal', () => {
+    const progress = sampleRunningProgress();
+    progress.children = [];
+    const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ phase: 'working' }), {
+      showProcess: true, showToolResults: false, canStop: false, taskProgress: progress,
+    }));
+    const plan = card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID).content.split('\n')[0];
+    expect(plan).toContain("<text_tag color='blue'>");
+    expect(plan).toContain('2/4');
+  });
+
+  it('keeps the reported-subtask aggregate in the terminal tag and collapsed title', () => {
+    // Unfinished steps plus a subtask that already reported back.
+    const overlap: SessionTaskProgressSnapshot = {
+      todos: {
+        total: 4, done: 2, remaining: 2, hasInProgress: true,
+        items: [
+          { status: 'completed', text: 'a' }, { status: 'completed', text: 'b' },
+          { status: 'in_progress', text: 'c' }, { status: 'pending', text: 'd' },
+        ],
+      },
+      children: [
+        { kind: 'subagent', id: 'reported_1', title: '已回报子任务', state: 'reported' },
+      ],
+    };
+    const tag = (turnEnd?: { label?: string }, collapsed = false) => {
+      const [element] = buildTaskProgressElements(overlap, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID, turnEnd, collapsed,
+      }) as any[];
+      return collapsed ? element.header.title.content : element.content.split('\n')[0];
+    };
+    // Baseline aggregate the terminal composition must preserve.
+    expect(tag(undefined)).toContain('步骤 2/4 · 已回报 · 1/1');
+    // Ordinary completion and an explicit stop both prefix the end label but keep the result.
+    for (const turnEnd of [{}, { label: '已停止' }]) {
+      const expanded = tag(turnEnd);
+      expect(expanded).toContain("<text_tag color='neutral'>");
+      expect(expanded).toContain('步骤 2/4 · 已回报 · 1/1');
+      const collapsedTitle = tag(turnEnd, true);
+      expect(collapsedTitle).toContain('步骤 2/4 · 已回报 · 1/1');
+    }
+  });
+
+  it('names how the turn ended, and keeps real outcomes', () => {
+    const tag = (progress: SessionTaskProgressSnapshot, turnEnd?: { label?: string }, locale: 'zh' | 'en' = 'zh', collapsed = false) => {
+      const [element] = buildTaskProgressElements(progress, { elementId: TASK_PROGRESS_TURN_ELEMENT_ID, turnEnd, locale, collapsed }) as any[];
+      return collapsed ? element.header.title.content : element.content.split('\n')[0].replace('**任务进度** ', '').replace('**Task Progress** ', '');
+    };
+    const running = sampleRunningProgress();
+    const childrenOnly = { ...running, todos: null };
+    // An ordinary completion can leave subagents running: that label stays as it was.
+    expect(tag(childrenOnly, {})).toBe(tag(childrenOnly));
+    expect(tag(running, {})).toBe("<text_tag color='neutral'>本轮已结束 · 2/4</text_tag>");
+    expect(tag(childrenOnly, { label: '已停止' })).toBe("<text_tag color='neutral'>已停止 · 1/2</text_tag>");
+    expect(tag(running, { label: '已停止' }, 'zh', true)).toBe('任务进度（已停止 · 2/4）');
+    // The ratio is the part that is unfinished.
+    const stepsDone = { ...running, todos: { ...running.todos!, done: 4, remaining: 0 } };
+    expect(tag(stepsDone, { label: '已停止' })).toBe("<text_tag color='neutral'>已停止 · 1/2</text_tag>");
+    // Everything done, or something failed: that outcome outlives the turn state.
+    expect(tag(sampleSettledProgress(), { label: '已停止' })).toBe("<text_tag color='green'>已完成 · 4/4</text_tag>");
+    const failed = { ...running, children: [{ ...running.children[0]!, state: 'failed' as const }] };
+    expect(tag(failed, { label: '已停止' })).toBe("<text_tag color='red'>存在异常 · 2/4</text_tag>");
+  });
+
   it('drops task progress gracefully instead of exceeding TURN_REPLY_CARD_MAX_BYTES on near-full cards', () => {
     const hugeParagraph = '这是一段接近卡片容量上限的长答复正文。'.repeat(500);
     const nearFullFinal = JSON.stringify(createReplyCard([
@@ -720,7 +832,7 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       ],
     };
 
-    // Card 2.0 unified reply card uses a grey text_tag for settled receipts.
+    // Card 2.0 unified reply card uses a neutral text_tag for settled receipts.
     const v2 = buildTaskProgressElements(reportedOnly, {
       elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
       collapsed: false,
@@ -728,7 +840,7 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       schemaVersion: '2.0',
     });
     const v2Markdown = v2.find((element) => element.tag === 'markdown') as { content: string };
-    expect(v2Markdown.content.split('\n')[0]).toMatch(/<text_tag color='grey'>[^<]*2\/2<\/text_tag>/);
+    expect(v2Markdown.content.split('\n')[0]).toMatch(/<text_tag color='neutral'>[^<]*2\/2<\/text_tag>/);
     expect(v2Markdown.content).toContain("<font color='grey'>✓</font>");
     expect(v2Markdown.content).toContain('Overview');
 
@@ -750,7 +862,7 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       schemaVersion: '2.0',
     });
     const enMarkdown = en.find((element) => element.tag === 'markdown') as { content: string };
-    expect(enMarkdown.content.split('\n')[0]).toMatch(/<text_tag color='grey'>[^<]*2\/2<\/text_tag>/);
+    expect(enMarkdown.content.split('\n')[0]).toMatch(/<text_tag color='neutral'>[^<]*2\/2<\/text_tag>/);
 
     // One receipt plus one still-running child: the tag stays blue and the
     // ratio counts only settled (reported) rows.
@@ -783,7 +895,7 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
       schemaVersion: '2.0',
     });
     const summary = (expanded[0]?.content as string).split('\n')[0];
-    expect(summary).toMatch(/<text_tag color='grey'>[^<]*4\/4[^<]*1\/1<\/text_tag>/);
+    expect(summary).toMatch(/<text_tag color='neutral'>[^<]*4\/4[^<]*1\/1<\/text_tag>/);
 
     const card = JSON.parse(buildStreamingCard(
       'sess_1', 'om_root_1', '', '测试任务', '', 'idle', 'antigravity', 'hidden', 'nonce1',

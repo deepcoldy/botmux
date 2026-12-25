@@ -41,6 +41,7 @@ import { previewMarkdownHtml } from './preview-markdown.js';
 import { SessionSnapshotBadge } from './session-snapshot-badge.js';
 import { SandboxDriftChip } from './session-sandbox-drift-chip.js';
 import { useT } from './react-hooks.js';
+import { store } from './store.js';
 
 export interface SessionsKanbanIcons {
   feishu: string;
@@ -367,10 +368,12 @@ type ExchangePreview = ReturnType<typeof sessionExchangePreview>;
  */
 function CardPreview(props: {
   exchange: ExchangePreview;
+  hasPreview: boolean;
+  onLoadPreview: () => void;
   onOpenHistory?: () => void;
 }): React.JSX.Element | null {
-  const { exchange, onOpenHistory } = props;
-  const text = exchange.botText || exchange.userText;
+  const { exchange, hasPreview, onLoadPreview, onOpenHistory } = props;
+  const text = exchange.botText || exchange.userText || (hasPreview ? '…' : '');
   const [open, setOpen] = useState(false);
   const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
   const triggerRef = useRef<HTMLElement | null>(null);
@@ -402,6 +405,9 @@ function CardPreview(props: {
   }, [clearTimer]);
 
   useEffect(() => () => clearTimer(), [clearTimer]);
+  useEffect(() => {
+    if (open) onLoadPreview();
+  }, [open, onLoadPreview]);
 
   useLayoutEffect(() => {
     if (!open) return undefined;
@@ -440,7 +446,10 @@ function CardPreview(props: {
   if (!text) return null;
 
   const handlePointerEnter = (event: React.PointerEvent<HTMLElement>) => {
-    if (event.pointerType !== 'touch') scheduleOpen();
+    if (event.pointerType !== 'touch') {
+      onLoadPreview();
+      scheduleOpen();
+    }
   };
   const handlePointerLeave = (event: React.PointerEvent<HTMLElement>) => {
     if (event.pointerType !== 'touch') scheduleClose();
@@ -453,7 +462,7 @@ function CardPreview(props: {
     onOpenHistory?.();
   };
 
-  const tooltip = open && typeof document !== 'undefined' ? createPortal(
+  const tooltip = open && (exchange.userFullText || exchange.botFullText) && typeof document !== 'undefined' ? createPortal(
     <div
       ref={popRef}
       className="session-card-exchange-tooltip"
@@ -507,6 +516,8 @@ function CardPreview(props: {
         onClick={handleActivate}
         onPointerEnter={handlePointerEnter}
         onPointerLeave={handlePointerLeave}
+        onFocus={() => { onLoadPreview(); scheduleOpen(); }}
+        onBlur={scheduleClose}
       >
         {text}
       </button>
@@ -594,6 +605,11 @@ function KanbanCardBase(props: {
   // 状态色条：需要你 / 进行中 / 没做完 / 已交付 / 空闲（deriveSessionBoardColumn）；已关闭单独一色。
   const signalKind = deriveSessionBoardColumn(row) ?? 'closed';
   const exchange = sessionExchangePreview(row);
+  const hasPreview = Boolean(exchange.userText || exchange.botText || row.previewUserAt || row.previewBotAt
+    || row.previewUserAvailable || row.previewBotAvailable);
+  const loadPreview = useCallback(() => {
+    void store.ensureSessionPreview(String(row.sessionId)).catch(() => undefined);
+  }, [row.sessionId]);
   // 预览热区仅在会话支持 history 且页面提供 onHistory 时可点；否则 CardPreview 退回只读
   // <p>，点击照常冒泡给整卡打开详情。激活时先 cancelOpen() 撤掉整卡单击的 220ms 延迟
   // 定时器——覆盖「先点卡片其它区域排了详情、紧接着点预览」的交叠，避免历史弹窗打开后
@@ -741,7 +757,7 @@ function KanbanCardBase(props: {
         </p>
       ) : null}
       {runtime.text && <p className="kanban-card-meta" title={runtime.hint}>{runtime.text}</p>}
-      <CardPreview exchange={exchange} onOpenHistory={openHistoryFromPreview} />
+      <CardPreview exchange={exchange} hasPreview={hasPreview} onLoadPreview={loadPreview} onOpenHistory={openHistoryFromPreview} />
       <div className="kanban-card-foot">
         <span className="kanban-card-updated">
           {t('sessions.kanban.updated', { time: relTime(sessionLastActivityAt(row) ?? 0) })}
@@ -752,7 +768,7 @@ function KanbanCardBase(props: {
             title={sessionTaskStatusText(row, waitingNow)}
           />
         </span>
-        {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl) && callbacks.onOpenTerminal ? (
+        {sessionSupports(row, 'terminal') && (row.webPort || row.terminalUrl || row.nativeSessionWeb) && callbacks.onOpenTerminal ? (
           <button
             type="button"
             className="kanban-card-term"

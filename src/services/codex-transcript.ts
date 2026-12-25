@@ -363,6 +363,10 @@ export interface CodexBridgeEvent {
   /** Rollout file that owns {@link rolloutOffset}. Byte offsets from different
    *  generations have different origins and must never be ordered directly. */
   rolloutPath?: string;
+  /** Committed commit-group start that makes this user admission a safe live
+   * attach floor. NCA v2 sets it only while projecting a committed group, so a
+   * rebuilt log can be attached here without replaying pre-admission history. */
+  transcriptFloorOffset?: number;
   /** Physical tool-progress position for drivers without native timestamps.
    * Compared only with the same file's submit cursor; never final evidence. */
   progressCursor?: { jsonlPath: string; offset: number };
@@ -436,6 +440,12 @@ export interface CodexBridgeEvent {
   publicCommentary?: string;
   /** Antigravity 在新输入边界交付上一轮后台等待期间已生成的正文。 */
   antigravityBackgroundProgress?: true;
+  /** Clean supersession linkage: the successor user record points at the abort
+   * record, which points back with antigravityFoldedTo. The queue uses the pair
+   * to persist fold lineage without guessing from neighbouring array slots. */
+  antigravityFoldedFrom?: string;
+  /** On a superseded-host abort, the exact successor user UUID. */
+  antigravityFoldedTo?: string;
   /** Antigravity planner text accompanying tool calls; progress, never a terminal. */
   antigravityProgress?: true;
   /** For kind 'cot' (Codex): the model called a tool here, but the call's
@@ -453,6 +463,10 @@ export interface CodexBridgeEvent {
    *  default. */
   terminalStatus?: 'completed' | 'failed' | 'ambiguous';
   terminalErrorCode?: string;
+  /** Explicit provider retryability for a failed terminal (e.g. Antigravity
+   *  native executor error). Undefined preserves the historical single-source
+   *  semantics for CLIs without a retryability classifier. */
+  terminalRetryable?: boolean;
   /** Safe, bounded user-facing detail extracted from a structured failure.
    *  Raw provider payloads stay in the rollout/Web terminal. */
   terminalErrorSummary?: string;
@@ -462,6 +476,9 @@ export interface CodexBridgeEvent {
    *  empty or redacted summary cannot flip a quota failure back to `rate`. */
   terminalLimitKind?: 'usage' | 'rate';
   sourceSessionId?: string;
+  /** Opaque native turn identifier carried as additive metadata (never used
+   *  for CodexBridgeQueue routing/steer decisions). */
+  nativeTurnId?: string;
   /** Native provider turn id when the transcript format exposes one. Bridges
    *  can use it to bind cosmetic/terminal events to the exact started turn
    *  instead of relying solely on whichever turn is currently collecting. */
@@ -1415,7 +1432,11 @@ const SESSION_META_HEADER_MAX_BYTES = 1024 * 1024;
  *    written, larger than the cap, symlink refusal, IO/parse error). Callers
  *    that need positive identification must treat unverified as untrusted. */
 type RolloutHeaderCheck =
-  | { verified: true; sid: string | null; internal: boolean }
+  | {
+    verified: true; sid: string | null; internal: boolean;
+    /** A native fork: the thread whose records before `endOffset` it continues. */
+    historyBase?: { threadId: string; endOffset?: number };
+  }
   | { verified: false };
 
 export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeaderCheck {
@@ -1456,6 +1477,13 @@ export function rolloutHeaderCheck(path: string, noFollow = false): RolloutHeade
         ? row.payload.id
         : null,
       internal: isMeta && isInternalCodexSessionMeta(row.payload),
+      ...(isMeta && typeof row.payload.history_base?.thread_id === 'string' ? {
+        historyBase: {
+          threadId: row.payload.history_base.thread_id,
+          ...(Number.isInteger(row.payload.history_base.end_byte_offset)
+            ? { endOffset: row.payload.history_base.end_byte_offset } : {}),
+        },
+      } : {}),
     };
   } catch { return { verified: false }; }
   finally { if (fd !== undefined) closeSync(fd); }

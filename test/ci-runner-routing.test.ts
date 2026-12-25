@@ -25,7 +25,8 @@ const BWRAP_SCRIPT_PATH = join(REPO_ROOT, 'scripts/ci-enable-bwrap.sh');
 const SELF_FILE_PATH = resolve(import.meta.dirname, 'ci-runner-routing.test.ts');
 
 const SELF_HOSTED_LABELS = ['self-hosted', 'Linux', 'X64', 'botmux-ci'] as const;
-const SELF_HOSTED_ELIGIBLE_JOBS = ['build', 'bun-test', 'bun-test-shards', 'test', 'test-ok'] as const;
+const SELF_HOSTED_ELIGIBLE_JOBS = ['build', 'bun-test-shards', 'test'] as const;
+const HOSTED_ONLY_AGGREGATOR_JOBS = ['bun-test', 'test-ok'] as const;
 const HOSTED_ONLY_LINUX_JOBS = ['bun-binary', 'bun-binary-musl'] as const;
 const HOSTED_ONLY_DARWIN_JOBS = ['bun-binary-darwin'] as const;
 
@@ -190,13 +191,14 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
   it('accounts for every job in ci.yml with explicit dual-pool placement', () => {
     const allExpected = [
       ...SELF_HOSTED_ELIGIBLE_JOBS,
+      ...HOSTED_ONLY_AGGREGATOR_JOBS,
       ...HOSTED_ONLY_LINUX_JOBS,
       ...HOSTED_ONLY_DARWIN_JOBS,
     ].sort();
     expect(Object.keys(CI.jobs).sort()).toEqual(allExpected);
   });
 
-  it('routes build, unit shards, and aggregators to self-hosted botmux-ci pool on trusted triggers and approved /ci dispatch', () => {
+  it('routes build and unit shards to self-hosted botmux-ci pool on trusted triggers and approved /ci dispatch', () => {
     const trustedContexts = [
       makeMasterPushContext({ actor: 'deepcoldy' }),
       makeMasterPushContext({ actor: 'release-maintainer' }),
@@ -226,7 +228,7 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
     ];
 
     for (const ctx of forkContexts) {
-      for (const jobId of [...SELF_HOSTED_ELIGIBLE_JOBS, ...HOSTED_ONLY_LINUX_JOBS]) {
+      for (const jobId of [...SELF_HOSTED_ELIGIBLE_JOBS, ...HOSTED_ONLY_AGGREGATOR_JOBS, ...HOSTED_ONLY_LINUX_JOBS]) {
         expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('ubuntu-latest');
       }
       for (const jobId of HOSTED_ONLY_DARWIN_JOBS) {
@@ -271,7 +273,7 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
         makePrContext({ vars, headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
         makeDispatchContext({ vars, useSelfHosted: true }),
       ]) {
-        for (const jobId of [...SELF_HOSTED_ELIGIBLE_JOBS, ...HOSTED_ONLY_LINUX_JOBS]) {
+        for (const jobId of [...SELF_HOSTED_ELIGIBLE_JOBS, ...HOSTED_ONLY_AGGREGATOR_JOBS, ...HOSTED_ONLY_LINUX_JOBS]) {
           expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('ubuntu-latest');
         }
         for (const jobId of HOSTED_ONLY_DARWIN_JOBS) {
@@ -281,7 +283,7 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
     }
   });
 
-  it('keeps bun-binary* strictly on GitHub-hosted runners even when self-hosted pool is active', () => {
+  it('keeps packaging jobs and lightweight shard aggregators strictly on GitHub-hosted runners even when self-hosted pool is active', () => {
     const activeContexts = [
       makeMasterPushContext(),
       makePrContext({ headRepoFullName: 'deepcoldy/botmux', actor: 'deepcoldy' }),
@@ -289,7 +291,7 @@ describe('ci.yml self-hosted runner routing and trust boundary', () => {
     ];
 
     for (const ctx of activeContexts) {
-      for (const jobId of HOSTED_ONLY_LINUX_JOBS) {
+      for (const jobId of [...HOSTED_ONLY_AGGREGATOR_JOBS, ...HOSTED_ONLY_LINUX_JOBS]) {
         expect(CI.jobs[jobId]!['runs-on']).toBe('ubuntu-latest');
         expect(resolveRunsOn(CI.jobs[jobId]!['runs-on'], ctx)).toBe('ubuntu-latest');
       }

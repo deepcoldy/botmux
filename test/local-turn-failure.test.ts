@@ -151,9 +151,11 @@ describe('worker emitReadyTurns: failed turns', () => {
 
     // The API-error record's text rides along for the failure panel.
     // No provider timing in this fixture: the trailing continuation-failure and
-    // provider-timing arguments stay empty.
+    // provider-timing arguments stay empty. PR #6108 appends remoteMeta, the
+    // release-claim default, and the fixture user id as nativeTurnId.
     expect(h.terminals).toEqual([['om_review', 'failed', 'provider_server_error', 1, undefined, true,
-      undefined, 'API Error: Connection lost mid-response.', undefined, undefined, undefined, undefined]]);
+      undefined, 'API Error: Connection lost mid-response.', undefined, undefined, undefined, undefined,
+      undefined, true, 'u1']]);
     expect(h.sent).toEqual([]);
   });
 

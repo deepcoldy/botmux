@@ -1,12 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
 import {
   CARD_ACTION_PROVENANCE_TTL_MS,
   MemoryCardActionProvenanceStore,
   SqliteCardActionProvenanceStore,
 } from '../src/core/plugins/card-action-provenance.js';
+import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
 describe('card action provenance store (memory)', () => {
   it('records, reads and refreshes the same owner by message id', () => {
@@ -186,4 +188,174 @@ describe('card action provenance store (sqlite)', () => {
     expect(store.get('om_sqlite_expired')).toBeUndefined();
     expect(store.get('om_sqlite_fresh')).toBeDefined();
   });
+
+  it('opens an initialized WAL database without blocking when another connection holds a write transaction (#5870)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-wal-lock-'));
+    const dbPath = join(dir, 'provenance.sqlite');
+    const seed = SqliteCardActionProvenanceStore.open(dbPath);
+    seed.record({ messageId: 'om_live', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' });
+    seed.close();
+
+    // Hold an active SQLite write lock from a second connection. Because the
+    // database is already in WAL mode with schema ready and no expired rows,
+    // `open()` + initial `prune()` must stay read-only and return immediately
+    // without blocking on busy_timeout or throwing SQLITE_BUSY.
+    const writer = openDatabaseSyncOrThrow(dbPath);
+    writer.exec('BEGIN IMMEDIATE');
+    try {
+      store = SqliteCardActionProvenanceStore.open(dbPath);
+      expect(store.get('om_live')).toMatchObject({ pluginId: 'demo', source: 'cli-send' });
+      // No expired rows: prune skips DELETE and does not block on writer's lock.
+      expect(store.prune()).toBe(0);
+    } finally {
+      try { writer.exec('ROLLBACK'); } catch { /* ignore */ }
+      try { writer.close(); } catch { /* ignore */ }
+    }
+  });
+
+  it('skips best-effort startup prune immediately when expired rows exist under an active writer, then prunes once unlocked (#5870)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-expired-lock-'));
+    const dbPath = join(dir, 'provenance.sqlite');
+    const now = Date.now();
+    const seed = SqliteCardActionProvenanceStore.open(dbPath);
+    seed.record({
+      messageId: 'om_expired_lock',
+      larkAppId: 'cli_a',
+      pluginId: 'demo',
+      source: 'cli-send',
+      createdAt: now - CARD_ACTION_PROVENANCE_TTL_MS - 60_000,
+    });
+    seed.record({
+      messageId: 'om_fresh_lock',
+      larkAppId: 'cli_a',
+      pluginId: 'demo',
+      source: 'cli-send',
+      createdAt: now,
+    });
+    seed.close();
+
+    const writer = openDatabaseSyncOrThrow(dbPath);
+    writer.exec('BEGIN IMMEDIATE');
+    try {
+      // Expired row makes the startup prune reach its DELETE. It runs under a
+      // zero busy budget, so open() must skip the contention immediately rather
+      // than wait out the 30s steady-state budget. The generous bound still
+      // distinguishes a fail-fast skip (milliseconds) from a 5s/30s wait.
+      const startedAt = Date.now();
+      store = SqliteCardActionProvenanceStore.open(dbPath);
+      expect(Date.now() - startedAt).toBeLessThan(2_000);
+      expect(store.get('om_fresh_lock')).toMatchObject({ pluginId: 'demo' });
+      expect(store.get('om_expired_lock')).toBeUndefined();
+      store.close();
+      store = undefined;
+    } finally {
+      try { writer.exec('ROLLBACK'); } catch { /* ignore */ }
+      try { writer.close(); } catch { /* ignore */ }
+    }
+
+    // Once unlocked, opening physically prunes the expired row.
+    store = SqliteCardActionProvenanceStore.open(dbPath);
+    const verifyDb = openDatabaseSyncOrThrow(dbPath);
+    try {
+      const row = verifyDb.prepare(
+        `SELECT count(*) AS count FROM card_action_provenance WHERE message_id = 'om_expired_lock'`,
+      ).get() as { count?: number } | undefined;
+      expect(Number(row?.count ?? -1)).toBe(0);
+    } finally {
+      verifyDb.close();
+    }
+  });
+
+  it('rethrows initialization errors so the singleton can fall back to memory (#5870)', () => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-corrupt-'));
+    const dbPath = join(dir, 'corrupt.sqlite');
+    // A file without the SQLite magic header opens lazily but fails on the first
+    // page-touching PRAGMA (journal_mode), inside open()'s guarded section.
+    // This pins the rethrow (the catch must not swallow); the explicit db.close()
+    // in that path is verified by engine-level probes, not by this behavioral test.
+    writeFileSync(dbPath, 'not a sqlite database'.repeat(8));
+    expect(() => SqliteCardActionProvenanceStore.open(dbPath)).toThrow();
+    // The directory is still usable for a fresh store after the failed open.
+    store = SqliteCardActionProvenanceStore.open(join(dir, 'fresh.sqlite'));
+    expect(store.record({ messageId: 'om_after_corrupt', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' }))
+      .toMatchObject({ conflict: false });
+  });
+
+  it('restores the 30s busy budget after startup prune so steady-state writes wait for a held writer (#5870)', async () => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-card-provenance-restore-'));
+    const dbPath = join(dir, 'provenance.sqlite');
+    const lockedMarker = join(dir, 'holder-locked');
+    const resultFile = join(dir, 'contender-result');
+    const env = { ...process.env, PROBE_DIR: dir };
+
+    // Initialize the schema once so the holder opens an already-ready WAL db.
+    const seed = SqliteCardActionProvenanceStore.open(dbPath);
+    seed.close();
+
+    const outcomeOf = (ch: ReturnType<typeof spawnTsEvalWithRepoImports>) =>
+      new Promise<{ code: number | null; err: string }>((resolve) => {
+        let err = '';
+        ch.stderr?.on('data', d => { err += String(d); });
+        ch.on('close', code => resolve({ code, err }));
+        ch.on('error', e => resolve({ code: -1, err: String(e) }));
+      });
+
+    // Holder: acquire the write lock and block (Atomics.wait keeps the event
+    // loop idle without releasing the transaction) long enough for the contender
+    // to start and exercise its steady-state write wait.
+    const holderSource = `
+      import { writeFileSync } from 'node:fs';
+      import { openDatabaseSyncOrThrow } from './src/services/sqlite-compat.js';
+      const db = openDatabaseSyncOrThrow(${JSON.stringify(dbPath)});
+      db.exec('BEGIN IMMEDIATE');
+      writeFileSync(${JSON.stringify(lockedMarker)}, '1');
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 8000);
+      try { db.exec('ROLLBACK'); } catch {}
+      db.close();
+    `;
+    const holder = spawnTsEvalWithRepoImports(holderSource, { env, stdio: ['ignore', 'ignore', 'pipe'] });
+    const holderDone = outcomeOf(holder);
+    try {
+      const markerDeadline = Date.now() + 20_000;
+      while (!existsSync(lockedMarker) && Date.now() < markerDeadline) {
+        await new Promise(r => setTimeout(r, 50));
+      }
+      expect(existsSync(lockedMarker), 'holder did not acquire the lock').toBe(true);
+
+      // Contender in its own process: open() runs the zero-budget startup prune,
+      // then a steady-state record() write must inherit the restored 30s budget.
+      const contenderSource = `
+        import { writeFileSync } from 'node:fs';
+        import { SqliteCardActionProvenanceStore } from './src/core/plugins/card-action-provenance.js';
+        const t0 = Date.now();
+        try {
+          const s = SqliteCardActionProvenanceStore.open(${JSON.stringify(dbPath)});
+          const r = s.record({ messageId: 'om_restore', larkAppId: 'cli_a', pluginId: 'demo', source: 'cli-send' });
+          writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ ok: Boolean(r), ms: Date.now() - t0 }));
+          s.close();
+        } catch (e) {
+          writeFileSync(${JSON.stringify(resultFile)}, JSON.stringify({ ok: false, ms: Date.now() - t0, err: String((e && e.message) || e) }));
+        }
+      `;
+      const contender = spawnTsEvalWithRepoImports(contenderSource, { env, stdio: ['ignore', 'ignore', 'pipe'] });
+      const contenderDone = outcomeOf(contender);
+      const resultDeadline = Date.now() + 30_000;
+      while (!existsSync(resultFile) && Date.now() < resultDeadline) {
+        await new Promise(r => setTimeout(r, 100));
+      }
+      expect(existsSync(resultFile), 'contender did not finish').toBe(true);
+      const result = JSON.parse(readFileSync(resultFile, 'utf8')) as { ok?: boolean; ms?: number; err?: string };
+      expect(result.ok, result.err ?? 'contender write failed').toBe(true);
+      // The write had to wait for the holder's ~8s lock. If the finally restore
+      // is removed, busy_timeout stays 0 and the contender fails immediately
+      // with SQLITE_BUSY (ok:false) rather than waiting.
+      expect(result.ms ?? 0).toBeGreaterThan(1000);
+
+      const holderOut = await holderDone;
+      expect(holderOut.code, holderOut.err.slice(-800)).toBe(0);
+      await contenderDone;
+    } finally {
+      try { holder.kill(); } catch { /* already exited */ }
+    }
+  }, 60_000);
 });

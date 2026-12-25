@@ -1,5 +1,9 @@
 import { describe, expect, it, vi } from 'vitest';
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { hasConfig, hasConfiguredAutoPlugin } from '../src/cli.js';
+import { hasLegacyDingtalkConfig } from '../src/core/dingtalk-migration.js';
 
 function unconfiguredProbes() {
   return {
@@ -56,5 +60,22 @@ describe('configured host plugin discovery', () => {
     expect(hasConfig({ ...probes, plugins })).toBe(true);
     expect(probes[key]).toHaveBeenCalledOnce();
     expect(plugins).not.toHaveBeenCalled();
+  });
+
+  it('keeps a damaged legacy DingTalk registry in configured-host recovery semantics', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-dingtalk-configured-host-'));
+    try {
+      writeFileSync(join(root, 'connections'), '{broken');
+      const probes = unconfiguredProbes();
+      const plugins = vi.fn(() => { throw new Error('legacy config must short circuit'); });
+      expect(hasConfig({
+        ...probes,
+        dingtalk: () => hasLegacyDingtalkConfig(root),
+        plugins,
+      })).toBe(true);
+      expect(plugins).not.toHaveBeenCalled();
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

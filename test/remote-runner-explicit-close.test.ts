@@ -69,6 +69,7 @@ import {
 } from '../src/core/worker-pool.js';
 import type { DaemonToWorker } from '../src/types.js';
 import { controllerForSession } from '../src/core/session-controller.js';
+import { admitSessionCommand } from '../src/services/session-command-gateway.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import * as sessionStore from '../src/services/session-store.js';
 
@@ -255,6 +256,92 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     }
   });
 
+  it('re-resolves the replacement runtime when a dormant close wakes a new worker', async () => {
+    const { ds } = createFixture(false);
+    const controller = controllerForSession(ds, true)!;
+    const predecessor = controller.bindWorker(0).worker;
+    const oldRuntime = controller.reserveBinding('binding-close-predecessor', predecessor);
+    controller.bindRuntime('binding-close-predecessor', predecessor, {
+      backend: 'remote-runner', physicalId: 'provider-1:old', nativeSessionId: 'remote-1', proof: 'process_start',
+    });
+
+    const commandsPath = join(dataDir, 'commands.jsonl');
+    const provider = join(dataDir, 'provider.mjs');
+    writeFileSync(provider, `#!/usr/bin/env node
+import fs from 'node:fs';
+import readline from 'node:readline';
+const emit = event => process.stdout.write(JSON.stringify({ protocol: 'botmux.remote-runner', version: 1, ...event }) + '\\n');
+readline.createInterface({ input: process.stdin }).on('line', line => {
+  const command = JSON.parse(line);
+  fs.appendFileSync(${JSON.stringify(commandsPath)}, JSON.stringify(command) + '\\n');
+  if (command.type === 'hello') emit({ type: 'hello', requestId: command.requestId, provider: 'test-provider', capabilities: ['start', 'resume', 'turn', 'cancel', 'detach', 'reattach', 'status'] });
+  if (command.type === 'resume') emit({ type: 'ready', requestId: command.requestId, state: command.state });
+  if (command.type === 'cancel') emit({ type: 'status', requestId: command.requestId, status: 'closed' });
+});
+`);
+    chmodSync(provider, 0o755);
+
+    const sent: any[] = [];
+    const received: any[] = [];
+    const logs: string[] = [];
+    let child: ReturnType<typeof spawnTsScript> | undefined;
+    let replacementRuntime: any;
+    __testOnly_setRemoteRunnerExplicitCloseWake(async target => {
+      const bootstrap = controller.bindWorker(1);
+      target.workerGeneration = target.session.workerGeneration = 1;
+      const operationId = controller.operation()!.operationId;
+      const init = {
+        type: 'init', sessionId: target.session.sessionId, chatId: target.chatId,
+        rootMessageId: target.session.rootMessageId, workingDir: dataDir,
+        cliId: 'remote-runner', cliPathOverride: provider, backendType: 'remote-runner',
+        backendConfig: { expectedProvider: 'test-provider', operationTimeoutMs: 1000 },
+        remoteBackendState: target.session.remoteBackendState, prompt: '',
+        larkAppId: 'app', larkAppSecret: '', sessionContract: bootstrap,
+        sessionCommand: { version: 2 as const, operationId },
+      } satisfies DaemonToWorker;
+      target.initConfig = init;
+      child = spawnTsScript(resolve('src/worker.ts'), [], {
+        cwd: resolve('.'),
+        env: { ...process.env, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(dataDir, 'bots.json'),
+          BOTMUX_SESSION_ID: target.session.sessionId, LARK_APP_ID: 'app', LARK_APP_SECRET: '' },
+        stdio: ['ignore', 'pipe', 'pipe', 'ipc'],
+      });
+      child.stdout?.on('data', chunk => logs.push(String(chunk)));
+      child.stderr?.on('data', chunk => logs.push(String(chunk)));
+      child.on('message', message => { received.push(message); if (message.type !== 'screen_update') logs.push(JSON.stringify(message)); });
+      target.worker = child;
+      const rawSend = child.send.bind(child);
+      child.send = ((message: any, ...args: any[]) => { sent.push(structuredClone(message)); return rawSend(message, ...args); }) as any;
+      __testOnly_setupWorkerHandlers(target, child, undefined, 1);
+      child.send(init);
+      await vi.waitFor(() => {
+        // Runtime binding can precede ready. Match the real wake's online
+        // check for this worker before returning control to closeSession.
+        const state = controller.store.read(controller.ref);
+        expect(state, logs.join('\n')).toMatchObject({ worker: bootstrap.worker, workerOnline: true });
+        const active = state?.activeRuntime;
+        expect(active, logs.join('\n')).toBeDefined();
+        expect(active).not.toEqual(oldRuntime);
+        replacementRuntime = active;
+      }, { timeout: 15_000 });
+      return true;
+    });
+
+    try {
+      const result = await closeSession(ds.session.sessionId);
+      expect(result, logs.join('\n')).toMatchObject({ ok: true, outcome: 'closed' });
+      const commit = sent.find(message => message.type === 'close_commit');
+      expect(commit?.sessionCommand?.runtime).toEqual(replacementRuntime);
+      expect(admitSessionCommand('close_commit', commit?.sessionCommand, replacementRuntime).allowed).toBe(true);
+      expect(received.some(message => message.type === 'session_close_ready')).toBe(true);
+      expect(logs.some(line => line.includes('stale_runtime_target'))).toBe(false);
+      const commands = readFileSync(commandsPath, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line).type);
+      expect(commands).toEqual(['hello', 'resume', 'cancel']);
+    } finally {
+      if (child && child.exitCode === null && child.signalCode === null) child.kill('SIGKILL');
+    }
+  }, 45_000);
+
   it('uses prepare/commit before publishing a live remote session closed', async () => {
     const { ds, worker } = createFixture(true);
 
@@ -378,6 +465,241 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
       error: 'remote_runner_worker_missing',
       retryable: true,
       effect: 'not_dispatched',
+    });
+    expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('active');
+  });
+
+  it('retires a worker-less legacy tmates row locally as a remote residual without waking', async () => {
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 3,
+      // remoteSessionId is the local runner UUID; agentThreadId is the real run id.
+      remoteSessionId: '7b5c0ee4-runner-uuid',
+      agentThreadId: '123456',
+    };
+    sessionStore.updateSession(ds.session);
+    const wake = vi.fn(async () => false);
+    __testOnly_setRemoteRunnerExplicitCloseWake(wake);
+
+    const result = await closeSession(ds.session.sessionId);
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+    });
+    const row = sessionStore.getSession(ds.session.sessionId);
+    expect(row?.status).toBe('closed');
+    // Durable outbox marker is atomic with the close.
+    expect(row?.legacyTMatesRetirementNotice).toMatchObject({
+      noticePending: true,
+      remoteTaskIds: ['123456'],
+    });
+    expect(wake).not.toHaveBeenCalled();
+    expect(row?.legacyTMatesResidual).toMatchObject({ remoteTaskIds: ['123456'] });
+
+    // Notification acknowledgement clears only the outbox. An idempotent close
+    // still replays the permanent remote residual, never a false all-clear.
+    sessionStore.clearLegacyTMatesRetirementNotice(ds.session.sessionId, { remoteTaskIds: ['123456'] });
+    const replay = await closeSession(ds.session.sessionId);
+    expect(replay).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456' },
+    });
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesRetirementNotice).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesResidual).toMatchObject({ remoteTaskIds: ['123456'] });
+  });
+
+  it('merges runtime and durable run ids and refuses a stale ack after ids grow', async () => {
+    const { ds } = createFixture(false);
+    const durable = sessionStore.getSession(ds.session.sessionId)!;
+    const runtimeAlias = structuredClone(durable);
+    ds.session = runtimeAlias;
+    runtimeAlias.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 2,
+      remoteSessionId: 'runner-old',
+      agentThreadId: '123456',
+    };
+    durable.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 3,
+      remoteSessionId: 'runner-new',
+      agentThreadId: '4242',
+      providerState: { receipts: [{ turnId: 'om_old', runId: '123456' }] },
+    };
+    sessionStore.updateSession(durable);
+
+    const result = await closeSession(ds.session.sessionId);
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456, 4242' },
+    });
+    const committed = sessionStore.getSession(ds.session.sessionId);
+    expect(committed?.legacyTMatesResidual?.remoteTaskIds).toEqual(['123456', '4242']);
+
+    // A notification built before 4242 was merged must not clear the newer notice.
+    expect(sessionStore.clearLegacyTMatesRetirementNotice(ds.session.sessionId, {
+      remoteTaskIds: ['123456'],
+    })).toBe(false);
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesRetirementNotice?.noticePending).toBe(true);
+    expect(sessionStore.clearLegacyTMatesRetirementNotice(ds.session.sessionId, {
+      remoteTaskIds: ['123456', '4242'],
+    })).toBe(true);
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesRetirementNotice).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesResidual?.remoteTaskIds).toEqual(['123456', '4242']);
+  });
+
+  it('uses the committed merged residual for overlapping close results', async () => {
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 1,
+      remoteSessionId: 'runner-old',
+      agentThreadId: '123456',
+    };
+    sessionStore.updateSession(ds.session);
+
+    const first = closeSession(ds.session.sessionId);
+    const durable = sessionStore.getSession(ds.session.sessionId)!;
+    durable.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 2,
+      remoteSessionId: 'runner-new',
+      agentThreadId: '4242',
+      providerState: { receipts: [{ turnId: 'om_old', runId: '123456' }] },
+    };
+    sessionStore.updateSession(durable);
+    const second = closeSession(ds.session.sessionId);
+    const [firstResult, secondResult] = await Promise.all([first, second]);
+
+    for (const result of [firstResult, secondResult]) {
+      expect(result).toMatchObject({
+        ok: true,
+        outcome: 'closed_with_residual',
+        residual: { reason: 'legacy_tmates_integration_removed', taskId: '123456, 4242' },
+      });
+    }
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesResidual?.remoteTaskIds)
+      .toEqual(['123456', '4242']);
+  });
+
+  it('retires a legacy tmates row identified by its frozen wrapper when provider state is gone', async () => {
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = undefined;
+    ds.session.wrapperCli = 'botmux tmates-runner';
+    ds.session.cliLaunchSnapshot = { wrapperCli: 'botmux tmates-runner' } as never;
+    sessionStore.updateSession(ds.session);
+    __testOnly_setRemoteRunnerExplicitCloseWake(async () => false);
+
+    const result = await closeSession(ds.session.sessionId);
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed' },
+    });
+    expect((result as { residual?: { taskId?: string } }).residual?.taskId).toBeUndefined();
+    expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('closed');
+    expect(sessionStore.getSession(ds.session.sessionId)?.legacyTMatesRetirementNotice?.noticePending).toBe(true);
+  });
+
+  it('retires a legacy tmates row through the worker-less restore path (no registered ds)', async () => {
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = {
+      version: 1,
+      provider: 'tmates',
+      generation: 1,
+      remoteSessionId: 'runner-uuid',
+      agentThreadId: '987654',
+    };
+    sessionStore.updateSession(ds.session);
+    // Simulate startup restore: the row is persisted but no runtime owner is
+    // registered yet, so closeSessionBody loads `stored` and must still retire.
+    setActiveSessionsRegistry(new Map());
+
+    const result = await closeSession(ds.session.sessionId);
+    expect(result).toMatchObject({
+      ok: true,
+      outcome: 'closed_with_residual',
+      residual: { reason: 'legacy_tmates_integration_removed', taskId: '987654' },
+    });
+    expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('closed');
+  });
+
+  it('does not retire a generic provider when the frozen snapshot explicitly nulls the wrapper', async () => {
+    // Kimi R2 P2-1: snapshot.wrapperCli=null is authoritative; the stale row
+    // wrapperCli must not resurrect the legacy classification.
+    const { ds } = createFixture(false);
+    ds.session.remoteBackendState = {
+      version: 1, provider: 'test-provider', generation: 1, remoteSessionId: 'remote-1',
+    };
+    ds.session.wrapperCli = 'botmux tmates-runner';
+    ds.session.cliLaunchSnapshot = { wrapperCli: null } as never;
+    sessionStore.updateSession(ds.session);
+    __testOnly_setRemoteRunnerExplicitCloseWake(async () => false);
+
+    await expect(closeSession(ds.session.sessionId)).resolves.toMatchObject({
+      ok: false,
+      error: 'remote_runner_worker_missing',
+    });
+    const row = sessionStore.getSession(ds.session.sessionId);
+    expect(row?.status).toBe('active');
+    expect(row?.legacyTMatesRetirementNotice).toBeUndefined();
+  });
+
+  it.each(['tmates', 'test-provider'])('does not use the legacy fast path when runtime=%s and durable provider differs', async runtimeProvider => {
+    const { ds } = createFixture(false);
+    const durableProvider = runtimeProvider === 'tmates' ? 'test-provider' : 'tmates';
+    const durable = sessionStore.getSession(ds.session.sessionId)!;
+    durable.remoteBackendState = {
+      version: 1,
+      provider: durableProvider,
+      generation: 1,
+      remoteSessionId: 'runner-durable',
+      ...(durableProvider === 'tmates' ? { agentThreadId: '123456' } : {}),
+    };
+    sessionStore.updateSession(durable);
+    const runtimeAlias = structuredClone(durable);
+    runtimeAlias.remoteBackendState = {
+      version: 1,
+      provider: runtimeProvider,
+      generation: 2,
+      remoteSessionId: 'runner-runtime',
+      ...(runtimeProvider === 'tmates' ? { agentThreadId: '4242' } : {}),
+    };
+    runtimeAlias.cliLaunchSnapshot = { wrapperCli: null } as never;
+    ds.session = runtimeAlias;
+    const wake = vi.fn(async () => false);
+    __testOnly_setRemoteRunnerExplicitCloseWake(wake);
+
+    await expect(closeSession(ds.session.sessionId)).resolves.toMatchObject({
+      ok: false,
+      error: 'remote_runner_worker_missing',
+    });
+    expect(wake).toHaveBeenCalledOnce();
+    const row = sessionStore.getSession(ds.session.sessionId);
+    expect(row?.status).toBe('active');
+    expect(row?.legacyTMatesResidual).toBeUndefined();
+    expect(row?.legacyTMatesRetirementNotice).toBeUndefined();
+  });
+
+  it('does not retire a migrated remote-runner session whose wrapper is not legacy tmates', async () => {
+    const { ds } = createFixture(false);
+    ds.session.wrapperCli = 'botmux';
+    ds.session.cliLaunchSnapshot = { wrapperCli: 'botmux' } as never;
+    sessionStore.updateSession(ds.session);
+    __testOnly_setRemoteRunnerExplicitCloseWake(async () => false);
+
+    await expect(closeSession(ds.session.sessionId)).resolves.toMatchObject({
+      ok: false,
+      error: 'remote_runner_worker_missing',
     });
     expect(sessionStore.getSession(ds.session.sessionId)?.status).toBe('active');
   });
@@ -689,15 +1011,13 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     },
   );
 
-  it.each(['test-provider', 'tmates'])('uses a non-deferred control wake for %s', async provider => {
+  it('uses an empty, non-deferred resume fork for the control-only wake', async () => {
     const { ds } = createFixture(false);
-    ds.session.remoteBackendState!.provider = provider;
-    sessionStore.updateSession(ds.session);
     const fork = vi.fn((
       target: DaemonSession,
       prompt: unknown,
       resume: unknown,
-      opts: { remoteResumeMode?: string; deferDuringDeviceIsolation?: boolean; onAdmission?: (value: 'accepted') => void },
+      opts: { deferDuringDeviceIsolation?: boolean; onAdmission?: (value: 'accepted') => void },
     ) => {
       const worker = createFakeWorker();
       target.worker = worker as never;
@@ -712,7 +1032,6 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
     expect(fork).toHaveBeenCalledTimes(1);
     expect(fork.mock.calls[0]?.[1]).toBe('');
     expect(fork.mock.calls[0]?.[2]).toBe(true);
-    expect(fork.mock.calls[0]?.[3].remoteResumeMode).toBe(provider === 'tmates' ? 'close-control' : undefined);
     expect(fork.mock.calls[0]?.[3]).toMatchObject({
       deferDuringDeviceIsolation: false,
       onAdmission: expect.any(Function),

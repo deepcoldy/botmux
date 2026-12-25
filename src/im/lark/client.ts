@@ -1,4 +1,7 @@
+import { isNativeTopicId } from '../../core/native-topic-id.js';
 import { assertMessageTopicAvailable, createTopicMessageLookupCache, TopicSendError, type TopicMessageLookup } from '../../cli/topic-send-guard.js';
+import { guardReplyFooterSessionName, noteReplyFooterHomeMessage, noteReplyFooterHomeReply } from './reply-footer-home.js';
+import { noteLarkDeliveryTarget } from './delivery-target.js';
 import { readFileSync, writeFileSync, createWriteStream, createReadStream, mkdirSync, mkdtempSync, rmSync, statSync, existsSync, lstatSync, realpathSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, extname, basename, join } from 'node:path';
@@ -288,6 +291,8 @@ const listBotsApiFailures = new Map<string, { reason: string; expiresAt: number 
  */
 export interface OutboundMessageOptions {
   singleAttempt?: boolean;
+  /** Cap gate-internal retries for rate-limit responses (429 / 99991400 / 230020) without bypassing the token bucket or circuit breaker. */
+  maxRateLimitRetries?: number;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
   onReplyRejected?: (error: unknown) => void;
@@ -705,9 +710,10 @@ export async function sendMessage(
   msgType: string = 'text',
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: OutboundMessageOptions,
+  options?: OutboundMessageOptions & { onRootTopic?: (id: string) => void },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'sendMessage');
+  content = guardReplyFooterSessionName({ chatId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
@@ -770,6 +776,11 @@ export async function sendMessage(
         content: sendProviderContent,
       },
     });
+    if (verdict.accept) {
+      noteLarkDeliveryTarget(larkAppId, messageId, {
+        mode: 'plain', chatId: typeof res.data?.chat_id === 'string' ? res.data.chat_id : chatId,
+      });
+    }
     // Only write the interactive card snapshot when the delivery is safe and the
     // resolved content is authoritative; an ambiguous replay must not overwrite
     // the original message's snapshot with the unsent retry card.
@@ -780,6 +791,7 @@ export async function sendMessage(
       larkAppId, chatId, messageId, body, msgType, res.data, hookContext,
       sendRootId, wireUuid, 'send', explicitUuid, verdict,
     );
+    noteReplyFooterHomeMessage(chatId, messageId);
     logger.info(`Sent message ${messageId} to chat ${chatId}`);
     await recordPublishedGroupContext(larkAppId, res.data, body, msgType, chatId, options?.groupContextAuthorOrigin, { conversationScope: 'main' });
     await emitOutboundHookIfAllowed(options, 'outbound.send', {
@@ -791,8 +803,17 @@ export async function sendMessage(
         uuid,
         content,
       });
+    // Only expose the native topic of a confirmed root in this chat.
+    if (options?.onRootTopic && verdict.accept && res.data?.chat_id === chatId
+      && !res.data.parent_id && (!sendRootId || sendRootId === messageId)
+      && isNativeTopicId(res.data.thread_id)) {
+      options.onRootTopic(res.data.thread_id);
+    }
     return messageId;
-  }, { singleAttempt: options?.singleAttempt });
+  }, {
+    singleAttempt: options?.singleAttempt,
+    ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
+  });
 }
 
 /**
@@ -810,11 +831,14 @@ export async function replyMessage(
   replyInThread: boolean = false,
   uuid?: string,
   hookContext?: Record<string, unknown>,
-  options?: OutboundMessageOptions & { onAttemptStart?: () => void },
+  options?: OutboundMessageOptions & { onAttemptStart?: () => void; requireExactText?: boolean },
 ): Promise<string> {
   assertLarkTransport(larkAppId, 'replyMessage');
+  const approvedText = content;
+  content = guardReplyFooterSessionName({ messageId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
+  if (options?.requireExactText && (msgType !== 'text' || content !== approvedText)) throw new Error('approved_text_changed');
   const wireUuid = dedupeUuid(uuid);
   const explicitUuid = Boolean(uuid && uuid.trim());
   let callbackFailure: { error: unknown } | undefined;
@@ -960,6 +984,13 @@ export async function replyMessage(
         content: replyProviderContent,
       },
     });
+    if (replyVerdict.accept) {
+      const actualChatId = typeof res.data?.chat_id === 'string' ? res.data.chat_id
+        : typeof replyChatId === 'string' ? replyChatId : undefined;
+      noteLarkDeliveryTarget(larkAppId, replyId, replyInThread
+        ? { mode: 'thread', rootMessageId: replyRootId ?? messageId, ...(actualChatId ? { chatId: actualChatId } : {}) }
+        : { mode: 'quote', rootMessageId: effectiveTargetId, ...(actualChatId ? { chatId: actualChatId } : {}) });
+    }
     if (msgType === 'interactive' && replyVerdict.accept && replyVerdict.writeCard) {
       recordCardSnapshot(replyId, replyVerdict.content, {
         larkAppId,
@@ -982,6 +1013,8 @@ export async function replyMessage(
       explicitUuid,
       replyVerdict,
     );
+    noteReplyFooterHomeReply(effectiveTargetId, replyId, typeof res.data?.chat_id === 'string' ? res.data.chat_id : undefined);
+    if (effectiveTargetId !== messageId) noteReplyFooterHomeReply(messageId, replyId);
     logger.info(`Replied ${replyId} to message ${effectiveTargetId} [msgType=${msgType}, replyInThread=${replyInThread}]`);
     await recordPublishedGroupContext(larkAppId, { ...res.data, parent_id: effectiveTargetId }, body, msgType,
       typeof hookContext?.chatId === 'string' ? hookContext.chatId : undefined, options?.groupContextAuthorOrigin,
@@ -997,7 +1030,10 @@ export async function replyMessage(
         content,
       });
     return replyId;
-  }, { singleAttempt: options?.singleAttempt }).catch(error => {
+  }, {
+    singleAttempt: options?.singleAttempt,
+    ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
+  }).catch(error => {
     throw callbackFailure ? callbackFailure.error : error;
   });
 }
@@ -1249,7 +1285,7 @@ export async function resolveUnionIdFromOpenId(
 export type UnionIdLookup =
   | { status: 'resolved'; unionId: string }
   | { status: 'unavailable' }
-  | { status: 'retryable'; error: string };
+  | { status: 'retryable'; error: string; /** 飞书业务码（如限频 99991400），供上层保留结构化分类。 */ code?: number };
 
 /** Strict open_id → union_id lookup for durable admission decisions. */
 export async function resolveUnionIdFromOpenIdStrict(
@@ -1273,9 +1309,14 @@ export async function resolveUnionIdFromOpenIdStrict(
     return {
       status: 'retryable',
       error: `Lark union_id lookup failed: code=${res?.code ?? 'unknown'}`,
+      ...(typeof res?.code === 'number' ? { code: res.code } : {}),
     };
   } catch (error) {
-    const code = getLarkErrorCode(error);
+    let code = getLarkErrorCode(error);
+    // 裸 HTTP 429 可能没有飞书业务码（网关 / 限流层直接拒绝）。把它归入频控业务码，
+    // 否则上层包装成普通 Error 后 isLarkFrequencyLimited 既读不到 code 也读不到 status，
+    // 会把限频误降级成单群失败、继续扫描后续群。
+    if (code === undefined && larkHttpStatus(error) === 429) code = LARK_CODE_FREQUENCY_LIMITED;
     if (classifyContactErrorCode(code)
         || code === LARK_CODE_APP_SCOPE_MISSING
         || code === LARK_CODE_USER_SCOPE_MISSING) {
@@ -1284,8 +1325,15 @@ export async function resolveUnionIdFromOpenIdStrict(
     return {
       status: 'retryable',
       error: `Lark union_id lookup failed: ${error instanceof Error ? error.message : String(error)}`,
+      ...(typeof code === 'number' ? { code } : {}),
     };
   }
+}
+
+/** 从 axios / SDK / 裸 Error 形态里取 HTTP 状态码（与 isLarkFrequencyLimited 同口径）。 */
+function larkHttpStatus(error: unknown): number | undefined {
+  const e = error as { response?: { status?: number; statusCode?: number }; status?: number; statusCode?: number } | null | undefined;
+  return e?.response?.status ?? e?.response?.statusCode ?? e?.status ?? e?.statusCode;
 }
 
 /** 用户资料（名字+头像）查询缓存：key = appId:idType:id。字符串值 = 确定性
@@ -1422,6 +1470,7 @@ export async function sendUserMessageReceipt(
   options?: Pick<OutboundMessageOptions, 'beforeWrite'>,
 ): Promise<{ messageId: string; chatId?: string }> {
   assertLarkTransport(larkAppId, 'sendUserMessage');
+  content = guardReplyFooterSessionName({ userOpenId: openId }, content, msgType);
   content = prepareLocalAddressContent(content, msgType, linkFieldContext(larkAppId));
   content = prepareLarkMentionContent(larkAppId, content, msgType);
   const wireUuid = dedupeUuid(uuid);
@@ -2445,16 +2494,18 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
 
 export interface MessageUpdateAcknowledgement { update_time?: string | number }
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string): Promise<void>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite'>): Promise<void>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'>): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, returnAcknowledgement: true): Promise<MessageUpdateAcknowledgement | undefined>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite'> & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'> & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
 export async function updateMessage(
   larkAppId: string, messageId: string, cardJson: string,
-  optionsOrAck: (Pick<OutboundMessageOptions, 'beforeWrite'> & { returnAcknowledgement?: boolean }) | boolean = {},
+  optionsOrAck: (Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'> & { returnAcknowledgement?: boolean }) | boolean = {},
 ): Promise<MessageUpdateAcknowledgement | void> {
   const beforeWrite = typeof optionsOrAck === 'object' ? optionsOrAck.beforeWrite : undefined;
+  const maxRateLimitRetries = typeof optionsOrAck === 'object' ? optionsOrAck.maxRateLimitRetries : undefined;
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
+  cardJson = guardReplyFooterSessionName({ messageId }, cardJson, 'interactive');
   cardJson = prepareLocalAddressContent(cardJson, 'interactive', linkFieldContext(larkAppId));
   cardJson = prepareLarkMentionContent(larkAppId, cardJson, 'interactive');
   return executeWithLarkGate(larkAppId, 'updateMessage', async () => {
@@ -2486,7 +2537,7 @@ export async function updateMessage(
     }
     recordCardSnapshot(messageId, stampedContent, { larkAppId });
     if (returnAcknowledgement) return res.data;
-  });
+  }, maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : undefined);
 }
 
 export async function updateInteractiveCardByToken(
@@ -2793,11 +2844,14 @@ export async function getMessageDetail(
 /** Parse the sender union_id from an IM message fetched with
  * `user_id_type=union_id`. Kept pure so malformed provider responses can be
  * tested without mocking the Lark SDK. */
-export function messageSenderUnionIdFromDetail(detail: unknown): string | null {
-  const item = (detail as { items?: unknown[] } | null)?.items?.[0] as {
+export function messageSenderUnionIdFromDetail(detail: unknown, messageId: string): string | null {
+  const items = (detail as { items?: Array<{
+    message_id?: unknown;
     sender?: { sender_type?: unknown; id_type?: unknown; id?: unknown };
-  } | undefined;
-  const sender = item?.sender;
+  }> } | null)?.items;
+  if (!Array.isArray(items)) return null;
+  // 合并转发可能同时返回子消息，只有请求的那条消息能证明发送者身份。
+  const sender = items.find(item => item?.message_id === messageId)?.sender;
   const unionId = typeof sender?.id === 'string' ? sender.id.trim() : '';
   if (sender?.sender_type !== 'user'
     || sender.id_type !== 'union_id'
@@ -2822,7 +2876,7 @@ export async function resolveMessageSenderUnionId(
       with_sender_name: 'false',
     }, { timeoutMs: 2_000 });
     if (res?.code !== 0) return null;
-    return messageSenderUnionIdFromDetail(res.data);
+    return messageSenderUnionIdFromDetail(res.data, messageId);
   } catch (err) {
     logger.debug(
       `[union_id] message sender resolve failed for ${messageId.substring(0, 12)}: `
@@ -3457,6 +3511,30 @@ export async function resolveTargetAppOpenId(
       + `union=${maskedIdentityForLog(unionId)} app=${larkAppId} code=${String(code ?? 'unknown')}`,
     );
     return { status: definitive ? 'definitive' : 'transient' };
+  }
+}
+
+/** Resolve union_id to a configured application's open_id without requiring
+ *  that bot to be registered in this daemon. Uses a detached client built
+ *  from the configured app credentials / hosted transport. */
+export async function resolveTargetAppOpenIdWithConfig(
+  cfg: Pick<BotConfig, 'larkAppId' | 'larkAppSecret' | 'brand' | 'clientAssertion' | 'openApiBaseUrl' | 'larkTransport'>,
+  unionId: string,
+): Promise<TargetAppOpenIdResolution> {
+  try {
+    const c = createDetachedLarkClient(cfg);
+    const res = await larkGet(c, `/open-apis/contact/v3/users/${encodeURIComponent(unionId)}`, {
+      user_id_type: 'union_id',
+    });
+    const openId = res?.data?.user?.open_id;
+    if (res?.code === 0 && typeof openId === 'string' && openId.startsWith('ou_')) {
+      return { status: 'resolved', openId };
+    }
+    const definitive = res?.code === 0 || !!classifyContactErrorCode(res?.code);
+    return { status: definitive ? 'definitive' : 'transient' };
+  } catch (err) {
+    const code = getLarkErrorCode(err);
+    return { status: classifyContactErrorCode(code) ? 'definitive' : 'transient' };
   }
 }
 

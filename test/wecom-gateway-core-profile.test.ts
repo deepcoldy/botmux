@@ -65,13 +65,14 @@ class FakeSocket extends EventEmitter {
 function fakeCore(root: string): string {
   return [
     "const { createServer } = await import('node:http');",
-    "const { appendFileSync, existsSync, writeFileSync } = await import('node:fs');",
+    "const { appendFileSync, existsSync, renameSync, writeFileSync } = await import('node:fs');",
     "const { createHmac, timingSafeEqual } = await import('node:crypto');",
     `const root = ${JSON.stringify(root)};`,
     `const profilePath = ${JSON.stringify(nativeGatewayCoreProfilePath())};`,
     "const credential = process.env.BOTMUX_NATIVE_GATEWAY_CORE_CREDENTIAL ?? '';",
     // Test-only: the test needs the value to look for it where it must not be.
-    "writeFileSync(root + '/fake-core-credential', credential);",
+    "writeFileSync(root + '/fake-core-credential.tmp', credential);",
+    "renameSync(root + '/fake-core-credential.tmp', root + '/fake-core-credential');",
     'const port = Number(process.env.BOTMUX_API_PORT);',
     'const signed = (req, path) => {',
     "  const ts = req.headers['x-botmux-cli-ts'], nonce = req.headers['x-botmux-cli-nonce'], sig = req.headers['x-botmux-cli-auth'];",
@@ -119,7 +120,7 @@ describe('a running gateway and its managed core', () => {
       coreUrl: `http://127.0.0.1:${port}`,
       allowedUsers: ['alice', 'bob'],
       stateDir: root,
-      managedCore: { botId: 'local_profile_gateway', cli: 'codex', backend: 'pty', model, port, workingDirectory: root, stateDir: join(root, 'core-state') },
+      managedCore: { botId: 'local_profile_gateway', cli: 'codex', backend: 'tmux', model, port, workingDirectory: root, stateDir: join(root, 'core-state') },
     });
     writeFileSync(file, configWith('model-a'));
     vi.stubEnv(SECRET_ENV, 'fake-secret');
@@ -144,20 +145,37 @@ describe('a running gateway and its managed core', () => {
     });
     await vi.waitFor(() => expect(socket?.listenerCount('open')).toBe(1), { timeout: 30_000, interval: 20 });
     socket!.emit('open');
-    await vi.waitFor(() => expect(socket!.sent.some(frame => frame.cmd === 'aibot_subscribe')).toBe(true));
+    await vi.waitFor(() => expect(socket!.sent.some(frame => frame.cmd === 'aibot_subscribe')).toBe(true), { timeout: 15_000, interval: 25 });
     const credential = readFileSync(join(root, 'fake-core-credential'), 'utf8');
     expect(credential).toMatch(/^[A-Za-z0-9_-]{43,}$/);
 
-    const requests = () => existsSync(join(root, 'fake-core-requests.jsonl'))
-      ? readFileSync(join(root, 'fake-core-requests.jsonl'), 'utf8').trim().split('\n').map(line => JSON.parse(line) as { method: string; path: string; signed: boolean; body: string })
-      : [];
+    const requests = () => {
+      const logPath = join(root, 'fake-core-requests.jsonl');
+      if (!existsSync(logPath)) return [];
+      // Only parse complete `\n`-terminated records so a concurrent append from
+      // the fake core child process cannot surface an unterminated JSON line (#5776).
+      const rawLines = readFileSync(logPath, 'utf8').split('\n');
+      rawLines.pop();
+      const parsed: Array<{ method: string; path: string; signed: boolean; body: string }> = [];
+      for (const line of rawLines) {
+        if (!line.trim()) continue;
+        parsed.push(JSON.parse(line) as { method: string; path: string; signed: boolean; body: string });
+      }
+      return parsed;
+    };
     const pushedModels = () => requests()
       .filter(request => request.method === 'POST' && request.path === nativeGatewayCoreProfilePath())
       .map(request => JSON.parse(request.body).env.BOTMUX_CORE_MODEL);
     const taskModel = (userId: string) => {
-      const state = JSON.parse(readFileSync(join(root, 'state.json'), 'utf8'));
-      return (Object.values(state.tasks) as Array<{ message: { userId: string }; model?: string }>)
-        .find(task => task.message.userId === userId)?.model;
+      const statePath = join(root, 'state.json');
+      if (!existsSync(statePath)) return undefined;
+      try {
+        const state = JSON.parse(readFileSync(statePath, 'utf8'));
+        return (Object.values(state.tasks) as Array<{ message: { userId: string }; model?: string }>)
+          .find(task => task.message.userId === userId)?.model;
+      } catch {
+        return undefined;
+      }
     };
     const message = (id: string, userId: string) => socket!.frame({
       cmd: 'aibot_msg_callback',
@@ -199,7 +217,10 @@ describe('a running gateway and its managed core', () => {
       expectedCoreBootId: 'fixture-boot',
     }, loadDashboardSecret(dashboardSecretPath())!);
     expect(outcome).toMatchObject({ ok: false, error: 'stale_core_boot' });
-    expect(requests().some(request => request.path === NATIVE_GATEWAY_ROUTE_PATTERNS.sourceIdentity)).toBe(true);
+    await vi.waitFor(
+      () => expect(requests().some(request => request.path === NATIVE_GATEWAY_ROUTE_PATTERNS.sourceIdentity)).toBe(true),
+      { timeout: 10_000, interval: 25 },
+    );
 
     // While it runs: the runtime record, the core's generation record and the state file.
     const evidence = [...filesUnder(join(homedir(), '.botmux')), join(root, 'state.json')];

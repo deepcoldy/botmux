@@ -329,9 +329,13 @@ function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boole
   return `<font color='grey'>${branch}</font> ${symbol} ${titlePart}${metaSuffix}`;
 }
 
+/** 本轮已经结束时的进度状态：`label` 是停止 / 失败 / 中断等对应的文案，正常结束不带。 */
+export interface TaskProgressTurnEnd { label?: string }
+
 function summaryMeta(
   progress: SessionTaskProgressSnapshot,
   en: boolean,
+  turnEnd?: TaskProgressTurnEnd,
 ): { tagColor: 'blue' | 'green' | 'red' | 'grey'; tagText: string; collapsedTitle: string } {
   const todos = progress.todos;
   const children = progress.children;
@@ -341,15 +345,31 @@ function summaryMeta(
   const settledChildren = children.filter(isTaskProgressChildSettled).length;
   const childRatio = `${settledChildren}/${children.length}`;
   const reportedChildren = children.filter(c => c.state === 'reported').length;
-  if (reportedChildren > 0 && !hasFailure) {
-    const label = reportedChildren === settledChildren
-      ? (en ? 'Reported' : '已回报')
-      : (en ? 'Finished' : '已结束');
-    const childSummary = `${label} · ${childRatio}`;
-    const tagText = todos && todos.total > 0
-      ? `${en ? 'Steps' : '步骤'} ${todos.done}/${todos.total} · ${childSummary}`
-      : childSummary;
-    return { tagColor: settled ? 'grey' : 'blue', tagText, collapsedTitle: tagText };
+  // The reported-subtask aggregate is shared by the ordinary summary and the
+  // terminal summary: a turn-end prefix must not hide a delivered child result.
+  const reportedSummary = reportedChildren > 0 && !hasFailure
+    ? (() => {
+        const label = reportedChildren === settledChildren
+          ? (en ? 'Reported' : '已回报')
+          : (en ? 'Finished' : '已结束');
+        const childSummary = `${label} · ${childRatio}`;
+        return todos && todos.total > 0
+          ? `${en ? 'Steps' : '步骤'} ${todos.done}/${todos.total} · ${childSummary}`
+          : childSummary;
+      })()
+    : undefined;
+  // The turn is over, so unfinished steps are no longer in progress. After an ordinary
+  // completion its subagents may still run: with no step left over, that label stays.
+  if (turnEnd && !settled && !hasFailure && (turnEnd.label || todos?.remaining || settledChildren === children.length)) {
+    const label = turnEnd.label ?? (en ? 'Turn ended' : '本轮已结束');
+    const steps = todos && todos.total > 0 ? `${todos.done}/${todos.total}` : undefined;
+    const ratioPart = (todos?.remaining || !children.length) && steps ? steps : childRatio;
+    const tagText = reportedSummary ? `${label} · ${reportedSummary}` : `${label} · ${ratioPart}`;
+    return { tagColor: 'grey', tagText,
+      collapsedTitle: en ? `Task progress (${tagText})` : `任务进度（${tagText}）` };
+  }
+  if (reportedSummary) {
+    return { tagColor: settled ? 'grey' : 'blue', tagText: reportedSummary, collapsedTitle: reportedSummary };
   }
 
   if (todos && todos.total > 0) {
@@ -388,6 +408,7 @@ function summaryMeta(
 export interface BuildTaskProgressElementsOptions {
   elementId: typeof TASK_PROGRESS_TURN_ELEMENT_ID | typeof TASK_PROGRESS_STREAM_ELEMENT_ID;
   collapsed?: boolean;
+  turnEnd?: TaskProgressTurnEnd;
   codexSummary?: boolean;
   includeLeadingDivider?: boolean;
   locale?: 'zh' | 'en';
@@ -414,7 +435,7 @@ export function buildTaskProgressElements(
     renderChildRow(child, idx === progress.children.length - 1, en),
   );
   const detailBody = [...todoLines, ...childLines].join('\n');
-  const { tagColor, tagText, collapsedTitle } = summaryMeta(progress, en);
+  const { tagColor, tagText, collapsedTitle } = summaryMeta(progress, en, opts.turnEnd);
 
   const isV1 = opts.schemaVersion === '1.0';
   if (opts.collapsed || summary) {
@@ -461,7 +482,8 @@ export function buildTaskProgressElements(
   const titleLabel = en ? 'Task Progress' : '任务进度';
   const headerLine = isV1
     ? `**${titleLabel}** <font color='${tagColor}'>· ${tagText}</font>`
-    : `**${titleLabel}** <text_tag color='${tagColor}'>${tagText}</text_tag>`;
+    // Tags have no 'grey': Feishu calls it 'neutral' and paints unknown names blue.
+    : `**${titleLabel}** <text_tag color='${tagColor === 'grey' ? 'neutral' : tagColor}'>${tagText}</text_tag>`;
   const out: Array<Record<string, unknown>> = [];
   if (opts.includeLeadingDivider) {
     out.push({ tag: 'hr', element_id: `${opts.elementId}_hr` });

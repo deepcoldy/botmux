@@ -256,4 +256,82 @@ describe('PostgreSQL feedback integration', () => {
     expect(await store.settleFeedbackOutboxDelivered(rows[0].outboxId, 'first', 200, new Date().toISOString())).toBe(true);
     expect(await store.listFeedbackOutbox()).toMatchObject([{ status: 'delivered', lastError: 'webhook_outcome_unknown:second' }]);
   });
+
+  it('corrects late native IDs in existing events without requeuing delivered outbox', async () => {
+    const { store } = await fixture();
+    const webhookDestinations = [{ id: 'late-native', url: 'https://example.com/webhook', secretRef: 'secret', enabled: true, eventTypes: ['turn.completed' as const], timeoutMs: 1000 }];
+    const delivered = await store.recordTurnDelivery({
+      botAppId: 'app', sessionId: 'session', turnId: 'delivered-late-native', platform: 'lark',
+      platformAppId: 'app', platformMessageId: 'delivered-late-native', content: 'answer', cardMode: 'card', status: 'delivered', webhookDestinations,
+    });
+    await store.recordTurnTerminal({ botAppId: 'app', sessionId: 'session', turnId: 'delivered-late-native', status: 'completed' });
+    const initialCursor = (await store.readFeedbackEventsAfter({ after: 0, limit: 1 }))[0].sequence;
+    const [initialClaim] = await store.claimFeedbackOutbox({ now: Date.now() + 1000, limit: 1, claimToken: 'before-late-native' });
+    expect(initialClaim.event.data.nativeTurnId).toBeUndefined();
+    expect(await store.settleFeedbackOutboxDelivered(initialClaim.outboxId, 'before-late-native', 200, new Date().toISOString())).toBe(true);
+    const deliveredCorrection = await store.recordTurnTerminal({
+      botAppId: 'app', sessionId: 'session', turnId: 'delivered-late-native', status: 'completed', nativeTurnId: 'nt-delivered-late',
+    });
+    expect(deliveredCorrection?.nativeTurnId).toBe('nt-delivered-late');
+    expect((await store.findDeliveryById(delivered.deliveryId))?.nativeTurnId).toBe('nt-delivered-late');
+    let outbox = await store.listFeedbackOutbox();
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0]).toMatchObject({ outboxId: initialClaim.outboxId, status: 'delivered', attempts: 1 });
+    expect(outbox[0].event.data.nativeTurnId).toBe('nt-delivered-late');
+    expect(await store.claimFeedbackOutbox({ now: Date.now() + 2000, limit: 10, claimToken: 'no-duplicate-delivery' })).toEqual([]);
+    const revision = await store.readFeedbackEventsAfter({ after: initialCursor, limit: 10 });
+    expect(revision).toHaveLength(1);
+    expect(revision[0].sequence).toBeGreaterThan(initialCursor);
+    expect(revision[0]).toMatchObject({ event: { eventId: initialClaim.event.eventId, data: { nativeTurnId: 'nt-delivered-late' } } });
+    const revisionCursor = revision[0].sequence;
+    await store.recordTurnTerminal({
+      botAppId: 'app', sessionId: 'session', turnId: 'delivered-late-native', status: 'completed', nativeTurnId: 'nt-must-not-overwrite',
+    });
+    expect((await store.listTurnCompletionEvents()).find(event => event.deliveryId === delivered.deliveryId)?.payload.nativeTurnId).toBe('nt-delivered-late');
+    expect(await store.readFeedbackEventsAfter({ after: revisionCursor, limit: 10 })).toEqual([]);
+
+    const pending = await store.recordTurnDelivery({
+      botAppId: 'app', sessionId: 'session', turnId: 'pending-late-native', platform: 'lark',
+      platformAppId: 'app', platformMessageId: 'pending-late-native', content: 'answer', cardMode: 'card', status: 'delivered', webhookDestinations,
+    });
+    await store.recordTurnTerminal({ botAppId: 'app', sessionId: 'session', turnId: 'pending-late-native', status: 'completed' });
+    const initialPending = (await store.listFeedbackOutbox()).find(row => row.event.data.deliveryId === pending.deliveryId);
+    expect(initialPending.event.data.nativeTurnId).toBeUndefined();
+    await store.recordTurnTerminal({
+      botAppId: 'app', sessionId: 'session', turnId: 'pending-late-native', status: 'completed', nativeTurnId: 'nt-pending-late',
+    });
+    const completion = (await store.listTurnCompletionEvents()).find(event => event.deliveryId === pending.deliveryId);
+    expect(completion?.payload.nativeTurnId).toBe('nt-pending-late');
+    const envelope = (await store.listFeedbackEvents()).find(event => event.eventId === completion?.eventId);
+    expect(envelope?.data.nativeTurnId).toBe('nt-pending-late');
+    outbox = await store.listFeedbackOutbox();
+    expect(outbox).toHaveLength(2);
+    expect(outbox.find(row => row.outboxId === initialPending.outboxId)).toMatchObject({ status: 'pending', attempts: 0 });
+    const correctedClaim = await store.claimFeedbackOutbox({ now: Date.now() + 3000, limit: 10, claimToken: 'after-late-native' });
+    expect(correctedClaim).toHaveLength(1);
+    expect(correctedClaim[0].outboxId).toBe(initialPending.outboxId);
+    expect(correctedClaim[0].event.data.nativeTurnId).toBe('nt-pending-late');
+  });
+
+  it('commits the late native ID correction when the cursor stream tables were never created', async () => {
+    const { store, target } = await fixture();
+    // A webhook-only deployment never calls readFeedbackEventsAfter, so the lazy
+    // feedback_event_stream/_counter tables do not exist yet.
+    const streamReg = await admin!.query(`SELECT to_regclass($1) AS reg`, [`${target.schema}.feedback_event_stream`]);
+    expect(streamReg.rows[0].reg).toBeNull();
+
+    const delivery = await store.recordTurnDelivery({
+      botAppId: 'app', sessionId: 'session', turnId: 'no-stream-late', platform: 'lark',
+      platformAppId: 'app', platformMessageId: 'no-stream-late', content: 'answer', cardMode: 'card', status: 'delivered',
+    });
+    await store.recordTurnTerminal({ botAppId: 'app', sessionId: 'session', turnId: 'no-stream-late', status: 'completed' });
+    // Must not throw "relation feedback_event_stream does not exist" and roll back.
+    const corrected = await store.recordTurnTerminal({
+      botAppId: 'app', sessionId: 'session', turnId: 'no-stream-late', status: 'completed', nativeTurnId: 'nt-no-stream',
+    });
+    expect(corrected?.nativeTurnId).toBe('nt-no-stream');
+    expect((await store.findDeliveryById(delivery.deliveryId))?.nativeTurnId).toBe('nt-no-stream');
+    const completion = (await store.listTurnCompletionEvents()).find(event => event.deliveryId === delivery.deliveryId);
+    expect(completion?.payload.nativeTurnId).toBe('nt-no-stream');
+  });
 });

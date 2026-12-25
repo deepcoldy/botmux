@@ -121,6 +121,10 @@ function harness(overrides: Record<string, unknown> = {}) {
     getDashboardAdminOpenIds: () => ['ou_user_target'],
     canOperate: (_app: string, _chat: string, openId: string) => scope.getDashboardAdminOpenIds().includes(openId),
     listChatMemberOpenIds: async () => ['ou_user_target'],
+    findCurrentChatUserMembers: async (appId: string, chatId: string, openIds: readonly string[]) => {
+      const members = await scope.listChatMemberOpenIds(appId, chatId);
+      return new Set(openIds.filter(id => members.includes(id)));
+    },
     resolveUnionIdFromOpenId: async () => 'on_user',
     personOf: () => undefined,
     resolveDispatchSenderUnionId, resolveMessageSenderUnionId: vi.fn(async () => null),
@@ -1592,7 +1596,7 @@ it('creates after same-turn revoke/republication without reviving the busy hint'
   h.ds.activeInteractiveTurn = { turnId: 'om_kickoff', caller: {
     senderType: 'user', requestLarkAppId: 'cli_target', requestUserOpenId: 'ou_user_target',
   } };
-  const scope = { ds: h.ds, worker, t: 'test', botCfg: {}, randomBytes,
+  const scope = { ds: h.ds, worker, workerGeneration: h.ds.workerGeneration, t: 'test', botCfg: {}, randomBytes,
     logger: { warn: vi.fn(), error: vi.fn() },
     currentGatewayCallerOpenId: (ds: any, turnId: string) => pickTurnReplyTarget(ds.session, turnId)?.senderOpenId,
     currentTurnProcessIdentities: () => undefined,
@@ -1881,6 +1885,25 @@ describe('talker schedule creation (scheduleCreateByTalkers)', () => {
     expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_operator_denied' } });
     expect(h.scope.listChatMemberOpenIds).toHaveBeenCalledWith('cli_target', 'oc_chat');
     expect(h.scope.scheduler.addTask).not.toHaveBeenCalled();
+  });
+
+  it('uses the targeted 10000-member findCurrentChatUserMembers probe on creation instead of listChatMemberOpenIds (#5746)', async () => {
+    const h = talkerHarness();
+    const listMembers = vi.fn(async () => {
+      throw new Error('listChatMemberOpenIds should not be called by creation gate');
+    });
+    const targetedProbe = vi.fn(async (_app: string, _chat: string, ids: readonly string[]) => new Set(ids));
+    h.scope.listChatMemberOpenIds = listMembers;
+    h.scope.findCurrentChatUserMembers = targetedProbe;
+    expect(await h.run()).toMatchObject({ status: 201, value: { task: { ownerAccess: 'talk' } } });
+    expect(targetedProbe).toHaveBeenCalledWith('cli_target', 'oc_chat', ['ou_user_target']);
+    expect(listMembers).not.toHaveBeenCalled();
+
+    const denied = talkerHarness();
+    denied.scope.listChatMemberOpenIds = listMembers;
+    denied.scope.findCurrentChatUserMembers = vi.fn(async () => new Set<string>());
+    expect(await denied.run()).toMatchObject({ status: 403, value: { error: 'schedule_talker_operator_denied' } });
+    expect(denied.scope.scheduler.addTask).not.toHaveBeenCalled();
   });
 
   it('lets a p2p talker schedule into the private chat without a membership lookup', async () => {

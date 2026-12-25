@@ -73,11 +73,13 @@ import {
   DecisionCards,
   TaskBoardCard,
   TASK_BOARD_ACTION_DONE,
+  MAX_TASK_BOARD_GROUP_DONE_SEQS,
   cardNoteText,
   decisionAskKey,
 } from './card.js';
 import { draftAskKey } from './ask-key.js';
 import { parseParentSpec } from './overview.js';
+import { parseBoardThreadRef } from './origin-thread.js';
 import {
   BOARD_STATE_LABELS,
   CHAT_REF_PATTERN,
@@ -138,6 +140,11 @@ export interface DecisionBoardServiceDeps {
   ownerName(): Promise<string | undefined>;
   /** 每次生成 guide 都重新发现；缺省按无用户桥处理，保持旧调用方输出不变。 */
   ownerSendMcpPluginIds?(): readonly string[];
+  /** 平台 send_as_user 的只读缓存与按需刷新；CLI/HTTP guide 会等一次确定的能力判决。 */
+  ownerSendPlatform?: {
+    cached(): boolean;
+    refresh(): Promise<boolean>;
+  };
   timeZone(): string | undefined;
   /** 批次附图拷到这里再随回合送出（沙箱会话能读的 attachments/<app>/ 下）。 */
   batchAttachmentsDir(batchId: number): string;
@@ -379,8 +386,15 @@ export class DecisionBoardService {
 
   /** 卡片同步不挡看板写入：失败只记日志（DecisionCards 内部已兜住）。 */
   private syncCard(seq: number, create = false): void {
-    this.markThreadPositionsDirty(seq);
-    if (this.cards) void this.cards.sync(seq, { create });
+    this.syncChangedCards([seq], create);
+  }
+
+  private syncChangedCards(seqs: readonly number[], create = false): void {
+    for (const seq of seqs) {
+      this.markThreadPositionsDirty(seq);
+      if (this.cards) void this.cards.sync(seq, { create });
+    }
+    // 一个事务只需要重算一次整张任务看板。
     if (this.taskBoardCard) void this.taskBoardCard.refresh();
   }
 
@@ -489,14 +503,32 @@ export class DecisionBoardService {
     };
   }
 
-  guide(): { effective: string; preset: string } {
+  private renderGuide(platformSupported: boolean): { effective: string; preset: string } {
     const locale = this.deps.locale();
     const steward = this.deps.steward();
-    const options = { ownerSendMcpPluginIds: this.deps.ownerSendMcpPluginIds?.() ?? [] };
+    const options = {
+      ownerSendMcpPluginIds: this.deps.ownerSendMcpPluginIds?.() ?? [],
+      ownerSendPlatformSupported: platformSupported,
+    };
     return {
       effective: composeStewardGuide(steward, locale, this.deps.ownerOpenId(), options),
       preset: stewardGuidePreset(locale, steward, options),
     };
+  }
+
+  guide(): { effective: string; preset: string } {
+    return this.renderGuide(this.deps.ownerSendPlatform?.cached() === true);
+  }
+
+  /** The CLI and HTTP guide prefer a fresh platform capability verdict. Existing
+   * synchronous settings previews keep using the cached value. */
+  async freshGuide(): Promise<{ effective: string; preset: string }> {
+    let supported = this.deps.ownerSendPlatform?.cached() === true;
+    if ((this.deps.ownerSendMcpPluginIds?.() ?? []).length === 0 && this.deps.ownerSendPlatform) {
+      try { supported = await this.deps.ownerSendPlatform.refresh(); }
+      catch { supported = false; }
+    }
+    return this.renderGuide(supported);
   }
 
   // ─── CLI ─────────────────────────────────────────────────────────────────
@@ -737,7 +769,7 @@ export class DecisionBoardService {
     const action = typeof req.action === 'string' ? req.action : '';
     if (action === 'guide') {
       this.requireSteward();
-      return { guide: this.guide().effective };
+      return { guide: (await this.freshGuide()).effective };
     }
     this.requireSteward();
     if (action === 'hook-sync-target' && !stewardBoardSyncHookOn(this.deps.steward())) return { synced: false };
@@ -1538,22 +1570,73 @@ export class DecisionBoardService {
   private taskBoardClick(click: BoardCardClick): BoardCardClickResult {
     const board = this.taskBoardCard;
     const v = click.value;
-    if (!board || v.app !== this.appId || v.action !== TASK_BOARD_ACTION_DONE || v.kind !== 'task_done') {
+    if (!board || v.app !== this.appId || v.action !== TASK_BOARD_ACTION_DONE
+      || (v.kind !== 'task_done' && v.kind !== 'task_done_group')) {
       return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
     }
     const owner = this.deps.ownerOpenId();
     if (!owner || click.operatorOpenId !== owner) {
       return { toast: { type: 'error', content: this.deps.locale() === 'en' ? 'Only the owner can operate' : '只有 owner 可以操作' } };
     }
-    const seq = typeof v.seq === 'number' ? v.seq : typeof v.seq === 'string' && /^\d{1,9}$/.test(v.seq) ? Number(v.seq) : NaN;
-    if (!Number.isSafeInteger(seq) || seq <= 0) return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
     const actor = click.operatorUnionId && /^[A-Za-z0-9_-]{1,128}$/.test(click.operatorUnionId) ? `u:${click.operatorUnionId}` : 'owner';
-    const changed = this.store().finishTaskFromCard(this.appId, seq, actor, undefined, this.deps.locale());
+
+    let changedSeqs: number[];
+    if (v.kind === 'task_done') {
+      const seq = typeof v.seq === 'number' ? v.seq : typeof v.seq === 'string' && /^\d{1,9}$/.test(v.seq) ? Number(v.seq) : NaN;
+      if (!Number.isSafeInteger(seq) || seq <= 0) return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+      const cascade = v.cascade === true || v.cascade === 'true';
+      if (cascade) {
+        changedSeqs = this.store().finishTasksFromCard(this.appId, [seq], actor, undefined, this.deps.locale(), {
+          cascadeChildren: true, groupAction: false,
+        });
+      } else {
+        changedSeqs = this.store().finishTaskFromCard(this.appId, seq, actor, undefined, this.deps.locale()) ? [seq] : [];
+      }
+    } else {
+      const rawSeqs = Array.isArray(v.seqs)
+        ? v.seqs
+        : typeof v.seqs === 'string' && v.seqs.trim()
+          ? v.seqs.split(',')
+          : undefined;
+      if (!rawSeqs || rawSeqs.length === 0 || rawSeqs.length > MAX_TASK_BOARD_GROUP_DONE_SEQS) {
+        return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+      }
+      const parsedSeqs: number[] = [];
+      for (const entry of rawSeqs) {
+        const n = typeof entry === 'number'
+          ? entry
+          : typeof entry === 'string' && /^\d{1,9}$/.test(entry.trim())
+            ? Number(entry.trim())
+            : NaN;
+        if (!Number.isSafeInteger(n) || n <= 0) {
+          return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+        }
+        parsedSeqs.push(n);
+      }
+      const originThread = typeof v.origin === 'string' ? parseBoardThreadRef(v.origin)?.ref : undefined;
+      if (!originThread) {
+        return { toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable } };
+      }
+      changedSeqs = this.store().finishTasksFromCard(this.appId, parsedSeqs, actor, undefined, this.deps.locale(), {
+        cascadeChildren: true,
+        groupAction: true,
+        originThread,
+        stewardChatId: this.deps.steward()?.chatId,
+      });
+    }
+
+    const changed = changedSeqs.length > 0;
     let current = true;
     try {
       current = !click.messageId || board.isCurrentCard(click.messageId);
       const rendered = board.render(current ? undefined : 'collapsed');
       if (current && click.messageId) board.noteRendered(click.messageId, rendered.hash);
+      if (!changed) {
+        return {
+          card: rendered.card,
+          toast: { type: 'warning', content: CARD_TOASTS[this.deps.locale()].unavailable },
+        };
+      }
       return { card: rendered.card };
     } catch (error) {
       this.deps.log('warn', `[decision-board] task board callback render failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -1561,8 +1644,11 @@ export class DecisionBoardService {
         ? (this.deps.locale() === 'en' ? 'Marked done' : '已标记完成')
         : CARD_TOASTS[this.deps.locale()].unavailable } };
     } finally {
-      if (changed) this.syncCard(seq);
-      else if (!current) void board.refresh();
+      if (changed) {
+        this.syncChangedCards(changedSeqs);
+      } else if (!current) {
+        void board.refresh();
+      }
     }
   }
 

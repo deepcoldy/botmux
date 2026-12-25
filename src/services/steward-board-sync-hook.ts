@@ -3,6 +3,7 @@ import { isAbsolute, join } from 'node:path';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { normalizeStewardConfig, stewardBoardSyncHookOn } from '../core/decision-board/model.js';
+import { boardSyncHookProtocolFor, type BoardSyncHookProtocol } from '../core/decision-board/board-sync-clis.js';
 import { findAuthenticatedAncestorSessionContext } from '../core/session-marker.js';
 import type { Session } from '../types.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
@@ -24,7 +25,11 @@ const MAX_STATE_BYTES = 65_536;
 const LOCK_WAIT_MS = 1_000;
 const OPEN_STATES = new Set(['decide', 'accept', 'active', 'waiting']);
 const TERMINAL_STATES = new Set(['done', 'closed']);
-type HookResult = { decision?: 'continue'; reason?: string };
+export type StewardBoardSyncHookResult = {
+  decision?: 'continue' | 'block';
+  reason?: string;
+  followup_message?: string;
+};
 type HookRecord = Record<string, unknown>;
 interface Match { seq: number; title: string; state: string; updated_at: number }
 interface LinkRow extends Match { kind: string; ref: string }
@@ -34,6 +39,8 @@ export interface StewardBoardSyncHookDeps {
   syncTarget(input: { sessionId: string; larkAppId: string; links: string[] }): Promise<boolean>;
   /** Test seam for a persistent CLI's worker marker. */
   startPid?: number;
+  /** Optional CLI identifier passed from `botmux hook <cliId> board-sync`. */
+  cliId?: string;
 }
 
 function readScratchState(path: string): unknown {
@@ -184,27 +191,98 @@ function stateSignals(raw: unknown): BoardHookSignals {
   return signals;
 }
 
-/** Fail-open Antigravity v2 hook protocol. No app id means no config, session or board IO. */
-export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.ProcessEnv, deps: StewardBoardSyncHookDeps): Promise<HookResult> {
+function normalizeHookEvent(input: HookRecord): 'PostToolUse' | 'Stop' | null {
+  const raw = typeof input.hookEventName === 'string' && input.hookEventName
+    ? input.hookEventName
+    : typeof input.hook_event_name === 'string' ? input.hook_event_name : '';
+  if (raw === 'PostToolUse' || raw === 'postToolUse' || raw === 'post_tool_use' || raw === 'afterShellExecution') return 'PostToolUse';
+  if (raw === 'Stop' || raw === 'stop') return 'Stop';
+  return null;
+}
+
+function resolveHookProtocol(input: HookRecord, cliId?: string): BoardSyncHookProtocol {
+  const explicit = boardSyncHookProtocolFor(cliId);
+  if (explicit) return explicit;
+  // Infer protocol from native payload fields when invoked via generic `botmux hook board-sync` or direct unit call.
+  if (input.hookEventName === 'PostToolUse' || input.hookEventName === 'Stop'
+    || input.terminationReason !== undefined || input.artifactDirectoryPath !== undefined || input.toolCall !== undefined) {
+    return 'antigravity';
+  }
+  if (input.hook_event_name === 'postToolUse' || input.hook_event_name === 'afterShellExecution'
+    || input.hook_event_name === 'stop' || input.loop_count !== undefined || input.conversation_id !== undefined) {
+    return 'cursor';
+  }
+  if (input.hookEventName === 'post_tool_use' || input.hookEventName === 'stop'
+    || input.stopHookActive !== undefined || input.toolName !== undefined) {
+    return 'grok';
+  }
+  return 'claude';
+}
+
+function stopAllowedForProtocol(protocol: BoardSyncHookProtocol, input: HookRecord): boolean {
+  if (protocol === 'antigravity') {
+    return input.terminationReason === 'NO_TOOL_CALL' && input.continuationActive !== true;
+  }
+  if (protocol === 'cursor') {
+    if (input.status !== undefined && input.status !== 'completed') return false;
+    if (typeof input.loop_count === 'number' && input.loop_count > 0) return false;
+    return input.stop_hook_active !== true && input.continuationActive !== true;
+  }
+  // Claude Code / Seed / Relay / Codex / Codex App / Grok
+  if (input.stop_hook_active === true || input.stopHookActive === true || input.continuationActive === true) return false;
+  // Subagent stop hooks carry a distinct agent_id; only guard the main turn.
+  if (typeof input.agent_id === 'string' && input.agent_id.trim() && input.agent_id !== input.session_id) return false;
+  // Grok also fires a passive Stop at session teardown (`reason: 'channel_closed' | 'shutdown'`).
+  if (protocol === 'grok' && typeof input.reason === 'string' && input.reason !== '' && input.reason !== 'end_turn') return false;
+  return true;
+}
+
+function formatStopContinuation(protocol: BoardSyncHookProtocol, reason: string): StewardBoardSyncHookResult {
+  if (protocol === 'antigravity') return { decision: 'continue', reason };
+  if (protocol === 'cursor') return { followup_message: reason };
+  return { decision: 'block', reason };
+}
+
+function resolveConversationId(protocol: BoardSyncHookProtocol, input: HookRecord, session: string): string | null {
+  if (protocol === 'antigravity') {
+    return typeof input.conversationId === 'string' && ID.test(input.conversationId) ? input.conversationId : null;
+  }
+  const candidates = [input.conversationId, input.conversation_id, input.session_id, input.sessionId, session];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string' && ID.test(candidate)) return candidate;
+  }
+  return null;
+}
+
+/** Fail-open multi-agent board sync hook protocol. No app id means no config, session or board IO. */
+export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.ProcessEnv, deps: StewardBoardSyncHookDeps): Promise<StewardBoardSyncHookResult> {
   try {
     const app = env.BOTMUX_LARK_APP_ID ?? '';
     if (!ID.test(app)) return {};
-    const input = hookObject(payload), event = input.hookEventName;
-    if (event === 'Stop') {
-      if (input.terminationReason !== 'NO_TOOL_CALL' || input.continuationActive === true) return {};
-    } else if (event !== 'PostToolUse') return {};
+    const input = hookObject(payload);
+    const event = normalizeHookEvent(input);
+    if (!event) return {};
+    const protocol = resolveHookProtocol(input, deps.cliId);
+    if (event === 'Stop' && !stopAllowedForProtocol(protocol, input)) return {};
     const steward = stewardConfig(app, env);
     if (!steward) return {};
     const session = env.BOTMUX_SESSION_ID ?? '', chat = env.BOTMUX_CHAT_ID ?? '';
-    const conversation = input.conversationId, directory = input.artifactDirectoryPath;
-    if (!ID.test(session) || typeof conversation !== 'string' || !ID.test(conversation) || typeof directory !== 'string' || !isAbsolute(directory)) return {};
-    const scratch = join(directory, 'scratch'), path = join(scratch, STATE_FILE);
+    if (!ID.test(session)) return {};
+    const conversation = resolveConversationId(protocol, input, session);
+    if (!conversation) return {};
+    const directory = input.artifactDirectoryPath;
+    if (protocol === 'antigravity' && (typeof directory !== 'string' || !isAbsolute(directory))) return {};
+    const data = resolveBotmuxDataDir({ env });
+    const scratch = typeof directory === 'string' && isAbsolute(directory)
+      ? join(directory, 'scratch')
+      : join(data, 'steward-board-sync', session);
+    const path = join(scratch, STATE_FILE);
     // The first Post can hold the lock before it creates the ledger file.
     if (event === 'Stop' && !existsSync(scratch)) return {};
     const privateChatPending = !steward.chatId && steward.taskBoardCard === true;
     let signals = event === 'PostToolUse' ? stewardBoardHookSignals(input, chat, steward.chatId, privateChatPending) : { flags: {}, targets: [] };
     if (event === 'PostToolUse' && !Object.keys(signals.flags).length && !signals.targets.length) return {};
-    const data = resolveBotmuxDataDir({ env }), record = sessionRecord(data, app, session);
+    const record = sessionRecord(data, app, session);
     if (record.assistantOwnerOpenId || (record.larkAppId && record.larkAppId !== app) || (record.sessionId && record.sessionId !== session)) return {};
     let stewardChat = steward.chatId;
     if (privateChatPending) {
@@ -264,7 +342,7 @@ export async function runStewardBoardSyncHook(payload: unknown, env: NodeJS.Proc
       current.continued = true;
       states.delete(key); states.set(key, current);
       writeLedger(path, states);
-      return { decision: 'continue', reason };
+      return formatStopContinuation(protocol, reason);
     }, { maxWaitMs: LOCK_WAIT_MS });
   } catch { return {}; }
 }

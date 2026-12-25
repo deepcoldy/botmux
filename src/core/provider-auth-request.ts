@@ -45,7 +45,7 @@ export interface ProviderAuthResult {
  *  mistake the claimed `pending` state for a successfully delivered link. */
 interface RecentAuthEntry {
   at: number;
-  status: 'pending' | 'undeliverable' | 'out_of_range';
+  status: 'pending' | 'undeliverable' | 'content_rejected' | 'out_of_range';
   inflight?: Promise<ProviderAuthResult>;
 }
 
@@ -224,8 +224,8 @@ export async function deliverProviderLink(
     // Return a per-call copy so the IPC layer's per-call `message` augmentation
     // cannot mutate the object another concurrent request serializes.
     if (last.inflight) return { ...(await last.inflight) };
-    if (last.status === 'out_of_range') {
-      return withChannel({ status: 'undeliverable', delivery: 'out_of_range', message: t('provider_auth.out_of_range', vars, locale) });
+    if (last.status === 'out_of_range' || last.status === 'content_rejected') {
+      return withChannel({ status: 'undeliverable', delivery: last.status, message: t(`provider_auth.${last.status}`, vars, locale) });
     }
     return withChannel(last.status === 'pending'
       ? { status: 'pending', message: t('provider_auth.pending', vars, locale) }
@@ -244,7 +244,7 @@ export async function deliverProviderLink(
       // A delivery that outlived its claim must not overwrite a newer attempt.
       // dm_failed is also used for unknown post-write outcomes, so it never
       // proves that releasing the claim would be safe.
-      recent.set(key, { at, status: delivery === 'out_of_range' ? 'out_of_range' : delivery === 'dm_failed' ? 'undeliverable' : 'pending' });
+      recent.set(key, { at, status: delivery === 'out_of_range' || delivery === 'content_rejected' ? delivery : delivery === 'dm_failed' ? 'undeliverable' : 'pending' });
     }
     if (provider === 'meego' && link.deliveryId
       && (delivery === 'inline' || delivery === 'dm' || delivery === 'ephemeral' || delivery === 'platform_dm')) {
@@ -257,7 +257,8 @@ export async function deliverProviderLink(
       case 'platform_dm': return withChannel({ status: 'delivered', delivery, message: t('provider_auth.delivered_platform', vars, locale) });
       case 'cancelled_before_write':
       case 'dm_failed': return withChannel({ status: 'undeliverable', delivery: 'dm_failed', message: t('provider_auth.undeliverable', vars, locale) });
-      case 'out_of_range': return withChannel({ status: 'undeliverable', delivery, message: t('provider_auth.out_of_range', vars, locale) });
+      case 'content_rejected':
+      case 'out_of_range': return withChannel({ status: 'undeliverable', delivery, message: t(`provider_auth.${delivery}`, vars, locale) });
     }
   };
   const inflight = run();

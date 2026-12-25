@@ -25,7 +25,7 @@ import {
 } from '../src/core/dsh-tui-env.js';
 import { planChildSpawnEnv } from '../src/core/child-spawn-env.js';
 import { buildBotmuxEnvAssignments, shellWrapperScript } from '../src/adapters/backend/tmux-backend.js';
-import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
+import { sessionChildEnvWithInject } from '../src/core/session-env.js';
 
 /** The three markers the launcher owns (bin/dsh-tui `setResumeEnv`). */
 const RESUME_MARKERS = [
@@ -205,7 +205,7 @@ describe('dshTuiResumeEnvUnset', () => {
 describe('spawn paths consume the plan', () => {
   it('pty backend: the merged child env carries no marker (inject layer overlaid last)', () => {
     const plan = planChildSpawnEnv({ baseEnv: inheritedBase(), botEnv: botEnv(), scope: FRESH });
-    const env = ptyChildEnv({
+    const env = sessionChildEnvWithInject({
       env: plan.childEnv as Record<string, string>,
       injectEnv: plan.injectEnv,
       unsetEnv: plan.unsetEnv,

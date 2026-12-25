@@ -20,6 +20,13 @@ import {
   parseDurableSessionControlClaim,
 } from '../src/services/durable-lark-session-control.js';
 import { createDurableLarkSessionControlRuntime } from '../src/services/durable-lark-session-control-runtime.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
+import { guardCloseEffectWithBusyConfirmation } from '../src/core/session-close-busy-runtime.js';
+import {
+  SESSION_CLOSE_ADMISSION_TIMEOUT_MS,
+  tryWithBotTurnMutation,
+  withBotTurnAdmission,
+} from '../src/core/bot-turn-mutation-gate.js';
 import {
   DurableActiveTakeoverUnsupportedError,
   DurableSessionControlOwnerHandoffError,
@@ -38,6 +45,19 @@ import { parseDurableLarkOutboxRecord } from '../src/services/durable-lark-outbo
 import { startDurableOutboxPump } from '../src/services/durable-outbox-pump.js';
 
 const tempDirs: string[] = [];
+
+function activeStatusCard(
+  current: DaemonSession,
+  closeBusy?: Parameters<typeof buildStreamingCard>[30],
+): string {
+  return buildStreamingCard(
+    current.session.sessionId, 'om_root', '', 'Control Session', '', current.lastScreenStatus ?? 'idle',
+    'claude-code', 'hidden', undefined, undefined, false, false, 'zh', undefined, undefined,
+    false, undefined, undefined, undefined, undefined,
+    undefined, undefined, false, undefined, false, undefined, true,
+    undefined, undefined, undefined, closeBusy,
+  );
+}
 
 function session(overrides: Partial<Session> = {}): Session {
   return {
@@ -72,16 +92,20 @@ function commitLease(): SessionLease {
   return { sessionKey: 'om_root::cli_test', ownerId: 'session-owner', epoch: 1, leaseUntil: 60_000 };
 }
 
-function control(action: 'close' | 'resume' = 'close') {
+function control(
+  action: 'close' | 'resume' = 'close',
+  valueOverrides: Record<string, string> = {},
+  eventKey = action,
+) {
   const data = {
-    event_id: `evt_${action}`,
-    action: { value: { action, session_id: 'session-1', root_id: 'om_root' } },
+    event_id: `evt_${eventKey}`,
+    action: { value: { action, session_id: 'session-1', root_id: 'om_root', ...valueOverrides } },
     operator: { open_id: 'ou_operator' },
     context: { open_message_id: 'om_card' },
   };
   const event = durableLarkSessionControlEvent({
     larkAppId: 'cli_test',
-    eventId: durableLarkSessionControlEventId('cli_test', `evt_${action}`),
+    eventId: durableLarkSessionControlEventId('cli_test', `evt_${eventKey}`),
     partitionKey: durableLarkSessionControlPartition('cli_test', 'session-1'),
     data,
     now: 2,
@@ -622,6 +646,244 @@ describe('durable Lark session control runtime', () => {
     expect(runtime.ownedPartitionKeys()).toEqual([
       'lark-session-control:cli_test:interactive:session-1',
     ]);
+    await facade.stop();
+    await store.close();
+  });
+
+  it('refreshes a busy close in place with callback toast data and closes after native confirmation', async () => {
+    let now = 10;
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-busy-close-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => now });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    let persisted = session();
+    let active: DaemonSession | undefined = {
+      session: persisted,
+      larkAppId: 'cli_test',
+      chatId: 'oc_chat',
+      streamCardId: 'om_card',
+      worker: { killed: false },
+      workerReady: true,
+      lastScreenStatus: 'idle',
+      pendingPrompt: 'queued follow-up',
+      backgroundTaskCount: 2,
+    } as DaemonSession;
+    await admitDurableLarkSession({ facade, message: message(), session: persisted });
+    const closeSession = vi.fn(async () => {
+      persisted = { ...persisted, status: 'closed', closedAt: '2026-12-22T00:01:00.000Z' };
+      active = undefined;
+      return { ok: true, outcome: 'closed' as const, alreadyClosed: false };
+    });
+    const guardCloseEffect = vi.fn(async (_sessionId: string, effect: () => Promise<void>) =>
+      guardCloseEffectWithBusyConfirmation(
+        () => active,
+        effect,
+        action => tryWithBotTurnMutation('cli_test', SESSION_CLOSE_ADMISSION_TIMEOUT_MS, action),
+      ));
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => [persisted],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => '{"header":{"title":"closed"}}',
+      buildActiveCard: activeStatusCard,
+      guardCloseEffect,
+      closeResidualText: () => 'residual',
+      closeRefusedText: error => error,
+      resumeRefusedText: error => error,
+      now: () => now,
+    });
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    const run = async (input: ReturnType<typeof control>) => {
+      await expect(dispatch(input.control, {
+        claim: input.claim,
+        signal: new AbortController().signal,
+      })).resolves.toEqual({ kind: 'settled' });
+      const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+      const output = await store.readOutbox(`control_update_${digest}`);
+      return parseDurableLarkOutboxRecord(output!).content;
+    };
+
+    const first = control('close', {}, 'close_busy_first');
+    const activeJson = await run(first);
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(guardCloseEffect).toHaveBeenCalledOnce();
+    const activeCard = JSON.parse(activeJson);
+    const close = activeCard.elements.find((element: any) => element.tag === 'action')
+      .actions.find((button: any) => button.value?.action === 'close');
+    expect(close.value).toMatchObject({
+      action: 'close', confirm_busy: '1', session_id: 'session-1', root_id: 'om_root',
+    });
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_queued', undefined, 'zh'));
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_background', { count: 2 }, 'zh'));
+    expect(activeJson).not.toContain('busy_close_cancel');
+    expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('active');
+    const firstDigest = createHash('sha256').update(first.control.operationId).digest('hex');
+    expect(await store.readOutbox(`control_notice_${firstDigest}`)).toBeUndefined();
+
+    const readOutbox = store.readOutbox.bind(store);
+    const cardOutboxId = `control_update_${firstDigest}`;
+    const persistedCardOutbox = await readOutbox(cardOutboxId);
+    expect(persistedCardOutbox?.state).toBe('pending');
+    const outboxSpy = vi.spyOn(store, 'readOutbox');
+    vi.useFakeTimers();
+    try {
+      for (const candidate of [
+        { state: 'pending' },
+        { state: 'reserved' },
+        { state: 'attempting' },
+        { state: 'ambiguous' },
+        { state: 'delivered', receipt: { provider: 'lark', disposition: 'discarded', reason: 'message_update_expired' } },
+        { state: 'delivered', receipt: { kind: 'abandoned', reason: 'retry window exhausted' } },
+      ] as const) {
+        outboxSpy.mockImplementation(async id =>
+          id === cardOutboxId ? { ...persistedCardOutbox!, ...candidate } : readOutbox(id));
+        const waiting = runtime.busyCloseToastBeforeAck(first.control.operationId, 50);
+        await vi.advanceTimersByTimeAsync(51);
+        await expect(waiting).resolves.toBeUndefined();
+      }
+      outboxSpy.mockImplementation(async id => id === cardOutboxId ? undefined : readOutbox(id));
+      const waiting = runtime.busyCloseToastBeforeAck(first.control.operationId, 50);
+      await vi.advanceTimersByTimeAsync(51);
+      await expect(waiting).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+    outboxSpy.mockImplementation(async id =>
+      id === cardOutboxId ? {
+        ...persistedCardOutbox!,
+        state: 'delivered' as const,
+        receipt: { provider: 'lark', operation: 'update', targetId: 'om_card' },
+      } : readOutbox(id));
+    await expect(runtime.busyCloseToastBeforeAck(first.control.operationId))
+      .resolves.toContain(t('card.close_busy.refresh_toast', undefined, 'zh'));
+    outboxSpy.mockRestore();
+
+    const stuckRead = vi.spyOn(store, 'readControlOperation')
+      .mockImplementation(() => new Promise(() => {}));
+    vi.useFakeTimers();
+    try {
+      const waiting = runtime.busyCloseToastBeforeAck(first.control.operationId, 40);
+      await vi.advanceTimersByTimeAsync(41);
+      await expect(waiting).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      stuckRead.mockRestore();
+    }
+
+    await run(control('close', {}, 'close_busy_second'));
+    expect(guardCloseEffect).toHaveBeenCalledTimes(2);
+    expect(closeSession).not.toHaveBeenCalled();
+
+    active!.lastScreenStatus = 'idle';
+    active!.backgroundTaskCount = undefined;
+    active!.pendingPrompt = undefined;
+    const legacyCancel = control('close', { busy_close_cancel: '1' }, 'legacy_busy_cancel_idle');
+    await expect(runtime.authorizeBeforeAck(legacyCancel.data)).resolves.toBe(true);
+    await run(legacyCancel);
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(guardCloseEffect).toHaveBeenCalledTimes(2);
+    expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('active');
+
+    const confirmed = control('close', { confirm_busy: '1' }, 'close_busy_confirmed');
+    await expect(runtime.authorizeBeforeAck(confirmed.data)).resolves.toBe(true);
+    expect(await run(confirmed)).toBe('{"header":{"title":"closed"}}');
+    expect(closeSession).toHaveBeenCalledOnce();
+    expect(guardCloseEffect).toHaveBeenCalledTimes(2);
+    expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('closed');
+    await facade.stop();
+    await store.close();
+  });
+
+  it('re-checks after the closed-card await when a new admission arrives before the close effect', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-busy-race-'));
+    tempDirs.push(dir);
+    const store = new SqliteDurableCoordinationStore(join(dir, 'coordination.db'), { now: () => 10 });
+    const facade = createDurableSessionFacade({ store, ownerId: 'session-owner' });
+    let persisted = session();
+    let active: DaemonSession | undefined = {
+      session: persisted,
+      larkAppId: 'cli_test',
+      chatId: 'oc_chat',
+      streamCardId: 'om_card',
+      worker: { killed: false },
+      workerReady: true,
+      lastScreenStatus: 'idle',
+    } as DaemonSession;
+    await admitDurableLarkSession({ facade, message: message(), session: persisted });
+    const closeSession = vi.fn(async () => {
+      persisted = { ...persisted, status: 'closed' };
+      active = undefined;
+      return { ok: true, outcome: 'closed' as const };
+    });
+    const closedCardStarted = Promise.withResolvers<void>();
+    const closedCardRelease = Promise.withResolvers<string>();
+    const runtime = createDurableLarkSessionControlRuntime({
+      larkAppId: 'cli_test',
+      privateCard: false,
+      store,
+      facade: () => facade,
+      listActiveSessions: () => active ? [active] : [],
+      findActiveSession: () => active,
+      listPersistedSessions: () => [persisted],
+      getPersistedSession: () => persisted,
+      materializeClosedSession: value => value,
+      canOperate: () => true,
+      closeSession,
+      resumeSession: async () => ({ ok: false, error: 'not_closed' }),
+      buildClosedCard: () => {
+        closedCardStarted.resolve();
+        return closedCardRelease.promise;
+      },
+      buildActiveCard: activeStatusCard,
+      guardCloseEffect: (_sessionId, effect) => guardCloseEffectWithBusyConfirmation(
+        () => active,
+        effect,
+        action => tryWithBotTurnMutation('cli_test', SESSION_CLOSE_ADMISSION_TIMEOUT_MS, action),
+      ),
+      closeResidualText: () => 'residual',
+      closeRefusedText: error => error,
+      resumeRefusedText: error => error,
+      now: () => 10,
+    });
+    const dispatch = createDurableSessionControlDispatch({
+      store,
+      sessionOwnerId: facade.ownerId,
+      resolve: runtime.resolve,
+    });
+    const input = control('close', {}, 'close_busy_admission_race');
+    const running = dispatch(input.control, {
+      claim: input.claim,
+      signal: new AbortController().signal,
+    });
+    await closedCardStarted.promise;
+    await withBotTurnAdmission('cli_test', () => {
+      active!.lastScreenStatus = 'working';
+    });
+    closedCardRelease.resolve('{"header":{"title":"closed"}}');
+    await expect(running).resolves.toEqual({ kind: 'settled' });
+
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('active');
+    const digest = createHash('sha256').update(input.control.operationId).digest('hex');
+    const output = await store.readOutbox(`control_update_${digest}`);
+    const card = JSON.parse(parseDurableLarkOutboxRecord(output!).content);
+    const close = card.elements.find((element: any) => element.tag === 'action')
+      .actions.find((button: any) => button.value?.action === 'close');
+    expect(close.value.confirm_busy).toBe('1');
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_main', undefined, 'zh'));
     await facade.stop();
     await store.close();
   });
@@ -1977,6 +2239,7 @@ describe('durable Lark session control runtime', () => {
 
   it.each([
     'workspace_retired',
+    'legacy_tmates_retirement',
     'deferred_unmaterialized',
     'not_found',
     'not_closed',

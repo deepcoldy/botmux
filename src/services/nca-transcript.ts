@@ -1,3 +1,5 @@
+import { basename } from 'node:path';
+import { drainV2, type V2State } from './nca-session-v2.js';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import { scanJsonlFromOffset } from './jsonl-cursor.js';
 
@@ -16,6 +18,7 @@ interface NcaTranscriptRecord {
 }
 
 interface NcaTranscriptState {
+  v2?: V2State;
   attempt?: { turn: string; id: string; text: string };
   accepted?: { turn: string; text: string };
 }
@@ -23,6 +26,10 @@ interface NcaTranscriptState {
 /** The default NCA loop records intermediate model attempts alongside the
  * final answer. Forward only the accepted text at the native turn boundary. */
 export function drainNcaTranscript(path: string, offset: number, previous?: NcaTranscriptState) {
+  if (basename(path) === 'session.v2.jsonl') {
+    const { state: v2, ...result } = drainV2(path, offset, previous?.v2);
+    return { ...result, state: { v2 } as NcaTranscriptState };
+  }
   const state: NcaTranscriptState = { ...previous };
   const events: CodexBridgeEvent[] = [];
   const cursor = scanJsonlFromOffset(path, offset, {

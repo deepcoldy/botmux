@@ -9,7 +9,8 @@ import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { ensureClaudeFolderTrust } from '../src/core/worker-pool.js';
-import { prepareWorkflowClaudeTrust, updateClaudeStateFile } from '../src/core/claude-folder-trust.js';
+import { removeOwnedClaudeGateway } from '../src/core/plugins/mcp/gateway-installer.js';
+import { hasExplicitClaudeFolderTrustDenial, prepareWorkflowClaudeTrust, updateClaudeStateFile } from '../src/core/claude-folder-trust.js';
 
 describe('ensureClaudeFolderTrust', () => {
   let home: string;
@@ -74,6 +75,19 @@ describe('ensureClaudeFolderTrust', () => {
     expect(JSON.parse(readFileSync(configPath(), 'utf8')).projects[canonical()].hasTrustDialogAccepted).toBe(false);
   });
 
+  it('reads only the current realpath explicit denial for the auto-confirm guard', () => {
+    expect(hasExplicitClaudeFolderTrustDenial(workDir, configPath())).toBe(false);
+    writeFileSync(configPath(), JSON.stringify({ projects: {
+      [canonical()]: { hasTrustDialogAccepted: false },
+      '/other': { hasTrustDialogAccepted: false },
+    } }));
+    expect(hasExplicitClaudeFolderTrustDenial(workDir, configPath())).toBe(true);
+    const other = mkdtempSync(join(home, 'unrelated-'));
+    expect(hasExplicitClaudeFolderTrustDenial(other, configPath())).toBe(false);
+    writeFileSync(configPath(), '{');
+    expect(hasExplicitClaudeFolderTrustDenial(workDir, configPath())).toBe(false);
+  });
+
   it('leaves a concurrent Claude writer alone and merges its committed state on the next attempt', () => {
     const lock = configPath() + '.lock';
     mkdirSync(lock);
@@ -134,6 +148,23 @@ describe('ensureClaudeFolderTrust', () => {
     expect(JSON.parse(readFileSync(isolated, 'utf8')).projects).toEqual({
       '/local': { keep: true }, [canonical()]: { hasTrustDialogAccepted: false },
     });
+  });
+
+  it.each([false, true])('drops the legacy gateway from seeded or existing isolated state (existing %s)', existing => {
+    const isolated = join(home, 'isolated.json');
+    const keep = { command: 'keep' };
+    const state = JSON.stringify({
+      hasCompletedOnboarding: true, projects: { [canonical()]: { hasTrustDialogAccepted: true } },
+      mcpServers: { keep, botmux: { env: { BOTMUX_MCP_GATEWAY: '1' } } },
+    });
+    writeFileSync(configPath(), state);
+    if (existing) writeFileSync(isolated, state);
+    const seed = loadWorkerFunction<(path: string, cwd: string, log: () => void, source: string, cliId: string) => void>(
+      'seedAndTrustClaudeState', { readFileSync, realpathSync, updateClaudeStateFile, removeOwnedClaudeGateway, isWorkflowWorker: () => false },
+    );
+    seed(isolated, workDir, () => {}, configPath(), 'claude-code');
+    expect(JSON.parse(readFileSync(isolated, 'utf8')).mcpServers).toEqual({ keep });
+    expect(readFileSync(configPath(), 'utf8')).toBe(state);
   });
 
   it.each([false, true])('finishes onboarding without inferring trust from a damaged source (existing profile %s)', existing => {

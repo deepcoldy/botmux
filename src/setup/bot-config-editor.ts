@@ -1,4 +1,3 @@
-import { isTMatesSelection } from '../adapters/tmates/selection.js';
 import type { CliId } from '../adapters/cli/types.js';
 import { CLI_DISPLAY_NAMES } from '../adapters/cli/display-names.js';
 import { RETIRED_CLIS, retiredCliNotice } from '../adapters/cli/retired-cli.js';
@@ -68,6 +67,7 @@ export const CLI_ID_CHOICES: Record<string, CliId> = {
   '39': 'qodercli',
   '40': 'onlyloops',
   '41': 'linbo',
+  '42': 'dsh-web',
 };
 
 const VALID_CLI_IDS: ReadonlySet<string> = new Set(Object.values(CLI_ID_CHOICES));
@@ -771,11 +771,18 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
     const backendType = input.backendType.trim();
     if (backendType === '-') {
       delete out.backendType;
+      // An explicit clear supersedes the legacy pty migration origin; otherwise
+      // the stale marker keeps redirecting OSC-CLI bots to tmux even though the
+      // operator chose to follow the daemon default.
+      delete out.backendTypeMigratedFrom;
     } else if (backendType) {
-      if (backendType !== 'pty' && backendType !== 'tmux' && backendType !== 'herdr' && backendType !== 'zellij' && backendType !== 'zmx' && backendType !== 'hc' && backendType !== 'riff' && backendType !== 'mojo' && backendType !== 'remote-runner') {
-        throw new Error(`backendType must be "pty", "tmux", "herdr", "zellij", "zmx", "hc", "riff", "mojo", or "remote-runner": ${backendType}`);
+      if (backendType !== 'tmux' && backendType !== 'herdr' && backendType !== 'zellij' && backendType !== 'zmx' && backendType !== 'hc' && backendType !== 'riff' && backendType !== 'mojo' && backendType !== 'remote-runner') {
+        throw new Error(`backendType must be "tmux", "hc", "herdr", "zellij", "zmx", "riff", "mojo", or "remote-runner": ${backendType}`);
       }
       out.backendType = backendType;
+      // Same explicit-choice precedence as updateBotBackendType in
+      // backend-type-store: a deliberate backend edit drops the pty origin.
+      delete out.backendTypeMigratedFrom;
     }
   }
 
@@ -829,8 +836,5 @@ export function applyBotConfigEdits<T extends Record<string, any>>(
     }
   }
 
-  if (out.apiOnly && isTMatesSelection(out.cliId, out.wrapperCli)) {
-    throw new Error('TMates requires a Feishu/Lark bot.');
-  }
   return normalizeBotConfig(out) as T;
 }

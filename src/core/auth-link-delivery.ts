@@ -15,13 +15,16 @@
  * a card only the initiator can see in this group, where the chat supports one
  * (plain groups; topic groups refuse it). Failing all of these, the group is
  * told why — for an availability refusal, that the bot's admins were asked to
- * add the person — and the link itself is never posted.
+ * add the person; for a card or message Feishu rejected, the error code to pass
+ * on to them — and the link itself is never posted.
  */
 import { t, type Locale } from '../i18n/index.js';
+import { logger } from '../utils/logger.js';
 import { getLarkGatePriorAttemptErrors } from '../im/lark/api-gate.js';
+import { larkContentRejectionCode } from '../im/lark/content-audit.js';
 import { extractLarkBusinessCode, LARK_CODE_USER_OUT_OF_AVAILABILITY } from '../im/lark/lark-errors.js';
 
-export type AuthLinkDelivery = 'inline' | 'dm' | 'platform_dm' | 'ephemeral' | 'dm_failed' | 'out_of_range' | 'cancelled_before_write';
+export type AuthLinkDelivery = 'inline' | 'dm' | 'platform_dm' | 'ephemeral' | 'dm_failed' | 'content_rejected' | 'out_of_range' | 'cancelled_before_write';
 
 /** A queued egress fence refused before any provider write. Other errors
  * may follow provider acceptance and must retain the delivery claim. */
@@ -74,6 +77,9 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
   // attempted provider write is safe for callers to retry without dedup state.
   let providerAttempted = false;
   let lastError: unknown;
+  // Kept from whichever attempt hit it: a later one can fail for another reason
+  // (a topic group refuses every ephemeral card) and would hide the real cause.
+  let rejectedCode: number | undefined;
   const attempt = async (send: () => Promise<unknown>): Promise<'sent' | 'failed' | 'cancelled'> => {
     if (input.isCurrent?.() === false) return 'cancelled';
     const previouslyAttempted=providerAttempted;
@@ -81,6 +87,13 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
     try { await send(); return 'sent'; }
     catch (error) {
       lastError = error;
+      const code = larkContentRejectionCode(error);
+      if (code !== undefined) {
+        // Codes only: Feishu's message can quote the card, link included.
+        const detail = /\bErrCode:\s*(\d+)/.exec(error instanceof Error ? error.message : String(error))?.[1];
+        logger.warn(`[auth-link] Feishu rejected the authorization message: code=${code}${detail ? ` ErrCode=${detail}` : ''}`);
+        rejectedCode ??= code;
+      }
       // A retry fence can cancel after an earlier transient provider write.
       // That write has an unknown outcome, so its delivery claim must survive.
       if (error instanceof AuthLinkWriteCancelledError && getLarkGatePriorAttemptErrors(error).length === 0) {
@@ -126,7 +139,12 @@ export async function deliverAuthLink(input: AuthLinkDeliveryInput): Promise<Aut
       { bot: outOfRange.botName }, input.locale));
     return 'out_of_range';
   }
-  await input.replyInPlace(t('auth_link.dm_failed', { command: input.privateCommand ?? '/login' }, input.locale));
+  const command = input.privateCommand ?? '/login';
+  if (rejectedCode !== undefined) {
+    await input.replyInPlace(t('auth_link.content_rejected', { code: rejectedCode, command }, input.locale));
+    return 'content_rejected';
+  }
+  await input.replyInPlace(t('auth_link.dm_failed', { command }, input.locale));
   return 'dm_failed';
 }
 

@@ -2606,3 +2606,64 @@ describe('CodexBridgeQueue native scheduled turns', () => {
     }]);
   });
 });
+
+describe('CodexBridgeQueue — Antigravity fold lineage', () => {
+  const foldAbort = (uuid: string, successorUuid: string, timestampMs: number): CodexBridgeEvent => ({
+    uuid, timestampMs, kind: 'turn_aborted', text: '',
+    terminalErrorCode: 'antigravity_turn_superseded', antigravityFoldedTo: successorUuid,
+  });
+
+  it('propagates one queue-proven chain through consecutive superseded hosts', () => {
+    const queue = new CodexBridgeQueue();
+    queue.mark('om_a', 'request A', 100);
+    queue.ingest([userEv('request A', 'user-a', 100)]);
+    queue.ingest([foldAbort('abort-a', 'user-b', 110)]);
+
+    queue.mark('om_b', 'request B', 200);
+    queue.ingest([{ ...userEv('request B', 'user-b', 200), antigravityFoldedFrom: 'abort-a' }]);
+    queue.ingest([foldAbort('abort-b', 'user-c', 210)]);
+
+    queue.mark('om_c', 'request C', 300);
+    queue.ingest([{ ...userEv('request C', 'user-c', 300), antigravityFoldedFrom: 'abort-b' }]);
+
+    const turns = queue.peek();
+    const rootChain = turns.find(turn => turn.turnId === 'om_a')?.antigravityFoldedChainId;
+    expect(typeof rootChain).toBe('string');
+    expect(turns.map(turn => ({
+      turnId: turn.turnId,
+      chainId: turn.antigravityFoldedChainId,
+      from: turn.antigravityFoldedFrom,
+    }))).toEqual([
+      { turnId: 'om_a', chainId: rootChain, from: undefined },
+      { turnId: 'om_b', chainId: rootChain, from: 'abort-a' },
+      { turnId: 'om_c', chainId: rootChain, from: 'abort-b' },
+    ]);
+  });
+
+  it('does not re-root a lineage after a missing or mismatched incoming link', () => {
+    for (const mode of ['missing', 'mismatched'] as const) {
+      const queue = new CodexBridgeQueue();
+      queue.mark('om_a', 'request A', 100);
+      queue.ingest([userEv('request A', 'user-a', 100)]);
+      queue.ingest([foldAbort('abort-a', mode === 'mismatched' ? 'some-other-user' : 'user-b', 110)]);
+
+      queue.mark('om_b', 'request B', 200);
+      queue.ingest([{
+        ...userEv('request B', 'user-b', 200),
+        antigravityFoldedFrom: mode === 'missing' ? 'unknown-abort' : 'abort-a',
+      }]);
+      // The unresolved B must not mint a fresh root for its own successor C.
+      queue.ingest([foldAbort('abort-b', 'user-c', 210)]);
+      queue.mark('om_c', 'request C', 300);
+      queue.ingest([{ ...userEv('request C', 'user-c', 300), antigravityFoldedFrom: 'abort-b' }]);
+
+      expect(queue.peek().map(turn => ({
+        turnId: turn.turnId, chainId: turn.antigravityFoldedChainId,
+      }))).toEqual([
+        { turnId: 'om_a', chainId: expect.any(String) },
+        { turnId: 'om_b', chainId: undefined },
+        { turnId: 'om_c', chainId: undefined },
+      ]);
+    }
+  });
+});

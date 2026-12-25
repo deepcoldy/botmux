@@ -1,5 +1,7 @@
-import { mkdirSync, writeFileSync } from 'node:fs';
-import { join } from 'node:path';
+import { lstatSync, mkdirSync } from 'node:fs';
+import type { Stats } from 'node:fs';
+import { join, resolve } from 'node:path';
+import { atomicWriteFileSync } from '../../utils/atomic-write.js';
 import {
   PI_INITIAL_PROMPT_COMMAND,
   PI_INITIAL_PROMPT_FILE_ENV,
@@ -7,6 +9,11 @@ import {
 import { PI_INITIAL_PROMPT_EXTENSION_SOURCE } from './pi-initial-prompt-extension-data.js';
 
 export const PI_INITIAL_PROMPT_ARG_BYTE_LIMIT = 4096;
+
+/** Basename of the daemon-generated deferred first-prompt extension. Shared by
+ *  the argv guard in pi.ts so the daemon-owned second `--extension` is recognized
+ *  without duplicating the literal. */
+export const PI_INITIAL_PROMPT_EXTENSION_BASENAME = 'pi-initial-prompt-extension.mjs';
 
 const SAFE_SESSION_ID = /^[A-Za-z0-9._-]+$/;
 
@@ -64,6 +71,69 @@ export function piInitialPromptFilePath(sessionDataDir: string, sessionId: strin
   return join(piInitialPromptDir(sessionDataDir, sessionId), 'initial.prompt.md');
 }
 
+function effectiveProcessUid(): number | undefined {
+  try {
+    if (typeof process.geteuid === 'function') return process.geteuid();
+    if (typeof process.getuid === 'function') return process.getuid();
+  } catch { /* no passwd/uid available */ }
+  return undefined;
+}
+
+/** A daemon-owned per-session prompt dir must be a REAL directory (never a
+ *  symlink alias) owned by this process or root, and not group/other-writable
+ *  unless sticky. A pre-existing symlink at `pi-initial-prompts` or the session
+ *  dir would otherwise make the writes land at the alias target while the
+ *  read-only carve authorizes that target — a write-through + reopen hole. */
+function isTrustedPromptDir(st: Stats, uid: number | undefined): boolean {
+  if (!st.isDirectory() || st.isSymbolicLink()) return false;
+  if (uid !== undefined && st.uid !== uid && st.uid !== 0) return false;
+  if ((st.mode & 0o022) !== 0 && (st.mode & 0o1000) === 0) return false;
+  return true;
+}
+
+/**
+ * Verify/create the daemon-owned `<data>/pi-initial-prompts/<sessionId>` chain
+ * below the trusted data root, top-down, rejecting any symlink alias or unsafe
+ * directory. Returns the absolute session directory. Missing components are
+ * created 0700. This MUST run before any file is written.
+ */
+export function ensureSafeInitialPromptDir(sessionDataDir: string, sessionId: string): string {
+  const root = piInitialPromptRootDir(sessionDataDir);
+  const dir = piInitialPromptDir(sessionDataDir, sessionId);
+  const uid = effectiveProcessUid();
+  // The daemon data root is the trusted anchor; create it (and any missing
+  // operator-level parent) as before. The symlink audit below covers the
+  // daemon-owned `pi-initial-prompts` / session components, not the anchor.
+  mkdirSync(sessionDataDir, { recursive: true, mode: 0o700 });
+  for (const cur of [root, dir]) {
+    let st: Stats;
+    try {
+      st = lstatSync(cur);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException | null)?.code !== 'ENOENT') throw err;
+      try {
+        mkdirSync(cur, { mode: 0o700 });
+      } catch (mkdirErr) {
+        // Concurrent creator won the race: re-stat and audit the produced entry.
+        if ((mkdirErr as NodeJS.ErrnoException | null)?.code !== 'EEXIST') throw mkdirErr;
+      }
+      st = lstatSync(cur);
+    }
+    if (!isTrustedPromptDir(st, uid)) {
+      throw new Error(`Pi initial-prompt path is an untrusted/symlinked directory: ${cur}`);
+    }
+  }
+  return dir;
+}
+
+/** Assert a freshly written artifact is a real regular file (not a symlink). */
+function assertRegularArtifact(path: string): void {
+  const st = lstatSync(path);
+  if (!st.isFile() || st.isSymbolicLink()) {
+    throw new Error(`Pi initial-prompt artifact is not a regular file: ${path}`);
+  }
+}
+
 export function preparePiInitialPromptArg(opts: {
   prompt: string;
   sessionId: string;
@@ -84,20 +154,34 @@ export function preparePiInitialPromptArg(opts: {
     return { initialPromptArg: opts.prompt };
   }
 
-  const sessionDataDir = opts.sessionDataDir?.trim();
-  if (!sessionDataDir) {
+  const rawSessionDataDir = opts.sessionDataDir?.trim();
+  if (!rawSessionDataDir) {
     throw new Error('Pi initial prompt @file delivery requires SESSION_DATA_DIR; refusing TUI paste fallback');
   }
+  // Resolve to an ABSOLUTE path at the prepare entry. The resulting filePath /
+  // extensionPath / readonlyRoot are handed to the Pi child as an argv @file and
+  // `--extension` value (and the file path via env), while the child may run with
+  // a different cwd (the session working dir or the macOS scratch clone). A
+  // relative SESSION_DATA_DIR would be written relative to the worker cwd but
+  // resolved by Pi relative to its own cwd, so the file/extension would not be
+  // found and the daemon-owned guard would also reject the relative extension.
+  const sessionDataDir = resolve(rawSessionDataDir);
 
-  const dir = piInitialPromptDir(sessionDataDir, opts.sessionId);
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const dir = ensureSafeInitialPromptDir(sessionDataDir, opts.sessionId);
   const filePath = piInitialPromptFilePath(sessionDataDir, opts.sessionId);
-  writeFileSync(filePath, opts.prompt, { encoding: 'utf8', mode: 0o600 });
-  // Pi 是独立进程，必须使用真实磁盘文件，不能传 Bun 内部的 /$bunfs 路径。
-  const extensionPath = join(dir, 'pi-initial-prompt-extension.mjs');
-  writeFileSync(extensionPath, PI_INITIAL_PROMPT_EXTENSION_SOURCE, {
-    encoding: 'utf8', mode: 0o600,
+  // Atomic no-follow writes: a pre-existing leaf symlink is replaced (not
+  // written through), and the temp+rename leaves a regular file. The chain
+  // check above already rejects symlinked directories.
+  atomicWriteFileSync(filePath, opts.prompt, {
+    encoding: 'utf8', mode: 0o600, followTargetSymlink: false,
   });
+  // Pi 是独立进程，必须使用真实磁盘文件，不能传 Bun 内部的 /$bunfs 路径。
+  const extensionPath = join(dir, PI_INITIAL_PROMPT_EXTENSION_BASENAME);
+  atomicWriteFileSync(extensionPath, PI_INITIAL_PROMPT_EXTENSION_SOURCE, {
+    encoding: 'utf8', mode: 0o600, followTargetSymlink: false,
+  });
+  assertRegularArtifact(filePath);
+  assertRegularArtifact(extensionPath);
   return {
     initialPromptArg: `@${filePath}`,
     filePath,

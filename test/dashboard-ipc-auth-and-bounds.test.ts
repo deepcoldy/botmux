@@ -696,6 +696,7 @@ describe('requireBoundBot guard (unbound daemon)', () => {
     ['GET', '/api/owner-profile'], ['GET', '/api/schedules/calendars'], ['POST', '/api/schedules'],
     ['DELETE', '/api/schedules/:id'], ['GET', '/api/blocked-users'], ['PUT', '/api/blocked-users'],
     ['PUT', '/api/chat-group-grant'], ['PUT', '/api/group-idle-close/:chatId'], ['PUT', '/api/group-serial-input/:chatId'],
+    ['GET', '/api/grants/global'], ['POST', '/api/grants/global'],
     ['PUT', '/api/group-default-models/:chatId'], ['PUT', '/api/groups/:chatId/name'], ['PUT', '/api/groups/:chatId/feed-groups'],
     ['POST', '/api/groups/:chatId/messages'], ['GET', '/api/groups/:chatId/messages/:messageId'],
     ['POST', '/api/groups/:chatId/dismiss'],

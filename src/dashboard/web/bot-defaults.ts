@@ -18,6 +18,7 @@ import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-po
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
+import { disambiguateModelLabels } from '../../utils/model-labels.js';
 import {
   allowedQoderPermissionModes,
   type QoderPermissionMode,
@@ -40,12 +41,12 @@ export const BOT_DEFAULTS_TABS: readonly BotDefaultsTab[] = [
 /**
  * 导航条 role="tablist" 里的纯页内配置分类（顺序即显示顺序）。
  * Oncall 值班是独立工作台入口，不在 tablist 内：它仍保留在 {@link BOT_DEFAULTS_TABS}
- * 中，供路由解析、深链归一化、⌘K 索引与区块登记表使用。
+ * 中，供路由解析、深链归一化、⌘K 索引与区块登记表使用。旧 memory 分类也只留在这里，
+ * 供旧链接归一到高级里的长期记忆折叠区。
  */
 export const BOT_DEFAULTS_CONFIG_TABS: readonly BotDefaultsTab[] = [
   'overview',
   'common',
-  'memory',
   'sessions',
   'security',
   'cards',
@@ -181,7 +182,6 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.oncallImproveAnalyzer', 'botDefaults.oncallImproveEndpoint', 'botDefaults.oncallImproveModel', 'botDefaults.oncallImproveKeyEnv',
     'botDefaults.oncallV2WikiInbox',
   ], aliasKeys: ['botDefaults.oncallV2Frequency', 'botDefaults.oncallV2ReviewPrompt', 'botDefaults.oncallImproveCurrentBotCli'] },
-  { id: 'bot-memory', tab: 'memory', titleKey: 'botMemory.title', aliasKeys: ['botDefaults.tabMemory', 'botMemory.alias'] },
   { id: 'role', tab: 'common', titleKey: 'botDefaults.sectionRole', fieldKeys: ['botDefaults.profileRoles', 'roles.injectModeLabel'] },
   {
     id: 'session-mode',
@@ -201,7 +201,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.stewardEnabled', 'botDefaults.stewardChat', 'botDefaults.stewardDispatchChat', 'botDefaults.stewardWorker',
       'botDefaults.stewardDecisionCards', 'botDefaults.stewardTaskBoardCard',
-      'botDefaults.boardCardSettings', 'botDefaults.boardCardLayout', 'botDefaults.boardCardColumns', 'botDefaults.boardCardCollapsed', 'botDefaults.boardCardSort',
+      'botDefaults.boardCardSettings', 'botDefaults.boardCardLayout', 'botDefaults.boardCardGroupBy', 'botDefaults.boardCardColumns', 'botDefaults.boardCardCollapsed', 'botDefaults.boardCardSort',
       'botDefaults.boardCardThreadJump', 'botDefaults.boardCardStats', 'botDefaults.boardCardAll',
       'botDefaults.boardCard.headerTip', 'botDefaults.boardCard.footerTip',
       'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints',
@@ -233,6 +233,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.superAgentDefaultWorkerApp',
       'botDefaults.superAgentGlobalChats',
       'botDefaults.superAgentExcludedChats',
+      'botDefaults.superAgentFinalOnlyChats',
       'botDefaults.superAgentMaxInline',
       'botDefaults.superAgentMaxHandbacks',
       'botDefaults.superAgentStickyMs',
@@ -316,6 +317,19 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.bytecloudExecution',
   ] },
   { id: 'lark-tool-binding', tab: 'security', titleKey: 'botDefaults.sectionLarkToolBinding', fieldKeys: ['botDefaults.larkToolBindingToggle', 'botDefaults.larkUserOwnerFallbackToggle', 'botDefaults.sessionKeyProofToggle'] },
+  {
+    id: 'doc-comment-edit',
+    tab: 'security',
+    titleKey: 'botDefaults.sectionDocCommentEdit',
+    fieldKeys: [
+      'botDefaults.docCommentEditPolicy',
+      'botDefaults.docCommentEditPolicy.owner',
+      'botDefaults.docCommentEditPolicy.allowedUsers',
+      'botDefaults.docCommentEditPolicy.docEditors',
+      'botDefaults.docCommentEditPolicy.always',
+      'botDefaults.docCommentNotifyOwnerToggle',
+    ],
+  },
   { id: 'approval-compat', tab: 'security', titleKey: 'botDefaults.sectionApprovalCompat', fieldKeys: ['botDefaults.autoAvoidApprovalToggle'] },
   {
     id: 'grant',
@@ -341,12 +355,12 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     titleKey: 'botDefaults.sectionCard',
     fieldKeys: [
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
-      'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.footerTiming', 'botDefaults.replyFooterCompact',
+      'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.sessionHistoryLink', 'botDefaults.footerTiming', 'botDefaults.replyFooterCompact',
       'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
-      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterVoice',
+      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterVoice',
       'botDefaults.streamingButton.output', 'botDefaults.streamingButton.terminal',
       'botDefaults.streamingButton.writeLink', 'botDefaults.streamingButton.compact',
       'botDefaults.streamingButton.stop', 'botDefaults.streamingButton.close',
@@ -400,11 +414,23 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   { id: 'prompt-injection', tab: 'advanced', titleKey: 'botDefaults.promptInjection', fieldKeys: ['botDefaults.promptInjectionToggle'] },
   { id: 'reply-delivery', tab: 'advanced', titleKey: 'botDefaults.replyDelivery', tile: 'prompt-injection', fieldKeys: ['botDefaults.replyDeliveryTranscript', 'botDefaults.topicUnavailablePolicy'] },
+  { id: 'bot-memory', tab: 'advanced', titleKey: 'botMemory.title', aliasKeys: ['botDefaults.tabMemory', 'botMemory.alias'] },
   {
     id: 'compiled-wiki',
     tab: 'advanced',
-    titleKey: 'botDefaults.compiledWiki',
+    titleKey: 'botDefaults.compiledWikiOverride',
+    aliasKeys: ['botDefaults.compiledWiki'],
     fieldKeys: ['botDefaults.compiledWikiRoot', 'botDefaults.compiledWikiMaxLines', 'botDefaults.compiledWikiMaxBytes'],
+  },
+  {
+    id: 'advanced-traces',
+    tab: 'advanced',
+    titleKey: 'botDefaults.executionTraces',
+    aliasKeys: ['oncallBoard.traces'],
+    fieldKeys: [
+      'ocTrace.record', 'botDefaults.oncallTraceDirField', 'ocTrace.scope', 'ocTrace.groupRegex',
+      'ocTrace.includePrivate', 'botDefaults.oncallTraceBytedcli',
+    ],
   },
   { id: 'sender-tag', tab: 'advanced', titleKey: 'botDefaults.senderTag', fieldKeys: ['botDefaults.senderTagInject', 'botDefaults.senderTagHideEmail'] },
   {
@@ -508,7 +534,7 @@ export function findBotDefaultsSection(id: string | null | undefined): BotDefaul
  * 区块（仅国内飞书 + 启用工作目录的 Bot 显示该 Tab）。但国际版 Lark（brand='lark'）/
  * apiOnly 形态下 Oncall Tab 被过滤，同一组控件仍由 WorkingDirSection 的非 flat 分支渲染在
  * Common 的 Working Directory 格子里。深链解析与落点查找用这组 id / 字段键把这些迁移项
- * 分流回 working-dir；企微 / 钉钉的能力表 `autoStart:false`，控件本就不渲染，不做回退。
+ * 分流回 working-dir；企微的能力表 `autoStart:false`，控件本就不渲染，不做回退。
  */
 export const ONCALL_AUTOMATION_SECTION_IDS = ['oncall-owner-group-follow', 'oncall-auto-start'] as const;
 
@@ -540,7 +566,7 @@ export function codexArchiveInapplicableReason(
   if (bot.wrapperCli) return 'wrapper';
   if ((bot.effectiveSandboxMode ?? bot.sandboxMode ?? (bot.sandbox ? 'oncall' : 'off')) === 'scratch') return 'scratch';
   const backend = bot.backendType || bot.defaultBackendType;
-  if (backend && backend !== 'pty' && backend !== 'tmux' && backend !== 'hc') return 'backend';
+  if (backend && backend !== 'tmux' && backend !== 'hc') return 'backend';
   return null;
 }
 
@@ -786,6 +812,10 @@ export type BotDefaultsRow = {
   sessionKeyProof?: boolean;
   /** 飞书开放平台预判卡审批时草稿态自动二分跳过需审权限（默认开启；设为 false 关闭）。 */
   autoAvoidApproval?: boolean;
+  /** 文档评论 @ 本 bot 时允许直接修改文档正文的授权策略（默认 'owner'）。 */
+  docCommentEditPolicy?: import('../../core/doc-comment-edit-authority.js').DocCommentEditPolicy;
+  /** 非 owner 在文档评论里 @ 本 bot 时是否私信通知 bot owner（默认开启；false 关闭）。 */
+  docCommentNotifyOwner?: boolean;
   /** Opt-in policy, configured for future sessions; absence retains legacy behavior. */
   sandboxNetworkPolicy?: import('../../core/sandbox-network-policy.js').SandboxNetworkPolicy | null;
   sandboxNetworkPolicyPlatform?: string | null;
@@ -822,6 +852,8 @@ export type BotDefaultsRow = {
   replyFooterModel?: boolean;
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
+  replyFooterTokens?: boolean;
+  replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   replyFooterSession?: boolean;
   replyFooterVoice?: boolean;
@@ -848,6 +880,7 @@ export type BotDefaultsRow = {
   codexBrowser?: boolean;
   codexBrowserAutoApproveOrigins?: boolean;
   writableTerminalLinkInCard?: boolean;
+  sessionHistoryLinkInCard?: boolean;
   goalStatusCard?: boolean;
   followUpReply?: boolean;
   foldBackgroundUpdates?: boolean;
@@ -1064,6 +1097,11 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
   const fields = (value?: object | null) => Boolean(value && Object.keys(value).length);
   const follow = bot.ownerGroupFollow;
   const legacyAutomation = bot.apiOnly || bot.brand === 'lark';
+  const tracesModified = text(bot.defaultOncall?.traceDir) || text(bot.defaultOncall?.traceGroupNameRegex)
+    || bot.defaultOncall?.traceGroupNameRegexEnabled === true
+    || (bot.defaultOncall?.traceScope != null && bot.defaultOncall.traceScope !== 'oncall_only')
+    || bot.defaultOncall?.traceScopeInvalid === true
+    || bot.defaultOncall?.traceIncludePrivate === true;
   const nonDefault = [
     ['agent', text(bot.model) || bot.reasoningEffort || bot.serviceTier || bot.modelBackendVariant != null
       || bot.codexProfile || bot.codexRpcInput != null || bot.wrapperCli || bot.cliLaunchMode || bot.cliRuntime
@@ -1080,11 +1118,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || text(bot.groupJoinStatusCardBody) || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
-    ['oncall-traces', text(bot.defaultOncall?.traceDir) || text(bot.defaultOncall?.traceGroupNameRegex)
-      || bot.defaultOncall?.traceGroupNameRegexEnabled === true
-      || (bot.defaultOncall?.traceScope != null && bot.defaultOncall.traceScope !== 'oncall_only')
-      || bot.defaultOncall?.traceScopeInvalid === true
-      || bot.defaultOncall?.traceIncludePrivate === true],
+    ['oncall-traces', tracesModified],
+    ['advanced-traces', tracesModified],
     ['oncall-feedback', fields(bot.feedback)],
     ['oncall-self-improve', bot.oncallSelfImprovement != null],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled
@@ -1113,6 +1148,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['codex-auth', bot.codexAuthSync === 'isolated'],
     ['trigger-user-auth', bot.triggerUserAuth?.enabled || bot.larkBotDocumentDelivery],
     ['lark-tool-binding', bot.larkToolBinding === false || bot.larkUserOwnerFallback === false || bot.sessionKeyProof === true],
+    ['doc-comment-edit', (bot.docCommentEditPolicy != null && bot.docCommentEditPolicy !== 'owner') || bot.docCommentNotifyOwner === false],
     ['approval-compat', bot.autoAvoidApproval === false],
     ['grant', bot.allowArbitraryMention || bot.p2pOpen || bot.scheduleCreateByTalkers || bot.workflowAutoApproveHumanGates
       || bot.autoApprovePermissionRequests || bot.restrictGrantCommands || bot.autoGrantRequestCards === false
@@ -1123,10 +1159,12 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['card-behavior', bot.replyCardMode === 'unified' || bot.disableStreamingCard || bot.hiddenStreamingCardButtons?.length
       || bot.streamingCardFoldedLayout === false || bot.claudeEffortApplyNow || bot.claudeAdvisorButton || bot.streamingCardAutoTitle || bot.pinStreamingCard || bot.silentTurnReactions || bot.receivedReactionEmoji || bot.doneReactionEmoji || bot.suppressResumeSuccessNotice || bot.hideClosedCardWorkingDir || bot.hideClosedCardResumeCommand || bot.goalStatusCard
       || bot.followUpReply || bot.foldBackgroundUpdates === false || bot.privateCard || bot.writableTerminalLinkInCard
+      || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
       || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
       || bot.replyCardShowTools === false || bot.replyCardNativeCot
-      || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])],
+      || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])
+      || Boolean(bot.replyFooterTemplate)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled
       || bot.longTaskReminder.thresholdMinutes !== DEFAULT_LONG_TASK_REMINDER.thresholdMinutes
       || bot.longTaskReminder.intervalMinutes !== DEFAULT_LONG_TASK_REMINDER.intervalMinutes)],
@@ -1144,6 +1182,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['herdr', fields(bot.herdr)],
     ['codex-app-display', bot.codexAppCleanInput || bot.codexBrowser || bot.codexBrowserAutoApproveOrigins || fields(bot.noProgressNotify)],
     ['prompt-injection', bot.promptInjection === 'none'],
+    ['bot-memory', !!bot.compiledWiki],
     ['compiled-wiki', !!bot.compiledWiki],
     ['reply-delivery', bot.topicUnavailablePolicy === 'stop'
       || (bot.replyDelivery != null && bot.replyDelivery !== (bot.replyDeliveryDefault ?? 'send'))],
@@ -1238,15 +1277,8 @@ export function catalogModelLabels(
   const resolveName = (slug: string) => names.get(slug)
     || (staticLabels && Object.prototype.hasOwnProperty.call(staticLabels, slug) ? staticLabels[slug] : undefined)
     || slug;
-  const counts = new Map<string, number>();
-  for (const slug of models) {
-    const name = resolveName(slug);
-    counts.set(name, (counts.get(name) ?? 0) + 1);
-  }
-  return Object.fromEntries(models.map(slug => {
-    const name = resolveName(slug);
-    return [slug, counts.get(name)! > 1 ? `${name} (${slug})` : name];
-  }));
+  // 多轮消歧：重名追加 (slug)，并保证生成的后缀不会与某个原始名再次相撞。
+  return disambiguateModelLabels(models, resolveName);
 }
 
 /**

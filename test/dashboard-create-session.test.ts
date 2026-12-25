@@ -110,6 +110,11 @@ vi.mock('../src/core/worker-pool.js', async importOriginal => ({
   killStalePids: vi.fn(),
   sweepDeadPidMarkers: vi.fn(),
   getCurrentCliVersion: vi.fn(() => 'test-cli-v1'),
+  codexAppCleanInputAcceptedForSession: (ds: DaemonSession) => {
+    const botCfg = getBot(ds.larkAppId).config;
+    const cliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
+    return !ds.adoptedFrom && cliId === 'codex-app' && botCfg.codexAppCleanInput === true;
+  },
   restoreUsageLimitRuntimeState: vi.fn(),
   ensureOrdinaryTurnRecoveryAttached: vi.fn(),
   resumeTurnNotices: vi.fn(),

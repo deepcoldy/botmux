@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
-import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, prepareAntigravityAcpState } from '../src/services/antigravity-acp-state.js';
+import { antigravityAcpStateDir, antigravityAcpStateName, antigravitySessionStateDir, classifyDetachedTokenConvergence, commitDetachedTokenLink, createFirstLinkBounded, createSymlinkOrRecover, prepareAntigravityAcpState, recoverDetachedTokenBackup } from '../src/services/antigravity-acp-state.js';
 import { resolveAntigravityCredentialLayoutFromCliDir, selectAntigravityTokenPath } from '../src/services/antigravity-credentials.js';
 import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 
@@ -212,6 +212,476 @@ describe('Antigravity topic state', () => {
     const mapPath = (path: string) => path.replace(home + '/', scratchHome + '/');
     expect(antigravitySessionStateDir('topic-a', home)).toBe(shared);
     expect(antigravitySessionStateDir('topic-a', home, mapPath)).toBe(antigravityAcpStateDir('topic-a', home));
+  });
+
+  it('re-links detached regular oauth token files back to the shared host store on re-prepare', () => {
+    const { home, shared } = fixture();
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'old@example.test' }));
+    const root = prepareAntigravityAcpState({ home, sessionId: 'topic-detached' });
+    const unifiedTarget = join(root, 'antigravity-oauth-token-unified');
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+
+    const tmp = join(root, '.refresh-token');
+    writeFileSync(tmp, JSON.stringify({ unified: true, id_token_email: 'stale@example.test' }), { mode: 0o600 });
+    renameSync(tmp, unifiedTarget);
+    expect(lstatSync(unifiedTarget).isFile()).toBe(true);
+
+    writeFileSync(join(shared, 'antigravity-oauth-token-unified'), JSON.stringify({ unified: true, id_token_email: 'new@example.test' }));
+    prepareAntigravityAcpState({ home, sessionId: 'topic-detached' });
+
+    expect(lstatSync(unifiedTarget).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(unifiedTarget)).toBe(join('..', '..', 'antigravity-oauth-token-unified'));
+    expect(readFileSync(unifiedTarget, 'utf8')).toContain('new@example.test');
+  });
+
+  it('createSymlinkOrRecover creates the link on the happy path', () => {
+    const { home } = fixture();
+    const target = join(home, 'tok');
+    const result = createSymlinkOrRecover(target, '../../tok');
+    expect(result.status).toBe('created');
+    expect(lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(readlinkSync(target)).toBe(join('..', '..', 'tok'));
+  });
+
+  it('createSymlinkOrRecover recovers when a concurrent creator wins EEXIST', () => {
+    const { home } = fixture();
+    const target = join(home, 'tok');
+    const winner = join(home, 'winner');
+    writeFileSync(winner, 'winner');
+    // Fault injection: simulate losing the race — our symlink call throws
+    // EEXIST while the winning creator has already published the link.
+    const ops = {
+      lstat: lstatSync,
+      symlink: ((linkTarget: string, path: string) => {
+        symlinkSync(winner, path);
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    const result = createSymlinkOrRecover(target, '../../tok', ops);
+    expect(result.status).toBe('existing');
+    if (result.status === 'existing') expect(result.stat.isSymbolicLink()).toBe(true);
+    expect(readlinkSync(target)).toBe(winner);
+  });
+
+  it('createSymlinkOrRecover reports missing when EEXIST racer vanished', () => {
+    const { home } = fixture();
+    const target = join(home, 'tok');
+    const ops = {
+      lstat: lstatSync,
+      symlink: (() => {
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    expect(createSymlinkOrRecover(target, '../../tok', ops).status).toBe('missing');
+    expect(existsSync(target)).toBe(false);
+  });
+
+  it('createSymlinkOrRecover rethrows non-EEXIST errors', () => {
+    const { home } = fixture();
+    const target = join(home, 'tok');
+    const ops = {
+      lstat: lstatSync,
+      symlink: (() => {
+        const err = new Error('EACCES') as NodeJS.ErrnoException;
+        err.code = 'EACCES';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    expect(() => createSymlinkOrRecover(target, '../../tok', ops)).toThrow(/EACCES/);
+  });
+
+  const tokenEnvelope = (refreshToken: string, expiry?: string, email?: string, withRefresh = true) => JSON.stringify({
+    ...(email === undefined ? {} : { id_token_email: email }),
+    token: {
+      access_token: `AT-${refreshToken}`,
+      ...(withRefresh ? { refresh_token: refreshToken } : {}),
+      ...(expiry === undefined ? {} : { expiry }),
+    },
+  });
+
+  it('classifies detached token convergence only on positive authority', () => {
+    const far = '2099-01-01T00:00:00+08:00';
+    const older = '2020-01-01T00:00:00+08:00';
+    // Host/detached unreadable -> preserve.
+    expect(classifyDetachedTokenConvergence({ detachedRaw: tokenEnvelope('RT_D', far), hostRaw: undefined })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({ detachedRaw: undefined, hostRaw: tokenEnvelope('RT_H', far) })).toBe('preserve');
+    // Detached is not a usable token -> replace (opaque/corrupt cleanup).
+    expect(classifyDetachedTokenConvergence({ detachedRaw: 'not-json', hostRaw: tokenEnvelope('RT_H', far) })).toBe('replace');
+    // Valid detached but host unparseable -> preserve the working credential.
+    expect(classifyDetachedTokenConvergence({ detachedRaw: tokenEnvelope('RT_D', far), hostRaw: '{unified:true' })).toBe('preserve');
+    // Definitive account switch: both emails present and differ -> replace.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_OLD', far, 'old@example.test'),
+      hostRaw: tokenEnvelope('RT_NEW', far, 'new@example.test'),
+    })).toBe('replace');
+    // Same account + identical non-empty RT -> same generation -> replace, even
+    // if expiry differs.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_SAME', older, 'a@example.test'),
+      hostRaw: tokenEnvelope('RT_SAME', far, 'a@example.test'),
+    })).toBe('replace');
+    // Email-less on either side with different RT -> identity unknown -> preserve.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_NEW', far),
+      hostRaw: tokenEnvelope('RT_OLD', older),
+    })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_NEW', far, 'h@example.test'),
+      hostRaw: tokenEnvelope('RT_OLD', older),
+    })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_OLD', older),
+      hostRaw: tokenEnvelope('RT_NEW', far, 'h@example.test'),
+    })).toBe('preserve');
+    // Same email but rotated RT -> cannot order generations safely -> preserve
+    // regardless of access-token expiry.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_OLD', older, 'a@example.test'),
+      hostRaw: tokenEnvelope('RT_NEW', far, 'a@example.test'),
+    })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_NEW', far, 'a@example.test'),
+      hostRaw: tokenEnvelope('RT_OLD', older, 'a@example.test'),
+    })).toBe('preserve');
+    // Access-only matrices (empty RT) never prove a generation -> preserve.
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('AT_NEW', far, 'a@example.test', false),
+      hostRaw: tokenEnvelope('AT_OLD', older, 'a@example.test', false),
+    })).toBe('preserve');
+    expect(classifyDetachedTokenConvergence({
+      detachedRaw: tokenEnvelope('RT_DURABLE', older, 'a@example.test', true),
+      hostRaw: tokenEnvelope('AT_HOST', far, 'a@example.test', false),
+    })).toBe('preserve');
+  });
+
+  it('commitDetachedTokenLink commits the host link and removes the backup', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host-new');
+    writeFileSync(target, 'detached');
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' });
+    expect(outcome).toBe('committed');
+    expect(lstatSync(target).isSymbolicLink()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('host-new');
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink accepts a host token that is itself a symlink', () => {
+    const { home } = fixture();
+    const realHost = join(home, 'real-host');
+    const source = join(home, 'host-link');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(realHost, 'host-via-symlink');
+    symlinkSync('real-host', source);
+    writeFileSync(target, 'detached');
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-link' });
+    expect(outcome).toBe('committed');
+    expect(readFileSync(target, 'utf8')).toBe('host-via-symlink');
+  });
+
+  it('commitDetachedTokenLink aborts untouched when the host is absent', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(target, 'detached-only');
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' });
+    expect(outcome).toBe('aborted');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('detached-only');
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink keeps a usable concurrent publisher and drops the backup', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    const concurrentToken = JSON.stringify({ id_token_email: 'new@x.test', token: { refresh_token: 'RT-NEW' } });
+    writeFileSync(source, 'host');
+    writeFileSync(target, 'old-detached');
+    // Simulate a concurrent writer publishing a VALID new regular token at target
+    // in the move-aside -> symlink window.
+    const ops = {
+      lstat: lstatSync,
+      stat: statSync,
+      read: readFileSync,
+      rename: renameSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        writeFileSync(path, concurrentToken);
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
+    expect(outcome).toBe('aborted');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe(concurrentToken);
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink restores the backup when the EEXIST winner is a dangling link', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    const detachedRaw = JSON.stringify({ id_token_email: 'a@x.test', token: { refresh_token: 'RT-ONLY' } });
+    writeFileSync(source, 'host');
+    writeFileSync(target, detachedRaw);
+    // The EEXIST winner is another prepare's dangling symlink (host logged out).
+    const ops = {
+      lstat: lstatSync,
+      stat: statSync,
+      read: readFileSync,
+      rename: renameSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        symlinkSync('gone-host', path);
+        const err = new Error('EEXIST') as NodeJS.ErrnoException;
+        err.code = 'EEXIST';
+        throw err;
+      }) as typeof symlinkSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
+    expect(outcome).toBe('restored-detached');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe(detachedRaw);
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink restores a concurrently published newer inode when the move window changed target', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host');
+    writeFileSync(target, 'old-classified');
+    const pinned = (() => { const s = statSync(target); return { dev: s.dev, ino: s.ino }; })();
+    // In the move call, a concurrent writer first publishes a brand-new inode
+    // (temp + rename) at target; the move then relocates that newer inode to backup.
+    let renameCalls = 0;
+    const ops = {
+      stat: statSync,
+      unlink: unlinkSync,
+      symlink: symlinkSync,
+      rename: ((oldPath: string, newPath: string) => {
+        renameCalls += 1;
+        if (renameCalls === 1) {
+          const agyTmp = join(home, 'agy-publish.tmp');
+          writeFileSync(agyTmp, 'NEW_PUBLISHED_BY_AGY');
+          renameSync(agyTmp, oldPath);
+        }
+        return renameSync(oldPath, newPath);
+      }) as typeof renameSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token', pinned }, ops);
+    expect(outcome).toBe('aborted');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('NEW_PUBLISHED_BY_AGY');
+  });
+
+  it('commitDetachedTokenLink restores the moved-aside credential when the host vanishes', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    const detachedRaw = JSON.stringify({ id_token_email: 'a@x.test', token: { refresh_token: 'RT-D' } });
+    writeFileSync(source, 'host');
+    writeFileSync(target, detachedRaw);
+    // Host is removed after the move but before the link is verified, so the
+    // installed symlink dangles and the protocol restores the backup inode.
+    const ops = {
+      stat: statSync,
+      rename: renameSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        rmSync(source, { force: true });
+        return symlinkSync(linkTarget, path);
+      }) as typeof symlinkSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
+    expect(outcome).toBe('restored-detached');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe(detachedRaw);
+  });
+
+  it('commitDetachedTokenLink commits when the host is recreated before restore', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host-old');
+    writeFileSync(target, 'detached-old-account');
+    let sourceStatCalls = 0;
+    const ops = {
+      rename: renameSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        rmSync(source, { force: true });
+        return symlinkSync(linkTarget, path);
+      }) as typeof symlinkSync,
+      // First source stat is the pre-check (exists); the second is the restore
+      // re-check, where the host has been recreated with the new account.
+      stat: ((p: string) => {
+        if (p === source) {
+          sourceStatCalls += 1;
+          if (sourceStatCalls === 2) writeFileSync(source, 'HOST_RECREATED_NEW_ACCOUNT');
+        }
+        return statSync(p);
+      }) as typeof statSync,
+    };
+    const outcome = commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops);
+    expect(outcome).toBe('committed');
+    expect(readFileSync(target, 'utf8')).toBe('HOST_RECREATED_NEW_ACCOUNT');
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('commitDetachedTokenLink throws and retains the backup when the atomic restore fails', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host');
+    writeFileSync(target, 'detached');
+    let renameCalls = 0;
+    const ops = {
+      stat: statSync,
+      unlink: unlinkSync,
+      symlink: ((linkTarget: string, path: string) => {
+        rmSync(source, { force: true });
+        return symlinkSync(linkTarget, path);
+      }) as typeof symlinkSync,
+      rename: ((oldPath: string, newPath: string) => {
+        renameCalls += 1;
+        if (renameCalls === 2) {
+          const err = new Error('EACCES') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return renameSync(oldPath, newPath);
+      }) as typeof renameSync,
+    };
+    expect(() => commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token' }, ops)).toThrow(/EACCES/);
+    // The moved-aside inode must survive for retry; no false success.
+    expect(existsSync(backup)).toBe(true);
+  });
+
+  it('createFirstLinkBounded fails explicitly after repeated vanished EEXIST races', () => {
+    const target = join(tmpdir(), `bounded-${Date.now()}-${Math.random().toString(36).slice(2)}`);
+    const eexist = Object.assign(new Error('EEXIST'), { code: 'EEXIST' });
+    const enoent = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+    const ops = {
+      symlink: () => { throw eexist; },
+      lstat: () => { throw enoent; },
+    };
+    const result = createFirstLinkBounded(target, '../../tok', 2, ops);
+    expect(result.kind).toBe('failed');
+    rmSync(target, { force: true });
+  });
+
+  it('recoverDetachedTokenBackup restores when target is absent (crash after move-aside)', () => {
+    const { home } = fixture();
+    const file = 'antigravity-oauth-token-unified';
+    const target = join(home, file);
+    const backup = join(home, `.${file}.backup-11111111-1111-4111-8111-111111111111`);
+    writeFileSync(backup, 'credential-only-copy');
+    const outcome = recoverDetachedTokenBackup(home, file);
+    expect(outcome).toBe('restored');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('credential-only-copy');
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('recoverDetachedTokenBackup restores over a dangling link', () => {
+    const { home } = fixture();
+    const file = 'antigravity-oauth-token';
+    const target = join(home, file);
+    const backup = join(home, `.${file}.backup-11111111-1111-4111-8111-111111111111`);
+    writeFileSync(backup, 'backed-up');
+    symlinkSync('missing-host', target);
+    const outcome = recoverDetachedTokenBackup(home, file);
+    expect(outcome).toBe('restored');
+    expect(lstatSync(target).isFile()).toBe(true);
+    expect(readFileSync(target, 'utf8')).toBe('backed-up');
+  });
+
+  it('recoverDetachedTokenBackup removes a stale backup when the link resolves', () => {
+    const { home } = fixture();
+    const file = 'antigravity-oauth-token';
+    const target = join(home, file);
+    const host = join(home, 'host');
+    const backup = join(home, `.${file}.backup-11111111-1111-4111-8111-111111111111`);
+    writeFileSync(host, 'host-content');
+    symlinkSync('host', target);
+    writeFileSync(backup, 'redundant');
+    const outcome = recoverDetachedTokenBackup(home, file);
+    expect(outcome).toBe('removed-stale');
+    expect(readFileSync(target, 'utf8')).toBe('host-content');
+    expect(existsSync(backup)).toBe(false);
+  });
+
+  it('recoverDetachedTokenBackup fails closed when a regular target coexists with a backup', () => {
+    const { home } = fixture();
+    const file = 'antigravity-oauth-token';
+    const target = join(home, file);
+    const backup = join(home, `.${file}.backup-11111111-1111-4111-8111-111111111111`);
+    writeFileSync(target, 'concurrent-new');
+    writeFileSync(backup, 'older');
+    expect(() => recoverDetachedTokenBackup(home, file)).toThrow(/refusing to overwrite/);
+  });
+
+  it('recoverDetachedTokenBackup fails closed on multiple backups', () => {
+    const { home } = fixture();
+    const file = 'antigravity-oauth-token';
+    writeFileSync(join(home, `.${file}.backup-22222222-2222-4222-9222-222222222222`), 'a');
+    writeFileSync(join(home, `.${file}.backup-33333333-3333-4333-a333-333333333333`), 'b');
+    expect(() => recoverDetachedTokenBackup(home, file)).toThrow(/Multiple/);
+  });
+
+  it('recoverDetachedTokenBackup leaves non-UUID manual backups untouched', () => {
+    const { home } = fixture();
+    const file = 'antigravity-oauth-token';
+    const manual = join(home, `.${file}.backup-before-account-switch`);
+    writeFileSync(manual, 'manual-keep');
+    expect(recoverDetachedTokenBackup(home, file)).toBe('none');
+    expect(readFileSync(manual, 'utf8')).toBe('manual-keep');
+  });
+
+  it('commitDetachedTokenLink propagates failure to move a mismatched inode back', () => {
+    const { home } = fixture();
+    const source = join(home, 'host-token');
+    const target = join(home, 'isolated-token');
+    const backup = join(home, '.backup');
+    writeFileSync(source, 'host');
+    writeFileSync(target, 'old');
+    const pinned = { dev: 1, ino: 2 };
+    let renameCalls = 0;
+    const ops = {
+      stat: statSync,
+      unlink: unlinkSync,
+      symlink: symlinkSync,
+      rename: ((oldPath: string, newPath: string) => {
+        renameCalls += 1;
+        if (renameCalls === 2) {
+          const err = new Error('EACCES') as NodeJS.ErrnoException;
+          err.code = 'EACCES';
+          throw err;
+        }
+        return renameSync(oldPath, newPath);
+      }) as typeof renameSync,
+    };
+    expect(() => commitDetachedTokenLink({ source, target, backup, linkTarget: 'host-token', pinned }, ops)).toThrow(/EACCES/);
+    // Backup retained for the recovery sweep; no false aborted success.
+    expect(existsSync(backup)).toBe(true);
   });
 
   it.each(['../other', '/absolute', '..', 'a/b', 'a\\b', ''])('rejects unsafe topic identities: %s', id => {

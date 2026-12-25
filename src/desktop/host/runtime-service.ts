@@ -7,6 +7,7 @@ import { isPathInsideBoundary } from './path-boundary.js';
 import { buildBundledBotmuxCommand, buildExternalBotmuxCommand, type BotmuxCommand } from './node-command.js';
 import { classifyRuntimeSource, countActiveBotmuxDaemonApps, type FleetAppSummary } from './runtime-source.js';
 import { sanitizeDeviceStatusCommandResult } from './device-status.js';
+import { persistentRuntimeSourceEntry } from '../../core/persistent-runtime-manifest.js';
 
 export type BotConfigStatus =
   | { status: 'not_configured'; count: 0 }
@@ -342,9 +343,11 @@ export function createRuntimeService(deps: RuntimeServiceDeps) {
     if (runtime.kind !== 'bundled') return true;
     // The boundary check canonicalizes symlinks: a bundle launched through an
     // alias can pair an alias runtime.root with a realpath'd supervisor entry.
+    const mappedSourcePath = sourcePath ? persistentRuntimeSourceEntry(sourcePath) : undefined;
     const ownedPath = Boolean(sourcePath && (
       sourcePath === runtime.cliPath
       || isPathInsideBoundary(sourcePath, runtime.root)
+      || (mappedSourcePath && (mappedSourcePath === runtime.cliPath || isPathInsideBoundary(mappedSourcePath, runtime.root)))
     ));
     return ownedPath && (!sourceVersion || sourceVersion === runtime.version);
   }

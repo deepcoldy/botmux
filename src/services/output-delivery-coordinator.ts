@@ -10,8 +10,16 @@ export class OutputDeliveryTerminalError extends Error {
 export interface OutputDeliveryControl {
   record: OutputDeliveryRecord;
   publicationUuid?: string;
+  reusedPublication?: boolean;
+  /** True when this dispatch reused a publication that already existed before
+   * the current process attempt; direct recovery keeps the same uncertainty. */
+  recoveredFinalPublication?: boolean;
+  /** A definite no-side-effect rejection during recovery, returned to the
+   * outer ledger so its FinalPublicationUnknownError fence stays intact. */
+  noSideEffectError?: unknown;
   rejectedReason?: string;
   freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
+  readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;
   owns(): boolean;
   effect<T>(key: string, dispatch: (hooks: OutputProviderEffectHooks) => Promise<T>): Promise<T>;
 }
@@ -47,6 +55,10 @@ export class OutputDeliveryCoordinator {
         freezeTransport: (key, proposed) => {
           if (!owns()) throw new Error('output_transport_authority_changed');
           return this.journal.freezeTransport(record.id, owner, key, proposed);
+        },
+        readTransport: key => {
+          if (!owns()) throw new Error('output_transport_authority_changed');
+          return this.journal.readTransport(record.id, key);
         },
         effect: (key, dispatch) => {
           if (!owns()) return Promise.reject(new Error('output_effect_authority_changed'));

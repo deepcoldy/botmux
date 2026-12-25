@@ -897,7 +897,7 @@ describe('Agent Workbench 搜索覆盖更早的已关闭会话', () => {
     const chatId = 'oc_duty_names_only';
     const row = kindSession({ chatId, privateGuidanceAllowed: true, chatDisplayName: undefined });
     vi.stubGlobal('fetch', vi.fn(async (url: string) => Response.json(
-      url === '/api/groups?view=names' ? { bots: [], chats: [{ chatId, name: '北区排障群' }] } : {},
+      String(url).startsWith('/api/groups?view=names') ? { bots: [], chats: [{ chatId, name: '北区排障群' }] } : {},
     )));
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => { renderer = TestRenderer.create(React.createElement(DutySessionsPage, { sessions: [row] })); });
@@ -934,7 +934,16 @@ describe('Agent Workbench 搜索覆盖更早的已关闭会话', () => {
     const titles = () => renderer.root.findAll(node => node.props.role === 'option').map(node => String(node.props['aria-label']));
     expect(titles().some(label => label.includes('Archived ledger migration'))).toBe(false);
     await act(async () => { await vi.advanceTimersByTimeAsync(CLOSED_HISTORY_SEARCH_DEBOUNCE_MS); });
-    expect(fetchMock.mock.calls.map(([url]) => url)).toEqual(['/api/sessions?view=closed&q=ledger', '/api/sessions?view=content&q=ledger']);
+    const sessionCalls = fetchMock.mock.calls.filter(([url]) => String(url).startsWith('/api/sessions'));
+    // Closed-history and full-content searches are independent; call order is
+    // not contractual. The closed page negotiates the packed representation.
+    expect(sessionCalls.map(([url]) => String(url)).sort()).toEqual([
+      '/api/sessions?view=closed&q=ledger',
+      '/api/sessions?view=content&q=ledger',
+    ]);
+    expect(sessionCalls.find(([url]) => String(url).includes('view=closed'))?.[1]).toMatchObject({
+      headers: { accept: 'application/vnd.botmux.sessions-packed+json' },
+    });
     expect(titles().some(label => label.includes('Archived ledger migration'))).toBe(true);
     act(() => renderer.unmount());
   });

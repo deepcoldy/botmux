@@ -24,7 +24,7 @@ describe('企微配置事务与凭据', () => {
   it('首次提交：配置与凭据各为0600、凭据目录0700，配置文件里没有secret', async () => {
     const f = fixture(); await f.commit();
     const config = parseWecomConfig(JSON.parse(readFileSync(f.file, 'utf8')));
-    expect(config.managedCore).toMatchObject({ cli: 'codex', backend: 'pty', workingDirectory: f.root, port: 19123 });
+    expect(config.managedCore).toMatchObject({ cli: 'codex', backend: 'hc', workingDirectory: f.root, port: 19123 });
     expect(config.secretEnv).toBeUndefined();
     expect(loadWecomSecret(config)).toBe(f.secret);
     expect(statSync(f.file).mode & 0o777).toBe(0o600);

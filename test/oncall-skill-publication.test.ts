@@ -15,6 +15,9 @@ import { ImprovementStore, sha256, type ImprovementProposal, type ImprovementRes
 
 const appId = 'cli_fixture';
 const owner = 'ou_fixture';
+/** Bounded wait budget for real `/bin/sh` registry lookup/publish subprocesses
+ *  and disk state transitions under heavy CI shard load (#5861). */
+const PUBLICATION_WAIT_OPTS = { timeout: 10_000, interval: 25 } as const;
 const initial = `---
 name: my-skill
 description: Example checklist
@@ -108,7 +111,7 @@ printf %s "$3" > "$7"
     await vi.waitFor(() => {
       expect(store.readProposal(proposal.id)?.publications?.[0]?.status).toBe(status);
       expect(store.readProposal(proposal.id)?.publicationTracePending).toBeUndefined();
-    });
+    }, PUBLICATION_WAIT_OPTS);
     const directory = join(traceDir, 'improvements');
     const files = readdirSync(directory);
     expect(files).toHaveLength(1);
@@ -137,7 +140,7 @@ it('publishes a staged directory once, records a receipt and rolls back the loca
   expect(f.runtime.rollback(f.proposal.id, owner, f.proposal.version)).toBe(true);
   expect(readFileSync(f.path, 'utf8')).toBe(initial);
   expect(readFileSync(f.published, 'utf8')).toBe(local);
-});
+}, 20_000);
 
 it.each([
   [{ latest: '1.2.9' }, 'source_updated', '1.2.9'],
@@ -154,8 +157,11 @@ it.each([
   expect(readFileSync(f.path, 'utf8')).toBe(applied);
   expect(existsSync(f.published)).toBe(false);
   expect(existsSync(f.calls)).toBe('fail' in options);
-  await vi.waitFor(() => expect(f.notice).toEqual([expect.objectContaining({ publication: expect.objectContaining({ status }) })]));
-});
+  await vi.waitFor(
+    () => expect(f.notice).toEqual([expect.objectContaining({ publication: expect.objectContaining({ status }) })]),
+    PUBLICATION_WAIT_OPTS,
+  );
+}, 20_000);
 
 it.each([{ enabled: false }, { source: false }, { subdir: '.agents/skills' }])('applies locally without invoking the registry (%j)', async options => {
   const f = setup(options);
@@ -173,7 +179,7 @@ it.each(['rollback', 'disable'] as const)('honors %s while a latest-version quer
   f.approve();
   f.runtime.processApplies();
   try {
-    await vi.waitFor(() => expect(existsSync(f.checked)).toBe(true));
+    await vi.waitFor(() => expect(existsSync(f.checked)).toBe(true), PUBLICATION_WAIT_OPTS);
     if (action === 'rollback') expect(f.runtime.rollback(f.proposal.id, owner, f.proposal.version)).toBe(true);
     else f.bot.oncallSelfImprovement!.enabled = false;
     await f.runtime.tick();
@@ -181,7 +187,7 @@ it.each(['rollback', 'disable'] as const)('honors %s while a latest-version quer
   await f.checkResult('canceled');
   expect(existsSync(f.calls)).toBe(false);
   expect(readFileSync(f.path, 'utf8')).toBe(action === 'rollback' ? initial : applied);
-});
+}, 20_000);
 
 it('recovers an interrupted dispatch without replaying the external write', async () => {
   const f = setup();
@@ -196,10 +202,10 @@ it('recovers an interrupted dispatch without replaying the external write', asyn
   await vi.waitFor(async () => {
     await restarted.tick();
     expect(f.store.readProposal(f.proposal.id)?.publications?.[0]?.status).toBe('interrupted');
-  });
+  }, PUBLICATION_WAIT_OPTS);
   expect(existsSync(f.calls)).toBe(false);
   expect(readFileSync(f.path, 'utf8')).toBe(applied);
-});
+}, 20_000);
 
 it('excludes BotMux lock and write artifacts from the published directory', async () => {
   const f = setup();
@@ -210,18 +216,18 @@ it('excludes BotMux lock and write artifacts from the published directory', asyn
   f.approve();
   f.runtime.processApplies();
   try {
-    await vi.waitFor(() => expect(existsSync(f.checked)).toBe(true));
+    await vi.waitFor(() => expect(existsSync(f.checked)).toBe(true), PUBLICATION_WAIT_OPTS);
     await withFileLock(f.path, async () => {
       writeFileSync(f.release, '');
-      await vi.waitFor(() => expect(existsSync(f.published)).toBe(true));
+      await vi.waitFor(() => expect(existsSync(f.published)).toBe(true), PUBLICATION_WAIT_OPTS);
     });
   } finally { writeFileSync(f.release, ''); }
   await vi.waitFor(async () => {
     await f.runtime.tick();
     expect(f.store.readProposal(f.proposal.id)?.publications?.[0]?.status).toBe('published');
-  });
+  }, PUBLICATION_WAIT_OPTS);
   expect(readFileSync(f.calls, 'utf8')).toBe('x');
-});
+}, 20_000);
 
 it('reports changed supporting files and writes a receipt even after newer proposals arrive', async () => {
   const f = setup();
@@ -229,7 +235,7 @@ it('reports changed supporting files and writes a receipt even after newer propo
   f.approve();
   f.runtime.processApplies();
   try {
-    await vi.waitFor(() => expect(existsSync(f.calls)).toBe(true));
+    await vi.waitFor(() => expect(existsSync(f.calls)).toBe(true), PUBLICATION_WAIT_OPTS);
     expect(f.runtime.rollback(f.proposal.id, owner, f.proposal.version)).toBe(false);
     writeFileSync(join(dirname(f.path), 'example.txt'), 'Manual edit');
     f.store.transaction(state => {
@@ -242,7 +248,7 @@ it('reports changed supporting files and writes a receipt even after newer propo
   expect(await f.checkResult('local_changed')).toMatchObject({ publications: [{ version: '1.2.4', status: 'local_changed' }] });
   expect(readFileSync(f.path, 'utf8')).toBe(applied);
   expect(readFileSync(f.published, 'utf8')).toContain('version: 1.2.4');
-});
+}, 20_000);
 
 it('validates registry templates at config admission', () => {
   const cfg = setup().bot.oncallSelfImprovement!;

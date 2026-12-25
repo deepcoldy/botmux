@@ -2,9 +2,25 @@ export interface SkillRow {
   name: string;
   displayName?: string;
   description?: string;
+  version?: string;
   tags?: string[];
   source?: Record<string, any>;
   rootDir?: string;
+  entrypoint?: string;
+  updatedAt?: string;
+}
+
+export interface SkillContentDocument {
+  skill: SkillRow;
+  entrypoint: string;
+  content: string;
+  revision: string;
+  sizeBytes: number;
+  updatedAt: string;
+  editable: boolean;
+  readOnlyReason?: 'bundled_read_only' | 'file_not_writable';
+  sourceType: string;
+  overwriteWarning: 'remote' | 'local-copy' | 'local-link' | null;
 }
 
 export interface NativeSkillGroup {

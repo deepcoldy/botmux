@@ -1,5 +1,5 @@
 import { isAbsolute } from 'node:path';
-import { sanitizePerBotEnv, isReservedPerBotEnvKey } from './per-bot-env.js';
+import { LEGACY_TMATES_PROFILE_ENV_KEY, sanitizePerBotEnv, isReservedPerBotEnvKey } from './per-bot-env.js';
 import { resolveTmuxSocketRoot } from '../adapters/backend/tmux-socket-root.js';
 import {
   BOTMUX_INJECTED_ENV_KEYS,
@@ -57,12 +57,17 @@ export function normalizeEnvPolicy(raw: unknown): EnvPolicy | undefined {
 /** Inherited user environment, before config env and trusted session injection. */
 export function inheritBotEnv(base: NodeJS.ProcessEnv, policy?: EnvPolicy): NodeJS.ProcessEnv {
   const normalized = normalizeEnvPolicy(policy);
-  if (normalized?.mode !== 'strict') return { ...base };
   const out: NodeJS.ProcessEnv = {};
-  // Revalidate at IPC boundaries: malformed strict config must never widen it.
-  for (const key of [...STRICT_ENV_BASELINE, ...HOST_MARKER_KEYS, ...(normalized.inherit ?? [])]) {
-    if (base[key] !== undefined) out[key] = base[key];
+  if (normalized?.mode !== 'strict') Object.assign(out, base);
+  else {
+    // Revalidate at IPC boundaries: malformed strict config must never widen it.
+    for (const key of [...STRICT_ENV_BASELINE, ...HOST_MARKER_KEYS, ...(normalized.inherit ?? [])]) {
+      if (base[key] !== undefined) out[key] = base[key];
+    }
   }
+  // The retired integration's credential locator must not cross into any new
+  // worker/CLI/backend generation, even when explicitly allowlisted above.
+  delete out[LEGACY_TMATES_PROFILE_ENV_KEY];
   return out;
 }
 
@@ -110,6 +115,11 @@ export function buildBotWorkerEnv(
       'BOTMUX_WORKFLOW_ENABLED', 'BOTMUX_REQUIRE_MENTION_DECISION', 'BOTMUX_LANG',
       'BOTMUX_WORKER_HTTP_HOST', 'BOTMUX_WORKER_HOST', 'LARK_APP_ID', 'LARK_APP_SECRET',
       'BOTMUX_PROGRAM_STATUS_RELAY', 'BOTMUX_RUNTIME_PLUGIN',
+      // hc (herdr-core) discovery/provisioning is resolved by the worker control
+      // process (ensureHc/prepareHc), so these knobs must cross the strict worker
+      // boundary. They are deliberately NOT in BOTMUX_INJECTED_ENV_KEYS: the CLI
+      // inside a tmux/hc pane never consumes them.
+      'BOTMUX_HC_BIN', 'BOTMUX_HC_OFFLINE',
       // Lark/Feishu OpenAPI 基址是 worker 控制面解析（截图上传、受保护读的
       // 用户 token）所需的 botmux 自身配置；strict 下不随继承进入 worker，
       // 但也不应放宽到 CLI 子进程业务环境（不在 BOTMUX_INJECTED_ENV_KEYS）。

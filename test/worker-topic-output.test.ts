@@ -2,7 +2,8 @@ import { durableLarkOutboxMessage, deliverDurableLarkOutbox } from '../src/servi
 import { sendMessage, replyMessage } from '../src/im/lark/client.js';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { EventEmitter } from 'node:events';
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { FrozenSessionReplyTarget } from '../src/types.js';
@@ -19,9 +20,9 @@ import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry,
   __testOnly_deliverFinalOutput as deliverFinalOutput,
   __testOnly_setupWorkerHandlers,
-  recordTurnExplicitMention,
+  recordTurnExplicitMention, setDurableBridgeFinalOutputHandler,
 } from '../src/core/worker-pool.js';
-import { updateTurnReplyCard } from '../src/core/turn-reply-card.js';
+import { settleTurnReplyCards, sweepInterruptedReplyCards, updateTurnReplyCard } from '../src/core/turn-reply-card.js';
 import { registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { activeSessionKey, type DaemonSession } from '../src/core/types.js';
@@ -32,7 +33,9 @@ import { TurnResultStore } from '../src/services/turn-result-store.js';
 import { observeTurnResultTerminal } from '../src/core/turn-result-session.js';
 import { TopicSendError } from '../src/cli/topic-send-guard.js';
 import { TurnReplyCardStore } from '../src/services/turn-reply-card.js';
+import { TurnSendLedger } from '../src/services/turn-send-ledger.js';
 import * as sessionStore from '../src/services/session-store.js';
+import { getSkillFeedbackStore } from '../src/services/skill-feedback-store.js';
 import { PluginResultArtifactStore } from '../src/core/plugins/mcp/result-artifact-store.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { parseTrustedResultDelivery } from '../src/core/plugins/mcp/trusted-result-delivery.js';
@@ -455,6 +458,117 @@ describe('worker final-output topic transport', () => {
     expect(rearmScheduledSettlement).toHaveBeenCalledWith(ds, turnId);
   });
 
+  it('passes a routed receipt-only plugin final through the private suppression gate; the protected arm then rejects the synthetic anchor (#5832)', async () => {
+    const taskId = 'private_task_5828';
+    const turnId = `schedule:${taskId}:00000000-0000-4000-8000-000000000001`;
+    const privateChatId = `schedule-private:${taskId}`;
+    ds.chatId = privateChatId;
+    ds.chatType = 'p2p';
+    ds.scope = 'chat';
+    (ds.session as any).chatId = privateChatId;
+    (ds.session as any).chatType = 'p2p';
+    ds.session.scope = 'chat';
+    ds.session.rootMessageId = privateChatId;
+    ds.session.protectedResults = true;
+    ds.session.scheduledRun = { taskId, runId: 'run-private', turnId,
+      resultDelivery: { users: ['ou_scheduler'], chats: [] } };
+    ds.scheduledTurnCallers = new Map([[turnId, {
+      requestUserOpenId: 'ou_scheduler', requestUserUnionId: 'on_scheduler',
+      requestLarkAppId: APP, senderType: 'user', source: 'schedule_creator', taskId,
+    }]]);
+    activeSessions.clear(); activeSessions.set(activeSessionKey(ds), ds);
+    beginReplyTargetTurn(ds, undefined, turnId);
+    mkdirSync(join(home, 'outbound'));
+    const delivery = parseTrustedResultDelivery({ schemaVersion: 1, deliveryId: 'delivery_private_route_001',
+      readPolicy: 'receipt-only', markdown: 'SYNTHETIC_PRIVATE_ROUTE_RESULT' }, home);
+    const artifact = new PluginResultArtifactStore({ dataDir: config.session.dataDir }).create({
+      pluginId: 'data-mcp', delivery, ownerUnionId: 'on_scheduler', ownerOpenId: 'ou_scheduler',
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId,
+    });
+    const sent: any[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: any) => {
+        sent.push(message);
+        if (message.type === 'plugin_result_delivery_check') {
+          setImmediate(() => worker.emit('message', {
+            type: 'plugin_result_delivery_check_result', requestId: message.requestId, current: true,
+          }));
+        }
+        return true;
+      }, stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', { type: 'plugin_result_delivery', requestId: 'private_delivery',
+      sessionId: ds.session.sessionId, pluginId: 'data-mcp', turnId,
+      callerOpenId: 'ou_scheduler', callerUnionId: 'on_scheduler', deliveryId: delivery.deliveryId,
+      viewToken: artifact.viewToken, expiresAt: artifact.expiresAt, fileCount: 0,
+      responseKind: 'final', readPolicy: 'receipt-only' });
+    await waitFor(() => sent.some(message => message.type === 'plugin_result_delivery_result'));
+    // The PR's new explicitPrivateResult branch must clear the suppression gate
+    // for a routed receipt-only final. It must NOT be rejected as suppressed.
+    const result = sent.find(message => message.type === 'plugin_result_delivery_result'
+      && message.requestId === 'private_delivery');
+    expect(result?.error).not.toBe('delivery_suppressed_for_turn');
+    // NOTE: the receipt-only protected arm then keys ProtectedResultStore by
+    // ds.chatId, whose context validator only accepts oc_ ids. The synthetic
+    // schedule-private anchor is rejected there (protected_result_invalid_context),
+    // a pre-existing limitation of that plugin arm on master, not introduced here.
+    // The real scheduled final/reply route (sessionReply -> sendScheduledResult)
+    // delivers to the frozen recipient and is covered separately.
+    expect(result?.ok).toBe(false);
+    expect(result?.error).toBe('plugin_result_delivery_failed');
+    // The protected store fails before any provider send, so nothing reaches the
+    // virtual anchor or a recipient through this arm.
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(JSON.stringify(sent)).not.toContain('schedule-private');
+  });
+
+  it('suppresses a receipt-only plugin final for a private scheduled execution without an explicit route', async () => {
+    const taskId = 'private_task_noroute';
+    const turnId = `schedule:${taskId}:00000000-0000-4000-8000-000000000002`;
+    const privateChatId = `schedule-private:${taskId}`;
+    ds.chatId = privateChatId;
+    ds.chatType = 'p2p';
+    ds.scope = 'chat';
+    (ds.session as any).chatId = privateChatId;
+    (ds.session as any).chatType = 'p2p';
+    ds.session.scope = 'chat';
+    ds.session.rootMessageId = privateChatId;
+    ds.session.protectedResults = true;
+    ds.session.scheduledRun = { taskId, runId: 'run-private-noroute', turnId };
+    ds.scheduledTurnCallers = new Map([[turnId, {
+      requestUserOpenId: 'ou_scheduler', requestUserUnionId: 'on_scheduler',
+      requestLarkAppId: APP, senderType: 'user', source: 'schedule_creator', taskId,
+    }]]);
+    activeSessions.clear(); activeSessions.set(activeSessionKey(ds), ds);
+    beginReplyTargetTurn(ds, undefined, turnId);
+    mkdirSync(join(home, 'outbound'));
+    const delivery = parseTrustedResultDelivery({ schemaVersion: 1, deliveryId: 'delivery_private_noroute_1',
+      readPolicy: 'receipt-only', markdown: 'SYNTHETIC_PRIVATE_NO_ROUTE' }, home);
+    const artifact = new PluginResultArtifactStore({ dataDir: config.session.dataDir }).create({
+      pluginId: 'data-mcp', delivery, ownerUnionId: 'on_scheduler', ownerOpenId: 'ou_scheduler',
+      larkAppId: APP, sessionId: ds.session.sessionId, turnId,
+    });
+    const sent: any[] = [];
+    const worker = Object.assign(new EventEmitter(), { pid: process.pid, connected: true,
+      send: (message: any) => { sent.push(message); return true; },
+      stdout: new EventEmitter(), stderr: new EventEmitter(), killed: false, kill: () => true });
+    ds.worker = worker as never;
+    __testOnly_setupWorkerHandlers(ds, ds.worker!, undefined, 1);
+    worker.emit('message', { type: 'plugin_result_delivery', requestId: 'private_no_route',
+      sessionId: ds.session.sessionId, pluginId: 'data-mcp', turnId,
+      callerOpenId: 'ou_scheduler', callerUnionId: 'on_scheduler', deliveryId: delivery.deliveryId,
+      viewToken: artifact.viewToken, expiresAt: artifact.expiresAt, fileCount: 0,
+      responseKind: 'final', readPolicy: 'receipt-only' });
+    await waitFor(() => sent.some(message => message.type === 'plugin_result_delivery_result'));
+    expect(sent).toContainEqual(expect.objectContaining({
+      type: 'plugin_result_delivery_result', requestId: 'private_no_route', ok: false,
+      error: 'delivery_suppressed_for_turn',
+    }));
+    expect(mocks.create).not.toHaveBeenCalled();
+    expect(mocks.reply).not.toHaveBeenCalled();
+  });
+
   it.each([
     ['sentinel terminal', 'nothing_to_send' as const],
     ['ordinary terminal', undefined],
@@ -716,6 +830,511 @@ describe('worker final-output topic transport', () => {
     expect(lookup?.status === 'ready' && lookup.result.source.messageId).toBe('om_turn_old');
     expect(lookup?.status === 'ready' && lookup.result.output).toEqual({ status: 'empty' });
   });
+  describe('replyCardFinalAsNewMessageAfterMs on the automatic answer', () => {
+    const target = { mode: 'thread' as const, rootMessageId: 'om_source' };
+    const turn = 'om_turn_old';
+    const store = () => new TurnReplyCardStore(config.session.dataDir);
+    const key = () => ({ larkAppId: APP, sessionId: ds.session.sessionId, turnId: turn });
+    const update = (event: Parameters<typeof updateTurnReplyCard>[2]) => updateTurnReplyCard(ds, turn, event,
+      (body, type, uuid) => sessionReply('oc_source', body, type, APP, turn, { uuid, sourceSessionId: ds.session.sessionId, replyTarget: target }));
+    const showCard = async (option: boolean) => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: option ? 0 : undefined });
+      mocks.reply.mockResolvedValueOnce({ code: 0, data: { message_id: 'om_card' } });
+      await update({ kind: 'start' });
+      expect(store().read(key())?.messageId).toBe('om_card');
+      mocks.reply.mockClear();
+    };
+    const patched = () => mocks.patch.mock.calls.map(call => JSON.stringify(call[0]));
+
+    it.each(['before', 'after'] as const)('sends a new message and leaves a receipt when it arrives %s the terminal', async order => {
+      await showCard(true);
+      if (order === 'after') {
+        await update({ kind: 'terminal', phase: 'completed' });
+        expect(store().read(key())?.lastCard).toContain('botmux_turn_progress_0');
+      }
+      expect(await final(target)).toMatchObject({ owned: true, messageId: 'om_sent' });
+      expect(mocks.reply).toHaveBeenCalledOnce();
+      expect(JSON.stringify(mocks.reply.mock.calls[0][0])).toContain('answer');
+      if (order === 'before') await update({ kind: 'terminal', phase: 'completed' });
+      const record = store().read(key())!;
+      expect(record).toMatchObject({ messageId: 'om_card', phase: 'completed', externalFinal: true, answerApart: true,
+        externalFinalMessageId: 'om_sent', externalFinalTextHash: createHash('sha256').update('answer', 'utf8').digest('hex') });
+      expect(record.publishPending).toBeUndefined();
+      expect(record.finalCard).toBeUndefined();
+      // No "missing answer" body on the receipt, and the answer itself was never edited into it.
+      expect(record.lastCard).not.toContain('botmux_turn_progress_0');
+      expect(patched().every(body => body.includes('om_card'))).toBe(true);
+      // A replayed final reuses the same message instead of falling back to the card.
+      mocks.reply.mockClear();
+      await final(target);
+      expect(store().read(key())?.finalCard).toBeUndefined();
+    });
+
+    it.each(['shown', 'unconfirmed'] as const)('keeps every receipt on the answer message when the final is replayed (card %s)', async card => {
+      if (card === 'shown') await showCard(true);
+      else {
+        // The card POST may have landed, but its message id never came back.
+        registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0 });
+        mocks.reply.mockRejectedValue(new Error('socket hang up'));
+        await update({ kind: 'start' }).catch(() => {});
+        expect(store().read(key())).toMatchObject({ pendingCreate: expect.anything() });
+        expect(store().read(key())?.messageId).toBeUndefined();
+      }
+      mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_answer' } });
+      expect(await final(target)).toEqual({ owned: true, messageId: 'om_answer' });
+      expect(mocks.reply).toHaveBeenCalledOnce();
+      mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_duplicate' } });
+      const feedback = await getSkillFeedbackStore(config.session.dataDir);
+      for (let replay = 0; replay < 2; replay++) {
+        // Nothing survives a daemon restart except the durable card record.
+        ds.turnTerminalCarriers = undefined;
+        ds.lastBridgeEmittedUuid = undefined;
+        expect(await final(target)).toEqual({ owned: true, messageId: 'om_answer' });
+        expect(ds.turnTerminalCarriers!.get(turn)).toMatchObject({ messageId: 'om_answer', responseKind: 'final' });
+      }
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(mocks.create).not.toHaveBeenCalled();
+      expect(await feedback.findDeliveryByPlatformMessage('lark', APP, 'om_answer')).toBeTruthy();
+      expect(await feedback.findDeliveryByPlatformMessage('lark', APP, 'om_card')).toBeFalsy();
+      expect(store().read(key())?.finalCard).toBeUndefined();
+    });
+
+    it('does not bind the current transcript hash to a known final sent earlier', async () => {
+      await showCard(true);
+      const result = await new Promise(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: turn, content: 'different transcript B', lastUuid: 'output-B',
+      }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, target,
+      undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
+      { messageId: 'om_previous_A' }));
+      expect(result).toEqual({ owned: true, messageId: 'om_previous_A' });
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(store().read(key())).toMatchObject({
+        externalFinal: true, answerApart: true, externalFinalMessageId: 'om_previous_A',
+      });
+      expect(store().read(key())?.externalFinalTextHash).toBeUndefined();
+    });
+
+    it.each([true, false])('sends nothing more when the model already sent the answer (option %s)', async option => {
+      await showCard(option);
+      await store().noteExternalFinal(key(), ds.chatId, option);
+      expect(await final(target)).toMatchObject({ owned: true });
+      if (option) expect(store().read(key())?.finalCard).toBeUndefined();
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(mocks.create).not.toHaveBeenCalled();
+    });
+
+    it.each([true, false])('does not fail an already delivered answer over an unreadable card record (option %s)', async option => {
+      await showCard(option);
+      const read = TurnReplyCardStore.prototype.read;
+      let delivered = false;
+      let readsAfterDelivery = 0;
+      const spy = vi.spyOn(TurnReplyCardStore.prototype, 'read').mockImplementation(function (this: TurnReplyCardStore, k) {
+        if (delivered) { readsAfterDelivery++; throw new Error('corrupt record'); }
+        return read.call(this, k);
+      });
+      setDurableBridgeFinalOutputHandler(async () => { delivered = true; return { kind: 'delivered', messageId: 'om_durable' } as any; });
+      try {
+        expect(await final(target)).toMatchObject({ owned: true, messageId: 'om_durable' });
+        if (!option) expect(readsAfterDelivery).toBe(0);
+      } finally { setDurableBridgeFinalOutputHandler(undefined); spy.mockRestore(); }
+      expect(mocks.reply).not.toHaveBeenCalled();
+    });
+
+    it('settles a card an earlier disconnect left unconfirmed', async () => {
+      await showCard(true);
+      await update({ kind: 'terminal', phase: 'ambiguous', disconnected: true });
+      await final(target);
+      expect(store().read(key())).toMatchObject({ phase: 'completed', externalFinal: true });
+    });
+
+    const restartSweep = async () => {
+      const path = join(store().directory, `${store().id(key())}.json`);
+      writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), updatedAtMs: 5 }));
+      await sweepInterruptedReplyCards(APP);
+    };
+
+    it.each([
+      [true, 'replay'], [true, 'sweep'], [false, 'replay'], [false, 'sweep'],
+    ] as const)('completes a delivered turn whose terminal never arrived (option %s, %s)', async (option, how) => {
+      await showCard(option);
+      const answer = (await final(target)).messageId;
+      expect(answer).toBe(option ? 'om_sent' : 'om_card');
+      mocks.reply.mockClear();
+      // The worker goes away before its terminal: the outcome is unknown for now.
+      await settleTurnReplyCards(ds);
+      expect(store().read(key())).toMatchObject({ phase: 'ambiguous', disconnected: true });
+      expect(store().read(key())!.lastCard).toContain('待确认');
+      if (how === 'sweep') await restartSweep();
+      else expect(await final(target)).toEqual({ owned: true, messageId: answer });
+      const record = store().read(key())!;
+      expect(record.phase).toBe('completed');
+      expect(record.disconnected).toBeUndefined();
+      expect(record.publishPending).toBeUndefined();
+      expect(record.lastCard).not.toContain('待确认');
+      expect(patched().at(-1)).toContain('已完成');
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(mocks.create).not.toHaveBeenCalled();
+    });
+
+    // The model's own send only leaves the mark and the send ledger behind.
+    const modelSent = async (option: boolean) => {
+      await store().noteExternalFinal(key(), ds.chatId, option);
+      return vi.spyOn(TurnSendLedger.prototype, 'readFinalForAttempt').mockReturnValue({ messageId: 'om_model', deliveredAtMs: 1 } as any);
+    };
+
+    // The model may keep working after its answer. Only the turn's own end settles the
+    // card, whether the answer sits on it (option off) or went out apart.
+    it.each([true, false].flatMap(option => (['disconnect', 'sweep'] as const).flatMap(how =>
+      (['completed', 'failed'] as const).map(end => ({ option, how, end })))))(
+      'keeps the card running across a restart after the model answered, then follows the turn (option $option, $how, $end)',
+      async ({ option, how, end }) => {
+        await showCard(option);
+        if (!option) await update({ kind: 'final', text: 'answer', source: 'explicit',
+          card: JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'answer' }] } }) });
+        const ledger = option ? await modelSent(true)
+          : vi.spyOn(TurnSendLedger.prototype, 'readFinalForAttempt').mockReturnValue({ messageId: 'om_card', deliveredAtMs: 1 } as any);
+        try {
+          if (how === 'sweep') await restartSweep(); else await settleTurnReplyCards(ds);
+          expect(store().read(key())?.phase).toBe('working');
+          expect(store().read(key())!.lastCard).toContain('处理中');
+          await update({ kind: 'terminal', phase: end, ...(end === 'failed' ? { notice: 'follow-up broke' } : {}) });
+          expect(store().read(key())?.phase).toBe(end);
+          expect(patched().at(-1)).toContain(end === 'failed' ? '执行失败' : '已完成');
+          if (option && end === 'failed') expect(patched().at(-1)).toContain('follow-up broke');
+          expect(mocks.reply).not.toHaveBeenCalled();
+        } finally { ledger.mockRestore(); }
+      });
+
+    it.each(['stopping', 'option off'])('does not complete it on that evidence alone when %s', async why => {
+      await showCard(why === 'stopping');
+      if (why === 'stopping') await update({ kind: 'phase', phase: 'stopping' });
+      const ledger = await modelSent(why === 'stopping');
+      try {
+        await settleTurnReplyCards(ds);
+        expect(store().read(key())?.phase).toBe(why === 'stopping' ? 'stopping' : 'working');
+      } finally { ledger.mockRestore(); }
+    });
+
+    it('does not send again when the model sent the answer and the card id never came back', async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0 });
+      mocks.reply.mockRejectedValue(new Error('socket hang up'));
+      await update({ kind: 'start' }).catch(() => {});
+      expect(store().read(key())?.messageId).toBeUndefined();
+      const ledger = await modelSent(true);
+      mocks.reply.mockReset().mockResolvedValue({ code: 0, data: { message_id: 'om_duplicate' } });
+      try {
+        expect(await final(target)).toEqual({ owned: true, messageId: 'om_model' });
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(mocks.create).not.toHaveBeenCalled();
+      } finally { ledger.mockRestore(); }
+    });
+
+    it('does not turn a stopped turn into a completed one when its answer is replayed', async () => {
+      await showCard(true);
+      await final(target);
+      await update({ kind: 'terminal', phase: 'cancelled' });
+      const before = store().read(key())!.lastCard;
+      await final(target);
+      await restartSweep();
+      expect(store().read(key())).toMatchObject({ phase: 'cancelled', lastCard: before });
+    });
+
+    it('answers on a card that was not sent yet, and a replay adds nothing', async () => {
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: 0 });
+      const answer = (await final(target)).messageId;
+      expect(store().read(key())).toMatchObject({ messageId: answer, finalDelivered: true, finalText: 'answer' });
+      expect(mocks.reply).toHaveBeenCalledOnce();
+      ds.lastBridgeEmittedUuid = undefined;
+      expect(await final(target)).toEqual({ owned: true, messageId: answer });
+      expect(mocks.reply).toHaveBeenCalledOnce();
+      expect(store().read(key())?.externalFinal).toBeUndefined();
+    });
+
+    it('sends an answer too big for one card as the attachment it would be without the option', async () => {
+      await showCard(true);
+      mocks.upload.mockReset().mockResolvedValue({ file_key: 'file_answer' });
+      const long = '长'.repeat(20_000);
+      const send = () => new Promise<any>(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: turn, content: long, lastUuid: 'output-long',
+      }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, target));
+      expect(await send()).toEqual({ owned: true, messageId: 'om_card' });
+      expect(mocks.reply.mock.calls.map(call => call[0].data.msg_type)).toEqual(['file']);
+      expect(mocks.upload).toHaveBeenCalledOnce();
+      await update({ kind: 'terminal', phase: 'completed' });
+      expect(store().read(key())).toMatchObject({ phase: 'completed', finalDelivered: true, finalText: long, overflowMessageId: 'om_sent' });
+      expect(store().read(key())?.externalFinal).toBeUndefined();
+      expect(patched().at(-1)).toContain('附件');
+      ds.lastBridgeEmittedUuid = undefined;
+      await send();
+      expect(mocks.reply).toHaveBeenCalledOnce();
+    });
+
+    it('does not attach an answer the model already sent, however long', async () => {
+      await showCard(true);
+      mocks.upload.mockReset();
+      await store().noteExternalFinal(key(), ds.chatId, true);
+      await new Promise<void>(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: turn, content: '长'.repeat(20_000), lastUuid: 'output-long',
+      }, 'fixture', 0, () => resolve(), () => true, target));
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(mocks.upload).not.toHaveBeenCalled();
+    });
+
+    it('does not present long progress as the answer when that went out apart', async () => {
+      await showCard(true);
+      mocks.upload.mockReset();
+      for (let i = 0; i < 5; i++) await update({ kind: 'progress', text: `${i}${'步'.repeat(600)}` });
+      await final(target);
+      await update({ kind: 'terminal', phase: 'completed' });
+      expect(mocks.reply).toHaveBeenCalledOnce();
+      expect(mocks.upload).not.toHaveBeenCalled();
+      expect(store().read(key())).toMatchObject({ phase: 'completed', answerApart: true });
+      expect(store().read(key())?.overflowMessageId).toBeUndefined();
+      expect(store().read(key())!.lastCard).not.toContain('附件');
+    });
+
+    it('keeps editing the card when the option is off', async () => {
+      await showCard(false);
+      expect(await final(target)).toMatchObject({ owned: true, messageId: 'om_card' });
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(store().read(key())).toMatchObject({ finalDelivered: true, finalText: 'answer' });
+      expect(await final(target)).toMatchObject({ owned: true, messageId: 'om_card' });
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(store().read(key())).not.toHaveProperty('externalFinalMessageId');
+    });
+
+    describe('with a wait', () => {
+      const waitMs = 300_000;
+      const askedAgo = (ms: number, k: object = key()) => {
+        const path = join(store().directory, `${store().id(k as ReturnType<typeof key>)}.json`);
+        writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), createdAtMs: Date.now() - ms }));
+      };
+      const configure = () => registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified', replyCardFinalAsNewMessageAfterMs: waitMs });
+
+      it.each([
+        { waited: waitMs - 60_000, apart: false },
+        { waited: waitMs + 1, apart: true },
+      ])('decides by how long the question has waited ($waited ms)', async ({ waited, apart }) => {
+        await showCard(false);
+        configure();
+        askedAgo(waited);
+        expect((await final(target)).messageId).toBe(apart ? 'om_sent' : 'om_card');
+        expect(mocks.reply).toHaveBeenCalledTimes(apart ? 1 : 0);
+        await update({ kind: 'terminal', phase: 'completed' });
+        const record = store().read(key())!;
+        if (apart) expect(record).toMatchObject({ phase: 'completed', externalFinal: true, answerApart: true });
+        else expect(record).toMatchObject({ phase: 'completed', finalDelivered: true, finalText: 'answer' });
+      });
+
+      it('keeps the answer on the card when the wait passes only between two delivery attempts', async () => {
+        await showCard(false);
+        configure();
+        askedAgo(waitMs - 60_000);
+        mocks.patch.mockRejectedValueOnce(new Error('socket hang up')).mockImplementationOnce(async () => {
+          askedAgo(waitMs + 1);
+          throw new Error('socket hang up');
+        });
+        expect((await final(target)).messageId).toBe('om_card');
+        expect(mocks.reply).not.toHaveBeenCalled();
+      });
+
+      it('sends the answer once as a new message when the card is past its edit window', async () => {
+        await showCard(false);
+        configure();
+        mocks.patch.mockResolvedValue({ code: 230031, msg: 'message is expired for update' });
+        expect((await final(target)).messageId).toBe('om_sent');
+        expect(mocks.reply).toHaveBeenCalledOnce();
+        expect(JSON.stringify(mocks.reply.mock.calls[0][0])).toContain('answer');
+        expect(store().read(key())).toMatchObject({ externalFinal: true, externalFinalMessageId: 'om_sent' });
+        await update({ kind: 'terminal', phase: 'completed' }).catch(() => {});
+        expect(await final(target)).toEqual({ owned: true, messageId: 'om_sent' });
+        expect(mocks.reply).toHaveBeenCalledOnce();
+      }, 30_000);
+
+      it('keeps the final pending when an expired-card reply follows an uncertain PATCH', async () => {
+        await showCard(false);
+        configure();
+        let owned = true;
+        let patches = 0;
+        mocks.patch.mockImplementation(async () => {
+          patches++;
+          if (patches === 1) throw Object.assign(new Error('socket hang up after commit'), {
+            isAxiosError: true, name: 'AxiosError',
+          });
+          // Stop after the provider retry has classified the failure; the record
+          // itself must still prove that no apart release happened.
+          if (patches === 2) owned = false;
+          return { code: 230031, msg: 'message is expired for update' };
+        });
+        expect(await final(target, () => owned)).toEqual({ owned: false, messageId: undefined });
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(store().read(key())).toMatchObject({
+          finalText: 'answer', finalSource: 'bridge',
+          pendingPatch: { final: true }, publishPending: true,
+        });
+        expect(store().read(key())?.externalFinal).toBeUndefined();
+        expect(store().read(key())?.answerApart).toBeUndefined();
+
+        // A later invocation has no WeakSet/error history from the first one.
+        // Its persisted final PATCH must independently prevent the apart release.
+        owned = true;
+        patches = 0;
+        mocks.patch.mockImplementation(async () => {
+          patches++;
+          if (patches === 1) owned = false;
+          return { code: 230031, msg: 'message is expired for update' };
+        });
+        expect(await final(target, () => owned)).toEqual({ owned: false, messageId: undefined });
+        expect(mocks.reply).not.toHaveBeenCalled();
+        expect(store().read(key())).toMatchObject({ finalText: 'answer', pendingPatch: { final: true } });
+        expect(store().read(key())?.answerApart).toBeUndefined();
+      }, 30_000);
+
+      it('rechecks durable final uncertainty when its pre-lock snapshot is stale', async () => {
+        await showCard(false);
+        configure();
+        const originalUpdate = TurnReplyCardStore.prototype.update;
+        let holdA = true;
+        let notifyA!: () => void;
+        let releaseA!: () => void;
+        const aAtGate = new Promise<void>(resolve => { notifyA = resolve; });
+        const aRelease = new Promise<void>(resolve => { releaseA = resolve; });
+        let owned = true;
+        TurnReplyCardStore.prototype.update = async function (k, event, transport) {
+          if (holdA && typeof event === 'object' && event.kind === 'final') {
+            holdA = false;
+            notifyA();
+            await aRelease;
+          }
+          return originalUpdate.call(this, k, event, transport);
+        };
+        try {
+          const pendingA = final(target, () => owned);
+          await aAtGate;
+          const card = JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: 'answer' }] } });
+          await originalUpdate.call(store(), key(), {
+            kind: 'final', text: 'answer', card, source: 'bridge',
+          }, {
+            beforeEffect: () => {}, isWithdrawn: () => false,
+            send: async () => { throw new Error('unexpected create'); }, render: record => record.finalCard!,
+            patch: async () => { throw Object.assign(new Error('B committed but ACK was lost'), {
+              isAxiosError: true, name: 'AxiosError',
+            }); },
+          }).catch(() => {});
+          expect(store().read(key())?.pendingPatch?.final).toBe(true);
+          // A took its initial snapshot before B wrote pendingPatch. Expire A's
+          // current PATCH, then revoke ownership to stop unrelated outer retries.
+          mocks.patch.mockImplementation(async () => {
+            owned = false;
+            return { code: 230031, msg: 'message is expired for update' };
+          });
+          releaseA();
+          expect(await pendingA).toEqual({ owned: false, messageId: undefined });
+          expect(mocks.reply).not.toHaveBeenCalled();
+          expect(store().read(key())).toMatchObject({ finalText: 'answer', finalPatchMayHaveCommitted: true });
+          expect(store().read(key())?.answerApart).toBeUndefined();
+        } finally {
+          releaseA();
+          TurnReplyCardStore.prototype.update = originalUpdate;
+        }
+      }, 30_000);
+
+      it('leaves only the attachment when an oversize answer meets a card past its edit window', async () => {
+        await showCard(false);
+        configure();
+        mocks.upload.mockReset().mockResolvedValue({ file_key: 'file_answer' });
+        mocks.patch.mockResolvedValue({ code: 230031, msg: 'message is expired for update' });
+        expect(await new Promise(resolve => deliverFinalOutput(ds, {
+          type: 'final_output', turnId: turn, content: '长'.repeat(20_000), lastUuid: 'output-long',
+        }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true, target))).toEqual({ owned: true, messageId: 'om_sent' });
+        expect(mocks.reply.mock.calls.map(call => call[0].data.msg_type)).toEqual(['file']);
+        expect(ds.turnTerminalCarriers!.get(turn)).toMatchObject({ messageId: 'om_sent', kind: 'non_patchable' });
+        expect(store().read(key())).toMatchObject({ externalFinal: true, externalFinalMessageId: 'om_sent' });
+        expect(store().read(key())?.overflowMessageId).toBeUndefined();
+      }, 30_000);
+
+      it('does not take an earlier answer\'s attachment for this one', async () => {
+        await showCard(false);
+        configure();
+        const path = join(store().directory, `${store().id(key())}.json`);
+        writeFileSync(path, JSON.stringify({ ...JSON.parse(readFileSync(path, 'utf8')), finalText: 'an earlier, longer answer', overflowMessageId: 'om_earlier_file' }));
+        mocks.patch.mockResolvedValue({ code: 230031, msg: 'message is expired for update' });
+        expect((await final(target)).messageId).toBe('om_sent');
+        expect(mocks.reply.mock.calls.map(call => call[0].data.msg_type)).toEqual(['interactive']);
+      }, 30_000);
+
+      it('is not confused by a clock that moved back', async () => {
+        await showCard(true);
+        askedAgo(-60_000);
+        expect((await final(target)).messageId).toBe('om_sent');
+      });
+
+      it('falls back to one plain-text message when the card content is refused', async () => {
+        await showCard(false);
+        configure();
+        mocks.patch.mockResolvedValueOnce({ code: 230099, msg: 'Failed to create card content' });
+        expect((await final(target)).messageId).toBe('om_sent');
+        expect(mocks.reply.mock.calls.map(call => call[0].data.msg_type)).toEqual(['text']);
+        expect(store().read(key())).toMatchObject({ externalFinal: true });
+        expect(store().read(key())?.finalCard).toBeUndefined();
+      });
+
+      it('counts from the question, not from a later dispatch retry with its own record', async () => {
+        await showCard(false);
+        configure();
+        askedAgo(waitMs + 1);
+        const retry = { ...key(), dispatchAttempt: 2 };
+        await store().prepare(retry, { mode: 'unified', chatId: ds.chatId, rootId: 'oc_source' });
+        expect(store().answerOverdue(retry, waitMs)).toBe(true);
+        expect(store().answerOverdue({ ...key(), turnId: 'om_turn_next' }, waitMs)).toBe(false);
+        askedAgo(0);
+        expect(store().answerOverdue(retry, waitMs)).toBe(false);
+      });
+    });
+
+    it('still explains a failure that follows an answer sent apart', async () => {
+      await showCard(true);
+      await final(target);
+      await update({ kind: 'terminal', phase: 'failed', notice: 'The model stopped unexpectedly' });
+      const elements = JSON.parse(store().read(key())!.lastCard!).body.elements as any[];
+      expect(elements.find(e => e.element_id === 'botmux_turn_progress_0')?.content).toContain('The model stopped unexpectedly');
+    });
+
+    it('reuses an answer sent apart after the option is removed', async () => {
+      await showCard(true);
+      expect((await final(target)).messageId).toBe('om_sent');
+      registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code', replyCardMode: 'unified' });
+      ds.lastBridgeEmittedUuid = undefined;
+      expect(await final(target)).toEqual({ owned: true, messageId: 'om_sent' });
+      expect(mocks.reply).toHaveBeenCalledOnce();
+      expect(store().read(key())?.finalCard).toBeUndefined();
+    });
+
+    it('does not send another message when it cannot tell which one carries the answer', async () => {
+      await showCard(true);
+      await store().noteExternalFinal(key(), ds.chatId, true);
+      const path = join(store().directory, `${store().id(key())}.json`);
+      const { messageId: _shown, ...record } = JSON.parse(readFileSync(path, 'utf8'));
+      writeFileSync(path, JSON.stringify({ ...record, pendingCreate: { content: record.lastCard, atMs: Date.now() } }));
+      const ledger = vi.spyOn(TurnSendLedger.prototype, 'readFinalForAttempt').mockImplementation(() => { throw new Error('ledger unreadable'); });
+      try {
+        await final(target);
+        // Only the unconfirmed card itself is retried, under its original idempotency key.
+        expect(mocks.reply.mock.calls.map(call => call[0].data.uuid)).toEqual([`brc_${store().id(key())}`]);
+      } finally { ledger.mockRestore(); }
+    });
+
+    it('keeps a failure notice on the card', async () => {
+      await showCard(true);
+      const result = await new Promise<string | undefined>(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: turn, content: 'provider failed', lastUuid: 'output-failed', turnFailed: true,
+      }, 'fixture', 0, (_owned, messageId) => resolve(messageId), () => true, target));
+      expect(result).toBe('om_card');
+      expect(mocks.reply).not.toHaveBeenCalled();
+      expect(store().read(key())?.externalFinal).toBeUndefined();
+    });
+  });
+
   it('preserves the original explicit final instead of the subsequent transcript', async () => {
     registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
       turnResults: { enabled: true }, replyCardMode: 'unified' });

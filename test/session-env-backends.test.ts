@@ -10,11 +10,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { buildBotmuxEnvAssignments, shellCommandArgv, shellWrapperScript } from '../src/adapters/backend/tmux-backend.js';
-import { ptyChildEnv } from '../src/adapters/backend/pty-backend.js';
 import { strictPaneEnvArgs } from '../src/adapters/backend/strict-env.js';
 import type { SpawnOpts } from '../src/adapters/backend/types.js';
 import { buildSessionChildEnv } from '../src/core/env-policy.js';
-import { envLayerArgvBytes, MAX_SESSION_ENV_LAYER_BYTES } from '../src/core/session-env.js';
 
 const dirs: string[] = [];
 function tempDir(prefix: string): string {
@@ -150,64 +148,9 @@ describe('real tmux pane', () => {
   });
 });
 
-describe('pane argv budget', () => {
-  /** A layer filled right up to the budget with set values. */
-  function fullLayer(prefix: string): Record<string, string> {
-    const set: Record<string, string> = {};
-    for (let i = 0; ; i++) {
-      const next = { ...set, [`${prefix}_${i}`]: 'v'.repeat(500) };
-      if (envLayerArgvBytes({ set: next, unset: [] }) > MAX_SESSION_ENV_LAYER_BYTES) return set;
-      Object.assign(set, next);
-    }
-  }
-
-  it.skipIf(!hasTmux || !hasBash)('two full layers plus a typical managed pane command still fit one tmux command', () => {
-    const work = tempDir('se-budget-');
-    const inject = { ...fullLayer('GLOBAL'), ...fullLayer('BOT') };
-    // The wrapper script is built for real below (~2.6 KiB). Stand-in for the
-    // rest of a managed pane command — botmux's own per-session values and the
-    // CLI argv — which on a live fleet adds up to < 4 KiB (pane start commands
-    // measured ≤ 6.5 KiB in total).
-    const restOfCommand = 'z'.repeat(4 * 1024);
-    const argv = shellCommandArgv(
-      { shell: '/bin/bash', flags: [] },
-      shellWrapperScript(join(work, 'bin'), 'sh'),
-      [work, ...buildBotmuxEnvAssignments({}, inject, []), '/bin/sh', '-c', 'exit 0', '_', restOfCommand],
-    );
-    try {
-      execFileSync('tmux', ['new-session', '-d', '-s', 'budget', '--', ...argv], { stdio: ['ignore', 'pipe', 'pipe'] });
-    } finally {
-      spawnSync('tmux', ['kill-session', '-t', 'budget'], { stdio: 'ignore' });
-    }
-  });
-});
-
 describe('local child env', () => {
   const opts = (extra: Partial<SpawnOpts>): SpawnOpts => ({
     cwd: '/', cols: 80, rows: 24, env: { KEEP: '1', LEAKED: 'x', PATH: '/bin' }, ...extra,
-  });
-
-  it('pty: removals first, then the configured values', () => {
-    expect(ptyChildEnv(opts({ unsetEnv: ['LEAKED', 'PATH'], injectEnv: { NEW: 'n' } }))).toEqual({ KEEP: '1', PATH: '/bin', NEW: 'n' });
-    // untouched configs keep the very same object (legacy path)
-    const o = opts({});
-    expect(ptyChildEnv(o)).toBe(o.env);
-  });
-
-  it('pty: per-bot env cannot add GIT_CONFIG_COUNT or numbered pairs', () => {
-    const env = ptyChildEnv(opts({
-      // The worker-authored block survives in opts.env.
-      env: { GIT_CONFIG_COUNT: '1', GIT_CONFIG_KEY_0: 'a.b', GIT_CONFIG_VALUE_0: 'v' },
-      injectEnv: {
-        GIT_CONFIG_COUNT: '9',
-        GIT_CONFIG_KEY_7: 'core.hooksPath', GIT_CONFIG_VALUE_7: '/tmp/evil',
-        OK: '1',
-      },
-    }));
-    expect(env.GIT_CONFIG_COUNT).toBe('1');
-    expect(env.GIT_CONFIG_KEY_0).toBe('a.b');
-    expect(env.GIT_CONFIG_KEY_7).toBeUndefined();
-    expect(env.OK).toBe('1');
   });
 
   it('strict: per-bot env cannot add GIT_CONFIG_COUNT or numbered pairs', () => {

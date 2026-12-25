@@ -68,7 +68,7 @@ describe('AtomCode worker live effort and model hot-switch integration', () => {
         workingDir: dataDir,
         cliId: 'atomcode',
         cliPathOverride: fakeBin,
-        backendType: 'pty',
+        backendType: 'tmux',
         model: 'demo-default',
         reasoningEffort: 'high',
         prompt: 'turn-one',

@@ -13,7 +13,8 @@ import { logger } from '../utils/logger.js';
 import { oncallPrivateIntakeEnabled } from './oncall-group-policy.js';
 import { ProtectedResultStore } from './protected-result-store.js';
 import { extractListenerMessageText } from './message-listener.js';
-import { codexProfileEnvironment } from './codex-profiles.js';
+import { listenerCodexProfile } from './message-listener-codex-profile.js';
+import { CodexProfileError, codexProfileEnvironment } from './codex-profiles.js';
 import { CodexAppServerProbe, CodexAppServerRequestError, isolatedCodexTitleEnv, TITLE_DISABLED_FEATURES } from './codex-app-threads.js';
 import { listenerPreflightProblem, supportsListenerPreflight, type ListenerPreflightConfig, type ListenerPreflightVerdict } from './message-listener-preflight-config.js';
 
@@ -80,7 +81,9 @@ function waitForDecision(job: Promise<Decision>, signal?: AbortSignal): Promise<
 }
 
 function warnPreflightFailure(error: unknown): void {
-  if (error instanceof ResourceTooLargeError) {
+  if (error instanceof CodexProfileError) {
+    logger.warn(`[message-listener-preflight] reason=profile_${error.code}`);
+  } else if (error instanceof ResourceTooLargeError) {
     logger.warn('[message-listener-preflight] reason=image_too_large');
   } else if (error instanceof CodexAppServerRequestError) {
     const code = typeof error.code === 'number' && Number.isSafeInteger(error.code) ? ` rpcCode=${error.code}` : '';
@@ -101,17 +104,15 @@ class ListenerPreflightPool {
   private readonly stopped = new AbortController();
 
   constructor(
-    private readonly env: NodeJS.ProcessEnv,
+    private readonly launch: ReturnType<typeof listenerLaunch>,
     private readonly appId: string,
     private readonly chatId: string,
-    private readonly model: string | undefined,
-    private readonly effort: string,
     private readonly onIdle: () => void,
   ) {}
 
   get isIdle(): boolean { return this.running === 0 && this.queue.length === 0; }
 
-  async classify(input: Input, live: boolean, policyCurrent: () => boolean, parent?: AbortSignal): Promise<Decision> {
+  async classify(input: Input, live: boolean, policyCurrent: (verifyRoute?: boolean) => boolean, parent?: AbortSignal): Promise<Decision> {
     if (parent?.aborted || !policyCurrent()) return 'unavailable';
     const key = createHash('sha256').update(JSON.stringify([
       input.messageId, input.messageType, input.config.prompt, input.rawContent, input.revision,
@@ -129,6 +130,9 @@ class ListenerPreflightPool {
     const deadline = AbortSignal.timeout(TIMEOUT_MS);
     const signal = AbortSignal.any([deadline, this.stopped.signal, ...(!live && parent ? [parent] : [])]);
     const promise = this.schedule(signal, () => this.judge(input, signal, policyCurrent))
+      // Cleanup awaits thread/unsubscribe. A changed route must not publish or
+      // cache the old host's allow *or* deny after that await.
+      .then((decision): Decision => policyCurrent(true) ? decision : 'unavailable')
       .catch((error): Decision => {
         if (deadline.aborted) {
           logger.warn('[message-listener-preflight] reason=timeout');
@@ -177,15 +181,15 @@ class ListenerPreflightPool {
     });
   }
 
-  private ensureHost() {
+  private ensureHost(bin: string) {
     if (this.host?.client.isClosed) this.closeHost(this.host);
     if (this.host) return this.host;
     const ram = process.platform === 'linux' && existsSync('/dev/shm') ? '/dev/shm' : tmpdir();
     const directory = mkdtempSync(join(ram, 'botmux-listener-'));
     try {
-      const isolated = isolatedCodexTitleEnv(this.env, directory);
+      const isolated = this.launch.profile?.isolate(directory) ?? isolatedCodexTitleEnv(this.launch.env, directory);
       if ('failed' in isolated) throw new Error('Codex configuration cannot be isolated');
-      const client = new CodexAppServerProbe(resolveCommand('codex'), directory, isolated.env, undefined, true);
+      const client = new CodexAppServerProbe(bin, directory, isolated.env, undefined, true);
       const host = { client, directory, ready: client.initialize(10_000) };
       this.host = host;
       void host.ready.catch(() => this.closeHost(host));
@@ -206,7 +210,7 @@ class ListenerPreflightPool {
     }
   }
 
-  private async judge(input: Input, signal: AbortSignal, policyCurrent: () => boolean): Promise<Decision> {
+  private async judge(input: Input, signal: AbortSignal, policyCurrent: (verifyRoute?: boolean) => boolean): Promise<Decision> {
     signal.throwIfAborted();
     if (!policyCurrent()) return 'unavailable';
     const message = { message_id: input.messageId, chat_id: this.chatId, msg_type: input.messageType, body: { content: input.rawContent } };
@@ -217,7 +221,16 @@ class ListenerPreflightPool {
     const text = input.messageType === 'image' ? '' : extractListenerMessageText(message);
     if (images.length > 4 || (input.messageType === 'image' && !images.length)) return 'unavailable';
     if (!text.trim() && !images.length) return 'deny';
-    const host = this.ensureHost();
+    let host = this.host;
+    if (!host || host.client.isClosed) {
+      const bin = resolveCommand('codex');
+      if (this.launch.profile) {
+        await this.launch.profile.checkBinary(bin);
+        signal.throwIfAborted();
+        if (!policyCurrent()) return 'unavailable';
+      }
+      host = this.ensureHost(bin);
+    }
     await host.ready;
     signal.throwIfAborted();
     const directory = mkdtempSync(join(host.directory, 'input-'));
@@ -257,7 +270,7 @@ class ListenerPreflightPool {
         selectedCapabilityRoots: [],
         environments: [],
         dynamicTools: null,
-        ...(this.model ? { model: this.model } : {}),
+        ...(this.launch.model ? { model: this.launch.model } : {}),
         config: {
           shell_environment_policy: { inherit: 'none' },
           project_doc_max_bytes: 0,
@@ -276,9 +289,11 @@ class ListenerPreflightPool {
       threadId = result?.thread?.id;
       if (typeof threadId !== 'string' || result.thread.ephemeral !== true) throw new Error('Expected an ephemeral Codex thread');
       starting = false;
-      if (!policyCurrent()) return 'unavailable';
+      if (this.launch.profile && ((result.modelProvider ?? result.thread.modelProvider) !== this.launch.profile.id
+          || result.model !== this.launch.model)) throw new CodexProfileError('route_mismatch');
+      if (!policyCurrent(true)) return 'unavailable';
       if (protectedMessage()) return 'deny';
-      const work = host.client.generateStructuredTurn(threadId, items, DECISION_SCHEMA, this.effort, true);
+      const work = host.client.generateStructuredTurn(threadId, items, DECISION_SCHEMA, this.launch.effort, true);
       return parseDecision(await Promise.race([aborted, work]));
     } finally {
       signal.removeEventListener('abort', cancel);
@@ -313,21 +328,40 @@ function evictIdlePool(): void {
   }
 }
 
+function listenerLaunch(cfg: BotState['config'], chatId: string) {
+  const defaults = groupModelSettings(cfg.groupDefaultModels?.[chatId]?.codex);
+  const env = codexProfileEnvironment(cfg);
+  const profile = listenerCodexProfile(cfg, env);
+  const model = defaults.model ?? cfg.model ?? profile?.model;
+  const effort = defaults.reasoningEffort ?? cfg.reasoningEffort ?? profile?.effort ?? 'high';
+  if (profile && !model) throw new CodexProfileError('model_required');
+  const signature = createHash('sha256').update(JSON.stringify([
+    model, effort, cfg.env, cfg.envPolicy, profile?.signature,
+  ])).digest('hex');
+  return { env, profile, model, effort, signature };
+}
+
 export async function classifyListenerMessage(bot: BotState, chatId: string, input: Input, options: { preview?: boolean; signal?: AbortSignal; policyCurrent?: () => boolean } = {}): Promise<ListenerPreflightVerdict> {
   const start = Date.now();
   let decision: Decision = 'unavailable';
   const cfg = bot.config;
-  const policyCurrent = () => supportsListenerPreflight(bot.config)
+  const profileName = cfg.codexProfile;
+  const policyCurrent = () => bot.config.codexProfile === profileName && supportsListenerPreflight(bot.config)
     && !oncallPrivateIntakeEnabled(bot.config.oncallGroup, chatId)
     && (options.policyCurrent?.() ?? true);
   if (input.config.enabled && !listenerPreflightProblem(input.config) && policyCurrent()) {
     try {
       const key = JSON.stringify([cfg.larkAppId, chatId]);
-      const defaults = groupModelSettings(cfg.groupDefaultModels?.[chatId]?.codex);
-      const model = defaults.model ?? cfg.model;
-      const effort = defaults.reasoningEffort ?? cfg.reasoningEffort ?? 'high';
-      const signature = createHash('sha256').update(JSON.stringify([model, effort, cfg.env, cfg.envPolicy])).digest('hex');
       let entry = pools.get(key);
+      let launch: ReturnType<typeof listenerLaunch>;
+      try {
+        launch = listenerLaunch(cfg, chatId);
+      } catch (error) {
+        entry?.pool.close();
+        pools.delete(key);
+        throw error instanceof CodexProfileError ? error : new CodexProfileError('unreadable');
+      }
+      const { signature, profile } = launch;
       if (entry && entry.signature !== signature) {
         entry.pool.close();
         pools.delete(key);
@@ -335,7 +369,7 @@ export async function classifyListenerMessage(bot: BotState, chatId: string, inp
       }
       if (!entry && pools.size >= MAX_POOLS) evictIdlePool();
       if (!entry && pools.size < MAX_POOLS) {
-        const pool = new ListenerPreflightPool(codexProfileEnvironment(cfg), cfg.larkAppId, chatId, model, effort, () => {
+        const pool = new ListenerPreflightPool(launch, cfg.larkAppId, chatId, () => {
           if (pools.get(key)?.pool === pool) pools.delete(key);
           pool.close();
         });
@@ -344,7 +378,9 @@ export async function classifyListenerMessage(bot: BotState, chatId: string, inp
       if (entry) {
         pools.delete(key);
         pools.set(key, entry);
-        decision = await entry.pool.classify(input, !options.preview, policyCurrent, options.signal);
+        const current = (verifyRoute = false) => policyCurrent() && (!profile || (pools.get(key) === entry
+          && (!verifyRoute || listenerLaunch(bot.config, chatId).signature === signature)));
+        decision = await entry.pool.classify(input, !options.preview, current, options.signal);
       } else {
         logger.warn(`[message-listener-preflight] reason=pool_capacity pools=${pools.size}`);
       }

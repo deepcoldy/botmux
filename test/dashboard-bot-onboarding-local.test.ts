@@ -2,7 +2,7 @@
  * Dashboard onboarding local mode writes the same persisted bot as the CLI
  * and does not call the Feishu create/validate/publish hooks.
  */
-import { existsSync, mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -35,19 +35,6 @@ function manager(path: string, hooks: {
 }
 
 describe('dashboard local onboarding', () => {
-  it('does not persist a Lark-only managed agent as a local bot', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'botmux-dash-local-'));
-    dirs.push(dir);
-    const path = join(dir, 'bots.json');
-    const onboard = manager(path);
-    const job = onboard.start({
-      registrationMode: 'local', cliId: 'remote-runner', wrapperCli: 'botmux tmates-runner', workingDir: dir,
-    });
-    await job.done;
-    expect(onboard.get(job.id)?.status).toBe('failed');
-    expect(existsSync(path)).toBe(false);
-  });
-
   it('persists a local bot and can ask the fleet starter to load that id', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-dash-local-'));
     dirs.push(dir);
@@ -83,6 +70,63 @@ describe('dashboard local onboarding', () => {
       defaultWorkingDir: dir,
     });
     expect(saved[0].larkAppSecret).toBeUndefined();
+  });
+
+  it('uses an isolated workspace for a blank fixed directory and preserves existing bots', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-dash-local-default-'));
+    dirs.push(home);
+    const previousHome = process.env.HOME;
+    const botsPath = join(home, 'bots.json');
+    const legacy = {
+      larkAppId: 'cli_legacy', larkAppSecret: 'keep-secret', cliId: 'claude-code',
+      workingDir: '~', defaultWorkingDir: '~', custom: { keep: true },
+    };
+    writeFileSync(botsPath, JSON.stringify([legacy], null, 2));
+    try {
+      process.env.HOME = home;
+      const onboard = manager(botsPath, { startBotLive: async () => ({ ok: true }) });
+      const job = onboard.start({
+        registrationMode: 'local', appName: 'Fresh Workspace', cliId: 'riff', workingDir: '', dirMode: 'fixed',
+      });
+      await job.done;
+      expect(onboard.get(job.id)?.status).toBe('completed');
+      const saved = JSON.parse(readFileSync(botsPath, 'utf8'));
+      expect(saved[0]).toEqual(legacy);
+      expect(saved[1]).toMatchObject({
+        larkAppId: 'local_fresh_workspace', defaultWorkingDir: '~/botmux-workspace',
+      });
+      expect(saved[1].workingDir).toBeUndefined();
+      expect(existsSync(join(home, 'botmux-workspace'))).toBe(true);
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
+  });
+
+  it('does not touch existing bots when the default workspace cannot be created', async () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-dash-local-default-file-'));
+    dirs.push(home);
+    const previousHome = process.env.HOME;
+    const botsPath = join(home, 'bots.json');
+    const before = JSON.stringify([{
+      larkAppId: 'cli_legacy', larkAppSecret: 'keep-secret', cliId: 'claude-code', workingDir: '~',
+    }], null, 2);
+    writeFileSync(botsPath, before);
+    writeFileSync(join(home, 'botmux-workspace'), 'not a directory');
+    try {
+      process.env.HOME = home;
+      const onboard = manager(botsPath);
+      const job = onboard.start({
+        registrationMode: 'local', appName: 'Must Not Save', cliId: 'riff', workingDir: '', dirMode: 'fixed',
+      });
+      await job.done;
+      expect(onboard.get(job.id)).toMatchObject({ status: 'failed', error: 'invalid_working_dir' });
+      expect(readFileSync(botsPath, 'utf8')).toBe(before);
+      expect(readFileSync(join(home, 'botmux-workspace'), 'utf8')).toBe('not a directory');
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+    }
   });
 
   it('keeps the Feishu create path on the createApp hook', async () => {

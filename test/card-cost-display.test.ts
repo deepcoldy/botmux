@@ -433,6 +433,8 @@ describe('statusline cost.total_cost_usd & worker-pool cost resolution', () => {
           cacheReadTokens: 0, cacheCreateTokens: 0, model: 'gpt-5', turns: 1,
         },
         turnTokens: null,
+        credits: 1.5,
+        extensionSegments: ['team-pro'],
         ...(hasPricing ? { costUsd: 0.225, costCny: 0.225 * q.pricing!.usdCny } : {}),
       };
     });
@@ -492,6 +494,56 @@ describe('statusline cost.total_cost_usd & worker-pool cost resolution', () => {
     const streamingDisabled = getDaemonStreamingCardUsageSnapshot(ds, 'codex');
     expect(streamingDisabled.cost).toBeUndefined();
     expect(usageSpy).toHaveBeenCalledWith(expect.objectContaining({ pricing: undefined }));
+
+    // 5. usageDisplay='off' + replyFooterTokens / replyFooterTemplate:
+    //    Retains requested tokens/context without leaking unrequested metrics
+    const getBotSpy = vi.spyOn(botRegistry, 'getBot').mockReturnValue({
+      config: { larkAppId: 'cli_mix', cliId: 'codex', replyFooterTokens: true },
+    } as any);
+    try {
+      usageDisplaySpy.mockReturnValue('off');
+      costDisplaySpy.mockReturnValue('usd');
+      const replyTokensAndCost = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyTokensAndCost.context).toBeNull();
+      expect(replyTokensAndCost.tokens).toMatchObject({ in: 100_000, out: 10_000 });
+      expect(replyTokensAndCost.cost).toEqual({ amount: 0.225, currency: 'usd' });
+
+      costDisplaySpy.mockReturnValue('off');
+      const replyTokensOnly = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyTokensOnly.context).toBeNull();
+      expect(replyTokensOnly.tokens).toMatchObject({ in: 100_000, out: 10_000 });
+      expect(replyTokensOnly.cost).toBeUndefined();
+
+      getBotSpy.mockReturnValue({
+        config: { larkAppId: 'cli_mix', cliId: 'codex', replyFooterTemplate: '{model} · {tokensRaw} ({cacheHitPct})' },
+      } as any);
+      const replyTemplateTokens = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyTemplateTokens.context).toBeNull();
+      expect(replyTemplateTokens.tokens).toMatchObject({ in: 100_000, out: 10_000 });
+
+      getBotSpy.mockReturnValue({
+        config: { larkAppId: 'cli_mix', cliId: 'codex', replyFooterTemplate: '{model} · {context}' },
+      } as any);
+      const replyTemplateContext = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyTemplateContext.context?.percentUsed).toBe(20);
+
+      // P2: {credits}/{extension} are public placeholders and must be fetched
+      // on demand even under usageDisplay=off + costDisplay=off, while context
+      // and quota stay stripped.
+      costDisplaySpy.mockReturnValue('off');
+      getBotSpy.mockReturnValue({
+        config: { larkAppId: 'cli_mix', cliId: 'codex', replyFooterTemplate: '{credits} · {extension}' },
+      } as any);
+      const replyExtras = getDaemonReplyCardUsageSnapshot(ds, 'codex');
+      expect(replyExtras.context).toBeNull();
+      expect(replyExtras.credits).toBe(1.5);
+      expect(replyExtras.extensionSegments).toEqual(['team-pro']);
+      const extrasSegment = cardUsageFooterSegment(replyExtras, 'en', 'footer', { includeTokens: false });
+      expect(extrasSegment).toContain('1.50 credits');
+      expect(extrasSegment).toContain('team-pro');
+    } finally {
+      getBotSpy.mockRestore();
+    }
   });
 });
 

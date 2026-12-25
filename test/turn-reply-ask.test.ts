@@ -16,6 +16,7 @@ import { TurnReplyCardStore, type TurnReplyCardTransport } from '../src/services
 import { buildTurnReplyCard, publicReplyCardActivity, publicReplyCardTools } from '../src/im/lark/turn-reply-card.js';
 import { buildTurnReplyAskElements } from '../src/im/lark/turn-reply-ask-elements.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
+import { replyFooterPresentation } from '../src/services/reply-card-render.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { replyMessage, sendMessage, updateMessage, uploadFile } from '../src/im/lark/client.js';
 import { observePublishedGroupMessage } from '../src/services/group-context-runtime.js';
@@ -57,8 +58,6 @@ beforeEach(async () => {
   _resetForTest(); vi.clearAllMocks();
   dir = mkdtempSync(join(tmpdir(), 'botmux-inline-ask-'));
   config.session.dataDir = dir;
-  // These cases assert the history-mode publication observation wiring; the
-  // progress mode intentionally short-circuits before that observation.
   writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
     schemaVersion: 1,
     configs: { oc_chat: { enabled: true, mode: 'history', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
@@ -124,22 +123,22 @@ async function submitForm(snapshot: PendingAsk, value: Record<string, string>, f
 }
 
 describe('Ask inside the running reply card', () => {
-  it('captures native question authorship at admission and omits it for the answered refresh', async () => {
+  it('keeps the question binding without journaling the question or answer', async () => {
     const ds = { larkAppId: 'app', chatId: 'oc_chat', replyCardRunningTurnId: 'om_turn',
       session: { sessionId: 'sid', rootMessageId: 'om_root', cliId: 'claude-code', cliSessionId: 'native_ask', workerGeneration: 1 } } as DaemonSession;
     const binding = { appId: 'app', chatId: 'oc_chat', sessionId: 'sid', turnId: 'om_turn', workerGeneration: 1,
       epoch: groupContextEpoch('sid', 'native_ask', 'claude-code', 'om_turn') };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     const target = replyCardAskTarget(ds, input, { originTurnId: 'om_turn' });
     expect(target?.groupContextAuthorOrigin).toEqual(binding);
     const { snapshot, answer } = await ask({ replyCardTarget: target });
-    expect(vi.mocked(observePublishedGroupMessage).mock.calls.at(-1)?.[2]).toEqual(binding);
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
     vi.mocked(observePublishedGroupMessage).mockClear();
     submitAskFromDesktop({ askId: snapshot.askId, selections: [['yes']] });
     await answer;
     await Promise.allSettled([...publishing]);
-    expect(vi.mocked(observePublishedGroupMessage).mock.calls.at(-1)?.[2]).toBeUndefined();
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
   });
 
   it('masks a content-audit-rejected question patch instead of failing the question', async () => {
@@ -164,13 +163,9 @@ describe('Ask inside the running reply card', () => {
     expect(body).toContain('部分内容已自动打码');
   });
 
-  it('observes the acknowledged inline question patch for shared history', async () => {
+  it('does not journal an acknowledged inline question patch', async () => {
     const { snapshot, answer } = await ask();
-    expect(observePublishedGroupMessage).toHaveBeenCalledWith('app', expect.objectContaining({
-      message_id: 'om_reply', chat_id: 'oc_chat', root_id: 'om_root', msg_type: 'interactive',
-      body: { content: body }, observed_at: expect.any(Number),
-    }));
-    expect(vi.mocked(observePublishedGroupMessage).mock.calls[0]![1]).not.toHaveProperty('update_time');
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
     submitAskFromDesktop({ askId: snapshot.askId, selections: [['yes']] });
     await answer;
   });
@@ -312,6 +307,29 @@ describe('Ask inside the running reply card', () => {
     expect(updateMessage).toHaveBeenCalledTimes(1); // ACK may have restored the old UI even if JSON is unchanged.
     expect(body).toContain('latest final');
     expect(body).not.toContain('ask_select');
+  });
+
+  it('does not reintroduce the session name when a late inline answer follows a foreign final', async () => {
+    const NAME = '跨话题会话名';
+    const { snapshot, answer } = await ask();
+    const record = store.read(key)!;
+    record.deliveredTarget = { mode: 'quote', rootMessageId: 'om_other_topic_msg' };
+    writeFileSync(join(store.directory, `${store.id(key)}.json`), JSON.stringify(record));
+    const named = buildCanonicalFinalReplyCard({ brand: '', markdown: 'foreign final',
+      presentation: replyFooterPresentation({ replyFooterSession: true }, 'sid', NAME) });
+    const ds = {
+      larkAppId: 'app', chatId: 'oc_chat', chatType: 'group', scope: 'thread', currentTurnId: 'om_turn',
+      session: { sessionId: 'sid', larkAppId: 'app', cliId: 'claude-code', chatId: 'oc_chat', chatType: 'group',
+        scope: 'thread', rootMessageId: 'om_root', title: NAME, titleSource: 'user', status: 'active' },
+    } as DaemonSession;
+    await updateTurnReplyCard(ds, 'om_turn', { kind: 'final', text: 'foreign final', card: named, source: 'bridge' }, async () => 'om_unexpected_create');
+    expect(body).not.toContain(NAME);
+    expect(body).toContain('sid: sid');
+    expect(submitAskFromDesktop({ askId: snapshot.askId, selections: [['yes']] })).toBe('accepted');
+    await answer;
+    await Promise.allSettled([...publishing]);
+    expect(body).not.toContain(NAME);
+    expect(body).toContain('sid: sid');
   });
 
   it('retains an accepted answer whose publication arrives after the runtime terminal', async () => {
@@ -573,10 +591,7 @@ describe('Ask inside the running reply card', () => {
     expect(submitCustomReply({ askId: id, by: 'ou_owner', text: '同话题答复' })).toBe('accepted');
     expect(await waiting).toMatchObject({ kind: 'answered', comment: '同话题答复' });
     await Promise.allSettled([...publishing]);
-    expect(vi.mocked(observePublishedGroupMessage).mock.calls.at(-1)?.[1]).toMatchObject({
-      message_id: 'om_reply',
-      root_id: 'om_ask_topic',
-    });
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
   });
 
   it('P2: chat-scope 内嵌 Ask 触发 sendOverflow 时同样回复进冻结话题，且外层 turn 仍发群外层', async () => {

@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto';
 import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { hcControlEnv, hcCorePaths } from '../src/adapters/backend/hc/core.js';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { spawnBunScript } from './helpers/ts-runner.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 
 const supported = process.platform === 'linux' && process.getuid?.() !== 0 && !!process.env.BOTMUX_HC_TEST_BIN;
@@ -59,7 +59,7 @@ while True: time.sleep(1)
     expect(core.socket).toBe(join(process.env.XDG_RUNTIME_DIR!, 'herdr-core', `${core.session}.sock`));
     const shim = process.env.BOTMUX_HC_BIN;
     if (!shim) throw new Error('Missing private hc test fence');
-    const child = spawnNodeTsScript(resolve('src/worker.ts'), [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
+    const child = spawnBunScript(resolve('src/worker.ts'), [], { env, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
     child.on('message', raw => messages.push(raw as WorkerToDaemon));
     child.stderr?.on('data', chunk => logs.push(String(chunk)));
     child.stdout?.on('data', chunk => logs.push(String(chunk)));

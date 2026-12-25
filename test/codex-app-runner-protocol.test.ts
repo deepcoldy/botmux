@@ -48,6 +48,13 @@ describe('Codex App runner input protocol', () => {
     });
   });
 
+  it('round-trips a queued root grant without sending the legacy join flag', () => {
+    const line = `${CODEX_APP_INPUT_PREFIX}${encodeRunnerInput('queued', undefined, 'om_queued', { receiveOnly: true })}`;
+    expect(decodeCodexAppRunnerInput(line)).toEqual({
+      type: 'message', content: 'queued', replyTurnId: 'om_queued', codexAppReceiveSteer: true,
+    });
+  });
+
   it('uses the legacy sidecar client id when the top-level correlation field is absent', () => {
     expect(decodeCodexAppRunnerInput(encodedLine({
       type: 'message',
@@ -68,6 +75,7 @@ describe('Codex App runner input protocol', () => {
     encodedLine({ type: 'message', content: 'x', replyTurnId: 42 }),
     encodedLine({ type: 'message', content: 'x', replyTurnId: '' }),
     encodedLine({ type: 'message', content: 'x', hidden: true }),
+    encodedLine({ type: 'message', content: 'x', codexAppSteerable: true, codexAppReceiveSteer: true }),
     encodedLine({ type: 'message', content: 'x', codexAppInput: { text: 42 } }),
   ])('rejects malformed external input: %s', line => {
     expect(decodeCodexAppRunnerInput(line)).toBeUndefined();

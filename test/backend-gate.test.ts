@@ -5,15 +5,15 @@ import {
   decideBackendGate,
   backendGateUserMessage,
   backendSandboxCompatibilityUserMessage,
+  resolveTmuxWithHcFallback,
 } from '../src/adapters/backend/session-backend-selector.js';
+import { normalizeBackendType } from '../src/core/backend-type.js';
 
 const workerSource = readFileSync(join(process.cwd(), 'src/worker.ts'), 'utf8');
 
-describe('decideBackendGate (PTY 退役 hard gate)', () => {
-  it('always spawns when PTY is explicitly requested (escape hatch), even if "unavailable"', () => {
-    expect(
-      decideBackendGate({ requested: 'pty', available: false, hasExistingSession: false }),
-    ).toEqual({ action: 'spawn' });
+describe('decideBackendGate (persistent backend hard gate)', () => {
+  it('normalizes a historical pty selection to hc before gating', () => {
+    expect(normalizeBackendType('pty')).toBe('hc');
   });
 
   it('spawns tmux when the functional probe passes', () => {
@@ -96,13 +96,113 @@ describe('decideBackendGate (PTY 退役 hard gate)', () => {
   });
 });
 
+describe('tmux → hc automatic fallback', () => {
+  const tmuxFailed = {
+    probe: 'missing' as const,
+    available: false,
+    reason: 'tmux probe failed',
+    hasExistingSession: false,
+    existingSessionUnknown: false,
+  };
+  const hcTarget = { backendType: 'hc' as const, sessionName: 'bmx-test', hcSession: 'botmux', socket: '/tmp/hc.sock' };
+  const hcAvailable = {
+    target: hcTarget,
+    probe: 'missing' as const,
+    available: true,
+    reason: '',
+    hasExistingSession: false,
+    existingSessionUnknown: false,
+  };
+
+  it('does not prepare hc when tmux is healthy or a tmux session can be reattached', async () => {
+    for (const resolution of [
+      { ...tmuxFailed, available: true, reason: '' },
+      { ...tmuxFailed, hasExistingSession: true },
+      { ...tmuxFailed, existingSessionUnknown: true },
+    ]) {
+      let prepared = false;
+      const result = await resolveTmuxWithHcFallback({
+        tmux: () => resolution,
+        prepareHc: async () => { prepared = true; return { ok: true as const }; },
+        hc: () => { throw new Error('hc must not be resolved'); },
+      });
+      expect(result.action).toBe('tmux');
+      expect(prepared).toBe(false);
+    }
+  });
+
+  it('does not prepare hc when a missing tmux client leaves a possible old server', async () => {
+    let prepared = false;
+    const result = await resolveTmuxWithHcFallback({
+      tmux: () => ({
+        ...tmuxFailed,
+        probe: 'unknown',
+        reason: 'client missing; old server state unknown',
+        hcFallbackAllowed: false,
+      }),
+      prepareHc: async () => { prepared = true; return { ok: true as const }; },
+      hc: () => { throw new Error('hc must not be resolved'); },
+    });
+    expect(result.action).toBe('unavailable');
+    expect(result.action === 'unavailable' && result.reason).toContain('旧会话');
+    expect(prepared).toBe(false);
+  });
+
+  it('does not prepare or select hc when this CLI requires a channel hc cannot preserve', async () => {
+    let prepared = false;
+    const result = await resolveTmuxWithHcFallback({
+      tmux: () => tmuxFailed,
+      hcCompatibility: () => 'hidden OSC finals would be dropped',
+      prepareHc: async () => { prepared = true; return { ok: true as const }; },
+      hc: () => { throw new Error('incompatible hc must not be resolved'); },
+    });
+    expect(result).toEqual({
+      action: 'unavailable',
+      reason: 'tmux：tmux probe failed；hc：hidden OSC finals would be dropped',
+    });
+    expect(prepared).toBe(false);
+  });
+
+  it('freezes the effective hc target only after a successful tmux failure fallback', async () => {
+    const result = await resolveTmuxWithHcFallback({
+      tmux: () => tmuxFailed,
+      prepareHc: async () => ({ ok: true as const }),
+      hc: () => hcAvailable,
+    });
+    expect(result).toEqual({ action: 'hc', resolution: hcAvailable });
+  });
+
+  it('fails closed with both diagnoses when hc cannot be prepared or resolved', async () => {
+    const prepareFailure = await resolveTmuxWithHcFallback({
+      tmux: () => tmuxFailed,
+      prepareHc: async () => ({ ok: false as const, reason: 'offline' }),
+      hc: () => { throw new Error('not reached'); },
+    });
+    expect(prepareFailure).toEqual({
+      action: 'unavailable', reason: 'tmux：tmux probe failed；hc 自动准备：offline',
+    });
+
+    const resolveFailure = await resolveTmuxWithHcFallback({
+      tmux: () => tmuxFailed,
+      prepareHc: async () => ({ ok: true as const }),
+      hc: () => ({
+        probe: 'unknown' as const, available: false, reason: 'socket denied',
+        hasExistingSession: false, existingSessionUnknown: false,
+      }),
+    });
+    expect(resolveFailure).toEqual({
+      action: 'unavailable', reason: 'tmux：tmux probe failed；hc：socket denied',
+    });
+  });
+});
+
 describe('backendGateUserMessage', () => {
-  it('includes the reason, an install hint, and the explicit PTY escape hatch', () => {
+  it('includes the reason and the integrated hc fallback guidance', () => {
     const msg = backendGateUserMessage('tmux', 'tmux 二进制不在 PATH 上');
     expect(msg).toContain('tmux 不可用');
     expect(msg).toContain('tmux 二进制不在 PATH 上');
-    expect(msg).toContain('brew install tmux');
-    expect(msg).toContain('BACKEND_TYPE=pty');
+    expect(msg).toContain('内置 hc');
+    expect(msg).not.toContain('BACKEND_TYPE=pty');
   });
 
   it('includes the supported ZMX version floor and an actionable install hint', () => {
@@ -122,25 +222,25 @@ describe('backendGateUserMessage', () => {
     expect(msg).toContain(reason);
     expect(msg).toContain('clone3');
     expect(msg).toContain('seccomp');
-    expect(msg).toContain('BACKEND_TYPE=pty');
-    expect(msg).toContain('不跨 daemon 重启存活');
+    expect(msg).toContain('hc');
+    expect(msg).not.toContain('BACKEND_TYPE=pty');
+    expect(msg).not.toContain('不跨 daemon 重启存活');
     // No install guidance whatsoever — the binary is already installed.
     expect(msg).not.toMatch(/install/i);
     expect(msg).not.toContain('brew');
     expect(msg).not.toContain('apt');
   });
 
-  it('keeps the install guidance for an ENOENT (missing) tmux', () => {
+  it('keeps the integrated-hc guidance for an ENOENT (missing) tmux', () => {
     const msg = backendGateUserMessage('tmux', 'tmux -V 启动失败：找不到 tmux 可执行文件（ENOENT）');
-    expect(msg).toContain('brew install tmux');
-    expect(msg).toContain('apt-get');
-    expect(msg).toContain('BACKEND_TYPE=pty');
+    expect(msg).toContain('herdr-core');
+    expect(msg).not.toContain('BACKEND_TYPE=pty');
   });
 
   it('keeps the generic guidance (with raw reason) for unclassified failures', () => {
     const msg = backendGateUserMessage('tmux', 'tmux new-session 失败：server temporarily busy');
     expect(msg).toContain('server temporarily busy');
-    expect(msg).toContain('brew install tmux');
+    expect(msg).toContain('内置 hc');
   });
 
   it('does not apply the tmux env-denied wording to other backends', () => {
@@ -158,7 +258,7 @@ describe('persistent-backend filesystem-isolation gate', () => {
     expect(msg).toContain('backend "zmx"');
     expect(msg).toContain('拒绝启动');
     expect(msg).toContain('tmux');
-    expect(msg).toContain('pty');
+    expect(msg).toContain('hc');
     expect(msg).toContain('sandbox');
     expect(msg).toContain('readIsolation');
   });

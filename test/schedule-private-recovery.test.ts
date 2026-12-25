@@ -1,4 +1,4 @@
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import type { Session, ScheduledTask } from '../src/types.js';
 import { scheduledTaskExecutionChatMatches } from '../src/core/schedule-execution-target.js';
 import { authorizeScheduledTurn, mintScheduledContinuationTurnId, scheduledAuthorityAdmissionKey } from '../src/core/scheduled-turn-provenance.js';
@@ -7,6 +7,9 @@ import { attachOrdinaryTurnRecovery, beginOrdinaryTurnRecovery, handleOrdinaryTu
   disposeOrdinaryTurnRecovery } from '../src/services/ordinary-turn-recovery.js';
 import type { ScheduleAuthorityRecord } from '../src/services/schedule-authority-store.js';
 import { applyDeferredRunContext } from '../src/services/schedule-store.js';
+import { ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached } from '../src/core/worker-pool.js';
+import { disposeReadonlyTaskContinuation } from '../src/services/readonly-task-continuation.js';
+import { registerBot } from '../src/bot-registry.js';
 
 const originalTurn = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
 const nextTurn = 'schedule:abcdef12:00000000-0000-4000-8000-000000000002';
@@ -21,7 +24,10 @@ function session(): Session {
     createdAt: task.createdAt };
 }
 const sessions: Session[] = [];
-afterEach(() => { for (const s of sessions.splice(0)) disposeOrdinaryTurnRecovery(s); });
+afterEach(() => {
+  for (const s of sessions.splice(0)) { disposeOrdinaryTurnRecovery(s); disposeReadonlyTaskContinuation(s); }
+  vi.unstubAllEnvs();
+});
 
 it('admits a coordinator-minted continuation at the original private execution anchor', async () => {
   const s = session(); sessions.push(s);
@@ -46,6 +52,21 @@ it('admits a coordinator-minted continuation at the original private execution a
   for (let i = 0; i < 20; i++) await Promise.resolve();
   expect(accepted).toEqual([nextTurn]);
   expect(s.scheduledRuns?.[nextTurn]?.recoveryOfTurnId).toBe(originalTurn);
+});
+
+it('keeps provider recovery attached for a private execution without permitting chat transport', () => {
+  const s = { ...session(), cliId: 'claude-code' as const }; sessions.push(s);
+  registerBot({ larkAppId: s.larkAppId!, larkAppSecret: 'fixture', cliId: 'claude-code', allowedUsers: ['ou_creator'] });
+  const ds = { session: s, larkAppId: s.larkAppId!, chatId: s.chatId, scope: 'chat', chatType: 'p2p' } as any;
+  expect(ensureOrdinaryTurnRecoveryAttached(ds)).toBe(true);
+});
+
+it('keeps an enabled TraeX continuation coordinator attached for a private execution', () => {
+  vi.stubEnv('BOTMUX_TASK_CONTINUATION_ENABLED', 'true');
+  const s = { ...session(), cliId: 'traex' as const }; sessions.push(s);
+  registerBot({ larkAppId: s.larkAppId!, larkAppSecret: 'fixture', cliId: 'traex', allowedUsers: ['ou_creator'] });
+  const ds = { session: s, larkAppId: s.larkAppId!, chatId: s.chatId, scope: 'chat', chatType: 'p2p' } as any;
+  expect(ensureReadonlyTaskContinuationAttached(ds)).toBe(true);
 });
 
 it('requires an exact persisted original run before admitting recovery and retains owner checks', () => {

@@ -17,7 +17,7 @@ import { fileURLToPath } from 'node:url';
 import {
   PROGRAM_STATUS_PROBE_REPLY,
   ProgramStatusProbeRelay,
-  writeProbeReplySync,
+  writeProbeReplyOrdered,
   type ProbeRelayAction,
 } from '../src/utils/program-status-probe-relay.js';
 import {
@@ -28,7 +28,7 @@ import {
 } from '../src/core/program-status-relay-launch.js';
 import { cliIdFromCommArgv } from '../src/core/session-discovery.js';
 import { buildBotWorkerEnv } from '../src/core/env-policy.js';
-import { tsRunnerPrefix } from './helpers/ts-runner.js';
+import { resolveBunExecutable, resolveNodeExecutable } from './helpers/ts-runner.js';
 
 const REPO_ROOT = resolve(fileURLToPath(new URL('..', import.meta.url)));
 const sha256 = (raw: string) => createHash('sha256').update(raw, 'utf8').digest('hex');
@@ -106,32 +106,30 @@ describe('relay kill switch', () => {
   });
 });
 
-describe('writeProbeReplySync', () => {
-  // node-pty's write() goes through the libuv thread pool; with the pool busy the
-  // reply would trail the DA1 query we forward right after it. Bun's PTY read
-  // path also uses the pool, so the observation below is Node-only.
-  it.skipIf(!!process.versions.bun)('puts the reply into the PTY immediately even when the thread pool is saturated', async () => {
-    const pty = await import('../src/utils/pty.js');
-    const { pbkdf2 } = await import('node:crypto');
-    const echo = `process.stdin.setRawMode(true); process.stdin.on('data', d => process.stdout.write(d.includes('\\x1b]7501;?') ? 'GOT' : ''));`;
-    const term = pty.spawn(process.execPath, ['-e', echo], { cols: 80, rows: 24, cwd: process.cwd(), env: process.env as Record<string, string> });
-    let out = '';
-    term.onData(d => { out += d; });
-    try {
-      await new Promise(r => setTimeout(r, 500)); // child ready
-      // Occupy every pool thread for well over a second.
-      const busy = Array.from({ length: 16 }, () => new Promise(r => pbkdf2('x', 'y', 2_000_000, 64, 'sha512', r)));
-      const t0 = Date.now();
-      writeProbeReplySync(term as never);
-      while (!out.includes('GOT') && Date.now() - t0 < 5_000) await new Promise(r => setTimeout(r, 10));
-      const latency = Date.now() - t0;
-      await Promise.all(busy);
-      expect(out).toContain('GOT');
-      expect(latency).toBeLessThan(400);
-    } finally {
-      term.kill();
-    }
-  }, 30_000);
+describe('writeProbeReplyOrdered', () => {
+  it('does not resolve until Bun.Terminal reports the reply drained', async () => {
+    let settled = false;
+    let written = '';
+    let completion: (() => void) | undefined;
+    const pending = writeProbeReplyOrdered({
+      write(data) { written = data; },
+      writeAndDrain(data, cb) { written = data; completion = cb; },
+    });
+    void pending.then(() => { settled = true; });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(written).toBe(PROGRAM_STATUS_PROBE_REPLY);
+    expect(settled).toBe(false);
+    completion!();
+    await pending;
+    expect(settled).toBe(true);
+  });
+
+  it('retains the synchronous fallback for terminal doubles without drain support', async () => {
+    let written = '';
+    await writeProbeReplyOrdered({ write(data) { written = data; } });
+    expect(written).toBe(PROGRAM_STATUS_PROBE_REPLY);
+  });
 });
 
 describe('program-status relay launch plan', () => {
@@ -291,6 +289,14 @@ describe('compiled entry routing for the program-status relay', () => {
 });
 
 const hasTmux = spawnSync('tmux', ['-V'], { stdio: 'ignore' }).status === 0;
+const BUN_BIN = resolveBunExecutable();
+const NODE_BIN = resolveNodeExecutable();
+
+/** The relay's inner PTY is Bun-only even when the outer Vitest process is Node. */
+function bunRelayPrefix(): { command: string; prefixArgs: string[] } {
+  if (!BUN_BIN) throw new Error('bun not found on PATH; required for Bun.Terminal relay coverage');
+  return { command: BUN_BIN, prefixArgs: [] };
+}
 
 // Mimics Claude Code's startup probe: OSC 7501 query + DA1 sentinel in ONE
 // write, then records the order the answers reach stdin — by byte position,
@@ -362,7 +368,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     expect(order).not.toContain('7501');
   }, 30_000);
 
-  it.skipIf(!hasTmux)('is byte-transparent: the pane does not re-translate output the inner PTY already processed', async () => {
+  it.skipIf(!hasTmux || !BUN_BIN)('is byte-transparent: the pane does not re-translate output the inner PTY already processed', async () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-osc7501-'));
     const done = join(dir, 'done');
     const pipeLog = join(dir, 'pipe.log');
@@ -372,7 +378,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     const planDir = mkdtempSync(join(dir, 'botmux-psr-'));
     const plan = join(planDir, 'plan.json');
     const digest = writeRelayPlan(plan, { bin: '/bin/sh', args: ['-c', script] });
-    const { command, prefixArgs } = tsRunnerPrefix();
+    const { command, prefixArgs } = bunRelayPrefix();
     const created = tmux('new-session', '-d', '-s', 'b', '-x', '80', '-y', '24', '-c', REPO_ROOT, '--',
       command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan);
     expect(created.status, created.stderr).toBe(0);
@@ -384,7 +390,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     expect(piped.slice(piped.indexOf('A'), piped.indexOf('C') + 1)).toBe('A\nB\r\nC');
   }, 30_000);
 
-  it.skipIf(!hasTmux)('keeps the inner PTY in UTF-8 mode and multi-byte output intact across split writes', async () => {
+  it.skipIf(!hasTmux || !BUN_BIN)('keeps the inner PTY in UTF-8 mode and multi-byte output intact across split writes', async () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-osc7501-'));
     const done = join(dir, 'done');
     const modes = join(dir, 'modes');
@@ -394,7 +400,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     const planDir = mkdtempSync(join(dir, 'botmux-psr-'));
     const plan = join(planDir, 'plan.json');
     const digest = writeRelayPlan(plan, { bin: '/bin/sh', args: ['-c', script] });
-    const { command, prefixArgs } = tsRunnerPrefix();
+    const { command, prefixArgs } = bunRelayPrefix();
     const created = tmux('new-session', '-d', '-s', 'u', '-x', '80', '-y', '24', '-c', REPO_ROOT, '--',
       command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan);
     expect(created.status, created.stderr).toBe(0);
@@ -407,7 +413,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     expect(piped.slice(piped.indexOf('<'), piped.indexOf('>') + 1)).toBe('<你🙂>');
   }, 30_000);
 
-  it.skipIf(!hasTmux)('never resolves stty through the CLI PATH (it runs outside the sandbox)', async () => {
+  it.skipIf(!hasTmux || !BUN_BIN)('never resolves stty through the CLI PATH (it runs outside the sandbox)', async () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-osc7501-'));
     const bin = join(dir, 'bin');
     mkdirSync(bin);
@@ -417,7 +423,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     const planDir = mkdtempSync(join(dir, 'botmux-psr-'));
     const plan = join(planDir, 'plan.json');
     const digest = writeRelayPlan(plan, { bin: '/bin/sh', args: ['-c', `: > '${done}'; sleep 0.3`] });
-    const { command, prefixArgs } = tsRunnerPrefix();
+    const { command, prefixArgs } = bunRelayPrefix();
     // (tmux's own `-e PATH=` does not reach the first pane command on 3.3a.)
     const created = tmux('new-session', '-d', '-s', 's', '-c', REPO_ROOT, '--',
       '/usr/bin/env', `PATH=${bin}:${process.env.PATH}`, command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan);
@@ -435,12 +441,13 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
   // never runs again. The relay and a CLI that outlives SIGHUP (Claude Code
   // does) leaked three ptys per closed session until the machine ran out.
   //
-  // Runs the relay as production does — plain node on emitted JS. Under
-  // `--import tsx` the loader itself touches process.stderr at startup, which
-  // masks the bug (verified: this case passes without the fix under tsx).
-  it.skipIf(!hasTmux || !!process.versions.bun)('exits, taking a SIGHUP-surviving CLI with it, when the pane is killed', async () => {
+  // Runs the direct fallback as plain Node on emitted JS. Under `--import tsx`
+  // the loader itself touches process.stderr at startup, which masks the bug
+  // (verified: this case passes without the fix under tsx). Plain Node cannot
+  // create Bun.Terminal, so this specifically exercises runDirect()'s bounded
+  // signal escalation rather than accidentally retesting the inner PTY path.
+  it.skipIf(!hasTmux || !NODE_BIN)('direct Node fallback exits, taking a SIGHUP-surviving CLI with it, when the pane is killed', async () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-osc7501-'));
-    // Inside the repo so the bundle's bare imports (node-pty) resolve.
     const bundleDir = join(REPO_ROOT, 'node_modules', '.cache', `botmux-psr-test-${randomUUID()}`);
     const relayJs = join(bundleDir, 'relay.mjs');
     const childPid = join(dir, 'child.pid');
@@ -458,14 +465,17 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
         outfile: relayJs, bundle: true, platform: 'node', format: 'esm', packages: 'external', logLevel: 'silent',
       });
       const created = tmux('new-session', '-d', '-s', 'h', '-x', '80', '-y', '24', '-c', REPO_ROOT, '--',
-        process.execPath, relayJs, digest, plan);
+        NODE_BIN!, relayJs, digest, plan);
       expect(created.status, created.stderr).toBe(0);
+      const pipeLog = join(dir, 'pipe.log');
+      tmux('pipe-pane', '-O', '-t', 'h', `cat >> '${pipeLog}'`);
       relayPid = Number(tmux('display-message', '-p', '-t', 'h', '#{pane_pid}').stdout.trim());
       expect(relayPid).toBeGreaterThan(1);
       let deadline = Date.now() + 15_000;
       while (!existsSync(childPid) && Date.now() < deadline) await new Promise(r => setTimeout(r, 50));
       cliPid = Number(readFileSync(childPid, 'utf8').trim());
       expect(alive(cliPid)).toBe(true);
+      expect(readFileSync(pipeLog, 'utf8')).toContain('Bun.Terminal');
       tmux('kill-session', '-t', 'h');
       // SIGNAL_EXIT_GRACE_MS (5 s) + FINAL_KILL_MS (2 s) + slack.
       deadline = Date.now() + 12_000;
@@ -478,7 +488,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     }
   }, 40_000);
 
-  it.skipIf(!hasTmux)('with the relay the 7501 answer precedes tmux\'s DA1 answer and the probe never reaches the pane', async () => {
+  it.skipIf(!hasTmux || !BUN_BIN)('with the relay the 7501 answer precedes tmux\'s DA1 answer and the probe never reaches the pane', async () => {
     dir = mkdtempSync(join(tmpdir(), 'botmux-osc7501-'));
     const fake = join(dir, 'fake.cjs');
     writeFileSync(fake, FAKE_CLI);
@@ -486,7 +496,7 @@ describe('OSC 7501 handshake ordering in a real tmux pane', () => {
     const planDir = mkdtempSync(join(dir, 'botmux-psr-'));
     const plan = join(planDir, 'plan.json');
     const digest = writeRelayPlan(plan, { bin: '/bin/sh', args: ['-c', 'sleep 0.3; exec "$0" "$1" "$2"', process.execPath, fake, result] });
-    const { command, prefixArgs } = tsRunnerPrefix();
+    const { command, prefixArgs } = bunRelayPrefix();
     const { order, piped } = await runInPane([command, ...prefixArgs, join(REPO_ROOT, 'src/program-status-relay.ts'), digest, plan], result);
     expect(order).toEqual(['7501', 'da1']);
     expect(existsSync(planDir)).toBe(false);

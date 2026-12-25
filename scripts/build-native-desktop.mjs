@@ -157,7 +157,7 @@ export function renderInfoPlist(version, archConfig) {
 /**
  * Construct `codesign` argv for the embedded CLI binary (`Contents/Resources/bin/botmux`).
  * Always pins `--identifier com.botmux.cli` (matching `scripts/sign-macos-cli-binaries.sh`)
- * and keeps `build/entitlements.mac.plist` (`disable-library-validation` for embedded pty.node).
+ * and keeps `build/entitlements.mac.plist` (`disable-library-validation` for the embedded canvas native).
  */
 export function buildInnerCliCodesignArgs({
   binaryPath,

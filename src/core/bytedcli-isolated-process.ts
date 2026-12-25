@@ -1,5 +1,6 @@
-import { existsSync, lstatSync, realpathSync, statSync, type Stats } from 'node:fs';
-import { dirname, isAbsolute, relative, resolve } from 'node:path';
+import { existsSync, lstatSync, realpathSync, statSync, writeFileSync, type Stats } from 'node:fs';
+import { randomUUID } from 'node:crypto';
+import { dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { systemBwrapPath } from './system-bwrap.js';
 import { bytedcliNodeBuiltinSupportRoot } from './bytedcli-runtime-integrity.js';
 import { BytedcliBrokerError, type BytedcliChildInvocation, type BytedcliTrustedCli } from './bytedcli-broker-process.js';
@@ -81,6 +82,11 @@ export function isolateBytedcliInvocation(invocation: BytedcliChildInvocation, c
   for (const key of ['NODE_EXTRA_CA_CERTS', 'SSL_CERT_FILE', 'SSL_CERT_DIR']) {
     const path = invocation.env[key]; if (path) { if (!existsSync(path)) fail('certificate-missing'); bind(path); }
   }
+  // Native SDKs call getpwuid during module loading. Supply only this process's
+  // numeric identity; never mount the host passwd/shadow or claim an IM actor.
+  const passwd = join(requestRoot, 'passwd-' + randomUUID());
+  writeFileSync(passwd, `botmux:x:${process.getuid!()}:${process.getgid!()}::/nonexistent:/bin/false\n`, { flag: 'wx', mode: 0o600 });
+  args.push('--ro-bind', passwd, '/etc/passwd');
   args.push('--ro-bind', requestRoot, requestRoot, '--bind', home, home, '--bind', invocation.cwd, invocation.cwd,
     '--chdir', invocation.cwd, '--remount-ro', '/tmp', '--remount-ro', '/');
   for (const [key, value] of Object.entries(invocation.env)) if (value !== undefined) args.push('--setenv', key, value);

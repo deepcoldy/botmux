@@ -4,13 +4,14 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { createRequire } from 'node:module';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
-import { isHeadlessSessionChatId, larkTransportEnabled } from './types.js';
+import { isHeadlessSessionChatId, isSchedulePrivateSessionChatId, larkTransportEnabled } from './types.js';
 import { isRemoteBackendId } from './remote-cli-ids.js';
 import { normalizeBrand, type Brand } from '../im/lark/lark-hosts.js';
 import { applyLoginShellPathShim, findRealToolBinary, sessionIdentityDataDir, sessionIdentityBinDir, sessionVisiblePath } from './cli-identity.js';
 import { resolveEntrySpawn } from './self-spawn.js';
 import { headlessChatId, isHeadlessId } from '../services/headless-session-store.js';
 import { clearLarkToolDelegations } from './lark-tool-delegation.js';
+import { clearOwnerReadTurnDelegations } from './owner-read-delegation.js';
 import { LARK_DOCUMENT_CLIENT_TIMEOUT_MS } from './lark-document-budget.js';
 import { GRANT_ROUTE_CLIENT_TIMEOUT_MS } from '../platform/credential-grant-budget.js';
 import type { ProtectedLoopbackService } from './protected-http-egress-host.js';
@@ -93,7 +94,7 @@ export function sessionAccessKeyHeader(sessionId: string, env: NodeJS.ProcessEnv
  * a Lark bot can use that bot's tools without acquiring a chat transport. */
 export function larkToolIdentityEnabled(config: { chatId: string; apiOnly?: boolean; headless?: { id: string; source: string } }): boolean {
   return config.apiOnly !== true
-    && (larkTransportEnabled(config) || !!config.headless
+    && (larkTransportEnabled(config) || isSchedulePrivateSessionChatId(config.chatId) || !!config.headless
       && config.headless.source === 'cli' && isHeadlessId(config.headless.id)
       && headlessChatId(config.headless.id) === config.chatId);
 }
@@ -160,7 +161,7 @@ export function usesLarkToolBinding(config: LarkToolBindingFacts & {
 export type IdentityStorageModel = 'single' | 'proven';
 
 function platformSupportsProven(platform: NodeJS.Platform, backendType?: LarkToolBindingFacts['backendType']): boolean {
-  return platform === 'linux' || (platform === 'darwin' && (backendType === 'pty' || backendType === 'tmux'));
+  return platform === 'linux' || (platform === 'darwin' && (backendType === 'hc' || backendType === 'tmux'));
 }
 
 export function resolveIdentityStorageModel(input: {
@@ -205,6 +206,8 @@ export function cleanupLarkToolBinding(dataDir: string, sessionId: string): void
     rmSync(join(sessionIdentityDataDir(rootDir, sessionId), 'lark-config'), { recursive: true, force: true });
     clearLarkToolDelegations(dataDir, sessionId);
     clearLarkToolDelegations(rootDir, sessionId);
+    clearOwnerReadTurnDelegations(dataDir, sessionId);
+    clearOwnerReadTurnDelegations(rootDir, sessionId);
     const binDir = sessionIdentityBinDir(rootDir, sessionId);
     const wrapperPath = join(binDir, 'lark-cli');
     try {

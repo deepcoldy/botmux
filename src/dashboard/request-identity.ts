@@ -24,7 +24,7 @@ import type { IncomingMessage } from 'node:http';
 import type { DashboardAuthIdentity } from './h5-auth.js';
 import type { TerminalDashboardActor } from './terminal-control.js';
 import { decideDashboardAuth, decideWorkbenchH5Auth, type AuthDecision } from './auth.js';
-import type { PlatformBinding } from '../platform/binding.js';
+import { readPlatformBindings, readPendingPlatformRemovals, type PlatformBinding } from '../platform/binding.js';
 
 export interface DashboardRequestIdentity extends TerminalDashboardActor {
   kind: 'legacy-dashboard' | 'platform-dashboard' | DashboardAuthIdentity['kind'];
@@ -237,15 +237,23 @@ export function isPlatformDashboardAuthSessionLiveForBindings(input: {
  * tests against the production decision instead of only by a 10k-line server.
  */
 export interface PlatformRequestBindingInput {
-  peer: { machineId: string; platformUrl?: string } | null;
+  peer: {
+    machineId: string;
+    platformUrl?: string;
+    platformUrls?: readonly string[];
+    bindingGeneration?: number;
+    platformGenerations?: Readonly<Record<string, number>>;
+  } | null;
   bindings: PlatformBinding[];
   /** Durable pending removals; null means the store exists but is untrusted. */
-  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string }> | null;
+  pendingRemovals?: ReadonlyArray<{ platformUrl?: string; machineId: string; bindingGeneration?: number }> | null;
   primary: PlatformBinding | null;
 }
 
 export interface PlatformRequestBindingResolution {
   binding: PlatformBinding | null;
+  /** Stable alias-group scope for SSE/CSRF/terminal lease/audit, independent of active origin. */
+  authScopePlatformUrl?: string;
   /** False when a bridged request cannot be attributed to a live, non-revoked binding. */
   trusted: boolean;
 }
@@ -255,18 +263,68 @@ export function resolvePlatformRequestBinding(
 ): PlatformRequestBindingResolution {
   const { peer, bindings, primary } = input;
   if (!peer) return { binding: primary, trusted: true };
+  const peerGeneration = peer.bindingGeneration ?? 0;
+  if (peer.platformUrl && peer.platformUrls && !peer.platformUrls.includes(peer.platformUrl)) {
+    return { binding: null, trusted: false };
+  }
+  if (peer.platformUrl && peer.platformGenerations
+    && (peer.platformGenerations[peer.platformUrl] ?? 0) !== peerGeneration) {
+    return { binding: null, trusted: false };
+  }
   const peerBinding = bindings.find(binding =>
     binding.machineId === peer.machineId
-    && (!peer.platformUrl || binding.platformUrl === peer.platformUrl),
+    && (!peer.platformUrl || binding.platformUrl === peer.platformUrl)
+    && (binding.bindingGeneration ?? 0) === peerGeneration,
   ) ?? null;
   if (!peerBinding) return { binding: null, trusted: false };
   if (input.pendingRemovals === null) return { binding: peerBinding, trusted: false };
   const revoked = (input.pendingRemovals ?? []).some(pending =>
     pending.machineId === peerBinding.machineId
-    && (!pending.platformUrl || pending.platformUrl === peerBinding.platformUrl),
+    && (!pending.platformUrl || pending.platformUrl === peerBinding.platformUrl)
+    && (pending.bindingGeneration === undefined
+      || pending.bindingGeneration === peerGeneration),
   );
   if (revoked) return { binding: peerBinding, trusted: false };
-  return { binding: peerBinding, trusted: true };
+  const scopeCandidates = peer.platformUrls && peer.platformGenerations
+    ? bindings.filter(binding => binding.machineId === peer.machineId
+      && peer.platformUrls!.includes(binding.platformUrl)
+      && Object.hasOwn(peer.platformGenerations!, binding.platformUrl)
+      && (binding.bindingGeneration ?? 0) === peer.platformGenerations![binding.platformUrl]
+      && !(input.pendingRemovals ?? []).some(pending =>
+        pending.machineId === binding.machineId
+        && pending.platformUrl === binding.platformUrl
+        && (pending.bindingGeneration === undefined
+          || pending.bindingGeneration === peer.platformGenerations![binding.platformUrl])))
+    : [peerBinding];
+  const authScope = scopeCandidates
+    .sort((left, right) => (left.bindingGeneration ?? 0) - (right.bindingGeneration ?? 0)
+      || left.platformUrl.localeCompare(right.platformUrl))[0]?.platformUrl;
+  return {
+    binding: peerBinding,
+    trusted: true,
+    ...(authScope ? { authScopePlatformUrl: authScope } : {}),
+  };
+}
+
+/** Revalidate a hosted delivery/enrollment target against CURRENT durable authority. */
+export function resolveHostedAliasRequestAuthority(
+  peer: NonNullable<PlatformRequestBindingInput['peer']>,
+  targetPlatformUrl: string,
+): PlatformRequestBindingResolution {
+  try {
+    return resolvePlatformRequestBinding({
+      peer: {
+        ...peer,
+        platformUrl: targetPlatformUrl,
+        bindingGeneration: peer.platformGenerations?.[targetPlatformUrl] ?? 0,
+      },
+      bindings: readPlatformBindings(),
+      pendingRemovals: readPendingPlatformRemovals(),
+      primary: null,
+    });
+  } catch {
+    return { binding: null, trusted: false };
+  }
 }
 
 /**

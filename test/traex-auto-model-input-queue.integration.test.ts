@@ -76,6 +76,31 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
     ]);
   }, 90_000);
 
+  it('submits a late follow-up after an expired attribution, native completion and rename', async () => {
+    const f = await fixture(true, false, false, undefined, false, undefined, false, 'delayed-first-rollout');
+    const readyCount = () => f.messages.filter(message => message.type === 'prompt_ready').length;
+    const before = readyCount();
+    f.sendInput('opening request with delayed rollout', 'om_first');
+    await f.wait(() => rows(f.submissions).length === 1, 'first native submit');
+    await f.wait(() => f.messages.some(message => message.type === 'turn_input_superseded'
+      && message.turnId === 'om_first' && message.reason === 'structured_pre_start_expired'),
+    'first attribution expired', 50_000);
+    writeFileSync(f.release, 'finish the first native turn');
+    await f.wait(() => readyCount() > before, 'first native turn finished');
+
+    const beforeRename = readyCount();
+    f.child.send({ type: 'rename_session', title: 'Renamed test thread' } satisfies DaemonToWorker);
+    await f.wait(() => f.logs.join('').includes('Native session rename command sent'), 'rename sent');
+    await f.wait(() => readyCount() > beforeRename, 'native composer ready after rename');
+    f.sendInput('follow-up arriving after rename', 'om_second');
+    await f.wait(() => f.messages.some(message => message.type === 'turn_terminal'
+      && message.turnId === 'om_second' && message.status === 'completed'), 'follow-up completed', 8_000);
+    expect(rows(f.submissions).map(row => row.text.split(/[\r\n]/)[0])).toEqual([
+      'opening request with delayed rollout', 'follow-up arriving after rename',
+    ]);
+    expect(rows(f.launches).map(row => row.model)).toEqual(['core']);
+  }, 90_000);
+
   it('buffers rapid fresh-start follow-ups until capacity switches to a working model', async () => {
     const f = await fixture(true, 'ordered', false, undefined, false, undefined, true, 'delayed-first-queue');
     f.child.send({ type: 'message', content: 'first request', turnId: 'om_first' } satisfies DaemonToWorker);
@@ -124,7 +149,7 @@ describe("TraeX auto-model input queue and worker restart real Worker and PTY", 
     const captures = f.measurements.filter(row => row.type === 'admission_capture').map(row => row.elapsedMs);
     if (!process.env.BOTMUX_TEST_WORKER_BINARY) expect(heartbeats.length).toBeGreaterThan(0);
     console.log(JSON.stringify({ measurement: 'real-worker-running-additions',
-      backend: process.env.BOTMUX_TEST_WORKER_BACKEND ?? 'pty', count: 2, elapsedMs,
+      backend: process.env.BOTMUX_TEST_WORKER_BACKEND ?? 'tmux', count: 2, elapsedMs,
       heartbeatTicks: heartbeats.length, maxHeartbeatGapMs: Math.max(0, ...heartbeats.map(row => row.gapMs)),
       captureCount: captures.length, captureMs: captures }));
   }, 45_000);

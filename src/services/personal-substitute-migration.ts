@@ -30,7 +30,12 @@ export interface PersonalSubstituteMigrationResult {
 export interface PersonalSubstituteMigrationDeps {
   loadBots: () => readonly BotConfig[];
   readCurrent: () => PersonalSubstituteGlobalConfig | undefined;
-  writeGlobal: (config: PersonalSubstituteGlobalConfig) => void | Promise<void>;
+  writeGlobal: (
+    config: PersonalSubstituteGlobalConfig,
+    expectedCurrent: PersonalSubstituteGlobalConfig | undefined,
+  ) => void | Promise<void>;
+  /** Dashboard's live platform capability gate; legacy-only migrations skip it. */
+  validatePlatform?: (config: PersonalSubstituteGlobalConfig) => Promise<{ ok: true } | { ok: false; error: string }>;
   clearLegacyOwner: (larkAppId: string) => Promise<void>;
 }
 
@@ -82,7 +87,9 @@ export function defaultPersonalSubstituteMigrationDeps(): PersonalSubstituteMigr
   return {
     loadBots: loadBotConfigsCached,
     readCurrent: () => readGlobalConfig({ fresh: true }).personalSubstitute,
-    writeGlobal: config => { writePersonalSubstituteMigrationConfig(config); },
+    writeGlobal: (config, expectedCurrent) => {
+      writePersonalSubstituteMigrationConfig(config, { current: expectedCurrent });
+    },
     clearLegacyOwner: clearLegacyOwnerProduction,
   };
 }
@@ -97,6 +104,7 @@ export async function migratePersonalSubstitute(
   const target = bots.find(bot => bot.larkAppId === input.targetBotAppId);
   if (!target) throw new Error('personalSubstitute_target_unknown');
   const current = deps.readCurrent();
+  const expectedCurrent = structuredClone(current);
   if (current?.enabled === true && current.targetBotAppId
       && current.targetBotAppId !== input.targetBotAppId) {
     throw new Error('personalSubstitute_target_conflict');
@@ -114,8 +122,12 @@ export async function migratePersonalSubstitute(
   }, { strict: true })!;
   const validation = validatePersonalSubstituteTargetBot(target, normalized);
   if (!validation.ok) throw new Error(validation.error);
+  if (deps.validatePlatform && normalized.transport === 'platform') {
+    const platform = await deps.validatePlatform(normalized);
+    if (!platform.ok) throw new Error(platform.error);
+  }
 
-  await deps.writeGlobal(normalized);
+  await deps.writeGlobal(normalized, expectedCurrent);
   const clearedBotAppIds: string[] = [];
   const failed: PersonalSubstituteMigrationFailure[] = [];
   // Re-read after the global commit: a concurrent per-bot edit is neither

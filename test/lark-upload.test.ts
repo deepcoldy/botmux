@@ -5,6 +5,10 @@
  * Run:  pnpm vitest run test/lark-upload.test.ts
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { resolve } from 'node:path';
+import { spawnSyncBunTsEvalWithRepoImports } from './helpers/ts-runner.js';
+
+const ROOT = resolve(import.meta.dirname, '..');
 
 // Capture every SDK Client constructed by lark-upload + stub the upload call.
 const H = vi.hoisted(() => {
@@ -29,9 +33,8 @@ const H = vi.hoisted(() => {
       uploadCreate = fn;
     },
     getUploadCreate: () => uploadCreate,
-    // Factory for the default (with-http-instance) SDK mock. Reusable from both
-    // the static vi.mock and the fallback test's doMock/restore so an earlier
-    // doUnmock cannot leak the real SDK into later describe blocks.
+    // Default SDK namespace used by the ordinary upload/pool cases. The missing
+    // export regression runs in its own Bun process below.
     sdkMock: () => {
       class FakeClient {
         opts: Record<string, unknown>;
@@ -129,36 +132,35 @@ describe('uploadImageBuffer — brand domain', () => {
   });
 
   it('falls back to the plain Client (no throw) when the SDK omits defaultHttpInstance', async () => {
-    // Regression for the fail-safe bug codex caught: a stripped/mocked SDK without
-    // `defaultHttpInstance` must NOT crash the upload path. This deliberately
-    // re-mocks the module WITHOUT that export so the mock fix above does not erase
-    // the original bug's trigger condition.
-    vi.resetModules();
-    constructed.length = 0;
-    vi.doMock('@larksuiteoapi/node-sdk', () => {
+    // Keep the namespace genuinely missing the export, not merely present with
+    // an undefined value. A fresh Bun process prevents this module shape from
+    // contaminating the ordinary SDK/pool mocks in the rest of the file.
+    const result = spawnSyncBunTsEvalWithRepoImports(`
+      import { mock } from 'bun:test';
+      const constructed = [];
       class FakeClient {
-        opts: Record<string, unknown>;
+        constructor(opts) { constructed.push(opts); }
         im = { v1: { image: { create: async () => ({ image_key: 'img_fallback' }) } } };
-        constructor(opts: Record<string, unknown>) {
-          this.opts = opts;
-          constructed.push(opts);
-        }
       }
-      return { Client: FakeClient, LoggerLevel: { error: 0 } }; // no defaultHttpInstance
-    });
-    try {
-      const { uploadImageBuffer } = await import('../src/utils/lark-upload.js');
+      const namespace = { Client: FakeClient, LoggerLevel: { error: 0 } };
+      mock.module('@larksuiteoapi/node-sdk', () => namespace);
+      const sdk = await import('@larksuiteoapi/node-sdk');
+      const { uploadImageBuffer } = await import('./src/utils/lark-upload.js');
       const key = await uploadImageBuffer('app', 'sec', Buffer.from('x'));
-      expect(key).toBe('img_fallback');
-      // Fell back to a plain Client: no injected upload httpInstance.
-      expect(constructed[0]?.httpInstance).toBeUndefined();
-    } finally {
-      vi.doUnmock('@larksuiteoapi/node-sdk');
-      // Restore the default mock so later describe blocks don't fall through to
-      // the real SDK (static vi.mock is not re-armed after doUnmock).
-      vi.doMock('@larksuiteoapi/node-sdk', () => H.sdkMock());
-      vi.resetModules();
-    }
+      process.stdout.write('UPLOAD_RESULT=' + JSON.stringify({
+        hasDefaultExport: Object.prototype.hasOwnProperty.call(sdk, 'defaultHttpInstance'),
+        hasHttpInstance: Object.prototype.hasOwnProperty.call(constructed[0] ?? {}, 'httpInstance'),
+        key,
+      }));
+    `, { cwd: ROOT, encoding: 'utf8', timeout: 30_000 });
+    expect(result.status, String(result.stderr)).toBe(0);
+    const marker = String(result.stdout).split('\n').find(line => line.startsWith('UPLOAD_RESULT='));
+    expect(marker).toBeDefined();
+    expect(JSON.parse(marker!.slice('UPLOAD_RESULT='.length))).toEqual({
+      hasDefaultExport: false,
+      hasHttpInstance: false,
+      key: 'img_fallback',
+    });
   });
 });
 

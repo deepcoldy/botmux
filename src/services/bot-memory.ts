@@ -715,6 +715,9 @@ export function isUnverifiablePendingSettlement(
 interface PersistedBotMemoryState {
   version: 1;
   autoCompile: BotMemoryAutoCompileConfig;
+  /** Migration gate (#5678): persisted `autoCompile.enabled: true` is only honored
+   *  when explicitly armed by `enableBotMemory` or `updateBotMemorySettings`. */
+  autoCompileArmed: boolean;
   autoCompileUserDisabled: boolean;
   processedInbox: string[];
   skippedInbox: string[];
@@ -1050,6 +1053,7 @@ function defaultState(): PersistedBotMemoryState {
       intervalMinutes: BOT_MEMORY_DEFAULT_INTERVAL_MINUTES,
       approvalMode: BOT_MEMORY_DEFAULT_APPROVAL_MODE,
     },
+    autoCompileArmed: false,
     autoCompileUserDisabled: false,
     processedInbox: [],
     skippedInbox: [],
@@ -1374,7 +1378,11 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
   }
 
   const rawAuto = isPlainObject(parsed.autoCompile) ? parsed.autoCompile : undefined;
+  const autoCompileArmed = parsed.autoCompileArmed === true;
   const normalizedAutoCompile = normalizeAutoCompileConfig(rawAuto, { legacyInferInterval: true });
+  if (!autoCompileArmed) {
+    normalizedAutoCompile.enabled = false;
+  }
   const processedInbox = Array.isArray(parsed.processedInbox)
     ? parsed.processedInbox.filter((v): v is string => typeof v === 'string').slice(-MAX_STATE_HISTORY)
     : [];
@@ -1440,6 +1448,7 @@ function readBotMemoryState(stateDir: string, appId: string): PersistedBotMemory
   const state: PersistedBotMemoryState = {
     version: 1,
     autoCompile: normalizedAutoCompile,
+    autoCompileArmed,
     autoCompileUserDisabled: parsed.autoCompileUserDisabled === true,
     processedInbox,
     skippedInbox,
@@ -1488,6 +1497,7 @@ function writeBotMemoryState(stateDir: string, appId: string, state: PersistedBo
   const trimmed: PersistedBotMemoryState = {
     version: 1,
     autoCompile: normalizeAutoCompileConfig(state.autoCompile as unknown as Record<string, unknown>),
+    autoCompileArmed: state.autoCompileArmed === true,
     autoCompileUserDisabled: state.autoCompileUserDisabled === true,
     processedInbox: [...new Set(state.processedInbox)].slice(-MAX_STATE_HISTORY),
     skippedInbox: [...new Set(state.skippedInbox)].slice(-MAX_STATE_HISTORY),
@@ -7741,8 +7751,9 @@ export async function enableBotMemory(
 
       // First enable or re-enable after system disable: restore default autoCompile unless user manually disabled it.
       const currentState = readBotMemoryState(resolved.stateDir, appId);
-      if (!currentState.autoCompileUserDisabled && !currentState.autoCompile.enabled) {
+      if (!currentState.autoCompileUserDisabled && (!currentState.autoCompile.enabled || !currentState.autoCompileArmed)) {
         currentState.autoCompile.enabled = true;
+        currentState.autoCompileArmed = true;
         writeBotMemoryState(resolved.stateDir, appId, currentState);
       }
     };
@@ -8553,6 +8564,7 @@ export async function updateBotMemorySettings(
           intervalMinutes: req.autoCompile.intervalMinutes ?? state.autoCompile.intervalMinutes,
           approvalMode: req.autoCompile.approvalMode ?? state.autoCompile.approvalMode,
         },
+        autoCompileArmed: req.autoCompile.enabled ? true : state.autoCompileArmed,
         autoCompileUserDisabled: !req.autoCompile.enabled,
       };
       writeBotMemoryState(resolved.stateDir, appId, nextState);

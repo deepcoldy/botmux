@@ -428,7 +428,8 @@ describe('⌘K index coverage', () => {
 
   it('indexes every Bot config category, with the same labels the page renders', () => {
     const items = buildBotDefaultsTabItems();
-    expect(items.map(item => item.primary.href)).toEqual(BOT_DEFAULTS_TABS.map(tab => botDefaultsHref({ tab })));
+    expect(items.map(item => item.primary.href)).toEqual(botProfileTabs(botProfileCapabilities('lark')).map(tab => botDefaultsHref({ tab })));
+    expect(items.some(item => item.key === 'setting:bot-defaults:memory')).toBe(false);
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => { renderer = TestRenderer.create(createElement(BotDefaultsTabs, { active: 'common', onChange: () => {} })); });
     const tabNodes = renderer.root.findAll(node => node.type === 'button' && node.props.role === 'tab');
@@ -620,7 +621,7 @@ describe('⌘K index coverage', () => {
       // 配置项不在扫描的源码里，由 dashboard-bot-config-palette-landing 渲染真实卡片逐项校验落点。
       if (section.provider) continue;
       for (const key of section.fieldKeys ?? []) {
-        expect(rendered.has(key) || (section.tab === 'oncall' && oncallLabels.has(t(key))), key).toBe(true);
+        expect(rendered.has(key) || ((section.tab === 'oncall' || section.id === 'advanced-traces') && oncallLabels.has(t(key))), key).toBe(true);
       }
       for (const key of section.legacyFieldKeys ?? []) {
         // A legacy link is intentionally not a visible field. If the UI starts
@@ -769,7 +770,7 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
         }
         // 搜「Bot 配置」时五个分类也在结果里。
         const settingRows = searchPalette({ items, query: tr('nav.botDefaults'), scope: 'setting' }).rows;
-        expect(settingRows.filter(row => row.type === 'item' && row.item.key.startsWith('setting:bot-defaults:'))).toHaveLength(BOT_DEFAULTS_TABS.length);
+        expect(settingRows.filter(row => row.type === 'item' && row.item.key.startsWith('setting:bot-defaults:'))).toHaveLength(botProfileTabs(botProfileCapabilities('lark')).length);
         // 分类名直达那个分类。
         const security = topItem(items, tr('botDefaults.tabSecurity'));
         expect(security?.primary.href).toBe('#/bot-defaults?tab=security');
@@ -932,10 +933,10 @@ describe('⌘K reaches the Bot config page, its categories and each bot', () => 
           for (const query of [zh('nav.botDefaults'), en('nav.botDefaults')]) {
             const keys = visible(items, query, expandedSettings).map(item => item.key);
             expect(keys[0], query).toBe('page:bot-defaults');
-            for (const tab of BOT_DEFAULTS_TABS) expect(keys, `${query}: ${tab}`).toContain(`setting:bot-defaults:${tab}`);
+            for (const tab of botProfileTabs(botProfileCapabilities('lark'))) expect(keys, `${query}: ${tab}`).toContain(`setting:bot-defaults:${tab}`);
           }
           // 搜分类名：排在最前的 Bot 配置条目是分类本身，不是它下面的区块。
-          for (const tab of BOT_DEFAULTS_TABS) {
+          for (const tab of botProfileTabs(botProfileCapabilities('lark'))) {
             for (const query of [zh(BOT_DEFAULTS_TAB_LABEL_KEYS[tab]), en(BOT_DEFAULTS_TAB_LABEL_KEYS[tab])]) {
               const first = visible(items, query).find(item => item.key.startsWith('setting:bot-defaults'));
               expect(first?.key, query).toBe(`setting:bot-defaults:${tab}`);

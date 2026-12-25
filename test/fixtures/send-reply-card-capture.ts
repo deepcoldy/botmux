@@ -81,6 +81,7 @@ if (stubbedLargeUpload) {
 const topicLookups = new Map<string, number>();
 let providerMessageSequence = 0;
 let providerFileUploadSequence = 0;
+let providerPatchSequence = 0;
 
 (defaultHttpInstance as any).defaults.adapter = async (config: any) => {
   const url = new URL(config.url, 'https://open.feishu.cn');
@@ -116,7 +117,16 @@ let providerFileUploadSequence = 0;
   } else if (url.pathname.includes('/im/v1/messages') && ['POST', 'PATCH'].includes(method)) {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
     console.log('CAPTURE_REPLY=' + JSON.stringify({ method, path: url.pathname, body }));
-    data = { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
+    if (method === 'PATCH' && process.env.BOTMUX_TEST_DROP_FIRST_PATCH === '1' && ++providerPatchSequence === 1) {
+      // The captured body stands for a provider-side commit whose ACK was lost.
+      throw Object.assign(new Error('socket hang up after the card commit'), { isAxiosError: true, name: 'AxiosError' });
+    }
+    const refusedPatch = method === 'PATCH' && Number(process.env.BOTMUX_TEST_REFUSE_PATCH_CODE);
+    const oversize = process.env.BOTMUX_TEST_CARD_SIZE_LIMIT === '1' && body.msg_type === 'interactive'
+      && Buffer.byteLength(String(body.content)) > 30_000;
+    data = refusedPatch ? { code: refusedPatch, msg: 'patch refused by test' }
+      : oversize ? { code: 230025, msg: 'message content too long' }
+      : { code: 0, data: { message_id: process.env.BOTMUX_TEST_DISTINCT_MESSAGE_IDS === '1'
       ? `om_sent_${++providerMessageSequence}` : 'om_separate_message' } };
   } else if (url.pathname.includes('/cardkit/') && process.env.BOTMUX_TEST_CARD_COMMAND === '1') {
     const body = typeof config.data === 'string' ? JSON.parse(config.data) : config.data;
@@ -350,6 +360,18 @@ if (process.env.BOTMUX_TEST_NATIVE_COT_BARRIER) {
     return new Response(JSON.stringify(body), { status: ok ? 200 : 409 });
   });
 }
+if (process.env.BOTMUX_TEST_CARD_ANSWERED) {
+  __setLoopbackTransportForTests(async (url, init) => {
+    const path = new URL(url).pathname;
+    // Other routes stay unavailable, as with no daemon at all.
+    if (!path.endsWith('/reply-card-answered')) return new Response('{}', { status: 503 });
+    console.log('CAPTURE_CARD_ANSWERED=' + String(init.body));
+    // The send's own record must already be on disk: a kill here loses nothing.
+    console.log('CAPTURE_RECORD_WRITTEN=' + fs.existsSync(`${process.env.SESSION_DATA_DIR}/turn-sends/${process.env.BOTMUX_SESSION_ID}.jsonl`));
+    if (process.env.BOTMUX_TEST_CARD_ANSWERED === 'throw') throw new Error('injected daemon failure');
+    return new Response(JSON.stringify({ ok: true }), { status: process.env.BOTMUX_TEST_CARD_ANSWERED === '1' ? 200 : 404 });
+  });
+}
 if (process.env.BOTMUX_TEST_FEEDBACK_LEASE_DAEMON) {
   // A read-isolated CLI: its Seatbelt policy denies the shared lease directory
   // (EPERM), so the send lease must come from the session's daemon. The
@@ -394,5 +416,15 @@ if (process.env.BOTMUX_TEST_FEEDBACK_LEASE_DAEMON) {
 }
 // Any non-SDK network request also fails closed; this fixture never contacts Feishu.
 globalThis.fetch = async () => { throw new Error('Unexpected test fetch'); };
+if (process.env.BOTMUX_TEST_PRUNE_AFTER_RESTORE === '1') {
+  const { TurnSendLedger } = await import('../../src/services/turn-send-ledger.js');
+  const restore = TurnSendLedger.prototype.restoreFinalReceipt;
+  TurnSendLedger.prototype.restoreFinalReceipt = async function (key, content, receipt) {
+    const result = await restore.call(this, key, content, receipt);
+    // Model a legitimate maintenance run immediately after the restore lock ends.
+    await this.pruneCompleted(Date.now());
+    return result;
+  };
+}
 process.argv = [process.execPath, './src/cli.ts', ...process.argv.slice(2)];
 await import('../../src/cli.js');
