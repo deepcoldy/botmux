@@ -2132,8 +2132,10 @@ function findCodexCheckpointOffset(path: string, checkpoint: string): number | n
 /** Recover only a complete, monotone interval anchored by an exact native checkpoint. */
 export function getSessionUsageRecovery(
   q: SessionTokenUsageQuery, previous: SessionTokenUsage, current: SessionTokenUsage,
+  ownedSince?: number,
 ): Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> | null {
   if (q.cliId !== 'codex' && q.cliId !== 'traex') return null;
+  const fromOwnedThreadStart = q.cliId === 'codex' && ownedSince !== undefined;
   const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
   const equal = (a: SessionTokenUsage, b: SessionTokenUsage) => fields.every(k => a[k] === b[k]);
   const recover = (paths: string[], resume?: {
@@ -2142,7 +2144,9 @@ export function getSessionUsageRecovery(
     const aggregate = newTokenUsageAggregate();
     const recovered: Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> = [];
     let last = previous;
-    let anchored = false;
+    // A newly owned thread has no physical zero token_count checkpoint.
+    // Its first delta must be read from the beginning, never from a stale cursor.
+    let anchored = fromOwnedThreadStart;
     let previousAt: number | null = null;
     let checkpoint: typeof cursor;
     let invalid = false;
@@ -2229,7 +2233,7 @@ export function getSessionUsageRecovery(
             invalid = true; return;
           }
           const reset = fields.some(k => usage[k] < last[k]);
-          if (reset && !previous.nativeCheckpoint) {
+          if (reset && !previous.nativeCheckpoint && !fromOwnedThreadStart) {
             // Legacy totals alone cannot disambiguate the same checkpoint across resets.
             invalid = true;
             return;
@@ -2250,7 +2254,9 @@ export function getSessionUsageRecovery(
           // Commit only a proven prefix; its checkpoint advances baseline and
           // cursor together. If no checkpoint fits, allow ONE additional
           // bounded window rather than stranding the baseline forever.
-          if (anchored && recovered.length > 0 && fields.every(k => last[k] <= current[k])) {
+          // A prefix entirely before adoption cannot advance the ledger.
+          if (anchored && recovered.length > 0 && fields.every(k => last[k] <= current[k])
+            && (ownedSince === undefined || recovered[recovered.length - 1].at.getTime() >= ownedSince)) {
             return { recovered, checkpoint };
           }
           if (extraWindowAvailable) {
@@ -2301,7 +2307,7 @@ export function getSessionUsageRecovery(
     ),
   } : undefined;
   try {
-    const result = (cursor && recover([path], cursor))
+    const result = (!fromOwnedThreadStart && cursor && recover([path], cursor))
       || (offsetResume && recover(resolveSessionTranscriptPaths(q), offsetResume))
       || recover(resolveSessionTranscriptPaths(q));
     if (!result) return null;

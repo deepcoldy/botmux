@@ -5,10 +5,9 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 vi.mock('node:fs', () => {
-  // Wrap readSync so a test can inject a one-shot EIO into the reader's
-  // back-scan; every other fs function stays the real implementation.
+  // Inject bounded read failures and journal write failures independently.
   const original = require('node:fs') as typeof import('node:fs');
-  return { ...original, readSync: vi.fn(original.readSync) };
+  return { ...original, readSync: vi.fn(original.readSync), appendFileSync: vi.fn(original.appendFileSync) };
 });
 
 const paths = { rollout: '', segments: [] as string[] };
@@ -20,7 +19,7 @@ vi.mock('../src/services/transcript-resolver.js', () => ({
   kimiEnvForBot: () => ({}),
 }));
 import { getSessionTokenUsage, getSessionUsageRecovery, MAX_USAGE_TRANSCRIPT_BYTES, CODEX_USAGE_TRANSCRIPT_TAIL_BYTES, __resetSessionUsageCachesForTest } from '../src/core/cost-calculator.js';
-import { recordSessionUsage, recordUsageForDaemonSession, reconcileUsageForDaemonSession, anchorUsageForDaemonSession, __resetUsageLedgerMemoryForTest } from '../src/services/usage-ledger.js';
+import { setUsageLedgerRecordSink, recordOwnershipForDaemonSession, recordSessionUsage, recordUsageForDaemonSession, reconcileUsageForDaemonSession, anchorUsageForDaemonSession, __resetUsageLedgerMemoryForTest } from '../src/services/usage-ledger.js';
 
 function readLedgerRecords(ledgerDir: string): any[] {
   if (!existsSync(ledgerDir)) return [];
@@ -839,6 +838,317 @@ describe('native rollout to restored ledger', () => {
         ['2026-01-01T23:00:00.000Z', 'model-a', 50], ['2026-01-02T01:00:00.000Z', 'model-b', 50],
         ['2026-01-03T10:00:00.000Z', 'model-a', 100],
       ]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+});
+
+describe('Codex thread changes inside a BotMux session', () => {
+  for (const first of [20, 300]) {
+    it('settles new thread usage once and resumes the old thread at its own checkpoint (' + first + ')', () => {
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      const root = mkdtempSync(join(tmpdir(), 'ledger-switch-'));
+      const ledgerDir = join(root, 'ledger');
+      const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'old' } } as any;
+      const context = (model: string) => JSON.stringify({ type: 'turn_context', payload: { model } }) + '\n';
+      const count = (value: number, out: number, cache: number, at: string) =>
+        nativeCountLine(value, out, cache, value + out, at) + '\n';
+      const events = () => readLedgerRecords(ledgerDir).filter(r => !r.kind).sort((a, b) => a.ts.localeCompare(b.ts));
+      try {
+        paths.rollout = join(root, 'old.jsonl');
+        writeFileSync(paths.rollout, context('old-model') + count(110, 6, 10, '2026-01-01T10:00:00Z'));
+        recordUsageForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-01T10:00:00Z') });
+        ds.session.cliSessionId = 'new';
+        paths.rollout = join(root, 'new.jsonl');
+        recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-02T23:00:00Z') });
+        writeFileSync(paths.rollout, context('new-model') + count(first + 12, 7, 12, '2026-01-02T23:59:59Z')
+          + context('next-model') + count(first + 25, 15, 15, '2026-01-03T00:00:01Z'));
+        reconcileUsageForDaemonSession(ds, { ledgerDir });
+        expect(events().map(r => [r.cliSessionId, r.inputTokens, r.outputTokens, r.cacheReadTokens, r.model, r.ts]))
+          .toEqual([
+            ['old', 100, 6, 10, 'old-model', '2026-01-01T10:00:00.000Z'],
+            ['new', first, 7, 12, 'new-model', '2026-01-02T23:59:59.000Z'],
+            ['new', 10, 8, 3, 'next-model', '2026-01-03T00:00:01.000Z'],
+          ]);
+        rmSync(join(ledgerDir, 'state-default.json'), { force: true });
+        __resetUsageLedgerMemoryForTest();
+        __resetSessionUsageCachesForTest();
+        expect(reconcileUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+        ds.session.cliSessionId = 'old';
+        paths.rollout = join(root, 'old.jsonl');
+        appendFileSync(paths.rollout, count(133, 10, 20, '2026-01-03T01:00:00Z'));
+        expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({ inputTokens: 13, outputTokens: 4, cacheReadTokens: 10 });
+        ds.session.cliSessionId = 'new';
+        paths.rollout = join(root, 'new.jsonl');
+        expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+        expect(events()).toHaveLength(4);
+        expect(new Set(events().map(r => r.recordId)).size).toBe(4);
+      } finally { rmSync(root, { recursive: true, force: true }); }
+    });
+  }
+
+  it('excludes history before BotMux owned the new thread and waits for a missing ownership marker', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'ledger-adopt-'));
+    const ledgerDir = join(root, 'ledger');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'old' } } as any;
+    try {
+      paths.rollout = join(root, 'a.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(90, 4, 30, 94, '2026-01-01T09:00:00Z') + '\n');
+      recordUsageForDaemonSession(ds, { ledgerDir });
+      ds.session.cliSessionId = 'adopted';
+      paths.rollout = join(root, 'b.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(300, 10, 50, 310, '2026-01-01T10:00:00Z') + '\n'
+        + nativeCountLine(371, 20, 70, 81, '2026-01-01T12:00:00Z') + '\n');
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      recordOwnershipForDaemonSession(ds, { ledgerDir, now: new Date('2026-01-01T11:00:00Z') });
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toMatchObject({ inputTokens: 51, outputTokens: 10, cacheReadTokens: 20 });
+      expect(recordUsageForDaemonSession(ds, { ledgerDir })).toBeNull();
+      expect(readLedgerRecords(ledgerDir).filter(r => !r.kind)).toHaveLength(2);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  function withTopic(run: (topic: {
+    select: (id: string) => void; own: () => void; count: (input: number) => void;
+    flush: () => void; restart: () => void; anchor: () => void;
+    events: () => ReturnType<typeof readLedgerRecords>;
+  }) => void, startAnchored = false) {
+    const root = mkdtempSync(join(tmpdir(), 'thread-boundary-'));
+    const ledgerDir = join(root, 'ledger');
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'a' } } as any;
+    const restart = () => { __resetUsageLedgerMemoryForTest(); __resetSessionUsageCachesForTest(); };
+    const select = (id: string) => {
+      ds.session.cliSessionId = id;
+      paths.rollout = join(root, id + '.jsonl');
+    };
+    let tick = Date.parse('2026-02-01T01:00:00Z');
+    const now = () => new Date(tick += 1000);
+    const opts = () => ({ ledgerDir, now: now() });
+    const own = () => recordOwnershipForDaemonSession(ds, opts());
+    const count = (input: number) =>
+      appendFileSync(paths.rollout, nativeCountLine(input, input ? 1 : 0, 0, input ? input + 1 : 0, now().toISOString()) + '\n');
+    const flush = () => recordUsageForDaemonSession(ds, opts());
+    const anchor = () => anchorUsageForDaemonSession(ds, opts());
+    const events = () => readLedgerRecords(ledgerDir).filter(r => !r.kind);
+    try {
+      restart();
+      select('a'); own(); count(50);
+      if (startAnchored) anchor();
+      else flush();
+      run({ select, own, count, flush, restart, anchor, events });
+    } finally {
+      restart();
+      paths.segments = [];
+      rmSync(root, { recursive: true, force: true });
+    }
+  }
+
+  function withJournalUnavailable(run: () => void, checkpointOnly = false) {
+    const append = vi.mocked(appendFileSync);
+    const original = append.getMockImplementation()!;
+    append.mockImplementation((file, data, options) => {
+      if (checkpointOnly && JSON.parse(String(data)).kind !== 'checkpoint') return original(file, data, options);
+      throw new Error('injected journal write failure');
+    });
+    try { run(); } finally { append.mockImplementation(original); }
+  }
+
+  it('preserves an initially unbilled anchor when switching away and back', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); own(); count(20); flush();
+      restart(); select('a'); count(55); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([20, 5]);
+    }, true);
+  });
+
+  it('recovers a newly owned thread even when all totals return to zero', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); own(); count(20); count(0); flush();
+      restart(); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 20]);
+    });
+  });
+
+  it.each(['normal', 'first anchor unavailable', 'both unavailable, B first', 'both unavailable, A first'])(
+    'keeps consecutive manual anchors separate (%s)', scenario => {
+      withTopic(({ select, own, count, flush, restart, anchor, events }) => {
+        select('b'); own(); count(20); flush();
+        select('a'); count(90);
+        if (scenario === 'normal') anchor();
+        else withJournalUnavailable(anchor);
+        select('b'); count(110);
+        if (scenario.startsWith('both')) withJournalUnavailable(anchor);
+        else anchor();
+        const order = scenario.endsWith('A first') ? ['a', 'b'] : ['b', 'a'];
+        for (const id of order) {
+          restart(); select(id); count(id === 'a' ? 95 : 115); flush();
+        }
+        expect(events().map(r => r.inputTokens)).toEqual([50, 20, 5, 5]);
+      });
+    },
+  );
+
+  it('retries a failed checkpoint write before replacing the previous anchor', () => {
+    withTopic(({ select, own, count, flush, restart, anchor, events }) => {
+      count(90); withJournalUnavailable(anchor);
+      select('b'); own(); count(12);
+      withJournalUnavailable(flush, true);
+      expect(events().map(r => r.inputTokens)).toEqual([50]);
+      restart(); flush();
+      restart(); select('a'); count(95); flush(); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 12, 5]);
+    });
+  });
+
+  it('keeps offline growth out of the bill even if the journal is unavailable during a manual anchor', () => {
+    withTopic(({ select, own, count, flush, restart, anchor, events }) => {
+      count(90);
+      withJournalUnavailable(anchor);
+      restart(); select('b'); own(); count(12); flush();
+      restart(); select('a'); count(95); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 12, 5]);
+    });
+  });
+
+  it.each(['ordinary', 'restart', 'reentry'])('recovers a reset in the new thread on %s', scenario => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); own(); count(12);
+      if (scenario === 'restart') { flush(); restart(); }
+      count(1); count(4);
+      if (scenario === 'reentry') {
+        setUsageLedgerRecordSink(() => { setUsageLedgerRecordSink(null); flush(); });
+      }
+      flush(); restart(); count(6); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 12, 3, 2]);
+    });
+  });
+
+  it('ignores a reset before ownership and charges only later growth', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(120); count(20); own();
+      count(30); flush(); restart(); count(31); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 10, 1]);
+    });
+  });
+
+  it('stops replay when a nested flush has already committed a newer point', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); own(); count(12); count(17);
+      setUsageLedgerRecordSink(() => { setUsageLedgerRecordSink(null); count(20); flush(); });
+      flush(); restart(); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 12, 5, 3]);
+    });
+  });
+
+  it('assigns distinct record IDs even when the first totals are identical', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); own(); count(50); flush();
+      select('c'); own(); count(50); flush();
+      restart(); select('b'); count(55); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 50, 50, 5]);
+      expect(new Set(events().map(r => r.recordId)).size).toBe(4);
+    });
+  });
+
+  it('retries from the first segment if the first journal append failed', () => {
+    withTopic(({ select, own, count, flush, restart, events }) => {
+      select('b'); count(500); own();
+      const first = paths.rollout;
+      paths.rollout = join(first, '..', 'continuation.jsonl');
+      paths.segments = [first, paths.rollout];
+      count(520);
+      withJournalUnavailable(flush);
+      expect(events().map(r => r.inputTokens)).toEqual([50]);
+      flush(); restart(); flush();
+      expect(events().map(r => r.inputTokens)).toEqual([50, 20]);
+    });
+  });
+
+  it('keeps Codex checkpoints separate when the same thread is assigned to another bot', () => {
+    __resetUsageLedgerMemoryForTest();
+    __resetSessionUsageCachesForTest();
+    const root = mkdtempSync(join(tmpdir(), 'thread-app-'));
+    const opts = { ledgerDir: join(root, 'ledger') };
+    const ds = { larkAppId: 'app-one', session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'native' } } as any;
+    try {
+      paths.rollout = join(root, 'rollout.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(50, 1, 0, 51, '2026-01-01T10:00:00Z') + '\n');
+      recordUsageForDaemonSession(ds, opts);
+      ds.larkAppId = 'app-two';
+      appendFileSync(paths.rollout, nativeCountLine(75, 2, 0, 26, '2026-01-01T10:01:00Z') + '\n');
+      reconcileUsageForDaemonSession(ds, opts);
+      appendFileSync(paths.rollout, nativeCountLine(79, 3, 0, 5, '2026-01-01T10:02:00Z') + '\n');
+      recordUsageForDaemonSession(ds, opts);
+      expect(readLedgerRecords(opts.ledgerDir).filter(r => r.larkAppId === 'app-two' && !r.kind)
+        .map(r => r.inputTokens)).toEqual([4]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it.each(['topic', 'other', 'next day', 'pending anchor'])('defers a switch on a torn tail (%s)', scenario => {
+    const root = mkdtempSync(join(tmpdir(), 'thread-retry-'));
+    const opts = { ledgerDir: join(root, 'ledger'), now: new Date('2026-01-01T10:00:00Z') };
+    const ds = { session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'a' } } as any;
+    try {
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      paths.rollout = join(root, 'a.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(50, 1, 0, 51, opts.now.toISOString()) + '\n');
+      recordUsageForDaemonSession(ds, opts);
+      if (scenario === 'pending anchor') {
+        appendFileSync(paths.rollout, nativeCountLine(90, 2, 0, 41, '2026-01-01T10:01:00Z') + '\n');
+        opts.now = new Date('2026-01-01T10:02:00Z');
+        withJournalUnavailable(() => anchorUsageForDaemonSession(ds, opts));
+        opts.now = new Date('2026-01-02T10:00:00Z');
+      }
+      ds.session.cliSessionId = 'b';
+      recordOwnershipForDaemonSession(ds, opts);
+      paths.rollout = join(root, 'b.jsonl');
+      const at = new Date(opts.now.getTime() + 1000).toISOString();
+      writeFileSync(paths.rollout, nativeCountLine(20, 1, 0, 21, at) + '\n');
+      if (scenario === 'next day') {
+        appendFileSync(paths.rollout, nativeCountLine(25, 2, 0, 6, '2026-01-02T11:00:00Z') + '\n');
+      }
+      const day = scenario === 'next day' ? '02' : '01';
+      const journal = join(opts.ledgerDir, `usage-2026-01-${day}.jsonl`);
+      const intact = existsSync(journal) ? readFileSync(journal, 'utf8') : '';
+      const sessionId = scenario === 'topic' ? 'topic' : 'other';
+      const torn = intact + '{"sessionId":"' + sessionId + '","totalInputTokens":';
+      writeFileSync(journal, torn);
+      expect(recordUsageForDaemonSession(ds, opts)).toBeNull();
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      expect(reconcileUsageForDaemonSession(ds, opts)).toBeNull();
+      expect(readFileSync(journal, 'utf8')).toBe(torn);
+      writeFileSync(journal, intact);
+      recordUsageForDaemonSession(ds, opts);
+      expect(recordUsageForDaemonSession(ds, opts)).toBeNull();
+      const events = readLedgerRecords(opts.ledgerDir).filter(r => !r.kind).sort((a, b) => a.ts.localeCompare(b.ts));
+      expect(events.map(r => r.inputTokens))
+        .toEqual(scenario === 'next day' ? [50, 20, 5] : [50, 20]);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('records ownership for both bots even when the thread ID is shared', () => {
+    const root = mkdtempSync(join(tmpdir(), 'thread-ownership-'));
+    const opts = { ledgerDir: join(root, 'ledger') };
+    const ds = { larkAppId: 'app-one', session: { sessionId: 'topic', cliId: 'codex', cliSessionId: 'b' } } as any;
+    try {
+      __resetUsageLedgerMemoryForTest();
+      __resetSessionUsageCachesForTest();
+      recordOwnershipForDaemonSession(ds, { ...opts, now: new Date('2026-01-01T09:00:00Z') });
+      ds.larkAppId = 'app-two';
+      ds.session.cliSessionId = 'a';
+      paths.rollout = join(root, 'a.jsonl');
+      writeFileSync(paths.rollout, nativeCountLine(50, 1, 0, 51, '2026-01-01T10:00:00Z') + '\n');
+      recordUsageForDaemonSession(ds, opts);
+      ds.session.cliSessionId = 'b';
+      paths.rollout = join(root, 'b.jsonl');
+      recordOwnershipForDaemonSession(ds, { ...opts, now: new Date('2026-01-01T11:00:00Z') });
+      writeFileSync(paths.rollout, nativeCountLine(70, 2, 0, 72, '2026-01-01T10:30:00Z') + '\n'
+        + nativeCountLine(75, 3, 0, 6, '2026-01-01T11:30:00Z') + '\n');
+      expect(recordUsageForDaemonSession(ds, opts)).toMatchObject({ inputTokens: 5, outputTokens: 1 });
+      expect(recordUsageForDaemonSession(ds, opts)).toBeNull();
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 });

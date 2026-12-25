@@ -37,8 +37,8 @@ export interface UsageLedgerRecord {
   /** 'ownership' marks a zero-delta marker written at session spawn so
    *  consumers can exclude the session from native parsers BEFORE its first
    *  positive delta lands; 'reset' durably records a new baseline epoch with
-   *  zero usage deltas. Neither is a billable event. 'checkpoint' records an
-   *  identity-only advance (unchanged cumulative totals, a new
+   *  zero usage deltas. Neither is a billable event. 'checkpoint' records a
+   *  non-billable anchor or an identity-only advance (a new
    *  nativeCheckpoint / cliSessionId, e.g. an equal-total switch between
    *  duplicate transcript paths) as a replayable zero-delta control line that
    *  carries modelTotals and bumps the epoch, giving identity moves a total
@@ -126,6 +126,8 @@ interface SessionBaseline {
   /** Native conversation identity paired with the checkpoint. AtomCode bucket
    *  high-water applies only while this identity is unchanged; /new must reset. */
   cliSessionId?: string;
+  /** State-only anchors waiting for a journal write, at most one per thread. */
+  pendingCodexAnchors?: Omit<SessionBaseline, 'pendingCodexAnchors'>[];
   /** Bumped on every baseline reset (shrink, explicit anchor) so identical
    *  totals transitions in different epochs get distinct recordIds. */
   epoch?: number;
@@ -177,7 +179,7 @@ export function setUsageLedgerRecordSink(sink: UsageLedgerRecordSink | null): vo
   recordSink = sink;
 }
 
-/** Ownership markers already written by this process (recordId-keyed). */
+/** Ownership markers already written by this process. */
 const ownershipWritten = new Set<string>();
 
 function baselineMemoryKey(dir: string, larkAppId: string | undefined, sessionId: string): string {
@@ -229,32 +231,49 @@ function normalizeBaseline(
  *  themselves. Event dates can precede the wall-clock baseline date.
  *  This is the crash-recovery source of truth: a record that reached the
  *  ledger but whose state advance was lost is still binding. */
-function baselineFromLedger(dir: string, sessionId: string, cliId: string | undefined): SessionBaseline | null {
+function baselineFromLedger(
+  dir: string, sessionId: string, cliId: string | undefined,
+  larkAppId?: string, threadId?: string,
+): { baseline?: SessionBaseline; ownedSince?: number; tornFiles?: Set<string> } {
   let files: string[];
   try {
     files = readdirSync(dir)
       .filter((f) => /^usage-\d{4}-\d{2}-\d{2}\.jsonl$/.test(f))
       .sort()
       .reverse();
-  } catch {
-    return null;
+  } catch (err) {
+    if (threadId) throw err;
+    return {};
   }
   let best: SessionBaseline | undefined;
+  let ownedSince: number | undefined;
+  let tornFiles: Set<string> | undefined;
   for (const name of files) {
     let content: string;
     try {
       content = readFileSync(join(dir, name), 'utf8');
-    } catch {
+    } catch (err) {
+      if (threadId) throw err;
       continue;
     }
 
+    // Appending to an unterminated row would swallow the new record, even
+    // when the torn tail belongs to another session.
+    if (threadId && content && !content.endsWith('\n')) (tornFiles ??= new Set()).add(join(dir, name));
     for (const line of content.split('\n')) {
       if (!line.includes(sessionId)) continue;
       try {
         const rec = JSON.parse(line);
-        // Ownership markers are not accounting events — their zero totals
-        // must never re-seed a baseline.
-        if (rec?.sessionId !== sessionId || rec?.kind === 'ownership') continue;
+        if (rec?.sessionId !== sessionId) continue;
+        // Old aggregate-only records have neither identity, so continue to
+        // normalize those against the topic as before.
+        if (cliId === 'codex' && (rec?.larkAppId || rec?.cliSessionId) && rec.larkAppId !== larkAppId) continue;
+        if (threadId && (rec.cliSessionId !== threadId || rec.cliId !== cliId)) continue;
+        // Ownership bounds recovery but its zero totals are not a baseline.
+        if (rec.kind === 'ownership') {
+          if (threadId) ownedSince = Math.min(ownedSince ?? Infinity, Date.parse(rec.ts));
+          continue;
+        }
         const latest = rec;
         const semanticsPresent = Object.prototype.hasOwnProperty.call(latest, 'inputTokenSemantics');
         best = newerBaseline(best, normalizeBaseline({
@@ -273,10 +292,13 @@ function baselineFromLedger(dir: string, sessionId: string, cliId: string | unde
             cacheReadTokens: finiteNum(latest.totalCacheReadTokens), cacheCreateTokens: finiteNum(latest.totalCacheCreateTokens),
           }),
         }, cliId));
-      } catch { /* skip malformed lines */ }
+      } catch {
+        // Never infer a zero baseline from an incomplete scan or log raw rows.
+        if (threadId) throw new Error(`Invalid usage record in ${name}`);
+      }
     }
   }
-  return best ?? null;
+  return { baseline: best, ownedSince, tornFiles };
 }
 
 /** Of two baseline candidates, pick the newer: higher epoch wins; within an
@@ -306,7 +328,7 @@ function resolveBaseline(
   const key = baselineMemoryKey(dir, larkAppId, sessionId);
   let remembered = sessionBaselineMemory.get(key);
   if (remembered === undefined) {
-    remembered = normalizeBaseline(baselineFromLedger(dir, sessionId, cliId), cliId) ?? null;
+    remembered = normalizeBaseline(baselineFromLedger(dir, sessionId, cliId, larkAppId).baseline, cliId) ?? null;
     sessionBaselineMemory.set(key, remembered);
   }
   return newerBaseline(normalizeBaseline(stateBaseline, cliId), normalizeBaseline(remembered, cliId));
@@ -384,7 +406,7 @@ function deterministicRecordId(
   sessionId: string,
   epoch: number,
   prev: SessionBaseline | undefined,
-  cur: SessionTokenUsage,
+  cur: Pick<SessionTokenUsage, 'inputTokens' | 'outputTokens' | 'cacheReadTokens' | 'cacheCreateTokens'>,
 ): string {
   const h = createHash('sha256');
   h.update([
@@ -414,6 +436,12 @@ function ledgerFilePath(dir: string, now: Date): string {
  * rotation / clear — which just resets the baseline).
  */
 export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRecord | null {
+  return appendSessionUsage(args);
+}
+
+function appendSessionUsage(
+  args: RecordSessionUsageArgs, switchedFrom?: SessionBaseline,
+): UsageLedgerRecord | null {
   try {
     const now = args.now ?? new Date();
     const occurredAt = args.occurredAt ?? now;
@@ -422,7 +450,8 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
     mkdirSync(dir, { recursive: true });
 
     const state = loadState(dir, args.larkAppId);
-    const prev = resolveBaseline(dir, args.larkAppId, args.sessionId, args.cliId, state.sessions[args.sessionId]);
+    const current = resolveBaseline(dir, args.larkAppId, args.sessionId, args.cliId, state.sessions[args.sessionId]);
+    const prev = switchedFrom ?? current;
     const cur = args.usage;
     const models = normalizeModelTokenUsage(cur.models, cur);
     const previousModels = prev ? normalizeModelTokenUsage(prev.models, prev) : [];
@@ -430,6 +459,7 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
     // next delta. Preserve that interval as unknown, then seed exact totals.
     const deltas = models && previousModels ? modelTokenDeltas(models, previousModels) : undefined;
     const prevEpoch = prev?.epoch ?? 0;
+    if (current?.pendingCodexAnchors) journalCodexAnchors(dir, args, current);
 
     const deltaInput = cur.inputTokens - (prev?.inputTokens ?? 0);
     const deltaOutput = cur.outputTokens - (prev?.outputTokens ?? 0);
@@ -673,9 +703,52 @@ export function recordSessionUsage(args: RecordSessionUsageArgs): UsageLedgerRec
   }
 }
 
+// A manual anchor excludes offline work. Keep the first one in state only
+// (the existing spawn contract). Journal re-anchors and any anchor displaced
+// by a switch. If the journal is unavailable, a new manual anchor still has
+// to take effect; retain both in state until the next successful write.
+function journalCodexAnchors(
+  dir: string, args: RecordSessionUsageArgs, prev?: SessionBaseline, next?: SessionBaseline,
+): void {
+  if (args.cliId !== 'codex' || !args.cliSessionId) return;
+  const pending = prev?.pendingCodexAnchors?.filter(a => a.cliSessionId !== args.cliSessionId) ?? [];
+  if (next?.nativeCheckpoint) {
+    if (!prev) {
+      next.pendingCodexAnchors = [{ ...next }];
+      return;
+    }
+    pending.push({ ...next });
+  }
+  for (const anchor of pending) {
+    try {
+      appendCodexAnchor(dir, args, anchor);
+    } catch (err) {
+      if (!next) throw err;
+      (next.pendingCodexAnchors ??= []).push(anchor);
+      logger.warn('usage-ledger: keeping Codex anchor in state until the journal is writable');
+    }
+  }
+}
+
+function appendCodexAnchor(dir: string, args: RecordSessionUsageArgs, prev: SessionBaseline): void {
+  const epoch = prev.epoch ?? 0;
+  const record: UsageLedgerRecord = {
+    v: 2, kind: 'checkpoint', inputTokenSemantics: 'uncached',
+    recordId: deterministicRecordId(args.sessionId, epoch, prev, prev),
+    ts: prev.recordedAt, epoch, sessionId: args.sessionId,
+    larkAppId: args.larkAppId, cliId: 'codex', cliSessionId: prev.cliSessionId,
+    nativeCheckpoint: prev.nativeCheckpoint, model: prev.model ?? '',
+    inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+    totalInputTokens: prev.inputTokens, totalOutputTokens: prev.outputTokens,
+    totalCacheReadTokens: prev.cacheReadTokens, totalCacheCreateTokens: prev.cacheCreateTokens,
+    modelTotals: prev.models,
+  };
+  appendFileSync(ledgerFilePath(dir, new Date(prev.recordedAt)), JSON.stringify(record) + '\n');
+}
+
 /**
  * Re-anchor a session's baseline to the current cumulative snapshot WITHOUT
- * writing a record. Called at worker spawn: anything already in the
+ * billing it. Called at worker spawn: anything already in the
  * transcript at that point (resumed history, direct-tmux use while the
  * daemon was down) stays out of the ledger — only growth that happens while
  * botmux drives the session is recorded.
@@ -704,6 +777,7 @@ export function anchorSessionUsage(args: RecordSessionUsageArgs): void {
       epoch: (prev?.epoch ?? 0) + 1,
       models: normalizeModelTokenUsage(args.usage.models, args.usage),
     };
+    journalCodexAnchors(dir, args, prev, baseline);
     sessionBaselineMemory.set(baselineMemoryKey(dir, args.larkAppId, args.sessionId), baseline);
     state.sessions[args.sessionId] = baseline;
     saveState(dir, args.larkAppId, state, now);
@@ -822,10 +896,13 @@ export function recordSessionOwnership(args: RecordSessionOwnershipArgs): UsageL
       .update(`ownership|${args.sessionId}|${args.cliSessionId}`)
       .digest('hex')
       .slice(0, 32);
-    if (ownershipWritten.has(recordId)) return null;
+    const dir = args.ledgerDir ?? defaultLedgerDir();
+    // Codex recovery needs a marker in the receiving bot's own ledger.
+    // Keep the persisted recordId stable for existing consumers.
+    const markerKey = args.cliId === 'codex' ? baselineMemoryKey(dir, args.larkAppId, recordId) : recordId;
+    if (ownershipWritten.has(markerKey)) return null;
 
     const now = args.now ?? new Date();
-    const dir = args.ledgerDir ?? defaultLedgerDir();
     mkdirSync(dir, { recursive: true });
 
     const record: UsageLedgerRecord = {
@@ -854,7 +931,7 @@ export function recordSessionOwnership(args: RecordSessionOwnershipArgs): UsageL
       totalCacheCreateTokens: 0,
     };
     appendFileSync(ledgerFilePath(dir, now), JSON.stringify(record) + '\n');
-    ownershipWritten.add(recordId);
+    ownershipWritten.add(markerKey);
     return record;
   } catch (err: any) {
     logger.error(`usage-ledger: failed to record session ownership: ${err?.message ?? err}`);
@@ -915,31 +992,82 @@ function recordUsageSinceBaseline(
   if (args.usage.models || (args.cliId !== 'codex' && args.cliId !== 'traex')) {
     return recordSessionUsage({ ...args, ...opts });
   }
-  const previous = { ...args.usage, ...baseline, nativeCheckpoint: baseline.nativeCheckpoint };
+  // A BotMux topic can switch between independent Codex transcripts. Their
+  // totals are incomparable, even if every counter happens to increase.
+  const dir = opts?.ledgerDir ?? defaultLedgerDir();
+  const switched = args.cliId === 'codex' && args.cliSessionId && baseline.cliSessionId
+    && args.cliSessionId !== baseline.cliSessionId;
+  let firstBaseline: SessionBaseline | undefined;
+  let ownedSince: number | undefined;
+  let tornFiles: Set<string> | undefined;
+  if (switched) {
+    const thread = baselineFromLedger(dir, args.sessionId, args.cliId, args.larkAppId, args.cliSessionId);
+    tornFiles = thread.tornFiles;
+    const pending = baseline.pendingCodexAnchors?.find(a => a.cliSessionId === args.cliSessionId);
+    const prior = newerBaseline(thread.baseline, pending);
+    if (!prior) {
+      if (!Number.isFinite(thread.ownedSince)) return null;
+      ownedSince = thread.ownedSince;
+    }
+    // Persist the new epoch with the first actual append. Never discard the
+    // existing checkpoint on a missing transcript, failed scan or failed write.
+    firstBaseline = {
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+      recordedAt: baseline.recordedAt, ...prior, cliSessionId: args.cliSessionId,
+      epoch: (baseline.epoch ?? 0) + 1,
+    };
+  }
+  const active = firstBaseline ?? baseline;
+  const previous = { ...args.usage, ...active, nativeCheckpoint: active.nativeCheckpoint };
   const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
-  if (fields.every(k => previous[k] === args.usage[k])
-      && (!baseline.nativeCheckpoint || baseline.nativeCheckpoint === args.usage.nativeCheckpoint)) {
-    repairBaselineProvenance(opts?.ledgerDir ?? defaultLedgerDir(), args, baseline, opts);
+  if (ownedSince === undefined && fields.every(k => previous[k] === args.usage[k])
+      && (!active.nativeCheckpoint || active.nativeCheckpoint === args.usage.nativeCheckpoint)) {
+    if (!switched) repairBaselineProvenance(dir, args, baseline, opts);
     return null;
   }
-  // Counter resets are control events, not positive model-attributed deltas:
-  // persist the new epoch even while model recovery is unresolved.
-  if (fields.some(k => args.usage[k] < previous[k])) return recordSessionUsage({ ...args, ...opts });
+  // A flush may have stopped just before a reset. Replay from the exact
+  // checkpoint first so that growth after the reset is not swallowed.
+  const shrank = !switched && fields.some(k => args.usage[k] < previous[k]);
+  if (shrank && (args.cliId !== 'codex' || !active.nativeCheckpoint || args.usage.modelRecoveryIncomplete)) {
+    return recordSessionUsage({ ...args, ...opts });
+  }
   if (shouldWithholdModelIncompleteDelta(args)) return null;
   const recovered = getSessionUsageRecovery({
     cliId: ds.session.cliId ?? 'unknown', sessionId: args.sessionId,
     cliSessionId: ds.session.cliSessionId, cwd: args.workingDir, larkAppId: args.larkAppId,
-  }, previous, args.usage);
+  }, previous, args.usage, ownedSince);
   if (recovered) {
+    // Check the whole switch before committing its first point. Once that
+    // point lands, a retry is a same-thread flush and no longer scans the ledger.
+    if (tornFiles) {
+      const torn = (at: Date) => tornFiles.has(ledgerFilePath(dir, at));
+      if (recovered.some(p => (ownedSince === undefined || p.at.getTime() >= ownedSince) && torn(p.at))
+        || baseline.pendingCodexAnchors?.some(a => a.cliSessionId !== args.cliSessionId && torn(new Date(a.recordedAt)))) {
+        throw new Error('Unterminated usage ledger row; repair the journal before retrying');
+      }
+    }
     let record: UsageLedgerRecord | null = null;
-    const key = baselineMemoryKey(opts?.ledgerDir ?? defaultLedgerDir(), args.larkAppId, args.sessionId);
+    const key = baselineMemoryKey(dir, args.larkAppId, args.sessionId);
     for (const point of recovered) {
+      // Do not charge a transcript's pre-adoption history to its new topic.
+      if (firstBaseline && ownedSince !== undefined && point.at.getTime() < ownedSince) {
+        firstBaseline = { ...firstBaseline, ...point.usage };
+        continue;
+      }
       const before = sessionBaselineMemory.get(key);
-      record = recordSessionUsage({ ...args, ...opts, usage: point.usage, occurredAt: point.at });
+      record = appendSessionUsage({ ...args, ...opts, usage: point.usage, occurredAt: point.at }, firstBaseline);
+      firstBaseline = undefined;
       if (!record && (!point.reset || sessionBaselineMemory.get(key) === before)) break;
+      // A sink may have flushed a newer point synchronously during append.
+      const committed = sessionBaselineMemory.get(key);
+      if (args.cliId === 'codex' && (committed?.nativeCheckpoint !== point.usage.nativeCheckpoint
+        || committed?.cliSessionId !== args.cliSessionId)) break;
     }
     return record;
   }
+  // Rotation can remove the old checkpoint altogether. Keep the existing
+  // reset behavior for that case, never comparing different threads.
+  if (shrank) return recordSessionUsage({ ...args, ...opts });
   // Preserve the checkpoint for retry; an unproven interval must not be billed as today's usage.
   logger.warn(`usage-ledger: attribution pending for session ${args.sessionId}`);
   return null;
