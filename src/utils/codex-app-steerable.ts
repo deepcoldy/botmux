@@ -1,3 +1,5 @@
+import type { SubstituteTrigger } from '../types.js';
+
 /**
  * Codex App steer authorization (Blocking 1, decision A) from INBOUND SOURCE
  * FACTS only — the single source of truth shared by both admission twins
@@ -15,12 +17,12 @@
  * value is `false`, the daemon passes `allowForeignBotSteer: true`, so an
  * ordinary peer-bot message may enter the steerable lane exactly like a human
  * message (the switch-off semantics: bots are treated as humans on steer-capable
- * runtimes). Every safety gate below — adopted sessions, substitute triggers,
+ * runtimes). Every safety gate below — adopted sessions, foreign-bot substitute triggers,
  * control rewrites, message listeners, VC meeting receivers/origins and
  * cross-chat follow-ups — still independently forces serial, and the explicit
  * `@steer` directive remains the default-on lane's positive key.
  */
-export function computeCodexAppSteerable(facts: {
+interface SteerFacts {
   humanSender: boolean;
   adopted: boolean;
   isForeignBot: boolean;
@@ -34,21 +36,27 @@ export function computeCodexAppSteerable(facts: {
    */
   allowForeignBotSteer?: boolean;
   substituteTrigger: boolean;
+  codexAppSubstituteSteer?: boolean;
   controlRewrite: boolean;
   messageListener: boolean;
   vcMeetingReceiver: boolean;
   vcMeetingImTurnOrigin: boolean;
   crossChatFollowUp: boolean;
-}): boolean {
+}
+
+export function computeCodexAppSteerable(facts: SteerFacts): boolean {
+  return !facts.substituteTrigger && eligibleForSteering(facts);
+}
+
+function eligibleForSteering(facts: SteerFacts): boolean {
   const plainHuman = facts.humanSender
     && !facts.isForeignBot
     && !facts.isBotSenderType;
-  const foreignBotSteer = facts.isForeignBot
+  const foreignBotSteer = !facts.substituteTrigger && facts.isForeignBot
     && (facts.explicitBotSteer === true || facts.allowForeignBotSteer === true);
 
   return (plainHuman || foreignBotSteer)
     && !facts.adopted
-    && !facts.substituteTrigger
     && !facts.controlRewrite
     && !facts.messageListener
     && !facts.vcMeetingReceiver
@@ -56,13 +64,47 @@ export function computeCodexAppSteerable(facts: {
     && !facts.crossChatFollowUp;
 }
 
-/** The old flag grants joining and receiving. A queued input acquires only the
- * right to receive after becoming a root. Older workers safely see no grant. */
-export function codexAppSteerFields(input: { codexAppSteerable?: true; codexAppReceiveSteer?: true }) {
-  return input.codexAppReceiveSteer === true ? { codexAppReceiveSteer: true as const }
-    : input.codexAppSteerable === true ? { codexAppSteerable: true as const } : {};
+export interface CodexAppSteerPolicy {
+  codexAppSteerable?: true;
+  codexAppReceiveSteer?: true;
+  codexAppSubstituteKey?: string;
 }
 
-export function codexAppRootCanReceiveSteer(input?: { codexAppSteerable?: true; codexAppReceiveSteer?: true }): boolean {
-  return input?.codexAppSteerable === true || input?.codexAppReceiveSteer === true;
+/** The runner is session-local. Only the authenticated sender and configured
+ * target identify a substitute conversation within that session. */
+export function codexAppAdmissionPolicy(
+  facts: SteerFacts,
+  sender?: string,
+  trigger?: SubstituteTrigger,
+): CodexAppSteerPolicy {
+  if (!facts.substituteTrigger) return computeCodexAppSteerable(facts) ? { codexAppSteerable: true } : {};
+  if (facts.codexAppSubstituteSteer !== true || !trigger || !sender || !eligibleForSteering(facts)) return {};
+  // The merge lane is scoped to inputs that actually mention the substitute
+  // target, matching the documented "continuous @-mentions" contract. Mention-less
+  // synthetic triggers (prefix-free personal DM or requireMention=false keyword
+  // routes) are legitimate substitute turns but stay serial until that broader
+  // scope is explicitly supported and documented.
+  if (!hasExplicitMentionEvidence(trigger)) return {};
+  const target = trigger.target;
+  // App-only targets are legal substitute targets (bot/app identities carry no
+  // human open_id/union_id/user_id); appId is part of the scoped key below.
+  if (!target.appId && !target.openId && !target.unionId && !target.userId) return {};
+  return { codexAppSubstituteKey: JSON.stringify([sender, target.appId, target.openId, target.unionId, target.userId]) };
+}
+
+/** A real inbound mention (group or personal @) leaves observation evidence;
+ *  synthetic DM / keyword triggers do not. */
+export function hasExplicitMentionEvidence(trigger: SubstituteTrigger): boolean {
+  return !!trigger.observedMention || trigger.personalEvidence?.targetMentioned === true;
+}
+
+/** Never downgrade a scoped grant to unrestricted steering. */
+export function codexAppSteerFields(input: CodexAppSteerPolicy): CodexAppSteerPolicy {
+  if (input.codexAppSubstituteKey) return { codexAppSubstituteKey: input.codexAppSubstituteKey };
+  return input.codexAppReceiveSteer === true ? { codexAppReceiveSteer: true }
+    : input.codexAppSteerable === true ? { codexAppSteerable: true } : {};
+}
+
+export function codexAppRootCanReceiveSteer(input?: CodexAppSteerPolicy): boolean {
+  return !!input?.codexAppSubstituteKey || input?.codexAppSteerable === true || input?.codexAppReceiveSteer === true;
 }

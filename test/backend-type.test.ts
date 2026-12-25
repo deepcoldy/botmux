@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8,6 +8,7 @@ import {
   parseEditableBackendType,
   resetLegacyBackendWarningForTests,
 } from '../src/core/backend-type.js';
+import { logger } from '../src/utils/logger.js';
 import { resolveSpawnBackendType, resolveSpawnBackendWithOrigin, resolvePairedSpawnWithOrigin } from '../src/core/persistent-backend.js';
 import { selectSessionBackend } from '../src/adapters/backend/session-backend-selector.js';
 import { parseBotConfigsFromText, synthesizeCoreOnlyBotConfig } from '../src/bot-registry.js';
@@ -71,6 +72,27 @@ describe('removed pty configuration compatibility', () => {
       { value: 'tmux' },
     ]);
     expect(resolved).toEqual({ backendType: 'hc', legacyPty: true });
+  });
+
+  it('does not throw when the logger is a partial double without introspection getters', () => {
+    // Hundreds of suites substitute a logger with only info/warn/error/debug.
+    // The deprecation notice must never throw and break backend normalization.
+    const silent = (logger as any).isSilent;
+    const debug = (logger as any).isDebug;
+    const warnSpy = vi.spyOn(logger, 'warn').mockImplementation(() => {});
+    resetLegacyBackendWarningForTests();
+    try {
+      delete (logger as any).isSilent;
+      delete (logger as any).isDebug;
+      expect(() => normalizeBackendType('pty')).not.toThrow();
+      expect(normalizeBackendType(' PTY ')).toBe('hc');
+      expect(warnSpy).toHaveBeenCalled();
+    } finally {
+      if (silent !== undefined) (logger as any).isSilent = silent;
+      if (debug !== undefined) (logger as any).isDebug = debug;
+      warnSpy.mockRestore();
+      resetLegacyBackendWarningForTests();
+    }
   });
 
   it('detects the legacy pty spelling', () => {

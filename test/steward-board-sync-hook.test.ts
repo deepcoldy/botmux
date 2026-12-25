@@ -484,10 +484,243 @@ describe('CLI hook dispatcher', () => {
 
   it('the standalone fast entry returns fail-open JSON with the same board-sync command', () => {
     const repo = fileURLToPath(new URL('..', import.meta.url));
-    const result = spawnSyncTsScript(join(repo, 'src', 'standalone-entry.ts'), ['hook', 'antigravity', 'board-sync'], {
-      cwd: repo, encoding: 'utf8', timeout: 30_000, input: 'not json',
-      env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: data, BOTS_CONFIG: env.BOTS_CONFIG },
-    });
-    expect(result.status, String(result.stderr)).toBe(0); expect(JSON.parse(String(result.stdout))).toEqual({});
-  }, 35_000);
+    for (const args of [
+      ['hook', 'antigravity', 'board-sync'],
+      ['hook', 'claude-code', 'board-sync'],
+      ['hook', 'codex', 'board-sync'],
+      ['hook', 'cursor', 'board-sync'],
+      ['hook', 'grok', 'board-sync'],
+      ['hook', 'board-sync'],
+    ]) {
+      const result = spawnSyncTsScript(join(repo, 'src', 'standalone-entry.ts'), args, {
+        cwd: repo, encoding: 'utf8', timeout: 30_000, input: 'not json',
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: data, BOTS_CONFIG: env.BOTS_CONFIG },
+      });
+      expect(result.status, String(result.stderr)).toBe(0);
+      expect(JSON.parse(String(result.stdout))).toEqual({});
+    }
+  }, 90_000);
+});
+
+describe('multi-agent hook protocol support (Claude / Seed / Relay / Codex / Cursor / Grok)', () => {
+  it('supports Claude Code (and Seed / Relay) PostToolUse Bash and Stop block continuation without artifactDirectoryPath', async () => {
+    const item = bind();
+    // Reassignment activates linked item via Bash tool_input.command.
+    expect(await runStewardBoardSyncHook({
+      hook_event_name: 'PostToolUse',
+      session_id: 'claude-sess-1',
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'botmux dispatch --into om_current' },
+      tool_response: { stdout: 'ok', stderr: '', interrupted: false },
+    }, env, { syncTarget: sync, cliId: 'claude-code' })).toEqual({});
+    expect(store.getItem(APP, item.seq)?.state).toBe('active');
+
+    // Substantive write without board update in a later turn (started after the earlier activation) triggers Claude Stop `decision: 'block'` once.
+    session('target-session', 'oc_work', 'om_current', 'omt_current', { lastCliInputTurnId: 'turn_claude_2' });
+    dbRows(join(data, 'session-turns', 'turns.sqlite'),
+      'INSERT INTO events(session_id, turn_id, event_key, at, payload) VALUES (?, ?, ?, ?, ?)',
+      ['target-session', 'turn_claude_2', 'input:om_current_2', START + 20, JSON.stringify({
+        inbound: { messageId: 'om_current_2', via: 'lark', sender: { type: 'user', openId: 'ou_owner' }, placement: { kind: 'thread', rootMessageId: 'om_current' } },
+      })]);
+    await runStewardBoardSyncHook({
+      hook_event_name: 'PostToolUse',
+      session_id: 'claude-sess-1',
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'lark-cli docs +update --doc x' },
+      tool_response: { stdout: 'updated', stderr: '', interrupted: false },
+    }, env, { syncTarget: sync, cliId: 'claude-code' });
+    // stop_hook_active=true must never trigger another continuation.
+    expect(await runStewardBoardSyncHook({
+      hook_event_name: 'Stop',
+      session_id: 'claude-sess-1',
+      stop_hook_active: true,
+    }, env, { syncTarget: sync, cliId: 'claude-code' })).toEqual({});
+    const blocked = await runStewardBoardSyncHook({
+      hook_event_name: 'Stop',
+      session_id: 'claude-sess-1',
+      stop_hook_active: false,
+    }, env, { syncTarget: sync, cliId: 'claude-code' });
+    expect(blocked.decision).toBe('block');
+    expect(blocked.reason).toContain(`#${item.seq}`);
+    // One-shot per turn.
+    expect(await runStewardBoardSyncHook({
+      hook_event_name: 'Stop',
+      session_id: 'claude-sess-1',
+      stop_hook_active: false,
+    }, env, { syncTarget: sync, cliId: 'claude-code' })).toEqual({});
+    // Stored under SESSION_DATA_DIR/steward-board-sync/<session> without touching artifacts.
+    expect(existsSync(artifacts)).toBe(false);
+    expect(existsSync(join(data, 'steward-board-sync', 'target-session', '.botmux-steward-board-sync.json'))).toBe(true);
+  });
+
+  it('rejects failed, interrupted, background, and non-shell PostToolUse payloads across CLIs', () => {
+    expect(stewardBoardHookSignals({
+      hook_event_name: 'PostToolUse', tool_name: 'Read', tool_input: { file_path: '/etc/hosts' },
+    }, 'oc_work', 'oc_steward')).toEqual({ flags: {}, targets: [] });
+    expect(stewardBoardHookSignals({
+      hook_event_name: 'PostToolUse', tool_name: 'Bash',
+      tool_input: { command: 'botmux dispatch --into om_current', run_in_background: true },
+    }, 'oc_work', 'oc_steward')).toEqual({ flags: {}, targets: [] });
+    expect(stewardBoardHookSignals({
+      hook_event_name: 'PostToolUse', tool_name: 'Bash',
+      tool_input: { command: 'botmux dispatch --into om_current' },
+      tool_response: { stdout: '', stderr: '', interrupted: true },
+    }, 'oc_work', 'oc_steward')).toEqual({ flags: {}, targets: [] });
+    // Codex string non-zero exit headers must be treated as failed.
+    for (const tool_response of ['Process exited with code 1\nerr', 'Exit code: 2\nOutput:\nfailed']) {
+      expect(stewardBoardHookSignals({
+        hook_event_name: 'PostToolUse', tool_name: 'Bash',
+        tool_input: { command: 'botmux dispatch --into om_current' },
+        tool_response,
+      }, 'oc_work', 'oc_steward')).toEqual({ flags: {}, targets: [] });
+    }
+    // Exit code 0 string is accepted.
+    expect(stewardBoardHookSignals({
+      hook_event_name: 'PostToolUse', tool_name: 'Bash',
+      tool_input: { command: 'botmux dispatch --into om_current' },
+      tool_response: 'Exit code: 0\nOutput:\nok',
+    }, 'oc_work', 'oc_steward').targets).toEqual([{ chatId: 'oc_work', rootMessageId: 'om_current' }]);
+    // Cursor BackgroundShell and non-zero exitCode in JSON-encoded tool_output are rejected.
+    expect(stewardBoardHookSignals({
+      hook_event_name: 'postToolUse', tool_name: 'Shell',
+      tool_input: { command: 'botmux dispatch --into om_current', cwd: root },
+      tool_output: JSON.stringify({ shell_id: 'bg_1', pid: 1234 }),
+    }, 'oc_work', 'oc_steward')).toEqual({ flags: {}, targets: [] });
+    expect(stewardBoardHookSignals({
+      hook_event_name: 'postToolUse', tool_name: 'Shell',
+      tool_input: { command: 'botmux dispatch --into om_current', cwd: root },
+      tool_output: JSON.stringify({ output: 'failed', exitCode: 1 }),
+    }, 'oc_work', 'oc_steward')).toEqual({ flags: {}, targets: [] });
+    // Cursor afterShellExecution fallback parses command cleanly.
+    expect(stewardBoardHookSignals({
+      hook_event_name: 'afterShellExecution',
+      command: 'botmux dispatch --into om_current',
+      output: 'ok',
+    }, 'oc_work', 'oc_steward').targets).toEqual([{ chatId: 'oc_work', rootMessageId: 'om_current' }]);
+  });
+
+  it('supports Codex PostToolUse + Stop block continuation and skips subagent stops', async () => {
+    const item = bind();
+    await runStewardBoardSyncHook({
+      hook_event_name: 'PostToolUse',
+      session_id: 'thr_123',
+      turn_id: 'codex_turn_1',
+      cwd: root,
+      tool_name: 'Bash',
+      tool_input: { command: 'lark-cli task +complete --task x' },
+      tool_response: 'Exit code: 0\nOutput:\ndone',
+    }, env, { syncTarget: sync, cliId: 'codex' });
+    // Subagent stop (agent_id !== session_id) must be ignored.
+    expect(await runStewardBoardSyncHook({
+      hook_event_name: 'Stop',
+      session_id: 'thr_123',
+      agent_id: 'sub_456',
+      stop_hook_active: false,
+    }, env, { syncTarget: sync, cliId: 'codex' })).toEqual({});
+    const blocked = await runStewardBoardSyncHook({
+      hook_event_name: 'Stop',
+      session_id: 'thr_123',
+      stop_hook_active: false,
+    }, env, { syncTarget: sync, cliId: 'codex' });
+    expect(blocked.decision).toBe('block');
+    expect(blocked.reason).toContain(`#${item.seq}`);
+  });
+
+  it('supports Cursor postToolUse (Shell) and stop followup_message with status/loop_count gates', async () => {
+    const item = bind();
+    await runStewardBoardSyncHook({
+      hook_event_name: 'postToolUse',
+      conversation_id: '550e8400-e29b-41d4-a716-446655440000',
+      generation_id: 'gen-1',
+      tool_name: 'Shell',
+      tool_input: { command: 'lark-cli docs +update --doc x', cwd: root },
+      tool_output: JSON.stringify({ output: 'ok', exitCode: 0 }),
+    }, env, { syncTarget: sync, cliId: 'cursor' });
+    // Aborted/error/loop_count > 0 must NOT emit followup_message.
+    expect(await runStewardBoardSyncHook({
+      hook_event_name: 'stop',
+      conversation_id: '550e8400-e29b-41d4-a716-446655440000',
+      status: 'aborted',
+      loop_count: 0,
+    }, env, { syncTarget: sync, cliId: 'cursor' })).toEqual({});
+    expect(await runStewardBoardSyncHook({
+      hook_event_name: 'stop',
+      conversation_id: '550e8400-e29b-41d4-a716-446655440000',
+      status: 'completed',
+      loop_count: 1,
+    }, env, { syncTarget: sync, cliId: 'cursor' })).toEqual({});
+    const followup = await runStewardBoardSyncHook({
+      hook_event_name: 'stop',
+      conversation_id: '550e8400-e29b-41d4-a716-446655440000',
+      status: 'completed',
+      loop_count: 0,
+    }, env, { syncTarget: sync, cliId: 'cursor' });
+    expect(followup.decision).toBeUndefined();
+    expect(followup.followup_message).toContain(`#${item.seq}`);
+    expect(await runStewardBoardSyncHook({
+      hook_event_name: 'stop',
+      conversation_id: '550e8400-e29b-41d4-a716-446655440000',
+      status: 'completed',
+      loop_count: 0,
+    }, env, { syncTarget: sync, cliId: 'cursor' })).toEqual({});
+  });
+
+  it('supports Grok PostToolUse (run_terminal_command) and Stop block while skipping session teardown stops', async () => {
+    const item = bind();
+    // Non-zero exit_code from Grok toolResult is ignored.
+    await runStewardBoardSyncHook({
+      hookEventName: 'post_tool_use',
+      hook_event_name: 'PostToolUse',
+      sessionId: 'grok-sess-1',
+      cwd: root,
+      toolName: 'run_terminal_command',
+      toolInput: { command: 'lark-cli docs +update --doc x' },
+      toolResult: { type: 'Bash', exit_code: 1 },
+    }, env, { syncTarget: sync, cliId: 'grok' });
+    expect(await runStewardBoardSyncHook({
+      hookEventName: 'stop',
+      hook_event_name: 'Stop',
+      sessionId: 'grok-sess-1',
+      stopHookActive: false,
+      reason: 'end_turn',
+    }, env, { syncTarget: sync, cliId: 'grok' })).toEqual({});
+
+    // Successful run_terminal_command drives Stop block on reason='end_turn', but NOT on 'shutdown'/'channel_closed'.
+    await runStewardBoardSyncHook({
+      hookEventName: 'post_tool_use',
+      hook_event_name: 'PostToolUse',
+      sessionId: 'grok-sess-1',
+      cwd: root,
+      toolName: 'run_terminal_command',
+      toolInput: { command: 'lark-cli docs +update --doc x' },
+      toolResult: { type: 'Bash', exit_code: 0 },
+    }, env, { syncTarget: sync, cliId: 'grok' });
+    for (const reason of ['channel_closed', 'shutdown']) {
+      expect(await runStewardBoardSyncHook({
+        hookEventName: 'stop',
+        hook_event_name: 'Stop',
+        sessionId: 'grok-sess-1',
+        stopHookActive: false,
+        reason,
+      }, env, { syncTarget: sync, cliId: 'grok' })).toEqual({});
+    }
+    expect(await runStewardBoardSyncHook({
+      hookEventName: 'stop',
+      hook_event_name: 'Stop',
+      sessionId: 'grok-sess-1',
+      stopHookActive: true,
+      reason: 'end_turn',
+    }, env, { syncTarget: sync, cliId: 'grok' })).toEqual({});
+    const blocked = await runStewardBoardSyncHook({
+      hookEventName: 'stop',
+      hook_event_name: 'Stop',
+      sessionId: 'grok-sess-1',
+      stopHookActive: false,
+      reason: 'end_turn',
+    }, env, { syncTarget: sync, cliId: 'grok' });
+    expect(blocked.decision).toBe('block');
+    expect(blocked.reason).toContain(`#${item.seq}`);
+  });
 });

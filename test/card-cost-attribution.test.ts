@@ -229,6 +229,84 @@ describe('mixed-model cumulative cost attribution', () => {
     expect(estimateCostUsd(single, resolveCardPricingConfig())).toBe(2.5);
   });
 
+  it('preserves Codex cost across multi-turn tracked replays when a new turn_context is read before its token_count', () => {
+    const transcript = join(tmpDir, 'multi-turn-codex.jsonl');
+    const prefix = JSON.stringify({ type: 'session_meta', payload: { id: 'multi-turn' } });
+    writeFileSync(transcript, [prefix, codexModel('gpt-5'), codexTokenCount(1_000_000)].join('\n') + '\n');
+    const turn1 = readSessionTokenUsageFile(transcript, 'codex', { fresh: true })!;
+    expect(turn1.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(turn1, resolveCardPricingConfig())).toBe(1.25);
+
+    // Turn 2 starts by writing a new turn_context before any Turn 2 token_count.
+    // An intermediate read advances modelSource past the Turn 1 token_count.
+    appendFileSync(transcript, `${codexModel('gpt-5')}\n`);
+    const turn2Start = readSessionTokenUsageFile(transcript, 'codex', { fresh: true })!;
+    expect(turn2Start.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(turn2Start, resolveCardPricingConfig())).toBe(1.25);
+
+    // Turn 2 completes: replay must still include Turn 1's governing model line
+    // so Turn 1's token_count is not folded with an empty active model.
+    appendFileSync(transcript, `${codexTokenCount(2_000_000)}\n`);
+    const turn2End = readSessionTokenUsageFile(transcript, 'codex', { fresh: true })!;
+    expect(turn2End.model).toBe('gpt-5');
+    expect(turn2End.inputTokens).toBe(2_000_000);
+    expect(turn2End.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(turn2End, resolveCardPricingConfig())).toBe(2.5);
+
+    // Turn 3 verifies attribution stays intact after the replay window advances.
+    appendFileSync(transcript, `${codexModel('gpt-5')}\n`);
+    expect(readSessionTokenUsageFile(transcript, 'codex', { fresh: true })?.modelAttributionIncomplete).toBeUndefined();
+    appendFileSync(transcript, `${codexTokenCount(3_000_000)}\n`);
+    const turn3End = readSessionTokenUsageFile(transcript, 'codex', { fresh: true })!;
+    expect(turn3End.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(turn3End, resolveCardPricingConfig())).toBe(3.75);
+  });
+
+  it('keeps Codex mixed-model attribution incomplete across an intermediate zero-delta token_count replay', () => {
+    const transcript = join(tmpDir, 'mixed-zero-delta-codex.jsonl');
+    const prefix = JSON.stringify({ type: 'session_meta', payload: { id: 'mixed-zero-delta' } });
+    writeFileSync(transcript, [
+      prefix,
+      codexModel('gpt-5'),
+      codexTokenCount(1_000_000),
+      codexModel('gpt-5-mini'),
+      // Duplicate cumulative snapshot (zero delta) emitted after switching model.
+      codexTokenCount(1_000_000),
+    ].join('\n') + '\n');
+    const beforeDelta = readSessionTokenUsageFile(transcript, 'codex', { fresh: true })!;
+    expect(beforeDelta.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(beforeDelta, resolveCardPricingConfig())).toBeNull();
+
+    appendFileSync(transcript, `${codexTokenCount(2_000_000)}\n`);
+    const afterDelta = readSessionTokenUsageFile(transcript, 'codex', { fresh: true })!;
+    expect(afterDelta.model).toBe('gpt-5-mini');
+    expect(afterDelta.inputTokens).toBe(2_000_000);
+    expect(afterDelta.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(afterDelta, resolveCardPricingConfig())).toBeNull();
+  });
+
+  it('recovers Codex cost after switching back to the usage model following a zero-delta replay', () => {
+    const transcript = join(tmpDir, 'mixed-switch-back-codex.jsonl');
+    const prefix = JSON.stringify({ type: 'session_meta', payload: { id: 'switch-back' } });
+    writeFileSync(transcript, [
+      prefix,
+      codexModel('gpt-5'),
+      codexTokenCount(1_000_000),
+      codexModel('gpt-5-mini'),
+      // Zero-delta duplicate leaves only the finalize-derived mismatch flag.
+      codexTokenCount(1_000_000),
+    ].join('\n') + '\n');
+    expect(readSessionTokenUsageFile(transcript, 'codex', { fresh: true })?.modelAttributionIncomplete).toBe(true);
+
+    // Switch back to the model that prices the cumulative snapshot; the
+    // tracked replay re-derives attribution instead of latching the derived flag.
+    appendFileSync(transcript, `${codexModel('gpt-5')}\n`);
+    const recovered = readSessionTokenUsageFile(transcript, 'codex', { fresh: true })!;
+    expect(recovered.model).toBe('gpt-5');
+    expect(recovered.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(recovered, resolveCardPricingConfig())).toBe(1.25);
+  });
+
   function remoteReport(generation: number, model: string | undefined, input: number) {
     return normalizeRemoteRunnerUsageReport({
       generation, snapshot: { context: null, tokens: { in: input, out: 0 }, ...(model ? { model } : {}) },

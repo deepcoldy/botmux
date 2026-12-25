@@ -4,7 +4,7 @@ export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner
 
 用法:
   botmux steward send-as-owner (--chat-id <oc_...> | --reply-to <om_...>)
-      [--chat-id <oc_...>] [--thread] [--mention <open_id:name> ...]
+      [--chat-id <oc_...>] [--thread] [--mention <union_id|user_id|open_id:name> ...]
       (--text <正文> | --content-file <path|-> | stdin)
       [--client-request-id <幂等键>] [--json]
   botmux steward sessions [--all-machines | --machine <id>]
@@ -15,6 +15,9 @@ export const STEWARD_CLI_USAGE = `botmux steward — 当前管家会话的 owner
 仅在已启用且配置了管家群的当前管家会话中可用。send-as-owner 经中心化平台的
 im:message.send_as_user 短效授权发送；不提供插件依赖，也绝不回显 token。
 引用回复用 --reply-to；--thread 表示话题内回复，不能单独用于群顶层发消息。
+--mention 推荐用 on_ union_id 或租户 user_id：前者在同一开发商内稳定，后者在同租户
+跨应用稳定。兼容 ou_ open_id 入参，但会先由管家应用换算 union_id；换算失败即拒绝，
+绝不把管家应用的 ou_ 直接交给平台应用 token。
 重试结果不确定的发送时必须沿用同一个 --client-request-id，且不能修改正文或目标。
 sessions 默认读本机所有 Bot；--all-machines 读同 owner 机器聚合，旧平台不支持时
 明确降级为本机结果。--machine <id> 只查询指定远端机器，不用本机结果冒充。
@@ -94,11 +97,29 @@ function one(parsed: ParsedCommand, name: string): string | undefined {
   return parsed.values.get(name)?.[0];
 }
 
-function mentions(parsed: ParsedCommand): Array<{ openId: string; name: string }> {
+class StewardArgumentError extends Error {}
+
+const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{1,125}$/;
+const UNION_ID_RE = /^on_[A-Za-z0-9_-]{1,125}$/;
+const USER_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$/;
+const MENTION_SYNTAX = '--mention 需要 <on_union_id:name>、<user_id:name> 或兼容格式 <ou_open_id:name>（ou_ 会先换算，失败即拒绝）';
+
+function mentions(parsed: ParsedCommand): Array<{ name: string; openId?: string; unionId?: string; userId?: string }> {
   return (parsed.values.get('--mention') ?? []).map(spec => {
     const colon = spec.indexOf(':');
-    if (colon <= 0 || colon === spec.length - 1) throw new Error('--mention 需要 <open_id:name>');
-    return { openId: spec.slice(0, colon), name: spec.slice(colon + 1) };
+    if (colon <= 0 || colon === spec.length - 1) throw new StewardArgumentError(MENTION_SYNTAX);
+    const id = spec.slice(0, colon);
+    const name = spec.slice(colon + 1);
+    if (id.startsWith('ou_')) {
+      if (!OPEN_ID_RE.test(id)) throw new StewardArgumentError(MENTION_SYNTAX);
+      return { openId: id, name };
+    }
+    if (id.startsWith('on_')) {
+      if (!UNION_ID_RE.test(id)) throw new StewardArgumentError(MENTION_SYNTAX);
+      return { unionId: id, name };
+    }
+    if (!USER_ID_RE.test(id)) throw new StewardArgumentError(MENTION_SYNTAX);
+    return { userId: id, name };
   });
 }
 
@@ -190,14 +211,18 @@ export async function runStewardCommand(argv: string[], deps: StewardCommandDeps
   const emit = (body: Record<string, unknown>, error = false): void => {
     if (parsed.value.json) write(`${JSON.stringify(body, null, 2)}\n`);
     else if (error) {
-      writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}\n`);
+      const mentionHint = body.error === 'mention_identity_unavailable'
+        ? '\n提及的 ou_ 无法换算为 union_id；请改用同租户 user_id 或同开发商 on_ union_id。'
+        : body.error === 'invalid_mentions' ? `\n${MENTION_SYNTAX}。` : '';
+      writeError(`✗ ${String(body.error ?? 'steward_failed')}${body.authorizeUrl ? `\n授权页：${String(body.authorizeUrl)}` : ''}${body.outcomeUnknown ? '\n结果不确定；重试必须沿用同一个 --client-request-id。' : ''}${typeof body.clientRequestId === 'string' ? `\n幂等键：${body.clientRequestId}` : ''}${mentionHint}\n`);
     } else printHuman(body, write);
   };
   let body: Record<string, unknown>;
   try {
     body = await requestBody(parsed.value, deps);
-  } catch {
-    writeError('botmux steward: 参数或正文读取失败；请检查参数、文件路径与正文内容。\n');
+  } catch (error) {
+    if (error instanceof StewardArgumentError) writeError(`botmux steward: ${error.message}\n`);
+    else writeError('botmux steward: 参数或正文读取失败；请检查参数、文件路径与正文内容。\n');
     return 2;
   }
   const requestId = parsed.value.action === 'send-as-owner' && typeof body.clientRequestId === 'string'

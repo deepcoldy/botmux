@@ -6,6 +6,7 @@ interface Input {
   codexAppInput?: CodexAppTurnInput;
   codexAppSteerable?: boolean;
   codexAppReceiveSteer?: true;
+  codexAppSubstituteKey?: string;
   upgradeSteerToken?: string;
 }
 
@@ -28,7 +29,8 @@ function conversationInput(input: Input, root = false): boolean {
 export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[], tailId: string): T[] | undefined {
   if (!root || !conversationInput(root, true) || queue.at(-1)?.replyTurnId !== tailId) return;
   const privateRound = isHistoryInput(root.replyTurnId);
-  const boundary = queue.findIndex(input => isHistoryInput(input.replyTurnId) !== privateRound || !conversationInput(input));
+  const boundary = queue.findIndex(input => input.codexAppSubstituteKey !== root.codexAppSubstituteKey
+    || isHistoryInput(input.replyTurnId) !== privateRound || !conversationInput(input));
   if (boundary !== 0) return queue.slice(0, boundary < 0 ? queue.length : boundary);
 }
 

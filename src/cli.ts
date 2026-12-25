@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './cli/init-logger-silent.js';
 import { assertInternalWorkerImAllowed, internalWorkerOwnsSession } from './services/internal-task-output-policy.js';
 import { hasDutyPublishPermission, isDutyTurn } from './utils/duty-turn.js';
 import { dutyPublicationTextHash, dutyPublicationUuid } from './services/duty-publication.js';
@@ -75,11 +76,12 @@ import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
 import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
-  readHistoryMessages, selectSessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+  readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { EXCLUDE_DASHBOARD_HISTORY_ENV } from './core/history-read-options.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { assertMessageOriginsAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import { assertMessageOriginsAllowed, currentChatOriginBlocker, readQuotedMessages } from './cli/quoted-read.js';
 import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
@@ -110,7 +112,7 @@ import {
   CurrentTurnProvenanceError,
   resolveCurrentTurnProvenance,
 } from './core/current-turn-provenance.js';
-import { ENTRY_SUBCOMMANDS, entryForSubcommand, resolveEntrySpawn } from './core/self-spawn.js';
+import { ENTRY_SUBCOMMANDS, entryForSubcommand, isStandaloneBinary, resolveEntrySpawn } from './core/self-spawn.js';
 import { hasParsableWecomConfig } from './im/wecom/config/fleet-config-presence.js';
 import { hasLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { readPluginRegistrySnapshot } from './services/plugin-registry-store.js';
@@ -313,7 +315,7 @@ import {
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { supportsTaskSummary } from './services/task-progress-activity.js';
-import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress, replyCardPlanStart } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -352,18 +354,22 @@ import {
   shouldKeepWaitingForDashboard,
 } from './cli/dashboard-command.js';
 import {
+  globalInstallUpdateCwd,
   globalInstallUpdateLockTarget,
   installLatestBotmuxSync,
   prepareRestartDriverContext,
+  resolveRestartInvocation,
 } from './core/maintenance.js';
 import {
   formatGlobalInstallCommand,
   resolveGlobalInstallPlan,
   UnsupportedGlobalInstallError,
 } from './utils/global-install.js';
-import { isLocalDevInstall, botmuxCliEntryAt, bakedBinaryVersion, botmuxInstallRoot } from './utils/install-info.js';
+import { isLocalDevInstall, botmuxCliEntryAt, bakedBinaryVersion, botmuxInstallRoot, diskVersionAt } from './utils/install-info.js';
 import { formatRunningDaemonsRestartSummary } from './utils/daemon-version-display.js';
+import { currentBinaryInstallShape } from './core/binary-install-shape.js';
 import { currentUpdateStrategy, applyStandaloneUpdate } from './core/binary-self-update.js';
+import { normalizeBackendType } from './core/backend-type.js';
 import {
   decideUpgradeArgs,
   fetchReleaseLatestVersion,
@@ -372,7 +378,11 @@ import {
   parseUpdateTarget,
   shouldApplySelfUpdate,
 } from './core/update-check.js';
-import { resolveCurrentVersion } from './utils/install-diagnostics.js';
+import {
+  invalidateResolveCurrentVersionCache,
+  resolveCurrentVersion,
+  resolveCurrentVersionAt,
+} from './utils/install-diagnostics.js';
 import { TURN_IDLE_PROTOCOL_VERSION } from './utils/turn-idle-report.js';
 import {
   resolveLocalDevCheckoutDir,
@@ -380,6 +390,7 @@ import {
   gitPorcelainStatus,
   localDevUpdateSteps,
   describeSpawnFailure,
+  globalWrapperPath,
 } from './utils/local-dev-update.js';
 import { loadDashboardSecret } from './dashboard/auth.js';
 import {
@@ -534,6 +545,7 @@ import {
   removeRestartIntentAttemptTo,
   type RestartIntent,
   writeRestartAttemptIntentTo,
+  writeRestartIntentTo,
 } from './services/restart-intent-store.js';
 import { loadAllSessionsSnapshot, type SessionsSnapshot } from './services/session-store.js';
 import { sqliteEngineAvailable } from './services/sqlite-compat.js';
@@ -618,14 +630,8 @@ import {
   registerPromptOverrideResolver();
 }
 
-// CLI subcommands (send/thread/bots/list/etc) print JSON to stdout for
-// callers to parse. Transitive logger.info calls from shared modules would
-// corrupt that stream, so the CLI process runs silent by default. DEBUG=1
-// re-enables logging end-to-end for CLI troubleshooting.
-// Set fleet sinks before Bun can evaluate the bundled entry imports; restoring
-// them only at dispatch is too late for the dashboard's startup log.
-logger.setSilent(!['__core-only', '__daemon', '__worker', '__supervisor', '__dashboard', '__topic-indexer', '__plugin-supervisor']
-  .includes(process.argv[2] ?? ''));
+// Quiet CLI logger mode is initialized by the first import (`./cli/init-logger-silent.js`)
+// before any static module (e.g. `config.ts`) evaluates.
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -2221,7 +2227,10 @@ function parseDotEnvToBotConfig(): Record<string, any> {
   };
   if (vars.CLI_ID) bot.cliId = vars.CLI_ID;
   if (vars.CLI_PATH?.trim()) bot.cliPathOverride = vars.CLI_PATH.trim();
-  if (vars.BACKEND_TYPE) bot.backendType = vars.BACKEND_TYPE;
+  if (vars.BACKEND_TYPE) {
+    const normalizedBackend = normalizeBackendType(vars.BACKEND_TYPE);
+    if (normalizedBackend) bot.backendType = normalizedBackend;
+  }
   if (vars.WORKING_DIR) bot.workingDir = vars.WORKING_DIR;
   if (vars.ALLOWED_USERS) bot.allowedUsers = vars.ALLOWED_USERS.split(',').map((s: string) => s.trim()).filter(Boolean);
 
@@ -5222,21 +5231,37 @@ async function printTmuxStatusAdvice(): Promise<void> {
 function printUpgradeHelp(): void {
   console.log(`
 用法:
-  botmux update [target]
-  botmux upgrade [target]
+  botmux update [target] [--restart]
+  botmux upgrade [target] [--restart]
 
 参数:
-  target    目标频道或版本号（可选，默认 latest）
-            - 稳定频道: latest
-            - 预览频道: canary, beta, rc, next
-            - 具体版本: 如 3.28.0, v3.28.0
+  target     目标频道或版本号（可选，默认 latest）
+             - 稳定频道: latest
+             - 预览频道: canary, beta, rc, next
+             - 具体版本: 如 3.28.0, v3.28.0
+  --restart  升级完成后自动重启 daemon（本地 checkout 默认自动重启）
 
 示例:
-  botmux update            # 升级到最新正式版
-  botmux update canary     # 升级/切换到最新 canary 预览版
-  botmux update @canary    # 同上
-  botmux update 3.28.0     # 安装/切换到指定版本
+  botmux update              # 升级到最新正式版
+  botmux update --restart    # 升级到最新正式版并自动重启 daemon
+  botmux update canary       # 升级/切换到最新 canary 预览版
+  botmux update @canary      # 同上
+  botmux update 3.28.0       # 安装/切换到指定版本
 `.trim());
+}
+
+/** Stage an `update` restart-intent breadcrumb so the subsequent `botmux restart`
+ *  (whether triggered via `--restart`, local-dev auto-restart, or manually by the
+ *  operator) preserves `kind: 'update'` + version delta for the restart report. */
+function stageUpdateRestartIntent(oldVersion?: string, newVersion?: string): void {
+  try {
+    writeRestartIntentTo(resolveDataDir(), {
+      kind: 'update',
+      ...(oldVersion && oldVersion !== 'unknown' ? { oldVersion } : {}),
+      ...(newVersion && newVersion !== '0.0.0' && newVersion !== 'unknown' ? { newVersion } : {}),
+      at: new Date().toISOString(),
+    });
+  } catch { /* intent reporting is best-effort */ }
 }
 
 async function cmdUpgrade(args: string[] = []): Promise<void> {
@@ -5251,6 +5276,7 @@ async function cmdUpgrade(args: string[] = []): Promise<void> {
     return;
   }
   const { target } = decision;
+  const shouldRestart = decision.restart === true;
 
   // 本地 checkout（有 .git/src）：走 git pull --ff-only → 重新 build → 从本
   // checkout 重启，而不是拿全局包管理器去升级（那对 dev 部署无效，见
@@ -5264,6 +5290,7 @@ async function cmdUpgrade(args: string[] = []): Promise<void> {
   // 判形态：npm 子包形态交回 npm/pnpm/bun，install.sh 形态自己换二进制。
   const strategy = currentUpdateStrategy(botmuxInstallRoot());
   if (strategy.kind === 'self-replace' || strategy.kind === 'install-release') {
+    let completed: { asset: string; target: string; source: string; current: string; resolvedVersion: string } | undefined;
     try {
       const lookup = await fetchReleaseVersion(target.tag);
       const resolvedVersion = lookup.version;
@@ -5275,14 +5302,14 @@ async function cmdUpgrade(args: string[] = []): Promise<void> {
         console.warn(`⚠️ 公共源暂不可用，使用当前配置镜像解析目标版本：${resolvedVersion}`);
       }
       const current = resolveCurrentVersion();
-      const decision = shouldApplySelfUpdate(target, resolvedVersion, current);
+      const selfDecision = shouldApplySelfUpdate(target, resolvedVersion, current);
       // Reinstall/migration is an explicit version operation; an implicit
       // latest lookup must never replace an equal or newer running build.
       const reinstall = target.isExplicit && !target.isChannel && current === resolvedVersion;
-      if (!decision.proceed && !reinstall) {
+      if (!selfDecision.proceed && !reinstall) {
         if (strategy.kind === 'install-release') {
           console.log(`✅ 当前自部署版本 ${current} 不低于官方最新版 ${resolvedVersion}，未执行更新；如需切换到官方版请显式指定：botmux update ${resolvedVersion}`);
-        } else if (decision.reason === 'already_latest') {
+        } else if (selfDecision.reason === 'already_latest') {
           console.log(`✅ 已是最新版本（${current}）。`);
         } else {
           console.log(`✅ 当前已是版本 ${current}。`);
@@ -5303,13 +5330,8 @@ async function cmdUpgrade(args: string[] = []): Promise<void> {
             currentVersion: current, target: strategy.target, updateTarget: target,
           });
           if (r.skipped) return;
-          // install-release 的新二进制落在默认 launcher 路径，shell 里的 botmux
-          // 可能仍解析到旧自构二进制（PATH 顺序或 launcher 不在 PATH），这里必须
-          // 给出绝对路径，让 restart driver 确定是新版本，fleet 才会整体迁移。
-          const restartCommand = strategy.kind === 'install-release'
-            ? `"${r.target}" restart`
-            : 'botmux restart';
-          console.log(`✅ 升级完成：${r.asset} → ${r.target}（${current} → ${resolvedVersion}，source=${r.source}）。运行 ${restartCommand} 以应用更新。`);
+          stageUpdateRestartIntent(current, resolvedVersion);
+          completed = { asset: r.asset, target: r.target, source: r.source, current, resolvedVersion };
         }, { maxWaitMs: 2_000 });
       } catch (error) {
         // ⚠️ 三态，不是二态。`withFileLock` 拿不到锁时是**抛异常**不是安静返回，
@@ -5333,16 +5355,56 @@ async function cmdUpgrade(args: string[] = []): Promise<void> {
       console.error(`❌ 升级失败：${error instanceof Error ? error.message : error}`);
       process.exit(1);
     }
+    if (!completed) return;
+    if (shouldRestart) {
+      console.log(`✅ 升级完成：${completed.asset} → ${completed.target}（${completed.current} → ${completed.resolvedVersion}，source=${completed.source}）。`);
+      try {
+        console.log('→ restart daemon');
+        runInCheckout(globalInstallUpdateCwd(), completed.target, ['restart']);
+      } catch (error) {
+        console.error(`❌ 重启失败：${error instanceof Error ? error.message : error}`);
+        process.exit(1);
+      }
+      return;
+    }
+    // install-release 的新二进制落在默认 launcher 路径，shell 里的 botmux
+    // 可能仍解析到旧自构二进制（PATH 顺序或 launcher 不在 PATH），这里必须
+    // 给出绝对路径，让 restart driver 确定是新版本，fleet 才会整体迁移。
+    const restartCommand = strategy.kind === 'install-release'
+      ? `"${completed.target}" restart`
+      : 'botmux restart';
+    console.log(`✅ 升级完成：${completed.asset} → ${completed.target}（${completed.current} → ${completed.resolvedVersion}，source=${completed.source}）。运行 ${restartCommand} 以应用更新。`);
     return;
   }
+  let completedPlan: ReturnType<typeof resolveGlobalInstallPlan> | undefined;
   try {
     if (strategy.kind === 'unsupported') {
       throw new UnsupportedGlobalInstallError('unknown', process.execPath);
     }
     const plan = resolveGlobalInstallPlan(strategy.packageRoot, process.platform, target.spec);
     console.log(`🔄 升级中：${formatGlobalInstallCommand(plan)}`);
-    installLatestBotmuxSync(plan);
-    console.log('\n✅ 升级完成。运行 botmux restart 以应用更新。');
+    const lockTarget = globalInstallUpdateLockTarget();
+    mkdirSync(dirname(lockTarget), { recursive: true });
+    let acquired = false;
+    try {
+      withFileLockSync(lockTarget, () => {
+        acquired = true;
+        const oldVersion = resolveCurrentVersion();
+        installLatestBotmuxSync(plan);
+        const diskVer = diskVersionAt(plan.activePackageRoot);
+        const newVersion = diskVer && diskVer !== '0.0.0'
+          ? diskVer
+          : (target.isExplicit && !target.isChannel ? target.tag : undefined);
+        stageUpdateRestartIntent(oldVersion, newVersion);
+        completedPlan = plan;
+      }, { maxWaitMs: 2_000 });
+    } catch (error) {
+      if (!acquired && error instanceof FileLockTimeoutError) {
+        console.error('❌ 另一个更新正在进行中（dashboard 或定时任务），请稍后重试。');
+        process.exit(1);
+      }
+      throw error;
+    }
   } catch (error) {
     if (error instanceof UnsupportedGlobalInstallError) {
       console.error(`❌ 无法安全识别当前安装方式（${error.manager}），请使用原包管理器手动更新 botmux。`);
@@ -5351,6 +5413,32 @@ async function cmdUpgrade(args: string[] = []): Promise<void> {
     }
     process.exit(1);
   }
+  if (!completedPlan) return;
+  if (shouldRestart) {
+    console.log('\n✅ 升级完成。');
+    try {
+      console.log('→ restart daemon');
+      const standalone = isStandaloneBinary();
+      const launcher = globalWrapperPath();
+      const { executable, selfDispatching } = resolveRestartInvocation(
+        standalone,
+        process.execPath,
+        standalone ? currentBinaryInstallShape() : 'unknown',
+        launcher,
+        existsSync(launcher),
+        false,
+      );
+      const restartArgs = selfDispatching
+        ? ['restart']
+        : [botmuxCliEntryAt(completedPlan.activePackageRoot), 'restart'];
+      runInCheckout(globalInstallUpdateCwd(), executable, restartArgs);
+    } catch (error) {
+      console.error(`❌ 重启失败：${error instanceof Error ? error.message : error}`);
+      process.exit(1);
+    }
+    return;
+  }
+  console.log('\n✅ 升级完成。运行 botmux restart 以应用更新。');
 }
 
 /** 在 checkout 目录里同步跑一条命令，stdio 直通；失败抛错。 */
@@ -5383,12 +5471,16 @@ function cmdUpgradeLocalDev(): void {
   // /api/update/run 用的是同一个 target），避免 CLI 与 dashboard 同时对同一
   // checkout 交错跑 bun run build 而互相清理/覆盖 dist。restart 不在锁内——它有
   // 自己的 restart lease。
+  let oldVersion: string | undefined;
+  let newVersion: string | undefined;
+  let acquired = false;
   try {
     const lockTarget = globalInstallUpdateLockTarget();
     // daemon 正常会建好 dataDir；但 CLI 可能在 daemon 尚未起过的机器上先跑
     // update，锁文件父目录不存在会让 withFileLockSync 报 ENOENT 而盖掉真实错误。
     mkdirSync(dirname(lockTarget), { recursive: true });
     withFileLockSync(lockTarget, () => {
+      acquired = true;
       // 1) fail closed：有未提交改动就中止（不偷偷 stash），让用户自己决定。
       let status: string;
       try {
@@ -5401,13 +5493,20 @@ function cmdUpgradeLocalDev(): void {
         err.dirtyStatus = status;
         throw err;
       }
+      oldVersion = resolveCurrentVersionAt(dir);
       // 2~3) git pull --ff-only（分叉/冲突直接报错停下，不自动 merge）+ bun run build。
       for (const { command, args } of localDevUpdateSteps()) {
         console.log(`→ ${command} ${args.join(' ')}`);
         runInCheckout(dir, command, args);
       }
+      invalidateResolveCurrentVersionCache(dir);
+      newVersion = resolveCurrentVersionAt(dir);
     }, { maxWaitMs: 2_000 });
   } catch (error) {
+    if (!acquired && error instanceof FileLockTimeoutError) {
+      console.error('❌ 另一个更新正在进行中（dashboard 或定时任务），请稍后重试。');
+      process.exit(1);
+    }
     const dirty = (error as { dirtyStatus?: string }).dirtyStatus;
     if (dirty) {
       console.error('❌ 工作区有未提交改动，已中止更新（不会自动 stash）。请先提交或清理：');
@@ -5417,6 +5516,8 @@ function cmdUpgradeLocalDev(): void {
     }
     process.exit(1);
   }
+
+  stageUpdateRestartIntent(oldVersion, newVersion);
 
   // 4) 用本 checkout 的 cli.js 重启 daemon（不走 PATH，避免被更靠前的全局 botmux 抢先）。
   try {
@@ -10167,7 +10268,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               查看或配置本 bot 的进程环境继承（仅显示模式/变量名）
   status      查看 daemon 状态
   upgrade     升级到最新版本（别名：update）
-              支持可选 target：canary / beta / rc 等频道，或具体版本号（默认 latest）
+              支持可选 target：canary / beta / rc 等频道，或具体版本号（默认 latest）；--restart 升级后自动重启 daemon
   dashboard current
               获取当前 Web Dashboard 登录 URL（裸 \`dashboard\` 同义；没有则创建）
   dashboard rotate
@@ -10252,13 +10353,13 @@ ${INTERACTION_CONTEXT_HELP_BODY}
                        --max-memory-full-avg10 / --session-memory-max-mib
        unset           清除 worker 内存策略覆盖
   lang [zh|en]         切换 UI 语言（无参 = 查看当前设置）
+       --bot N         仅改 bots.json 中第 N 个 bot 的 lang
+       --unset         清除（global 或 --bot N 配合）
   session-tmp status   查看会话临时目录配置
        root <dir>|--unset
                        设置/清除 sessionTmpRoot（已存在可写目录；不改写运行中进程）
        idle-max-days <days>|--unset
                        设置/清除休眠 active 会话整树回收天数（默认 0=关闭）
-       --bot N         仅改 bots.json 中第 N 个 bot 的 lang
-       --unset         清除（global 或 --bot N 配合）
   voice                配置语音总结（高级功能，独立于 setup）— 交互式填 TTS 引擎+凭证
        voice status    查看当前语音配置（凭证打码）
        voice disable   关闭语音功能（移除配置）
@@ -12551,8 +12652,15 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, lookup.isChatBlocked);
-      const dashboardRead: DashboardHistoryRead = scopeArg === 'session' && lookup.policy !== 'on-demand'
+      const historyOriginBlocker = currentChatOriginBlocker(
+        process.env.BOTMUX_REMOTE_RUNNER_SESSION_TOOL === '1' && process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1'
+          ? s.chatId : undefined,
+        lookup.isChatBlocked,
+      );
+      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, historyOriginBlocker);
+      const dashboardRead: DashboardHistoryRead = shouldIncludeDashboardHistory(
+        scopeArg, lookup.policy, process.env[EXCLUDE_DASHBOARD_HISTORY_ENV] === '1',
+      )
         ? await readCurrentDashboardHistory(s)
         : { messages: [] };
       const dashboard = dashboardRead.messages;
@@ -12565,7 +12673,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
         expandMergeForward: async (botId, messageId, parsed, numberer) => {
           const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
           if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
-          await assertMessageOriginsAllowed(detail.items, lookup.isChatBlocked);
+          await assertMessageOriginsAllowed(detail.items, historyOriginBlocker);
           lookup.checkCurrent();
           return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
         },
@@ -17058,7 +17166,7 @@ async function cmdSend(
         voiceDurationMs = out.durationMs;
         await revalidateIsolatedOriginBeforeEffect();
         beginScheduledProviderEffect();
-        const fileKey = await uploadFile(appId, out.path, { duration: out.durationMs });
+        const fileKey = await uploadFile(appId, out.path, { msgType: 'audio', duration: out.durationMs });
         const proposedOutput = {
           targetChatId,
           msgType: 'audio',
@@ -18801,7 +18909,7 @@ async function cmdSend(
       // duplicate, and never emit an empty interactive card first.
       const fileDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
         await revalidateIsolatedOriginBeforeEffect();
-        const fileKey = await uploadFile(appId, files[0]);
+        const fileKey = await uploadFile(appId, files[0], { msgType: 'file' });
         return dispatchPrimaryUnlocked(
           JSON.stringify({ file_key: fileKey }),
           'file',
@@ -19180,7 +19288,7 @@ async function cmdSend(
                 larkAppId: appId,
                 sessionId: sid,
                 cliId,
-                planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                planSinceMs: replyCardPlanStart(cliId, record, hidden),
                 turnStartedAtMs: replyCardTurnStartedAtMs(record),
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
@@ -24641,12 +24749,16 @@ async function cmdHook(cliId: string): Promise<void> {
     process.exit(0);
   }
 
-  if (cliId === 'antigravity' && payload && typeof payload === 'object'
-    && ['PostToolUse', 'Stop'].includes(String((payload as Record<string, unknown>).hookEventName))) {
+  const hookEv = payload && typeof payload === 'object'
+    ? String((payload as Record<string, unknown>).hookEventName ?? (payload as Record<string, unknown>).hook_event_name ?? '')
+    : '';
+  const { supportsBoardSyncHookCli } = await import('./core/decision-board/board-sync-clis.js');
+  if (supportsBoardSyncHookCli(cliId)
+    && ['PostToolUse', 'postToolUse', 'post_tool_use', 'afterShellExecution', 'Stop', 'stop'].includes(hookEv)) {
     let result: Record<string, unknown> = {};
     try {
       const { runStewardBoardSyncPayload } = await import('./services/steward-board-sync-command.js');
-      result = await runStewardBoardSyncPayload(payload);
+      result = await runStewardBoardSyncPayload(payload, cliId);
     } catch { /* Optional board synchronization never blocks the native CLI. */ }
     try { await writeAndFlush(process.stdout, JSON.stringify(result) + '\n'); } catch { /* passthrough */ }
     process.exit(0);
@@ -26500,8 +26612,8 @@ const FLEET_KNOWN_FLAGS: Record<string, readonly string[]> = {
   start: ['--allow-empty', '--companion-secret-file', '--companion-bot'],
   stop: ['--with-plugin', '--if-empty', '--supervisor-pid', '--host-pid'],
   restart: ['--with-plugin', '--allow-empty', '--companion-secret-file', '--companion-bot'],
-  upgrade: ['--canary', '--beta', '--rc', '--next', '--latest'],
-  update: ['--canary', '--beta', '--rc', '--next', '--latest'],
+  upgrade: ['--canary', '--beta', '--rc', '--next', '--latest', '--restart'],
+  update: ['--canary', '--beta', '--rc', '--next', '--latest', '--restart'],
 };
 const FLEET_VALUE_FLAGS = new Set(['--companion-secret-file', '--companion-bot', '--supervisor-pid', '--host-pid']);
 if (ROOT_FLEET_MUTATION_COMMANDS.has(command ?? '')) {
@@ -26544,8 +26656,8 @@ if (ROOT_FLEET_MUTATION_COMMANDS.has(command ?? '')) {
     console.error('--supervisor-pid / --host-pid 必须与 --if-empty 一起使用。');
     process.exit(2);
   }
-  if ((command === 'upgrade' || command === 'update') && fleetArgs.filter(a => a !== '--help' && a !== '-h').length > 1) {
-    const nonHelp = fleetArgs.filter(a => a !== '--help' && a !== '-h');
+  if ((command === 'upgrade' || command === 'update') && fleetArgs.filter(a => a !== '--help' && a !== '-h' && a !== '--restart').length > 1) {
+    const nonHelp = fleetArgs.filter(a => a !== '--help' && a !== '-h' && a !== '--restart');
     console.error(multipleUpgradeTargetsMessage(nonHelp));
     process.exit(2);
   }
@@ -28165,14 +28277,19 @@ switch (command) {
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
+    if (cliId === 'substitute-read-only-guard') {
+      // Hidden: process-scoped PreToolUse local-path guard for AI substitutes.
+      const { runSubstituteReadOnlyGuardHook } = await import('./skills/substitute-read-only-guard.js');
+      runSubstituteReadOnlyGuardHook();
+    }
     if (cliId === 'lead-only-guard') {
       // Hidden: PreToolUse guard of the dedicated lead-only plugin dir (never listed in help).
       const { runLeadOnlyGuardHook } = await import('./skills/lead-only-guard.js');
       runLeadOnlyGuardHook();
     }
-    if (cliId === 'antigravity' && process.argv[4] === 'board-sync') {
+    if (cliId === 'board-sync' || (cliId && process.argv[4] === 'board-sync')) {
       const { runStewardBoardSyncCommand } = await import('./services/steward-board-sync-command.js');
-      await runStewardBoardSyncCommand();
+      await runStewardBoardSyncCommand(cliId === 'board-sync' ? undefined : cliId);
     } else {
       await cmdHook(cliId);
     }

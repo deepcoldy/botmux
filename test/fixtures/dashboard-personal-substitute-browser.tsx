@@ -13,25 +13,36 @@ declare const __PERSONAL_OWNER_TEST_DEFAULTS__: Record<
 const fixtureParams = new URLSearchParams(window.location.search);
 const emptyScenario = fixtureParams.get('scenario') === 'empty';
 const legacyEmailScenario = fixtureParams.get('scenario') === 'legacy-email';
-const platformScenario = ['platform-ready', 'platform-follow-off', 'platform-unauthorized', 'platform-unsupported']
-  .includes(fixtureParams.get('scenario') ?? '');
-const platformReady = fixtureParams.get('scenario') !== 'platform-unauthorized'
-  && fixtureParams.get('scenario') !== 'platform-unsupported';
+const platformScenarioName = fixtureParams.get('scenario') ?? '';
+const platformScenario = [
+  'platform-ready', 'platform-follow-off', 'platform-unauthorized', 'platform-unsupported',
+  'platform-missing-identity', 'platform-probe-failed',
+].includes(platformScenarioName);
+const platformMissingIdentity = platformScenarioName === 'platform-missing-identity';
+const platformProbeFailed = platformScenarioName === 'platform-probe-failed';
+const platformReady = ![
+  'platform-unauthorized', 'platform-unsupported', 'platform-missing-identity', 'platform-probe-failed',
+].includes(platformScenarioName);
 const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
+const emptyPrefixesScenario = fixtureParams.get('prefixes') === 'empty';
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
   ? ownerScenarioParam
   : null;
 const avatarUrl = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 48 48%22%3E%3Crect width=%2248%22 height=%2248%22 rx=%2224%22 fill=%22%235b6cff%22/%3E%3Ccircle cx=%2224%22 cy=%2219%22 r=%228%22 fill=%22white%22/%3E%3Cpath d=%22M9 43c2-10 8-14 15-14s13 4 15 14%22 fill=%22white%22/%3E%3C/svg%3E';
-const defaultOwnerTarget = ownerScenario
-  ? __PERSONAL_OWNER_TEST_DEFAULTS__[ownerScenario]
-  : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
+const defaultOwnerTarget = platformMissingIdentity
+  ? null
+  : ownerScenario
+    ? __PERSONAL_OWNER_TEST_DEFAULTS__[ownerScenario]
+    : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
 const personalSubstitute = {
   enabled: !emptyScenario,
   transport: platformScenario ? 'platform' : 'plugin',
   targetBotAppId: emptyScenario ? null : 'cli_demo_target',
-  targets: legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
+  targets: platformMissingIdentity
+    ? [{ openId: 'ou_demo_owner', name: '示例机主' }]
+    : legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
   enableGroup: true,
   enableDm: true,
   chatScope: 'all',
@@ -40,7 +51,7 @@ const personalSubstitute = {
   allowExternal: false,
   replyMode: 'quote',
   requireMention: true,
-  triggerPrefixes: ['/ai', '!ai'],
+  triggerPrefixes: emptyPrefixesScenario ? [] : ['/ai', '!ai'],
   groupRequirePrefix: true,
   dmRequirePrefix: true,
   keywords: ['请代答', '帮忙回复'],
@@ -112,13 +123,14 @@ window.fetch = async (input, init) => {
       ok: true,
       targetBotAppId: 'cli_demo_target',
       ownerGroupFollow: { enabled: followEnabled },
-      ownerIdentityComplete: true,
+      ownerIdentityComplete: !platformMissingIdentity,
       platform: {
         bound: true,
         endpointDeployed: true,
-        sendAsUserSupported: !unsupported,
+        sendAsUserSupported: platformProbeFailed ? false : !unsupported,
         larkUserScopesStatus: 'known',
         userAuthorizedSendAsUser: platformReady,
+        ...(platformProbeFailed ? { reason: 'invalid_response' } : {}),
         ...(unsupported || !platformReady ? { larkUserScopesError: 'scope_unavailable' } : {}),
         readGroupAsUserSupported: false,
         readP2pAsUserSupported: false,

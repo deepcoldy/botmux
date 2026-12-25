@@ -23,6 +23,7 @@ import { estimateCostUsd, type ResolvedModelPricing, type TokenUsagePricingInput
 import {
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
+  SYNTHETIC_MODEL_PLACEHOLDER,
   type TranscriptEvent,
 } from '../services/claude-transcript.js';
 import { __resetCodexCompactionCountForTest, readCodexCompactionCount, readCodexCompactionObservation } from '../services/codex-compaction-count.js';
@@ -322,6 +323,10 @@ interface TokenUsageAggregate {
   /** Codex cumulative snapshots cannot reconstruct mixed-model history. */
   codexUsageModel: string;
   modelAttributionIncomplete: boolean;
+  /** True when a positive Codex token_count was folded before any model line
+   *  in the scanned window (used on oversized tail reads to trigger a single
+   *  back-scan widen for an earlier model line). */
+  sawCodexUsageBeforeModel: boolean;
   /** Timestamp of the latest positive token usage (null ⇒ use transcript mtime). */
   latestUsageAtMs: number | null;
   turns: number;
@@ -351,6 +356,13 @@ interface TokenUsageAggregate {
   latestCodexUsageSource: UsageSourceRecord | null;
   latestContextUsageSource: UsageSourceRecord | null;
   modelSource: UsageSourceRecord | null;
+  /** Model line active when `codexUsageModel` was recorded, so tracked replay
+   *  never starts at a token_count line after its governing model line. */
+  codexUsageModelSource: UsageSourceRecord | null;
+  /** Model line active when `latestContextUsage` was recorded, plus whether a
+   *  model was already active at that line (even if too large to track). */
+  latestContextHadModel: boolean;
+  latestContextModelSource: UsageSourceRecord | null;
   /** Prompt-side (input + cache) and output tokens accumulated for the CURRENT
    *  user turn — reset when a new user message is seen (Claude). Lets the card
    *  show a small "this turn" delta alongside the large cumulative total. */
@@ -390,6 +402,7 @@ function usageKindForCli(cliId: SessionTokenUsageQuery['cliId']): UsageKind {
     case 'claude-code':
     case 'seed':
     case 'relay':
+    case 'genius':
       return 'claude';
     case 'codex':
     // TRAE rollouts are byte-identical to Codex (see traex-transcript.ts):
@@ -422,6 +435,7 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     modelTotals: new Map(),
     codexUsageModel: '',
     modelAttributionIncomplete: false,
+    sawCodexUsageBeforeModel: false,
     latestUsageAtMs: null,
     turns: 0,
     latestCodexUsage: null,
@@ -437,6 +451,9 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     latestCodexUsageSource: null,
     latestContextUsageSource: null,
     modelSource: null,
+    codexUsageModelSource: null,
+    latestContextHadModel: false,
+    latestContextModelSource: null,
     turnInputTokens: 0,
     turnOutputTokens: 0,
     reasoningEffort: '',
@@ -505,8 +522,10 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
   const hasPositiveUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0;
   if (hasPositiveUsage) {
     agg.latestUsageAtMs = entryTimestampMs(entry);
-    const entryModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    const rawModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    const entryModel = rawModel && rawModel !== SYNTHETIC_MODEL_PLACEHOLDER ? rawModel : '';
     if (entryModel) {
+      if (!agg.model) agg.model = entryModel;
       const previous = agg.modelTotals.get(entryModel);
       agg.modelTotals.set(entryModel, {
         model: entryModel,
@@ -534,7 +553,6 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
     agg.latestContextAtMs = entryTimestampMs(entry);
     agg.lastContextUsageOrdinal = agg.lineOrdinal;
   }
-  if (!agg.model && typeof msg.model === 'string') agg.model = msg.model;
   agg.turns++;
 }
 
@@ -552,6 +570,9 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
     agg.latestContextUsage = contextUsage;
     agg.latestContextAtMs = entryTimestampMs(entry);
     agg.latestContextUsageSource = sourceForTrackedMetric();
+    const activeModel = agg.model.trim();
+    agg.latestContextHadModel = !!activeModel;
+    agg.latestContextModelSource = activeModel ? agg.modelSource : null;
   }
 
   const codexUsage = extractCodexTokenCountUsage(entry);
@@ -566,12 +587,18 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
         || codexUsage.cacheReadTokens > 0 || codexUsage.cacheCreateTokens > 0;
     if (hasPositiveDelta) {
       const activeModel = agg.model.trim();
-      if (!activeModel || (agg.codexUsageModel && agg.codexUsageModel !== activeModel)) {
+      if (!activeModel) {
+        agg.sawCodexUsageBeforeModel = true;
+        agg.modelAttributionIncomplete = true;
+      } else if (agg.codexUsageModel && agg.codexUsageModel !== activeModel) {
         // A cumulative snapshot plus its latest model cannot re-price earlier
         // history. Keep token reporting, but suppress card cost estimation.
         agg.modelAttributionIncomplete = true;
       }
-      if (activeModel) agg.codexUsageModel = activeModel;
+      if (activeModel) {
+        agg.codexUsageModel = activeModel;
+        agg.codexUsageModelSource = agg.modelSource;
+      }
       agg.latestUsageAtMs = entryTimestampMs(entry);
     }
     agg.latestCodexUsage = codexUsage;
@@ -1001,6 +1028,19 @@ interface UsageFileCacheEntry {
    *  next read must retry the bounded widen instead of serving this degraded
    *  entry as a complete parse; cleared once a read completes the recovery. */
   modelRecoveryIncomplete?: boolean;
+  /** Mixed-model attribution was confirmed by a complete/enough scan and must
+   *  survive a later EIO recovery degradation. Unlike the preventive
+   *  `modelRecoveryIncomplete` flag, a successful widen must not clear it. */
+  confirmedAttributionIncomplete?: boolean;
+  /** Finalize-derived mismatch (codexUsageModel !== current model) carried
+   *  across a bounded window that cannot re-derive it; preserved through EIO
+   *  degradation separately from the preventive tail flag. */
+  derivedAttributionIncomplete?: boolean;
+  /** Earliest governing source offset for the carried attribution state. A
+   *  later window starting at/before it covers the evidence and may trust the
+   *  fresh scan; preserved across EIO degradation (whose tail aggregate loses
+   *  the older source offsets). */
+  attributionHistoryEarliestOffset?: number | null;
 }
 
 const usageFileCache = new Map<string, UsageFileCacheEntry>();
@@ -1101,9 +1141,15 @@ function aggregateHasCodexUsage(agg: TokenUsageAggregate): boolean {
   return !!agg.latestCodexUsage || !!agg.latestContextUsage;
 }
 
-/** Cumulative usage, context, and model can sit on different lines. */
+/** Cumulative usage, context, and model can sit on different lines. A
+ *  positive token_count that landed ahead of the first model line in a tail
+ *  slice also needs the bounded widen to check for an earlier model line. */
 function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
-  return !!agg.latestCodexUsage && !!agg.latestContextUsage && !!agg.model;
+  return !!agg.latestCodexUsage
+    && !!agg.latestContextUsage
+    && agg.latestContextHadModel
+    && !!agg.model
+    && !agg.sawCodexUsageBeforeModel;
 }
 
 interface UsageReadResult {
@@ -1143,10 +1189,18 @@ function earliestCodexReplaySourceOffset(
   if (previous.latestContextUsage) {
     if (!previous.latestContextUsageSource) return null;
     offsets.push(previous.latestContextUsageSource.offset);
+    if (previous.latestContextHadModel) {
+      if (!previous.latestContextModelSource) return null;
+      offsets.push(previous.latestContextModelSource.offset);
+    }
   }
   if (previous.model) {
     if (!previous.modelSource) return null;
     offsets.push(previous.modelSource.offset);
+  }
+  if (previous.codexUsageModel) {
+    if (!previous.codexUsageModelSource) return null;
+    offsets.push(previous.codexUsageModelSource.offset);
   }
   return offsets.length > 0 ? Math.min(...offsets) : null;
 }
@@ -1216,9 +1270,40 @@ function readCodexTokenAggregateCached(
     && cached.canReadIncrementally
     && cached.offset > 0
     && fdStat.size >= cached.offset;
+  // Attribution continuity is about the file generation (same inode and no
+  // shrink below the recorded frontier), NOT about replay-cursor usability.
+  // A residual tail entry has canReadIncrementally=false, but an append after
+  // it is still the same generation and must keep its attribution history.
+  // A same-inode truncate/rewrite shrinks below cached.offset and is a new
+  // generation, so its history is reset.
+  // offset must be a meaningful positive frontier: a degenerate offset 0
+  // (e.g. a source-less pending preview) must not make every later rewrite
+  // look continuous via `size >= 0`. Positive residual offsets still count.
+  const historyContinuous = sameOpenFileAsCache
+    && typeof cached?.offset === 'number'
+    && cached.offset > 0
+    && fdStat.size >= cached.offset;
+  const carriedConfirmedAttributionIncomplete = historyContinuous
+    && cached?.confirmedAttributionIncomplete === true;
+  const carriedDerivedAttributionIncomplete = historyContinuous && (
+    cached?.derivedAttributionIncomplete === true
+    || (cached?.derivedAttributionIncomplete === undefined
+      && cached?.result?.modelAttributionIncomplete === true)
+  );
+  // Tracked replay windows include the source lines needed to rederive the
+  // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
+  // latch is carried across there. Oversized inheritance is decided after the
+  // scan using window coverage of the earliest governing source offset.
+  const priorAggregateAttributionIncomplete = historyContinuous && !modelRecoveryPending
+    && previousAgg?.modelAttributionIncomplete === true;
   const oversized = fdStat.size > MAX_USAGE_TRANSCRIPT_BYTES;
   const candidateReplayBaseOffset = canConsiderReplay
     ? earliestCodexReplaySourceOffset(previousAgg)
+    : null;
+  const carriedHistoryEarliestOffset = historyContinuous
+    ? (typeof cached?.attributionHistoryEarliestOffset === 'number'
+      ? cached.attributionHistoryEarliestOffset
+      : candidateReplayBaseOffset)
     : null;
   const candidateReplaySpan = candidateReplayBaseOffset === null
     ? Number.POSITIVE_INFINITY
@@ -1230,6 +1315,9 @@ function readCodexTokenAggregateCached(
     : null;
   const replaySpan = replayBaseOffset === null ? Number.POSITIVE_INFINITY : fdStat.size - replayBaseOffset;
   const reuseTrackedReplay = replayBaseOffset !== null && replaySpan <= CODEX_USAGE_REPLAY_BYTES;
+  // The branch actually executed: a pending model recovery forces the
+  // oversized bounded path even when a tracked-replay candidate exists.
+  const usedTrackedReplay = reuseTrackedReplay && !modelRecoveryPending;
 
   // Scan one [from, size) window into a fresh aggregate. Codex token_count is a
   // cumulative snapshot (latest wins), so a wider window that re-includes older
@@ -1271,11 +1359,18 @@ function readCodexTokenAggregateCached(
       return null;
     }
     let windowPreview = windowState;
-    const windowTail = windowScanned.pendingTail.trim();
+    // Keep the raw pending tail: trimming changes the exact text that the
+    // full-line scan hashes for its source checkpoint, which must stay stable
+    // once the record is terminated. JSON.parse tolerates surrounding spaces.
+    const windowTailRaw = windowScanned.pendingTail;
+    const windowTail = windowTailRaw.trim();
     const residualTailPending = dropResidual && !droppedResidual;
     if (windowTail && !residualTailPending) {
       windowPreview = cloneAggregate(windowState);
-      foldUsageText('codex', windowPreview, new Set(windowSeen), windowTail);
+      // Fold the pending tail with its real line start so an actual model/usage
+      // record gets a source record; a non-metric fragment creates no source and
+      // must never impersonate the attribution origin offset.
+      foldUsageJsonLine('codex', windowPreview, new Set(windowSeen), windowTailRaw, windowScanned.newOffset);
     }
     return {
       state: windowState,
@@ -1293,6 +1388,18 @@ function readCodexTokenAggregateCached(
   // Set when the tail is kept after a failed model back-scan: the cached entry
   // must carry modelRecoveryIncomplete so the next read retries the widen.
   let cacheModelRecoveryIncomplete = false;
+  // Raw/derived evidence produced by the current scan before inherited flags
+  // are forced onto it; prevents an inherited derived flag from being promoted
+  // into the durable confirmed bit. Captured from previewAgg because a valid
+  // unterminated last record is folded into the preview but not durable state.
+  let freshPreviewRaw = false;
+  let freshPreviewDerived = false;
+  const captureFreshEvidence = (agg: TokenUsageAggregate) => {
+    freshPreviewRaw = agg.modelAttributionIncomplete === true;
+    freshPreviewDerived = !!agg.codexUsageModel
+      && !!agg.model
+      && agg.codexUsageModel !== agg.model;
+  };
 
   if (reuseTrackedReplay && !modelRecoveryPending) {
     baseOffset = replayBaseOffset;
@@ -1303,10 +1410,12 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
-    if (previousAgg?.modelAttributionIncomplete === true) {
+    captureFreshEvidence(previewAgg);
+    if (priorAggregateAttributionIncomplete) {
       // The tracked window intentionally starts near the latest source lines;
       // it cannot rederive older mixed-model history. Preserve a prior positive
-      // determination across verified append-only replays.
+      // determination across verified append-only replays. Finalize-derived
+      // mismatches are rederived by the source offsets, so they are not latched.
       state.modelAttributionIncomplete = true;
       previewAgg.modelAttributionIncomplete = true;
     }
@@ -1319,6 +1428,7 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    captureFreshEvidence(previewAgg);
   } else {
     // Oversized cold/bounded read. Fast path: scan the last tail window. Widen
     // ONCE to the back-scan budget and re-scan that whole window when the fast
@@ -1368,7 +1478,97 @@ function readCodexTokenAggregateCached(
         }
       }
     }
+    // The tail and the single bounded widen still cannot see mixed-model
+    // history older than the back-scan window. A fresh window aggregate must
+    // not clear a determination already confirmed by the warm cache; while
+    // the transcript stays oversized, cost remains withheld until a full
+    // rebuild is possible (the small-file path). The confirmed bit survives
+    // a pending-recovery read even when result inheritance is gated off.
+    // A finalize-derived mismatch is only inherited when the window starts
+    // after the earliest governing source line: if the window covers it, the
+    // fresh scan can rederive the attribution (e.g. model switched back). The
+    // persisted earliest offset survives an EIO degradation whose tail loses
+    // the older source offsets.
+    captureFreshEvidence(win.previewAgg);
+    const windowCoversHistory = carriedHistoryEarliestOffset !== null
+      && baseOffset <= carriedHistoryEarliestOffset;
+    const inheritDerivedAttribution = carriedDerivedAttributionIncomplete
+      && !windowCoversHistory;
+    if (carriedConfirmedAttributionIncomplete
+      || priorAggregateAttributionIncomplete
+      || inheritDerivedAttribution) {
+      win.state.modelAttributionIncomplete = true;
+      win.previewAgg.modelAttributionIncomplete = true;
+    }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+  }
+
+  // Persist the unresolved attribution state for the next read. Full scans are
+  // authoritative and reset it; a degraded widen preserves it verbatim; a
+  // bounded window that covers the earliest governing source line rederives
+  // it; otherwise carry the prior bits and their earliest offset forward.
+  const isFullScan = !oversized && !usedTrackedReplay;
+  const isDegradedRecovery = cacheModelRecoveryIncomplete;
+  const windowCoversHistory = carriedHistoryEarliestOffset !== null
+    && baseOffset <= carriedHistoryEarliestOffset;
+  // Earliest source offset proven by this scan. Pending-tail model/usage
+  // records were folded with their real line start and thus contribute a
+  // source; non-metric fragments contribute none. Null when no attribution
+  // source exists — never synthesize the window start (a full scan starts at 0
+  // and persisting 0 would make every later window look non-covering forever).
+  const freshEarliestSourceOffset = earliestCodexReplaySourceOffset(previewAgg);
+  const carryingUnresolved = carriedConfirmedAttributionIncomplete
+    || carriedDerivedAttributionIncomplete;
+  let nextConfirmedAttributionIncomplete: boolean;
+  let nextDerivedAttributionIncomplete: boolean;
+  if (isDegradedRecovery) {
+    // A failed widen keeps a preventive model-less tail. Never promote its
+    // raw/derived flags; preserve the carried history verbatim (empty when the
+    // file generation was already invalidated).
+    nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete;
+    nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete;
+  } else if (!historyContinuous) {
+    // Same-inode truncate/rewrite shrank below the recorded frontier: this is
+    // a new generation, so only the fresh scan counts. A residual cursor
+    // (canReadIncrementally=false) does NOT reach this branch.
+    nextConfirmedAttributionIncomplete = freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+  } else if (isFullScan) {
+    // Offset-0 scan is authoritative over the whole file.
+    nextConfirmedAttributionIncomplete = freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+  } else if (usedTrackedReplay) {
+    // Tracked replay rederives finalize state (derived not latched), but the
+    // raw confirmed latch survives for a later oversized/EIO window.
+    nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+  } else if (windowCoversHistory) {
+    // The bounded window contains every governing source line: fresh
+    // evidence is authoritative and any old offset is dropped when clean.
+    nextConfirmedAttributionIncomplete = freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+  } else {
+    nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
+    nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete || freshPreviewDerived;
+  }
+  // Persist an earliest offset only while attribution is unresolved. A clean
+  // read must clear it (no stale offset for a later fresh derived mismatch).
+  // Prefer the oldest carried offset when old history is still being carried;
+  // otherwise associate newly produced evidence with this scan's exact source.
+  let nextHistoryEarliestOffset: number | null = null;
+  if (nextConfirmedAttributionIncomplete || nextDerivedAttributionIncomplete) {
+    const offsets: number[] = [];
+    if (carryingUnresolved && typeof carriedHistoryEarliestOffset === 'number') {
+      offsets.push(carriedHistoryEarliestOffset);
+    }
+    if (typeof freshEarliestSourceOffset === 'number') {
+      offsets.push(freshEarliestSourceOffset);
+    }
+    if (offsets.length === 0 && carryingUnresolved
+      && typeof candidateReplayBaseOffset === 'number') {
+      offsets.push(candidateReplayBaseOffset);
+    }
+    if (offsets.length > 0) nextHistoryEarliestOffset = Math.min(...offsets);
   }
 
   const nextOffset = pendingTailIsInitialResidualLine ? baseOffset : baseOffset + completeBytes;
@@ -1432,6 +1632,9 @@ function readCodexTokenAggregateCached(
       result,
       parsedAtMs: now,
       canReadIncrementally: false,
+      confirmedAttributionIncomplete: nextConfirmedAttributionIncomplete,
+      derivedAttributionIncomplete: nextDerivedAttributionIncomplete,
+      attributionHistoryEarliestOffset: nextHistoryEarliestOffset,
     });
     closeSync(fd);
     return { agg: previewAgg, result };
@@ -1448,6 +1651,9 @@ function readCodexTokenAggregateCached(
     parsedAtMs: now,
     canReadIncrementally,
     modelRecoveryIncomplete: cacheModelRecoveryIncomplete,
+    confirmedAttributionIncomplete: nextConfirmedAttributionIncomplete,
+    derivedAttributionIncomplete: nextDerivedAttributionIncomplete,
+    attributionHistoryEarliestOffset: nextHistoryEarliestOffset,
   });
   closeSync(fd);
   return { agg: previewAgg, result };
@@ -2324,7 +2530,7 @@ export function getSessionCompactionObservation(q: SessionTokenUsageQuery): Sess
       ? readCodexCompactionObservation(transcript.path, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES, fresh: true })
       : null;
   }
-  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay') {
+  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay' || q.cliId === 'genius') {
     const read = readSessionUsage({ ...q, verifyContent: true });
     return read?.compactionCountUnavailable
       ? null
@@ -2412,9 +2618,9 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     tokens: read?.result ?? null,
     turnTokens,
     // Compact-order signal is only folded for the Claude transcript dialect
-    // (claude-code / seed / relay); omit it for other CLIs so their snapshot
+    // (claude-code / seed / relay / genius); omit it for other CLIs so their snapshot
     // shape stays exactly as before.
-    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay')
+    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay' || q.cliId === 'genius')
       ? { contextCompactResetPending: agg.lastCompactBoundaryOrdinal > agg.lastContextUsageOrdinal }
       : {}),
     // Grok exposes a stable user-facing primaryModelId in signals.json.
