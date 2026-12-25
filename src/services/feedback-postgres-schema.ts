@@ -135,6 +135,13 @@ export async function ensurePostgresFeedbackSchema(client: PoolClient, schema: s
       if (!hasNativeTurnId.rowCount) {
         await client.query(`ALTER TABLE "${schema}".deliveries ADD COLUMN IF NOT EXISTS native_turn_id TEXT`);
       }
+      const hasTerminalNativeTurnId = await client.query(
+        `SELECT 1 FROM information_schema.columns WHERE table_schema=$1 AND table_name='turn_terminals' AND column_name='native_turn_id'`,
+        [schema],
+      );
+      if (!hasTerminalNativeTurnId.rowCount) {
+        await client.query(`ALTER TABLE "${schema}".turn_terminals ADD COLUMN IF NOT EXISTS native_turn_id TEXT`);
+      }
       await client.query('COMMIT');
       return;
     }
@@ -165,7 +172,7 @@ export async function ensurePostgresFeedbackSchema(client: PoolClient, schema: s
       CREATE TABLE turn_terminals(
         bot_app_id TEXT NOT NULL,session_id TEXT NOT NULL,turn_id TEXT NOT NULL,dispatch_attempt INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL CHECK(status IN ('completed','failed','cancelled','ambiguous')),completed_at TEXT NOT NULL,
-        duration_ms BIGINT,usage_json TEXT,completed_at_estimated INTEGER NOT NULL DEFAULT 1,
+        duration_ms BIGINT,usage_json TEXT,completed_at_estimated INTEGER NOT NULL DEFAULT 1,native_turn_id TEXT,
         PRIMARY KEY(bot_app_id,session_id,turn_id,dispatch_attempt));
       CREATE TABLE turn_completion_events(event_id TEXT PRIMARY KEY,delivery_id TEXT NOT NULL UNIQUE REFERENCES deliveries,event_type TEXT NOT NULL CHECK(event_type='turn.completed'),version INTEGER NOT NULL CHECK(version=1),payload_json TEXT NOT NULL,created_at TEXT NOT NULL);
       CREATE TABLE feedback_events(event_id TEXT PRIMARY KEY,event_type TEXT NOT NULL CHECK(event_type IN ('turn.completed','feedback.revised')),version INTEGER NOT NULL CHECK(version=1),aggregate_id TEXT NOT NULL,payload_json TEXT NOT NULL,created_at TEXT NOT NULL);

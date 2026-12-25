@@ -2289,6 +2289,22 @@ describe('bot-config store', () => {
     expect(registry.loadBotConfigs()[0].codexAppProgress).toBeUndefined();
   });
 
+  it('replyCardFinalAsNewMessageAfterMs is off unless set, keeps 0 as always, and unset removes the key', async () => {
+    const { registry, store } = await loaded({ replyCardFinalAsNewMessageAfterMs: true });
+    const spec = store.findConfigField('replyCardFinalAsNewMessageAfterMs')!;
+    const live = () => registry.getBot('app_default').config.replyCardFinalAsNewMessageAfterMs;
+    expect(live()).toBeUndefined();
+    for (const value of [0, 300_000]) {
+      expect((await store.applyConfigField('app_default', spec, value)).ok).toBe(true);
+      expect(readConfig().replyCardFinalAsNewMessageAfterMs).toBe(value);
+      expect(live()).toBe(value);
+      expect(registry.loadBotConfigs()[0].replyCardFinalAsNewMessageAfterMs).toBe(value);
+    }
+    expect((await store.applyConfigField('app_default', spec, null)).ok).toBe(true);
+    expect(readConfig()).not.toHaveProperty('replyCardFinalAsNewMessageAfterMs');
+    expect(live()).toBeUndefined();
+  });
+
   it('defaultOn boolean (replyCardShowTools): inverted persistence — only explicit false is written', async () => {
     const { registry, store } = await loaded();
     const spec = store.findConfigField('replyCardShowTools')!;

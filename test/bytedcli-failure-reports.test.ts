@@ -13,6 +13,12 @@ import { parseBytedcliOperationPolicy, resolveBytedcliCustomCommandRule } from '
 import { withBytedcliRegistrySync } from '../src/core/bytedcli-registry-context.js';
 import { bytedcliAuditLockTarget, withBytedcliAuditCommitLockSync, withBytedcliAuditLocksSync } from '../src/core/bytedcli-audit-lock.js';
 const roots: string[] = [];
+// The lock-registration case drives real cross-process file locks and a full
+// evidence scan; on the saturated self-hosted pool the same file's cases took
+// up to 21.1s and this one hit the 15s cap (issue #6146 run 51625569713
+// bun 4/12 job 159571852496; #5785). Keep a bounded CI margin; a real
+// deadlock still fails at this ceiling rather than hanging forever.
+const LOCK_REGISTRATION_TIMEOUT_MS = process.env.CI === 'true' ? 30_000 : 15_000;
 afterEach(() => { vi.restoreAllMocks(); vi.unstubAllEnvs(); roots.splice(0).forEach(root => rmSync(root, {recursive:true,force:true})); });
 const bot='cli_fixture', now=Date.parse('2026-12-19T12:00:00Z');
 const query={period:{kind:'recent-days',days:1},timezone:'Asia/Shanghai',filters:{result:'failure'}};
@@ -161,7 +167,7 @@ describe('query-backed command registration',()=>{
     appendBytedcliInvocation(bytedcliInvocationRoot(dataDir,'session-B'),{...base,sessionId:'session-B',requestId:'request-B',executionMode:'user'},undefined,dataDir);
     expect(reports.query(query).items[0]).toMatchObject({blockedReason:'mixed_mode_required',change:undefined});
     expect(f.policy.read().botPolicy?.customCommands?.[0].rule).toBe('machine');
-  },15_000);
+  }, LOCK_REGISTRATION_TIMEOUT_MS);
   it('retains session, identity and result filters and uses local start dates',()=>{
     const f=fixture([invocation({startedAt:'2026-12-18T16:30Z'}),invocation({requestId:'other',sessionId:'session-B'}),
       invocation({requestId:'success',success:true,executionIdentity:'machine'})]);

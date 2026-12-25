@@ -176,6 +176,8 @@ export class SqliteGrantStateStore {
         appId, chatId, openId,
       ),
       globalHas: openId => has('SELECT 1 FROM grant_global_members WHERE app_id = ? AND open_id = ?', openId),
+      globalList: () => (this.stmt('SELECT open_id FROM grant_global_members WHERE app_id = ? ORDER BY 1')
+        .all(appId) as Array<{ open_id: string }>).map(row => row.open_id),
       globalAdd: openId => this.run(
         'INSERT OR IGNORE INTO grant_global_members (app_id, open_id, created_at) VALUES (?, ?, ?)',
         appId, openId, Date.now(),

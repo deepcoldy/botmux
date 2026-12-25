@@ -47,7 +47,7 @@ describe('SqliteGrantStateStore', () => {
       const chat = pick(['oc_1', 'oc_2']);
       const user = pick(['ou_a', 'ou_b', 'ou_c']);
       const key = pick(keys);
-      const op = pick(['chatAdd', 'chatRemove', 'chatHas', 'globalAdd', 'globalRemove', 'globalHas',
+      const op = pick(['chatAdd', 'chatRemove', 'chatHas', 'globalAdd', 'globalRemove', 'globalHas', 'globalList',
         'quotaSet', 'quotaClear', 'quotaGet', 'expirySet', 'expiryClear', 'expiryGet', 'receiptSet', 'receiptGet'] as const);
       const apply = (tx: GrantTx): unknown => {
         switch (op) {
@@ -57,6 +57,7 @@ describe('SqliteGrantStateStore', () => {
           case 'globalAdd': return tx.globalAdd(user);
           case 'globalRemove': return tx.globalRemove(user);
           case 'globalHas': return tx.globalHas(user);
+          case 'globalList': return [...tx.globalList()].sort();
           case 'quotaSet': return tx.quotaSet(key, { limit: 3, used: step % 4 });
           case 'quotaClear': return tx.quotaSet(key, null);
           case 'quotaGet': return tx.quotaGet(key);

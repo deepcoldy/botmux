@@ -207,6 +207,12 @@ describe('customization preview API: real Feishu prompt channels', () => {
       expect(result.status).toBe(200);
       expect(result.body.hookMode).toBe(true);
       expect(result.body.channels.map((channel: any) => channel.id)).toEqual(['followup-hook', 'followup-pty']);
+
+      const opening = await preview({ cliId: 'codex' });
+      const [hook, pty] = opening.body.channels;
+      expect([hook.id, pty.id]).toEqual(['opening-hook', 'opening-pty']);
+      expect(hook.text).toContain('<botmux_routing>');
+      expect(pty.text).toBe('请帮我检查这个改动。');
     } finally {
       if (previousPath === undefined) delete process.env.PATH;
       else process.env.PATH = previousPath;

@@ -3,10 +3,11 @@ import type { DaemonSession } from './types.js';
 import { getBot, getBotBrand } from '../bot-registry.js';
 import { capabilityOn, credentialSourceOf } from '../services/trigger-user-auth.js';
 import { queryTriggerUserAuthStatus } from '../services/trigger-user-auth-status.js';
-import { projectToolCredentialHealth, type ToolNoticeReason } from '../services/credential-health.js';
+import { projectToolCredentialHealth, type ToolNotice, type ToolNoticeReason } from '../services/credential-health.js';
 import { modelCredentialHealthStore } from './credential-recovery.js';
 import { sendUserMessage } from '../im/lark/client.js';
 import { t, localeForBot } from '../i18n/index.js';
+import { logger } from '../utils/logger.js';
 import { BoundedMap } from '../utils/bounded-map.js';
 import { executionDisplayTurnId } from './session-execution-activity.js';
 
@@ -16,7 +17,8 @@ export async function preflightRequesterAuth(ds: DaemonSession, seams: {
   query?: typeof queryTriggerUserAuthStatus;
   notify?: typeof sendUserMessage;
   config?: ReturnType<typeof getBot>['config'];
-  claim?: (app: string, user: string, tool: string, reason: ToolNoticeReason) => boolean;
+  claim?: (app: string, user: string, tool: string, reason: ToolNoticeReason) => ToolNotice | undefined;
+  failed?: (app: string, user: string, tool: string, reason: ToolNoticeReason, claimed: ToolNotice) => void;
   resolve?: (app: string, user: string, tool: string) => void;
   now?: () => number;
   caller?: TrustedCaller;
@@ -59,9 +61,26 @@ export async function preflightRequesterAuth(ds: DaemonSession, seams: {
       resolve(appId, caller.requestUserOpenId, tool);
     }
     if (value.state !== 'needs-login' && !value.expiringSoon) continue;
-    const claim = seams.claim ?? ((app, user, name, reason) => modelCredentialHealthStore().claimToolNotice(app, user, name, reason));
-    if (!claim(appId, caller.requestUserOpenId, tool, value.state === 'needs-login' ? 'needs-login' : 'expiring')) continue;
-    await (seams.notify ?? sendUserMessage)(appId, caller.requestUserOpenId,
-      t('credential_health.tool_warning', { tool }, localeForBot(appId)));
+    const reason: ToolNoticeReason = value.state === 'needs-login' ? 'needs-login' : 'expiring';
+    const claim = seams.claim ?? ((app, user, name, why) => modelCredentialHealthStore().claimToolNotice(app, user, name, why));
+    const claimed = claim(appId, caller.requestUserOpenId, tool, reason);
+    if (!claimed) continue;
+    try {
+      // The uuid names this notice, so a retry after a lost response is deduped by Feishu.
+      await (seams.notify ?? sendUserMessage)(appId, caller.requestUserOpenId,
+        t('credential_health.tool_warning', { tool }, localeForBot(appId)), 'text',
+        JSON.stringify(['tool-notice', appId, caller.requestUserOpenId, tool, reason, claimed.at]));
+    } catch (error) {
+      logger.warn(`Tool login notice for ${tool} was not sent: ${String(error)}`);
+      // Recording the retry marker is best-effort bookkeeping. A storage failure
+      // here must not escape the loop and skip the remaining tool, nor replace
+      // the original send error; the notice then falls back to the regular cadence.
+      try {
+        const failed = seams.failed ?? ((app, user, name, why, notice) => modelCredentialHealthStore().toolNoticeFailed(app, user, name, why, notice));
+        failed(appId, caller.requestUserOpenId, tool, reason, claimed);
+      } catch (recordError) {
+        logger.warn(`Tool login retry marker for ${tool} was not recorded: ${String(recordError)}`);
+      }
+    }
   }
 }

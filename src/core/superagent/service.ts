@@ -170,6 +170,7 @@ export interface SuperAgentServiceDeps {
     workerThreadRoot?: string;
     requesterOpenId?: string;
     requesterIsOwner?: boolean;
+    documentEdit?: { documentId: string; operations?: readonly string[] };
   }) => Promise<SignedOwnerReadDelegation | undefined>;
   /** 在指定群/私聊发一条文本消息，返回飞书 messageId（om_...）。 */
   sendText: (chatId: string, text: string, uuid?: string) => Promise<string>;
@@ -577,6 +578,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     routerTurnId?: string;
     requesterOpenId?: string;
     requesterIsOwner?: boolean;
+    ownerEditDocumentId?: string;
   }): Promise<{ sessionId?: string; created?: boolean }> {
     let ownerReadDelegation: SignedOwnerReadDelegation | undefined;
     if (input.requesterOpenId && input.requesterIsOwner !== false && deps.mintOwnerReadDelegation) {
@@ -592,6 +594,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
           requesterOpenId: input.requesterOpenId,
           requesterIsOwner: input.requesterIsOwner,
+          ...(input.ownerEditDocumentId ? { documentEdit: { documentId: input.ownerEditDocumentId } } : {}),
         });
       } catch { ownerReadDelegation = undefined; }
     }
@@ -1111,6 +1114,14 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
     const db = getStore();
     const ts = now();
     assertExternalRequestBinding(req);
+    if (req.ownerEditDocumentId) {
+      if (!/^[A-Za-z0-9_-]{1,200}$/.test(req.ownerEditDocumentId)) {
+        throw new SuperAgentError(400, 'invalid_owner_edit_document', 'ownerEditDocumentId 非法');
+      }
+      if (!deps.isOwnerOpenId || !deps.isOwnerOpenId(caller.callerOpenId)) {
+        throw new SuperAgentError(403, 'superagent_owner_required', '文档编辑委派仅限 Bot Owner 本人在当前回合显式发起。');
+      }
+    }
 
     const routerState = db.getRouterState(deps.larkAppId);
     const homeChatId = cfg.routerHomeChatId ?? routerState?.homeChatId;
@@ -1257,6 +1268,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           routerSessionId: caller.sessionId,
           routerTurnId: caller.turnId ?? ticket.originMessageId ?? ticket.ticketId,
           requesterOpenId: caller.callerOpenId,
+          ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
         });
         if (res.sessionId) {
           sessionId = res.sessionId;
@@ -1456,6 +1468,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
           routerSessionId: caller.sessionId,
           routerTurnId: caller.turnId ?? ticket.originMessageId ?? ticket.ticketId,
           requesterOpenId: caller.callerOpenId,
+          ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
         });
         sessionId = res.sessionId;
         if (sessionId) {
@@ -1604,6 +1617,7 @@ export function createSuperAgentService(deps: SuperAgentServiceDeps): SuperAgent
       routerSessionId: caller.sessionId,
       routerTurnId: caller.turnId ?? ticket.originMessageId ?? ticket.ticketId,
       requesterOpenId: caller.callerOpenId,
+      ...(req.ownerEditDocumentId ? { ownerEditDocumentId: req.ownerEditDocumentId } : {}),
     });
 
     const updated = db.markRoutedIfActive(deps.larkAppId, ticket.ticketId, {

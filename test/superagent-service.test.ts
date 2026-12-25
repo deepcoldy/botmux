@@ -498,6 +498,34 @@ describe('SuperAgentService 端到端闭环与对抗场景', () => {
     } finally { h.service.close(); }
   });
 
+  it('把 Owner 明确交代的文档编辑范围转为受管签名委派，非 Owner 或普通只读任务不扩展写入', async () => {
+    const h = setupHarness();
+    try {
+      await h.service.handleCli(
+        { action: 'route', isNew: true, title: 'Owner 文档编辑任务', brief: '按 Owner 指示修改指定文档',
+          workerAppId: 'cli_fe_worker', ownerEditDocumentId: 'doc_owner_task_1' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+          ownerOpenId: 'ou_router_scoped_id', callerOpenId: 'ou_owner' },
+      );
+      expect(h.peerDeliveries).toHaveLength(1);
+      expect(h.ownerReadMintInputs[0]).toMatchObject({
+        requesterOpenId: 'ou_owner', ticketId: h.peerDeliveries[0].payload.ticketId,
+        turnId: h.peerDeliveries[0].payload.turnId,
+        documentEdit: { documentId: 'doc_owner_task_1' },
+      });
+
+      await expect(h.service.handleCli(
+        { action: 'route', isNew: true, title: '非 Owner 伪造编辑', brief: '不应获得编辑授权',
+          workerAppId: 'cli_fe_worker', ownerEditDocumentId: 'doc_owner_task_1' },
+        { sessionId: 'sess_r', larkAppId: 'cli_router', chatId: 'oc_dm_user', chatType: 'p2p',
+          ownerOpenId: 'ou_router_scoped_id', callerOpenId: 'ou_other' },
+      )).rejects.toMatchObject({ status: 403, code: 'superagent_owner_required' });
+      expect(h.peerDeliveries).toHaveLength(1);
+    } finally {
+      h.service.close();
+    }
+  });
+
   it('跨 Bot 派发只为 Owner 请求签发并携带 Owner 只读委派，非 Owner 不带', async () => {
     const h = setupHarness();
     try {
