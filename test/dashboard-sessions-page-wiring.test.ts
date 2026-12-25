@@ -15,7 +15,7 @@ vi.mock('../src/dashboard/web/groups-api.js', () => ({
   fetchGroupsNamesSnapshot: vi.fn(async () => ({ bots: [], chats: [] })),
 }));
 
-import { SessionsPage } from '../src/dashboard/web/sessions-page.js';
+import { SessionsPage, requestSessionLocate } from '../src/dashboard/web/sessions-page.js';
 import { workbenchSessionTitle } from '../src/dashboard/web/agent-workbench-model.js';
 import { publishProviderRoster } from '../src/dashboard/web/provider-roster.js';
 import { store } from '../src/dashboard/web/store.js';
@@ -282,5 +282,37 @@ describe('sessions page wiring', () => {
       ], null);
     });
     expect(sourceValues()).toEqual(['wecom', 'lark', 'no', 'yes']);
+  });
+});
+
+describe('requestSessionLocate body-read classification', () => {
+  afterEach(() => { vi.unstubAllGlobals(); });
+
+  it('classifies a broken response body on HTTP 200 as a network failure', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => { throw new TypeError('terminated'); },
+    })));
+    await expect(requestSessionLocate('s1', {})).resolves.toEqual({ ok: false, failure: 'network' });
+  });
+
+  it('treats a valid ok envelope as success', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      json: async () => ({ ok: true }),
+    })));
+    await expect(requestSessionLocate('s1', {})).resolves.toEqual({ ok: true });
+  });
+
+  it('classifies a complete JSON error envelope as http with status and body', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      json: async () => ({ ok: false, error: 'session_not_found' }),
+    })));
+    const result = await requestSessionLocate('s1', {});
+    expect(result).toEqual({ ok: false, failure: 'http', status: 404, body: { ok: false, error: 'session_not_found' } });
   });
 });

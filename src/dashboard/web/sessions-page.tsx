@@ -100,7 +100,7 @@ import { selectHistoryPreloadCandidates, SESSION_HISTORY_IDLE_PRELOAD_LIMIT } fr
 import type { HistoryReaction, HistoryState } from './session-history/types.js';
 export { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
-import { LoadFailureNotice, type LoadFailure } from './load-failure.js';
+import { LoadFailureNotice, loadFailureText, readActionJson, type LoadFailure } from './load-failure.js';
 import {
   filterMentionBots,
   findMentionTrigger,
@@ -545,6 +545,27 @@ function CopyButton(props: { value: string }): React.JSX.Element {
       {copied ? t('sessions.copied') : t('sessions.copy')}
     </button>
   );
+}
+
+export type SessionLocateResult =
+  | { ok: true }
+  | { ok: false; failure: 'network' }
+  | { ok: false; failure: 'http'; status: number; body: unknown };
+
+/**
+ * POST /locate 并分类结果。响应体下载断流（HTTP 头已到、body 中断）归为
+ * network，避免调用方用 `.json().catch(() => ({}))` 把它误报成 HTTP 200。
+ */
+export async function requestSessionLocate(
+  sessionId: string,
+  headers: Record<string, string>,
+): Promise<SessionLocateResult> {
+  const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/locate`, { method: 'POST', headers });
+  const read = await readActionJson(r);
+  if (read.kind === 'network') return { ok: false, failure: 'network' };
+  const body = read.body as any;
+  if (r.ok && body?.ok) return { ok: true };
+  return { ok: false, failure: 'http', status: r.status, body };
 }
 
 function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
@@ -2825,11 +2846,14 @@ export function SessionsPage(): React.JSX.Element {
     // do NOT imperatively mutate the button here — the board's locate button renders
     // its icon via dangerouslySetInnerHTML and a textContent write permanently wipes it.
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/locate`, { method: 'POST', headers: controlCsrfHeaders() });
-      const body = await r.json().catch(() => ({}));
-      if (r.ok && body?.ok) return true;
-      if (r.status !== 401) {
-        toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
+      const result = await requestSessionLocate(row.sessionId, controlCsrfHeaders());
+      if (result.ok) return true;
+      if (result.failure === 'network') {
+        toast(`${t('sessions.locateFailed')}: ${loadFailureText({ kind: 'network' })}`, { kind: 'error' });
+        return false;
+      }
+      if (result.status !== 401) {
+        toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, result.body, result.status)}`, { kind: 'error' });
       }
       return false;
     } catch (e) {

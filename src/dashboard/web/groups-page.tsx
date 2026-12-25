@@ -43,6 +43,7 @@ import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed
 import {
   dashboardAuthDenialText,
   loadFailureText,
+  readActionJson,
   readJsonBody,
   workbenchScopeDenialText,
 } from './load-failure.js';
@@ -1749,7 +1750,12 @@ export function ManageDialog(props: {
         body: JSON.stringify({ larkAppIds: checked }),
       });
       if (!isMounted()) return;
-      const respBody = await r.json().catch(() => ({}));
+      const read = await readActionJson(r);
+      if (read.kind === 'network') {
+        toast(tr('groups.leaveUnconfirmed', { reason: loadFailureText({ kind: 'network' }) }), { kind: 'error' });
+        return;
+      }
+      const respBody: any = read.body;
       if (!isMounted()) return;
       if (!r.ok || !Array.isArray(respBody?.result)) {
         toast(tr('groups.leaveUnconfirmed', { reason: formatDashboardActionError(tr, respBody, r.status) }), { kind: 'error' });
@@ -1829,7 +1835,12 @@ export function ManageDialog(props: {
           body: JSON.stringify({ larkAppId: member.larkAppId }),
         });
         if (!isMounted()) return;
-        const respBody = await r.json().catch(() => ({}));
+        const read = await readActionJson(r);
+        if (read.kind === 'network') {
+          errs.push(`${member.botName ?? member.larkAppId}: ${loadFailureText({ kind: 'network' })}`);
+          continue;
+        }
+        const respBody: any = read.body;
         if (!isMounted()) return;
         if (respBody.ok) {
           const closed = (respBody.closedSessions ?? []) as any[];

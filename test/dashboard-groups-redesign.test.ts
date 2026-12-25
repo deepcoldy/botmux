@@ -621,6 +621,76 @@ describe('ManageDialog — leave receipts', () => {
 
 });
 
+describe('ManageDialog — body stream failures are network errors, not HTTP 200', () => {
+  // Simulate undici failing to deliver the JSON body after headers: the
+  // response itself is HTTP 200 but response.json() rejects with TypeError.
+  function streamFailureResponse(status = 200): any {
+    return {
+      ok: status >= 200 && status < 300,
+      status,
+      json: async () => { throw new TypeError('terminated'); },
+    };
+  }
+  const networkText = loadFailureText({ kind: 'network' });
+
+  function renderDialog() {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    const room = chat([member('cli_a'), member('cli_b')]);
+    act(() => {
+      renderer = TestRenderer.create(React.createElement(ManageDialog, {
+        chat: room, tr, onClose: vi.fn(),
+        onReloadGroups: async () => ({ chats: [room], bots: BOTS }),
+      }));
+    });
+    return { renderer, room };
+  }
+
+  it('leave: reports the body stream break as a network failure', async () => {
+    vi.mocked(confirm).mockResolvedValueOnce(true);
+    vi.mocked(toast).mockClear();
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url.endsWith('/leave')) return streamFailureResponse(200);
+      return json({ ok: true });
+    }));
+    const { renderer } = renderDialog();
+    try {
+      for (const input of renderer.root.findAllByProps({ name: 'leave-bot' })) {
+        await act(async () => input.props.onChange({ currentTarget: { checked: true }, target: { checked: true } }));
+      }
+      await act(async () => renderer.root.findByProps({ id: 'g-leave-btn' }).props.onClick());
+      await flush();
+      expect(toast).toHaveBeenCalledTimes(1);
+      const message = vi.mocked(toast).mock.calls[0][0] as string;
+      expect(message).toContain(networkText);
+      expect(message).not.toContain('HTTP 200');
+    } finally {
+      await act(async () => renderer.unmount());
+      vi.mocked(confirm).mockResolvedValue(false);
+    }
+  });
+
+  it('disband: every stream break is collected as a network error line', async () => {
+    vi.mocked(confirm).mockResolvedValueOnce(true);
+    vi.mocked(toast).mockClear();
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url.endsWith('/disband')) return streamFailureResponse(200);
+      return json({ ok: true });
+    }));
+    const { renderer } = renderDialog();
+    try {
+      await act(async () => renderer.root.findByProps({ id: 'g-disband-btn' }).props.onClick());
+      await flush();
+      const message = vi.mocked(toast).mock.lastCall?.[0] as string | undefined;
+      expect(message).toBeTruthy();
+      expect(message).toContain(networkText);
+      expect(message).not.toContain('HTTP 200');
+    } finally {
+      await act(async () => renderer.unmount());
+      vi.mocked(confirm).mockResolvedValue(false);
+    }
+  });
+});
+
 describe('ManageDialog — tabs show their content directly', () => {
   function renderDialog(urls: string[]) {
     vi.stubGlobal('fetch', vi.fn(async (url: string) => {
