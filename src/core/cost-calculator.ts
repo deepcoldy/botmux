@@ -321,6 +321,10 @@ interface TokenUsageAggregate {
   /** Codex cumulative snapshots cannot reconstruct mixed-model history. */
   codexUsageModel: string;
   modelAttributionIncomplete: boolean;
+  /** True when a positive Codex token_count was folded before any model line
+   *  in the scanned window (used on oversized tail reads to trigger a single
+   *  back-scan widen for an earlier model line). */
+  sawCodexUsageBeforeModel: boolean;
   /** Timestamp of the latest positive token usage (null ⇒ use transcript mtime). */
   latestUsageAtMs: number | null;
   turns: number;
@@ -350,6 +354,13 @@ interface TokenUsageAggregate {
   latestCodexUsageSource: UsageSourceRecord | null;
   latestContextUsageSource: UsageSourceRecord | null;
   modelSource: UsageSourceRecord | null;
+  /** Model line active when `codexUsageModel` was recorded, so tracked replay
+   *  never starts at a token_count line after its governing model line. */
+  codexUsageModelSource: UsageSourceRecord | null;
+  /** Model line active when `latestContextUsage` was recorded, plus whether a
+   *  model was already active at that line (even if too large to track). */
+  latestContextHadModel: boolean;
+  latestContextModelSource: UsageSourceRecord | null;
   /** Prompt-side (input + cache) and output tokens accumulated for the CURRENT
    *  user turn — reset when a new user message is seen (Claude). Lets the card
    *  show a small "this turn" delta alongside the large cumulative total. */
@@ -421,6 +432,7 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     modelTotals: new Map(),
     codexUsageModel: '',
     modelAttributionIncomplete: false,
+    sawCodexUsageBeforeModel: false,
     latestUsageAtMs: null,
     turns: 0,
     latestCodexUsage: null,
@@ -436,6 +448,9 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     latestCodexUsageSource: null,
     latestContextUsageSource: null,
     modelSource: null,
+    codexUsageModelSource: null,
+    latestContextHadModel: false,
+    latestContextModelSource: null,
     turnInputTokens: 0,
     turnOutputTokens: 0,
     reasoningEffort: '',
@@ -551,6 +566,9 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
     agg.latestContextUsage = contextUsage;
     agg.latestContextAtMs = entryTimestampMs(entry);
     agg.latestContextUsageSource = sourceForTrackedMetric();
+    const activeModel = agg.model.trim();
+    agg.latestContextHadModel = !!activeModel;
+    agg.latestContextModelSource = activeModel ? agg.modelSource : null;
   }
 
   const codexUsage = extractCodexTokenCountUsage(entry);
@@ -565,12 +583,18 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
         || codexUsage.cacheReadTokens > 0 || codexUsage.cacheCreateTokens > 0;
     if (hasPositiveDelta) {
       const activeModel = agg.model.trim();
-      if (!activeModel || (agg.codexUsageModel && agg.codexUsageModel !== activeModel)) {
+      if (!activeModel) {
+        agg.sawCodexUsageBeforeModel = true;
+        agg.modelAttributionIncomplete = true;
+      } else if (agg.codexUsageModel && agg.codexUsageModel !== activeModel) {
         // A cumulative snapshot plus its latest model cannot re-price earlier
         // history. Keep token reporting, but suppress card cost estimation.
         agg.modelAttributionIncomplete = true;
       }
-      if (activeModel) agg.codexUsageModel = activeModel;
+      if (activeModel) {
+        agg.codexUsageModel = activeModel;
+        agg.codexUsageModelSource = agg.modelSource;
+      }
       agg.latestUsageAtMs = entryTimestampMs(entry);
     }
     agg.latestCodexUsage = codexUsage;
@@ -1100,9 +1124,14 @@ function aggregateHasCodexUsage(agg: TokenUsageAggregate): boolean {
   return !!agg.latestCodexUsage || !!agg.latestContextUsage;
 }
 
-/** Cumulative usage, context, and model can sit on different lines. */
+/** Cumulative usage, context, and model can sit on different lines. A
+ *  positive token_count that landed ahead of the first model line in a tail
+ *  slice also needs the bounded widen to check for an earlier model line. */
 function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
-  return !!agg.latestCodexUsage && !!agg.latestContextUsage && !!agg.model;
+  return !!agg.latestCodexUsage
+    && !!agg.latestContextUsage
+    && !!agg.model
+    && !agg.sawCodexUsageBeforeModel;
 }
 
 interface UsageReadResult {
@@ -1142,10 +1171,18 @@ function earliestCodexReplaySourceOffset(
   if (previous.latestContextUsage) {
     if (!previous.latestContextUsageSource) return null;
     offsets.push(previous.latestContextUsageSource.offset);
+    if (previous.latestContextHadModel) {
+      if (!previous.latestContextModelSource) return null;
+      offsets.push(previous.latestContextModelSource.offset);
+    }
   }
   if (previous.model) {
     if (!previous.modelSource) return null;
     offsets.push(previous.modelSource.offset);
+  }
+  if (previous.codexUsageModel) {
+    if (!previous.codexUsageModelSource) return null;
+    offsets.push(previous.codexUsageModelSource.offset);
   }
   return offsets.length > 0 ? Math.min(...offsets) : null;
 }

@@ -1186,6 +1186,117 @@ describe('readSessionTokenUsageFile caching', () => {
     expectCodexTrackedReplayRead(replayOffset, fileSize(p) - replayOffset);
   });
 
+  it.each(['codex', 'traex'] as const)(
+    'includes the governing model line in %s tracked replay across multi-turn appends and advances the window once updated',
+    (cliId) => {
+      const p = join(dir, `${cliId}-multiturn-replay-model.jsonl`);
+      const prefix = `${JSON.stringify({ type: 'session_meta', payload: { id: 'sid', pad: 'p'.repeat(2048) } })}\n`;
+      const turn1Model = `${codexModelLine('gpt-5-codex')}\n`;
+      const turn1Usage = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
+      const turn1ModelOffset = Buffer.byteLength(prefix, 'utf8');
+      writeFileSync(p, prefix + turn1Model + turn1Usage);
+      vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+
+      expect(getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true }).tokens).toMatchObject({
+        in: 100,
+        out: 10,
+        model: 'gpt-5-codex',
+      });
+
+      // Turn 2 writes turn_context before its first token_count; an intermediate
+      // read moves modelSource past turn1Usage.
+      const turn2ModelOffset = fileSize(p);
+      const turn2Model = `${codexModelLine('gpt-5-codex')}\n`;
+      appendFileSync(p, turn2Model);
+      now += 20_000;
+      const midTurn2 = getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true });
+      expect(midTurn2.tokens?.model).toBe('gpt-5-codex');
+      expect(midTurn2.tokens?.modelAttributionIncomplete).toBeUndefined();
+
+      // Turn 2 emits token_count: replay starts at turn1ModelOffset (skipping
+      // prefix, keeping turn1Model ahead of turn1Usage) and preserves attribution.
+      vi.mocked(readSync).mockClear();
+      appendFileSync(p, `${codexCountLine(200, 20, 40, { used: 60, window: 1_000 })}\n`);
+      now += 20_000;
+      const endTurn2 = getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true });
+      expect(endTurn2.tokens).toMatchObject({ in: 200, out: 20, model: 'gpt-5-codex' });
+      expect(endTurn2.tokens?.modelAttributionIncomplete).toBeUndefined();
+      expectCodexTrackedReplayRead(turn1ModelOffset, fileSize(p) - turn1ModelOffset);
+
+      // Turn 3: codexUsageModelSource has advanced to turn2ModelOffset, so replay
+      // no longer rereads Turn 1.
+      vi.mocked(readSync).mockClear();
+      appendFileSync(p, `${codexModelLine('gpt-5-codex')}\n${codexCountLine(300, 30, 60, { used: 90, window: 1_000 })}\n`);
+      now += 20_000;
+      const endTurn3 = getSessionUsageSnapshot({ cliId, sessionId: 'bot', fresh: true });
+      expect(endTurn3.tokens).toMatchObject({ in: 300, out: 30, model: 'gpt-5-codex' });
+      expect(endTurn3.tokens?.modelAttributionIncomplete).toBeUndefined();
+      expectCodexTrackedReplayRead(turn2ModelOffset, fileSize(p) - turn2ModelOffset);
+    },
+  );
+
+  it('keeps the model line ahead of an older context-bearing Codex token_count during tracked replay', () => {
+    const p = join(dir, 'codex-older-context-model-source.jsonl');
+    const prefix = `${JSON.stringify({ type: 'session_meta', payload: { id: 'sid', pad: 'p'.repeat(1024) } })}\n`;
+    const turn1Model = `${codexModelLine('gpt-5-codex')}\n`;
+    const turn1UsageWithContext = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
+    const turn2Model = `${codexModelLine('gpt-5-codex')}\n`;
+    // Cumulative-only token_count (no last_token_usage), so latestContextUsageSource
+    // stays pinned on turn1UsageWithContext while codexUsageModelSource moves to turn2Model.
+    const turn2UsageNoContext = `${codexCountLine(200, 20, 40)}\n`;
+    const turn1ModelOffset = Buffer.byteLength(prefix, 'utf8');
+    writeFileSync(p, prefix + turn1Model + turn1UsageWithContext + turn2Model + turn2UsageNoContext);
+    vi.mocked(findCodexRolloutBySessionId).mockReturnValue(p);
+
+    const first = getSessionUsageSnapshot({
+      cliId: 'codex',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'codex-sid',
+      fresh: true,
+    });
+    expect(first.context).toMatchObject({ usedTokens: 30 });
+    expect(first.tokens).toMatchObject({ in: 200, out: 20, model: 'gpt-5-codex' });
+    expect(first.tokens?.modelAttributionIncomplete).toBeUndefined();
+
+    vi.mocked(readSync).mockClear();
+    appendFileSync(p, `${codexCountLine(250, 25, 50)}\n`);
+    now += 20_000;
+
+    const second = getSessionUsageSnapshot({
+      cliId: 'codex',
+      sessionId: 'botmux-sid',
+      cliSessionId: 'codex-sid',
+      fresh: true,
+    });
+    expect(second.context).toMatchObject({ usedTokens: 30 });
+    expect(second.tokens).toMatchObject({ in: 250, out: 25, model: 'gpt-5-codex' });
+    expect(second.tokens?.modelAttributionIncomplete).toBeUndefined();
+    expectCodexTrackedReplayRead(turn1ModelOffset, fileSize(p) - turn1ModelOffset);
+  });
+
+  it('widens an oversized Codex tail read when a token_count precedes the first model line in the tail', () => {
+    const p = join(dir, 'codex-oversized-usage-before-tail-model.jsonl');
+    const finalSize = MAX_USAGE_TRANSCRIPT_BYTES + 8 * 1024 * 1024;
+    writeFileSync(p, '');
+    truncateSync(p, finalSize - 6 * 1024 * 1024);
+    appendFileSync(p, `\n${codexModelLine('gpt-5-codex')}\n`);
+    appendFileSync(p, Buffer.alloc(finalSize - fileSize(p), 0x20));
+    appendFileSync(p, [
+      '',
+      codexCountLine(500, 60, 200, { used: 240, window: 1_000 }),
+      codexModelLine('gpt-5-codex'),
+      '',
+    ].join('\n'));
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+    vi.mocked(readSync).mockClear();
+
+    const snapshot = getSessionUsageSnapshot({ cliId: 'codex', sessionId: 'bot', fresh: true });
+    expect(snapshot.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200, model: 'gpt-5-codex' });
+    expect(snapshot.tokens?.modelAttributionIncomplete).toBeUndefined();
+    expect(snapshot.context).toMatchObject({ usedTokens: 240 });
+    expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
+  });
+
   it('rebuilds Codex usage when a same-size transcript is rename-replaced', () => {
     const p = join(dir, 'codex-rename-replace.jsonl');
     const firstLine = `${codexCountLine(100, 10, 20, { used: 30, window: 1_000 })}\n`;
