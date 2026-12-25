@@ -48,34 +48,34 @@ export function compactChatId(chatId: string): string {
 }
 
 /**
- * When fixed prefix/suffix compactions collide, expand the visible suffix
- * until each ID in the group is unique. Showing the whole ID would put the
- * distinguishing middle segment far from the start, where a narrow trigger
- * clips it; the expanded tail keeps the first differing character near the
- * visible `oc_…` prefix while staying short.
+ * When fixed prefix/suffix compactions collide, compute each ID's shortest
+ * suffix that is unique within the group INDEPENDENTLY. Using one group-wide
+ * length would over-lengthen IDs that already distinguish themselves at the
+ * fixed suffix length, pushing their own difference (e.g. the final character
+ * of two otherwise identical IDs) past a narrow trigger's clip edge. The first
+ * character of the chosen suffix is the first character differing from the
+ * nearest other ID, so it stays near the visible `oc_…` start even when the
+ * rest of a long suffix is clipped.
  */
 function distinguishingTokenById(ids: ReadonlyArray<string>): Map<string, string> {
   const tokens = new Map<string, string>();
-  let suffixLen = COMPACT_SUFFIX_LEN;
-  const maxLen = Math.max(...ids.map(id => id.length));
-  while (suffixLen <= maxLen) {
-    const suffixes = ids.map(id => (id.length <= suffixLen ? id : id.slice(-suffixLen)));
-    if (new Set(suffixes).size === ids.length) {
-      ids.forEach((id, index) => {
-        const suffix = suffixes[index]!;
-        tokens.set(
-          id,
-          id.length <= suffixLen
-            ? id
-            : `${id.slice(0, COMPACT_PREFIX_LEN)}…${suffix}`,
-        );
+  for (const id of ids) {
+    let suffixLen = COMPACT_SUFFIX_LEN;
+    while (suffixLen < id.length) {
+      const suffix = id.slice(-suffixLen);
+      const collides = ids.some(other => {
+        if (other === id) return false;
+        const otherSuffix = other.length <= suffixLen ? other : other.slice(-suffixLen);
+        return otherSuffix === suffix;
       });
-      return tokens;
+      if (!collides) {
+        tokens.set(id, `${id.slice(0, COMPACT_PREFIX_LEN)}…${suffix}`);
+        break;
+      }
+      suffixLen += 1;
     }
-    suffixLen += 1;
+    if (!tokens.has(id)) tokens.set(id, id);
   }
-  // Distinct full IDs are unique at maxLen; unreachable for a deduped Set.
-  for (const id of ids) tokens.set(id, id);
   return tokens;
 }
 

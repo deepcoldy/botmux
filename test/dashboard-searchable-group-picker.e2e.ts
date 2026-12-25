@@ -37,6 +37,11 @@ describe('SearchableGroupPicker keyboard and layering', () => {
             { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
             { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa1abcdef', name: '同名群' },
           ];
+          const threeGroups = [
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
+            { chatId: 'oc_baaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg', name: '同名群' },
+          ];
           window.changes = [];
 
           function Fixture() {
@@ -45,6 +50,7 @@ describe('SearchableGroupPicker keyboard and layering', () => {
             const [chips, setChips] = useState(['oc_alpha']);
             const [dup, setDup] = useState('oc_cccccccccccccccccccccccccc444444');
             const [mid, setMid] = useState('oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef');
+            const [three, setThree] = useState('oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg');
             const dialogRef = useRef(null);
             useEffect(() => { dialogRef.current?.showModal(); }, []);
             const record = (name, value) => window.changes.push([name, value]);
@@ -69,6 +75,13 @@ describe('SearchableGroupPicker keyboard and layering', () => {
                   placeholder="选择群" searchPlaceholder="搜索群" emptyLabel="无匹配"
                   selectedCountLabel={n => '已选 ' + n}
                   onChange={v => { record('mid', v); setMid(v); }} />
+              </div>
+              <div style={{ width: 240 }}>
+                <SearchableGroupPicker id="three" label="三群混合碰撞" groups={threeGroups}
+                  value={three}
+                  placeholder="选择群" searchPlaceholder="搜索群" emptyLabel="无匹配"
+                  selectedCountLabel={n => '已选 ' + n}
+                  onChange={v => { record('three', v); setThree(v); }} />
               </div>
               <dialog ref={dialogRef} id="modal" style={{ width: 420 }}>
                 <SearchableGroupPicker id="in-dialog" label="弹窗内" groups={groups} value={chips} multiple
@@ -322,5 +335,37 @@ describe('SearchableGroupPicker keyboard and layering', () => {
     await page.keyboard.press('Enter');
     expect((await changes()).at(-1)).toEqual(['mid', 'oc_aaaaaaaaaaaaaaaaaaaaaaaa1abcdef']);
     expect(await midTrigger.textContent()).toContain('oc_…1abcdef');
+  });
+
+  it('keeps a short unique suffix for a third group when A/B need a long suffix', async () => {
+    const threeTrigger = page.locator('#three');
+    expect(await threeTrigger.textContent()).toContain('oc_…abcdeg');
+
+    // C differs from A only in the final character; that difference must stay
+    // visible instead of being pushed past the clip edge by the group-long token.
+    const gVisibleWidth = await threeTrigger.evaluate(btn => {
+      const clip = btn.querySelector('span:first-child') as HTMLElement;
+      const idEl = btn.querySelector('.group-label-id') as HTMLElement;
+      const pos = idEl.textContent!.indexOf('g');
+      const range = document.createRange();
+      range.setStart(idEl.firstChild!, pos);
+      range.setEnd(idEl.firstChild!, pos + 1);
+      const charRect = range.getBoundingClientRect();
+      const clipRect = clip.getBoundingClientRect();
+      return Math.max(0, Math.min(charRect.right, clipRect.right) - Math.max(charRect.left, clipRect.left));
+    });
+    expect(gVisibleWidth).toBeGreaterThan(5);
+
+    await openPicker('three');
+    const texts = await visibleOptions().allTextContents();
+    expect(texts.some(t => t.includes('oc_…abcdeg'))).toBe(true);
+    expect(texts.some(t => t.includes('oc_…aaaaaaaaaaaaaaaaaaaaaaaa0abcdef'))).toBe(true);
+    expect(texts.some(t => t.includes('oc_…baaaaaaaaaaaaaaaaaaaaaaa0abcdef'))).toBe(true);
+
+    await page.locator('#three-search').fill('abcdeg');
+    await expect.poll(() => visibleOptions().count()).toBe(1);
+    await page.keyboard.press('Enter');
+    expect((await changes()).at(-1)).toEqual(['three', 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg']);
+    expect(await threeTrigger.textContent()).toContain('oc_…abcdeg');
   });
 });

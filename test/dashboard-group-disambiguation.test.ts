@@ -113,6 +113,28 @@ describe('group-disambiguation helpers', () => {
     ]);
     expect(formatDisambiguatedGroupLabel(midCollision, midA)).toBe('Launch (oc_…0abcdef)');
     expect(formatDisambiguatedGroupLabel(midCollision, midB)).toBe('Launch (oc_…1abcdef)');
+
+    // Three groups: A/B collide at the fixed suffix and need a long tail, while
+    // C already differs from A only in its final character and must keep the
+    // short suffix instead of being lengthened with the group.
+    const threeA = 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef';
+    const threeB = 'oc_baaaaaaaaaaaaaaaaaaaaaaa0abcdef';
+    const threeC = 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg';
+    const threeMap = buildGroupLabelMap([
+      { chatId: threeA, name: 'Launch' },
+      { chatId: threeB, name: 'Launch' },
+      { chatId: threeC, name: 'Launch' },
+    ]);
+    const partsA = resolveGroupLabelParts(threeMap, threeA);
+    const partsB = resolveGroupLabelParts(threeMap, threeB);
+    const partsC = resolveGroupLabelParts(threeMap, threeC);
+    expect(partsC.disambiguator).toBe('oc_…abcdeg');
+    expect(partsA.disambiguator!.length).toBeGreaterThan(partsC.disambiguator!.length);
+    expect(partsA.disambiguator).not.toBe(partsB.disambiguator);
+    // The long token's first suffix character is the A/B difference and stays
+    // near the visible start even when the tail is clipped.
+    expect(partsA.disambiguator!.slice(4, 5)).toBe('a');
+    expect(partsB.disambiguator!.slice(4, 5)).toBe('b');
   });
 
   it('excludes synthetic sentinel options from duplicate-name collisions', () => {
