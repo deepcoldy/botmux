@@ -235,6 +235,7 @@ export const BUN_FULL_TRIGGER_RULES = Object.freeze([
       'scripts/test-concurrency.mjs',
       'scripts/test-process-reaper.mjs',
       'scripts/ci-enable-bwrap.sh',
+      'scripts/ci-private-pid-run.sh',
       'test/bun-test-shim.ts',
       'test/bun-shard-timings.json',
       'test/vitest-only-allowlist.json',

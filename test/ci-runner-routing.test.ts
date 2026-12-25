@@ -761,6 +761,17 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard step keeps the r
   const shardCount = Array.isArray(bunJob.strategy?.matrix?.shard) ? bunJob.strategy.matrix.shard.length : 0;
   const shardStep = bunJob.steps?.find(step => step.name?.startsWith('Bun tests (shard'));
 
+  // 源码结构护栏(K4)：GitHub workflow 的两个 Bun 执行入口必须共用同一个
+  // PID 隔离启动器；只测 full shard 会让 targeted 入口静默漂移。
+  it('uses the private PID launcher for targeted and full Bun execution', () => {
+    const steps = bunJob.steps ?? [];
+    const targeted = steps.find(step => step.name === 'Bun targeted tests (changed tests + runtime canaries)');
+    expect(targeted?.run).toBeTruthy();
+    for (const step of [targeted, shardStep]) {
+      expect(step!.run).toMatch(/^bash scripts\/ci-private-pid-run\.sh bun run test:bun /);
+    }
+  });
+
   it('does not override BOTMUX_BUN_TEST_CONCURRENCY for any runner environment', () => {
     expect(shardStep?.run).toBeTruthy();
     expect(shardCount).toBe(12);
@@ -773,6 +784,10 @@ describe.skipIf(process.platform !== 'linux')('ci.yml Bun shard step keeps the r
     const sandbox = makeTempDir('botmux-ci-bun-concurrency-');
     const fakeBin = join(sandbox, 'bin');
     mkdirSync(fakeBin);
+    const namespaceShim = '#!/bin/sh\nwhile [ "$#" -gt 0 ]; do\n  if [ "$1" = "--" ]; then shift; break; fi\n  shift\ndone\nexec "$@"\n';
+    for (const tool of ['unshare', 'bwrap']) {
+      writeExecutable(join(fakeBin, tool), namespaceShim);
+    }
     writeExecutable(
       join(fakeBin, 'bun'),
       `#!/bin/sh\nprintf '%s\\n' "$*" >> "$BUN_ARGS_LOG"\nprintf '%s\\n' "\${BOTMUX_BUN_TEST_CONCURRENCY-<unset>}" >> "$BUN_CONCURRENCY_LOG"\nexit 0\n`,
