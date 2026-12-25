@@ -40267,8 +40267,9 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
 
       sub = currentDocSubscriptionForDelivery(larkAppId, sub);
 
-      // 沿用 IM 表情配置给用户评论加「已收到」reaction（文档评论默认 Typing，仅接受 Drive 枚举），让评论者知道 bot 正在处理。
-      // 若开启 silentTurnReactions 或添加失败，显式记录 reactionType = '' 以区分升级前未落盘的旧 Typing 目标。
+      // 若开启 silentTurnReactions，不发起添加并显式记录 reactionType = ''。
+      // 已发起的添加即使响应超时/结果未知也可能已落地，因此保留实际表情类型，
+      // 完成、中止和关闭时按身份幂等清理，避免误判为未添加而残留。
       if (userReplyId) {
         const { silent: silentDocReactions, receivedEmoji } = resolveDocCommentReactionConfigForApp(
           larkAppId,
@@ -40277,15 +40278,13 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         if (silentDocReactions) {
           reactionType = '';
         } else {
+          reactionType = receivedEmoji;
           const reaction = await addCommentReactionChecked(larkAppId,
             { fileToken: sub.fileToken, fileType: sub.fileType },
             commentId, userReplyId, receivedEmoji);
           if (reaction.ok) {
             reactionId = reaction.reactionId;
-            reactionType = receivedEmoji;
             reactionIdentity = reaction.identity;
-          } else {
-            reactionType = '';
           }
         }
       }

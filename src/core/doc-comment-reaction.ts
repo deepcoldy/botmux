@@ -103,11 +103,11 @@ export function resolveDocCommentReactionConfigForApp(
 /**
  * Resolve which pending "received" reaction (if any) needs cleanup for a
  * document-comment target:
- *   - `reactionType === ''`: explicitly recorded that no received reaction was
- *     attached (e.g. `silentTurnReactions` was on or the add request failed).
+ *   - `reactionType === ''`: no received reaction was attempted (silent mode);
  *   - `reactionType === undefined` with `replyId`: pre-upgrade persisted target
- *     that owns the legacy `'Typing'` indicator.
- *   - non-empty `reactionType`: the exact received emoji attached at admission.
+ *     that owns the legacy `'Typing'` indicator;
+ *   - non-empty `reactionType`: the received emoji was attempted at admission,
+ *     including an add whose result was unknown, and may still need cleanup.
  */
 export function resolvePendingDocCommentReactionType(
   target: Pick<DocCommentReactionTargetLike, 'replyId' | 'reactionType'>,

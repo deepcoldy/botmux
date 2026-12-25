@@ -5653,6 +5653,15 @@ describe('document comment canonical ownership and single-flight delivery', () =
       );
       expect(ds.session.docCommentTargets?.['reply-im-only-emoji']?.reactionType).toBe('Typing');
 
+      botCfg.receivedReactionEmoji = 'THINKING';
+      addSpy.mockResolvedValueOnce({ ok: false });
+      await expect(handleDocComment(docCtx(sub, 'unknown-add-result'))).resolves.toBe(true);
+      expect(addSpy).toHaveBeenLastCalledWith(
+        APP, { fileToken, fileType: 'docx' }, 'comment-unknown-add-result', 'reply-unknown-add-result', 'THINKING',
+      );
+      // A failed/unknown add may have committed server-side; keep the type for idempotent cleanup.
+      expect(ds.session.docCommentTargets?.['reply-unknown-add-result']?.reactionType).toBe('THINKING');
+
       addSpy.mockClear();
       botCfg.silentTurnReactions = true;
       await expect(handleDocComment(docCtx(sub, 'silent-emoji'))).resolves.toBe(true);

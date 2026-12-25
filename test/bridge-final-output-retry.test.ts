@@ -7153,6 +7153,53 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     );
   });
 
+  it('cleans an attempted reaction whose admission result was unknown', async () => {
+    const sessionReply = vi.fn(async () => 'om_reply');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => '/tmp',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+
+    const ds = makeDs();
+    ds.scope = 'chat';
+    ds.chatId = 'doc:doc-token';
+    ds.session.scope = 'chat';
+    ds.session.chatId = 'doc:doc-token';
+    ds.session.docCommentTargets = {
+      'turn-1': {
+        fileToken: 'doc-token',
+        fileType: 'docx',
+        commentId: 'comment-1',
+        turnId: 'turn-1',
+        replyId: 'reply-1',
+        reactionType: 'Typing',
+      },
+    };
+
+    const { __testOnly_deliverFinalOutput } = await import('../src/core/worker-pool.js') as any;
+    __testOnly_deliverFinalOutput(ds, finalOutputMsg(), 'tag', 0);
+    await vi.advanceTimersByTimeAsync(10);
+
+    expect(removeCommentReactionMock).toHaveBeenCalledWith(
+      ds.larkAppId,
+      { fileToken: 'doc-token', fileType: 'docx' },
+      'comment-1',
+      'reply-1',
+      'Typing',
+      { identity: undefined },
+    );
+    expect(addCommentReactionCheckedMock).toHaveBeenCalledWith(
+      ds.larkAppId,
+      { fileToken: 'doc-token', fileType: 'docx' },
+      'comment-1',
+      'reply-1',
+      'DONE',
+      { tenantOnly: true },
+    );
+  });
+
   it('follows custom doneReactionEmoji and silentTurnReactions on doc-comment final_output', async () => {
     const sessionReply = vi.fn(async () => 'om_reply');
     initWorkerPool({
