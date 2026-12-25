@@ -1,3 +1,4 @@
+import { codexAppAdmissionPolicy } from '../src/utils/codex-app-steerable.js';
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import {
   chmodSync,
@@ -2726,6 +2727,85 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
     }
   });
 
+  it('keeps a scoped substitute follow-up eligible after upgrade-steer reauthentication', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-upgrade-steer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'steer-group-history-match', control.bootstrap.path);
+    const key = JSON.stringify(['ou_alice', null, 'ou_owner', null, null]);
+    const send = (id: string, policy: Parameters<typeof encodeRunnerInput>[3]) => {
+      const frame = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id, policy);
+      harness.child.stdin.write(CONTROL_PREFIX + frame + '\r');
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => !state.busy));
+      send('om_root', { substituteKey: key });
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      await control.restartEndpoint();
+      await waitFor(harness, () => control.authCount === 2 && control.states.at(-1)?.activeReplyTurnId === 'om_root');
+      const token = control.states.at(-1)!.upgradeSteerV1;
+      expect(token).toMatch(/^[a-f0-9]{64}$/);
+      // The fixed adapter forwards the scoped key together with the
+      // reauthentication token on the upgrade_steer wire frame.
+      send('om_follow', { upgradeSteerToken: token!, substituteKey: key });
+      await waitFor(harness, () => control.finals.length >= 2);
+      expect(readRequests(logPath).filter(r => r.method === 'turn/steer')).toHaveLength(1);
+      expect(control.finals[1].errorCode).toBeUndefined();
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('never merges a different-target or direct follow-up that carries the root token', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-upgrade-wrong-key-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', 'steer-group-history-match', control.bootstrap.path);
+    const keyA = JSON.stringify(['ou_alice', null, 'ou_owner', null, null]);
+    const keyB = JSON.stringify(['ou_alice', null, 'ou_other', null, null]);
+    const send = (id: string, policy: Parameters<typeof encodeRunnerInput>[3]) => {
+      const frame = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id, policy);
+      harness.child.stdin.write(CONTROL_PREFIX + frame + '\r');
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => !state.busy));
+      send('om_root', { substituteKey: keyA });
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      await control.restartEndpoint();
+      await waitFor(harness, () => control.authCount === 2 && control.states.at(-1)?.activeReplyTurnId === 'om_root');
+      const token = control.states.at(-1)!.upgradeSteerV1;
+      expect(token).toMatch(/^[a-f0-9]{64}$/);
+      const steerCount = () => readRequests(logPath).filter(r => r.method === 'turn/steer').length;
+      // A wrong-key frame is rejected synchronously by the strict key gate on
+      // enqueue; settle long enough for any (incorrect) async steer RPC to land.
+      const settle = () => new Promise(resolve => setTimeout(resolve, 2500));
+      // A different target key must not ride the root's token into the turn.
+      send('om_other_target', { upgradeSteerToken: token!, substituteKey: keyB });
+      await settle();
+      expect(steerCount()).toBe(0);
+      // A key-less direct frame carrying the same token is likewise refused.
+      send('om_direct', { upgradeSteerToken: token! });
+      await settle();
+      expect(steerCount()).toBe(0);
+      // The root alone remains the only native turn; neither intruder merged.
+      expect(readRequests(logPath).filter(r => r.method === 'turn/start')).toHaveLength(1);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     ['steer-group-history-match', true],
     ['steer-group-history-match', 'receive-only'],
@@ -4599,6 +4679,52 @@ describeBatched('codex-app-runner app-server protocol integration', 2, it => {
       content: 'fake answer 1',
     });
     expect(result.output).not.toContain('forged marker output');
+  });
+
+  it.each([
+    ['same sender and target', 'alice', 'owner', true],
+    ['same app-only target', 'alice', 'cli_one', true, 'cli_one'],
+    ['different app-only target', 'alice', 'cli_two', false, 'cli_one'],
+    ['different sender', 'bob', 'owner', false],
+    ['different target', 'alice', 'other', false],
+    ['direct follow-up', 'alice', '', false],
+    ['direct opening', 'alice', 'owner', false, ''],
+  ] as const)('routes substitute turns with %s', async (_, sender, target, merge, rootTarget = 'owner') => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-substitute-steer-'));
+    const fakeCodex = join(dir, 'fake-codex');
+    const logPath = join(dir, 'requests.jsonl');
+    copyFileSync(FAKE_SERVER_FIXTURE, fakeCodex);
+    chmodSync(fakeCodex, 0o755);
+    const control = new ControlCollector(dir);
+    await control.listen();
+    const harness = startRunner(fakeCodex, dir, logPath, '0.144.6', merge ? 'steer' : 'delayed-first', control.bootstrap.path);
+    const send = (id: string, user: string, owner: string) => {
+      const identity = owner.startsWith('cli_') ? { appId: owner } : { openId: owner };
+      const policy = codexAppAdmissionPolicy({
+        humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false,
+        explicitBotSteer: false, codexAppSubstituteSteer: true, substituteTrigger: !!owner, controlRewrite: false,
+        messageListener: false, vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
+      }, user, owner ? { target: identity, observedMention: identity } : undefined);
+      const line = encodeRunnerInput(id, { text: id, clientUserMessageId: id }, id,
+        policy.codexAppSubstituteKey ? { substituteKey: policy.codexAppSubstituteKey } : policy.codexAppSteerable);
+      harness.child.stdin.write(`${CONTROL_PREFIX}${line}\r`);
+    };
+    try {
+      await waitFor(harness, () => control.states.some(state => state.busy === false));
+      send('om_root', 'alice', rootTarget);
+      await waitFor(harness, () => readRequests(logPath).some(r => r.method === 'turn/start'));
+      send('om_second', sender, target);
+      if (merge) send('om_third', sender, target);
+      await waitFor(harness, () => control.finals.length === (merge ? 3 : 2));
+      expect(readRequests(logPath).map(r => r.method).filter(m => m === 'turn/start' || m === 'turn/steer'))
+        .toEqual(merge ? ['turn/start', 'turn/steer', 'turn/steer'] : ['turn/start', 'turn/start']);
+      expect(control.finals.filter(f => f.content).map(f => f.turnId))
+        .toEqual(merge ? ['om_third'] : ['om_root', 'om_second']);
+    } finally {
+      await stopChild(harness.child);
+      await control.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it.each(['om_follow_1', 'trg_owner_fixture'])('steers follow-up %s and a Lark reply into one native turn with ordered finals', async firstFollowUp => {

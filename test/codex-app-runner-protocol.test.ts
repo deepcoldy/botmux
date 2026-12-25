@@ -1,3 +1,4 @@
+import { dutySteerBatch } from '../src/utils/duty-steering.js';
 import { Buffer } from 'node:buffer';
 import { describe, expect, it } from 'vitest';
 import { encodeRunnerInput } from '../src/adapters/cli/runner-input.js';
@@ -36,6 +37,37 @@ describe('Codex App runner input protocol', () => {
       },
       replyTurnId: 'om_lark_message',
     });
+  });
+
+  it('keeps substitute steering distinct from an unrestricted grant', () => {
+    const msg = { type: 'message', content: 'hello', codexAppSubstituteKey: 'pair' };
+    expect(decodeCodexAppRunnerInput(encodedLine(msg))).toEqual(msg);
+    expect(decodeCodexAppRunnerInput(encodedLine({ ...msg, codexAppSteerable: true }))).toBeUndefined();
+  });
+
+  it('does not manually steer past a different substitute even when the tail matches', () => {
+    const input = (id: string, key: string) => ({
+      replyTurnId: id, codexAppSubstituteKey: key,
+      codexAppInput: { text: id, additionalContext: {
+        botmux_substitute_policy: { kind: 'application' as const, value: 'substitute' },
+      } },
+    });
+    const root = input('om_root', 'A');
+    const a = input('om_a', 'A');
+    const b = input('om_b', 'B');
+    expect(dutySteerBatch(root, [b, a], 'om_a')).toBeUndefined();
+    expect(dutySteerBatch(root, [a, b], 'om_b')).toEqual([a]);
+  });
+
+  it('forwards the scoped key on an upgrade-steer frame so the runner keeps strict matching', () => {
+    const encoded = encodeRunnerInput('follow', undefined, 'om_follow', {
+      upgradeSteerToken: 'a'.repeat(64),
+      substituteKey: 'pair',
+    });
+    const payload = JSON.parse(Buffer.from(encoded, 'base64').toString('utf8'));
+    expect(payload.type).toBe('upgrade_steer');
+    expect(payload.upgradeSteerToken).toBe('a'.repeat(64));
+    expect(payload.codexAppSubstituteKey).toBe('pair');
   });
 
   it('keeps legacy envelopes without correlation or a sidecar valid', () => {

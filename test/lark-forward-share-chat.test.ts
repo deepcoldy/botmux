@@ -22,6 +22,7 @@ import {
   CHAT_SCOPE_FORWARD_FOLLOWUP_DEFAULT_WAIT_MS,
   CHAT_SCOPE_FORWARD_SEED_TYPES,
   extractMessageTextForRouting,
+  extractPostSignatureText,
   resolveChatForwardFollowupWaitMs,
 } from '../src/im/lark/event-dispatcher.js';
 
@@ -129,6 +130,18 @@ describe('extractMessageTextForRouting & Plan A forward-seed policy', () => {
     expect(extractMessageTextForRouting({
       content: JSON.stringify({ text: 'HTML 里有 <p>foo</p> 标签' }),
     })).toBe('HTML 里有 <p>foo</p> 标签');
+  });
+
+  it('extracts md and legacy quote projections for signature recognition', () => {
+    const legacy = JSON.stringify({
+      zh_cn: { content: [[{ tag: 'text', text: 'answer' }], [{ tag: 'text', text: '> 本条消息由AI回答' }]] },
+    });
+    expect(extractPostSignatureText({ content: legacy })).toBe('answer\n> 本条消息由AI回答');
+    const markdown = JSON.stringify({
+      zh_cn: { content: [[{ tag: 'text', text: 'answer' }], [{ tag: 'md', text: '> 本条消息由AI回答' }]] },
+    });
+    expect(extractPostSignatureText({ content: markdown })).toBe('answer\n> 本条消息由AI回答');
+    expect(extractPostSignatureText({ content: JSON.stringify({ text: 'plain' }) })).toBeNull();
   });
 
   it('caps chat-scope forward wait to 700ms and respects BOTMUX_FORWARD_FOLLOWUP_WAIT_MS=0 kill switch', () => {

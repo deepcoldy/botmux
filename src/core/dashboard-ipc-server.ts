@@ -4893,11 +4893,13 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     prefix?: unknown;
     keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
+    submissionReported?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
     keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
+    submissionReported?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
   // claim 只读 daemon 自有本轮非凭证上下文（reminder/whiteboard），receiver 会话
@@ -4969,7 +4971,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     // queued turn. Only the actual IM hook may consume that sidecar.
     return jsonRes(res, 200, { ok: true });
   }
-  if (ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
+  // The hook asks again for a while after a 404. The worker must hear of the
+  // submission once: it takes a second report for a prompt typed in the terminal.
+  let submissionReported = body.submissionReported === true;
+  if (!submissionReported && ds?.session.status === 'active' && w && !w.killed && w.connected !== false) {
     try {
       w.send({
         type: 'prompt_submitted', at,
@@ -4981,15 +4986,18 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
       } satisfies DaemonToWorker, () => {
         /* best-effort notification: callback suppresses unhandled 'error' event on dead IPC */
       });
+      submissionReported = true;
     } catch { /* IPC gone */ }
   }
+  const notFound = (error: string): void =>
+    jsonRes(res, 404, { ok: false, error, ...(submissionReported ? { submissionReported } : {}) });
   // 当前轮与 worker 报告的排队轮组成一个候选集。hook 不提供 turnId，因此
   // 只有全局唯一精确/前缀匹配才能领取；同正文多候选必须 fail-open，不能按队序猜。
   const turnId = ds?.managedTurnOrigin?.turnId;
-  if (!turnId) return jsonRes(res, 404, { ok: false, error: 'no_active_turn' });
+  if (!turnId) return notFound('no_active_turn');
   const claimed = claimPromptContextAmongTurnsCandidates(params.sessionId,
     [turnId, ...(ds?.typeAheadPromptTurnIds ?? [])], keyCandidates);
-  if (!claimed) return jsonRes(res, 404, { ok: false, error: 'not_found' });
+  if (!claimed) return notFound('not_found');
   if (ds?.typeAheadPromptTurnIds?.includes(claimed.turnId)) {
     markTypeAheadPromptClaimed(ds, claimed.turnId);
   }
@@ -17325,6 +17333,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     substituteMode: substituteModeStore.getBotSubstituteMode(cachedLarkAppId) ?? null,
     substituteIntentPlugin: (() => { try { return getBot(cachedLarkAppId).config.substituteIntentPlugin ?? null; } catch { return null; } })(),
     substituteTopicSessions: (() => { try { return getBot(cachedLarkAppId).config.substituteTopicSessions === true; } catch { return false; } })(),
+    codexAppSubstituteSteer: (() => { try { return getBot(cachedLarkAppId).config.codexAppSubstituteSteer === true; } catch { return false; } })(),
     feedback: (() => { try { return getBot(cachedLarkAppId).config.feedback ?? null; } catch { return null; } })(),
     oncallGroup: (() => { try { return getBot(cachedLarkAppId).config.oncallGroup ?? null; } catch { return null; } })(),
     steward: (() => { try { return getBot(cachedLarkAppId).config.steward ?? null; } catch { return null; } })(),
@@ -17876,6 +17885,7 @@ ipcRoute('PUT', '/api/bot-substitute-mode', requireBoundBot(async (req, res) => 
     // 两项可选路由能力随替身配置一起保存；缺省/空值由 store 清回默认。
     substituteIntentPlugin: rec.substituteIntentPlugin,
     substituteTopicSessions: rec.substituteTopicSessions,
+    codexAppSubstituteSteer: rec.codexAppSubstituteSteer,
   });
   if (!r.ok) return jsonRes(res, 400, { ok: false, error: r.reason, resolution });
   jsonRes(res, 200, { ok: true, substituteMode: r.substituteMode, resolution });
@@ -21349,6 +21359,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
     botCfg.substituteMode = latest.substituteMode;
     botCfg.substituteIntentPlugin = latest.substituteIntentPlugin;
     botCfg.substituteTopicSessions = latest.substituteTopicSessions;
+    botCfg.codexAppSubstituteSteer = latest.codexAppSubstituteSteer;
     botCfg.executionConcurrency = latest.executionConcurrency;
     botCfg.maxLiveWorkers = latest.maxLiveWorkers;
     const executionConcurrencyChanged = JSON.stringify(latest.executionConcurrency ?? null) !== prevExecutionConcurrency;
