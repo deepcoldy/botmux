@@ -1,0 +1,29 @@
+{
+  "name": "botmux-plugin-proactive-cognition",
+  "version": "0.1.0",
+  "description": "Reference opt-in Botmux plugin demonstrating the complete Proactive Cognition closed loop: observations -> ontology 1-hop grounding -> <=6 KiB Hot World Blackboard -> OpenLoop & AttentionBudget -> 4-state micro-feedback calibration -> CognitionHealthPanel telemetry.",
+  "type": "module",
+  "keywords": [
+    "botmux-plugin"
+  ],
+  "botmux": {
+    "schemaVersion": 1,
+    "id": "proactive-cognition",
+    "displayName": "Proactive Cognition (Reference)",
+    "service": {
+      "mode": "manual",
+      "port": 19418,
+      "maxBodyBytes": 65536
+    }
+  },
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ]
+}
