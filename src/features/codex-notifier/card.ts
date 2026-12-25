@@ -1,5 +1,15 @@
 import type { CodexTaskCompletedEvent, CodexTaskStatus } from './types.js';
 import { canOpenCodexAppThread, isCodexAppThreadId } from './app-opener.js';
+import { codexNotifierMessageUuid } from './event.js';
+import {
+  buildCardBodyElements,
+  fitChartsToCardBudget,
+  stripCardMarkdownImages,
+} from '../../im/lark/md-card.js';
+import {
+  TURN_REPLY_CARD_MAX_BYTES,
+  turnReplyCardRequestBytes,
+} from '../../im/lark/turn-reply-card-size.js';
 
 const STATUS_META: Record<CodexTaskStatus, { label: string; template: string; title: string }> = {
   completed: { label: '已完成', template: 'green', title: '🤖 BotMux：💬 Codex 任务完成了，快来看看～' },
@@ -24,6 +34,58 @@ function safeMultiline(value: string, maxLength: number): string {
 
 function escapeMarkdownText(value: string): string {
   return value.replace(/[\\`*_\[\]\(\)<>@~]/g, '\\$&');
+}
+
+const BUDGET_DUMMY_RECEIVE_ID = 'ou_'.padEnd(35, '0');
+
+function sanitizeCompletionPreviewMarkdown(value: string): string {
+  const withoutMentions = value
+    .replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]')
+    .replace(/<at\b[^>]*>/gi, '[mention]');
+  return stripCardMarkdownImages(withoutMentions).trim();
+}
+
+function buildCompletionBodyElements(markdown: string): Array<Record<string, unknown>> {
+  if (!markdown) return [];
+  const rendered = buildCardBodyElements(markdown, undefined, 'disabled') as Array<Record<string, unknown>>;
+  if (rendered.length === 0) return [];
+  const [first, ...rest] = rendered;
+  const styledFirst: Record<string, unknown> = {
+    ...first,
+    ...(!first.element_id ? { element_id: 'main_content' } : {}),
+    margin: typeof first.margin === 'string' ? first.margin : '4px 0px 0px 0px',
+  };
+  return [
+    { tag: 'hr' },
+    { tag: 'markdown', content: '📝 **AI 回复**' },
+    styledFirst,
+    ...rest,
+  ];
+}
+
+function assembleCompletionCard(
+  meta: { template: string; title: string },
+  prefixElements: Array<Record<string, unknown>>,
+  bodyElements: Array<Record<string, unknown>>,
+  suffixElements: Array<Record<string, unknown>>,
+  messageUuid: string,
+): { serialized: string; fits: boolean } {
+  const card = {
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'fill' },
+    header: {
+      template: meta.template,
+      title: { tag: 'plain_text', content: meta.title },
+    },
+    body: {
+      direction: 'vertical',
+      elements: [...prefixElements, ...bodyElements, ...suffixElements],
+    },
+  };
+  fitChartsToCardBudget(card, { reserveBytes: 0 });
+  const serialized = JSON.stringify(card);
+  const fits = turnReplyCardRequestBytes(serialized, BUDGET_DUMMY_RECEIVE_ID, messageUuid) <= TURN_REPLY_CARD_MAX_BYTES;
+  return { serialized, fits };
 }
 
 /**
@@ -51,8 +113,8 @@ export function buildCodexCompletionCard(
     : nativeTitle && nativeTitle !== project
     ? `${project} · ${nativeTitle}`
     : nativeTitle || project;
-  const finalPreview = safeMultiline(event.finalPreview ?? '', 6500);
-  const elements: Array<Record<string, unknown>> = [
+  const finalPreview = sanitizeCompletionPreviewMarkdown(safeMultiline(event.finalPreview ?? '', 6500));
+  const prefixElements: Array<Record<string, unknown>> = [
     {
       tag: 'markdown',
       content: `💬 **会话名**: ${escapeMarkdownText(conversationTitle)}`,
@@ -63,24 +125,6 @@ export function buildCodexCompletionCard(
       margin: '4px 0px 0px 0px',
     },
   ];
-
-  if (finalPreview) {
-    elements.push(
-      { tag: 'hr' },
-      { tag: 'markdown', content: '📝 **AI 回复**' },
-      {
-        tag: 'div',
-        element_id: 'main_content',
-        text: {
-          tag: 'plain_text',
-          content: finalPreview,
-          lines: 30,
-        },
-        margin: '4px 0px 0px 0px',
-      },
-    );
-  }
-
   const actionColumns: Array<Record<string, unknown>> = [];
   if (!isSideConversation) {
     actionColumns.push({
@@ -113,8 +157,9 @@ export function buildCodexCompletionCard(
     });
   }
 
+  const suffixElements: Array<Record<string, unknown>> = [];
   if (actionColumns.length > 0) {
-    elements.push({
+    suffixElements.push({
       tag: 'column_set',
       flex_mode: 'flow',
       horizontal_spacing: '8px',
@@ -122,7 +167,7 @@ export function buildCodexCompletionCard(
       columns: actionColumns,
     });
   }
-  elements.push({
+  suffixElements.push({
       tag: 'markdown',
       text_size: 'notation',
       content: isSideConversation
@@ -133,15 +178,37 @@ export function buildCodexCompletionCard(
       margin: '4px 0px 0px 0px',
     });
 
-  return JSON.stringify({
-    schema: '2.0',
-    config: { update_multi: true },
-    header: {
-      template: meta.template,
-      title: { tag: 'plain_text', content: meta.title },
-    },
-    body: { direction: 'vertical', elements },
-  });
+  const messageUuid = codexNotifierMessageUuid(event.eventId);
+  const fullBody = buildCompletionBodyElements(finalPreview);
+  const fullAttempt = assembleCompletionCard(meta, prefixElements, fullBody, suffixElements, messageUuid);
+  if (fullAttempt.fits || !finalPreview) {
+    return fullAttempt.serialized;
+  }
+
+  // Rendered tables/structures can expand beyond Feishu's 30KB card request limit;
+  // shrink the preview markdown to the longest prefix that fits the wire budget.
+  const chars = Array.from(finalPreview);
+  let lo = 0;
+  let hi = chars.length - 1;
+  let best = assembleCompletionCard(meta, prefixElements, [], suffixElements, messageUuid).serialized;
+  while (lo <= hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    const truncated = mid > 0 ? `${chars.slice(0, mid).join('').trimEnd()}…` : '';
+    const attempt = assembleCompletionCard(
+      meta,
+      prefixElements,
+      buildCompletionBodyElements(truncated),
+      suffixElements,
+      messageUuid,
+    );
+    if (attempt.fits) {
+      best = attempt.serialized;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  return best;
 }
 
 /**
