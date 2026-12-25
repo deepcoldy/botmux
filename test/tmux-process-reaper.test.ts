@@ -72,6 +72,16 @@ function alive(pid: number): boolean {
   return identity !== null && !identity.startsWith('zombie|');
 }
 
+/** `kill-server` returns before the server process is gone, and a sweep in
+ *  between rightly keeps the failure. Not `alive()`: callers break `ps`. */
+function waitForExit(pid: number): void {
+  const running = () => {
+    try { return !/\) [ZX] /.test(readFileSync(`/proc/${pid}/stat`, 'utf8')); } catch { return false; }
+  };
+  for (let i = 0; i < 400 && running(); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+  expect(running()).toBe(false);
+}
+
 describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
   it('reaps the original server pid when kill-server fails', () => {
     const dir = root('/tmp/bmx-reaper-kill-failure-');
@@ -285,11 +295,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
       // no longer finds a server (ok=true) and the socket is gone, so the root
       // result must be clean instead of keeping the fence.
       spawnSync(realTmux!, ['-S', socket, 'kill-server'], { stdio: 'ignore' });
-      // The client returns before the server process is gone, and a sweep in
-      // between rightly keeps the failure. `ps` is broken here, so ask the kernel.
-      const gone = () => { try { process.kill(pid, 0); return false; } catch { return true; } };
-      for (let i = 0; i < 400 && !gone(); i++) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
-      expect(gone()).toBe(true);
+      waitForExit(pid);
       const dead = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 1_500 });
       expect(dead.tmuxFailed).toEqual([]);
     } finally {
@@ -318,6 +324,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
 
     const killed = spawnSync(realTmux!, ['-S', deadSocket, 'kill-server'], { stdio: 'ignore' });
     expect(killed.status).toBe(0);
+    waitForExit(deadPid);
     rmSync(liveSocket, { force: true });
 
     const previousPath = process.env.PATH;
