@@ -46435,7 +46435,11 @@ function setupWorkerHandlers(
     if (ingestedNativeDelivery) {
       completeWorkerOrdinaryImDelivery(worker, ingestedNativeDelivery.turnId, ingestedNativeDelivery.context);
     }
-    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
+    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg),
+      sessionController.preparedOriginFor(
+        msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
+        admission.context,
+      ));
     if (admission.kind === 'reject') {
       logRejected(admission.reason);
       applyLiveWorkerRevokeBackstop(admission.reason);
