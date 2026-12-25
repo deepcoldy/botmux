@@ -62,9 +62,9 @@ A group trigger requires both an explicit owner mention and a prefix by default:
 The model receives `How should we answer this?` without `/ai`. A prefix must be a complete leading token: `/ai` matches neither `/aix` nor `/ai-pause`. Prefix removal affects only model input; `/ai /stop` cannot become a management command.
 
 - `requireMention`: require an owner mention in groups; default `true`. Set false to allow prefix-only routing.
-- `triggerPrefixes`: default `['/ai', '!ai']`; Dashboard accepts comma- or whitespace-separated values. Built-in management commands, `/substitute`, and pause/resume commands are reserved.
+- `triggerPrefixes`: default `['/ai', '!ai']`; Dashboard accepts comma- or whitespace-separated values. Built-in management commands, `/substitute`, and pause/resume commands are reserved. An explicitly saved empty array `[]` means **no trigger prefix is required**: `groupRequirePrefix` / `dmRequirePrefix` are then inactive (their preferences are retained and take effect again once prefixes are added), while the group `requireMention`, allow/block lists, sender filters, keywords, and owner-presence pause still apply. Omitting the field keeps the default prefixes.
 - `groupRequirePrefix`: require a prefix in groups; default `true`.
-- `dmRequirePrefix`: require a prefix in DMs; default `false`.
+- `dmRequirePrefix`: require a prefix in DMs; default `true`.
 - `keywords`: optional case-insensitive substring filter with the same semantics as legacy substitute keywords.
 - `trustedSenderOpenIds`: these senders may omit the prefix, but still need a mention when `requireMention=true`. This never bypasses authorization, read-only policy, deny-lists or external-chat boundaries.
 - `ignoredSenderOpenIds`: always ignore these senders.
