@@ -40,7 +40,10 @@ export function matchesPersonalSignature(text: string, template: string): boolea
   const body = text.trimEnd();
   if (body === template || body.endsWith('\n' + template)) return true;
   const parts = template.split(fields);
-  if (parts.length === 1 || !parts.some((part, i) => i % 2 === 0 && part.trim())) return false;
+  if (parts.length === 1) {
+    return [...signaturePostForms(template)].some(form => form.trim() && (body === form || body.endsWith('\n' + form)));
+  }
+  if (!parts.some((part, i) => i % 2 === 0 && part.trim())) return false;
   const lines = template.split('\n').length;
   const bodyLines = body.split('\n');
   if (bodyLines.length <= lines) return false;

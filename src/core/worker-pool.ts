@@ -2877,19 +2877,18 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
   const appId = ds.larkAppId;
   const owns = () => !ds.worker && ds.session === session && ds.larkAppId === appId
     && session.status === 'active' && !isSessionTransferring(ds);
-  if (!owns() || !WorkerOutputJournal.exists(dataDir, appId, session.sessionId)) return;
+  if (!owns()) return;
   const journal = outputDeliveryJournal(dataDir, appId);
-  // Runs every 5s for every cold session and nearly all producer journals are
-  // empty: skip the open+readdir while the directory is unchanged since the
-  // last empty read, unless the delivery journal still has unsettled work.
-  if (WorkerOutputJournal.knownEmpty(dataDir, appId, session.sessionId) && !journal.hasUnsettled(session.sessionId)) return;
-  const producer = new WorkerOutputJournal(dataDir, appId, session.sessionId);
-  const fileCopy = new Map(producer.readPending().map(snapshot => [snapshot.id, snapshot]));
-  if (fileCopy.size === 0 && !journal.hasUnsettled(session.sessionId)) return;
+  const hasProducer = WorkerOutputJournal.exists(dataDir, appId, session.sessionId);
+  const unsettled = journal.hasUnsettled(session.sessionId);
+  if (!unsettled && (!hasProducer || WorkerOutputJournal.knownEmpty(dataDir, appId, session.sessionId))) return;
+  const producer = hasProducer ? new WorkerOutputJournal(dataDir, appId, session.sessionId) : undefined;
+  const fileCopy = new Map(producer?.readPending().map(snapshot => [snapshot.id, snapshot] as const));
+  if (fileCopy.size === 0 && !unsettled) return;
   const removeProducerCopy = (record: OutputDeliveryRecord): void => {
     const copy = fileCopy.get(record.id);
     if (!copy || copy.fingerprint !== record.fingerprint || !owns()) return;
-    try { producer.remove(copy); }
+    try { producer?.remove(copy); }
     catch (error) { logger.warn(`[${tag(ds)}] Settled IM reply cleanup deferred: ${String(error)}`); }
   };
   const controller = controllerForSession(ds);
@@ -2935,7 +2934,26 @@ async function recoverColdImReplies(ds: DaemonSession): Promise<void> {
   for (const record of journal.pending(session.sessionId)) {
     if (!owns()) break;
     const { sink, output } = record;
-    if (sink.kind !== 'im' || !sink.answerRequired || output.codexAppSettlement) continue;
+    if (sink.kind !== 'im') continue;
+    // A durable owner rejection authorizes only its auxiliary notice. It
+    // survives removal of the producer file and has no answer to replay.
+    if (record.ownerSendFailure) {
+      if (output.codexAppSettlement && record.ownerFailureNoticeDone) continue;
+      await coordinator.deliver(record, {
+        owns,
+        process: async (stored, control) => {
+          if (!stored.ownerSendFailure || stored.sink.kind !== 'im') return;
+          assertFrozenImDeliveryAllowed(ds, stored.sink);
+          const receipt = await recoverOwnerFailureNotice(ds, control, stored.sink.context.target);
+          // Only a live native processor may advance the FIFO and ACK.
+          return stored.output.codexAppSettlement ? undefined : receipt;
+        },
+        settled: removeProducerCopy,
+        error: error => logger.warn(`[${tag(ds)}] Cold owner-failure recovery: ${String(error)}`),
+      });
+      continue;
+    }
+    if (!producer || !sink.answerRequired || output.codexAppSettlement) continue;
     await coordinator.deliver(record, {
       owns,
       process: async (stored, control) => {
@@ -47391,6 +47409,26 @@ async function sendSubstituteOwnerFailureNotice(
     });
 }
 
+async function recoverOwnerFailureNotice(
+  ds: DaemonSession, control: OutputDeliveryControl, target?: FrozenSessionReplyTarget,
+): Promise<OutputReceipt | undefined> {
+  const { output: msg, ownerSendFailure: code, ownerFailureNoticeDone } = control.record;
+  if (!code || !control.owns()) return;
+  if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${code}`, msg.turnId)) publishAttentionPatch(ds);
+  if (!ownerFailureNoticeDone) {
+    try {
+      await sendSubstituteOwnerFailureNotice(ds, msg, code, target, requireCallbacks().sessionReply);
+    } catch (error) {
+      if (!isPermanentSubstituteOwnerNoticeError(error)) {
+        logger.warn(`[${tag(ds)}] Owner-send failure notice recovery deferred: ${String(error)}`);
+        return;
+      }
+    }
+    control.finishOwnerFailureNotice?.();
+  }
+  return { status: 'suppressed', owner: 'rejected:substitute_owner_send_failed' };
+}
+
 /** Acquire publication before the reply-card lock. Explicit CLI finals and
  * all automatic IM final producers therefore share one publication authority. */
 async function deliverFinalOutputWithOutputControl(
@@ -47442,18 +47480,7 @@ async function deliverFinalOutputWithOutputControl(
   };
   if (control.record.sink.kind !== 'im') return dispatch();
   const ownerFailure: OutputReceipt = { status: 'suppressed', owner: 'rejected:substitute_owner_send_failed' };
-  if (control.record.ownerSendFailure) {
-    const code = control.record.ownerSendFailure;
-    if (raiseDaemonAttention(ds, 'blocked', `Owner bridge send failed: ${code}`, msg.turnId)) publishAttentionPatch(ds);
-    try {
-      await sendSubstituteOwnerFailureNotice(ds, msg, code, target, requireCallbacks().sessionReply);
-    } catch (error) {
-      if (isPermanentSubstituteOwnerNoticeError(error)) return ownerFailure;
-      logger.warn(`[${t}] Owner-send failure notice recovery deferred: ${error instanceof Error ? error.message : String(error)}`);
-      return undefined;
-    }
-    return ownerFailure;
-  }
+  if (control.record.ownerSendFailure) return recoverOwnerFailureNotice(ds, control, target);
   const internalBridgeFinal = isInternalBridgeFinal(control.record.sink, msg);
   let receipt: OutputReceipt | undefined;
   const ledger = new TurnSendLedger(config.session.dataDir);
@@ -50361,6 +50388,7 @@ function deliverFinalOutput(
           });
           try {
             await sendSubstituteOwnerFailureNotice(ds, msg, err.code, frozenReplyTarget, cb.sessionReply);
+            outputControl?.finishOwnerFailureNotice?.();
           } catch (noticeError) {
             // The durable owner failure is already recorded, but its only
             // user-facing explanation is not. Keep the output recoverable so

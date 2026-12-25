@@ -45,6 +45,8 @@ export interface OutputDeliveryRecord extends OutputSnapshot {
   state: 'pending' | 'processing' | 'settled' | 'blocked' | 'rejected';
   /** Persisted before any auxiliary notice or native FIFO settlement. */
   ownerSendFailure?: string;
+  /** Notice delivered or permanently withdrawn. Does not imply a native ACK. */
+  ownerFailureNoticeDone?: boolean;
   receipt?: OutputReceipt;
   reason?: string;
 }
@@ -141,6 +143,15 @@ export class OutputDeliveryJournal {
       this.db.prepare('UPDATE outputs SET value=?,updated_at=? WHERE id=? AND owner=?')
         .run(JSON.stringify(record), Date.now(), id, owner);
       return true;
+    });
+  }
+  finishOwnerFailureNotice(id: string, owner: string): void {
+    this.transaction(() => {
+      const record = this.read(id);
+      if (!record?.ownerSendFailure || !this.owns(id, owner)) throw new Error('output_authority_changed');
+      record.ownerFailureNoticeDone = true;
+      this.db.prepare('UPDATE outputs SET value=?,updated_at=? WHERE id=? AND owner=?')
+        .run(JSON.stringify(record), Date.now(), id, owner);
     });
   }
   complete(id: string, owner: string, receipt: OutputReceipt): boolean {

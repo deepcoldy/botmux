@@ -22,6 +22,7 @@ export interface OutputDeliveryControl {
    * auxiliary notice, so the outer journal must remain recoverable. */
   ownerSendFailureNoticePending?: boolean;
   recordOwnerSendFailure?(code: string): boolean;
+  finishOwnerFailureNotice?(): void;
   freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
   readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;
   owns(): boolean;
@@ -58,6 +59,10 @@ export class OutputDeliveryCoordinator {
       // A prior holder could persist an owner rejection between read and claim.
       current = this.journal.read(record.id)!;
       const receipt = await deps.process(current, { record: current, owns,
+        finishOwnerFailureNotice: () => {
+          this.journal.finishOwnerFailureNotice(record.id, owner);
+          current.ownerFailureNoticeDone = true;
+        },
         recordOwnerSendFailure: code => {
           if (!owns()) throw new Error('output_authority_changed');
           const first = this.journal.recordOwnerSendFailure(record.id, owner, code);

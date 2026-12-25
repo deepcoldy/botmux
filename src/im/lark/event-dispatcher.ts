@@ -2918,17 +2918,16 @@ const SUBSTITUTE_TRIGGER_MESSAGE_TYPES = new Set(['text', 'post']);
 function isPersonalPostEcho(larkAppId: string, message: any, sender: any): boolean {
   if (message.message_type !== 'post' || sender?.sender_type !== 'user') return false;
   const mode = resolveEffectiveSubstituteMode(larkAppId);
-  if (!mode?.personalSubstitute?.ownerSendSignature?.includes('@{{bot}}')) return false;
+  if (!mode?.personalSubstitute) return false;
   const identity = {
     openId: sender.sender_id?.open_id, unionId: sender.sender_id?.union_id,
     userId: sender.sender_id?.user_id, senderType: sender.sender_type,
   };
   if (!isPersonalSubstituteOwnerSender(mode, identity)) return false;
   if (isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id)) return true;
-  const self = getBot(larkAppId).botOpenId;
+  const { botOpenId: self, botName } = getBot(larkAppId);
   try {
     const body = resolvePostBody(JSON.parse(message.content));
-    let mentioned = false;
     for (const row of body.content) {
       if (!Array.isArray(row)) continue;
       for (const [i, node] of row.entries()) {
@@ -2937,11 +2936,16 @@ function isPersonalPostEcho(larkAppId: string, message: any, sender: any): boole
         const isSelf = id === larkAppId || (self && (id === self || message.mentions?.some(
           (m: any) => m.key === id && mentionOpenId(m) === self)));
         if (!isSelf) continue;
-        mentioned = true;
         row[i] = { tag: 'text', text: '@{{bot}}' };
       }
     }
-    return mentioned && isSignedPersonalSubstituteMessage(mode, identity, extractPostListenerText(body));
+    // Preserve row boundaries (including empty signature lines) and link
+    // destinations without changing ordinary command/mention routing.
+    const text = body.content.map(row => extractPostListenerText({ content: [row] }) || ' ').join('\n');
+    if (isSignedPersonalSubstituteMessage(mode, identity, text)) return true;
+    // The sender falls back to a literal bot name when no scoped ID is known.
+    return !!mode.personalSubstitute.ownerSendSignature?.includes('@{{bot}}')
+      && isSignedPersonalSubstituteMessage(mode, identity, text.replaceAll('@' + (botName || 'bot'), '@{{bot}}'));
   } catch { return false; }
 }
 
@@ -9037,7 +9041,7 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
-      if (chatType === 'group' && isPersonalPostEcho(larkAppId, message, sender)) return;
+      if (isPersonalPostEcho(larkAppId, message, sender)) return;
       const visibleThreadReply = larkThreadReply(message);
       if (visibleThreadReply) {
         rememberVisibleThreadMessage(larkAppId, visibleThreadReply.rootMessageId, messageId);

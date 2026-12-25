@@ -1178,6 +1178,7 @@ async function flushEventWork() {
 
 function setupBotState(opts?: {
   botOpenId?: string | undefined;
+  botName?: string;
   chatGrants?: Record<string, string[]>;
   globalGrants?: string[];
   /** 整群 talk 授权（owner 在群里裸 `/grant` 写入的 chat_id 列表）。 */
@@ -1272,6 +1273,7 @@ function setupBotState(opts?: {
       substituteTopicSessions: opts?.substituteTopicSessions,
       substituteMode: opts?.substituteMode,
 	    },
+    botName: opts?.botName,
     botOpenId: opts && 'botOpenId' in opts ? opts.botOpenId : MY_OPEN_ID,
     resolvedAllowedUsers: opts?.allowedUsers ?? [],
     // P1c 黑名单字段：假 bot 默认空名单，与 makeBotState 生产默认值对齐；
@@ -9728,6 +9730,34 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it.each(['本条消息由AI回答', '🤖 [Demo](https://example.org/open) 回复',
+    '**AI** 回复\n\n[Demo](https://example.org/open) · {{model}}',
+    '🤖 @{{bot}} 回复 · by {{model}}'])('drops a signed owner post without receipt evidence: %s', async signature => {
+    const { substituteOwnerMessage } = await import('../src/core/substitute-owner-post.js');
+    setupBotState({ botOpenId: MY_OPEN_ID, botName: 'Demo', cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', ownerSendSignature: signature, ownerPresencePauseMinutes: 5,
+      requireMention: false, groupRequirePrefix: false,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const send = async (id: string, signed: boolean) => {
+      const suffix = signature.replace('{{model}}', 'Demo 1');
+      const post = substituteOwnerMessage(signed ? 'answer\n\n' + suffix : 'answer', suffix, { name: 'Demo' });
+      expect(post.msg_type).toBe('post');
+      await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: id,
+        messageType: 'post', content: post.content,
+      }));
+      await flushEventWork();
+    };
+    await send('om_echo', true);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+    await send('om_manual', false);
+    expect(personalRuntimeFixture.noteOwner).toHaveBeenCalled();
   });
 
   it('personalSubstitute: suppresses a native bot signature before receipt without swallowing manual mentions', async () => {

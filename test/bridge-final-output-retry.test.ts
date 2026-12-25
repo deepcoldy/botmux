@@ -706,7 +706,29 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     }
   });
 
-  it.each(['initial', 'recovery'] as const)(
+  it('recovers only the auxiliary notice after a workerless restart without producer evidence', async () => {
+    const reply = vi.fn().mockRejectedValueOnce(new Error('temporarily offline')).mockResolvedValue('om_notice');
+    const { ds, journal, record, target } = durableOwnerFixture('chat', reply);
+    ds.worker = null;
+    try {
+      const lease = journal.newOwner();
+      expect(journal.claim(record.id, lease)).toBe(true);
+      journal.recordOwnerSendFailure(record.id, lease, 'owner_not_authorized');
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      await vi.advanceTimersByTimeAsync(55_000);
+      expect(reply).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(reply).toHaveBeenCalledTimes(2);
+      expect(reply.mock.calls[1][5]).toMatchObject({
+        responseKind: 'auxiliary', replyTarget: target, uuid: reply.mock.calls[0][5].uuid,
+      });
+      expect(reply.mock.calls[1][1]).not.toContain('final answer');
+      expect(substituteOwnerMocks.send).not.toHaveBeenCalled();
+      expect(journal.read(record.id)?.state).toBe('settled');
+    } finally { setActiveSessionsRegistry(undefined); journal.close(); }
+  });
+
+  it.each(['initial', 'recovery', 'cold'] as const)(
     'durable owner failure: a withdrawn notice settles without pinning the native FIFO (%s)', async stage => {
       const ds = makeDs();
       ds.adoptedFrom = undefined;
@@ -748,7 +770,16 @@ describe('Bridge final_output delivery (P2 retry)', () => {
           const oldOwner = journal.newOwner();
           expect(journal.claim(record.id, oldOwner)).toBe(true);
           expect(journal.recordOwnerSendFailure(record.id, oldOwner, 'owner_not_authorized')).toBe(true);
+          if (stage === 'cold') ds.worker = null;
           await vi.advanceTimersByTimeAsync(61_000);
+          if (stage === 'cold') {
+            await vi.advanceTimersByTimeAsync(20_000);
+            expect(sessionReply).toHaveBeenCalledOnce();
+            expect(journal.read(record.id)?.state).not.toBe('settled');
+            expect(ds.session.codexAppDispatchLedger?.[0]?.turnId).toBe('twin');
+            ds.worker = worker;
+            await vi.advanceTimersByTimeAsync(10_000);
+          }
         }
         await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
           type: 'codex_app_dispatch_persisted', requestId: `withdrawn-${stage}`, ok: true,
