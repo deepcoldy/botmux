@@ -1507,9 +1507,19 @@ function readCodexTokenAggregateCached(
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
     nextHistoryEarliestOffset = null;
-  } else if (isFullScan || reuseTrackedReplay || windowCoversHistory) {
-    // Tracked replay starts at the earliest source offset and rederives the
-    // finalize state; a covered oversized window has the same property.
+  } else if (isFullScan) {
+    nextConfirmedAttributionIncomplete = freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+    nextHistoryEarliestOffset = null;
+  } else if (reuseTrackedReplay) {
+    // Tracked replay rederives the finalize state (derived not latched), but
+    // the raw confirmed latch must survive: the window only re-folds the latest
+    // governing sources and a later oversized/EIO window may lose the older
+    // history. Preserve the oldest known source offset for that later check.
+    nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+    nextHistoryEarliestOffset = carriedHistoryEarliestOffset ?? candidateReplayBaseOffset;
+  } else if (windowCoversHistory) {
     nextConfirmedAttributionIncomplete = freshPreviewRaw;
     nextDerivedAttributionIncomplete = freshPreviewDerived;
     nextHistoryEarliestOffset = null;
