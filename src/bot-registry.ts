@@ -4169,7 +4169,9 @@ let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null =
 let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
 interface PricingDiskEntry {
   appId: string | undefined;
-  disabled: boolean;
+  /** Mirrors the rows `loadBotConfigs` actually starts: not disabled, not a
+   *  retired CLI, and free of managed-activation lifecycle markers. */
+  runnable: boolean;
   pricing: PricingOverrides | undefined;
 }
 
@@ -4428,13 +4430,35 @@ export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
 }
 
 /**
+ * Whether a raw bots.json row is one a normal daemon/worker process can run.
+ * Mirrors the skip set in {@link loadBotConfigs}: disabled slots, retired CLIs
+ * and rows still inside managed activation (pending/deactivating/starting/
+ * committed) never own a session, so without BOTMUX_BOT_INDEX they must not
+ * count as a candidate for an appId. The indexed path still selects the exact
+ * slot (a managed-activation daemon boots that slot under matching env).
+ */
+function isRunnablePricingEntry(entry: Record<string, unknown>): boolean {
+  if (isBotEntryDisabled(entry)) return false;
+  if (retiredCli(entry.cliId)) return false;
+  if (
+    entry.activationPending === true
+    || entry.activationDeactivating !== undefined
+    || entry.activationStarting !== undefined
+    || entry.activationCommitted !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
  * Choose the bots.json row this process runs as. Duplicate hosted/direct rows
- * can share one larkAppId, and disabled rows keep their raw array slot, so a
- * last-row-wins Map may return another slot's pricing. The supervisor pins the
- * exact slot via BOTMUX_BOT_INDEX (still present in the worker control process,
- * stripped from CLI panes). Without that index, trust disk only when exactly
- * one enabled row matches; multiple enabled duplicates are ambiguous and the
- * caller should use the worker-transported own-bot env snapshot instead.
+ * can share one larkAppId, and disabled/pending rows keep their raw array slot,
+ * so a last-row-wins Map may return another slot's pricing. The supervisor pins
+ * the exact slot via BOTMUX_BOT_INDEX (still present in the worker control
+ * process, stripped from CLI panes). Without that index, trust disk only when
+ * exactly one runnable row matches; multiple runnable duplicates are ambiguous
+ * and the caller should use the worker-transported own-bot env snapshot instead.
  */
 function selectPricingDiskEntry(
   cache: NonNullable<typeof pricingOverridesCache>,
@@ -4449,13 +4473,13 @@ function selectPricingDiskEntry(
     }
   }
   const indices = cache.byAppId.get(larkAppId) ?? [];
-  const enabled = indices
+  const runnable = indices
     .map((i) => cache.entries[i])
-    .filter((entry): entry is PricingDiskEntry => entry !== undefined && !entry.disabled);
-  if (enabled.length === 1) return { status: 'found', pricing: enabled[0]!.pricing };
-  if (enabled.length > 1) return { status: 'ambiguous' };
-  // No enabled row (missing, or disabled-only): the disk is not authoritative
-  // for a running process; let the own-bot env snapshot answer.
+    .filter((entry): entry is PricingDiskEntry => entry !== undefined && entry.runnable);
+  if (runnable.length === 1) return { status: 'found', pricing: runnable[0]!.pricing };
+  if (runnable.length > 1) return { status: 'ambiguous' };
+  // No runnable row (missing, or only disabled/pending/retired slots): the
+  // disk is not authoritative for a running process; use the own-bot env.
   return { status: 'ambiguous' };
 }
 
@@ -4487,12 +4511,12 @@ export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides 
         const entries: PricingDiskEntry[] = Array.isArray(raw)
           ? raw.map((value: unknown): PricingDiskEntry => {
               if (!value || typeof value !== 'object' || Array.isArray(value)) {
-                return { appId: undefined, disabled: false, pricing: undefined };
+                return { appId: undefined, runnable: false, pricing: undefined };
               }
               const entry = value as Record<string, unknown>;
               return {
                 appId: typeof entry.larkAppId === 'string' ? entry.larkAppId : undefined,
-                disabled: isBotEntryDisabled(entry),
+                runnable: isRunnablePricingEntry(entry),
                 pricing: normalizePricingOverrides(entry.pricing),
               };
             })
@@ -4515,8 +4539,8 @@ export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides 
       }
       const selection = selectPricingDiskEntry(pricingOverridesCache, larkAppId);
       if (selection.status === 'found') return selection.pricing;
-      // Ambiguous (duplicate enabled rows without an index, or disabled-only):
-      // do not guess a row; fall through to the own-bot env snapshot.
+      // Ambiguous (multiple runnable rows without an index, or no runnable
+      // row): do not guess a slot; fall through to the own-bot env snapshot.
     } catch { /* isolated send: disk is intentionally unreadable */ }
   }
   if (process.env.BOTMUX_LARK_APP_ID === larkAppId

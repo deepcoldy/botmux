@@ -689,6 +689,26 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
   });
 
+  it('uses the sole runnable row when duplicates are pending, deactivating, retired, or activating', () => {
+    // No BOTMUX_BOT_INDEX and no env snapshot (offline host CLI with an empty
+    // registry): non-runnable slots must not count as a second candidate.
+    const cases: Array<Record<string, unknown>> = [
+      { activationPending: true },
+      { activationDeactivating: { jobId: 'job-1' } },
+      { activationStarting: { appId: 'app_life', jobId: 'job-1' } },
+      { activationCommitted: { appId: 'app_life', jobId: 'job-1' } },
+      { cliId: 'gemini' },
+    ];
+    for (const marker of cases) {
+      writeFileSync(botsFile, JSON.stringify([
+        { larkAppId: 'app_life', larkAppSecret: 's', cliId: 'claude-code', pricing: { usdCny: 7.5 } },
+        { larkAppId: 'app_life', larkAppSecret: 's', pricing: { usdCny: 99 }, ...marker },
+      ]));
+      expect(botRegistry.resolveBotPricingOverrides('app_life'), JSON.stringify(marker))
+        .toEqual({ usdCny: 7.5 });
+    }
+  });
+
   it('registers costDisplay in bot-config-store and persists sparsely via card-prefs-store', async () => {
     const spec = findConfigField('costDisplay');
     expect(spec).toBeDefined();
