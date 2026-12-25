@@ -79,6 +79,8 @@ export interface FleetProcState {
   /** Durable birth identity for reclaiming this exact process generation after
    * supervisor death without ever signaling a recycled or cross-namespace PID. */
   processStart?: string;
+  /** Linux PID namespace inode for the same generation; absent on other platforms. */
+  pidNamespace?: string;
 }
 
 export interface FleetState {

@@ -446,13 +446,24 @@ export interface FleetStatusJsonMember {
   appId: string | null;
   pid: number | null;
   status: string;
-  alive: boolean;
+  alive: boolean | null;
   restarts: number;
   lastExitCode: number | null;
   startedAt: string | null;
   version: string | null;
   ipcPort: number | null;
   larkWs: string | null;
+}
+
+/** Use identity-attested liveness when projection supplied it. The fallback
+ * keeps this formatter compatible with lightweight synthetic/test rows; real
+ * `status --json` snapshots always opt into member inspection. */
+export function fleetStatusRowAttestedAlive(row: FleetStatusRow): boolean | null {
+  return row.attestedAlive === undefined ? row.alive : row.attestedAlive;
+}
+
+function isActiveFleetMemberStatus(status: FleetStatusRow['status']): boolean {
+  return status === 'online' || status === 'launching';
 }
 
 export function buildFleetStatusJsonPayload(input: {
@@ -466,31 +477,49 @@ export function buildFleetStatusJsonPayload(input: {
 }) {
   const { status, dashboardProcessName, cliVersion, dashboardPort, members, legacyPm2Alive, inSandbox } = input;
   const dashRow = status.rows.find(r => r.entry === 'dashboard' || r.name === dashboardProcessName);
+  const dashAlive = dashRow ? fleetStatusRowAttestedAlive(dashRow) : undefined;
   const supervisorUnknown = status.supervisorVerification === 'unverifiable';
-  const anyRowAlive = status.rows.some(r => r.alive);
+  const anyRowAlive = status.rows.some(r => isActiveFleetMemberStatus(r.status) && fleetStatusRowAttestedAlive(r) === true);
+  const anyRowUnknown = status.rows.some(r => isActiveFleetMemberStatus(r.status) && fleetStatusRowAttestedAlive(r) === null);
   const fleetRunning: boolean | null = status.supervisorAlive || anyRowAlive
     ? true
-    : supervisorUnknown
+    : supervisorUnknown || anyRowUnknown
       ? null
       : false;
   const dashComingUp: boolean | null = dashRow
-    ? (dashRow.status === 'launching'
-      ? true
-      : dashRow.status === 'online'
-        ? dashRow.alive
-        : false)
+    ? dashAlive === null
+      ? null
+      : dashRow.status === 'launching'
+        ? dashAlive || status.supervisorAlive
+          ? true
+          : supervisorUnknown
+            ? null
+            : false
+        : dashRow.status === 'online'
+          ? dashAlive!
+          : false
     : status.supervisorAlive || supervisorUnknown
       ? null
       : false;
   const dashStatus = dashRow
-    ? (dashRow.status === 'online' && !dashRow.alive ? 'dead?' : dashRow.status)
+    ? dashRow.status === 'online' && dashAlive === false
+      ? 'dead?'
+      : dashRow.status === 'online' && dashAlive === null
+        ? 'unknown'
+        : dashRow.status === 'launching' && dashAlive === null
+          ? 'pending'
+          : dashRow.status
     : status.supervisorAlive
       ? 'pending'
       : supervisorUnknown
         ? 'unknown'
         : 'stopped';
   const dashRunning: boolean | null = dashRow
-    ? (dashRow.status === 'online' && dashRow.alive)
+    ? dashRow.status === 'online'
+      ? dashAlive!
+      : dashRow.status === 'launching' && dashAlive === null
+        ? null
+        : false
     : (status.supervisorAlive || supervisorUnknown ? null : false);
 
   return {
@@ -509,7 +538,7 @@ export function buildFleetStatusJsonPayload(input: {
       comingUp: dashComingUp,
       status: dashStatus,
       pid: dashRow && dashRow.pid > 0 ? dashRow.pid : null,
-      alive: dashRow ? dashRow.alive : (status.supervisorAlive || supervisorUnknown ? null : false),
+      alive: dashRow ? dashAlive! : (status.supervisorAlive || supervisorUnknown ? null : false),
       restarts: dashRow?.restarts ?? 0,
       lastExitCode: dashRow?.lastExitCode ?? null,
       startedAt: dashRow?.startedAt ?? null,

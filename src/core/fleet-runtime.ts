@@ -47,9 +47,11 @@ import { scrubDetachedRestartEnvRefresh } from './restart-env-refresh.js';
 import type { RestartEnvFallback } from './restart-env-refresh.js';
 import { scrubCoreOnlyServiceEnv, stripDashboardH5Env, stripPeerForwardEnv, withoutCoreOnlyFrozenLoopback } from '../utils/child-env.js';
 import { scrubSessionTempEnv } from './session-temp.js';
+import { canFleetIdentityProvePidReuse } from '../utils/process-identity.js';
 import { findQuotaFallbackCycles } from '../services/quota-fallback.js';
 import { findRetiredCliBots } from '../adapters/cli/retired-cli.js';
 import {
+  builtinFleetEntryMatches,
   inspectFleetProcess,
   signalAttestedFleetProcess,
   type FleetProcessAttestation,
@@ -661,13 +663,27 @@ export interface FleetStatusRow {
   appId: string;
   pid: number;
   status: FleetProcState['status'];
+  /** Legacy kill-0 liveness used by text output and operational health checks. */
   alive: boolean;
+  /** Identity-attested liveness for `status --json`: exact=true, stale=false,
+   * unverifiable/missing required birth identity=null. Undefined unless the
+   * caller explicitly opts into member inspection. */
+  attestedAlive?: boolean | null;
   restarts: number;
   lastExitCode: number | null;
   startedAt: string | null;
   entry?: FleetProcState['entry'];
   external?: boolean;
   configHash?: string;
+  processStart?: string;
+  pidNamespace?: string;
+}
+
+export interface FleetStatusProjectionOptions extends InspectFleetProcessOptions {
+  /** Inspect each active member's persisted generation and command line. This
+   * is deliberately opt-in: status --json pays for the stronger evidence while
+   * hot polling/health paths keep their existing single kill-0 projection. */
+  inspectMembers?: boolean;
 }
 
 export interface FleetStatus {
@@ -680,14 +696,62 @@ export interface FleetStatus {
   runtimeFiles?: RuntimeFileHealth;
 }
 
+function hasRequiredMemberBirthIdentity(p: FleetProcState): boolean {
+  if (!p.processStart || !canFleetIdentityProvePidReuse(p.processStart)) return false;
+  // Linux can prove cross-namespace reuse only when the generation's namespace
+  // was persisted. Other platforms have no namespace token and use birth+argv.
+  return process.platform !== 'linux' || !!p.pidNamespace;
+}
+
+function inspectMemberAlive(
+  p: FleetProcState,
+  runtime: FleetProcessIdentityRuntime,
+  options?: FleetStatusProjectionOptions,
+): boolean | null {
+  if (p.status === 'stopped' || p.status === 'errored') return false;
+  const namedEntry = p.name === DASHBOARD_PROCESS_NAME
+    ? 'dashboard' as const
+    : p.name === 'topic-index'
+      ? 'topic-indexer' as const
+      : undefined;
+  const entry = p.entry ?? namedEntry ?? 'daemon';
+  // Older rows did not persist `entry` / `external`. Match the status-member
+  // classifier's compatibility rules instead of treating every such row as a
+  // daemon: built-ins use their role marker, arbitrary external commands rely
+  // on exact birth+namespace plus an observable user-space command line.
+  const external = p.external === true
+    || (typeof p.configHash === 'string' && p.configHash.length > 0)
+    || (!p.appId && !p.entry && !namedEntry);
+  const inspection = inspectFleetProcess(
+    p.pid,
+    p.processStart,
+    p.pidNamespace,
+    commandLine => external
+      ? commandLine.trim().length > 0
+      : builtinFleetEntryMatches(entry, commandLine),
+    runtime,
+    true,
+    options,
+  );
+  if (inspection.status === 'stale') return false;
+  if (inspection.status === 'exact' && hasRequiredMemberBirthIdentity(p)) return true;
+  // inspectFleetProcess intentionally supports a legacy command-only bridge.
+  // JSON status must be stricter: without the generation identity required on
+  // this platform, even a matching command cannot prove this is the same member.
+  return null;
+}
+
 /**
  * Project a raw FleetState into a status view, cross-checking each recorded pid
  * with a liveness probe so a stale 'online' row whose daemon actually died is
- * reported alive:false. Pure over (state, isAlive) — unit-testable without HOME.
+ * reported alive:false. The legacy `alive` behavior stays cheap and compatible;
+ * `inspectMembers` additionally computes identity-attested liveness for JSON.
  */
 export function projectFleetStatus(
   state: FleetState | null,
   isAlive: (pid: number) => boolean = pidAlive,
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+  options?: FleetStatusProjectionOptions,
 ): FleetStatus {
   const supervisorPid = state?.supervisorPid ?? 0;
   const supervisorAlive = isAlive(supervisorPid);
@@ -696,19 +760,27 @@ export function projectFleetStatus(
     supervisorAlive,
     supervisorVerification: supervisorAlive ? 'exact' : 'stale',
     supervisorStartedAt: state?.supervisorStartedAt ?? '',
-    rows: (state?.procs ?? []).map((p) => ({
-      name: p.name,
-      appId: p.appId,
-      pid: p.pid,
-      status: p.status,
-      alive: isAlive(p.pid),
-      restarts: p.restarts,
-      lastExitCode: p.lastExitCode,
-      startedAt: p.startedAt,
-      ...(p.entry !== undefined ? { entry: p.entry } : {}),
-      ...(p.external !== undefined ? { external: p.external } : {}),
-      ...(p.configHash !== undefined ? { configHash: p.configHash } : {}),
-    })),
+    rows: (state?.procs ?? []).map((p) => {
+      const attestedAlive = options?.inspectMembers
+        ? inspectMemberAlive(p, runtime, options)
+        : undefined;
+      return {
+        name: p.name,
+        appId: p.appId,
+        pid: p.pid,
+        status: p.status,
+        alive: isAlive(p.pid),
+        ...(attestedAlive !== undefined ? { attestedAlive } : {}),
+        restarts: p.restarts,
+        lastExitCode: p.lastExitCode,
+        startedAt: p.startedAt,
+        ...(p.entry !== undefined ? { entry: p.entry } : {}),
+        ...(p.external !== undefined ? { external: p.external } : {}),
+        ...(p.configHash !== undefined ? { configHash: p.configHash } : {}),
+        ...(p.processStart !== undefined ? { processStart: p.processStart } : {}),
+        ...(p.pidNamespace !== undefined ? { pidNamespace: p.pidNamespace } : {}),
+      };
+    }),
   };
 }
 
@@ -728,10 +800,10 @@ export function readFleetStatus(
 export function readFleetStatusSnapshot(
   statePath: string = fleetStatePath(),
   runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
-  options?: InspectFleetProcessOptions,
+  options?: FleetStatusProjectionOptions,
 ) {
   const { kind, state } = readFleetStateSnapshot(statePath);
-  const status = projectFleetStatus(state);
+  const status = projectFleetStatus(state, undefined, runtime, options);
   if (state && state.supervisorPid > 1) {
     const inspection = inspectSupervisorState(state, runtime, options);
     status.supervisorVerification = inspection.status;

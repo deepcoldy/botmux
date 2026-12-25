@@ -18,6 +18,7 @@ import {
   fleetHealthMembers,
 } from '../src/core/fleet-runtime.js';
 import { writeFleetState } from '../src/core/fleet-state-store.js';
+import type { FleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import { freshProc, type FleetState } from '../src/core/fleet-supervisor-policy.js';
 import { sessionTempDir } from '../src/core/session-temp.js';
 import { resolveEntrySpawn, entryForSubcommand } from '../src/core/self-spawn.js';
@@ -64,6 +65,7 @@ describe('projectFleetStatus', () => {
     // 201 recorded 'online' but the probe says dead → alive:false (status must
     // never lie about liveness between the supervisor's reconcile ticks).
     expect(status.rows[1]).toMatchObject({ name: 'botmux-1', pid: 201, status: 'online', alive: false });
+    expect(status.rows.every(row => row.attestedAlive === undefined)).toBe(true);
   });
 
   it('null state → empty projection', () => {
@@ -82,6 +84,78 @@ describe('projectFleetStatus', () => {
     const status = projectFleetStatus(state); // real pidAlive
     expect(status.supervisorAlive).toBe(false);
     expect(status.rows[0].alive).toBe(false);
+  });
+});
+
+describe('identity-attested member projection', () => {
+  it('separates exact, recycled, legacy, unverifiable and wrong-command rows without changing raw alive', () => {
+    const state: FleetState = {
+      supervisorPid: 0,
+      supervisorStartedAt: '',
+      procs: [
+        { ...online('botmux-exact', 61), entry: 'daemon', processStart: 'birth-61', pidNamespace: 'pid:[100]' },
+        { ...online('botmux-recycled', 62), entry: 'daemon', processStart: 'recorded-old', pidNamespace: 'pid:[100]' },
+        { ...online('botmux-legacy', 63), entry: 'daemon' },
+        { ...online('botmux-unreadable', 64), entry: 'daemon', processStart: 'birth-64', pidNamespace: 'pid:[100]' },
+        { ...online('botmux-wrong-command', 65), entry: 'daemon', processStart: 'birth-65', pidNamespace: 'pid:[100]' },
+        { ...online('botmux-no-namespace', 66), entry: 'daemon', processStart: 'birth-66' },
+      ],
+    };
+    const evidence: Record<number, { identity?: string; commandLine?: string; namespace?: string }> = {
+      61: { identity: 'birth-61', commandLine: 'node /opt/dist/index-daemon.js', namespace: 'pid:[100]' },
+      62: { identity: 'current-unrelated', commandLine: 'node /opt/dist/index-daemon.js', namespace: 'pid:[100]' },
+      63: { identity: 'birth-63', commandLine: 'node /opt/dist/index-daemon.js', namespace: 'pid:[100]' },
+      64: { identity: 'birth-64', commandLine: undefined, namespace: 'pid:[100]' },
+      65: { identity: 'birth-65', commandLine: '/usr/bin/other-process', namespace: 'pid:[100]' },
+      66: { identity: 'birth-66', commandLine: 'node /opt/dist/index-daemon.js', namespace: 'pid:[100]' },
+    };
+    const runtime: FleetProcessIdentityRuntime = {
+      readIdentity: pid => evidence[pid]?.identity,
+      readCommandLine: pid => evidence[pid]?.commandLine,
+      readPidNamespace: pid => evidence[pid]?.namespace,
+      pidExists: () => true,
+    };
+
+    const status = projectFleetStatus(state, () => true, runtime, { inspectMembers: true });
+
+    // The legacy kill-0 value is retained for existing control paths, while the
+    // attested projection refuses to treat those raw PID hits as identity proof.
+    expect(status.rows.map(row => row.alive)).toEqual([true, true, true, true, true, true]);
+    expect(status.rows.map(row => row.attestedAlive)).toEqual([
+      true,
+      false,
+      null,
+      null,
+      false,
+      process.platform === 'linux' ? null : true,
+    ]);
+    expect(status.rows[0]).toMatchObject({ processStart: 'birth-61', pidNamespace: 'pid:[100]' });
+  });
+
+  it('keeps legacy Darwin lstart unknown while accepting the versioned birth format', () => {
+    const platform = vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    const legacy = 'Fri Nov 27 20:00:00 2026';
+    const versioned = 'lstart-utc-v1:Fri Nov 27 20:00:00 2026';
+    const identities: Record<number, string> = { 61: legacy, 62: versioned };
+    const runtime: FleetProcessIdentityRuntime = {
+      readIdentity: pid => identities[pid],
+      readCommandLine: () => 'node /opt/dist/index-daemon.js',
+      readPidNamespace: () => undefined,
+      pidExists: () => true,
+    };
+    try {
+      const status = projectFleetStatus({
+        supervisorPid: 0,
+        supervisorStartedAt: '',
+        procs: [
+          { ...online('botmux-legacy-darwin', 61), entry: 'daemon', processStart: legacy },
+          { ...online('botmux-versioned-darwin', 62), entry: 'daemon', processStart: versioned },
+        ],
+      }, () => true, runtime, { inspectMembers: true });
+      expect(status.rows.map(row => row.attestedAlive)).toEqual([null, true]);
+    } finally {
+      platform.mockRestore();
+    }
   });
 });
 

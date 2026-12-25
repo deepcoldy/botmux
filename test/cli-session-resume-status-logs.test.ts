@@ -22,6 +22,7 @@ import {
   readDashboardPortFile,
 } from '../src/cli/session-list-view.js';
 import { observeDeferredTopicBinding, writeDeferredTopicBinding } from '../src/core/deferred-topic-binding.js';
+import { fleetProcessIdentityRuntime } from '../src/core/fleet-process-identity.js';
 import { evaluateClosedSessionResumeEligibility } from '../src/core/session-resume-eligibility.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 import { spawnTsScript, tsEvalArgs } from './helpers/ts-runner.js';
@@ -1081,75 +1082,101 @@ describe('botmux status --json', () => {
 
   it('outputs structured daemon, dashboard, version, and PID fields when fleet-state is populated', async () => {
     const { configDir, dataDir, env } = createHermeticHome();
-    writeFileSync(join(configDir, '.dashboard-port'), '7891\n');
-    writeFileSync(join(configDir, 'fleet-state.json'), JSON.stringify({
-      supervisorPid: process.pid,
-      supervisorStartedAt: '2026-12-20T00:00:00.000Z',
-      procs: [
-        {
-          name: 'botmux-main',
-          appId: APP_ID,
-          pid: process.pid,
-          status: 'online',
-          restarts: 1,
-          lastExitCode: 0,
-          startedAt: '2026-12-20T00:00:01.000Z',
-        },
-        {
-          name: 'botmux-dashboard',
-          appId: '',
-          pid: process.pid,
-          status: 'online',
-          restarts: 0,
-          lastExitCode: null,
-          startedAt: '2026-12-20T00:00:02.000Z',
-        },
-      ],
-    }));
+    const { command, args } = tsEvalArgs('setInterval(() => {}, 10000)');
+    const children = [
+      spawn(command, [...args, '__supervisor'], { stdio: 'ignore' }),
+      spawn(command, [...args, '__daemon'], { stdio: 'ignore' }),
+      spawn(command, [...args, '__dashboard'], { stdio: 'ignore' }),
+    ];
+    const [supervisor, daemon, dashboard] = children;
+    try {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      for (const child of children) {
+        expect(fleetProcessIdentityRuntime.readIdentity(child.pid!)).toBeTruthy();
+      }
+      const identity = (pid: number) => ({
+        processStart: fleetProcessIdentityRuntime.readIdentity(pid),
+        pidNamespace: fleetProcessIdentityRuntime.readPidNamespace(pid),
+      });
+      writeFileSync(join(configDir, '.dashboard-port'), '7891\n');
+      writeFileSync(join(configDir, 'fleet-state.json'), JSON.stringify({
+        supervisorPid: supervisor.pid,
+        supervisorStartedAt: '2026-12-20T00:00:00.000Z',
+        supervisorProcessStart: fleetProcessIdentityRuntime.readIdentity(supervisor.pid!),
+        supervisorPidNamespace: fleetProcessIdentityRuntime.readPidNamespace(supervisor.pid!),
+        supervisorCommand: fleetProcessIdentityRuntime.readCommandLine(supervisor.pid!),
+        procs: [
+          {
+            name: 'botmux-main',
+            appId: APP_ID,
+            entry: 'daemon',
+            pid: daemon.pid,
+            status: 'online',
+            restarts: 1,
+            lastExitCode: 0,
+            startedAt: '2026-12-20T00:00:01.000Z',
+            ...identity(daemon.pid!),
+          },
+          {
+            name: 'botmux-dashboard',
+            appId: '',
+            entry: 'dashboard',
+            pid: dashboard.pid,
+            status: 'online',
+            restarts: 0,
+            lastExitCode: null,
+            startedAt: '2026-12-20T00:00:02.000Z',
+            ...identity(dashboard.pid!),
+          },
+        ],
+      }));
 
-    const registry = join(dataDir, 'dashboard-daemons');
-    mkdirSync(registry, { recursive: true });
-    writeFileSync(join(registry, `${APP_ID}.json`), JSON.stringify({
-      larkAppId: APP_ID,
-      ipcPort: 19999,
-      pid: process.pid,
-      botmuxVersion: '3.99.0-test',
-      lastHeartbeat: Date.now(),
-      larkConnection: {
-        state: 'connected',
-        since: Date.UTC(2026, 11, 20, 0, 0, 5),
-        attempts: 1,
-        lastInboundAt: null,
-      },
-    }));
+      const registry = join(dataDir, 'dashboard-daemons');
+      mkdirSync(registry, { recursive: true });
+      writeFileSync(join(registry, `${APP_ID}.json`), JSON.stringify({
+        larkAppId: APP_ID,
+        ipcPort: 19999,
+        pid: daemon.pid,
+        botmuxVersion: '3.99.0-test',
+        lastHeartbeat: Date.now(),
+        larkConnection: {
+          state: 'connected',
+          since: Date.UTC(2026, 11, 20, 0, 0, 5),
+          attempts: 1,
+          lastInboundAt: null,
+        },
+      }));
 
-    const res = await runCli(env, ['status', '--json']);
-    expect(res.status, res.stderr).toBe(0);
-    const parsed = JSON.parse(res.stdout);
-    expect(parsed.ok).toBe(true);
-    expect(parsed.running).toBe(true);
-    expect(parsed.dashboard).toMatchObject({
-      name: 'botmux-dashboard',
-      running: true,
-      status: 'online',
-      pid: process.pid,
-      alive: true,
-      port: 7891,
-    });
-    expect(parsed.daemons).toHaveLength(1);
-    expect(parsed.daemons[0]).toMatchObject({
-      name: 'botmux-main',
-      kind: 'daemon',
-      appId: APP_ID,
-      pid: process.pid,
-      status: 'online',
-      alive: true,
-      restarts: 1,
-      version: '3.99.0-test',
-      ipcPort: 19999,
-    });
-    expect(parsed.daemons[0].larkWs).toContain('connected');
-    expect(parsed.members).toHaveLength(2);
+      const res = await runCli(env, ['status', '--json']);
+      expect(res.status, res.stderr).toBe(0);
+      const parsed = JSON.parse(res.stdout);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.running).toBe(true);
+      expect(parsed.dashboard).toMatchObject({
+        name: 'botmux-dashboard',
+        running: true,
+        status: 'online',
+        pid: dashboard.pid,
+        alive: true,
+        port: 7891,
+      });
+      expect(parsed.daemons).toHaveLength(1);
+      expect(parsed.daemons[0]).toMatchObject({
+        name: 'botmux-main',
+        kind: 'daemon',
+        appId: APP_ID,
+        pid: daemon.pid,
+        status: 'online',
+        alive: true,
+        restarts: 1,
+        version: '3.99.0-test',
+        ipcPort: 19999,
+      });
+      expect(parsed.daemons[0].larkWs).toContain('connected');
+      expect(parsed.members).toHaveLength(2);
+    } finally {
+      for (const child of children) child.kill('SIGKILL');
+    }
   }, 30_000);
 
   it('returns port: null without crashing when .dashboard-port is a directory or out of TCP port range', async () => {
@@ -1275,6 +1302,75 @@ describe('botmux status --json', () => {
       });
     } finally {
       fakeSup.kill('SIGKILL');
+    }
+  }, 30_000);
+  it('attests member generation instead of trusting recycled PID liveness', async () => {
+    const { configDir, env } = createHermeticHome();
+    const { command, args } = tsEvalArgs('setInterval(() => {}, 10000)');
+    const dashboard = spawn(command, [...args, '__dashboard'], { stdio: 'ignore' });
+    try {
+      await new Promise(resolve => setTimeout(resolve, 150));
+      const pid = dashboard.pid!;
+      const processStart = fleetProcessIdentityRuntime.readIdentity(pid);
+      const pidNamespace = fleetProcessIdentityRuntime.readPidNamespace(pid);
+      expect(processStart).toBeTruthy();
+      const writeAndRead = async (identity: { processStart?: string; pidNamespace?: string } = {}) => {
+        writeFileSync(join(configDir, 'fleet-state.json'), JSON.stringify({
+          supervisorPid: 0,
+          supervisorStartedAt: '',
+          procs: [{
+            // Deliberately no `entry`: real/legacy rows rely on the dashboard
+            // process-name fallback rather than an explicit entry stamp.
+            name: 'botmux-dashboard',
+            appId: '',
+            pid,
+            status: 'online',
+            restarts: 0,
+            lastExitCode: null,
+            startedAt: '2026-12-20T00:00:00.000Z',
+            ...identity,
+          }],
+        }));
+        const res = await runCli(env, ['status', '--json']);
+        expect(res.status, res.stderr).toBe(0);
+        return JSON.parse(res.stdout);
+      };
+
+      // The PID is alive and has the right argv marker, but its recorded birth
+      // identity belongs to a different generation: this is PID reuse, not live.
+      const recycled = await writeAndRead({ processStart: 'recorded-old-generation', pidNamespace });
+      expect(recycled.supervisor.verification).toBe('stale');
+      expect(recycled.running).toBe(false);
+      expect(recycled.dashboard).toMatchObject({
+        running: false,
+        comingUp: false,
+        status: 'dead?',
+        alive: false,
+      });
+
+      // The exact same live process becomes provable only with its real birth
+      // identity (and namespace where the platform provides one).
+      const live = await writeAndRead({ processStart, pidNamespace });
+      expect(live.running).toBe(true);
+      expect(live.dashboard).toMatchObject({
+        running: true,
+        comingUp: true,
+        status: 'online',
+        alive: true,
+      });
+
+      // A legacy command-only match is still not enough to assert either live
+      // or dead: the JSON surface must preserve an explicit unknown tri-state.
+      const legacy = await writeAndRead();
+      expect(legacy.running).toBeNull();
+      expect(legacy.dashboard).toMatchObject({
+        running: null,
+        comingUp: null,
+        status: 'unknown',
+        alive: null,
+      });
+    } finally {
+      dashboard.kill('SIGKILL');
     }
   }, 30_000);
 });

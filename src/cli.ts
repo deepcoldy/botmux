@@ -101,6 +101,7 @@ import {
 import {
   buildFleetStatusJsonPayload,
   classifyFleetStatusMemberKind,
+  fleetStatusRowAttestedAlive,
   computeSessionDisplayStatus,
   formatActiveResumeMatchGuidance,
   formatAllListFooter,
@@ -5213,6 +5214,7 @@ async function cmdStatus(): Promise<void> {
   // InspectFleetProcessOptions).
   const { kind, status } = readFleetStatusSnapshot(undefined, undefined, {
     retryTimeoutMs: RETRY_PROCESS_IDENTITY_TIMEOUT_MS,
+    inspectMembers: jsonMode,
   });
   if (kind === 'unreadable') {
     const message = '无法读取 fleet-state.json，当前无法确认 daemon 状态。请检查状态文件是否可读且包含有效 JSON。';
@@ -5248,16 +5250,27 @@ async function cmdStatus(): Promise<void> {
     const parsedPort = readDashboardPortFile(portFile);
     const members = status.rows.map((r, i) => {
       const descriptor = r.appId ? descriptorByApp.get(r.appId) : undefined;
-      const shownStatus = r.status === 'online' && !r.alive ? 'dead?' : r.status;
+      const attestedAlive = fleetStatusRowAttestedAlive(r);
+      const shownStatus = r.status === 'online' && attestedAlive === false
+        ? 'dead?'
+        : r.status === 'online' && attestedAlive === null
+          ? 'unknown'
+          : r.status === 'launching' && attestedAlive === null
+            ? 'pending'
+            : r.status;
       const version = shownVerCells[i] === '-' ? null : shownVerCells[i]!;
-      const larkWs = r.appId ? formatLarkConnectionStatus(r, descriptor) : null;
+      const larkWs = r.appId
+        ? attestedAlive === null
+          ? 'unknown'
+          : formatLarkConnectionStatus({ ...r, alive: attestedAlive }, descriptor)
+        : null;
       return {
         name: r.name,
         kind: classifyFleetStatusMemberKind(r, DASHBOARD_PROCESS_NAME),
         appId: r.appId || null,
         pid: r.pid > 0 ? r.pid : null,
         status: shownStatus,
-        alive: r.alive,
+        alive: attestedAlive,
         restarts: r.restarts,
         lastExitCode: r.lastExitCode,
         startedAt: r.startedAt,
