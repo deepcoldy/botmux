@@ -55,15 +55,18 @@ export const WIKI_L1_HARD_MAX_LINES = 200;
 export const WIKI_L1_DEFAULT_MAX_BYTES = 16 * 1024;
 export const WIKI_L1_HARD_MAX_BYTES = 16 * 1024;
 export const WIKI_INBOX_MAX_LINES = 50;
+export const WIKI_MAX_OVERLAY_ROOTS = 4;
 
 const WIKI_CONFIG_MIN_LINES = 1;
 const WIKI_CONFIG_MIN_BYTES = 1024;
-const ALLOWED_WIKI_CONFIG_KEYS = new Set(['root', 'maxIndexLines', 'maxIndexBytes']);
+const ALLOWED_WIKI_CONFIG_KEYS = new Set(['root', 'overlays', 'maxIndexLines', 'maxIndexBytes']);
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
 const WINDOWS_DRIVE_ROOT_RE = /^[A-Za-z]:[\\/]/;
 
 export interface CompiledWikiConfig {
   root: string;
+  /** Optional read-only base wiki roots layered beneath `root` (lowest -> highest priority, max 4). */
+  overlays?: string[];
   maxIndexLines?: number;
   maxIndexBytes?: number;
 }
@@ -163,6 +166,24 @@ export interface WikiLintStats {
   indexedLinks: number;
   inboxNotes: number;
   indexLines: number;
+  ledgerEntities?: number;
+  ledgerRelations?: number;
+}
+
+export interface WikiBuildIndexResult {
+  root: string;
+  indexPath: string;
+  markdown: string;
+  lines: number;
+  bytes: number;
+  formalPages: number;
+  aliasEntries: number;
+  commitmentEntries: number;
+  ledgerEntities: number;
+  truncated: boolean;
+  written: boolean;
+  errors?: string[];
+  lint?: WikiLintReport;
 }
 
 export interface WikiLintReport {
@@ -276,6 +297,28 @@ export function normalizeCompiledWikiConfig(
 
   const strictBounds = opts?.strictBounds === true;
   const normalized: CompiledWikiConfig = { root };
+
+  if (record.overlays !== undefined) {
+    if (!Array.isArray(record.overlays) || record.overlays.length > WIKI_MAX_OVERLAY_ROOTS) {
+      return undefined;
+    }
+    const validOverlays: string[] = [];
+    const seen = new Set<string>([root]);
+    for (const rawOverlay of record.overlays) {
+      const overlayRoot = validateWikiRootSyntax(rawOverlay);
+      if (!overlayRoot) {
+        return undefined;
+      }
+      if (seen.has(overlayRoot)) {
+        return undefined;
+      }
+      seen.add(overlayRoot);
+      validOverlays.push(overlayRoot);
+    }
+    if (validOverlays.length > 0) {
+      normalized.overlays = validOverlays;
+    }
+  }
 
   if (record.maxIndexLines !== undefined) {
     if (

@@ -41,6 +41,7 @@ import {
   normalizeCompiledWikiConfig,
   renderWikiInboxNote,
   renderWikiL1Index,
+  validateCompiledWikiConfigHostRoots,
   validateCompiledWikiHostRoot,
   writeWikiInboxNote,
   WIKI_INBOX_KINDS,
@@ -8438,7 +8439,7 @@ export async function updateBotMemorySettings(
       if (reserved.some((r) => pathsOverlap(r, rootCheck.canonicalRoot))) {
         throw new BotMemoryError(409, 'wiki_dir_conflict');
       }
-      const hostCheck = validateCompiledWikiHostRoot(normalizedWiki.root, {
+      const hostCheck = validateCompiledWikiConfigHostRoots(normalizedWiki, {
         homeDir: resolved.homeDir,
         extraDenyRoots: denyRoots,
       });

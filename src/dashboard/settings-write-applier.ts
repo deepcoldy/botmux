@@ -25,7 +25,7 @@ import { config } from '../config.js';
 import { resolveBotsConfigFile } from '../core/config-dir.js';
 import {
   normalizeCompiledWikiConfig,
-  validateCompiledWikiHostRoot,
+  validateCompiledWikiConfigHostRoots,
   type CompiledWikiConfig,
 } from '../core/wiki/index.js';
 import { resolveDashboardCompiledWikiHostDenyRoots } from '../services/compiled-wiki-config-store.js';
@@ -803,7 +803,7 @@ export async function applySettingsWrite(
         extraDenyRoots: hostCtx?.extraDenyRoots,
       });
       if (!extraDenyRoots) return { ok: false, error: 'invalid_compiledWiki' };
-      const hostCheck = validateCompiledWikiHostRoot(next.root, {
+      const hostCheck = validateCompiledWikiConfigHostRoots(next, {
         homeDir,
         extraDenyRoots,
       });

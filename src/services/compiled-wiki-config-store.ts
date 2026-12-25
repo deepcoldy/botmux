@@ -12,7 +12,7 @@ import {
 } from '../core/protected-mcp-capabilities.js';
 import {
   normalizeCompiledWikiConfig,
-  validateCompiledWikiHostRoot,
+  validateCompiledWikiConfigHostRoots,
   type CompiledWikiConfig,
 } from '../core/wiki/index.js';
 import { collectCompiledWikiCliCredentialRoots } from '../core/wiki/cli-credential-roots.js';
@@ -390,7 +390,7 @@ export async function updateBotCompiledWikiConfig(
       extraDenyRoots: opts?.extraDenyRoots,
     });
     if (!extraDenyRoots) return { ok: false, reason: 'invalid_compiled_wiki' };
-    const hostCheck = validateCompiledWikiHostRoot(normalized.root, {
+    const hostCheck = validateCompiledWikiConfigHostRoots(normalized, {
       homeDir,
       extraDenyRoots,
     });

@@ -663,3 +663,221 @@ export function prepareSessionWikiPointer(opts: {
     diagnostics,
   };
 }
+
+/**
+ * Validates both `config.root` and every optional read-only base root in
+ * `config.overlays`, rejecting invalid syntax, denied/credential roots,
+ * symlinks, and duplicate canonical roots.
+ */
+export function validateCompiledWikiConfigHostRoots(
+  config: CompiledWikiConfig,
+  opts?: {
+    homeDir?: string;
+    extraDenyRoots?: readonly string[];
+  },
+):
+  | { ok: true; canonicalRoot: string; canonicalOverlays: string[] }
+  | { ok: false; reason: 'wiki_root_invalid' | 'wiki_root_denied' } {
+  const primaryCheck = validateCompiledWikiHostRoot(config.root, opts);
+  if (!primaryCheck.ok) {
+    return primaryCheck;
+  }
+
+  const seenCanonical = new Set<string>([
+    process.platform === 'darwin' || process.platform === 'win32'
+      ? primaryCheck.canonicalRoot.toLowerCase()
+      : primaryCheck.canonicalRoot,
+  ]);
+  const canonicalOverlays: string[] = [];
+
+  for (const rawOverlay of config.overlays ?? []) {
+    const overlayCheck = validateCompiledWikiHostRoot(rawOverlay, opts);
+    if (!overlayCheck.ok) {
+      return overlayCheck;
+    }
+    const key =
+      process.platform === 'darwin' || process.platform === 'win32'
+        ? overlayCheck.canonicalRoot.toLowerCase()
+        : overlayCheck.canonicalRoot;
+    if (seenCanonical.has(key)) {
+      return { ok: false, reason: 'wiki_root_invalid' };
+    }
+    seenCanonical.add(key);
+    canonicalOverlays.push(overlayCheck.canonicalRoot);
+  }
+
+  return {
+    ok: true,
+    canonicalRoot: primaryCheck.canonicalRoot,
+    canonicalOverlays,
+  };
+}
+
+export interface PreparedSessionWikiOverlayPointers {
+  primaryCanonicalRoot: string;
+  primaryCanonicalIndexPath: string;
+  promptBlock: string;
+  fingerprint: string;
+  readonlyRoots: string[];
+  lines: number;
+  bytes: number;
+  truncated: boolean;
+  diagnostics: string[];
+}
+
+export interface PrepareSessionWikiOverlayResult {
+  pointer: PreparedSessionWikiOverlayPointers | null;
+  diagnostics: string[];
+}
+
+/**
+ * Prepares read-only SessionStart L1 pointer(s) for a `CompiledWikiConfig`
+ * including optional base `overlays` (Team base + Personal primary).
+ *
+ * When `config.overlays` is absent/empty, returns the exact single-root output
+ * of `prepareSessionWikiPointer` with zero behavioral drift.
+ */
+export function prepareSessionWikiOverlayPointers(opts: {
+  config?: CompiledWikiConfig;
+  promptInjection?: 'default' | 'none';
+  homeDir?: string;
+  extraDenyRoots?: readonly string[];
+}): PrepareSessionWikiOverlayResult {
+  if (!opts.config || opts.promptInjection === 'none') {
+    return { pointer: null, diagnostics: [] };
+  }
+
+  const overlays = opts.config.overlays ?? [];
+  if (overlays.length === 0) {
+    const single = prepareSessionWikiPointer(opts);
+    if (!single.pointer) {
+      return { pointer: null, diagnostics: single.diagnostics };
+    }
+    return {
+      pointer: {
+        primaryCanonicalRoot: single.pointer.canonicalRoot,
+        primaryCanonicalIndexPath: single.pointer.canonicalIndexPath,
+        promptBlock: single.pointer.promptBlock,
+        fingerprint: single.pointer.fingerprint,
+        readonlyRoots: [single.pointer.readonlyRoot],
+        lines: single.pointer.lines,
+        bytes: single.pointer.bytes,
+        truncated: single.pointer.truncated,
+        diagnostics: single.pointer.diagnostics,
+      },
+      diagnostics: single.diagnostics,
+    };
+  }
+
+  const totalMaxLines = resolveBoundedLimit(
+    opts.config.maxIndexLines,
+    WIKI_L1_DEFAULT_MAX_LINES,
+    WIKI_L1_HARD_MAX_LINES,
+  );
+  const totalMaxBytes = resolveBoundedLimit(
+    opts.config.maxIndexBytes,
+    WIKI_L1_DEFAULT_MAX_BYTES,
+    WIKI_L1_HARD_MAX_BYTES,
+  );
+
+  // Reserve primary budget first; allocate remaining lines/bytes across base overlays.
+  const perLayerLines = Math.max(20, Math.floor(totalMaxLines / (overlays.length + 1)));
+  const perLayerBytes = Math.max(1024, Math.floor(totalMaxBytes / (overlays.length + 1)));
+
+  const diagnostics: string[] = [];
+  const readonlyRoots: string[] = [];
+  const seenCanonical = new Set<string>();
+  const blocks: string[] = [];
+  let totalLines = 0;
+  let totalBytes = 0;
+  let anyTruncated = false;
+
+  // Prepare base overlays (lowest -> highest precedence)
+  for (let i = 0; i < overlays.length; i += 1) {
+    const overlayRoot = overlays[i]!;
+    const res = prepareSessionWikiPointer({
+      config: {
+        root: overlayRoot,
+        maxIndexLines: perLayerLines,
+        maxIndexBytes: perLayerBytes,
+      },
+      promptInjection: opts.promptInjection,
+      homeDir: opts.homeDir,
+      extraDenyRoots: opts.extraDenyRoots,
+    });
+    for (const d of res.diagnostics) {
+      diagnostics.push(`overlay_${i + 1}:${d}`);
+    }
+    if (!res.pointer) continue;
+    const key =
+      process.platform === 'darwin' || process.platform === 'win32'
+        ? res.pointer.canonicalRoot.toLowerCase()
+        : res.pointer.canonicalRoot;
+    if (seenCanonical.has(key)) continue;
+    seenCanonical.add(key);
+    readonlyRoots.push(res.pointer.readonlyRoot);
+    blocks.push(
+      res.pointer.promptBlock.replace(
+        '<botmux_wiki_index ',
+        `<botmux_wiki_index layer="overlay-${i + 1}" role="base" `,
+      ),
+    );
+    totalLines += res.pointer.lines;
+    totalBytes += res.pointer.bytes;
+    if (res.pointer.truncated) anyTruncated = true;
+  }
+
+  // Primary wiki gets the remaining budget (at least perLayerLines / perLayerBytes)
+  const primaryMaxLines = Math.max(perLayerLines, totalMaxLines - totalLines);
+  const primaryMaxBytes = Math.max(perLayerBytes, totalMaxBytes - totalBytes);
+  const primaryRes = prepareSessionWikiPointer({
+    config: {
+      root: opts.config.root,
+      maxIndexLines: Math.min(WIKI_L1_HARD_MAX_LINES, primaryMaxLines),
+      maxIndexBytes: Math.min(WIKI_L1_HARD_MAX_BYTES, primaryMaxBytes),
+    },
+    promptInjection: opts.promptInjection,
+    homeDir: opts.homeDir,
+    extraDenyRoots: opts.extraDenyRoots,
+  });
+  diagnostics.push(...primaryRes.diagnostics);
+
+  if (primaryRes.pointer) {
+    const key =
+      process.platform === 'darwin' || process.platform === 'win32'
+        ? primaryRes.pointer.canonicalRoot.toLowerCase()
+        : primaryRes.pointer.canonicalRoot;
+    if (!seenCanonical.has(key)) {
+      seenCanonical.add(key);
+      readonlyRoots.push(primaryRes.pointer.readonlyRoot);
+    }
+    blocks.push(primaryRes.pointer.promptBlock);
+    totalLines += primaryRes.pointer.lines;
+    totalBytes += primaryRes.pointer.bytes;
+    if (primaryRes.pointer.truncated) anyTruncated = true;
+  }
+
+  if (blocks.length === 0) {
+    return { pointer: null, diagnostics };
+  }
+
+  const promptBlock = blocks.join('\n\n');
+  const fingerprint = createHash('sha256').update(promptBlock, 'utf8').digest('hex');
+  const primaryCanonicalRoot = primaryRes.pointer?.canonicalRoot ?? readonlyRoots[readonlyRoots.length - 1]!;
+  const primaryCanonicalIndexPath = primaryRes.pointer?.canonicalIndexPath ?? join(primaryCanonicalRoot, 'index.md');
+
+  return {
+    pointer: {
+      primaryCanonicalRoot,
+      primaryCanonicalIndexPath,
+      promptBlock,
+      fingerprint,
+      readonlyRoots,
+      lines: totalLines,
+      bytes: totalBytes,
+      truncated: anyTruncated,
+      diagnostics: [...diagnostics],
+    },
+    diagnostics,
+  };
+}
