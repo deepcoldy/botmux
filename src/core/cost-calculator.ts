@@ -1130,6 +1130,7 @@ function aggregateHasCodexUsage(agg: TokenUsageAggregate): boolean {
 function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
   return !!agg.latestCodexUsage
     && !!agg.latestContextUsage
+    && agg.latestContextHadModel
     && !!agg.model
     && !agg.sawCodexUsageBeforeModel;
 }
@@ -1242,6 +1243,14 @@ function readCodexTokenAggregateCached(
   const sameOpenFileAsCache = !!cached
     && cached.dev === fdStat.dev
     && cached.ino === fdStat.ino;
+  // A bounded replay/tail/widen window cannot rederive mixed-model history
+  // that predates the window. Preserve the prior determination for the same
+  // file identity; the cached result also covers finalize-derived mismatches
+  // (`codexUsageModel !== model`) whose aggregate flag was not set yet.
+  const priorAttributionIncomplete = sameOpenFileAsCache && (
+    previousAgg?.modelAttributionIncomplete === true
+    || cached?.result?.modelAttributionIncomplete === true
+  );
   // A degraded entry whose model recovery failed on a read error must not take
   // the small tracked-replay window: that window only covers recent metric
   // sources and cannot reach the model line inside the back-scan region. Force
@@ -1339,7 +1348,7 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
-    if (previousAgg?.modelAttributionIncomplete === true) {
+    if (priorAttributionIncomplete) {
       // The tracked window intentionally starts near the latest source lines;
       // it cannot rederive older mixed-model history. Preserve a prior positive
       // determination across verified append-only replays.
@@ -1403,6 +1412,15 @@ function readCodexTokenAggregateCached(
           win = widened;
         }
       }
+    }
+    // The tail and the single bounded widen still cannot see mixed-model
+    // history older than the back-scan window. A fresh window aggregate must
+    // not clear a determination already confirmed by the warm cache; while
+    // the transcript stays oversized, cost remains withheld until a full
+    // rebuild is possible (the small-file path).
+    if (priorAttributionIncomplete) {
+      win.state.modelAttributionIncomplete = true;
+      win.previewAgg.modelAttributionIncomplete = true;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
   }

@@ -47,6 +47,7 @@ import {
   __resetSessionUsageCachesForTest,
 } from '../src/core/cost-calculator.js';
 import { logger } from '../src/utils/logger.js';
+import { estimateCostUsd, resolveCardPricingConfig } from '../src/services/model-pricing.js';
 import { findCodexRolloutBySessionId } from '../src/services/codex-transcript.js';
 import * as transcriptResolver from '../src/services/transcript-resolver.js';
 import { recordUsageForDaemonSession } from '../src/services/usage-ledger.js';
@@ -1294,6 +1295,95 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(snapshot.tokens).toMatchObject({ in: 500, out: 60, cacheReadTokens: 200, model: 'gpt-5-codex' });
     expect(snapshot.tokens?.modelAttributionIncomplete).toBeUndefined();
     expect(snapshot.context).toMatchObject({ usedTokens: 240 });
+    expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
+  });
+
+  it('keeps a confirmed mixed-model attribution across an oversized append that switches to bounded widen', () => {
+    const p = join(dir, 'codex-oversized-mixed-latch.jsonl');
+    const MiB = 1024 * 1024;
+    writeFileSync(p, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      codexCountLine(2_000_000, 0, 0, { used: 2_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n');
+
+    const first = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(first.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(first, resolveCardPricingConfig())).toBeNull();
+
+    // Grow past MAX_USAGE_TRANSCRIPT_BYTES with sparse holes. The governing
+    // mini model line for the final snapshot sits inside the 32MiB back-scan
+    // window but outside the 4MiB tail; the tail sees the count before the model.
+    const prefixEnd = fileSize(p);
+    truncateSync(p, prefixEnd + 40 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n`);
+    const afterModel = fileSize(p);
+    truncateSync(p, afterModel + 24 * MiB);
+    appendFileSync(p, `\n${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+    appendFileSync(p, `${codexModelLine('gpt-5-mini')}\n`);
+
+    vi.mocked(readSync).mockClear();
+    const second = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(second.inputTokens).toBe(3_000_000);
+    expect(second.model).toBe('gpt-5-mini');
+    // The bounded tail/widen window cannot reach the earlier gpt-5 history;
+    // the warm-cache determination must survive instead of being re-priced.
+    expect(second.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(second, resolveCardPricingConfig())).toBeNull();
+    expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
+  });
+
+  it('keeps finalize-derived mixed-model attribution across an oversized append with no positive delta after the switch', () => {
+    const p = join(dir, 'codex-oversized-derived-latch.jsonl');
+    const MiB = 1024 * 1024;
+    writeFileSync(p, [
+      JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }),
+      codexModelLine('gpt-5'),
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+      codexModelLine('gpt-5-mini'),
+      // Duplicate cumulative snapshot: zero delta, so the aggregate flag is
+      // only set during finalize (codexUsageModel !== latest model).
+      codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }),
+    ].join('\n') + '\n');
+
+    const first = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(first.modelAttributionIncomplete).toBe(true);
+
+    const prefixEnd = fileSize(p);
+    truncateSync(p, prefixEnd + 40 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5-mini')}\n`);
+    const afterModel = fileSize(p);
+    truncateSync(p, afterModel + 24 * MiB);
+    appendFileSync(p, `\n${codexCountLine(3_000_000, 0, 0, { used: 3_000_000, window: 1_000_000 })}\n`);
+    appendFileSync(p, `${codexModelLine('gpt-5-mini')}\n`);
+
+    const second = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(second.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(second, resolveCardPricingConfig())).toBeNull();
+  });
+
+  it('widens an oversized tail when the latest context measurement was folded before any model line in the window', () => {
+    const p = join(dir, 'codex-oversized-context-before-model.jsonl');
+    const MiB = 1024 * 1024;
+    // Model A + its usage sit inside the 32MiB back-scan but outside the 4MiB
+    // tail; the tail itself holds a context-only record, then model B and a
+    // cumulative-only snapshot.
+    writeFileSync(p, JSON.stringify({ type: 'session_meta', payload: { id: 'sid' } }) + '\n');
+    truncateSync(p, 44 * MiB);
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(100, 0, 0, { used: 100, window: 1_000_000 })}\n`);
+    truncateSync(p, 44 * MiB + 20 * MiB);
+    appendFileSync(p, `\n${codexContextLine(100, 1_000_000)}\n`);
+    appendFileSync(p, `${codexModelLine('gpt-5-mini')}\n`);
+    appendFileSync(p, `${codexCountLine(200, 0, 0)}\n`);
+
+    vi.mocked(readSync).mockClear();
+    const snapshot = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(snapshot.inputTokens).toBe(200);
+    expect(snapshot.modelAttributionIncomplete).toBe(true);
+    expect(estimateCostUsd(snapshot, resolveCardPricingConfig())).toBeNull();
     expect(requestedBytes()).toBeLessThanOrEqual(CODEX_USAGE_TRANSCRIPT_TAIL_BYTES + CODEX_USAGE_MAX_BACKSCAN_BYTES + 2);
   });
 
