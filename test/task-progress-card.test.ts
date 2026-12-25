@@ -878,8 +878,18 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     ['部署失败。Checklist 已保存。', false, '部署失败', 'Checklist 已保存'],
     ['测试失败。文档已更新。', false, '测试失败', '文档已更新'],
     ['部署失败。我已提交代码。', false, '部署失败', '已提交代码'],
+    ['部署失败。已完成文档更新。', false, '部署失败', '已完成文档更新'],
   ])('keeps a blocker when an unrelated ordinary result has no terminal subject: %s', (update, en, blocker, result) => {
     expect(codexProgressSummary(null, ['开始。', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+  });
+
+  it.each([
+    ['Tests failed. Integration tests passed.', true, 'Tests failed', 'Integration tests passed'],
+    ['测试失败。集成测试已通过。', false, '测试失败', '集成测试已通过'],
+    ['Deployment failed. Production deployment succeeded.', true, 'Deployment failed', 'Production deployment succeeded'],
+  ])('does not resolve a broader blocker with a more specific subject: %s', (update, en, blocker, result) => {
+    expect(codexProgressSummary(null, ['started', update], en))
       .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
   });
 
@@ -887,9 +897,15 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     ['正在排查失败原因。', false, '排查失败原因'],
     ['正在修复部署失败。', false, '修复部署失败'],
     ['I am testing the fixed build.', true, 'testing the fixed build'],
+    ['已开始排查部署失败原因。', false, '已开始排查部署失败原因'],
+    ['已开始修复部署失败。', false, '已开始修复部署失败'],
   ])('treats explicit ongoing activity with failure or result nouns as current: %s', (update, en, current) => {
     expect(codexProgressSummary(null, ['开始。', update], en))
       .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '▶ Now' : '▶ 当前'} · ${current}`);
+  });
+
+  it.each(['CI 未在运行。', 'CI 已不在运行。', 'CI 没有在跑。', 'CI 已不在运行中。'])('does not show negated running state as current: %s', update => {
+    expect(codexProgressSummary(null, ['开始。', update], false)).toBeUndefined();
   });
 
   it.each([
@@ -910,10 +926,21 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
   });
 
   it.each([
+    ['Tests failed and deployment was denied. Tests passed.', true, 'deployment was denied', 'Tests passed'],
+    ['Tests failed and deployment timed out. Tests passed.', true, 'deployment timed out', 'Tests passed'],
+  ])('splits independent blocker predicates joined by English and: %s', (update, en, blocker, result) => {
+    expect(codexProgressSummary(null, ['started', update], en))
+      .toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '⚠ Blocked' : '⚠ 阻碍'} · ${blocker}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
+  });
+
+  it.each([
     ['部署失败。部署完成。', false, '部署完成'],
     ['部署失败。已成功。', false, '已成功'],
+    ['测试失败。全部测试已通过。', false, '全部测试已通过'],
+    ['后续测试已通过。', false, '后续测试已通过'],
     ['Build failed. The build is now complete.', true, 'The build is now complete'],
     ['Tests failed. No more failures occurred.', true, 'No more failures occurred'],
+    ['Tests failed. All tests passed.', true, 'All tests passed'],
   ])('resolves a blocker from completion or non-recurrence: %s', (update, en, result) => {
     const title = en ? 'Task summary' : '任务总结';
     const label = en ? 'Results' : '结果';
@@ -922,8 +949,18 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(summary).not.toContain(en ? 'Blocked' : '阻碍');
   });
 
+  it('keeps a blocker against predicted non-recurrence', () => {
+    expect(codexProgressSummary(null, ['started', 'Tests failed. No more failures are expected.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed');
+    expect(codexProgressSummary(null, ['started', 'Tests failed. No more failures are likely.'], true))
+      .toBe('Task summary\n⚠ Blocked · Tests failed');
+  });
+
   it.each([
     ['等待测试。测试结束了。', false, '测试结束了'],
+    ['等待 CI。CI 恢复了。', false, 'CI 恢复了'],
+    ['等待 CI。CI 解决了。', false, 'CI 解决了'],
+    ['等待 CI。CI 合入了。', false, 'CI 合入了'],
     ['Waiting for the build. The build is complete.', true, 'The build is complete'],
     ['Waiting for the build. The build is finished.', true, 'The build is finished'],
     ['Waiting for the build. The build ended.', true, 'The build ended'],
@@ -933,6 +970,13 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     const summary = codexProgressSummary(null, ['started', update], en)!;
     expect(summary).toBe(`${en ? 'Task summary' : '任务总结'}\n${en ? '✓ Results' : '✓ 结果'} · ${result}`);
     expect(summary).not.toMatch(/等待|Waiting/);
+  });
+
+  it('resolves blocker, waiting and current per atomic result before merging result text', () => {
+    expect(codexProgressSummary(null, ['开始。', '测试失败，部署失败。测试已通过，部署已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试已通过，部署已通过');
+    expect(codexProgressSummary(null, ['开始。', '测试正在运行。部署失败。测试已通过，部署已通过。'], false))
+      .toBe('任务总结\n✓ 结果 · 测试已通过，部署已通过');
   });
 
   it('keeps an explicit success result when a start marker is in the same clause', () => {
