@@ -12,7 +12,14 @@ import {
   protectCardMarkdownUrls,
   unwrapSidebarAppLinksInMarkdown,
 } from '../src/im/lark/card-markdown-urls.js';
-import { buildCardBodyElements } from '../src/im/lark/md-card.js';
+import {
+  buildBtwReplyCard,
+  buildCanonicalFinalReplyCard,
+  buildCardBodyElements,
+  buildContextualReplyCard,
+  buildMarkdownCard,
+} from '../src/im/lark/md-card.js';
+import { buildReportCard } from '../src/core/report-source-reply.js';
 import { buildTurnReplyCard, replyCardPresentation } from '../src/im/lark/turn-reply-card.js';
 import { extractCardContent } from '../src/im/lark/message-parser.js';
 import { mergeDashboardConfig, readGlobalConfig, invalidateGlobalConfigCache } from '../src/global-config.js';
@@ -165,6 +172,28 @@ describe('card builders, inbound parser, and settings persistence', () => {
       updatedAtMs: Date.now(),
     }, presentation);
     expect(turnCard).toContain(sidebarWebUrlAppLink('https://code.example.com/pr/9', 'lark'));
+  });
+
+  it('uses the sending bot Lark brand in every daemon Markdown reply-card builder', () => {
+    mergeDashboardConfig({ sidebarLinkDomains: ['code.example.com'] });
+    const markdown = 'See [PR #9](https://code.example.com/pr/9)';
+    const expected = sidebarWebUrlAppLink('https://code.example.com/pr/9', 'lark');
+    const cards: Array<[string, string]> = [
+      ['canonical final', buildCanonicalFinalReplyCard({ markdown, larkBrand: 'lark' })],
+      ['canonical final with images', buildCanonicalFinalReplyCard({
+        markdown, imageKeys: ['img_v3_fixture'], localHomeLinkMode: 'disabled', larkBrand: 'lark',
+      })],
+      ['contextual reply', buildContextualReplyCard({
+        title: 'Reply', assistantLabel: 'CLI', assistantText: markdown, larkBrand: 'lark',
+      })],
+      ['btw reply', buildBtwReplyCard({ question: 'Q', answer: markdown, larkBrand: 'lark' })],
+      ['markdown card', buildMarkdownCard(markdown, undefined, '', undefined, undefined, 'disabled', undefined, undefined, 'lark')],
+      ['report card', buildReportCard(markdown, 'session-source', { brand: 'lark' })],
+    ];
+    for (const [name, card] of cards) {
+      expect(card, name).toContain(expected);
+      expect(card, name).not.toContain('applink.feishu.cn');
+    }
   });
 
   it('unwraps sidebar-semi AppLinks when parsing inbound Format A and Format B cards', () => {

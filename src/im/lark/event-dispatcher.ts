@@ -32,7 +32,7 @@ import {
 } from './transport/hosted-connection.js';
 import { createHostedFileCredentialProvider } from './hosted/hosted-credential.js';
 import type { LarkClientAssertionConfig } from './client-assertion.js';
-import { getBot, getAllBots, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getBotOpenId, findOncallChat, getOwnerOpenId, getConfiguredOwnerOpenId, getDashboardAdminOpenIds, loadBotConfigs, loadBotConfigsCached, registerLarkDomainConnection, vcMeetingAgentConfigActive, type BotConfig, type BotState, type SubstituteModeConfig } from '../../bot-registry.js';
 import { botHasConfiguredAllowlist } from '../../core/bot-allowlist.js';
 import { registerRecoveryTalkAdmission } from '../../core/recovery-talk-admission.js';
 import { isBotEntryDisabled } from '../../core/bot-entry-disabled.js';
@@ -6224,11 +6224,12 @@ function precheckCardSummary(text: string): string | undefined {
 function formatPrecheckReplyPayload(
   text: string,
   chatId: string,
-  replyUuid?: string,
+  replyUuid: string | undefined,
+  larkAppId: string,
 ): { content: string; msgType: 'interactive' | 'text' } {
   try {
     // 监听预检发生在会话建立之前，没有可归属的会话，保持无页脚。
-    const rawCardJson = buildMarkdownCard(text, undefined, '', undefined, undefined, 'disabled');
+    const rawCardJson = buildMarkdownCard(text, undefined, '', undefined, undefined, 'disabled', undefined, undefined, getBotBrand(larkAppId));
     const parsed = JSON.parse(rawCardJson);
     if (Array.isArray(parsed?.body?.elements) && parsed.body.elements.length > 0) {
       const summary = precheckCardSummary(text);
@@ -6650,7 +6651,7 @@ async function dispatchHumanMessageViaHandlersInner(
           const replyUuid = derivePrecheckReplyUuid(appId, messageId);
           const replyInThread = listenerMatch.replyMode === 'thread';
           const replyTargetId = replyInThread ? threadRootId : messageId;
-          const replyPayload = formatPrecheckReplyPayload(result.reply_text!, payload.ctx.chatId, replyUuid);
+          const replyPayload = formatPrecheckReplyPayload(result.reply_text!, payload.ctx.chatId, replyUuid, appId);
           try {
             await sendReply(appId, replyTargetId, replyPayload.content, replyPayload.msgType, replyInThread, replyUuid);
             precheckIntercepted = true;
