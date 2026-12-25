@@ -229,7 +229,9 @@ vi.mock('../src/core/session-manager.js', () => ({
 const canOperateMock = vi.fn(() => true);
 vi.mock('../src/im/lark/event-dispatcher.js', () => ({
   canOperate: (...args: any[]) => canOperateMock(...args),
+  canRunDaemonCommand: (...args: any[]) => canOperateMock(...args),
   canTalk: vi.fn(() => true),
+  isKnownPeerBot: vi.fn(() => false),
 }));
 
 vi.mock('../src/core/session-activity.js', () => ({

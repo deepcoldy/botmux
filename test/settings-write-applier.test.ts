@@ -1738,6 +1738,45 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
   });
 
+  it('persists an explicit empty trigger prefix list while keeping prefix switch preferences', async () => {
+    const existing = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      triggerPrefixes: ['/ai', '!ai'],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ personalSubstitute: existing })) });
+    const result = await applySettingsWrite({
+      personalSubstitute: { triggerPrefixes: [] },
+    }, deps);
+    expect(result.ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toMatchObject({
+      ...existing,
+      triggerPrefixes: [],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    });
+  });
+
+  it('does not backfill triggerPrefixes when a legacy block omits the field', async () => {
+    const existing = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      groupRequirePrefix: true,
+    };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ personalSubstitute: existing })) });
+    const result = await applySettingsWrite({
+      personalSubstitute: { customPrompt: 'Updated' },
+    }, deps);
+    expect(result.ok).toBe(true);
+    const block = composedLockedBlock(deps, 'personalSubstitute');
+    expect(block).toMatchObject({ ...existing, customPrompt: 'Updated' });
+    expect(block).not.toHaveProperty('triggerPrefixes');
+  });
+
   it('merges a partial duty edit with the persisted target and rules', async () => {
     const existing = {
       enabled: true,

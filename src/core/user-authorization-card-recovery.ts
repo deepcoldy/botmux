@@ -41,6 +41,8 @@ export interface UserAuthorizationCardRecoveryBinding {
   openId: string;
   locale?: Locale;
   notice?: string;
+  /** Optional user-facing next action after success; never a credential or callback URL. */
+  successDetail?: string;
   messageId: string;
   chatId?: string;
   delivery: RecoverableAuthCardDelivery;
@@ -111,6 +113,7 @@ export function readUserAuthorizationCardRecovery(cardId: string): UserAuthoriza
     if (!validText(value.botName, 512) || !isUsableOpenId(value.openId as string | undefined)) return null;
     if (value.locale !== undefined && value.locale !== 'zh' && value.locale !== 'en') return null;
     if (value.notice !== undefined && (typeof value.notice !== 'string' || value.notice.length > 4096)) return null;
+    if (value.successDetail !== undefined && !validText(value.successDetail, 4096)) return null;
     if (!validText(value.messageId, 512)) return null;
     if (value.chatId !== undefined && !validText(value.chatId, 512)) return null;
     if (value.delivery !== 'inline' && value.delivery !== 'dm' && value.delivery !== 'ephemeral') return null;

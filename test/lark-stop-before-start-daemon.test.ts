@@ -1653,4 +1653,208 @@ describe('daemon inbound routing for Feishu stop-before-start', () => {
     expect(ds.lastCliInput).not.toContain('stale follow-up');
     expect(ds.session.lastCliInput).not.toContain('stale follow-up');
   });
+
+  it('preserves requiresConfirmation across pre-start stop during topic-start worktree/commit, promoting queued tail in FIFO, keeping replacement confirmable, and settling idle without a bogus failure toast', async () => {
+    const dir = tempDirs[tempDirs.length - 1]!;
+    const userB = 'ou_user_b_topic_start_stop';
+    const userC = 'ou_user_c_topic_start_stop';
+    registerBot({
+      larkAppId: APP_ID,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      allowedUsers: [OWNER, userB, userC],
+      defaultWorkingDir: dir,
+      defaultWorkingDirAutoWorktree: false,
+      replyCardMode: 'unified',
+    } as any);
+
+    // Case 1: requiresConfirmation + worktreeCreating + queued tail [M2, M3] ->
+    // /stop cancels M1 while preserving requiresConfirmation so commitRepoSelection({ topicStart })
+    // promotes M2 with full opening context and keeps M3 in FIFO.
+    const rootTail = 'om_root_topic_start_wt_tail';
+    const dsTail = createPendingDaemonSession(rootTail, {
+      sessionId: 'sess-topic-start-wt-tail',
+      turnId: 'om_ts_m1',
+      worktreeCreating: true,
+    });
+    dsTail.workingDir = dir;
+    dsTail.session.workingDir = dir;
+    dsTail.repoCardMessageId = 'om_ts_card_tail';
+    dsTail.session.pendingRepoSetup = {
+      mode: 'picker',
+      requiresConfirmation: true,
+      repoCardMessageId: 'om_ts_card_tail',
+      linkRefMode: 'disabled',
+      prompt: 'initial request',
+      turnId: 'om_ts_m1',
+    };
+    dsTail.session.queuedActivationTail = [
+      {
+        id: 'ts-tail-m2',
+        order: 1,
+        turnId: 'om_ts_m2',
+        userPrompt: 'M2 promoted after topic-start stop',
+        enqueuedAt: Date.now(),
+        cliInput: {
+          content: '<followup>M2 promoted after topic-start stop</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: userB, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: userB, type: 'user' } },
+      },
+      {
+        id: 'ts-tail-m3',
+        order: 2,
+        turnId: 'om_ts_m3',
+        userPrompt: 'M3 remains strictly behind M2',
+        enqueuedAt: Date.now() + 1,
+        cliInput: {
+          content: '<followup>M3 remains strictly behind M2</followup>',
+          isFollowUp: true,
+          trustedCaller: { requestLarkAppId: APP_ID, requestUserOpenId: userC, senderType: 'user' },
+        },
+        openingSource: { sender: { openId: userC, type: 'user' } },
+      },
+    ];
+    sessionStore.updateSession(dsTail.session);
+
+    expect(commitPendingOpeningCancellation(dsTail).cancelled).toBe(true);
+    expect(dsTail.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(dsTail.session.pendingRepoSetup?.repoCardMessageId).toBe('om_ts_card_tail');
+
+    workerPoolMocks.forkWorker.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+    const promoted = await commitRepoSelection(
+      {
+        ds: dsTail, rootId: rootTail, cardMessageId: 'om_ts_card_tail',
+        larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      dir,
+      'wt-topic-start',
+      { topicStart: { modelStillAllowed: () => true } },
+    );
+    expect(promoted).toBe(true);
+    expect(dsTail.pendingRepo).toBe(false);
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[1]?.isFollowUp).not.toBe(true);
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[1]?.content).toContain('<user_message>');
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[1]?.content).toContain('M2 promoted after topic-start stop');
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[1]?.content).toContain(userB);
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[1]?.content).not.toContain('<followup>');
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[2]?.turnId).toBe('om_ts_m2');
+    expect(workerPoolMocks.forkWorker.mock.calls[0]?.[2]?.trustedCaller?.requestUserOpenId).toBe(userB);
+    expect(dsTail.session.queuedActivationTail?.map(e => e.turnId)).toEqual(['om_ts_m3']);
+
+    // Case 2: requiresConfirmation + worktreeCreating + NO tail + replacement M2 arrives ->
+    // replacement preserves requiresConfirmation & repoCardMessageId so topicStart launches M2 with modelPin.
+    const rootRep = 'om_root_topic_start_wt_rep';
+    const dsRep = createPendingDaemonSession(rootRep, {
+      sessionId: 'sess-topic-start-wt-rep',
+      turnId: 'om_ts_rep_m1',
+      worktreeCreating: true,
+    });
+    dsRep.workingDir = dir;
+    dsRep.session.workingDir = dir;
+    dsRep.repoCardMessageId = 'om_ts_card_rep';
+    dsRep.session.pendingRepoSetup = {
+      mode: 'picker',
+      requiresConfirmation: true,
+      repoCardMessageId: 'om_ts_card_rep',
+      linkRefMode: 'disabled',
+      prompt: 'initial request',
+      turnId: 'om_ts_rep_m1',
+    };
+    sessionStore.updateSession(dsRep.session);
+
+    expect(commitPendingOpeningCancellation(dsRep).cancelled).toBe(true);
+    expect(dsRep.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+
+    await daemonHandleThreadReply(
+      makeTextEvent(rootRep, 'om_ts_rep_m2', OWNER, 'replacement task after stop'),
+      makeCtx(rootRep, 'om_ts_rep_m2'),
+    );
+    expect(dsRep.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(dsRep.session.pendingRepoSetup?.repoCardMessageId).toBe('om_ts_card_rep');
+    expect(dsRep.pendingTurnId).toBe('om_ts_rep_m2');
+
+    workerPoolMocks.forkWorker.mockImplementationOnce((target: DaemonSession) => {
+      target.worker = { killed: false, send: vi.fn() } as any;
+      return true;
+    });
+    const repStarted = await commitRepoSelection(
+      {
+        ds: dsRep, rootId: rootRep, cardMessageId: 'om_ts_card_rep',
+        larkAppId: APP_ID, operatorOpenId: OWNER,
+        activeSessions: daemonActiveSessions, sessionReply: vi.fn(async () => 'om_reply'),
+      },
+      dir,
+      'wt-topic-start-rep',
+      { topicStart: { model: 'claude-sonnet-4-6', modelStillAllowed: () => true } },
+    );
+    expect(repStarted).toBe(true);
+    expect(dsRep.pendingRepo).toBe(false);
+    expect(dsRep.session.modelPin?.model).toBe('claude-sonnet-4-6');
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    expect(workerPoolMocks.forkWorker.mock.calls[1]?.[2]?.turnId).toBe('om_ts_rep_m2');
+
+    // Case 3: confirmTopicStart (non-worktree) cancelled via pre-admission /stop while awaiting
+    // getAvailableBots -> settles idle cleanly and returns stopped info toast, not error failure toast.
+    const rootIdle = 'om_root_topic_start_stop_idle';
+    const dsIdle = createPendingDaemonSession(rootIdle, {
+      sessionId: 'sess-topic-start-stop-idle',
+      turnId: 'om_ts_idle_m1',
+    });
+    dsIdle.workingDir = dir;
+    dsIdle.session.workingDir = dir;
+    dsIdle.repoCardMessageId = 'om_ts_card_idle';
+    dsIdle.session.pendingRepoSetup = {
+      mode: 'picker',
+      requiresConfirmation: true,
+      repoCardMessageId: 'om_ts_card_idle',
+      linkRefMode: 'disabled',
+      prompt: 'initial request',
+      turnId: 'om_ts_idle_m1',
+    };
+    sessionStore.updateSession(dsIdle.session);
+
+    const botsGate = deferred<any[]>();
+    sessionManagerMocks.getAvailableBots.mockClear();
+    sessionManagerMocks.getAvailableBots.mockReturnValueOnce(botsGate.promise);
+    const cardPromise = handleCardAction(
+      {
+        context: { open_message_id: 'om_ts_card_idle' },
+        operator: { open_id: OWNER },
+        action: {
+          value: { action: 'topic_start_submit', root_id: rootIdle, session_id: dsIdle.session.sessionId },
+          form_value: { topic_start_repo: dir, topic_start_model: '__default__' },
+        },
+      },
+      {
+        activeSessions: daemonActiveSessions,
+        sessionReply: vi.fn(async () => 'om_reply'),
+        getActiveCount: () => daemonActiveSessions.size,
+        lastRepoScan: new Map(),
+      },
+      APP_ID,
+    );
+    await vi.waitFor(() => expect(sessionManagerMocks.getAvailableBots).toHaveBeenCalledTimes(1));
+
+    const stopIdle = daemonHandleThreadReply(
+      makeTextEvent(rootIdle, 'om_ts_stop_idle', OWNER, '/stop'),
+      makeCtx(rootIdle, 'om_ts_stop_idle'),
+    );
+    await vi.waitFor(() => expect(dsIdle.pendingOpeningStop?.cancelledByMessageIds).toContain('om_ts_stop_idle'));
+
+    botsGate.resolve([]);
+    const [cardRes] = await Promise.all([cardPromise, stopIdle]);
+
+    expect(dsIdle.pendingRepo).toBe(false);
+    expect(dsIdle.session.initialUserTurnPending).toBe(true);
+    expect(workerPoolMocks.forkWorker).toHaveBeenCalledTimes(2);
+    expect(cardRes?.toast?.type).toBe('info');
+    expect(cardRes?.toast?.content).toBe(t('cmd.stop.stopped', undefined, localeForBot(APP_ID)));
+  });
 });

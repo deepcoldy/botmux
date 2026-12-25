@@ -326,10 +326,10 @@ function claudeSessionDataRoot(q: TranscriptPathQuery): string {
   return profile ? resolve(expandHome(profile)) : join(homedir(), '.claude');
 }
 
-/** Resolve a Claude-family fork's (seed / relay) data root EXACTLY as the worker
+/** Resolve a Claude-family fork's (seed / relay / genius) data root EXACTLY as the worker
  *  does, so usage/insight reads hit the same transcript the CLI wrote. */
 const claudeForkDataDirCache = new Map<string, string>();
-function claudeForkDataDir(cliId: 'seed' | 'relay'): string {
+function claudeForkDataDir(cliId: 'seed' | 'relay' | 'genius'): string {
   const cached = claudeForkDataDirCache.get(cliId);
   if (cached) return cached;
   const dir = createCliAdapterSync(cliId).claudeDataDir ?? join(homedir(), '.claude-runtime');
@@ -574,7 +574,7 @@ function codexRolloutInHome(
  *  surface usage, so UI should hide usage-display options for it rather than
  *  offer a control that is always empty. */
 const USAGE_RESOLVABLE_CLI_IDS: ReadonlySet<string> = new Set([
-  'claude-code', 'aiden', 'seed', 'relay', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'minimax', 'atomcode', 'qodercli',
+  'claude-code', 'aiden', 'seed', 'relay', 'genius', 'codex', 'coco', 'cursor', 'traex', 'pi', 'grok', 'kimi', 'antigravity', 'minimax', 'atomcode', 'qodercli',
   // ZCode reports usage from its own ledger (services/zcode-usage.ts), not a transcript.
   'zcode',
 ]);
@@ -759,7 +759,8 @@ export function resolveSessionTranscriptPath(q: TranscriptPathQuery): ResolvedTr
       return withWritableRoot(path, 'claude');
     }
     case 'seed':
-    case 'relay': {
+    case 'relay':
+    case 'genius': {
       const scratchCwd = svMappings && q.cwd ? v(q.cwd) : q.cwd;
       const path = svMappings
         ? (scratchCwd ? getClaudeSessionJsonlPath(sid, scratchCwd, v(claudeForkDataDir(q.cliId)), { noFollow: true }) : null)

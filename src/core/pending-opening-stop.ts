@@ -18,7 +18,17 @@ export { persistedCancelledCardTurnId } from './pending-repo-journal.js';
 
 export type PendingRepoSetupMeta = Pick<
   PendingRepoSetup,
-  'mode' | 'baseDir' | 'force' | 'worktreePath' | 'branch' | 'reuseExisting' | 'targetSubdir' | 'linkRefMode'
+  | 'mode'
+  | 'requiresConfirmation'
+  | 'repoCardMessageId'
+  | 'preparedWorktree'
+  | 'baseDir'
+  | 'force'
+  | 'worktreePath'
+  | 'branch'
+  | 'reuseExisting'
+  | 'targetSubdir'
+  | 'linkRefMode'
 >;
 
 export interface PendingOpeningStopState {
@@ -108,6 +118,9 @@ function extractPendingRepoSetupMeta(setup: PendingRepoSetup | undefined): Pendi
   return {
     mode: setup.mode,
     linkRefMode: setup.linkRefMode,
+    ...(setup.requiresConfirmation ? { requiresConfirmation: true as const } : {}),
+    ...(setup.repoCardMessageId ? { repoCardMessageId: setup.repoCardMessageId } : {}),
+    ...(setup.preparedWorktree ? { preparedWorktree: structuredClone(setup.preparedWorktree) } : {}),
     ...(setup.baseDir ? { baseDir: setup.baseDir } : {}),
     ...(setup.force !== undefined ? { force: setup.force } : {}),
     ...(setup.worktreePath ? { worktreePath: setup.worktreePath } : {}),
@@ -438,7 +451,8 @@ export function commitPendingOpeningCancellation(
   // running (or whenever a legitimate tail remains) so a crash before worktree
   // completion cannot lose worktree/sandbox isolation or strand queued tail turns.
   const keepSetupForRecovery = hasTail
-    || (ds.worktreeCreating === true && setupMeta?.mode === 'auto_worktree');
+    || (ds.worktreeCreating === true && (setupMeta?.mode === 'auto_worktree' || setupMeta?.requiresConfirmation === true))
+    || (ds.pendingRepoCommitInFlight === true && setupMeta?.requiresConfirmation === true);
   if (keepSetupForRecovery) {
     ds.session.queued = true;
     ds.session.pendingRepoSetup = setupMeta

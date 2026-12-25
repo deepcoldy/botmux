@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { bytedcliSpawnArgs } from './helpers/bytedcli-spawn-args.js';
 
 let root: string;
 let defaultDelay = 1, regionalDelay = 1, loginDelay = 1, completeDelay = 1;
@@ -19,18 +20,19 @@ vi.mock('node:os', async original => {
 });
 vi.mock('node:child_process', () => ({
   spawn: vi.fn((_cmd: string, args: string[], options: { env: Record<string, string> }) => {
+    const actualArgs = bytedcliSpawnArgs(args);
     const home = options.env.HOME;
-    calls.push({ args: [...args], at: Date.now() });
+    calls.push({ args: actualArgs, at: Date.now() });
     active++; maximumActive = Math.max(maximumActive, active);
     const child = Object.assign(new EventEmitter(), { stdout: Object.assign(new EventEmitter(), { destroy() {} }),
       stderr: Object.assign(new EventEmitter(), { destroy() {} }), kill: vi.fn() });
     const wasAuthorized = existsSync(join(home, 'authorized'));
-    const isStatus = args.includes('status');
-    const isBegin = args.includes('--begin');
-    const isComplete = args.includes('--complete');
-    const isRegional = args[0] === '--site';
-    const isDefault = args[0] === 'auth' && args[1] === 'get-bytecloud-jwt-token';
-    const region = args[1] === 'i18n-tt' ? 'i18n' : args[1] === 'i18n-bd' ? 'i18nbd' : args[1] === 'cn' ? 'cn' : 'tx';
+    const isStatus = actualArgs.includes('status');
+    const isBegin = actualArgs.includes('--begin');
+    const isComplete = actualArgs.includes('--complete');
+    const isRegional = actualArgs[0] === '--site';
+    const isDefault = actualArgs[0] === 'auth' && actualArgs[1] === 'get-bytecloud-jwt-token';
+    const region = actualArgs[1] === 'i18n-tt' ? 'i18n' : actualArgs[1] === 'i18n-bd' ? 'i18nbd' : actualArgs[1] === 'cn' ? 'cn' : 'tx';
     const output = isStatus ? JSON.stringify({ status: 'success', data: { authenticated: wasAuthorized } })
       : isBegin ? JSON.stringify({ status: 'success', data: { verification_uri_complete: 'https://example.test/login', complete_token: `challenge-${++beginCount}` } })
       : isComplete ? JSON.stringify({ status: 'success', data: { login_status: completeSuccess ? 'success' : 'pending' } })
