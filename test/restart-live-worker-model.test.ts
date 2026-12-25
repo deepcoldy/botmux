@@ -52,6 +52,7 @@ import {
   __testOnly_sessionAgentConfig,
   writeSessionModelPin,
   requestSessionRestart,
+  isEffectiveCodexRpcInputForRestart,
   __testOnly_resetRestartCoordinator,
 } from '../src/core/worker-pool.js';
 import { resolveSessionLaunchModel, resolveSessionLaunchModelChoice } from '../src/core/session-model.js';
@@ -59,6 +60,7 @@ import * as sessionModel from '../src/core/session-model.js';
 import { loadWorkerPoolFunction } from './helpers/worker-pool-function-harness.js';
 import { recordCodexModelLaunch } from '../src/services/codex-model-selection.js';
 import { createCodexAdapter } from '../src/adapters/cli/codex.js';
+import { createTraexAdapter } from '../src/adapters/cli/traex.js';
 import { applyWorkerLaunchModel, takeCodexModelPinApply } from '../src/core/worker-launch-model.js';
 
 let sessionCounter = 0;
@@ -388,5 +390,154 @@ describe('topic pin across launch channels', () => {
     updateSessionMock.mockImplementationOnce(() => { throw new Error('disk'); });
     expect(() => writeSessionModelPin(ds, undefined)).toThrow('disk'); expect(ds.session.modelPin).toEqual(pin);
     expect(ds.modelPinCleared).toBeUndefined();
+  });
+});
+
+// ─── TraeX card pick: pin reaches the restart launch and RPC mode is live ────
+
+describe('TraeX model-pin restart carrier and effective RPC mode', () => {
+  const traexPin = { model: 'gpt-6.1-traex', source: 'card' as const, setBy: 'owner', setAt: '2026-12-25T00:00:00.000Z' };
+
+  it('sends the pinned model on a terminal restart without the Codex pin-apply intent', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    const result = requestSessionRestart(ds, observer(), { applyModelPinNow: true });
+    expect(result?.startFailure).toBeUndefined();
+    const msg = send.mock.calls[0][0];
+    expect(msg).toMatchObject({
+      type: 'restart',
+      model: traexPin.model,
+      codexRpcInput: false,
+      codexModelPinApply: null,
+    });
+  });
+
+  it('uses the live codexRpcInput preference even when initConfig is frozen terminal', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: true } });
+    const { ds, send } = makeDs({ cliId: 'traex' }, { initConfig: { codexRpcInput: false } });
+    expect(isEffectiveCodexRpcInputForRestart(ds)).toBe(true);
+    requestSessionRestart(ds, observer(), { applyModelPinNow: true });
+    expect(send.mock.calls[0][0]).toMatchObject({ codexRpcInput: true });
+  });
+
+  it('lets a live terminal toggle win over a frozen RPC initConfig snapshot', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    const { ds } = makeDs({ cliId: 'traex' }, { initConfig: { codexRpcInput: true } });
+    expect(isEffectiveCodexRpcInputForRestart(ds)).toBe(false);
+  });
+
+  it('falls back to the frozen snapshot when live resolution is unavailable', () => {
+    getBotMock.mockImplementation(() => { throw new Error('bot gone'); });
+    const { ds } = makeDs({ cliId: 'traex' }, { initConfig: { codexRpcInput: true } });
+    expect(isEffectiveCodexRpcInputForRestart(ds)).toBe(true);
+  });
+
+  it('resolves terminal while Auto is active but hybrid after a concrete pin is written', () => {
+    // Auto policy forces terminal mode even with the RPC preference on; the
+    // resolver must be re-evaluated after the card writes the concrete pin.
+    getBotMock.mockReturnValue({ config: {
+      cliId: 'traex', codexRpcInput: true, model: 'auto',
+      traexAutoModel: { enabled: true, models: ['auto-a', 'm-concrete'] },
+    } });
+    const { ds } = makeDs({ cliId: 'traex' });
+    expect(isEffectiveCodexRpcInputForRestart(ds)).toBe(false);
+    writeSessionModelPin(ds, { model: 'm-concrete', source: 'card', setBy: 'owner', setAt: '2026-12-25T00:00:00.000Z' });
+    expect(isEffectiveCodexRpcInputForRestart(ds)).toBe(true);
+  });
+
+  it('freezes the card-decided RPC mode into the restart IPC despite a live toggle', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    requestSessionRestart(ds, observer(), { applyModelPinNow: true, codexRpcInput: true });
+    expect(send.mock.calls[0][0]).toMatchObject({ codexRpcInput: true });
+  });
+
+  it('freezes the terminal mode into the IPC even when the live preference is RPC', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: true } });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    requestSessionRestart(ds, observer(), { applyModelPinNow: true, codexRpcInput: false });
+    expect(send.mock.calls[0][0]).toMatchObject({ codexRpcInput: false });
+  });
+
+  it('keeps the frozen launch model on the IPC when bot lookup fails during dispatch', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    // Simulate the bot being removed while a deferred restart (bootstrap FIFO /
+    // primary checkpoint flush) is waiting: live resolution can no longer read
+    // the config, but the card decision already froze the post-pin model.
+    getBotMock.mockImplementation(() => { throw new Error('bot gone'); });
+    requestSessionRestart(ds, observer(), {
+      applyModelPinNow: true, codexRpcInput: false, model: traexPin.model,
+    });
+    expect(send.mock.calls[0][0]).toMatchObject({
+      codexRpcInput: false, model: traexPin.model,
+    });
+  });
+
+  it('omits model when live lookup fails and no model was frozen (precondition)', () => {
+    getBotMock.mockImplementation(() => { throw new Error('bot gone'); });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    requestSessionRestart(ds, observer(), { applyModelPinNow: true });
+    expect(send.mock.calls[0][0].model).toBeUndefined();
+  });
+
+  it('rolls the launch record back to the running model when the frozen send fails', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    const { ds, send } = makeDs(
+      { cliId: 'traex', model: 'A', modelPin: traexPin },
+      { initConfig: { model: 'A', codexRpcInput: false } },
+    );
+    send.mockImplementationOnce(() => { throw new Error('ipc closed'); });
+    const result = requestSessionRestart(ds, observer(), {
+      applyModelPinNow: true, codexRpcInput: false, model: traexPin.model,
+    });
+    expect(result?.startFailure).toBeDefined();
+    // The card resolved without recording, so the pre-restart snapshot was A;
+    // the failed send must restore both record and init snapshot to A.
+    expect(ds.session.model).toBe('A');
+    expect(ds.initConfig.model).toBe('A');
+  });
+
+  it('records the frozen model after a successful dispatch', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    const { ds } = makeDs(
+      { cliId: 'traex', model: 'A', modelPin: traexPin },
+      { initConfig: { model: 'A', codexRpcInput: false } },
+    );
+    requestSessionRestart(ds, observer(), {
+      applyModelPinNow: true, codexRpcInput: false, model: traexPin.model,
+    });
+    expect(ds.session.model).toBe(traexPin.model);
+    expect(ds.initConfig.model).toBe(traexPin.model);
+  });
+
+  it('turns a launch-record write failure into startFailure before sending restart', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    updateSessionMock.mockImplementationOnce(() => { throw new Error('SQLITE_BUSY'); });
+    const { ds, send } = makeDs(
+      { cliId: 'traex', model: 'A', modelPin: traexPin },
+      { initConfig: { model: 'A', codexRpcInput: false } },
+    );
+    const result = requestSessionRestart(ds, observer(), {
+      applyModelPinNow: true, codexRpcInput: false, model: traexPin.model,
+    });
+    expect(result?.startFailure).toBeDefined();
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it('emits --model on terminal resume argv but omits it on hybrid RPC remote resume', () => {
+    const adapter = createTraexAdapter();
+    const common = {
+      sessionId: 'sid', resume: true, resumeSessionId: 'thread-1',
+      workingDir: '/tmp', sessionDataDir: '/tmp/probe-data',
+    } as const;
+    const terminal = adapter.buildArgs({ ...common, model: traexPin.model } as any);
+    expect(terminal).toEqual(expect.arrayContaining(['--model', traexPin.model]));
+    const rpc = adapter.buildArgs({
+      ...common, model: traexPin.model,
+      remoteWsUrl: 'ws://127.0.0.1:12345/ws', remoteThreadId: 'thread-1',
+    } as any);
+    expect(rpc).not.toContain('--model');
+    expect(rpc).toEqual(expect.arrayContaining(['--remote', 'resume', 'thread-1']));
   });
 });

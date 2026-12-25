@@ -831,6 +831,48 @@ describe('terminal prompt-ready recovery', () => {
     expect(h.scope.markPromptReady).toHaveBeenCalledTimes(1);
   });
 
+  it('re-emits the skip log verbatim after a confirmed stale-working release and re-entry', async () => {
+    vi.setSystemTime(1_000_000);
+    const h = harness();
+    const agyAdapter = createAntigravityAdapter('/bin/agy');
+    const detector = new IdleDetector(agyAdapter);
+    detector.onIdle(() => {});
+    detector.reset({ inputCycle: true });
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+
+    h.scope.cliAdapter = { ...agyAdapter, isSessionBusy: () => false };
+    h.scope.deferPromptReadyWhileBusy = () => false;
+    h.scope.idleDetector = detector;
+    h.scope.awaitingFirstPrompt = false;
+    h.scope.isPromptReady = false;
+    h.scope.busyReadyDeferral.clear('post-submit');
+    h.scope.screen = '────────\r\n>\r\n────────\r\n? for shortcuts\r\n';
+    h.scope.lastPtyOutputAtMs = Date.now();
+    h.scope.STALE_PROGRAM_STATUS_QUIET_MS = STALE_PROGRAM_STATUS_QUIET_MS;
+    h.scope.antigravityBridgeState = () => ({ provisionalFinal: undefined });
+    h.scope.hasLiveAntigravityPendingTasks = () => false;
+
+    const skipMessage = 'Antigravity post-submit idle probe skipped: program status authoritatively reports working';
+    const verbatimLogs = () => h.scope.log.mock.calls
+      .map(call => call[0]).filter(line => line === skipMessage);
+
+    h.scope.scheduleBusyPatternIdleProbe('Antigravity post-submit');
+
+    // Advance exactly to the stale-quiet boundary: the tick at 60s confirms the
+    // release and returns before the skip-log branch, so the throttle still
+    // carries the first episode's state.
+    await vi.advanceTimersByTimeAsync(STALE_PROGRAM_STATUS_QUIET_MS);
+    expect(detector.programStatusActive()).toBe(false);
+    expect(detector.programStatusHeldWorking()).toBe(false);
+    expect(verbatimLogs()).toHaveLength(1);
+
+    // Re-enter the same working reason for the same turn; the next tick is
+    // still inside the original 60s emit window but belongs to a new episode.
+    detector.observeProgramStatus({ state: 'working', app: 'antigravity' });
+    await vi.advanceTimersByTimeAsync(500);
+    expect(verbatimLogs()).toHaveLength(2);
+  });
+
   it('never forces stale-busy fallback over an active OSC 7501 blocked dialog', async () => {
     vi.setSystemTime(1_000_000);
     const h = harness();

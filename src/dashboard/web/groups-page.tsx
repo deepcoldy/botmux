@@ -1731,7 +1731,11 @@ export function ManageDialog(props: {
     leavePending.current = true;
     setLeaving(true);
     try {
-      const accepted = await confirm({ title: '退出群聊', message: `确定让 ${selected.length} 个机器人退出群聊？该 bot 在此群的会话会一并关闭。`, danger: true });
+      const accepted = await confirm({
+        title: tr('groups.leaveConfirmTitle'),
+        message: tr('groups.leaveConfirmMessage', { count: selected.length }),
+        danger: true,
+      });
       if (!accepted || !isAlive()) return;
       const checked = selected.filter(appId => inChatIdsRef.current.has(appId));
       if (checked.length === 0) return;
@@ -1799,7 +1803,11 @@ export function ManageDialog(props: {
 
   async function disband(): Promise<void> {
     if (!isAlive() || inChat.length === 0) return;
-    const confirmed = await confirm({ title: '解散群聊', message: `确定解散群聊「${chat.name ?? chat.chatId}」？此操作不可恢复，本群所有机器人会话也会一并关闭。`, danger: true });
+    const confirmed = await confirm({
+      title: tr('groups.disband'),
+      message: tr('groups.disbandConfirmMessage', { name: chat.name ?? chat.chatId }),
+      danger: true,
+    });
     if (!isAlive() || !confirmed) return;
     const ordered = [...inChat].sort((a, b) =>
       (b.larkAppId === ownerAppId ? 1 : 0) - (a.larkAppId === ownerAppId ? 1 : 0),
