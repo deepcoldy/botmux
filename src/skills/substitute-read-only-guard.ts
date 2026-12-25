@@ -40,7 +40,14 @@ function canonical(path: string, baseCwd?: string): string {
 }
 
 function expanded(raw: string, home: string): string {
-  return raw === '~' ? home : raw.startsWith('~/') ? join(home, raw.slice(2)) : raw;
+  if (raw === '~') return home;
+  // String prefix expansion only: path.join/resolve would fold `..` across a
+  // symlink before the kernel-style canonicalizer can walk it.
+  return raw.startsWith('~/') ? `${home}${raw.slice(1)}` : raw;
+}
+
+function hasParentSegment(raw: string): boolean {
+  return raw.split('/').some(segment => segment === '..');
 }
 
 interface TargetedRead {
@@ -80,13 +87,13 @@ function targetedPath(input: GuardInput, home: string): TargetedRead | undefined
   }
   if (tool === 'Glob') {
     const base = body.path === undefined ? { raw: cwd, lexical: resolve(cwd) } : from('path', false);
-    if (base == null) return null;
+    if (base == null || hasParentSegment(base.raw)) return null;
     const pattern = typeof body.pattern === 'string' && body.pattern ? expanded(body.pattern, home) : '**/*';
     const absolute = isAbsolute(pattern);
     const segments = pattern.split('/').filter(Boolean);
     // Recursive globs containing parent segments are needlessly ambiguous at
     // trust boundaries. Callers can select a literal base path instead.
-    if (segments.includes('..')) return null;
+    if (hasParentSegment(pattern)) return null;
     const patternBase = absolute ? '/' : base.lexical;
     const magicAt = segments.findIndex(segment => /[*?[\]{}()]/.test(segment));
     const candidate = resolve(patternBase, ...segments);

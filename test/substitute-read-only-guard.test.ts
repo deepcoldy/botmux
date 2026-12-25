@@ -99,6 +99,46 @@ describe('substitute local read guard', () => {
     expect(substituteReadOnlyLocalReadAllowed({
       tool_name: 'Grep', tool_input: { path: dottedDir, pattern: 'recent' }, cwd: work,
     }, env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({
+      tool_name: 'Glob',
+      tool_input: { path: dottedDir, pattern: 'queue.json' },
+      cwd: work,
+    }, env)).toBe(false);
+
+    const homeLink = join(root, 'home-link');
+    symlinkSync(botDir, homeLink, 'dir');
+    const homeDottedQueue = '~/home-link/../queue.json';
+    expect(substituteReadOnlyLocalReadAllowed(read(homeDottedQueue), env)).toBe(false);
+  });
+
+  it('real hook blocks dotdot glob and tilde traversal', () => {
+    const botDir = join(dataDir, 'bots', 'hook-other');
+    const queue = join(dataDir, 'bots', 'hook-queue.json');
+    mkdirSync(botDir, { recursive: true });
+    writeFileSync(queue, 'OLD_GROUP_MESSAGES');
+    const link = join(work, 'hook-link');
+    symlinkSync(botDir, link, 'dir');
+    const homeLink = join(root, 'hook-home-link');
+    symlinkSync(botDir, homeLink, 'dir');
+    const hookEnv = {
+      ...process.env,
+      HOME: root,
+      SESSION_DATA_DIR: dataDir,
+      BOTMUX_SESSION_ID: 'session-current',
+    };
+    const payloads = [
+      { tool_name: 'Read', tool_input: { file_path: `${link}/../hook-queue.json` }, cwd: work },
+      { tool_name: 'Glob', tool_input: { path: `${link}/..`, pattern: 'hook-queue.json' }, cwd: work },
+      { tool_name: 'Read', tool_input: { file_path: '~/hook-home-link/../hook-queue.json' }, cwd: work },
+    ];
+    for (const payload of payloads) {
+      const result = spawnSyncTsScript(resolve('src/cli.ts'), ['hook', 'substitute-read-only-guard'], {
+        input: JSON.stringify(payload),
+        encoding: 'utf8',
+        env: hookEnv,
+      });
+      expect(result.status, result.stderr).toBe(2);
+    }
   });
 
   it('denies other bot homes beside a custom session data root', () => {
