@@ -159,7 +159,7 @@ import { coordinationModeIsPrimary } from '../../services/durable-coordination-r
 import { buildFailedPromptEditCard, failedPromptCanRetry, FAILED_PROMPT_FIELD, FAILED_IMAGE_FIELD, MAX_FAILED_PROMPT_CHARS } from './failed-prompt-card.js';
 import { editFailedPrompt } from '../../services/failed-prompt-edit.js';
 import { REPLY_CARD_MENU_ACTION } from './reply-card-actions.js';
-import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, isEffectiveCodexRpcInputForRestart, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
+import { sessionReasoningControl, updateCodexAppEffort, updateCodexCliEffort, topicReasoningControl, setTopicReasoningEffort, isSessionRestartInFlight, isSessionEffortChangeInFlight, setSessionReasoningEffort, sessionSupportsIdleAutoCompact, sessionSupportsKimiCacheExpiryAutoCompact, sendKimiCacheExpiryAutoCompactSetting, forkWorker, killWorker, suspendWorker, sendWorkerInput, sendWorkerSessionInput, stopActiveWorkerTurn, interruptCodexAppTurn, codexAppStopCardTarget, closeSession as closeWorkerPoolSession, teardownAuthoritativePersistentBackingBeforeClose, scheduleCardPatch, parkStreamCard, clearUsageLimitState, cardUsageLimit, cachedStreamingCardStatus, cachedStreamCardLabel, writableTerminalLinkFor, workerHasInitialized, sessionSupportsWebTerminal, readableTerminalUrlFor, liveReadableTerminalUrlFor, resolvePrivateCardAudience, deliverWriteLinkCard, deliverEphemeralOrReply, CARD_POSTING_SENTINEL, requestSessionRestart, isSessionTransferring, getDaemonStreamingCardUsageSnapshot, withActiveSessionKeyLock, freezeSessionSandboxDecision, sessionAcceptsDirectCommand, buildStreamingCardJson, streamingCardCommandButtonsFor, liveSessionAtTurnBoundary, substituteCardControlFor, streamCardLabel, dshRuntimeForSession, isEffectiveCodexRpcInputForRestart, latestModelForRespawn, type WorkerSessionReplyOptions, postFreshStreamingCard, displayableStreamingCardImageKey, canExpectFreshStreamingScreenshot, restoreStreamingCardIdentityFromProof, streamingCardPresentationImageKey, resumeProbeEnvForSession } from '../../core/worker-pool.js';
 import { reconcileResumedStreamingCard } from '../../core/resume-streaming-card.js';
 import { cancelQuotaFallbackChainSwitch } from '../../core/quota-fallback-switch-cancel.js';
 import { cancelQueuedCardCommand, deliverCardCommand, queueCardCommand } from '../../core/card-command-queue.js';
@@ -7191,6 +7191,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       // can make the very next resolution hybrid RPC. The restart IPC must carry
       // the same post-pin answer, and it is frozen there for this restart.
       let traexRpcHybrid = false;
+      let traexLaunchModel: string | null | undefined;
       if (cliId === 'onlyloops') {
         const live = await updateOnlyLoopsRuntimeConfig(ds);
         if (live.status === 'applied' || live.status === 'future_only') {
@@ -7254,7 +7255,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           // dispatch cannot flip the IPC to remote resume (which omits --model).
           const restart = requestSessionRestart(ds, { source: 'card', notify: async status => {
             if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
-          } }, { applyModelPinNow: true, codexRpcInput: false });
+          } }, { applyModelPinNow: true, codexRpcInput: false, model: latestModelForRespawn(ds, {}) });
           if (!restart || restart.startFailure) {
             return { toast: { type: 'warning', content: '已固定到本话题；CLI 应用失败，请空闲后 /restart。' } };
           }
@@ -7280,6 +7281,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           }
           return rejectPick('card.reply_actions.model_unsupported');
         }
+        traexLaunchModel = latestModelForRespawn(ds, {});
       }
       if (!deps.deliverPassthroughCommand) {
         return { toast: { type: 'warning', content: t('card.reply_actions.model_unsupported', undefined, loc) } };
@@ -7307,7 +7309,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       const restart = traexRpcHybrid
         ? requestSessionRestart(ds, { source: 'card', notify: async status => {
             if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
-          } }, { codexRpcInput: true })
+          } }, { codexRpcInput: true, model: traexLaunchModel })
         : requestSessionRestart(ds, { source: 'card', notify: async status => {
             if (status === 'failed' || status === 'timed_out') await deps.sessionReply(sessionAnchorId(ds), '话题固定已保存，但 CLI 重启未完成；请空闲后 /restart。', 'text', ds.larkAppId);
           } });

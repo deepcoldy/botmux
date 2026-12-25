@@ -75,6 +75,7 @@ const sessionReasoningControlMock = vi.fn<(ds: DaemonSession) => any>(() => unde
 const setSessionReasoningEffortMock = vi.fn((..._a: any[]) => 'saved');
 const isSessionRestartInFlightMock = vi.fn((..._a: any[]) => false);
 const effectiveRpcInputMock = vi.fn((..._a: any[]) => false);
+const latestModelForRespawnMock = vi.fn(() => 'sonnet');
 const requestSessionRestartMock = vi.fn((..._a: any[]) => ({ attemptId: 'topic-restart', joined: false }));
 const isSessionTransferringMock = vi.fn(() => false);
 const sessionAcceptsDirectCommandMock = vi.fn(() => true);
@@ -96,6 +97,7 @@ vi.mock('../src/core/worker-pool.js', () => ({
   sessionReasoningControl: (ds: DaemonSession) => sessionReasoningControlMock(ds),
   isSessionRestartInFlight: (...a: any[]) => isSessionRestartInFlightMock(...a),
   isEffectiveCodexRpcInputForRestart: (...a: any[]) => effectiveRpcInputMock(...a),
+  latestModelForRespawn: (...a: any[]) => latestModelForRespawnMock(...a),
   setSessionReasoningEffort: (...a: any[]) => setSessionReasoningEffortMock(...a),
   forkWorker: vi.fn(),
   sendWorkerInput: vi.fn(),
@@ -661,7 +663,7 @@ describe('reply_model_pick action', () => {
       expect(deps.sessionReply).not.toHaveBeenCalled();
       expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
       expect(requestSessionRestartMock).toHaveBeenCalledWith(
-        ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false },
+        ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false, model: 'sonnet' },
       );
       // Pin persistence precedes the restart request.
       expect(writeSessionModelPinMock.mock.invocationCallOrder[0])
@@ -711,7 +713,7 @@ describe('reply_model_pick action', () => {
     // Legacy path: no applyModelPinNow intent (the restart argv cannot carry it),
     // but the post-pin hybrid mode is frozen into the IPC for this restart.
     expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
-    expect(requestSessionRestartMock.mock.calls[0][2]).toEqual({ codexRpcInput: true });
+    expect(requestSessionRestartMock.mock.calls[0][2]).toEqual({ codexRpcInput: true, model: 'sonnet' });
   });
 
   it('re-resolves RPC mode after model discovery so a mid-discovery toggle is honored', async () => {
@@ -727,7 +729,7 @@ describe('reply_model_pick action', () => {
     expect(result.toast.type).toBe('success');
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(deliver.mock.calls[0][1]).toBe('/model sonnet');
-    expect(requestSessionRestartMock.mock.calls[0][2]).toEqual({ codexRpcInput: true });
+    expect(requestSessionRestartMock.mock.calls[0][2]).toEqual({ codexRpcInput: true, model: 'sonnet' });
   });
 
   it('rolls back the pin when a terminal→hybrid toggle leaves no passthrough seam', async () => {
@@ -765,7 +767,7 @@ describe('reply_model_pick action', () => {
     expect(writeSessionModelPinMock.mock.invocationCallOrder[0])
       .toBeLessThan(effectiveRpcInputMock.mock.invocationCallOrder[1]);
     expect(requestSessionRestartMock).toHaveBeenCalledWith(
-      ds, expect.objectContaining({ source: 'card' }), { codexRpcInput: true },
+      ds, expect.objectContaining({ source: 'card' }), { codexRpcInput: true, model: 'sonnet' },
     );
   });
 
@@ -783,7 +785,7 @@ describe('reply_model_pick action', () => {
     expect(deliver).not.toHaveBeenCalled();
     expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
     expect(requestSessionRestartMock).toHaveBeenCalledWith(
-      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false },
+      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false, model: 'sonnet' },
     );
   });
 
@@ -1089,7 +1091,7 @@ describe('/models shortcut', () => {
     expect(deliver).not.toHaveBeenCalled();
     expect(requestSessionRestartMock).toHaveBeenCalledTimes(1);
     expect(requestSessionRestartMock).toHaveBeenCalledWith(
-      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false },
+      ds, expect.objectContaining({ source: 'card' }), { applyModelPinNow: true, codexRpcInput: false, model: 'sonnet' },
     );
   });
 

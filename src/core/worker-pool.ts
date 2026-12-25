@@ -14079,6 +14079,12 @@ export interface SessionRestartOptions {
    *  checkpoint flush) cannot split the chosen `/model` transport from the
    *  launch argv. Omit to resolve the live preference at dispatch time. */
   codexRpcInput?: boolean;
+  /** Frozen launch model for this restart IPC (string = explicit model,
+   *  null = explicitly no model). Card model-pick resolves the post-pin model
+   *  synchronously and passes it so a bot lookup failure during a deferred
+   *  dispatch (bootstrap FIFO / primary checkpoint flush) cannot omit `model`
+   *  and silently respawn the CLI on its previous model. Omit to resolve live. */
+  model?: string | null;
   topicEffort?: import('../utils/traex-session-effort.js').TraexTopicEffortRestart;
   /** Explicit general restart only: authorize one generation-scoped replay of
    *  activations still lacking submission evidence. Never set for model/effort,
@@ -14269,7 +14275,11 @@ export function requestSessionRestart(
         const previousSessionModel = ds.session.model;
         const previousInitModel = ds.initConfig?.model;
         const applyPin = opts.applyModelPinNow && ds.session.cliId === 'codex' ? ds.session.modelPin : undefined;
-        const model = sharedClient ? undefined : opts.topicEffort?.model ?? latestModelForRespawn(ds, { applyModelPinNow: !!applyPin });
+        const model = sharedClient ? undefined
+          : opts.topicEffort?.model
+            ?? (opts.model !== undefined
+              ? opts.model
+              : latestModelForRespawn(ds, { applyModelPinNow: !!applyPin }));
         const hadClearedAntigravityEffort = ds.antigravityEffortClearedForRespawn === true;
         const pinEffort = sharedClient ? {} : latestPinEffortForRespawn(ds, applyPin ? model ?? undefined : undefined, { deferAntigravityReassertClear: true });
         const reassertedAntigravityEffort = hadClearedAntigravityEffort && pinEffort.reasoningEffort !== undefined && pinEffort.reasoningEffort !== null;

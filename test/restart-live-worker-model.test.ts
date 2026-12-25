@@ -459,6 +459,28 @@ describe('TraeX model-pin restart carrier and effective RPC mode', () => {
     expect(send.mock.calls[0][0]).toMatchObject({ codexRpcInput: false });
   });
 
+  it('keeps the frozen launch model on the IPC when bot lookup fails during dispatch', () => {
+    getBotMock.mockReturnValue({ config: { cliId: 'traex', codexRpcInput: false } });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    // Simulate the bot being removed while a deferred restart (bootstrap FIFO /
+    // primary checkpoint flush) is waiting: live resolution can no longer read
+    // the config, but the card decision already froze the post-pin model.
+    getBotMock.mockImplementation(() => { throw new Error('bot gone'); });
+    requestSessionRestart(ds, observer(), {
+      applyModelPinNow: true, codexRpcInput: false, model: traexPin.model,
+    });
+    expect(send.mock.calls[0][0]).toMatchObject({
+      codexRpcInput: false, model: traexPin.model,
+    });
+  });
+
+  it('omits model when live lookup fails and no model was frozen (precondition)', () => {
+    getBotMock.mockImplementation(() => { throw new Error('bot gone'); });
+    const { ds, send } = makeDs({ cliId: 'traex', modelPin: traexPin });
+    requestSessionRestart(ds, observer(), { applyModelPinNow: true });
+    expect(send.mock.calls[0][0].model).toBeUndefined();
+  });
+
   it('emits --model on terminal resume argv but omits it on hybrid RPC remote resume', () => {
     const adapter = createTraexAdapter();
     const common = {
