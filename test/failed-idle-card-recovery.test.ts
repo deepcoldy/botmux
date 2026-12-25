@@ -9,7 +9,7 @@
  * 驱动真实的 worker-pool IPC handler（fake worker），与 async-terminal-settle
  * 同一套脚手架。
  */
-import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, afterAll, vi } from 'vitest';
 
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(async () => {}),
@@ -49,7 +49,7 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/config.js', () => ({
   config: {
     web: { externalHost: 'localhost' },
-    session: { dataDir: '/tmp/test-sessions' },
+    session: { get dataDir() { return DATA_DIR; } },
     daemon: { backendType: 'pty', cliId: 'pi' },
   },
 }));
@@ -80,8 +80,18 @@ import {
 import type { DaemonSession } from '../src/core/types.js';
 import type { WorkerToDaemon } from '../src/types.js';
 import { EventEmitter } from 'node:events';
+import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { config } from '../src/config.js';
+import { __testOnly_closeOutputDeliveryJournals, outputDeliveryJournal } from '../src/services/output-delivery-journal.js';
 
 const SESSION_ID = 'sid-failed-idle';
+const DATA_DIR = mkdtempSync(join(tmpdir(), 'botmux-failed-idle-'));
+afterAll(() => {
+  __testOnly_closeOutputDeliveryJournals();
+  rmSync(DATA_DIR, { recursive: true, force: true });
+});
 
 function makeDs(): DaemonSession {
   const fakeWorker = new EventEmitter() as any;
@@ -132,17 +142,26 @@ function failedFinal(turnId: string): Extract<WorkerToDaemon, { type: 'final_out
   };
 }
 
-/** Let the async IPC handler run past its first await. */
-const settle = () => new Promise(resolve => setTimeout(resolve, 20));
+/** Pump the durable final-delivery chain before reconciling terminal state or
+ * closing its SQLite connection for the next isolated fixture. */
+async function settle(ds: DaemonSession): Promise<void> {
+  await vi.waitFor(() => {
+    expect(outputDeliveryJournal(config.session.dataDir, ds.larkAppId).settled(SESSION_ID, 'om_failed')).toHaveLength(1);
+  });
+  await new Promise(resolve => setTimeout(resolve, 20));
+}
 
 describe('「执行失败」卡头：之后有轮次正常完成就恢复', () => {
   beforeEach(() => {
+    __testOnly_closeOutputDeliveryJournals();
     initWorkerPool({
       sessionReply: vi.fn(async () => 'om_reply'),
       getSessionWorkingDir: () => '/tmp',
       getActiveCount: () => 1,
       closeSession: vi.fn(),
     } as any);
+    rmSync(config.session.dataDir, { recursive: true, force: true });
+    mkdirSync(config.session.dataDir, { recursive: true, mode: 0o700 });
   });
   afterEach(() => { vi.clearAllMocks(); });
 
@@ -157,7 +176,7 @@ describe('「执行失败」卡头：之后有轮次正常完成就恢复', () =
 
   it('终端里敲「继续」的本地轮次完成后，清掉失败标签并重刷空闲卡', async () => {
     const ds = failedSession();
-    await settle();
+    await settle(ds);
     expect(idleCardLabel(ds)).toBe('failed');
 
     // Card already settled to idle under the failed label; the refresh is
@@ -166,7 +185,7 @@ describe('「执行失败」卡头：之后有轮次正常完成就恢复', () =
     ds.streamCardId = CARD_POSTING_SENTINEL;
     ds.pendingActiveRuntimeCardRefresh = undefined;
     (ds.worker as any).emit('message', terminal('codex-local-1a2b3c'));
-    await settle();
+    await settle(ds);
 
     expect(ds.failedIdleTurnId).toBeUndefined();
     expect(idleCardLabel(ds)).toBeUndefined();
@@ -175,12 +194,12 @@ describe('「执行失败」卡头：之后有轮次正常完成就恢复', () =
 
   it('本地轮次仍在跑（卡在 working）时只清标签，等下一个空闲边沿自然带上', async () => {
     const ds = failedSession();
-    await settle();
+    await settle(ds);
     ds.lastScreenStatus = 'working';
     ds.streamCardId = CARD_POSTING_SENTINEL;
     ds.pendingActiveRuntimeCardRefresh = undefined;
     (ds.worker as any).emit('message', terminal('codex-local-1a2b3c'));
-    await settle();
+    await settle(ds);
 
     expect(ds.failedIdleTurnId).toBeUndefined();
     expect(ds.pendingActiveRuntimeCardRefresh).toBeUndefined();
@@ -188,18 +207,18 @@ describe('「执行失败」卡头：之后有轮次正常完成就恢复', () =
 
   it('另一轮以失败或中断收尾时，不清失败标签', async () => {
     const ds = failedSession();
-    await settle();
+    await settle(ds);
     (ds.worker as any).emit('message', terminal('codex-local-a', { status: 'failed', errorCode: 'codex_task_failed' }));
     (ds.worker as any).emit('message', terminal('codex-local-b', { status: 'ambiguous', errorCode: 'pi_turn_aborted' }));
-    await settle();
+    await settle(ds);
     expect(idleCardLabel(ds)).toBe('failed');
   });
 
   it('失败轮次自己的终态（含重复投递）不会把标签清掉', async () => {
     const ds = failedSession();
-    await settle();
+    await settle(ds);
     (ds.worker as any).emit('message', terminal('om_failed'));
-    await settle();
+    await settle(ds);
     expect(ds.failedIdleTurnId).toBe('om_failed');
   });
 });

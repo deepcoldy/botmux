@@ -1,4 +1,17 @@
 import { describe, expect, it, vi } from 'vitest';
+
+const iconRender = vi.hoisted(() => ({
+  override: undefined as undefined | typeof import('../src/services/bot-app-icon.js').renderBotAppIconPng,
+}));
+vi.mock('../src/services/bot-app-icon.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/services/bot-app-icon.js')>();
+  return {
+    ...actual,
+    renderBotAppIconPng: (...args: Parameters<typeof actual.renderBotAppIconPng>) =>
+      iconRender.override ? iconRender.override(...args) : actual.renderBotAppIconPng(...args),
+  };
+});
+
 import { BOTMUX_APP_ICON_BASE64 } from '../src/setup/app-icon-data.js';
 import { validateAvatarPng } from '../src/services/open-platform-rename.js';
 import { computeViewportTop, matchesSelectItem, pickChoice, truncateToWidth } from '../src/setup/interactive-select.js';
@@ -339,9 +352,7 @@ describe('createOpenPlatformAppWithClient', () => {
   });
 
   it('falls back to the plain favicon when the gradient icon cannot be rendered', async () => {
-    vi.doMock('../src/services/bot-app-icon.js', () => ({
-      renderBotAppIconPng: () => { throw new Error('render exploded'); },
-    }));
+    iconRender.override = () => { throw new Error('render exploded'); };
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     try {
       const client = stubClient([
@@ -363,7 +374,7 @@ describe('createOpenPlatformAppWithClient', () => {
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('render exploded'));
     } finally {
       warn.mockRestore();
-      vi.doUnmock('../src/services/bot-app-icon.js');
+      iconRender.override = undefined;
     }
   });
 

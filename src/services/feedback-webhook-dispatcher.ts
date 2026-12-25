@@ -184,7 +184,14 @@ export function startFeedbackWebhookDispatcher(options: {
             });
             return;
           }
-          const result = await dispatch({ destination: row.destination, event: row.event, secret, allowPrivateNetworks: options.allowPrivateNetworks, signal: controller.signal });
+          // The claim snapshot may predate an in-place event correction. Re-read
+          // after request admission so every correction committed before this
+          // point is what the FIRST HTTP request actually signs and sends. A
+          // later correction advances only the stream revision; it never queues
+          // a duplicate attempt for an already-started/delivered request.
+          const currentRows = await store!.listFeedbackOutbox();
+          const currentEvent = currentRows.find(candidate => candidate.outboxId === row.outboxId)?.event ?? row.event;
+          const result = await dispatch({ destination: row.destination, event: currentEvent, secret, allowPrivateNetworks: options.allowPrivateNetworks, signal: controller.signal });
           if (result.kind === 'delivered') { await store!.trySettleFeedbackOutboxDelivered(row.outboxId, claimToken, result.status ?? 200, new Date().toISOString()); return; }
           const delay = result.kind === 'retry' ? computeRetryDelay({ attempts: row.attempts, retryAfter: result.retryAfter }) : 0;
           await store!.tryRescheduleFeedbackOutbox(row.outboxId, claimToken, { now, nextAttemptAt: now + delay, error: result.error === 'webhook_outcome_unknown' ? `webhook_outcome_unknown:${claimToken}` : result.error ?? `webhook_http_${result.status ?? 0}`, httpStatus: result.status, permanent: result.kind === 'failed' });

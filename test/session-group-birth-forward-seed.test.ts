@@ -17,8 +17,9 @@
  *
  * Run:  pnpm vitest run test/session-group-birth-forward-seed.test.ts
  */
-import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { mkdirSync, rmSync, writeFileSync } from 'node:fs';
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const FORWARDED_XML = [
@@ -151,6 +152,7 @@ import {
   __testOnly_handleNewTopic as handleNewTopic,
 } from '../src/daemon.js';
 import { initSessionGroups, getSessionGroup } from '../src/services/session-groups-store.js';
+import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import type { RoutingContext } from '../src/im/lark/event-dispatcher.js';
 
 const APP = 'sg_fwd_app';
@@ -572,5 +574,100 @@ describe('会话群出生：纯占位符种子不调度 AI 命名', () => {
     const titleText = mocks.scheduleSessionGroupTitle.mock.calls[0][0].userText as string;
     expect(titleText).toContain('同学帮忙添加下设备');
     expect(titleText).toContain('继续推进下');
+  });
+});
+
+/**
+ * 真机 ~/.botmux/config.json 里 "groupOwnerNotice": false 曾覆盖 group-creator 与
+ * Dashboard 两条 @ 群主路径，却漏掉 session-group-birth 这条硬编码 @ 发起人的开场消息。
+ * 这里驱动真实建群递归，验证关闭开关后：开场消息仍发送（introMessageId 仍是群内锚点），
+ * 但文本里不再有任何 <at user_id= 标签；中英文、forwarded / inline fallback 都覆盖。
+ */
+describe('会话群出生：groupOwnerNotice=false 去 @ 但保留开场锚点', () => {
+  let configDir: string;
+  let configFile: string;
+
+  beforeEach(() => {
+    configDir = mkdtempSync(join(tmpdir(), 'botmux-sg-owner-notice-'));
+    configFile = join(configDir, 'config.json');
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', configFile);
+    writeFileSync(configFile, JSON.stringify({ groupOwnerNotice: false }));
+    invalidateGlobalConfigCache();
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    invalidateGlobalConfigCache();
+    rmSync(configDir, { recursive: true, force: true });
+  });
+
+  it('forwarded 分支：去掉 @，引言照发且 introMessageId 成为首轮群内锚点', async () => {
+    await handleNewTopic(mergeForwardDmEvent(DM_MSG), dmCtx(DM_MSG));
+
+    const intro = introTexts()[0];
+    expect(intro).not.toContain('<at');
+    expect(intro).not.toContain('user_id=');
+    expect(intro).toContain('本次会话由私聊发起');
+    expect(intro).toContain('原消息已转发到本群');
+    // 开场消息确实发进了新群（om_intro 是 sendMessage 的替身返回值）。
+    expect(mocks.sendMessage).toHaveBeenCalledWith(
+      APP, BORN_GROUP, expect.stringContaining('本次会话由私聊发起'), 'text',
+    );
+    // 锚点不变：首轮 session rootMessageId 仍是这条群内引言，而不是 DM/转发消息。
+    expect(mocks.createdSessions).toHaveLength(1);
+    expect(mocks.createdSessions[0].rootMessageId).toBe('om_intro');
+  });
+
+  it('inline fallback 分支（转发失败）：去掉 @，无 @ 引导句 + 原文摘录保留，锚点仍在', async () => {
+    mocks.forwardMessage.mockRejectedValueOnce(new Error('forward not permitted'));
+
+    await handleNewTopic(textDmEvent('帮我修个登录超时的 bug', 'om_inline_off'), dmCtx('om_inline_off'));
+
+    const intro = introTexts()[0];
+    expect(intro).not.toContain('<at');
+    expect(intro).not.toContain('user_id=');
+    expect(intro).toContain('本次会话由私聊发起：');
+    expect(intro).toContain('帮我修个登录超时的 bug');
+    expect(mocks.createdSessions[0].rootMessageId).toBe('om_intro');
+  });
+
+  it('英文 bot：无 @ 文案是自然的大写被动句，锚点保留', async () => {
+    registerBot({
+      larkAppId: APP,
+      larkAppSecret: 'secret',
+      cliId: 'claude-code',
+      p2pMode: 'group',
+      lang: 'en',
+      defaultWorkingDir: join(mocks.dataDir, 'workdir'),
+      allowedUsers: [OWNER],
+      sessionGroup: { tag: { mode: 'off' }, avatar: 'off' },
+    } as any);
+    getBot(APP).resolvedAllowedUsers = [OWNER];
+
+    await handleNewTopic(textDmEvent('fix the login timeout bug', 'om_en_off'), dmCtx('om_en_off'));
+
+    const intro = introTexts()[0];
+    expect(intro).not.toContain('<at');
+    expect(intro).not.toContain('user_id=');
+    // 默认转发成功 → forwarded 分支的英文无 @ 句式（em-dash 版）。
+    expect(intro.startsWith('📥 This conversation was started from a DM —')).toBe(true);
+    expect(intro).toContain('original message is forwarded above');
+    expect(mocks.createdSessions[0].rootMessageId).toBe('om_intro');
+  });
+
+  it('配置显式 true 时 @ 发起人行为逐字保留；同进程改写 false 后下一次建群即生效', async () => {
+    writeFileSync(configFile, JSON.stringify({ groupOwnerNotice: true }));
+    invalidateGlobalConfigCache();
+
+    await handleNewTopic(mergeForwardDmEvent('om_on_a'), dmCtx('om_on_a'));
+    expect(introTexts()[0]).toContain(`<at user_id="${OWNER}"></at>`);
+
+    // 模拟 Dashboard/CLI 同进程写入 false（mergeGlobalConfig 会使缓存即时失效）。
+    const { setGroupOwnerNoticeEnabled } = await import('../src/global-config.js');
+    setGroupOwnerNoticeEnabled(false);
+    await handleNewTopic(mergeForwardDmEvent('om_off_b'), dmCtx('om_off_b'));
+    const secondIntro = introTexts()[1];
+    expect(secondIntro).not.toContain('<at');
+    expect(secondIntro).toContain('本次会话由私聊发起');
   });
 });

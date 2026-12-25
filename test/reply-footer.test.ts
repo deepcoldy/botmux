@@ -2,12 +2,12 @@ import { describe, it, expect } from 'vitest';
 import { buildReplyCardFooter, buildReplyCardFooterElements, buildCanonicalFinalReplyCard, buildContextualReplyCard, buildMarkdownCard, buildBtwReplyCard, cardUsageFooterSegment, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
 import { normalizeReplyCardRenderSnapshot } from '../src/cli/reply-card-render-normalize.js';
 import { REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/reply-card-footer-signature.js';
-import { measureReplyTiming, normalizeReplyFooterSessionName, replyFooterPresentation, REPLY_FOOTER_SESSION_NAME_DELIMITER, REPLY_FOOTER_SESSION_NAME_MAX_CHARS, stripReplyFooterSessionName } from '../src/services/reply-card-render.js';
+import { measureReplyTiming, normalizeReplyFooterSessionName, replyFooterPresentation, REPLY_FOOTER_SESSION_NAME_DELIMITER, REPLY_FOOTER_SESSION_NAME_MAX_CHARS, stripReplyFooterSessionName, hasReplyFooterSessionName } from '../src/services/reply-card-render.js';
 const D = REPLY_FOOTER_SESSION_NAME_DELIMITER;
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 import { markGroupContextCardPurpose, projectGroupContextCard } from '../src/im/lark/group-context-card.js';
 import { buildTurnTerminalFooterPatch } from '../src/im/lark/card-builder.js';
-import { REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../src/services/reply-footer.js';
+import { REPLY_FOOTER_KEYS, normalizeReplyFooter, projectSendUsageSnapshot, replyFooterTemplateRequirements, selectFooterUsageFields } from '../src/services/reply-footer.js';
 import { t } from '../src/i18n/index.js';
 
 const facts: CardUsageSnapshot = {
@@ -450,7 +450,57 @@ describe('compact reply layout', () => {
     expect(line).toContain('⏱ 8m36s · <at id=ou_test></at>');
     expect(line).not.toContain('5s');
     expect(buildReplyCardFooter({ ...compact, waitingDurationMs: 5001, executionDurationMs: 59999 })!.content)
-      .toContain('5s · ⏱ 1m');
+      .toContain('⏳ 5s · ⏱ 1m');
+    expect(buildReplyCardFooter({ ...compact, waitingDurationMs: 5001 })!.content).not.toContain('Waiting');
+    // 标准页脚照旧用文字。
+    expect(buildReplyCardFooter({ ...opts, waitingDurationMs: 5001, executionDurationMs: 59999 })!.content).not.toContain('⏳');
+  });
+  it('puts the session first only in the compact footer', () => {
+    const M = REPLY_CARD_FOOTER_MARKER;
+    const at = '<at id=ou_test></at>';
+    const line = (replyFooterCompact: boolean, sessionName?: string, extra: object = {}) => buildReplyCardFooter({
+      brand: '', recipientOpenIds: ['ou_test'], usage: { context: null, tokens: null, model: 'demo-model', reasoningEffort: 'medium' },
+      waitingDurationMs: 5100, executionDurationMs: 485_000, locale: 'en',
+      presentation: { footerPreferences: { replyFooterCompact, replyFooterSession: true }, shortSessionId: 'a1b2c3d4', sessionName }, ...extra,
+    })!.content.replace(/<\/?font[^>]*>/g, '');
+    expect(line(true, '接口改造')).toBe(`${D}接口改造${D} ·${M} **demo-model**\u00a0med · ⏳ 5s · ⏱ 8m5s · ${at}`);
+    expect(line(true)).toBe(`sid: a1b2c3d4 ·${M} **demo-model**\u00a0med · ⏳ 5s · ⏱ 8m5s · ${at}`);
+    expect(line(true, '接口改造', { brand: 'SIGNATURE' })).toMatch(new RegExp(`^${D}接口改造${D} ·${M} SIGNATURE · `));
+    // 用量照开关显示，排在会话名之后。
+    expect(line(true, '接口改造', { usage: facts })).toMatch(new RegExp(`^${D}接口改造${D} ·${M} Context 100/1K · \\*\\*gpt-6\\.1-sol`));
+    // 标准页脚的顺序和内容不变。
+    expect(line(false, '接口改造')).toBe(`**demo-model**\u00a0medium ·${M} Waiting 5.1s · Execution time 8m 5.0s · ${D}接口改造${D} · Sent to: ${at}`);
+  });
+  it('swaps or removes a leading session name without a stray divider or a lost signature', () => {
+    const M = REPLY_CARD_FOOTER_MARKER;
+    const card = (sessionName?: string, shortSessionId: string | undefined = 'a1b2c3d4', session = true) => buildCanonicalFinalReplyCard({
+      brand: '', markdown: '正文', recipientOpenId: 'ou_test', executionDurationMs: 5000,
+      presentation: { footerPreferences: { replyFooterCompact: true, replyFooterSession: session }, shortSessionId, sessionName },
+    });
+    const footerOf = (raw: string) => JSON.parse(raw).body.elements.find((e: any) => e.element_id === 'botmux_reply_footer').content;
+    for (const stamp of [(raw: string) => raw, (raw: string) => markGroupContextCardPurpose(raw, 'message')]) {
+      const named = stamp(card('接口 · 改造'));
+      expect(JSON.parse(stripReplyFooterSessionName(named, 'a1b2c3d4'))).toEqual(JSON.parse(stamp(card())));
+      const bare = footerOf(stripReplyFooterSessionName(named));
+      expect(bare).not.toContain('改造');
+      expect(bare).toContain(`<font color='grey'>${M} ⏱ 5s · <at id=ou_test></at>`);
+    }
+    const middle = JSON.stringify({ body: { elements: [{ element_id: 'botmux_reply_footer', content: `ctx 1% ·${M} ${D}接口改造${D} · ⏱ 3s · ${D}接口改造${D} · x` }] } });
+    expect(JSON.parse(stripReplyFooterSessionName(middle)).body.elements[0].content).toBe(`ctx 1% ·${M} ⏱ 3s · x`);
+  });
+  it('abbreviates long effort levels only in the compact footer', () => {
+    const compactPrefs = normalizeReplyFooter({ replyFooterCompact: true });
+    const effortOf = (reasoningEffort: string, footerPreferences = compactPrefs, extra: object = {}) =>
+      buildReplyCardFooter({ usage: { ...facts, reasoningEffort, reasoningEffortSource: undefined, ...extra }, presentation: { footerPreferences } })!.content;
+    expect(effortOf('medium')).toMatch(/Max · med(?![a-z])/);
+    expect(effortOf('medium')).not.toContain('medium');
+    expect(effortOf('minimal')).toMatch(/· min(?![a-z])/);
+    for (const kept of ['low', 'high', 'xhigh', 'max']) expect(effortOf(kept)).toContain(`Max · ${kept}`);
+    expect(effortOf('medium', {})).toContain('Max · medium');
+    // 映射过显示名的模型走「名字 (档位)」，缩写同样首字母大写。
+    const mapped = { modelDisplayName: 'Demo Model', modelDisplayNameModel: facts.model };
+    expect(effortOf('medium', compactPrefs, mapped)).toContain('(Med)');
+    expect(effortOf('medium', {}, mapped)).toContain('(Medium)');
   });
   it('omits only normal completion and allows an authorization wait to be resolved', () => {
     const card = buildCanonicalFinalReplyCard({ ...compact, markdown: 'Answer' });
@@ -463,5 +513,289 @@ describe('compact reply layout', () => {
     const done = buildTurnTerminalFooterPatch(JSON.stringify(waiting), 'completed', 'en', patch)!;
     expect(done.alreadyApplied).toBe(false);
     expect(done.content).not.toContain(t('worker.turn_terminal_receipt.awaiting_authorization', undefined, 'en'));
+  });
+});
+
+describe('reply footer tokens, custom template, and per-reply extra', () => {
+  const tokenUsage: CardUsageSnapshot = {
+    context: null,
+    tokens: { in: 2_600_000, out: 12_700, cacheReadTokens: 2_450_000, cacheCreateTokens: 150_000 },
+    turnTokens: { in: 120_000, out: 1_500 },
+    cost: { amount: 0.93, currency: 'usd' },
+    model: 'GPT-6.1-Sol',
+    reasoningEffort: 'high',
+    reasoningEffortSource: 'selected',
+  };
+
+  it('shows cumulative tokens and cache hit rate only when replyFooterTokens is enabled, omitting per-turn delta', () => {
+    const defaultFooter = buildReplyCardFooter({
+      brand: '', locale: 'zh', usage: tokenUsage, executionDurationMs: 405_800, waitingDurationMs: 9_800,
+    })!;
+    expect(defaultFooter.content).toContain('$0.93');
+    expect(defaultFooter.content).not.toContain('累计');
+    expect(defaultFooter.content).not.toContain('缓存命中');
+
+    for (const locale of ['zh', 'en'] as const) {
+      const prefs = { replyFooterTokens: true, replyFooterEffortSource: false };
+      const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify({
+        usage: tokenUsage,
+        footerPreferences: prefs,
+        timing: { executionDurationMs: 405_800, waitingDurationMs: 9_800, executionInProgress: true },
+      })))!;
+      expect(snapshot.footerPreferences.replyFooterTokens).toBe(true);
+      const footer = buildReplyCardFooter({ brand: '', locale, usage: snapshot.usage, presentation: snapshot })!;
+      const visible = footer.content.replace(REPLY_CARD_FOOTER_MARKER, '');
+      expect(visible).toContain('$0.93');
+      expect(visible).toContain(`${t('card.usage.total', undefined, locale)} ↑2.6M ↓12.7K`);
+      expect(visible).toContain(`${t('card.usage.cache_hit', undefined, locale)} 94%`);
+      expect(visible).not.toContain(t('card.usage.turn', undefined, locale));
+    }
+
+    const hiddenByUsage = buildReplyCardFooter({
+      brand: '', locale: 'zh', usage: tokenUsage,
+      presentation: { footerPreferences: { replyFooterTokens: true, replyFooterUsage: false } },
+    })!;
+    expect(hiddenByUsage.content).not.toContain('累计');
+    expect(hiddenByUsage.content).not.toContain('$0.93');
+    expect(hiddenByUsage.content).toContain('GPT-6.1-Sol');
+
+    expect(buildReplyCardFooter({
+      brand: '', locale: 'zh', usage: tokenUsage,
+      presentation: { footerPreferences: { replyFooterTokens: true, replyFooterEnabled: false } },
+    })).toBeNull();
+  });
+
+  it('renders custom replyFooterTemplate with arbitrary order, separators, atomic placeholders, and {extra}', () => {
+    const prefs = normalizeReplyFooter({
+      replyFooterEffortSource: false,
+      replyFooterTemplate: '{model} · {cost} · {tokensRaw} (缓存 {cacheHitPct}) · {waiting} · {duration} · {extra}',
+    });
+    const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify({
+      usage: tokenUsage,
+      footerPreferences: prefs,
+      footerExtra: '版本 18cfb7187b0c',
+      timing: { executionDurationMs: 405_800, waitingDurationMs: 9_800, executionInProgress: true },
+    })))!;
+    expect(snapshot.footerPreferences.replyFooterTemplate).toBe(prefs.replyFooterTemplate);
+    expect(snapshot.footerExtra).toBe('版本 18cfb7187b0c');
+
+    const footer = buildReplyCardFooter({
+      brand: 'IGNORED_BRAND',
+      locale: 'zh',
+      usage: snapshot.usage,
+      recipientOpenIds: ['ou_owner'],
+      presentation: snapshot,
+    })!;
+    const visible = footer.content.replace(REPLY_CARD_FOOTER_MARKER, '');
+    expect(visible).toContain('**GPT-6.1-Sol** high · $0.93 · ↑2.6M ↓12.7K (缓存 94%) · 等待 9.8 秒 · 执行至回复 6 分 45.8 秒 · 版本 18cfb7187b0c');
+    expect(visible).not.toContain('IGNORED_BRAND');
+    expect(footer.content.indexOf(REPLY_CARD_FOOTER_MARKER)).toBeLessThan(footer.content.indexOf('<at id=ou_owner>'));
+  });
+
+  it('collapses empty segments and empty bracketed sub-clauses cleanly in replyFooterTemplate', () => {
+    const noCacheUsage: CardUsageSnapshot = {
+      context: null,
+      tokens: { in: 50_000, out: 2_000 },
+      model: 'GPT-6.1-Sol',
+      reasoningEffort: 'high',
+    };
+    const prefs = normalizeReplyFooter({
+      replyFooterTemplate: '{model} | {cost} | {tokensRaw} (缓存 {cacheHitPct}) | {waiting} | {duration} | {extra}',
+    });
+    const footer = buildReplyCardFooter({
+      brand: '',
+      locale: 'zh',
+      usage: noCacheUsage,
+      executionDurationMs: 5_000,
+      presentation: { footerPreferences: prefs },
+    })!;
+    const visible = footer.content.replace(REPLY_CARD_FOOTER_MARKER, '');
+    expect(visible).toBe("<font color='grey'>**GPT-6.1-Sol** high | ↑50K ↓2K | 执行耗时 5.0 秒</font>");
+    expect(visible).not.toContain('缓存');
+    expect(visible).not.toContain('| |');
+  });
+
+  it('sanitizes raw tags and marker characters in replyFooterTemplate and footerExtra, and strips {session} outside home', () => {
+    const hostile = normalizeReplyFooter({
+      replyFooterTemplate: `{model} · <at id=ou_evil></at>\n${REPLY_CARD_FOOTER_MARKER} · {session} · {extra}`,
+    });
+    expect(hostile.replyFooterTemplate).not.toContain('<at');
+    expect(hostile.replyFooterTemplate).not.toContain(REPLY_CARD_FOOTER_MARKER);
+    expect(hostile.replyFooterTemplate).not.toContain('\n');
+
+    const presentation = replyFooterPresentation(hostile, 'a1b2c3d4-5678', '排查会话');
+    const card = buildCanonicalFinalReplyCard({
+      markdown: 'BODY',
+      brand: '',
+      locale: 'zh',
+      usage: tokenUsage,
+      presentation: { ...presentation, footerExtra: '<at id=ou_x></at> 版本 1' },
+    });
+    expect(card).not.toContain('<at id=ou_x>');
+    expect(card).not.toContain('<at id=ou_evil>');
+    expect(card).toContain('版本 1');
+
+    const stripped = stripReplyFooterSessionName(card, 'a1b2c3d4');
+    expect(stripped).toContain('sid: a1b2c3d4');
+    expect(stripped).not.toContain('排查会话');
+
+    // Per-reply footerExtra also works in the default footer (without a custom template).
+    const defaultWithExtra = buildReplyCardFooter({
+      brand: '',
+      locale: 'zh',
+      usage: { context: null, tokens: null, model: 'GPT-6.1-Sol' },
+      presentation: { footerPreferences: {}, footerExtra: '版本 abc' },
+    })!;
+    expect(defaultWithExtra.content.replace(REPLY_CARD_FOOTER_MARKER, '')).toContain('版本 abc');
+  });
+
+  it('fails closed on adjacent duplicate {session} segments so the name never leaks outbound', () => {
+    // Regression: `{session}{session}` renders two name segments with four
+    // U+2063 between them; the structural regex used to miss the run and the
+    // strip gate early-returned the card unchanged (P1 privacy leak).
+    for (const template of ['{session}{session}', '{session}{session}{session}']) {
+      const card = buildCanonicalFinalReplyCard({
+        markdown: 'BODY',
+        brand: '',
+        locale: 'zh',
+        usage: tokenUsage,
+        presentation: replyFooterPresentation(
+          normalizeReplyFooter({ replyFooterTemplate: template }),
+          'a1b2c3d4-5678',
+          '敏感会话名',
+        ),
+      });
+      expect(hasReplyFooterSessionName(card)).toBe(true);
+      expect(card).toContain('敏感会话名');
+
+      const stripped = stripReplyFooterSessionName(card, 'a1b2c3d4');
+      expect(stripped).not.toContain('敏感会话名');
+      expect(stripped).toContain('sid: a1b2c3d4');
+      // The adjacent run collapses to a single short id, not `sidsid`.
+      expect(stripped).not.toContain('sid: a1b2c3d4sid:');
+      const footer = JSON.parse(stripped).body.elements
+        .find((e: any) => e.element_id === 'botmux_reply_footer')!.content as string;
+      expect(footer.match(/sid: a1b2c3d4/g)).toHaveLength(1);
+
+      // Without a fallback id the name is still removed (fail closed).
+      const removed = stripReplyFooterSessionName(card);
+      expect(removed).not.toContain('敏感会话名');
+    }
+  });
+
+  it('preserves the signature and purpose carrier when stripping adjacent sessions AFTER stamping', () => {
+    // Regression for the mark→strip order (the real outbound order): the purpose
+    // stamp moves the 4-char signature to the front and appends a 12-char
+    // runtime carrier. Stripping adjacent `{session}{session}` must collapse only
+    // the name run and keep both carriers intact so projection still resolves.
+    const invisibleRuns = (content: string): number[] =>
+      (content.match(/⁣+/g) ?? []).map(run => Array.from(run).length);
+    for (const template of ['{session}{session}', '{session}{session}{session}']) {
+      const marked = markGroupContextCardPurpose(
+        buildCanonicalFinalReplyCard({
+          markdown: 'BODY',
+          brand: '',
+          locale: 'zh',
+          usage: tokenUsage,
+          presentation: replyFooterPresentation(
+            normalizeReplyFooter({ replyFooterTemplate: template }),
+            'a1b2c3d4-5678',
+            '敏感会话名',
+          ),
+        }),
+        'runtime',
+      );
+
+      for (const id of ['a1b2c3d4', undefined]) {
+        const stripped = stripReplyFooterSessionName(marked, id);
+        expect(stripped).not.toContain('敏感会话名');
+        const footer = JSON.parse(stripped).body.elements
+          .find((e: any) => e.element_id === 'botmux_reply_footer')!.content as string;
+        // Exactly the moved 4-char signature and the 12-char runtime carrier.
+        expect(invisibleRuns(footer)).toEqual([4, 12]);
+        const projected = projectGroupContextCard(stripped);
+        expect(projected?.kind).toBe('runtime');
+        if (id) expect(footer).toContain('sid: a1b2c3d4');
+      }
+    }
+  });
+
+  it('classifies credits/extension as on-demand extras and projects them without context/quota', () => {
+    expect(replyFooterTemplateRequirements('{credits} · {extension}').needsExtras).toBe(true);
+    expect(replyFooterTemplateRequirements('{model} · {cost}').needsExtras).toBe(false);
+
+    const full = {
+      context: { usedTokens: 1, windowTokens: 2 },
+      quota: { fiveHourPercent: 90 },
+      tokens: { in: 10, out: 2 },
+      cost: { amount: 1, currency: 'usd' },
+      credits: 1.5,
+      extensionSegments: ['team-pro'],
+    };
+    // Nothing requested: only an empty context marker.
+    expect(selectFooterUsageFields(full, {})).toEqual({ context: null, tokens: null });
+    // Extras requested: credits/extension retained, context/quota dropped.
+    const extras = selectFooterUsageFields(full, { includeExtras: true });
+    expect(extras.context).toBeNull();
+    expect((extras as any).quota).toBeUndefined();
+    expect(extras.credits).toBe(1.5);
+    expect(extras.extensionSegments).toEqual(['team-pro']);
+    // Tokens/cost gated independently.
+    const gated = selectFooterUsageFields(full, { includeTokens: true, includeCost: true });
+    expect(gated.tokens).toEqual({ in: 10, out: 2 });
+    expect(gated.cost).toEqual({ amount: 1, currency: 'usd' });
+    expect((gated as any).credits).toBeUndefined();
+  });
+
+  it('projects a legacy /usage IPC snapshot through the same gate while keeping runtime identity', () => {
+    // Regression: a successful old-daemon `/usage` response (no /reply-render-
+    // snapshot) used to be returned verbatim, bypassing extension merge and the
+    // context/quota leak gate. The IPC transform must preserve identity but gate
+    // hidden metrics exactly like the offline fallback.
+    const legacy: any = {
+      context: { usedTokens: 100, windowTokens: 1000, percentUsed: 10 },
+      quota: { fiveHourPercent: 90 },
+      tokens: { in: 10, out: 2 },
+      cost: { amount: 0.93, currency: 'usd' },
+      credits: 1.5,
+      extensionSegments: ['team-pro'],
+      model: 'gpt-5',
+      reasoningEffort: 'high',
+      reasoningEffortSource: 'selected',
+      modelBackendVariant: 'max',
+    };
+    const runtime = { model: 'gpt-5', reasoningEffort: 'high' };
+
+    // Default selective gate (streaming/off, no tokens/cost/extras requested).
+    const stripped = projectSendUsageSnapshot(legacy, runtime, {
+      fullUsage: false, includeTokens: false, includeCost: false, includeExtras: false,
+    });
+    expect(stripped.context).toBeNull();
+    expect((stripped as any).quota).toBeUndefined();
+    expect(stripped.tokens).toBeNull();
+    expect((stripped as any).cost).toBeUndefined();
+    expect((stripped as any).credits).toBeUndefined();
+    expect((stripped as any).extensionSegments).toBeUndefined();
+    // Runtime identity from the daemon snapshot survives.
+    expect(stripped.model).toBe('gpt-5');
+    expect((stripped as any).reasoningEffortSource).toBe('selected');
+    expect((stripped as any).modelBackendVariant).toBe('max');
+
+    // Extras requested keeps credits/extension but still hides context/quota.
+    const extras = projectSendUsageSnapshot(legacy, runtime, {
+      fullUsage: false, includeTokens: false, includeCost: false, includeExtras: true,
+    });
+    expect(extras.context).toBeNull();
+    expect((extras as any).quota).toBeUndefined();
+    expect(extras.credits).toBe(1.5);
+    expect(extras.extensionSegments).toEqual(['team-pro']);
+
+    // Full usage (usageDisplay=footer or template needsContext) passes through.
+    const full = projectSendUsageSnapshot(legacy, runtime, {
+      fullUsage: true, includeTokens: false, includeCost: false, includeExtras: false,
+    });
+    expect(full.context?.percentUsed).toBe(10);
+    expect((full as any).quota.fiveHourPercent).toBe(90);
+    expect(full.extensionSegments).toEqual(['team-pro']);
   });
 });

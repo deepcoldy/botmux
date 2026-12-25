@@ -37,6 +37,7 @@ import type {
   ScheduleMessageTriggerAttachment,
 } from '../types.js';
 import { parseChineseCronStep } from './schedule-cron-step.js';
+import { parseEnglishSchedule } from './schedule-english-nl.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import { assertScheduleTaskGeneration, scheduleTaskAuthorizationFingerprint } from './schedule-task-generation.js';
 import {
@@ -1341,7 +1342,7 @@ export interface DeferredRunParkInput {
 
 /** Execution inputs a deferred run freezes at admission time. */
 const DEFERRED_CONTEXT_KEYS: ReadonlyArray<keyof ScheduledTaskDeferredContext> = [
-  'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
+  'name', 'prompt', 'workingDir', 'chatId', 'chatIds', 'rootMessageId', 'chatType',
   'scope', 'executionPosition', 'topicTitle', 'larkAppId', 'creatorChatId',
   'creatorRootMessageId', 'creatorLarkAppId', 'ownerOpenId', 'ownerUnionId',
   'runAsClaim', 'model', 'reasoningEffort', 'silent', 'deliver', 'followActive', 'resultDelivery',
@@ -1364,8 +1365,13 @@ function overlayDeferredContext(task: ScheduledTask, context: ScheduledTaskDefer
   const next = { ...task };
   for (const key of DEFERRED_CONTEXT_KEYS) {
     const value = (context as any)[key];
-    if (value === undefined) delete (next as any)[key];
-    else (next as any)[key] = Array.isArray(value) ? [...value] : value;
+    if (value === undefined) {
+      // `name` is mandatory and was not frozen by older parked records. Keep
+      // the live value instead of deleting it (which would render the title
+      // from an undefined name); new records always carry the frozen name.
+      if (key === 'name') continue;
+      delete (next as any)[key];
+    } else (next as any)[key] = Array.isArray(value) ? [...value] : value;
   }
   return next;
 }
@@ -2210,6 +2216,22 @@ export function parseSchedule(input: string): ParsedSchedule {
     return { kind: 'once', runAt, display: `once in ${s}` };
   }
 
+  // English NL: "every day at 9:00", "daily at 09:30", "weekdays at 9:00",
+  // "every monday at 9:00", "every hour", "in 30 minutes", "tomorrow at 9:00"
+  const en = parseEnglishSchedule(s);
+  if (en && !en.rest) {
+    if (en.kind === 'cron') {
+      const parsed = validatedCronPS(en.expr, en.display);
+      if (parsed) return parsed;
+    } else if (en.kind === 'once_offset') {
+      const runAt = new Date(Date.now() + en.ms).toISOString();
+      return { kind: 'once', runAt, display: `once ${en.display}` };
+    } else if (en.kind === 'once_tomorrow') {
+      const d = zonedTomorrowAt(scheduleTimeZone(), en.hour, en.minute);
+      return { kind: 'once', runAt: d.toISOString(), display: en.display };
+    }
+  }
+
   throw new Error(`invalid schedule '${input}'. Use '30m' / 'every 2h' / '0 9 * * *' / '2026-05-01T10:00' / 每日17:50`);
 }
 
@@ -2234,16 +2256,34 @@ interface ParseNLResult {
  * handler where user types e.g. "/schedule 每日17:50 帮我看看AI新闻".
  */
 export function parseNaturalSchedule(input: string): ParseNLResult | null {
-  const zh = parseChineseSchedule(input.trim());
-  if (!zh) return null;
+  const trimmed = input.trim();
+  const zh = parseChineseSchedule(trimmed);
+  let parsed: ParsedSchedule | null = zh?.parsed ?? null;
+  let rest = zh?.rest ?? '';
+
+  if (!parsed) {
+    const en = parseEnglishSchedule(trimmed);
+    if (!en || !en.rest) return null;
+    if (en.kind === 'cron') {
+      parsed = validatedCronPS(en.expr, en.display);
+    } else if (en.kind === 'once_offset') {
+      const runAt = new Date(Date.now() + en.ms).toISOString();
+      parsed = { kind: 'once', runAt, display: `once ${en.display}` };
+    } else if (en.kind === 'once_tomorrow') {
+      const d = zonedTomorrowAt(scheduleTimeZone(), en.hour, en.minute);
+      parsed = { kind: 'once', runAt: d.toISOString(), display: en.display };
+    }
+    if (!parsed) return null;
+    rest = en.rest;
+  }
 
   // Clean prompt: remove leading connectors and quotes
-  let prompt = zh.rest.replace(/^[给帮]我\s*/, '').trim();
+  let prompt = rest.replace(/^[给帮]我\s*/, '').trim();
   prompt = prompt.replace(/^["'"「](.+?)["'"」]$/, '$1').trim();
   if (!prompt) return null;
 
   const name = prompt.length > 20 ? prompt.substring(0, 20) + '...' : prompt;
-  return { parsed: zh.parsed, prompt, name };
+  return { parsed, prompt, name };
 }
 
 function extractExecutionPositionModifier(prompt: string): {

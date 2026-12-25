@@ -1,5 +1,5 @@
 import { beforeEach, afterEach, describe, expect, it, vi } from 'vitest';
-import { appendFileSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { DaemonSession } from '../src/core/types.js';
@@ -27,6 +27,7 @@ import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { PI_TURN_BOUNDARY_CUSTOM_TYPE } from '../src/adapters/cli/pi-turn-boundary-extension.js';
 import { KimiActivityObserver } from '../src/services/kimi-cot.js';
 import { makeKimiSession, toolTurn } from './helpers/kimi-wire-fixture.js';
+import { claudeTwoTurnTasks } from './helpers/claude-two-turn-tasks.js';
 import { applyNativeReasoningObservation } from '../src/core/native-reasoning-observation.js';
 
 vi.mock('../src/config.js', () => ({ config: {
@@ -34,7 +35,7 @@ vi.mock('../src/config.js', () => ({ config: {
 } }));
 vi.mock('../src/core/cost-calculator.js', () => ({ getSessionUsageSnapshot: vi.fn(() => ({ context: null, tokens: null })) }));
 vi.mock('../src/im/lark/card-handler.js', () => ({ resolveCardOperatorUnionId: vi.fn() }));
-vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), normalizeUsageDisplay: () => 'off' }));
+vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off', getBot: vi.fn(), getBotBrand: () => 'feishu', normalizeUsageDisplay: () => 'off' }));
 vi.mock('../src/im/lark/client.js', () => ({
   updateMessage: vi.fn(async () => {}), uploadFile: vi.fn(), replyMessage: vi.fn(), sendMessage: vi.fn(),
   MessageWithdrawnError: class extends Error {},
@@ -73,8 +74,6 @@ describe('reply-card runtime eligibility and recovery', () => {
     vi.stubEnv('BOTMUX_SANDBOX', undefined);
     dir = mkdtempSync(join(tmpdir(), 'botmux-reply-runtime-'));
     config.session.dataDir = dir;
-    // Publication observation is only wired in history mode; these cases
-    // assert that wiring, so establish an explicit history setting.
     writeFileSync(join(dir, 'group-context-settings.json'), JSON.stringify({
       schemaVersion: 1,
       configs: { oc_mode: { enabled: true, mode: 'history', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
@@ -929,7 +928,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     writeRoleReplyPrivately(ds.larkAppId, ds.chatId, false);
     expect(replyCardModeFor(ds, 'om_next')).toBe('unified');
   });
-  it('observes the actual final card only after the patch succeeds with its platform timestamp', async () => {
+  it('does not journal a final card even after its patch succeeds', async () => {
     const ds = session();
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, async () => 'om_reply');
     let acknowledge!: (value: any) => void;
@@ -940,10 +939,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(observePublishedGroupMessage).not.toHaveBeenCalled();
     acknowledge({ update_time: '1791280000456' });
     await final;
-    expect(observePublishedGroupMessage).toHaveBeenCalledWith('app_mode', expect.objectContaining({
-      message_id: 'om_reply', chat_id: 'oc_mode', root_id: 'om_root', msg_type: 'interactive',
-      update_time: '1791280000456', body: { content: vi.mocked(updateMessage).mock.calls[0]![2] },
-    }));
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
   });
 
   describe('content audit on the final PATCH', () => {
@@ -1001,7 +997,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     ds.session.cliSessionId = 'native_mode';
     const binding = { appId: ds.larkAppId, chatId: ds.chatId, turnId: 'om_mode', sessionId: ds.session.sessionId, workerGeneration: 1,
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, ds.session.cliId, 'om_mode') };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, async () => 'om_reply');
     vi.mocked(updateMessage).mockRejectedValueOnce(new MessageWithdrawnError('om_reply'));
@@ -1014,20 +1010,20 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(observePublishedGroupMessage).not.toHaveBeenCalled();
   });
 
-  it('attributes only the authored final patch to its exact native conversation', async () => {
+  it('does not journal final or terminal patches in upgraded groups', async () => {
     const ds = session();
     ds.session.cliSessionId = 'native_mode';
     const binding = { appId: ds.larkAppId, chatId: ds.chatId, turnId: 'om_mode', sessionId: ds.session.sessionId, workerGeneration: 1,
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, ds.session.cliId, 'om_mode') };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, async () => 'om_reply');
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'final', text: 'Native answer',
       card: '{"schema":"2.0","body":{"elements":[{"tag":"markdown","content":"Native answer"}]}}', source: 'bridge' }, async () => 'unused');
-    expect(vi.mocked(observePublishedGroupMessage).mock.calls.at(-1)?.[2]).toEqual(binding);
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
     vi.mocked(observePublishedGroupMessage).mockClear();
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'terminal', phase: 'completed' }, async () => 'unused');
-    expect(vi.mocked(observePublishedGroupMessage).mock.calls.at(-1)?.[2]).toBeUndefined();
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
   });
 
   it.each([false, true])('records a first final CREATE only after acknowledgement (retry=%s)', async retry => {
@@ -1035,7 +1031,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     ds.session.cliSessionId = 'native_mode';
     const binding = { appId: ds.larkAppId, chatId: ds.chatId, turnId: 'om_mode', sessionId: ds.session.sessionId, workerGeneration: 1,
       epoch: groupContextEpoch(ds.session.sessionId, ds.session.cliSessionId, ds.session.cliId, 'om_mode') };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     let acknowledge!: (value: string) => void;
     const send = vi.fn(async () => new Promise<string>(resolve => { acknowledge = resolve; }));
@@ -1058,7 +1054,7 @@ describe('reply-card runtime eligibility and recovery', () => {
       nativeSessionId: 'native_mode', cliId: 'claude-code', workerGeneration: 1 };
     const binding = { appId: input.appId, chatId: input.chatId, turnId: input.turnId, sessionId: input.sessionId,
       epoch: groupContextEpoch(input.sessionId, undefined, input.cliId, input.turnId), workerGeneration: 0 };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     expect(readGroupContextAuthorOrigin(input, dir)).toEqual(binding);
     expect(readGroupContextAuthorOrigin({ ...input, workerGeneration: 2 }, dir)).toBeUndefined();
@@ -1071,7 +1067,7 @@ describe('reply-card runtime eligibility and recovery', () => {
       nativeSessionId: 'native_mode', cliId: 'claude-code', workerGeneration: 1 };
     const binding = { appId: input.appId, chatId: input.chatId, turnId: input.turnId, sessionId: input.sessionId,
       epoch: groupContextEpoch(input.sessionId, input.nativeSessionId, input.cliId, input.turnId), workerGeneration: 1 };
-    writePreparedGroupContext({ ...binding, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
+    writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: 'upgrade:', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dir);
     bindGroupContextDelivery(binding, dir);
     expect(readGroupContextAuthorOrigin(input, dir)).toEqual(binding);
     expect(readGroupContextAuthorOrigin({ ...input, workerGeneration: 2 }, dir)).toBeUndefined();
@@ -1199,6 +1195,92 @@ describe('reply-card runtime eligibility and recovery', () => {
     expect(replyCardModeFor(substitute)).toBe('legacy');
   });
 
+  it('shows only this turn\'s Claude steps on the live card and again after a restart recovery', async () => {
+    const sessionId = '01234567-89ab-4def-8123-456789abcdef';
+    vi.stubEnv('HOME', dir);
+    const projects = join(dir, '.claude', 'projects', '-repo');
+    mkdirSync(projects, { recursive: true });
+    Object.assign(bot.config, { taskProgressInCard: true });
+    const write = (at: number, ...statuses: string[]) => appendFileSync(join(projects, `${sessionId}.jsonl`),
+      JSON.stringify({ type: 'assistant', timestamp: new Date(at).toISOString(), message: { content: [{
+        type: 'tool_use', id: 't', name: 'TodoWrite',
+        input: { todos: statuses.map((status, i) => ({ content: `step${i}`, status })) },
+      }] } }) + '\n');
+    const ds = session({ workingDir: '/repo' });
+    Object.assign(ds.session, { sessionId, workingDir: '/repo' });
+    write(Date.now() - 60_000, 'completed', 'completed', 'completed', 'completed');
+    const send = vi.fn(async (_body: string) => 'om_progress');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'start' }, send);
+    expect(send.mock.calls[0][0]).not.toContain('step0');
+    write(Date.now() + 1, 'completed', 'completed', 'completed', 'completed', 'completed', 'in_progress', 'pending');
+    await updateTurnReplyCard(ds, 'om_mode', { kind: 'refresh' }, send);
+    expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('1/3');
+    vi.mocked(getSession).mockReturnValue(ds.session);
+    try {
+      await settleTurnReplyCards(ds);
+      const recovered = vi.mocked(updateMessage).mock.calls.at(-1)?.[2] as string;
+      expect(recovered).toContain('执行状态待确认');
+      expect(recovered).toContain('1/3');
+      expect(recovered).not.toContain('step0');
+    } finally { vi.mocked(getSession).mockReset(); }
+  });
+
+  it('does not count the five steps and two subagents the previous question finished', async () => {
+    const sessionId = '01234567-89ab-4def-8123-456789abcdef';
+    vi.stubEnv('HOME', dir);
+    Object.assign(bot.config, { taskProgressInCard: true });
+    const ds = session({ workingDir: '/repo', currentTurnId: 'om_second' });
+    Object.assign(ds.session, { sessionId, workingDir: '/repo' });
+    const tasks = claudeTwoTurnTasks(dir, sessionId, '/repo', Date.now());
+    tasks.finishFirst(1, 2, 3, 4, 5);
+    const send = vi.fn(async (_body: string) => 'om_second_card');
+    await updateTurnReplyCard(ds, 'om_second', { kind: 'start' }, send);
+    const at = Date.now() + 1;
+    for (let id = 6; id <= 10; id++) tasks.create(at, id, `second-${id}`);
+    for (const id of [6, 7, 8]) tasks.update(at, id, 'completed');
+    await updateTurnReplyCard(ds, 'om_second', { kind: 'refresh' }, send);
+    const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId, turnId: 'om_second' })!.lastCard!;
+    expect(card).toContain('进行中 · 3/5');
+    expect(card).not.toMatch(/first|子任务|已完成前/);
+  });
+
+  it('starts the second question of a topic at its own steps, keeping leftovers and dropping deleted ones', async () => {
+    const sessionId = '01234567-89ab-4def-8123-456789abcdef';
+    vi.stubEnv('HOME', dir);
+    Object.assign(bot.config, { taskProgressInCard: true });
+    const ds = session({ workingDir: '/repo', currentTurnId: 'om_second' });
+    Object.assign(ds.session, { sessionId, workingDir: '/repo' });
+    const start = Date.now();
+    const tasks = claudeTwoTurnTasks(dir, sessionId, '/repo', start);
+    tasks.finishFirst(1, 2, 3, 4);
+    const send = vi.fn(async (_body: string) => 'om_second_card');
+    await updateTurnReplyCard(ds, 'om_second', { kind: 'start' }, send);
+    const at = Date.now() + 1;
+    for (let id = 6; id <= 10; id++) tasks.create(at, id, `second-${id}`);
+    const plan = async () => {
+      await updateTurnReplyCard(ds, 'om_second', { kind: 'refresh' }, send);
+      const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId, turnId: 'om_second' })!.lastCard!;
+      return JSON.parse(card).body.elements.find((e: any) => e.element_id === 'botmux_turn_plan')?.content as string;
+    };
+    // Step 5 was left over from the first question, so it is still this turn's business.
+    tasks.update(at, 6, 'completed');
+    let shown = await plan();
+    expect(shown).toContain('进行中 · 1/6');
+    expect(shown).toContain('first-5');
+    expect(shown).not.toMatch(/first-[1-4]|first agent|已完成前/);
+    // Finishing it now counts; deleting a step takes it off the list.
+    tasks.update(at, 5, 'completed');
+    tasks.update(at, 10, 'deleted');
+    shown = await plan();
+    expect(shown).toContain('进行中 · 2/5');
+    expect(shown).not.toContain('second-10');
+    // A subagent of this turn is listed, the two finished before it are not.
+    tasks.subagent(at, 'agent-3', 'second agent', false);
+    shown = await plan();
+    expect(shown).toContain('second agent');
+    expect(shown).not.toContain('first agent');
+  });
+
   it('freezes a visible card on disconnect and accepts the recovered native terminal', async () => {
     const ds = session();
     const send = vi.fn(async () => 'om_existing');
@@ -1206,9 +1288,7 @@ describe('reply-card runtime eligibility and recovery', () => {
     await settleTurnReplyCards(ds);
     expect(send).toHaveBeenCalledTimes(1);
     expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('执行状态待确认');
-    expect(observePublishedGroupMessage).toHaveBeenCalledWith('app_mode', expect.objectContaining({
-      message_id: 'om_existing', chat_id: 'oc_mode', body: { content: vi.mocked(updateMessage).mock.calls.at(-1)![2] },
-    }));
+    expect(observePublishedGroupMessage).not.toHaveBeenCalled();
     await updateTurnReplyCard(ds, 'om_mode', { kind: 'terminal', phase: 'completed', durationMs: 2500 }, send);
     expect(vi.mocked(updateMessage).mock.calls.at(-1)?.[2]).toContain('已完成');
     expect(new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: 'om_mode' })?.durationMs).toBe(2500);

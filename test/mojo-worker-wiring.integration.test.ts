@@ -55,6 +55,7 @@ node -e '
       WRAPPER_MARK: process.env.WRAPPER_MARK,
       AGENT_BASE_URL: process.env.AGENT_BASE_URL,
       MOJO_PPE_ENV: process.env.MOJO_PPE_ENV,
+      TMATES_BOT_PROFILE: process.env.TMATES_BOT_PROFILE,
     },
   }, null, 2));
 ' -- "$@"
@@ -384,6 +385,18 @@ echo '{"type":"result","status":"ok","result":"ok","session_id":"sid-worker-shut
     });
     // cloud=true (localDaemon unset) is the fully-remote shape — no host daemon.
     expect(invocation.env.AGENT_LOCAL_DAEMON).toBe('0');
+  }, 40_000);
+
+  it('keeps the retired TMates profile out of the real Mojo child', async () => {
+    const botEnv = { PER_BOT_TOKEN: 'per-bot-value', TMATES_BOT_PROFILE: '/retired/per-bot.json' };
+    const backendEnv = { MOJO_BLOCK_ONLY: 'mojo-block-value' };
+    const { invocation } = await runWorker({
+      botEntry: { env: botEnv, mojo: { cloud: true, env: backendEnv } },
+      init: { env: botEnv, backendConfig: { cloud: true, env: backendEnv } },
+    });
+    expect(invocation.env.TMATES_BOT_PROFILE).toBeUndefined();
+    expect(invocation.env.PER_BOT_TOKEN).toBe('per-bot-value');
+    expect(invocation.env.MOJO_BLOCK_ONLY).toBe('mojo-block-value');
   }, 40_000);
 
   it('defaults to host execution when neither cloud nor localDaemon is set', async () => {

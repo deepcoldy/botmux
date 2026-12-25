@@ -87,6 +87,23 @@ describe('WeCom session list', () => {
   });
 
   // Mutation: going back to a hand-written `age > 10000` bound in live() turns the boundary age red.
+  it('caps the WeCom short preview while retaining the full text for single/detail', async () => {
+    const longUser = '问'.repeat(4_000);
+    const f = source({
+      now: Date.now(),
+      listSessions: writeState => {
+        writeState({
+          t1: { sessionId: 'sid', triggerId: 'turn-1', delivered: true, message: { chatType: 'single', text: longUser } },
+        });
+        return Response.json({ ok: false }, { status: 503 });
+      },
+    });
+    const [row] = (await f.service.snapshot()).sessions;
+    expect([...String(row.previewUserText)].length).toBe(120);
+    expect(String(row.previewUserText).endsWith('…')).toBe(true);
+    expect(row.previewUserFullText).toBe(longUser);
+  });
+
   it.each([WECOM_RUNTIME_EVIDENCE_MS - 1, WECOM_RUNTIME_EVIDENCE_MS, WECOM_RUNTIME_EVIDENCE_MS + 1, -1])(
     'counts a source live exactly while its runtime record is fresh (record age %i ms)',
     async age => {

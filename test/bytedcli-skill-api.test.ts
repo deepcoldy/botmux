@@ -5,6 +5,21 @@ export const esQuery = { size: 0, query: { bool: { filter: [{ term: { entity_sta
 export const skillArgs = (id: string, request: unknown) => ['--json', 'skill-api', id, '--request', JSON.stringify(request)];
 export const esArgs = (query: unknown = esQuery) => ['es', 'search', '--psm', 'byte.es.market_pick', '--idc', 'lf', '--index', 'udc_picko_record', '--method', 'GET', '--query', JSON.stringify(query), '--size', '0', '-j'];
 describe('closed final Skill API grammar', () => {
+  it('explains missing managed JSON fields using only the selected schema', () => {
+    let error: any;
+    try { parseBytedcliOperation(skillArgs('oncall.knowledge.search', { query: 'private query' })); }
+    catch (failure) { error = failure; }
+    expect(error).toMatchObject({ code: 'unsupported_operation', diagnostic: {
+      operationId: 'skill-api.oncall.knowledge.search', missingFields: ['directory'], invalidFields: [],
+    } });
+    expect(JSON.stringify(error)).not.toContain('private query');
+  });
+  it('explains invalid declared fields without exposing their values', () => {
+    let error: any;
+    try { parseBytedcliOperation(skillArgs('oncall.knowledge.search', { query: 'q', directory: 99, topK: 0 })); }
+    catch (failure) { error = failure; }
+    expect(error.diagnostic).toMatchObject({ missingFields: [], invalidFields: ['directory', 'topK'] });
+  });
   it('does not treat argument values as managed command names', async () => {
     const { matchSkillApi } = await import('../src/core/bytedcli-skill-api.js');
     expect(matchSkillApi(['codebase', 'mr', 'create', '--title', 'skill-api'])).toBeUndefined();

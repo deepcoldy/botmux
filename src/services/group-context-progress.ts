@@ -16,14 +16,25 @@ export interface ProgressCursor {
 export interface ProgressSnapshot {
   generation: string;
   advance: boolean;
+  verifiedEmpty?: true;
   scope: string;
   base: ProgressCursor | null;
   time: number;
 }
 
+/** Strict runtime check for the verifiedEmpty marker. Rows come from JSON, so a
+ *  malformed/legacy value may be the string "false" or another truthy value; only
+ *  the boolean true denotes a legitimate verified-empty interval. */
+export function isVerifiedEmptyMarker(progress: unknown): boolean {
+  return !!progress && typeof progress === 'object'
+    && (progress as { verifiedEmpty?: unknown }).verifiedEmpty === true;
+}
+
 interface ProgressRow {
   generation: string;
   gen_seq: number;
+  prepared_through: number;
+  retired_through: number;
   confirmed_id: string | null;
   confirmed_time: number | null;
   counted_id: string | null;
@@ -43,16 +54,16 @@ function withProgress<Result>(dataDir: string, operation: (db: DatabaseSyncLike)
     db.exec(`PRAGMA busy_timeout = 1500;
       CREATE TABLE IF NOT EXISTS progress (
         app TEXT NOT NULL, chat TEXT NOT NULL, scope TEXT NOT NULL, generation TEXT NOT NULL,
-        gen_seq INTEGER NOT NULL DEFAULT 0,
+        gen_seq INTEGER NOT NULL DEFAULT 0, prepared_through INTEGER NOT NULL DEFAULT 0, retired_through INTEGER NOT NULL DEFAULT 0,
         confirmed_id TEXT, confirmed_time INTEGER, counted_id TEXT, counted_time INTEGER,
         total INTEGER, earliest INTEGER, verified INTEGER NOT NULL,
         PRIMARY KEY (app, chat, scope)
       ) WITHOUT ROWID`);
-    // Defensive upgrade for any dev database created by an earlier build of this
-    // unreleased feature before the monotonic generation fence existed.
     const columns = db.prepare('PRAGMA table_info(progress)').all() as Array<{ name: string }>;
-    if (!columns.some(column => column.name === 'gen_seq')) {
-      db.exec('ALTER TABLE progress ADD COLUMN gen_seq INTEGER NOT NULL DEFAULT 0');
+    for (const name of ['gen_seq', 'prepared_through', 'retired_through']) {
+      if (!columns.some(column => column.name === name)) {
+        db.exec(`ALTER TABLE progress ADD COLUMN ${name} INTEGER NOT NULL DEFAULT 0`);
+      }
     }
     return operation(db);
   } finally { db.close(); }
@@ -80,15 +91,20 @@ export function saveGroupCount(dataDir: string, key: ProgressKey, generation: st
       }
       db.prepare(`INSERT INTO progress (app, chat, scope, generation, gen_seq, verified) VALUES (?, ?, ?, ?, ?, 0)
         ON CONFLICT(app,chat,scope) DO UPDATE SET generation=excluded.generation, gen_seq=excluded.gen_seq,
+        retired_through=MAX(retired_through,prepared_through,COALESCE(confirmed_time,0),COALESCE(counted_time,0)),
         confirmed_id=NULL, confirmed_time=NULL, counted_id=NULL, counted_time=NULL, total=NULL, earliest=NULL, verified=0
-        WHERE excluded.gen_seq > progress.gen_seq`)
+        WHERE excluded.gen_seq > progress.gen_seq OR
+          (excluded.gen_seq = progress.gen_seq AND excluded.generation = ('upgrade:' || progress.generation))`)
         .run(...params, generation, genSeq);
       const row = db.prepare('SELECT * FROM progress WHERE app=? AND chat=? AND scope=?').get(...params) as ProgressRow;
-      if (genSeq < (row.gen_seq ?? 0)) {
+      if (genSeq !== row.gen_seq || generation !== row.generation || upper.time <= row.retired_through) {
         db.exec('COMMIT');
         return false;
       }
       const matches = row.confirmed_id === (base?.id ?? null) && row.confirmed_time === (base?.time ?? null);
+      if (matches && upper.time > row.prepared_through) {
+        db.prepare('UPDATE progress SET prepared_through=? WHERE app=? AND chat=? AND scope=?').run(upper.time, ...params);
+      }
       if (matches && (row.counted_time === null || row.counted_time <= upper.time)) {
         if (count) {
           db.prepare(`UPDATE progress SET counted_id=?, counted_time=?, total=?, earliest=?, verified=1

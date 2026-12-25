@@ -9,6 +9,7 @@ import { bytedcliFallbackOperationId, parseBytedcliFallbackArgv } from '../core/
 import { bytedcliCustomCommandMatches, parseBytedcliCommandPath } from '../core/bytedcli-command-path.js';
 import { bytedcliCommandFlagArity, evaluateBytedcliCommandDeclarations } from '../core/bytedcli-command-declaration.js';
 import { matchGitPushOperation } from '../core/git-push-operation.js';
+import { SkillApiValidationError } from '../core/bytedcli-skill-api.js';
 export interface BytedcliExecClientOptions {
   readonly sessionId:string;readonly port:number;readonly requestId?:string;readonly argv:readonly string[];
   readonly stdout:(buffer:Buffer)=>void;readonly stderr:(buffer:Buffer)=>void;
@@ -91,10 +92,12 @@ function send(port:number,body:string,signal:AbortSignal):Promise<Buffer>{
   });
 }
 function reportOperationDiagnostic(error: unknown, stderr: (buffer: Buffer) => void, context = ''): void {
-  if (!(error instanceof BytedcliOperationPolicyError) || !error.diagnostic) return;
+  if (!(error instanceof BytedcliOperationPolicyError || error instanceof SkillApiValidationError) || !error.diagnostic) return;
   const { operationId, missingFlags, invalidFlags } = error.diagnostic;
   const reasons = [missingFlags.length ? `missing flags: ${missingFlags.join(', ')}` : '',
-    invalidFlags.length ? `invalid flags: ${invalidFlags.join(', ')}` : ''].filter(Boolean);
+    invalidFlags.length ? `invalid flags: ${invalidFlags.join(', ')}` : '',
+    error instanceof SkillApiValidationError && error.diagnostic.missingFields.length ? `missing fields: ${error.diagnostic.missingFields.join(', ')}` : '',
+    error instanceof SkillApiValidationError && error.diagnostic.invalidFields.length ? `invalid fields: ${error.diagnostic.invalidFields.join(', ')}` : ''].filter(Boolean);
   stderr(Buffer.from(`bytedcli: ${context}${operationId} rejected${reasons.length ? ` (${reasons.join('; ')})` : ''}\n`));
 }
 /** No secret, caller PID, account, HOME, cwd or executable crosses the wire.
@@ -161,7 +164,10 @@ export async function runBytedcliExecClient(options:BytedcliExecClientOptions):P
       const details = [ ...(response.failureCode ? [`failureCode=${response.failureCode}`] : []),
         ...(response.upstream?.httpStatus !== undefined ? [`httpStatus=${response.upstream.httpStatus}`] : []),
         ...(response.upstream?.businessCode !== undefined ? [`businessCode=${response.upstream.businessCode}`] : []),
-        ...(response.upstream?.logId !== undefined ? [`logId=${response.upstream.logId}`] : []) ];
+        ...(response.upstream?.logId !== undefined ? [`logId=${response.upstream.logId}`] : []),
+        ...(response.upstream?.stage ? [`stage=${response.upstream.stage}`] : []),
+        ...(response.upstream?.transportCode ? [`transportCode=${response.upstream.transportCode}`] : []),
+        ...(response.upstream?.proxyExitCode !== undefined ? [`proxyExitCode=${response.upstream.proxyExitCode}`] : []) ];
       if(details.length)options.stderr(Buffer.from(`bytedcli: ${details.join(' ')}\n`));
       if (response.errorCode === 'unsupported_operation' && response.outcome === 'rejected' && !response.commandDeclarations) {
         // The host chooses active declarations. These hints describe only the

@@ -275,6 +275,27 @@ export function getCardFooterExtensionSegments(
   return entry.segments && entry.segments.length > 0 ? [...entry.segments] : undefined;
 }
 
+/**
+ * Merge bot-level `cardFooterExtension` segments into a usage snapshot. Shared by
+ * the daemon snapshot reader and the `botmux send` offline/old-daemon fallback so
+ * the latter does not silently drop `{extension}`. Best-effort: any producer
+ * failure or missing config returns the snapshot untouched. The producer is
+ * cache-only and never blocks (a cold cache kicks off a background refresh).
+ */
+export function mergeCardFooterExtensionSegments<T extends { extensionSegments?: string[] }>(
+  snapshot: T,
+  ctx: CardFooterExtensionContext,
+  extension: CardFooterExtensionConfig | undefined,
+  opts?: { now?: number; runner?: CardFooterExtensionRunner; env?: NodeJS.ProcessEnv },
+): T {
+  try {
+    const segments = getCardFooterExtensionSegments(ctx, extension, opts);
+    return segments ? { ...snapshot, extensionSegments: segments } : snapshot;
+  } catch {
+    return snapshot;
+  }
+}
+
 /** 测试用：清空缓存；返回进行中的刷新，便于 await。 */
 export function __testOnly_cardFooterExtensionCache(): {
   reset: () => void;

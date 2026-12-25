@@ -3049,6 +3049,10 @@ export class TmuxPipeBackend implements SessionBackend {
   }
 
   private createDetachedSession(bin: string, args: string[], opts: SpawnOpts, pipeShellCommand: string): { error: unknown } | undefined {
+    // Exclusively the fresh-creation path: re-run the worker's strict launch
+    // validation so a prediction-lenient early pass cannot admit an unvetted
+    // extension into a newly created pane.
+    opts.validateFreshLaunch?.({ bin, args });
     const instanceIdentity = opts.env?.BOTMUX_CODEX_INSTANCE_BINDING;
     // `new-session -e` only exists since tmux 3.2 (3.0/3.1 reject it with
     // "unknown flag", a deterministic non-retryable launch failure). On older

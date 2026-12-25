@@ -273,7 +273,7 @@ export function botHomePath(botmuxHome: string, appId: string): string {
  *
  * Under an OS sandbox (`sandboxRequested`), a custom local Codex wrapper
  * (e.g. `codex-w -c model_provider=llmgw`, not a built-in managed gateway such
- * as `aiden`/`ttadk`/`cjadk`/`tmates`) redirects `CODEX_HOME` into
+ * as `aiden`/`ttadk`/`cjadk`) redirects `CODEX_HOME` into
  * `<BOT_HOME>/codex`: custom wrappers receive CLI args verbatim and inherit
  * `CODEX_HOME`, while Seatbelt/bwrap denies host `~/.codex` fail-closed if a
  * wrapper drops the variable. Without an OS sandbox, wrappers remain

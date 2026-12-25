@@ -72,8 +72,13 @@ export function botmuxInvocation(
 }
 
 /** PostToolUse can run after every shell call, so enter before loading the full CLI. */
+export function boardSyncHookCommandParts(cliId: string): { cmd: string; args: string[] } {
+  return botmuxInvocation(['hook', cliId, 'board-sync'], undefined, undefined, undefined, 'standalone-entry');
+}
+
+/** Backward-compatible alias for Antigravity board-sync hook invocation parts. */
 export function antigravityBoardSyncHookCommandParts(): { cmd: string; args: string[] } {
-  return botmuxInvocation(['hook', 'antigravity', 'board-sync'], undefined, undefined, undefined, 'standalone-entry');
+  return boardSyncHookCommandParts('antigravity');
 }
 
 export function botmuxShellCommand(
@@ -81,8 +86,9 @@ export function botmuxShellCommand(
   standalone: boolean = isStandaloneBinary(),
   moduleUrl: string = import.meta.url,
   bunRuntime: boolean = 'Bun' in globalThis,
+  entry: 'cli' | 'standalone-entry' = 'cli',
 ): string {
-  const { cmd, args } = botmuxInvocation(subcommand, standalone, moduleUrl, bunRuntime);
+  const { cmd, args } = botmuxInvocation(subcommand, standalone, moduleUrl, bunRuntime, entry);
   const prefix = [cmd, ...args.slice(0, args.length - subcommand.length)];
   const suffix = subcommand.map(arg => /^[A-Za-z0-9_-]+$/.test(arg) ? arg : shellQuote(arg));
   return [...prefix.map(shellQuote), ...suffix].join(' ');

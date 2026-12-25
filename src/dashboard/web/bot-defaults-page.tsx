@@ -84,7 +84,7 @@ import { afterNextPaint } from './deferred-task.js';
 import { BotMemoryPanel } from './bot-memory-panel.js';
 import { BotSectionRail, useSectionRail } from './bot-section-rail.js';
 import { LazyTabPanel } from './lazy-tab-panel.js';
-import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter } from '../../services/reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, REPLY_FOOTER_TEMPLATE_MAX_CHARS, normalizeReplyFooter, normalizeReplyFooterTemplate } from '../../services/reply-footer.js';
 import { Children, Fragment, cloneElement, isValidElement, useCallback, useContext, useEffect, useId, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ComponentProps, type ReactNode } from 'react';
 import { createPortal, flushSync } from 'react-dom';
 import { BOT_ONBOARDING_COMPLETED_EVENT, cloneSourceDefaultsFrom, openBotOnboarding } from './bot-onboarding.js';
@@ -92,6 +92,7 @@ import { RevertDirectDialog } from './revert-direct.js';
 import { revertDirectAppIdFromHash } from './revert-direct-model.js';
 import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { BlockedUsersEditor } from './blocked-users-editor.js';
+import { GlobalGrantsEditor } from './global-grants-editor.js';
 import { QuietPresetSection } from './quiet-preset-section.js';
 import { PromptCacheEditor } from './prompt-cache-editor.js';
 import { WorkspaceAgentsDialogHost, WorkspaceAgentsEditor } from './workspace-agents-editor.js';
@@ -102,7 +103,7 @@ import { normalizeQoderPermissionMode, type QoderPermissionMode } from '../../se
 import { ProviderRecoveryEditor } from './provider-recovery-editor.js';
 import { ExecutionConcurrencyEditor } from './execution-concurrency-editor.js';
 import type { ExecutionConcurrencyConfig } from '../../core/execution-capacity-policy.js';
-import type { ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
+import { isProviderRecoveryCli, type ProviderRecoveryConfig } from '../../services/provider-recovery-policy.js';
 import {
   capabilitiesOf,
   credentialSourceOf,
@@ -177,7 +178,7 @@ import type { HerdrBackendConfig } from '../../adapters/backend/types.js';
 import { SessionEnvEditor } from './session-env-editor.js';
 import { zeroPromptInjectionUnsupportedReason, type ZeroPromptUnsupportedReason } from '../../core/zero-prompt-support.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { confirm } from './confirm-modal.js';
+import { confirm, promptText } from './confirm-modal.js';
 import { supportsUnifiedReplyCardCli } from '../../utils/unified-reply-card-cli.js';
 import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
@@ -228,6 +229,7 @@ import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selectio
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
+import { supportsBoardSyncHookCli } from '../../core/decision-board/board-sync-clis.js';
 import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
 import { normalizeTraexAutoModelConfig, resolveTraexAutoModelSettings, type TraexAutoModelPreviousSettings } from '../../services/traex-auto-model.js';
 import { TraexAutoModelEditor } from './traex-auto-model-editor.js';
@@ -251,6 +253,7 @@ import {
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
   BOARD_CARD_COLUMNS,
+  BOARD_CARD_GROUP_BYS,
   BOARD_CARD_SORTS,
   BOARD_CARD_TIP_MAX_LENGTH,
   TASK_BOARD_STATES,
@@ -966,9 +969,13 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     if (submittedPatch && !Object.hasOwn(submittedPatch, key)) delete footer[key];
     else footer[key] ??= REPLY_FOOTER_DEFAULTS[key];
   }
+  const replyFooterTemplate = submittedPatch && !Object.hasOwn(submittedPatch, 'replyFooterTemplate')
+    ? bot.replyFooterTemplate
+    : footer.replyFooterTemplate;
   return {
     ...bot,
     ...footer,
+    replyFooterTemplate,
     showReplyTiming: body.showReplyTiming,
     usageDisplay: body.usageDisplay,
     showUsageQuota: body.showUsageQuota !== false,
@@ -998,6 +1005,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     codexBrowser: body.codexBrowser,
     codexBrowserAutoApproveOrigins: body.codexBrowserAutoApproveOrigins,
     writableTerminalLinkInCard: body.writableTerminalLinkInCard,
+    sessionHistoryLinkInCard: body.sessionHistoryLinkInCard ?? bot.sessionHistoryLinkInCard,
     goalStatusCard: body.goalStatusCard,
     followUpReply: body.followUpReply,
     foldBackgroundUpdates: body.foldBackgroundUpdates,
@@ -2908,8 +2916,11 @@ export function BotDefaultsCard(props: {
             {bot.cliId === 'claude-code' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('prompt-cache')}><PromptCacheSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
-            {/* 暂态故障自动续跑只接 Claude Code 的普通轮次（Codex 容量续跑另有开关）。 */}
-            {bot.cliId === 'claude-code' ? (
+            {/* 暂态故障自动续跑接 Claude Code 与 Antigravity 终端模式的普通轮次（Codex 容量续跑另有开关）。
+                Antigravity ACP 传输在 daemon eligibility 与 worker 原生读取中均不挂接，
+                展示并保存该设置只会成为无效开关，故对 ACP Bot 隐藏（与远端 CLI 假选择同处理）。 */}
+            {isProviderRecoveryCli(bot.cliId)
+              && !(bot.cliId === 'antigravity' && bot.antigravityTransport === 'acp') ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('provider-recovery')}><ProviderRecoverySection bot={bot} patchBot={patchBot} /></section>
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('startup-commands')}><StartupCommandsSection bot={bot} patchBot={patchBot} lock={props.linkedAgent} /></section>
@@ -2932,10 +2943,11 @@ export function BotDefaultsCard(props: {
             ) : null}
             <section className="bd-tile" id={botDefaultsSectionDomId('trigger-user-auth')}><TriggerUserAuthSection bot={bot} patchBot={patchBot} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('lark-tool-binding')}><LarkToolBindingSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('doc-comment-edit')}><DocCommentEditSection bot={bot} patchBot={patchBot} /></section>
             {!bot.apiOnly && bot.brand !== 'lark' ? (
               <section className="bd-tile" id={botDefaultsSectionDomId('approval-compat')}><AutoAvoidApprovalSection bot={bot} patchBot={patchBot} /></section>
             ) : null}
-            <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /></section>
+            <section className="bd-tile" id={botDefaultsSectionDomId('grant')}><GrantSection bot={bot} patchBot={patchBot} /><GlobalGrantsEditor larkAppId={bot.larkAppId} tr={tr} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('blocked-users')}><BlockedUsersEditor larkAppId={bot.larkAppId} tr={tr}
               onConfiguredChange={blockedUsersConfigured => patchBot(providerBotKey(bot), { blockedUsersConfigured })} /></section>
             <section className="bd-tile" id={botDefaultsSectionDomId('slash-commands')}><SlashCommandPermissionsSection {...sectionProps.slashCommands} bot={bot} patchBot={patchBot} /></section>
@@ -5724,6 +5736,12 @@ export function BotAgentSection(props: {
   const [modelBackendVariant, setModelBackendVariant] = useState<'' | 'standard' | 'max'>(bot.modelBackendVariant ?? '');
   const [modelBackendVariantTouched, setModelBackendVariantTouched] = useState(false);
   const [reasoningEffort, setReasoningEffort] = useState<'' | 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra'>(bot.reasoningEffort ?? '');
+  // Tracks explicit user edits to the effort picker. Antigravity tier/orchestrator
+  // models encode the tier in the model id and the loaded config filters a legacy
+  // persisted level out of `bot.reasoningEffort`; an untouched save must omit the
+  // field so the server inherits/keeps the disk pair instead of treating the empty
+  // picker as an explicit clear.
+  const [reasoningEffortTouched, setReasoningEffortTouched] = useState(false);
   const [serviceTier, setServiceTier] = useState<'' | 'default' | 'priority' | 'ultrafast'>(bot.serviceTier ?? '');
   const [serviceTierTouched, setServiceTierTouched] = useState(false);
   const currentAgentAppId = useRef(providerBotKey(bot));
@@ -5770,6 +5788,18 @@ export function BotAgentSection(props: {
   const [cliConfigDirTouched, setCliConfigDirTouched] = useState(false);
   const [dshProfileList, setDshProfileList] = useState<string[]>([]);
   const [dshProfileStatus, setDshProfileStatus] = useState<StatusMessage>(null);
+  const dshPromptAbortRef = useRef<AbortController | null>(null);
+  const dshPromptScopeRef = useRef(0);
+  useEffect(() => {
+    dshPromptScopeRef.current += 1;
+    dshPromptAbortRef.current?.abort();
+    dshPromptAbortRef.current = null;
+    return () => {
+      dshPromptScopeRef.current += 1;
+      dshPromptAbortRef.current?.abort();
+      dshPromptAbortRef.current = null;
+    };
+  }, [bot.larkAppId]);
   const [runtimeDraft, setRuntimeDraft] = useState<RuntimeDraft>(() => runtimeDraftFromBot(bot));
   const [runtimeTouched, setRuntimeTouched] = useState(false);
   const [runtimeStatus, setRuntimeStatus] = useState<StatusMessage>(null);
@@ -5800,6 +5830,7 @@ export function BotAgentSection(props: {
     setModelBackendVariant(bot.modelBackendVariant ?? '');
     setModelBackendVariantTouched(false);
     setReasoningEffort(bot.reasoningEffort ?? '');
+    setReasoningEffortTouched(false);
     setCodexProfile(bot.codexProfile ?? '');
     setCodexProfileTouched(false);
     setCodexProfileAutoCleared(false);
@@ -6209,7 +6240,16 @@ export function BotAgentSection(props: {
         ...(saveCliId === 'traex' && (autoModelTouched || autoModelEnabled)
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
-        reasoningEffort: cliSupportsReasoningEffort(cliKey) ? effectiveReasoningEffort : '',
+        ...(cliSupportsReasoningEffort(cliKey)
+          // An untouched Antigravity picker omits the field so the server keeps
+          // the disk pair (a tier/orchestrator model filters the legacy level
+          // out of the loaded config; it must survive unrelated saves and
+          // restore when switching back to a base model). Other CLIs keep the
+          // always-send contract so an invalid historical level is purged.
+          ? (reasoningEffortTouched || saveCliId !== 'antigravity'
+            ? { reasoningEffort: effectiveReasoningEffort }
+            : {})
+          : { reasoningEffort: '' }),
         ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
           ? { serviceTier: effectiveServiceTier }
           : {}),
@@ -6482,6 +6522,7 @@ export function BotAgentSection(props: {
           agentSelectionKey: res.body.selectionKey ?? 'riff',
         });
         setReasoningEffort(res.body.reasoningEffort ?? '');
+        setReasoningEffortTouched(false);
         setServiceTier(res.body.serviceTier ?? '');
         setNativeModelMode(nativePolicyModeFrom(savedNativePolicy?.model));
         setNativeModel(savedNativePolicy?.model?.mode === 'custom' ? savedNativePolicy.model.value : '');
@@ -6538,7 +6579,7 @@ export function BotAgentSection(props: {
   const effectiveQoderPermissionModeValue = qoderBypassDisabled && qoderPermissionMode === 'yolo'
     ? ''
     : qoderPermissionMode;
-  const supportsTurnTimeout = isDsh || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo';
+  const supportsTurnTimeout = isDsh || selectedCliId === 'dsh-web' || selectedCliId === 'minimax' || selectedCliId === 'atomcode' || selectedCliId === 'qodercli' || selectedCliId === 'onlyloops' || selectedCliId === 'linbo';
   const reasoningEffortOptions = useMemo(
     () => {
       const capability = isTraex ? detectedModels?.modelCapabilities?.find(entry => entry.slug.toLowerCase() === model.toLowerCase()) : undefined;
@@ -6658,9 +6699,7 @@ export function BotAgentSection(props: {
   const usesAlternativeCodexExecutable = isBareCodex && runtimeDraft.mode !== 'official';
 
   // 与添加机器人弹窗一致：按名称首字母排序，便于在 20+ 个 CLI 里定位。
-  const options = providerOf(bot) === 'lark' && !bot.apiOnly
-    ? cliState.options : cliState.options.filter(option => option.id !== 'tmates');
-  const cliOptions = botCliDisplayOptions(options, cliKey, availabilityStatus, usesAlternativeCodexExecutable, tr);
+  const cliOptions = botCliDisplayOptions(cliState.options, cliKey, availabilityStatus, usesAlternativeCodexExecutable, tr);
   const dynamicSkillOptions = [
     { value: 'dynamic', label: tr('botDefaults.skillInjectionDynamic') },
   ];
@@ -6853,7 +6892,10 @@ export function BotAgentSection(props: {
                   value: reasoningEffort, label: `${reasoningEffort} (${tr('botDefaults.launcherSavedUnconfirmed')})`, disabled: true,
                 }] : []),
               ]}
-              onChange={next => setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra')}
+              onChange={next => {
+                setReasoningEffortTouched(true);
+                setReasoningEffort(next as 'low' | 'medium' | 'high' | 'xhigh' | 'max' | 'ultra');
+              }}
             />
           </div>
         </div>
@@ -6911,6 +6953,7 @@ export function BotAgentSection(props: {
           modelSettings={autoModelSettings} capabilities={detectedModels?.modelCapabilities}
           timeoutSeconds={autoTimeoutSeconds} cooldownSeconds={autoCooldownSeconds}
           candidates={modelCandidates.filter(candidate => candidate.toLowerCase() !== 'auto')}
+          modelLabels={modelLabels}
           busy={agentBusy} onModels={models => {
             const current = autoDraftRef.current;
             const settings = Object.fromEntries(models.filter(Boolean).map(model => {
@@ -7237,9 +7280,20 @@ export function BotAgentSection(props: {
                 className="bd-aux"
                 disabled={agentBusy}
                 onClick={async () => {
-                  const name = window.prompt(tr('botDefaults.dshProfileCreatePrompt'));
+                  const scope = dshPromptScopeRef.current;
+                  dshPromptAbortRef.current?.abort();
+                  const controller = new AbortController();
+                  dshPromptAbortRef.current = controller;
+                  const name = await promptText({
+                    title: tr('botDefaults.dshProfileCreateTitle'),
+                    message: tr('botDefaults.dshProfileCreatePrompt'),
+                    signal: controller.signal,
+                  });
+                  if (dshPromptAbortRef.current === controller) dshPromptAbortRef.current = null;
+                  if (controller.signal.aborted || dshPromptScopeRef.current !== scope) return;
                   if (!name || !name.trim()) return;
                   const created = await createDshProfile(name.trim());
+                  if (dshPromptScopeRef.current !== scope) return;
                   if (created) {
                     setDshProfileList(prev => prev.includes(created) ? prev : [...prev, created]);
                     setDshProfile(created);
@@ -10376,6 +10430,133 @@ function AutoAvoidApprovalSection(props: { bot: BotDefaultsRow; patchBot: PatchB
   );
 }
 
+const DOC_COMMENT_EDIT_POLICY_OPTIONS = ['owner', 'allowed-users', 'doc-editors', 'always'] as const;
+type DocCommentEditPolicyOption = (typeof DOC_COMMENT_EDIT_POLICY_OPTIONS)[number];
+
+export function DocCommentEditSection(props: { bot: BotDefaultsRow; patchBot: PatchBot }) {
+  const tr = useT();
+  const groupId = useId();
+  const { bot, patchBot } = props;
+  const policy: DocCommentEditPolicyOption = bot.docCommentEditPolicy === 'allowed-users'
+    || bot.docCommentEditPolicy === 'doc-editors'
+    || bot.docCommentEditPolicy === 'always'
+    ? bot.docCommentEditPolicy
+    : 'owner';
+  const [busy, setBusy] = useState(false);
+  const [status, setStatus] = useState<StatusMessage>(null);
+  const optionRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const notifyOwner = bot.docCommentNotifyOwner !== false;
+  const [notifyBusy, setNotifyBusy] = useState(false);
+  const [notifyStatus, setNotifyStatus] = useState<StatusMessage>(null);
+
+  async function save(next: DocCommentEditPolicyOption): Promise<void> {
+    if (busy || next === policy) return;
+    const previous = policy;
+    patchBot(bot.larkAppId, { docCommentEditPolicy: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/doc-comment-edit-policy`, {
+        docCommentEditPolicy: next,
+      }),
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.docCommentEditPolicySaved'),
+      rollback: () => patchBot(bot.larkAppId, { docCommentEditPolicy: previous }),
+    });
+  }
+
+  function navigateOptions(targetIndex: number): void {
+    const len = DOC_COMMENT_EDIT_POLICY_OPTIONS.length;
+    const idx = ((targetIndex % len) + len) % len;
+    const next = DOC_COMMENT_EDIT_POLICY_OPTIONS[idx]!;
+    optionRefs.current[idx]?.focus();
+    void save(next);
+  }
+
+  async function saveNotifyOwner(next: boolean): Promise<void> {
+    if (notifyBusy) return;
+    const previous = notifyOwner;
+    patchBot(bot.larkAppId, { docCommentNotifyOwner: next });
+    await saveBotField({
+      request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(bot.larkAppId)}/doc-comment-notify-owner`, {
+        enabled: next,
+      }),
+      setStatus: setNotifyStatus,
+      setBusy: setNotifyBusy,
+      saved: tr('botDefaults.docCommentNotifyOwnerSaved'),
+      rollback: () => patchBot(bot.larkAppId, { docCommentNotifyOwner: previous }),
+    });
+  }
+
+  return (
+    <section className="bd-section">
+      <h3 className="bd-section-title">{tr('botDefaults.sectionDocCommentEdit')}</h3>
+      <div className="bd-mode-opts-wrap">
+        <FieldTitle>{tr('botDefaults.docCommentEditPolicy')}</FieldTitle>
+        <div className="bd-mode-opt-grid" role="radiogroup"
+          aria-label={tr('botDefaults.docCommentEditPolicy')} aria-describedby={`${groupId}-help`}>
+          {DOC_COMMENT_EDIT_POLICY_OPTIONS.map((option, index) => (
+            <button
+              key={option}
+              type="button"
+              role="radio"
+              data-action={`doc-comment-edit-policy-${option}`}
+              className={`bd-mode-opt${policy === option ? ' is-selected' : ''}`}
+              aria-checked={policy === option}
+              tabIndex={policy === option ? 0 : -1}
+              aria-disabled={busy}
+              ref={node => { optionRefs.current[index] = node; }}
+              onClick={() => void save(option)}
+              onKeyDown={event => {
+                if (event.key === 'ArrowRight' || event.key === 'ArrowDown') { event.preventDefault(); navigateOptions(index + 1); }
+                else if (event.key === 'ArrowLeft' || event.key === 'ArrowUp') { event.preventDefault(); navigateOptions(index - 1); }
+                else if (event.key === 'Home') { event.preventDefault(); navigateOptions(0); }
+                else if (event.key === 'End') { event.preventDefault(); navigateOptions(DOC_COMMENT_EDIT_POLICY_OPTIONS.length - 1); }
+              }}
+            >
+              <span className="bd-mode-opt-radio" aria-hidden="true" />
+              <span className="bd-mode-opt-text">
+                <span className="bd-mode-opt-name">
+                  {option === 'owner' ? tr('botDefaults.docCommentEditPolicy.owner')
+                    : option === 'allowed-users' ? tr('botDefaults.docCommentEditPolicy.allowedUsers')
+                    : option === 'doc-editors' ? tr('botDefaults.docCommentEditPolicy.docEditors')
+                    : tr('botDefaults.docCommentEditPolicy.always')}
+                </span>
+                <span className="bd-mode-opt-short">
+                  {tr(option === 'owner' ? 'botDefaults.docCommentEditPolicyShort.owner'
+                    : option === 'allowed-users' ? 'botDefaults.docCommentEditPolicyShort.allowedUsers'
+                    : option === 'doc-editors' ? 'botDefaults.docCommentEditPolicyShort.docEditors'
+                    : 'botDefaults.docCommentEditPolicyShort.always')}
+                </span>
+              </span>
+            </button>
+          ))}
+        </div>
+      </div>
+      <p id={`${groupId}-help`} className="bd-section-note" data-doc-comment-edit-policy-help="">
+        {tr(policy === 'owner' ? 'botDefaults.docCommentEditPolicyHelp.owner'
+          : policy === 'allowed-users' ? 'botDefaults.docCommentEditPolicyHelp.allowedUsers'
+          : policy === 'doc-editors' ? 'botDefaults.docCommentEditPolicyHelp.docEditors'
+          : 'botDefaults.docCommentEditPolicyHelp.always')}
+      </p>
+      <p className="bd-section-note">{tr('botDefaults.docCommentEditPolicyNote')}</p>
+      <div className="actions">
+        <StatusSpan status={status} attr={{ 'data-doc-comment-edit-policy-status': '' }} />
+      </div>
+      <ToggleRow
+        checked={notifyOwner}
+        disabled={notifyBusy}
+        dataAction="toggle-doc-comment-notify-owner"
+        title={tr('botDefaults.docCommentNotifyOwnerToggle')}
+        help={tr('botDefaults.docCommentNotifyOwnerHelp')}
+        onChange={checked => void saveNotifyOwner(checked)}
+      />
+      <div className="actions">
+        <StatusSpan status={notifyStatus} attr={{ 'data-doc-comment-notify-owner-status': '' }} />
+      </div>
+    </section>
+  );
+}
+
 type ArchiveCodexChoice = 'inherit' | 'on' | 'off';
 
 const ARCHIVE_CODEX_INAPPLICABLE_KEYS = {
@@ -11689,8 +11870,13 @@ export function CardBehaviorSection(props: {
   const reactionEmojisAvailable = bot.receivedReactionEmoji !== undefined && bot.doneReactionEmoji !== undefined;
   const reactionBusy = props.reactionSave?.pending === true;
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
+  const [footerTemplateDraft, setFooterTemplateDraft] = useState(() => bot.replyFooterTemplate ?? '');
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  // Sync the template draft only when the *saved* template changes. Keeping it
+  // out of the boolean refresh effect preserves an unsaved draft when another
+  // footer toggle is saved and the row is refreshed.
+  useEffect(() => { setFooterTemplateDraft(bot.replyFooterTemplate ?? ''); }, [bot.replyFooterTemplate]);
   const [usageDisplay, setUsageDisplay] = useState<'streaming' | 'footer' | 'off'>(bot.usageDisplay ?? 'streaming');
   const [showUsageQuota, setShowUsageQuota] = useState(bot.showUsageQuota !== false);
   const [costDisplay, setCostDisplay] = useState<'off' | 'usd' | 'cny'>(bot.costDisplay ?? 'off');
@@ -12229,7 +12415,7 @@ export function CardBehaviorSection(props: {
             {REPLY_FOOTER_KEYS.filter(key=>supports(key)).map(key => (
               <ToggleRow key={key} dataAction={`toggle-${key}`}
                 title={key === 'replyFooterRecipients' ? tr(copy.footerRecipientsTitle) : key === 'replyFooterModel' ? tr(copy.footerModelTitle) : tr(`botDefaults.${key}`)} checked={footerPrefs[key] ?? REPLY_FOOTER_DEFAULTS[key]}
-                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : undefined}
+                help={key === 'replyFooterConsole' ? tr('botDefaults.replyFooterConsoleHelp') : key === 'replyFooterEffortSource' ? tr('botDefaults.replyFooterEffortSourceHelp') : key === 'replyFooterTokens' ? tr('botDefaults.replyFooterTokensHelp') : key === 'replyFooterCompact' ? tr('botDefaults.replyFooterCompactHelp') : undefined}
                 disabled={busy !== null}
                 onChange={checked => {
                   const previous = footerPrefs;
@@ -12243,6 +12429,64 @@ export function CardBehaviorSection(props: {
                 const previous = showTiming; setShowTiming(checked);
                 void savePatch({ showReplyTiming: checked }, 'showReplyTiming', () => setShowTiming(previous));
               }} />
+            {supports('replyFooterTemplate') && (
+              <div className="bd-field" style={{ marginTop: 8 }}>
+                <FieldTitle help={tr('botDefaults.replyFooterTemplateHelp')}>{tr('botDefaults.replyFooterTemplate')}</FieldTitle>
+                <div style={{ display: 'flex', gap: 6, alignItems: 'center', marginTop: 4 }}>
+                  <input
+                    type="text"
+                    className="bd-input"
+                    data-input="replyFooterTemplate"
+                    aria-label={tr('botDefaults.replyFooterTemplate')}
+                    maxLength={REPLY_FOOTER_TEMPLATE_MAX_CHARS}
+                    placeholder={tr('botDefaults.replyFooterTemplatePlaceholder')}
+                    value={footerTemplateDraft}
+                    disabled={busy !== null}
+                    style={{ flex: 1, minWidth: 0 }}
+                    onChange={event => setFooterTemplateDraft(event.currentTarget.value)}
+                  />
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    data-action="save-replyFooterTemplate"
+                    disabled={busy !== null || (footerTemplateDraft.trim() !== '' && !normalizeReplyFooterTemplate(footerTemplateDraft))}
+                    onClick={() => {
+                      const previous = footerPrefs;
+                      const previousDraft = footerPrefs.replyFooterTemplate ?? '';
+                      const next = footerTemplateDraft.trim() === '' ? null : (normalizeReplyFooterTemplate(footerTemplateDraft) ?? null);
+                      setFooterPrefs(next ? { ...footerPrefs, replyFooterTemplate: next } : (() => { const { replyFooterTemplate: _omitted, ...rest } = footerPrefs; return rest; })());
+                      setFooterTemplateDraft(next ?? '');
+                      void savePatch({ replyFooterTemplate: next }, 'replyFooterTemplate', () => {
+                        setFooterPrefs(previous);
+                        setFooterTemplateDraft(previousDraft);
+                      });
+                    }}
+                  >
+                    {tr('botDefaults.replyFooterTemplateSave')}
+                  </button>
+                  {footerPrefs.replyFooterTemplate && (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      data-action="clear-replyFooterTemplate"
+                      disabled={busy !== null}
+                      onClick={() => {
+                        const previous = footerPrefs;
+                        const { replyFooterTemplate: _omitted, ...rest } = footerPrefs;
+                        setFooterPrefs(rest);
+                        setFooterTemplateDraft('');
+                        void savePatch({ replyFooterTemplate: null }, 'replyFooterTemplate', () => {
+                          setFooterPrefs(previous);
+                          setFooterTemplateDraft(previous.replyFooterTemplate ?? '');
+                        });
+                      }}
+                    >
+                      {tr('botDefaults.replyFooterTemplateReset')}
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
           </div>
         </section>
 
@@ -12350,6 +12594,14 @@ export function CardBehaviorSection(props: {
                 void savePatch({ writableTerminalLinkInCard: checked }, 'writable', () => setWritableLink(previous));
               }}
             />
+            {providerOf(bot) === 'lark' && <ToggleRow
+              checked={bot.sessionHistoryLinkInCard === true}
+              disabled={busy !== null}
+              dataAction="toggle-session-history-link"
+              title={tr('botDefaults.sessionHistoryLink')}
+              help={tr('botDefaults.sessionHistoryLinkHelp')}
+              onChange={checked => void savePatch({ sessionHistoryLinkInCard: checked }, 'session-history-link')}
+            />}
             <ToggleRow
               checked={replyActions}
               disabled={busy !== null}
@@ -14012,6 +14264,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const savedWorkerApp = current?.defaultWorkerAppId ?? '';
   const savedGlobalChatsKey = JSON.stringify(current?.globalChatIds ?? []);
   const savedExcludedChatsKey = JSON.stringify(current?.excludedChatIds ?? []);
+  const savedFinalOnlyOriginChatsKey = JSON.stringify(current?.finalOnlyOriginChats ?? []);
   const savedInlineTickets = String(current?.maxInlineTickets ?? SUPERAGENT_LIMITS.defaultInlineTickets);
   const savedMaxHandbacks = String(current?.maxHandbacksPerMessage ?? SUPERAGENT_LIMITS.defaultHandbacksPerMessage);
   const savedStickyMs = String(current?.stickySingleActiveWindowMs ?? 0);
@@ -14025,6 +14278,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const [defaultWorkerAppId, setDefaultWorkerAppId] = useState(savedWorkerApp);
   const [globalChatIds, setGlobalChatIds] = useState<string[]>(() => current?.globalChatIds ?? []);
   const [excludedChatIds, setExcludedChatIds] = useState<string[]>(() => current?.excludedChatIds ?? []);
+  const [finalOnlyOriginChats, setFinalOnlyOriginChats] = useState<string[]>(() => current?.finalOnlyOriginChats ?? []);
   const [maxInlineTickets, setMaxInlineTickets] = useState(savedInlineTickets);
   const [maxHandbacks, setMaxHandbacks] = useState(savedMaxHandbacks);
   const [stickyWindowMs, setStickyWindowMs] = useState(savedStickyMs);
@@ -14038,6 +14292,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const workerBotPickerId = useId();
   const globalChatsPickerId = useId();
   const excludedChatsPickerId = useId();
+  const finalOnlyOriginChatsPickerId = useId();
 
   useEffect(() => {
     setRouterSessionMode(savedRouterMode);
@@ -14048,6 +14303,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setDefaultWorkerAppId(savedWorkerApp);
     setGlobalChatIds(JSON.parse(savedGlobalChatsKey) as string[]);
     setExcludedChatIds(JSON.parse(savedExcludedChatsKey) as string[]);
+    setFinalOnlyOriginChats(JSON.parse(savedFinalOnlyOriginChatsKey) as string[]);
     setMaxInlineTickets(savedInlineTickets);
     setMaxHandbacks(savedMaxHandbacks);
     setStickyWindowMs(savedStickyMs);
@@ -14055,7 +14311,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
     setFormStatus(null);
   }, [
     appId, savedRouterMode, savedRouterHomeChat, savedScope, savedIncludeDm, savedWorkerChat, savedWorkerApp,
-    savedGlobalChatsKey, savedExcludedChatsKey, savedInlineTickets, savedMaxHandbacks,
+    savedGlobalChatsKey, savedExcludedChatsKey, savedFinalOnlyOriginChatsKey, savedInlineTickets, savedMaxHandbacks,
     savedStickyMs, savedRouterPrompt,
   ]);
 
@@ -14075,6 +14331,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   function buildPayload(): Record<string, unknown> {
     const cleanGlobalChats = [...new Set(globalChatIds.map(s => s.trim()).filter(Boolean))];
     const cleanExcludedChats = [...new Set(excludedChatIds.map(s => s.trim()).filter(Boolean))];
+    const cleanFinalOnlyOriginChats = [...new Set(finalOnlyOriginChats.map(s => s.trim()).filter(Boolean))];
     return {
       enabled: true,
       routerSessionMode,
@@ -14083,6 +14340,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
       includeDm,
       ...(cleanGlobalChats.length > 0 ? { globalChatIds: cleanGlobalChats } : {}),
       ...(cleanExcludedChats.length > 0 ? { excludedChatIds: cleanExcludedChats } : {}),
+      ...(cleanFinalOnlyOriginChats.length > 0 ? { finalOnlyOriginChats: cleanFinalOnlyOriginChats } : {}),
       ...(defaultWorkerChatId.trim() ? { defaultWorkerChatId: defaultWorkerChatId.trim() } : {}),
       ...(defaultWorkerAppId.trim() ? { defaultWorkerAppId: defaultWorkerAppId.trim() } : {}),
       ...(routerPrompt.trim() ? { routerPrompt: routerPrompt.trim() } : {}),
@@ -14095,7 +14353,7 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
   const noRouterHome = '__superagent_auto_router_home__';
   const noWorkerChat = '__superagent_no_worker_chat__';
   const knownChatIds = new Set((chats ?? []).map(chat => chat.chatId));
-  const extraChatEntries = [...new Set([routerHomeChatId, defaultWorkerChatId, ...globalChatIds, ...excludedChatIds].filter(id => id && !knownChatIds.has(id)))]
+  const extraChatEntries = [...new Set([routerHomeChatId, defaultWorkerChatId, ...globalChatIds, ...excludedChatIds, ...finalOnlyOriginChats].filter(id => id && !knownChatIds.has(id)))]
     .map(chatId => ({ chatId }));
   const allGroupOptions = [...(chats ?? []), ...extraChatEntries];
   const routerHomeOptions = [{ chatId: noRouterHome, name: tr('botDefaults.superAgentRouterHomeAuto') }, ...allGroupOptions];
@@ -14257,6 +14515,23 @@ function SuperAgentModePanel(props: { bot: BotDefaultsRow; bots?: BotDefaultsRow
               emptyLabel={tr('botDefaults.stewardChatEmpty')}
               selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
               onChange={value => setExcludedChatIds(Array.isArray(value) ? value : [])}
+            />
+          </div>
+
+          <div className="bd-field">
+            <FieldTitle help={tr('botDefaults.superAgentFinalOnlyChatsHelp')}>{tr('botDefaults.superAgentFinalOnlyChats')}</FieldTitle>
+            <SearchableGroupPicker
+              id={finalOnlyOriginChatsPickerId}
+              label={tr('botDefaults.superAgentFinalOnlyChats')}
+              groups={allGroupOptions}
+              value={finalOnlyOriginChats}
+              multiple
+              disabled={busy || chats === null}
+              placeholder={chats === null ? tr('botDefaults.stewardChatLoading') : tr('botDefaults.superAgentChatsPlaceholder')}
+              searchPlaceholder={tr('botDefaults.stewardChatSearch')}
+              emptyLabel={tr('botDefaults.stewardChatEmpty')}
+              selectedCountLabel={count => tr('botDefaults.superAgentChatsSelected', { count })}
+              onChange={value => setFinalOnlyOriginChats(Array.isArray(value) ? value : [])}
             />
           </div>
 
@@ -14515,6 +14790,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const savedCard = resolveBoardCardConfig(savedForm.boardCard);
   const boardCardSummary = savedForm.boardCard
     ? [tr(`botDefaults.boardCardLayout.${savedCard.layout}`),
+      ...(savedCard.groupBy !== 'state' ? [tr(`botDefaults.boardCardGroupBy.${savedCard.groupBy}`)] : []),
       ...(savedCard.layout === 'table' ? [tr('botDefaults.boardCardSummaryColumns', { count: savedCard.columns.length })] : []),
       tr(`botDefaults.boardCardThreadJump.${savedCard.threadJumpMode}`)].join(' · ')
     : tr('botDefaults.boardCardDefault');
@@ -14627,6 +14903,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
                   value={card.layout} disabled={busy}
                   options={(['compact', 'table'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardLayout.${value === 'compact' ? 'compactDefault' : value}`) }))}
                   onChange={layout => setBoardCard(current => ({ ...current, layout }))} />
+              </div></div>
+              <div className="bd-row"><div className="bd-field">
+                <FieldTitle>{tr('botDefaults.boardCardGroupBy')}</FieldTitle>
+                <DropdownField dataInput="boardCardGroupBy" ariaLabel={tr('botDefaults.boardCardGroupBy')}
+                  value={card.groupBy} disabled={busy}
+                  options={BOARD_CARD_GROUP_BYS.map(value => ({ value, label: tr(`botDefaults.boardCardGroupBy.${value}`) }))}
+                  onChange={groupBy => setBoardCard(current => ({ ...current, groupBy }))} />
               </div></div>
               {card.layout === 'table' ? (
                 <>
@@ -14746,6 +15029,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             help={tr('botDefaults.stewardBoardSyncHookHelp')}
             onChange={toggleBoardSyncHook}
           />
+          {props.bot.cliId && !supportsBoardSyncHookCli(props.bot.cliId) ? (
+            <p className="bd-section-note" data-board-sync-unsupported>
+              {tr('botDefaults.stewardBoardSyncHookUnsupported', { cli: lookupCliDisplayName(props.bot.cliId) ?? props.bot.cliId })}
+            </p>
+          ) : null}
           <div className="bd-row bd-steward-owner-send">
             <div className="bd-field">
               <FieldTitle help={tr('botDefaults.stewardOwnerSendSignatureHelp', { max: OWNER_SEND_SIGNATURE_MAX })}>{tr('botDefaults.stewardOwnerSendSignature')}</FieldTitle>
@@ -16556,7 +16844,9 @@ function ProviderRecoverySection(props: { bot: BotDefaultsRow; patchBot: PatchBo
         scope="bot"
         value={props.bot.providerRecovery ?? null}
         globalValue={globals.providerRecovery}
-        promptCacheTtl={resolvePromptCachePolicy(globals.promptCache ?? undefined, props.bot.promptCache ?? undefined).ttl}
+        promptCacheTtl={props.bot.cliId === 'claude-code'
+          ? resolvePromptCachePolicy(globals.promptCache ?? undefined, props.bot.promptCache ?? undefined).ttl
+          : undefined}
         disabled={busy}
         onSave={save}
       />

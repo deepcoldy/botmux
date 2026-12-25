@@ -42,6 +42,12 @@ flowchart LR
 
 保持既有契约：每个工具一个根文件 `.data/<tool>.env`，daemon 每次接受消息时覆盖（换人）或删除（无凭证）。wrapper source 该文件并用前两行 turn marker 做跨轮拒绝；同一 open_id 的尾部调用放行。
 
+## 只查看 CLI 帮助
+
+在 proven 和 single 模型下，受管的 `bytedcli` 和 `lark-cli` 包装器会先识别纯帮助命令。例如 `bytedcli bits --help` 和 `lark-cli help im` 会在临时 HOME 和清理过的环境中运行，不读取当轮个人凭据，也不请求授权。命令退出时删除临时目录。
+
+建议把 `-h` 或 `--help` 放在命令路径末尾，省略业务参数。包装器只识别明确的帮助形式。若 `--help` 可能是选项值、位于 `--` 之后，或命令包含无法确定用途的参数，仍按原身份策略处理。启用独立 broker 的 bytedcli 继续由 broker 判断。
+
 ## 终态回收保留集（proven 内存 GC）
 
 turn 到达终态后回收内存身份时，以下身份轮次必须保留，缺一会误删在途凭证：

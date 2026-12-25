@@ -117,6 +117,8 @@ export interface CodexAppThreadSummary {
 }
 
 export interface ListCodexAppThreadsOptions {
+  /** A named project requires all pages, independent of the probe process cwd. */
+  projectCwd?: string;
   codexBin?: string;
   cwd?: string;
   limit?: number;
@@ -802,17 +804,35 @@ export async function listCodexAppThreads(opts: ListCodexAppThreadsOptions = {})
   const client = new CodexAppServerProbe(codexBin, cwd);
   try {
     await client.initialize(opts.initializeTimeoutMs ?? timeoutMs);
-    const result = await client.withTimeout(client.request('thread/list', {
-      limit: opts.limit ?? 30,
-      sortKey: 'updated_at',
-      sortDirection: 'desc',
-      archived: false,
-      useStateDbOnly: true,
-      searchTerm: opts.searchTerm && opts.searchTerm.trim() ? opts.searchTerm.trim() : null,
-    }), timeoutMs, 'thread/list');
-    const rows: JsonObject[] = Array.isArray(result?.data) ? result.data : [];
-    const normalized: Array<CodexAppThreadSummary | null> = rows.map((row: JsonObject) => normalizeThread(row));
-    return normalized.filter((thread): thread is CodexAppThreadSummary => !!thread);
+    const deadline = Date.now() + timeoutMs;
+    const threads = new Map<string, CodexAppThreadSummary>();
+    const seen = new Set<string>();
+    let cursor: string | undefined;
+    do {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) throw new CodexAppRequestTimeoutError('thread/list', timeoutMs);
+      const result = await client.withTimeout(client.request('thread/list', {
+        limit: opts.limit ?? 30,
+        sortKey: 'updated_at',
+        sortDirection: 'desc',
+        archived: false,
+        useStateDbOnly: true,
+        searchTerm: opts.searchTerm && opts.searchTerm.trim() ? opts.searchTerm.trim() : null,
+        ...(opts.projectCwd ? { cwd: opts.projectCwd, modelProviders: [], cursor } : {}),
+      }), remaining, 'thread/list');
+      if (!Array.isArray(result?.data)) throw new Error('Invalid thread/list result');
+      for (const row of result.data) {
+        const thread = normalizeThread(row);
+        if (thread && !threads.has(thread.threadId)) threads.set(thread.threadId, thread);
+      }
+      // Keep the existing, bounded list for /adopt without a project. Never
+      // conclude a title is unique if a project page could not be read.
+      if (!opts.projectCwd || !result.nextCursor) break;
+      cursor = result.nextCursor;
+      if (typeof cursor !== 'string' || seen.has(cursor)) throw new Error('Invalid thread/list cursor');
+      seen.add(cursor);
+    } while (cursor);
+    return [...threads.values()];
   } finally {
     client.close();
   }

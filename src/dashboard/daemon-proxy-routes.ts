@@ -39,6 +39,8 @@ export interface ProxyRoute {
   method: ProxyMethod;
   /** Read-only native-help work must stop when the browser disconnects. */
   cancelOnDisconnect?: true;
+  /** Host execution, sandbox, env, or credential-boundary route: local host owner (`legacyAuthed`) only. */
+  legacyOwnerOnly?: true;
   /** 匹配 `url.pathname`；第 1 个捕获组恒为目标 bot 的 larkAppId（URL 编码态）。 */
   path: RegExp;
   /** 上游 daemon IPC 路径；函数形态用于改写路径段或透传 query。 */
@@ -58,6 +60,8 @@ export interface DaemonProxyDeps {
   readJsonBody(req: IncomingMessage, maxBytes?: number): Promise<unknown>;
   /** `readJsonBody` 因超限抛出的错误（映射 413），其余错误一律 400。 */
   isBodyTooLarge(err: unknown): boolean;
+  /** True only for the local host owner (`legacyAuthed`). Fail-closed for `legacyOwnerOnly` routes. */
+  isLegacyOwner?: boolean;
 }
 
 const JSON_HEADERS = { 'content-type': 'application/json' } as const;
@@ -79,8 +83,8 @@ const putBotConfig = (segment: string, body: ProxyBody = RAW): ProxyRoute => ({
 export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   // working-dir-mode：`{ mode: 'off'|'default'|'oncall', workingDir }`，三选一互斥的默认目录模式。
   putBotConfig('working-dir-mode'),
-  // agent：`{ cliId, model }`，cliId 是 dashboard 的选择键。
-  putBotConfig('agent'),
+  // agent：整路由仅限本机 owner；body 可含 wrapperCli / cliRuntime 等宿主执行形状。
+  { ...putBotConfig('agent'), legacyOwnerOnly: true },
   { method: 'GET', path: botPath('codex-profiles'), upstream: '/api/bot-codex-profiles', body: NO_BODY },
   // skills：`{ action:'attach'|'detach', name }` 或 `{ action:'set', policy|null }`。
   putBotConfig('skills'),
@@ -101,7 +105,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   // bare-rename-passthrough：`{ bareRenamePassthrough: boolean }`（裸 /rename 交给 CLI 自己起名）。
   putBotConfig('bare-rename-passthrough'),
   // launch-shell：`{ launchShell: string }`（shell 名或绝对路径；'' = 清除，回 $SHELL）。
-  putBotConfig('launch-shell'),
+  { ...putBotConfig('launch-shell'), legacyOwnerOnly: true },
   { ...putBotConfig('oncall-group'), decodeAppId: 'after-body' },
   { method: 'GET', path: botPath('oncall-target'), upstream: '/api/bot-oncall-target', body: NO_BODY },
   putBotConfig('oncall-target', { kind: 'json', maxBytes: 16 * 1024 }),
@@ -115,8 +119,8 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   putBotConfig('super-agent', { kind: 'json', maxBytes: 64 * 1024 }),
   // Both rule lists can contain 50 patterns of 200 characters plus per-rule JSON and excluded IDs.
   putBotConfig('owner-group-follow', { kind: 'json', maxBytes: 256 * 1024 }),
-  // actor-owner-bindings：完整替换 target Bot 的 source Bot 双 ID → Owner 策略。
-  putBotConfig('actor-owner-bindings'),
+  // actor-owner-bindings：完整替换 target Bot 的 source Bot 双 ID → Owner 凭据策略。
+  { ...putBotConfig('actor-owner-bindings'), legacyOwnerOnly: true },
   putBotConfig('feedback'),
   {
     method: 'PUT',
@@ -132,24 +136,26 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
     body: NO_BODY,
   },
   // env：`{ env: string }`（原始 JSON 文本，'' = 清除）。
-  putBotConfig('env'),
-  putBotConfig('env-policy'),
-  putBotConfig('codex-auth-sync'),
+  { ...putBotConfig('env'), legacyOwnerOnly: true },
+  { ...putBotConfig('env-policy'), legacyOwnerOnly: true },
+  { ...putBotConfig('codex-auth-sync'), legacyOwnerOnly: true },
   // archive-codex：`{ archiveCodex: true | false | null }`（null = 继承全局 sessionCleanup.archiveCodex）。
   putBotConfig('archive-codex'),
   // codex-config：独立 CODEX_HOME 的 config.toml 路径信息；resync 先备份再从宿主覆盖。
   { method: 'GET', path: botPath('codex-config'), upstream: '/api/bot-codex-config', body: NO_BODY },
-  { method: 'POST', path: botPath('codex-config/resync'), upstream: '/api/bot-codex-config/resync', body: RAW },
-  // Trigger-user CLI auth：开关（PUT）+ 状态（GET），校验路径由 daemon 统一持有。
-  putBotConfig('trigger-user-auth'),
+  { method: 'POST', path: botPath('codex-config/resync'), upstream: '/api/bot-codex-config/resync', body: RAW, legacyOwnerOnly: true },
+  // Trigger-user CLI auth：整路由含隐藏 credentialSource / allowBotActorOwner 等凭据策略。
+  { ...putBotConfig('trigger-user-auth'), legacyOwnerOnly: true },
   {method: 'POST', path: botPath('bytedcli-command-discovery'), upstream: '/api/bot-bytedcli-command-discovery', body: {kind: 'json', maxBytes: 1024}, cancelOnDisconnect: true},
-  putBotConfig('lark-tool-binding'),
+  { ...putBotConfig('lark-tool-binding'), legacyOwnerOnly: true },
   // lark-user-owner-fallback：`{ enabled: boolean }`（没有发起人时 --as user 用主人的飞书身份）。
-  putBotConfig('lark-user-owner-fallback'),
+  { ...putBotConfig('lark-user-owner-fallback'), legacyOwnerOnly: true },
   // session-key-proof：`{ enabled: boolean }`（默认关；开启后同 UID 即同一信任域）。
-  putBotConfig('session-key-proof'),
+  { ...putBotConfig('session-key-proof'), legacyOwnerOnly: true },
   putBotConfig('lark-bot-document-delivery', { kind: 'json', maxBytes: 1024 }),
   putBotConfig('auto-avoid-approval'),
+  putBotConfig('doc-comment-edit-policy'),
+  putBotConfig('doc-comment-notify-owner'),
   {
     method: 'GET',
     path: botPath('trigger-user-auth-status'),
@@ -159,20 +165,21 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
     body: NO_BODY,
   },
   // riff：`{ riff: string }`（原始 JSON 文本，'' = 清除）。
-  putBotConfig('riff'),
+  { ...putBotConfig('riff'), legacyOwnerOnly: true },
   // herdr：`{ herdr: string }`（原始 JSON 文本，'' = 清除）。
   putBotConfig('herdr'),
   // sandbox-network-policy：与其它 PUT 不同，空 body 不回落为 '{}'，原样转发空串。
   {
     ...putBotConfig('sandbox-network-policy', { kind: 'raw', emptyAs: '' }),
     decodeAppId: 'after-body',
+    legacyOwnerOnly: true,
   },
   // sandbox-paths：`{ readWrite?: string[]; readOnly?: string[]; deny?: string[] }`。
-  putBotConfig('sandbox-paths'),
+  { ...putBotConfig('sandbox-paths'), legacyOwnerOnly: true },
   // sandbox：`{ enabled: boolean }`。
-  putBotConfig('sandbox'),
+  { ...putBotConfig('sandbox'), legacyOwnerOnly: true },
   // read-isolation：`{ enabled: boolean }`。
-  putBotConfig('read-isolation'),
+  { ...putBotConfig('read-isolation'), legacyOwnerOnly: true },
   // backend-type：`{ backendType: 'tmux'|'hc'|'herdr'|'zellij'|'zmx'|'' }`（''/'auto' 清除覆盖）。
   putBotConfig('backend-type'),
   putBotConfig('hc-herdr-tabs'),
@@ -283,7 +290,7 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
   // Long-running native turns: independent first-reminder and repeat intervals.
   putBotConfig('long-task-reminder'),
   // sessionTag is deliberately Dashboard-only; the daemon validates commands.
-  putBotConfig('session-tag'),
+  { ...putBotConfig('session-tag'), legacyOwnerOnly: true },
   // compiledWiki is deliberately Dashboard-only; the daemon validates host root boundaries.
   putBotConfig('compiled-wiki', { kind: 'json', maxBytes: 4096 }),
   // 成员授权 / 黑名单 / 整群授权：管理写路径，不在 PUBLIC_READ_PATHS，非 manager 已在
@@ -307,6 +314,20 @@ export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
     path: botPath('grants/chat'),
     upstream: '/api/grants/chat',
     body: RAW,
+  },
+  {
+    method: 'GET',
+    path: botPath('grants/global'),
+    upstream: '/api/grants/global',
+    body: NO_BODY,
+    decodeAppId: 'on-path-match',
+  },
+  {
+    method: 'POST',
+    path: botPath('grants/global'),
+    upstream: '/api/grants/global',
+    body: RAW,
+    decodeAppId: 'on-path-match',
   },
   {
     method: 'PUT',
@@ -358,6 +379,10 @@ export async function handleDaemonProxyRoute(
 
     let appId = route.decodeAppId === 'after-body' ? '' : decodeURIComponent(match[1]);
     if (!methodMatches) continue;
+    if (route.legacyOwnerOnly && deps.isLegacyOwner !== true) {
+      jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
+      return true;
+    }
     const body = route.body;
 
     let init: RequestInit;

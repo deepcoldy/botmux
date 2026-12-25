@@ -43,7 +43,6 @@ import {
   useAssistantDraft,
   type AssistantHistory,
 } from './AssistantComposer.js';
-import './UserBridgeComposer.css';
 
 export type {
   UserBridgeAttachment,
@@ -101,6 +100,7 @@ export interface UserBridgeComposerProps {
   /** Enables the in-shell private assistant mode when the session supports it. */
   assistantHistory?: AssistantHistory;
   assistantEnabled?: boolean;
+  preferAssistant?: boolean;
   assistantOwnerActions?: boolean;
 }
 
@@ -289,7 +289,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const [attachments, setAttachments] = useState<PendingBridgeAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [dropActive, setDropActive] = useState(false);
-  const [mode, setMode] = useState<ComposerMode>('bridge');
+  const [mode, setMode] = useState<ComposerMode>(props.preferAssistant && assistantEnabled ? 'assistant' : 'bridge');
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
   const [formatOpen, setFormatOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -394,7 +394,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setExpanded(false);
     setFormatOpen(false);
     setActivePanel(null);
-    setMode('bridge');
+    setMode(props.preferAssistant ? 'assistant' : 'bridge');
     setMentionQuery('');
     setMembers([]);
     setEmojiQuery('');
@@ -457,7 +457,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       controller.abort();
       clearRefreshTimers();
     };
-  }, [props.open, props.sessionId, platform, clearRefreshTimers, clearAttachments]);
+  }, [props.open, props.sessionId, props.preferAssistant, platform, clearRefreshTimers, clearAttachments]);
 
   const readyBridges = useMemo(
     () => (status?.bridges ?? []).filter(bridge => (

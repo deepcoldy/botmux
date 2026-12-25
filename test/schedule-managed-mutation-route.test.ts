@@ -230,7 +230,7 @@ describe('managed schedule mutation route', () => {
   it.each(['pause', 'remove'])('refuses a non-administrator in the original topic who asks to %s a bot policy task', async action => {
     const h = botPolicyTaskInTopic(action, 'om_member');
     h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_member';
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_operator_denied' } });
     expect(h.scheduler.removeTask).not.toHaveBeenCalled();
     expect(h.scheduler.disableTask).not.toHaveBeenCalled();
   });
@@ -560,7 +560,7 @@ describe('managed schedule mutation route', () => {
     h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_member';
     h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
       originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4', schedule: 'every 4h' });
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_operator_denied' } });
     expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
   });
 
@@ -594,9 +594,33 @@ describe('managed schedule mutation route', () => {
     h.record.task.ownerOpenId = 'ou_admin';
     h.scope.readJsonBody = async () => ({ sessionId: 's1', originCapability: 'c'.repeat(64),
       originTurnId: 'om_human', action: 'update', id: 'a1b2c3d4', prompt: 'A tries to edit B task' });
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_operator_denied' } });
     expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
   });
+
+  it.each(['pause', 'remove'] as const)(
+    'reports schedule_mutation_operator_denied (not current_human_required) when a non-admin human replies in a scheduled-task thread to %s it',
+    async action => {
+      const h = harness(action, 'om_human_reply');
+      h.record.kind = 'direct';
+      h.ds.scope = 'thread';
+      h.ds.session = {
+        sessionId: 's1',
+        scope: 'thread',
+        creationSource: 'schedule',
+        rootMessageId: 'om_schedule_root',
+        scheduledRun: { taskId: 'a1b2c3d4', runId: 'r1', turnId: 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc' },
+      };
+      h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_member';
+      expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_operator_denied' } });
+      expect(h.scheduler.disableTask).not.toHaveBeenCalled();
+      expect(h.scheduler.removeTask).not.toHaveBeenCalled();
+
+      // An administrator replying in the same scheduled-task thread succeeds.
+      h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_admin';
+      expect(await h.run()).toMatchObject({ status: 200, value: { ok: true } });
+    },
+  );
 
   it('requires a new authorization to change a delegated task canonical input', async () => {
     const h = harness('update');
@@ -917,18 +941,18 @@ describe('talker-owned schedule management', () => {
   });
 
   it.each([
-    ['someone else\'s talker task', (h: ReturnType<typeof harness>) => { h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other'; }],
-    ['an administrator-created task', (h: ReturnType<typeof harness>) => { delete h.record.task.ownerAccess; }],
-    ['a delegated task', (h: ReturnType<typeof harness>) => { h.record.kind = 'delegated'; }],
-    ['a task in another chat', (h: ReturnType<typeof harness>) => { h.record.task.chatId = 'oc_elsewhere'; }],
-    ['the switch turned off', (h: ReturnType<typeof harness>) => { h.scope.getBot = () => ({ config: {} }); }],
-    ['a union_id that no longer matches', (h: ReturnType<typeof harness>) => { h.record.controlUnionId = 'on_someone'; }],
-    ['a record without a controller union', (h: ReturnType<typeof harness>) => { delete h.record.controlUnionId; }],
-    ['a bot caller', (h: ReturnType<typeof harness>) => { h.ds.activeInteractiveTurn.caller.senderType = 'bot'; }],
-  ])('refuses a non-administrator on %s', async (_label, arrange) => {
+    ['someone else\'s talker task', (h: ReturnType<typeof harness>) => { h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other'; }, 'schedule_mutation_operator_denied'],
+    ['an administrator-created task', (h: ReturnType<typeof harness>) => { delete h.record.task.ownerAccess; }, 'schedule_mutation_operator_denied'],
+    ['a delegated task', (h: ReturnType<typeof harness>) => { h.record.kind = 'delegated'; }, 'schedule_mutation_operator_denied'],
+    ['a task in another chat', (h: ReturnType<typeof harness>) => { h.record.task.chatId = 'oc_elsewhere'; }, 'schedule_mutation_operator_denied'],
+    ['the switch turned off', (h: ReturnType<typeof harness>) => { h.scope.getBot = () => ({ config: {} }); }, 'schedule_mutation_operator_denied'],
+    ['a union_id that no longer matches', (h: ReturnType<typeof harness>) => { h.record.controlUnionId = 'on_someone'; }, 'schedule_mutation_operator_denied'],
+    ['a record without a controller union', (h: ReturnType<typeof harness>) => { delete h.record.controlUnionId; }, 'schedule_mutation_operator_denied'],
+    ['a bot caller', (h: ReturnType<typeof harness>) => { h.ds.activeInteractiveTurn.caller.senderType = 'bot'; }, 'schedule_mutation_current_human_required'],
+  ])('refuses a non-administrator on %s', async (_label, arrange, expectedError) => {
     const h = talkerOwnerHarness('remove');
     arrange(h);
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: expectedError } });
     expect(h.scheduler.removeTask).not.toHaveBeenCalled();
   });
 
@@ -1117,20 +1141,20 @@ describe('message trigger updates through the managed route', () => {
     ['a non-administrator who did not create the task', (h: ReturnType<typeof harness>) => {
       h.record.kind = 'direct';
       h.ds.activeInteractiveTurn.caller.requestUserOpenId = 'ou_bystander';
-    }],
+    }, 'schedule_mutation_operator_denied'],
     ['another talker on someone else\'s talker task', (h: ReturnType<typeof harness>) => {
       h.record.controlOpenId = 'ou_other'; h.record.task.ownerOpenId = 'ou_other';
-    }],
+    }, 'schedule_mutation_operator_denied'],
     ['a bot turn (the sending bot itself)', (h: ReturnType<typeof harness>) => {
       h.record.kind = 'direct';
       h.ds.activeInteractiveTurn.caller.senderType = 'bot';
-    }],
-  ])('refuses %s', async (_label, arrange) => {
+    }, 'schedule_mutation_current_human_required'],
+  ])('refuses %s', async (_label, arrange, expectedError) => {
     const h = talkerOwnerHarness('update');
     h.scope.getDashboardAdminOpenIds = () => ['ou_admin'];
     arrange(h);
     triggerBody(h);
-    expect(await h.run()).toMatchObject({ status: 403, value: { error: 'schedule_mutation_current_human_required' } });
+    expect(await h.run()).toMatchObject({ status: 403, value: { error: expectedError } });
     expect(h.scope.applyManagedScheduleUpdate).not.toHaveBeenCalled();
   });
 

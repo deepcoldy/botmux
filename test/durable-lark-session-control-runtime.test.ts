@@ -20,7 +20,7 @@ import {
   parseDurableSessionControlClaim,
 } from '../src/services/durable-lark-session-control.js';
 import { createDurableLarkSessionControlRuntime } from '../src/services/durable-lark-session-control-runtime.js';
-import { buildBusyCloseConfirmCard } from '../src/im/lark/close-busy-confirm.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { guardCloseEffectWithBusyConfirmation } from '../src/core/session-close-busy-runtime.js';
 import {
   SESSION_CLOSE_ADMISSION_TIMEOUT_MS,
@@ -45,6 +45,19 @@ import { parseDurableLarkOutboxRecord } from '../src/services/durable-lark-outbo
 import { startDurableOutboxPump } from '../src/services/durable-outbox-pump.js';
 
 const tempDirs: string[] = [];
+
+function activeStatusCard(
+  current: DaemonSession,
+  closeBusy?: Parameters<typeof buildStreamingCard>[30],
+): string {
+  return buildStreamingCard(
+    current.session.sessionId, 'om_root', '', 'Control Session', '', current.lastScreenStatus ?? 'idle',
+    'claude-code', 'hidden', undefined, undefined, false, false, 'zh', undefined, undefined,
+    false, undefined, undefined, undefined, undefined,
+    undefined, undefined, false, undefined, false, undefined, true,
+    undefined, undefined, undefined, closeBusy,
+  );
+}
 
 function session(overrides: Partial<Session> = {}): Session {
   return {
@@ -637,7 +650,7 @@ describe('durable Lark session control runtime', () => {
     await store.close();
   });
 
-  it('keeps busy close behind a confirmed control and treats cancel as an authorized card-only no-op', async () => {
+  it('refreshes a busy close in place with callback toast data and closes after native confirmation', async () => {
     let now = 10;
     const dir = mkdtempSync(join(tmpdir(), 'botmux-control-runtime-busy-close-'));
     tempDirs.push(dir);
@@ -651,7 +664,8 @@ describe('durable Lark session control runtime', () => {
       streamCardId: 'om_card',
       worker: { killed: false },
       workerReady: true,
-      lastScreenStatus: 'working',
+      lastScreenStatus: 'idle',
+      pendingPrompt: 'queued follow-up',
       backgroundTaskCount: 2,
     } as DaemonSession;
     await admitDurableLarkSession({ facade, message: message(), session: persisted });
@@ -680,15 +694,8 @@ describe('durable Lark session control runtime', () => {
       closeSession,
       resumeSession: async () => ({ ok: false, error: 'not_closed' }),
       buildClosedCard: () => '{"header":{"title":"closed"}}',
-      buildActiveCard: () => '{"header":{"title":"active"}}',
+      buildActiveCard: activeStatusCard,
       guardCloseEffect,
-      buildBusyCloseCard: (current, busy, rootId) => buildBusyCloseConfirmCard({
-        sessionId: current.sessionId,
-        rootId,
-        larkAppId: current.larkAppId,
-        chatId: current.chatId,
-        cliId: 'claude-code',
-      }, busy, 'zh'),
       closeResidualText: () => 'residual',
       closeRefusedText: error => error,
       resumeRefusedText: error => error,
@@ -710,27 +717,85 @@ describe('durable Lark session control runtime', () => {
     };
 
     const first = control('close', {}, 'close_busy_first');
-    const confirmJson = await run(first);
+    const activeJson = await run(first);
     expect(closeSession).not.toHaveBeenCalled();
     expect(guardCloseEffect).toHaveBeenCalledOnce();
-    const confirmCard = JSON.parse(confirmJson);
-    const buttons = confirmCard.elements.find((element: any) => element.tag === 'action').actions;
-    expect(buttons[0].value).toMatchObject({
+    const activeCard = JSON.parse(activeJson);
+    const close = activeCard.elements.find((element: any) => element.tag === 'action')
+      .actions.find((button: any) => button.value?.action === 'close');
+    expect(close.value).toMatchObject({
       action: 'close', confirm_busy: '1', session_id: 'session-1', root_id: 'om_root',
     });
-    expect(buttons[1].value).toMatchObject({ action: 'close', busy_close_cancel: '1' });
-    expect(confirmCard.elements[0].content).toContain('仍有 2 个后台子任务运行中');
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_queued', undefined, 'zh'));
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_background', { count: 2 }, 'zh'));
+    expect(activeJson).not.toContain('busy_close_cancel');
     expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('active');
+    const firstDigest = createHash('sha256').update(first.control.operationId).digest('hex');
+    expect(await store.readOutbox(`control_notice_${firstDigest}`)).toBeUndefined();
 
-    const cancel = control('close', { busy_close_cancel: '1' }, 'close_busy_cancel');
-    await expect(runtime.authorizeBeforeAck(cancel.data)).resolves.toBe(true);
-    expect(await run(cancel)).toBe('{"header":{"title":"active"}}');
-    expect(closeSession).not.toHaveBeenCalled();
-    expect(guardCloseEffect).toHaveBeenCalledOnce();
+    const readOutbox = store.readOutbox.bind(store);
+    const cardOutboxId = `control_update_${firstDigest}`;
+    const persistedCardOutbox = await readOutbox(cardOutboxId);
+    expect(persistedCardOutbox?.state).toBe('pending');
+    const outboxSpy = vi.spyOn(store, 'readOutbox');
+    vi.useFakeTimers();
+    try {
+      for (const candidate of [
+        { state: 'pending' },
+        { state: 'reserved' },
+        { state: 'attempting' },
+        { state: 'ambiguous' },
+        { state: 'delivered', receipt: { provider: 'lark', disposition: 'discarded', reason: 'message_update_expired' } },
+        { state: 'delivered', receipt: { kind: 'abandoned', reason: 'retry window exhausted' } },
+      ] as const) {
+        outboxSpy.mockImplementation(async id =>
+          id === cardOutboxId ? { ...persistedCardOutbox!, ...candidate } : readOutbox(id));
+        const waiting = runtime.busyCloseToastBeforeAck(first.control.operationId, 50);
+        await vi.advanceTimersByTimeAsync(51);
+        await expect(waiting).resolves.toBeUndefined();
+      }
+      outboxSpy.mockImplementation(async id => id === cardOutboxId ? undefined : readOutbox(id));
+      const waiting = runtime.busyCloseToastBeforeAck(first.control.operationId, 50);
+      await vi.advanceTimersByTimeAsync(51);
+      await expect(waiting).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+    }
+    outboxSpy.mockImplementation(async id =>
+      id === cardOutboxId ? {
+        ...persistedCardOutbox!,
+        state: 'delivered' as const,
+        receipt: { provider: 'lark', operation: 'update', targetId: 'om_card' },
+      } : readOutbox(id));
+    await expect(runtime.busyCloseToastBeforeAck(first.control.operationId))
+      .resolves.toContain(t('card.close_busy.refresh_toast', undefined, 'zh'));
+    outboxSpy.mockRestore();
+
+    const stuckRead = vi.spyOn(store, 'readControlOperation')
+      .mockImplementation(() => new Promise(() => {}));
+    vi.useFakeTimers();
+    try {
+      const waiting = runtime.busyCloseToastBeforeAck(first.control.operationId, 40);
+      await vi.advanceTimersByTimeAsync(41);
+      await expect(waiting).resolves.toBeUndefined();
+    } finally {
+      vi.useRealTimers();
+      stuckRead.mockRestore();
+    }
 
     await run(control('close', {}, 'close_busy_second'));
     expect(guardCloseEffect).toHaveBeenCalledTimes(2);
     expect(closeSession).not.toHaveBeenCalled();
+
+    active!.lastScreenStatus = 'idle';
+    active!.backgroundTaskCount = undefined;
+    active!.pendingPrompt = undefined;
+    const legacyCancel = control('close', { busy_close_cancel: '1' }, 'legacy_busy_cancel_idle');
+    await expect(runtime.authorizeBeforeAck(legacyCancel.data)).resolves.toBe(true);
+    await run(legacyCancel);
+    expect(closeSession).not.toHaveBeenCalled();
+    expect(guardCloseEffect).toHaveBeenCalledTimes(2);
+    expect(canonicalPrimarySession(await store.readSession('om_root::cli_test'))?.status).toBe('active');
 
     const confirmed = control('close', { confirm_busy: '1' }, 'close_busy_confirmed');
     await expect(runtime.authorizeBeforeAck(confirmed.data)).resolves.toBe(true);
@@ -782,19 +847,12 @@ describe('durable Lark session control runtime', () => {
         closedCardStarted.resolve();
         return closedCardRelease.promise;
       },
-      buildActiveCard: () => '{"header":{"title":"active"}}',
+      buildActiveCard: activeStatusCard,
       guardCloseEffect: (_sessionId, effect) => guardCloseEffectWithBusyConfirmation(
         () => active,
         effect,
         action => tryWithBotTurnMutation('cli_test', SESSION_CLOSE_ADMISSION_TIMEOUT_MS, action),
       ),
-      buildBusyCloseCard: (current, busy, rootId) => buildBusyCloseConfirmCard({
-        sessionId: current.sessionId,
-        rootId,
-        larkAppId: current.larkAppId,
-        chatId: current.chatId,
-        cliId: 'claude-code',
-      }, busy, 'zh'),
       closeResidualText: () => 'residual',
       closeRefusedText: error => error,
       resumeRefusedText: error => error,
@@ -822,7 +880,10 @@ describe('durable Lark session control runtime', () => {
     const digest = createHash('sha256').update(input.control.operationId).digest('hex');
     const output = await store.readOutbox(`control_update_${digest}`);
     const card = JSON.parse(parseDurableLarkOutboxRecord(output!).content);
-    expect(card.elements[0].content).toContain('当前会话正在执行任务');
+    const close = card.elements.find((element: any) => element.tag === 'action')
+      .actions.find((button: any) => button.value?.action === 'close');
+    expect(close.value.confirm_busy).toBe('1');
+    expect(close.confirm.text.content).toContain(t('card.close_busy.reason_main', undefined, 'zh'));
     await facade.stop();
     await store.close();
   });
@@ -2178,6 +2239,7 @@ describe('durable Lark session control runtime', () => {
 
   it.each([
     'workspace_retired',
+    'legacy_tmates_retirement',
     'deferred_unmaterialized',
     'not_found',
     'not_closed',

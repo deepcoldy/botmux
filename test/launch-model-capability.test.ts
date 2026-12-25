@@ -14,7 +14,9 @@
  *
  * Run:  bun run vitest run test/launch-model-capability.test.ts
  */
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+import { join } from 'node:path';
+import { tmpdir } from 'node:os';
 
 import { ALL_CLI_IDS, createCliAdapterSync } from '../src/adapters/cli/registry.js';
 import type { CliId } from '../src/adapters/cli/types.js';
@@ -45,10 +47,14 @@ function buildArgsCarriesModel(cliId: CliId): boolean {
 
 describe('LAUNCH_MODEL_CLI_IDS 与适配器实况一致', () => {
   it('清单成员 = buildArgs 真的吃 model 的 CLI ∪ 后端下发的 CLI', () => {
-    const observed = new Set<CliId>(
-      ALL_CLI_IDS.filter(id => buildArgsCarriesModel(id) || BACKEND_CARRIED.has(id)),
-    );
-    expect([...observed].sort()).toEqual([...LAUNCH_MODEL_CLI_IDS].sort());
+    vi.stubEnv('BOTMUX_DSH_WEB_TOKEN_FILE', join(tmpdir(), 'dsh-gateway-token'));
+    vi.stubEnv('BOTMUX_DSH_WEB_URL', 'https://dsh.example/');
+    try {
+      const observed = ALL_CLI_IDS.filter(id => buildArgsCarriesModel(id) || BACKEND_CARRIED.has(id));
+      expect(observed.sort()).toEqual([...LAUNCH_MODEL_CLI_IDS].sort());
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('清单外的 CLI 确实不把 model 带进启动参数', () => {

@@ -10,6 +10,10 @@ interface DshModelSelection {
   model: string;
   providerSource: ModelSource;
   modelSource: ModelSource;
+  /** Effective reasoning effort for the selected provider/model route, when
+   *  the composed config or the legacy settings file states a literal one. */
+  reasoningEffort?: string;
+  reasoningEffortSource?: ModelSource;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -40,6 +44,22 @@ function modelField(config: Record<string, unknown>, key: 'provider' | 'model', 
     throw new Error(`dsh ${source}: agent-default-model.${key} must be a non-empty literal string; dynamic values are unsupported`);
   }
   return value.trim();
+}
+
+/** Optional effort identifier. Unlike provider/model, an unset or blank value
+ *  is simply absent (the SDK then keeps the model default). A present dynamic
+ *  expression or non-string value cannot be sent literally, so fail with the
+ *  same sanitized error convention as the required routing fields. */
+function optionalReasoningEffort(config: Record<string, unknown>, source: string): string | undefined {
+  // YAML null is the natural "cleared/unset" value (patch layers may null a
+  // key to remove an inherited one), so treat it like an absent field.
+  if (config.reasoningEffort === undefined || config.reasoningEffort === null) return undefined;
+  const value = config.reasoningEffort;
+  if (typeof value !== 'string') {
+    throw new Error(`dsh ${source}: agent-default-model.reasoningEffort must be a literal string; dynamic values are unsupported`);
+  }
+  const trimmed = value.trim();
+  return trimmed ? trimmed : undefined;
 }
 
 function shellQuote(value: string): string {
@@ -73,7 +93,10 @@ function findEntries(entries: unknown, id: string, parentEnabled = true): Array<
 
 export function parseDshModels(stdout: string, dshHome: string): string[] {
   const entries = readConfigYaml(stdout, '--dump-config');
-  const selection = configuredDshModel(entries, dshHome);
+  // Catalog discovery only needs the provider route. Effort is an SDK
+  // initialize concern: validating it here would turn a dynamic/non-literal
+  // value (which the SDK path rejects) into a fail-soft null catalog.
+  const selection = configuredDshModel(entries, dshHome, false);
   const plugins = findEntries(entries, 'llm-pi-ai').filter(item => item.enabled);
   if (plugins.length !== 1) return [];
   const plugin = plugins[0].entry.config;
@@ -114,15 +137,23 @@ export function resolveDshModel(options: {
   }
 
   const entries = readConfigYaml(result.stdout, '--dump-config');
-  const selection = configuredDshModel(entries, options.dshHome);
+  const selection = configuredDshModel(entries, options.dshHome, true);
   if (options.model?.trim()) {
     selection.model = options.model.trim();
     selection.modelSource = '--model';
+    // The effort was resolved for the dump-config route; the CLI model override
+    // replaces that route and supplies no effort of its own.
+    delete selection.reasoningEffort;
+    delete selection.reasoningEffortSource;
   }
   return selection;
 }
 
-function configuredDshModel(entries: unknown, dshHome: string): DshModelSelection {
+function configuredDshModel(
+  entries: unknown,
+  dshHome: string,
+  includeReasoningEffort: boolean,
+): DshModelSelection {
   const defaults = findEntries(entries, 'agent-default-model');
   if (defaults.length > 1) throw new Error('dsh --dump-config: duplicate agent-default-model entries');
 
@@ -138,11 +169,17 @@ function configuredDshModel(entries: unknown, dshHome: string): DshModelSelectio
     if (!isRecord(entry.config) || typeof entry.config.__jsExpr === 'string') {
       throw new Error('dsh --dump-config: agent-default-model.config must be a literal mapping');
     }
+    const reasoningEffort = includeReasoningEffort
+      ? optionalReasoningEffort(entry.config, '--dump-config')
+      : undefined;
     selection = {
       provider: modelField(entry.config, 'provider', '--dump-config'),
       model: modelField(entry.config, 'model', '--dump-config'),
       providerSource: 'profile',
       modelSource: 'profile',
+      ...(reasoningEffort
+        ? { reasoningEffort, reasoningEffortSource: 'profile' as const }
+        : {}),
     };
   }
   // Preserve the legacy file's explicit choices while it exists. Old DSH reads
@@ -155,10 +192,26 @@ function configuredDshModel(entries: unknown, dshHome: string): DshModelSelectio
     const legacy = settings['agent-default-model'];
     if (legacy !== undefined) {
       if (!isRecord(legacy)) throw new Error('dsh settings.yaml: agent-default-model must be a literal mapping');
+      let routeOverridden = false;
       for (const key of ['provider', 'model'] as const) {
         if (legacy[key] === undefined) continue;
         selection[key] = modelField(legacy, key, 'settings.yaml');
         selection[key === 'provider' ? 'providerSource' : 'modelSource'] = 'settings.yaml';
+        routeOverridden = true;
+      }
+      if (includeReasoningEffort) {
+        const legacyEffort = optionalReasoningEffort(legacy, 'settings.yaml');
+        if (legacyEffort !== undefined) {
+          selection.reasoningEffort = legacyEffort;
+          selection.reasoningEffortSource = 'settings.yaml';
+        } else if (routeOverridden) {
+          // The composed effort belongs to the profile's provider/model route.
+          // An explicit legacy provider/model replacement changes the route; do
+          // not carry that effort to the replacement unless the legacy file
+          // states its own effort.
+          delete selection.reasoningEffort;
+          delete selection.reasoningEffortSource;
+        }
       }
     }
   }

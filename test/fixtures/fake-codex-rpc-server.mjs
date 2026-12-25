@@ -8,7 +8,12 @@
 //   FAKE_TERMINAL_BEFORE_RESPONSE=1 → broadcast terminal before turn/start ack
 //   FAKE_ERROR_AFTER_STARTED=1 → emit turn/started, reject the response, then complete
 //   FAKE_DUPLICATE_TERMINAL=1 → broadcast turn/completed twice
-//   FAKE_DIE_AFTER_MS=N  → exit(1) after N ms (crash → engine onDead)
+//   FAKE_READYZ_PENDING=N → first N /readyz requests return 404 and WS upgrades
+//                           are rejected 404 until /readyz returns 200
+//   FAKE_READYZ_DELAY_MS=N → delay the /readyz response so a caller can stop
+//                           while the readiness request is in flight
+//   FAKE_READYZ_REQUEST_FILE=path → append each /readyz request number
+//   FAKE_READYZ_RESPONSE_FILE=path → append when a /readyz response is sent
 //   FAKE_THREAD_CONFIG_FILE=path → write the received thread/start params to path
 //                                  (lets a test assert model/effort forwarding)
 //   FAKE_RESUME_CONFIG_FILE=path → write the received thread/resume params to path
@@ -67,7 +72,8 @@ const ERROR_AFTER_STARTED = process.env.FAKE_ERROR_AFTER_STARTED === '1';
 const DUPLICATE_TERMINAL = process.env.FAKE_DUPLICATE_TERMINAL === '1';
 const NO_TURN_TERMINAL = process.env.FAKE_NO_TURN_TERMINAL === '1';
 const TURN_STATUS = process.env.FAKE_TURN_STATUS ?? '';
-const DIE_AFTER = process.env.FAKE_DIE_AFTER_MS ? Number(process.env.FAKE_DIE_AFTER_MS) : 0;
+const READYZ_PENDING = Number(process.env.FAKE_READYZ_PENDING ?? '0');
+const READYZ_DELAY_MS = Number(process.env.FAKE_READYZ_DELAY_MS ?? '0');
 const PREVIEW_DELAY_READS = Number(process.env.FAKE_PREVIEW_DELAY_READS ?? '0');
 const UPDATED_DELAY_READS = Number(process.env.FAKE_UPDATED_DELAY_READS ?? '0');
 const UPDATED_BEFORE = Number(process.env.FAKE_UPDATED_BEFORE ?? '100');
@@ -81,11 +87,56 @@ const serverRequestIds = new Set();
 const userInputRequestId = process.env.FAKE_USER_INPUT_STRING_ID === '1' ? 'native-question' : 900;
 let turnCount = 0;
 
+let readyzAttempts = 0;
+let upgradeReady = READYZ_PENDING === 0;
 const httpServer = createServer((req, res) => {
-  if (req.url === '/readyz') { res.writeHead(200); res.end('ok'); return; }
+  if (req.url === '/readyz') {
+    readyzAttempts += 1;
+    if (process.env.FAKE_READYZ_REQUEST_FILE) {
+      appendFileSync(process.env.FAKE_READYZ_REQUEST_FILE, `${readyzAttempts}\n`);
+    }
+    const sendReadyz = () => {
+      if (readyzAttempts <= READYZ_PENDING) {
+        res.writeHead(404);
+        res.end();
+        return;
+      }
+      upgradeReady = true;
+      res.writeHead(200);
+      res.end('ok');
+      if (process.env.FAKE_READYZ_RESPONSE_FILE) {
+        appendFileSync(process.env.FAKE_READYZ_RESPONSE_FILE, `${readyzAttempts}\n`);
+      }
+    };
+    if (READYZ_DELAY_MS > 0) {
+      const timer = setTimeout(sendReadyz, READYZ_DELAY_MS);
+      timer.unref?.();
+      req.on('close', () => clearTimeout(timer));
+      return;
+    }
+    if (readyzAttempts <= READYZ_PENDING) {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    upgradeReady = true;
+    res.writeHead(200);
+    res.end('ok');
+    if (process.env.FAKE_READYZ_RESPONSE_FILE) {
+      appendFileSync(process.env.FAKE_READYZ_RESPONSE_FILE, `${readyzAttempts}\n`);
+    }
+    return;
+  }
   res.writeHead(404); res.end();
 });
-const wss = new WebSocketServer({ server: httpServer });
+const wss = new WebSocketServer({ noServer: true });
+httpServer.on('upgrade', (req, socket, head) => {
+  if (!upgradeReady) {
+    socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n');
+    return;
+  }
+  wss.handleUpgrade(req, socket, head, ws => wss.emit('connection', ws, req));
+});
 wss.on('connection', (ws) => {
   let pendingTurnReply;
   let pendingNativeTurnId;
@@ -347,4 +398,3 @@ wss.on('connection', (ws) => {
   });
 });
 httpServer.listen(port, '127.0.0.1');
-if (DIE_AFTER > 0) setTimeout(() => process.exit(1), DIE_AFTER);

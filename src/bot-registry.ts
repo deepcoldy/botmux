@@ -127,6 +127,7 @@ import { shouldWarnDroppedReservedEnv } from './core/dropped-env-warn-latch.js';
 import { botEnvLayer } from './core/session-env.js';
 import { normalizeDispatchLaunchPolicy } from './core/dispatch-launch-contract.js';
 import { normalizeEnvPolicy, type EnvPolicy } from './core/env-policy.js';
+import { parseDocCommentEditPolicy, type DocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { normalizeCredentialsSourceDir } from './services/cli-credential-source.js';
 import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenance } from './core/config-dir.js';
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
@@ -2688,6 +2689,10 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
+  /** Show session cumulative token counts and cache hit rate in reply footers. Default off; display only. */
+  replyFooterTokens?: boolean;
+  /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
+  replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
@@ -2765,6 +2770,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   settledReplyCardProcessDelayMs?: number;
   /** Delay for cards that recall withdraws (no answer stays on the card). Default 10000 (10 s). */
   settledReplyCardRecallDelayMs?: number;
+  /**
+   * Unified reply cards: once a turn has run this long since its question, send the
+   * answer as its own message instead of editing it into the card already on screen,
+   * because Feishu does not notify for card edits. The card then stays behind as a
+   * short receipt with the collapsed activity. 0 always does; unset (default) never.
+   */
+  replyCardFinalAsNewMessageAfterMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
@@ -2825,6 +2837,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link disableStreamingCard} is on (no card to embed it in).
    */
   writableTerminalLinkInCard?: boolean;
+  sessionHistoryLinkInCard?: boolean;
   /**
    * Opt-in (default off): when a Codex / TRAE session sets a native goal, post
    * one goal status card in the conversation and update it in place (status,
@@ -3106,6 +3119,19 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * 设为 false 关闭该自动兼容逻辑，按原权限清单直接提交审批。
    */
   autoAvoidApproval?: boolean;
+  /**
+   * 文档评论里 @ 本 bot 时允许直接修改文档正文的授权策略（默认 'owner'）：
+   *   - 'owner'：仅 bot owner 在评论里 @ 本 bot 时允许直接修改（默认）
+   *   - 'allowed-users'：本 bot 的允许名单成员（含 owner）在评论里 @ 本 bot 时允许直接修改
+   *   - 'doc-editors'：拥有该文档飞书编辑权限的评论人在评论里 @ 本 bot 时允许直接修改
+   *   - 'always'：任何人在评论里 @ 本 bot 时均允许直接修改
+   */
+  docCommentEditPolicy?: DocCommentEditPolicy;
+  /**
+   * 非 bot owner 在云文档评论里 @ 本 bot 时，是否先私信通知 bot owner（默认 true）。
+   * 设为 false 关闭该通知与通知失败拒答门禁，非 owner 评论直接响应。
+   */
+  docCommentNotifyOwner?: boolean;
   /**
    * 允许 `botmux send --mention` @ 群内任意成员（用完整邮箱 / 手机号 / union_id /
    * open_id 指定），而不仅是本轮触发者（--mention-back）。默认 false：关闭时
@@ -6028,6 +6054,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
+      replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
@@ -6112,6 +6139,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.noCardChats.filter((x: any): x is string => typeof x === 'string' && x.trim().length > 0).map((x: string) => x.trim())
         : undefined,
       writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true || undefined,
+      sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
@@ -6228,6 +6256,11 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       soloGroupMentionBypass: entry.soloGroupMentionBypass === false ? false : undefined,
       autoAvoidApproval: entry.autoAvoidApproval === false ? false : undefined,
+      docCommentEditPolicy: (() => {
+        const p = parseDocCommentEditPolicy(entry.docCommentEditPolicy);
+        return p && p !== 'owner' ? p : undefined;
+      })(),
+      docCommentNotifyOwner: entry.docCommentNotifyOwner === false ? false : undefined,
       substituteMode,
       substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,

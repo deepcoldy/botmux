@@ -1,6 +1,6 @@
 import type { LarkMessage } from '../types.js';
 import {
-  parseApiMessage, extractResources, createImgNumberer, cardContentHasUpgradeFallback,
+  parseApiMessage, extractResources, createImgNumberer, cardContentHasUpgradeFallback, formatACardMayOmitLinks,
   type MessageResource,
 } from '../im/lark/message-parser.js';
 import type { ExpandMergeForwardFn, ResolveMergedCardFn } from './quoted-render.js';
@@ -154,7 +154,13 @@ export async function readHistoryMessages(
     let cardJson: unknown;
     let deferred = options.view === 'index' && ['interactive', 'merge_forward'].includes(parsed.msgType);
     if (options.view === 'full') {
-      if (parsed.msgType === 'interactive' && (withCardJson || options.query !== undefined || cardContentHasUpgradeFallback(parsed.content))) {
+      const requireCardDetail = withCardJson
+        || options.query !== undefined
+        || cardContentHasUpgradeFallback(parsed.content);
+      const hydrateFormatALinks = !requireCardDetail
+        && parsed.msgType === 'interactive'
+        && formatACardMayOmitLinks(rawMessage.body?.content ?? '');
+      if (parsed.msgType === 'interactive' && (requireCardDetail || hydrateFormatALinks)) {
         const merged = await deps.resolveMergedCard(appId, parsed.messageId, createImgNumberer()).catch(() => null);
         if (merged) {
           parsed.content = merged.text;
@@ -163,7 +169,7 @@ export async function readHistoryMessages(
             try { cardJson = JSON.parse(merged.structuredContent); }
             catch { cardJson = merged.structuredContent; }
           }
-        } else {
+        } else if (requireCardDetail) {
           deferred = true;
           detailFailures.push(parsed.messageId);
         }

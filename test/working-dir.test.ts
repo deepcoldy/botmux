@@ -1,9 +1,9 @@
-import { existsSync, mkdtempSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { configuredWorkingDirs, invalidWorkingDirs, parseWorkingDirList } from '../src/utils/working-dir.js';
-import { validateWorkingDir } from '../src/core/working-dir.js';
+import { NEW_BOT_DEFAULT_WORKING_DIR, validateNewBotWorkingDir, validateWorkingDir } from '../src/core/working-dir.js';
 
 describe('working-dir utils', () => {
   it('parses comma-separated strings and arrays', () => {
@@ -63,5 +63,42 @@ describe('validateWorkingDir', () => {
 
     expect(validateWorkingDir(file).ok).toBe(false);
     expect(validateWorkingDir(file, undefined, { autoCreate: true }).ok).toBe(false);
+  });
+});
+
+describe('validateNewBotWorkingDir', () => {
+  it('creates only the blank fixed-mode workspace and preserves card and explicit-path semantics', () => {
+    const home = mkdtempSync(join(tmpdir(), 'botmux-new-bot-home-'));
+    const previousHome = process.env.HOME;
+    const workspace = join(home, 'botmux-workspace');
+    try {
+      process.env.HOME = home;
+      const fresh = validateNewBotWorkingDir('  ', 'fixed');
+      expect(fresh.workingDir).toBe(NEW_BOT_DEFAULT_WORKING_DIR);
+      expect(fresh.validation).toEqual({ ok: true, resolvedPath: workspace, created: true });
+      expect(existsSync(workspace)).toBe(true);
+      expect(validateNewBotWorkingDir(undefined, 'fixed').validation).toEqual({ ok: true, resolvedPath: workspace });
+
+      rmSync(workspace, { recursive: true });
+      const card = validateNewBotWorkingDir('', 'card');
+      expect(card).toEqual({ workingDir: '~', validation: { ok: true, resolvedPath: resolve(home) } });
+      expect(validateNewBotWorkingDir(undefined, undefined).workingDir).toBe('~');
+      expect(existsSync(workspace)).toBe(false);
+
+      expect(validateNewBotWorkingDir('~', 'fixed').workingDir).toBe('~');
+      expect(existsSync(workspace)).toBe(false);
+      const missing = join(home, 'explicit-missing');
+      const explicit = validateNewBotWorkingDir(missing, 'fixed');
+      expect(explicit.validation.ok).toBe(false);
+      expect(existsSync(missing)).toBe(false);
+
+      writeFileSync(workspace, 'not a directory');
+      expect(validateNewBotWorkingDir('', 'fixed').validation.ok).toBe(false);
+      expect(readFileSync(workspace, 'utf8')).toBe('not a directory');
+    } finally {
+      if (previousHome === undefined) delete process.env.HOME;
+      else process.env.HOME = previousHome;
+      rmSync(home, { recursive: true, force: true });
+    }
   });
 });

@@ -35,6 +35,26 @@ describe('read-only bind ownership', () => {
 });
 
 describe.skipIf(process.platform !== 'linux')('real Linux business isolation', () => {
+  it('provides a read-only caller passwd record for native dependencies without host account files', async () => {
+    const root=mkdtempSync(join(tmpdir(),'bytedcli-passwd-'));roots.push(root);
+    const install=join(root,'install');mkdirSync(install);const fixture=join(install,'cli.cjs');
+    writeFileSync(fixture,`const fs=require('node:fs'),os=require('node:os');let lookupWorks=false,uidMatches=false,recordMatches=false,passwdWritable=false,oneAccount=false;
+try{const user=os.userInfo();lookupWorks=true;uidMatches=user.uid===process.getuid()&&user.gid===process.getgid();
+const rows=fs.readFileSync('/etc/passwd','utf8').trim().split('\\n');oneAccount=rows.length===1;
+const fields=rows[0].split(':');recordMatches=fields[0]===user.username&&Number(fields[2])===user.uid&&Number(fields[3])===user.gid;}catch{}
+try{fs.writeFileSync('/etc/passwd','tamper');passwdWritable=true;}catch{}
+console.log(JSON.stringify({lookupWorks,uidMatches,recordMatches,oneAccount,passwdWritable,shadowVisible:fs.existsSync('/etc/shadow')}));`);
+    const node=copyTrustedNodeExecutable(root);
+    const lease:any={kind:'actor',source:'local',region:'cn',jwt:'selected-lease',expiresAt:Date.now()+60000,accountFingerprint:'sha256:fixture',stillCurrent:async()=>undefined};
+    const executor=new BytedcliExecutor({privateRoot:join(root,'requests'),trustedCli:async()=>({executable:node,prefixArgs:[fixture],path:dirname(node),protectedPaths:[install,node],version:'0.199.0',stillCurrent:()=>true}),
+      leases:{actor:async()=>lease,machine:async()=>lease},audit:{append:async()=>{}}});
+    try {
+      const response=await executor.execute({operation:parseBytedcliOperation(['native-business','inspect']),requestId:'passwd',
+        authority:{daemonBootId:'b',botAppId:'a',sessionId:'s',turnId:'t',workerGeneration:1,dispatchAttempt:1,policyFingerprint:'p',executionIdentity:'actor',actor:{verifiedEmail:'a@fake.test',credentialOpenId:'ou_a',source:'local'},recheck:async()=>undefined}});
+      expect(response.outcome).toBe('completed');
+      expect(JSON.parse(Buffer.from(response.stdoutBase64,'base64').toString())).toEqual({lookupWorks:true,uidMatches:true,recordMatches:true,oneAccount:true,passwdWritable:false,shadowVisible:false});
+    }finally{await executor.close();}
+  });
   it.each([false, true])('passes selected lease and SQL to a frozen DB fixture (hardlinked=%s), rejects tamper before another lease', async hardlinked => {
     const root=mkdtempSync(join(tmpdir(),'bytedcli-db-isolation-'));roots.push(root);
     const install=join(root,'install');mkdirSync(install);const native=join(install,'cli.cjs'),db=join(root,'db-cli'),secret=join(root,'host-secret');
