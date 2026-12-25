@@ -1726,7 +1726,8 @@ export interface StructuredBridgeDrainContext {
    *  Drivers whose user and final records live in SEPARATE files (doubao:
    *  assignment.md appends at submit, trajectory.jsonl at completion) use this
    *  to decide how many finals in the window close previously-started turns
-   *  versus pairing with prompts inside the window. A driver must NOT derive
+   *  versus pairing with prompts inside the window. Cursor uses it to tell
+   *  whether an error footer can still end a turn. A driver must NOT derive
    *  this balance from its own file increments: a turn can be retired without
    *  any transcript record (Esc interrupt), which a file-derived counter can
    *  never observe and would then over-count forever. */

@@ -1,6 +1,6 @@
 /** Opt-in Antigravity ACP adapter; native terminal sessions keep their existing adapter. */
-import { detectModelsViaExec } from './model-catalog-json.js';
-import { parseAntigravityModels } from './antigravity-models.js';
+import { capabilitySlugs } from './model-catalog-json.js';
+import { detectAntigravityModelCapabilities } from './antigravity-models.js';
 import { resolveCommandEntry } from './registry.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
@@ -15,6 +15,8 @@ import type { CliAdapter } from './types.js';
 export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
   let nativeBin: string | undefined;
   const executable = (): string => (nativeBin ??= resolveCommandEntry(pathOverride ?? 'agy'));
+  const detectModelCapabilities: NonNullable<CliAdapter['detectModelCapabilities']> = options =>
+    detectAntigravityModelCapabilities(executable(), options?.env);
   return {
     id: 'antigravity',
     mcpGateway: {
@@ -86,11 +88,9 @@ export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
     hookInstall: { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' },
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.antigravity,
-    /** Discover account-visible models without starting a conversation. */
+    detectModelCapabilities,
     async detectModels(options) {
-      return detectModelsViaExec(executable(), ['models'], parseAntigravityModels, {
-        ...(options?.env ?? process.env), AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
-      });
+      return capabilitySlugs(await detectModelCapabilities(options));
     },
   };
 }

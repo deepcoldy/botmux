@@ -738,6 +738,7 @@ import { filterHermesEventsForBotmuxSession } from './services/hermes-session-fi
 import { currentOpenCodeOffset, drainOpenCodeSession } from './services/opencode-transcript.js';
 import { findOpenCodeOpeningSession, latestOpenCodeSessionForBotmuxSession } from './adapters/cli/opencode.js';
 import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
+import { startOpenCode2SharedService, usesOpenCode2Service } from './core/opencode2-service-start.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
 import {
@@ -26981,8 +26982,9 @@ function structuredBridgeIngestPath(
       // files alone cannot see turns retired without a record (Esc interrupt)
       // or pre-attach history the queue no longer owns. Measured BEFORE this
       // drain so the boundary describes prior turns, not the events being
-      // ingested now. Other drivers ignore the field.
-      openTurns: structuredBridgeIs('doubao')
+      // ingested now. Cursor uses it to drop the late error footer of a turn
+      // the queue already retired. Other drivers ignore the field.
+      openTurns: structuredBridgeIs('doubao') || structuredBridgeIs('cursor')
         ? codexBridgeQueue.peek().filter(turn => turn.started && turn.finalText === undefined).length
         : undefined,
       ownsNativeInput: structuredBridgeIs('doubao') && lastInitConfig?.adoptMode !== true
@@ -38939,6 +38941,14 @@ async function handleTrustedCodexAppMarker(
       ...(typeof payload.reasoningEffort === 'string' ? { reasoningEffort: payload.reasoningEffort } : {}),
       ...(mode !== undefined ? { mode } : {}),
     });
+    return true;
+  }
+  if (kind === 'runtime' && lastInitConfig?.cliId === 'linbo' && cliAdapter?.runnerFramedInput) {
+    if ((payload.threadId !== undefined
+      && (typeof payload.threadId !== 'string'
+        || (lastInitConfig.cliSessionId && payload.threadId !== lastInitConfig.cliSessionId)))
+      || typeof payload.model !== 'string' || !payload.model.trim() || payload.model.length > 256) return false;
+    publishActiveRuntime({ model: payload.model.trim() });
     return true;
   }
   if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'atomcode') {
@@ -58773,6 +58783,15 @@ async function spawnCliBody(
       if (runtime) runtime.env[CODEX_APP_CONTROL_BOOTSTRAP_ENV] = codexAppControlBootstrapPathForSpawn;
     }
     if (!cfg.adoptMode && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)) {
+      // The shared service belongs outside the pane's KillMode=control-group
+      // scope. Never pre-launch a sandboxed client on the host.
+      if (process.platform === 'linux' && cfg.cliId === 'opencode2' && !sandboxRequested
+        && !cfg.wrapperCli?.trim() && !runtime && !cfg.existingAppServerEndpoint && !cfg.sharedServer
+        && usesOpenCode2Service(cfg.cliVersion, args)) {
+        await startOpenCode2SharedService({
+          cliPath: cliAdapter.resolvedBin, env: process.env, paneEnv: { ...childEnv, ...perBotInjectEnv },
+        });
+      }
       // Wrap the command executed INSIDE the pane, not `tmux new-session`.
       // The shared tmux server keeps its own cgroup while the owned CLI and all
       // of its command descendants enter this per-session scope.

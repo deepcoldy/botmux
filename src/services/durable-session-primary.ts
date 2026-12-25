@@ -1,5 +1,5 @@
 import type { Session } from '../types.js';
-import { sessionKey, storedSessionAnchorId } from '../core/types.js';
+import { sessionKey, storedRuntimeSessionAnchorId } from '../core/types.js';
 import type {
   CommitControlOperationCanonicalResult,
   DurableCoordinationStore,
@@ -201,7 +201,7 @@ function primarySessionIdentity(session: Session, expectedAppId?: string): {
   if (expectedAppId && larkAppId !== expectedAppId) {
     throw new Error('durable primary Session does not belong to the inbox application');
   }
-  const anchorId = boundedText(storedSessionAnchorId(session), 'durable primary anchorId', 512);
+  const anchorId = boundedText(storedRuntimeSessionAnchorId(session), 'durable primary anchorId', 512);
   return { sessionKey: sessionKey(anchorId, larkAppId), larkAppId };
 }
 

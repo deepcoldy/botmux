@@ -128,9 +128,14 @@ import {
   isSignedPersonalSubstituteMessage,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
+  personalSubstituteTrustAdmission,
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
 } from '../../core/personal-substitute-runtime.js';
+import {
+  personalSubstituteSessionLaneForReadOnly,
+  personalSubstituteSessionRoutingAnchor,
+} from '../../core/personal-substitute-session-lane.js';
 import {
   personalSubstituteMessageDedup,
   type PersonalSubstituteMessageDedupClaim,
@@ -4501,9 +4506,12 @@ export interface RoutingContext {
   anchor: string;
   /** Opaque daemon-memory reference captured from authenticated hosted delivery. */
   turnSourceRef?: string;
-  /** Daemon-only validated principal-lane registry key. Never derived from the
-   * event and never used as a Lark destination. */
+  /** Daemon-only validated principal-lane or personal-substitute registry key.
+   * Never derived from display text and never used as a Lark destination. */
   runtimeRoutingAnchor?: string;
+  /** Authenticated personal-substitute privilege lane, including bare slash
+   * commands that deliberately have no substituteTrigger. Internal only. */
+  personalSubstituteSessionLane?: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
   /** The inbound message was sent at the top level of a regular group. This
    * remains true in `new-topic` mode even though its conversational route was
    * rewritten to a fresh thread, allowing sessionless group UI to stay flat. */
@@ -6509,7 +6517,7 @@ async function dispatchHumanMessageViaHandlersInner(
     if (primaryOwner === 'retry' || (stillCurrent && !stillCurrent())) return;
     if (!await authorizeExternalActor()) return;
     if (!claimTopicLeaseForDispatch(payload, appId)) return;
-    const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
+    const ownsSession = () => primaryOwner === 'owned' || (handlers.isSessionOwner?.(payload.ctx.runtimeRoutingAnchor ?? payload.ctx.anchor, larkAppId) ?? payload.ownsSession);
     if (!preflight && await handlers.handleSecretaryInput?.(payload.data, payload.ctx)) {
       completed = true;
       return;
@@ -10343,6 +10351,29 @@ export function createLarkEventDispatcherRuntime(
         }
         personalDedupClaim = claim;
       }
+      if (substituteTrigger?.personalSubstitute === true && substituteTrigger.personalEvidence
+          && substituteCfg?.personalSubstitute) {
+        const evidence = substituteTrigger.personalEvidence;
+        const { resolveSubstituteChatTrust } = await import('../../services/substitute-chat-trust.js');
+        const trust = evidence.bridge
+          ? { external: evidence.bridge.external }
+          : await resolveSubstituteChatTrust(larkAppId, chatId);
+        const admission = personalSubstituteTrustAdmission(
+          substituteCfg.personalSubstitute,
+          trust,
+          { ownerSender: isPersonalSubstituteOwnerSender(substituteCfg, evidence.sender) },
+        );
+        // Keep an external-disabled candidate on the read-only slot; daemon
+        // admission remains the authority that silently refuses the turn.
+        const readOnly = !admission.allow || admission.readOnly;
+        substituteTrigger.sessionLane = personalSubstituteSessionLaneForReadOnly(readOnly);
+      }
+      const sessionOwnershipAnchor = () => {
+        const lane = substituteTrigger?.personalSubstitute === true
+          ? substituteTrigger.sessionLane
+          : undefined;
+        return lane ? personalSubstituteSessionRoutingAnchor(routing.anchor, lane) : routing.anchor;
+      };
       // Slash-command exemption predates the keyword gate: the "@目标" inside
       // `/solve @someone …` is a command argument rather than a substitute
       // hand-off, so the message keeps its ordinary routing (see mention-mode
@@ -10390,7 +10421,7 @@ export function createLarkEventDispatcherRuntime(
       }
       if (substituteTrigger && substituteChatMode === 'topic'
           && substituteCfg?.topicActiveSessionTrigger === false
-          && (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false)) {
+          && (handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false)) {
         // 话题里已有本 bot 活跃会话 + 用户关掉了「活跃话题也触发」：
         // 单独 @替身对象 是明确转交，必须在任何通用免 @ 规则前直接让路；
         // 只清掉 metadata 不够，1v1 群/mentionMode=never 仍会把消息喂给 bot。
@@ -10663,10 +10694,10 @@ export function createLarkEventDispatcherRuntime(
       }
 
       let ownsSession = rootlessTopicRecoveryIsCurrent()
-        || (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false);
+        || (handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false);
 
       const ownsThreadSessionBeforeFold = routing.scope === 'thread'
-        ? (rootlessTopicRecoveryIsCurrent() || (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false))
+        ? (rootlessTopicRecoveryIsCurrent() || (handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false))
         : false;
       // Same placement rule as the bot-sender path above.
       const crossChatTopicReply = larkTopicReply(message);
@@ -10699,7 +10730,7 @@ export function createLarkEventDispatcherRuntime(
         });
         if (foldedReplyRootId) {
           replyRootId = foldedReplyRootId;
-          ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+          ownsSession = handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false;
         } else {
           const seedReplyRootId = await maybeApplySharedTopicSeed({
             larkAppId, chatId, chatType, message, senderOpenId, messageId, routing, forceTopicApplied,
@@ -10711,7 +10742,7 @@ export function createLarkEventDispatcherRuntime(
           });
           if (seedReplyRootId) {
             replyRootId = seedReplyRootId;
-            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+            ownsSession = handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false;
           }
         }
       }
@@ -10871,7 +10902,7 @@ export function createLarkEventDispatcherRuntime(
             routing.anchor = seedCtx.anchor;
             routingSource = chatType === 'p2p' ? 'p2p' : 'regular-group-chat';
             replyRootId = replyRootId ?? seedCtx.replyRootId;
-            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? pairedForwardSeed.payload.ownsSession;
+            ownsSession = handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? pairedForwardSeed.payload.ownsSession;
           } else {
             const p2pMode = getBot(larkAppId)?.config?.p2pMode;
             routing.scope = 'thread';
@@ -10880,7 +10911,7 @@ export function createLarkEventDispatcherRuntime(
               : messageId;
             routingSource = 'p2p';
             replyRootId = undefined;
-            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+            ownsSession = handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false;
           }
           logger.info(
             `[forward-followup] merged chat-forward seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
@@ -10904,7 +10935,7 @@ export function createLarkEventDispatcherRuntime(
             routing.anchor = mergedThreadReply.rootMessageId;
             routingSource = 'real-thread';
             replyRootId = undefined;
-            ownsSession = handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false;
+            ownsSession = handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false;
             logger.info(
               `[forward-followup] merged in-topic reply seed=${pairedForwardSeed.messageId.substring(0, 12)} ` +
               `into msg=${messageId.substring(0, 12)} root=${routing.anchor.substring(0, 12)} ` +
@@ -10976,7 +11007,7 @@ export function createLarkEventDispatcherRuntime(
           // below runs its fresh check (grant card / block) instead.
           const stillAllowed = canTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType);
           isAllowed = stillAllowed;
-          if (stillAllowed && (handlers.isSessionOwner?.(routing.anchor, larkAppId) ?? false)) {
+          if (stillAllowed && (handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId) ?? false)) {
             ownsSession = true;
             logger.info(
               `[forward-followup] birth-window reply admitted after seed registration `
@@ -11320,7 +11351,7 @@ export function createLarkEventDispatcherRuntime(
         else {
           const quoted = !!(message.root_id || message.parent_id || message.upper_message_id);
           const standaloneThanks = inboundMessageType === 'text' && !quoted && /^(?:(?:收到|已收到)[，,]\s*)?(?:谢谢(?:你|啦|了)?|多谢|感谢(?:你|啦)?|辛苦(?:你|啦|了)?|thanks|thank you)[。.!！\s]*$/iu.test(substituteStripped);
-          const mayIgnore = () => standaloneThanks || (!ownsSession && !handlers.isSessionOwner?.(routing.anchor, larkAppId));
+          const mayIgnore = () => standaloneThanks || (!ownsSession && !handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId));
           if (!mayIgnore()) auditSubstituteRoute('existing_session');
           else {
             const senderCanStillTalk = () => canTalk(larkAppId, chatId, senderOpenId, undefined, humanSenderUnionId, chatType);
@@ -11330,7 +11361,7 @@ export function createLarkEventDispatcherRuntime(
                   || !isSubstituteEnabledForChat(larkAppId, chatId)
                   || (substituteChatMode === 'topic' && (current.topicGroups === false
                     || (current.topicActiveSessionTrigger === false
-                      && (ownsSession || handlers.isSessionOwner?.(routing.anchor, larkAppId)))))) return undefined;
+                      && (ownsSession || handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId)))))) return undefined;
               return resolveSubstituteTrigger(larkAppId, message, current, sender);
             };
             const substituteWasDisabled = () => {
@@ -11343,14 +11374,18 @@ export function createLarkEventDispatcherRuntime(
             if (!senderCanStillTalk()) return { kind: 'ignored', reason: 'sender lost talk access during classification' };
             const currentTrigger = currentSubstituteTrigger();
             if (!currentTrigger) return substituteWasDisabled();
+            const routedSessionLane = substituteTrigger?.sessionLane;
             substituteTrigger = currentTrigger;
+            if (substituteTrigger.personalSubstitute === true && routedSessionLane) {
+              substituteTrigger.sessionLane = routedSessionLane;
+            }
             if (reason !== 'classifier_ignore') auditSubstituteRoute(reason);
             else if (getBot(larkAppId).config.substituteIntentPlugin !== intentPlugin) auditSubstituteRoute('other_route');
             else if (!mayIgnore()) auditSubstituteRoute('existing_session');
             else if (await substituteIgnoreBlockedByCanonicalOwner(
               primary,
-              routing.anchor,
-              ownsSession || Boolean(handlers.isSessionOwner?.(routing.anchor, larkAppId)),
+              sessionOwnershipAnchor(),
+              ownsSession || Boolean(handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId)),
               standaloneThanks,
             )) {
               // A local or remote canonical session owns this route: do not
@@ -11387,6 +11422,50 @@ export function createLarkEventDispatcherRuntime(
       // original ask before the substitute turn runs. Keep the recovered scope/
       // anchor placement but drop the recovered-root metadata that drives ask match.
       const rootlessRecoveryCarries = rootlessTopicRecoveryIsCurrent() && !substituteTrigger;
+      // Late chat-mode correction and intent revalidation can change both the
+      // visible anchor and the substitute source. Derive the internal process
+      // slot only now, from their final values; never carry an earlier personal
+      // lane into a legacy trigger or a converted chat.
+      let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
+      if (!substituteTrigger && isControlCommand && !messageListener
+          && substituteCfg?.personalSubstitute && sender?.sender_type === 'user') {
+        // Slash commands are not substitute turns and deliberately have no
+        // substituteTrigger. Select their process-isolation lane from the same
+        // authenticated sender and current trust evidence without changing
+        // daemon command admission or inventing a read-only turn policy.
+        const policyFingerprint = (policy: typeof substituteCfg.personalSubstitute) => JSON.stringify({
+          readOnlyTools: policy?.readOnlyTools !== false,
+          allowExternal: policy?.allowExternal === true,
+          targets: (policy?.targets ?? []).map(target => [
+            target.appId ?? '', target.openId ?? '', target.userId ?? '', target.unionId ?? '',
+          ].join(':')).sort(),
+        });
+        const requestedPolicyFingerprint = policyFingerprint(substituteCfg.personalSubstitute);
+        const { resolveSubstituteChatTrust } = await import('../../services/substitute-chat-trust.js');
+        const trust = await resolveSubstituteChatTrust(larkAppId, chatId);
+        const currentPolicy = resolveEffectiveSubstituteMode(larkAppId)?.personalSubstitute;
+        if (!currentPolicy || policyFingerprint(currentPolicy) !== requestedPolicyFingerprint) {
+          // A policy edit during the trust await revokes this command's route.
+          // Never execute it against the old unrestricted lane or guess a new lane.
+          logger.info(`[personal-substitute:${larkAppId}] policy changed before bare command dispatch; dropping msg=${messageId}`);
+          return;
+        }
+        const admission = personalSubstituteTrustAdmission(currentPolicy, trust, {
+          ownerSender: isPersonalSubstituteOwnerSender(substituteCfg, {
+            openId: sender?.sender_id?.open_id,
+            userId: sender?.sender_id?.user_id,
+            unionId: sender?.sender_id?.union_id,
+            senderType: sender.sender_type,
+          }),
+        });
+        bareCommandSessionLane = personalSubstituteSessionLaneForReadOnly(!admission.allow || admission.readOnly);
+      }
+      const finalPersonalSubstituteSessionLane = substituteTrigger?.personalSubstitute === true
+        ? substituteTrigger.sessionLane
+        : bareCommandSessionLane;
+      const finalPersonalSubstituteRuntimeRoutingAnchor = finalPersonalSubstituteSessionLane
+        ? personalSubstituteSessionRoutingAnchor(routing.anchor, finalPersonalSubstituteSessionLane)
+        : undefined;
       const ctx: RoutingContext = {
         ...hostedRoutingTurnSource(),
         chatId: crossChatFollowUp?.sourceChatId ?? chatId,
@@ -11402,6 +11481,12 @@ export function createLarkEventDispatcherRuntime(
         } : {}),
         ...(crossChatFollowUp?.runtimeRoutingAnchor
           ? { runtimeRoutingAnchor: crossChatFollowUp.runtimeRoutingAnchor }
+          : {}),
+        ...(finalPersonalSubstituteRuntimeRoutingAnchor
+          ? { runtimeRoutingAnchor: finalPersonalSubstituteRuntimeRoutingAnchor }
+          : {}),
+        ...(finalPersonalSubstituteSessionLane
+          ? { personalSubstituteSessionLane: finalPersonalSubstituteSessionLane }
           : {}),
         ...(crossChatFollowUp ? { crossChatThreadFollowUp: crossChatFollowUp } : {}),
         regularGroupTopLevel: !crossChatFollowUp && (routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread'),
