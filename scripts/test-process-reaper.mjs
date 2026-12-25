@@ -386,10 +386,17 @@ function reapingCandidates(registered, intents) {
   const pending = [...intents.keys()].filter(socket => !discovered.refs.some(ref => ref.socket === socket));
   // Keep one unresolved record per socket, not merely per socket without a
   // usable ref. An identified replacement and an unidentified old holder can
-  // coexist on the same pathname; the former must not hide the latter. A
-  // structurally incomplete scan is inconclusive even for sockets that already
-  // have a recognized ref, because another holder may have been missed.
-  const unresolvedSockets = new Set(discovered.ok ? [] : pending);
+  // coexist on the same pathname; the former must not hide the latter.
+  //
+  // Two distinct uncertainty sources must not be conflated:
+  //  - an unidentified holder identity is socket-local and is reported via
+  //    unknownHolderSockets below; it must not blanket-mark unrelated
+  //    holder-less sockets (otherwise one socket's failing ps spawn creates
+  //    inspection_unknown rows for every socket in the root);
+  //  - a structurally incomplete scan (scanComplete=false) is globally
+  //    inconclusive: a holder may have been missed on any socket, so every
+  //    pending socket stays unresolved even if it already has a recognized ref.
+  const unresolvedSockets = new Set(discovered.scanComplete ? [] : pending);
   if (!discovered.scanComplete) {
     for (const socket of intents.keys()) unresolvedSockets.add(socket);
   }
@@ -646,11 +653,12 @@ const HOLDER_SETTLE_POLL_MS = 25;
  * processes, then corroborate unproven socket inspection states.
  * @param {string} root registry/fence root to sweep
  * @param {{ tmux?: string | null; env?: NodeJS.ProcessEnv; reconcileDeadlineMs?: number }} [options]
- *   Optional real tmux binary used for socket-probe death corroboration. The
- *   Bun runner resolves it from its own PATH; the in-child fence helper passes
- *   the binary behind its refusing shim explicitly. `reconcileDeadlineMs` is
- *   the shared corroboration budget across sockets (default 30s); tests use a
- *   short bound for the fail-closed live-server case.
+ *   Optional real tmux binary used by the socket-probe reconciliation in the
+ *   kill wrappers. The Bun runner resolves it from its own PATH; the in-child
+ *   fence helper passes the binary behind its refusing shim explicitly.
+ *   `reconcileDeadlineMs` is the shared bounded wait for a just-killed holder to
+ *   release its socket (default 30s); tests use a short bound for the
+ *   fail-closed live-server case.
  */
 export function reapRegisteredTestProcesses(root, options = {}) {
   const registered = registeredServers(root);
@@ -707,76 +715,52 @@ export function reapRegisteredTestProcesses(root, options = {}) {
     const alive = new Set(sandboxPids(scripts));
     remaining = matched.filter(pid => alive.has(pid));
   }
-  // A transient /proc/ps inspection failure labels a socket inspection_unknown
-  // even when its server is already dead; under load that pid-0 record turned
-  // fully-passing integration files into cleanup failures (issue #6134
-  // worker-pi-sandbox / worker-atomcode; #5785 family). The settled kill
-  // wrapper already corroborates death with two explicit not-running probes, but
-  // this root sweep (used by the in-child tmux fence teardown and the Bun
-  // runner) previously did not. Reuse that proof here, with one shared deadline
-  // across sockets so a genuinely unprovable host cannot spend the whole file
-  // wall. Only a complete scan with no holder may enter reconciliation:
-  // responding/unknown probes, incomplete discovery and observed holders all
-  // keep the failure (fail-closed), including a live server whose socket was
-  // unlinked before the sweep.
-  const env = options.env ?? process.env;
-  const tmux = options.tmux ?? resolveTmuxBinary(env);
-  if (tmux) {
-    const reconcileBudgetMs = Number.isSafeInteger(options.reconcileDeadlineMs) && options.reconcileDeadlineMs > 0
-      ? options.reconcileDeadlineMs
-      : RECONCILE_NOT_RUNNING_DEADLINE_MS;
-    const sharedDeadline = Date.now() + reconcileBudgetMs;
-    const unknownSockets = () => [...new Set(
-      tmuxFailed.filter(ref => ref.identity === 'inspection_unknown').map(ref => ref.socket),
-    )];
-    // A re-scan rebuilds tmuxFailed from discovery; while another socket still
-    // has an unidentified holder, discovered.ok is false and an already-cleared
-    // socket gets its inspection_unknown row back. Remember proven sockets so
-    // the final result does not resurrect them.
-    const clearedSockets = new Set();
-    const reconcileSocket = (socket) => {
-      const remainingMs = sharedDeadline - Date.now();
-      if (remainingMs <= 0 || clearedSockets.has(socket)) return;
-      const reconciled = reconcileSocketInspection({ tmuxFailed }, tmux, socket, env, remainingMs);
-      if (!reconciled.tmuxFailed.some(
-        ref => ref.identity === 'inspection_unknown' && ref.socket === socket,
-      )) {
-        clearedSockets.add(socket);
+  // `tmux kill-server` returns when the server accepts the command; on a loaded
+  // host the process exits and its socket fd closes a little later. A first scan
+  // in that window sees the unidentified holder (ps spawn failed/timed out)
+  // and records inspection_unknown. Re-run the complete holder scan for holder
+  // release within the shared budget. Every sweep rebuilds tmuxFailed from the
+  // scan, so a released socket disappears and a socket that acquires a new
+  // holder (late bind / replacement) is retained instead of being hidden by an
+  // earlier proof. A holder that stays — a live server, including one whose
+  // pathname was unlinked — keeps its record and the root is preserved
+  // fail-closed once the budget expires. A structurally incomplete scan never
+  // enters this wait: its rows are retained immediately (noHolderSockets is
+  // empty), because a holder may have been missed.
+  const settleBudgetMs = Number.isSafeInteger(options.reconcileDeadlineMs) && options.reconcileDeadlineMs > 0
+    ? options.reconcileDeadlineMs
+    : RECONCILE_NOT_RUNNING_DEADLINE_MS;
+  const settleDeadline = Date.now() + settleBudgetMs;
+  const heldUnknownSockets = () => new Set(
+    tmuxFailed
+      .filter(ref => ref.identity === 'inspection_unknown')
+      .map(ref => ref.socket)
+      .filter(socket => candidates.holderSockets.has(socket)),
+  );
+  while (heldUnknownSockets().size > 0 && Date.now() < settleDeadline) {
+    sleep(HOLDER_SETTLE_POLL_MS);
+    sweep();
+  }
+  // Final defense: corroborate any holder-less uncertainty left by a complete
+  // scan with two explicit not-running probes. Such rows are not produced by
+  // the precise discovery above today (a complete scan only flags unknown
+  // holders), but keep the proof for future discovery shapes. Eligibility is
+  // computed from the final scan, so a late/new holder or an incomplete scan
+  // always excludes the socket and keeps the failure.
+  const eligibleSockets = [...new Set(
+    tmuxFailed.filter(ref => ref.identity === 'inspection_unknown').map(ref => ref.socket),
+  )].filter(socket => candidates.noHolderSockets.has(socket));
+  if (eligibleSockets.length > 0) {
+    const env = options.env ?? process.env;
+    const tmux = options.tmux ?? resolveTmuxBinary(env);
+    if (tmux) {
+      let reconciled = { tmuxFailed };
+      for (const socket of eligibleSockets) {
+        const remainingMs = settleDeadline - Date.now();
+        if (remainingMs <= 0) break;
+        reconciled = reconcileSocketInspection(reconciled, tmux, socket, env, remainingMs);
       }
-    };
-
-    // Sockets with no holder can be proven immediately. Process them before
-    // waiting on a stuck holder so one live/unlinked server cannot consume the
-    // shared budget and starve another socket's death proof.
-    for (const socket of unknownSockets()) {
-      if (candidates.noHolderSockets.has(socket)) reconcileSocket(socket);
-    }
-
-    // `tmux kill-server` returns when the server accepts the command; on a
-    // loaded host the process exits and its socket fd closes a little later.
-    // A first scan in that window sees the unidentified holder (ps spawn
-    // failed/timed out) and correctly vetoes probe corroboration. Re-scan for
-    // holder release within the shared budget instead of turning the teardown
-    // lag into an immediate inspection_unknown. A holder that stays — a live
-    // server, including one whose pathname was unlinked — is retained fail-closed
-    // once the budget expires.
-    let heldSockets = unknownSockets().filter(socket => candidates.holderSockets.has(socket));
-    while (heldSockets.length > 0 && Date.now() < sharedDeadline) {
-      sleep(HOLDER_SETTLE_POLL_MS);
-      sweep();
-      for (const socket of unknownSockets()) {
-        if (!candidates.holderSockets.has(socket) && candidates.noHolderSockets.has(socket)) {
-          reconcileSocket(socket);
-        }
-      }
-      heldSockets = unknownSockets()
-        .filter(socket => !clearedSockets.has(socket) && candidates.holderSockets.has(socket));
-    }
-
-    if (clearedSockets.size > 0) {
-      tmuxFailed = tmuxFailed.filter(
-        ref => !(ref.identity === 'inspection_unknown' && clearedSockets.has(ref.socket)),
-      );
+      tmuxFailed = reconciled.tmuxFailed;
     }
   }
   return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining };

@@ -374,6 +374,67 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     }
   }, 30_000);
 
+  it('keeps a socket that acquires a new holder after an earlier proof in the same sweep', () => {
+    // Review P1: one socket's ps identity failure must not create unresolved
+    // rows for an unrelated holder-less socket, and a socket proven clean early
+    // in a long settle loop must not stay cleared after a late holder binds it.
+    const dir = root('/tmp/bmx-reaper-late-holder-');
+    const socketT = join(dir, 'tmux-0', 't');
+    const socketS = join(dir, 'tmux-0', 's');
+    mkdirSync(dirname(socketT), { recursive: true });
+    const holderScript = (socket: string, delayMs: number) => `
+      const net = require('node:net');
+      require('node:fs').writeFileSync('/proc/self/comm', 'tmux: server');
+      const server = net.createServer(() => {});
+      setTimeout(() => server.listen(${JSON.stringify(socket)}), ${delayMs});
+    `;
+    const holderT = spawn(process.execPath, ['-e', holderScript(socketT, 0)], { stdio: 'ignore' });
+    const holderS = spawn(process.execPath, ['-e', holderScript(socketS, 500)], { stdio: 'ignore' });
+    children.add(holderT);
+    children.add(holderS);
+    try {
+      const waitForSocket = (socket: string) => {
+        const deadline = Date.now() + 5_000;
+        while (Date.now() < deadline) {
+          try {
+            if (readFileSync('/proc/net/unix', 'utf8').includes(socket)) return true;
+          } catch { /* /proc is always present on Linux */ }
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 20);
+        }
+        return false;
+      };
+      expect(waitForSocket(socketT)).toBe(true);
+      const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+      writeFileSync(serverLog,
+        `pending\t${socketT}\t999999\npending\t${socketS}\t999998\n`);
+      const fakeBin = join(dir, 'fakebin');
+      mkdirSync(fakeBin, { recursive: true });
+      writeFileSync(join(fakeBin, 'ps'), '#!/bin/sh\nexit 2\n', { mode: 0o755 });
+
+      const previousPath = process.env.PATH;
+      process.env.PATH = `${fakeBin}:${previousPath ?? ''}`;
+      let result: ReturnType<typeof reapRegisteredTestProcesses>;
+      try {
+        result = reapRegisteredTestProcesses(dir, { tmux: realTmux!, reconcileDeadlineMs: 5_000 });
+      } finally {
+        process.env.PATH = previousPath;
+      }
+
+      const failedSockets = result.tmuxFailed
+        .filter(ref => ref.identity === 'inspection_unknown')
+        .map(ref => ref.socket)
+        .sort();
+      // T held throughout; S had no holder on the first scan but binds mid-wait.
+      expect(failedSockets).toEqual([socketS, socketT].sort());
+      expect(processExited(holderT.pid!)).toBe(false);
+      expect(processExited(holderS.pid!)).toBe(false);
+    } finally {
+      for (const holder of [holderT, holderS]) {
+        if (holder.exitCode === null && holder.signalCode === null) holder.kill('SIGKILL');
+      }
+    }
+  }, 20_000);
+
   it('root sweep clears a dead socket but retains an unlinked live holder when identity inspection fails', () => {
     // A missing socket pathname is not proof of process death: Linux can keep
     // the original /proc/net/unix path and the server fd after unlink. Force ps
