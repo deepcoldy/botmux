@@ -75,11 +75,12 @@ import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
 import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
-  readHistoryMessages, selectSessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+  readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { EXCLUDE_DASHBOARD_HISTORY_ENV } from './core/history-read-options.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { assertMessageOriginsAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import { assertMessageOriginsAllowed, currentChatOriginBlocker, readQuotedMessages } from './cli/quoted-read.js';
 import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
@@ -12551,8 +12552,15 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, lookup.isChatBlocked);
-      const dashboardRead: DashboardHistoryRead = scopeArg === 'session' && lookup.policy !== 'on-demand'
+      const historyOriginBlocker = currentChatOriginBlocker(
+        process.env.BOTMUX_REMOTE_RUNNER_SESSION_TOOL === '1' && process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1'
+          ? s.chatId : undefined,
+        lookup.isChatBlocked,
+      );
+      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, historyOriginBlocker);
+      const dashboardRead: DashboardHistoryRead = shouldIncludeDashboardHistory(
+        scopeArg, lookup.policy, process.env[EXCLUDE_DASHBOARD_HISTORY_ENV] === '1',
+      )
         ? await readCurrentDashboardHistory(s)
         : { messages: [] };
       const dashboard = dashboardRead.messages;
@@ -12565,7 +12573,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
         expandMergeForward: async (botId, messageId, parsed, numberer) => {
           const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
           if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
-          await assertMessageOriginsAllowed(detail.items, lookup.isChatBlocked);
+          await assertMessageOriginsAllowed(detail.items, historyOriginBlocker);
           lookup.checkCurrent();
           return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
         },
@@ -28169,6 +28177,11 @@ switch (command) {
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
+    if (cliId === 'substitute-read-only-guard') {
+      // Hidden: process-scoped PreToolUse local-path guard for AI substitutes.
+      const { runSubstituteReadOnlyGuardHook } = await import('./skills/substitute-read-only-guard.js');
+      runSubstituteReadOnlyGuardHook();
+    }
     if (cliId === 'lead-only-guard') {
       // Hidden: PreToolUse guard of the dedicated lead-only plugin dir (never listed in help).
       const { runLeadOnlyGuardHook } = await import('./skills/lead-only-guard.js');

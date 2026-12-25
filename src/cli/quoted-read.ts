@@ -39,6 +39,14 @@ export async function assertMessageOriginsAllowed(
   }
 }
 
+export function currentChatOriginBlocker(
+  currentChatId: string | undefined,
+  fallback?: (chatId: string | undefined) => boolean | Promise<boolean>,
+): ((chatId: string | undefined) => boolean | Promise<boolean>) | undefined {
+  if (currentChatId === undefined) return fallback;
+  return async chatId => chatId !== currentChatId || await fallback?.(chatId) === true;
+}
+
 export async function readQuotedMessages(
   appId: string,
   options: QuotedReadOptions,
@@ -67,7 +75,7 @@ export async function readQuotedMessages(
         // (the platform returns the whole flat descendant tree in detail.items)
         // BEFORE rendering/expansion/download. A descendant whose origin chat
         // cannot be proven fails closed too.
-        await assertMessageOriginsAllowed(detail.items, deps.isChatBlocked);
+        await assertMessageOriginsAllowed(detail.items, currentChatOriginBlocker(options.currentChatId, deps.isChatBlocked));
         const message: QuotedReadMessage = await renderQuotedMessage(
           appId, rawMessage, deps.expandMergeForward, deps.resolveMergedCard, detail, undefined, format,
         );

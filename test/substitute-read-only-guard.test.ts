@@ -1,0 +1,91 @@
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { substituteReadOnlyLocalReadAllowed } from '../src/skills/substitute-read-only-guard.js';
+import { substituteReadOnlyAttachmentsRoot } from '../src/core/substitute-read-only-files.js';
+
+let root: string;
+let dataDir: string;
+let work: string;
+let env: NodeJS.ProcessEnv;
+
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), 'botmux-substitute-guard-'));
+  dataDir = join(root, '.botmux');
+  work = join(root, 'work');
+  mkdirSync(work, { recursive: true });
+  env = { HOME: root, SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: 'session-current' };
+});
+afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+
+function read(path: string) {
+  return { tool_name: 'Read', tool_input: { file_path: path }, cwd: work };
+}
+
+describe('substitute local read guard', () => {
+  it('allows workspace reads but denies other bots queues, state and config', () => {
+    const project = join(work, 'notes.txt');
+    const queue = join(dataDir, 'bots', 'other-bot', 'queue.json');
+    mkdirSync(dirname(queue), { recursive: true });
+    writeFileSync(project, 'project');
+    writeFileSync(queue, 'OLD_GROUP_MESSAGES');
+    expect(substituteReadOnlyLocalReadAllowed(read(project), env)).toBe(true);
+    expect(substituteReadOnlyLocalReadAllowed(read(queue), env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Grep', tool_input: { path: dirname(queue), pattern: 'recent' }, cwd: work }, env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Glob', tool_input: { pattern: join(dataDir, 'bots', '*', 'queue.json') }, cwd: work }, env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed(read(join(dataDir, 'config.json')), env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Grep', tool_input: { pattern: 'recent' }, cwd: root }, env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Grep', tool_input: { path: root, pattern: 'recent' }, cwd: work }, env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Glob', tool_input: { path: root, pattern: '**/*' }, cwd: work }, env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Glob', tool_input: { path: root, pattern: '**/.botmux/bots/*/queue.json' }, cwd: work }, env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Glob', tool_input: { path: work, pattern: '**/*.ts' }, cwd: work }, env)).toBe(true);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Grep', tool_input: { path: work, pattern: 'recent' }, cwd: work }, env)).toBe(true);
+  });
+
+  it('resolves relative traversal and symlink aliases instead of trusting lexical prefixes', () => {
+    const queue = join(dataDir, 'bots', 'other-bot', 'queue.json');
+    mkdirSync(dirname(queue), { recursive: true });
+    writeFileSync(queue, 'OLD_GROUP_MESSAGES');
+    const alias = join(work, 'alias.json');
+    symlinkSync(queue, alias);
+    expect(substituteReadOnlyLocalReadAllowed(read(alias), env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed(read(join(work, '..', '.botmux', 'bots', 'other-bot', 'queue.json')), env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Grep', tool_input: { pattern: 'recent' }, cwd: dirname(queue) }, env)).toBe(false);
+  });
+
+  it('permits only the exact current-session controlled attachment root', () => {
+    const attachmentRoot = substituteReadOnlyAttachmentsRoot(dataDir, 'session-current');
+    const file = join(attachmentRoot, 'cli_current', 'om_same', 'chart.png');
+    mkdirSync(dirname(file), { recursive: true });
+    writeFileSync(file, 'image');
+    expect(substituteReadOnlyLocalReadAllowed(read(file), env)).toBe(true);
+    const otherSession = substituteReadOnlyAttachmentsRoot(dataDir, 'session-other');
+    expect(substituteReadOnlyLocalReadAllowed(read(join(otherSession, 'secret')), env)).toBe(false);
+  });
+
+  it('rejects a symlinked attachment carve-out rather than following it into another bot', () => {
+    const attachmentRoot = substituteReadOnlyAttachmentsRoot(dataDir, 'session-current');
+    const other = join(root, 'external-other-bot');
+    mkdirSync(other, { recursive: true });
+    mkdirSync(dirname(attachmentRoot), { recursive: true });
+    symlinkSync(other, attachmentRoot, 'dir');
+    expect(substituteReadOnlyLocalReadAllowed(read(join(attachmentRoot, 'queue.json')), env)).toBe(false);
+  });
+
+  it('rejects a file symlink inside the valid attachment root that resolves elsewhere', () => {
+    const attachmentRoot = substituteReadOnlyAttachmentsRoot(dataDir, 'session-current');
+    const external = join(root, 'external-other-bot');
+    mkdirSync(attachmentRoot, { recursive: true });
+    mkdirSync(external, { recursive: true });
+    writeFileSync(join(external, 'queue.json'), 'OLD_GROUP_MESSAGES');
+    symlinkSync(join(external, 'queue.json'), join(attachmentRoot, 'alias.json'));
+    expect(substituteReadOnlyLocalReadAllowed(read(join(attachmentRoot, 'alias.json')), env)).toBe(false);
+  });
+
+  it('fails closed for malformed file input and never changes unrelated tool policy', () => {
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Read', tool_input: {}, cwd: work }, env)).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed(read(join(work, 'ok')), { HOME: root })).toBe(false);
+    expect(substituteReadOnlyLocalReadAllowed({ tool_name: 'Bash', tool_input: { command: 'anything' }, cwd: work }, env)).toBe(true);
+  });
+});

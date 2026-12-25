@@ -78,7 +78,7 @@ import { observeSessionHistoryLive } from '../../dashboard/session-history-live-
 import { larkGet, larkRequestDeadline, LarkCallTimeoutError, withLarkCallTimeout, type LarkRequestOptions } from './lark-get.js';
 import { parseThreadMessagePosition, threadPositionCache } from './thread-position-cache.js';
 import { sessionHistoryThreadIdCache } from './session-history-thread-cache.js';
-import { assertExistingAncestorWithinRoot, assertWithinRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
+import { assertExistingAncestorWithinRoot, assertWithinRoot, prepareRealAttachmentRoot, writeViaRename, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { assertDownloadDirUnchanged, type DownloadDirGuard } from '../../core/attachment-write.js';
 export { larkGet, type LarkRequestOptions };
 
@@ -1540,6 +1540,44 @@ export async function getChatInfo(larkAppId: string, chatId: string): Promise<{ 
   };
 }
 
+export interface ChatReadOnlyMetadata {
+  name: string | null;
+  description: string | null;
+  chatMode: 'group' | 'topic' | 'p2p';
+  external: boolean;
+  userCount?: number;
+  botCount?: number;
+}
+
+/** Strict current-chat metadata for the host-owned read-only MCP tool. Unlike
+ * the cached best-effort name/mode helpers, missing scope or an unclassifiable
+ * response is an error and can never be mistaken for an empty/internal chat. */
+export async function getChatReadOnlyMetadata(larkAppId: string, chatId: string): Promise<ChatReadOnlyMetadata> {
+  const res = await larkGet(getBotClient(larkAppId), `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}`);
+  if (res.code !== 0) throw larkApiError('get read-only chat metadata', res);
+  const rawMode = String(res.data?.chat_mode ?? '').toLowerCase();
+  const rawMessageType = String(res.data?.group_message_type ?? '').toLowerCase();
+  const chatMode = rawMode === 'p2p' ? 'p2p'
+    : rawMode === 'topic' || rawMessageType === 'thread' ? 'topic'
+      : rawMode === 'group' ? 'group' : undefined;
+  if (!chatMode || typeof res.data?.external !== 'boolean') throw new Error('chat_read_only_metadata_unknown');
+  const count = (value: unknown): number | undefined => {
+    const parsed = Number(value);
+    return Number.isInteger(parsed) && parsed >= 0 ? parsed : undefined;
+  };
+  const name = String(res.data?.name ?? '').trim();
+  const description = String(res.data?.description ?? '').trim();
+  const userCount = count(res.data?.user_count), botCount = count(res.data?.bot_count);
+  return {
+    name: name || null,
+    description: description || null,
+    chatMode,
+    external: res.data.external,
+    ...(userCount !== undefined ? { userCount } : {}),
+    ...(botCount !== undefined ? { botCount } : {}),
+  };
+}
+
 export interface ChatUserMember {
   openId: string;
   name?: string;
@@ -1662,6 +1700,42 @@ export async function listChatUserMembers(larkAppId: string, chatId: string): Pr
     );
   }
   return members;
+}
+
+/** Exactly one bounded member page for the host-owned current-chat reader.
+ * Unlike the exhaustive roster scanners, this never walks the whole group. */
+export async function listChatUserMembersPage(
+  larkAppId: string,
+  chatId: string,
+  options: { limit?: number; pageToken?: string } = {},
+): Promise<{ members: ChatUserMember[]; nextPageToken?: string }> {
+  const requested = options.limit ?? 50;
+  if (!Number.isInteger(requested) || requested < 1) throw new Error('invalid_member_limit');
+  if (options.pageToken !== undefined && (!options.pageToken || options.pageToken.length > 2048)) {
+    throw new Error('invalid_member_page_token');
+  }
+  const res = await larkGet(getBotClient(larkAppId), `/open-apis/im/v1/chats/${encodeURIComponent(chatId)}/members`, {
+    member_id_type: 'open_id',
+    page_size: String(Math.min(requested, 100)),
+    ...(options.pageToken ? { page_token: options.pageToken } : {}),
+  });
+  if (res.code !== 0) throw larkApiError('list read-only chat members', res);
+  if (!Array.isArray(res.data?.items) || typeof res.data?.has_more !== 'boolean') {
+    throw new Error('list read-only chat members: malformed page');
+  }
+  const members: ChatUserMember[] = [];
+  for (const item of res.data.items) {
+    const openId = item?.member_id;
+    if (typeof openId !== 'string' || !openId) continue;
+    const name = typeof item?.name === 'string' && item.name.trim() ? item.name.trim() : undefined;
+    members.push({ openId, ...(name ? { name } : {}) });
+  }
+  if (!res.data.has_more) return { members };
+  const nextPageToken = res.data?.page_token;
+  if (typeof nextPageToken !== 'string' || !nextPageToken || nextPageToken.length > 2048 || nextPageToken === options.pageToken) {
+    throw new Error('list read-only chat members: invalid next page token');
+  }
+  return { members, nextPageToken };
 }
 
 export async function isBotInChat(larkAppId: string, chatId: string): Promise<boolean> {
@@ -2964,7 +3038,7 @@ export async function getMessageThreadId(
  * token authorized for this bot), which is what the paths without a per-turn
  * sender still rely on.
  */
-export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean }): Promise<void> {
+export async function downloadMessageResource(larkAppId: string, messageId: string, fileKey: string, type: 'image' | 'file' | 'video', savePath: string, senderOpenId?: string, options?: { allowUserTokenFallback?: boolean; fallbackMessageIds?: readonly string[]; withinRoot?: string; realRootAnchor?: string; maxBytes?: number; signal?: AbortSignal; quiet?: boolean }): Promise<void> {
   // apiOnly hard-gate BEFORE the app→user token fallback. Without this, the
   // App Token attempt (getBotClient) throws LarkTransportDisabledError, gets
   // caught below as a "failed app download", and silently falls through to the
@@ -2989,8 +3063,15 @@ export async function downloadMessageResource(larkAppId: string, messageId: stri
   // bytes via rename only into that same directory (identity + containment are
   // re-checked right before the rename — the network wait is the attacker's window).
   // The root itself (<dataDir>/attachments) is host-owned and may not exist yet.
-  if (options?.withinRoot && !existsSync(options.withinRoot)) mkdirSync(options.withinRoot, { recursive: true });
-  const root = options?.withinRoot ? realpathSync(options.withinRoot) : undefined;
+  // Substitute session roots additionally require every component below the
+  // canonical data-dir anchor to be a REAL directory, never a symlink target.
+  if (options?.realRootAnchor && !options.withinRoot) throw new Error('realRootAnchor requires withinRoot');
+  let root: string | undefined;
+  if (options?.realRootAnchor) root = prepareRealAttachmentRoot(options.withinRoot!, options.realRootAnchor);
+  else {
+    if (options?.withinRoot && !existsSync(options.withinRoot)) mkdirSync(options.withinRoot, { recursive: true });
+    if (options?.withinRoot) root = realpathSync(options.withinRoot);
+  }
   if (root) assertExistingAncestorWithinRoot(dir, root);
   if (!existsSync(dir)) {
     mkdirSync(dir, { recursive: true });
