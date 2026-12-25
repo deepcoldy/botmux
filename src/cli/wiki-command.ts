@@ -4,6 +4,7 @@ import {
   WIKI_INBOX_KINDS,
   WIKI_L1_HARD_MAX_BYTES,
   WIKI_L1_HARD_MAX_LINES,
+  WIKI_MAX_OVERLAY_ROOTS,
   WIKI_ONTOLOGY_CLASSIFICATIONS,
   WIKI_ONTOLOGY_MAX_HOPS,
   WIKI_PAGE_STATUSES,
@@ -13,7 +14,10 @@ import {
   lintCompiledWiki,
   queryWikiGraph,
   queryWikiOntology,
+  queryWikiOverlay,
+  queryWikiOverlayGraph,
   renderWikiL1Index,
+  traceWikiOverlayProvenance,
   traceWikiProvenance,
   writeWikiInboxNote,
   type WikiBuildIndexResult,
@@ -27,6 +31,10 @@ import {
   type WikiOntologyQueryResult,
   type WikiOntologyReadPrincipal,
   type WikiOntologyTraceResult,
+  type WikiOverlayGraphResult,
+  type WikiOverlayLayerSpec,
+  type WikiOverlayQueryResult,
+  type WikiOverlayTraceResult,
   type WikiPageStatus,
   type WikiTemplateId,
 } from '../core/wiki/index.js';
@@ -54,11 +62,11 @@ const WIKI_USAGE = [
   '       botmux wiki lint <dir> [--no-strict-privacy] [--json]',
   '       botmux wiki index <dir> [--entity <e>] [--max-lines <n>] [--max-bytes <n>] [--json]',
   '       botmux wiki build-index <dir> [--write] [--title <title>] [--max-lines <n>] [--max-bytes <n>] [--json]',
-  '       botmux wiki query <dir> [--q <text>] [--type <type>] [--status active|superseded|deprecated]',
+  '       botmux wiki query <dir> [--overlay <baseDir>] [--q <text>] [--type <type>] [--status active|superseded|deprecated]',
   '         [--max-classification public|internal|confidential|secret] [--scope <scope>] [--limit <n>] [--json]',
-  '       botmux wiki graph <dir> <id-or-keyword> [--hops 1|2] [--relation <r>]',
+  '       botmux wiki graph <dir> <id-or-keyword> [--overlay <baseDir>] [--hops 1|2] [--relation <r>]',
   '         [--max-classification public|internal|confidential|secret] [--scope <scope>] [--max-nodes <n>] [--max-edges <n>] [--json]',
-  '       botmux wiki trace <dir> <entity-id-or-page-path>',
+  '       botmux wiki trace <dir> <entity-id-or-page-path> [--overlay <baseDir>]',
   '         [--max-classification public|internal|confidential|secret] [--scope <scope>] [--json]',
   '       botmux wiki --help',
 ].join('\n');
@@ -110,6 +118,7 @@ export type WikiCommand =
   | {
       action: 'query';
       wikiDir: string;
+      overlays: string[];
       query?: string;
       type?: string;
       status?: WikiPageStatus;
@@ -120,6 +129,7 @@ export type WikiCommand =
   | {
       action: 'graph';
       wikiDir: string;
+      overlays: string[];
       seed: string;
       hops?: number;
       relationTypes: string[];
@@ -131,6 +141,7 @@ export type WikiCommand =
   | {
       action: 'trace';
       wikiDir: string;
+      overlays: string[];
       target: string;
       principal?: WikiOntologyReadPrincipal;
       json: boolean;
@@ -171,6 +182,7 @@ const VALUE_FLAGS = new Set([
   '--relation',
   '--max-nodes',
   '--max-edges',
+  '--overlay',
 ]);
 
 const FREE_TEXT_VALUE_FLAGS = new Set([
@@ -326,6 +338,7 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
   let limit: number | undefined;
   let hops: number | undefined;
   const relationTypes: string[] = [];
+  const overlays: string[] = [];
   let maxNodes: number | undefined;
   let maxEdges: number | undefined;
   const positional: string[] = [];
@@ -518,6 +531,16 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
           maxEdges = parsePositiveInt(value, '--max-edges', 1, 400);
           break;
         }
+        case '--overlay': {
+          if (action !== 'query' && action !== 'graph' && action !== 'trace') {
+            throw new Error('--overlay is only valid for query, graph, or trace');
+          }
+          if (overlays.length >= WIKI_MAX_OVERLAY_ROOTS) {
+            throw new Error(`--overlay may be specified at most ${WIKI_MAX_OVERLAY_ROOTS} times`);
+          }
+          overlays.push(validateSingleLine(value, '--overlay', MAX_DIR_CHARS));
+          break;
+        }
       }
       continue;
     }
@@ -618,6 +641,7 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     return {
       action: 'query',
       wikiDir,
+      overlays,
       ...(queryText ? { query: queryText } : {}),
       ...(entityType ? { type: entityType } : {}),
       ...(statusFilter ? { status: statusFilter } : {}),
@@ -632,6 +656,7 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
     return {
       action: 'graph',
       wikiDir,
+      overlays,
       seed,
       ...(hops !== undefined ? { hops } : {}),
       relationTypes,
@@ -646,6 +671,7 @@ export function parseWikiCommandArgs(args: readonly string[]): WikiCommand {
   return {
     action: 'trace',
     wikiDir,
+    overlays,
     target,
     ...(principal ? { principal } : {}),
     json,
@@ -736,33 +762,61 @@ function formatBuildIndexOutput(result: WikiBuildIndexResult, writeRequested: bo
   return lines.join('\n');
 }
 
-function formatQueryOutput(result: WikiOntologyQueryResult): string {
+function buildOverlayLayerSpecs(wikiDir: string, overlays: readonly string[]): WikiOverlayLayerSpec[] {
+  return [
+    ...overlays.map((dir, idx) => ({
+      id: `overlay-${idx + 1}`,
+      role: 'base' as const,
+      root: resolveWikiDir(dir),
+    })),
+    {
+      id: 'primary',
+      role: 'override' as const,
+      root: wikiDir,
+    },
+  ];
+}
+
+function resolveErrorHintRoot(result: { root?: string; layers?: ReadonlyArray<{ root: string }> }): string {
+  if (typeof result.root === 'string' && result.root.length > 0) return result.root;
+  const primary = result.layers && result.layers.length > 0 ? result.layers[result.layers.length - 1] : undefined;
+  return primary?.root ?? '<wikiDir>';
+}
+
+function formatQueryOutput(result: WikiOntologyQueryResult | WikiOverlayQueryResult): string {
   if (!result.present) {
-    return `No relational ontology ledger found at ${result.root}/ledger/schema.yaml`;
+    return 'root' in result
+      ? `No relational ontology ledger found at ${result.root}/ledger/schema.yaml`
+      : 'No relational ontology ledger found across configured overlay layers';
   }
+  const layerSuffix = 'layers' in result ? `, layers=${result.layers.length}` : '';
   const lines = [
-    `Ontology query "${result.query || '*'}" (${result.hits.length}/${result.totalMatched} hits${result.hiddenByPrincipal > 0 ? `, hidden=${result.hiddenByPrincipal}` : ''}):`,
+    `Ontology query "${result.query || '*'}" (${result.hits.length}/${result.totalMatched} hits${layerSuffix}${result.hiddenByPrincipal > 0 ? `, hidden=${result.hiddenByPrincipal}` : ''}):`,
   ];
   for (const hit of result.hits) {
     const e = hit.entity;
     const aliasStr = e.aliases.length > 0 ? ` [aliases: ${e.aliases.join(', ')}]` : '';
     const statusStr = e.status !== 'active' ? ` (${e.status}${e.supersededBy ? ` -> ${e.supersededBy}` : ''})` : '';
-    lines.push(`- ${e.id} — ${e.title}${statusStr}${aliasStr}`);
+    const originStr = 'originLayerId' in e ? ` <${e.originLayerId}>` : '';
+    lines.push(`- ${e.id} — ${e.title}${statusStr}${aliasStr}${originStr}`);
     if (e.fact) lines.push(`    ${e.fact}`);
     if (e.redactedFields.length > 0) {
       lines.push(`    [redacted props: ${e.redactedFields.join(', ')}]`);
     }
   }
-  appendCliErrors(lines, result.errors, result.root);
+  appendCliErrors(lines, result.errors, resolveErrorHintRoot(result));
   return lines.join('\n');
 }
 
-function formatGraphOutput(result: WikiOntologyGraphResult): string {
+function formatGraphOutput(result: WikiOntologyGraphResult | WikiOverlayGraphResult): string {
   if (!result.present) {
-    return `No relational ontology ledger found at ${result.root}/ledger/schema.yaml`;
+    return 'root' in result
+      ? `No relational ontology ledger found at ${result.root}/ledger/schema.yaml`
+      : 'No relational ontology ledger found across configured overlay layers';
   }
+  const layerSuffix = 'layers' in result ? `, layers=${result.layers.length}` : '';
   const lines = [
-    `Ontology graph seed="${result.seedQuery}" (hops=${result.hops}, seeds=${result.seeds.length}, nodes=${result.nodes.length}, edges=${result.edges.length}${result.truncated ? ', truncated' : ''}):`,
+    `Ontology graph seed="${result.seedQuery}" (hops=${result.hops}, seeds=${result.seeds.length}, nodes=${result.nodes.length}, edges=${result.edges.length}${layerSuffix}${result.truncated ? ', truncated' : ''}):`,
   ];
   if (result.nodes.length === 0) {
     lines.push('  (no matching visible entities)');
@@ -770,7 +824,8 @@ function formatGraphOutput(result: WikiOntologyGraphResult): string {
     lines.push('Nodes:');
     for (const node of result.nodes) {
       const factPart = node.fact ? ` — ${node.fact}` : '';
-      lines.push(`  * ${node.id} (${node.title})${factPart}`);
+      const originStr = 'originLayerId' in node ? ` <${node.originLayerId}>` : '';
+      lines.push(`  * ${node.id} (${node.title})${originStr}${factPart}`);
     }
     if (result.edges.length > 0) {
       lines.push('Edges:');
@@ -780,11 +835,11 @@ function formatGraphOutput(result: WikiOntologyGraphResult): string {
       }
     }
   }
-  appendCliErrors(lines, result.errors, result.root);
+  appendCliErrors(lines, result.errors, resolveErrorHintRoot(result));
   return lines.join('\n');
 }
 
-function formatTraceOutput(result: WikiOntologyTraceResult): string {
+function formatTraceOutput(result: WikiOntologyTraceResult | WikiOverlayTraceResult): string {
   const lines: string[] = [];
   if (result.resolvedKind === 'not_found') {
     lines.push(`Trace target not found: ${result.target}`);
@@ -807,7 +862,7 @@ function formatTraceOutput(result: WikiOntologyTraceResult): string {
     lines.push(`  Sources (${result.allSources.length}): ${result.allSources.length > 0 ? result.allSources.join(', ') : '(none)'}`);
     lines.push(`  Visible relations: ${result.relations.length}`);
   }
-  appendCliErrors(lines, result.errors, result.root);
+  appendCliErrors(lines, result.errors, resolveErrorHintRoot(result));
   return lines.join('\n');
 }
 
@@ -921,13 +976,16 @@ export function executeWikiCommand(
   }
 
   if (command.action === 'query') {
-    const result = queryWikiOntology(wikiDir, {
+    const queryOpts = {
       ...(command.query ? { query: command.query } : {}),
       ...(command.type ? { type: command.type } : {}),
       ...(command.status ? { status: command.status } : {}),
       ...(command.principal ? { principal: command.principal } : {}),
       ...(command.limit !== undefined ? { limit: command.limit } : {}),
-    });
+    };
+    const result = command.overlays.length > 0
+      ? queryWikiOverlay(buildOverlayLayerSpecs(wikiDir, command.overlays), queryOpts)
+      : queryWikiOntology(wikiDir, queryOpts);
     const data = { ok: result.errors.length === 0, ...result };
     return {
       exitCode: result.errors.length === 0 ? 0 : 1,
@@ -938,13 +996,16 @@ export function executeWikiCommand(
   }
 
   if (command.action === 'graph') {
-    const result = queryWikiGraph(wikiDir, command.seed, {
+    const graphOpts = {
       ...(command.hops !== undefined ? { hops: command.hops } : {}),
       ...(command.relationTypes.length > 0 ? { relationTypes: command.relationTypes } : {}),
       ...(command.principal ? { principal: command.principal } : {}),
       ...(command.maxNodes !== undefined ? { maxNodes: command.maxNodes } : {}),
       ...(command.maxEdges !== undefined ? { maxEdges: command.maxEdges } : {}),
-    });
+    };
+    const result = command.overlays.length > 0
+      ? queryWikiOverlayGraph(buildOverlayLayerSpecs(wikiDir, command.overlays), command.seed, graphOpts)
+      : queryWikiGraph(wikiDir, command.seed, graphOpts);
     const data = { ok: result.errors.length === 0, ...result };
     return {
       exitCode: result.errors.length === 0 ? 0 : 1,
@@ -954,9 +1015,12 @@ export function executeWikiCommand(
     };
   }
 
-  const result = traceWikiProvenance(wikiDir, command.target, {
+  const traceOpts = {
     ...(command.principal ? { principal: command.principal } : {}),
-  });
+  };
+  const result = command.overlays.length > 0
+    ? traceWikiOverlayProvenance(buildOverlayLayerSpecs(wikiDir, command.overlays), command.target, traceOpts)
+    : traceWikiProvenance(wikiDir, command.target, traceOpts);
   const ok = (result.resolvedKind === 'entity' || result.resolvedKind === 'page') && result.errors.length === 0;
   const data = { ok, ...result };
   return {

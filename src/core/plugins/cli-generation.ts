@@ -19,7 +19,15 @@ import { refreshSessionMcpRuntimeManifest } from './mcp/session-runtime.js';
 import { resolvePluginSkillPackages } from './skills.js';
 import { assertNoGlobalBotmuxSkills } from '../../skills/zero-injection.js';
 import { rekeyPromptContextWithFallback } from '../../services/prompt-context-store.js';
-import { prepareSessionWikiPointer } from '../wiki/index.js';
+import {
+  prepareSessionWikiOverlayPointers,
+  prepareSubstituteOntologyContext,
+} from '../wiki/index.js';
+import {
+  substituteReadOnlyOntologyPrincipal,
+  substituteReadOnlyOntologyScope,
+  type SubstituteReadOnlyTurnPolicy,
+} from '../substitute-mode-policy.js';
 
 export interface CliPluginGenerationResult {
   pluginManifest: SessionPluginManifest;
@@ -90,6 +98,9 @@ export function prepareCliPluginGeneration(opts: {
   previousWikiIndexFingerprint?: string;
   /** Host-owned roots (e.g. botmux home / loaded bots config dir) denied to Compiled Wiki. */
   wikiExtraDenyRoots?: readonly string[];
+  /** Present for read-only substitute (AI steward) sessions: enforces Ring 0 host-projected
+   *  principal-filtered ontology context and suppresses raw wiki filesystem mounts. */
+  substituteReadOnly?: SubstituteReadOnlyTurnPolicy;
   locale?: 'zh' | 'en';
   now?: () => string;
 }): CliPluginGenerationResult {
@@ -208,16 +219,6 @@ export function prepareCliPluginGeneration(opts: {
     deferredSkillCatalog = catalog;
   }
   const effectiveWikiConfig = opts.bot.compiledWiki ?? opts.global?.compiledWiki;
-  const wikiResult = prepareSessionWikiPointer({
-    config: effectiveWikiConfig,
-    promptInjection: opts.promptInjection,
-    extraDenyRoots: opts.wikiExtraDenyRoots,
-  });
-  const wikiPointer = wikiResult.pointer;
-  const wikiDiagnostics = [...new Set([
-    ...wikiResult.diagnostics,
-    ...(wikiPointer?.diagnostics ?? []),
-  ])];
   let wikiIndex: string | undefined;
   let deferredWikiIndex: string | undefined;
   let wikiIndexFingerprint: string | undefined;
@@ -225,21 +226,68 @@ export function prepareCliPluginGeneration(opts: {
   let wikiRoot: string | undefined;
   let wikiIndexPath: string | undefined;
   let wikiSystemPrompt: string | undefined;
+  let wikiDiagnostics: string[] = [];
   const wikiUsesClaudeSystemPrompt = opts.cliId === 'claude-code';
-  if (wikiPointer) {
-    wikiIndexFingerprint = wikiUsesClaudeSystemPrompt ? undefined : wikiPointer.fingerprint;
-    wikiSystemPrompt = wikiUsesClaudeSystemPrompt ? wikiPointer.promptBlock : undefined;
-    wikiReadonlyRoots = [wikiPointer.readonlyRoot];
-    wikiRoot = wikiPointer.canonicalRoot;
-    wikiIndexPath = wikiPointer.canonicalIndexPath;
-    const wikiUnchanged = !wikiUsesClaudeSystemPrompt && opts.replacesPriorGeneration
-      && opts.previousWikiIndexFingerprint === wikiPointer.fingerprint;
-    if (!wikiUsesClaudeSystemPrompt && !wikiUnchanged && wikiPointer.promptBlock) {
-      wikiIndex = wikiPointer.promptBlock;
-      if (opts.deferCatalogToContextManager || prompt.trim().length === 0) {
-        deferredWikiIndex = wikiPointer.promptBlock;
-      } else {
-        prompt = `${prompt}\n\n${wikiPointer.promptBlock}`;
+
+  if (opts.substituteReadOnly) {
+    // Ring 0 boundary for personal-substitute read-only sessions:
+    // NEVER mount raw wikiReadonlyRoots on disk (which would allow file reads to bypass
+    // Principal classification / ACL / Sub-Cell redaction). Instead deliver a bounded,
+    // host-projected `<botmux_ontology_context>` snapshot strictly filtered by chat trust.
+    const scope = substituteReadOnlyOntologyScope(opts.substituteReadOnly);
+    const principal = substituteReadOnlyOntologyPrincipal(opts.substituteReadOnly);
+    const subResult = prepareSubstituteOntologyContext({
+      config: effectiveWikiConfig,
+      scope,
+      principal,
+      promptInjection: opts.promptInjection,
+      extraDenyRoots: opts.wikiExtraDenyRoots,
+    });
+    const subCtx = subResult.context;
+    wikiDiagnostics = [...new Set([
+      ...subResult.diagnostics,
+      ...(subCtx?.diagnostics ?? []),
+    ])];
+    if (subCtx) {
+      wikiIndexFingerprint = wikiUsesClaudeSystemPrompt ? undefined : subCtx.fingerprint;
+      wikiSystemPrompt = wikiUsesClaudeSystemPrompt ? subCtx.promptBlock : undefined;
+      const wikiUnchanged = !wikiUsesClaudeSystemPrompt && opts.replacesPriorGeneration
+        && opts.previousWikiIndexFingerprint === subCtx.fingerprint;
+      if (!wikiUsesClaudeSystemPrompt && !wikiUnchanged && subCtx.promptBlock) {
+        wikiIndex = subCtx.promptBlock;
+        if (opts.deferCatalogToContextManager || prompt.trim().length === 0) {
+          deferredWikiIndex = subCtx.promptBlock;
+        } else {
+          prompt = `${prompt}\n\n${subCtx.promptBlock}`;
+        }
+      }
+    }
+  } else {
+    const wikiResult = prepareSessionWikiOverlayPointers({
+      config: effectiveWikiConfig,
+      promptInjection: opts.promptInjection,
+      extraDenyRoots: opts.wikiExtraDenyRoots,
+    });
+    const wikiPointer = wikiResult.pointer;
+    wikiDiagnostics = [...new Set([
+      ...wikiResult.diagnostics,
+      ...(wikiPointer?.diagnostics ?? []),
+    ])];
+    if (wikiPointer) {
+      wikiIndexFingerprint = wikiUsesClaudeSystemPrompt ? undefined : wikiPointer.fingerprint;
+      wikiSystemPrompt = wikiUsesClaudeSystemPrompt ? wikiPointer.promptBlock : undefined;
+      wikiReadonlyRoots = wikiPointer.readonlyRoots;
+      wikiRoot = wikiPointer.primaryCanonicalRoot;
+      wikiIndexPath = wikiPointer.primaryCanonicalIndexPath;
+      const wikiUnchanged = !wikiUsesClaudeSystemPrompt && opts.replacesPriorGeneration
+        && opts.previousWikiIndexFingerprint === wikiPointer.fingerprint;
+      if (!wikiUsesClaudeSystemPrompt && !wikiUnchanged && wikiPointer.promptBlock) {
+        wikiIndex = wikiPointer.promptBlock;
+        if (opts.deferCatalogToContextManager || prompt.trim().length === 0) {
+          deferredWikiIndex = wikiPointer.promptBlock;
+        } else {
+          prompt = `${prompt}\n\n${wikiPointer.promptBlock}`;
+        }
       }
     }
   }

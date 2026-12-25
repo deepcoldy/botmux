@@ -5,6 +5,7 @@ export {
   WIKI_TEMPLATES,
   WIKI_L1_HARD_MAX_LINES,
   WIKI_L1_HARD_MAX_BYTES,
+  WIKI_MAX_OVERLAY_ROOTS,
   formatWikiStatusPrefix,
   normalizeCompiledWikiConfig,
   type WikiPageType,
@@ -41,8 +42,38 @@ export {
 
 export {
   prepareSessionWikiPointer,
+  prepareSessionWikiOverlayPointers,
   validateCompiledWikiHostRoot,
+  validateCompiledWikiConfigHostRoots,
+  type PreparedSessionWikiOverlayPointers,
+  type PrepareSessionWikiOverlayResult,
 } from './pointer.js';
+
+export {
+  WIKI_OVERLAY_MAX_LAYERS,
+  WIKI_SUBSTITUTE_DEFAULT_MAX_LINES,
+  WIKI_SUBSTITUTE_HARD_MAX_LINES,
+  WIKI_SUBSTITUTE_DEFAULT_MAX_BYTES,
+  WIKI_SUBSTITUTE_HARD_MAX_BYTES,
+  mergeOntologySecurityLabelsMonotonic,
+  queryWikiOverlay,
+  queryWikiOverlayGraph,
+  traceWikiOverlayProvenance,
+  prepareSubstituteOntologyContext,
+  type WikiOverlayLayerRole,
+  type WikiOverlayLayerSpec,
+  type WikiOverlayLayerSummary,
+  type WikiOverlayProjectedEntity,
+  type WikiOverlayProjectedRelation,
+  type WikiOverlayQueryHit,
+  type WikiOverlayQueryOptions,
+  type WikiOverlayQueryResult,
+  type WikiOverlayGraphOptions,
+  type WikiOverlayGraphResult,
+  type WikiOverlayTraceResult,
+  type PreparedSubstituteOntologyContext,
+  type PrepareSubstituteOntologyContextResult,
+} from './overlay.js';
 
 export {
   WIKI_ONTOLOGY_SCHEMA_VERSION,
