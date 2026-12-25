@@ -49,7 +49,12 @@ import {
 import { logger } from '../src/utils/logger.js';
 import { findCodexRolloutBySessionId } from '../src/services/codex-transcript.js';
 import * as transcriptResolver from '../src/services/transcript-resolver.js';
-import { recordUsageForDaemonSession } from '../src/services/usage-ledger.js';
+import {
+  __resetUsageLedgerMemoryForTest,
+  anchorUsageForDaemonSession,
+  recordUsageForDaemonSession,
+  setUsageLedgerPricingResolver,
+} from '../src/services/usage-ledger.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 const TEST_FRONTIER_BYTES = 64;
@@ -224,6 +229,7 @@ let now: number;
 beforeEach(() => {
   dir = mkdtempSync(join(tmpdir(), 'usage-cache-'));
   __resetSessionUsageCachesForTest();
+  __resetUsageLedgerMemoryForTest();
   now = 1_000_000_000;
   vi.spyOn(Date, 'now').mockImplementation(() => now);
   vi.mocked(fstatSync).mockClear();
@@ -236,6 +242,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __resetUsageLedgerMemoryForTest();
   vi.restoreAllMocks();
   rmSync(dir, { recursive: true, force: true });
 });
@@ -1931,5 +1938,196 @@ describe('readSessionTokenUsageFile caching', () => {
     now += 20_000;
     rmSync(p);
     expect(readSessionTokenUsageFile(p, 'claude')).toBeNull();
+  });
+
+  function claudeModelLine(
+    id: string | null,
+    model: string,
+    input: number,
+    output: number,
+    cacheRead = 0,
+    cacheCreate = 0,
+  ): string {
+    return JSON.stringify({
+      type: 'assistant',
+      message: {
+        ...(id ? { id } : {}),
+        model,
+        usage: {
+          input_tokens: input,
+          output_tokens: output,
+          cache_read_input_tokens: cacheRead,
+          cache_creation_input_tokens: cacheCreate,
+        },
+      },
+    });
+  }
+
+  function readLedgerRecords(ledgerDir: string, date = '2026-09-01') {
+    return readFileSync(join(ledgerDir, `usage-${date}.jsonl`), 'utf8')
+      .trim()
+      .split('\n')
+      .map(line => JSON.parse(line));
+  }
+
+  it('attributes real Claude model in incremental reads and persisted usage-ledger lines after leading zero-usage <synthetic>', () => {
+    const path = join(dir, 'claude-syn-ledger.jsonl');
+    const ledgerDir = join(dir, 'ledger-syn');
+    const t0 = new Date('2026-09-01T12:00:00Z');
+    const t1 = new Date('2026-09-01T12:01:00Z');
+    const t2 = new Date('2026-09-01T12:02:00Z');
+    setUsageLedgerPricingResolver(() => ({ usdCny: 7.2 }));
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path, kind: 'claude' });
+    const session = {
+      larkAppId: 'app_synth',
+      session: { sessionId: 'synth-led-1', cliSessionId: 'cli-synth-1', cliId: 'claude-code' },
+    } as DaemonSession;
+
+    writeFileSync(path, `${claudeModelLine('msg_syn', '<synthetic>', 0, 0)}\n`);
+    expect(readSessionTokenUsageFile(path, 'claude', { fresh: true })).toMatchObject({
+      inputTokens: 0,
+      outputTokens: 0,
+      model: '',
+      turns: 1,
+    });
+    expect(recordUsageForDaemonSession(session, { ledgerDir, now: t0 })).toBeNull();
+
+    appendFileSync(path, `${claudeModelLine('msg_t1', 'claude-sonnet-4-20250514', 100, 50, 20, 10)}\n`);
+    const rec1 = recordUsageForDaemonSession(session, { ledgerDir, now: t1 });
+    expect(rec1).toMatchObject({
+      model: 'claude-sonnet-4-20250514',
+      inputTokens: 100,
+      outputTokens: 50,
+      cacheReadTokens: 20,
+      cacheCreateTokens: 10,
+      totalInputTokens: 100,
+      totalOutputTokens: 50,
+      totalCacheReadTokens: 20,
+      totalCacheCreateTokens: 10,
+    });
+    expect(rec1?.costCny).toBeGreaterThan(0);
+
+    appendFileSync(path, `${claudeModelLine('msg_t2', 'claude-sonnet-4-20250514', 200, 80, 30, 5)}\n`);
+    const rec2 = recordUsageForDaemonSession(session, { ledgerDir, now: t2 });
+    expect(rec2).toMatchObject({
+      model: 'claude-sonnet-4-20250514',
+      inputTokens: 200,
+      outputTokens: 80,
+      cacheReadTokens: 30,
+      cacheCreateTokens: 5,
+      totalInputTokens: 300,
+      totalOutputTokens: 130,
+      totalCacheReadTokens: 50,
+      totalCacheCreateTokens: 15,
+    });
+    expect(rec2?.costCny).toBeGreaterThan(0);
+
+    const lines = readLedgerRecords(ledgerDir);
+    expect(lines).toHaveLength(2);
+    expect(lines.map(r => r.model)).toEqual(['claude-sonnet-4-20250514', 'claude-sonnet-4-20250514']);
+    expect(lines[0].costCny).toBeCloseTo(rec1!.costCny!, 10);
+    expect(lines[1].costCny).toBeCloseTo(rec2!.costCny!, 10);
+  });
+
+  it('attributes real model after anchoring on a zero-usage <synthetic> transcript', () => {
+    const path = join(dir, 'claude-syn-anchor.jsonl');
+    const ledgerDir = join(dir, 'ledger-anchor');
+    const t0 = new Date('2026-09-01T12:00:00Z');
+    const t1 = new Date('2026-09-01T12:01:00Z');
+    setUsageLedgerPricingResolver(() => ({ usdCny: 7.2 }));
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path, kind: 'claude' });
+    const session = {
+      larkAppId: 'app_synth',
+      session: { sessionId: 'synth-anchor-1', cliSessionId: 'cli-synth-anchor-1', cliId: 'claude-code' },
+    } as DaemonSession;
+
+    writeFileSync(path, `${claudeModelLine('msg_syn', '<synthetic>', 0, 0)}\n`);
+    anchorUsageForDaemonSession(session, { ledgerDir, now: t0 });
+
+    appendFileSync(path, `${claudeModelLine('msg_real', 'claude-sonnet-4-20250514', 400, 40, 20, 10)}\n`);
+    const rec = recordUsageForDaemonSession(session, { ledgerDir, now: t1 });
+    expect(rec).toMatchObject({
+      model: 'claude-sonnet-4-20250514',
+      inputTokens: 400,
+      outputTokens: 40,
+      cacheReadTokens: 20,
+      cacheCreateTokens: 10,
+    });
+    expect(rec?.costCny).toBeGreaterThan(0);
+    expect(readLedgerRecords(ledgerDir).map(r => r.model)).toEqual(['claude-sonnet-4-20250514']);
+  });
+
+  it('attributes real model after an unterminated zero-usage <synthetic> tail is terminated', () => {
+    const path = join(dir, 'claude-syn-tail.jsonl');
+    writeFileSync(path, claudeModelLine('msg_syn', '<synthetic>', 0, 0));
+
+    expect(readSessionTokenUsageFile(path, 'claude')).toMatchObject({
+      inputTokens: 0,
+      outputTokens: 0,
+      model: '',
+      turns: 1,
+    });
+
+    now += 20_000;
+    appendFileSync(path, `\n${claudeModelLine('msg_real', 'claude-sonnet-4-20250514', 150, 25)}\n`);
+    expect(readSessionTokenUsageFile(path, 'claude')).toEqual({
+      in: 150,
+      out: 25,
+      inputTokens: 150,
+      outputTokens: 25,
+      cacheReadTokens: 0,
+      cacheCreateTokens: 0,
+      model: 'claude-sonnet-4-20250514',
+      turns: 2,
+    });
+  });
+
+  it('tracks incremental multi-model ledger deltas cleanly after leading zero-usage <synthetic>', () => {
+    const path = join(dir, 'claude-syn-multi-ledger.jsonl');
+    const ledgerDir = join(dir, 'ledger-multi');
+    const t1 = new Date('2026-09-01T12:01:00Z');
+    const t2 = new Date('2026-09-01T12:02:00Z');
+    const t3 = new Date('2026-09-01T12:03:00Z');
+    setUsageLedgerPricingResolver(() => ({ usdCny: 7.2 }));
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path, kind: 'claude' });
+    const session = {
+      larkAppId: 'app_synth',
+      session: { sessionId: 'synth-multi-1', cliSessionId: 'cli-synth-multi-1', cliId: 'claude-code' },
+    } as DaemonSession;
+
+    writeFileSync(path, `${claudeModelLine('msg_syn', '<synthetic>', 0, 0)}\n`);
+    appendFileSync(path, `${claudeModelLine('msg_a', 'claude-sonnet-4-5', 1_000, 100)}\n`);
+    const rec1 = recordUsageForDaemonSession(session, { ledgerDir, now: t1 });
+    expect(rec1).toMatchObject({ model: 'claude-sonnet-4-5', inputTokens: 1_000, outputTokens: 100 });
+
+    appendFileSync(path, `${claudeModelLine('msg_b1', 'claude-opus-4-1', 2_000, 200)}\n`);
+    const rec2 = recordUsageForDaemonSession(session, { ledgerDir, now: t2 });
+    expect(rec2).toMatchObject({
+      model: '',
+      inputTokens: 2_000,
+      outputTokens: 200,
+      modelTotals: [
+        { model: 'claude-opus-4-1', inputTokens: 2_000, outputTokens: 200, cacheReadTokens: 0, cacheCreateTokens: 0 },
+        { model: 'claude-sonnet-4-5', inputTokens: 1_000, outputTokens: 100, cacheReadTokens: 0, cacheCreateTokens: 0 },
+      ],
+    });
+
+    appendFileSync(path, `${claudeModelLine('msg_b2', 'claude-opus-4-1', 500, 50)}\n`);
+    const rec3 = recordUsageForDaemonSession(session, { ledgerDir, now: t3 });
+    expect(rec3).toMatchObject({
+      model: 'claude-opus-4-1',
+      inputTokens: 500,
+      outputTokens: 50,
+      modelTotals: [
+        { model: 'claude-opus-4-1', inputTokens: 2_500, outputTokens: 250, cacheReadTokens: 0, cacheCreateTokens: 0 },
+        { model: 'claude-sonnet-4-5', inputTokens: 1_000, outputTokens: 100, cacheReadTokens: 0, cacheCreateTokens: 0 },
+      ],
+    });
+    expect(rec3?.costCny).toBeGreaterThan(0);
+
+    const lines = readLedgerRecords(ledgerDir);
+    expect(lines).toHaveLength(3);
+    expect(lines.some(r => r.model === '<synthetic>')).toBe(false);
+    expect(lines.flatMap(r => r.modelTotals ?? []).some(m => m.model === '<synthetic>')).toBe(false);
   });
 });

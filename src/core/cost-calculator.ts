@@ -23,6 +23,7 @@ import { estimateCostUsd, type ResolvedModelPricing, type TokenUsagePricingInput
 import {
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
+  SYNTHETIC_MODEL_PLACEHOLDER,
   type TranscriptEvent,
 } from '../services/claude-transcript.js';
 import { __resetCodexCompactionCountForTest, readCodexCompactionCount, readCodexCompactionObservation } from '../services/codex-compaction-count.js';
@@ -505,8 +506,10 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
   const hasPositiveUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0;
   if (hasPositiveUsage) {
     agg.latestUsageAtMs = entryTimestampMs(entry);
-    const entryModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    const rawModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    const entryModel = rawModel && rawModel !== SYNTHETIC_MODEL_PLACEHOLDER ? rawModel : '';
     if (entryModel) {
+      if (!agg.model) agg.model = entryModel;
       const previous = agg.modelTotals.get(entryModel);
       agg.modelTotals.set(entryModel, {
         model: entryModel,
@@ -534,7 +537,6 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
     agg.latestContextAtMs = entryTimestampMs(entry);
     agg.lastContextUsageOrdinal = agg.lineOrdinal;
   }
-  if (!agg.model && typeof msg.model === 'string') agg.model = msg.model;
   agg.turns++;
 }
 
