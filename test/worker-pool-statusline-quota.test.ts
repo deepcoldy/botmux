@@ -110,6 +110,32 @@ describe('getDaemonSessionUsageSnapshot × Claude statusline quota', () => {
       session: { sessionId: 's-agy-orch', model: 'gemini-pro-orchestrator-g1-pro' }, workingDir: '/repo',
     } as any, 'antigravity')).toEqual({ ...base, quota: { fiveHourPercent: 21, sevenDayPercent: 45 } });
 
+    // agy >= 1.6 writes slug `gemini-4-neon-high` in statusline while conv.db f21 observes `Gemini Neon (High)`
+    // (omitting the numeric generation token), and `gemini-pro-orchestrator` alongside `Orchestrator (Carbon)`
+    writeStatuslineSnapshot(dataDir, 's-agy-neon-v16', {
+      ts: now, model: 'gemini-4-neon-high', contextPercent: 89, fiveHourPercent: 11, sevenDayPercent: 19,
+    });
+    expect(getDaemonSessionUsageSnapshot({
+      session: { sessionId: 's-agy-neon-v16', model: 'gemini-4-neon-high' },
+      activeModel: 'Gemini Neon (High)',
+      workingDir: '/repo',
+    } as any, 'antigravity')).toEqual({
+      ...base,
+      quota: { contextPercent: 89, fiveHourPercent: 11, sevenDayPercent: 19 },
+    });
+
+    writeStatuslineSnapshot(dataDir, 's-agy-orch-carbon', {
+      ts: now, model: 'gemini-pro-orchestrator', fiveHourPercent: 12, sevenDayPercent: 24,
+    });
+    expect(getDaemonSessionUsageSnapshot({
+      session: { sessionId: 's-agy-orch-carbon', model: 'gemini-pro-orchestrator' },
+      activeModel: 'Orchestrator (Carbon)',
+      workingDir: '/repo',
+    } as any, 'antigravity')).toEqual({
+      ...base,
+      quota: { fiveHourPercent: 12, sevenDayPercent: 24 },
+    });
+
     // Cross-family switch (Claude 3P snapshot left on disk after switching to Gemini Neon) → rejected
     writeStatuslineSnapshot(dataDir, 's-agy-3p-stale', {
       ts: now, model: 'Claude Opus 5.5 (High)', fiveHourPercent: 60, sevenDayPercent: 15,
