@@ -4,7 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, resolve } from 'node:path';
+import { basename, dirname, join, resolve } from 'node:path';
 import { config } from '../src/config.js';
 import { createSession, getSession, init as initSessionStore, updateSession } from '../src/services/session-store.js';
 import { createLinboAdapter, toLinboModelCapabilities } from '../src/adapters/cli/linbo.js';
@@ -557,7 +557,10 @@ describe('Linbo CLI adapter registration and contracts', () => {
     const fakeBin = join(dir, 'fake-linbo.mjs');
     const modePath = join(dir, 'mode.txt');
     const logPath = join(dir, 'probe-calls.jsonl');
-    writeFileSync(fakeBin, `#!/usr/bin/env node
+    // The probe env narrows PATH to the test runtime's directory; resolve the
+    // fixture interpreter from this runtime so the shebang works under both
+    // vitest (node) and `bun test` (bun, whose bin dir has no `node` shim).
+    writeFileSync(fakeBin, `#!/usr/bin/env ${basename(process.execPath)}
 import { appendFileSync, readFileSync } from 'node:fs';
 const argv = process.argv.slice(2);
 appendFileSync(${JSON.stringify(logPath)}, JSON.stringify(argv) + '\\n');
