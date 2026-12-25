@@ -30,6 +30,7 @@ import {
   prepareOncallGroupInvite,
   refreshOncallSessionCard,
   snapshotOncallConversation,
+  type OncallCardRefreshOutcome,
 } from './oncall-handoff.js';
 import { resolveOncallUsername } from './oncall-identity.js';
 
@@ -132,9 +133,24 @@ export async function handleOncallGroupAction(data: CardActionData, appId: strin
     }
     if (existingRequest.forwardMode === 'none') return { toast: { type: 'info', content: '本次建群未启用对话交接' } };
     await forwardOncallConversation(source);
-    await refreshOncallSessionCard(source).catch(() => {});
+    let refreshOutcome: OncallCardRefreshOutcome | undefined;
+    try {
+      refreshOutcome = await refreshOncallSessionCard(source);
+    } catch (error) {
+      // A partial patch failure carries the per-card outcome on the AggregateError.
+      refreshOutcome = (error as { refreshOutcome?: OncallCardRefreshOutcome } | null)?.refreshOutcome;
+    }
     const after = store.getRequest(source);
-    if (after?.handoffError === 'restricted_merge') return oncallError(new Error('对话含受限消息，无法合并转交'));
+    if (after?.handoffError === 'restricted_merge') {
+      const restrictedContent = '对话含受限消息，无法合并转交';
+      // Suppress the generic slow-toast DM only when the clicked card itself was
+      // actually patched with this status. If the patch failed or the card is
+      // expired/withdrawn, omit afterAck so the wrapper fallback still notifies.
+      const clickedCardPatched = refreshOutcome?.patchedMessageIds.includes(source.messageId) === true;
+      return clickedCardPatched
+        ? { toast: { type: 'error' as const, content: restrictedContent }, afterAck: () => {} }
+        : { toast: { type: 'error' as const, content: restrictedContent } };
+    }
     return after?.conversationScopePending || pendingOncallMessageIds(after).length
       ? oncallError(new Error(after?.forwardingBlocked ? '转发结果未知且已超出去重窗口，请管理员核对，勿重复转发' : '部分对话尚未转交，请检查机器人在 Oncall 群内的权限后重试'))
       : { toast: { type: 'success', content: '对话交接已完成' } };

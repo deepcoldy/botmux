@@ -205,6 +205,28 @@ describe.skipIf(process.platform !== 'linux')('detached scheduled user credentia
     expect(result.body).toMatchObject({ ok: true, credential: 'late-detached-token' });
   });
 
+  it('allows a registered private scheduler background to resolve its user identity', async () => {
+    const task = store.updateTask(app, 'abcd1234', current => ({ ...current,
+      chatId: 'schedule-private', executionPosition: 'new-topic',
+      resultDelivery: { users: ['ou_bg'], chats: [] },
+    }));
+    expect(task).toBeDefined();
+    const exited = once(rootProcess, 'exit');
+    rootProcess.kill('SIGKILL');
+    await exited;
+    await startRequestRoot();
+    session.chatId = 'schedule-private:abcd1234:12345678-1234-1234-1234-123456789abc';
+    registrationDs.chatId = session.chatId;
+    ds = registrationDs;
+    const job = registerScheduledBackgroundExecution({ sessionDataDir: root, sessionId, peer: peer() });
+    expect(job).not.toBeNull();
+    ds = undefined;
+    vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue('private-background-token');
+    const result = await requestFromRegisteredRoot();
+    expect(result.status).toBe(200);
+    expect(result.body).toMatchObject({ appId: app, mode: 'user', credential: 'private-background-token' });
+  });
+
   it('refuses a session-principal fallback after the detached job is revoked during contact resolution', async () => {
     session.identityPrincipalOpenId = 'ou_new_principal';
     vi.spyOn(tokens, 'resolveUserToken').mockResolvedValue(null);

@@ -7,7 +7,7 @@ import {
 } from '../im/lark/content-audit.js';
 export { normalizeInteractiveCardInput, type NormalizedInteractiveCardResult } from '../core/interactive-card-input.js';
 import type { ManagedHookOrigin } from '../services/hook-runner.js';
-import type { OutboundMessageOptions } from '../im/lark/client.js';
+import type { OutboundMessageOptions, UploadFileOptions } from '../im/lark/client.js';
 import type { GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 
 export type SendMessageFn = (
@@ -102,7 +102,7 @@ export function validateSlashSend(raw: string): SlashSendValidation {
 }
 
 export type SendFileAttachmentsDeps = {
-  uploadFile: (appId: string, path: string) => Promise<string>;
+  uploadFile: (appId: string, path: string, opts?: UploadFileOptions) => Promise<string>;
   dispatch: (content: string, msgType: string) => Promise<string>;
   beforeEffect?: () => void | Promise<void>;
   onResult?: (index: number, outcome: { messageId: string } | { failed: true }) => void | Promise<void>;
@@ -134,7 +134,7 @@ export async function sendFileAttachments(
     let outcome: { messageId: string } | { failed: true };
     try {
       await deps.beforeEffect?.();
-      const fileKey = await deps.uploadFile(appId, fp);
+      const fileKey = await deps.uploadFile(appId, fp, { msgType: 'file' });
       await deps.beforeEffect?.();
       const messageId = await deps.dispatch(JSON.stringify({ file_key: fileKey }), 'file');
       sent.push(messageId);
@@ -261,7 +261,7 @@ export function validateVideoAttachments(
 }
 
 export type SendVideoAttachmentsDeps = {
-  uploadFile: (appId: string, path: string) => Promise<string>;
+  uploadFile: (appId: string, path: string, opts?: UploadFileOptions) => Promise<string>;
   uploadImage: (appId: string, path: string) => Promise<string>;
   dispatch: (content: string, msgType: string) => Promise<string>;
   // Optional: dispatch used for the FIRST successfully-sent video only. A
@@ -306,7 +306,7 @@ export async function sendVideoAttachments(
     let outcome: { messageId: string } | { failed: true };
     try {
       await deps.beforeEffect?.();
-      const fileKey = await deps.uploadFile(appId, video.videoPath);
+      const fileKey = await deps.uploadFile(appId, video.videoPath, { msgType: 'media' });
       await deps.beforeEffect?.();
       const imageKey = await deps.uploadImage(appId, video.coverPath);
       const content = JSON.stringify({
