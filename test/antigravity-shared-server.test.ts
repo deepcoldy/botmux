@@ -352,6 +352,31 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
       symlinkExpectedExe,
     )).toBe(false);
 
+    // Recorded exePath is itself a symlink into another directory
+    // (e.g. /usr/local/bin/agy -> /opt/antigravity/bin/agy): canonicalize the
+    // executable itself so the upgraded .old in the target dir still matches.
+    const targetBinDir = join(tempHome, 'opt', 'antigravity', 'bin');
+    const exeLinkDir = join(tempHome, 'usr-local-bin');
+    mkdirSync(targetBinDir, { recursive: true });
+    mkdirSync(exeLinkDir, { recursive: true });
+    const targetExe = join(targetBinDir, 'agy');
+    writeFileSync(targetExe, '');
+    const crossDirExeSymlink = join(exeLinkDir, 'agy');
+    symlinkSync(targetExe, crossDirExeSymlink);
+    expect(isMatchingAntigravityServerExe(targetExe, crossDirExeSymlink)).toBe(true);
+    expect(isMatchingAntigravityServerExe(
+      join(targetBinDir, 'agy.1234567890123456789.old'),
+      crossDirExeSymlink,
+    )).toBe(true);
+    expect(isMatchingAntigravityServerExe(
+      `${join(targetBinDir, 'agy.1234567890123456789.old')} (deleted)`,
+      crossDirExeSymlink,
+    )).toBe(true);
+    expect(isMatchingAntigravityServerExe(
+      join(otherBinDir, 'agy.1234567890123456789.old'),
+      crossDirExeSymlink,
+    )).toBe(false);
+
     // Negative cases: PID-reuse defense must reject cross-directory .old, unrelated binaries, and malformed suffixes
     expect(isMatchingAntigravityServerExe('/tmp/agy.123.old', '/opt/agy')).toBe(false);
     const rejected = [
@@ -468,6 +493,53 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
         throw err;
       },
     }).port).toBe(13733);
+  });
+
+  it('attests an upgraded server when recorded exePath is a symlink into another directory', () => {
+    const targetBinDir = join(tempHome, 'opt', 'antigravity', 'bin');
+    const exeLinkDir = join(tempHome, 'usr-local-bin');
+    const otherBinDir = join(tempHome, 'other-bin');
+    mkdirSync(targetBinDir, { recursive: true });
+    mkdirSync(exeLinkDir, { recursive: true });
+    mkdirSync(otherBinDir, { recursive: true });
+    const targetExe = join(targetBinDir, 'agy');
+    writeFileSync(targetExe, '');
+    const exeSymlink = join(exeLinkDir, 'agy');
+    symlinkSync(targetExe, exeSymlink);
+
+    writeServerFile(tempHome, {
+      schemaVersion: 1,
+      protocolVersion: 1,
+      pid: process.pid,
+      port: 13734,
+      csrfToken: 'valid-token',
+      mode: 'local',
+      version: '1.6.1',
+      exePath: exeSymlink,
+    });
+
+    const acceptedExeLinks = [
+      join(targetBinDir, 'agy.1234567890123456789.old'),
+      `${join(targetBinDir, 'agy.1234567890123456789.old')} (deleted)`,
+    ];
+    for (const exeLink of acceptedExeLinks) {
+      const discovered = discoverAntigravityCliServer({
+        home: tempHome,
+        platform: 'linux',
+        isProcessAlive: () => true,
+        readStartIdentity: () => 'start-id-1',
+        readExeLink: () => exeLink,
+      });
+      expect(discovered.port, exeLink).toBe(13734);
+    }
+
+    expect(() => discoverAntigravityCliServer({
+      home: tempHome,
+      platform: 'linux',
+      isProcessAlive: () => true,
+      readStartIdentity: () => 'start-id-1',
+      readExeLink: () => join(otherBinDir, 'agy.1234567890123456789.old'),
+    })).toThrow(/executable mismatch/);
   });
 });
 

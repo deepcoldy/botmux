@@ -92,8 +92,24 @@ function sameExecutableDirectory(
   const liveDir = dirname(resolve(liveExe));
   const expectedDir = dirname(resolve(expectedExePath));
   if (liveDir === expectedDir) return true;
+  // The recorded executable may itself be a symlink into another directory
+  // (e.g. /usr/local/bin/agy -> /opt/antigravity/bin/agy). Canonicalize the
+  // executable itself so the comparison uses its real target directory.
+  // When the recorded file is gone (in-place upgrade rename/unlink), fall back
+  // to canonicalizing its parent directory, which also covers symlinked home
+  // directories.
+  let expectedCanonicalDir: string;
   try {
-    return resolveRealpath(liveDir) === resolveRealpath(expectedDir);
+    expectedCanonicalDir = dirname(resolveRealpath(expectedExePath));
+  } catch {
+    try {
+      expectedCanonicalDir = resolveRealpath(expectedDir);
+    } catch {
+      return false;
+    }
+  }
+  try {
+    return resolveRealpath(liveDir) === expectedCanonicalDir;
   } catch {
     return false;
   }
@@ -107,9 +123,11 @@ function sameExecutableDirectory(
  * - Exact resolved path or basename match (after stripping a single trailing
  *   `" (deleted)"` suffix from an unlinked executable).
  * - In-place self-upgrade renames in the same directory (resolved via path
- *   or realpath for symlinked parent directories) of the form
- *   `<basename>.<digits>.old` (including `<basename>.<digits>.old (deleted)`
- *   if the renamed binary was subsequently unlinked).
+ *   or realpath for symlinked parent directories, and by canonicalizing the
+ *   recorded executable itself when it is a symlink into another directory)
+ *   of the form `<basename>.<digits>.old` (including
+ *   `<basename>.<digits>.old (deleted)` if the renamed binary was
+ *   subsequently unlinked).
  *
  * Rejects unrelated binaries, cross-directory `.old` paths, and malformed
  * suffixes to preserve PID-reuse attestation.
