@@ -6,6 +6,7 @@ import type {
 } from './types.js';
 import { ComposerIcon, type ComposerIconName } from './ComposerIcons.js';
 import type { ComposerFormat } from './composer-document.js';
+import { useT } from '../react-hooks.js';
 
 export function MentionPanel(props: {
   query: string;
@@ -18,26 +19,27 @@ export function MentionPanel(props: {
   onActiveIndexChange: (index: number) => void;
   onSelect: (member: UserBridgeMember) => void;
 }): React.JSX.Element {
+  const tr = useT();
   const entries: UserBridgeMember[] = [
-    ...(props.supportsMentionAll ? [{ id: 'all', name: '所有人', kind: 'user' as const, isAll: true }] : []),
+    ...(props.supportsMentionAll ? [{ id: 'all', name: tr('bridge.mention.allName'), kind: 'user' as const, isAll: true }] : []),
     ...props.members,
   ];
   return (
-    <div className="ub-popover ub-mention-panel" data-testid="mention-panel" role="dialog" aria-label="选择要提及的成员">
+    <div className="ub-popover ub-mention-panel" data-testid="mention-panel" role="dialog" aria-label={tr('bridge.mention.panelAria')}>
       <label className="ub-popover-search">
         <ComposerIcon name="search" size={15} />
         <input
           data-testid="mention-search"
-          aria-label="搜索成员"
-          placeholder="搜索姓名、拼音或英文名"
+          aria-label={tr('bridge.mention.searchAria')}
+          placeholder={tr('bridge.mention.searchPlaceholder')}
           value={props.query}
           onChange={event => props.onQueryChange(event.currentTarget.value)}
         />
       </label>
-      <div className="ub-mention-list" role="listbox" aria-label="成员列表">
-        {props.loading ? <div className="ub-popover-empty">正在加载成员…</div> : null}
+      <div className="ub-mention-list" role="listbox" aria-label={tr('bridge.mention.listAria')}>
+        {props.loading ? <div className="ub-popover-empty">{tr('bridge.mention.loading')}</div> : null}
         {!props.loading && props.error ? <div className="ub-popover-empty" role="alert">{props.error}</div> : null}
-        {!props.loading && !props.error && entries.length === 0 ? <div className="ub-popover-empty">没有匹配的成员</div> : null}
+        {!props.loading && !props.error && entries.length === 0 ? <div className="ub-popover-empty">{tr('bridge.mention.empty')}</div> : null}
         {!props.loading && !props.error ? entries.map((member, index) => (
           <button
             type="button"
@@ -54,14 +56,14 @@ export function MentionPanel(props: {
               {member.kind === 'bot' ? 'BOT' : (member.isAll ? '@' : member.name.slice(0, 1).toUpperCase())}
             </span>
             <span className="ub-member-copy">
-              <strong>{member.isAll ? '@所有人' : member.name}</strong>
-              <small>{member.enName || member.pinyin || (member.isAll ? '通知群内所有成员' : '')}</small>
+              <strong>{member.isAll ? tr('bridge.mention.allLabel') : member.name}</strong>
+              <small>{member.enName || member.pinyin || (member.isAll ? tr('bridge.mention.allHint') : '')}</small>
             </span>
             {member.kind === 'bot' ? <span className="ub-bot-badge">Bot</span> : null}
           </button>
         )) : null}
       </div>
-      <div className="ub-popover-foot">↑↓ 选择 · Enter 确认 · Esc 关闭</div>
+      <div className="ub-popover-foot">{tr('bridge.mention.footer')}</div>
     </div>
   );
 }
@@ -82,6 +84,7 @@ export function EmojiPanel(props: {
   onActiveGroupChange: (id: string) => void;
   onSelect: (emoji: EmojiPanelItem) => void;
 }): React.JSX.Element {
+  const tr = useT();
   const query = props.query.trim().toLocaleLowerCase();
   const group = props.groups.find(item => item.id === props.activeGroup);
   const allowed = group ? new Set(group.keys) : null;
@@ -90,18 +93,18 @@ export function EmojiPanel(props: {
     && (!query || `${emoji.label} ${emoji.key}`.toLocaleLowerCase().includes(query))
   ));
   return (
-    <div className="ub-popover ub-emoji-panel" data-testid="emoji-panel" role="dialog" aria-label="表情">
+    <div className="ub-popover ub-emoji-panel" data-testid="emoji-panel" role="dialog" aria-label={tr('bridge.emoji.panelAria')}>
       <label className="ub-popover-search">
         <ComposerIcon name="search" size={15} />
         <input
-          aria-label="搜索表情"
-          placeholder="搜索表情"
+          aria-label={tr('bridge.emoji.search')}
+          placeholder={tr('bridge.emoji.search')}
           value={props.query}
           onChange={event => props.onQueryChange(event.currentTarget.value)}
         />
       </label>
       {props.groups.length > 1 ? (
-        <div className="ub-emoji-groups" role="tablist" aria-label="表情分组">
+        <div className="ub-emoji-groups" role="tablist" aria-label={tr('bridge.emoji.groupsAria')}>
           {props.groups.map(item => (
             <button
               type="button"
@@ -114,16 +117,16 @@ export function EmojiPanel(props: {
           ))}
         </div>
       ) : null}
-      <div className="ub-emoji-grid" role="listbox" aria-label="表情列表">
-        {props.loading ? <div className="ub-popover-empty">正在加载表情…</div> : null}
-        {!props.loading && visible.length === 0 ? <div className="ub-popover-empty">没有匹配的表情</div> : null}
+      <div className="ub-emoji-grid" role="listbox" aria-label={tr('bridge.emoji.listAria')}>
+        {props.loading ? <div className="ub-popover-empty">{tr('bridge.emoji.loading')}</div> : null}
+        {!props.loading && visible.length === 0 ? <div className="ub-popover-empty">{tr('bridge.emoji.empty')}</div> : null}
         {!props.loading ? visible.map(emoji => (
           <button
             type="button"
             className="ub-emoji-option"
             key={`${emoji.key}:${emoji.label}`}
             title={emoji.label}
-            aria-label={`插入表情 ${emoji.label}`}
+            aria-label={tr('bridge.emoji.insertAria', { label: emoji.label })}
             onMouseDown={event => event.preventDefault()}
             onClick={() => props.onSelect(emoji)}
           >
@@ -145,42 +148,46 @@ export function EmojiPanel(props: {
           </button>
         )) : null}
       </div>
-      <div className="ub-popover-foot">{props.native ? '原生表情 · 点击插入' : '常用表情 · 点击插入'}</div>
+      <div className="ub-popover-foot">{props.native ? tr('bridge.emoji.footerNative') : tr('bridge.emoji.footerCommon')}</div>
     </div>
   );
 }
 
-const FORMAT_ITEMS: Array<{ id: ComposerFormat; label: string; text?: string; icon?: ComposerIconName }> = [
-  { id: 'bold', label: '加粗', text: 'B' },
-  { id: 'italic', label: '斜体', text: 'I' },
-  { id: 'strikeThrough', label: '删除线', text: 'S' },
-  { id: 'inlineCode', label: '行内代码', text: '</>' },
-  { id: 'codeBlock', label: '代码块', text: '{ }' },
-  { id: 'link', label: '链接', icon: 'link' },
-  { id: 'unorderedList', label: '无序列表', text: '• ≡' },
-  { id: 'orderedList', label: '有序列表', text: '1. ≡' },
-  { id: 'quote', label: '引用', icon: 'quote' },
+const FORMAT_ITEMS: Array<{ id: ComposerFormat; labelKey: string; text?: string; icon?: ComposerIconName }> = [
+  { id: 'bold', labelKey: 'bridge.format.bold', text: 'B' },
+  { id: 'italic', labelKey: 'bridge.format.italic', text: 'I' },
+  { id: 'strikeThrough', labelKey: 'bridge.format.strikeThrough', text: 'S' },
+  { id: 'inlineCode', labelKey: 'bridge.format.inlineCode', text: '</>' },
+  { id: 'codeBlock', labelKey: 'bridge.format.codeBlock', text: '{ }' },
+  { id: 'link', labelKey: 'bridge.format.link', icon: 'link' },
+  { id: 'unorderedList', labelKey: 'bridge.format.unorderedList', text: '• ≡' },
+  { id: 'orderedList', labelKey: 'bridge.format.orderedList', text: '1. ≡' },
+  { id: 'quote', labelKey: 'bridge.format.quote', icon: 'quote' },
 ];
 
 export function FormatToolbar(props: {
   onAction: (format: ComposerFormat) => void;
 }): React.JSX.Element {
+  const tr = useT();
   return (
-    <div className="ub-format-toolbar" data-testid="format-toolbar" role="toolbar" aria-label="富文本格式">
-      {FORMAT_ITEMS.map(item => (
-        <button
-          type="button"
-          key={item.id}
-          className={`ub-format-button ub-format-${item.id}`}
-          aria-label={item.label}
-          title={item.label}
-          data-testid={`format-${item.id}`}
-          onMouseDown={event => event.preventDefault()}
-          onClick={() => props.onAction(item.id)}
-        >
-          {item.icon ? <ComposerIcon name={item.icon} size={15} /> : item.text}
-        </button>
-      ))}
+    <div className="ub-format-toolbar" data-testid="format-toolbar" role="toolbar" aria-label={tr('bridge.format.toolbarAria')}>
+      {FORMAT_ITEMS.map(item => {
+        const label = tr(item.labelKey);
+        return (
+          <button
+            type="button"
+            key={item.id}
+            className={`ub-format-button ub-format-${item.id}`}
+            aria-label={label}
+            title={label}
+            data-testid={`format-${item.id}`}
+            onMouseDown={event => event.preventDefault()}
+            onClick={() => props.onAction(item.id)}
+          >
+            {item.icon ? <ComposerIcon name={item.icon} size={15} /> : item.text}
+          </button>
+        );
+      })}
     </div>
   );
 }
@@ -190,10 +197,11 @@ export function LinkPopover(props: {
   onChange: (value: string) => void;
   onSubmit: () => void;
 }): React.JSX.Element {
+  const tr = useT();
   return (
-    <div className="ub-popover ub-link-popover" data-testid="link-popover" role="dialog" aria-label="插入链接">
+    <div className="ub-popover ub-link-popover" data-testid="link-popover" role="dialog" aria-label={tr('bridge.link.insert')}>
       <label>
-        <span>链接地址</span>
+        <span>{tr('bridge.link.urlLabel')}</span>
         <input
           autoFocus
           type="url"
@@ -208,7 +216,7 @@ export function LinkPopover(props: {
           }}
         />
       </label>
-      <button type="button" onClick={props.onSubmit}>插入链接</button>
+      <button type="button" onClick={props.onSubmit}>{tr('bridge.link.insert')}</button>
     </div>
   );
 }
