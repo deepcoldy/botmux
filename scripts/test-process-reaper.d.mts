@@ -79,6 +79,8 @@ export interface ReapRegisteredProcessesOptions {
   env?: NodeJS.ProcessEnv;
   /** Shared socket-probe corroboration budget across sockets (default 30000ms). */
   reconcileDeadlineMs?: number;
+  /** Bound pending-client wait before reporting startup_unsettled (default 15000ms). */
+  startupCapMs?: number;
 }
 export declare function reapRegisteredTestProcesses(
   root: string,
