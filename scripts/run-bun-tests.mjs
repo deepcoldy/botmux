@@ -567,6 +567,16 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // Readiness/test budgets stay intact; the harness afterEach kills every
   // generation's worker/CLI/tmux server and removes its temp root.
   'test/worker-runtime-reservation-late.integration.test.ts',
+  // --- 2026-12-25 tmux cleanup protocol wave (run 51781908749 head c87ec6e) ---
+  // The reaper unit suite spawns many real tmux servers/holders and the runner
+  // integration spawns the full Bun runner; both run real process trees with
+  // wall-clock settle budgets (5-30s). In the parallel pool under the #6134
+  // self-hosted saturation wave their sibling files starve spawns and fd
+  // release, so cases hit their budgets (shard 10/12: holder release,
+  // dead+live sweep, custom-socket registry, client-exit recheck). Pin both to
+  // the serial tail; the runner integration also remains the #6225 subject.
+  'test/tmux-process-reaper.test.ts',
+  'test/bun-runner-process-reaper.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
