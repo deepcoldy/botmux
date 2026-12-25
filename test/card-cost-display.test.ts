@@ -555,6 +555,7 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     BOTMUX_LARK_APP_ID: process.env.BOTMUX_LARK_APP_ID,
     BOTMUX_COST_DISPLAY: process.env.BOTMUX_COST_DISPLAY,
     BOTMUX_CARD_PRICING: process.env.BOTMUX_CARD_PRICING,
+    BOTMUX_BOT_INDEX: process.env.BOTMUX_BOT_INDEX,
   };
 
   beforeEach(() => {
@@ -564,6 +565,7 @@ describe('costDisplay config normalization, env fallback, and store persistence'
     delete process.env.BOTMUX_LARK_APP_ID;
     delete process.env.BOTMUX_COST_DISPLAY;
     delete process.env.BOTMUX_CARD_PRICING;
+    delete process.env.BOTMUX_BOT_INDEX;
     botRegistry.__testOnly_resetBotRegistry();
   });
 
@@ -651,6 +653,40 @@ describe('costDisplay config normalization, env fallback, and store persistence'
       pricing: { usdCny: 7.1 },
     } as any);
     expect(botRegistry.resolveBotPricingOverrides('app_priced')).toEqual({ usdCny: 7.1 });
+  });
+
+  it('selects the raw bots.json row by BOTMUX_BOT_INDEX for duplicate appId rows', () => {
+    // Duplicate hosted/direct rows share an appId; a later disabled slot keeps
+    // its array index and must not overwrite the running slot's pricing.
+    writeFileSync(botsFile, JSON.stringify([
+      { larkAppId: 'app_dup', larkAppSecret: 's', pricing: { usdCny: 7.5 } },
+      { larkAppId: 'app_dup', larkAppSecret: 's', disabled: true, pricing: { usdCny: 99 } },
+    ]));
+    process.env.BOTMUX_BOT_INDEX = '0';
+    expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
+
+    // Two enabled duplicates are legitimate (hosted/direct): the index still
+    // selects the exact raw row rather than last-row-wins.
+    writeFileSync(botsFile, JSON.stringify([
+      { larkAppId: 'app_dup', larkAppSecret: 's', pricing: { usdCny: 7.5 } },
+      { larkAppId: 'app_dup', larkAppSecret: 's', pricing: { usdCny: 8.8 } },
+    ]));
+    expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
+
+    // Without an index (CLI pane strips BOTMUX_BOT_INDEX), multiple enabled
+    // matches are ambiguous: do not guess a row, use the worker-injected env.
+    delete process.env.BOTMUX_BOT_INDEX;
+    process.env.BOTMUX_LARK_APP_ID = 'app_dup';
+    process.env.BOTMUX_CARD_PRICING = JSON.stringify({ usdCny: 7.5 });
+    expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
+
+    // A unique enabled row is still authoritative over a later disabled dup.
+    process.env.BOTMUX_CARD_PRICING = JSON.stringify({ usdCny: 9.9 });
+    writeFileSync(botsFile, JSON.stringify([
+      { larkAppId: 'app_dup', larkAppSecret: 's', pricing: { usdCny: 7.5 } },
+      { larkAppId: 'app_dup', larkAppSecret: 's', disabled: true, pricing: { usdCny: 99 } },
+    ]));
+    expect(botRegistry.resolveBotPricingOverrides('app_dup')).toEqual({ usdCny: 7.5 });
   });
 
   it('registers costDisplay in bot-config-store and persists sparsely via card-prefs-store', async () => {

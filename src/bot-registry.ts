@@ -4167,12 +4167,20 @@ let brandLabelCache: { mtimeMs: number; map: Map<string, string | undefined> } |
 let usageDisplayCache: { mtimeMs: number; map: Map<string, UsageDisplayMode> } | null = null;
 let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
 let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
+interface PricingDiskEntry {
+  appId: string | undefined;
+  disabled: boolean;
+  pricing: PricingOverrides | undefined;
+}
+
 let pricingOverridesCache: {
   path: string;
   mtimeMs: number;
   ctimeMs: number;
   size: number;
-  map: Map<string, PricingOverrides | undefined>;
+  /** Index-aligned with the raw bots.json array (disabled slots keep position). */
+  entries: PricingDiskEntry[];
+  byAppId: Map<string, number[]>;
 } | null = null;
 let replyStyleCache: { mtimeMs: number; map: Map<string, ReplyStyleConfig | undefined> } | null = null;
 
@@ -4420,12 +4428,44 @@ export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
 }
 
 /**
+ * Choose the bots.json row this process runs as. Duplicate hosted/direct rows
+ * can share one larkAppId, and disabled rows keep their raw array slot, so a
+ * last-row-wins Map may return another slot's pricing. The supervisor pins the
+ * exact slot via BOTMUX_BOT_INDEX (still present in the worker control process,
+ * stripped from CLI panes). Without that index, trust disk only when exactly
+ * one enabled row matches; multiple enabled duplicates are ambiguous and the
+ * caller should use the worker-transported own-bot env snapshot instead.
+ */
+function selectPricingDiskEntry(
+  cache: NonNullable<typeof pricingOverridesCache>,
+  larkAppId: string,
+): { status: 'found'; pricing: PricingOverrides | undefined }
+  | { status: 'ambiguous' } {
+  const indexRaw = process.env.BOTMUX_BOT_INDEX;
+  if (indexRaw !== undefined && /^\d+$/.test(indexRaw)) {
+    const indexed = cache.entries[Number(indexRaw)];
+    if (indexed && indexed.appId === larkAppId) {
+      return { status: 'found', pricing: indexed.pricing };
+    }
+  }
+  const indices = cache.byAppId.get(larkAppId) ?? [];
+  const enabled = indices
+    .map((i) => cache.entries[i])
+    .filter((entry): entry is PricingDiskEntry => entry !== undefined && !entry.disabled);
+  if (enabled.length === 1) return { status: 'found', pricing: enabled[0]!.pricing };
+  if (enabled.length > 1) return { status: 'ambiguous' };
+  // No enabled row (missing, or disabled-only): the disk is not authoritative
+  // for a running process; let the own-bot env snapshot answer.
+  return { status: 'ambiguous' };
+}
+
+/**
  * Raw per-bot `pricing` overrides (custom `usdCny` / model prices) for transport
  * into sandboxed / offline `botmux send` processes that cannot read bots.json.
  * Live registry first, mtime-cached disk bots.json second (so worker processes
  * and host CLIs that never populate `bots` still read configured overrides),
  * own-bot `BOTMUX_CARD_PRICING` env fallback for sandboxed / remote sessions
- * where bots.json is unreadable.
+ * where bots.json is unreadable or the row is ambiguous (duplicate appId).
  * Returns undefined when the bot or its pricing block is unavailable; callers
  * must then fall back to the built-in table + default rate (display only).
  */
@@ -4444,25 +4484,39 @@ export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides 
         || pricingOverridesCache.size !== stat.size
       ) {
         const raw = JSON.parse(readFileSync(path, 'utf-8'));
-        const map = new Map<string, PricingOverrides | undefined>();
-        if (Array.isArray(raw)) {
-          for (const entry of raw) {
-            if (entry && typeof entry.larkAppId === 'string') {
-              map.set(entry.larkAppId, normalizePricingOverrides(entry.pricing));
-            }
-          }
-        }
+        const entries: PricingDiskEntry[] = Array.isArray(raw)
+          ? raw.map((value: unknown): PricingDiskEntry => {
+              if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                return { appId: undefined, disabled: false, pricing: undefined };
+              }
+              const entry = value as Record<string, unknown>;
+              return {
+                appId: typeof entry.larkAppId === 'string' ? entry.larkAppId : undefined,
+                disabled: isBotEntryDisabled(entry),
+                pricing: normalizePricingOverrides(entry.pricing),
+              };
+            })
+          : [];
+        const byAppId = new Map<string, number[]>();
+        entries.forEach((entry, index) => {
+          if (entry.appId === undefined) return;
+          const indices = byAppId.get(entry.appId);
+          if (indices) indices.push(index);
+          else byAppId.set(entry.appId, [index]);
+        });
         pricingOverridesCache = {
           path,
           mtimeMs: stat.mtimeMs,
           ctimeMs: stat.ctimeMs,
           size: stat.size,
-          map,
+          entries,
+          byAppId,
         };
       }
-      if (pricingOverridesCache.map.has(larkAppId)) {
-        return pricingOverridesCache.map.get(larkAppId);
-      }
+      const selection = selectPricingDiskEntry(pricingOverridesCache, larkAppId);
+      if (selection.status === 'found') return selection.pricing;
+      // Ambiguous (duplicate enabled rows without an index, or disabled-only):
+      // do not guess a row; fall through to the own-bot env snapshot.
     } catch { /* isolated send: disk is intentionally unreadable */ }
   }
   if (process.env.BOTMUX_LARK_APP_ID === larkAppId
