@@ -396,6 +396,27 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
     symlinkSync(join('..', 'opt', 'antigravity', 'bin', 'agy'), relativeExeSymlink);
     expect(isMatchingAntigravityServerExe(oldImage, relativeExeSymlink)).toBe(true);
 
+    // Bypass 1: a .old file located in the LINK directory must not be accepted
+    // via the lexical parent shortcut when the recorded exe is a symlink.
+    expect(isMatchingAntigravityServerExe(
+      join(exeLinkDir, 'agy.1234567890123456789.old'),
+      crossDirExeSymlink,
+    )).toBe(false);
+
+    // Bypass 2: the symlink target parent is missing while the link's parent is
+    // itself an alias to the live directory. The unresolvable symlink target
+    // must fail closed instead of falling back to the link parent.
+    const aliasLiveDir = join(tempHome, 'alias-real', 'bin');
+    const aliasParentLink = join(tempHome, 'alias-link');
+    mkdirSync(aliasLiveDir, { recursive: true });
+    symlinkSync(join(tempHome, 'alias-real'), aliasParentLink);
+    const brokenExeSymlink = join(aliasParentLink, 'bin', 'agy');
+    symlinkSync(join(tempHome, 'missing-target-parent', 'target', 'agy'), brokenExeSymlink);
+    expect(isMatchingAntigravityServerExe(
+      join(aliasLiveDir, 'agy.456.old'),
+      brokenExeSymlink,
+    )).toBe(false);
+
     // Negative cases: PID-reuse defense must reject cross-directory .old, unrelated binaries, and malformed suffixes
     expect(isMatchingAntigravityServerExe('/tmp/agy.123.old', '/opt/agy')).toBe(false);
     const rejected = [
@@ -560,6 +581,16 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
       readExeLink: () => join(otherBinDir, 'agy.1234567890123456789.old'),
     })).toThrow(/executable mismatch/);
 
+    // Bypass 1: a .old in the link directory must not pass via the lexical
+    // parent shortcut when the recorded exePath is a symlink elsewhere.
+    expect(() => discoverAntigravityCliServer({
+      home: tempHome,
+      platform: 'linux',
+      isProcessAlive: () => true,
+      readStartIdentity: () => 'start-id-1',
+      readExeLink: () => join(exeLinkDir, 'agy.1234567890123456789.old'),
+    })).toThrow(/executable mismatch/);
+
     // Dangling window: target renamed away and replacement not yet written.
     rmSync(targetExe);
     for (const exeLink of acceptedExeLinks) {
@@ -578,6 +609,34 @@ describe('Antigravity shared CLI server discovery & attestation', () => {
       isProcessAlive: () => true,
       readStartIdentity: () => 'start-id-1',
       readExeLink: () => join(otherBinDir, 'agy.1234567890123456789.old'),
+    })).toThrow(/executable mismatch/);
+  });
+
+  it('fails closed when a known exe symlink target cannot resolve despite a link-parent alias', () => {
+    const liveDir = join(tempHome, 'alias-real', 'bin');
+    const aliasParentLink = join(tempHome, 'alias-link');
+    mkdirSync(liveDir, { recursive: true });
+    symlinkSync(join(tempHome, 'alias-real'), aliasParentLink);
+    const brokenExeSymlink = join(aliasParentLink, 'bin', 'agy');
+    symlinkSync(join(tempHome, 'missing-target-parent', 'target', 'agy'), brokenExeSymlink);
+
+    writeServerFile(tempHome, {
+      schemaVersion: 1,
+      protocolVersion: 1,
+      pid: process.pid,
+      port: 13735,
+      csrfToken: 'valid-token',
+      mode: 'local',
+      version: '1.6.1',
+      exePath: brokenExeSymlink,
+    });
+
+    expect(() => discoverAntigravityCliServer({
+      home: tempHome,
+      platform: 'linux',
+      isProcessAlive: () => true,
+      readStartIdentity: () => 'start-id-1',
+      readExeLink: () => join(liveDir, 'agy.456.old'),
     })).toThrow(/executable mismatch/);
   });
 });

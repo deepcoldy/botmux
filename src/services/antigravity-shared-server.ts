@@ -84,6 +84,16 @@ function stripLinuxDeletedSuffix(path: string): string {
     : path;
 }
 
+type RecordedExeKind = 'symlink' | 'present' | 'absent' | 'inaccessible';
+
+function classifyRecordedExe(expectedExePath: string): RecordedExeKind {
+  try {
+    return lstatSync(expectedExePath).isSymbolicLink() ? 'symlink' : 'present';
+  } catch (err) {
+    return (err as NodeJS.ErrnoException)?.code === 'ENOENT' ? 'absent' : 'inaccessible';
+  }
+}
+
 function sameExecutableDirectory(
   liveExe: string,
   expectedExePath: string,
@@ -91,8 +101,14 @@ function sameExecutableDirectory(
 ): boolean {
   const liveDir = dirname(resolve(liveExe));
   const expectedDir = dirname(resolve(expectedExePath));
-  if (liveDir === expectedDir) return true;
-  const expectedCanonicalDir = resolveExpectedExeDirectory(expectedExePath, expectedDir, resolveRealpath);
+  const kind = classifyRecordedExe(expectedExePath);
+  // The lexical parent directory is authoritative only when the recorded
+  // executable is a regular file that is present or was renamed away. When
+  // the final component is itself a symlink into another directory, the lexical
+  // parent is the link directory, not the target/install directory, so skip
+  // this shortcut and canonicalize the target instead.
+  if ((kind === 'present' || kind === 'absent') && liveDir === expectedDir) return true;
+  const expectedCanonicalDir = resolveExpectedExeDirectory(expectedExePath, expectedDir, kind, resolveRealpath);
   if (!expectedCanonicalDir) return false;
   try {
     return resolveRealpath(liveDir) === expectedCanonicalDir;
@@ -102,27 +118,33 @@ function sameExecutableDirectory(
 }
 
 /**
- * Canonical directory of the executable recorded in `cli-server.json`.
+ * Canonical install directory of the executable recorded in `cli-server.json`.
  *
  * The recorded path may be a symlink into another directory
- * (e.g. `/usr/local/bin/agy -> /opt/antigravity/bin/agy`). During an in-place
- * upgrade rename the symlink can be temporarily dangling (the target has been
- * renamed to `<base>.<digits>.old` but the replacement is not written yet), so
- * `realpath` on the executable fails. In that window resolve the symlink chain
- * via `readlink` (relative targets included) and canonicalize the target's
- * parent directory, which still exists. Falls back to the recorded parent
- * directory for a plain renamed-away file and symlinked HOME directories.
+ * (e.g. `/usr/local/bin/agy -> /opt/antigravity/bin/agy`). For a symlink the
+ * target directory is authoritative: during an in-place upgrade rename the
+ * link can be temporarily dangling (target renamed to `<base>.<digits>.old`,
+ * replacement not yet written), so resolve the link chain via `readlink`
+ * (relative targets included) and canonicalize the target's parent. If that
+ * target directory cannot be resolved, fail closed — never substitute the
+ * link's own parent, which may be an unrelated directory or symlink alias.
+ *
+ * For a plain recorded file (present or renamed away) the parent directory is
+ * the install directory; canonicalizing it also covers symlinked parent
+ * directories (e.g. a symlinked HOME).
  */
 function resolveExpectedExeDirectory(
   expectedExePath: string,
   expectedDir: string,
+  kind: RecordedExeKind,
   resolveRealpath: (path: string) => string,
 ): string | undefined {
   try {
     return dirname(resolveRealpath(expectedExePath));
   } catch {
-    const danglingTargetDir = resolveDanglingSymlinkTargetDir(expectedExePath, resolveRealpath);
-    if (danglingTargetDir) return danglingTargetDir;
+    if (kind === 'symlink') {
+      return resolveSymlinkTargetDir(expectedExePath, resolveRealpath);
+    }
     try {
       return resolveRealpath(expectedDir);
     } catch {
@@ -131,7 +153,7 @@ function resolveExpectedExeDirectory(
   }
 }
 
-function resolveDanglingSymlinkTargetDir(
+function resolveSymlinkTargetDir(
   expectedExePath: string,
   resolveRealpath: (path: string) => string,
 ): string | undefined {
