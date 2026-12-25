@@ -1949,16 +1949,21 @@ describe('long & out-of-order task list presentation and 30KB budget preservatio
     expect(extractInteractiveCardReplyText(JSON.parse(tightOutOfOrderRaw)) ?? '')
       .not.toContain('CompactStep-12');
 
-    // Streaming Card (Card 1.0) also folds out-of-order long plans while keeping the active step visible.
+    // Streaming Card (Card 1.0) keeps the active step in the compact summary and
+    // retains the complete out-of-order plan in the collapsed details panel.
     const streamRaw = buildStreamingCard('sess_1', 'om_root_1', '', '长任务', '', 'working', 'claude-code', 'hidden',
       'nonce1', undefined, false, false, 'zh', undefined, undefined, false,
       { context: null, tokens: null, taskProgress: outOfOrderPlan });
-    const streamPlanEl = JSON.parse(streamRaw).elements.find((e: any) => e.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
-    expect(streamPlanEl?.tag).toBe('markdown');
-    const streamLines = (streamPlanEl.content as string).split('\n').slice(1);
-    expect(streamLines.length).toBeLessThan(14);
-    expect(streamPlanEl.content).toContain('CompactStep-1');
-    expect(streamPlanEl.content).toContain('CompactStep-12');
+    const streamElements = JSON.parse(streamRaw).elements;
+    const streamPlanEl = streamElements.find((e: any) => e.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
+    expect(streamPlanEl?.tag).toBe('div');
+    expect(streamPlanEl.text.content).toContain('CompactStep-12');
+    const streamDetailEl = streamElements.find((e: any) => e.element_id === `${TASK_PROGRESS_STREAM_ELEMENT_ID}_details`);
+    expect(streamDetailEl?.tag).toBe('collapsible_panel');
+    const streamLines = (streamDetailEl.elements[0].content as string).split('\n');
+    expect(streamLines.length).toBe(14);
+    expect(streamLines.join('\n')).toContain('CompactStep-1');
+    expect(streamLines.join('\n')).toContain('CompactStep-12');
     expect(parseRenderedTodoAccounting(streamLines).accountedTotal).toBe(14);
 
     // Ultra-full final card with <150 bytes remaining drops task progress cleanly rather than overflowing.

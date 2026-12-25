@@ -11,6 +11,7 @@ import type {
   GatewayTrustedTurnIdentity,
   GatewayReadOnlyPolicy,
   GatewayOwnerSendSignatureProvider,
+  GatewaySubstituteSessionReadCapability,
 } from './gateway.js';
 import { acceptMcpGatewayHandshake, mcpGatewayAuthTokenPath } from './socket-auth.js';
 import { ensurePrivateGatewayDir, sessionMcpGatewaySocketDir } from './socket-dir.js';
@@ -80,6 +81,7 @@ export async function startSessionMcpGatewayHost(opts: {
   protectedEgressSocketPath?: string;
   ownerSendSignature?: GatewayOwnerSendSignatureProvider;
   readOnly?: GatewayReadOnlyPolicy;
+  substituteSessionRead?: GatewaySubstituteSessionReadCapability;
   onError?: (error: Error) => void;
 }): Promise<SessionMcpGatewayHost> {
   // Workers also import this module for socket paths. Load the SDK only
@@ -132,6 +134,7 @@ export async function startSessionMcpGatewayHost(opts: {
         protectedEgressSocketPath: opts.protectedEgressSocketPath,
         ownerSendSignature: opts.ownerSendSignature,
         readOnly: opts.readOnly,
+        substituteSessionRead: opts.substituteSessionRead,
       });
       let gatewayClose: Promise<void> | undefined;
       const closeGateway = (): Promise<void> => {
