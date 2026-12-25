@@ -741,7 +741,7 @@ jobs:
         run: bun run test:bun:self-check
       - name: Bun targeted tests (changed tests + runtime canaries)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode == 'targeted' && matrix.shard == 1
-        run: bash scripts/ci-private-pid-run.sh bun run test:bun -- --files-from "$RUNNER_TEMP/bun-target-files.txt"
+        run: bun run test:bun -- --files-from "$RUNNER_TEMP/bun-target-files.txt"
       - name: Bun tests (shard ${{ matrix.shard }}/12)
         if: steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip'
         # Keep the runner's default file concurrency (the formula clamps to 4 on
@@ -753,10 +753,7 @@ jobs:
         # duration-balanced 12-way split plus the 25-minute job cap is the
         # long-tail fix; do not re-add a pool cap without re-running the full
         # sharded suite under load.
-        # A shared self-hosted host can expose other jobs' same-uid, unreadable
-        # tmux fd directories. Give the whole Bun step a private PID namespace
-        # and /proc instead of weakening the reaper's fail-closed ownership proof.
-        run: bash scripts/ci-private-pid-run.sh bun run test:bun -- --shard=${{ matrix.shard }}/12 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
+        run: bun run test:bun -- --shard=${{ matrix.shard }}/12 --timings-output=artifacts/bun-shard-${{ matrix.shard }}.json
       - name: Upload Bun file timings (including partial failures)
         if: ${{ always() && steps.pr-gate.outputs.docs_only != 'true' && steps.pr-gate.outputs.bun_mode != 'targeted' && steps.pr-gate.outputs.bun_mode != 'skip' }}
         uses: actions/upload-artifact@v4
