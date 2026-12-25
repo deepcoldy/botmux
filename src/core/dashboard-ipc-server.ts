@@ -643,6 +643,7 @@ import {
   docWatchAnchor,
   isDocNativeWatchSubscription,
   isPollingDocTriggerMode,
+  docWatchModeGate,
   type CommentTriggerMode,
   type DocSubscription,
 } from '../services/doc-subs-store.js';
@@ -999,6 +1000,7 @@ import {
   ownerReadDelegationEnabledForWorker,
   ownerReadDelegationFreshAt,
   isReadOnlyOwnerReadRequest,
+  ownerDocumentEditRequestDecision,
   ownerReadDelegationAuditLine,
   type OwnerReadTurnIdentity,
 } from './owner-read-delegation.js';
@@ -6926,21 +6928,40 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     || !boundLarkToolRequest(req, params.sessionId, targetLarkAppId, botConfig)) {
     return jsonRes(res, 403, { ok: false, error: 'lark_tool_session_unavailable' });
   }
-  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRequest', 'documentId', 'botRequest', 'ownerReadOnly', 'ownerReadRequest'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
+  if (!body || Object.keys(body).some(key => !['mode', 'as', 'policyOnly', 'machineCredential', 'documentRequest', 'documentId', 'botRequest', 'ownerReadOnly', 'ownerReadRequest', 'ownerDocumentEditOnly', 'ownerDocumentEditDocumentId', 'ownerDocumentEditRequest'].includes(key)) || !['bot', 'user'].includes(String(body.mode))
     || body.policyOnly !== undefined && typeof body.policyOnly !== 'boolean'
     || body.machineCredential !== undefined && (body.machineCredential !== true || body.mode !== 'user' || body.policyOnly === true)
     || (body.as !== undefined && (body.mode !== 'user' || typeof body.as !== 'string'))
     || body.documentId !== undefined && (typeof body.documentId !== 'string' || !larkDocumentId(body.documentId))
-    || body.documentRequest !== undefined && (body.policyOnly === true || body.machineCredential === true || body.as !== undefined)
-    || body.botRequest !== undefined && (body.mode !== 'bot' || body.policyOnly !== undefined || body.documentRequest !== undefined || body.documentId !== undefined || body.machineCredential !== undefined || body.as !== undefined)
+    || body.documentRequest !== undefined && (body.policyOnly === true || body.machineCredential === true || body.as !== undefined
+      || body.ownerReadOnly !== undefined || body.ownerReadRequest !== undefined
+      || body.ownerDocumentEditOnly !== undefined || body.ownerDocumentEditDocumentId !== undefined || body.ownerDocumentEditRequest !== undefined)
+    || body.botRequest !== undefined && (body.mode !== 'bot' || body.policyOnly !== undefined || body.documentRequest !== undefined || body.documentId !== undefined || body.machineCredential !== undefined || body.as !== undefined
+      || body.ownerReadOnly !== undefined || body.ownerReadRequest !== undefined
+      || body.ownerDocumentEditOnly !== undefined || body.ownerDocumentEditDocumentId !== undefined || body.ownerDocumentEditRequest !== undefined)
     || body.ownerReadOnly !== undefined && (typeof body.ownerReadOnly !== 'boolean' || body.mode !== 'user'
       || body.policyOnly === true || body.machineCredential === true || body.documentRequest !== undefined
-      || body.documentId !== undefined || body.botRequest !== undefined || body.as !== undefined)
+      || body.documentId !== undefined || body.botRequest !== undefined || body.as !== undefined
+      || body.ownerReadRequest !== undefined || body.ownerDocumentEditOnly !== undefined
+      || body.ownerDocumentEditDocumentId !== undefined || body.ownerDocumentEditRequest !== undefined)
     || body.ownerReadRequest !== undefined && (body.mode !== 'user' || body.policyOnly === true
       || body.machineCredential === true || body.documentRequest !== undefined || body.documentId !== undefined
-      || body.botRequest !== undefined || body.as !== undefined || body.ownerReadOnly !== undefined)
+      || body.botRequest !== undefined || body.as !== undefined || body.ownerReadOnly !== undefined
+      || body.ownerDocumentEditOnly !== undefined || body.ownerDocumentEditDocumentId !== undefined || body.ownerDocumentEditRequest !== undefined)
     || body.ownerReadRequest !== undefined && rawBody.length > 1024 * 1024
-    || body.documentRequest === undefined && body.botRequest === undefined && body.ownerReadRequest === undefined && rawBody.length > 4096) {
+    || body.ownerDocumentEditOnly !== undefined && (typeof body.ownerDocumentEditOnly !== 'boolean' || body.mode !== 'user'
+      || body.policyOnly === true || body.machineCredential === true || body.documentRequest !== undefined
+      || body.documentId !== undefined || body.botRequest !== undefined || body.as !== undefined
+      || body.ownerReadOnly !== undefined || body.ownerReadRequest !== undefined || body.ownerDocumentEditRequest !== undefined)
+    || body.ownerDocumentEditDocumentId !== undefined && (typeof body.ownerDocumentEditDocumentId !== 'string'
+      || !/^[A-Za-z0-9_-]{1,200}$/.test(body.ownerDocumentEditDocumentId) || body.ownerDocumentEditOnly !== true)
+    || body.ownerDocumentEditOnly === true && body.ownerDocumentEditDocumentId === undefined
+    || body.ownerDocumentEditRequest !== undefined && (body.mode !== 'user' || body.policyOnly === true
+      || body.machineCredential === true || body.documentRequest !== undefined || body.documentId !== undefined
+      || body.botRequest !== undefined || body.as !== undefined || body.ownerReadOnly !== undefined
+      || body.ownerReadRequest !== undefined || body.ownerDocumentEditOnly !== undefined || body.ownerDocumentEditDocumentId !== undefined)
+    || body.ownerDocumentEditRequest !== undefined && rawBody.length > 1024 * 1024
+    || body.documentRequest === undefined && body.botRequest === undefined && body.ownerReadRequest === undefined && body.ownerDocumentEditRequest === undefined && rawBody.length > 4096) {
     return jsonRes(res, 400, { ok: false, error: 'invalid_lark_tool_request' });
   }
   res.setHeader('cache-control', 'no-store');
@@ -7142,6 +7163,15 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         managedProfileAppId: nativeOwnerReadPolicy?.managedProfileAppId, result: 'refused:native_worker',
       }));
       return jsonRes(res, 403, { ok: false, error: 'owner_read_native_unsupported' });
+    }
+    if (body.ownerDocumentEditRequest !== undefined || (body.ownerDocumentEditOnly === true
+      && ownerReadDelegationEnabledForWorker(nativeOwnerReadPolicy, bot.larkAppId))) {
+      logger.info(ownerReadDelegationAuditLine({
+        route: body.ownerDocumentEditRequest !== undefined ? 'lark-tool-owner-document-edit-proxy' : 'lark-tool-owner-document-edit',
+        appId: bot.larkAppId, sessionId: params.sessionId, turnId: ds?.managedTurnOrigin?.turnId ?? '-',
+        managedProfileAppId: nativeOwnerReadPolicy?.managedProfileAppId, result: 'refused:native_worker',
+      }));
+      return jsonRes(res, 403, { ok: false, error: 'owner_document_edit_native_unsupported' });
     }
     // An ephemeral workflow never exports the host login. This branch precedes
     // both native:true and machineCredential, including the second request the
@@ -7454,10 +7484,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
       && session?.session.assistantOwnerOpenId !== workerOwner);
   let ownerReadResolutionAttempted = false;
   const auditOwnerRead = (result: string, identity?: OwnerReadTurnIdentity) => logger.info(ownerReadDelegationAuditLine({
-    route: body.ownerReadRequest !== undefined ? 'lark-tool-owner-read-proxy' : 'lark-tool-owner-read',
+    route: body.ownerDocumentEditRequest !== undefined ? 'lark-tool-owner-document-edit-proxy'
+      : body.ownerDocumentEditOnly === true ? 'lark-tool-owner-document-edit'
+      : body.ownerReadRequest !== undefined ? 'lark-tool-owner-read-proxy' : 'lark-tool-owner-read',
     appId: bot.larkAppId, sessionId: params.sessionId, turnId: fallbackTurnId,
     owner: identity?.ownerOpenId, source: identity?.source,
-    managedProfileAppId: identity?.managedProfileAppId ?? ownerReadConfig?.managedProfileAppId, result,
+    managedProfileAppId: identity?.managedProfileAppId ?? ownerReadConfig?.managedProfileAppId,
+    ...(identity?.documentEdit ? { documentId: identity.documentEdit.documentId } : {}),
+    result,
   }));
   const ownerUnionMatches = async (appId: string, openId: string | undefined, unionId: string): Promise<boolean> => {
     if (!openId) return false;
@@ -7536,7 +7570,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     && body.as === undefined && body.machineCredential !== true && body.documentRequest === undefined
     && body.botRequest === undefined && ownerReadConfig?.enabled === true
     && ownerReadSessionAllowed(bot, ds, ownerOpenId)
-    && (body.ownerReadOnly === true || body.ownerReadRequest !== undefined)) {
+    && (body.ownerReadOnly === true || body.ownerReadRequest !== undefined
+      || body.ownerDocumentEditOnly === true || body.ownerDocumentEditRequest !== undefined)) {
     ownerReadResolutionAttempted = true;
     const workerOwnerUnionMatches = async (unionId: string): Promise<boolean> =>
       ownerUnionMatches(bot.larkAppId, ownerOpenId, unionId);
@@ -7567,6 +7602,19 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
     if (ownerReadResolution.ok) {
       const identity = ownerReadResolution.identity;
       const managedAppId = identity.managedProfileAppId;
+      const documentEditRequested = body.ownerDocumentEditOnly === true || body.ownerDocumentEditRequest !== undefined;
+      if (documentEditRequested) {
+        const grant = identity.documentEdit;
+        if (!grant || !ownerReadDelegationEnabledForWorker(ownerReadConfig, bot.larkAppId)
+          || !grant.operations.includes('docs +update')) {
+          auditOwnerRead('denied:document_edit_unavailable', identity);
+          return jsonRes(res, 403, { ok: false, error: 'owner_document_edit_unavailable' });
+        }
+        if (body.ownerDocumentEditOnly === true && body.ownerDocumentEditDocumentId !== grant.documentId) {
+          auditOwnerRead('denied:document_mismatch', identity);
+          return jsonRes(res, 403, { ok: false, error: 'owner_document_edit_document_mismatch' });
+        }
+      }
       const managedProfile = await resolveManagedOwnerProfile(identity);
       if (!managedProfile.ok) {
         auditOwnerRead(managedProfile.reason, identity);
@@ -7574,6 +7622,14 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           ? 'owner_read_profile_not_configured' : 'owner_read_profile_owner_mismatch' });
       }
       const { managedConfig, managedOwnerOpenId } = managedProfile;
+      const resolveOwnerToken = async (): Promise<string | null> => {
+        try {
+          return await resolveUserToken(
+            managedAppId, managedConfig.larkAppSecret ?? '', normalizeBrand(managedConfig.brand), managedOwnerOpenId,
+            undefined, managedConfig.openApiBaseUrl, managedConfig.clientAssertion,
+          );
+        } catch { return null; }
+      };
       const ownerReadTargetStillValid = async (): Promise<boolean> => {
         try {
           const liveBot = larkToolBotConfig(targetLarkAppId!);
@@ -7597,6 +7653,9 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
               || ds.managedTurnOrigin?.trustedCaller?.requestUserOpenId === identity.ownerOpenId)
             && JSON.stringify(liveDelegation ?? null) === JSON.stringify(ownerReadTurnDelegation ?? null)
             && (!liveDelegation || ownerReadDelegationFreshAt(liveDelegation.issuedAt))
+            && (!documentEditRequested || (ownerReadDelegationEnabledForWorker(livePolicy, liveBot.larkAppId)
+              && !!identity.documentEdit
+              && JSON.stringify(liveDelegation?.documentEdit ?? null) === JSON.stringify(identity.documentEdit)))
             && JSON.stringify(livePolicy ?? null) === JSON.stringify(ownerReadConfig ?? null);
           if (!staticStateMatches) return false;
           const liveOwnerOpenId = getOwnerOpenId(liveBot.larkAppId);
@@ -7619,6 +7678,132 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
           ok: true, mode: 'user', ownerReadDelegated: true,
           appId: managedAppId, brand: normalizeBrand(managedConfig.brand), actingAs: 'owner',
         });
+      }
+      if (body.ownerDocumentEditOnly === true) {
+        if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
+        auditOwnerRead('granted', identity);
+        return jsonRes(res, 200, {
+          ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+          documentId: identity.documentEdit!.documentId,
+          operations: identity.documentEdit!.operations,
+          appId: managedAppId, brand: normalizeBrand(managedConfig.brand),
+        });
+      }
+      if (body.ownerDocumentEditRequest !== undefined) {
+        let ownerReadRequest: LarkToolProxyRequest;
+        try {
+          const candidate = body.ownerDocumentEditRequest;
+          validateLarkToolProxyRequest(candidate);
+          ownerReadRequest = candidate;
+        } catch {
+          auditOwnerRead('denied:invalid_request', identity);
+          return jsonRes(res, 400, { ok: false, error: 'invalid_owner_document_edit_request' });
+        }
+        const decision = ownerDocumentEditRequestDecision(ownerReadRequest, identity.documentEdit!);
+        if (!decision.ok) {
+          auditOwnerRead(`denied:${decision.reason}`, identity);
+          const message = decision.reason === 'cross_document'
+            ? 'Owner document edit delegation does not cover this document.'
+            : decision.reason === 'non_document_write' || decision.reason === 'unsupported_operation'
+              ? 'Owner document edit delegation only permits targeted document edit operations.'
+              : 'Owner document edit delegation refused this request.';
+          return jsonRes(res, 403, { ok: false, error: message });
+        }
+        const ownerDocumentEditController = new AbortController();
+        const onOwnerDocumentEditClose = () => {
+          if (!res.writableEnded) {
+            ownerDocumentEditController.abort(new Error('owner_document_edit_client_closed'));
+            auditOwnerRead('client_closed', identity);
+          }
+        };
+        const ownerDocumentEditCancelled = () => {
+          auditOwnerRead('cancelled', identity);
+          return jsonRes(res, 409, { ok: false, error: 'owner_document_edit_cancelled' });
+        };
+        const ownerDocumentEditAmbiguous = () => {
+          auditOwnerRead('upstream_ambiguous', identity);
+          const ambiguous = {
+            code: -1,
+            error: 'owner_document_edit_upstream_ambiguous',
+            msg: 'Owner document edit outcome is unknown; the edit may already be committed. Do not retry. Read the document and reconcile its revision and intended content before any further edit.',
+            data: { outcome: 'unknown', retry: 'verify_revision_first' },
+          };
+          return jsonRes(res, 200, {
+            ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+            ownerDocumentEditResponse: {
+              status: 409, headers: { 'content-type': 'application/json' },
+              body: Buffer.from(JSON.stringify(ambiguous)).toString('base64'),
+            },
+          });
+        };
+        let upstreamDispatched = false;
+        // IncomingMessage.destroyed can also follow normal body consumption;
+        // only an aborted request or destroyed response proves disconnect.
+        if (req.aborted || res.destroyed) onOwnerDocumentEditClose();
+        else res.once('close', onOwnerDocumentEditClose);
+        try {
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+          if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+          const token = await resolveOwnerToken();
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+          if (!token) {
+            auditOwnerRead('authorization_unavailable', identity);
+            return jsonRes(res, 403, {
+              ok: false,
+              error: 'Owner read authorization is unavailable for the existing managed profile. Do not request new scopes; report this blocker.',
+            });
+          }
+          // Token resolution may await across live Owner/profile edits or a
+          // disconnect. Re-run the complete authority check before any write,
+          // and never dispatch after the caller has gone away.
+          if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+          let ownerReadResponse;
+          try {
+            ownerReadResponse = await executeOwnerReadLarkToolRequest({
+              brand: normalizeBrand(managedConfig.brand), openApiBaseUrl: managedConfig.openApiBaseUrl,
+              token, request: ownerReadRequest, signal: ownerDocumentEditController.signal,
+              onUpstreamDispatch: () => { upstreamDispatched = true; },
+            });
+          } catch {
+            if (upstreamDispatched) {
+              // Once fetch has started, a timeout, disconnect or response error
+              // cannot prove that a non-idempotent edit was not committed. Return
+              // a synthetic upstream response so runner/local proxy preserve the
+              // machine-readable outcome instead of collapsing it into a 502.
+              return ownerDocumentEditAmbiguous();
+            }
+            if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditCancelled();
+            auditOwnerRead('upstream_failed', identity);
+            return jsonRes(res, 502, { ok: false, error: 'owner_read_upstream_failed' });
+          }
+          // A buffered success is not a delivered outcome if the caller went
+          // away after dispatch. This also covers a close during postflight.
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditAmbiguous();
+          const stillValid = await ownerReadTargetStillValid();
+          if (ownerDocumentEditController.signal.aborted) return ownerDocumentEditAmbiguous();
+          if (!stillValid) {
+            // The upstream write may already be committed (e.g. the turn closed or
+            // the delegation changed while the request was in flight). Returning a
+            // retryable 409 here would invite duplicate non-idempotent edits and
+            // leave the completed Owner write without an audit record.
+            if (!(ownerReadResponse.status >= 200 && ownerReadResponse.status < 300)) return ownerReadChanged();
+            let upstreamCommitted = true;
+            try {
+              const envelope = JSON.parse(Buffer.from(ownerReadResponse.body ?? '', 'base64').toString('utf8')) as { code?: unknown };
+              if (envelope && typeof envelope === 'object' && 'code' in envelope) upstreamCommitted = envelope.code === 0;
+            } catch { /* non-JSON 2xx response: treat as committed */ }
+            auditOwnerRead(upstreamCommitted ? 'committed:postflight_revoked' : 'revoked:postflight_not_committed', identity);
+          } else {
+            auditOwnerRead('granted', identity);
+          }
+          return jsonRes(res, 200, {
+            ok: true, mode: 'user', ownerDocumentEditDelegated: true, ownerDocumentEditResponse: ownerReadResponse,
+          });
+        } finally {
+          res.removeListener('close', onOwnerDocumentEditClose);
+        }
       }
       if (body.ownerReadRequest !== undefined) {
         let ownerReadRequest: LarkToolProxyRequest;
@@ -7646,13 +7831,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
         try {
           if (ownerReadController.signal.aborted) return ownerReadCancelled();
           if (!(await ownerReadTargetStillValid())) return ownerReadChanged();
-          let token: string | null = null;
-          try {
-            token = await resolveUserToken(
-              managedAppId, managedConfig.larkAppSecret ?? '', normalizeBrand(managedConfig.brand), managedOwnerOpenId,
-              undefined, managedConfig.openApiBaseUrl, managedConfig.clientAssertion,
-            );
-          } catch { token = null; }
+          const token = await resolveOwnerToken();
           if (!token) {
             auditOwnerRead('authorization_unavailable', identity);
             return jsonRes(res, 403, {
@@ -7690,6 +7869,10 @@ ipcRoute('POST', '/api/sessions/:sessionId/lark-tool-identity', async (req, res,
   if (body.ownerReadRequest !== undefined) {
     if (!ownerReadResolutionAttempted) auditOwnerRead('refused:owner_read_unavailable');
     return jsonRes(res, 403, { ok: false, error: 'owner_read_unavailable' });
+  }
+  if (body.ownerDocumentEditOnly === true || body.ownerDocumentEditRequest !== undefined) {
+    if (!ownerReadResolutionAttempted) auditOwnerRead('refused:owner_document_edit_unavailable');
+    return jsonRes(res, 403, { ok: false, error: 'owner_document_edit_unavailable' });
   }
   // A bound bot turn whose caller matched canonical `botActorOwnerBindings`
   // acts as that verified human owner when explicitly opted in via
@@ -9344,7 +9527,9 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
       tracked?.dispose();
       sessionAuthRequests.delete(requestId);
       return jsonRes(res, 409, { ok: false, error: 'auth_link_private_delivery_failed',
-        message: withScopeFallbackNotice(t(actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
+        message: withScopeFallbackNotice(t(delivery === 'content_rejected'
+          ? actingAsOwner ? 'auth_link.owner_fallback_content_rejected_agent' : 'auth_link.request_content_rejected_agent'
+          : actingAsOwner ? 'auth_link.owner_fallback_dm_failed_agent'
           : delivery === 'out_of_range' ? 'auth_link.request_out_of_range_agent' : 'auth_link.request_dm_failed_agent',
           { bot: effectiveBotDisplayName(getBot(ds.larkAppId)) }, loc)) });
     }
@@ -16089,6 +16274,12 @@ ipcRoute('PUT', '/api/doc-watches/:fileToken', requireBoundBot(async (req, res, 
   }
   const existing = getDocSubscription(config.session.dataDir, cachedLarkAppId, p.fileToken);
   if (!existing) return jsonRes(res, 404, { ok: false, error: 'unknown_doc_watch' });
+  // 硬闸：owner-mention 必须有有效负责人（旧行缺 ownerOpenId 时回落本 app 当前
+  // owner，命中则在下面随模式写入一并回填；真正 ownerless 才拒绝）；轮询模式不能挂在
+  // poller 不选的旧式 subscribe-lark-doc 行上。前端禁用只是体验，这里才是边界。
+  const effectiveOwnerOpenId = existing.ownerOpenId || getOwnerOpenId(cachedLarkAppId);
+  const gateError = docWatchModeGate({ mode, ownerOpenId: effectiveOwnerOpenId, managedBy: existing.managedBy });
+  if (gateError) return jsonRes(res, 400, { ok: false, error: gateError });
   // 切到 'all' 必须**先清游标、后改 mode**：mention-only 从不进轮询、游标可能极旧，
   // 若先改 mode 后清游标，两步不是一次原子写，一旦前者成功后者失败（ENOSPC/EIO），
   // 会留下「mode=all + 陈旧游标 + baselineReady=true」，poller 下一轮就从远古游标
@@ -16098,7 +16289,8 @@ ipcRoute('PUT', '/api/doc-watches/:fileToken', requireBoundBot(async (req, res, 
   if (isPollingDocTriggerMode(mode) && !isPollingDocTriggerMode(existing.commentTriggerMode)) {
     setDocCommentPollCursor(config.session.dataDir, cachedLarkAppId, p.fileToken, undefined, false);
   }
-  if (!setCommentTriggerMode(config.session.dataDir, cachedLarkAppId, p.fileToken, mode)) {
+  const backfillOwner = mode === 'owner-mention' && !existing.ownerOpenId ? effectiveOwnerOpenId : undefined;
+  if (!setCommentTriggerMode(config.session.dataDir, cachedLarkAppId, p.fileToken, mode, backfillOwner)) {
     return jsonRes(res, 404, { ok: false, error: 'unknown_doc_watch' });
   }
   const updated = getDocSubscription(config.session.dataDir, cachedLarkAppId, p.fileToken);
@@ -16131,9 +16323,11 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
   if (!docRef) return jsonRes(res, 400, { ok: false, error: 'doc_ref_required' });
   const mode: CommentTriggerMode = body?.commentTriggerMode === 'all'
     ? 'all'
-    : body?.commentTriggerMode === 'mention-only'
-      ? 'mention-only'
-      : (getBot(cachedLarkAppId).config.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
+    : body?.commentTriggerMode === 'owner-mention'
+      ? 'owner-mention'
+      : body?.commentTriggerMode === 'mention-only'
+        ? 'mention-only'
+        : (getBot(cachedLarkAppId).config.docSubscribeDefaultMode === 'all' ? 'all' : 'mention-only');
 
   // workingDir 走与 /cd、/watch-comment --dir 同一个校验器；刻意不开 autoCreate，
   // 贴错的路径不该被静默 mkdir 成空目录掩盖掉。
@@ -16167,6 +16361,15 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
     && isPollingDocTriggerMode(existing.commentTriggerMode)
     && existing.pollBaselineReady === true;
 
+  // owner-mention 必须有有效负责人：沿用绑定缺 ownerOpenId 的旧行时，回落到本 app
+  // 当前配置的 owner（getOwnerOpenId 已按 cachedLarkAppId 解析，ou_ 不跨 app 搬运）。
+  const resolvedOwnerOpenId = (keepsExistingBinding ? existing!.ownerOpenId : undefined)
+    ?? getOwnerOpenId(cachedLarkAppId);
+  // POST 重登记恒写 managedBy='watch-comment'（旧式行借此迁移进 poller 覆盖范围），
+  // 因此这里只卡 owner；legacy 轮询闸在保留 managedBy 的 PUT 里。
+  const postGateError = docWatchModeGate({ mode, ownerOpenId: resolvedOwnerOpenId, managedBy: 'watch-comment' });
+  if (postGateError) return jsonRes(res, 400, { ok: false, error: postGateError });
+
   const subscription: DocSubscription = {
     fileToken: file.fileToken,
     fileType: file.fileType,
@@ -16177,8 +16380,9 @@ ipcRoute('POST', '/api/doc-watches', requireBoundBot(async (req, res) => {
     commentTriggerMode: mode,
     managedBy: 'watch-comment',
     // 沿用原绑定时也沿用原 ownerOpenId（它会被 auto-create session 当 session owner）；
-    // 新建时记本 app 的真人 owner。open_id 是 app-scoped，不能搬别处的 ou_。
-    ownerOpenId: keepsExistingBinding ? existing!.ownerOpenId : getOwnerOpenId(cachedLarkAppId),
+    // 旧行缺 owner 时用本 app 当前 owner 补齐。新建时记本 app 的真人 owner。
+    // open_id 是 app-scoped，不能搬别处的 ou_。
+    ownerOpenId: resolvedOwnerOpenId,
     workingDir: workingDir ?? existing?.workingDir ?? getBot(cachedLarkAppId).config.docRepoMap?.[file.fileToken],
     pollCursorAt: reuseBaseline ? existing?.pollCursorAt : undefined,
     pollCursorReplyId: reuseBaseline ? existing?.pollCursorReplyId : undefined,

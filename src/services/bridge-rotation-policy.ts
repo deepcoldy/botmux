@@ -1,3 +1,5 @@
+import { compareClaudeTranscriptActivity, type ClaudeTranscriptActivity } from './claude-transcript-activity.js';
+
 /**
  * Pure rotation-policy gate for the Claude bridge watcher.
  *
@@ -55,6 +57,11 @@ export interface PidResolverPullbackInput {
   resolvedPath: string;
   /** Current bridge jsonl path. */
   currentBridgeJsonlPath: string | undefined;
+  /** Current and candidate file activity, when the caller can stat them. Used
+   *  only for duplicate paths of the SAME session id; a native session rotation
+   *  must never be held back merely because its target has less history. */
+  currentBridgeActivity?: ClaudeTranscriptActivity | null;
+  resolvedActivity?: ClaudeTranscriptActivity | null;
   /** Sid recorded as "stale" by the fingerprint fallback the last time it
    *  accepted a candidate the pid file disagreed about. Undefined when no
    *  fingerprint accept has overridden the pid file. */
@@ -78,7 +85,11 @@ export interface PidResolverPullbackDecision {
  * staleness bookkeeping.
  *
  * Rules:
- * - No `stalePidStateSessionId` recorded ⇒ honour pid resolver as before.
+ * - The current path is the SAME sid and strictly more active than the
+ *   candidate ⇒ suppress: duplicate buckets left by cwd/worktree restores must
+ *   not pull a growing transcript back to a frozen copy. Exact ties are not
+ *   suppressed, so the resolver's cwd tie-break can still heal a wrong bucket.
+ * - No `stalePidStateSessionId` recorded ⇒ otherwise honour pid resolver.
  * - Recorded sid matches pid file's current sid ⇒ suppress: this is the
  *   spawn-time sid that fingerprint fallback already overrode for an
  *   in-pane /clear that pid file can't see.
@@ -89,6 +100,19 @@ export interface PidResolverPullbackDecision {
 export function evaluatePidResolverPullback(
   input: PidResolverPullbackInput,
 ): PidResolverPullbackDecision {
+  const clearStale = input.stalePidStateSessionId !== undefined
+    && input.resolvedCliSessionId !== input.stalePidStateSessionId;
+  const currentSid = input.currentBridgeJsonlPath
+    ? sessionIdFromJsonlPath(input.currentBridgeJsonlPath)
+    : '';
+  if (
+    currentSid === input.resolvedCliSessionId
+    && input.currentBridgeActivity
+    && (!input.resolvedActivity
+      || compareClaudeTranscriptActivity(input.currentBridgeActivity, input.resolvedActivity) > 0)
+  ) {
+    return { suppress: true, clearStale };
+  }
   if (input.stalePidStateSessionId === undefined) {
     return { suppress: false, clearStale: false };
   }
@@ -220,6 +244,14 @@ export interface FingerprintSwitchInput {
    *  mtime-descending order. Caller wires it to
    *  `findJsonlsContainingExactContent`. */
   findExact: (acceptCandidate: (path: string) => boolean) => string[];
+  /** Current pinned path and an optional ALL-matches scanner for the same sid
+   *  across sibling project buckets. Cross-bucket recovery is deliberately
+   *  narrower than Phase 1: a sid is not a path-level ownership proof, so a
+   *  foreign-owned sid disables it and multiple matches need a unique activity
+   *  winner. */
+  currentPath?: string;
+  findSameSidAcrossProjects?: (acceptCandidate: (path: string) => boolean) => string[];
+  readActivity?: (path: string) => ClaudeTranscriptActivity | null;
 }
 
 /** Native Claude session ids owned by OTHER active botmux sessions: their
@@ -256,8 +288,8 @@ export function foreignNativeSessionIds(
 }
 
 export type FingerprintSwitchDecision =
-  | { action: 'switch'; path: string; reason: 'known-sid-substring' | 'unknown-sid-exact' }
-  | { action: 'abstain'; reason: 'multiple-unknown-exact' | 'beside-other-session'; candidates: string[] }
+  | { action: 'switch'; path: string; reason: 'known-sid-substring' | 'unknown-sid-exact' | 'same-sid-cross-project' }
+  | { action: 'abstain'; reason: 'multiple-unknown-exact' | 'beside-other-session' | 'ambiguous-same-sid-buckets'; candidates: string[] }
   | { action: 'no-match' };
 
 /**
@@ -299,23 +331,51 @@ export function decideFingerprintSwitch(
   if (matchedKnown) {
     return { action: 'switch', path: matchedKnown, reason: 'known-sid-substring' };
   }
-  if (!input.contentNormalized || input.contentNormalized.length === 0) {
+  const exact = input.contentNormalized
+    ? input.findExact((path) => {
+        const sid = sessionIdFromJsonlPath(path);
+        return SESSION_ID_FILENAME_RE.test(sid) && !input.knownSessionIds.has(sid);
+      })
+    : [];
+  if (exact.length > 0) {
+    const unclaimed = exact.filter(path => !isForeign(sessionIdFromJsonlPath(path)));
+    if (unclaimed.length === 0) return { action: 'no-match' };
+    if (unclaimed.length < exact.length) {
+      return { action: 'abstain', reason: 'beside-other-session', candidates: exact };
+    }
+    if (exact.length > 1) {
+      return { action: 'abstain', reason: 'multiple-unknown-exact', candidates: exact };
+    }
+    return { action: 'switch', path: exact[0], reason: 'unknown-sid-exact' };
+  }
+
+  // Phase 3: a pending line can prove that a duplicate of the CURRENT sid in
+  // another bucket is live, but it cannot prove that sid belongs only to this
+  // botmux session. Refuse the whole cross-bucket path when another live
+  // session claims it; cliProvenSessionIds intentionally does not override that
+  // boundary here. Multiple copies require one strict activity winner.
+  const currentSid = input.currentPath ? sessionIdFromJsonlPath(input.currentPath) : '';
+  if (!input.findSameSidAcrossProjects || !SESSION_ID_FILENAME_RE.test(currentSid)) {
     return { action: 'no-match' };
   }
-  const exact = input.findExact((path) => {
+  const candidates = input.findSameSidAcrossProjects(path => {
     const sid = sessionIdFromJsonlPath(path);
-    return SESSION_ID_FILENAME_RE.test(sid) && !input.knownSessionIds.has(sid);
-  });
-  if (exact.length === 0) return { action: 'no-match' };
-  const unclaimed = exact.filter(path => !isForeign(sessionIdFromJsonlPath(path)));
-  if (unclaimed.length === 0) return { action: 'no-match' };
-  if (unclaimed.length < exact.length) {
-    return { action: 'abstain', reason: 'beside-other-session', candidates: exact };
+    return sid === currentSid && path !== input.currentPath;
+  }).filter(path => sessionIdFromJsonlPath(path) === currentSid && path !== input.currentPath);
+  if (candidates.length === 0 || isForeign(currentSid)) return { action: 'no-match' };
+  if (candidates.length === 1) {
+    return { action: 'switch', path: candidates[0]!, reason: 'same-sid-cross-project' };
   }
-  if (exact.length > 1) {
-    return { action: 'abstain', reason: 'multiple-unknown-exact', candidates: exact };
+  const withActivity = candidates.flatMap(path => {
+    const activity = input.readActivity?.(path);
+    return activity ? [{ path, activity }] : [];
+  }).sort((a, b) => compareClaudeTranscriptActivity(b.activity, a.activity) || a.path.localeCompare(b.path));
+  if (withActivity.length === 0) return { action: 'no-match' };
+  if (withActivity.length > 1
+    && compareClaudeTranscriptActivity(withActivity[0]!.activity, withActivity[1]!.activity) === 0) {
+    return { action: 'abstain', reason: 'ambiguous-same-sid-buckets', candidates };
   }
-  return { action: 'switch', path: exact[0], reason: 'unknown-sid-exact' };
+  return { action: 'switch', path: withActivity[0]!.path, reason: 'same-sid-cross-project' };
 }
 
 // ─── Absent-baseline self-heal ─────────────────────────────────────────────

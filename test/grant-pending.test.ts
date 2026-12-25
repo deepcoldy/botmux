@@ -212,7 +212,8 @@ describe('grant-pending — survives daemon restart', () => {
     _simulateRestartForTest();
     expect(checkNonce('a1', 'oc_1', 'ou_g', nonce)).toBe(true);
     expect(getPendingGrantLimits('a1', 'oc_1', 'ou_g')).toEqual({ quota: 3, durationMs: HOUR });
-    expect(getPendingMessage('a1', 'oc_1', 'ou_g')).toEqual(msg);
+    // 业务事件载荷原样落盘；内部全局顺序号是额外簿记键，不影响重放内容。
+    expect(getPendingMessage('a1', 'oc_1', 'ou_g')).toMatchObject(msg);
     expect(throttleReason('a1', 'oc_1', 'ou_g')).toBe('pending');
   });
 
@@ -483,5 +484,110 @@ describe('grant-pending — messages held while a request card is pending', () =
     markDenied('a1', 'oc_1', 'ou_bot');
     const nonce = openPendingMulti('a1', 'oc_1', ['ou_bot'], 10, undefined, HOUR);
     expect(claimIds(nonce)).toEqual({ trigger: undefined, held: [] });
+  });
+
+  it('an edited trigger snapshot is replaced in place and replays the latest body', () => {
+    const nonce = deliveredCard();
+    const edited = {
+      message: { message_id: 'om_1', chat_id: 'oc_1', content: '{"text":"edited trigger"}' },
+      sender: { sender_id: { open_id: 'ou_bot' }, sender_type: 'bot' },
+    };
+    expect(holdPendingMessage('a1', 'oc_1', 'ou_bot', edited)).toBe('updated');
+    const claim = claimPendingGrant('a1', 'oc_1', ['ou_bot'], nonce);
+    expect(claim.ok).toBe(true);
+    if (claim.ok) {
+      expect(claim.messageData.message.content).toBe('{"text":"edited trigger"}');
+      expect(claim.heldMessages).toBeUndefined();
+    }
+  });
+
+  it('an edited follow-up is replaced at its original queue position (no duplicate, latest body)', () => {
+    const nonce = deliveredCard();
+    expect(hold('om_2')).toBe('held');
+    const editedFollow = {
+      message: { message_id: 'om_2', chat_id: 'oc_1', content: '{"text":"om_2 edited"}' },
+      sender: { sender_id: { open_id: 'ou_bot' }, sender_type: 'bot' },
+    };
+    expect(holdPendingMessage('a1', 'oc_1', 'ou_bot', editedFollow)).toBe('updated');
+    // 正文未变的同 id 重推仍是幂等 duplicate。
+    expect(holdPendingMessage('a1', 'oc_1', 'ou_bot', editedFollow)).toBe('duplicate');
+    const claim = claimPendingGrant('a1', 'oc_1', ['ou_bot'], nonce);
+    expect(claim.ok).toBe(true);
+    if (claim.ok) {
+      expect(claim.heldMessages).toHaveLength(1);
+      expect(claim.heldMessages![0].message.content).toBe('{"text":"om_2 edited"}');
+      expect(JSON.stringify(claim)).not.toContain('__botmuxHoldSeq');
+    }
+  });
+});
+
+describe('grant-pending — multi-target card global arrival order', () => {
+  const HOUR = 60 * 60 * 1000;
+  const ev = (id: string) => ({ message: { message_id: id, chat_id: 'oc_m', content: id } });
+
+  it('merges held messages across targets by global arrival sequence, not target array order', () => {
+    const nonce = openPendingMulti('a1', 'oc_m', ['ou_a', 'ou_b'], 3, undefined, HOUR);
+    // 到达顺序：B 的 b1 先，A 的 a1 后（target 数组顺序却是 A 在前）。
+    expect(holdPendingMessage('a1', 'oc_m', 'ou_b', ev('b1'))).toBe('held');
+    expect(holdPendingMessage('a1', 'oc_m', 'ou_a', ev('a1'))).toBe('held');
+    const claim = claimPendingGrant('a1', 'oc_m', ['ou_a', 'ou_b'], nonce);
+    expect(claim.ok).toBe(true);
+    if (claim.ok) {
+      expect((claim.heldMessages ?? []).map(m => m.message.message_id)).toEqual(['b1', 'a1']);
+      expect(JSON.stringify(claim)).not.toContain('__botmuxHoldSeq');
+    }
+  });
+
+  it('keeps the global order across a restart and after an edit preserves the original slot', () => {
+    const nonce = openPendingMulti('a1', 'oc_m', ['ou_a', 'ou_b'], 3, undefined, HOUR);
+    markPendingDelivered('a1', 'oc_m', ['ou_a', 'ou_b'], nonce);
+    holdPendingMessage('a1', 'oc_m', 'ou_b', ev('b1'));
+    holdPendingMessage('a1', 'oc_m', 'ou_a', ev('a1'));
+    // 编辑较早到达的 b1：替换正文但顺序号不变。
+    expect(holdPendingMessage('a1', 'oc_m', 'ou_b', { message: { message_id: 'b1', content: 'b1-edited' } })).toBe('updated');
+    _simulateRestartForTest();
+    const claim = claimPendingGrant('a1', 'oc_m', ['ou_a', 'ou_b'], nonce);
+    expect(claim.ok).toBe(true);
+    if (claim.ok) {
+      expect(claim.heldMessages!.map(m => m.message.message_id)).toEqual(['b1', 'a1']);
+      expect(claim.heldMessages![0].message.content).toBe('b1-edited');
+    }
+  });
+
+  it('trigger stamped from first entry keeps global interleaving after a multi-target card replacement + restart + restore', () => {
+    // 两张已交付的单目标卡，各自的 trigger 与后续 hold 交错到达。
+    const nA = openPending('a1', 'oc_m', 'ou_a', 3, ev('A0'), HOUR);
+    const nB = openPending('a1', 'oc_m', 'ou_b', 3, ev('B0'), HOUR);
+    markPendingDelivered('a1', 'oc_m', ['ou_a'], nA);
+    markPendingDelivered('a1', 'oc_m', ['ou_b'], nB);
+    holdPendingMessage('a1', 'oc_m', 'ou_a', ev('A1'));
+    holdPendingMessage('a1', 'oc_m', 'ou_b', ev('B1'));
+    _simulateRestartForTest();
+
+    // 用一张 [A,B] owner 多目标卡替换（无新 trigger），旧 trigger 随转移进入 held。
+    const nMulti = openPendingMulti('a1', 'oc_m', ['ou_a', 'ou_b'], 3, undefined, HOUR);
+    markPendingDelivered('a1', 'oc_m', ['ou_a', 'ou_b'], nMulti);
+    // 替换后继续交错 hold：B2 先、A2 后。
+    holdPendingMessage('a1', 'oc_m', 'ou_b', ev('B2'));
+    holdPendingMessage('a1', 'oc_m', 'ou_a', ev('A2'));
+
+    const expected = ['A0', 'B0', 'A1', 'B1', 'B2', 'A2'];
+    const replayIds = (claim: { ok: boolean; messageData?: any; heldMessages?: any[] }) => {
+      if (!claim.ok) return [];
+      return [claim.messageData, ...(claim.heldMessages ?? [])].filter(Boolean).map(m => m.message.message_id);
+    };
+
+    const first = claimPendingGrant('a1', 'oc_m', ['ou_a', 'ou_b'], nMulti);
+    expect(first.ok).toBe(true);
+    if (first.ok) {
+      expect(replayIds(first)).toEqual(expected);
+      expect(JSON.stringify(first)).not.toContain('__botmuxHoldSeq');
+      // 授权落库失败回滚：restore 后重启，序号与顺序仍在。
+      first.restore();
+    }
+    _simulateRestartForTest();
+    const second = claimPendingGrant('a1', 'oc_m', ['ou_a', 'ou_b'], nMulti);
+    expect(second.ok).toBe(true);
+    if (second.ok) expect(replayIds(second)).toEqual(expected);
   });
 });

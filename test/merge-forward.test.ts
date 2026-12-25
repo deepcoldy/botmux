@@ -474,6 +474,49 @@ describe('expandMergeForward: card_link from the second parent representation', 
     expect(getMessageDetailMock).toHaveBeenCalledTimes(1);
     expect(getMessageDetailMock).toHaveBeenCalledWith('app_test', 'om_card', { userCardContent: true });
   });
+
+  it('preserves href-map links, interactive_container open_url, overflow links, and Format A card_link together inside a merge_forward', async () => {
+    const articleUrl = 'https://example.invalid/article/forwarded?id=7';
+    const bCard = {
+      message_id: 'om_card', upper_message_id: 'om_root', msg_type: 'interactive',
+      sender: { id: 'ou_alice', sender_type: 'user' },
+      body: { content: JSON.stringify({
+        schema: '2.0',
+        card_link: { url: 'javascript:alert(1)', pc_url: '' },
+        header: { title: { tag: 'plain_text', content: '合并卡片' } },
+        body: {
+          elements: [
+            {
+              tag: 'markdown',
+              content: '详见[发布单]($rel)',
+              href: { rel: { url: 'https://example.invalid/release/7' } },
+            },
+            {
+              tag: 'interactive_container',
+              behaviors: [{ type: 'open_url', default_url: 'https://example.invalid/item/7' }],
+              elements: [{ tag: 'markdown', content: '关联条目' }],
+            },
+            {
+              tag: 'overflow',
+              options: [{ text: { tag: 'plain_text', content: '更多资料' }, url: 'https://example.invalid/more/7', value: 'cb_secret' }],
+            },
+          ],
+        },
+      }) },
+    };
+    getMessageDetailMock.mockResolvedValueOnce({ items: [bCard] });
+    getMessageDetailMock.mockResolvedValueOnce({ items: [formatAArticleCard('om_card', articleUrl)] });
+
+    const parsed = fakeParsed();
+    await expandMergeForward('app_test', 'om_root', parsed);
+
+    expect(parsed.content).toContain(`[卡片链接: ${articleUrl}]`);
+    expect(parsed.content).toContain('[发布单](https://example.invalid/release/7)');
+    expect(parsed.content).toContain('关联条目\n    [链接: https://example.invalid/item/7]');
+    expect(parsed.content).toContain('更多资料(https://example.invalid/more/7)');
+    expect(parsed.content).not.toContain('javascript:');
+    expect(parsed.content).not.toContain('cb_secret');
+  });
 });
 
 describe('expandMergeForward: failure paths', () => {
