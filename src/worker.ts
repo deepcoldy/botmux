@@ -3423,14 +3423,32 @@ let sandboxTreeOutlivesWorker = false;
  *  exit then leaves its PID marker, the record of the turn it is executing, for
  *  the successor worker that reattaches it (bindCliPidMarker). */
 let cliOutlivesWorker = false;
-let sandboxRelayCapability: {
+type ManagedOriginGrant = {
+  turnId: string;
+  dispatchAttempt?: number;
+  /** The suppressed runtime binding whose authorization this grant awaits. */
+  bindingId: string;
+  /** The only token whose daemon ACK may settle this deferred publication. */
+  capability: string;
+  promise: Promise<boolean>;
+  resolve: (ok: boolean) => void;
+  /** Separate from the post-publication daemon ACK timeout. */
+  timer?: NodeJS.Timeout;
+  /** No ACK timeout runs until the authorized publication actually starts. */
+  published: boolean;
+  settled: boolean;
+};
+type SandboxRelayCapability = {
   token: string;
   turnId?: string;
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
   /** Present when this Codex App daemon negotiates exact origin application ACKs. */
   applied?: Promise<boolean>;
-} | null = null;
+  /** Shared only across suppressed/authorized publications of one exact execution. */
+  managedOriginGrant?: ManagedOriginGrant;
+};
+let sandboxRelayCapability: SandboxRelayCapability | null = null;
 let sandboxPolicyCapability: string | null = null;
 let readIsolationOriginCapabilityFile: string | null = null;
 let readIsolationOriginChannelId: string | null = null;
@@ -13090,6 +13108,65 @@ const protectedMcpTurnLifetime = new ProtectedMcpTurnLifetime({
   onStop: event => log(`[mcp-delivery] call settled turn=${event.turnId.slice(0, 16)} attempt=${event.dispatchAttempt ?? '-'} reason=${event.reason}`),
 });
 
+function settleManagedOriginGrant(grant: ManagedOriginGrant | undefined, ok: boolean): void {
+  if (!grant || grant.settled || (ok && !grant.published)) return;
+  if (grant.timer) clearTimeout(grant.timer);
+  grant.timer = undefined;
+  grant.settled = true;
+  grant.resolve(ok);
+}
+
+function attachManagedOriginGrant(capability: SandboxRelayCapability, grant: ManagedOriginGrant): void {
+  grant.capability = capability.token;
+  capability.managedOriginGrant = grant;
+  capability.applied = grant.promise;
+}
+
+function continuedManagedOriginGrant(
+  previous: SandboxRelayCapability | null,
+  capability: SandboxRelayCapability,
+): ManagedOriginGrant | undefined {
+  const grant = previous?.managedOriginGrant;
+  if (!previous || !grant || grant.published || grant.settled
+      || previous.applied !== grant.promise || previous.token !== grant.capability
+      || previous.turnId !== grant.turnId || previous.dispatchAttempt !== grant.dispatchAttempt
+      || !capability.turnId || capability.turnId !== grant.turnId
+      || capability.dispatchAttempt !== grant.dispatchAttempt
+      || !isCodexAppCliId(lastInitConfig?.cliId)
+      || typeof codexAppRecoveredDispatches === 'undefined'
+      || !codexAppRecoveredDispatches.some(entry => entry.state === 'prepared'
+        && entry.turnId === grant.turnId && entry.dispatchAttempt === grant.dispatchAttempt)) return undefined;
+  return grant;
+}
+
+function deferManagedOriginGrant(capability: SandboxRelayCapability, bindingId: string): void {
+  if (!capability.turnId || capability.managedOriginGrant) return;
+  let resolve!: (ok: boolean) => void;
+  const promise = new Promise<boolean>(done => { resolve = done; });
+  const grant: ManagedOriginGrant = {
+    turnId: capability.turnId,
+    ...(capability.dispatchAttempt !== undefined ? { dispatchAttempt: capability.dispatchAttempt } : {}),
+    bindingId, capability: capability.token,
+    promise, resolve, published: false, settled: false,
+  };
+  attachManagedOriginGrant(capability, grant);
+  grant.timer = setTimeout(() => {
+    log(`Timed out waiting for managed origin authorization ${grant.turnId.slice(0, 12)}`);
+    settleManagedOriginGrant(grant, false);
+  }, CODEX_APP_MANAGED_ORIGIN_GRANT_TIMEOUT_MS);
+  grant.timer.unref?.();
+}
+
+function refuseManagedOriginGrantForBinding(bindingId: string): void {
+  const capability = sandboxRelayCapability;
+  const grant = capability?.managedOriginGrant;
+  if (!capability || !grant || grant.bindingId !== bindingId
+      || capability.token !== grant.capability
+      || capability.turnId !== grant.turnId
+      || capability.dispatchAttempt !== grant.dispatchAttempt) return;
+  settleManagedOriginGrant(grant, false);
+}
+
 function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGranted?: true } = {}): boolean {
   const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
   const policyCapability = sandboxPolicyCapability ?? randomBytes(32).toString('hex');
@@ -13190,6 +13267,12 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
     return false;
   }
 
+  const previousCapability = sandboxRelayCapability;
+  const continuedGrant = continuedManagedOriginGrant(previousCapability, capability);
+  if (previousCapability?.managedOriginGrant !== continuedGrant) {
+    settleManagedOriginGrant(previousCapability?.managedOriginGrant, false);
+  }
+  if (continuedGrant) attachManagedOriginGrant(capability, continuedGrant);
   sandboxRelayCapability = capability;
   sandboxPolicyCapability = policyCapability;
   writeCliPidMarker();
@@ -13202,13 +13285,21 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
         : undefined;
       // A recovered execution belongs to the previous worker. Keep the
       // local capability for runtime_contract_assigned to republish, but
-      // do not open an ACK wait before the host grants this exact attempt.
+      // do not open an ACK timeout before the host grants this exact attempt.
+      // A submitted marker may already be waiting on this publication. Carry
+      // its deferred across same-execution token rotations; only the exact
+      // authorized publication's ACK may settle it successfully.
       if (capability.turnId && scope && binding && isCodexAppCliId(lastInitConfig?.cliId)
           && typeof codexAppRecoveredDispatches !== 'undefined'
           && codexAppRecoveredDispatches.some(entry => entry.state === 'prepared'
             && entry.turnId === capability.turnId && entry.dispatchAttempt === capability.dispatchAttempt)
           && (!binding.runtime || !execution || !scope.run(binding, () =>
             scope.provesExecutionEvent(capability.turnId!, capability.dispatchAttempt)))) {
+        const ackGeneration = lastInitConfig?.managedOriginAckGeneration;
+        if (ackGeneration !== undefined && Number.isSafeInteger(ackGeneration) && ackGeneration > 0) {
+          deferManagedOriginGrant(capability, binding.bindingId);
+        }
+        if (capability.managedOriginGrant) capability.managedOriginGrant.bindingId = binding.bindingId;
         publishedOriginContractScope = undefined;
         return true;
       }
@@ -13250,7 +13341,14 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
       pendingManagedTurnOriginScope = explicitOrigin;
       try {
         if (requestId && ackGeneration !== undefined) {
-          capability.applied = waitForManagedOriginApplied(requestId, {
+          const grant = capability.managedOriginGrant;
+          if (grant) {
+            if (grant.timer) clearTimeout(grant.timer);
+            grant.timer = undefined;
+            grant.published = true;
+            if (binding) grant.bindingId = binding.bindingId;
+          }
+          const published = waitForManagedOriginApplied(requestId, {
             sessionId,
             workerGeneration: ackGeneration,
             ...(capability.turnId ? { turnId: capability.turnId } : {}),
@@ -13259,8 +13357,27 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
               : {}),
             capability: capability.token,
           }, publish);
+          if (grant) {
+            capability.applied = grant.promise;
+            void published.then(ok => {
+              const current = sandboxRelayCapability;
+              settleManagedOriginGrant(grant, ok && current === capability
+                && current.managedOriginGrant === grant
+                && current.turnId === grant.turnId
+                && current.dispatchAttempt === grant.dispatchAttempt
+                && current.token === grant.capability);
+            });
+          } else {
+            capability.applied = published;
+          }
         } else {
-          publish();
+          try {
+            publish();
+          } finally {
+            // A negotiated deferred must never turn into an implicit success
+            // on a legacy/fire-and-forget publication.
+            settleManagedOriginGrant(capability.managedOriginGrant, false);
+          }
         }
       } finally {
         pendingManagedTurnOriginScope = undefined;
@@ -13268,6 +13385,12 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
     } else {
       publishedOriginContractScope = undefined;
     }
+  }
+  // If a continued deferred reached neither the suppressed return above nor an
+  // actual publication (for example, the scope lost its binding), fail it rather
+  // than leaving a submitted marker pending forever.
+  if (capability.managedOriginGrant && !capability.managedOriginGrant.published) {
+    settleManagedOriginGrant(capability.managedOriginGrant, false);
   }
   return true;
 }
@@ -13314,6 +13437,7 @@ function completeManagedTurnOriginRevocation(
   // can otherwise win the small window between terminal publication and
   // revocation by submitting through the still-live host relay.
   const savedScope = publishedOriginContractScope;
+  settleManagedOriginGrant(revoked?.managedOriginGrant, false);
   sandboxRelayCapability = null;
   publishedOriginContractScope = undefined;
   const revokedPolicyCapability = opts.revokePolicy ? sandboxPolicyCapability : null;
@@ -15211,6 +15335,7 @@ function stopCodexAppControlChannel(
     pending.resolve(false);
   }
   codexAppPendingDaemonAcks.clear();
+  settleManagedOriginGrant(sandboxRelayCapability?.managedOriginGrant, false);
   for (const pending of managedOriginAppliedAcks.values()) {
     clearTimeout(pending.timer);
     pending.resolve(false);
@@ -38551,6 +38676,11 @@ function decodeCodexAppPayload(payload: string): any | undefined {
 }
 
 const CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS = 30_000;
+// Authorization can require the surviving process identity and its host
+// checkpoint. Give that phase the startup budget, then hand the same deferred
+// to the shorter exact-publication ACK timeout once it actually goes on wire.
+const CODEX_APP_MANAGED_ORIGIN_GRANT_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TEST_CODEX_APP_MANAGED_ORIGIN_GRANT_TIMEOUT_MS')
+  ?? CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS;
 const CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TEST_CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS')
   ?? CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS;
 
@@ -38719,22 +38849,30 @@ function restoreCodexAppAttestedTurn(
 async function confirmCodexAppSubmittedOrigin(head: { turnId: string; dispatchAttempt?: number }): Promise<boolean> {
   const capability = sandboxRelayCapability;
   const ackGeneration = lastInitConfig?.managedOriginAckGeneration;
-  const exact = () => codexAppTurnDispatchQueue.head() === head
+  const grant = capability?.managedOriginGrant;
+  const exact = (candidate: SandboxRelayCapability | null) => codexAppTurnDispatchQueue.head() === head
     && currentBotmuxTurnId === head.turnId
     && currentBotmuxDispatchAttempt === head.dispatchAttempt
     && activeAuthorityMatchesMarker(head)
-    && sandboxRelayCapability === capability
-    && capability?.turnId === head.turnId
-    && capability.dispatchAttempt === head.dispatchAttempt;
-  if (!exact() || !capability) return false;
+    && !!candidate && sandboxRelayCapability === candidate
+    && candidate.turnId === head.turnId
+    && candidate.dispatchAttempt === head.dispatchAttempt;
+  if (!capability || !exact(capability)) return false;
   // Absence means an old daemon: preserve the previous handshake instead of
   // waiting forever. A negotiated publication without a promise is malformed
   // or failed before IPC and must not acquire an implicit compatibility pass.
   if (ackGeneration === undefined) return true;
-  if (!capability.applied || !await capability.applied) return false;
-  // The daemon ACK and this await may cross an operator action or a worker
-  // replacement. Only the exact same still-current publication may proceed.
-  return lastInitConfig?.managedOriginAckGeneration === ackGeneration && exact();
+  const applied = capability.applied;
+  if (!applied || !await applied) return false;
+  // The daemon ACK and this await may cross an operator action, token rotation
+  // or a worker replacement. A recovered deferred may continue onto its exact
+  // authorized token; every other publication must remain the same object.
+  const current = sandboxRelayCapability;
+  const continued = grant
+    ? current?.managedOriginGrant === grant && current.applied === applied
+      && current.token === grant.capability
+    : current === capability;
+  return lastInitConfig?.managedOriginAckGeneration === ackGeneration && continued && exact(current);
 }
 
 // A signed submission is a runner dequeue, not proof of native acceptance.
@@ -69541,6 +69679,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'runtime_binding_aborted_ack': {
+      refuseManagedOriginGrantForBinding(msg.bindingId);
       workerSessionEventScope?.confirmAbortedStart(msg.bindingId);
       break;
     }
@@ -69549,6 +69688,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
     case 'runtime_binding_refused': {
+      refuseManagedOriginGrantForBinding(msg.bindingId);
       workerSessionEventScope?.refuseBinding(msg.bindingId);
       break;
     }
@@ -69566,6 +69706,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     case 'runtime_contract_assigned': {
       const scope = workerSessionEventScope;
       if (scope && !scope.bindingSharesCurrentProcess(msg.bindingId)) break;
+      if (msg.mayExecute === false) refuseManagedOriginGrantForBinding(msg.bindingId);
       scope?.assign(msg.bindingId, msg.runtime);
       const assignedBinding = scope?.bindingById(msg.bindingId) ?? scope?.currentBinding();
       const authorizationWasPending = assignedBinding?.authorizationPending === true;
@@ -72366,6 +72507,7 @@ function teardownSandboxBestEffort(): void {
   }
   sandboxCleanup = null;
   unlinkManagedOriginCapabilityFiles(sandboxRelayCapability);
+  settleManagedOriginGrant(sandboxRelayCapability?.managedOriginGrant, false);
   sandboxRelayCapability = null;
   sandboxPolicyCapability = null;
   if (seatbeltProfilePath) { try { unlinkSync(seatbeltProfilePath); } catch { /* */ } seatbeltProfilePath = null; }
