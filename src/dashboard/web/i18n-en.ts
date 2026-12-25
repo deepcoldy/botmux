@@ -3083,7 +3083,7 @@ export const en: Record<keyof typeof zh, string> = {
   'settings.personalSubstituteSignature': 'AI Twin trailing signature (optional)',
   'settings.personalSubstituteSignatureHelp': 'An explicit AI-reply signature is filled by default to recognize bridged owner messages and avoid treating signed output as human presence. Clear and save it to send without a signature.',
   'settings.personalSubstituteReadOnlyTools': 'Enforce read-only tool mode',
-  'settings.personalSubstituteReadOnlyToolsHelp': 'On by default. Allows only audited read-only tools and hard-denies file writes and Bash/shell. Actual enforcement depends on the target Bot’s CLI.',
+  'settings.personalSubstituteReadOnlyToolsHelp': 'On by default. When enabled, turns triggered by other people use the enforced read-only tool sandbox; external chats remain read-only regardless of who triggers them. The owner is exempt in internal groups and DMs and uses a separate session, strictly isolated from other people’s read-only sessions. The sandbox allows only audited read-only tools and hard-denies file writes and Bash/shell. Actual enforcement depends on the target Bot’s CLI.',
   'settings.personalSubstituteExternalReadOnlyHelp': 'External or unknown chats additionally lose cross-session DMs, internal-document reads, and contact reads, retaining current context plus read-only web and file tools.',
   'settings.personalSubstituteReadOnlyTargetWarning': 'The selected Bot’s CLI does not support enforced read-only mode. To enable owner replies, choose a supported CLI or explicitly turn read-only off; do not assume this safety boundary exists.',
   'settings.personalSubstituteTargetRequired': 'Select a target Bot before enabling AI Twin.',

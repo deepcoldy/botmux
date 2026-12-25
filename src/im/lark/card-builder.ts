@@ -4128,6 +4128,9 @@ export function buildQuotePickerCard(
    *  cannot otherwise recover the invoking message's `thread_id`, so without
    *  this the current 话题 would reappear in the list after the first click. */
   excludeIds: string = '',
+  /** Exact source Session identity for lane-safe confirmation. Optional only
+   * for legacy callers/cards; handlers fail closed when this is ambiguous. */
+  sessionId?: string,
 ): string {
   const searchQuery = state?.searchQuery ?? '';
   const requestedPage = state?.page ?? 0;
@@ -4148,6 +4151,7 @@ export function buildQuotePickerCard(
     chat_id: chatId,
     root_id: rootId,
     invoker_open_id: invokerOpenId,
+    ...(sessionId ? { session_id: sessionId } : {}),
     follow_up: followUpToken,
     exclude_ids: excludeIds,
     visibility,
@@ -4501,6 +4505,7 @@ export function buildAdoptSelectCard(
   resumeLimit?: number,
   resumeCliId?: CliId,
   runtimeDisplayName?: string,
+  sourceSessionId?: string,
 ): string {
   const entries = buildAdoptEntries(sessions, resumable ?? [], resumeCliId, runtimeDisplayName, locale);
   const searchQuery = state?.searchQuery ?? '';
@@ -4527,6 +4532,7 @@ export function buildAdoptSelectCard(
   const stateValue: Record<string, unknown> = {
     root_id: rootMessageId ?? '',
     invoker_open_id: invokerOpenId ?? '',
+    ...(sourceSessionId ? { source_session_id: sourceSessionId } : {}),
     search: searchQuery,
     page,
     selected: selectedKey ?? '',
@@ -4722,6 +4728,7 @@ function formatThreadUpdatedAt(ms: number | undefined, locale?: Locale): string 
 export function buildCodexAppThreadSelectCard(
   threads: CodexAppThreadSummary[], rootMessageId?: string, locale?: Locale,
   named?: { pickerId: string; project: string },
+  sourceSessionId?: string,
 ): string {
   const options = threads.map((thread) => {
     const title = compactPlainText(thread.name || thread.preview || thread.threadId, 44);
@@ -4745,7 +4752,12 @@ export function buildCodexAppThreadSelectCard(
             tag: 'select_static',
             placeholder: { tag: 'plain_text', content: t('card.codex_app_thread.placeholder_select', undefined, locale) },
             options,
-            value: { key: 'codex_app_thread_select', root_id: rootMessageId ?? '', picker_id: named?.pickerId },
+            value: {
+              key: 'codex_app_thread_select',
+              root_id: rootMessageId ?? '',
+              picker_id: named?.pickerId,
+              ...(sourceSessionId ? { source_session_id: sourceSessionId } : {}),
+            },
           },
         ],
       },
@@ -4758,6 +4770,7 @@ export function buildAntigravitySharedConvSelectCard(
   conversations: AntigravitySharedConversationSummary[],
   rootMessageId?: string,
   locale?: Locale,
+  sourceSessionId?: string,
 ): string {
   const options = conversations.map((conv) => {
     const title = compactPlainText(antigravityConversationTitle(conv), 44);
@@ -4781,7 +4794,11 @@ export function buildAntigravitySharedConvSelectCard(
             tag: 'select_static',
             placeholder: { tag: 'plain_text', content: t('card.antigravity_shared_conv.placeholder_select', undefined, locale) },
             options,
-            value: { key: 'antigravity_shared_conv_select', root_id: rootMessageId ?? '' },
+            value: {
+              key: 'antigravity_shared_conv_select',
+              root_id: rootMessageId ?? '',
+              ...(sourceSessionId ? { source_session_id: sourceSessionId } : {}),
+            },
           },
         ],
       },

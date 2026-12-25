@@ -131,6 +131,7 @@ import {
 import * as sessionStore from '../src/services/session-store.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 beforeEach(() => __testOnly_setSuspendBackingVerifier(() => true));
@@ -246,6 +247,22 @@ describe('transferSession', () => {
     expect(forkWorkerSpy).not.toHaveBeenCalled();
     // Source ds must not have been mutated.
     expect(ds.chatId).toBe('oc_source');
+  });
+
+  it('rekeys a personal-substitute lane at the relay destination', async () => {
+    const sourceRuntimeAnchor = personalSubstituteSessionRoutingAnchor('om_source_root', 'unrestricted');
+    const targetRuntimeAnchor = personalSubstituteSessionRoutingAnchor('om_target_topic', 'unrestricted');
+    const ds = makeDs({ runtimeRoutingAnchor: sourceRuntimeAnchor });
+    ds.session.personalSubstituteSessionLane = 'unrestricted';
+    registry.set(sessionKey(sourceRuntimeAnchor, ds.larkAppId), ds);
+
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_target_topic', 'group', 'thread'))
+      .resolves.toMatchObject({ ok: true });
+
+    expect(ds.runtimeRoutingAnchor).toBe(targetRuntimeAnchor);
+    expect(registry.has(sessionKey(sourceRuntimeAnchor, ds.larkAppId))).toBe(false);
+    expect(registry.get(sessionKey(targetRuntimeAnchor, ds.larkAppId))).toBe(ds);
+    expect(forkWorkerSpy).toHaveBeenCalledOnce();
   });
 
   it('relay moves the same session and preserves explicit pin provenance', async () => {

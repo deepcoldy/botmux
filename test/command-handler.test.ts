@@ -889,6 +889,7 @@ import {
 import type { CommandHandlerDeps } from '../src/core/command-handler.js';
 import { ALL_CLI_IDS, cliAliasesSelecting } from '../src/adapters/cli/registry.js';
 import { sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import { setTerminalProxyPort } from '../src/core/terminal-url.js';
 import { withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { setProjectAssociationConsumer } from '../src/core/project-session-association-events.js';
@@ -3450,6 +3451,33 @@ describe('handleCommand', () => {
     } else {
       expect(deps.sessionReply).not.toHaveBeenCalled();
     }
+  });
+
+  it('/resume without an id selects the closed session from the invocation privilege lane', async () => {
+    const laneClosed = makeSession({
+      sessionId: 'closed-owner-lane', status: 'closed', closedAt: '2026-01-01T00:00:00.000Z',
+      cliSessionId: 'native-owner-lane',
+      personalSubstituteSessionLane: 'unrestricted',
+    });
+    const legacyClosed = makeSession({
+      sessionId: 'closed-legacy-visible', status: 'closed', closedAt: '2026-02-01T00:00:00.000Z',
+      cliSessionId: 'native-legacy-visible',
+    });
+    vi.mocked(sessionStore.listSessions).mockReturnValue([legacyClosed, laneClosed]);
+    vi.mocked(resumeSession).mockResolvedValueOnce({
+      ok: true,
+      ds: makeDaemonSession({ session: { ...laneClosed, status: 'active' } }),
+    });
+    const deps = makeDeps();
+    deps.invocationSessionRouting = {
+      visibleAnchor: ROOT_ID,
+      runtimeAnchor: personalSubstituteSessionRoutingAnchor(ROOT_ID, 'unrestricted'),
+    };
+
+    await handleCommand('/resume', ROOT_ID, makeLarkMessage('/resume'), deps, LARK_APP_ID);
+
+    expect(resumeSession).toHaveBeenCalledWith('closed-owner-lane', deps.activeSessions);
+    expect(resumeSession).not.toHaveBeenCalledWith('closed-legacy-visible', deps.activeSessions);
   });
 
   it('/resume maps the legacy TMates refusal to the shared migration diagnostic', async () => {
@@ -10502,6 +10530,29 @@ describe('handleCommand', () => {
       const replyContent = (deps.sessionReply as ReturnType<typeof vi.fn>).mock.calls[0][1] as string;
       expect(replyContent).toContain('无法解析定时任务');
     });
+
+    it.each(['read-only', 'unrestricted'] as const)(
+      'refuses to create a schedule from a personal-substitute lane: %s',
+      async personalSubstituteSessionLane => {
+        const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT_ID, personalSubstituteSessionLane);
+        const ds = makeDaemonSession({
+          session: makeSession({ personalSubstituteSessionLane }),
+          runtimeRoutingAnchor,
+        });
+        const deps = makeDeps();
+        deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, LARK_APP_ID), ds);
+        deps.invocationSessionRouting = { visibleAnchor: ROOT_ID, runtimeAnchor: runtimeRoutingAnchor };
+        vi.mocked(scheduler.parseNaturalSchedule).mockReturnValue({
+          parsed: { kind: 'cron', expr: '0 9 * * *', display: '每日 9:00' },
+          prompt: '生成日报', name: '生成日报',
+        });
+
+        await handleCommand('/schedule', ROOT_ID, makeLarkMessage('/schedule 每日9:00 生成日报'), deps, LARK_APP_ID);
+
+        expect(scheduler.addTask).not.toHaveBeenCalled();
+        expect(vi.mocked(deps.sessionReply).mock.calls[0]![1]).toContain('个人替身会话暂不支持创建定时任务');
+      },
+    );
 
     it('should inherit defaultWorkingDir (not legacy workingDir) when creating a schedule', async () => {
       // Bot only configures defaultWorkingDir; legacy workingDir is unset.
