@@ -229,6 +229,7 @@ import { lookupCliSelection, selectionKeyForBot } from '../../setup/cli-selectio
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { allowlistSandboxVerifiedClis, sharedBotSandboxAdvice } from '../../core/shared-bot-sandbox-advice.js';
 import { lookupCliDisplayName } from '../../adapters/cli/display-names.js';
+import { supportsBoardSyncHookCli } from '../../core/decision-board/board-sync-clis.js';
 import { fetchAgents, type AgentsSnapshot } from './agents-api.js';
 import { normalizeTraexAutoModelConfig, resolveTraexAutoModelSettings, type TraexAutoModelPreviousSettings } from '../../services/traex-auto-model.js';
 import { TraexAutoModelEditor } from './traex-auto-model-editor.js';
@@ -252,6 +253,7 @@ import {
 import { fetchBoards, fetchStewardGuide } from './decision-board-api.js';
 import {
   BOARD_CARD_COLUMNS,
+  BOARD_CARD_GROUP_BYS,
   BOARD_CARD_SORTS,
   BOARD_CARD_TIP_MAX_LENGTH,
   TASK_BOARD_STATES,
@@ -14788,6 +14790,7 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
   const savedCard = resolveBoardCardConfig(savedForm.boardCard);
   const boardCardSummary = savedForm.boardCard
     ? [tr(`botDefaults.boardCardLayout.${savedCard.layout}`),
+      ...(savedCard.groupBy !== 'state' ? [tr(`botDefaults.boardCardGroupBy.${savedCard.groupBy}`)] : []),
       ...(savedCard.layout === 'table' ? [tr('botDefaults.boardCardSummaryColumns', { count: savedCard.columns.length })] : []),
       tr(`botDefaults.boardCardThreadJump.${savedCard.threadJumpMode}`)].join(' · ')
     : tr('botDefaults.boardCardDefault');
@@ -14900,6 +14903,13 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
                   value={card.layout} disabled={busy}
                   options={(['compact', 'table'] as const).map(value => ({ value, label: tr(`botDefaults.boardCardLayout.${value === 'compact' ? 'compactDefault' : value}`) }))}
                   onChange={layout => setBoardCard(current => ({ ...current, layout }))} />
+              </div></div>
+              <div className="bd-row"><div className="bd-field">
+                <FieldTitle>{tr('botDefaults.boardCardGroupBy')}</FieldTitle>
+                <DropdownField dataInput="boardCardGroupBy" ariaLabel={tr('botDefaults.boardCardGroupBy')}
+                  value={card.groupBy} disabled={busy}
+                  options={BOARD_CARD_GROUP_BYS.map(value => ({ value, label: tr(`botDefaults.boardCardGroupBy.${value}`) }))}
+                  onChange={groupBy => setBoardCard(current => ({ ...current, groupBy }))} />
               </div></div>
               {card.layout === 'table' ? (
                 <>
@@ -15019,6 +15029,11 @@ export function StewardSection(props: { bot: BotDefaultsRow; bots?: BotDefaultsR
             help={tr('botDefaults.stewardBoardSyncHookHelp')}
             onChange={toggleBoardSyncHook}
           />
+          {props.bot.cliId && !supportsBoardSyncHookCli(props.bot.cliId) ? (
+            <p className="bd-section-note" data-board-sync-unsupported>
+              {tr('botDefaults.stewardBoardSyncHookUnsupported', { cli: lookupCliDisplayName(props.bot.cliId) ?? props.bot.cliId })}
+            </p>
+          ) : null}
           <div className="bd-row bd-steward-owner-send">
             <div className="bd-field">
               <FieldTitle help={tr('botDefaults.stewardOwnerSendSignatureHelp', { max: OWNER_SEND_SIGNATURE_MAX })}>{tr('botDefaults.stewardOwnerSendSignature')}</FieldTitle>

@@ -234,7 +234,13 @@ import { settleAutoCompactSafeComposerRefusal } from './auto-compact.js';
 import { IDLE_AUTO_COMPACT_MAX_ATTEMPTS, IDLE_AUTO_COMPACT_TURN_PREFIX, clearIdleAutoCompactStretch, idleAutoCompactMinutes, invalidateIdleAutoCompactRetryForTurn, noteIdleAutoCompactDirectInput, noteIdleAutoCompactTranscriptClock, noteIdleAutoCompactRefused, noteIdleAutoCompactScreenStatus, noteIdleAutoCompactTurnEnded, supportsIdleAutoCompact } from './idle-auto-compact.js';
 import { parseUnattendedInputRefusal } from './unattended-input-refusal.js';
 import { mergeCardFooterExtensionSegments } from '../services/card-footer-extension.js';
-import { cleanupTraexAskHooks, installHook } from '../adapters/hook-installer.js';
+import {
+  anyStewardBoardSyncHookEnabled,
+  cleanupTraexAskHooks,
+  installHook,
+  syncCodexBoardSyncHooksAtPath,
+  syncCursorBoardSyncHooksAtPath,
+} from '../adapters/hook-installer.js';
 import { cursorUsageHookCommand, hookCommandFor } from '../adapters/hook-command.js';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import { triggerEnvDigest } from '../services/trigger-env.js';
@@ -12583,9 +12589,20 @@ export function __testOnly_resetCliSkillInstallations(): void {
  */
 export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: CliAdapterOptions): void {
   const adapter = createCliAdapterSync(cliId, cliPathOverride, opts);
+  const readHookBots = () => loadBotConfigsCached({ strictRead: true });
   if (cliId === 'cursor') {
-    try { installCursorUsageHook(join(homedir(), '.cursor', 'hooks.json'), cursorUsageHookCommand()); }
+    const cursorHooksFile = join(homedir(), '.cursor', 'hooks.json');
+    try { installCursorUsageHook(cursorHooksFile, cursorUsageHookCommand()); }
     catch (err) { logger.warn(`[cursor] usage hook install failed: ${String(err)}`); }
+    try { syncCursorBoardSyncHooksAtPath(cursorHooksFile, anyStewardBoardSyncHookEnabled(readHookBots)); }
+    catch (err) { logger.warn(`[cursor] board-sync hook install failed: ${String(err)}`); }
+  }
+  if (isCodexFamilyCliId(cliId)) {
+    const codexHome = (cliSupportsConfigDir(cliId) && opts?.configDir?.trim())
+      || process.env.CODEX_HOME?.trim()
+      || join(homedir(), '.codex');
+    try { syncCodexBoardSyncHooksAtPath(join(codexHome, 'hooks.json'), anyStewardBoardSyncHookEnabled(readHookBots), 'codex'); }
+    catch (err) { logger.warn(`[codex] board-sync hook install failed: ${String(err)}`); }
   }
   // Hooks land in the adapter's data root, so each config profile is its own
   // install target: gate per (cli, profile), not per cli.
@@ -12626,7 +12643,7 @@ export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: C
     if (skillsInstalledCliIds.has(installKey)) return;
     // Hook 接管与 botmux-ask 兜底 skill 不随自定义变化 → 每个 daemon 生命周期装一次即可。
     if (adapter.hookInstall) {
-      try { installHook(cliId, adapter.hookInstall, hookCommandFor(cliId)); }
+      try { installHook(cliId, adapter.hookInstall, hookCommandFor(cliId), readHookBots); }
       catch (err) { logger.warn(`[hook] install failed for ${cliId}: ${err instanceof Error ? err.message : String(err)}`); }
     }
     if (adapter.ensureAskHook) {
@@ -12673,7 +12690,7 @@ export function ensureCliSkills(cliId: CliId, cliPathOverride?: string, opts?: C
   // 靠 botmux-ask skill / catalog 兜底）。
   if (adapter.hookInstall) {
     try {
-      installHook(cliId, adapter.hookInstall, hookCommandFor(cliId), () => loadBotConfigsCached({ strictRead: true }));
+      installHook(cliId, adapter.hookInstall, hookCommandFor(cliId), readHookBots);
     }
     catch (err) { logger.warn(`[hook] install failed for ${cliId}: ${err instanceof Error ? err.message : String(err)}`); }
   }
