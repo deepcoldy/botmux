@@ -160,6 +160,8 @@ export interface GrantTx {
   /** 返回是否实际删除；该群最后一人删掉后整个群键一并删除。 */
   chatRemove(chatId: string, openId: string): boolean;
   globalHas(openId: string): boolean;
+  /** Read the current transactional membership snapshot (never a stale UI/cache copy). */
+  globalList(): string[];
   globalAdd(openId: string): boolean;
   globalRemove(openId: string): boolean;
   quotaGet(key: string): QuotaRec | undefined;
@@ -227,6 +229,7 @@ export function objectGrantTx(o: any): GrantTx {
       return true;
     },
     globalHas: openId => globalList().includes(openId),
+    globalList: () => [...globalList()],
     globalAdd: openId => {
       const cur = globalList();
       if (cur.includes(openId)) return false;
@@ -259,6 +262,7 @@ export function journalGrantTx(tx: GrantTx, ops: GrantOp[]): GrantTx {
     chatAdd: (chatId, openId) => { ops.push({ op: 'chatAdd', chatId, openId }); return tx.chatAdd(chatId, openId); },
     chatRemove: (chatId, openId) => { ops.push({ op: 'chatRemove', chatId, openId }); return tx.chatRemove(chatId, openId); },
     globalHas: openId => tx.globalHas(openId),
+    globalList: () => tx.globalList(),
     globalAdd: openId => { ops.push({ op: 'globalAdd', openId }); return tx.globalAdd(openId); },
     globalRemove: openId => { ops.push({ op: 'globalRemove', openId }); return tx.globalRemove(openId); },
     quotaGet: key => tx.quotaGet(key),
