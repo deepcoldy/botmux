@@ -1,3 +1,7 @@
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import MarkdownIt from 'markdown-it';
 import { describe, expect, it } from 'vitest';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { extractInteractiveCardReplyText } from '../src/im/lark/card-reply-text.js';
@@ -12,7 +16,8 @@ import {
 import { buildTurnReplyCard } from '../src/im/lark/turn-reply-card.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import type { SessionTaskProgressSnapshot } from '../src/services/session-task-progress.js';
-import type { TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
+import type { TodoItem } from '../src/services/todo-state.js';
+import { TurnReplyCardStore, type TurnReplyCardRecord } from '../src/services/turn-reply-card.js';
 
 function sampleRunningProgress(): SessionTaskProgressSnapshot {
   return {
@@ -940,5 +945,550 @@ describe('embedded task progress in Unified Reply Card & Streaming Card', () => 
     expect(panel.header.title.content).toContain('子任务异常');
     expect(panel.header.title.content).toContain('1/1');
     expect(panel.header.title.content).not.toContain('子任务已完成');
+  });
+});
+
+function buildTodoSnapshot(items: TodoItem[]): SessionTaskProgressSnapshot {
+  const done = items.filter((item) => item.status === 'completed').length;
+  return {
+    todos: {
+      total: items.length,
+      done,
+      remaining: items.length - done,
+      hasInProgress: items.some((item) => item.status === 'in_progress'),
+      items,
+    },
+    children: [],
+  };
+}
+
+/** Count visible step rows + folded counts from rendered task-progress body lines. */
+function parseRenderedTodoAccounting(bodyLines: readonly string[]): {
+  visibleRows: number;
+  foldedSpans: Array<{ icon: '✓' | '○' | '✕'; count: number; line: string }>;
+  accountedTotal: number;
+} {
+  let visibleRows = 0;
+  const foldedSpans: Array<{ icon: '✓' | '○' | '✕'; count: number; line: string }> = [];
+  for (const line of bodyLines) {
+    const plain = line.replace(/<[^>]+>/g, '').trim();
+    const zhFold = plain.match(/^(✓|○|✕)\s*(?:已完成前?|前序|另有)\s*(\d+)\s*步/);
+    const enFold = plain.match(/^(✓|○|✕)\s*(?:Completed first\s+)?(\d+)\s+(?:completed|more|earlier)\s+steps?/i)
+      ?? plain.match(/^(✓|○|✕)\s*Completed first\s+(\d+)\s+steps?/i);
+    const match = zhFold ?? enFold;
+    if (match) {
+      foldedSpans.push({ icon: match[1] as '✓' | '○' | '✕', count: Number(match[2]), line });
+    } else {
+      visibleRows += 1;
+    }
+  }
+  const accountedTotal = visibleRows + foldedSpans.reduce((sum, span) => sum + span.count, 0);
+  return { visibleRows, foldedSpans, accountedTotal };
+}
+
+describe('long & out-of-order task list presentation and 30KB budget preservation', () => {
+  it('folds out-of-order long plans while keeping early pending context, the running step, and honest folded counts on both Card 2.0 and Card 1.0', () => {
+    const items: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      text: `Step-${i + 1}`,
+    }));
+    const progress = buildTodoSnapshot(items);
+
+    for (const locale of ['zh', 'en'] as const) {
+      for (const schemaVersion of ['2.0', '1.0'] as const) {
+        const elements = buildTaskProgressElements(progress, {
+          elementId: schemaVersion === '2.0' ? TASK_PROGRESS_TURN_ELEMENT_ID : TASK_PROGRESS_STREAM_ELEMENT_ID,
+          collapsed: false,
+          locale,
+          schemaVersion,
+        });
+        const md = elements.find((el) => el.tag === 'markdown') as { content: string };
+        const bodyLines = md.content.split('\n').slice(1);
+        const { visibleRows, foldedSpans, accountedTotal } = parseRenderedTodoAccounting(bodyLines);
+
+        // Must fold long out-of-order list instead of dumping all 14 rows inline.
+        expect(bodyLines.length).toBeLessThan(items.length);
+        // Accounting must cover every single step exactly once.
+        expect(accountedTotal).toBe(14);
+        expect(visibleRows).toBeGreaterThan(0);
+
+        // Early pending step and the active step past the window both remain visible.
+        expect(md.content).toContain('Step-1');
+        expect(md.content).toContain("<font color='blue'>●</font> **Step-12**");
+
+        // Steps 9-11 are all completed -> folded with ✓ and count 3; Steps 13-14 are pending -> folded with ○ and count 2.
+        expect(foldedSpans).toHaveLength(2);
+        expect(foldedSpans[0]).toMatchObject({ icon: '✓', count: 3 });
+        expect(foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+      }
+    }
+  });
+
+  it('never marks a folded span as completed when it hides a pending or failed step, and surfaces a failed step outside the window', () => {
+    // Pending step hidden inside gap before the running step -> gap must use ○, never ✓.
+    const mixedGapItems: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 || i === 8 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      text: `Task-${i + 1}`,
+    }));
+    const mixedMd = (buildTaskProgressElements(buildTodoSnapshot(mixedGapItems), {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+    const mixedParsed = parseRenderedTodoAccounting(mixedMd.split('\n').slice(1));
+    expect(mixedParsed.accountedTotal).toBe(14);
+    expect(mixedMd).toContain("<font color='blue'>●</font> **Task-12**");
+    expect(mixedParsed.foldedSpans[0]).toMatchObject({ icon: '○', count: 3 });
+    expect(mixedParsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+
+    // A failed step before the running step is surfaced itself; any later failed
+    // step left inside a folded tail must still mark that span with ✕, never ✓.
+    const failedGapItems: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 || i === 9 || i === 13 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      ...(i === 9 || i === 13 ? { failed: true as const } : {}),
+      text: `FailGap-${i + 1}`,
+    }));
+    const failedGapMd = (buildTaskProgressElements(buildTodoSnapshot(failedGapItems), {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'en',
+    })[0] as { content: string }).content;
+    const failedGapParsed = parseRenderedTodoAccounting(failedGapMd.split('\n').slice(1));
+    expect(failedGapParsed.accountedTotal).toBe(14);
+    expect(failedGapMd).toContain("<text_tag color='red'>");
+    expect(failedGapMd).toContain("<font color='red'>✕</font> <font color='red'>FailGap-10</font>");
+    expect(failedGapMd).toContain("<font color='blue'>●</font> **FailGap-12**");
+    expect(failedGapParsed.foldedSpans[0]).toMatchObject({ icon: '✕', count: 2 });
+
+    // Failed step past the window with no in_progress step -> failed step itself is surfaced directly.
+    const surfacedFailureItems: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 ? 'pending' : i < 11 ? 'completed' : 'pending',
+      ...(i === 11 ? { failed: true as const } : {}),
+      text: `Broken-${i + 1}`,
+    }));
+    const surfacedFailureMd = (buildTaskProgressElements(buildTodoSnapshot(surfacedFailureItems), {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+    const surfacedParsed = parseRenderedTodoAccounting(surfacedFailureMd.split('\n').slice(1));
+    expect(surfacedParsed.accountedTotal).toBe(14);
+    expect(surfacedFailureMd).toContain("<font color='red'>✕</font> <font color='red'>Broken-12</font>");
+    expect(surfacedParsed.foldedSpans[0]).toMatchObject({ icon: '✓', count: 3 });
+    expect(surfacedParsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+  });
+
+  it('preserves stopped and turn-ended neutral status on folded long out-of-order plans without falsely reporting done or live', () => {
+    const items: TodoItem[] = Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      text: `StoppedStep-${i + 1}`,
+    }));
+    const progress = buildTodoSnapshot(items);
+
+    for (const phase of ['cancelled', 'completed'] as const) {
+      for (const locale of ['zh', 'en'] as const) {
+        const card = JSON.parse(buildTurnReplyCard(makeTurnRecord({ phase }), {
+          showProcess: true, showToolResults: false, canStop: false, taskProgress: progress, locale,
+        }));
+        const plan = card.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID);
+        expect(plan?.tag).toBe('markdown');
+        const [header, ...bodyLines] = (plan.content as string).split('\n');
+        expect(header).toContain("<text_tag color='neutral'>");
+        expect(header).not.toContain("color='blue'");
+        expect(header).not.toContain("color='green'");
+        expect(header).toContain('10/14');
+        const parsed = parseRenderedTodoAccounting(bodyLines);
+        expect(parsed.accountedTotal).toBe(14);
+        expect(bodyLines.length).toBeLessThan(14);
+        expect(plan.content).toContain('StoppedStep-12');
+        expect(parsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+      }
+    }
+  });
+
+  it('keeps task progress visible when the collapsed activity panel exceeds 30KB and patches the card when switching active steps under the same status text', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'turn-reply-long-plan-'));
+    try {
+      const store = new TurnReplyCardStore(dir);
+      const key = { larkAppId: 'cli_test', sessionId: 'sess_long', turnId: 'om_turn_long' };
+      await store.prepare(key, { mode: 'unified', chatId: 'oc_chat_1', rootId: 'om_root_1' });
+
+      const makePlan = (activeIdx: number) => buildTodoSnapshot(
+        Array.from({ length: 14 }, (_, i) => ({
+          status: i === 0 ? 'pending' : i < activeIdx ? 'completed' : i === activeIdx ? 'in_progress' : 'pending',
+          text: `LongStep-${i + 1}：执行模块验证与回归检查`,
+        })),
+      );
+      const tools = Array.from({ length: 40 }, (_, i) => ({
+        id: `tool_${i}`,
+        name: 'Bash',
+        subject: `check-${i}`,
+        completed: true,
+        result: `result-${i}: ` + 'x'.repeat(750),
+      }));
+
+      let currentPlan = makePlan(11); // LongStep-12 active
+      const sentCards: string[] = [];
+      const io = {
+        beforeEffect: () => {},
+        send: async (body: string) => { sentCards.push(body); return 'om_card_long'; },
+        patch: async (_id: string, body: string) => { sentCards.push(body); },
+        isWithdrawn: () => false,
+        render: (rec: TurnReplyCardRecord) => buildTurnReplyCard(rec, {
+          showProcess: true,
+          showToolResults: true,
+          canStop: true,
+          taskProgress: currentPlan,
+          locale: 'zh',
+        }),
+      };
+
+      await store.update(key, { kind: 'start' }, io);
+      await store.update(key, { kind: 'tools', tools }, io);
+      const afterStep12 = sentCards.at(-1)!;
+      expect(turnReplyCardRequestBytes(afterStep12, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      const card12 = JSON.parse(afterStep12);
+      const plan12 = card12.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID);
+      expect(plan12?.content).toContain("<font color='blue'>●</font> **LongStep-12");
+      expect(card12.body.elements.some((e: any) => e.element_id === 'botmux_turn_process')).toBe(true);
+
+      // Switch from Step 12 to Step 13 under the exact same status line and tool list.
+      currentPlan = makePlan(12); // LongStep-13 active
+      const step13Result = await store.update(key, { kind: 'tools', tools }, io);
+      expect(step13Result.delivery?.action).toBe('patched');
+      const afterStep13 = sentCards.at(-1)!;
+      expect(turnReplyCardRequestBytes(afterStep13, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      const card13 = JSON.parse(afterStep13);
+      const plan13 = card13.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID);
+      expect(plan13?.content).toContain("<font color='blue'>●</font> **LongStep-13");
+
+      // Codex long summary (34 steps + 40 tools) also stays visible within 30KB.
+      const codexPlan = buildTodoSnapshot(
+        Array.from({ length: 34 }, (_, i) => ({
+          status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+          text: `CodexStep-${i + 1}：执行长链路检查`,
+        })),
+      );
+      const codexRaw = buildTurnReplyCard(makeTurnRecord({ tools }), {
+        showProcess: true,
+        showToolResults: true,
+        canStop: true,
+        codexSummary: true,
+        taskProgress: codexPlan,
+        locale: 'zh',
+      });
+      expect(turnReplyCardRequestBytes(codexRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+      const codexCard = JSON.parse(codexRaw);
+      const codexVisible = codexCard.body.elements.find((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID);
+      expect(codexVisible).toBeTruthy();
+      expect(JSON.stringify(codexVisible)).toContain('CodexStep-12');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('degrades to a compact task-progress view on tight ~29KB cards instead of dropping via an oversized panel, and still drops cleanly when no space remains', () => {
+    const outOfOrderPlan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `CompactStep-${i + 1}：执行核心模块验证与回归测试项`,
+      })),
+    );
+    const inOrderPlan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `OrderedStep-${i + 1}：执行核心模块验证与回归测试项`,
+      })),
+    );
+
+    const tightText = '正文内容。'.repeat(1870);
+    const tightFinal = JSON.stringify(createReplyCard([{ tag: 'markdown', content: tightText }]));
+    const tightOutOfOrderRaw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard: tightFinal, finalText: tightText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: outOfOrderPlan, locale: 'zh' },
+    );
+    expect(turnReplyCardRequestBytes(tightOutOfOrderRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const tightOutOfOrderPlanEl = JSON.parse(tightOutOfOrderRaw).body.elements.find(
+      (e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID,
+    );
+    expect(tightOutOfOrderPlanEl?.tag).toBe('markdown');
+    const [tightHeader, ...tightLines] = (tightOutOfOrderPlanEl.content as string).split('\n');
+    expect(tightHeader).toContain("<text_tag color='neutral'>");
+    expect(tightHeader).toContain('10/14');
+    expect(tightOutOfOrderPlanEl.content).toContain('CompactStep-12');
+    const tightParsed = parseRenderedTodoAccounting(tightLines);
+    expect(tightParsed.accountedTotal).toBe(14);
+    // Step 1 is pending, so the leading folded span must be ○ (never ✓).
+    expect(tightParsed.foldedSpans[0]).toMatchObject({ icon: '○', count: 11 });
+    expect(tightParsed.foldedSpans[1]).toMatchObject({ icon: '○', count: 2 });
+
+    // When all 11 earlier steps truly completed and space only fits compact mode (~500B spare),
+    // compact fallback uses ✓ for the leading completed span.
+    const compactOnlyText = '正文内容。'.repeat(1905);
+    const compactOnlyFinal = JSON.stringify(createReplyCard([{ tag: 'markdown', content: compactOnlyText }]));
+    const tightInOrderRaw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard: compactOnlyFinal, finalText: compactOnlyText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: inOrderPlan, locale: 'zh' },
+    );
+    expect(turnReplyCardRequestBytes(tightInOrderRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const tightInOrderPlanEl = JSON.parse(tightInOrderRaw).body.elements.find(
+      (e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID,
+    );
+    const tightInOrderParsed = parseRenderedTodoAccounting((tightInOrderPlanEl.content as string).split('\n').slice(1));
+    expect(tightInOrderParsed.accountedTotal).toBe(14);
+    expect(tightInOrderParsed.foldedSpans[0]).toMatchObject({ icon: '✓', count: 11 });
+    expect(tightInOrderPlanEl.content).toContain('OrderedStep-12');
+
+    // Compact mode also bounds many subtasks while surfacing failed & running children first.
+    const compactChildrenProgress: SessionTaskProgressSnapshot = {
+      todos: outOfOrderPlan.todos,
+      children: [
+        { kind: 'subagent', id: 'c1', title: '子任务已完成1', state: 'done' },
+        { kind: 'subagent', id: 'c2', title: '子任务失败项', state: 'failed' },
+        { kind: 'subagent', id: 'c3', title: '子任务已完成2', state: 'done' },
+        { kind: 'subagent', id: 'c4', title: '子任务运行中', state: 'running' },
+        { kind: 'subagent', id: 'c5', title: '子任务已回报', state: 'reported' },
+      ],
+    };
+    const compactChildrenEl = buildTaskProgressElements(compactChildrenProgress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      compact: true,
+      locale: 'zh',
+    })[0] as { content: string };
+    expect(compactChildrenEl.content).toContain('子任务失败项');
+    expect(compactChildrenEl.content).toContain('子任务运行中');
+    expect(compactChildrenEl.content).toContain('另有 3 个已结束子任务');
+    expect(compactChildrenEl.content).not.toContain('子任务已完成1');
+
+    // History & quote extractors still strip the folded/compact task-progress block completely.
+    expect(JSON.stringify(projectGroupContextCard(tightOutOfOrderRaw, { botmuxSender: true })) ?? '')
+      .not.toContain('CompactStep-12');
+    expect(extractInteractiveCardReplyText(JSON.parse(tightOutOfOrderRaw)) ?? '')
+      .not.toContain('CompactStep-12');
+
+    // Streaming Card (Card 1.0) keeps the active step in the compact summary and
+    // retains the complete out-of-order plan in the collapsed details panel.
+    const streamRaw = buildStreamingCard('sess_1', 'om_root_1', '', '长任务', '', 'working', 'claude-code', 'hidden',
+      'nonce1', undefined, false, false, 'zh', undefined, undefined, false,
+      { context: null, tokens: null, taskProgress: outOfOrderPlan });
+    const streamElements = JSON.parse(streamRaw).elements;
+    const streamPlanEl = streamElements.find((e: any) => e.element_id === TASK_PROGRESS_STREAM_ELEMENT_ID);
+    expect(streamPlanEl?.tag).toBe('div');
+    expect(streamPlanEl.text.content).toContain('CompactStep-12');
+    const streamDetailEl = streamElements.find((e: any) => e.element_id === `${TASK_PROGRESS_STREAM_ELEMENT_ID}_details`);
+    expect(streamDetailEl?.tag).toBe('collapsible_panel');
+    const streamLines = (streamDetailEl.elements[0].content as string).split('\n');
+    expect(streamLines.length).toBe(14);
+    expect(streamLines.join('\n')).toContain('CompactStep-1');
+    expect(streamLines.join('\n')).toContain('CompactStep-12');
+    expect(parseRenderedTodoAccounting(streamLines).accountedTotal).toBe(14);
+
+    // Ultra-full final card with <150 bytes remaining drops task progress cleanly rather than overflowing.
+    const ultraText = '正文内容。'.repeat(1920);
+    const ultraFinal = JSON.stringify(createReplyCard([{ tag: 'markdown', content: ultraText }]));
+    const ultraBaseRaw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard: ultraFinal, finalText: ultraText }),
+      { showProcess: false, showToolResults: false, canStop: false, locale: 'zh' },
+    );
+    expect(turnReplyCardRequestBytes(ultraBaseRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const ultraRaw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard: ultraFinal, finalText: ultraText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: outOfOrderPlan, locale: 'zh' },
+    );
+    expect(turnReplyCardRequestBytes(ultraRaw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    expect(JSON.parse(ultraRaw).body.elements.some((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID)).toBe(false);
+  });
+
+  it('guarantees active-step visibility, exact step accounting, and honest completion icons across every status combination of 1..9 steps', () => {
+    const statuses: Array<TodoItem['status']> = ['pending', 'in_progress', 'completed'];
+    // Exhaustive over lengths 1..7 and 9 (crossing the 8-step window boundary; 22,962 plans total).
+    for (const len of [1, 2, 3, 4, 5, 6, 7, 9]) {
+      const totalCombos = 3 ** len;
+      for (let mask = 0; mask < totalCombos; mask++) {
+        const items: TodoItem[] = [];
+        let m = mask;
+        let firstActive = -1;
+        for (let i = 0; i < len; i++) {
+          const status = statuses[m % 3]!;
+          m = Math.floor(m / 3);
+          if (status === 'in_progress' && firstActive === -1) firstActive = i;
+          items.push({ status, text: `S${i + 1}` });
+        }
+        const md = (buildTaskProgressElements(buildTodoSnapshot(items), {
+          elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+          locale: 'zh',
+        })[0] as { content: string }).content;
+        const bodyLines = md.split('\n').slice(1);
+        const parsed = parseRenderedTodoAccounting(bodyLines);
+        expect(parsed.accountedTotal).toBe(len);
+        if (firstActive >= 0) {
+          expect(md).toContain(`**S${firstActive + 1}**`);
+        }
+        // Any ✓ folded span must only appear when at least `count` items are actually completed.
+        const totalCompleted = items.filter((it) => it.status === 'completed').length;
+        const doneFolded = parsed.foldedSpans.filter((s) => s.icon === '✓').reduce((sum, s) => sum + s.count, 0);
+        expect(doneFolded).toBeLessThanOrEqual(totalCompleted);
+      }
+    }
+  });
+
+  it('keeps next-step and recap chrome when compact plan needs the remaining card budget', () => {
+    const plan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `ChromeStep-${i + 1}`,
+      })),
+    );
+    const finalText = '正文内容。'.repeat(1859);
+    const finalCard = JSON.stringify(createReplyCard([{ tag: 'markdown', content: finalText }]));
+    const raw = buildTurnReplyCard(
+      makeTurnRecord({
+        phase: 'completed',
+        progress: [],
+        finalCard,
+        finalText,
+        nextStep: { text: '下一步', payload: 'next', sig: 'sig' },
+        recap: { markdown: '本轮回顾内容' },
+      }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: plan, locale: 'zh' },
+    );
+
+    expect(turnReplyCardRequestBytes(raw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(raw);
+    expect(card.body.elements.some((e: any) => e.element_id === 'botmux_next_step')).toBe(true);
+    expect(card.body.elements.some((e: any) => e.element_id === 'botmux_turn_recap')).toBe(true);
+  });
+
+  it('closes an inline code span clipped by compact rendering so it cannot swallow the next row', () => {
+    const plan = buildTodoSnapshot([
+      ...Array.from({ length: 11 }, (_, i) => ({ status: 'completed' as const, text: `done-${i + 1}` })),
+      { status: 'in_progress' as const, text: `\`${'a'.repeat(100)}\`` },
+      { status: 'pending' as const, failed: true as const, text: 'FAIL_ROW `x` END' },
+      { status: 'pending' as const, text: 'tail' },
+    ]);
+    const md = (buildTaskProgressElements(plan, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      compact: true,
+      locale: 'en',
+    })[0] as { content: string }).content;
+    const body = md.split('\n').slice(1).join('\n');
+    const inline = new MarkdownIt().parse(body, {}).find(token => token.type === 'inline');
+    const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+    expect(codeSpans.length).toBeGreaterThan(0);
+    expect(codeSpans.every(token => !token.content.includes('FAIL_ROW'))).toBe(true);
+    expect(codeSpans.some(token => token.content.includes('FAIL_ROW'))).toBe(false);
+  });
+
+  it.each([false, true])('preserves Windows paths inside code spans in normal and compact rendering (compact=%s)', (compact) => {
+    for (const delimiter of ['`', '``']) {
+      const plan = buildTodoSnapshot(Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        ...(i === 12 ? { failed: true as const } : {}),
+        text: i === 11 ? `${delimiter}C:\\${delimiter}`
+          : i === 12 ? 'FAIL_ROW `x` END'
+            : `PathStep-${i + 1}`,
+      })));
+      const md = (buildTaskProgressElements(plan, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+        locale: 'en',
+        ...(compact ? { compact: true } : {}),
+      })[0] as { content: string }).content;
+      const body = md.split('\n').slice(1).join('\n');
+      const inline = new MarkdownIt().parse(body, {}).find(token => token.type === 'inline');
+      const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+      expect(codeSpans.some(token => token.content === 'C:\\')).toBe(true);
+      expect(codeSpans.every(token => !token.content.includes('FAIL_ROW'))).toBe(true);
+    }
+  });
+
+  it.each([false, true])('keeps mixed backtick runs intact without truncation (compact=%s)', (compact) => {
+    const mixedCode = '``a`b`';
+    const plan = buildTodoSnapshot(Array.from({ length: 14 }, (_, i) => ({
+      status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+      ...(i === 12 ? { failed: true as const } : {}),
+      text: i === 11 ? mixedCode : i === 12 ? 'FAIL_ROW `x` END' : `MixedStep-${i + 1}`,
+    })));
+    const md = (buildTaskProgressElements(plan, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      locale: 'en',
+      ...(compact ? { compact: true } : {}),
+    })[0] as { content: string }).content;
+    const body = md.split('\n').slice(1).join('\n');
+    const inline = new MarkdownIt().parse(body, {}).find(token => token.type === 'inline');
+    const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+    expect(codeSpans.map(token => token.content).sort()).toEqual(['b', 'x']);
+    expect(codeSpans.every(token => !token.content.includes('FAIL_ROW'))).toBe(true);
+  });
+
+  it('reserves a compact child slot for a running child even when two failed children exist', () => {
+    const progress: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [
+        { kind: 'subagent', id: 'c1', title: '失败子任务一', state: 'failed' },
+        { kind: 'subagent', id: 'c2', title: '失败子任务二', state: 'failed' },
+        { kind: 'subagent', id: 'c3', title: '运行中子任务', state: 'running' },
+      ],
+    };
+    const md = (buildTaskProgressElements(progress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      compact: true,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+
+    expect(md).toContain('失败子任务一');
+    expect(md).toContain('运行中子任务');
+    expect(md).toContain('另有 1 个子任务（含异常）');
+    expect(md).not.toContain('失败子任务二');
+  });
+
+  it('bounds compact child titles in both short and selected-child layouts', () => {
+    const longTitle = '超长子任务标题'.repeat(30);
+    const shortChildren: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [{ kind: 'subagent', id: 'c1', title: longTitle, state: 'running' }],
+    };
+    const selectedChildren: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [
+        { kind: 'subagent', id: 'c1', title: '已完成', state: 'done' },
+        { kind: 'subagent', id: 'c2', title: longTitle, state: 'failed' },
+        { kind: 'subagent', id: 'c3', title: '运行中', state: 'running' },
+      ],
+    };
+
+    for (const progress of [shortChildren, selectedChildren]) {
+      const md = (buildTaskProgressElements(progress, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+        compact: true,
+        locale: 'zh',
+      })[0] as { content: string }).content;
+      expect(md).not.toContain(longTitle);
+      expect(Array.from(md).length).toBeLessThan(1_200);
+    }
+  });
+
+  it('keeps the compact plan when long child titles are bounded near the card byte limit', () => {
+    const plan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `ChildBudgetStep-${i + 1}`,
+      })),
+    );
+    plan.children = [
+      { kind: 'subagent', id: 'c1', title: '长标题'.repeat(70), state: 'failed' },
+      { kind: 'subagent', id: 'c2', title: '运行中子任务', state: 'running' },
+      { kind: 'subagent', id: 'c3', title: '已完成子任务', state: 'done' },
+    ];
+    const finalText = '正文内容。'.repeat(1859);
+    const finalCard = JSON.stringify(createReplyCard([{ tag: 'markdown', content: finalText }]));
+    const raw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard, finalText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: plan, locale: 'zh' },
+    );
+
+    expect(turnReplyCardRequestBytes(raw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(raw);
+    expect(card.body.elements.some((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID)).toBe(true);
+    expect(JSON.stringify(card)).not.toContain('长标题'.repeat(70));
   });
 });

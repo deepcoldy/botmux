@@ -1342,11 +1342,11 @@ function larkHttpStatus(error: unknown): number | undefined {
  *  错误会把合法用户长期钉成「查不到」。分类器在零依赖的 lark-errors.ts，
  *  body 与 throw 两种返回形状共用同一口径。 */
 type DefinitiveProfileMiss = DefinitiveContactErrorCode;
-const userProfileCache = new Map<string, { name: string; avatarUrl?: string } | DefinitiveProfileMiss>();
+const userProfileCache = new Map<string, { name: string; avatarUrl?: string; unionId?: string } | DefinitiveProfileMiss>();
 const USER_PROFILE_CACHE_MAX = 1000;
 
 export type UserProfileLookup =
-  | { status: 'ok'; profile: { name: string; avatarUrl?: string } }
+  | { status: 'ok'; profile: { name: string; avatarUrl?: string; unionId?: string } }
   /** Definitive: the open_id belongs to another app (99992361). */
   | { status: 'cross_app' }
   /** Definitive: outside this app's contact visibility scope (41050). */
@@ -1380,7 +1380,16 @@ export async function getUserProfileStrict(
     }, requestOptions);
     const u = res?.code === 0 ? res?.data?.user : null;
     if (u?.name) {
-      out = { status: 'ok', profile: { name: String(u.name), avatarUrl: u.avatar?.avatar_72 ?? u.avatar?.avatar_240 ?? undefined } };
+      out = {
+        status: 'ok',
+        profile: {
+          name: String(u.name),
+          avatarUrl: u.avatar?.avatar_72 ?? u.avatar?.avatar_240 ?? undefined,
+          ...(typeof u.union_id === 'string' && u.union_id.trim()
+            ? { unionId: u.union_id.trim() }
+            : {}),
+        },
+      };
     } else {
       const miss = res?.code === 0 ? 'not_visible' : classifyContactErrorCode(res?.code);
       if (miss) out = { status: miss };

@@ -6,6 +6,10 @@
  * retried: a transport error may mean the daemon already returned 200 and the
  * response was lost, so retrying it could consume a later candidate after the
  * first successful pop.
+ *
+ * Every request also tells the daemon that the CLI submitted a prompt. A 404
+ * that answers `submissionReported` has passed that on; later requests say so,
+ * or the daemon would report the same prompt again, as typed in the terminal.
  */
 export interface PromptContextClaimRetryOptions {
   retryForMs?: number;
@@ -73,9 +77,12 @@ export function claimPromptContextEnvelopeWithLiveOrigin(input: {
   request: (body: Record<string, unknown>, claim?: PromptContextOriginClaim) => Promise<Response>;
 }, options: PromptContextClaimRetryOptions = {}): Promise<string | undefined> {
   return claimPromptContextEnvelopeWithRetry(
-    () => {
+    submissionReported => {
       const claim = input.readOrigin?.();
-      return input.request(buildPromptContextClaimBody(input.fingerprint, input.prefix, claim, input.keyCandidates), claim);
+      return input.request({
+        ...buildPromptContextClaimBody(input.fingerprint, input.prefix, claim, input.keyCandidates),
+        ...(submissionReported ? { submissionReported } : {}),
+      }, claim);
     },
     {
       ...options,
@@ -85,7 +92,7 @@ export function claimPromptContextEnvelopeWithLiveOrigin(input: {
 }
 
 export async function claimPromptContextEnvelopeWithRetry(
-  request: () => Promise<Response>,
+  request: (submissionReported: boolean) => Promise<Response>,
   options: PromptContextClaimRetryOptions = {},
 ): Promise<string | undefined> {
   const now = options.now ?? Date.now;
@@ -96,9 +103,10 @@ export async function claimPromptContextEnvelopeWithRetry(
   const retryIntervalMs = Math.max(1, options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS);
   const retryOriginUnproven = options.retryOriginUnproven === true;
   const deadline = now() + retryForMs;
+  let submissionReported = false;
 
   for (;;) {
-    const res = await request();
+    const res = await request(submissionReported);
     if (res.status === 200) {
       const data = await res.json() as { envelope?: unknown };
       return typeof data?.envelope === 'string' ? data.envelope : undefined;
@@ -113,8 +121,11 @@ export async function claimPromptContextEnvelopeWithRetry(
       }
       if (errorCode !== 'origin_unproven') return undefined;
     } else if (res.status === 404) {
-      // Drain the small JSON error body before reusing the loopback connection.
-      await res.arrayBuffer();
+      // Read the small JSON error body to the end before reusing the loopback connection.
+      const answer = await res.text();
+      try {
+        if ((JSON.parse(answer) as { submissionReported?: unknown } | null)?.submissionReported === true) submissionReported = true;
+      } catch { /* not this route's answer */ }
     } else {
       return undefined;
     }
