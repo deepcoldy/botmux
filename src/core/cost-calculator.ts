@@ -31,6 +31,7 @@ import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { persistedScratchMappings, scratchViewPath } from '../services/scratch-host-view.js';
 import { piCodingAgentDir } from '../services/pi-transcript.js';
+import { readDshUsage } from '../services/dsh-usage.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsageWithObservation } from '../services/minimax-usage.js';
@@ -1689,6 +1690,27 @@ function resolveUsageEnv(larkAppId?: string): NodeJS.ProcessEnv {
 }
 
 function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
+  if (q.cliId === 'dsh') {
+    // Only the headless `dsh` runner persists its native `session-*` id via the
+    // thread marker. The `dsh-tui` PTY variant does not record its native id
+    // yet, so it has no exact session key and is intentionally not claimed here.
+    const usage = readDshUsage(q.cliSessionId, q.cwd, resolveUsageEnv(q.larkAppId));
+    if (!usage) return null;
+    const agg = newTokenUsageAggregate();
+    agg.inputTokens = usage.inputTokens;
+    agg.outputTokens = usage.outputTokens;
+    agg.cacheReadTokens = usage.cacheReadTokens;
+    agg.cacheCreateTokens = usage.cacheCreateTokens;
+    agg.turns = usage.turns;
+    // Same "this turn" convention as Claude/Kimi: new prompt-side tokens
+    // (input + cache creation), excluding cache reads that only re-read context.
+    agg.turnInputTokens = usage.latest.inputTokens + usage.latest.cacheCreateTokens;
+    agg.turnOutputTokens = usage.latest.outputTokens;
+    // The transcript does not reliably attribute all steps to execution models.
+    agg.modelAttributionIncomplete = true;
+    agg.latestContextUsage = usage.context ?? null;
+    return { agg, result: finalizeTokenUsage(agg) };
+  }
   if (q.cliId === 'zcode') {
     // ZCode keeps no transcript botmux can parse; its own `model_usage` ledger
     // is the source of truth. The native id is persisted on the session after

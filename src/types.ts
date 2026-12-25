@@ -3621,8 +3621,10 @@ export type WorkerToDaemonBase =
    * conversation: an exact owned history/transcript user record, or an RPC
    * turn acknowledgement. Neither IPC arrival, queue ownership nor a generic
    * adapter `submitted` flag qualifies. The daemon covers shared group
-   * background at this boundary; terminal completion stays the fallback. */
-  | { type: 'native_input_consumed'; ordinaryInteractive?: true; queuedActivationToken?: string; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input' | 'antigravity_acp_prompt' | 'antigravity_acp_steer' | 'onlyloops_acp_prompt' | 'onlyloops_acp_steer'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number }
+   * background at this boundary; terminal completion stays the fallback.
+   * Claude's folded-into-running-turn marker is display-only evidence and does
+   * not participate in reply absorption or routing. */
+  | { type: 'native_input_consumed'; ordinaryInteractive?: true; queuedActivationToken?: string; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input' | 'antigravity_acp_prompt' | 'antigravity_acp_steer' | 'onlyloops_acp_prompt' | 'onlyloops_acp_steer'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number; claudeTranscriptFoldedIntoRunningTurn?: true }
   /** Observability-only mid-turn native turn anchor reported when a structured
    *  transcript matches an owned user turn without changing input-consumption,
    *  replay, or activation gating. */

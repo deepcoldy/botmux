@@ -1106,6 +1106,82 @@ describe('CodexRpcEngine — failure/recovery paths', () => {
     await engine.stopAndWait();
   }, 20_000);
 
+  it('rejects a delayed /readyz 200 when stop wins before the response', async () => {
+    const suffix = `${process.pid}-${Date.now()}`;
+    const requestFile = join(tmpdir(), `readyz-request-${suffix}`);
+    const responseFile = join(tmpdir(), `readyz-response-${suffix}`);
+    const engine = makeEngine({
+      sessionId: 'readyz-stop-race',
+      env: {
+        ...process.env,
+        FAKE_READYZ_DELAY_MS: '300',
+        FAKE_READYZ_REQUEST_FILE: requestFile,
+        FAKE_READYZ_RESPONSE_FILE: responseFile,
+      },
+    }, {
+      spawnProcess: (command, args, options) => spawn(command, args, options),
+      // Keep the fixture alive until its delayed response is observed; the test
+      // kills the detached group explicitly in finally.
+      killProcessGroup: () => {},
+    });
+    const starting = engine.start();
+    const startError = starting.then(() => undefined, error => error);
+    try {
+      await vi.waitFor(() => expect(existsSync(requestFile)).toBe(true), { timeout: 5_000 });
+      engine.stop();
+      await vi.waitFor(() => expect(existsSync(responseFile)).toBe(true), { timeout: 5_000 });
+      const error = await startError;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/engine closed during startup/);
+    } finally {
+      if (engine.appServerPid) {
+        try { process.kill(-engine.appServerPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      rmSync(requestFile, { force: true });
+      rmSync(responseFile, { force: true });
+    }
+  }, 20_000);
+
+  it('rejects a delayed /readyz 200 that arrives after the startup deadline', async () => {
+    const suffix = `${process.pid}-${Date.now()}`;
+    const requestFile = join(tmpdir(), `readyz-request-${suffix}`);
+    const engine = makeEngine({
+      sessionId: 'readyz-deadline',
+      env: {
+        ...process.env,
+        FAKE_READYZ_DELAY_MS: '300',
+        FAKE_READYZ_REQUEST_FILE: requestFile,
+      },
+    }, {
+      spawnProcess: (command, args, options) => spawn(command, args, options),
+      // Keep the fixture alive until its delayed response is observed; the test
+      // kills the detached group explicitly in finally.
+      killProcessGroup: () => {},
+    });
+    // The deadline is computed from the real clock. Once the request is in
+    // flight, jump the clock past it; the 300ms fixture delay stays under the
+    // per-request timeout, so the late 200 reaches the response callback.
+    const realNow = Date.now.bind(Date);
+    let pastDeadline = false;
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() =>
+      pastDeadline ? realNow() + 60_000 : realNow());
+    const starting = engine.start();
+    const startError = starting.then(() => undefined, error => error);
+    try {
+      await vi.waitFor(() => expect(existsSync(requestFile)).toBe(true), { timeout: 5_000 });
+      pastDeadline = true;
+      const error = await startError;
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/app-server not ready in \d+ms/);
+    } finally {
+      nowSpy.mockRestore();
+      if (engine.appServerPid) {
+        try { process.kill(-engine.appServerPid, 'SIGKILL'); } catch { /* already gone */ }
+      }
+      rmSync(requestFile, { force: true });
+    }
+  }, 20_000);
+
   it('app-server crash → onDead fires so the worker can restart the pane', async () => {
     let dead = 0;
     const engine = makeEngine({
