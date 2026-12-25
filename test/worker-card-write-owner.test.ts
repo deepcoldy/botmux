@@ -284,7 +284,10 @@ describe('queued streaming-card PATCH ownership', () => {
     mocks.patch.mockRejectedValueOnce({ isAxiosError: true, response: { status: 429 } });
     expect(scheduleCardPatch(ds, '{"status":"working"}')).toBe(true);
     await vi.waitFor(() => expect(ds.cardPatchInFlight).toBe(false), { timeout: 3000 });
-    expect(mocks.patch).toHaveBeenCalledTimes(2);
+    // Live progress PATCHes defer their retry to the per-session rate-limit
+    // backoff timer instead of sleeping inside the gate; the owned card is
+    // still retried at its original message.
+    await vi.waitFor(() => expect(mocks.patch).toHaveBeenCalledTimes(2), { timeout: 5000 });
     expect(mocks.patch.mock.calls.every(([request]) => request.path.message_id === 'om_status')).toBe(true);
   });
 

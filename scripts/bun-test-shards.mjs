@@ -277,6 +277,40 @@ export const BUN_ISOLATED_FILES = new Set([
   // test/team-bot-directory.test.ts (3 missing-roster failures, seed 1 passes).
   // Isolate the writer, as above. CI 49999402406 shard 6 and 50003044393 shard 3.
   'test/platform-multi-binding.test.ts',
+  // Real `dist/cli.js` spawnSync per case (start/restart with a missing secret
+  // path); the only file in this wave that loads the whole compiled CLI graph
+  // in a child process. It exposes no recognised mock/global mutation, so the
+  // AST classifier otherwise batches it with ~50 siblings; the blocking spawn
+  // starves co-batched tests and the 15s spawn timeout is hit on a saturated
+  // slot (empty stdout/stderr, ETIMEDOUT). Evidence: #6119 run 51551952223
+  // bun-test 7/12 job 159325908889 (22-27s, identical signature on baseline
+  // master run 51549655480); #6134 run 51565285767 attempt 1 job 159402754025
+  // (7/12, batch-only: start/restart 19.5/20.0s; 7 sibling files isolated-green);
+  // run 51640467708 job 159634253041 (7/12, isolated retry still 20.5/19.2s).
+  // The spawn timeout itself is now load-aware with one timeout-only retry;
+  // the process boundary prevents the shared batch from being poisoned.
+  'test/companion-cli-dist.test.ts',
+  // Spawns the multi-process capacity-settlement chain (stage -> real
+  // workflow/pool -> worker, real SQLite, 18 cases, ~39s recorded). No mock
+  // syntax, so it was batchable; a child's exitCode was read before its close
+  // event on a loaded slot (null vs expected 0) and the same process tree
+  // contends with batch siblings. Evidence: #6146 run 51625569713 bun-test 1/12
+  // job 159571852706 (mismatched-persisted-owner, exitCode null; #5809 family).
+  // The stage harness now awaits child exit before recording facts.
+  'test/execution-capacity-settlement.test.ts',
+  // Real loopback HTTP broker + policy-switch/body-arrival race assertions
+  // (~50s recorded) with no AST-visible mutation, so it ran in a shared batch.
+  // Evidence: #6134 run 51565285767 attempt 1 job 159402753998 (1/12,
+  // "rejects a configuration replacement while an HTTP body is still
+  // arriving"); same HTTP-race family as #6042.
+  'test/bytedcli-broker-acceptance.test.ts',
+  // Two real eval child processes competing on one TakeoverQueueStore SQLite
+  // file (82 enqueues, capacity/dedupe counts). No mock/global mutation, so it
+  // was batchable; under saturation the children hit SQLITE_BUSY at the
+  // busy_timeout/journal_mode pragma and exited 1 (Expected 0 / Received 1).
+  // Evidence: #6134 run 51570919813 bun-test 2/12 job 159421145416 (9.3s,
+  // SQLITE_BUSY at takeover-queue-store.ts:146).
+  'test/takeover-queue-store.test.ts',
 ]);
 
 const GLOBAL_ROOTS = new Set([

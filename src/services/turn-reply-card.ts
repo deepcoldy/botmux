@@ -73,6 +73,20 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   /** This turn's final went out as a separate message in the same chat (for
    * example to notify others), so a completed turn needs no summary card. */
   externalFinal?: boolean;
+  /** That separate message is this bot's policy (`replyCardFinalAsNewMessageAfterMs`), so
+   * the card is only a receipt: earlier progress stays in the collapsed activity. */
+  answerApart?: boolean;
+  /** The automatic answer sent apart. A replayed final keeps its receipts on this
+   * message, not on the card. */
+  externalFinalMessageId?: string;
+  /** SHA-256 of the answer text sent apart. A short-lived CLI may reuse the message
+   * only when its final text has the same hash; old records without it fail closed. */
+  externalFinalTextHash?: string;
+  /** Original receipt time used to rebuild a pruned turn-send ledger entry. */
+  externalFinalSentAtMs?: number;
+  /** For a CLI-apart final, SHA-256 of its complete canonical request identity.
+   * Daemon-apart records intentionally omit this and use a narrow default replay. */
+  externalFinalRequestHash?: string;
   chatId: string;
   rootId: string;
   phase: ReplyCardPhase;
@@ -123,9 +137,13 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   lastCard?: string;
   /** Exact PATCH awaiting provider acknowledgement; replay never creates a card. */
   pendingPatch?: { content: string; final: boolean; /** Target owner of the patch content, snapshotted before the uncertain PATCH (Kimi 6253156567). */ senderPluginId?: string };
-  /** A failed terminal PATCH can hold this turn's newest checklist even though its
-   * pre-externalFinal receipt text is stale. Keep that body only as the checklist
-   * source for the corrective re-render; never replay it verbatim. Cleared after
+  /** A final PATCH was superseded by a newer render while its provider result was
+   * unresolved. Unlike pendingPatch content, this historical uncertainty survives
+   * re-rendering and is cleared only by positive final-delivery evidence. */
+  finalPatchMayHaveCommitted?: true;
+  /** A failed or superseded PATCH can hold this turn's newest checklist even
+   * when the rest of its body is stale. Keep that body only as the checklist
+   * source for a corrective re-render; never replay it verbatim. Cleared after
    * a successful publication. */
   taskProgressSourceCard?: string;
   /** The published card must be re-PATCHed once even when the rendered body is
@@ -233,6 +251,26 @@ export function replyCardTurnStartedAtMs(record: Pick<TurnReplyCardRecord, 'star
   return record.startedAtMs ?? record.createdAtMs;
 }
 
+/** Stable content proof for a short-lived sender and the daemon without storing
+ * another copy of the answer text. */
+export function replyCardFinalTextHash(text: string): string {
+  return createHash('sha256').update(text, 'utf8').digest('hex');
+}
+
+/** Editing a card notifies nobody. Once a turn has run for
+ * `replyCardFinalAsNewMessageAfterMs` its answer therefore skips a card that is
+ * already on screen; a card not sent yet is itself a new message, and one that
+ * already holds the answer keeps it. Feishu refuses an answer `card` above its size
+ * limit, so that one takes the card's attachment route, and the attachment is a new
+ * message too. */
+export function replyCardAnswerGoesApart(
+  overdue: boolean, record: TurnReplyCardRecord | undefined, card?: string,
+): boolean {
+  return overdue && !!record && !record.withdrawn
+    && (!!record.messageId || !!record.pendingCreate) && !record.finalCard
+    && (card === undefined || turnReplyCardRequestBytes(card, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES);
+}
+
 export interface TurnReplyCardTransport {
   render(record: TurnReplyCardRecord): string;
   /** Daemon recovery reads the current broker snapshot while holding the store write lock. */
@@ -319,6 +357,17 @@ export class TurnReplyCardStore {
     return withoutRuntimeAskOwners(record);
   }
 
+  /** Whether this turn's question has waited `afterMs` (0: always, unset: never).
+   * The wait starts when the question was admitted, which is persisted: a restart
+   * does not reset it. A dispatch retry gets its own, later record, so the record
+   * made at admission decides. */
+  answerOverdue(key: TurnReplyCardKey, afterMs: number | undefined): boolean {
+    if (afterMs === undefined) return false;
+    const askedAtMs = [this.read(key), this.read({ ...key, dispatchAttempt: undefined })]
+      .flatMap(record => record ? [record.createdAtMs] : []);
+    return askedAtMs.length > 0 && Math.max(0, Date.now() - Math.min(...askedAtMs)) >= afterMs;
+  }
+
   private write(key: TurnReplyCardKey, record: TurnReplyCardRecord): void {
     atomicWriteFileSync(this.path(key), JSON.stringify(withoutRuntimeAskOwners(record)), {
       mode: 0o600, followTargetSymlink: false, durable: true,
@@ -366,6 +415,64 @@ export class TurnReplyCardStore {
     });
   }
 
+  /** Persist buffered tool/activity progress directly into the durable record
+   *  without touching Lark. Used right before an authoritative final/terminal
+   *  update so pending or rate-limit-backed-off progress stays in the card's
+   *  process panel without issuing a stale working PATCH into the rate limit. */
+  async absorbPendingTools(
+    key: TurnReplyCardKey,
+    input: { tools: ReplyCardTool[]; activity?: ReplyCardActivity[]; allowWhileTerminal?: boolean },
+    beforeEffect?: () => void | Promise<void>,
+  ): Promise<boolean> {
+    if (!this.read(key)) return false;
+    return withFileLock(this.path(key), async () => {
+      const record = this.read(key);
+      if (!record || record.withdrawn) return false;
+      await beforeEffect?.();
+      const terminal = replyCardIsTerminal(record) && !record.disconnected;
+      const allowBackgroundTools = input.allowWhileTerminal === true
+        && record.phase === 'completed'
+        && !record.displayRetired;
+      if (terminal && !allowBackgroundTools) return false;
+      // A duplicate final may be the only publisher left after the timer is
+      // cancelled. Preserve every terminal background revision for repaint,
+      // not just revisions that happened to replace a pending PATCH.
+      if (terminal) record.publishPending = true;
+      record.activity ??= [
+        ...record.progress.map((text, i) => ({ kind: 'progress' as const, id: `progress:${i}`, text })),
+        ...record.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
+      ];
+      record.tools = input.tools;
+      if (!terminal && !record.finalDelivered) record.stage = 'tool_running';
+      const incoming = collapseThinkingActivity(
+        input.activity ?? input.tools.map(tool => ({ kind: 'tool' as const, id: tool.id })),
+        false,
+      );
+      const ids = new Set(record.activity.map(item => `${item.kind}:${item.id}`));
+      for (const item of incoming) {
+        if (!ids.has(`${item.kind}:${item.id}`)) record.activity.push(item);
+      }
+      if (record.pendingPatch) {
+        // Absorption supersedes every older PATCH, including final=true. The
+        // authoritative finalCard/finalText are already durable; re-rendering
+        // will reassert finalDelivered after the replacement PATCH lands.
+        // Preserve the old body only as checklist/force-republish evidence.
+        if (record.pendingPatch.final === true) {
+          // The deleted final PATCH may already have been accepted by Lark.
+          // Carry the uncertainty like the render-invalidation path so a later
+          // clean 230099 cannot fall back to a second plain-text answer (#6136).
+          record.finalPatchMayHaveCommitted = true;
+        }
+        if (record.pendingPatch.content === record.lastCard) record.forceRepublish = true;
+        else record.taskProgressSourceCard = record.pendingPatch.content;
+        delete record.pendingPatch;
+      }
+      record.updatedAtMs = Date.now();
+      this.write(key, record);
+      return true;
+    }, { maxWaitMs: 60_000 });
+  }
+
   /** Record that this turn's final was delivered as a separate message in the
    * card's chat. Persistence only: no provider I/O, no card creation. A turn
    * without a reply-card record, a different destination or an answer already
@@ -395,13 +502,20 @@ export class TurnReplyCardStore {
    * produces identical text (an unresolved Ask makes externalFinal a no-op for
    * the body). Dropping it would let recover skip the PATCH and clear the
    * evidence, so preserve the intent as forceRepublish. */
-  async noteExternalFinal(key: TurnReplyCardKey, chatId: string): Promise<boolean> {
+  async noteExternalFinal(key: TurnReplyCardKey, chatId: string, answerApart = false, messageId?: string, answerText?: string, requestIdentity?: string): Promise<boolean> {
     if (!this.read(key)) return false;
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
       if (!record || record.chatId !== chatId || record.finalCard || record.withdrawn) return false;
       if (record.externalFinal) return true;
       record.externalFinal = true;
+      if (answerApart) record.answerApart = true;
+      if (messageId) {
+        record.externalFinalMessageId = messageId;
+        record.externalFinalSentAtMs = Date.now();
+        if (answerText !== undefined) record.externalFinalTextHash = replyCardFinalTextHash(answerText);
+        if (requestIdentity !== undefined) record.externalFinalRequestHash = replyCardFinalTextHash(requestIdentity);
+      }
       if (record.messageId && replyCardIsTerminal(record)) {
         if (record.pendingPatch && record.pendingPatch.content === record.lastCard) {
           record.forceRepublish = true;
@@ -432,15 +546,17 @@ export class TurnReplyCardStore {
   async noteRejectedFinalDeliveredExternally(
     key: TurnReplyCardKey,
     chatId: string,
-    options: { delivered?: boolean } = {},
-  ): Promise<{ updated: boolean; hadMessageId: boolean; terminal: boolean }> {
+    options: { delivered?: boolean; /** Whose answer was refused. */ source?: 'explicit' | 'bridge';
+      /** The caller sends this answer apart. An attachment already carrying it is handed
+       * over, so that no later answer of this turn is taken for the attached one. */ apart?: boolean } = {},
+  ): Promise<{ updated: boolean; hadMessageId: boolean; terminal: boolean; attachmentMessageId?: string }> {
     if (!this.read(key)) return { updated: false, hadMessageId: false, terminal: false };
     return withFileLock(this.path(key), async () => {
       const record = this.read(key);
       if (!record || record.chatId !== chatId || record.finalDelivered || record.withdrawn) {
         return { updated: false, hadMessageId: !!record?.messageId, terminal: !!record && replyCardIsTerminal(record) };
       }
-      if (record.finalSource && record.finalSource !== 'bridge') {
+      if (record.finalSource && record.finalSource !== (options.source ?? 'bridge')) {
         return { updated: false, hadMessageId: !!record.messageId, terminal: replyCardIsTerminal(record) };
       }
       delete record.finalCard;
@@ -450,6 +566,11 @@ export class TurnReplyCardStore {
       delete record.feedback;
       delete record.senderPluginId;
       delete record.pendingPatch;
+      const attachmentMessageId = options.apart ? record.overflowMessageId : undefined;
+      if (options.apart) {
+        record.answerApart = true;
+        delete record.overflowMessageId;
+      }
       const delivered = options.delivered !== false;
       if (delivered) record.externalFinal = true;
       const hadMessageId = !!record.messageId;
@@ -463,7 +584,7 @@ export class TurnReplyCardStore {
       }
       record.updatedAtMs = Date.now();
       this.write(key, record);
-      return { updated: true, hadMessageId, terminal: replyCardIsTerminal(record) };
+      return { updated: true, hadMessageId, terminal: replyCardIsTerminal(record), attachmentMessageId };
     }, { maxWaitMs: 8_000 });
   }
 
@@ -539,10 +660,13 @@ export class TurnReplyCardStore {
         const reconcilablePhase = record.failureFinal !== true
           && (record.phase === 'ambiguous' || record.phase === 'queued'
             || (record.disconnected === true && !['failed', 'cancelled', 'superseded'].includes(record.phase)));
-        if (event.finalDelivery || (record.finalDelivered === true && record.finalCard && reconcilablePhase)) {
+        // On the card itself, or as the separate message whose id is on record.
+        const answerDelivered = (record.finalDelivered === true && !!record.finalCard) || !!record.externalFinalMessageId;
+        if (event.finalDelivery || (answerDelivered && reconcilablePhase)) {
           if (event.finalDelivery === 'external') record.externalFinal = true;
           if ((event.finalDelivery === 'card' || record.finalDelivered === true) && record.finalCard) {
             record.finalDelivered = true;
+            delete record.finalPatchMayHaveCommitted;
           }
           if (reconcilablePhase && (record.finalDelivered || record.externalFinal)) {
             record.phase = 'completed';
@@ -657,7 +781,12 @@ export class TurnReplyCardStore {
         && record.finalText !== event.text) {
         throw new Error('This turn already delivered a different final answer');
       }
-      if ((event.kind === 'final' && record.finalDelivered && !finalPhaseReconciliation)
+      // A duplicate final is still the active publisher for a revision absorbed
+      // from terminal background progress. Repaint only an existing card; never
+      // turn this repair into a fresh create.
+      const repaintDeliveredFinal = event.kind === 'final' && record.finalDelivered === true
+        && !!record.messageId && record.publishPending === true;
+      if ((event.kind === 'final' && record.finalDelivered && !finalPhaseReconciliation && !repaintDeliveredFinal)
         || (terminal && !allowBackgroundTools && ['tools', 'phase', 'start', 'stage'].includes(event.kind))) {
         return { messageId: record.messageId, delivered: !!record.messageId, card: record.lastCard, record };
       }
@@ -872,6 +1001,9 @@ export class TurnReplyCardStore {
       if (record.externalFinal && record.pendingPatch) {
         record.taskProgressSourceCard = record.pendingPatch.content;
       }
+      // Keep the historical uncertainty when a newer render invalidates the body.
+      // A crash after this write must still fail closed even though pendingPatch is gone.
+      if (record.pendingPatch?.final) record.finalPatchMayHaveCommitted = true;
       // A pending payload belongs to the previous revision; never replay it
       // after newer state is persisted but rendering/attachment delivery fails.
       delete record.pendingPatch;
@@ -958,7 +1090,8 @@ export class TurnReplyCardStore {
           if (!hasOncallControl) return { delivered: false, record };
         }
       }
-      const completeRecordNeedsFile = replyCardIsTerminal(record) && !record.disconnected && !record.finalCard
+      // An answer sent apart is complete there, whatever the size of the progress kept here.
+      const completeRecordNeedsFile = replyCardIsTerminal(record) && !record.disconnected && !record.finalCard && !record.answerApart
         && Buffer.byteLength(record.progress.join('\n\n'), 'utf8') > 6000;
       if (turnReplyCardRequestBytes(card, record.chatId) > TURN_REPLY_CARD_MAX_BYTES || completeRecordNeedsFile) {
         if (!io.sendOverflow) throw new Error('Reply exceeds card size limit');
@@ -1036,17 +1169,18 @@ export class TurnReplyCardStore {
           this.write(key, record);
           await publish(card, body => io.patch(messageId, body));
           record.lastCard = card;
+          // Only a genuinely new authoritative final with an explicit publisher
+          // may replace the owner. Terminal/progress/recovery PATCHes retain the
+          // existing owner; an unknown owner must never fall back to the caller.
+          const rebindFinalOwner = event.kind === 'final'
+            && record.finalDelivered !== true && patchOwner !== undefined;
           if (contentChanged) {
-            // A genuinely different card was successfully PATCHed by this
-            // event's sender: ownership follows the new visible content.
-            record.senderPluginId = patchOwner;
+            if (rebindFinalOwner) record.senderPluginId = patchOwner;
             delivery.action = 'patched';
-            delivery.senderPluginId = patchOwner;
-            delete delivery.legacyReplayWithoutOwner;
-          } else {
-            // Force/republish of the same content: keep the durable owner.
-            delivery.senderPluginId = record.senderPluginId;
           }
+          delivery.senderPluginId = record.senderPluginId;
+          if (!record.senderPluginId && !rebindFinalOwner) delivery.legacyReplayWithoutOwner = true;
+          else delete delivery.legacyReplayWithoutOwner;
         }
         delete record.pendingPatch;
         delete record.taskProgressSourceCard;
@@ -1055,6 +1189,7 @@ export class TurnReplyCardStore {
         delete record.recoveryHideFinal;
         if (record.finalCard && !(event.kind === 'terminal' && event.disconnected)) {
           record.finalDelivered = true;
+          delete record.finalPatchMayHaveCommitted;
           if (record.displayRetired && record.phase === 'ambiguous') {
             record.phase = 'completed';
             delete record.disconnected;
@@ -1113,7 +1248,10 @@ export class TurnReplyCardStore {
       const messageId = record.messageId!;
       const finishLocked = () => {
         // 这次写入覆盖了此前未确认的重绘：它带的最终答复现在算已送达。
-        if (record.pendingPatch?.final) record.finalDelivered = true;
+        if (record.pendingPatch?.final) {
+          record.finalDelivered = true;
+          delete record.finalPatchMayHaveCommitted;
+        }
         delete record.pendingPatch;
         delete record.taskProgressSourceCard;
         delete record.publishPending;
@@ -1192,6 +1330,7 @@ export class TurnReplyCardStore {
       }
       if (pending.final) {
         record.finalDelivered = true;
+        delete record.finalPatchMayHaveCommitted;
         if (record.displayRetired && record.phase === 'ambiguous') {
           record.phase = 'completed';
           delete record.disconnected;

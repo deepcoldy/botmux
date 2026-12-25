@@ -79,6 +79,8 @@ import { buildSessionChatContext, handleSessionChatTool, SESSION_CHAT_TOOLS_ROUT
 import { sessionChatAuthority } from './core/session-chat-authority.js';
 import { createBotAdminUnionsPublisher, readBotAdminUnions } from './services/bot-admin-unions-store.js';
 import { DecisionBoardService } from './core/decision-board/service.js';
+import { readPlatformBinding, readPlatformBindingByUrl } from './platform/binding.js';
+import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
 import { resolveStewardChat } from './core/decision-board/steward-chat.js';
 import { chatSessionRefFromSession, peerSessions, type ChatSessionRef, type ChatTaskReaderDeps } from './core/decision-board/chat-task-reader.js';
 import { stewardTaskBoardCardOn, stewardTaskHintsOn } from './core/decision-board/model.js';
@@ -295,6 +297,7 @@ import { sanitizeLocalAddressText } from './im/lark/local-address-policy.js';
 import { localAddressContextForBot } from './im/lark/local-address-context.js';
 import { scrubWorktreeNoticeText, worktreeNoticeRedacted } from './services/worktree-notice-privacy.js';
 import { enqueueTurnTerminal, drainTurnTerminalQueue } from './services/turn-completion-events.js';
+import { lookupTurnNativeTurnId } from './core/turn-native-anchor.js';
 import { FeedbackWebhookSecretStore, startFeedbackWebhookDispatcher } from './services/feedback-webhook-dispatcher.js';
 import { peerAnswersTopicWithoutMention, resolveGroupMentionMode, resolveRegularGroupMode } from './services/chat-reply-mode-store.js';
 import { renameBotOnOpenPlatform, changeBotAvatarOnOpenPlatform, readBotDescriptionsOnOpenPlatform, updateBotDescriptionsOnOpenPlatform } from './services/open-platform-rename.js';
@@ -1199,6 +1202,7 @@ import {
 } from './core/legacy-tmates.js';
 import { deliverLegacyTMatesNoticeWithFallback, registerLegacyTMatesOutboxDelivery, requestLegacyTMatesRetirementDelivery, scheduleLegacyTMatesRetirementRetry } from './core/legacy-tmates-delivery.js';
 import { MissingWorkingDirError, missingStartDir, publishWorkingDirRecovery, publishWorkingDirRecoveryConfirmation } from './core/working-dir-recovery.js';
+import { ExistingAppServerAdoptRequiredError } from './core/existing-app-server.js';
 import {
   XpiSessionStoreBusyRetryScheduler,
   type XpiSessionStoreBusyRetryEvent,
@@ -6980,11 +6984,12 @@ async function sessionReply(
     scope: ds.scope,
     anchor: sessionAnchorId(ds),
   } : undefined;
-  const outboundOptions = opts?.suppressHook || ds?.session.vcMeetingReceiver || opts?.beforeWrite || opts?.groupContextAuthorOrigin
+  const outboundOptions = opts?.suppressHook || ds?.session.vcMeetingReceiver || opts?.beforeWrite || opts?.groupContextAuthorOrigin || opts?.maxRateLimitRetries !== undefined
     ? {
         ...(opts?.suppressHook || ds?.session.vcMeetingReceiver ? { suppressHook: true } : {}),
         ...(opts?.beforeWrite ? { beforeWrite: opts.beforeWrite } : {}),
         ...(opts?.groupContextAuthorOrigin ? { groupContextAuthorOrigin: opts.groupContextAuthorOrigin } : {}),
+        ...(opts?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: opts.maxRateLimitRetries } : {}),
       }
     : undefined;
   const persistPrincipalLaneOutbound = (messageId: string): string => {
@@ -32173,11 +32178,16 @@ async function notifyOrdinaryIngressFailure(ctx: RoutingContext, err: unknown): 
   if (err instanceof MissingWorkingDirError) throw err;
   const cliSelectionRejected = err instanceof Error && err.message.startsWith('CLI selection rejected:');
   const xpiQueueFull = err instanceof XpiSharedCwdQueueFullError;
+  const adoptRequiredError = err instanceof ExistingAppServerAdoptRequiredError ? err : undefined;
   const notice = err instanceof EntryAgentConfigError ? err.message : cliSelectionRejected
     ? `⚠️ ${err.message}\n\n可直接发给当前 agent：\n请帮我修复 botmux 的 CLI 选择配置：检查当前 bot 的 env、Riff 和 codexRpcInput 设置，移除与会话级 /cli <cliId> 选择冲突的配置；不要修改代码，完成后告诉我具体改了什么。`
     : xpiQueueFull
       ? tr('daemon.xpi_shared_cwd_queue_full', undefined, localeForBot(ctx.larkAppId))
-      : tr(noticeKey, undefined, localeForBot(ctx.larkAppId));
+      : adoptRequiredError
+        ? tr('daemon.existing_app_server_adopt_required', {
+          target: adoptRequiredError.target === 'antigravity' ? 'Antigravity' : 'Codex App',
+        }, localeForBot(ctx.larkAppId))
+        : tr(noticeKey, undefined, localeForBot(ctx.larkAppId));
   try {
     await sessionReply(
       replyAnchor,
@@ -42631,6 +42641,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       // enqueues (a hosted-team may have enabled feedback with no bot-level
       // config, so we must not gate on bot config alone).
       if (context.deliveryStatus !== 'pending' && !getBot(ds.larkAppId).config.apiOnly) {
+        const nativeTurnId = terminal.nativeTurnId
+          ?? lookupTurnNativeTurnId(ds, terminal.turnId, terminal.dispatchAttempt);
         void enqueueTurnTerminal({
           dataDir: config.session.dataDir,
           botAppId: ds.larkAppId,
@@ -42639,6 +42651,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             turnId: terminal.turnId,
             dispatchAttempt: terminal.dispatchAttempt,
             status: context.deliveryStatus ?? terminal.status,
+            ...(nativeTurnId ? { nativeTurnId } : {}),
             // Carry the worker's real completion instant and native execution
             // span. Without these the store can only stamp its own write time
             // and leave duration NULL, which is what made recorded "completion
@@ -46635,6 +46648,27 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       return body.session && typeof body.session === 'object' ? body.session as Record<string, unknown> : undefined;
     },
   };
+  let ownerSendPlatformSupported = false;
+  let ownerSendPlatformCheckedAt = 0;
+  let ownerSendPlatformProbe: Promise<boolean> | undefined;
+  const refreshOwnerSendPlatform = (): Promise<boolean> => {
+    if (Date.now() - ownerSendPlatformCheckedAt < 60_000) return Promise.resolve(ownerSendPlatformSupported);
+    if (ownerSendPlatformProbe) return ownerSendPlatformProbe;
+    ownerSendPlatformProbe = (async () => {
+      try {
+        const bot = getBot(cfg.larkAppId).config;
+        const platformUrl = bot.larkTransport?.mode === 'hosted' ? bot.larkTransport.platformUrl : undefined;
+        const binding = platformUrl === undefined ? readPlatformBinding() : readPlatformBindingByUrl(platformUrl);
+        const probe = binding ? await probeLarkCapabilities({}, { binding, timeoutMs: 5_000 }) : undefined;
+        ownerSendPlatformSupported = probe?.sendAsUserSupported === true;
+      } catch {
+        ownerSendPlatformSupported = false;
+      }
+      ownerSendPlatformCheckedAt = Date.now();
+      return ownerSendPlatformSupported;
+    })();
+    return ownerSendPlatformProbe.finally(() => { ownerSendPlatformProbe = undefined; });
+  };
   const decisionBoard = new DecisionBoardService({
     dataDir: config.session.dataDir,
     larkAppId: () => cfg.larkAppId,
@@ -46650,6 +46684,10 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         // 插件注册表暂时不可读时保留旧 guide，不让按需规则查询拖垮看板。
         return [];
       }
+    },
+    ownerSendPlatform: {
+      cached: () => ownerSendPlatformSupported,
+      refresh: refreshOwnerSendPlatform,
     },
     ownerName: async () => {
       const owner = getOwnerOpenId(cfg.larkAppId);
@@ -46798,6 +46836,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     workerThreadRoot?: string;
     requesterOpenId?: string;
     requesterIsOwner?: boolean;
+    documentEdit?: { documentId: string; operations?: readonly string[] };
   }): Promise<SignedOwnerReadDelegation | undefined> {
     const policy = readGlobalConfig().ownerReadDelegation;
     if (!ownerReadDelegationEnabledForWorker(policy, input.workerAppId)) return;
@@ -46818,6 +46857,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       ...(input.workerThreadRoot ? { workerThreadRoot: input.workerThreadRoot } : {}),
       requesterOpenId: input.requesterOpenId,
       routerOwnerOpenId,
+      ...(input.documentEdit ? { documentEdit: input.documentEdit } : {}),
       resolveUnionId: (appId, openId) => resolveUnionIdFromOpenId(appId, openId),
     });
   }

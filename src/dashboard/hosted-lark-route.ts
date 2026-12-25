@@ -14,6 +14,7 @@ import {
 import { hostedLarkIdentityKeysFor, hostedTurnProofKeysFor } from '../platform/hosted-lark-identity.js';
 import { inspectHostedTurnProof, verifyHostedTurnProof } from '../im/lark/hosted/turn-proof.js';
 import { platformTunnelIdentityForPeer } from '../platform/tunnel-peers.js';
+import { resolveHostedAliasRequestAuthority } from './request-identity.js';
 
 const HOSTED_LARK_BODY_LIMIT = 17 << 20;
 const HOSTED_RETRY_AFTER_MS = 500;
@@ -119,7 +120,8 @@ export async function handleHostedLarkRoute(
     return true;
   }
   const transport = config?.larkTransport;
-  if (transport?.mode !== 'hosted' || transport.platformUrl !== peer.platformUrl) {
+  const peerPlatformUrls = peer.platformUrls ?? (peer.platformUrl ? [peer.platformUrl] : []);
+  if (transport?.mode !== 'hosted' || !peerPlatformUrls.includes(transport.platformUrl)) {
     writeJson(res, 409, { status: 'conflict', error: 'hosted_binding_changed' });
     return true;
   }
@@ -127,8 +129,13 @@ export async function handleHostedLarkRoute(
     writeJson(res, 409, { status: 'conflict', error: 'hosted_binding_changed' });
     return true;
   }
+  const authority = resolveHostedAliasRequestAuthority(peer, transport.platformUrl);
+  if (!authority.trusted || authority.binding?.platformUrl !== transport.platformUrl) {
+    writeJson(res, 409, { status: 'conflict', error: 'hosted_binding_changed' });
+    return true;
+  }
 
-  const identity = { machineId: peer.machineId, platformUrl: peer.platformUrl };
+  const identity = { machineId: peer.machineId, platformUrl: transport.platformUrl };
   const identityKeys = hostedLarkIdentityKeysFor(identity);
   if (identityKeys.length === 0) {
     writeJson(res, 403, { error: 'hosted_identity_key_unavailable' });

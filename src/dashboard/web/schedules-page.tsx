@@ -10,6 +10,7 @@ import { Cron } from 'croner';
 import { nextCronAfter } from '../../utils/cron-time.js';
 import { normalizeScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from '../../core/schedule-result-targets.js';
 import { parseChineseCronStep } from '../../core/schedule-cron-step.js';
+import { parseEnglishSchedule } from '../../core/schedule-english-nl.js';
 import { scheduleSupportLines } from '../../core/schedule-followup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { ModalDialog } from './modal-dialog.js';
@@ -1164,11 +1165,11 @@ type ScheduleCheck =
   | { ok: true; preview?: string; usesHostClock?: true }
   | { ok: false; error: string };
 
-const CRON_TEMPLATES: Array<{ label: string; expr: string }> = [
-  { label: '工作日 09:00', expr: '0 9 * * 1-5' },
-  { label: '每日 09:00', expr: '0 9 * * *' },
-  { label: '每周一 09:00', expr: '0 9 * * 1' },
-  { label: '每小时', expr: '0 * * * *' },
+export const CRON_TEMPLATES: Array<{ labelKey: string; expr: string }> = [
+  { labelKey: 'schedules.preset.weekdays0900', expr: '0 9 * * 1-5' },
+  { labelKey: 'schedules.preset.daily0900', expr: '0 9 * * *' },
+  { labelKey: 'schedules.preset.monday0900', expr: '0 9 * * 1' },
+  { labelKey: 'schedules.preset.hourly', expr: '0 * * * *' },
 ];
 
 const DURATION_UNIT_MS: Record<string, number> = {
@@ -1329,6 +1330,18 @@ export function checkSchedule(
   const zh = parseChineseScheduleForCheck(s);
   if (zh) {
     return zh.kind === 'cron' ? checkCronExpr(zh.expr) : { ok: true };
+  }
+
+  // 英文自然语言：与服务端 parseEnglishSchedule 共用同一解析器。
+  const en = parseEnglishSchedule(s);
+  if (en && !en.rest) {
+    if (en.kind === 'cron') return checkCronExpr(en.expr);
+    if (en.kind === 'once_offset') {
+      const runAt = new Date(Date.now() + en.ms);
+      if (Number.isNaN(runAt.getTime())) return { ok: false, error: tr('schedules.form.errFormat') };
+      return { ok: true, preview: fmtScheduleDate(runAt.toISOString(), timeZone) };
+    }
+    return { ok: true };
   }
 
   return { ok: false, error: tr('schedules.form.errFormat') };
@@ -3454,7 +3467,7 @@ export function ScheduleFormModal(props: {
                 className={`schedule-template-chip${schedule === t.expr ? ' is-active' : ''}`}
                 onClick={() => { setSchedule(t.expr); setScheduleTouched(true); }}
               >
-                {t.label}
+                {tr(t.labelKey)}
               </button>
             ))}
             <button

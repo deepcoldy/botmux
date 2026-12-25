@@ -3621,8 +3621,14 @@ export type WorkerToDaemonBase =
    * conversation: an exact owned history/transcript user record, or an RPC
    * turn acknowledgement. Neither IPC arrival, queue ownership nor a generic
    * adapter `submitted` flag qualifies. The daemon covers shared group
-   * background at this boundary; terminal completion stays the fallback. */
-  | { type: 'native_input_consumed'; ordinaryInteractive?: true; queuedActivationToken?: string; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input' | 'antigravity_acp_prompt' | 'antigravity_acp_steer' | 'onlyloops_acp_prompt' | 'onlyloops_acp_steer'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number }
+   * background at this boundary; terminal completion stays the fallback.
+   * Claude's folded-into-running-turn marker is display-only evidence and does
+   * not participate in reply absorption or routing. */
+  | { type: 'native_input_consumed'; ordinaryInteractive?: true; queuedActivationToken?: string; turnId: string; dispatchAttempt?: number; proofKind: 'codex_history_match' | 'codex_rpc_turn_start' | 'codex_rpc_turn_steer' | 'claude_transcript_user_record' | 'antigravity_transcript_user_input' | 'antigravity_acp_prompt' | 'antigravity_acp_steer' | 'onlyloops_acp_prompt' | 'onlyloops_acp_steer'; nativeSessionId?: string; nativeTurnId?: string; absorbedIntoTurnId?: string; absorbedIntoDispatchAttempt?: number; claudeTranscriptFoldedIntoRunningTurn?: true }
+  /** Observability-only mid-turn native turn anchor reported when a structured
+   *  transcript matches an owned user turn without changing input-consumption,
+   *  replay, or activation gating. */
+  | { type: 'turn_native_anchor'; turnId: string; dispatchAttempt?: number; nativeTurnId: string }
   | { type: 'traex_native_context_receipt'; receipt: import('./core/traex-native-context.js').TraexNativeContextReceipt }
   /** The CLI's UserPromptSubmit hook submitted a prompt that is, or starts
    * with, the text this worker wrote for this turn. Read before the model
@@ -4275,6 +4281,9 @@ export type WorkerToDaemonBase =
       /** Receiver dispatch attempt. A replay intentionally keeps turnId but
        *  increments this token so a late terminal cannot settle a newer try. */
       dispatchAttempt?: number;
+      /** Opaque native CLI turn identifier carried for feedback-store backfill
+       *  on turn completion (including silent `BOTMUX_NOTHING_TO_SEND` turns). */
+      nativeTurnId?: string;
       /** Opaque direct-submission identity bound to this synthesized local turn.
        *  Only a matching daemon-observed submission can prove later recovery. */
       directSubmitId?: string;
