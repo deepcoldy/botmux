@@ -1631,7 +1631,11 @@ describe('cursor turn that ends on an error footer (drain + CodexBridgeQueue)', 
     expect(emitted(q)).toEqual([answered('first', 'answer one'), answered('second', 'answer two')]);
   });
 
-  it.each([['success', FOOTER_OK], ['aborted', FOOTER_ABORTED]])('leaves an unanswered turn open on a %s footer', (_status, footer) => {
+  it.each([
+    ['success', FOOTER_OK],
+    ['aborted', FOOTER_ABORTED],
+    ['success-then-error', FOOTER_OK + FOOTER_ERROR],
+  ])('leaves an unanswered turn open on a %s footer run', (_status, footer) => {
     const q = new CodexBridgeQueue();
     const ingest = attach(q, 'tmux');
     const prompt = 'A prompt that ends without a text-only reply.';
