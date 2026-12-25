@@ -100,6 +100,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
     autoCreateSender:{openId:'ou_real_sender',type:'user'},steerPolicy:{},
     autoCreateAcceptedInput:undefined,
+    autoCreateRuntimeRoutingAnchor:options.runtimeRoutingAnchor,
     // The sliced newDs literal reads the hoisted `autoCreateTitle` local (shared
     // with createSession / currentTurnTitle / startAutoWorktreePending). The eval
     // only binds this fixture's deps, so supply the same truncated title derived
@@ -130,6 +131,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     readGlobalConfig: () => ({}),
   });
   assert(Number.isFinite(ds.pendingPromptEnqueuedAt), 'opening admission records its queue timestamp');
+  assert.equal(ds.runtimeRoutingAnchor, options.runtimeRoutingAnchor, 'auto-create keeps the runtime routing slot');
   assert.equal(gatewayCaller(ds,turnId),'ou_real_sender','exact reply target knows sender before worker publication');
   // Caller must come from the real initializer, never from the fixture.
 
@@ -301,7 +303,10 @@ describe('new topic caller through auto worktree and Lark user gateway', () => {
     await runCase('takeover', {takeover:true});
   });
   it('keeps the first human caller when a thread reply auto-creates the session', async () => {
-    await runCase('auto-create worktree', {autoCreate:true});
+    await runCase('auto-create worktree', {
+      autoCreate:true,
+      runtimeRoutingAnchor:'om_root::personal-substitute:read-only',
+    });
   });
   it('denies an auto-created turn that has no trusted caller', async () => {
     await runCase('auto-create callerless', {autoCreate:true, anonymous:true});

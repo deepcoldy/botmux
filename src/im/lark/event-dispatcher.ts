@@ -11222,7 +11222,7 @@ export function createLarkEventDispatcherRuntime(
             else if (!mayIgnore()) auditSubstituteRoute('existing_session');
             else if (await substituteIgnoreBlockedByCanonicalOwner(
               primary,
-              routing.anchor,
+              sessionOwnershipAnchor(),
               ownsSession || Boolean(handlers.isSessionOwner?.(sessionOwnershipAnchor(), larkAppId)),
               standaloneThanks,
             )) {
