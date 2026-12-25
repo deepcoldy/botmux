@@ -232,12 +232,33 @@ function reportsResult(text: string): boolean {
     || /\b(identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|merged|deployed)\b/i.test(text);
 }
 
+function closeUnclosedInlineCode(text: string): string {
+  let openLength = 0;
+  for (let i = 0; i < text.length;) {
+    const char = text[i]!;
+    if (char === '\\' && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (char !== '`') {
+      i++;
+      continue;
+    }
+    let length = 0;
+    while (text[i + length] === '`') length++;
+    if (openLength === 0) openLength = length;
+    else if (length === openLength) openLength = 0;
+    i += length;
+  }
+  return openLength > 0 ? `${text}${'`'.repeat(openLength)}` : text;
+}
+
 function escapeCardInline(raw: string, maxChars?: number): string {
   const cleaned = stripCardMarkdownImages(raw.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
     .replace(/\r?\n+/g, ' ')
     .trim();
   const bounded = maxChars !== undefined ? clipInlineChars(cleaned, maxChars) : cleaned;
-  return bounded
+  return closeUnclosedInlineCode(bounded)
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/~~/g, '\\~\\~')
@@ -245,8 +266,8 @@ function escapeCardInline(raw: string, maxChars?: number): string {
     .replace(/\]/g, '\\]');
 }
 
-function escapeLinkLabel(raw: string): string {
-  return escapeCardInline(raw).replace(/\\\[/g, '（').replace(/\\\]/g, '）');
+function escapeLinkLabel(raw: string, maxChars?: number): string {
+  return escapeCardInline(raw, maxChars).replace(/\\\[/g, '（').replace(/\\\]/g, '）');
 }
 
 function clipInlineChars(raw: string, maxChars: number): string {
@@ -390,22 +411,28 @@ function renderCompactTodoLines(items: readonly TodoItem[], en: boolean): string
 
 function renderCompactChildLines(children: readonly TaskProgressChildItem[], en: boolean): string[] {
   if (children.length <= COMPACT_MAX_CHILDREN) {
-    return children.map((child, idx) => renderChildRow(child, idx === children.length - 1, en));
+    return children.map((child, idx) =>
+      renderChildRow(child, idx === children.length - 1, en, COMPACT_TODO_TEXT_MAX_CHARS));
   }
   const chosen = new Set<number>();
-  const addBy = (predicate: (child: TaskProgressChildItem) => boolean) => {
-    for (let i = 0; i < children.length && chosen.size < COMPACT_MAX_CHILDREN; i++) {
-      if (!chosen.has(i) && predicate(children[i]!)) chosen.add(i);
+  const addFirst = (predicate: (child: TaskProgressChildItem) => boolean) => {
+    for (let i = 0; i < children.length; i++) {
+      if (!chosen.has(i) && predicate(children[i]!)) {
+        chosen.add(i);
+        return;
+      }
     }
   };
-  addBy(child => child.state === 'failed');
-  addBy(child => !isTaskProgressChildSettled(child));
+  addFirst(child => child.state === 'failed');
+  // Reserve a slot for live work even when several children have failed.
+  addFirst(child => !isTaskProgressChildSettled(child));
   for (let i = children.length - 1; i >= 0 && chosen.size < COMPACT_MAX_CHILDREN; i--) {
     chosen.add(i);
   }
   const shownIndices = [...chosen].sort((a, b) => a - b);
   const hiddenChildren = children.filter((_, idx) => !chosen.has(idx));
-  const lines = shownIndices.map(idx => renderChildRow(children[idx]!, false, en));
+  const lines = shownIndices.map(idx =>
+    renderChildRow(children[idx]!, false, en, COMPACT_TODO_TEXT_MAX_CHARS));
   const count = hiddenChildren.length;
   const unit = count === 1 ? 'subtask' : 'subtasks';
   if (hiddenChildren.some(child => child.state === 'failed')) {
@@ -451,20 +478,20 @@ function childStateHint(state: TaskProgressChildItem['state'], en: boolean): str
   return undefined;
 }
 
-function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boolean): string {
+function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boolean, maxChars?: number): string {
   const branch = isLast ? '└─' : '├─';
   const symbol = childSymbol(child.state);
   const rawTitle = child.title.trim() || (en ? 'Subtask' : '子任务');
   const titlePart = child.kind === 'subtopic' && child.url
-    ? `[${escapeLinkLabel(rawTitle)}](${child.url})`
+    ? `[${escapeLinkLabel(rawTitle, maxChars)}](${child.url})`
     // Failed rows stay fully legible (red ✕ / 失败 hint already mark them);
     // only the successful/neutral terminal rows recede to grey.
     : isTaskProgressChildSettled(child) && child.state !== 'failed'
-      ? `<font color='grey'>${escapeCardInline(rawTitle)}</font>`
-      : escapeCardInline(rawTitle);
+      ? `<font color='grey'>${escapeCardInline(rawTitle, maxChars)}</font>`
+      : escapeCardInline(rawTitle, maxChars);
 
   const metaParts: string[] = [];
-  if (child.assignee?.trim()) metaParts.push(escapeCardInline(child.assignee.trim()));
+  if (child.assignee?.trim()) metaParts.push(escapeCardInline(child.assignee.trim(), maxChars));
   if (child.todos && child.todos.total > 0) metaParts.push(`${child.todos.done}/${child.todos.total}`);
   const stateHint = childStateHint(child.state, en);
   if (stateHint) metaParts.push(stateHint);

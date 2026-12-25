@@ -565,8 +565,11 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     return current;
   };
   let serialized: string;
-  if (presentation.taskProgress && !pendingAsks.length) {
-    const autoCollapse = terminal && !!record.finalCard && isTaskProgressSettled(presentation.taskProgress);
+  const hasTaskProgress = !!presentation.taskProgress && !pendingAsks.length;
+  const nextStepWanted = !!record.nextStep && terminal && record.phase === 'completed' && !pendingAsks.length;
+  const recapWanted = !!record.recap && terminal && record.phase === 'completed' && !pendingAsks.length;
+  if (hasTaskProgress) {
+    const autoCollapse = terminal && !!record.finalCard && isTaskProgressSettled(presentation.taskProgress!);
     const anchorIndex = card.body.elements.findIndex(element =>
       element.element_id === 'botmux_turn_process' || element.element_id === 'botmux_turn_usage'
       || element.element_id === 'botmux_turn_control_0' || element.element_id === 'botmux_feedback'
@@ -574,6 +577,36 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     const insertAt = anchorIndex < 0 ? card.body.elements.length : anchorIndex;
     const turnEnd = terminal ? (record.phase === 'completed' ? {} : { label: phaseLabels[record.phase] }) : undefined;
     const codexSummary = presentation.codexSummary && !terminal && !record.finalCard;
+
+    // Optional next-step/recap chrome keeps its existing priority over the plan.
+    // Fit the activity panel first for that chrome, then let plan candidates use
+    // the remaining budget. A plan that cannot fit is omitted, not the chrome.
+    serialized = fitProcessToCardBudget();
+    if (nextStepWanted) {
+      const footerIndex = card.body.elements.findIndex(element =>
+        element.element_id === 'botmux_feedback' || element.element_id === 'botmux_reply_footer'
+        || element.element_id === 'botmux_reply_actions');
+      const index = footerIndex < 0 ? card.body.elements.length : footerIndex;
+      card.body.elements.splice(index, 0, buildNextStepElement(record.nextStep!, presentation.locale));
+      serialized = fitProcessToCardBudget();
+      if (!fitsCardBudget(serialized)) {
+        card.body.elements.splice(index, 1);
+        serialized = fitProcessToCardBudget();
+      }
+    }
+    if (recapWanted) {
+      const recapAnchorIndex = card.body.elements.findIndex(element =>
+        element.element_id === NEXT_STEP_ELEMENT_ID || element.element_id === 'botmux_feedback'
+        || element.element_id === 'botmux_reply_footer' || element.element_id === 'botmux_reply_actions');
+      const index = recapAnchorIndex < 0 ? card.body.elements.length : recapAnchorIndex;
+      card.body.elements.splice(index, 0, buildRecapElement(record.recap!.markdown, presentation.locale));
+      serialized = fitProcessToCardBudget();
+      if (!fitsCardBudget(serialized)) {
+        card.body.elements.splice(index, 1);
+        serialized = fitProcessToCardBudget();
+      }
+    }
+
     // Size the visible task progress before trimming the collapsed activity panel
     // so a large tool log does not starve out the live plan, while degrading to a
     // compact summary (and eventually dropping) so the answer itself never overflows.
@@ -624,31 +657,39 @@ export function buildTurnReplyCard(record: TurnReplyCardRecord, presentation: Tu
     }
   } else {
     serialized = fitProcessToCardBudget();
-  }
-  // The next-step row is optional chrome, added last: it goes on only when the
-  // card as already fitted still fits with it. It never shortens the activity
-  // panel and never pushes the answer itself into an overflow attachment.
-  if (record.nextStep && terminal && record.phase === 'completed' && !pendingAsks.length) {
-    const footerIndex = card.body.elements.findIndex(element =>
-      element.element_id === 'botmux_feedback' || element.element_id === 'botmux_reply_footer'
-      || element.element_id === 'botmux_reply_actions');
-    const index = footerIndex < 0 ? card.body.elements.length : footerIndex;
-    card.body.elements.splice(index, 0, buildNextStepElement(record.nextStep, presentation.locale));
-    const withRow = serialize();
-    if (turnReplyCardRequestBytes(withRow, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES) serialized = withRow;
-    else card.body.elements.splice(index, 1);
-  }
-  // The collapsed「本轮回顾」panel goes above that row (or the footer) on the
-  // same terms, after it: when space runs short the row keeps its place.
-  if (record.recap && terminal && record.phase === 'completed' && !pendingAsks.length) {
-    const anchorIndex = card.body.elements.findIndex(element =>
-      element.element_id === NEXT_STEP_ELEMENT_ID || element.element_id === 'botmux_feedback'
-      || element.element_id === 'botmux_reply_footer' || element.element_id === 'botmux_reply_actions');
-    const index = anchorIndex < 0 ? card.body.elements.length : anchorIndex;
-    card.body.elements.splice(index, 0, buildRecapElement(record.recap.markdown, presentation.locale));
-    const withPanel = serialize();
-    if (turnReplyCardRequestBytes(withPanel, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES) serialized = withPanel;
-    else card.body.elements.splice(index, 1);
+    // The next-step row is optional chrome, added last: it goes on only when the
+    // card as already fitted still fits with it. It never shortens the activity
+    // panel and never pushes the answer itself into an overflow attachment.
+    if (nextStepWanted) {
+      const footerIndex = card.body.elements.findIndex(element =>
+        element.element_id === 'botmux_feedback' || element.element_id === 'botmux_reply_footer'
+        || element.element_id === 'botmux_reply_actions');
+      const index = footerIndex < 0 ? card.body.elements.length : footerIndex;
+      card.body.elements.splice(index, 0, buildNextStepElement(record.nextStep!, presentation.locale));
+      const withRow = serialize();
+      if (turnReplyCardRequestBytes(withRow, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES) {
+        serialized = withRow;
+      } else {
+        card.body.elements.splice(index, 1);
+        serialized = serialize();
+      }
+    }
+    // The collapsed「本轮回顾」panel goes above that row (or the footer) on the
+    // same terms, after it: when space runs short the row keeps its place.
+    if (recapWanted) {
+      const recapAnchorIndex = card.body.elements.findIndex(element =>
+        element.element_id === NEXT_STEP_ELEMENT_ID || element.element_id === 'botmux_feedback'
+        || element.element_id === 'botmux_reply_footer' || element.element_id === 'botmux_reply_actions');
+      const index = recapAnchorIndex < 0 ? card.body.elements.length : recapAnchorIndex;
+      card.body.elements.splice(index, 0, buildRecapElement(record.recap!.markdown, presentation.locale));
+      const withPanel = serialize();
+      if (turnReplyCardRequestBytes(withPanel, record.chatId) <= TURN_REPLY_CARD_MAX_BYTES) {
+        serialized = withPanel;
+      } else {
+        card.body.elements.splice(index, 1);
+        serialized = serialize();
+      }
+    }
   }
   return serialized;
 }

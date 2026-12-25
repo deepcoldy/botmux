@@ -1,6 +1,7 @@
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import MarkdownIt from 'markdown-it';
 import { describe, expect, it } from 'vitest';
 import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { extractInteractiveCardReplyText } from '../src/im/lark/card-reply-text.js';
@@ -1321,5 +1322,125 @@ describe('long & out-of-order task list presentation and 30KB budget preservatio
         expect(doneFolded).toBeLessThanOrEqual(totalCompleted);
       }
     }
+  });
+
+  it('keeps next-step and recap chrome when compact plan needs the remaining card budget', () => {
+    const plan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `ChromeStep-${i + 1}`,
+      })),
+    );
+    const finalText = '正文内容。'.repeat(1859);
+    const finalCard = JSON.stringify(createReplyCard([{ tag: 'markdown', content: finalText }]));
+    const raw = buildTurnReplyCard(
+      makeTurnRecord({
+        phase: 'completed',
+        progress: [],
+        finalCard,
+        finalText,
+        nextStep: { text: '下一步', payload: 'next', sig: 'sig' },
+        recap: { markdown: '本轮回顾内容' },
+      }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: plan, locale: 'zh' },
+    );
+
+    expect(turnReplyCardRequestBytes(raw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(raw);
+    expect(card.body.elements.some((e: any) => e.element_id === 'botmux_next_step')).toBe(true);
+    expect(card.body.elements.some((e: any) => e.element_id === 'botmux_turn_recap')).toBe(true);
+  });
+
+  it('closes an inline code span clipped by compact rendering so it cannot swallow the next row', () => {
+    const plan = buildTodoSnapshot([
+      ...Array.from({ length: 11 }, (_, i) => ({ status: 'completed' as const, text: `done-${i + 1}` })),
+      { status: 'in_progress' as const, text: `\`${'a'.repeat(100)}\`` },
+      { status: 'pending' as const, failed: true as const, text: 'FAIL_ROW `x` END' },
+      { status: 'pending' as const, text: 'tail' },
+    ]);
+    const md = (buildTaskProgressElements(plan, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      compact: true,
+      locale: 'en',
+    })[0] as { content: string }).content;
+    const body = md.split('\n').slice(1).join('\n');
+    const inline = new MarkdownIt().parse(body, {}).find(token => token.type === 'inline');
+    const codeSpans = inline?.children?.filter(token => token.type === 'code_inline') ?? [];
+
+    expect(codeSpans.length).toBeGreaterThan(0);
+    expect(codeSpans.every(token => !token.content.includes('FAIL_ROW'))).toBe(true);
+    expect(codeSpans.some(token => token.content.includes('FAIL_ROW'))).toBe(false);
+  });
+
+  it('reserves a compact child slot for a running child even when two failed children exist', () => {
+    const progress: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [
+        { kind: 'subagent', id: 'c1', title: '失败子任务一', state: 'failed' },
+        { kind: 'subagent', id: 'c2', title: '失败子任务二', state: 'failed' },
+        { kind: 'subagent', id: 'c3', title: '运行中子任务', state: 'running' },
+      ],
+    };
+    const md = (buildTaskProgressElements(progress, {
+      elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+      compact: true,
+      locale: 'zh',
+    })[0] as { content: string }).content;
+
+    expect(md).toContain('失败子任务一');
+    expect(md).toContain('运行中子任务');
+    expect(md).toContain('另有 1 个子任务（含异常）');
+    expect(md).not.toContain('失败子任务二');
+  });
+
+  it('bounds compact child titles in both short and selected-child layouts', () => {
+    const longTitle = '超长子任务标题'.repeat(30);
+    const shortChildren: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [{ kind: 'subagent', id: 'c1', title: longTitle, state: 'running' }],
+    };
+    const selectedChildren: SessionTaskProgressSnapshot = {
+      todos: buildTodoSnapshot([]).todos,
+      children: [
+        { kind: 'subagent', id: 'c1', title: '已完成', state: 'done' },
+        { kind: 'subagent', id: 'c2', title: longTitle, state: 'failed' },
+        { kind: 'subagent', id: 'c3', title: '运行中', state: 'running' },
+      ],
+    };
+
+    for (const progress of [shortChildren, selectedChildren]) {
+      const md = (buildTaskProgressElements(progress, {
+        elementId: TASK_PROGRESS_TURN_ELEMENT_ID,
+        compact: true,
+        locale: 'zh',
+      })[0] as { content: string }).content;
+      expect(md).not.toContain(longTitle);
+      expect(Array.from(md).length).toBeLessThan(1_200);
+    }
+  });
+
+  it('keeps the compact plan when long child titles are bounded near the card byte limit', () => {
+    const plan = buildTodoSnapshot(
+      Array.from({ length: 14 }, (_, i) => ({
+        status: i === 0 ? 'pending' : i < 11 ? 'completed' : i === 11 ? 'in_progress' : 'pending',
+        text: `ChildBudgetStep-${i + 1}`,
+      })),
+    );
+    plan.children = [
+      { kind: 'subagent', id: 'c1', title: '长标题'.repeat(70), state: 'failed' },
+      { kind: 'subagent', id: 'c2', title: '运行中子任务', state: 'running' },
+      { kind: 'subagent', id: 'c3', title: '已完成子任务', state: 'done' },
+    ];
+    const finalText = '正文内容。'.repeat(1859);
+    const finalCard = JSON.stringify(createReplyCard([{ tag: 'markdown', content: finalText }]));
+    const raw = buildTurnReplyCard(
+      makeTurnRecord({ phase: 'completed', finalCard, finalText }),
+      { showProcess: false, showToolResults: false, canStop: false, taskProgress: plan, locale: 'zh' },
+    );
+
+    expect(turnReplyCardRequestBytes(raw, 'oc_chat_1')).toBeLessThanOrEqual(TURN_REPLY_CARD_MAX_BYTES);
+    const card = JSON.parse(raw);
+    expect(card.body.elements.some((e: any) => e.element_id === TASK_PROGRESS_TURN_ELEMENT_ID)).toBe(true);
+    expect(JSON.stringify(card)).not.toContain('长标题'.repeat(70));
   });
 });
