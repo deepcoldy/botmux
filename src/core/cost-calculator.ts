@@ -1327,6 +1327,8 @@ function readCodexTokenAggregateCached(
     completeBytes: number;
     previewAgg: TokenUsageAggregate;
     pendingTailIsInitialResidualLine: boolean;
+    /** Absolute byte offset where the trailing unterminated line starts. */
+    pendingTailStartOffset: number | null;
   }
   const scanFromWindow = (from: number, knownLineBoundary: boolean): WindowScan | null => {
     const windowState = newTokenUsageAggregate();
@@ -1368,12 +1370,16 @@ function readCodexTokenAggregateCached(
       completeBytes: windowScanned.newOffset - from,
       previewAgg: windowPreview,
       pendingTailIsInitialResidualLine: residualTailPending,
+      pendingTailStartOffset: windowTail && !residualTailPending
+        ? windowScanned.newOffset
+        : null,
     };
   };
 
   let completeBytes: number;
   let previewAgg: TokenUsageAggregate;
   let pendingTailIsInitialResidualLine: boolean;
+  let pendingTailStartOffset: number | null = null;
   // Set when the tail is kept after a failed model back-scan: the cached entry
   // must carry modelRecoveryIncomplete so the next read retries the widen.
   let cacheModelRecoveryIncomplete = false;
@@ -1398,7 +1404,7 @@ function readCodexTokenAggregateCached(
       usageFileCache.delete(key);
       return null;
     }
-    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine, pendingTailStartOffset } = win);
     captureFreshEvidence(previewAgg);
     if (priorAggregateAttributionIncomplete) {
       // The tracked window intentionally starts near the latest source lines;
@@ -1416,7 +1422,7 @@ function readCodexTokenAggregateCached(
       usageFileCache.delete(key);
       return null;
     }
-    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine, pendingTailStartOffset } = win);
     captureFreshEvidence(previewAgg);
   } else {
     // Oversized cold/bounded read. Fast path: scan the last tail window. Widen
@@ -1489,7 +1495,7 @@ function readCodexTokenAggregateCached(
       win.state.modelAttributionIncomplete = true;
       win.previewAgg.modelAttributionIncomplete = true;
     }
-    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine, pendingTailStartOffset } = win);
   }
 
   // Persist the unresolved attribution state for the next read. Full scans are
@@ -1500,10 +1506,16 @@ function readCodexTokenAggregateCached(
   const isDegradedRecovery = cacheModelRecoveryIncomplete;
   const windowCoversHistory = carriedHistoryEarliestOffset !== null
     && baseOffset <= carriedHistoryEarliestOffset;
-  // Exact earliest source offset proven by this scan. Source-less pending
-  // tails produce null — never synthesize baseOffset (a full scan starts at 0,
+  // Exact earliest source offset proven by this scan. A folded pending tail
+  // has no source record but its real line-start is known from the cursor, so
+  // include it; never synthesize the window start (a full scan starts at 0,
   // and persisting 0 would make every later window look non-covering forever).
-  const freshEarliestSourceOffset = earliestCodexReplaySourceOffset(previewAgg);
+  const exactEarliestSourceOffset = earliestCodexReplaySourceOffset(previewAgg);
+  const freshEarliestCandidates = [exactEarliestSourceOffset, pendingTailStartOffset]
+    .filter((v): v is number => typeof v === 'number');
+  const freshEarliestSourceOffset = freshEarliestCandidates.length
+    ? Math.min(...freshEarliestCandidates)
+    : null;
   const carryingUnresolved = carriedConfirmedAttributionIncomplete
     || carriedDerivedAttributionIncomplete;
   let nextConfirmedAttributionIncomplete: boolean;

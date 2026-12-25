@@ -1172,6 +1172,42 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(estimateCostUsd(after, resolveCardPricingConfig())).toBeNull();
   });
 
+  it('recovers source-less pending derived after termination when widen covers its line start', () => {
+    const MiB = 1024 * 1024;
+    const p = join(dir, 'codex-pending-derived-cover.jsonl');
+    // Events sit near the end of a just-under-64MiB file; the final B zero-delta
+    // record is unterminated, so it is foldable only into previewAgg.
+    const base = MAX_USAGE_TRANSCRIPT_BYTES - 8 * MiB;
+    writeFileSync(p, '');
+    truncateSync(p, base);
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(1_000_000, 0, 0)}\n`);
+    appendFileSync(p, `${codexModelLine('gpt-5-mini')}\n`);
+    appendFileSync(p, codexCountLine(1_000_000, 0, 0)); // no trailing newline
+    const pending = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(pending.modelAttributionIncomplete).toBe(true);
+
+    // Terminate the pending line, append ignorable data, switch back to A and
+    // add a larger cumulative snapshot; the 32MiB widen covers every source.
+    appendFileSync(p, '\n');
+    appendFileSync(p, Buffer.alloc(12 * MiB, 0x20));
+    appendFileSync(p, `\n${codexModelLine('gpt-5')}\n`);
+    appendFileSync(p, `${codexCountLine(2_000_000, 0, 0)}\n`);
+
+    const recovered = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+    expect(recovered.model).toBe('gpt-5');
+    expect(recovered.modelAttributionIncomplete).toBeUndefined();
+    expect(estimateCostUsd(recovered, resolveCardPricingConfig())).toBe(2.5);
+
+    // Non-metric appends and fresh reads must not re-latch the stale derived.
+    for (let i = 0; i < 2; i++) {
+      appendFileSync(p, JSON.stringify({ type: 'event_msg', payload: { type: 'user_message' } }) + '\n');
+      const again = readSessionTokenUsageFile(p, 'codex', { fresh: true })!;
+      expect(again.modelAttributionIncomplete).toBeUndefined();
+      expect(estimateCostUsd(again, resolveCardPricingConfig())).toBe(2.5);
+    }
+  });
+
   it('does not treat an offset-0 preview cache as rewrite-proof continuity', () => {
     const p = join(dir, 'codex-zero-offset-generation-rewrite.jsonl');
     // A lone unterminated model-less usage yields a preview-only cache with
