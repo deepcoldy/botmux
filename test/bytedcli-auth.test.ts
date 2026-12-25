@@ -30,9 +30,10 @@ let replies: Array<{ code: number; stdout?: string; stderr?: string }> = [];
 
 vi.mock('node:child_process', () => ({
   spawn: vi.fn((_cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
-    // Production supervises the real CLI via `runtime -e <source> bytedcli …`;
-    // the mock keeps asserting the real invocation, not the supervisor prefix.
-    const actualArgs = args[0] === '-e' ? args.slice(3) : args;
+    // Production launches a bundled supervisor entry before the real CLI; the
+    // mock keeps asserting the real invocation, not the supervisor prefix.
+    const executableIndex = args.indexOf('bytedcli');
+    const actualArgs = executableIndex >= 0 ? args.slice(executableIndex + 1) : args;
     const status = actualArgs[0] === 'auth' && actualArgs[1] === 'status';
     if (status) statusCalls.push({ home: opts?.env?.HOME, identity: opts?.env?.BYTECLOUD_AUTH_AS });
     else calls.push({ args: actualArgs, home: opts?.env?.HOME });

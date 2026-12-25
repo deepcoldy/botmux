@@ -34,7 +34,10 @@
 import { spawn, type ChildProcess, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import type { Readable, Writable } from 'node:stream';
 import { existsSync, mkdirSync, readFileSync, rmSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join, resolve } from 'node:path';
+import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
+import { resolveEntrySpawn } from '../core/self-spawn.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { logger } from '../utils/logger.js';
 import { isUsableOpenId } from '../utils/open-id.js';
@@ -273,43 +276,37 @@ export interface BytedcliResult {
  * covers only that owned group; a descendant that calls setsid deliberately
  * leaves it and is outside the process-group cleanup contract. */
 function killOwnGroup(child: ChildProcess): void {
-  if ((child.exitCode ?? child.signalCode ?? null) !== null) return;
+  const exited = (child.exitCode ?? child.signalCode ?? null) !== null;
   if (child.pid && process.platform !== 'win32') {
+    if (exited) {
+      // An exited leader cannot be killed directly, but its group may still have
+      // members. Probe first: a live PGID is still ours; ESRCH means there is no
+      // group to clean and the numeric id must not be touched.
+      try { process.kill(-child.pid, 0); } catch { return; }
+    }
     try { process.kill(-child.pid, 'SIGKILL'); return; } catch { /* no such group: kill the child itself */ }
   }
-  child.kill('SIGKILL');
+  if (!exited) child.kill('SIGKILL');
 }
 
-/** Eval-compatible with both Node and Bun, including a standalone Bun binary.
- * argv[1..] is the real bytedcli invocation. fd 3 reports the real exit and fd 4
- * releases the supervisor. Closing the supervisor's own stdout/stderr after the
- * real exit leaves pipe lifetime to any descendants, while it stays alive on fd 4. */
-const BYTEDCLI_SUPERVISOR_SOURCE = String.raw`
-const { spawn } = require('node:child_process');
-const fs = require('node:fs');
-const argv = process.argv.slice(1);
-let reported = false;
-let exitCode = 1;
-const report = (code, message) => {
-  if (reported) return;
-  reported = true;
-  exitCode = typeof code === 'number' ? code : 1;
-  try { fs.writeSync(3, JSON.stringify({ code: exitCode, message }) + '\n'); } catch {}
-  try { fs.closeSync(1); fs.closeSync(2); } catch {}
-};
-const real = spawn(argv[0], argv.slice(1), {
-  env: process.env,
-  stdio: ['ignore', 'inherit', 'inherit'],
-  detached: false,
-});
-real.once('error', error => report(1, error.message));
-real.once('exit', code => report(code));
-const release = fs.createReadStream(null, { fd: 4 });
-release.once('end', () => process.exit(exitCode));
-// Bun may finish its event loop when only an idle fs ReadStream remains. Keep
-// the group leader alive until the parent explicitly releases or kills it.
-setInterval(() => {}, 60_000);
-`;
+/** Resolve the real bundled supervisor entry. Prefer the compiled dist file so
+ * a test or daemon parent does not need a second tsx service; only a genuinely
+ * unbuilt source tree falls back to tsx. AOT uses the hidden subcommand. */
+function bytedcliSupervisorEntry(): { command: string; args: string[] } {
+  const moduleDir = dirname(fileURLToPath(import.meta.url));
+  const distDir = moduleDir.endsWith('/src/services') ? resolve(moduleDir, '../..', 'dist') : resolve(moduleDir, '..');
+  if (moduleDir.endsWith('/src/services') && !existsSync(resolve(distDir, 'services', 'bytedcli-process-supervisor.js'))) {
+    return {
+      command: process.execPath,
+      args: [
+        ...(typeof (globalThis as { Bun?: unknown }).Bun === 'undefined'
+          ? ['--import', createRequire(import.meta.url).resolve('tsx')] : []),
+        resolve(moduleDir, 'bytedcli-process-supervisor.ts'),
+      ],
+    };
+  }
+  return resolveEntrySpawn('bytedcli-process-supervisor', distDir);
+}
 
 /**
  * Run `bytedcli` as one person.
@@ -341,7 +338,8 @@ export async function runBytedcliInHome(
   ]) delete env[key];
   Object.assign(env, { HOME: home, BYTECLOUD_AUTH_AS: 'user', BYTEDCLI_NO_AUTO_UPGRADE: '1' }, extraEnv);
   return await new Promise<BytedcliResult>(resolve => {
-    const child = spawn(process.execPath, ['-e', BYTEDCLI_SUPERVISOR_SOURCE, 'bytedcli', ...args], {
+    const entry = bytedcliSupervisorEntry();
+    const child = spawn(entry.command, [...entry.args, 'bytedcli', ...args], {
       env,
       stdio: ['ignore', 'pipe', 'pipe', 'pipe', 'pipe'],
       // The supervisor leads this group until finish() releases or kills it.
@@ -414,9 +412,10 @@ export async function runBytedcliInHome(
     // A missing supervisor binary lands here, not on a non-zero exit.
     child.on('error', err => { stderr += `\n${err.message}`; finish(false); });
     child.on('close', code => {
-      // Test doubles and an unexpectedly dead supervisor have no control channel.
-      if (realExitCode === undefined) finish(!timedOut && code === 0);
-      else { stdoutEnded = true; stderrEnded = true; finishRealExit(); }
+      // close includes closed stdio, so it is safe to finish even when a custom
+      // stream wrapper never emits a separate `end` event (notably Bun AOT).
+      const actual = realExitCode ?? code;
+      finish(!timedOut && actual === 0);
     });
     signal?.addEventListener('abort', abort, { once: true });
     if (signal?.aborted) abort();

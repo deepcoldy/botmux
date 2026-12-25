@@ -26411,6 +26411,12 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'bytedcli-audit-runner') {
     process.exit(await (await import('./cli/bytedcli-audit-run.js')).runBytedcliAuditRunner(process.argv.slice(3)));
   }
+  else if (__entrySubcommand === 'bytedcli-process-supervisor') {
+    const executableIndex = process.argv.indexOf('bytedcli');
+    const entryArgs = executableIndex >= 0 ? process.argv.slice(executableIndex) : process.argv.slice(2);
+    const exitCode = await (await import('./services/bytedcli-process-supervisor.js')).runBytedcliProcessSupervisor(entryArgs);
+    if (exitCode) process.exit(exitCode);
+  }
   else if (__entrySubcommand === 'cli-identity-runner') {
     await import('./cli-identity-runner.js');
     process.exit(process.exitCode ?? 0);
@@ -26424,6 +26430,20 @@ if (__entrySubcommand) {
   // core-only bind failure exits from within). Park here so the normal dispatch
   // below never runs. This awaits forever; the imported module owns exit().
   await new Promise<never>(() => {});
+}
+
+// Hidden: bytedcli process-supervision smoke. Exercises the same parent path used
+// by daemon authentication without needing an account, bot session or provider.
+if (command === '__bytedcli-auth-smoke') {
+  const home = process.argv[3];
+  if (!home) {
+    console.error('usage: __bytedcli-auth-smoke <scratch-home>');
+    process.exit(2);
+  }
+  const { runBytedcliInHome } = await import('./services/bytedcli-auth.js');
+  const result = await runBytedcliInHome(home, ['auth', 'status']);
+  console.log(JSON.stringify(result));
+  process.exit(0);
 }
 
 // Hidden: runtime host for the native Botmux.app shell (stdio JSON protocol,
