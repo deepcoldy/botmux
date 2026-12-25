@@ -1355,14 +1355,18 @@ function readCodexTokenAggregateCached(
       return null;
     }
     let windowPreview = windowState;
-    const windowTail = windowScanned.pendingTail.trim();
+    // Keep the raw pending tail: trimming changes the exact text that the
+    // full-line scan hashes for its source checkpoint, which must stay stable
+    // once the record is terminated. JSON.parse tolerates surrounding spaces.
+    const windowTailRaw = windowScanned.pendingTail;
+    const windowTail = windowTailRaw.trim();
     const residualTailPending = dropResidual && !droppedResidual;
     if (windowTail && !residualTailPending) {
       windowPreview = cloneAggregate(windowState);
       // Fold the pending tail with its real line start so an actual model/usage
       // record gets a source record; a non-metric fragment creates no source and
       // must never impersonate the attribution origin offset.
-      foldUsageJsonLine('codex', windowPreview, new Set(windowSeen), windowTail, windowScanned.newOffset);
+      foldUsageJsonLine('codex', windowPreview, new Set(windowSeen), windowTailRaw, windowScanned.newOffset);
     }
     return {
       state: windowState,

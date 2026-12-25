@@ -43,6 +43,7 @@ import {
   CODEX_USAGE_TRANSCRIPT_TAIL_BYTES,
   MAX_USAGE_TRANSCRIPT_BYTES,
   getSessionUsageSnapshot,
+  getSessionTokenUsage,
   readSessionTokenUsageFile,
   __resetSessionUsageCachesForTest,
 } from '../src/core/cost-calculator.js';
@@ -1170,6 +1171,21 @@ describe('readSessionTokenUsageFile caching', () => {
     expect(after.model).toBe('gpt-5-mini');
     expect(after.modelAttributionIncomplete).toBe(true);
     expect(estimateCostUsd(after, resolveCardPricingConfig())).toBeNull();
+  });
+
+  it('keeps the native checkpoint stable for a pending record with trailing whitespace after termination', () => {
+    const p = join(dir, 'codex-pending-checkpoint-stable.jsonl');
+    // Valid JSON followed by spaces and no newline: fold raw text, not trimmed.
+    writeFileSync(p, codexCountLine(1_000_000, 0, 0, { used: 1_000_000, window: 1_000_000 }) + '   ');
+    vi.spyOn(transcriptResolver, 'resolveSessionTranscriptPath').mockReturnValue({ path: p } as any);
+    const query = { cliId: 'codex' as const, sessionId: 'bot' };
+    const pendingCheckpoint = getSessionTokenUsage(query, true)?.nativeCheckpoint;
+    expect(pendingCheckpoint).toBeTruthy();
+
+    appendFileSync(p, '\n');
+    now += 20_000;
+    const terminatedCheckpoint = getSessionTokenUsage(query, true)?.nativeCheckpoint;
+    expect(terminatedCheckpoint).toBe(pendingCheckpoint);
   });
 
   it('does not let a non-metric pending fragment stand in for the attribution source', () => {
