@@ -286,6 +286,22 @@ describe('substitute-mode store', () => {
     }
   });
 
+  it('preserves substitute steer across older clients and clears it independently', async () => {
+    writeConfig();
+    const { registry, store } = await freshModules();
+    registry.loadBotConfigs().forEach(c => registry.registerBot(c));
+    const mode = { enabled: true, targets: [{ openId: 'ou_bob', name: 'Bob' }] };
+    const save = (options: object) => store.updateBotSubstituteMode('app_default', { ...mode, ...options });
+    await save({ codexAppSubstituteSteer: true });
+    await save({ substituteTopicSessions: true, substituteIntentPlugin: 'intent-demo' });
+    expect(readConfig().codexAppSubstituteSteer).toBe(true);
+    expect(registry.getBot('app_default').config.codexAppSubstituteSteer).toBe(true);
+    await save({ codexAppSubstituteSteer: false });
+    expect(readConfig().codexAppSubstituteSteer).toBeUndefined();
+    expect(readConfig().substituteTopicSessions).toBe(true);
+    expect(readConfig().substituteIntentPlugin).toBe('intent-demo');
+  });
+
   it('persists the intent plugin selection and topic-session switch, and clears them to defaults', async () => {
     writeConfig();
     const { registry, store } = await freshModules();

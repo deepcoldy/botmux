@@ -64,6 +64,9 @@ export function stagePendingRepoSetup(
     ...(ds.pendingSubstituteTrigger
       ? { substituteTrigger: structuredClone(ds.pendingSubstituteTrigger) }
       : {}),
+    ...(ds.pendingCodexAppSubstituteKey
+      ? { codexAppSubstituteKey: ds.pendingCodexAppSubstituteKey }
+      : {}),
     ...(ds.pendingSender ? { sender: { ...ds.pendingSender } } : {}),
   };
   ds.session.queued = true;
@@ -130,6 +133,7 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   ds.pendingSubstituteTrigger = setup.substituteTrigger
     ? structuredClone(setup.substituteTrigger)
     : undefined;
+  ds.pendingCodexAppSubstituteKey = setup.codexAppSubstituteKey;
   ds.pendingSender = setup.sender ? { ...setup.sender } : undefined;
   ds.pendingLinkRefMode = setup.linkRefMode;
   ds.repoCardMessageId = setup.repoCardMessageId;

@@ -17158,7 +17158,7 @@ async function cmdSend(
         voiceDurationMs = out.durationMs;
         await revalidateIsolatedOriginBeforeEffect();
         beginScheduledProviderEffect();
-        const fileKey = await uploadFile(appId, out.path, { duration: out.durationMs });
+        const fileKey = await uploadFile(appId, out.path, { msgType: 'audio', duration: out.durationMs });
         const proposedOutput = {
           targetChatId,
           msgType: 'audio',
@@ -18901,7 +18901,7 @@ async function cmdSend(
       // duplicate, and never emit an empty interactive card first.
       const fileDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
         await revalidateIsolatedOriginBeforeEffect();
-        const fileKey = await uploadFile(appId, files[0]);
+        const fileKey = await uploadFile(appId, files[0], { msgType: 'file' });
         return dispatchPrimaryUnlocked(
           JSON.stringify({ file_key: fileKey }),
           'file',

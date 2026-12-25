@@ -3,7 +3,8 @@
 // 视觉约束（对齐用户审阅结论）：
 //   1. 保持极简、人类易读、低认知负担：不使用彩色底板容器、不刷 Emoji、中文不加删除线。
 //   2. 整块至多 1 个 <text_tag> 胶囊表达汇总进度（如「进行中 · 2/4」）。
-//   3. 步骤超过 6 步时自动折叠前序连续已完成项（「✓ 已完成前 N 步」），保留紧邻上下文。
+//   3. 步骤超过 6 步时自动折叠前序连续已完成项（「✓ 已完成前 N 步」），超长或乱序
+//      清单在窗口之外折叠非活跃区间，始终保留当前执行中（或失败）的步骤与准确计数。
 //   4. 子话题 / 原生 Subagent 使用「├─ / └─」层级缩进，子话题支持点击直达飞书话题。
 //   5. 统一回复卡终态且全部完成时自动收起为 1 行灰底 collapsible_panel（expanded: false）。
 import {
@@ -29,6 +30,10 @@ import {
 export * from './task-progress-element-id.js';
 
 const MAX_INLINE_STEPS_BEFORE_FOLD = 6;
+const MAX_INLINE_WINDOW_STEPS = 8;
+const MAX_EXTRA_SURFACED_STEPS = 2;
+const COMPACT_TODO_TEXT_MAX_CHARS = 80;
+const COMPACT_MAX_CHILDREN = 2;
 
 function cleanSummaryProse(raw: string): string {
   const prose = stripCardMarkdownImages(raw.replace(/```[\s\S]*?(?:```|$)/g, ' ')
@@ -227,23 +232,54 @@ function reportsResult(text: string): boolean {
     || /\b(identified|isolated|found|reproduced|resolved|recovered|approved|approval (?:was )?(?:granted|received)|did pass|fixed|implemented|built|tested|passed|verified|validated|confirmed|completed|merged|deployed)\b/i.test(text);
 }
 
-function escapeCardInline(raw: string): string {
-  return stripCardMarkdownImages(raw.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
+function closeUnclosedInlineCode(text: string): string {
+  let openLength = 0;
+  for (let i = 0; i < text.length;) {
+    const char = text[i]!;
+    if (char === '\\' && openLength === 0 && i + 1 < text.length) {
+      i += 2;
+      continue;
+    }
+    if (char !== '`') {
+      i++;
+      continue;
+    }
+    let length = 0;
+    while (text[i + length] === '`') length++;
+    if (openLength === 0) openLength = length;
+    else if (length === openLength) openLength = 0;
+    i += length;
+  }
+  return openLength > 0 ? `${text}${'`'.repeat(openLength)}` : text;
+}
+
+function escapeCardInline(raw: string, maxChars?: number): string {
+  const cleaned = stripCardMarkdownImages(raw.replace(/<at\b[^>]*>[\s\S]*?<\/at>/gi, '[mention]'))
     .replace(/\r?\n+/g, ' ')
+    .trim();
+  const clipped = maxChars !== undefined ? clipInlineChars(cleaned, maxChars) : cleaned;
+  // Only truncation can leave a delimiter unclosed; leave valid mixed backtick
+  // runs untouched so markdown-it's own pairing remains authoritative.
+  const bounded = clipped === cleaned ? clipped : closeUnclosedInlineCode(clipped);
+  return bounded
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/~~/g, '\\~\\~')
     .replace(/\[/g, '\\[')
-    .replace(/\]/g, '\\]')
-    .trim();
+    .replace(/\]/g, '\\]');
 }
 
-function escapeLinkLabel(raw: string): string {
-  return escapeCardInline(raw).replace(/\\\[/g, '（').replace(/\\\]/g, '）');
+function escapeLinkLabel(raw: string, maxChars?: number): string {
+  return escapeCardInline(raw, maxChars).replace(/\\\[/g, '（').replace(/\\\]/g, '）');
 }
 
-function renderTodoRow(item: TodoItem): string {
-  const text = escapeCardInline(item.text);
+function clipInlineChars(raw: string, maxChars: number): string {
+  const chars = Array.from(raw);
+  return chars.length > maxChars ? `${chars.slice(0, maxChars - 1).join('')}…` : raw;
+}
+
+function renderTodoRow(item: TodoItem, maxChars?: number): string {
+  const text = escapeCardInline(item.text, maxChars);
   if (item.failed) {
     return `<font color='red'>✕</font> <font color='red'>${text}</font>`;
   }
@@ -257,25 +293,165 @@ function renderTodoRow(item: TodoItem): string {
   return `<font color='grey'>○ ${text}</font>`;
 }
 
+function renderFoldedSpan(
+  hidden: readonly TodoItem[],
+  en: boolean,
+  opts?: { allowSingle?: boolean; leading?: boolean },
+): string[] {
+  if (hidden.length === 0) return [];
+  if (hidden.length === 1 && !opts?.allowSingle) {
+    return [renderTodoRow(hidden[0]!)];
+  }
+  const count = hidden.length;
+  const unit = count === 1 ? 'step' : 'steps';
+  const allCompleted = hidden.every(item => item.status === 'completed' && !item.failed);
+  if (allCompleted) {
+    if (opts?.leading) {
+      return [en
+        ? `<font color='grey'>✓ Completed first ${count} ${unit}</font>`
+        : `<font color='grey'>✓ 已完成前 ${count} 步</font>`];
+    }
+    return [en
+      ? `<font color='grey'>✓ ${count} completed ${unit}</font>`
+      : `<font color='grey'>✓ 已完成 ${count} 步</font>`];
+  }
+  const hasFailed = hidden.some(item => item.failed);
+  if (hasFailed) {
+    if (opts?.leading) {
+      return [en
+        ? `<font color='red'>✕</font> <font color='grey'>${count} earlier ${unit} (with failure)</font>`
+        : `<font color='red'>✕</font> <font color='grey'>前序 ${count} 步（含异常）</font>`];
+    }
+    return [en
+      ? `<font color='red'>✕</font> <font color='grey'>${count} more ${unit} (with failure)</font>`
+      : `<font color='red'>✕</font> <font color='grey'>另有 ${count} 步（含异常）</font>`];
+  }
+  if (opts?.leading) {
+    return [en
+      ? `<font color='grey'>○ ${count} earlier ${unit}</font>`
+      : `<font color='grey'>○ 前序 ${count} 步</font>`];
+  }
+  return [en
+    ? `<font color='grey'>○ ${count} more ${unit}</font>`
+    : `<font color='grey'>○ 另有 ${count} 步</font>`];
+}
+
 function renderTodoLines(items: readonly TodoItem[], en: boolean): string[] {
   if (items.length === 0) return [];
-  if (items.length > MAX_INLINE_STEPS_BEFORE_FOLD) {
-    let leadingDone = 0;
-    while (leadingDone < items.length && items[leadingDone]!.status === 'completed' && !items[leadingDone]!.failed) {
-      leadingDone++;
-    }
-    // Fold early completed items when at least 3 are done, keeping 1 immediate completed item for context
-    // unless all items are completed (in which case keep the last 2 completed items).
-    const keepCompletedContext = leadingDone === items.length ? 2 : 1;
-    const foldCount = leadingDone - keepCompletedContext;
-    if (foldCount >= 2) {
-      const foldedLine = en
-        ? `<font color='grey'>✓ Completed first ${foldCount} steps</font>`
-        : `<font color='grey'>✓ 已完成前 ${foldCount} 步</font>`;
-      return [foldedLine, ...items.slice(foldCount).map(renderTodoRow)];
+  if (items.length <= MAX_INLINE_STEPS_BEFORE_FOLD) {
+    return items.map(item => renderTodoRow(item));
+  }
+  let leadingDone = 0;
+  while (leadingDone < items.length && items[leadingDone]!.status === 'completed' && !items[leadingDone]!.failed) {
+    leadingDone++;
+  }
+  // Fold early completed items when at least 3 are done, keeping 1 immediate completed item for context
+  // unless all items are completed (in which case keep the last 2 completed items).
+  const keepCompletedContext = leadingDone === items.length ? 2 : 1;
+  const leadingFold = leadingDone - keepCompletedContext >= 2 ? leadingDone - keepCompletedContext : 0;
+  const lines: string[] = [];
+  if (leadingFold > 0) {
+    lines.push(...renderFoldedSpan(items.slice(0, leadingFold), en, { leading: true }));
+  }
+  const tail = items.slice(leadingFold);
+  if (tail.length <= MAX_INLINE_WINDOW_STEPS) {
+    lines.push(...tail.map(item => renderTodoRow(item)));
+    return lines;
+  }
+  const end = MAX_INLINE_WINDOW_STEPS;
+  lines.push(...tail.slice(0, end).map(item => renderTodoRow(item)));
+  // Out-of-order plans can leave an early step pending while the active (or failed)
+  // step runs beyond the window: surface them below the window and fold hidden
+  // spans honestly. A failure stays visible even when active steps are also shown.
+  const extraIndices: number[] = [];
+  for (let i = end; i < tail.length; i++) {
+    if (tail[i]!.status === 'in_progress') {
+      extraIndices.push(i);
+      if (extraIndices.length >= MAX_EXTRA_SURFACED_STEPS) break;
     }
   }
-  return items.map(renderTodoRow);
+  const failedIdx = tail.findIndex((item, idx) => idx >= end && item.failed);
+  if (failedIdx >= end && !extraIndices.includes(failedIdx)) {
+    extraIndices.push(failedIdx);
+  }
+  extraIndices.sort((a, b) => a - b);
+  let cursor = end;
+  for (const idx of extraIndices) {
+    lines.push(...renderFoldedSpan(tail.slice(cursor, idx), en));
+    lines.push(renderTodoRow(tail[idx]!));
+    cursor = idx + 1;
+  }
+  lines.push(...renderFoldedSpan(tail.slice(cursor), en));
+  return lines;
+}
+
+function renderCompactTodoLines(items: readonly TodoItem[], en: boolean): string[] {
+  if (items.length === 0) return [];
+  if (items.length <= 3) {
+    return items.map(item => renderTodoRow(item, COMPACT_TODO_TEXT_MAX_CHARS));
+  }
+  const keyIndices: number[] = [];
+  const activeIdx = items.findIndex(item => item.status === 'in_progress');
+  if (activeIdx >= 0) keyIndices.push(activeIdx);
+  const failedIdx = items.findIndex(item => item.failed);
+  if (failedIdx >= 0 && !keyIndices.includes(failedIdx)) keyIndices.push(failedIdx);
+  if (keyIndices.length === 0) {
+    const pendingIdx = items.findIndex(item => item.status !== 'completed');
+    keyIndices.push(pendingIdx >= 0 ? pendingIdx : items.length - 1);
+  }
+  keyIndices.sort((a, b) => a - b);
+
+  const lines: string[] = [];
+  let cursor = 0;
+  for (const idx of keyIndices) {
+    lines.push(...renderFoldedSpan(items.slice(cursor, idx), en, { allowSingle: true, leading: cursor === 0 }));
+    lines.push(renderTodoRow(items[idx]!, COMPACT_TODO_TEXT_MAX_CHARS));
+    cursor = idx + 1;
+  }
+  lines.push(...renderFoldedSpan(items.slice(cursor), en, { allowSingle: true }));
+  return lines;
+}
+
+function renderCompactChildLines(children: readonly TaskProgressChildItem[], en: boolean): string[] {
+  if (children.length <= COMPACT_MAX_CHILDREN) {
+    return children.map((child, idx) =>
+      renderChildRow(child, idx === children.length - 1, en, COMPACT_TODO_TEXT_MAX_CHARS));
+  }
+  const chosen = new Set<number>();
+  const addFirst = (predicate: (child: TaskProgressChildItem) => boolean) => {
+    for (let i = 0; i < children.length; i++) {
+      if (!chosen.has(i) && predicate(children[i]!)) {
+        chosen.add(i);
+        return;
+      }
+    }
+  };
+  addFirst(child => child.state === 'failed');
+  // Reserve a slot for live work even when several children have failed.
+  addFirst(child => !isTaskProgressChildSettled(child));
+  for (let i = children.length - 1; i >= 0 && chosen.size < COMPACT_MAX_CHILDREN; i--) {
+    chosen.add(i);
+  }
+  const shownIndices = [...chosen].sort((a, b) => a - b);
+  const hiddenChildren = children.filter((_, idx) => !chosen.has(idx));
+  const lines = shownIndices.map(idx =>
+    renderChildRow(children[idx]!, false, en, COMPACT_TODO_TEXT_MAX_CHARS));
+  const count = hiddenChildren.length;
+  const unit = count === 1 ? 'subtask' : 'subtasks';
+  if (hiddenChildren.some(child => child.state === 'failed')) {
+    lines.push(en
+      ? `<font color='grey'>└─</font> <font color='red'>✕</font> <font color='grey'>${count} more ${unit} (with failure)</font>`
+      : `<font color='grey'>└─</font> <font color='red'>✕</font> <font color='grey'>另有 ${count} 个子任务（含异常）</font>`);
+  } else if (hiddenChildren.every(isTaskProgressChildSettled)) {
+    lines.push(en
+      ? `<font color='grey'>└─ ✓ ${count} more settled ${unit}</font>`
+      : `<font color='grey'>└─ ✓ 另有 ${count} 个已结束子任务</font>`);
+  } else {
+    lines.push(en
+      ? `<font color='grey'>└─ ○ ${count} more ${unit}</font>`
+      : `<font color='grey'>└─ ○ 另有 ${count} 个子任务</font>`);
+  }
+  return lines;
 }
 
 function childSymbol(state: TaskProgressChildItem['state']): string {
@@ -305,20 +481,20 @@ function childStateHint(state: TaskProgressChildItem['state'], en: boolean): str
   return undefined;
 }
 
-function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boolean): string {
+function renderChildRow(child: TaskProgressChildItem, isLast: boolean, en: boolean, maxChars?: number): string {
   const branch = isLast ? '└─' : '├─';
   const symbol = childSymbol(child.state);
   const rawTitle = child.title.trim() || (en ? 'Subtask' : '子任务');
   const titlePart = child.kind === 'subtopic' && child.url
-    ? `[${escapeLinkLabel(rawTitle)}](${child.url})`
+    ? `[${escapeLinkLabel(rawTitle, maxChars)}](${child.url})`
     // Failed rows stay fully legible (red ✕ / 失败 hint already mark them);
     // only the successful/neutral terminal rows recede to grey.
     : isTaskProgressChildSettled(child) && child.state !== 'failed'
-      ? `<font color='grey'>${escapeCardInline(rawTitle)}</font>`
-      : escapeCardInline(rawTitle);
+      ? `<font color='grey'>${escapeCardInline(rawTitle, maxChars)}</font>`
+      : escapeCardInline(rawTitle, maxChars);
 
   const metaParts: string[] = [];
-  if (child.assignee?.trim()) metaParts.push(escapeCardInline(child.assignee.trim()));
+  if (child.assignee?.trim()) metaParts.push(escapeCardInline(child.assignee.trim(), maxChars));
   if (child.todos && child.todos.total > 0) metaParts.push(`${child.todos.done}/${child.todos.total}`);
   const stateHint = childStateHint(child.state, en);
   if (stateHint) metaParts.push(stateHint);
@@ -408,6 +584,8 @@ function summaryMeta(
 export interface BuildTaskProgressElementsOptions {
   elementId: typeof TASK_PROGRESS_TURN_ELEMENT_ID | typeof TASK_PROGRESS_STREAM_ELEMENT_ID;
   collapsed?: boolean;
+  /** Tight-budget compact fallback: keeps the active/failed step and honest folded counts in minimal bytes. */
+  compact?: boolean;
   turnEnd?: TaskProgressTurnEnd;
   codexSummary?: boolean;
   includeLeadingDivider?: boolean;
@@ -426,14 +604,15 @@ export function buildTaskProgressElements(
   if (!hasTodos && !hasChildren) return [];
 
   const en = opts.locale === 'en';
-  const summary = opts.codexSummary && !opts.collapsed && (progress.todos?.total ?? 0) > 5
+  const summary = opts.codexSummary && !opts.collapsed && !opts.compact && (progress.todos?.total ?? 0) > 5
     ? codexProgressSummary(progress.todos, [], en) : undefined;
   // The expanded view must still contain steps omitted by the live summary.
   const todoLines = !progress.todos ? []
-    : summary ? progress.todos.items.map(renderTodoRow) : renderTodoLines(progress.todos.items, en);
-  const childLines = progress.children.map((child, idx) =>
-    renderChildRow(child, idx === progress.children.length - 1, en),
-  );
+    : opts.compact ? renderCompactTodoLines(progress.todos.items, en)
+    : summary ? progress.todos.items.map(item => renderTodoRow(item)) : renderTodoLines(progress.todos.items, en);
+  const childLines = opts.compact
+    ? renderCompactChildLines(progress.children, en)
+    : progress.children.map((child, idx) => renderChildRow(child, idx === progress.children.length - 1, en));
   const detailBody = [...todoLines, ...childLines].join('\n');
   const { tagColor, tagText, collapsedTitle } = summaryMeta(progress, en, opts.turnEnd);
 
