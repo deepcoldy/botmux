@@ -2764,11 +2764,13 @@ describe('/rename production routing — must not pre-create a session (review P
     await handleThreadReply(event, {
       ...makeCtx(topicRoot, messageId),
       runtimeRoutingAnchor,
+      personalSubstituteSessionLane: 'unrestricted',
       replyRootId: topicRoot,
     });
 
     const created = activeSessions.get(sessionKey(runtimeRoutingAnchor, APP));
     expect(created).toBeDefined();
+    expect(created?.session.personalSubstituteSessionLane).toBe('unrestricted');
     expect(activeSessions.has(sessionKey(topicRoot, APP))).toBe(false);
     expect(created?.runtimeRoutingAnchor).toBe(runtimeRoutingAnchor);
     const statusReply = mocks.replyMessage.mock.calls.find(call =>

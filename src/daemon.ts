@@ -13139,6 +13139,11 @@ ipcRoute('POST', SCHEDULE_DELEGATED_ADD_ROUTE, async (req, res) => {
         detail: error instanceof Error ? error.message : String(error) });
     }
   }
+  if (ds.session.personalSubstituteSessionLane) {
+    // ScheduledTask persists only visible chat/root, so every session-bound
+    // creation path (direct, delegated and until-done) must fail closed here.
+    return jsonRes(res, 403, { ok: false, error: 'schedule_personal_lane_unsupported' });
+  }
   if (!ds.managedTurnOrigin?.turnId || ds.workerGeneration === undefined) {
     return jsonRes(res, 403, { ok: false, error: 'schedule_delegation_origin_unproven' });
   }
@@ -31517,6 +31522,8 @@ async function startInitialPassthroughSession(args: {
   /** Full admission policy, including read-only launch authority. Required at
    * both call sites so cold-start passthrough cannot freeze only owner replies. */
   substituteTrigger: RoutingContext['substituteTrigger'];
+  /** Authenticated lane for bare slash commands without substituteTrigger. */
+  personalSubstituteSessionLane?: RoutingContext['personalSubstituteSessionLane'];
   substituteReplyAsOwner?: boolean;
   /** Bot-locked union_id (quota gate's teamBot leg — bot senders only). */
   senderUnionId?: string;
@@ -31611,6 +31618,9 @@ async function startInitialPassthroughSession(args: {
       trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, resolvedSenderIsBotTriState), messageId),
     substituteTrigger,
   });
+  if (args.personalSubstituteSessionLane) {
+    session.personalSubstituteSessionLane = args.personalSubstituteSessionLane;
+  }
   if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
   const now = Date.now();
   setDirectChatDisplayNameFromSender(session, chatType, directChatSender);
@@ -33723,6 +33733,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     ...(messageListener ? { messageListenerExecution: retargetMessageListenerExecution(replyAnchorId, messageListener.execution) } : {}),
     substituteTrigger,
   });
+  if (ctx.personalSubstituteSessionLane) {
+    session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
+  }
   if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
   if (messageListener?.autoCloseAfterCompletion === true) session.messageListenerAutoClose = true;
   if (messageListener) rememberMessageListenerExecution(session, retargetMessageListenerExecution(replyAnchorId, messageListener.execution));
@@ -34375,7 +34388,9 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
           cmd,
           commandContent: capPersonalBridgeExecutionText(ctx, commandContent),
           senderOpenId,
-          substitute: !!substituteTrigger, substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+          substitute: !!substituteTrigger, substituteTrigger,
+          personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+          substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
           memberUnionId: senderUnionId, // 原始 union（人腿），不锁 bot
@@ -34478,6 +34493,9 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
         creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
           trustedCallerForTurn(larkAppId, senderOpenId, senderUnionId, senderIsBotTriState(parsed.senderType, isForeignBotSender)), messageId),
       });
+      if (ctx.personalSubstituteSessionLane) {
+        session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
+      }
       if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
       const now = Date.now();
       if (chatType === 'p2p') {
@@ -37733,6 +37751,9 @@ async function handleThreadReplyAdmittedInner(
         trustedCallerForTurn(larkAppId, senderOId, senderUId, senderIsBotTriState(parsed.senderType, isForeignBot)), parsed.messageId),
       substituteTrigger,
     });
+    if (ctx.personalSubstituteSessionLane) {
+      session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
+    }
     if (ctx.messageListener) rememberMessageListenerExecution(session,
       retargetMessageListenerExecution(parsed.messageId, ctx.messageListener.execution));
     if (pendingTopicContinuity) {
@@ -39605,7 +39626,9 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           cmd,
           commandContent: capPersonalBridgeExecutionText(ctx, commandContent),
           senderOpenId: senderOpenId,
-          substitute: !!substituteTrigger, substituteTrigger, substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+          substitute: !!substituteTrigger, substituteTrigger,
+          personalSubstituteSessionLane: ctx.personalSubstituteSessionLane,
+          substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
           senderUnionId: teamTrustUnionId,
           senderAppId: teamTrustAppId,
           memberUnionId: senderUnionId, // 原始 union（人腿），不锁 bot
@@ -39805,6 +39828,9 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           creatorFacts: creatorFactsFromTrustedCaller(larkAppId,
             trustedCallerForTurn(larkAppId, senderOpenId, data?.sender?.sender_id?.union_id, senderIsBotTriState(parsed.senderType, isForeignBotSender)), parsed.messageId),
         });
+        if (ctx.personalSubstituteSessionLane) {
+          session.personalSubstituteSessionLane = ctx.personalSubstituteSessionLane;
+        }
         if (assistantSpawn.kind === 'owner') session.assistantOwnerOpenId = assistantSpawn.openId;
         const now = Date.now();
         if (chatType === 'p2p') {

@@ -10699,6 +10699,65 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     }
   });
 
+  it.each([
+    { senderOpenId: 'ou_sub', external: false, lane: 'unrestricted' },
+    { senderOpenId: USER_OPEN_ID, external: false, lane: 'read-only' },
+    { senderOpenId: 'ou_sub', external: true, lane: 'read-only' },
+  ] as const)('personalSubstitute WS: a bare slash command carries its sender/trust lane: $senderOpenId external=$external', async ({ senderOpenId, external, lane }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    mockResolveSubstituteChatTrust.mockResolvedValue({ external, trust: external ? 'unknown' : 'internal' });
+    handlers.isSessionOwner.mockReturnValue(true);
+    const rootId = 'om_bare_command_root';
+    const event = makeUserMessageEvent({
+      senderOpenId, chatId: 'oc_bare_command', rootId, threadId: 'omt_bare_command',
+      content: JSON.stringify({ text: '/status' }),
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    const ctx = handlers.handleThreadReply.mock.calls[0][1];
+    expect(ctx.substituteTrigger).toBeUndefined();
+    expect(ctx.personalSubstituteSessionLane).toBe(lane);
+    expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, lane));
+  });
+
+  it.each([
+    { mode: 'owner-removed' },
+    { mode: 'read-only-flip' },
+  ] as const)('personalSubstitute WS: a bare command is dropped when policy changes during trust lookup: $mode', async ({ mode }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      readOnlyTools: false,
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    let releaseTrust!: (value: { external: boolean; trust: string }) => void;
+    mockResolveSubstituteChatTrust.mockImplementation(() => new Promise(resolve => { releaseTrust = resolve; }));
+    handlers.isSessionOwner.mockReturnValue(true);
+    const event = makeUserMessageEvent({
+      senderOpenId: mode === 'owner-removed' ? 'ou_sub' : USER_OPEN_ID,
+      chatId: 'oc_bare_command_policy_flip', rootId: 'om_bare_command_policy_flip',
+      threadId: 'omt_bare_command_policy_flip', content: JSON.stringify({ text: '/status' }),
+    });
+    const pending = capturedHandlers['im.message.receive_v1'](event);
+    await vi.waitFor(() => expect(mockResolveSubstituteChatTrust).toHaveBeenCalledOnce());
+    personalRuntimeFixture.global = mode === 'owner-removed'
+      ? { ...personalRuntimeFixture.global, targets: [{ openId: 'ou_replacement_owner', name: 'Replacement' }] }
+      : { ...personalRuntimeFixture.global, readOnlyTools: true };
+    releaseTrust({ external: false, trust: 'internal' });
+    await pending;
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+  });
+
   it('personalSubstitute: WS pending claim blocks bridge until a pre-admission failure releases it', async () => {
     setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
     personalRuntimeFixture.global = {

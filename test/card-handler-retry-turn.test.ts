@@ -889,6 +889,25 @@ describe('/quote cold admission', () => {
     expect(forkWorkerMock.mock.calls[0][0]).toBe(lane);
     expect(forkWorkerMock.mock.calls[0][0]).not.toBe(legacy);
   });
+  it('rejects a source session id that belongs to another visible root', async () => {
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor('om_other_quote_root', 'read-only');
+    const lane = makeDs({ worker: null, sessionOverrides: {
+      sessionId: 'sess-read-only-lane', rootMessageId: 'om_other_quote_root',
+      personalSubstituteSessionLane: 'read-only',
+    } });
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    const legacy = makeDs({ worker: null, sessionOverrides: { sessionId: 'sess-unrestricted-legacy' } });
+    const deps = depsWith(legacy);
+    deps.activeSessions.set(sessionKey(runtimeRoutingAnchor, LARK_APP_ID), lane);
+    const click = event();
+    click.action.value.session_id = lane.session.sessionId;
+
+    const result = await handleCardAction(click, deps, LARK_APP_ID);
+
+    expect(result?.toast?.type).toBe('error');
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+    expect(sendWorkerInputMock).not.toHaveBeenCalled();
+  });
   it('fails closed for a legacy quote card when personal lanes share its visible root', async () => {
     const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT, 'read-only');
     const lane = makeDs({ worker: null, sessionOverrides: {

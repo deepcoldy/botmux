@@ -172,7 +172,7 @@ import { stuckPageOptionAt, type StuckPageOption } from '../../core/stuck-page-c
 import { decideStuckKeyClick } from '../../core/stuck-warning-card.js';
 import { validateWorkingDir } from '../../core/working-dir.js';
 import type { DaemonToWorker, DisplayMode, TermActionKey } from '../../types.js';
-import { activeSessionKey, sessionKey, sessionAnchorId, frozenDisplayMode, markRepoCardConsumed, isActiveRepoCard, larkTransportEnabled } from '../../core/types.js';
+import { activeSessionKey, sessionKey, sessionAnchorId, runtimeSessionAnchorId, frozenDisplayMode, markRepoCardConsumed, isActiveRepoCard, larkTransportEnabled } from '../../core/types.js';
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
@@ -2686,10 +2686,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!rootId || !sessionId || !larkAppId || !operatorOpenId) {
       return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
     }
-    const target = activeSessions.get(sessionKey(rootId, larkAppId));
-    if (!target || target.session.sessionId !== sessionId) {
+    const target = getSessionByCardSourceIdentity(
+      activeSessions, rootId, larkAppId, sessionId, 'close_worktree_confirm',
+    );
+    if (!target) {
       return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
     }
+    const runtimeRoutingAnchor = runtimeSessionAnchorId(target);
     if (!canOperate(target.larkAppId, target.chatId, operatorOpenId)) {
       return { toast: { type: 'error', content: t('cmd.close.worktree_confirm_no_perm', undefined, localeForBot(larkAppId)) } };
     }
@@ -2707,6 +2710,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       content: `/close wt --yes${confirmationState ? ` --state=${confirmationState}` : ''}`,
       createTime: String(Date.now()),
     }, {
+      ...(runtimeRoutingAnchor !== rootId ? {
+        invocationSessionRouting: { visibleAnchor: rootId, runtimeAnchor: runtimeRoutingAnchor },
+      } : {}),
       activeSessions,
       sessionReply: deps.sessionReply,
       lastRepoScan,

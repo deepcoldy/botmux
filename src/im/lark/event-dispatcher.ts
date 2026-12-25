@@ -4443,6 +4443,9 @@ export interface RoutingContext {
   /** Daemon-only validated principal-lane or personal-substitute registry key.
    * Never derived from display text and never used as a Lark destination. */
   runtimeRoutingAnchor?: string;
+  /** Authenticated personal-substitute privilege lane, including bare slash
+   * commands that deliberately have no substituteTrigger. Internal only. */
+  personalSubstituteSessionLane?: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
   /** The inbound message was sent at the top level of a regular group. This
    * remains true in `new-topic` mode even though its conversational route was
    * rewritten to a fresh thread, allowing sessionless group UI to stay flat. */
@@ -11264,9 +11267,45 @@ export function createLarkEventDispatcherRuntime(
       // visible anchor and the substitute source. Derive the internal process
       // slot only now, from their final values; never carry an earlier personal
       // lane into a legacy trigger or a converted chat.
-      const finalPersonalSubstituteRuntimeRoutingAnchor = substituteTrigger?.personalSubstitute === true
-        && substituteTrigger.sessionLane
-        ? personalSubstituteSessionRoutingAnchor(routing.anchor, substituteTrigger.sessionLane)
+      let bareCommandSessionLane: import('../../core/personal-substitute-session-lane.js').PersonalSubstituteSessionLane | undefined;
+      if (!substituteTrigger && isControlCommand && !messageListener
+          && substituteCfg?.personalSubstitute && sender?.sender_type === 'user') {
+        // Slash commands are not substitute turns and deliberately have no
+        // substituteTrigger. Select their process-isolation lane from the same
+        // authenticated sender and current trust evidence without changing
+        // daemon command admission or inventing a read-only turn policy.
+        const policyFingerprint = (policy: typeof substituteCfg.personalSubstitute) => JSON.stringify({
+          readOnlyTools: policy?.readOnlyTools !== false,
+          allowExternal: policy?.allowExternal === true,
+          targets: (policy?.targets ?? []).map(target => [
+            target.appId ?? '', target.openId ?? '', target.userId ?? '', target.unionId ?? '',
+          ].join(':')).sort(),
+        });
+        const requestedPolicyFingerprint = policyFingerprint(substituteCfg.personalSubstitute);
+        const { resolveSubstituteChatTrust } = await import('../../services/substitute-chat-trust.js');
+        const trust = await resolveSubstituteChatTrust(larkAppId, chatId);
+        const currentPolicy = resolveEffectiveSubstituteMode(larkAppId)?.personalSubstitute;
+        if (!currentPolicy || policyFingerprint(currentPolicy) !== requestedPolicyFingerprint) {
+          // A policy edit during the trust await revokes this command's route.
+          // Never execute it against the old unrestricted lane or guess a new lane.
+          logger.info(`[personal-substitute:${larkAppId}] policy changed before bare command dispatch; dropping msg=${messageId}`);
+          return;
+        }
+        const admission = personalSubstituteTrustAdmission(currentPolicy, trust, {
+          ownerSender: isPersonalSubstituteOwnerSender(substituteCfg, {
+            openId: sender?.sender_id?.open_id,
+            userId: sender?.sender_id?.user_id,
+            unionId: sender?.sender_id?.union_id,
+            senderType: sender.sender_type,
+          }),
+        });
+        bareCommandSessionLane = personalSubstituteSessionLaneForReadOnly(!admission.allow || admission.readOnly);
+      }
+      const finalPersonalSubstituteSessionLane = substituteTrigger?.personalSubstitute === true
+        ? substituteTrigger.sessionLane
+        : bareCommandSessionLane;
+      const finalPersonalSubstituteRuntimeRoutingAnchor = finalPersonalSubstituteSessionLane
+        ? personalSubstituteSessionRoutingAnchor(routing.anchor, finalPersonalSubstituteSessionLane)
         : undefined;
       const ctx: RoutingContext = {
         ...hostedRoutingTurnSource(),
@@ -11286,6 +11325,9 @@ export function createLarkEventDispatcherRuntime(
           : {}),
         ...(finalPersonalSubstituteRuntimeRoutingAnchor
           ? { runtimeRoutingAnchor: finalPersonalSubstituteRuntimeRoutingAnchor }
+          : {}),
+        ...(finalPersonalSubstituteSessionLane
+          ? { personalSubstituteSessionLane: finalPersonalSubstituteSessionLane }
           : {}),
         ...(crossChatFollowUp ? { crossChatThreadFollowUp: crossChatFollowUp } : {}),
         regularGroupTopLevel: !crossChatFollowUp && (routingSource === 'regular-group-chat' || routingSource === 'regular-group-thread'),
