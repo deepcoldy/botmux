@@ -47,6 +47,7 @@ import {
   registerHostedLarkIdentityKey,
 } from '../src/platform/hosted-lark-identity.js';
 import { registerPlatformTunnelBridge } from '../src/platform/tunnel-peers.js';
+import { clearPlatformBinding, readPlatformBindings, upsertPlatformBinding } from '../src/platform/binding.js';
 import { fetchDaemonIpc } from '../src/core/daemon-ipc-auth.js';
 import { loopbackFetch } from '../src/core/loopback-fetch.js';
 import {
@@ -81,6 +82,7 @@ const BOT_OPEN_ID = 'ou_hosted_bot';
 const USER_OPEN_ID = 'ou_hosted_user';
 const HOSTED_BOT_ID = 'hb_hosted_test';
 const PLATFORM_URL = 'https://platform.example.com';
+const ALIAS_URL = 'https://alias.example.com';
 const PLATFORM_ID = 'platform_hosted_test';
 const MACHINE_ID = 'machine_hosted_test';
 const SECRET_CANARY = 'hosted-ingress-secret-canary-7c19f4';
@@ -353,6 +355,7 @@ function businessSnapshot(handlers: TestHandlers): unknown {
 }
 
 beforeEach(() => {
+  clearPlatformBinding();
   const root = mkdtempSync(join(tmpdir(), 'hosted-deliver-'));
   roots.push(root);
   credentialPath = join(root, 'credential.json');
@@ -376,6 +379,7 @@ afterEach(async () => {
   setIpcAuthSecret(null);
   for (const cleanup of bridgeCleanups.splice(0)) cleanup();
   for (const connection of keyConnections.splice(0)) clearHostedLarkIdentityKey(connection);
+  clearPlatformBinding();
   __testOnly_resetBotRegistry();
   __resetEventClaimsForTest();
   config.session.dataDir = previousDataDir;
@@ -761,8 +765,8 @@ interface FakeHttpResponse {
   headers: Record<string, unknown>;
 }
 
-async function startHostedIpc(handlers: TestHandlers): Promise<void> {
-  startHostedRuntime(handlers);
+async function startHostedIpc(handlers: TestHandlers, overrides: Record<string, unknown> = {}): Promise<void> {
+  startHostedRuntime(handlers, overrides);
   setLarkAppId(APP_ID);
   setIpcAuthSecret(TEST_IPC_SECRET);
   ipcHandle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
@@ -778,12 +782,31 @@ function routeDeps(): HostedLarkRouteDeps {
   };
 }
 
-function installTunnelIdentity(identity: HostedTestIdentity, turnProofKey?: string): number {
+function installTunnelIdentity(
+  identity: HostedTestIdentity,
+  turnProofKey?: string,
+  platformUrl = PLATFORM_URL,
+  platformUrls?: readonly string[],
+): number {
   const control = {};
   keyConnections.push(control);
-  registerHostedLarkIdentityKey(control, { machineId: MACHINE_ID, platformUrl: PLATFORM_URL }, identity.publicKey, turnProofKey);
+  registerHostedLarkIdentityKey(control, { machineId: MACHINE_ID, platformUrl }, identity.publicKey, turnProofKey);
+  const origins = platformUrls ?? [platformUrl];
+  for (const origin of origins) upsertPlatformBinding({
+    platformUrl: origin,
+    machineId: MACHINE_ID,
+    machineToken: `token-${origin}`,
+  });
+  const platformGenerations = Object.fromEntries(
+    readPlatformBindings().map(binding => [binding.platformUrl, binding.bindingGeneration ?? 0]),
+  );
   const port = 40_000 + Math.floor(Math.random() * 10_000);
-  bridgeCleanups.push(registerPlatformTunnelBridge(port, { machineId: MACHINE_ID, platformUrl: PLATFORM_URL }));
+  bridgeCleanups.push(registerPlatformTunnelBridge(port, {
+    machineId: MACHINE_ID,
+    platformUrl: platformUrls?.[0] ?? platformUrl,
+    platformUrls,
+    platformGenerations,
+  }));
   return port;
 }
 
@@ -899,6 +922,26 @@ describe('hosted private route and authenticated daemon IPC', () => {
       body,
     });
     expect(unsigned.status).toBe(401);
+  });
+
+  it('delivers a migrated alias bot through the owner bridge with its alias identity key', async () => {
+    const handlers = makeHandlers();
+    await startHostedIpc(handlers, {
+      larkTransport: {
+        mode: 'hosted', platformUrl: ALIAS_URL, credentialRef: credentialPath, hostedBotId: HOSTED_BOT_ID,
+      },
+    });
+    const identity = hostedTestIdentity();
+    const peerPort = installTunnelIdentity(identity, undefined, ALIAS_URL, [PLATFORM_URL, ALIAS_URL]);
+    const fixture = envelopeFor(messageEvent('evt_route_alias_accept'));
+    const body = marshalHostedTestEnvelope(fixture.envelope, fixture.eventBytes);
+    const signed = issueHostedTestDelivery({ identity, envelope: fixture.envelope, body, now: new Date() });
+
+    const result = await callRoute({ body, token: signed.token, peerPort });
+    expect(result.status).toBe(200);
+    expect(JSON.parse(result.body)).toEqual({ status: 'accepted' });
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
   });
 
   it('verifies turnProof with its independent registered key and degrades a bad proof without dropping UI', async () => {

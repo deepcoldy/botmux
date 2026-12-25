@@ -8,7 +8,7 @@ import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './claude-nati
 
 // ─── botmux user-prompt-hook ─────────────────────────────────────────────────
 //
-// Claude 家族 UserPromptSubmit hook 客户端（#794 P1 方向 B）。按 stdin 里
+// Claude 家族与 Codex 的 UserPromptSubmit hook 客户端（#794 P1 方向 B）。按 stdin 里
 // `prompt` 的内容指纹，经 daemon IPC 向宿主 claim/pop 该轮的 per-turn envelope
 // （reminder/whiteboard），以 additionalContext 注入为该轮 system-reminder。
 //
@@ -33,9 +33,21 @@ export async function runUserPromptHook(): Promise<void> {
   if (!sessionId) process.exit(0);
 
   let prompt: string | undefined;
+  let rolloutPath: string | undefined;
   let nativeWakeTaskIds: string[] | undefined;
   try {
-    const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0] | null;
+    const p = JSON.parse(payloadText) as Parameters<typeof isClaudeNativeWakeHook>[0]
+      & { hook_event_name?: unknown; transcript_path?: unknown } | null;
+    if (typeof p?.transcript_path === 'string') rolloutPath = p.transcript_path;
+    // Codex SessionStart(compact): the compaction just dropped the fixed
+    // declarations an earlier hook delivered.
+    if (p?.hook_event_name === 'SessionStart') {
+      const { isExtraHookCopy, keptSessionRules, sessionRulesAfterCompaction } = await import('./codex-session-rules.js');
+      const rules = rolloutPath && !await isExtraHookCopy(rolloutPath)
+        && await sessionRulesAfterCompaction(rolloutPath, sessionId, keptSessionRules(sessionId, resolveBotmuxDataDir()));
+      if (rules) return writeAdditionalContext('SessionStart', rules);
+      process.exit(0);
+    }
     if (typeof p?.prompt === 'string') {
       prompt = p.prompt;
       if (isClaudeNativeWakeHook(p, process.env[CLAUDE_NATIVE_WAKE_MARKER])) {
@@ -50,6 +62,7 @@ export async function runUserPromptHook(): Promise<void> {
   // A recognized native wake is allowed only by a final 200 from the daemon's
   // native branch. Ordinary prompts never consult this flag and stay fail-open.
   let nativeWakeConfirmed = false;
+  let claimed: string | undefined;
 
   // 经 daemon IPC claim/pop。沙箱内不能直接 unlink read-only 的 sidecar，
   // 也不能把目录改可写（会给沙箱里的模型伪造 sidecar 的能力）。
@@ -128,22 +141,33 @@ export async function runUserPromptHook(): Promise<void> {
       },
     });
     if (nativeWakeTaskIds && envelope !== undefined) nativeWakeConfirmed = false;
-    if (envelope && !nativeWakeTaskIds) {
-      const payload = JSON.stringify({
-        hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: envelope },
-      });
-      // stdout.write 对 pipe 是异步的：直接 process.exit 可能截断（8k 远小于
-      // 64k pipe buffer，几乎不会中，但中了就是 reminder 丢失）。写完再退出，
-      // 并留 1s 兜底防 callback 不触发。
-      process.stdout.write(payload, () => process.exit(0));
-      const timer = setTimeout(() => process.exit(0), 1000);
-      if (typeof timer.unref === 'function') timer.unref();
-      return;
-    }
+    claimed = envelope;
   } catch { nativeWakeConfirmed = false; }
+  if (!nativeWakeTaskIds) {
+    let context = claimed;
+    try {
+      const { isExtraHookCopy, keptSessionRules, withSessionRules } = await import('./codex-session-rules.js');
+      context = await withSessionRules({
+        sessionId, rolloutPath, prompt, claimed, kept: keptSessionRules(sessionId, resolveBotmuxDataDir()),
+        // Codex names its thread to the commands it runs, never to its own hooks.
+        nested: !!process.env.CODEX_THREAD_ID,
+        extraCopy: await isExtraHookCopy(rolloutPath),
+      });
+    } catch { /* fail open with what was claimed */ }
+    if (context) return writeAdditionalContext('UserPromptSubmit', context);
+  }
   if (nativeWakeTaskIds && !nativeWakeConfirmed) {
     process.stderr.write('Botmux could not check this background wake with its worker.\n');
     process.exit(2);
   }
   process.exit(0);
+}
+
+function writeAdditionalContext(hookEventName: 'UserPromptSubmit' | 'SessionStart', additionalContext: string): void {
+  // stdout.write 对 pipe 是异步的：直接 process.exit 可能截断（8k 远小于
+  // 64k pipe buffer，几乎不会中，但中了就是 reminder 丢失）。写完再退出，
+  // 并留 1s 兜底防 callback 不触发。
+  process.stdout.write(JSON.stringify({ hookSpecificOutput: { hookEventName, additionalContext } }), () => process.exit(0));
+  const timer = setTimeout(() => process.exit(0), 1000);
+  if (typeof timer.unref === 'function') timer.unref();
 }

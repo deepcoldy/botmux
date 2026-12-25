@@ -1273,12 +1273,10 @@ describe('renderIdentityWrapper', () => {
   });
 
   // Codebase authenticates with the Codebase JWT, Meego with the person's own
-  // login, help with nothing: none of them sends the partition's ByteCloud JWT.
+  // login: neither needs the partition's ByteCloud JWT.
   it.each([
     [['codebase', 'mr', 'list']],
     [['-j', '--profile', 'p', 'meego', 'workitem']],
-    [['help', 'aa']],
-    [['aa', 'query', '--help']],
     // Root help / version flags answer before any command runs.
     [['-h', 'aa']],
     [['--version', 'aa']],
@@ -1289,9 +1287,8 @@ describe('renderIdentityWrapper', () => {
       .toMatchObject({ status: 0, stdout: 'cn-tok' });
   });
 
-  // A bare call or a lone help / version flag runs in a throwaway HOME without any credential.
-  it.each([[['--help']], [['-h']], [['--version']], [['-V']], [[]]] as const)(
-    'runs a bare call or a lone help / version flag without any token: %j', args => {
+  it.each([[['--help']], [['-h']], [['--version']], [['-V']], [[]], [['help', 'aa']], [['aa', 'query', '--help']]] as const)(
+    'runs a bare call, command help or a lone version flag without any token: %j', args => {
       expect(bytedcliRun({ cloudJwt: 'cn-tok' }, [...args], { BYTEDCLI_CLOUD_SITE: 'i18n-tt' }))
         .toMatchObject({ status: 0, stdout: '' });
     },

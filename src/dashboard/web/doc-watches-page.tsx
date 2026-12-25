@@ -2,28 +2,38 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { DropdownMenu, LoadingState, OverflowText, RefreshIconButton } from './dashboard-components.js';
 import { confirm } from './confirm-modal.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
-import { useT } from './react-hooks.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
 import { toast } from './toast.js';
 import {
   createDocWatch,
   deleteDocWatch,
   docWatchUrl,
+  filterDocWatches,
+  buildWatchModeOptions,
+  isAttentionDocWatch,
   isPollingMode,
   loadDocWatchResults,
   outcomeMeta,
   relTime,
   setDocWatchMode,
+  watchModeErrorMessage,
   type DocWatchBotResult,
   type DocWatchMode,
   type DocWatchRow,
+  type DocWatchTranslator,
 } from './doc-watches.js';
 
 interface BotRow { larkAppId: string; botName?: string | null }
 
-const MODE_OPTIONS: Array<{ value: DocWatchMode; label: string }> = [
-  { value: 'mention-only', label: '@ 本机器人才回复' },
-  { value: 'all', label: '所有新评论（含未 @ 机器人）' },
-];
+const FILTER_ALL = '__all__';
+
+export function docWatchModeOptions(tr: DocWatchTranslator): Array<{ value: DocWatchMode; label: string }> {
+  return [
+    { value: 'mention-only', label: tr('docWatches.modeMentionOnly') },
+    { value: 'owner-mention', label: tr('docWatches.modeOwnerMention') },
+    { value: 'all', label: tr('docWatches.modeAll') },
+  ];
+}
 
 /** 判断一条订阅是不是文档原生 watch 会话（旧 `doc:<token>` 或新 `doc:<token>:watch`）。
  *  与后端 isDocNativeWatchSubscription 的 anchor 形状保持同构；UI 只需要 anchor。 */
@@ -32,8 +42,8 @@ function isDocNativeAnchor(row: DocWatchRow): boolean {
     || row.sessionAnchor === `doc:${row.fileToken}:watch`;
 }
 
-function OutcomeBadge(props: { row: DocWatchRow }) {
-  const meta = outcomeMeta(props.row.lastOutcome);
+function OutcomeBadge(props: { row: DocWatchRow; tr: DocWatchTranslator }) {
+  const meta = outcomeMeta(props.row.lastOutcome, props.tr);
   const title = props.row.lastError ? `${meta.hint}\n\n${props.row.lastError}` : meta.hint;
   return (
     <span className={`dw-outcome dw-outcome-${meta.kind}`} title={title}>
@@ -46,13 +56,20 @@ function WatchCard(props: {
   row: DocWatchRow;
   botName: string;
   busy: boolean;
+  tr: DocWatchTranslator;
   onMode: (mode: DocWatchMode) => void;
   onDelete: () => void;
 }) {
-  const { row } = props;
+  const { row, tr } = props;
+  // 每行按自己的 owner / managedBy 能力禁用不可用模式（后端 PUT 同步硬拒）。
+  const modeOptions = buildWatchModeOptions(tr, row);
   const href = docWatchUrl(row);
   const title = row.docTitle?.trim() || row.fileToken;
   const boundToRealChat = !!row.sessionAnchor && !isDocNativeAnchor(row);
+  const autoCreatedTitle = tr('docWatches.autoCreatedTitleBase', {
+    by: row.autoCreatedBy ? tr('docWatches.autoCreatedBy', { user: row.autoCreatedBy }) : '',
+    at: row.autoCreatedAt ? tr('docWatches.autoCreatedAt', { time: relTime(row.autoCreatedAt, tr) }) : '',
+  });
   return (
     <div className="dw-card" data-doc-watch={row.fileToken}>
       <div className="dw-card-head">
@@ -62,44 +79,55 @@ function WatchCard(props: {
             : <OverflowText text={title} />}
         </span>
         {row.autoCreated ? (
-          <span
-            className="dw-pill dw-pill-auto"
-            title={`由文档里的 @bot 自动创建${row.autoCreatedBy ? `，触发者 ${row.autoCreatedBy}` : ''}${row.autoCreatedAt ? `（${relTime(row.autoCreatedAt)}）` : ''}。owner 当时收到过一条私信通知。`}
-          >自动创建</span>
+          <span className="dw-pill dw-pill-auto" title={autoCreatedTitle}>
+            {tr('docWatches.autoCreated')}
+          </span>
         ) : null}
         {row.managedBy !== 'watch-comment' ? (
-          <span className="dw-pill" title="旧 /subscribe-lark-doc 族：飞书侧有逐文件订阅">旧式订阅</span>
+          <span className="dw-pill" title={tr('docWatches.legacySubTitle')}>
+            {tr('docWatches.legacySub')}
+          </span>
         ) : null}
         {boundToRealChat ? (
           <span
             className="dw-pill"
-            title={`绑定在飞书${row.scope === 'thread' ? '话题' : '群会话'}上：评论会回到那里，而不是独立的文档会话。在这里保存只会改触发范围/工作目录，不会改绑。`}
-          >{row.scope === 'thread' ? '绑定话题' : '绑定群'}</span>
+            title={row.scope === 'thread' ? tr('docWatches.boundThreadTitle') : tr('docWatches.boundChatTitle')}
+          >
+            {row.scope === 'thread' ? tr('docWatches.boundThread') : tr('docWatches.boundChat')}
+          </span>
         ) : null}
       </div>
 
       <div className="dw-meta">
-        <span title="飞书文档 token（订阅表主键）"><code>{row.fileToken.slice(0, 16)}</code></span>
+        <span title={tr('docWatches.fileTokenTitle')}><code>{row.fileToken.slice(0, 16)}</code></span>
         <span>{row.fileType}</span>
-        <span className="dw-bot" title="所属机器人">{props.botName}</span>
+        <span className="dw-bot" title={tr('docWatches.botTitle')}>{props.botName}</span>
         {row.workingDir
-          ? <span className="dw-wd" title={`agent 工作目录：${row.workingDir}`}>📂 {row.workingDir}</span>
-          : <span className="dw-wd dw-muted" title="没绑目录：触发时按 bot 的默认工作目录建会话">📂 未绑定目录</span>}
+          ? <span className="dw-wd" title={tr('docWatches.workingDirTitle', { dir: row.workingDir })}>📂 {row.workingDir}</span>
+          : <span className="dw-wd dw-muted" title={tr('docWatches.workingDirUnboundTitle')}>📂 {tr('docWatches.workingDirUnbound')}</span>}
       </div>
 
       <div className="dw-runtime">
-        <OutcomeBadge row={row} />
-        <span title="最近一次评论事件/轮询尝试处理这篇文档的时间">最近活动 {relTime(row.lastActivityAt)}</span>
-        <span title="最近一次真正把评论喂进会话的时间">最近投递 {relTime(row.lastDispatchAt)}</span>
-        <span title="累计投递成功次数。0 = 配好了但从未真正触发过">投递 {row.dispatchCount ?? 0} 次</span>
-        {row.commentTriggerMode === 'all' ? (
+        <OutcomeBadge row={row} tr={tr} />
+        <span title={tr('docWatches.lastActivityTitle')}>
+          {tr('docWatches.lastActivity', { time: relTime(row.lastActivityAt, tr) })}
+        </span>
+        <span title={tr('docWatches.lastDispatchTitle')}>
+          {tr('docWatches.lastDispatch', { time: relTime(row.lastDispatchAt, tr) })}
+        </span>
+        <span title={tr('docWatches.dispatchCountTitle')}>
+          {tr('docWatches.dispatchCount', { count: row.dispatchCount ?? 0 })}
+        </span>
+        {/* 轮询徽标只对 poller 真正会选的 watch-comment 行有意义；旧式订阅切到轮询
+            模式也不会被 poller 处理，不能显示「待建基线」误导操作者。 */}
+        {isPollingMode(row.commentTriggerMode) && row.managedBy === 'watch-comment' ? (
           <span
             className={row.pollBaselineReady === true ? '' : 'dw-warn'}
             title={row.pollBaselineReady === true
-              ? '轮询基线已建立，只处理基线之后的新评论'
-              : '轮询基线尚未建立：下一轮 poll 会先建基线（只建基线、不重放历史评论）'}
+              ? tr('docWatches.pollReadyTitle')
+              : tr('docWatches.pollPendingTitle')}
           >
-            {row.pollBaselineReady === true ? '轮询就绪' : '待建基线'}
+            {row.pollBaselineReady === true ? tr('docWatches.pollReady') : tr('docWatches.pollPending')}
           </span>
         ) : null}
       </div>
@@ -109,15 +137,15 @@ function WatchCard(props: {
       <div className="dw-actions">
         <DropdownMenu<DocWatchMode>
           className="dw-mode"
-          ariaLabel="触发范围"
+          ariaLabel={tr('docWatches.triggerMode')}
           disabled={props.busy}
-          label={MODE_OPTIONS.find(o => o.value === row.commentTriggerMode)?.label ?? row.commentTriggerMode}
+          label={modeOptions.find(o => o.value === row.commentTriggerMode)?.label ?? row.commentTriggerMode}
           value={row.commentTriggerMode}
-          options={MODE_OPTIONS}
+          options={modeOptions}
           onChange={props.onMode}
         />
         <button type="button" className="danger" disabled={props.busy} onClick={props.onDelete}>
-          停止监听
+          {tr('docWatches.stopWatching')}
         </button>
       </div>
     </div>
@@ -130,8 +158,11 @@ function AddForm(props: {
   onBot: (id: string) => void;
   submitting: boolean;
   rosterUnavailable: boolean;
+  modeOptions: Array<{ value: DocWatchMode; label: string }>;
+  tr: DocWatchTranslator;
   onSubmit: (input: { docRef: string; commentTriggerMode: DocWatchMode; workingDir?: string }) => void;
 }) {
+  const { tr, modeOptions } = props;
   const [docRef, setDocRef] = useState('');
   const [mode, setMode] = useState<DocWatchMode>('mention-only');
   const [workingDir, setWorkingDir] = useState('');
@@ -143,49 +174,49 @@ function AddForm(props: {
         {/* 包 DropdownMenu 的容器必须用 div 不能用 label：label 会隐式关联第一个可
             labelable 后代（选项是 button），点字段标题会静默选中第 1 个选项。 */}
         <div className="dw-field">
-          <span>机器人</span>
+          <span>{tr('docWatches.botLabel')}</span>
           <DropdownMenu<string>
             className="dw-bot-select"
-            ariaLabel="选择机器人"
+            ariaLabel={tr('docWatches.selectBot')}
             disabled={blocked || props.bots.length === 0}
-            label={props.bots.find(b => b.larkAppId === props.selectedBot)?.botName || props.selectedBot || '选择机器人'}
+            label={props.bots.find(b => b.larkAppId === props.selectedBot)?.botName || props.selectedBot || tr('docWatches.selectBot')}
             value={props.selectedBot}
             options={props.bots.map(b => ({ value: b.larkAppId, label: b.botName || b.larkAppId }))}
             onChange={props.onBot}
             searchable
-            searchPlaceholder="搜索机器人"
+            searchPlaceholder={tr('docWatches.searchBotPlaceholder')}
           />
         </div>
         <div className="dw-field">
-          <span>触发范围</span>
+          <span>{tr('docWatches.triggerMode')}</span>
           <DropdownMenu<DocWatchMode>
             className="dw-mode"
-            ariaLabel="触发范围"
+            ariaLabel={tr('docWatches.triggerMode')}
             disabled={props.submitting}
-            label={MODE_OPTIONS.find(o => o.value === mode)?.label ?? mode}
+            label={modeOptions.find(o => o.value === mode)?.label ?? mode}
             value={mode}
-            options={MODE_OPTIONS}
+            options={modeOptions}
             onChange={setMode}
           />
         </div>
       </div>
       <label className="dw-field dw-field-wide">
-        <span>文档链接或 token</span>
+        <span>{tr('docWatches.docRefLabel')}</span>
         <input
           type="text"
           value={docRef}
           disabled={props.submitting}
-          placeholder="https://…feishu.cn/docx/<token>  或直接粘贴 token"
+          placeholder={tr('docWatches.docRefPlaceholder')}
           onChange={e => setDocRef(e.currentTarget.value)}
         />
       </label>
       <label className="dw-field dw-field-wide">
-        <span>工作目录（可选）</span>
+        <span>{tr('docWatches.workingDirLabel')}</span>
         <input
           type="text"
           value={workingDir}
           disabled={props.submitting}
-          placeholder="留空则用该 bot 的默认工作目录"
+          placeholder={tr('docWatches.workingDirPlaceholder')}
           onChange={e => setWorkingDir(e.currentTarget.value)}
         />
       </label>
@@ -200,24 +231,26 @@ function AddForm(props: {
             ...(workingDir.trim() ? { workingDir: workingDir.trim() } : {}),
           })}
         >
-          {props.submitting ? '登记中…' : '开始监听'}
+          {props.submitting ? tr('docWatches.submitting') : tr('docWatches.startWatching')}
         </button>
       </div>
       <p className="hint">
-        监听后，该文档的评论会喂进会话、bot 的回复发回评论串。
+        {tr('docWatches.hintIntro')}
         <br />
-        「@ 本机器人才回复」：只在评论里 @ 了这个机器人时回复。飞书只会把「@ 了本机器人」的评论推送给它——@ 自己或 @ 同事的评论它收不到。
+        {tr('docWatches.hintMentionOnly')}
         <br />
-        「@ 负责人才回复（替身）」：别人在文档里 @ 了本监听的负责人时，bot 代为回复（替身逻辑）。飞书不推送这类评论，所以 bot 会主动轮询；没 @ 负责人的普通评论不回复。
+        {tr('docWatches.hintOwnerMention')}
         <br />
-        「所有新评论」：bot 轮询所有评论，未 @ 任何人的也回复，适合专用文档。后两种都会先重建轮询基线、不重放历史评论。
+        {tr('docWatches.hintAll')}
       </p>
     </div>
   );
 }
 
-function DocWatchesPage() {
+export function DocWatchesPage() {
   const tr = useT();
+  // tr 是模块级稳定函数，切换语言后引用不变；memo 必须显式依赖 locale 才会重算文案。
+  const locale = useDashboardLocale();
   const mountedRef = useRef(false);
   const loadGeneration = useRef(0);
   const [results, setResults] = useState<DocWatchBotResult[] | null>(null);
@@ -226,22 +259,32 @@ function DocWatchesPage() {
   const [busyToken, setBusyToken] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
   const [selectedBot, setSelectedBot] = useState('');
+  const [searchQuery, setSearchQuery] = useState('');
+  const [botFilter, setBotFilter] = useState(FILTER_ALL);
+  const [onlyAttention, setOnlyAttention] = useState(false);
+
+  const modeOptions = useMemo(() => docWatchModeOptions(tr), [tr, locale]);
 
   const reload = useCallback(async (): Promise<void> => {
     const generation = ++loadGeneration.current;
     setLoading(true);
     try {
-      const current = await loadDocWatchResults();
+      const current = await loadDocWatchResults(tr);
       if (generation !== loadGeneration.current) return;
       setResults(current);
       setSelectedBot(selected => current.some(bot => bot.larkAppId === selected) ? selected : current[0]?.larkAppId ?? '');
+      setBotFilter(currentFilter => (
+        currentFilter === FILTER_ALL || current.some(bot => bot.larkAppId === currentFilter)
+          ? currentFilter
+          : FILTER_ALL
+      ));
       setError(null);
     } catch (err) {
       if (generation === loadGeneration.current) setError(err instanceof Error ? err.message : String(err));
     } finally {
       if (generation === loadGeneration.current) setLoading(false);
     }
-  }, []);
+  }, [tr]);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -262,10 +305,25 @@ function DocWatchesPage() {
 
   const botErrors = useMemo(() => results?.filter(r => r.error) ?? [], [results]);
 
-  const attention = useMemo(() => flat.filter(w => {
-    const kind = outcomeMeta(w.lastOutcome).kind;
-    return kind === 'error' || kind === 'warn';
-  }), [flat]);
+  const attention = useMemo(() => flat.filter(isAttentionDocWatch), [flat]);
+
+  const botFilterOptions = useMemo(() => [
+    { value: FILTER_ALL, label: tr('docWatches.allBots') },
+    ...(results ?? []).map(b => ({ value: b.larkAppId, label: b.botName || b.larkAppId })),
+  ], [results, tr, locale]);
+
+  const filtered = useMemo(
+    () => filterDocWatches(flat, { query: searchQuery, botId: botFilter, onlyAttention }, botName, tr),
+    [flat, searchQuery, botFilter, onlyAttention, botName, tr, locale],
+  );
+
+  const hasActiveFilter = searchQuery.trim().length > 0 || botFilter !== FILTER_ALL || onlyAttention;
+
+  function resetFilters(): void {
+    setSearchQuery('');
+    setBotFilter(FILTER_ALL);
+    setOnlyAttention(false);
+  }
 
   async function changeMode(row: DocWatchRow, mode: DocWatchMode): Promise<void> {
     if (mode === row.commentTriggerMode) return;
@@ -275,12 +333,15 @@ function DocWatchesPage() {
     const r = await setDocWatchMode(appId, row.fileToken, mode);
     if (!mountedRef.current) return;
     setBusyToken(null);
-    if (!r.ok) { toast(`切换失败：${r.error}`, { kind: 'error' }); return; }
+    if (!r.ok) {
+      toast(tr('docWatches.modeSwitchFailed', { error: watchModeErrorMessage(r.error, tr) }), { kind: 'error' });
+      return;
+    }
     toast(isPollingMode(mode)
-          ? (mode === 'owner-mention'
-              ? '已改为「@ 负责人才回复（替身）」（下一轮先重建基线）'
-              : '已改为「所有新评论（含未 @ 机器人）」（下一轮先重建基线）')
-          : '已改为「@ 本机器人才回复」');
+      ? (mode === 'owner-mention'
+          ? tr('docWatches.modeSwitchedOwnerMention')
+          : tr('docWatches.modeSwitchedAll'))
+      : tr('docWatches.modeSwitchedMentionOnly'));
     await reload();
   }
 
@@ -289,18 +350,21 @@ function DocWatchesPage() {
     if (!appId) return;
     const label = row.docTitle?.trim() || row.fileToken.slice(0, 16);
     const ok = await confirm({
-      title: '停止监听该文档？',
-      message: `将删除「${label}」的监听绑定。之后该文档的评论不再喂进会话；如果有人在文档里 @bot，会重新自动创建一条 mention-only 监听。`,
+      title: tr('docWatches.stopConfirmTitle'),
+      message: tr('docWatches.stopConfirmMessage', { label }),
       danger: true,
-      confirmLabel: '停止监听',
+      confirmLabel: tr('docWatches.stopWatching'),
     });
     if (!ok) return;
     setBusyToken(row.fileToken);
     const r = await deleteDocWatch(appId, row.fileToken);
     if (!mountedRef.current) return;
     setBusyToken(null);
-    if (!r.ok) { toast(`停止失败：${r.error}`, { kind: 'error' }); return; }
-    toast('已停止监听');
+    if (!r.ok) {
+      toast(tr('docWatches.stopFailed', { error: r.error ?? '' }), { kind: 'error' });
+      return;
+    }
+    toast(tr('docWatches.stopped'));
     await reload();
   }
 
@@ -311,12 +375,15 @@ function DocWatchesPage() {
     if (!mountedRef.current) return;
     setAdding(false);
     if (!r.ok) {
-      toast(`登记失败：${r.message || r.error}`, { kind: 'error' });
+      // 已知能力闸码本地化；其余错误（unresolvable_doc / invalid_working_dir 等）
+      // 继续优先用后端给出的详细 message，避免退化成裸错误码。
+      const detail = r.error === 'owner_required' || r.error === 'legacy_polling_unsupported'
+        ? watchModeErrorMessage(r.error, tr)
+        : (r.message || r.error || '');
+      toast(tr('docWatches.addFailed', { error: detail }), { kind: 'error' });
       return;
     }
-    toast(r.keptBinding
-      ? '已保存。这篇文档原本绑在某个飞书话题上，本次只更新了触发范围/工作目录，评论仍回到原话题'
-      : '已开始监听');
+    toast(r.keptBinding ? tr('docWatches.addedKeptBinding') : tr('docWatches.added'));
     await reload();
   }
 
@@ -327,7 +394,7 @@ function DocWatchesPage() {
         <h1>{tr('nav.docWatches')}</h1>
       </div>
       <RefreshIconButton
-        label="刷新"
+        label={tr('docWatches.refresh')}
         busy={loading}
         disabled={loading || busyToken !== null}
         onClick={() => { void reload(); }}
@@ -336,63 +403,128 @@ function DocWatchesPage() {
   );
 
   if (!results && error) {
-    return <section className="page dw-page">{heading}<p className="hint-warn">加载失败：{error}</p></section>;
+    return (
+      <section className="page dw-page">
+        {heading}
+        <p className="hint-warn">{tr('docWatches.loadFailed', { error })}</p>
+      </section>
+    );
   }
   if (!results) {
-    return <section className="page dw-page">{heading}<LoadingState label={tr('common.loading')} /></section>;
+    return (
+      <section className="page dw-page">
+        {heading}
+        <LoadingState label={tr('common.loading')} />
+      </section>
+    );
   }
+
+  const countText = hasActiveFilter
+    ? tr('docWatches.countFiltered', { shown: filtered.length, total: flat.length })
+    : `${botErrors.length > 0 ? tr('docWatches.countPartialPrefix') : ''}${tr('docWatches.countTotal', { count: flat.length })}`;
 
   return (
     <section className="page dw-page">
       {heading}
-      {error ? <p className="hint-warn" role="status">加载失败：{error}。下方显示上次读取的结果。</p> : null}
+      {error ? (
+        <p className="hint-warn" role="status">{tr('docWatches.loadFailedStale', { error })}</p>
+      ) : null}
 
       <section className="overview-block">
-        <h2>开始监听一篇文档</h2>
+        <h2>{tr('docWatches.addSectionTitle')}</h2>
         <AddForm
           bots={results}
           selectedBot={selectedBot}
           onBot={setSelectedBot}
           submitting={adding}
           rosterUnavailable={loading || !!error}
+          modeOptions={modeOptions}
+          tr={tr}
           onSubmit={input => { void addWatch(input); }}
         />
       </section>
 
       {botErrors.length > 0 ? (
         <section className="overview-block">
-          <h2>部分机器人读取失败</h2>
+          <h2>{tr('docWatches.partialBotErrorTitle')}</h2>
           <ul className="dw-bot-errors">
             {botErrors.map(b => (
               <li key={b.larkAppId}>
-                <strong>{b.botName || b.larkAppId}</strong>：{b.error}
+                <strong>{b.botName || b.larkAppId}</strong>{tr('docWatches.botErrorSeparator')}{b.error}
               </li>
             ))}
           </ul>
-          <p className="hint">daemon 离线时该 bot 的监听读不到 —— 这不代表监听已丢，重启后会恢复。</p>
+          <p className="hint">{tr('docWatches.partialBotErrorHint')}</p>
         </section>
       ) : null}
 
       <section className="overview-block">
         <h2>
-          监听中的文档
+          {tr('docWatches.listTitle')}
           <small className="dw-count">
-            {botErrors.length > 0 ? '已读取 ' : ''}{flat.length} 条{attention.length > 0 ? ` · ${attention.length} 条需要注意` : ''}
+            {countText}
+            {attention.length > 0 ? tr('docWatches.countAttention', { count: attention.length }) : ''}
           </small>
         </h2>
+        {flat.length > 0 ? (
+          <div className="dw-filters dashboard-toolbar">
+            <input
+              type="search"
+              className="dw-search-input"
+              data-dw-search
+              value={searchQuery}
+              placeholder={tr('docWatches.searchPlaceholder')}
+              aria-label={tr('docWatches.searchAria')}
+              onChange={ev => setSearchQuery(ev.currentTarget.value)}
+            />
+            <DropdownMenu<string>
+              className="dw-bot-select dw-bot-filter"
+              ariaLabel={tr('docWatches.filterBotAria')}
+              label={botFilterOptions.find(o => o.value === botFilter)?.label ?? tr('docWatches.allBots')}
+              value={botFilter}
+              options={botFilterOptions}
+              onChange={setBotFilter}
+              searchable
+              searchPlaceholder={tr('docWatches.searchBotPlaceholder')}
+            />
+            <button
+              type="button"
+              className={`dw-attention-toggle${onlyAttention ? ' is-active' : ''}${attention.length > 0 ? ' has-attention' : ''}`}
+              aria-pressed={onlyAttention}
+              data-dw-attention-toggle
+              onClick={() => setOnlyAttention(cur => !cur)}
+            >
+              {attention.length > 0
+                ? tr('docWatches.onlyAttentionWithCount', { count: attention.length })
+                : tr('docWatches.onlyAttention')}
+            </button>
+            {hasActiveFilter ? (
+              <button type="button" className="dw-filter-reset" data-dw-reset-filters onClick={resetFilters}>
+                {tr('docWatches.resetFilters')}
+              </button>
+            ) : null}
+          </div>
+        ) : null}
         {flat.length === 0 ? (
-          botErrors.length > 0 ? <p className="empty">部分机器人的监听暂不可查看，刷新后可重试。</p> : <p className="empty">
-            还没有任何文档监听。上面贴一个文档链接即可开始；
-            也可以直接在飞书文档里 @ 机器人 —— 那会自动创建一条「@ 本机器人才回复」的监听，并在这里显示为「自动创建」。
-          </p>
+          botErrors.length > 0
+            ? <p className="empty">{tr('docWatches.emptyPartialError')}</p>
+            : <p className="empty">{tr('docWatches.emptyList')}</p>
+        ) : filtered.length === 0 ? (
+          <div className="dw-empty-filtered">
+            <p className="empty">{tr('docWatches.filterEmpty')}</p>
+            <button type="button" className="dw-filter-reset" onClick={resetFilters}>
+              {tr('docWatches.resetFilters')}
+            </button>
+          </div>
         ) : (
           <div className="dw-list">
-            {flat.map(row => (
+            {filtered.map(row => (
               <WatchCard
                 key={`${row.larkAppId}:${row.fileToken}`}
                 row={row}
                 botName={botName(row.larkAppId ?? '')}
                 busy={loading || !!error || busyToken === row.fileToken}
+                tr={tr}
                 onMode={mode => { void changeMode(row, mode); }}
                 onDelete={() => { void removeWatch(row); }}
               />

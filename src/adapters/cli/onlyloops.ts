@@ -4,11 +4,14 @@ import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { ONLYLOOPS_REASONING_EFFORTS, type CodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { detectModelsViaExec } from './model-catalog-json.js';
 import { resolveCommandReal } from './registry.js';
-import { BOTMUX_SHELL_HINTS } from './shared-hints.js';
+import { buildBotmuxSystemPromptText } from './shared-hints.js';
 import { RUNNER_INPUT_MAX_LINE_BYTES, writeRunnerInput } from './runner-input.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
 import { locateExecutable } from '../../utils/executable.js';
+import { builtinSkillBlockForInjectsSessionContext } from '../../skills/injection-mode.js';
+import { whiteboardEnabled } from '../../services/whiteboard-store.js';
+import { GOAL_ENV } from '../../workflows/v3/contract.js';
 import type { CliAdapter } from './types.js';
 
 import { onlyloopsDataDir, onlyloopsDefaultDataDir } from '../../services/onlyloops-usage.js';
@@ -101,7 +104,29 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
       const pkgRoot = onlyloopsPackageRoot(nativeBin());
       return pkgRoot ? [pkgRoot] : [];
     },
-    buildArgs({ resume, resumeSessionId, workingDir, model, reasoningEffort, turnTimeoutMs, forkSession, env }) {
+    buildArgs({
+      resume,
+      resumeSessionId,
+      workingDir,
+      model,
+      reasoningEffort,
+      turnTimeoutMs,
+      forkSession,
+      env,
+      locale,
+      botName,
+      botOpenId,
+      larkAppId,
+      noTransport,
+      attentionSendSupported,
+      triggerUserAuth,
+      larkToolAppId,
+      replyDelivery,
+      solo,
+      leadOnly,
+      promptInjection,
+      readIsolation,
+    }) {
       if (forkSession && (!resume || !resumeSessionId)) {
         throw new Error('OnlyLoops ACP session fork requires an existing native session ID.');
       }
@@ -154,6 +179,34 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
       if (explicitMcpOAuth) {
         args.push('--mcp-oauth-tokens', resolve(explicitMcpOAuth));
       }
+      if (promptInjection !== 'none') {
+        const systemPrompt = buildBotmuxSystemPromptText({
+          locale,
+          botName,
+          botOpenId,
+          larkAppId,
+          noTransport,
+          attentionSendSupported,
+          triggerUserAuth,
+          larkToolAppId,
+          // v3 workflow nodes settle via `botmux send`, so keep send wording even
+          // when the underlying bot defaults/configures `replyDelivery: 'transcript'`.
+          replyDelivery: process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery,
+          solo,
+          leadOnly,
+          builtinSkillBlock: builtinSkillBlockForInjectsSessionContext(larkAppId, locale, {
+            asksViaHook: false,
+            whiteboardEnabled: whiteboardEnabled(),
+            launch: {
+              cliId: 'onlyloops',
+              backendType: 'tmux',
+              redirected: readIsolation === true,
+            },
+          }),
+          cliId: 'onlyloops',
+        });
+        if (systemPrompt) args.push('--append-system-prompt', systemPrompt);
+      }
       return args;
     },
     buildSessionRenameFrame(title, sessionId, requestId) {
@@ -185,11 +238,12 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
     supportsProgramStatus: true,
     // OnlyLoops ACP supports mid-turn `session/steer` (with sequential queue fallback).
     supportsTypeAhead: true,
+    injectsSessionContext: true,
     readyPattern: /^›\r?$/m,
     staticBusyPattern: /\[OnlyLoops\] running…/,
     staticBusyClearPattern: /^›\r?$/m,
     deferFirstPromptTimeoutUntilReady: true,
-    systemHints: BOTMUX_SHELL_HINTS,
+    systemHints: [],
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.onlyloops,
     async detectModels(options) {

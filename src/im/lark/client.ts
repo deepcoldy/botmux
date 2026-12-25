@@ -291,6 +291,8 @@ const listBotsApiFailures = new Map<string, { reason: string; expiresAt: number 
  */
 export interface OutboundMessageOptions {
   singleAttempt?: boolean;
+  /** Cap gate-internal retries for rate-limit responses (429 / 99991400 / 230020) without bypassing the token bucket or circuit breaker. */
+  maxRateLimitRetries?: number;
   /** Revalidate the frozen source immediately before every provider attempt. */
   beforeWrite?: (topicMessageLookup?: TopicMessageLookup) => void | Promise<void>;
   onReplyRejected?: (error: unknown) => void;
@@ -808,7 +810,10 @@ export async function sendMessage(
       options.onRootTopic(res.data.thread_id);
     }
     return messageId;
-  }, { singleAttempt: options?.singleAttempt });
+  }, {
+    singleAttempt: options?.singleAttempt,
+    ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
+  });
 }
 
 /**
@@ -1025,7 +1030,10 @@ export async function replyMessage(
         content,
       });
     return replyId;
-  }, { singleAttempt: options?.singleAttempt }).catch(error => {
+  }, {
+    singleAttempt: options?.singleAttempt,
+    ...(options?.maxRateLimitRetries !== undefined ? { maxRateLimitRetries: options.maxRateLimitRetries } : {}),
+  }).catch(error => {
     throw callbackFailure ? callbackFailure.error : error;
   });
 }
@@ -2486,14 +2494,15 @@ export async function deleteEphemeralCard(larkAppId: string, messageId: string, 
 
 export interface MessageUpdateAcknowledgement { update_time?: string | number }
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string): Promise<void>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite'>): Promise<void>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'>): Promise<void>;
 export function updateMessage(larkAppId: string, messageId: string, cardJson: string, returnAcknowledgement: true): Promise<MessageUpdateAcknowledgement | undefined>;
-export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite'> & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
+export function updateMessage(larkAppId: string, messageId: string, cardJson: string, options: Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'> & { returnAcknowledgement: true }): Promise<MessageUpdateAcknowledgement | undefined>;
 export async function updateMessage(
   larkAppId: string, messageId: string, cardJson: string,
-  optionsOrAck: (Pick<OutboundMessageOptions, 'beforeWrite'> & { returnAcknowledgement?: boolean }) | boolean = {},
+  optionsOrAck: (Pick<OutboundMessageOptions, 'beforeWrite' | 'maxRateLimitRetries'> & { returnAcknowledgement?: boolean }) | boolean = {},
 ): Promise<MessageUpdateAcknowledgement | void> {
   const beforeWrite = typeof optionsOrAck === 'object' ? optionsOrAck.beforeWrite : undefined;
+  const maxRateLimitRetries = typeof optionsOrAck === 'object' ? optionsOrAck.maxRateLimitRetries : undefined;
   const returnAcknowledgement = optionsOrAck === true || (typeof optionsOrAck === 'object' && optionsOrAck.returnAcknowledgement === true);
   assertLarkTransport(larkAppId, 'updateMessage');
   cardJson = guardReplyFooterSessionName({ messageId }, cardJson, 'interactive');
@@ -2528,7 +2537,7 @@ export async function updateMessage(
     }
     recordCardSnapshot(messageId, stampedContent, { larkAppId });
     if (returnAcknowledgement) return res.data;
-  });
+  }, maxRateLimitRetries !== undefined ? { maxRateLimitRetries } : undefined);
 }
 
 export async function updateInteractiveCardByToken(

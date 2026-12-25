@@ -138,6 +138,11 @@ export interface DecisionBoardServiceDeps {
   ownerName(): Promise<string | undefined>;
   /** 每次生成 guide 都重新发现；缺省按无用户桥处理，保持旧调用方输出不变。 */
   ownerSendMcpPluginIds?(): readonly string[];
+  /** 平台 send_as_user 的只读缓存与按需刷新；CLI/HTTP guide 会等一次确定的能力判决。 */
+  ownerSendPlatform?: {
+    cached(): boolean;
+    refresh(): Promise<boolean>;
+  };
   timeZone(): string | undefined;
   /** 批次附图拷到这里再随回合送出（沙箱会话能读的 attachments/<app>/ 下）。 */
   batchAttachmentsDir(batchId: number): string;
@@ -489,14 +494,32 @@ export class DecisionBoardService {
     };
   }
 
-  guide(): { effective: string; preset: string } {
+  private renderGuide(platformSupported: boolean): { effective: string; preset: string } {
     const locale = this.deps.locale();
     const steward = this.deps.steward();
-    const options = { ownerSendMcpPluginIds: this.deps.ownerSendMcpPluginIds?.() ?? [] };
+    const options = {
+      ownerSendMcpPluginIds: this.deps.ownerSendMcpPluginIds?.() ?? [],
+      ownerSendPlatformSupported: platformSupported,
+    };
     return {
       effective: composeStewardGuide(steward, locale, this.deps.ownerOpenId(), options),
       preset: stewardGuidePreset(locale, steward, options),
     };
+  }
+
+  guide(): { effective: string; preset: string } {
+    return this.renderGuide(this.deps.ownerSendPlatform?.cached() === true);
+  }
+
+  /** The CLI and HTTP guide prefer a fresh platform capability verdict. Existing
+   * synchronous settings previews keep using the cached value. */
+  async freshGuide(): Promise<{ effective: string; preset: string }> {
+    let supported = this.deps.ownerSendPlatform?.cached() === true;
+    if ((this.deps.ownerSendMcpPluginIds?.() ?? []).length === 0 && this.deps.ownerSendPlatform) {
+      try { supported = await this.deps.ownerSendPlatform.refresh(); }
+      catch { supported = false; }
+    }
+    return this.renderGuide(supported);
   }
 
   // ─── CLI ─────────────────────────────────────────────────────────────────
@@ -737,7 +760,7 @@ export class DecisionBoardService {
     const action = typeof req.action === 'string' ? req.action : '';
     if (action === 'guide') {
       this.requireSteward();
-      return { guide: this.guide().effective };
+      return { guide: (await this.freshGuide()).effective };
     }
     this.requireSteward();
     if (action === 'hook-sync-target' && !stewardBoardSyncHookOn(this.deps.steward())) return { synced: false };

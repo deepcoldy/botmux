@@ -31,6 +31,28 @@ const binding = { runId: dag.runId, attemptId: 'work#001/attempts/001', attemptD
 const journal = join(baseDir, dag.runId, 'journal.ndjson');
 const settlementPath = join(binding.attemptDir, 'execution-capacity-settlement.json');
 const children: ChildProcess[] = [];
+// Exit promises are registered at spawn time. The workflow promise can resolve
+// one tick before the worker child's `exit` event is delivered; reading
+// child.exitCode immediately then records null even though the child exits 0
+// moments later (CI #6146 run 51625569713 bun 1/12, exitCode Expected 0
+// Received null under load). Terminal saves must wait for the real close.
+const childExitPromises = new Map<ChildProcess, Promise<void>>();
+const trackChild = (child: ChildProcess): ChildProcess => {
+  children.push(child);
+  childExitPromises.set(child, new Promise(resolve => child.once('exit', () => resolve())));
+  return child;
+};
+async function settleChildren(timeoutMs = 10_000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  await Promise.all(children.map(async child => {
+    if (child.exitCode !== null || child.signalCode !== null) return;
+    const remaining = Math.max(1, deadline - Date.now());
+    await Promise.race([
+      childExitPromises.get(child)!,
+      new Promise<void>(resolve => setTimeout(resolve, remaining)),
+    ]);
+  }));
+}
 const native = () => fs.existsSync(spec.trace) ? fs.readFileSync(spec.trace, 'utf8').trim().split('\n').filter(Boolean).map(line => JSON.parse(line)) : [];
 const intent = () => fs.existsSync(settlementPath) ? JSON.parse(fs.readFileSync(settlementPath, 'utf8')) : null;
 const rows = () => Object.values(store.readExecutionCapacityState(APP)?.records ?? {});
@@ -59,8 +81,7 @@ const observedProvider: AttemptLeaseProvider = { ...provider, drainExternallyOwn
 } };
 function pool(hold = false) {
   return createEphemeralPool({ quiesceMs: 1, manifestPollMs: 10, manifestSettleMs: 1, resolveLarkAppSecret: () => 'private', factory: { spawn(options) {
-    const child = spawnTsScript(join(process.cwd(), 'test/execution-capacity-settlement-worker.ts'), [], { cwd: process.cwd(), env: { ...options.env, PROBE_NATIVE_TRACE_PATH: spec.trace, SETTLEMENT_VERDICT: spec.verdict ?? 'success', ...(hold ? { PROBE_CRASH_ON_ATTEMPT: 'work#001' } : {}) }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] });
-    children.push(child); child.stdout?.on('data', () => {}); child.stderr?.on('data', data => process.stderr.write(data));
+    const child = trackChild(spawnTsScript(join(process.cwd(), 'test/execution-capacity-settlement-worker.ts'), [], { cwd: process.cwd(), env: { ...options.env, PROBE_NATIVE_TRACE_PATH: spec.trace, SETTLEMENT_VERDICT: spec.verdict ?? 'success', ...(hold ? { PROBE_CRASH_ON_ATTEMPT: 'work#001' } : {}) }, stdio: ['ignore', 'pipe', 'pipe', 'ipc'] })); child.stdout?.on('data', () => {}); child.stderr?.on('data', data => process.stderr.write(data));
     return { send: (message: unknown) => {
       if ((message as { type?: string }).type === 'init' && !fs.existsSync(grantObservationPath)) {
         const row = rows().find(record => record.subject?.runId === dag.runId && record.token);
@@ -91,7 +112,9 @@ if (spec.stage.startsWith('seed')) {
     await until(() => native().some(event => event.type === 'native_input'));
     blocker = sqlFault(); cancel.abort('private native cancellation');
   }
-  const outcome = await running; const faulted = facts();
+  const outcome = await running;
+  await settleChildren();
+  const faulted = facts();
   if (spec.stage === 'seed-write-fault') fs.chmodSync(binding.attemptDir, 0o700);
   dropFault(blocker); clearTimeout(safety); save({ outcome, faulted, ...facts() }); process.exit(0);
 }
@@ -101,7 +124,7 @@ if (spec.stage === 'recover-unknown') {
   fs.writeFileSync(fencePath, '{invalid worker fence');
   let settled = false, originalCalls = 0;
   void runWorkflow(dag, { runNode: async () => { originalCalls++; throw new Error('forbidden replay'); }, resolveBotSnapshot: snapshot, validateManifest: validate }, { baseDir }).then(() => { settled = true; });
-  await sleep(350); const observed = facts(); fs.writeFileSync(fencePath, original);
+  await sleep(350); await settleChildren(); const observed = facts(); fs.writeFileSync(fencePath, original);
   clearTimeout(safety); save({ settled, originalCalls, held: heldOriginal(), observed }); process.exit(0);
 }
 if (spec.stage === 'recover-corrupt') {
@@ -114,6 +137,7 @@ if (spec.stage === 'recover-corrupt') {
   fs.writeFileSync(settlementPath, JSON.stringify(altered)); let originalCalls = 0, error = '';
   try { await runWorkflow(dag, { runNode: async () => { originalCalls++; throw new Error('forbidden original replay'); }, resolveBotSnapshot: snapshot, validateManifest: validate }, { baseDir }); }
   catch (caught) { error = String(caught); }
+  await settleChildren();
   const observed = facts(), held = heldOriginal(), tokenAfter = rows().find(row => row.subject?.runId === dag.runId)?.token;
   fs.writeFileSync(settlementPath, original); clearTimeout(safety); save({ corrupt: spec.corrupt, oldToken, tokenAfter, held, originalCalls, error, observed }); process.exit(0);
 }
@@ -134,9 +158,9 @@ if (spec.stage === 'recover' || spec.stage === 'recover-fault') {
   if (spec.stage === 'recover-fault') blocker = sqlFault();
   let originalCalls = 0;
   const outcome = await runWorkflow(dag, { runNode: async () => { originalCalls++; throw new Error('forbidden original replay'); }, resolveBotSnapshot: snapshot, validateManifest: validate }, { baseDir });
-  if (spec.stage === 'recover-fault') { const faulted = facts(); dropFault(blocker); clearTimeout(safety); save({ before, outcome, originalCalls, held: heldOriginal(), faulted, ...facts() }); process.exit(0); }
+  if (spec.stage === 'recover-fault') { await settleChildren(); const faulted = facts(); dropFault(blocker); clearTimeout(safety); save({ before, outcome, originalCalls, held: heldOriginal(), faulted, ...facts() }); process.exit(0); }
   if (spec.policy === 'off' && heldOriginal()) {
-    await sleep(350); clearTimeout(safety); save({ before, outcome, originalCalls, held: heldOriginal(), ...facts() }); process.exit(0);
+    await sleep(350); await settleChildren(); clearTimeout(safety); save({ before, outcome, originalCalls, held: heldOriginal(), ...facts() }); process.exit(0);
   }
   await until(() => heldOriginal() === 0 && intent()?.status === 'finalized');
   // Zero remains a deny-new-work policy; off remains legacy. Neither excuses a
@@ -160,6 +184,7 @@ if (spec.stage === 'recover' || spec.stage === 'recover-fault') {
     const next = validateDag({ runId: 'settlement-successor', nodes: [{ id: 'next', type: 'goal', goal: 'one independent waiter' }] });
     const nativePool = pool(); await runWorkflow(next, { runNode: nativePool.runNode, resolveBotSnapshot: snapshot, validateManifest: validate }, { baseDir });
   }
+  await settleChildren();
   clearTimeout(safety); save({ before, outcome, originalCalls, held: heldOriginal(), late, ...facts() }); process.exit(0);
 }
 throw new Error('unknown SETTLEMENT process stage');
