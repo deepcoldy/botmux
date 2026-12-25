@@ -4196,11 +4196,25 @@ function readRawBotEntriesCached(path: string): NonNullable<typeof rawBotEntries
 }
 
 /**
+ * A raw slot that `loadBotConfigs()` would actually register. The indexed path
+ * still trusts the exact slot; this filter only resolves the unindexed fallback,
+ * where pending activation markers and retired CLIs must not count as candidates.
+ */
+function isRunnableDiskBotEntry(entry: RawBotEntry | null): boolean {
+  if (!entry || isBotEntryDisabled(entry)) return false;
+  if (retiredCli(entry.cliId)) return false;
+  return entry.activationPending !== true
+    && entry.activationDeactivating === undefined
+    && entry.activationStarting === undefined
+    && entry.activationCommitted === undefined;
+}
+
+/**
  * Pick THE running bots.json row for `larkAppId` from disk. Duplicate appId rows
  * are legal (hosted/direct, disabled slots), so the authority is the original
  * array slot `BOTMUX_BOT_INDEX`. Without a usable index (CLI panes strip it) only
- * a single enabled matching row is trusted; several rows are ambiguous and
- * return undefined so callers fall back to the own-appId env snapshot.
+ * a single runnable matching row is trusted; several runnable rows are ambiguous
+ * and return undefined so callers fall back to the own-appId env snapshot.
  * Throws on unreadable / unparsable files (callers treat that as "no disk").
  */
 function selectDiskBotEntry(path: string, larkAppId: string): RawBotEntry | undefined {
@@ -4212,8 +4226,8 @@ function selectDiskBotEntry(path: string, larkAppId: string): RawBotEntry | unde
     const idx = Number(rawIndex);
     if (indices.includes(idx)) return entries[idx] ?? undefined;
   }
-  const enabled = indices.filter(i => !isBotEntryDisabled(entries[i]));
-  return enabled.length === 1 ? entries[enabled[0]!]! : undefined;
+  const runnable = indices.filter(i => isRunnableDiskBotEntry(entries[i]));
+  return runnable.length === 1 ? entries[runnable[0]!]! : undefined;
 }
 
 /** Default ON: only an explicit `false` hides the 5h / 7d quota segments. */
