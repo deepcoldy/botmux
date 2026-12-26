@@ -5695,7 +5695,7 @@ export function scanAntigravityUserInputMatches(
       const weak = weakTextSha256 !== undefined
         && hashAntigravitySubmittedTextWeak(unwrapped) === weakTextSha256;
       if (!raw && !weak) return;
-      const messageLocationId = extractBotmuxMessageLocationId(unwrapped);
+      const messageLocationId = extractBotmuxMessageLocationTurnId(unwrapped);
       matches.push({
         offset: lineStart,
         ...(Number.isInteger(rec.step_index) ? { stepIndex: rec.step_index } : {}),
@@ -5750,13 +5750,21 @@ export function countAntigravityUserInputMatches(
 const COMPLETED_TURN_INITIAL_TAIL_BYTES = 256 * 1024;
 const COMPLETED_TURN_MAX_TAIL_BYTES = 4 * 1024 * 1024;
 
-/** 从 BotMux 注入的 envelope 头部提取 `<message_location message_id="..."/>`。
- *  仅扫描 `<user_message>` 之前的系统头，防止正文引用伪造回执归属。 */
-export function extractBotmuxMessageLocationId(unwrappedUserInput: string): string | undefined {
+/** Match the Botmux dispatch turn in the host envelope. Older prompts use
+ * the message ID as the turn ID. Ignore tags in the user's message body. */
+export function extractBotmuxMessageLocationTurnId(
+  unwrappedUserInput: string,
+  allowDistinctDispatchTurnId = true,
+): string | undefined {
   const userMsgIdx = unwrappedUserInput.indexOf('<user_message>');
   const header = userMsgIdx >= 0 ? unwrappedUserInput.slice(0, userMsgIdx) : unwrappedUserInput;
-  const match = header.match(/(?:^|\n)<message_location\b[^>]*\bmessage_id="([^"]+)"[^>]*\/>(?:\n|$)/);
-  return match?.[1];
+  const match = header.match(/(?:^|\n)<message_location\b([^>\n]*\bmessage_id="([^"]+)"[^>\n]*)\/>(?:\n|$)/);
+  const attributes = match?.[1];
+  if (!attributes) return undefined;
+  const dispatchAttributes = attributes.match(/(?:^|\s)dispatch_turn_id(?=\s|=|$)/g);
+  if (!dispatchAttributes) return match?.[2];
+  if (!allowDistinctDispatchTurnId || dispatchAttributes.length !== 1) return undefined;
+  return attributes.match(/(?:^|\s)dispatch_turn_id="([^"\s]+)"(?=\s|$)/)?.[1];
 }
 
 // ─── Single Stat-Bounded Paired Transcript Snapshots ─────────────────────────
@@ -6524,24 +6532,24 @@ function evaluateCompletedTurnsInSnapshot(
   candidates: readonly AntigravityCompletedTurnCandidate[],
   isCompact: boolean,
 ): { busy: boolean; completed: Set<string>; offsetUnmappable: boolean } {
-  const candidateIds = new Set<string>();
+  const candidateMinOffsets = new Map<string, number>();
   const hashToCandidates: AntigravityTurnHashIndex = new Map();
   const weakHashToCandidates: AntigravityTurnHashIndex = new Map();
   let offsetUnmappable = false;
 
   for (const candidate of candidates) {
     if (!candidate.turnId) continue;
-    candidateIds.add(candidate.turnId);
-    const textSha256 = candidate.submittedTextSha256
-      ?? (candidate.submittedText ? hashAntigravitySubmittedText(candidate.submittedText) : undefined);
-    if (!textSha256) continue;
     const effectiveMinOffset = mapMinByteOffsetInSnapshots(candidate, snap, sibling);
     if (effectiveMinOffset === null) {
       offsetUnmappable = true;
       continue;
     }
+    candidateMinOffsets.set(candidate.turnId, effectiveMinOffset ?? 0);
+    const textSha256 = candidate.submittedTextSha256
+      ?? (candidate.submittedText ? hashAntigravitySubmittedText(candidate.submittedText) : undefined);
+    if (!textSha256) continue;
     const messageLocationId = candidate.submittedText
-      ? extractBotmuxMessageLocationId(candidate.submittedText) : undefined;
+      ? extractBotmuxMessageLocationTurnId(candidate.submittedText) : undefined;
     const entry = {
       turnId: candidate.turnId,
       minByteOffset: effectiveMinOffset,
@@ -6577,8 +6585,9 @@ function evaluateCompletedTurnsInSnapshot(
       if (rawContent === undefined) continue;
       const unwrapped = unwrapAntigravityUserInput(rawContent).replace(/\r\n?/g, '\n');
       const matched: string[] = [];
-      const locId = extractBotmuxMessageLocationId(unwrapped);
-      if (locId && candidateIds.has(locId)) {
+      const locId = extractBotmuxMessageLocationTurnId(unwrapped);
+      const locationMinOffset = locId ? candidateMinOffsets.get(locId) : undefined;
+      if (locId && locationMinOffset !== undefined && lineStart >= locationMinOffset) {
         matched.push(locId);
       }
       const hashMatch = lookupAntigravityTurnHashCandidates(hashToCandidates, weakHashToCandidates, unwrapped);
@@ -6688,7 +6697,7 @@ export function findCompletedAntigravityTurnIdsPaired(
     candidateIds.add(c.turnId);
     const hash = c.submittedTextSha256
       ?? (c.submittedText ? hashAntigravitySubmittedText(c.submittedText) : undefined);
-    const messageLocationId = c.submittedText ? extractBotmuxMessageLocationId(c.submittedText) : undefined;
+    const messageLocationId = c.submittedText ? extractBotmuxMessageLocationTurnId(c.submittedText) : undefined;
     const hashEntry = {
       turnId: c.turnId,
       skipPriorMatches: Math.max(0, c.skipPriorMatches ?? 0),
@@ -6711,7 +6720,7 @@ export function findCompletedAntigravityTurnIdsPaired(
       } else {
         const targetPath = c.sampledTranscriptPath ?? transcriptPath;
         recordMinOffset(targetPath, c.minByteOffset);
-        if (isNativePair && hash && (targetPath === compactPath || targetPath === fullPath)) {
+        if (isNativePair && (targetPath === compactPath || targetPath === fullPath)) {
           needsCrossSiblingWholeFile = true;
         }
       }
@@ -6741,7 +6750,7 @@ export function findCompletedAntigravityTurnIdsPaired(
             if (step < earliestFullStep) {
               const content = typeof r.rec.content === 'string' ? r.rec.content : '';
               const unwrapped = unwrapAntigravityUserInput(content).replace(/\r\n?/g, '\n');
-              const locId = extractBotmuxMessageLocationId(unwrapped);
+              const locId = extractBotmuxMessageLocationTurnId(unwrapped);
               const hashMatch = lookupAntigravityTurnHashCandidates(candidateHashes, candidateWeakHashes, unwrapped);
               if (
                 (locId && candidateIds.has(locId))
@@ -6764,7 +6773,7 @@ export function findCompletedAntigravityTurnIdsPaired(
           for (const r of records) {
             if (!isExplicitUserInput(r.rec) || typeof r.rec.content !== 'string') continue;
             const unwrapped = unwrapAntigravityUserInput(r.rec.content).replace(/\r\n?/g, '\n');
-            const locId = extractBotmuxMessageLocationId(unwrapped);
+            const locId = extractBotmuxMessageLocationTurnId(unwrapped);
             if (locId && candidateIds.has(locId)) seenIds.add(locId);
             const hashMatch = lookupAntigravityTurnHashCandidates(candidateHashes, candidateWeakHashes, unwrapped);
             if (hashMatch) {

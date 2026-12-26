@@ -118,6 +118,8 @@ export function resolvePromotedAbsorbedTurnForCompletion(
 
 export interface InboundMessageLocation {
   messageId?: string;
+  /** Botmux's dispatch anchor, when distinct from the original message ID. */
+  dispatchTurnId?: string;
   rootMessageId?: string;
   /** When the message arrived from a cross-chat followed thread in another group. */
   crossChatOrigin?: {
@@ -189,6 +191,7 @@ export function renderCrossChatReplyHint(cross: NonNullable<InboundMessageLocati
  *  for real topic replies, so its followed root is just a fallback. */
 export function buildInboundMessageLocation(input: {
   messageId?: string;
+  dispatchTurnId?: string;
   threadReply?: { rootMessageId: string };
   /** The message carries thread_id but no root_id: it is a native topic root. */
   opensTopic?: boolean;
@@ -202,6 +205,7 @@ export function buildInboundMessageLocation(input: {
     ?? input.sessionTopicRootId;
   return {
     ...(input.messageId ? { messageId: input.messageId } : {}),
+    ...(input.dispatchTurnId ? { dispatchTurnId: input.dispatchTurnId } : {}),
     ...(rootMessageId ? { rootMessageId } : {}),
     ...(input.crossChatOrigin ? { crossChatOrigin: input.crossChatOrigin } : {}),
   };
@@ -218,6 +222,8 @@ export function renderInboundMessageLocation(location: InboundMessageLocation | 
   // cross-chat turns alike.
   const rootId = location.rootMessageId;
   const attrs = (location.messageId ? ` message_id="${escape(location.messageId)}"` : '')
+    + (location.messageId && location.dispatchTurnId && location.dispatchTurnId !== location.messageId
+      ? ` dispatch_turn_id="${escape(location.dispatchTurnId)}"` : '')
     + ` placement="${rootId ? 'thread' : 'chat'}"`
     + (cross ? ` chat_id="${escape(cross.followedChatId)}"` : '')
     + (rootId ? ` root_message_id="${escape(rootId)}"` : '')

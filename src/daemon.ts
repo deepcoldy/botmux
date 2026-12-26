@@ -27370,6 +27370,25 @@ function buildReservedInitialInput(
   const selfBot = getBot(ds.larkAppId);
   const botCfg = selfBot.config;
   const openingTurnId = ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId;
+  // The dispatch ID can be a reply anchor distinct from the inbound message.
+  const openingReplyContext = openingTurnId && !ds.pendingRawInput
+    ? ds.session.turnReplyContexts?.[openingTurnId]
+    : undefined;
+  const openingMessageLocation = openingReplyContext?.sourceMessageId
+    ? buildInboundMessageLocation({
+      messageId: openingReplyContext.sourceMessageId,
+      dispatchTurnId: openingTurnId,
+      // A chat-scope reply target can be a main-timeline quote or a substitute
+      // anchor. Only a message carrying thread_id (inThread) is a real topic;
+      // thread-scope sessions always use their frozen topic root.
+      sessionTopicRootId: openingReplyContext.target.mode !== 'plain'
+        && (ds.scope === 'thread' || openingReplyContext.inThread === true)
+        ? openingReplyContext.target.rootMessageId
+        : undefined,
+      opensTopic: openingReplyContext.target.mode === 'plain' && openingReplyContext.inThread === true,
+      crossChatOrigin: openingReplyContext.crossChatOrigin,
+    })
+    : undefined;
   if (openingTurnId && ds.pendingStructuredOpeningTurnId && ds.pendingFollowUpTurnIds?.length) {
     try {
       mergeStagedSessionTurnInputs(config.session.dataDir, ds.session.sessionId, openingTurnId,
@@ -27394,6 +27413,7 @@ function buildReservedInitialInput(
     {
       larkAppId: ds.larkAppId,
       chatId: ds.chatId,
+      messageLocation: openingMessageLocation,
       whiteboardId: ds.session.whiteboardId,
       substituteTrigger: ds.pendingSubstituteTrigger,
       displayText: [ds.pendingCodexAppText, ...(ds.pendingCodexAppFollowUps ?? [])].filter(Boolean).join('\n\n'),
@@ -27412,9 +27432,7 @@ function buildReservedInitialInput(
       // 权威 turnId 一致（= 最终 managedTurnOrigin.turnId），sidecar 才能被 claim。
       // raw 命令冷启动（pendingRawInput）的 buffered follow-up 走 raw_input IPC
       // 延迟发送，turnId 权威流不同，暂不启用 hook，保持 inline。
-      turnId: ds.pendingRawInput
-        ? undefined
-        : (ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId),
+      turnId: ds.pendingRawInput ? undefined : openingTurnId,
       sessionBackendType: plannedOpeningBackendType(ds, openingCliId, botCfg),
       promptInjection: sessionPromptInjection(ds),
       linkRefMode: ds.pendingLinkRefMode,

@@ -823,6 +823,7 @@ import {
   hasAntigravityTranscriptPendingTasks,
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
+  extractBotmuxMessageLocationTurnId,
   findCompletedAntigravityTurnIdsPaired,
   foldOutstandingCommands,
   readAntigravitySideAnswer,
@@ -26681,11 +26682,13 @@ function reanchorAntigravityTurnBaseline(
   try {
     const replay = drainAntigravityTranscript(transcriptPath, 0, {}, {});
     if (replay.pendingTail.length > 0) return false;
-    const matches = replay.events.filter(event => {
-      if (event.kind !== 'user') return false;
-      const header = event.text.replace(/\r\n?/g, '\n').split('<user_message>', 1)[0] ?? event.text;
-      return header.match(/(?:^|\n)<message_location\b[^>]*\bmessage_id="([^"]+)"[^>]*\/>(?:\n|$)/)?.[1] === active.turnId;
-    });
+    // The opening dispatch anchor has no attempt component. On a retry a
+    // replacement transcript may contain only the previous attempt's record.
+    const allowDistinctDispatchTurnId = (active.dispatchAttempt ?? 1) <= 1;
+    const matches = replay.events.filter(event => event.kind === 'user'
+      && extractBotmuxMessageLocationTurnId(
+        event.text.replace(/\r\n?/g, '\n'), allowDistinctDispatchTurnId,
+      ) === active.turnId);
     if (matches.length !== 1) return false;
     const prefix = `${transcriptPath}:`;
     const uuid = matches[0]!.uuid;

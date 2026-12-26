@@ -30,7 +30,7 @@ import {
   resolveAntigravityTranscriptPath,
   hashAntigravitySubmittedText,
   hashAntigravitySubmittedTextWeak,
-  extractBotmuxMessageLocationId,
+  extractBotmuxMessageLocationTurnId,
   normalizeAntigravitySubmittedText,
   type AntigravityTranscriptState,
 } from '../../services/antigravity-transcript.js';
@@ -1854,7 +1854,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       };
       const submittedSha = hashAntigravitySubmittedText(content);
       const submittedWeakSha = hashAntigravitySubmittedTextWeak(content);
-      const submittedMessageLocationId = extractBotmuxMessageLocationId(content);
+      const submittedMessageLocationId = extractBotmuxMessageLocationTurnId(content);
       let ledgerEntry: ReturnType<AntigravitySubmitLedger['register']> | undefined;
       // Adopted panes have no process-scoped log; their conversation id comes
       // from a cwd guess that may name a sibling window, so they never prove.
