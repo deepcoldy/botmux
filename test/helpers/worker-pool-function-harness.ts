@@ -202,6 +202,16 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'replyFooterPresentation') return replyFooterPresentation;
   if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
+  // PR #6271: source slicing erases the imported admission predicate and the
+  // module-local final gate. Harness fixtures model ordinary final delivery;
+  // the real verified-Ask path is covered against the actual worker-pool module.
+  // Do NOT statically import the predicate here: turn-reply-card's module graph
+  // evaluates narrow vi.mock'd modules (e.g. user-token DOC_COMMENT_OAUTH_SCOPES)
+  // and breaks unrelated bun harness files.
+  if (key === 'hasVerifiedAskContinuationReplyCardAdmission') return () => false;
+  if (key === 'shouldDeliverVerifiedAskContinuationUnifiedFinal') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'fallbackTurnId') return fallbackTurnId;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'footerTurnLeavesChat' || key === 'footerContextSharingForTurn' || key === 'sessionContextSharing') {

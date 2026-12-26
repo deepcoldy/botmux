@@ -14936,7 +14936,12 @@ const explicitAskContinuation = createExplicitAskContinuation({
     const ds = findActiveBySessionId(receipt.input.sessionId);
     const result = await triggerSessionTurn(
       explicitAskRecoveryRequest(receipt, key, ds?.chatType),
-      { larkAppId: receipt.input.larkAppId, activeSessions },
+      {
+        larkAppId: receipt.input.larkAppId,
+        activeSessions,
+        verifiedAskContinuationAnswer:
+          receipt.result?.kind === 'answered' && receipt.result.timedOut === false && Boolean(receipt.result.by),
+      },
     );
     return result.ok && result.action !== 'ignored';
   },

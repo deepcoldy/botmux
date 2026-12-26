@@ -479,7 +479,7 @@ import {
   handleCotThinkingUpdate, handleCotThinkingSuperseded, finalizeCotMessage, hasCotMessageForTurn,
   cotMessageFinishStatus, abortCotMessage, resumeCotMessage, cotEnabled, codexAppDetailsButton, deferCodexAppDetails, openCodexAppDetails,
 } from '../im/lark/cot-message.js';
-import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
+import { cardTerminalForHistoricalReply, cardTerminalForRequiredReply, hasVerifiedAskContinuationReplyCardAdmission, readHistoricalSink, remoteReplyCardCanStop, replyCardKey, retireReplyCardDisplay, settleTurnReplyCardTerminal, replyCardDispatchAttempt, replyCardAwaitsNativeThinking, updateReplyCardNativeThinking, replyCardModeFor, replyCardSandboxBlocked, updateTurnReplyCard, queueTurnReplyTools, settlePendingTurnReplyTools, settleTurnReplyCards, supersedeTurnReplyCard, closeReplyCardForSeparateAnswer } from './turn-reply-card.js';
 import { computeLarkProgressRateLimitBackoffMs, isLarkRateLimitOrCooldownError } from '../im/lark/api-gate.js';
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
@@ -47704,6 +47704,8 @@ function deliverFinalOutputWithShutdownDrain(
 /** Direct/V1 permanent rejections historically settle as suppressed without a
  * provider message ID; keep that distinct from an unconfirmed delivery. */
 const DIRECT_FINAL_SUPPRESSED = 'output_delivery_suppressed';
+const VERIFIED_ASK_ASYNC_TERMINAL = 'verified_ask_async_terminal';
+const VERIFIED_ASK_HTTP_CAPTURED = 'verified_ask_http_captured_without_publication';
 
 /** A withdrawn frozen target cannot accept this fixed auxiliary notice on any
  * later pump. Other failures remain recoverable and use the same notice UUID. */
@@ -47802,7 +47804,21 @@ async function deliverFinalOutputWithOutputControl(
       catch (error) { finish(); reject(error); }
     });
   };
-  if (control.record.sink.kind !== 'im') return dispatch();
+  const verifiedAskAdmission = hasVerifiedAskContinuationReplyCardAdmission(ds, msg.turnId);
+  const verifiedAskUnified = verifiedAskAdmission
+    && (control.record.sink.kind === 'im'
+      || (control.record.sink.kind === 'http' && control.record.sink.mode === 'async'))
+    && shouldDeliverVerifiedAskContinuationUnifiedFinal(ds, msg);
+  // An IM-sink dual final has already entered the shared ledger when a later
+  // terminal is discovered; remember that fact even if the new status now makes
+  // the publication predicate false. HTTP-only terminal turns never set this.
+  control.verifiedAskUnifiedFinal = verifiedAskUnified
+    || (control.record.sink.kind === 'im' && verifiedAskAdmission);
+  // A verified Ask owns both an HTTP result and an IM card. Even when its
+  // journal sink remains HTTP, serialize its final with explicit botmux sends
+  // through the SAME per-turn ledger used by ordinary IM finals. Otherwise an
+  // apart final can race a second provider message outside the card-store lock.
+  if (control.record.sink.kind !== 'im' && !verifiedAskUnified) return dispatch();
   const ownerFailure: OutputReceipt = { status: 'suppressed', owner: 'rejected:substitute_owner_send_failed' };
   if (control.record.ownerSendFailure) return recoverOwnerFailureNotice(ds, control, target);
   const internalBridgeFinal = isInternalBridgeFinal(control.record.sink, msg);
@@ -47817,6 +47833,9 @@ async function deliverFinalOutputWithOutputControl(
       delete control.noSideEffectError;
       receipt = await dispatch(control.recoveredFinalPublication);
       if (!receipt?.messageId) {
+        if (control.rejectedReason === VERIFIED_ASK_ASYNC_TERMINAL && control.record.sink.kind === 'http') {
+          throw new Error(VERIFIED_ASK_HTTP_CAPTURED);
+        }
         if (control.rejectedReason && options?.allowSuppressedWithoutMessageId
           && !control.recoveredFinalPublication) {
           throw new Error(DIRECT_FINAL_SUPPRESSED);
@@ -47835,8 +47854,13 @@ async function deliverFinalOutputWithOutputControl(
       noSideEffect: error => error instanceof MessageWithdrawnError
         || (control.recoveredFinalPublication === true && error === control.noSideEffectError)
         || (options?.allowSuppressedWithoutMessageId === true && !control.recoveredFinalPublication
-          && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED),
+          && error instanceof Error && error.message === DIRECT_FINAL_SUPPRESSED)
+        || (error instanceof Error && error.message === VERIFIED_ASK_HTTP_CAPTURED),
     }).catch(error => {
+      if (error instanceof Error && error.message === VERIFIED_ASK_HTTP_CAPTURED) {
+        receipt = { status: 'captured' };
+        return undefined;
+      }
       // No provider ID is fabricated. Preserve the ledger's uncertainty
       // fence, but allow native FIFO settlement once failure is durable.
       if (control.record.ownerSendFailure) return undefined;
@@ -47848,6 +47872,7 @@ async function deliverFinalOutputWithOutputControl(
       throw error;
     }).finally(() => ledger.close());
   if (!publication) {
+    if (receipt?.status === 'captured' && control.rejectedReason === VERIFIED_ASK_ASYNC_TERMINAL) return receipt;
     if (control.record.ownerSendFailure) {
       return control.ownerSendFailureNoticePending ? undefined : ownerFailure;
     }
@@ -48715,6 +48740,20 @@ interface CardPlainTextFallbackState {
   fromUnifiedCard?: boolean;
 }
 
+function shouldDeliverVerifiedAskContinuationUnifiedFinal(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
+): boolean {
+  return msg.content.trim().length > 0
+    && !msg.httpOnly
+    && msg.turnFailed !== true
+    && ds.asyncTriggerResults?.get(msg.turnId)?.status !== 'interrupted'
+    && ds.asyncTriggerResults?.get(msg.turnId)?.status !== 'failed'
+    && (!msg.kind || msg.kind === 'bridge')
+    && hasVerifiedAskContinuationReplyCardAdmission(ds, msg.turnId)
+    && replyCardModeFor(ds, msg.turnId) !== 'legacy';
+}
+
 function deliverFinalOutput(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -48738,6 +48777,25 @@ function deliverFinalOutput(
   deliverySequence?: number,
   knownFinalReceipt?: { messageId: string },
 ): void {
+  if (!outputControl && !handoff && shouldDeliverVerifiedAskContinuationUnifiedFinal(ds, msg)) {
+    // Direct verified-Ask finals need the same per-turn publication authority
+    // as ordinary IM finals too. Reuse the existing direct journal wrapper
+    // instead of inventing a second ledger/ACK implementation; its outputControl
+    // re-entry below carries `outputControl`, so this branch does not recurse.
+    const context = {
+      ...frozenReplyContextForTurn(ds, fallbackTurnId(ds, msg.replyTurnId ?? msg.turnId)),
+      ...(frozenReplyTarget ? { target: frozenReplyTarget } : {}),
+    };
+    const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    void deliverDirectFinalOutputWithJournal(ds, msg, t, journal, {
+      kind: 'im', context, chatId: ds.chatId, chatType: ds.chatType,
+      privateReply: privateReplyEnabled(ds.session),
+    }, isStillOwned).then(({ owned, messageId }) => {
+      if (messageId === undefined) onComplete?.(owned);
+      else onComplete?.(owned, messageId);
+    });
+    return;
+  }
   const effortSequence = deliverySequence ?? ++nextReplyEffortDeliverySequence;
   if (internalTaskWorkerInitFlags(ds).internalTaskExecution) {
     try { recordInternalWorkerOutputException(config.session.dataDir, ds.larkAppId, ds.session, msg.turnId, 'internal_unstructured_final', msg.content); }
@@ -49074,6 +49132,7 @@ function deliverFinalOutput(
       syncGatewayAbsorptions(ds, msg.turnId);
       ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
       logger.info(`[${t}] Ignored final_output for terminal Async HTTP turn (turn ${msg.turnId.substring(0, 8)})`);
+      if (outputControl?.verifiedAskUnifiedFinal) outputControl.rejectedReason = VERIFIED_ASK_ASYNC_TERMINAL;
       onComplete?.(true);
       return;
     }
@@ -49087,6 +49146,7 @@ function deliverFinalOutput(
     if (completedOutcome === 'terminal') {
       // A concurrent poll may already have recovered the committed answer.
       syncGatewayAbsorptions(ds, msg.turnId);
+      if (outputControl?.verifiedAskUnifiedFinal) outputControl.rejectedReason = VERIFIED_ASK_ASYNC_TERMINAL;
       onComplete?.(true);
       return;
     }
@@ -49101,11 +49161,30 @@ function deliverFinalOutput(
     // a concurrent sibling keyed turn on the same shared session is untouched
     // (codex #818 P1-1).
     ds.idempotentAsyncTurns?.delete(msg.turnId);
-    ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
+    let continueVerifiedAskUnified = false;
+    if (hasVerifiedAskContinuationReplyCardAdmission(ds, msg.turnId)) {
+      try {
+        continueVerifiedAskUnified = shouldDeliverVerifiedAskContinuationUnifiedFinal(ds, msg);
+      } catch (error) {
+        // A durably verified Ask must never turn an unreadable card record into
+        // a settled HTTP-only receipt. Keep the output journal retryable instead.
+        logger.warn(`[${t}] Verified Ask continuation card admission unavailable: ${String(error)}`);
+        onComplete?.(false);
+        return;
+      }
+    }
     logger.info(`[${t}] Captured final_output for Async HTTP request (turn ${msg.turnId.substring(0, 8)})`);
-    confirmLinkRefDraft();
-    onComplete?.(true);
-    return;
+    if (!continueVerifiedAskUnified) {
+      ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
+      confirmLinkRefDraft();
+      onComplete?.(true);
+      return;
+    }
+    // The HTTP result is now durable, but this narrow turn also owns a unified
+    // answer card. Fall through WITHOUT setting the bridge dedupe mark or ACK:
+    // the common final publisher below owns its explicit-send/ledger dedupe,
+    // retry and final ACK. A card failure therefore retries only the unfinished
+    // display half; the already-completed HTTP write remains idempotent.
   }
   if (msg.httpOnly) {
     onComplete?.(true);

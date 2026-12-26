@@ -32,6 +32,10 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 export interface PersistedAsyncTriggerResult {
   status: 'pending' | 'completed' | 'failed' | 'interrupted';
   createdAt: number;
+  /** Daemon-attested at async admission: this exact turn is a verified Ask
+   *  continuation whose final also owns a unified reply card. Kept through
+   *  terminal rewrites so restart recovery never has to infer that identity. */
+  verifiedAskContinuation?: true;
   completedAt?: number;
   content?: string;
   /** Set only when status==='failed'. `dispatch_unknown` is the at-most-once
@@ -141,6 +145,7 @@ function isValidPersistedResult(value: unknown): value is PersistedAsyncTriggerR
   const status = value.status;
   if (status !== 'pending' && status !== 'completed' && status !== 'failed' && status !== 'interrupted') return false;
   if (!isFiniteNumber(value.createdAt)) return false;
+  if (value.verifiedAskContinuation !== undefined && value.verifiedAskContinuation !== true) return false;
   if (status === 'failed') {
     if (!isFiniteNumber(value.failedAt)) return false;
     if (value.reason === 'dispatch_unknown') {
@@ -246,7 +251,13 @@ function saveStrict(sessionId: string, file: AsyncTriggerFile): void {
  *  results, overwrite another owner's file, clobber a corrupt/unreadable file,
  *  or downgrade an existing trigger (terminal, steer-parked, absorption-bound,
  *  or already pending) back to bare `pending`. */
-export function recordPending(sessionId: string, triggerId: string, createdAt: number, ownerLarkAppId: string): void {
+export function recordPending(
+  sessionId: string,
+  triggerId: string,
+  createdAt: number,
+  ownerLarkAppId: string,
+  admission?: { verifiedAskContinuation?: boolean },
+): void {
   try {
     ensureDir();
     withFileLockSync(getFilePath(sessionId), () => {
@@ -262,7 +273,11 @@ export function recordPending(sessionId: string, triggerId: string, createdAt: n
         return;
       }
       if (ownerLarkAppId) file.ownerLarkAppId = ownerLarkAppId;
-      file.results[triggerId] = { status: 'pending', createdAt };
+      file.results[triggerId] = {
+        status: 'pending',
+        createdAt,
+        ...(admission?.verifiedAskContinuation === true ? { verifiedAskContinuation: true as const } : {}),
+      };
       file.latestTriggerId = triggerId;
       save(sessionId, file);
     });
@@ -343,6 +358,7 @@ export function recordCompleted(
       file.results[triggerId] = {
         status: 'completed',
         createdAt: prev?.createdAt ?? completedAt,
+        ...(prev?.verifiedAskContinuation ? { verifiedAskContinuation: true as const } : {}),
         completedAt,
         content,
         ...(usage ? { usage } : {}),
@@ -473,6 +489,7 @@ export function recordCompletedStrict(
     file.results[triggerId] = {
       status: 'completed',
       createdAt: prev?.createdAt ?? completedAt,
+      ...(prev?.verifiedAskContinuation ? { verifiedAskContinuation: true as const } : {}),
       completedAt,
       content,
       ...(usage ? { usage } : {}),
@@ -517,7 +534,10 @@ export function repairPendingCompletion(
     if (result.createdAt === createdAt && canRecoverCompletion(result)) {
       const wasTerminal = isTerminalStatus(result.status);
       const completedAt = Date.now();
-      file.results[triggerId] = { status: 'completed', createdAt, completedAt, content };
+      file.results[triggerId] = {
+        status: 'completed', createdAt, completedAt, content,
+        ...(result.verifiedAskContinuation ? { verifiedAskContinuation: true as const } : {}),
+      };
       members = settleAbsorbedMembers(file, sessionId, triggerId, result.absorbedTurnIds);
       saveStrict(sessionId, file);
       if (!wasTerminal) {

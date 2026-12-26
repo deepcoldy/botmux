@@ -18,10 +18,13 @@ import { armTriggerStreamingCard, discardTriggerStreamingCard } from './trigger-
 import { messageListenerTaskAnchor } from './message-listener-silence.js';
 import { rememberMessageListenerExecution } from '../services/message-listener-identity.js';
 import {
+  ASK_CONTINUATION_CONNECTOR_ID,
   isHumanReplyCardTriggerRequest,
+  isVerifiedAskContinuationReplyCardTurn,
   rememberExternalTriggerTurn,
   rememberHumanReplyCardTriggerTurn,
   rememberTriggerTurn,
+  rememberVerifiedAskContinuationReplyCardTurn,
 } from './turn-origin.js';
 import { zeroPromptInjectionForBot, sessionPromptInjection } from './prompt-injection.js';
 import { assertEntryAgentBackend, plannedOpeningBackendType } from './opening-backend.js';
@@ -102,6 +105,10 @@ export interface TriggerSessionDeps {
   externalRequest?: boolean;
   /** Set by the signed webhook's dedicated host IPC route. */
   verifiedUserWebhook?: boolean;
+  /** Set only by the daemon's own Ask continuation dispatch, from its durable
+   *  Ask receipt: the question card was answered by a verified person, so the
+   *  continuation is a human-answered turn. Never read from a TriggerRequest. */
+  verifiedAskContinuationAnswer?: boolean;
   /** Trusted connector scope; checked against the resolved session chat. */
   webhookChatScope?: readonly string[];
   webhookCredentialProof?: string;
@@ -1050,10 +1057,12 @@ function waitForSessionFinalOutput(
 function beginAsyncTrigger(ds: DaemonSession, triggerId: string, req: TriggerRequest): void {
   if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'async' });
   const createdAt = Date.now();
+  const verifiedAskContinuation = isVerifiedAskContinuationReplyCardTurn(triggerId);
   ds.asyncTriggerResults ??= new Map();
   ds.asyncTriggerResults.set(triggerId, {
     status: 'pending',
     createdAt,
+    ...(verifiedAskContinuation ? { verifiedAskContinuation: true as const } : {}),
     ...(req.options?.nativeGatewayShowsAsks === true ? { nativeGatewayShowsAsks: true as const } : {}),
   });
   ds.latestAsyncTriggerId = triggerId;
@@ -1061,7 +1070,7 @@ function beginAsyncTrigger(ds: DaemonSession, triggerId: string, req: TriggerReq
   // session after a daemon restart (the in-memory Map above does not survive
   // one). Stamp the owning bot for cross-bot isolation. Best-effort — a failed
   // write only forfeits restart recovery.
-  asyncTriggerStore.recordPending(ds.session.sessionId, triggerId, createdAt, ds.larkAppId);
+  asyncTriggerStore.recordPending(ds.session.sessionId, triggerId, createdAt, ds.larkAppId, { verifiedAskContinuation });
 }
 
 function buildAsyncQueuedResponse(
@@ -1425,8 +1434,12 @@ async function dispatchSessionTurn(
     verifiedUserWebhook: deps.verifiedUserWebhook,
     suppressFinalOutput: internal?.suppressFinalOutput,
     hasMessageListener: Boolean(internal?.messageListenerRun || internal?.messageListenerExecution),
+    verifiedAskContinuationAnswer: deps.verifiedAskContinuationAnswer === true,
   })) {
     rememberHumanReplyCardTriggerTurn(triggerId);
+    if (deps.verifiedAskContinuationAnswer === true && req.source.connectorId === ASK_CONTINUATION_CONNECTOR_ID) {
+      rememberVerifiedAskContinuationReplyCardTurn(triggerId);
+    }
   }
   // HTTP opt-in for codex-app native in-flight steer (turn/steer). The flag is
   // pure AUTHORIZATION forwarded to the worker — the live runner decides whether

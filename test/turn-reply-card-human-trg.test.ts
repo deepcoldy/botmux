@@ -502,6 +502,55 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       expect(existsSync(new TurnReplyCardStore(dir).directory)).toBe(false);
     });
 
+    it('uses unified reply card for a host-attested ask-continuation turn with a real reply target', async () => {
+      const ds = makeExistingDs({ scope: 'thread' });
+      const activeSessions = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), ds]]);
+      const req: TriggerRequest = {
+        source: { type: 'ui', connectorId: 'ask-continuation', requestId: 'ask-1' },
+        target: { kind: 'turn', botId: APP, sessionId: ds.session.sessionId },
+        instruction: 'continue after verified human answer',
+        envelope: { format: 'json', sourceName: 'Ask result recovery', trusted: false, payload: { ok: true } },
+        options: { asyncReturnSessionId: true, suppressFinalOutput: true },
+      };
+
+      const res = await triggerSessionTurn(req, {
+        larkAppId: APP,
+        activeSessions,
+        verifiedAskContinuationAnswer: true,
+      });
+      expect(res.ok).toBe(true);
+      const triggerId = res.triggerId!;
+      expect(triggerId).toMatch(/^trg_/);
+      expect(isHumanReplyCardTriggerTurn(triggerId)).toBe(true);
+      expect(replyCardModeFor(ds, triggerId)).toBe('unified');
+      expect(ds.asyncTriggerResults?.get(triggerId)?.verifiedAskContinuation).toBe(true);
+      const { lookup } = await import('../src/services/async-trigger-store.js');
+      expect(lookup(ds.session.sessionId, triggerId)?.result.verifiedAskContinuation).toBe(true);
+    });
+
+    it('still downgrades non-ask-continuation async UI turns even if verifiedAskContinuationAnswer is set', async () => {
+      const ds = makeExistingDs({ scope: 'thread' });
+      const activeSessions = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), ds]]);
+      const req: TriggerRequest = {
+        source: { type: 'ui', connectorId: 'other-ui' },
+        target: { kind: 'turn', botId: APP, sessionId: ds.session.sessionId },
+        instruction: 'async ui call',
+        envelope: { format: 'text', sourceName: 'other-ui', trusted: false, rawText: 'x' },
+        options: { asyncReturnSessionId: true, suppressFinalOutput: true },
+      };
+
+      const res = await triggerSessionTurn(req, {
+        larkAppId: APP,
+        activeSessions,
+        verifiedAskContinuationAnswer: true,
+      });
+      expect(res.ok).toBe(true);
+      const triggerId = res.triggerId!;
+      expect(isHumanReplyCardTriggerTurn(triggerId)).toBe(false);
+      expect(replyCardModeFor(ds, triggerId)).toBe('legacy');
+      expect(ds.asyncTriggerResults?.get(triggerId)?.verifiedAskContinuation).not.toBe(true);
+    });
+
     it('downgrades verified-user webhook (runAs + verifiedUserWebhook) to legacy', async () => {
       const ds = makeExistingDs({ scope: 'thread' });
       const activeSessions = new Map<string, DaemonSession>([[sessionKey(ROOT, APP), ds]]);
