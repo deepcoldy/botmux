@@ -4,22 +4,50 @@ import { config } from '../config.js';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import { outputDeliveryJournal } from './output-delivery-journal.js';
+import { resolvePostBody } from '../im/lark/message-parser.js';
+
+type OwnerOutboundEntry = {
+  chatIds: string[];
+  msgType: 'text' | 'post';
+  contentKey: string;
+  owner?: { openId?: string; unionId?: string };
+  /** Explicit frozen identity aliases for a trusted signature bot. */
+  mentionAliases?: Record<string, string[]>;
+  createdAt: number;
+};
 
 type Store = {
   schemaVersion: 1;
   paused: Record<string, string[]>;
   ownerSpokeAt: Record<string, Record<string, number>>;
   ownerMessages: Record<string, Record<string, { chatId: string; chatIds?: string[]; sentAt: number }>>;
+  /** Exact pre-POST owner answer evidence, partitioned by Bot and request. */
+  ownerOutbox: Record<string, Record<string, OwnerOutboundEntry>>;
 };
 
-const EMPTY: Store = { schemaVersion: 1, paused: {}, ownerSpokeAt: {}, ownerMessages: {} };
+const EMPTY: Store = { schemaVersion: 1, paused: {}, ownerSpokeAt: {}, ownerMessages: {}, ownerOutbox: {} };
 const MAX_PRESENCE_CHATS_PER_BOT = 2_048;
 const MAX_OWNER_MESSAGES_PER_BOT = 2_048;
 const PRESENCE_RETENTION_MS = 8 * 24 * 60 * 60 * 1000;
 const OWNER_MESSAGE_RETENTION_MS = 30 * 24 * 60 * 60 * 1000;
 const lastValid = new Map<string, Store>();
-const pendingOwnerMessages = new Map<string, { larkAppId: string; chatId: string; messageId: string; sentAt: number }>();
+type PendingOwnerMessageBatch = {
+  larkAppId: string;
+  chatIds: string[];
+  messageIds: string[];
+  sentAt: number;
+  clientRequestId?: string;
+  keys: string[];
+};
+const pendingOwnerMessages = new Map<string, PendingOwnerMessageBatch>();
 const MAX_PENDING_OWNER_MESSAGES = 4_096;
+const MAX_OWNER_OUTBOX_ENTRIES = 32;
+// Match the provider echo by its original event time, not by how long a stale
+// disk entry happens to survive. Delayed replays still match; later hand-written
+// copies do not. Lark create_time and Date.now() are both milliseconds. Only a
+// small backwards clock-skew tolerance is allowed; older messages are not echoes.
+const OWNER_OUTBOX_EVENT_WINDOW_MS = 15 * 60_000;
+const OWNER_OUTBOX_CLOCK_SKEW_MS = 30_000;
 
 function ownerMessageKey(larkAppId: string, chatId: string, messageId: string): string {
   return `${larkAppId}\0${chatId}\0${messageId}`;
@@ -104,7 +132,41 @@ function normalize(raw: unknown): Store {
       if (entries.length) ownerMessages[appId] = Object.fromEntries(entries);
     }
   }
-  return { schemaVersion: 1, paused, ownerSpokeAt, ownerMessages };
+  const ownerOutbox: Store['ownerOutbox'] = {};
+  if (record.ownerOutbox !== undefined) {
+    if (!record.ownerOutbox || typeof record.ownerOutbox !== 'object' || Array.isArray(record.ownerOutbox)) invalid();
+    for (const [appId, requests] of Object.entries(record.ownerOutbox as Record<string, unknown>)) {
+      if (!appId || !requests || typeof requests !== 'object' || Array.isArray(requests)) invalid();
+      for (const [clientRequestId, value] of Object.entries(requests as Record<string, unknown>)) {
+        if (!clientRequestId || !value || typeof value !== 'object' || Array.isArray(value)) invalid();
+        const entry = value as Record<string, unknown>;
+        if (!Array.isArray(entry.chatIds) || entry.chatIds.length === 0
+          || entry.chatIds.some(chatId => typeof chatId !== 'string' || !chatId.trim())
+          || (entry.msgType !== 'text' && entry.msgType !== 'post')
+          || typeof entry.contentKey !== 'string'
+          || typeof entry.createdAt !== 'number' || !Number.isSafeInteger(entry.createdAt) || entry.createdAt < 0) invalid();
+        const chatIds = [...new Set<string>((entry.chatIds as string[]).map(chatId => chatId.trim()))];
+        let owner: OwnerOutboundEntry['owner'];
+        if (entry.owner !== undefined) {
+          if (!entry.owner || typeof entry.owner !== 'object' || Array.isArray(entry.owner)) invalid();
+          const source = entry.owner as Record<string, unknown>;
+          if ((source.openId !== undefined && typeof source.openId !== 'string')
+            || (source.unionId !== undefined && typeof source.unionId !== 'string')) invalid();
+          owner = {
+            ...(typeof source.openId === 'string' ? { openId: source.openId } : {}),
+            ...(typeof source.unionId === 'string' ? { unionId: source.unionId } : {}),
+          };
+        }
+        const mentionAliases = normalizeMentionAliases(entry.mentionAliases);
+        (ownerOutbox[appId] ??= {})[clientRequestId] = {
+          chatIds, msgType: entry.msgType as 'text' | 'post', contentKey: entry.contentKey as string,
+          ...(owner ? { owner } : {}), ...(mentionAliases ? { mentionAliases } : {}),
+          createdAt: entry.createdAt as number,
+        };
+      }
+    }
+  }
+  return { schemaVersion: 1, paused, ownerSpokeAt, ownerMessages, ownerOutbox };
 }
 
 function readStore(): Store {
@@ -203,6 +265,7 @@ function persistPersonalSubstituteOwnerMessageAliases(
   chatIds: readonly string[],
   messageIds: readonly string[],
   sentAt: number,
+  clientRequestId?: string,
 ): void {
   mutate(store => {
     const messages = store.ownerMessages[larkAppId] ?? {};
@@ -221,6 +284,13 @@ function persistPersonalSubstituteOwnerMessageAliases(
       .sort((a, b) => b[1].sentAt - a[1].sentAt)
       .slice(0, MAX_OWNER_MESSAGES_PER_BOT);
     store.ownerMessages[larkAppId] = Object.fromEntries(entries);
+    if (clientRequestId) {
+      const outbox = store.ownerOutbox[larkAppId];
+      if (outbox) {
+        delete outbox[clientRequestId];
+        if (Object.keys(outbox).length === 0) delete store.ownerOutbox[larkAppId];
+      }
+    }
   });
 }
 
@@ -244,12 +314,15 @@ export function notePersonalSubstituteOwnerMessage(
   // Set the volatile fence BEFORE touching disk. If the write fails, a later
   // inbound echo remains suppressed and its read performs storage-only healing;
   // no provider effect is ever rerun to repair bookkeeping.
-  pendingOwnerMessages.set(key, { larkAppId, chatId, messageId, sentAt: now });
+  const pending: PendingOwnerMessageBatch = {
+    larkAppId, chatIds: [chatId], messageIds: [messageId], sentAt: now, keys: [key],
+  };
+  pendingOwnerMessages.set(key, pending);
   while (pendingOwnerMessages.size > MAX_PENDING_OWNER_MESSAGES) {
     pendingOwnerMessages.delete(pendingOwnerMessages.keys().next().value!);
   }
   persistPersonalSubstituteOwnerMessage(larkAppId, chatId, messageId, now);
-  pendingOwnerMessages.delete(key);
+  if (pendingOwnerMessages.get(key) === pending) pendingOwnerMessages.delete(key);
 }
 
 export function notePersonalSubstituteOwnerMessageAliases(
@@ -257,6 +330,7 @@ export function notePersonalSubstituteOwnerMessageAliases(
   chatIds: readonly string[],
   messageIds: readonly string[],
   now = Date.now(),
+  clientRequestId?: string,
 ): void {
   const chats = [...new Set(chatIds.filter(Boolean))];
   const messages = [...new Set(messageIds.filter(Boolean))];
@@ -266,16 +340,20 @@ export function notePersonalSubstituteOwnerMessageAliases(
   // cannot leave a later provider/open alias executable as an unsigned echo.
   for (const chatId of chats) {
     for (const messageId of messages) {
-      const key = ownerMessageKey(larkAppId, chatId, messageId);
-      keys.push(key);
-      pendingOwnerMessages.set(key, { larkAppId, chatId, messageId, sentAt: now });
+      keys.push(ownerMessageKey(larkAppId, chatId, messageId));
     }
   }
+  const pending: PendingOwnerMessageBatch = {
+    larkAppId, chatIds: chats, messageIds: messages, sentAt: now, clientRequestId, keys,
+  };
+  for (const key of keys) pendingOwnerMessages.set(key, pending);
   while (pendingOwnerMessages.size > MAX_PENDING_OWNER_MESSAGES) {
     pendingOwnerMessages.delete(pendingOwnerMessages.keys().next().value!);
   }
-  persistPersonalSubstituteOwnerMessageAliases(larkAppId, chats, messages, now);
-  for (const key of keys) pendingOwnerMessages.delete(key);
+  persistPersonalSubstituteOwnerMessageAliases(larkAppId, chats, messages, now, clientRequestId);
+  for (const key of keys) {
+    if (pendingOwnerMessages.get(key) === pending) pendingOwnerMessages.delete(key);
+  }
 }
 
 export function isPersonalSubstituteOwnerMessage(
@@ -288,8 +366,15 @@ export function isPersonalSubstituteOwnerMessage(
   const pending = pendingOwnerMessages.get(key);
   if (pending) {
     try {
-      persistPersonalSubstituteOwnerMessage(pending.larkAppId, pending.chatId, pending.messageId, pending.sentAt);
-      pendingOwnerMessages.delete(key);
+      // Any observed alias heals the complete original cross-product and clears
+      // the shared body fence in the same transaction. A cold process can then
+      // suppress every provider/open alias, not only the one that triggered this.
+      persistPersonalSubstituteOwnerMessageAliases(
+        pending.larkAppId, pending.chatIds, pending.messageIds, pending.sentAt, pending.clientRequestId,
+      );
+      for (const pendingKey of pending.keys) {
+        if (pendingOwnerMessages.get(pendingKey) === pending) pendingOwnerMessages.delete(pendingKey);
+      }
     } catch {
       // Keep the volatile fence; a later observation retries storage only.
     }
@@ -300,4 +385,228 @@ export function isPersonalSubstituteOwnerMessage(
   const journalPath = join(config.session.dataDir, 'output-delivery-journals', `${larkAppId}.db`);
   if (!existsSync(journalPath)) return false;
   return outputDeliveryJournal(config.session.dataDir, larkAppId).hasDeliveredOwnerMessage(chatId, messageId);
+}
+
+type OwnerOutboundMention = {
+  key?: unknown;
+  id?: unknown;
+  open_id?: unknown;
+  union_id?: unknown;
+  user_id?: unknown;
+  app_id?: unknown;
+  openId?: unknown;
+  unionId?: unknown;
+  userId?: unknown;
+  appId?: unknown;
+};
+
+function mentionIdentityIds(mention: OwnerOutboundMention): string[] {
+  const nested = mention.id && typeof mention.id === 'object' && !Array.isArray(mention.id)
+    ? mention.id as Record<string, unknown> : undefined;
+  return [...new Set([
+    typeof mention.id === 'string' ? mention.id : undefined,
+    nested?.open_id, nested?.union_id, nested?.user_id, nested?.app_id,
+    mention.open_id, mention.union_id, mention.user_id, mention.app_id,
+    mention.openId, mention.unionId, mention.userId, mention.appId,
+  ].filter((id): id is string => typeof id === 'string' && id.length > 0))].sort();
+}
+
+function normalizeMentionAliases(raw: unknown): Record<string, string[]> | undefined {
+  if (raw === undefined) return undefined;
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) throw new Error('invalid_owner_mention_aliases');
+  const out: Record<string, string[]> = {};
+  for (const [id, aliases] of Object.entries(raw)) {
+    if (!id || !Array.isArray(aliases) || aliases.some(alias => typeof alias !== 'string' || !alias)) {
+      throw new Error('invalid_owner_mention_aliases');
+    }
+    const normalized = [...new Set(aliases as string[])].sort();
+    if (normalized.length) out[id] = normalized;
+  }
+  return Object.keys(out).length ? out : undefined;
+}
+
+function canonicalOutboundValue(value: unknown, mentions: readonly OwnerOutboundMention[]): unknown {
+  if (Array.isArray(value)) return value.map(item => canonicalOutboundValue(item, mentions));
+  if (!value || typeof value !== 'object') return value;
+  let record = value as Record<string, unknown>;
+  const nodeTag = record.tag;
+  if (nodeTag === 'md' && typeof record.text === 'string') {
+    // #6183 emits the signature as a quote md node. Lark GET exposes the same
+    // visible text in a text node, dropping both the md tag and quote markers.
+    record = { ...record, tag: 'text', text: record.text.replace(/^> ?/gm, '') };
+  } else if (nodeTag === 'at' && typeof record.user_id === 'string'
+      && /^@_user_\d+$/.test(record.user_id)) {
+    // GET may replace a real at identity by its mention key. Retain every stable
+    // ID associated with that exact key; matching below still requires the
+    // outbound ID to be present, never merely a display-name or placeholder hit.
+    const mention = mentions.find(item => item?.key === record.user_id);
+    record = { ...record, user_id: mention ? mentionIdentityIds(mention) : [] };
+  }
+  return Object.fromEntries(Object.entries(record)
+    .filter(([key, item]) => !(nodeTag === 'at' && key === 'user_name')
+      && !(key === 'style' && Array.isArray(item) && item.length === 0)
+      && key !== 'un_escape')
+    .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
+    .map(([key, item]) => [key, canonicalOutboundValue(item, mentions)]));
+}
+
+const OUTBOUND_MD_AT_RE = /<at\b[^>]*\buser_id\s*=\s*(?:"([A-Za-z0-9_-]{1,128})"|'([A-Za-z0-9_-]{1,128})')[^>]*>[^<]*<\/at>/gi;
+
+function canonicalOutboundNode(node: unknown, mentions: readonly OwnerOutboundMention[]): unknown[] {
+  if (!node || typeof node !== 'object' || (node as Record<string, unknown>).tag !== 'md'
+      || typeof (node as Record<string, unknown>).text !== 'string') {
+    return [canonicalOutboundValue(node, mentions)];
+  }
+  const text = (node as Record<string, unknown>).text as string;
+  const visible = text.replace(/^> ?/gm, '');
+  const nodes: unknown[] = [];
+  let cursor = 0;
+  for (const match of visible.matchAll(OUTBOUND_MD_AT_RE)) {
+    const id = match[1] ?? match[2];
+    if (!id) continue;
+    const before = visible.slice(cursor, match.index);
+    if (before) nodes.push({ tag: 'text', text: before });
+    nodes.push({ tag: 'at', user_id: id });
+    cursor = match.index + match[0].length;
+  }
+  const tail = visible.slice(cursor);
+  if (tail) nodes.push({ tag: 'text', text: tail });
+  return nodes.length ? nodes : [{ tag: 'text', text: visible }];
+}
+
+function ownerOutboundProjection(msgType: string, content: string, mentions: readonly OwnerOutboundMention[] = []): unknown {
+  const parsed = JSON.parse(content);
+  if (msgType === 'text') return parsed.text ?? '';
+  // Use the exact inbound body precedence (top-level content before language
+  // wrappers). content_v2 is deliberately not a second routable body.
+  const body = resolvePostBody(parsed);
+  const visibleContent = body.content.map((row, rowIndex) => {
+    if (!Array.isArray(row)) return canonicalOutboundValue(row, mentions);
+    const signatureRow = rowIndex === body.content.length - 1;
+    let quotedSignature = false;
+    let lineStart = true;
+    return row.flatMap(node => {
+      if (!signatureRow || !node || typeof node !== 'object'
+          || (node as Record<string, unknown>).tag !== 'text'
+          || typeof (node as Record<string, unknown>).text !== 'string') {
+        if (node && typeof node === 'object') lineStart = false;
+        return canonicalOutboundNode(node, mentions);
+      }
+      let text = (node as Record<string, unknown>).text as string;
+      if (lineStart && /^> ?/.test(text)) quotedSignature = true;
+      if (quotedSignature) text = (lineStart ? text.replace(/^> ?/, '') : text).replace(/\n> ?/g, '\n');
+      lineStart = text.endsWith('\n') || (!text && lineStart);
+      if (signatureRow && !text) return [];
+      return [canonicalOutboundValue({ ...node, text }, mentions)];
+    });
+  });
+  return canonicalOutboundValue({ title: body.title, content: visibleContent }, mentions);
+}
+
+function ownerOutboundContentKey(msgType: string, content: string): string {
+  return JSON.stringify(ownerOutboundProjection(msgType, content));
+}
+
+function ownerOutboundValueMatches(
+  expected: unknown,
+  actual: unknown,
+  mentionAliases: Record<string, string[]> | undefined,
+): boolean {
+  if (expected === actual) return true;
+  if (Array.isArray(expected) || Array.isArray(actual)) {
+    return Array.isArray(expected) && Array.isArray(actual) && expected.length === actual.length
+      && expected.every((item, index) => ownerOutboundValueMatches(item, actual[index], mentionAliases));
+  }
+  if (!expected || !actual || typeof expected !== 'object' || typeof actual !== 'object') return false;
+  const left = expected as Record<string, unknown>;
+  const right = actual as Record<string, unknown>;
+  if (left.tag === 'at' && right.tag === 'at') {
+    const expectedId = left.user_id;
+    const actualId = right.user_id;
+    const acceptedIds = typeof expectedId === 'string'
+      ? [expectedId, ...(mentionAliases?.[expectedId] ?? [])] : [];
+    const identityMatches = typeof actualId === 'string'
+      ? acceptedIds.includes(actualId)
+      : Array.isArray(actualId) && actualId.some(id => typeof id === 'string' && acceptedIds.includes(id));
+    if (!identityMatches) return false;
+    const leftKeys = Object.keys(left).filter(key => key !== 'user_id').sort();
+    const rightKeys = Object.keys(right).filter(key => key !== 'user_id').sort();
+    return leftKeys.length === rightKeys.length
+      && leftKeys.every((key, index) => key === rightKeys[index]
+        && ownerOutboundValueMatches(left[key], right[key], mentionAliases));
+  }
+  const leftKeys = Object.keys(left).sort();
+  const rightKeys = Object.keys(right).sort();
+  return leftKeys.length === rightKeys.length
+    && leftKeys.every((key, index) => key === rightKeys[index]
+      && ownerOutboundValueMatches(left[key], right[key], mentionAliases));
+}
+
+function ownerOutboundStoredContentMatches(
+  contentKey: string,
+  inbound: unknown,
+  mentionAliases?: Record<string, string[]>,
+): boolean {
+  try { return ownerOutboundValueMatches(JSON.parse(contentKey), inbound, mentionAliases); }
+  catch { return false; }
+}
+
+/** Persist the exact provider-bound body before the first POST. This closes the
+ * receive-event-beats-receipt window without depending on a later message ID. */
+export function notePersonalSubstituteOwnerOutbound(
+  larkAppId: string,
+  clientRequestId: string,
+  msgType: 'text' | 'post',
+  content: string,
+  chatIds: readonly string[],
+  owner?: { openId?: string; unionId?: string },
+  now = Date.now(),
+  mentionAliases?: Record<string, readonly string[]>,
+): void {
+  const contentKey = ownerOutboundContentKey(msgType, content);
+  const normalizedAliases = normalizeMentionAliases(mentionAliases);
+  mutate(store => {
+    const outbox = store.ownerOutbox[larkAppId] ?? {};
+    // Re-insert retries so equal-millisecond writes still have a durable newest
+    // order without adding another persisted sequence counter.
+    delete outbox[clientRequestId];
+    outbox[clientRequestId] = {
+      chatIds: [...new Set(chatIds.filter(Boolean))], msgType, contentKey,
+      ...(owner ? { owner } : {}), ...(normalizedAliases ? { mentionAliases: normalizedAliases } : {}),
+      createdAt: now,
+    };
+    const newestFirst = Object.entries(outbox).reverse()
+      .sort((a, b) => b[1].createdAt - a[1].createdAt)
+      .slice(0, MAX_OWNER_OUTBOX_ENTRIES);
+    store.ownerOutbox[larkAppId] = Object.fromEntries(newestFirst.reverse());
+  });
+}
+
+/** Match an inbound echo against a frozen pre-POST body and aliases, before any
+ * live personal config/owner lookup. Unknown content never becomes a silent echo. */
+export function isPersonalSubstituteOwnerOutboundEcho(
+  larkAppId: string,
+  message: {
+    message_type?: string; msg_type?: string; chat_id: string; content: string; create_time?: string;
+    mentions?: readonly OwnerOutboundMention[];
+  },
+  sender: { sender_type?: string; sender_id?: { open_id?: string; union_id?: string } },
+): boolean {
+  const msgType = message.message_type ?? message.msg_type;
+  if ((msgType !== 'post' && msgType !== 'text') || sender?.sender_type !== 'user') return false;
+  const eventAt = Number(message.create_time);
+  if (!Number.isSafeInteger(eventAt) || eventAt < 0) return false;
+  try {
+    const inbound = ownerOutboundProjection(msgType, message.content, message.mentions);
+    const openId = sender.sender_id?.open_id;
+    const unionId = sender.sender_id?.union_id;
+    return Object.values(readStore().ownerOutbox[larkAppId] ?? {}).some(entry =>
+      eventAt - entry.createdAt >= -OWNER_OUTBOX_CLOCK_SKEW_MS
+      && eventAt - entry.createdAt <= OWNER_OUTBOX_EVENT_WINDOW_MS
+      && entry.chatIds.includes(message.chat_id)
+      && ownerOutboundStoredContentMatches(entry.contentKey, inbound, entry.mentionAliases)
+      && ((!entry.owner?.openId && !entry.owner?.unionId)
+        || (!!openId && entry.owner.openId === openId)
+        || (!!unionId && entry.owner.unionId === unionId)));
+  } catch { return false; }
 }

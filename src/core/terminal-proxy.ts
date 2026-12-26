@@ -2,7 +2,7 @@ import { createServer, connect as netConnect, type Server, type Socket } from 'n
 import type { Locale } from '../i18n/index.js';
 import { logger } from '../utils/logger.js';
 import { terminalStatusHtml, type TerminalStatusKind } from './terminal-status-page.js';
-import type { TerminalWakeDecision, TerminalWakeRequest } from './terminal-wake-policy.js';
+import type { TerminalWakeDecision, TerminalWakeIntent, TerminalWakeRequest } from './terminal-wake-policy.js';
 
 /**
  * Single fixed reverse-proxy port per daemon. Each session's xterm.js web
@@ -41,6 +41,8 @@ export interface TerminalProxyOptions {
    * session. Returns undefined when there's nothing to wake. Slow path only.
    */
   ensureWorkerPort?: (sessionId: string) => Promise<number | undefined>;
+  /** Run the cold-path decision and fork together after any queued bot mutation. */
+  withWakeAdmission?: <T>(sessionId: string, wake: () => Promise<T>) => Promise<T>;
   /** Describe why a worker port is unavailable so the browser receives a
    * useful terminal state instead of an undifferentiated 502 body. */
   resolveSessionState?: (sessionId: string) =>
@@ -53,10 +55,9 @@ export interface TerminalProxyOptions {
     capability: { viewToken?: string; token?: string },
   ) => boolean;
   /**
-   * #2004: authenticate BEFORE waking. Asked only when no live worker is
-   * registered: 'wake' lets `ensureWorkerPort` run, 'suspended' answers with
-   * the session-suspended page, 'deny' skips the wake and falls through to the
-   * usual status page. Omitted → always wake (the historical behavior).
+   * Authorize a worker-less request or an explicit wake POST. A parked
+   * session can offer the wake form only to a credential that may submit it.
+   * Without this callback, only the historical transparent wake is supported.
    */
   authorizeWake?: (sessionId: string, request: TerminalWakeRequest) => TerminalWakeDecision;
   /** Max upward port probes when `port` is taken (EADDRINUSE). Default 20; 0 disables. */
@@ -86,6 +87,10 @@ export function parseTarget(rawUrl: string): { sessionId: string; rest: string }
   return { sessionId, rest };
 }
 
+export function isTerminalWakePost(method: string | undefined, target: ReturnType<typeof parseTarget>): boolean {
+  return method === 'POST' && target !== null && (target.rest === '/' || target.rest.startsWith('/?'));
+}
+
 /**
  * Parse the HTTP request line `METHOD SP request-target SP HTTP/x.y`. Returns the
  * three parts, or null when the line isn't a well-formed request line. Only the
@@ -104,7 +109,20 @@ function parseRequestLine(line: string): { method: string; target: string; versi
   return { method, target, version };
 }
 
-/** Minimal close-delimited HTTP response written straight to the client socket. */
+/** Drain any remaining request body so the peer can receive the response and finish closing. */
+function endDirectResponse(sock: Socket, payload: string): void {
+  if (sock.destroyed) return;
+  const deadline = setTimeout(() => sock.destroy(), 5_000);
+  deadline.unref();
+  sock.once('close', () => clearTimeout(deadline));
+  try {
+    sock.resume();
+    sock.end(payload);
+  } catch {
+    sock.destroy();
+  }
+}
+
 function writeHttpError(sock: Socket, status: number, reason: string, body: string): void {
   const payload =
     `HTTP/1.1 ${status} ${reason}\r\n` +
@@ -112,27 +130,50 @@ function writeHttpError(sock: Socket, status: number, reason: string, body: stri
     'connection: close\r\n' +
     '\r\n' +
     body;
-  try { sock.end(payload); } catch { /* client already gone */ }
+  endDirectResponse(sock, payload);
 }
 
+const statusLines: Record<TerminalStatusKind, string> = {
+  starting: '503 Service Unavailable',
+  suspended: '503 Service Unavailable',
+  unavailable: '503 Service Unavailable',
+  forbidden: '403 Forbidden',
+  closed: '410 Gone',
+  'not-found': '404 Not Found',
+};
+
 function writeStatusPage(
-  sock: Socket,
-  status: number,
-  reason: string,
-  kind: TerminalStatusKind,
-  locale?: Locale,
+  sock: Socket, page: TerminalStatusKind | 'wake-form', locale: Locale | undefined, method: string, rest: string,
 ): void {
-  const body = terminalStatusHtml(kind, locale);
+  const canWake = page === 'wake-form';
+  const kind = page === 'wake-form' ? 'suspended' : page;
+  const body = terminalStatusHtml(kind, locale, canWake, canWake ? terminalRootFormAction(rest) : undefined);
   const payload =
-    `HTTP/1.1 ${status} ${reason}\r\n` +
+    `HTTP/1.1 ${statusLines[kind]}\r\n` +
     'content-type: text/html; charset=utf-8\r\n' +
     'cache-control: no-store\r\n' +
-    'referrer-policy: no-referrer\r\n' +
+    `referrer-policy: ${canWake ? 'strict-origin' : 'no-referrer'}\r\n` +
     `content-length: ${Buffer.byteLength(body)}\r\n` +
     'connection: close\r\n' +
     '\r\n' +
-    body;
-  try { sock.end(payload); } catch { /* client already gone */ }
+    (method === 'HEAD' ? '' : body);
+  endDirectResponse(sock, payload);
+}
+
+function terminalRootFormAction(rest: string): string | undefined {
+  const url = new URL('http://terminal.local' + rest);
+  if (url.pathname === '/') return undefined;
+  // Resolve from the containing directory, including empty directory segments.
+  // A relative action keeps Dashboard and WeCom's browser-visible prefix.
+  const depth = url.pathname.slice(1).split('/').length - 1;
+  return (depth ? '../'.repeat(depth) : './') + url.search;
+}
+
+function redirectAfterWake(sock: Socket, rest: string): void {
+  // A query-only reference retains the browser's path, including a rewritten
+  // front-proxy prefix and the presence or absence of a trailing slash.
+  const location = new URL(rest, 'http://terminal.local').search || '?';
+  endDirectResponse(sock, `HTTP/1.1 303 See Other\r\nlocation: ${location}\r\ncache-control: no-store\r\nconnection: close\r\ncontent-length: 0\r\n\r\n`);
 }
 
 /** Header lines → lower-cased name map. A repeated header becomes an array,
@@ -169,24 +210,37 @@ function requestCapability(rest: string): { viewToken?: string; token?: string }
 export function startTerminalProxy(opts: TerminalProxyOptions): Promise<TerminalProxyHandle> {
   const host = opts.host ?? '0.0.0.0';
 
-  // Fast sync lookup; fall back to the on-demand wake (slow path) only when no
-  // live worker is registered AND the request's credentials allow it (#2004).
-  // Errors in the wake collapse to "not serveable"; an authorization error
-  // fails closed (no wake).
+  type Route = number | TerminalStatusKind | 'wake-form' | 'redirect' | undefined;
   const resolvePortMaybeWake = async (
     sessionId: string,
+    intent: TerminalWakeIntent,
     request: () => TerminalWakeRequest,
-  ): Promise<number | 'suspended' | undefined> => {
-    const live = opts.resolvePort(sessionId);
-    if (live) return live;
-    if (!opts.ensureWorkerPort) return undefined;
-    let decision: TerminalWakeDecision = 'wake';
-    if (opts.authorizeWake) {
-      try { decision = opts.authorizeWake(sessionId, request()); } catch { decision = 'deny'; }
+  ): Promise<Route> => {
+    const explicit = intent === 'explicit-wake';
+    if (!explicit) {
+      const live = opts.resolvePort(sessionId);
+      if (live) return live;
+      if (!opts.ensureWorkerPort) return undefined;
     }
-    if (decision === 'suspended') return 'suspended';
-    if (decision !== 'wake') return undefined;
-    try { return await opts.ensureWorkerPort(sessionId); } catch { return undefined; }
+    const wake = async (): Promise<Route> => {
+      const decision = opts.authorizeWake?.(sessionId, request()) ?? (explicit ? 'deny' : 'wake');
+      if (decision === 'deny') {
+        return !explicit && opts.resolveSessionState?.(sessionId) === 'not-found' ? 'not-found' : 'forbidden';
+      }
+      if (decision !== 'wake') return decision;
+      if (!explicit) return opts.ensureWorkerPort?.(sessionId);
+
+      const state = opts.resolveSessionState?.(sessionId);
+      if (state === 'closed' || state === 'not-found') return state;
+      if (opts.resolvePort(sessionId)) return 'redirect';
+      try {
+        if (await opts.ensureWorkerPort?.(sessionId)) return 'redirect';
+      } catch { /* A failed wake can race session closure or deletion. */ }
+      const afterWake = opts.resolveSessionState?.(sessionId);
+      return afterWake === 'closed' || afterWake === 'not-found' ? afterWake : 'unavailable';
+    };
+    try { return await (opts.withWakeAdmission ? opts.withWakeAdmission(sessionId, wake) : wake()); }
+    catch { return explicit ? 'forbidden' : undefined; }
   };
 
   // Guard against a client that opens a connection and never sends a complete
@@ -247,36 +301,28 @@ export function startTerminalProxy(opts: TerminalProxyOptions): Promise<Terminal
       const isUpgrade = headerLines.some((l) => /^upgrade\s*:/i.test(l));
 
       const capability = requestCapability(parsed.rest);
+      const intent: TerminalWakeIntent = isUpgrade ? 'upgrade'
+        : isTerminalWakePost(parsedLine.method, parsed) ? 'explicit-wake'
+        : parsedLine.method === 'GET' || parsedLine.method === 'HEAD' ? 'page' : 'other';
       resolvePortMaybeWake(
-        parsed.sessionId,
-        () => ({ capability, headers: requestHeaders(headerLines) }),
-      ).then((port) => {
-        if (port === 'suspended') {
-          // A read-only link never wakes a suspended session; say so instead of
-          // a bare 503 the reconnecting page would just retry into.
-          const locale = opts.resolveStatusPageLocale?.(parsed.sessionId);
-          writeStatusPage(client, 503, 'Service Unavailable', 'suspended', locale);
+        parsed.sessionId, intent,
+        () => ({ capability, headers: requestHeaders(headerLines), intent }),
+      ).then((route) => {
+        if (route === 'redirect') {
+          redirectAfterWake(client, parsed.rest);
           return;
         }
-        if (!port) {
+        if (route === undefined) {
           if (!opts.resolveSessionState) {
             writeHttpError(client, 502, 'Bad Gateway', 'session not running');
             return;
           }
-          const state = opts.resolveSessionState?.(parsed.sessionId) ?? 'unavailable';
-          const locale = opts.resolveStatusPageLocale?.(parsed.sessionId);
+          const state = opts.resolveSessionState(parsed.sessionId);
           const authorized = opts.authorizeStatusPage?.(parsed.sessionId, capability) ?? true;
-          if (!authorized && state !== 'not-found') {
-            writeStatusPage(client, 403, 'Forbidden', 'forbidden', locale);
-          } else if (state === 'closed') {
-            writeStatusPage(client, 410, 'Gone', 'closed', locale);
-          } else if (state === 'not-found') {
-            writeStatusPage(client, 404, 'Not Found', 'not-found', locale);
-          } else if (state === 'starting') {
-            writeStatusPage(client, 503, 'Service Unavailable', 'starting', locale);
-          } else {
-            writeStatusPage(client, 503, 'Service Unavailable', 'unavailable', locale);
-          }
+          route = authorized || state === 'not-found' ? state : 'forbidden';
+        }
+        if (typeof route !== 'number') {
+          writeStatusPage(client, route, opts.resolveStatusPageLocale?.(parsed.sessionId), parsedLine.method, parsed.rest);
           return;
         }
 
@@ -294,7 +340,7 @@ export function startTerminalProxy(opts: TerminalProxyOptions): Promise<Terminal
         }
         const head = `${rewrittenLine}\r\n${forwardedHeaders.join('\r\n')}${forwardedHeaders.length ? '\r\n' : ''}\r\n`;
 
-        const upstream = netConnect({ host: '127.0.0.1', port }, () => {
+        const upstream = netConnect({ host: '127.0.0.1', port: route }, () => {
           upstream.write(head);
           if (bodyAndRest.length) upstream.write(bodyAndRest);
           // Opaque byte splice both ways from here — the response body (or every

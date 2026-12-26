@@ -186,14 +186,14 @@ setInterval(() => {}, 1000);
     expect(installed.mcpServers.botmux.timeout_ms).toBe(600_000);
   }, 60_000);
 
-  it('omits gateway env and does not touch relocated mcp.json when no plugin MCP entries are enabled', async () => {
+  it.each([false, true])('omits gateway env and reconciles relocated mcp.json when no plugin MCP entries are enabled (stale gateway preseeded: %s)', async (preseedOwned) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-atomcode-nogw-'));
     roots.push(root);
     const daemonHome = join(root, 'daemon-home');
     const relocatedAtomHome = join(root, 'relocated-atomcode-home');
     const dataDir = join(root, 'data');
     const workDir = join(root, 'work');
-    const sessionId = 'atomcode-no-plugin-mcp';
+    const sessionId = `atomcode-no-plugin-mcp-${preseedOwned ? 'stale' : 'empty'}`;
     for (const dir of [daemonHome, relocatedAtomHome, dataDir, workDir]) mkdirSync(dir, { recursive: true });
     vi.stubEnv('HOME', daemonHome);
     vi.stubEnv('ATOMCODE_HOME', '');
@@ -201,10 +201,16 @@ setInterval(() => {}, 1000);
     vi.stubEnv('BOTMUX_SESSION_ID', sessionId);
 
     const relocatedConfig = join(relocatedAtomHome, 'mcp.json');
+    if (preseedOwned) {
+      expect(ensureGatewayEntry({
+        id: 'atomcode',
+        mcpGateway: { format: 'atomcode-json', configPath: relocatedConfig },
+      }).state).toBe('installed');
+    }
     const launchRecord = join(root, 'runner-launch.json');
     const fakeRunner = join(root, 'fake-atomcode-runner.mjs');
     writeFileSync(fakeRunner, `
-import { existsSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 const launchRecord = ${JSON.stringify(launchRecord)};
 const tmpRecord = \`\${launchRecord}.\${process.pid}.tmp\`;
 writeFileSync(tmpRecord, JSON.stringify({
@@ -213,6 +219,8 @@ writeFileSync(tmpRecord, JSON.stringify({
   gatewayRequired: process.env.BOTMUX_MCP_GATEWAY_REQUIRED ?? null,
   installEntry: process.env.BOTMUX_MCP_GATEWAY_INSTALL_ENTRY ?? null,
   configExists: existsSync(${JSON.stringify(relocatedConfig)}),
+  botmuxPresent: existsSync(${JSON.stringify(relocatedConfig)})
+    && !!JSON.parse(readFileSync(${JSON.stringify(relocatedConfig)}, 'utf8')).mcpServers?.botmux,
 }));
 renameSync(tmpRecord, launchRecord);
 process.stdout.write('AtomCode runner ready\\n›\\n');
@@ -253,12 +261,14 @@ setInterval(() => {}, 1000);
       gatewayRequired: string | null;
       installEntry: string | null;
       configExists: boolean;
+      botmuxPresent: boolean;
     }>(launchRecord, worker, () => logs.join(''));
     fakePids.add(launch.pid);
     expect(launch.gatewaySocketPresent).toBe(false);
     expect(launch.gatewayRequired).toBeNull();
     expect(launch.installEntry).toBeNull();
-    expect(launch.configExists).toBe(false);
+    expect(launch.configExists).toBe(preseedOwned);
+    expect(launch.botmuxPresent).toBe(false);
   }, 60_000);
 
   it('honors envUnset ATOMCODE_HOME by installing mcp.json into default HOME/.atomcode instead of ambient ATOMCODE_HOME', async () => {

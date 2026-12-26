@@ -1,3 +1,5 @@
+import { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
+export { REPO_SELECT_CARD_MAX_BYTES } from './card-limits.js';
 import { normalizeSessionWaiting, sessionWaitingMatchesCardStatus, type SessionWaiting } from '../../core/session-wait-state.js';
 import { messageDeliveryCliSupported, type DeliveryCardRow } from '../../core/message-delivery.js';
 import { isRemoteCliId } from '../../core/remote-cli-ids.js';
@@ -30,7 +32,7 @@ import {
 } from '../../services/session-tag-config.js';
 import { t, type Locale } from '../../i18n/index.js';
 import { formatClockTime } from '../../utils/clock-time.js';
-import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
+import { cardModelFallbackNotice, cardUsageFooterSegment, cardUsageRuntimeSegment, contextSharingSegment, contextOverCompactThreshold, type CardUsageSnapshot } from './md-card.js';
 import { resolveReplyFooterPolicy, type ReplyFooterPreferences } from '../../services/reply-footer.js';
 import { readGlobalConfigBestEffort } from '../../global-config.js';
 import type { ConfigCardData } from '../../services/bot-config-store.js';
@@ -248,7 +250,7 @@ export function contextCompactThreshold(): number {
 /** 布尔字段按配置页的逻辑分组（与 dashboard 的 Bot Profiles 区块对应）。 */
 const CONFIG_CARD_BOOLEAN_GROUPS: ReadonlyArray<{ sec: string; keys: readonly string[] }> = [
   { sec: 'card.config.sec.card', keys: ['disableStreamingCard', 'silentTurnReactions', 'writableTerminalLinkInCard', 'privateCard', 'replyCardActions', 'replyCardNextStep', 'replyCardRecap'] },
-  { sec: 'card.config.sec.autostart', keys: ['autoStartOnGroupJoin', 'autoStartOnNewTopic'] },
+  { sec: 'card.config.sec.autostart', keys: ['autoStartOnGroupJoin', 'autoStartOnNewTopic', 'topicStartConfirm'] },
   { sec: 'card.config.sec.worktree', keys: ['defaultWorkingDirAutoWorktreeNotify'] },
   { sec: 'card.config.sec.security', keys: ['disableCliBypass', 'restrictGrantCommands', 'p2pOpen', 'grantRequestToOwnerDm', 'trustSameOwnerBots', 'larkUserOwnerFallback'] },
 ];
@@ -1604,7 +1606,9 @@ function pushStreamBody(
     ? cardUsageFooterSegment(usage, locale, 'streaming', { compactHintThreshold: contextCompactThreshold() })
     : null;
   const runtimeSeg = usage && !opts.hideRuntime ? cardUsageRuntimeSegment(usage, locale, { showEffortSource: resolveReplyFooterPolicy(opts.footerPreferences).effortSource }) : null;
-  if (usageSeg || runtimeSeg) {
+  const sharingSeg = resolveReplyFooterPolicy(opts.footerPreferences).contextSharing
+    ? contextSharingSegment(usage?.contextSharing, locale) : null;
+  if (usageSeg || runtimeSeg || sharingSeg) {
     // Usage metrics + runtime identity render as ONE single-line text run in a
     // single markdown element, joined by ` · ` — not a two-column split. This
     // reads as "one row": when the content is short it's literally one line;
@@ -1615,7 +1619,7 @@ function pushStreamBody(
     // to the right edge — it simply follows the metrics in reading order. The
     // runtime self-truncates so the tail stays bounded. No
     // runtime → the metrics render alone, unchanged.
-    const line = [usageSeg, runtimeSeg].filter(Boolean).join(' · ');
+    const line = [usageSeg, runtimeSeg, sharingSeg].filter(Boolean).join(' · ');
     // 上下文吃紧时整行转红（而不是另起一行报警）：提示就在用量数字旁边，一眼可见，
     // 且不多占卡片高度。判据与 footer 里追加「建议压缩」的**是同一个谓词**——刻意不去
     // 嗅 usageSeg 里有没有那串提示文案：那份文案是可被用户自定义覆盖的（覆盖成空串时
@@ -2687,7 +2691,7 @@ function renderRepoSelectCard(projects: ProjectInfo[], currentPath: string | und
  *  it, the API envelope adds its own overhead, and non-ASCII project names cost
  *  more bytes than characters. 80 KB still lists several hundred projects — far
  *  past what anyone scrolls — and the overflow stays reachable by name. */
-export const REPO_SELECT_CARD_MAX_BYTES = 80_000;
+// Value shared with topic-start-card; the historical public export remains above.
 
 /** Repo selection card, capped at REPO_SELECT_CARD_MAX_BYTES.
  *
@@ -4128,6 +4132,9 @@ export function buildQuotePickerCard(
    *  cannot otherwise recover the invoking message's `thread_id`, so without
    *  this the current 话题 would reappear in the list after the first click. */
   excludeIds: string = '',
+  /** Exact source Session identity for lane-safe confirmation. Optional only
+   * for legacy callers/cards; handlers fail closed when this is ambiguous. */
+  sessionId?: string,
 ): string {
   const searchQuery = state?.searchQuery ?? '';
   const requestedPage = state?.page ?? 0;
@@ -4148,6 +4155,7 @@ export function buildQuotePickerCard(
     chat_id: chatId,
     root_id: rootId,
     invoker_open_id: invokerOpenId,
+    ...(sessionId ? { session_id: sessionId } : {}),
     follow_up: followUpToken,
     exclude_ids: excludeIds,
     visibility,
@@ -4501,6 +4509,7 @@ export function buildAdoptSelectCard(
   resumeLimit?: number,
   resumeCliId?: CliId,
   runtimeDisplayName?: string,
+  sourceSessionId?: string,
 ): string {
   const entries = buildAdoptEntries(sessions, resumable ?? [], resumeCliId, runtimeDisplayName, locale);
   const searchQuery = state?.searchQuery ?? '';
@@ -4527,6 +4536,7 @@ export function buildAdoptSelectCard(
   const stateValue: Record<string, unknown> = {
     root_id: rootMessageId ?? '',
     invoker_open_id: invokerOpenId ?? '',
+    ...(sourceSessionId ? { source_session_id: sourceSessionId } : {}),
     search: searchQuery,
     page,
     selected: selectedKey ?? '',
@@ -4722,6 +4732,7 @@ function formatThreadUpdatedAt(ms: number | undefined, locale?: Locale): string 
 export function buildCodexAppThreadSelectCard(
   threads: CodexAppThreadSummary[], rootMessageId?: string, locale?: Locale,
   named?: { pickerId: string; project: string },
+  sourceSessionId?: string,
 ): string {
   const options = threads.map((thread) => {
     const title = compactPlainText(thread.name || thread.preview || thread.threadId, 44);
@@ -4745,7 +4756,12 @@ export function buildCodexAppThreadSelectCard(
             tag: 'select_static',
             placeholder: { tag: 'plain_text', content: t('card.codex_app_thread.placeholder_select', undefined, locale) },
             options,
-            value: { key: 'codex_app_thread_select', root_id: rootMessageId ?? '', picker_id: named?.pickerId },
+            value: {
+              key: 'codex_app_thread_select',
+              root_id: rootMessageId ?? '',
+              picker_id: named?.pickerId,
+              ...(sourceSessionId ? { source_session_id: sourceSessionId } : {}),
+            },
           },
         ],
       },
@@ -4758,6 +4774,7 @@ export function buildAntigravitySharedConvSelectCard(
   conversations: AntigravitySharedConversationSummary[],
   rootMessageId?: string,
   locale?: Locale,
+  sourceSessionId?: string,
 ): string {
   const options = conversations.map((conv) => {
     const title = compactPlainText(antigravityConversationTitle(conv), 44);
@@ -4781,7 +4798,11 @@ export function buildAntigravitySharedConvSelectCard(
             tag: 'select_static',
             placeholder: { tag: 'plain_text', content: t('card.antigravity_shared_conv.placeholder_select', undefined, locale) },
             options,
-            value: { key: 'antigravity_shared_conv_select', root_id: rootMessageId ?? '' },
+            value: {
+              key: 'antigravity_shared_conv_select',
+              root_id: rootMessageId ?? '',
+              ...(sourceSessionId ? { source_session_id: sourceSessionId } : {}),
+            },
           },
         ],
       },

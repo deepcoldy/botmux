@@ -101,6 +101,7 @@ const childEnv = {
 
 let supervisor;
 let pluginSupervisorPid;
+let cleaned = false;
 
 /**
  * Reap the supervisor AND the members it spawned.
@@ -145,6 +146,7 @@ const sleepSync = (ms) => {
 };
 
 const cleanup = () => {
+  cleaned = true;
   const members = memberPids();
   try {
     const state = JSON.parse(readFileSync(join(home, '.botmux', 'plugin-supervisor', 'state.json'), 'utf8'));
@@ -177,6 +179,12 @@ const cleanup = () => {
   }
   try { rmSync(home, { recursive: true, force: true }); } catch { /* best-effort */ }
 };
+// Interrupted (Ctrl-C, a caller's timeout) or thrown out of a step: neither path
+// reaches the cleanup() calls below, and the supervisor would outlive this script.
+process.on('exit', () => { if (!cleaned) cleanup(); });
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.on(signal, () => process.exit(code));
+}
 const fail = (step, detail) => {
   console.error(`smoke: FAIL [${step}] ${detail}`);
   cleanup();
@@ -703,6 +711,19 @@ if (head.startsWith('#!')) {
   );
 }
 console.log(`smoke: ✅ self-destruct guard — binary intact at the wrapper path (${sizeAfter} bytes)`);
+
+// Real bytedcli supervision: the hidden entry must not degrade into help/empty
+// success, the parent must return provider stdout, and timeout must kill the
+// group even after the real CLI has already exited. Runs in the same scratch
+// HOME, with a stub bytedcli rather than a real account or provider.
+try {
+  execFileSync(process.execPath, [new URL('./smoke-bun-bytedcli-supervisor.mjs', import.meta.url).pathname, binary], {
+    cwd: home, env: childEnv, encoding: 'utf8', timeout: 90_000,
+  });
+  console.log('smoke: ✅ bytedcli supervisor — real output, AOT parent, timeout process-group cleanup');
+} catch (error) {
+  fail('bytedcli-supervisor', error instanceof Error ? error.message : String(error));
+}
 
 console.log('smoke: all checks passed');
 cleanup();

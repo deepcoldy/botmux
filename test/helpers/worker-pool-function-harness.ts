@@ -1,5 +1,6 @@
 import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
 import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../../src/services/reply-footer.js';
+import { groupContextSharingStatus } from '../../src/services/group-context-settings-store.js';
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
 import { privateReplyEnabled } from '../../src/core/private-reply.js';
@@ -41,6 +42,7 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
+import { hasRecoverableActivationHead } from '../../src/core/deferred-schedule-settlement.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isProviderRecoveryCli } from '../../src/services/provider-recovery-policy.js';
 import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-terminal-capability.js';
@@ -180,6 +182,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'resetStartingCardHealth') return resetStartingCardHealth;
   if (key === 'hasProtectedSessionMutationOwnership') return hasProtectedSessionMutationOwnership;
   if (key === 'protectedSessionMutationReasons') return protectedSessionMutationReasons;
+  if (key === 'hasRecoverableActivationHead') return hasRecoverableActivationHead;
   if (key === 'isStructuredNoticeProtocolMessage') return isStructuredNoticeProtocolMessage;
   if (key === 'cancelAntigravityRotationReplay') return cancelAntigravityRotationReplay;
   if (key === 'clearInFlightAntigravityRotation') return clearInFlightAntigravityRotation;
@@ -203,6 +206,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
   if (key === 'fallbackTurnId') return fallbackTurnId;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  if (key === 'footerTurnLeavesChat' || key === 'footerContextSharingForTurn' || key === 'sessionContextSharing') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
+  if (key === 'groupContextSharingStatus') return groupContextSharingStatus;
   if (key === 'auxiliaryReplyPresentation') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
@@ -347,7 +354,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'hasUnsettledAcceptedInput',
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
-    'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
+    'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard', 'replacementStartReadiness',
     'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
     'publishExecutionCapacityProjection',

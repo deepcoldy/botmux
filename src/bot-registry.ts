@@ -202,6 +202,7 @@ import {
   type TraexAutoModelConfig,
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
+import { mermaidSettings, type MermaidSettings } from './services/reply-mermaid-settings.js';
 import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
@@ -1648,7 +1649,7 @@ export interface SessionGroupConfig {
 }
 
 
-export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
+export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
   internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
   /** Independent internal execution pool; never inferred from legacy taskRouting. */
@@ -2696,6 +2697,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
+  /** 页脚和状态卡显示本机器人在本群的上下文共享状态，默认开。 */
+  replyFooterContextSharing?: boolean;
   replyFooterVoice?: boolean;
 
   /** Show per-turn waiting and native execution time on final reply cards. Default off. */
@@ -3080,6 +3083,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * persists so all of this bot's future sessions default to it. Default false.
    */
   worktreeMultiPicker?: boolean;
+  /**
+   * Opt into the combined new-topic startup form for confirming a working
+   * directory/worktree and launch model. Default OFF preserves direct starts
+   * when no repositories are found and the legacy repo-select card otherwise.
+   * Already-persisted confirmation sessions remain completable when this is off.
+   */
+  topicStartConfirm?: boolean;
   /** Optional attribution card. Explicit enabled=true is required; command
    * paths are managed by bots.json/Dashboard, never by group config commands. */
   sessionTag?: SessionTagConfig;
@@ -3275,6 +3285,7 @@ export function __testOnly_resetBotRegistry(): void {
   usageDisplayCache = null;
   showUsageQuotaCache = null;
   costDisplayCache = null;
+  pricingOverridesCache = null;
   replyStyleCache = null;
 }
 
@@ -4171,6 +4182,23 @@ let brandLabelCache: { mtimeMs: number; map: Map<string, string | undefined> } |
 let usageDisplayCache: { mtimeMs: number; map: Map<string, UsageDisplayMode> } | null = null;
 let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
 let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
+interface PricingDiskEntry {
+  appId: string | undefined;
+  /** Mirrors the rows `loadBotConfigs` actually starts: not disabled, not a
+   *  retired CLI, and free of managed-activation lifecycle markers. */
+  runnable: boolean;
+  pricing: PricingOverrides | undefined;
+}
+
+let pricingOverridesCache: {
+  path: string;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  /** Index-aligned with the raw bots.json array (disabled slots keep position). */
+  entries: PricingDiskEntry[];
+  byAppId: Map<string, number[]>;
+} | null = null;
 let replyStyleCache: { mtimeMs: number; map: Map<string, ReplyStyleConfig | undefined> } | null = null;
 
 /** Default ON: only an explicit `false` hides the 5h / 7d quota segments. */
@@ -4417,17 +4445,124 @@ export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
 }
 
 /**
+ * Whether a raw bots.json row is one a normal daemon/worker process can run.
+ * Mirrors the skip set in {@link loadBotConfigs}: disabled slots, retired CLIs
+ * and rows still inside managed activation (pending/deactivating/starting/
+ * committed) never own a session, so without BOTMUX_BOT_INDEX they must not
+ * count as a candidate for an appId. The indexed path still selects the exact
+ * slot (a managed-activation daemon boots that slot under matching env).
+ */
+function isRunnablePricingEntry(entry: Record<string, unknown>): boolean {
+  if (isBotEntryDisabled(entry)) return false;
+  if (retiredCli(entry.cliId)) return false;
+  if (
+    entry.activationPending === true
+    || entry.activationDeactivating !== undefined
+    || entry.activationStarting !== undefined
+    || entry.activationCommitted !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Choose the bots.json row this process runs as. Duplicate hosted/direct rows
+ * can share one larkAppId, and disabled/pending rows keep their raw array slot,
+ * so a last-row-wins Map may return another slot's pricing. The supervisor pins
+ * the exact slot via BOTMUX_BOT_INDEX (still present in the worker control
+ * process, stripped from CLI panes). Without that index, trust disk only when
+ * exactly one runnable row matches; multiple runnable duplicates are ambiguous
+ * and the caller should use the worker-transported own-bot env snapshot instead.
+ */
+function selectPricingDiskEntry(
+  cache: NonNullable<typeof pricingOverridesCache>,
+  larkAppId: string,
+): { status: 'found'; pricing: PricingOverrides | undefined }
+  | { status: 'ambiguous' } {
+  const indexRaw = process.env.BOTMUX_BOT_INDEX;
+  if (indexRaw !== undefined && /^\d+$/.test(indexRaw)) {
+    const indexed = cache.entries[Number(indexRaw)];
+    if (indexed && indexed.appId === larkAppId) {
+      return { status: 'found', pricing: indexed.pricing };
+    }
+  }
+  const indices = cache.byAppId.get(larkAppId) ?? [];
+  const runnable = indices
+    .map((i) => cache.entries[i])
+    .filter((entry): entry is PricingDiskEntry => entry !== undefined && entry.runnable);
+  if (runnable.length === 1) return { status: 'found', pricing: runnable[0]!.pricing };
+  if (runnable.length > 1) return { status: 'ambiguous' };
+  // No runnable row (missing, or only disabled/pending/retired slots): the
+  // disk is not authoritative for a running process; use the own-bot env.
+  return { status: 'ambiguous' };
+}
+
+/**
  * Raw per-bot `pricing` overrides (custom `usdCny` / model prices) for transport
  * into sandboxed / offline `botmux send` processes that cannot read bots.json.
+ * Live registry first, mtime-cached disk bots.json second (so worker processes
+ * and host CLIs that never populate `bots` still read configured overrides),
+ * own-bot `BOTMUX_CARD_PRICING` env fallback for sandboxed / remote sessions
+ * where bots.json is unreadable or the row is ambiguous (duplicate appId).
  * Returns undefined when the bot or its pricing block is unavailable; callers
  * must then fall back to the built-in table + default rate (display only).
  */
 export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides | undefined {
-  try {
-    return getBot(larkAppId)?.config?.pricing;
-  } catch {
-    return undefined;
+  const inMem = bots.get(larkAppId);
+  if (inMem) return inMem.config.pricing;
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const stat = statSync(path);
+      if (
+        !pricingOverridesCache
+        || pricingOverridesCache.path !== path
+        || pricingOverridesCache.mtimeMs !== stat.mtimeMs
+        || pricingOverridesCache.ctimeMs !== stat.ctimeMs
+        || pricingOverridesCache.size !== stat.size
+      ) {
+        const raw = JSON.parse(readFileSync(path, 'utf-8'));
+        const entries: PricingDiskEntry[] = Array.isArray(raw)
+          ? raw.map((value: unknown): PricingDiskEntry => {
+              if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                return { appId: undefined, runnable: false, pricing: undefined };
+              }
+              const entry = value as Record<string, unknown>;
+              return {
+                appId: typeof entry.larkAppId === 'string' ? entry.larkAppId : undefined,
+                runnable: isRunnablePricingEntry(entry),
+                pricing: normalizePricingOverrides(entry.pricing),
+              };
+            })
+          : [];
+        const byAppId = new Map<string, number[]>();
+        entries.forEach((entry, index) => {
+          if (entry.appId === undefined) return;
+          const indices = byAppId.get(entry.appId);
+          if (indices) indices.push(index);
+          else byAppId.set(entry.appId, [index]);
+        });
+        pricingOverridesCache = {
+          path,
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          size: stat.size,
+          entries,
+          byAppId,
+        };
+      }
+      const selection = selectPricingDiskEntry(pricingOverridesCache, larkAppId);
+      if (selection.status === 'found') return selection.pricing;
+      // Ambiguous (multiple runnable rows without an index, or no runnable
+      // row): do not guess a slot; fall through to the own-bot env snapshot.
+    } catch { /* isolated send: disk is intentionally unreadable */ }
   }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId
+    && 'BOTMUX_CARD_PRICING' in process.env) {
+    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
+  }
+  return undefined;
 }
 
 /** Parse the `BOTMUX_CARD_PRICING` JSON snapshot transported to child processes. */
@@ -6065,6 +6200,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
       replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
+      ...mermaidSettings(entry),
+      replyCardMermaid: entry.replyCardMermaid === true || undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
       streamingCardCommandButtons: normalizeStreamingCardCommandButtons(entry.streamingCardCommandButtons),
@@ -6246,6 +6383,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       messageListeners: legacyMessageListeners,
       commandTriggers,
       worktreeMultiPicker: entry.worktreeMultiPicker === true || undefined,
+      topicStartConfirm: entry.topicStartConfirm === true || undefined,
       sessionTag: normalizeSessionTagConfig(entry.sessionTag, entry.larkAppId),
       // Per-bot regular-group default mode. Default is 'chat-topic' (顶层平铺
       // 连续会话；群内原生话题各自独立会话), so only the NON-default modes

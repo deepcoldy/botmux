@@ -536,6 +536,70 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
   });
 
+  it('saves and echoes topicStartConfirm through working-dir-mode, preserves it when omitted, and rejects invalid values', async () => {
+    const path = '/api/bot-working-dir-mode';
+    const save = (extra: object) => put(path, JSON.stringify({ mode: 'off', workingDir: '', ...extra }));
+    const oncallSnapshot = async () => (await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`)).json();
+
+    // Explicit true writes the same sparse key the card-prefs / bot-config routes use.
+    const on = await save({ topicStartConfirm: true });
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, mode: 'off', topicStartConfirm: true });
+    expect(persistedBot().topicStartConfirm).toBe(true);
+    expect(getBot(APP_ID).config.topicStartConfirm).toBe(true);
+    expect(await oncallSnapshot()).toMatchObject({ topicStartConfirm: true });
+
+    // Omitting the field (agent-profile sync / older clients) keeps the stored value.
+    const kept = await save({});
+    expect(kept.status).toBe(200);
+    expect(await kept.json()).toMatchObject({ topicStartConfirm: true });
+    expect(persistedBot().topicStartConfirm).toBe(true);
+
+    // Explicit false deletes the sparse key and publishes undefined to memory.
+    const off = await save({ topicStartConfirm: false });
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ topicStartConfirm: false });
+    expect(persistedBot()).not.toHaveProperty('topicStartConfirm');
+    expect(getBot(APP_ID).config.topicStartConfirm).toBeUndefined();
+    expect(await oncallSnapshot()).toMatchObject({ topicStartConfirm: false });
+
+    // The field is mode-independent: a default-mode directory save keeps it.
+    await save({ topicStartConfirm: true });
+    const defaultMode = await put(path, JSON.stringify({ mode: 'default', workingDir: dir }));
+    expect(defaultMode.status).toBe(200);
+    expect(await defaultMode.json()).toMatchObject({ topicStartConfirm: true });
+    expect(persistedBot().topicStartConfirm).toBe(true);
+
+    // Non-boolean values are rejected before any write.
+    for (const invalid of ['true', 1, null, 0, {}]) {
+      const before = readFileSync(configPath, 'utf8');
+      const response = await save({ topicStartConfirm: invalid });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_topic_start_confirm' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+    }
+  });
+
+  it('keeps topicStartConfirm consistent across working-dir-mode and card-prefs writes', async () => {
+    const base = `http://127.0.0.1:${handle!.port}`;
+    const wd = (topicStartConfirm?: boolean) => put('/api/bot-working-dir-mode', JSON.stringify({
+      mode: 'off', workingDir: '', ...(topicStartConfirm === undefined ? {} : { topicStartConfirm }),
+    }));
+    const cardPrefs = (topicStartConfirm: boolean) => fetch(`${base}/api/bot-card-prefs`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ topicStartConfirm }),
+    });
+
+    expect(await (await wd(true)).json()).toMatchObject({ topicStartConfirm: true });
+    // Old card-prefs client still reads/writes the same single source of truth.
+    expect(await (await cardPrefs(false)).json()).toMatchObject({ ok: true, topicStartConfirm: false });
+    expect(persistedBot()).not.toHaveProperty('topicStartConfirm');
+    // A working-dir-mode save that omits the field must not resurrect it.
+    expect(await (await wd()).json()).toMatchObject({ topicStartConfirm: false });
+    expect(persistedBot()).not.toHaveProperty('topicStartConfirm');
+    expect(getBot(APP_ID).config.topicStartConfirm).toBeUndefined();
+  });
+
   it('validates, creates, echoes, preserves and clears the Oncall trace directory through IPC', async () => {
     const route = '/api/bot-working-dir-mode';
     const traceDir = join(dir, 'new-trace');
@@ -1022,6 +1086,53 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('herdr');
     expect(getBot(APP_ID).config.herdr).toBeUndefined();
     expect(await shown()).toEqual({ daemon: null, dashboard: null });
+  });
+
+  it('persists Mermaid limits atomically and projects them into the running bot and Dashboard', async () => {
+    const prefs = '/api/bot-card-prefs';
+    const shown = async () => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      return botDefaultsPayload({ larkAppId: APP_ID }, await res.json());
+    };
+    expect(await shown()).toMatchObject({ replyCardMermaid: false, replyCardMermaidMaxDiagrams: 4,
+      replyCardMermaidTimeoutSeconds: 10, replyCardMermaidCacheHours: 168, replyCardMermaidMaxWidth: 360 });
+    const next = { replyCardMermaid: true, replyCardMermaidMaxDiagrams: 9,
+      replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0, replyCardMermaidMaxWidth: 0 };
+    expect(await (await put(prefs, JSON.stringify(next))).json()).toMatchObject({ ok: true, ...next });
+    for (const invalid of [
+      { replyCardMermaid: 'false' }, { replyCardMermaidMaxDiagrams: 0 }, { replyCardMermaidMaxDiagrams: 33 },
+      { replyCardMermaidTimeoutSeconds: 1.5 }, { replyCardMermaidTimeoutSeconds: 61 },
+      { replyCardMermaidCacheHours: -1 }, { replyCardMermaidCacheHours: null }, { replyCardMermaidCacheHours: 721 },
+      ...[-1, 1, 277, 360.5, 581, '360', null].map(replyCardMermaidMaxWidth => ({ replyCardMermaidMaxWidth })),
+    ]) {
+      const res = await put(prefs, JSON.stringify({ replyCardMermaid: false, ...invalid }));
+      expect(res.status).toBe(400);
+    }
+    expect(getBot(APP_ID).config).toMatchObject(next);
+    expect(persistedBot()).toMatchObject(next);
+    expect(loadBotConfigs()[0]).toMatchObject(next);
+    expect(await shown()).toMatchObject(next);
+    await Promise.all([
+      put(prefs, JSON.stringify({ replyCardMermaid: false })),
+      put(prefs, JSON.stringify({ replyCardMermaidMaxDiagrams: 32 })),
+    ]);
+    const concurrent = { replyCardMermaidMaxWidth: 0, replyCardMermaidMaxDiagrams: 32, replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0 };
+    expect(persistedBot()).toMatchObject(concurrent);
+    expect(persistedBot()).not.toHaveProperty('replyCardMermaid');
+    expect(getBot(APP_ID).config).toMatchObject(concurrent);
+    expect(await shown()).toMatchObject({ ...concurrent, replyCardMermaid: false });
+  });
+
+  it('checks the local Mermaid sandbox without using request text or exposing paths', async () => {
+    const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-mermaid-check`, {
+      method: 'POST', body: JSON.stringify({ source: 'private input' }),
+    });
+    expect(res.status).toBe(200);
+    const result = await res.json();
+    expect(result).toMatchObject({ ok: true, status: process.platform === 'linux' ? 'missing' : 'unsupported' });
+    if (process.platform === 'linux') expect(result.missing).toContain('Mermaid CLI');
+    expect(JSON.stringify(result)).not.toMatch(/private input|[\/]/);
+    expect(persistedBot().replyCardMermaid).toBeUndefined();
   });
 
   it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {

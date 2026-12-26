@@ -293,13 +293,15 @@ async function fixture(reply: (...args: any[]) => Promise<string>, journaled = f
   };
   return { ds, controller, ref, current, old, execution, middle, worker, msg, sessionReply, sent, run };
 }
+const WAIT_FOR_OPTS = { timeout: 5_000, interval: 50 } as const;
+
 describe('contentful historical Codex App settlement delivery', () => {
   it('renders and acknowledges one native rate-limit notice across a signed final replay', async () => {
     const h = await fixture(async () => 'om_rate_notice', true);
     const msg = { ...h.msg, content: 'provider diagnostic', turnFailed: true,
       turnFailureCode: 'codex_app_turn_failed', codexAppRateLimitRetryLabel: '5-10 min' };
     const pending = h.run(msg);
-    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledOnce(), WAIT_FOR_OPTS);
     await pending;
     expect(h.sent).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'persist-old', ok: true }));
     const origin = { ...msg.sessionContract, sequence: 2, eventId: `${msg.sessionContract.producer.workerId}:2` };
@@ -314,7 +316,7 @@ describe('contentful historical Codex App settlement delivery', () => {
     const h = await fixture(async () => 'om_next_answer', journaled);
     h.sessionReply.mockRejectedValueOnce(new MessageWithdrawnError('om_root'));
     const first = h.run();
-    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1), WAIT_FOR_OPTS);
     await first;
     expect(h.sent).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'persist-old', ok: true }));
     expect(h.ds.session.codexAppDispatchLedger?.map(entry => entry.dispatchId)).toEqual(['dispatch-next']);
@@ -336,7 +338,7 @@ describe('contentful historical Codex App settlement delivery', () => {
     const next = h.run({ ...h.msg, turnId: 'newer-turn', dispatchAttempt: 2, lastUuid: 'newer-turn', content: 'next answer',
       sessionContract: nextOrigin, sessionOutputOrigin: nextOrigin,
       codexAppSettlement: { ...h.msg.codexAppSettlement, dispatchId: 'dispatch-next', requestId: 'persist-next', seq: 8 } });
-    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(2));
+    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(2), WAIT_FOR_OPTS);
     await next;
     expect(h.sessionReply).toHaveBeenCalledTimes(2);
     expect(h.sent).toHaveBeenCalledWith(expect.objectContaining({ requestId: 'persist-next', ok: true }));
@@ -347,7 +349,7 @@ describe('contentful historical Codex App settlement delivery', () => {
     transport.mockRejectedValueOnce(Object.assign(new Error('connection reset'), { isAxiosError: true, code: 'ECONNRESET' }));
     const h = await fixture(layer === 'bridge' ? transport : () => executeWithLarkGate('app_test', 'replyMessage', transport), true);
     const pending = h.run();
-    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(1), { timeout: 5_000, interval: 50 });
+    await vi.waitFor(() => expect(transport).toHaveBeenCalledTimes(1), WAIT_FOR_OPTS);
     await vi.runOnlyPendingTimersAsync();
     await pending;
     expect(transport).toHaveBeenCalledTimes(2);
@@ -359,7 +361,7 @@ describe('contentful historical Codex App settlement delivery', () => {
     const network = deferred<string>();
     const h = await fixture(() => network.promise, true);
     const pending = h.run();
-    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledOnce());
+    await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledOnce(), WAIT_FOR_OPTS);
     h.controller.beginControl('suspend', 'operator-suspend');
     network.reject(new MessageWithdrawnError('om_root'));
     await pending;
@@ -368,7 +370,7 @@ describe('contentful historical Codex App settlement delivery', () => {
   });
   it('delivers the retained answer through the actual handler and transport before ledger ACK', async () => {
     const network = deferred<string>(); const h = await fixture(() => network.promise);
-    const pending = h.run(); await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1));
+    const pending = h.run(); await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1), WAIT_FOR_OPTS);
     expect(h.ds.session.codexAppDispatchLedger).toHaveLength(2);
     expect(h.sent).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'codex_app_dispatch_persisted', ok: true }));
     network.resolve('om_retained'); await pending;
@@ -386,7 +388,7 @@ describe('contentful historical Codex App settlement delivery', () => {
   });
   it.each(['suspend', 'restart', 'worker-replacement'])('does not retry or settle after %s while transport is pending and then fails', async intervention => {
     const network = deferred<string>(); const h = await fixture(() => network.promise);
-    const pending = h.run(); await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1));
+    const pending = h.run(); await vi.waitFor(() => expect(h.sessionReply).toHaveBeenCalledTimes(1), WAIT_FOR_OPTS);
     if (intervention === 'suspend') h.controller.beginControl('suspend', 'operator-suspend');
     else if (intervention === 'restart') h.controller.beginControl('restart', 'operator-restart');
     else { h.controller.bindWorker(3); h.ds.worker = { send: vi.fn() } as any; }
@@ -400,7 +402,7 @@ describe('contentful historical Codex App settlement delivery', () => {
     vi.mocked(getBot).mockReturnValue({ config: { larkAppId: 'app_test', cliId: 'codex-app', topicUnavailablePolicy: 'stop' }, resolvedAllowedUsers: [], botOpenId: 'ou_bot', botName: 'TestBot' } as any);
     topicDetailMock.mockReturnValueOnce(topic.promise);
     const h = await fixture(async () => 'om_unexpected');
-    const pending = h.run(); await vi.waitFor(() => expect(topicDetailMock).toHaveBeenCalled());
+    const pending = h.run(); await vi.waitFor(() => expect(topicDetailMock).toHaveBeenCalled(), WAIT_FOR_OPTS);
     h.ds.session.codexAppDispatchLedger!.shift();
     topic.resolve({ items: [{ message_id: 'om_root', deleted: false }] }); await pending;
     expect(h.sessionReply).not.toHaveBeenCalled();

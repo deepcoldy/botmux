@@ -1,5 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
-import { deliverAuthLink, directOrEphemeral } from '../src/core/auth-link-delivery.js';
+import {
+  addAuthLinkButtons,
+  AuthLinkWriteCancelledError,
+  authLinkButtonCard,
+  deliverAuthLink,
+  directOrEphemeral,
+} from '../src/core/auth-link-delivery.js';
+import { hasPriorUncertainCardAttempt } from '../src/im/lark/card-text-fallback.js';
 import { LarkApiError } from '../src/im/lark/lark-errors.js';
 import { t } from '../src/i18n/index.js';
 import { logger } from '../src/utils/logger.js';
@@ -22,6 +29,95 @@ describe('deliverAuthLink', () => {
     expect(await deliverAuthLink({ privateChat: true, openId: 'ou_a', text: LINK, ...h, locale: 'zh' })).toBe('inline');
     expect(h.inPlace).toEqual([LINK]);
     expect(h.direct).toEqual([]);
+  });
+
+  it('1:1 chat: uses the interactive transport when a card is supplied', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const replyCardInPlace = vi.fn(async () => 'om_inline_card');
+    expect(await deliverAuthLink({ privateChat: true, openId: 'ou_a', text: LINK, card, replyCardInPlace, ...h, locale: 'zh' })).toBe('inline');
+    expect(replyCardInPlace).toHaveBeenCalledWith(card, expect.any(Function));
+    expect(h.inPlace).toEqual([]);
+    expect(h.direct).toEqual([]);
+  });
+
+  it('1:1 chat: a clean card-content refusal falls back to the legacy text', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const replyCardInPlace = vi.fn(async () => { throw new LarkApiError('card rejected', 230099); });
+    expect(await deliverAuthLink({ privateChat: true, openId: 'ou_a', text: LINK, card, replyCardInPlace, ...h, locale: 'zh' })).toBe('inline');
+    expect(h.inPlace).toEqual([LINK]);
+  });
+
+  it('1:1 chat: an uncertain card failure never duplicates through text', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const replyCardInPlace = vi.fn(async () => { throw new LarkApiError('internal', 2200); });
+    await expect(deliverAuthLink({ privateChat: true, openId: 'ou_a', text: LINK, card, replyCardInPlace, ...h, locale: 'zh' }))
+      .rejects.toMatchObject({ code: 2200 });
+    expect(h.inPlace).toEqual([]);
+  });
+
+  it('1:1 chat: the inline transport receives and enforces the write fence', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    let current = true;
+    const replyCardInPlace = vi.fn(async (_card: string, beforeWrite: () => void | Promise<void>) => {
+      current = false;
+      await beforeWrite();
+    });
+    await expect(deliverAuthLink({
+      privateChat: true, openId: 'ou_a', text: LINK, card, replyCardInPlace, ...h, locale: 'zh', isCurrent: () => current,
+    })).rejects.toBeInstanceOf(AuthLinkWriteCancelledError);
+    expect(replyCardInPlace).toHaveBeenCalledWith(card, expect.any(Function));
+    expect(h.inPlace).toEqual([]);
+  });
+
+  it('group: a clean DM card refusal falls back to the legacy private text', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const sendDirectCard = vi.fn(async () => { throw new LarkApiError('card rejected', 230099); });
+    const sendEphemeral = vi.fn(async () => 'om_ephemeral');
+    expect(await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, card, sendDirectCard, sendEphemeral, ...h, locale: 'zh' })).toBe('dm');
+    expect(h.direct).toEqual([['ou_a', LINK]]);
+    expect(h.inPlace).toEqual([t('auth_link.sent_privately', undefined, 'zh')]);
+    expect(sendEphemeral).not.toHaveBeenCalled();
+  });
+
+  it('group: an uncertain DM card failure never falls back to text', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const sendDirectCard = vi.fn(async () => { throw new LarkApiError('internal', 2200); });
+    expect(await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, card, sendDirectCard, ...h, locale: 'zh' })).toBe('dm_failed');
+    expect(h.direct).toEqual([]);
+  });
+
+  it('group: sends the card by DM and keeps its URL out of the public hint', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const sendDirectCard = vi.fn(async () => 'om_dm_card');
+    expect(await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, card, sendDirectCard, ...h, locale: 'zh' })).toBe('dm');
+    expect(sendDirectCard).toHaveBeenCalledWith('ou_a', card);
+    expect(h.direct).toEqual([]);
+    expect(h.inPlace.join('')).not.toContain(LINK);
+  });
+
+  it('group: a compatibility text DM keeps the text delivery hint', async () => {
+    const h = harness();
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    expect(await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, card, ...h, locale: 'zh' })).toBe('dm');
+    expect(h.direct).toEqual([['ou_a', LINK]]);
+    expect(h.inPlace).toEqual([t('auth_link.sent_privately', undefined, 'zh')]);
+  });
+
+  it('group: reuses the same button card for requester-only ephemeral fallback', async () => {
+    const h = harness(async () => { throw new Error('230013'); });
+    const card = authLinkButtonCard({ title: 'Authorize', text: 'Open the private page', url: LINK, buttonText: 'Authorize' });
+    const sendDirectCard = vi.fn(async () => { throw new Error('230013'); });
+    const sendEphemeral = vi.fn(async () => 'om_ephemeral');
+    expect(await deliverAuthLink({ privateChat: false, openId: 'ou_a', text: LINK, card, sendDirectCard, sendEphemeral, ...h, locale: 'zh' })).toBe('ephemeral');
+    expect(sendEphemeral).toHaveBeenCalledWith('ou_a', card);
+    expect(h.inPlace.join('')).not.toContain(LINK);
   });
 
   it('group: DMs the initiator, the group only hears that it was sent', async () => {
@@ -115,7 +211,7 @@ describe('deliverAuthLink: person outside the bot availability (230013)', () => 
     const notifyAdmins = vi.fn(async () => true);
     expect(await deliverAuthLink({
       privateChat: false, openId: 'ou_a', text: LINK, ...h, locale: 'zh',
-      sendEphemeral: async () => { throw new Error('18053'); },
+      sendEphemeral: async () => { throw new LarkApiError('not a group (code: 18053)', 18053); },
       outOfRange: () => ({ botName: '语音bot', relayViaPlatform: async () => 'undeliverable', notifyAdmins }),
     })).toBe('out_of_range');
     expect(notifyAdmins).toHaveBeenCalledTimes(1);
@@ -179,9 +275,14 @@ describe('deliverAuthLink: Feishu rejects what the bot sent', () => {
     warn.mockRestore();
   });
 
-  it('also when only the private card was rejected', async () => {
+  it('an earlier uncertain DM dominates a later private-card rejection', async () => {
     expect(await run(fail(() => new Error('socket hang up')), fail(rejectedCard), 'en'))
-      .toEqual({ outcome: 'content_rejected', notice: told(230099, 'en') });
+      .toEqual({ outcome: 'dm_failed', notice: t('auth_link.dm_failed', { command: '/login meego' }, 'en') });
+  });
+
+  it('an uncertain private-card failure dominates an earlier card rejection', async () => {
+    expect(await run(fail(rejectedCard), fail(() => new Error('socket hang up'))))
+      .toEqual({ outcome: 'dm_failed', notice: t('auth_link.dm_failed', { command: '/login meego' }, 'zh') });
   });
 
   it.each([230025, 230028])('covers a message refused for its content (%s), as an HTTP error too', async code => {
@@ -229,7 +330,48 @@ describe('deliverAuthLink: Feishu rejects what the bot sent', () => {
   });
 });
 
+describe('authLinkButtonCard', () => {
+  it('renders a schema 2 open_url button without exposing the URL as body text', () => {
+    const card = JSON.parse(authLinkButtonCard({
+      title: 'ByteCloud authorization', text: 'Complete this private login.', url: LINK,
+      buttonText: 'Authorize', footer: 'Return after approval.',
+    }));
+    expect(card.schema).toBe('2.0');
+    expect(card.header.title.content).toBe('ByteCloud authorization');
+    expect(card.body.elements[0].content).not.toContain(LINK);
+    expect(card.body.elements[1].behaviors).toEqual([{ type: 'open_url', default_url: LINK }]);
+    expect(card.body.elements[2].content).toContain('Return after approval.');
+  });
+
+  it('adds another authorization without dropping either private destination', () => {
+    const other = 'https://accounts.example/authorize?state=other';
+    const card = JSON.parse(addAuthLinkButtons(authLinkButtonCard({
+      title: 'Authorize', text: 'Primary capability', url: LINK, buttonText: 'Authorize',
+    }), [{ text: 'Additional capability', buttonText: 'Authorize additional', url: other }]));
+    const buttons = card.body.elements.filter((element: any) => element.tag === 'button');
+    expect(buttons.map((button: any) => button.behaviors[0].default_url)).toEqual([LINK, other]);
+    for (const element of card.body.elements) {
+      if (element.tag === 'markdown') expect(element.content).not.toMatch(/https?:\/\//);
+    }
+  });
+
+  it('rejects non-web authorization destinations', () => {
+    expect(() => authLinkButtonCard({ title: 'x', text: 'x', url: 'javascript:alert(1)', buttonText: 'x' })).toThrow('protocol');
+    const card = authLinkButtonCard({ title: 'x', text: 'x', url: LINK, buttonText: 'x' });
+    expect(() => addAuthLinkButtons(card, [{ text: 'x', buttonText: 'x', url: 'javascript:alert(1)' }])).toThrow('protocol');
+  });
+});
+
 describe('directOrEphemeral', () => {
+  it('forwards the current fence to the ephemeral fallback', async () => {
+    const ephemeral = vi.fn(async () => 'om_ephemeral');
+    const guard = () => true;
+    const sender = directOrEphemeral(vi.fn(async () => { throw new Error('response lost'); }), ephemeral);
+    await expect(sender('ou_a', LINK, guard)).resolves.toBe('om_ephemeral');
+    expect(ephemeral).toHaveBeenCalledWith('ou_a', expect.any(String), guard);
+  });
+
+
   it('sends a direct message when it can be delivered', async () => {
     const direct = vi.fn(async () => 'om_dm');
     const card = vi.fn(async () => 'om_card');
@@ -242,6 +384,24 @@ describe('directOrEphemeral', () => {
     const card = vi.fn(async () => 'om_card');
     await directOrEphemeral(async () => { throw new Error('230013'); }, card)('ou_a', LINK);
     expect(card).toHaveBeenCalledWith('ou_a', expect.stringContaining(LINK));
+  });
+
+  it('preserves an uncertain direct attempt on a later fallback cancellation', async () => {
+    const cancelled = new AuthLinkWriteCancelledError();
+    await expect(directOrEphemeral(
+      async () => { throw new Error('response lost'); },
+      async () => { throw cancelled; },
+    )('ou_a', LINK)).rejects.toBe(cancelled);
+    expect(hasPriorUncertainCardAttempt(cancelled)).toBe(true);
+  });
+
+  it.each([230099, 230013])('does not invent uncertainty after a deterministic direct refusal (%s)', async code => {
+    const cancelled = new AuthLinkWriteCancelledError();
+    await expect(directOrEphemeral(
+      async () => { throw new LarkApiError('deterministic refusal', code); },
+      async () => { throw cancelled; },
+    )('ou_a', LINK)).rejects.toBe(cancelled);
+    expect(hasPriorUncertainCardAttempt(cancelled)).toBe(false);
   });
 
   it('throws when neither can be sent, or no card is possible', async () => {

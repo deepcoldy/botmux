@@ -3,8 +3,10 @@ import { describe, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
+import { bindSessionWorkingDir } from '../src/core/session-working-dir.js';
 import { executionDisplayTurnId } from '../src/core/session-execution-activity.js';
 import { retainQueuedActivationRawInput } from '../src/core/pending-repo-journal.js';
+import * as pendingOpeningStop from '../src/core/pending-opening-stop.js';
 import { resolveQueuedActivationEffectiveTurn } from '../src/services/queued-activation-reconcile.js';
 import { resolveBotToBotSerialInput } from '../src/core/bot-to-bot-serial-input.js';
 import { codexAppAdmissionPolicy } from '../src/utils/codex-app-steerable.js';
@@ -107,6 +109,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     substituteTrigger:undefined,shouldSendSubstituteControlCard:false,
     autoCreateSender:{openId:'ou_real_sender',type:'user'},steerPolicy:{},
     autoCreateAcceptedInput:undefined,
+    autoCreateRuntimeRoutingAnchor:options.runtimeRoutingAnchor,
     // The sliced newDs literal reads the hoisted `autoCreateTitle` local (shared
     // with createSession / currentTurnTitle / startAutoWorktreePending). The eval
     // only binds this fixture's deps, so supply the same truncated title derived
@@ -114,6 +117,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     // replacement and no forward seed).
     autoCreateTitle:(options.replaceOpening ? '' : 'new ticket').substring(0, 50),
     ownerOpenId:'ou_real_sender',
+    isBareForceTopic:false,
     threadTrustedCaller:verifiedCaller,
   }) : newTopic({
     openingPostMention,
@@ -128,6 +132,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_real_sender',isBotSenderType:false,
     botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
     ownerOpenIdForSession:'ou_real_sender',initialTurnTitle:'test',topicSpec:undefined,
+    isBareForceTopic:false,
     trustedCaller:verifiedCaller,
     // The sliced new-topic ds literal builds the Codex App steer facts with the
     // bot-to-bot serial policy (PR #4762 wiring). The eval runs the real pure
@@ -137,6 +142,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     readGlobalConfig: () => ({}),
   });
   assert(Number.isFinite(ds.pendingPromptEnqueuedAt), 'opening admission records its queue timestamp');
+  assert.equal(ds.runtimeRoutingAnchor, options.runtimeRoutingAnchor, 'auto-create keeps the runtime routing slot');
   assert.equal(gatewayCaller(ds,turnId),'ou_real_sender','exact reply target knows sender before worker publication');
   // Caller must come from the real initializer, never from the fixture.
 
@@ -153,7 +159,11 @@ async function runCase(name: string, options: Record<string, any> = {}) {
   };
   const target = options.fallback ? '/test/base' : '/test/worktree';
   const deps: Record<string, any> = {
-    activeSessions, sessionCliPathOverride, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
+    // The source-sliced runAutoWorktreeCommit/commitRepoSelection reference the
+    // stop-before-start state machine; provide the real pure predicates so the
+    // eval harness does not drift from the production import graph.
+    ...pendingOpeningStop,
+    activeSessions, sessionCliPathOverride, bindSessionWorkingDir, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
     sessionReply: async () => '', prepareTurnCliIdentity,
     freezeSessionSandboxDecision: noop, getBot: () => ({ config: {}, botName: 'test', botOpenId: 'bot' }),
     // The extracted runAutoWorktreeCommit/commitRepoSelection now reference the
@@ -176,6 +186,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
           requestLarkAppId: 'test-app', requestUserOpenId: senderId, senderType: 'user',
         };
         await compile('async function bufferOpening(){' + daemon.slice(start, end) + '}', 'bufferOpening', {
+          ...pendingOpeningStop,
           openingPostMention,
           ds, promptContent:'replacement task', parsed:{messageId:'replacement-turn',content:'replacement task',mentions:[]},
           codexAppApplicationContext:undefined, codexAppMessageContext:undefined, attachments:[],
@@ -308,7 +319,10 @@ describe('new topic caller through auto worktree and Lark user gateway', () => {
     await runCase('takeover', {takeover:true});
   });
   it('keeps the first human caller when a thread reply auto-creates the session', async () => {
-    await runCase('auto-create worktree', {autoCreate:true});
+    await runCase('auto-create worktree', {
+      autoCreate:true,
+      runtimeRoutingAnchor:'om_root::personal-substitute:read-only',
+    });
   });
   it('denies an auto-created turn that has no trusted caller', async () => {
     await runCase('auto-create callerless', {autoCreate:true, anonymous:true});
@@ -448,6 +462,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
       config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_real_sender',isBotSenderType:false,
       botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
       ownerOpenIdForSession:'ou_real_sender',initialTurnTitle:'test',topicSpec:undefined,
+    isBareForceTopic:false,
       trustedCaller:{requestLarkAppId:'test-app',requestUserOpenId:'ou_real_sender',senderType:'user'},
       resolveBotToBotSerialInput,
       readGlobalConfig:()=>({}),
@@ -483,6 +498,7 @@ describe('PR #4762 new-topic ds literal — bot-to-bot switch wiring into Codex 
       config:{session:{dataDir:'/not-used'}},senderOpenId:'ou_alice',isBotSenderType:false,
       botSteerDirective:{requested:false},newTopicGrill:undefined,messageListener:undefined,ctx:{},
       ownerOpenIdForSession:'ou_owner',initialTurnTitle:'test',topicSpec:undefined,
+      isBareForceTopic:false,
       trustedCaller:{requestLarkAppId:'test-app',requestUserOpenId:'ou_alice',senderType:'user'},
       resolveBotToBotSerialInput,
       readGlobalConfig:()=>({}),

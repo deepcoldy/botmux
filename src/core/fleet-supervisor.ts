@@ -322,6 +322,7 @@ export class FleetSupervisor {
     pid: number;
     generation: number;
     processStart: string | undefined;
+    pidNamespace: string | undefined;
   }>();
   /**
    * Stop-bot command ids whose start()-side retirement is still in flight (the
@@ -698,6 +699,7 @@ export class FleetSupervisor {
       pid: proc.pid,
       generation: proc.generation,
       processStart: proc.processStart,
+      pidNamespace: proc.pidNamespace,
     };
     const pending = this.orphanStops.get(proc.name);
     if (pending) {
@@ -706,7 +708,8 @@ export class FleetSupervisor {
         && owner.appId === identity.appId
         && owner.pid === identity.pid
         && owner.generation === identity.generation
-        && owner.processStart === identity.processStart;
+        && owner.processStart === identity.processStart
+        && owner.pidNamespace === identity.pidNamespace;
       if (!sameIdentity) {
         // A name is only a handle. Joining a different App/PID/generation's
         // promise would let this command finish without ever inspecting its
@@ -752,7 +755,7 @@ export class FleetSupervisor {
     const expected = spec.external;
     const legacyDingtalkRetirement = retireOnly && !!expected && isLegacyDingtalkFleetMemberName(spec.name);
     let legacyCommandArgv: readonly string[] | undefined;
-    const inspection = inspectFleetProcess(proc.pid, proc.processStart, undefined,
+    const inspection = inspectFleetProcess(proc.pid, proc.processStart, proc.pidNamespace,
       command => {
         if (!legacyDingtalkRetirement) {
           return expected
@@ -1599,12 +1602,18 @@ export class FleetSupervisor {
         else delete existing.configHash;
         if (startCommandId) existing.startCommandId = startCommandId;
         else delete existing.startCommandId;
-        if (child.pid) existing.processStart = readFleetDurableProcessIdentity(child.pid);
+        if (child.pid) {
+          existing.processStart = readFleetDurableProcessIdentity(child.pid);
+          existing.pidNamespace = runtime.readPidNamespace(child.pid);
+        }
       } else {
         const fresh = freshProc(spec.name, spec.appId, child.pid ?? 0, now, spec.external?.configHash);
         if (startCommandId) fresh.startCommandId = startCommandId;
+        if (child.pid) {
+          fresh.processStart = readFleetDurableProcessIdentity(child.pid);
+          fresh.pidNamespace = runtime.readPidNamespace(child.pid);
+        }
         cur.procs.push(fresh);
-        if (child.pid) cur.procs[cur.procs.length - 1].processStart = readFleetDurableProcessIdentity(child.pid);
       }
       generation = existing?.generation ?? cur.procs[cur.procs.length - 1].generation;
       expectedOwner = cur.supervisorPid;

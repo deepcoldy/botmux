@@ -882,6 +882,8 @@ const SEND_FLAGS = `## 参数
 | \`--top-level\` | 发顶层消息（不回复进当前话题）；自动跳过"发送给/cc" footer |
 | \`--chat-id <oc_xxx>\` | 指定目标群（默认当前会话所在群）；常和 \`--top-level\` 一起用做跨群发布 |
 | \`--into <om_xxx>\` | 指定回复进目标群的话题根消息（root_id）；跨群话题回复用 \`--chat-id <oc_xxx> --into <om_xxx>\` |
+| \`--reply-origin\` | 跨群/跨话题回源回合专用：直接发回本轮来源群与来源话题（免手写 \`--chat-id\` / \`--into\`），并自动按来源提问者处理默认 @ |
+| \`--to-session\` | 跨群/跨话题回源回合专用：显式确认将消息发回原会话自身（满足跨话题目标硬门） |
 | \`--follow-thread-at\` | 跨群发送默认开启；同群话题会话用 \`--top-level\` / \`--into <其他话题>\` 发送时显式传此项，追踪其话题内的 @本bot 回复回源会话 |
 | \`--no-follow-thread\` | 关闭本次发送话题内的 @本bot 回复追踪回源会话 |
 | \`--session-id <id>\` | 手动指定 session（通常自动推断，不需要传） |`;
@@ -892,7 +894,7 @@ const SEND_RECEIPT = `## 输出
 正文与文件/视频附件会关联为交付记录，成功输出的 \`replyDeliveryId\` 标识这次附件交付；后续 quoted 主消息可找到各附件的真实 messageId。返回 \`failedAttachments\` / \`failedVideoAttachments\` 时，应向用户说明具体失败项；\`attachmentTrackingErrors\` 表示关联记录未完整保存，已成功发送的正文和附件仍然有效，请勿因此重发。
 
 其中 \`quotedMessageId\` 是实际引用的消息（纯发为 null），\`mentioned\` 是实际 @ 的对象。stderr 另给一行人类可读摘要。
-失败 exit 1；**未做 @ 决策 exit 2**（按提示补 \`--mention\`/\`--mention-back\`/\`--no-mention\`）。`;
+失败 exit 1；**未做 @ 决策或跨话题回源未指定目标 exit 2**（按提示补 \`--mention\`/\`--mention-back\`/\`--no-mention\` 或 \`--reply-origin\`/\`--to-session\`）。`;
 
 
 // Keep the complete editable factory body for customization. Session guides
@@ -1578,6 +1580,10 @@ description: 在当前飞书/Lark 会话里向用户发起阻塞式选择题或�
 需要指定答题人时使用 \`--answerer ou_...\`，ID 必须来自当前应用下核验的实际答题人，不能跨应用复制。普通显式 Ask 中，有本机器人管理权限的当前任务主人也可回答；机器人发起且无真人任务主人的会话使用本机器人当前权限 owner，避免转交给其他智能体或协作者后主人无法补充信息。宿主会在每次提交时核验会话归属和现有权限，不能由调用方指定这个例外。系统授权确认、文档作者确认等严格指定人的流程不适用此例外。普通澄清只需通知某人时优先用 \`--mention\`，不必额外锁定答题人。答题不授予业务批准权，不替代官方登录/审批；始终核对结果 \`by\` 是否有权作出本次决定。
 
 CLI 能力 \`ask_form_v1\` 只表示本地 CLI 理解表单；CLI 和 daemon 都要支持。表单与指定答题人请求使用版本化入口，旧 daemon 会拒绝而不会静默忽略答题人限制。拒绝时保留缺项，不能自动降级丢掉输入/答题人限制，也不能自造原始回调卡绕过受管 Ask。
+
+## 默认保留自定义回复输入框
+
+默认不要传 \`--no-custom\`、\`--quick\` 或 \`--layout row\`，卡片会保留自定义回复输入框，用户可以填写选项之外的答案或备注；只有用户明确要求只能一键点选时，才关闭自定义输入。关闭后单选无预选的卡片会变成点一下即提交的 quick 卡，不再有输入框。
 
 ## 兼容已有脚本的单题用法
 

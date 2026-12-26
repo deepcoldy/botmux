@@ -195,14 +195,14 @@ setInterval(() => {}, 1000);
     expect(installed.mcpServers.botmux.timeout).toBe(750_000);
   }, 60_000);
 
-  it('omits gateway env and does not touch relocated settings.json when no plugin MCP entries are enabled', async () => {
+  it.each([false, true])('omits gateway env and reconciles relocated settings.json when no plugin MCP entries are enabled (stale gateway preseeded: %s)', async (preseedOwned) => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-worker-qoder-nogw-'));
     roots.push(root);
     const daemonHome = join(root, 'daemon-home');
     const relocatedQoderDir = join(root, 'relocated-qoder-dir');
     const dataDir = join(root, 'data');
     const workDir = join(root, 'work');
-    const sessionId = 'qoder-no-plugin-mcp';
+    const sessionId = `qoder-no-plugin-mcp-${preseedOwned ? 'stale' : 'empty'}`;
     for (const dir of [daemonHome, relocatedQoderDir, dataDir, workDir]) mkdirSync(dir, { recursive: true });
     vi.stubEnv('HOME', daemonHome);
     vi.stubEnv('QODER_CONFIG_DIR', '');
@@ -210,10 +210,16 @@ setInterval(() => {}, 1000);
     vi.stubEnv('BOTMUX_SESSION_ID', sessionId);
 
     const relocatedConfig = join(relocatedQoderDir, 'settings.json');
+    if (preseedOwned) {
+      expect(ensureGatewayEntry({
+        id: 'qodercli',
+        mcpGateway: { format: 'qoder-json', configPath: relocatedConfig },
+      }).state).toBe('installed');
+    }
     const launchRecord = join(root, 'runner-launch.json');
     const fakeRunner = join(root, 'fake-qoder-runner.mjs');
     writeFileSync(fakeRunner, `
-import { existsSync, renameSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 const outputPath = ${JSON.stringify(launchRecord)};
 const outputTmp = outputPath + '.tmp-' + process.pid;
 writeFileSync(outputTmp, JSON.stringify({
@@ -222,6 +228,8 @@ writeFileSync(outputTmp, JSON.stringify({
   gatewayRequired: process.env.BOTMUX_MCP_GATEWAY_REQUIRED ?? null,
   installEntry: process.env.BOTMUX_MCP_GATEWAY_INSTALL_ENTRY ?? null,
   configExists: existsSync(${JSON.stringify(relocatedConfig)}),
+  botmuxPresent: existsSync(${JSON.stringify(relocatedConfig)})
+    && !!JSON.parse(readFileSync(${JSON.stringify(relocatedConfig)}, 'utf8')).mcpServers?.botmux,
 }));
 renameSync(outputTmp, outputPath);
 process.stdout.write('Qoder CLI runner ready\\n›\\n');
@@ -277,7 +285,8 @@ setInterval(() => {}, 1000);
     expect(launch.gatewaySocketPresent).toBe(false);
     expect(launch.gatewayRequired).toBeNull();
     expect(launch.installEntry).toBeNull();
-    expect(launch.configExists).toBe(false);
+    expect(launch.configExists).toBe(preseedOwned);
+    expect(launch.botmuxPresent).toBe(false);
   }, 60_000);
 
   it('honors envUnset QODER_CONFIG_DIR by installing settings.json into default HOME/.qoder instead of ambient QODER_CONFIG_DIR', async () => {
@@ -378,6 +387,10 @@ setInterval(() => {}, 1000);
     const appId = 'cli_qoder_iso_gw';
     const sessionId = 'qoder-iso-gw-standard';
     for (const dir of [dataDir, home, workDir]) mkdirSync(dir, { recursive: true });
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_BIN_PATH', join(home, '.botmux', 'bin', 'botmux'));
+    installTestMcpPlugin(root, home, 'plugin-a');
 
     const hostSettings = {
       security: { auth: { selectedType: 'oauth' } },
@@ -439,6 +452,7 @@ setInterval(() => {}, 1000);
       larkAppId: appId,
       larkAppSecret: 'test-secret',
       sandbox: true,
+      pluginBindings: ['plugin-a'],
     } satisfies DaemonToWorker);
 
     const deadline = Date.now() + 30_000;
@@ -479,6 +493,10 @@ setInterval(() => {}, 1000);
     const workDir = join(userHome, 'work');
     const sessionId = 'qoder-iso-gw-assistant';
     for (const dir of [dataDir, home, workDir]) mkdirSync(dir, { recursive: true });
+    vi.stubEnv('HOME', home);
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv('BOTMUX_BIN_PATH', join(home, '.botmux', 'bin', 'botmux'));
+    installTestMcpPlugin(root, home, 'plugin-a');
 
     seedHostQoder(hostQoder, {
       model: 'qoder-assistant',
@@ -537,6 +555,7 @@ setInterval(() => {}, 1000);
       larkAppId: appId,
       larkAppSecret: 'test-secret',
       sandbox: true,
+      pluginBindings: ['plugin-a'],
       assistantOwnerOpenId: ownerId,
       env: { QODER_PAT: 'pat_test_only' },
     } satisfies DaemonToWorker);

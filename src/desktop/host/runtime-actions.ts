@@ -336,7 +336,8 @@ function isLocalIpv4(host: string): boolean {
   const octets = parseIpv4(host);
   if (!octets) return false;
   const [a, b] = octets;
-  return a === 10
+  return a === 127
+    || a === 10
     || (a === 172 && b >= 16 && b <= 31)
     || (a === 192 && b === 168)
     // RFC 6598 shared address space / CGNAT, used by Tailscale and friends.
