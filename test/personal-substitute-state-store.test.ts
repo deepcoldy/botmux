@@ -20,8 +20,12 @@ import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 
 const NOW = Date.parse('2026-12-20T08:00:00.000Z');
 const OUTBOUND_SENDER = { sender_type: 'user', sender_id: { open_id: 'ou_owner' } };
-function outboundEvent(content: string, createTime: string | null = String(NOW), chatId = 'oc_1') {
-  return { message_type: 'post', chat_id: chatId, content, ...(createTime === null ? {} : { create_time: createTime }) };
+function outboundEvent(content: string, createTime: string | null = String(NOW), chatId = 'oc_1', mentions?: unknown[]) {
+  return {
+    message_type: 'post', chat_id: chatId, content,
+    ...(createTime === null ? {} : { create_time: createTime }),
+    ...(mentions ? { mentions } : {}),
+  };
 }
 function outboundPost(text: string, title = '') {
   return JSON.stringify({ zh_cn: { title, content: [[{ tag: 'text', text }]] } });
@@ -131,6 +135,52 @@ describe('personal substitute per-chat state store', () => {
     })), OUTBOUND_SENDER)).toBe(false);
     const routedTopLevel = { ...JSON.parse(outgoing), content: [[{ tag: 'text', text: 'different routable body' }]], title: 'title' };
     expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(routedTopLevel)), OUTBOUND_SENDER)).toBe(false);
+  });
+
+  it('matches signed GET projections by visible text and stable mention identity', () => {
+    const outgoing = JSON.stringify({ zh_cn: { content: [
+      [
+        { tag: 'text', text: 'before ', un_escape: true },
+        { tag: 'at', user_id: 'on_target' },
+        { tag: 'text', text: ' after', un_escape: true },
+      ],
+      [{ tag: 'md', text: '> signed\n> 第二行' }],
+    ] } });
+    const projected = {
+      zh_cn: {
+        content: [
+          [
+            { tag: 'text', text: 'before ', style: [] },
+            { tag: 'at', user_id: '@_user_1', user_name: 'Target', style: [] },
+            { tag: 'text', text: ' after', style: [] },
+          ],
+          [{ tag: 'text', text: 'signed\n第二行' }],
+        ],
+        content_v2: [[{ tag: 'md', text: '<at user_id="on_target">Target</at> before after\n\n> signed\n> 第二行' }]],
+      },
+    };
+    const mentions = [{ key: '@_user_1', id: { open_id: 'ou_target', union_id: 'on_target', user_id: 'target-user' } }];
+    notePersonalSubstituteOwnerOutbound('cli_a', 'get-projection', 'post', outgoing, ['oc_1'], { openId: 'ou_owner' }, NOW);
+    // The original WS body and the GET compatibility projection are both valid.
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(outgoing), OUTBOUND_SENDER)).toBe(true);
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(projected), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(true);
+    const quotedProjection = structuredClone(projected);
+    quotedProjection.zh_cn.content[1][0].text = '> signed\n> 第二行';
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(quotedProjection), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(true);
+
+    const differentIdentity = [{ key: '@_user_1', id: { open_id: 'ou_other', union_id: 'on_other', user_id: 'other-user' } }];
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(projected), String(NOW), 'oc_1', differentIdentity), OUTBOUND_SENDER)).toBe(false);
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(projected)), OUTBOUND_SENDER)).toBe(false);
+    const differentBody = structuredClone(projected);
+    differentBody.zh_cn.content[0][0].text = 'changed ';
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(differentBody), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(false);
+    const quotedBody = structuredClone(projected);
+    quotedBody.zh_cn.content[0][0].text = '> before ';
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(quotedBody), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(false);
+    const differentSignature = structuredClone(projected);
+    differentSignature.zh_cn.content[1][0].text = 'changed signature';
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(differentSignature), String(NOW), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(false);
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_a', outboundEvent(JSON.stringify(projected), String(NOW + 15 * 60_000 + 1), 'oc_1', mentions), OUTBOUND_SENDER)).toBe(false);
   });
 
   it('settles body evidence with durable message IDs', () => {

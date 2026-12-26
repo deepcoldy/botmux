@@ -116,7 +116,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     }
   });
 
-  it('preserves explicit inline mentions through the real default-signed personal reply path', async () => {
+  it('neutralizes model inline mentions through the real default-signed personal reply path', async () => {
     const deps = platformDeps();
     await sendSubstituteOwnerFinal({
       ...BASE,
@@ -128,11 +128,9 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     const body = deps.post.mock.calls[0][1] as { msg_type: string; content: string };
     expect(body.msg_type).toBe('post');
     expect(JSON.parse(body.content).zh_cn.content).toEqual([
-      [
-        { tag: 'text', text: 'before ', un_escape: true },
-        { tag: 'at', user_id: 'on_target' },
-        { tag: 'text', text: ' after\n&lt;at user_id="on_literal"&gt;literal&lt;/at&gt;', un_escape: true },
-      ],
+      [{ tag: 'text',
+        text: 'before <\u200bat user_id="on_target">Target<\u200b/at> after\n&lt;at user_id="on_literal"&gt;literal&lt;/at&gt;',
+        un_escape: true }],
       [{ tag: 'md', text: '> 本条消息由AI回答' }],
     ]);
   });

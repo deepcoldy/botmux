@@ -216,6 +216,24 @@ describe('personal substitute trigger gate', () => {
     }).reason).not.toBe('signed_owner_message');
   });
 
+  it('recognizes dynamic signature templates in blockquote post echoes', () => {
+    expect(gate({
+      mode: mode({ ownerSendSignature: '🤖 {{model}}' }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai previous answer\n> 🤖 GPT-6 Astra',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: mode({ ownerSendSignature: '🤖 {{model}}\nby {{duration}}' }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai previous answer\n> 🤖 GPT-6 Astra\n> by 12s',
+    }).reason).toBe('signed_owner_message');
+    expect(gate({
+      mode: mode({ ownerSendSignature: '🤖 {{model}}' }),
+      sender: { openId: 'ou_owner', senderType: 'user' },
+      text: '/ai real request\n> 🤖 GPT-6 Astra!',
+    }).reason).not.toBe('signed_owner_message');
+  });
+
   it('uses the fixed default signature for self echoes without inheriting steward text', () => {
     expect(mode()).toMatchObject({ replyMode: 'quote', ownerSendSignature: '本条消息由AI回答' });
     expect(gate({

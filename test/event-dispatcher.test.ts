@@ -10514,9 +10514,10 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
   });
 
   it.each([
-    { kind: 'post' as const, text: 'answer' },
-    { kind: 'text' as const, text: 'x'.repeat(100_001) },
-  ])('suppresses a $kind owner echo before its provider receipt using frozen outbound evidence', async ({ kind, text }) => {
+    { kind: 'post' as const, text: 'answer', signatureAppId: MY_APP_ID, scope: 'same-app' },
+    { kind: 'post' as const, text: 'answer', signatureAppId: 'cli_platform', scope: 'cross-app' },
+    { kind: 'text' as const, text: 'x'.repeat(100_001), signatureAppId: MY_APP_ID, scope: 'text-fallback' },
+  ])('suppresses a $kind owner echo before its provider receipt ($scope)', async ({ kind, text, signatureAppId }) => {
     const dataDir = mkdtempSync(join(tmpdir(), SUBST_TEST_TMP_PREFIX + 'pre-receipt-'));
     const previousDataDir = config.session.dataDir;
     let resolvePost!: (value: { status: number; json: unknown }) => void;
@@ -10527,6 +10528,9 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
       const post = vi.fn((_url: string, _body: { content: string }) =>
         new Promise<{ status: number; json: unknown }>(resolve => { resolvePost = resolve; }));
       mockGetAllBots.mockImplementation(() => [mockGetBot() as any]);
+      const get = vi.fn(async () => ({ status: 200, json: { code: 0, data: {
+        items: [{ bot_name: 'Demo', bot_id: 'ou_platform' }], has_more: false,
+      } } }));
       const signature = '🤖 @{{bot}} 回复 · by {{model}}';
       const pending = sendSubstituteOwnerFinal({
         bot: { larkAppId: MY_APP_ID, larkAppSecret: 'secret' },
@@ -10535,30 +10539,89 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
           transport: 'platform', ownerSendSignature: signature,
         } },
         sessionId: 'session-pre-receipt', chatId: 'oc_hall',
-        target: { mode: 'thread', rootMessageId: 'om_root' }, text, clientRequestId: `pre-receipt-${kind}`,
+        target: { mode: 'thread', rootMessageId: 'om_root' }, text, clientRequestId: `pre-receipt-${kind}-${signatureAppId}`,
         ownerPolicy: { personal: true, transport: 'platform', ownerSendSignature: signature,
           personalOwner: { openId: USER_OPEN_ID, unionId: 'on_owner' } },
         platform: {
           requestGrant: async () => ({ ok: true as const, value: {
             tool: 'lark-cli' as const, unionId: 'on_owner', expiresAt: Date.now() + 60_000,
-            variables: { LARKSUITE_CLI_APP_ID: MY_APP_ID, LARKSUITE_CLI_USER_ACCESS_TOKEN: 'token' },
-            grantedScopes: ['im:message.send_as_user'],
+            variables: { LARKSUITE_CLI_APP_ID: signatureAppId, LARKSUITE_CLI_USER_ACCESS_TOKEN: 'token' },
+            grantedScopes: ['im:message.send_as_user', ...(signatureAppId === MY_APP_ID ? [] : ['im:chat.members:read'])],
           } }),
           post,
+          get,
         },
       });
       await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
-      personalRuntimeFixture.global = kind === 'post' ? undefined : {
+      expect(get).toHaveBeenCalledTimes(signatureAppId === MY_APP_ID ? 0 : 1);
+      personalRuntimeFixture.global = {
         enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], transport: 'platform',
         ownerSendSignature: 'changed signature', requireMention: false, groupRequirePrefix: false,
       };
       personalRuntimeFixture.echo = false;
       mockGetChatMode.mockResolvedValue('group');
+      const outboundContent = post.mock.calls[0][1].content;
+      let inboundContent = outboundContent;
+      let inboundMentions: TestMention[] = [];
+      if (kind === 'post') {
+        const outbound = JSON.parse(outboundContent);
+        let mentionIndex = 0;
+        const projectMd = (raw: string) => {
+          const visible = raw; // The existing real GET fixture retains quote markers.
+          const nodes: any[] = [];
+          let cursor = 0;
+          for (const match of visible.matchAll(/<at\b[^>]*\buser_id\s*=\s*"([A-Za-z0-9_-]+)"[^>]*>[^<]*<\/at>/gi)) {
+            const before = visible.slice(cursor, match.index);
+            if (before) nodes.push({ tag: 'text', text: before, style: [] });
+            mentionIndex += 1;
+            nodes.push({ tag: 'at', user_id: `@_user_${mentionIndex}`, user_name: 'Demo', style: [] });
+            cursor = match.index + match[0].length;
+          }
+          const tail = visible.slice(cursor);
+          if (tail) nodes.push({ tag: 'text', text: tail, style: [] });
+          return nodes;
+        };
+        const projectedRows = outbound.zh_cn.content.map((row: any[]) => row.flatMap(node => {
+          if (node.tag === 'md') return projectMd(node.text);
+          if (node.tag === 'at') {
+            mentionIndex += 1;
+            return [{ tag: 'at', user_id: `@_user_${mentionIndex}`, user_name: 'Demo', style: [] }];
+          }
+          const { un_escape: _unEscape, ...visible } = node;
+          return [{ ...visible, style: [] }];
+        }));
+        inboundContent = JSON.stringify({ zh_cn: {
+          content: projectedRows,
+          content_v2: [[{ tag: 'md', text: outbound.zh_cn.content.map((row: any[]) => row.map(node =>
+            node.tag === 'at' ? `<at user_id="${node.user_id}">Demo</at>` : node.text ?? '').join('')).join('\n') }]],
+        } });
+        inboundMentions = [{ key: '@_user_1', name: 'Demo', id: { open_id: MY_OPEN_ID, app_id: MY_APP_ID } }];
+      }
       const event = makeUserMessageEvent({
         senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: `om_inbound_pre_receipt_${kind}`, messageType: kind,
-        content: post.mock.calls[0][1].content, mentions: [],
+        content: inboundContent, mentions: inboundMentions,
       });
       (event.message as any).create_time = String(Date.now());
+      const { isPersonalSubstituteOwnerOutboundEcho } = await import('../src/services/personal-substitute-state-store.js');
+      expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, event.message as any, event.sender)).toBe(true);
+      if (kind === 'post') {
+        // The raw WS body remains valid too. Identity/body/time negatives must not
+        // be weakened by GET placeholder or quote normalization.
+        expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, {
+          ...event.message, content: outboundContent, mentions: [],
+        } as any, event.sender)).toBe(true);
+        expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, {
+          ...event.message, mentions: [{ key: '@_user_1', id: { open_id: 'ou_other', union_id: 'on_other' } }],
+        } as any, event.sender)).toBe(false);
+        const changedBody = JSON.parse(inboundContent);
+        changedBody.zh_cn.content[0][0].text = 'changed ';
+        expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, {
+          ...event.message, content: JSON.stringify(changedBody),
+        } as any, event.sender)).toBe(false);
+        expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, {
+          ...event.message, create_time: String(Date.now() + 15 * 60_000 + 1),
+        } as any, event.sender)).toBe(false);
+      }
       await capturedHandlers['im.message.receive_v1'](event);
       await flushEventWork();
       expect(handlers.handleNewTopic).not.toHaveBeenCalled();

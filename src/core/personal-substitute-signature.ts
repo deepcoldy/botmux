@@ -33,6 +33,15 @@ export function personalReplyPolicy(
   return { ...policy, ownerSendSignature: template.replace(fields, field => values[field]!) };
 }
 
+function signatureMatchForms(template: string): string[] {
+  return [...signaturePostForms(template)].flatMap(form => [
+    form,
+    // #6183 emits one quote marker per visible signature line. Dynamic fields
+    // must use the same bounded matcher on that projection as on plain text.
+    form.split('\n').map(line => `> ${line}`).join('\n'),
+  ]);
+}
+
 /** Match only a trailing signature line/block. A bare variable is too broad
  * to prove an echo, so rely on the provider message ID in that case. */
 export function matchesPersonalSignature(text: string, template: string): boolean {
@@ -41,14 +50,14 @@ export function matchesPersonalSignature(text: string, template: string): boolea
   if (body === template || body.endsWith('\n' + template)) return true;
   const parts = template.split(fields);
   if (parts.length === 1) {
-    return [...signaturePostForms(template)].some(form => form.trim() && (body === form || body.endsWith('\n' + form)));
+    return signatureMatchForms(template).some(form => form.trim() && (body === form || body.endsWith('\n' + form)));
   }
   if (!parts.some((part, i) => i % 2 === 0 && part.trim())) return false;
   const lines = template.split('\n').length;
   const bodyLines = body.split('\n');
   if (bodyLines.length <= lines) return false;
   const suffix = bodyLines.slice(-lines).join('\n');
-  return [...signaturePostForms(template)].some(pattern => {
+  return signatureMatchForms(template).some(pattern => {
     // Bounded positions instead of a backtracking regex built from user input.
     let offsets = new Set([0]);
     for (const [i, part] of pattern.split(fields).entries()) {

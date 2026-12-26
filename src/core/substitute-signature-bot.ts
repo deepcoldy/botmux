@@ -9,10 +9,11 @@ import { getJson } from '../platform/platform-http.js';
 export async function resolveSignatureBot(
   appId: string, chatId: string, origin: string, grant: CredentialGrant,
   signal?: AbortSignal, get = getJson,
-): Promise<{ name?: string; openId?: string }> {
+): Promise<{ name?: string; openId?: string; echoIds?: string[] }> {
   const bot = getAllBots().find(b => b.config.larkAppId === appId);
   const name = bot?.botName;
-  if (grant.variables.LARKSUITE_CLI_APP_ID === appId) return { name, openId: bot?.botOpenId };
+  const echoIds = [...new Set([appId, bot?.botOpenId].filter((id): id is string => !!id))];
+  if (grant.variables.LARKSUITE_CLI_APP_ID === appId) return { name, openId: bot?.botOpenId, echoIds };
   if (!name || !chatId || !grant.grantedScopes?.includes('im:chat.members:read')) return { name };
   try {
     const url = origin + '/open-apis/im/v1/chats/' + encodeURIComponent(chatId) + '/members/bots?page_size=100';
@@ -24,7 +25,7 @@ export async function resolveSignatureBot(
     const data = result?.data;
     if (status !== 200 || result?.code !== 0 || data?.has_more || data?.page_token || !Array.isArray(data?.items)) return { name };
     const matches = data.items.filter(row => row?.bot_name === name);
-    if (matches.length === 1 && typeof matches[0]?.bot_id === 'string') return { name, openId: matches[0].bot_id };
+    if (matches.length === 1 && typeof matches[0]?.bot_id === 'string') return { name, openId: matches[0].bot_id, echoIds };
   } catch { /* Optional decoration must not prevent or replay delivery. */ }
   return { name };
 }
