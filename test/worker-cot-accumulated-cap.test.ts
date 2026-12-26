@@ -5,6 +5,7 @@
  */
 import { describe, expect, it, vi } from 'vitest';
 import { stripTrailingBridgeSentinelLine } from '../src/services/bridge-fallback-gate.js';
+import { extractCotEntries, type TranscriptEvent } from '../src/services/claude-transcript.js';
 import { CodexAppCotCollector } from '../src/services/codex-app-cot.js';
 import { codexCotEntriesFromResponseItem } from '../src/services/codex-transcript.js';
 import { buildTurnReplyCard, publicReplyCardTools } from '../src/im/lark/turn-reply-card.js';
@@ -354,7 +355,7 @@ describe('Codex progress before the shared cap', () => {
     expect(JSON.stringify(w.thinkingEntries)).not.toContain('private');
   });
 
-  it.each(['codex-app', 'codex', 'traex'])('keeps %s raw on core-only and virtual transports', cliId => {
+  it.each(['codex-app', 'codex', 'traex', 'claude-code'])('keeps %s raw on core-only and virtual transports', cliId => {
     for (const config of [{ apiOnly: true }, { chatId: 'http_wait_test' }]) {
       const w = app('compact');
       Object.assign(w.lastInitConfig, { cliId }, config);
@@ -365,6 +366,56 @@ describe('Codex progress before the shared cap', () => {
     }
   });
 
+  it.each(['claude-code', 'seed', 'relay', 'genius'])('compacts %s Claude milestones and reads structured tool_result.is_error', cliId => {
+    const w = app();
+    w.lastInitConfig = { cliId, locale: 'zh' };
+    const toolResult = (id: string, content: string, failed = false): TranscriptEvent => ({
+      type: 'user', uuid: 'u-' + id,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: id, content, ...(failed ? { is_error: true } : {}) } as any] },
+    });
+    const assistant = (content: unknown[]): TranscriptEvent => ({
+      type: 'assistant', uuid: 'a-claude', message: { role: 'assistant', content: content as any },
+    });
+    w.observeCotEntries([
+      ...extractCotEntries(assistant([
+        { type: 'tool_use', id: 'build-ok', name: 'Bash', input: { command: 'bun run build -- private' } },
+        { type: 'tool_use', id: 'test-fail', name: 'Bash', input: { command: 'npm test -- private' } },
+        { type: 'tool_use', id: 'edit-ok', name: 'Edit', input: { file_path: '/private/path/main.ts', old_string: 'private', new_string: 'private' } },
+        { type: 'tool_use', id: 'read-ok', name: 'Read', input: { file_path: '/private/read.ts' } },
+      ])),
+      ...extractCotEntries(toolResult('build-ok', 'Error: misleading stdout text')),
+      ...extractCotEntries(toolResult('test-fail', 'exit 1', true)),
+      ...extractCotEntries(toolResult('edit-ok', 'ok')),
+      ...extractCotEntries(toolResult('read-ok', 'private content')),
+    ], turn);
+    w.flushThinkingUpdate(true);
+    const tools = publicReplyCardTools(w.thinkingEntries, true);
+    expect(tools).toMatchObject([
+      { id: 'build-ok', subject: '构建', compactStatus: 'succeeded', result: '✓' },
+      { id: 'test-fail', subject: '测试', compactStatus: 'failed', result: expect.stringContaining('exit 1') },
+      { id: 'edit-ok', subject: 'main.ts', compactStatus: 'succeeded', result: '✓' },
+      { subject: '× 1' },
+    ]);
+    expect(JSON.stringify(w.thinkingEntries)).not.toMatch(/private|misleading stdout|read\.ts/);
+  });
+
+  it.each(['claude-code', 'seed', 'relay', 'genius'])('keeps Claude %s raw failed markers in detailed mode', cliId => {
+    const w = app('detailed');
+    w.lastInitConfig = { cliId, codexAppProgress: 'detailed', locale: 'zh' };
+    const entries: CotEntry[] = [
+      ...extractCotEntries({ type: 'assistant', uuid: 'a1', message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'bash-1', name: 'Bash', input: { command: 'bun test' } } as any,
+      ] } }),
+      ...extractCotEntries({ type: 'user', uuid: 'u1', message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'bash-1', content: 'exit 1', is_error: true } as any,
+      ] } }),
+    ];
+    w.observeCotEntries(entries, turn);
+    w.flushThinkingUpdate(true);
+    expect(w.thinkingEntries).toEqual(entries);
+    expect(publicReplyCardTools(w.thinkingEntries, true)).toMatchObject([{ id: 'bash-1', failed: true }]);
+  });
+
   it('keeps compact filenames and short diagnostics well-formed at the cut', () => {
     const w = app();
     w.observeCotEntries([{ kind: 'tool_call', id: 'a', name: 'apply_patch', args: JSON.stringify({ path: 'x'.repeat(99) + '📦' }) },
@@ -372,7 +423,7 @@ describe('Codex progress before the shared cap', () => {
     expect(JSON.stringify(w.thinkingEntries)).not.toMatch(/\\ud[89ab][0-9a-f]{2}/i);
   });
 
-  it.each([['codex-app', 'detailed'], ['codex', 'detailed'], ['traex', 'detailed'], ['claude-code', undefined]])('preserves raw entries in %s / %s', (cliId, mode) => {
+  it.each([['codex-app', 'detailed'], ['codex', 'detailed'], ['traex', 'detailed'], ['claude-code', 'detailed'], ['grok', undefined]])('preserves raw entries in %s / %s', (cliId, mode) => {
     const w = app(mode);
     w.lastInitConfig.cliId = cliId;
     const entries = [call('debug'), result('debug')];
