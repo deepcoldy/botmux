@@ -565,7 +565,7 @@ import { isLegacyPtyBackend } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, normalizeFinalReplyFormat, DEFAULT_COST_DISPLAY, type CostDisplayMode, type FinalReplyFormat } from '../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL, normalizeClaudeAdvisorButtonModel, resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
@@ -48762,6 +48762,8 @@ interface HandoffDeliveryContext {
 // Freeze the delivery format for a turn across in-process retries. The output
 // journal additionally freezes the actual transport; this keeps a Dashboard
 // change between a lost response and its retry from switching carriers.
+type FinalReplyFormat = 'card' | 'post';
+
 const finalReplyFormatSnapshots = new WeakMap<DaemonSession, Map<string, FinalReplyFormat>>();
 
 function finalReplyFormatForTurn(
@@ -48777,7 +48779,7 @@ function finalReplyFormatForTurn(
   const key = turnId || ds.currentTurnId || '';
   const existing = byTurn.get(key);
   if (existing) return existing;
-  const format = normalizeFinalReplyFormat(config.finalReplyFormat) ?? 'card';
+  const format: FinalReplyFormat = config.finalReplyFormat === 'post' ? 'post' : 'card';
   byTurn.set(key, format);
   if (byTurn.size > 512) byTurn.delete(byTurn.keys().next().value!);
   return format;
