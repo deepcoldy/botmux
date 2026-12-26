@@ -1,5 +1,9 @@
 import { createHash } from 'node:crypto';
 import { z } from 'zod';
+import {
+  formatCodexCompletionPreview,
+  prepareCodexCompletionPreview,
+} from './completion-preview.js';
 import type {
   CodexClientSurface,
   CodexConversationKind,
@@ -154,14 +158,8 @@ function optionalSingleLine(value: unknown, maxLength: number): string | undefin
 
 function optionalMultiline(value: unknown, maxLength: number): string | undefined {
   if (typeof value !== 'string') return undefined;
-  const normalized = value
-    .replace(/\r\n?/g, '\n')
-    .replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/g, ' ')
-    .replace(/\n{3,}/g, '\n\n')
-    .trim();
-  if (!normalized) return undefined;
-  const chars = Array.from(normalized);
-  return chars.length > maxLength ? `${chars.slice(0, maxLength - 1).join('')}…` : normalized;
+  const preview = prepareCodexCompletionPreview(value, maxLength);
+  return formatCodexCompletionPreview(preview, maxLength) || undefined;
 }
 
 /** 事件 ID 只依赖 Codex 原生任务身份，Hook 重试不会生成第二条通知。 */
