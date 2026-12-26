@@ -3,10 +3,15 @@
  * the person is outside the bot's availability: on a platform-bound host the
  * platform bot DMs the same message, and when nothing reaches the person the
  * bot's admins are asked to add them to the availability.
+ *
+ * The admin notice carries *source metadata only* — which chat/topic/message
+ * triggered the request, what kind of authorization and which scopes. It must
+ * never carry the OAuth URL, token, secret or the triggering message body.
  */
 import { effectiveBotDisplayName, getBot, getDashboardAdminOpenIds } from '../bot-registry.js';
-import { t, localeForBot } from '../i18n/index.js';
-import { sendUserMessage } from '../im/lark/client.js';
+import { t, localeForBot, type Locale } from '../i18n/index.js';
+import { sendUserMessage, getCachedChatName, getChatNameAndMode } from '../im/lark/client.js';
+import { normalizeBrand, chatAppLink, threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 import { readPlatformBinding } from '../platform/binding.js';
 import { relayAuthLinkViaPlatform } from '../platform/auth-link-relay-client.js';
 import { logger } from '../utils/logger.js';
@@ -18,9 +23,378 @@ import { AuthLinkWriteCancelledError, type OutOfRangeEscalation } from './auth-l
 const ADMIN_NOTICE_MS = 60 * 60_000;
 const adminNotices = new Map<string, { at: number; sent: Promise<boolean> }>();
 
+/** Stable, code-only description of why authorization was requested. Callers
+ *  never pass free-form message text here. */
+export type AdminAuthReasonCode =
+  | 'login'
+  | 'subscribe_doc'
+  | 'provider_auth'
+  | 'resource_attachment'
+  | 'resource_audio'
+  | 'auth_request'
+  | 'generic';
+
+export const ADMIN_AUTH_REASON_CODES: readonly AdminAuthReasonCode[] = [
+  'login',
+  'subscribe_doc',
+  'provider_auth',
+  'resource_attachment',
+  'resource_audio',
+  'auth_request',
+  'generic',
+];
+
+/**
+ * Source context for the admin availability notice. Every field is optional
+ * and degrades independently: missing chat ids simply omit the deep link.
+ *
+ * Security boundary: only routing identifiers, a chat display name and
+ * non-sensitive authorization metadata (provider/scope names) belong here.
+ * The authorization URL/token and message content are deliberately absent and
+ * are scrubbed defensively if a caller supplies them.
+ */
+export interface OutOfRangeContext {
+  /** Source chat (`oc_...`); builds the "open chat" AppLink. */
+  chatId?: string;
+  chatType?: 'p2p' | 'group' | string;
+  /** Chat display name; callers may pass a name they already hold. */
+  chatName?: string;
+  /** Message that triggered the authorization (`om_...`). */
+  messageId?: string;
+  /** Root message / topic anchor (`om_...`). */
+  rootMessageId?: string;
+  /** Native topic id (`omt_...`); builds the "open topic" AppLink. */
+  threadId?: string;
+  /** Stable scenario code, mapped through i18n. Unknown values become `generic`. */
+  reason?: AdminAuthReasonCode | string;
+  /** Provider/tool identifier, e.g. `lark-cli`, `bytedcli`, `meego`. */
+  provider?: string;
+  /** Requested OAuth scope names, e.g. `im:message:readonly`. */
+  scopes?: readonly string[];
+}
+
+const CHAT_ID_RE = /^oc_[A-Za-z0-9_-]{1,128}$/;
+const MESSAGE_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
+const OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{8,128}$/;
+const PROVIDER_RE = /^[A-Za-z0-9_.:-]{1,64}$/;
+const SCOPE_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const MAX_SCOPES = 20;
+const MAX_NAME_LENGTH = 120;
+
+function validChatId(value: unknown): string | undefined {
+  return typeof value === 'string' && CHAT_ID_RE.test(value) ? value : undefined;
+}
+
+function validMessageId(value: unknown): string | undefined {
+  return typeof value === 'string' && MESSAGE_ID_RE.test(value) ? value : undefined;
+}
+
+/** `omt_...` topic ids share the same shape check as the rest of the codebase. */
+function validThreadId(value: unknown): string | undefined {
+  return typeof value === 'string' && /^omt_[A-Za-z0-9_-]+$/.test(value) ? value : undefined;
+}
+
+function cleanDisplayName(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  let cleaned = value;
+  // Drop whole tags (e.g. injected <at user_id=...>) before stripping the
+  // surrounding bracket/quote characters.
+  cleaned = cleaned.replace(/<[^>]*>/g, '');
+  // Group names are externally controlled. Never render embedded URLs (this
+  // also strips an accidentally forwarded authorization URL) or tag/markdown
+  // structure that could alter the card/link.
+  cleaned = cleaned.replace(/https?:\/\/[^\s<>"'`]+/gi, '');
+  cleaned = cleaned.replace(/[<>[\]()`*_~\\]/g, '');
+  cleaned = cleaned.replace(/[\u0000-\u001F\u007F]/g, ' ');
+  cleaned = cleaned.replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  return cleaned.length > MAX_NAME_LENGTH ? cleaned.slice(0, MAX_NAME_LENGTH) : cleaned;
+}
+
+function sanitizeReason(value: unknown): AdminAuthReasonCode {
+  return typeof value === 'string'
+    && (ADMIN_AUTH_REASON_CODES as readonly string[]).includes(value)
+    ? value as AdminAuthReasonCode
+    : 'generic';
+}
+
+function sanitizeProvider(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const provider = value.trim();
+  return PROVIDER_RE.test(provider) ? provider : undefined;
+}
+
+function sanitizeScopes(value: readonly string[] | undefined): string[] {
+  if (!Array.isArray(value)) return [];
+  const scopes: string[] = [];
+  for (const raw of value) {
+    if (typeof raw !== 'string') continue;
+    const scope = raw.trim();
+    if (!SCOPE_RE.test(scope) || scopes.includes(scope)) continue;
+    scopes.push(scope);
+    if (scopes.length >= MAX_SCOPES) break;
+  }
+  return scopes;
+}
+
+/** Normalized, link-safe context. Invalid identifiers are dropped rather than
+ *  rendered into an AppLink, so synthetic/headless chat ids can never produce a
+ *  broken deep link. */
+export interface SanitizedOutOfRangeContext {
+  chatId?: string;
+  isP2p: boolean;
+  chatName?: string;
+  messageId?: string;
+  rootMessageId?: string;
+  threadId?: string;
+  reason: AdminAuthReasonCode;
+  provider?: string;
+  scopes: string[];
+}
+
+export function sanitizeOutOfRangeContext(input?: OutOfRangeContext): SanitizedOutOfRangeContext {
+  if (!input) {
+    return { isP2p: false, reason: 'generic', scopes: [] };
+  }
+  const chatId = validChatId(input.chatId);
+  const chatName = cleanDisplayName(input.chatName);
+  const messageId = validMessageId(input.messageId);
+  const rootMessageId = validMessageId(input.rootMessageId);
+  const threadId = validThreadId(input.threadId);
+  const provider = sanitizeProvider(input.provider);
+  return {
+    ...(chatId ? { chatId } : {}),
+    isP2p: input.chatType === 'p2p',
+    ...(chatName ? { chatName } : {}),
+    ...(messageId ? { messageId } : {}),
+    ...(rootMessageId ? { rootMessageId } : {}),
+    ...(threadId ? { threadId } : {}),
+    reason: sanitizeReason(input.reason),
+    ...(provider ? { provider } : {}),
+    scopes: sanitizeScopes(input.scopes),
+  };
+}
+
+/** Resolve the source chat display name from an explicit caller value, the
+ *  inbound chat-mode cache, or a best-effort chat.get. Every lookup failure
+ *  degrades to `undefined`; this never throws or blocks the notice. The cache
+ *  path is synchronous so the admin send starts without an extra tick when the
+ *  name is already known. */
+function resolveChatNameSync(appId: string, ctx: SanitizedOutOfRangeContext): string | undefined {
+  if (ctx.chatName) return ctx.chatName;
+  if (ctx.isP2p || !ctx.chatId) return undefined;
+  const cached = getCachedChatName(appId, ctx.chatId);
+  return cached ? cleanDisplayName(cached) : undefined;
+}
+
+async function resolveChatName(
+  appId: string,
+  ctx: SanitizedOutOfRangeContext,
+): Promise<string | undefined> {
+  const cached = resolveChatNameSync(appId, ctx);
+  if (cached || ctx.isP2p || !ctx.chatId) return cached;
+  try {
+    const info = await getChatNameAndMode(appId, ctx.chatId);
+    return info?.name ? cleanDisplayName(info.name) : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+interface SourceLink {
+  url: string;
+  /** i18n key for the link label. */
+  labelKey: 'auth_link.admin_notice_open_chat' | 'auth_link.admin_notice_open_topic';
+}
+
+function sourceLink(ctx: SanitizedOutOfRangeContext, brand: Brand): SourceLink | undefined {
+  if (ctx.isP2p || !ctx.chatId) return undefined;
+  if (ctx.threadId) {
+    return { url: threadAppLink(ctx.chatId, ctx.threadId, brand), labelKey: 'auth_link.admin_notice_open_topic' };
+  }
+  return { url: chatAppLink(ctx.chatId, brand), labelKey: 'auth_link.admin_notice_open_chat' };
+}
+
+function personMention(openId: string, asCard: boolean): string {
+  if (!OPEN_ID_RE.test(openId)) return '';
+  return asCard ? `<at id=${openId}></at>` : `<at user_id="${openId}"></at>`;
+}
+
+function reasonText(ctx: SanitizedOutOfRangeContext, loc: Locale): string {
+  if (ctx.reason === 'provider_auth' && ctx.provider) {
+    return t('auth_link.admin_reason_provider_auth', { provider: ctx.provider }, loc);
+  }
+  return t(`auth_link.admin_reason_${ctx.reason}`, undefined, loc);
+}
+
+interface NoticeSections {
+  title: string;
+  introText: string;
+  introCard: string;
+  sourceLabel: string;
+  sourceValue: string;
+  link?: SourceLink;
+  identifiers: string[];
+  reason: string;
+  provider?: string;
+  scopes?: string;
+  guide: string;
+}
+
+function buildSections(
+  openId: string,
+  botName: string,
+  ctx: SanitizedOutOfRangeContext,
+  chatName: string | undefined,
+  brand: Brand,
+  loc: Locale,
+): NoticeSections {
+  const safeBotName = cleanDisplayName(botName) ?? botName;
+  const fallbackPerson = t('auth_link.admin_notice_unknown_person', undefined, loc);
+  const textPerson = personMention(openId, false) || fallbackPerson;
+  const cardPerson = personMention(openId, true) || fallbackPerson;
+
+  let sourceValue: string;
+  if (ctx.isP2p) {
+    sourceValue = t('auth_link.admin_notice_source_p2p', undefined, loc);
+  } else if (ctx.chatId) {
+    sourceValue = chatName
+      ? t('auth_link.admin_notice_source_group_named', { chat: chatName }, loc)
+      : t('auth_link.admin_notice_source_group_id', { chat: ctx.chatId }, loc);
+  } else {
+    sourceValue = t('auth_link.admin_notice_source_unknown', undefined, loc);
+  }
+
+  const identifiers: string[] = [];
+  if (ctx.threadId) {
+    identifiers.push(t('auth_link.admin_notice_thread_id', { id: ctx.threadId }, loc));
+  }
+  if (ctx.rootMessageId && ctx.rootMessageId !== ctx.messageId) {
+    identifiers.push(t('auth_link.admin_notice_root_id', { id: ctx.rootMessageId }, loc));
+  }
+  if (ctx.messageId) {
+    identifiers.push(t('auth_link.admin_notice_message_id', { id: ctx.messageId }, loc));
+  }
+
+  const reason = reasonText(ctx, loc);
+  const provider = ctx.provider && ctx.reason !== 'provider_auth'
+    ? t('auth_link.admin_notice_provider', { provider: ctx.provider }, loc)
+    : undefined;
+  const scopes = ctx.scopes.length
+    ? t('auth_link.admin_notice_scopes', { scopes: ctx.scopes.join(', ') }, loc)
+    : undefined;
+
+  const link = sourceLink(ctx, brand);
+
+  return {
+    title: t('auth_link.admin_notice_title', { bot: safeBotName }, loc),
+    introText: t('auth_link.admin_out_of_range', { person: textPerson, bot: safeBotName }, loc),
+    introCard: t('auth_link.admin_out_of_range', { person: cardPerson, bot: safeBotName }, loc),
+    sourceLabel: t('auth_link.admin_notice_source_label', undefined, loc),
+    sourceValue,
+    ...(link ? { link } : {}),
+    identifiers,
+    reason: t('auth_link.admin_notice_reason', { reason }, loc),
+    ...(provider ? { provider } : {}),
+    ...(scopes ? { scopes } : {}),
+    guide: t('auth_link.admin_notice_guide', { bot: safeBotName }, loc),
+  };
+}
+
+function cardMarkdown(sections: NoticeSections, loc: Locale): string {
+  const lines: string[] = [sections.introCard, ''];
+  lines.push(`**${sections.sourceLabel}**`);
+  if (sections.link) {
+    const label = t(sections.link.labelKey, undefined, loc);
+    lines.push(`${sections.sourceValue} · [${label}](${sections.link.url})`);
+  } else {
+    lines.push(sections.sourceValue);
+  }
+  for (const idLine of sections.identifiers) lines.push(`<font color='grey'>${idLine}</font>`);
+  lines.push('');
+  lines.push(sections.reason);
+  if (sections.provider) lines.push(sections.provider);
+  if (sections.scopes) lines.push(sections.scopes);
+  lines.push('');
+  lines.push(`<font color='grey'>${sections.guide}</font>`);
+  return lines.join('\n');
+}
+
+function textBody(sections: NoticeSections, loc: Locale): string {
+  const colon = loc === 'zh' ? '：' : ': ';
+  const lines: string[] = [sections.introText, ''];
+  lines.push(`${sections.sourceLabel}${colon}${sections.sourceValue}`);
+  if (sections.link) {
+    lines.push(`${t(sections.link.labelKey, undefined, loc)}${colon}${sections.link.url}`);
+  }
+  for (const idLine of sections.identifiers) lines.push(idLine);
+  lines.push(sections.reason);
+  if (sections.provider) lines.push(sections.provider);
+  if (sections.scopes) lines.push(sections.scopes);
+  lines.push('');
+  lines.push(sections.guide);
+  return lines.join('\n');
+}
+
+/** Simple Card 2.0 notice. Markdown links are native and clickable in Feishu. */
+export function buildAdminOutOfRangeCard(title: string, markdown: string): string {
+  return JSON.stringify({
+    schema: '2.0',
+    config: { update_multi: true, width_mode: 'fill' },
+    header: {
+      template: 'orange',
+      title: { tag: 'plain_text', content: title },
+    },
+    body: {
+      direction: 'vertical',
+      elements: [{ tag: 'markdown', content: markdown }],
+    },
+  });
+}
+
+export interface RenderedAdminNotice {
+  card: string;
+  text: string;
+  brand: Brand;
+  title: string;
+}
+
+/** Render the notice for one bot/person/context. The chat name is taken from
+ *  the supplied context only; {@link outOfRangeEscalation} additionally resolves
+ *  the cached/fetched name before sending. Exported for tests. */
+export function renderAdminOutOfRangeNotice(
+  larkAppId: string,
+  openId: string,
+  botName: string,
+  context: OutOfRangeContext | undefined,
+  locale: Locale,
+): RenderedAdminNotice {
+  const ctx = sanitizeOutOfRangeContext(context);
+  const brand = normalizeBrand(getBot(larkAppId)?.config?.brand);
+  const sections = buildSections(openId, botName, ctx, ctx.chatName, brand, locale);
+  return {
+    title: sections.title,
+    card: buildAdminOutOfRangeCard(sections.title, cardMarkdown(sections, locale)),
+    text: textBody(sections, locale),
+    brand,
+  };
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
 /** `isCurrent`: the authorization the message belongs to is still live; checked before each send. */
-export function outOfRangeEscalation(larkAppId: string, openId: string, isCurrent?: () => boolean): OutOfRangeEscalation {
-  const botName = effectiveBotDisplayName(getBot(larkAppId));
+export function outOfRangeEscalation(
+  larkAppId: string,
+  openId: string,
+  isCurrent?: () => boolean,
+  context?: OutOfRangeContext,
+): OutOfRangeEscalation {
+  const bot = getBot(larkAppId);
+  const botName = effectiveBotDisplayName(bot);
+  const brand = normalizeBrand(bot?.config?.brand);
+  const sanitizedContext = sanitizeOutOfRangeContext(context);
   return {
     botName,
     ...(readPlatformBinding() ? {
@@ -40,18 +414,35 @@ export function outOfRangeEscalation(larkAppId: string, openId: string, isCurren
       const existing = adminNotices.get(key);
       if (existing) return existing.sent;
       const sent = (async () => {
-        const text = t('auth_link.admin_out_of_range', { person: `<at user_id="${openId}"></at>`, bot: botName }, localeForBot(larkAppId));
+        const locale = localeForBot(larkAppId);
+        let chatName = resolveChatNameSync(larkAppId, sanitizedContext);
+        if (!chatName && !sanitizedContext.isP2p && sanitizedContext.chatId) {
+          chatName = await resolveChatName(larkAppId, sanitizedContext);
+        }
+        const sections = buildSections(openId, botName, sanitizedContext, chatName, brand, locale);
+        const card = buildAdminOutOfRangeCard(sections.title, cardMarkdown(sections, locale));
+        const text = textBody(sections, locale);
         let told = false;
+        const beforeWrite = () => {
+          if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
+        };
         for (const admin of getDashboardAdminOpenIds(larkAppId)) {
           if (isCurrent?.() === false) break;
           if (admin === openId) continue;
           try {
-            await sendUserMessage(larkAppId, admin, text, 'text', undefined, undefined, {
-              beforeWrite: () => { if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError(); },
-            });
+            await sendUserMessage(larkAppId, admin, card, 'interactive', undefined, undefined, { beforeWrite });
             told = true;
-          } catch (error) {
-            logger.warn(`[auth-link] out-of-range notice to admin ${admin} of ${larkAppId} failed: ${error instanceof Error ? error.message : String(error)}`);
+          } catch (cardError) {
+            // A cancelled egress fence must not trigger a second write; the
+            // request is no longer live.
+            if (isCurrent?.() === false || cardError instanceof AuthLinkWriteCancelledError) break;
+            logger.warn(`[auth-link] out-of-range admin card to ${admin} of ${larkAppId} failed: ${errorMessage(cardError)}; retrying as text`);
+            try {
+              await sendUserMessage(larkAppId, admin, text, 'text', undefined, undefined, { beforeWrite });
+              told = true;
+            } catch (textError) {
+              logger.warn(`[auth-link] out-of-range notice to admin ${admin} of ${larkAppId} failed: ${errorMessage(textError)}`);
+            }
           }
         }
         return told;
@@ -63,4 +454,9 @@ export function outOfRangeEscalation(larkAppId: string, openId: string, isCurren
       return told;
     },
   };
+}
+
+/** Test isolation: forget the per-bot/per-person notice window. */
+export function __testOnly_resetAdminNotices(): void {
+  adminNotices.clear();
 }

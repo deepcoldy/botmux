@@ -469,6 +469,30 @@ describe('agent authorization in a group chat', () => {
     expect(await (await post('auth-status', { requestId: body.requestId })).json()).toEqual({ ok: true, status: 'ready' });
   });
 
+  it('passes the originating chat, message anchors and requested scopes to the admin escalation', async () => {
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(Object.assign(new Error('out of range'), { code: 230013 }));
+    const notifyAdmins = vi.fn(async () => true);
+    const factory = vi.spyOn(escalation, 'outOfRangeEscalation').mockReturnValue({ botName: 'Test bot', notifyAdmins });
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
+    const response = await post('auth-request', { scopes: ['im:chat:read', 'im:resource'] });
+    expect(response.status).toBe(200);
+    expect(factory).toHaveBeenCalledTimes(1);
+    const [appId, openId, isCurrent, context] = factory.mock.calls[0]!;
+    expect(appId).toBe('cli_test');
+    expect(openId).toBe('ou_sender');
+    expect(typeof isCurrent).toBe('function');
+    expect(context).toMatchObject({
+      chatId: 'oc_test',
+      chatType: 'group',
+      messageId: 'om_turn',
+      rootMessageId: 'om_root',
+      reason: 'auth_request',
+      provider: 'lark-cli',
+      scopes: ['im:chat:read', 'im:resource'],
+    });
+    expect(notifyAdmins).not.toHaveBeenCalled(); // ephemeral card delivered in-group
+  });
+
   it('DMs the link to the requester and never returns it to the agent', async () => {
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
     const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
