@@ -481,6 +481,7 @@ import { computeLarkProgressRateLimitBackoffMs, isLarkRateLimitOrCooldownError }
 import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, recordTurnAbsorption, sameChatReplyDestination, sameMergedTurnGroup, samePrivateReplySender, shouldFoldAbsorbedTurnReplyCard } from './turn-absorption.js';
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
+import { isVerifiedAskContinuationReplyCardTurn } from './turn-origin.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
@@ -48563,6 +48564,43 @@ interface CardPlainTextFallbackState {
   fromUnifiedCard?: boolean;
 }
 
+/** The async HTTP branch below settles the trigger result and returns before
+ *  the ordinary unified reply-card delivery, so an async turn's final answer
+ *  never reaches its card. A host-attested Ask continuation is the one async
+ *  turn the unified card admits (`replyCardModeFor`), so its final answer must
+ *  still be published there. Best-effort by contract: the HTTP settlement is
+ *  already durable when this runs, so a card failure is logged and never rolls
+ *  it back, retries the turn, or changes the terminal/idempotency record. */
+async function publishVerifiedAskContinuationFinalCard(
+  ds: DaemonSession,
+  msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
+  t: string,
+  isStillOwned: () => boolean,
+): Promise<void> {
+  if (!msg.turnId.startsWith('trg_') || !isVerifiedAskContinuationReplyCardTurn(msg.turnId)) return;
+  if (replyCardModeFor(ds, msg.turnId) === 'legacy') return;
+  const text = msg.content;
+  const locale = localeForBot(ds.larkAppId);
+  const card = buildCanonicalFinalReplyCard({
+    markdown: repairReplyMarkdown(text),
+    brand: renderBrandTemplate(resolveBrandLabel(ds.larkAppId), ds.workingDir),
+    locale,
+    workingDir: ds.workingDir,
+    localHomeLinkMode: daemonCardLocalHomeLinkMode(ds),
+    presentation: auxiliaryReplyPresentation(ds, msg.turnId),
+  });
+  try {
+    await updateTurnReplyCard(ds, msg.turnId, { kind: 'final', text, card, source: 'bridge' },
+      (body, type, uuid, beforeWrite) => requireCallbacks().sessionReply(
+        sessionAnchorId(ds), body, type, ds.larkAppId, msg.replyTurnId ?? msg.turnId,
+        { uuid, beforeWrite, responseKind: 'final', sourceSessionId: ds.session.sessionId }),
+      { dispatchAttempt: msg.dispatchAttempt, owns: () => isStillOwned() });
+  } catch (error) {
+    logger.warn(`[${t}] Verified Ask continuation final not published to its unified reply card `
+      + `(turn ${msg.turnId.substring(0, 8)}): ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
+
 function deliverFinalOutput(
   ds: DaemonSession,
   msg: Extract<WorkerToDaemon, { type: 'final_output' }>,
@@ -48953,6 +48991,11 @@ function deliverFinalOutput(
     logger.info(`[${t}] Captured final_output for Async HTTP request (turn ${msg.turnId.substring(0, 8)})`);
     confirmLinkRefDraft();
     onComplete?.(true);
+    // The HTTP result is now authoritative and acknowledged. A host-attested
+    // Ask continuation is still a human-visible turn whose card was admitted
+    // as unified, so hand its final answer to the unified final publication
+    // without gating the settlement above on it.
+    void publishVerifiedAskContinuationFinalCard(ds, msg, t, isStillOwned);
     return;
   }
   if (msg.httpOnly) {
