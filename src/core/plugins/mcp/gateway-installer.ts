@@ -291,7 +291,6 @@ function ensureCodexEntry(path: string, entry: GatewayEntry): boolean {
 }
 
 function isOwnedCodexBotmuxTable(tomlText: string): boolean {
-  if (tomlText.includes(GATEWAY_START) || tomlText.includes(GATEWAY_END)) return true;
   try {
     const parsed = parseToml(tomlText) as Record<string, unknown>;
     const servers = parsed.mcp_servers;
@@ -299,17 +298,20 @@ function isOwnedCodexBotmuxTable(tomlText: string): boolean {
     const botmux = (servers as Record<string, unknown>).botmux;
     if (!botmux || typeof botmux !== 'object' || Array.isArray(botmux)) return false;
     const rec = botmux as Record<string, unknown>;
-    if (Array.isArray(rec.args) && rec.args.length === 2 && rec.args[0] === 'mcp' && rec.args[1] === 'serve') {
-      return true;
-    }
-    if (Array.isArray(rec.env_vars) && rec.env_vars.some(v => v === 'BOTMUX_MCP_GATEWAY_SOCKET' || v === 'BOTMUX_SESSION_ID')) {
-      return true;
-    }
     const env = rec.env;
     if (env && typeof env === 'object' && !Array.isArray(env) && (env as Record<string, unknown>)[MCP_GATEWAY_OWNER_ENV] === '1') {
       return true;
     }
-    return false;
+    const isMcpServeArgs = Array.isArray(rec.args)
+      && rec.args.length === 2
+      && rec.args[0] === 'mcp'
+      && rec.args[1] === 'serve';
+    if (!isMcpServeArgs) return false;
+    const cmd = typeof rec.command === 'string' ? rec.command.trim() : '';
+    const cmdBase = cmd ? basename(cmd).toLowerCase() : '';
+    const forwardsGatewaySocket = Array.isArray(rec.env_vars)
+      && rec.env_vars.some(v => v === 'BOTMUX_MCP_GATEWAY_SOCKET');
+    return cmdBase.includes('botmux') || forwardsGatewaySocket;
   } catch {
     return false;
   }
@@ -317,16 +319,25 @@ function isOwnedCodexBotmuxTable(tomlText: string): boolean {
 
 function removeCodexEntry(path: string): boolean {
   if (!existsSync(path)) return false;
-  const current = readFileSync(path, 'utf-8');
-  const withoutLegacyBlocks = stripLegacyPluginBlocks(current);
-  const withoutLegacyNames = stripCodexNamedMcpSections(withoutLegacyBlocks, legacyMaterializedCodexNames());
-  const cleaned = isOwnedCodexBotmuxTable(current)
-    ? stripCodexBotmuxSections(dropMarkerLines(withoutLegacyNames, GATEWAY_START, GATEWAY_END))
-    : withoutLegacyNames.trimEnd();
-  const next = cleaned ? `${cleaned}\n` : '';
-  if (next === current || sameCodexToml(next, current)) return false;
-  atomicWriteFileSync(path, next, { mode: 0o600 });
-  return true;
+  // Gather legacy plugin metadata before reading config.toml so we never hold a
+  // stale TOML snapshot across a potentially contended registry lock.
+  const legacyNames = legacyMaterializedCodexNames();
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!existsSync(path)) return false;
+    const current = readFileSync(path, 'utf-8');
+    const withoutLegacyBlocks = stripLegacyPluginBlocks(current);
+    const withoutLegacyNames = stripCodexNamedMcpSections(withoutLegacyBlocks, legacyNames);
+    const cleaned = isOwnedCodexBotmuxTable(current)
+      ? stripCodexBotmuxSections(dropMarkerLines(withoutLegacyNames, GATEWAY_START, GATEWAY_END))
+      : withoutLegacyNames.trimEnd();
+    const next = cleaned ? `${cleaned}\n` : '';
+    if (next === current || sameCodexToml(next, current)) return false;
+    // Revalidate that config.toml did not change concurrently before committing.
+    if (!existsSync(path) || readFileSync(path, 'utf-8') !== current) continue;
+    atomicWriteFileSync(path, next, { mode: 0o600 });
+    return true;
+  }
+  throw new Error('cli_mcp_toml_config_changed');
 }
 
 interface JsonConfigSnapshot {
@@ -1147,6 +1158,7 @@ export function syncGatewayEntry(
   opts?: { entry?: GatewayEntry; required?: boolean },
 ): GatewayEntryReport {
   if (!adapter.mcpGateway) return { cliId: adapter.id, state: 'adapter-required' };
+  if (adapter.mcpGateway.delivery === 'session-flag') return { cliId: adapter.id, state: 'configured' };
   const shouldInstall = opts?.required ?? hasRegisteredPluginMcpServers();
   return shouldInstall
     ? ensureGatewayEntry(adapter, opts?.entry)

@@ -517,6 +517,7 @@ import {
   ensureQoderGatewayForEnv,
   removeOwnedClaudeGateway,
   shouldEnsureAntigravityGatewayOnSpawn,
+  syncGatewayEntry,
 } from './core/plugins/mcp/gateway-installer.js';
 import {
   sessionMcpGatewayPathRegex,
@@ -4876,16 +4877,37 @@ async function prepareCliPluginGenerationAndGateway(
       log(`[protected-egress] guard unavailable; continuing deny-only: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+  const isSharedHomeManagedAdapter = Boolean(
+    adapter.mcpGateway
+    && adapter.mcpGateway.format !== 'atomcode-json'
+    && adapter.mcpGateway.format !== 'qoder-json'
+    && !isolatedRpcHome
+    && (!cfg.cliInstanceBinding || cfg.cliInstanceBinding.source === 'legacy'),
+  );
+  // Never resolve a workspace-relative BOTMUX_BIN_PATH from the worker cwd when
+  // reconciling a shared-home gateway entry.
+  const envBin = process.env.BOTMUX_BIN_PATH?.trim();
+  const baseEntry = isSharedHomeManagedAdapter ? defaultGatewayEntry() : undefined;
+  const safeSharedHomeEntry = baseEntry
+    ? (envBin && !isAbsolute(envBin)
+        ? { ...baseEntry, command: join(homedir(), '.botmux', 'bin', 'botmux') }
+        : baseEntry)
+    : undefined;
   if (adapter.mcpGateway && (manifest?.entries.length || cfg.substituteReadOnly)) {
     // Reconcile the shared-home gateway entry when a session starts or restarts
     // after the first MCP plugin was enabled without a daemon restart.
-    if (!isolatedRpcHome && (!cfg.cliInstanceBinding || cfg.cliInstanceBinding.source === 'legacy')) {
-      const report = ensureGatewayEntry(adapter);
+    // AtomCode/Qoder reconcile against their effective launch env in spawnCli.
+    if (safeSharedHomeEntry) {
+      const report = ensureGatewayEntry(adapter, safeSharedHomeEntry);
       if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
     }
     await startAndRecordSessionMcpGatewayHost(cfg.sessionId);
     log(`[mcp-gateway] trusted host listening for ${manifest?.entries.length ?? 0} plugin server(s)${cfg.substituteReadOnly ? ' with substitute session reads' : ''}`);
   } else {
+    if (safeSharedHomeEntry) {
+      const report = syncGatewayEntry(adapter, { entry: safeSharedHomeEntry });
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
+    }
     clearMcpGatewayLaunchRecord(config.session.dataDir, cfg.sessionId);
   }
   return manifest;

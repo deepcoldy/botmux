@@ -1008,10 +1008,11 @@ describe('plugin MCP Gateway installer', () => {
   });
 
   it('removeGatewayEntry removes Botmux-owned JSON entries and preserves user servers across JSON formats', () => {
-    const cases: Array<{ id: string; format: 'claude-json' | 'antigravity-json' | 'qoder-json'; file: string }> = [
+    const cases: Array<{ id: string; format: 'claude-json' | 'antigravity-json' | 'qoder-json' | 'onlyloops-json'; file: string }> = [
       { id: 'claude-code', format: 'claude-json', file: join(home, '.claude.json') },
       { id: 'antigravity', format: 'antigravity-json', file: join(home, '.gemini', 'antigravity', 'mcp_config.json') },
       { id: 'qoder', format: 'qoder-json', file: join(home, '.qoder', 'settings.json') },
+      { id: 'onlyloops', format: 'onlyloops-json', file: join(home, '.onlyloops', 'mcp.json') },
     ];
 
     for (const c of cases) {
@@ -1053,6 +1054,51 @@ describe('plugin MCP Gateway installer', () => {
       expect(removeGatewayEntry(atomcodeAdapter).state).toBe('removed');
       expect(removeGatewayEntry(atomcodeAdapter).state).toBe('absent');
     }
+  });
+
+  it('keeps session-flag Claude adapters out of global JSON state during sync and removal (#5916)', () => {
+    const statePath = join(home, '.claude.json');
+    const adapter = {
+      id: 'claude-code',
+      mcpGateway: { format: 'claude-json' as const, delivery: 'session-flag' as const, configPath: statePath },
+    };
+
+    // Never creates or removes the global state file, whether or not an MCP
+    // plugin is registered; managed sessions inject the gateway via --mcp-config.
+    expect(syncGatewayEntry(adapter).state).toBe('configured');
+    expect(syncGatewayEntry(adapter, { required: true }).state).toBe('configured');
+    expect(removeGatewayEntry(adapter).state).toBe('configured');
+    expect(inspectGatewayEntry(adapter).state).toBe('configured');
+    expect(existsSync(statePath)).toBe(false);
+
+    mkdirSync(dirname(statePath), { recursive: true });
+    const existing = JSON.stringify({ mcpServers: { keep: { command: 'keep' } }, theme: 'dark' }, null, 2);
+    writeFileSync(statePath, existing);
+    expect(syncGatewayEntry(adapter).state).toBe('configured');
+    expect(removeGatewayEntry(adapter).state).toBe('configured');
+    expect(readFileSync(statePath, 'utf8')).toBe(existing);
+  });
+
+  // 源码结构护栏(K1)：编译态入口把 `mcp serve` 直连叶子模块以跳过 cli.js 整张模块图；
+  // 行为用例在直连臂被禁用时会经 cli.ts 回退得到相同结果，只能核对入口分支位于回退之前并保留 Riff 排除条件。
+  it('standalone-entry routes `botmux mcp serve` directly to the leaf gateway ahead of cli.js, excluding Riff host tools', () => {
+    const entrySrc = readFileSync(join(process.cwd(), 'src', 'standalone-entry.ts'), 'utf8');
+    const armMatch = entrySrc.match(/\} else if \(\s*process\.argv\[2\] === 'mcp'[\s\S]*?\) \{/);
+    expect(armMatch, 'standalone-entry must declare a direct mcp serve else-if arm').not.toBeNull();
+    const armHeader = armMatch![0];
+    expect(armHeader).toContain("process.argv[3] === 'serve'");
+    expect(armHeader).toContain('process.argv.length === 4');
+    expect(armHeader).toContain("process.env.BOTMUX_RIFF_HOST_TOOLS !== '1'");
+
+    const armAt = armMatch!.index!;
+    const armEndRel = entrySrc.slice(armAt + armHeader.length).search(/\n\}\s*else\b/);
+    const armBody = entrySrc.slice(armAt, armEndRel === -1 ? entrySrc.length : armAt + armHeader.length + armEndRel);
+    expect(armBody).toContain("import('./core/data-dir.js')");
+    expect(armBody).toContain('resolveBotmuxDataDir()');
+    expect(armBody).toContain("import('./core/plugins/mcp/gateway.js')");
+    expect(armBody).toContain('runMcpGateway()');
+    expect(armBody).not.toContain('./cli.js');
+    expect(entrySrc.indexOf("await import('./cli.js')")).toBeGreaterThan(armAt);
   });
 
 });
