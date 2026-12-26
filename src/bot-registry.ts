@@ -2697,6 +2697,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
+  /** 页脚和状态卡显示本机器人在本群的上下文共享状态，默认开。 */
+  replyFooterContextSharing?: boolean;
   replyFooterVoice?: boolean;
 
   /** Show per-turn waiting and native execution time on final reply cards. Default off. */

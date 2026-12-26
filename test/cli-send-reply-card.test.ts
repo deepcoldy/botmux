@@ -16,6 +16,7 @@ import { openDatabaseSyncOrThrow } from '../src/services/sqlite-compat.js';
 import { bindGroupContextDelivery, confirmGroupContextDelivery, getDeliveredGroupContextSeqs, writePreparedGroupContext } from '../src/services/group-context-delivery-store.js';
 import { groupContextEpoch } from '../src/services/group-context-prompt.js';
 import { DEFAULT_BRAND_LABEL } from '../src/im/lark/md-card.js';
+import { t } from '../src/i18n/index.js';
 import { REPLY_CARD_MENU_ACTION } from '../src/im/lark/reply-card-actions.js';
 import {
   shouldEmitEmptyCompletedBridgeFallback,
@@ -1285,7 +1286,7 @@ describe('real CLI send into a running reply card', () => {
         turnReplyContexts: { [key.turnId]: { target: { mode: 'thread', rootMessageId: 'om_root' },
           replyTargetSenderOpenId: 'ou_f0b80d752021feb176cb5e31b597c7dd', replyTargetSenderIsBot: senderIsBot } },
       } });
-      await setGroupContextSettings('oc_test', { enabled: true }, dataDir);
+      await setGroupContextSettings(key.larkAppId, 'oc_test', { enabled: true }, dataDir);
       const binding = { appId: key.larkAppId, chatId: 'oc_test', sessionId: key.sessionId, turnId: key.turnId, workerGeneration: 1,
         epoch: groupContextEpoch(key.sessionId, 'native_reply', cliId, key.turnId) };
       writePreparedGroupContext({ ...binding, progress: { scope: 'main', base: null, time: Date.now(), generation: '', advance: false }, createdAt: Date.now(), body: '', includedSeqs: [], throughSeq: 0, incomplete: false }, dataDir);
@@ -1328,9 +1329,15 @@ describe('real CLI send into a running reply card', () => {
         expect(requests[0].body.content).toContain(purposeMarker);
         const sentCard = JSON.parse(requests[0].body.content);
         if (responseKind === 'progress' || responseKind === 'auxiliary') {
-          expect(sentCard.body.elements.some((element: any) =>
+          // The carrier can end an authored body row or sit inside a signed
+          // footer before its closing </font>. Both forms must reuse a visible
+          // Markdown row; neither may allocate a marker-only blank line.
+          const carriers = sentCard.body.elements.filter((element: any) =>
             element.tag === 'markdown' && typeof element.content === 'string'
-            && element.content.endsWith(purposeMarker))).toBe(true);
+            && element.content.includes(purposeMarker));
+          expect(carriers).toHaveLength(1);
+          expect(carriers[0].content.replace(purposeMarker, '')
+            .replace(/<[^>]+>/g, '').replace(/\u2063/g, '').trim()).not.toBe('');
         }
         expect(sentCard.body.elements.filter((element: any) =>
           element.tag === 'markdown' && typeof element.content === 'string'
@@ -1836,6 +1843,38 @@ describe('normal CLI send reply rendering snapshot', () => {
     } finally { rmSync(root, { recursive: true, force: true }); }
   });
 
+  it.concurrent.each([
+    { name: 'home chat', args: [], shown: true },
+    { name: '--chat-id elsewhere', args: ['--top-level', '--chat-id', 'oc_other'], shown: false },
+    { name: '--quote', args: ['--quote', 'om_foreign'], shown: false },
+  ])('shows context sharing status only in the home chat: $name', async ({ args, shown }) => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-send-sharing-'));
+    const dataDir = join(root, 'data');
+    try {
+      mkdirSync(join(root, '.botmux'), { recursive: true, mode: 0o700 });
+      writeFileSync(join(root, '.botmux', '.dashboard-secret'), 'host-secret', { mode: 0o600 });
+      writeFileSync(join(root, 'bots.json'), JSON.stringify([{ larkAppId: key.larkAppId, larkAppSecret: 'test-secret', cliId: 'codex', usageDisplay: 'off' }]));
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        sessionId: key.sessionId, status: 'active', cliId: 'codex', larkAppId: key.larkAppId,
+        chatId: 'oc_test', rootMessageId: 'om_root', scope: 'chat', chatType: 'group', workingDir: root,
+      } });
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
+      const result = await runCaptureCli(['send', '--no-mention', ...args, 'SHARING BODY'], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+          BOTMUX_DAEMON_IPC_PORT: '7951', BOTMUX_TEST_REPLY_RENDER_SNAPSHOT: JSON.stringify({
+            usage: { context: null, tokens: null }, footerPreferences: {}, contextSharing: 'on',
+          }) }, timeout: 30_000,
+      });
+      const output = `${String(result.stdout)}${String(result.stderr)}`;
+      expect(result.status, output).toBe(0);
+      expect(output).toContain('SHARING BODY');
+      expect(output.includes(t('card.context_sharing.on', undefined, 'zh'))).toBe(shown);
+    } finally { rmSync(root, { recursive: true, force: true }); }
+  }, 60_000);
+
   it('binds the local display map and keeps effort source on a successful old-daemon render snapshot', async () => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-send-render-ipc-map-'));
     const dataDir = join(root, 'data');
@@ -1910,6 +1949,7 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
         sessionId: key.sessionId, status: 'active', cliId: 'codex', larkAppId: key.larkAppId,
         chatId: 'oc_test', rootMessageId: 'om_root', scope: 'thread', chatType: 'group', workingDir: root,
       } });
+      await setGroupContextSettings(key.larkAppId, 'oc_test', { enabled: true, allowHistoryLookup: true }, dataDir);
       const result = await runCaptureCli(['send', '--no-mention', '--response-kind', 'final', 'LOCAL FALLBACK BODY'], {
         cwd: fileURLToPath(new URL('..', import.meta.url)),
         env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
@@ -1925,6 +1965,7 @@ describe('CLI local fallback snapshot selects the host console entry', () => {
       const card = captured[0].body.content as string;
       expect(card).toContain('LOCAL FALLBACK BODY');
       expect(card).toContain(DEFAULT_BRAND_LABEL);
+      expect(card).toContain(t('card.context_sharing.on', undefined, 'zh'));
       expect(card.includes(`](${consoleEntry})`)).toBe(linked);
     } finally { rmSync(root, { recursive: true, force: true }); }
   }, 35_000);

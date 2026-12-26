@@ -20,6 +20,7 @@
  */
 
 import { normalizeReplyFooterExtra, renderReplyFooterTemplate, resolveReplyFooterPolicy } from '../../services/reply-footer.js';
+import type { GroupContextSharingStatus } from '../../services/group-context-settings-store.js';
 import { compactReplyTimingSegment, hasReplyFooterSessionName, normalizeReplyConsoleUrl, normalizeReplyFooterSessionName, replyFooterSessionSegment, type ReplyCardPresentation } from '../../services/reply-card-render.js';
 import { homedir } from 'node:os';
 import { existsSync } from 'node:fs';
@@ -468,6 +469,8 @@ export interface CardUsageSnapshot {
    *  this snapshot for the same reason as `modelFallback`: every live-card call
    *  site already forwards it. Absent ⇒ unsupported here, toggle not rendered. */
   idleAutoCompact?: { enabled: boolean; minutes: number };
+  /** 本机器人在本群的上下文共享状态，实时状态卡用；私聊不带。 */
+  contextSharing?: GroupContextSharingStatus;
   codexAppFollowUpMode?: { mode: 'steer' | 'queue'; revision: number; groupLocked: boolean };
   /** Per-session 缓存过期自动压缩 toggle (core/kimi-cache-expiry.ts), Kimi
    *  Code only. Absent ⇒ unsupported here, toggle not rendered. */
@@ -1264,6 +1267,11 @@ function brandSegmentHasConsoleEntry(brandSeg: string, consoleUrl: string): bool
   return false;
 }
 
+/** 本机器人在本群的上下文共享状态；没有状态（私聊、旧快照）时不显示。 */
+export function contextSharingSegment(status: GroupContextSharingStatus | undefined, locale?: Locale): string | null {
+  return status ? t(`card.context_sharing.${status}`, undefined, locale) : null;
+}
+
 /** Build the one canonical footer shared by all Bot Session reply cards.
  * Ordering, i18n, the parser marker, grey styling, and recipient rendering live
  * here so direct sends and daemon fallbacks cannot drift apart. */
@@ -1316,6 +1324,8 @@ export function buildReplyCardFooter(opts: {
   const sessionSeg = replyFooterSessionSegment(
     policy.session ? normalizeReplyFooterSessionName(opts.presentation?.sessionName) : undefined,
     shortSessionId || undefined);
+  const sharingSeg = policy.contextSharing
+    ? contextSharingSegment(opts.presentation?.contextSharing, opts.locale) : null;
   const extraSeg = normalizeReplyFooterExtra(opts.presentation?.footerExtra) ?? null;
   // 收件人必须排最后，确保 Format A 中的 @ 位于签名标记之后，或独占整段。
   const recipientOpenIds = !policy.recipients ? [] : [...new Set((opts.recipientOpenIds ?? []).filter(Boolean))];
@@ -1348,11 +1358,12 @@ export function buildReplyCardFooter(opts: {
       waiting: waitingText,
       duration: durationText,
       session: sessionSeg || null,
+      contextSharing: sharingSeg,
       extra: extraSeg,
     });
     parts = [rendered, recipientSeg].filter((s): s is string => Boolean(s));
     const hasNonBrandContent = Boolean(
-      usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || extraSeg
+      usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || sharingSeg || extraSeg
       || (rendered && rendered !== brandText && rendered !== [brandText, consoleText].filter(Boolean).join(' · ')),
     );
     signMarker = hasNonBrandContent;
@@ -1367,9 +1378,10 @@ export function buildReplyCardFooter(opts: {
     // 精简页脚把会话放在最前（#6008），一行放不下时最后才被挤掉；标准页脚仍排在计时之后。
     if (sessionSeg && policy.compact) parts.unshift(sessionSeg);
     else if (sessionSeg) parts.push(sessionSeg);
+    if (sharingSeg) parts.push(sharingSeg);
     if (extraSeg) parts.push(extraSeg);
     if (recipientSeg) parts.push(recipientSeg);
-    signMarker = Boolean(usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || extraSeg);
+    signMarker = Boolean(usageSeg || runtimeSeg || hasDuration || hasWaiting || hasRecipient || sessionSeg || sharingSeg || extraSeg);
   }
   if (parts.length === 0) return null;
 
