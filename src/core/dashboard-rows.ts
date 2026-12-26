@@ -435,6 +435,10 @@ function directChatDisplayName(s: Session, larkAppId?: string): string | undefin
   if (s.chatType !== 'p2p') return undefined;
   const persisted = String(s.chatDisplayName ?? '').trim();
   if (persisted) return persisted;
+  // Cross-chat relay writes an explicit empty tombstone. The retained owner /
+  // creator / caller ids still authorize the session, but their cached names
+  // belong to the source chat and must not repopulate the destination row.
+  if (s.chatDisplayName !== undefined) return undefined;
   const appId = larkAppId ?? s.larkAppId;
   if (!appId) return undefined;
   for (const openId of [s.ownerOpenId, s.creatorOpenId, s.lastCallerOpenId]) {

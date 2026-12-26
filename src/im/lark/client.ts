@@ -3460,7 +3460,7 @@ export function resolveLarkUploadFileType(
   return Object.hasOwn(FILE_MSG_EXT_TO_FILE_TYPE, ext) ? FILE_MSG_EXT_TO_FILE_TYPE[ext]! : 'stream';
 }
 
-export async function uploadImage(larkAppId: string, imagePath: string | Buffer, opts?: { sensitive?: boolean }): Promise<string> {
+export async function uploadImage(larkAppId: string, imagePath: string | Buffer, opts?: { sensitive?: boolean; signal?: AbortSignal }): Promise<string> {
   assertLarkTransport(larkAppId, 'uploadImage');
   return executeWithLarkGate(larkAppId, 'uploadImage', async () => {
     const c = getBotUploadClient(larkAppId);
@@ -3475,7 +3475,7 @@ export async function uploadImage(larkAppId: string, imagePath: string | Buffer,
       : `Failed to upload image: no image_key in response (${JSON.stringify(res)})`);
     if (!opts?.sensitive) logger.info(`Uploaded image ${Buffer.isBuffer(imagePath) ? '(buffer)' : imagePath} → ${imageKey}`);
     return imageKey;
-  });
+  }, opts?.signal ? { signal: opts.signal } : undefined);
 }
 
 export async function uploadFile(larkAppId: string, source: string | { name: string; bytes: Buffer }, opts?: UploadFileOptions): Promise<string> {

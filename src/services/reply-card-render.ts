@@ -1,4 +1,5 @@
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
+import type { GroupContextSharingStatus } from './group-context-settings-store.js';
 import { truncateUtf16WellFormed } from '../utils/unicode.js';
 import { normalizeReplyFooter, normalizeReplyFooterExtra, replyFooterTemplateRequirements, type ReplyFooterPreferences } from './reply-footer.js';
 
@@ -9,6 +10,8 @@ export interface ReplyCardPresentation {
   shortSessionId?: string;
   /** 同一开关下冻结的会话名（手动改名或当前原生会话的 CLI 标题），已去除标记字符并限长。 */
   sessionName?: string;
+  /** 本机器人在本群的上下文共享状态；私聊和发往别处的卡片不带。 */
+  contextSharing?: GroupContextSharingStatus;
   /** Host-selected, credential-free console entry, frozen for delivery retries. */
   consoleUrl?: string;
   /** Sanitized per-reply custom footer text (`botmux send --footer-extra`). */
@@ -160,8 +163,15 @@ export function withoutReplyFooterSessionName<T extends ReplyCardPresentation>(p
   return rest as T;
 }
 
+/** 卡片发到别的群或私聊时去掉本群的上下文共享状态。 */
+export function withoutReplyFooterContextSharing<T extends ReplyCardPresentation>(presentation: T): T {
+  if (presentation.contextSharing === undefined) return presentation;
+  const { contextSharing: _omitted, ...rest } = presentation;
+  return rest as T;
+}
+
 /** 精简页脚的时长写法：'<1s'，或按 h/m/s 顺序拼接的整数单位。 */
-function compactReplyDuration(ms: number): string {
+export function compactReplyDuration(ms: number): string {
   if (ms > 0 && ms < 1000) return '<1s';
   const total = Math.round(ms / 1000);
   const hours = Math.floor(total / 3600);
@@ -245,6 +255,9 @@ const AFTER_CONTEXT_USAGE = [
   new RegExp(`^\\*\\*(?:[^*\\\\ ]|\\\\.)+\\*\\*(?:\\\\[\\p{P}]|[\\p{P}]){0,8}?(?:\\u00a0(?:(?:Standard|Max) · )?${EFFORT}| \\(${EFFORT}\\))`, 'iu'),
 ];
 
+// 写法见 i18n 的 card.context_sharing.*。
+const CONTEXT_SHARING_RE = /^(?:上下文共享：(?:开（严格）|开|关)|Context sharing: (?:on \(strict\)|on|off))/;
+
 /** 签名标记丢失时的兜底识别：整行必须能按生成顺序逐段认出来——会话段（精简在最前，标准在计时之后）、
  *  短 ID 后面的用量和模型、等待、执行、收件人，且至少有会话段或计时。各段用生成端同一套写法校验；
  *  有一段认不出（正文、自定义扩展段等）就整行当正文保留。行首是带定界符的会话名时不走这里，
@@ -266,6 +279,8 @@ export function isUnsignedReplyFooterLine(text: string): boolean {
   take(takeTiming(rest, 'waiting'));
   take(takeTiming(rest, 'execution'));
   if (!sessionFirst) take(takeSession(rest) ?? (recognized ? takeTrailingOpenSessionName(rest) : undefined));
+  // 状态段本身不足以认定页脚，只在前面已认出页脚段时跳过。
+  if (recognized) take(takeFooterSegment(rest, CONTEXT_SHARING_RE));
   return recognized && (!rest || BARE_RECIPIENTS_RE.test(rest));
 }
 
@@ -293,9 +308,11 @@ export function normalizeReplyCardPresentation(value: unknown): ReplyCardPresent
   if (out.executionDurationMs !== undefined && timing.executionInProgress === true) out.executionInProgress = true;
   const consoleUrl = normalizeReplyConsoleUrl(raw.consoleUrl);
   const footerExtra = normalizeReplyFooterExtra(raw.footerExtra);
+  const contextSharing = (['on', 'strict', 'off'] as const).find(status => status === raw.contextSharing);
   return { ...replyFooterPresentation(normalizeReplyFooter(raw.footerPreferences), raw.shortSessionId, raw.sessionName),
     ...(consoleUrl ? { consoleUrl } : {}),
     ...(footerExtra ? { footerExtra } : {}),
+    ...(contextSharing ? { contextSharing } : {}),
     ...(Object.keys(out).length ? { timing: out } : {}) };
 }
 

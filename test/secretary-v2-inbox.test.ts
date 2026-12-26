@@ -144,7 +144,7 @@ function makeWorld(dataDir: string): FakeInboxWorld {
     groupContextReadState: chatId => {
       const override = world.policyOverrides.get(chatId);
       if (override) return override;
-      return readGroupContextPolicyFromStore(chatId, dataDir);
+      return readGroupContextPolicyFromStore(APP, chatId, dataDir);
     },
     send: async () => 'om_sent_unused',
     larkErrorCode: () => undefined,
@@ -770,7 +770,7 @@ describe('secretary v2 strict mode and mid-flight revocation (撤权) races', ()
 
     // Corrupt group-context-settings.json fails closed to strict!
     writeFileSync(join(world.dataDir, GROUP_CONTEXT_SETTINGS_STORE_FILE), '{not-json', 'utf8');
-    expect(readGroupContextPolicyFromStore(GROUP_A, world.dataDir)).toEqual({ policy: 'strict' });
+    expect(readGroupContextPolicyFromStore(APP, GROUP_A, world.dataDir)).toEqual({ policy: 'strict' });
     expect(await codeOf(run(world, ownerFacts(DM), { action: 'read', chat: GROUP_A }))).toBe('secretary_out_of_scope');
   });
 

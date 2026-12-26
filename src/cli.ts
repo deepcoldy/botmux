@@ -328,10 +328,10 @@ import { readCardStreamUsageSnapshot } from './cli/card-stream-usage.js';
 import { CardStreamStore } from './services/card-stream-store.js';
 import { replyCardAnswerGoesApart, replyCardFinalTextHash, replyCardIsTerminal, replyCardTurnStartedAtMs, TurnReplyCardStore } from './services/turn-reply-card.js';
 import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './services/group-context-publication.js';
-import { groupContextReadState } from './services/group-context-settings-store.js';
+import { combinedGroupContextReadState, groupContextConfiguredAppIds, groupContextSharingStatus } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
-import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
+import { TurnSendLedger, FinalPublicationUnknownError, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord, type TurnSendDispatchContext } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequestIdentityInput } from './core/turn-request-identity.js';
 import {
@@ -9686,8 +9686,11 @@ async function readReplyCardRenderSnapshotForSend(
   } catch { /* old/offline/isolated: retain local policy, omit unknown timing */ }
   const consoleUrl = buildReplyConsoleUrl();
   const usage = applySendModelDisplayNames(larkAppId, await readCardUsageSnapshotForSend(session, larkAppId));
+  const contextSharing = session.chatType === 'group'
+    ? groupContextSharingStatus(larkAppId, session.chatId, resolveDataDir()) : undefined;
   return { usage, ...replyFooterPresentation(resolveReplyFooterPreferences(larkAppId), session.sessionId,
     resolveNamedSessionTitle(session)),
+    ...(contextSharing ? { contextSharing } : {}),
     ...(consoleUrl ? { consoleUrl } : {}) };
 }
 
@@ -10535,6 +10538,7 @@ const ASK_HELP_BODY = [
   '  ask buttons --answerer <ou_id>       指定答题人；有管理权限的任务主人也可答（不授予业务批准权）',
   '  ask buttons --answerer-label <text>  指定答题人的显示名（需配合 --answerer，未授权点击时在 toast 中提示）',
   '  ask buttons --no-custom | --quick    关闭自定义输入；单选无预选时渲染为一击即提交的 quick 卡片',
+  '                                       默认不传，保留自定义回复（Lark 为卡内输入框，企微为文字作答）；仅在明确只要点选时使用',
   '  ask buttons --no-text-reply          仅允许点击卡片作答，禁止话题文字回复自动结算并隐藏文字回复提示',
   '  ask buttons --timeout 0              显式无限等待（需 CLI/daemon 同时支持）；省略仍默认 300 秒',
   '  ask buttons --no-wait               只登记卡片、确认送达后立即返回 pending JSON 并退出；作答后 daemon 经原会话续跑；长等待须同时给 --timeout 3600 或 0，否则仍按默认 300 秒超时',
@@ -12939,18 +12943,25 @@ async function readCurrentDashboardHistory(session: SessionData): Promise<Dashbo
   }
 }
 
-async function authorizeContextLookup(sid: string, chatId: string) {
+async function authorizeContextLookup(sid: string, appId: string, chatId: string) {
   const dataDir = resolveDataDir();
   const origin = findAncestorSessionId();
   const source = origin && origin !== sid ? await requireSessionById(origin) : undefined;
-  // The policy is group-wide, so a `--session-id` override to another session in
-  // the SAME chat carries no cross-group escalation. The guard keeps the target
-  // chat's first read as the revocation baseline and only adds a baseline for a
-  // genuinely cross-chat source (see context-lookup-guard).
+  // The policy belongs to one bot in one chat. A `--session-id` override can
+  // point at another bot's session, so both the calling bot and the target bot
+  // must allow the read; otherwise a strict bot could borrow a peer's policy.
+  // An unidentified caller may be any local bot: apply the strictest policy set
+  // in that chat.
+  const callerApps = (id: string) => origin
+    ? (source?.larkAppId ? [source.larkAppId] : [])
+    : groupContextConfiguredAppIds(id, dataDir);
+  // The guard keeps the target chat's first read as the revocation baseline and
+  // only adds a baseline for a genuinely cross-chat source (see context-lookup-guard).
   const guard = createContextLookupGuard({
     chatId,
     sourceChatId: source?.chatId,
-    readState: id => groupContextReadState(id, dataDir),
+    readState: id => combinedGroupContextReadState([appId, ...callerApps(id)], id, dataDir,
+      { includeLegacy: !origin }),
   });
   if (guard.denied) {
     console.error('Context Sharing: 当前查阅策略不允许读取这些消息。');
@@ -12999,7 +13010,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
   // be refused even from a normal turn (env gate above can't see the argument).
   assertSessionTransportOrExit({ chatId: s.chatId, larkAppId: appId }, 'history');
   await assertAssistantPeerSessionOrExit(s, 'history');
-  const lookup = await authorizeContextLookup(sid, s.chatId);
+  const lookup = await authorizeContextLookup(sid, appId, s.chatId);
 
   const validScopes = new Set(['session', 'thread', 'chat', 'ambient']);
   if (!validScopes.has(scopeArg)) {
@@ -13211,7 +13222,7 @@ async function cmdQuoted(rest: string[]): Promise<void> {
   const { sid, larkAppId: appId, session: quotedSession } = await resolveSessionAppId(sessionIdArg, { protectedLookup: quotedLiveLookup });
   assertSessionTransportOrExit({ chatId: quotedSession.chatId, larkAppId: appId }, 'quoted');
   await assertAssistantPeerSessionOrExit(quotedSession, 'quoted');
-  const lookup = await authorizeContextLookup(sid, quotedSession.chatId);
+  const lookup = await authorizeContextLookup(sid, appId, quotedSession.chatId);
   // 个人助理模式：引用只能引本会话所在群的消息（message_id 是全局的，不限就能读到
   // bot 所在任何群/私聊里别人的消息）。
   const chatLocked = lookup.policy === 'on-demand' || remoteRunnerSessionTool || Boolean((quotedSession as any).assistantOwnerOpenId);
@@ -13388,6 +13399,8 @@ import {
   type ReplyCardV2,
   type LocalHomeLinkMode,
 } from './im/lark/md-card.js';
+import { renderReplyMermaid } from './im/lark/reply-mermaid.js';
+import { replyWithMermaidWidthFallback } from './im/lark/card-image-fallback.js';
 import { repairReplyMarkdown } from './services/reply-markdown.js';
 import {
   buildReplyLayoutHeader,
@@ -13433,7 +13446,7 @@ import {
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
-import { replyFooterPresentation, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
+import { replyFooterPresentation, withoutReplyFooterContextSharing, withoutReplyFooterSessionName, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from './services/reply-card-render.js';
 import { resolveNamedSessionTitle } from './core/cli-auto-title.js';
 import { noteReplyFooterHomeMessage, replyCardRecordBelongsToHome, setReplyFooterSessionHome } from './im/lark/reply-footer-home.js';
 import { takeLarkDeliveryTarget } from './im/lark/delivery-target.js';
@@ -16047,8 +16060,10 @@ async function cmdSend(
   const fenceIsolatedOriginBeforeEffect = async (lookup?: TopicMessageLookup): Promise<void> => {
     await revalidateIsolatedOriginBeforeEffect(lookup);
   };
+  let checkStandaloneWindow: (() => void) | undefined;
   const fenceScheduledProviderWrite = async (lookup?: TopicMessageLookup): Promise<void> => {
     await fenceIsolatedOriginBeforeEffect(lookup);
+    checkStandaloneWindow?.();
     beginScheduledProviderEffect();
   };
   const fenceIsolatedOrigin = async (): Promise<void> => {
@@ -17113,7 +17128,7 @@ async function cmdSend(
   }
   const executeTurnPrimary = async (
     renderedContent: string,
-    dispatch: (providerUuid?: string) => Promise<string>,
+    dispatch: (providerUuid?: string, context?: TurnSendDispatchContext) => Promise<string>,
     sentAtMs?: number,
     marker?: import('./services/turn-send-ledger.js').TurnSendLedgerMarkerSource,
     legacyRenderedContent?: string,
@@ -18920,6 +18935,40 @@ async function cmdSend(
       console.error(`ℹ️ 消息已发出，但没能把本轮发起人的身份交给被 @ 的 Bot（${error}）；它这一轮按没有发起人处理。`);
     }
   };
+  const mermaidWidths = new Map<string, number>();
+  let mermaidReply = false;
+  const dispatchStandalone = (body: string, type: string, revalidated: boolean, uuid?: string, context?: TurnSendDispatchContext) => {
+    const frozen = effectiveResponseKind === 'final' ? context?.standaloneCard : undefined;
+    const mermaidCandidate = mermaidReply || mermaidWidths.size > 0 || (!customCard && /mermaid/i.test(body));
+    const checkpoint = (content: string) => {
+      if (uuid && context) context.checkpointCard({ content, uuid });
+    };
+    const send = async (content: string) => {
+      // Recheck after the provider gate, including every client-side retry.
+      checkStandaloneWindow = context?.checkRetryWindow;
+      try {
+        checkStandaloneWindow?.();
+        return await dispatchPrimaryUnlocked(content, type, revalidated, frozen?.uuid ?? uuid);
+      } finally { checkStandaloneWindow = undefined; }
+    };
+    if (!frozen && context?.reusedPublication && mermaidCandidate) {
+      // A previous Mermaid send has no frozen original. Never mint a new layout
+      // under the same provider UUID after settings or cache contents change.
+      throw new FinalPublicationUnknownError();
+    }
+    if (!frozen && (!mermaidWidths.size || type !== 'interactive' || durableCoordinationPrimary)) {
+      if (mermaidCandidate && type === 'interactive' && !durableCoordinationPrimary) {
+        if (!context?.reusedPublication) checkpoint(body);
+        return send(body);
+      }
+      return dispatchPrimaryUnlocked(body, type, revalidated, uuid);
+    }
+    if (durableCoordinationPrimary || type !== 'interactive') throw new Error('Incompatible pending standalone card');
+    if (frozen) return send(frozen.content);
+    if (!context?.reusedPublication) checkpoint(body);
+    return replyWithMermaidWidthFallback(body, send,
+      { omitImages: false, hadUncertainCardAttempt: context?.reusedPublication }, checkpoint);
+  };
   const dispatchPrimary = async (
     primaryContent: string,
     msgType: string,
@@ -18933,7 +18982,7 @@ async function cmdSend(
     try {
       result = await executeTurnPrimary(
         turnRequestIdentity,
-        providerUuid => {
+        (providerUuid, context) => {
           if (preview) {
             const path = previewCardPath(dataDir, appId, sid, preview.key);
             const callbacks = createPreviewCardUpsert(path, {
@@ -18944,7 +18993,7 @@ async function cmdSend(
             });
             return upsertPreviewCard(path, preview.actions, callbacks.create, callbacks.patch, callbacks.options);
           }
-          return dispatchPrimaryUnlocked(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid);
+          return dispatchStandalone(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid, context);
         },
         primarySentAtMs,
         () => primaryMarkerMetadata(markerContent, terminalCarrier),
@@ -19350,11 +19399,19 @@ async function cmdSend(
       || (overrideChatId !== undefined && overrideChatId !== s.chatId)
       || scheduledResultTargets !== undefined
       || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
+    // 上下文共享状态按「机器人 + 群」算，发到别的群或私聊时不能带着本群的状态。
+    const footerLeavesSessionChat = () => (overrideChatId !== undefined && overrideChatId !== s.chatId)
+      // --quote 会落到被引用消息所在的群，这里证明不了它就在本群。
+      || explicitQuote !== undefined
+      || sendInto !== undefined || scheduledResultTargets !== undefined
+      || (() => { try { return privateReplyEnabled(s, currentTurnId); } catch { return true; } })();
     const readReplyRenderSnapshot = async () => {
       if (replyRenderSnapshot) return replyRenderSnapshot;
       const snapshot = await readReplyCardRenderSnapshotForSend(s, appId, currentTurnId, originDispatchAttempt);
-      const trimmed = snapshot.sessionName !== undefined && footerLeavesSessionThread()
+      const named = snapshot.sessionName !== undefined && footerLeavesSessionThread()
         ? withoutReplyFooterSessionName(snapshot) : snapshot;
+      const trimmed = named.contextSharing !== undefined && footerLeavesSessionChat()
+        ? withoutReplyFooterContextSharing(named) : named;
       return replyRenderSnapshot = footerExtra ? { ...trimmed, footerExtra } : trimmed;
     };
     // Keep an exact requester's notification visible when recipient footers are hidden.
@@ -19549,7 +19606,31 @@ async function cmdSend(
     } else {
       // 回复一律卡片（纯文本 post 路径已删）。
       const customReplyCard = customCard as unknown as ReplyCardV2 | undefined;
-      const cardText = repairReplyMarkdown(text);
+      const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
+        || sandboxEnabled();
+      // Keep text unchanged for the turn ledger, replay identity and text fallbacks.
+      const cardText = repairReplyMarkdown(
+        effectiveResponseKind === 'final' && !customReplyCard && !preview && !replyCardSandboxed
+        && !vcMeetingManagedSendOrigin && !scheduledResultTargets && !sendInto && !overrideChatId
+        && !sendTopLevel && targetChatId.startsWith('oc_') && /mermaid/i.test(text)
+        && getBot(appId).config.replyCardMermaid === true
+        // Avoid re-render/upload on recovery. The locked dispatch below is authoritative.
+        && !(turnSendKey && turnSendLedger.read(turnSendKey)?.publication?.standaloneCard)
+          ? await (async () => {
+              mermaidReply = true;
+              return renderReplyMermaid(text, {
+                // The durable outbox can replay only one immutable payload. Pick
+                // a full-width Markdown image before enqueueing, including on cache hits.
+                mermaidWidths: durableCoordinationPrimary ? undefined : mermaidWidths,
+                settings: getBot(appId).config,
+                appId, dataDir: resolveDataDir(), owns: () => true,
+                upload: async (png, signal) => {
+                  await revalidateIsolatedOriginBeforeEffect();
+                  return uploadImage(appId, png, { sensitive: true, signal });
+                },
+              });
+            })()
+          : text);
       // Inline `@Name` → `<at id=…>` at the exact spot it's written (CJK-name
       // aware, see applyInlineMentions); any --mention not inlined here is
       // rendered on the footer `发送给：` line below, not the body.
@@ -19599,7 +19680,7 @@ async function cmdSend(
       const elements = customReplyCard
         ? [...customReplyCard.body.elements]
         : (md || imageKeys.length > 0)
-        ? buildImageCardElements(md, imageKeys, process.cwd(), localHomeLinkMode, imageMode, renderDiagnostics)
+        ? buildImageCardElements(md, imageKeys, process.cwd(), localHomeLinkMode, imageMode, renderDiagnostics, mermaidWidths)
         : [];
 
 
@@ -19719,10 +19800,6 @@ async function cmdSend(
       const onlyRequesterMentions = !explicitKnownBotMention && mentions.every(mention =>
         mention.open_id === defaultFinalRecipient
         || (mention.open_id === replyTargetSenderOpenId && replyTargetSenderIsBot === false));
-      // A restored record can remain readable (for example via the Linux host
-      // relay). Match the daemon's sandbox exclusion instead of reviving it.
-      const replyCardSandboxed = s.sandbox === true || s.sandbox === 'oncall' || s.sandbox === 'scratch' || process.env.BOTMUX_READ_ISOLATION === '1'
-        || sandboxEnabled();
       const canUseReplyCard = replyKey && !durableCoordinationPrimary
         && !privateReplyEnabled(s, currentTurnId) && !replyCardSandboxed && !sendTopLevel && !overrideChatId && !sendInto
         && !vcMeetingManagedSendOrigin && !attention.requested && !explicitQuote && !noQuote
@@ -19801,7 +19878,13 @@ async function cmdSend(
         let undeliveredProgressHint = '进度已保存到本轮记录；请用 botmux send --response-kind final 发送完整答复。';
         resolveActualDeliveredTargetForLedger = () => replyCardDeliveredTarget;
         let refusedByCard = false;
-        const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
+        const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async (providerUuid, context) => {
+          // A previous process may have left an expired PATCH to send the answer apart.
+          if (context?.standaloneCard) {
+            refusedByCard = true;
+            replyCardDeliveredTarget = createdReplyTarget;
+            return dispatchStandalone(standaloneCard, 'interactive', false, providerUuid, context);
+          }
           const updateCard = () => replyStore.update(replyKey, effectiveResponseKind === 'final'
             ? { kind: 'final', text, card: replyCardJson, source: 'explicit',
                 ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
@@ -19897,8 +19980,8 @@ async function cmdSend(
               feedbackBaseCard = undefined;
               return released.attachmentMessageId;
             }
-            return dispatchPrimaryUnlocked(standaloneCard, 'interactive', undefined,
-              completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : providerUuid);
+            return dispatchStandalone(standaloneCard, 'interactive', false,
+              completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : providerUuid, context);
           }
           // An existing card is PATCHed where it already lives. Never invent
           // that destination from the host turn: daemon-created and historical

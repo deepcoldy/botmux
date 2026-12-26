@@ -3370,6 +3370,54 @@ describe('PUT /api/bot-card-prefs — autoStartExcludedChats', () => {
   });
 });
 
+describe('PUT /api/bot-card-prefs — topicStartConfirm', () => {
+  it('round-trips the default-off switch and ignores non-boolean writes fail-closed', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-topic-start-confirm-'));
+    const configPath = join(dir, 'bots.json');
+    const appId = 'test-topic-start-confirm-app';
+    const prevBotsConfig = process.env.BOTS_CONFIG;
+    try {
+      process.env.BOTS_CONFIG = configPath;
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: appId, larkAppSecret: 'secret', cliId: 'claude-code',
+      }]));
+      loadBotConfigs().forEach((config: any) => registerBot(config));
+      setLarkAppId(appId);
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const base = `http://127.0.0.1:${handle.port}`;
+      const put = (value: unknown) => fetch(`${base}/api/bot-card-prefs`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ topicStartConfirm: value }),
+      });
+
+      expect(await (await fetch(`${base}/api/bot-default-oncall`)).json())
+        .toMatchObject({ topicStartConfirm: false });
+      const on = await put(true);
+      expect(on.status).toBe(200);
+      expect(await on.json()).toMatchObject({ ok: true, topicStartConfirm: true });
+      expect(JSON.parse(readFileSync(configPath, 'utf-8'))[0].topicStartConfirm).toBe(true);
+      expect(getBot(appId).config.topicStartConfirm).toBe(true);
+
+      const off = await put(false);
+      expect(off.status).toBe(200);
+      expect(await off.json()).toMatchObject({ ok: true, topicStartConfirm: false });
+      expect('topicStartConfirm' in JSON.parse(readFileSync(configPath, 'utf-8'))[0]).toBe(false);
+      expect(getBot(appId).config.topicStartConfirm).toBeUndefined();
+
+      const invalid = await put('yes');
+      expect(invalid.status).toBe(400);
+      expect(await invalid.json()).toMatchObject({ ok: false, error: 'no_valid_fields' });
+      expect('topicStartConfirm' in JSON.parse(readFileSync(configPath, 'utf-8'))[0]).toBe(false);
+    } finally {
+      if (handle) await handle.close();
+      handle = null;
+      if (prevBotsConfig === undefined) delete process.env.BOTS_CONFIG;
+      else process.env.BOTS_CONFIG = prevBotsConfig;
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
 describe('PUT /api/bot-card-prefs — autoInviteOwnerOnGroupAdd', () => {
   it('is default-on, persists explicit false, and rejects non-boolean values fail-closed', async () => {
     const dir = mkdtempSync(join(tmpdir(), 'dashboard-ipc-invite-owner-'));

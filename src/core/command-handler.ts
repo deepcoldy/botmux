@@ -8664,6 +8664,16 @@ export async function handleCommand(
           break;
         }
 
+        if (result.kind === 'updated' && result.changed) {
+          // The setting is read while rebuilding the card. Ordinary idle cards
+          // have no periodic repaint, so push the new state to every live card
+          // belonging to this bot and group rather than waiting for another turn.
+          for (const current of activeSessions.values()) {
+            if (current.larkAppId !== appId || current.chatId !== chatId) continue;
+            try { scheduleActiveRuntimePatch(current); } catch { /* card refresh is cosmetic */ }
+          }
+        }
+
         const key = !result.settings.enabled ? 'cmd.context_sharing.progress_off'
           : result.settings.allowHistoryLookup ? 'cmd.context_sharing.on_demand' : 'cmd.context_sharing.progress_on';
         await sessionReply(rootId, t(key, undefined, loc));

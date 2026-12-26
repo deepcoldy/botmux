@@ -572,7 +572,8 @@ describe('contract gateway and real worker boundaries', () => {
   it('emits install-change reclamation after the asynchronous primary suspend completes', async () => {
     const fixtureState = fixture();
     const daemon = fixtureState.ds;
-    daemon.worker = { killed: false, send: vi.fn(), kill: vi.fn() } as any;
+    const worker = { killed: false, send: vi.fn(), kill: vi.fn() };
+    daemon.worker = worker as any;
     daemon.initConfig = { backendType: 'tmux' } as any;
     daemon.session.queuedActivationTail = [{ turnId: 'om_replacement', ownerRuntime: 'new' } as any];
     fixtureState.store.apply(fixtureState.ref, { type: 'worker_online', worker: fixtureState.worker });
@@ -605,6 +606,7 @@ describe('contract gateway and real worker boundaries', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(reclaimed).toHaveBeenCalledOnce();
     expect(reclaimed).toHaveBeenCalledWith(daemon);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend', willReplace: true });
   });
 
   it('wires notifySessionClose into sliced suspend closures and fires it with the suspended reason', async () => {

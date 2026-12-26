@@ -3342,6 +3342,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
       larkAppSecret: 's',
       cliId: 'claude-code',
       allowedUsers: [OWNER],
+      topicStartConfirm: true,
     });
     bot.resolvedAllowedUsers = [OWNER];
   });
@@ -3506,6 +3507,133 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await handleCardAction(cardEvent, deps, APP);
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
     expect(ds?.pendingRepo).toBe(false);
+  });
+
+  it.each([
+    ['ordinary message', 'start in the empty workspace', false],
+    ['initial passthrough command', '/goal ship the fix', false],
+    ['first reply', 'open from a reply', true],
+  ] as const)('keeps the no-repository direct start from %s by default or when topicStartConfirm is off', async (_kind, content, reply) => {
+    const bot = getBot(APP);
+    if (_kind === 'ordinary message') delete bot.config.topicStartConfirm;
+    else bot.config.topicStartConfirm = false;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_empty_workspace_legacy';
+    const messageId = reply ? 'om_empty_workspace_legacy_reply' : anchor;
+    const event = makeEventData(messageId, content, reply ? anchor : undefined);
+    const ctx = makeCtx(anchor, messageId);
+
+    await (reply ? handleThreadReply(event, ctx) : handleNewTopic(event, ctx));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).not.toBe(true);
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    expect(calls.some(call => call[3] === 'interactive')).toBe(false);
+  });
+
+  it('bare /t restores force_topic_ready for an empty model-capable workspace by default', async () => {
+    const bot = getBot(APP);
+    bot.config.topicStartConfirm = false;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_bare_empty_workspace_legacy';
+
+    await handleNewTopic(makeEventData(anchor, '/t'), makeCtx(anchor, anchor));
+
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(activeSessions.size).toBe(0);
+    expect(mocks.replyMessage.mock.calls[0]?.slice(0, 5)).toEqual([
+      APP, anchor, tr('daemon.force_topic_ready', undefined, localeForBot(APP)), 'text', true,
+    ]);
+  });
+
+  it('uses the legacy repository card with direct start when the switch is off', async () => {
+    const bot = getBot(APP);
+    bot.config.topicStartConfirm = false;
+    bot.config.workingDir = mocks.dataDir;
+    mocks.scanMultipleProjects.mockReturnValue([
+      { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
+    ] as any);
+    const anchor = 'om_legacy_repo_picker';
+
+    await handleNewTopic(makeEventData(anchor, 'start with a repository'), makeCtx(anchor, anchor));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).not.toBe(true);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const cardCall = calls.find(call => call[3] === 'interactive');
+    expect(cardCall).toBeDefined();
+    const cardJson = String(cardCall?.[2]);
+    expect(cardJson).toContain(tr('card.repo.title', undefined, localeForBot(APP)));
+    expect(cardJson).toContain(tr('card.btn.skip_repo', undefined, localeForBot(APP)));
+    expect(cardJson).toContain('"action":"skip_repo"');
+    expect(cardJson).not.toContain(tr('card.topic_start.title', undefined, localeForBot(APP)));
+  });
+
+  it('completes an already-staged startup form after the bot switch is turned off', async () => {
+    const bot = getBot(APP);
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    mocks.scanMultipleProjects.mockReturnValue([
+      { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
+    ] as any);
+    const anchor = 'om_staged_before_opt_out';
+    await handleNewTopic(makeEventData(anchor, 'finish the staged opening'), makeCtx(anchor, anchor));
+    const ds: any = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const cardCall = calls.find(call => call[3] === 'interactive');
+    const elements = JSON.parse(String(cardCall?.[2])).body.elements[0].elements;
+    const submit = elements.find((element: { name?: string }) => element.name === 'topic_start_submit');
+
+    bot.config.topicStartConfirm = false;
+    await handleCardAction({
+      operator: { open_id: OWNER },
+      action: {
+        value: submit.value,
+        form_value: { topic_start_path: mocks.dataDir, topic_start_model: 'choose-me' },
+      },
+      context: { open_message_id: ds.repoCardMessageId },
+    }, { activeSessions, sessionReply: async () => 'om_confirmed', lastRepoScan: new Map() }, APP);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds.pendingRepo).toBe(false);
+    expect(ds.session.modelPin?.model).toBe('choose-me');
+  });
+
+  it('keeps the confirmation form when the switch flips off between bare /t precheck and staging', async () => {
+    const bot = getBot(APP);
+    bot.config.topicStartConfirm = true;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_bare_flip_during_admission';
+    const defaultCreateSession = mocks.createSession.getMockImplementation()!;
+    // The precheck passed while on; simulate the toggle being switched off
+    // after admission started but before durable staging reads the bot again.
+    mocks.createSession.mockImplementationOnce((chatId: string, rootMessageId: string, title: string, chatType?: string) => {
+      bot.config.topicStartConfirm = false;
+      return defaultCreateSession(chatId, rootMessageId, title, chatType);
+    });
+
+    await handleNewTopic(makeEventData(anchor, '/t'), makeCtx(anchor, anchor));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const cardCall = calls.find(call => call[3] === 'interactive');
+    expect(cardCall).toBeDefined();
+    expect(String(cardCall?.[2])).toContain(tr('card.topic_start.title', undefined, localeForBot(APP)));
   });
 
   it.each(['fixed workspace', 'unsupported CLI', 'explicit model'] as const)('starts directly with %s', async (kind) => {

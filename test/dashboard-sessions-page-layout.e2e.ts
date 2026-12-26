@@ -151,6 +151,150 @@ describe('sessions page full-height layout in Chromium', () => {
     }
   }
 
+  for (const [width, theme] of [[1440, 'dark'], [1024, 'light']] as const) {
+    it(`dismisses the table columns menu outside while preserving inner edits (${width}px, ${theme})`, async () => {
+      const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), width, theme);
+      try {
+        const menu = page.locator('.session-table-columns-menu');
+        const trigger = menu.locator('summary');
+        const dropdown = menu.getByRole('menu');
+        const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+        await trigger.click();
+        await dropdown.waitFor({ state: 'visible' });
+        const checkboxes = dropdown.locator('input[type="checkbox"]');
+        for (const [index, column] of ['botName', 'cliId'].entries()) {
+          await checkboxes.nth(index).uncheck();
+          await expect.poll(() => page.locator(`th[data-sort="${column}"]`).count()).toBe(0);
+          expect(await isOpen()).toBe(true);
+          expect(await checkboxes.nth(index).isChecked()).toBe(false);
+        }
+        await dropdown.locator('button').click();
+        await expect.poll(() => page.locator('th[data-sort="botName"], th[data-sort="cliId"]').count()).toBe(2);
+        expect(await isOpen()).toBe(true);
+        if (process.env.BOTMUX_TEST_SCREENSHOT_DIR) {
+          await trigger.scrollIntoViewIfNeeded();
+          await page.screenshot({ path: join(process.env.BOTMUX_TEST_SCREENSHOT_DIR, `session-columns-open-${width}.png`), animations: 'disabled' });
+        }
+
+        const stage = page.locator('.sessions-view-stage');
+        const box = (await stage.boundingBox())!;
+        await stage.click({ position: { x: 12, y: box.height - 12 } });
+        await expect.poll(isOpen).toBe(false);
+        await dropdown.waitFor({ state: 'hidden' });
+        if (process.env.BOTMUX_TEST_SCREENSHOT_DIR) {
+          await page.screenshot({ path: join(process.env.BOTMUX_TEST_SCREENSHOT_DIR, `session-columns-closed-${width}.png`), animations: 'disabled' });
+        }
+
+        await trigger.click();
+        await dropdown.waitFor({ state: 'visible' });
+        await trigger.click();
+        await expect.poll(isOpen).toBe(false);
+        await trigger.click();
+        await dropdown.waitFor({ state: 'visible' });
+        await checkboxes.first().focus();
+        await page.keyboard.press('Escape');
+        await expect.poll(isOpen).toBe(false);
+        expect(await trigger.evaluate(element => element === document.activeElement)).toBe(true);
+
+        await trigger.click();
+        await dropdown.waitFor({ state: 'visible' });
+        await page.locator('.sessions-view-toggle button').first().click();
+        await expect.poll(() => menu.count()).toBe(0);
+        await page.locator('.sessions-view-toggle button').last().click();
+        await menu.waitFor({ state: 'visible' });
+        expect(await isOpen()).toBe(false);
+      } finally { await context.close(); }
+    });
+  }
+
+  it('closes the columns menu before keyboard-opened details drawer handles Escape', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      await menu.locator('summary').click();
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+
+      const detailsButton = page.locator('#sessions-table tbody tr[data-id] button.open').first();
+      await detailsButton.focus();
+      expect(await isOpen()).toBe(false);
+
+      await page.keyboard.press('Enter');
+      const drawer = page.locator('#drawer');
+      await drawer.waitFor({ state: 'visible' });
+      await page.keyboard.press('Escape');
+      await drawer.waitFor({ state: 'hidden' });
+      expect(await isOpen()).toBe(false);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('closes the columns menu when keyboard focus moves to the idle cleanup trigger', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      await menu.locator('summary').click();
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+
+      await page.locator('#idle-cleanup-run').focus();
+      expect(await isOpen()).toBe(false);
+
+      await page.keyboard.press('Enter');
+      const popover = page.locator('.idle-cleanup-pop[role="dialog"]');
+      await popover.waitFor({ state: 'visible' });
+      await page.keyboard.press('Escape');
+      await popover.waitFor({ state: 'hidden' });
+      expect(await isOpen()).toBe(false);
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe('idle-cleanup-run');
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('keeps the columns menu open when clicking non-focusable content inside it', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      await menu.locator('summary').click();
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+
+      await menu.locator('.session-table-columns-header span').click();
+      expect(await isOpen()).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('lets the higher idle cleanup overlay own Escape when the columns menu opens later', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      const cleanup = page.locator('.idle-cleanup-pop[role="dialog"]');
+
+      await page.locator('#idle-cleanup-run').focus();
+      await page.keyboard.press('Enter');
+      await cleanup.waitFor({ state: 'visible' });
+
+      await menu.locator('summary').focus();
+      await page.keyboard.press('Enter');
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+      expect(await isOpen()).toBe(true);
+
+      await page.keyboard.press('Escape');
+      await cleanup.waitFor({ state: 'hidden' });
+      expect(await isOpen()).toBe(true);
+
+      await page.keyboard.press('Escape');
+      await expect.poll(isOpen).toBe(false);
+    } finally {
+      await context.close();
+    }
+  });
+
   for (const view of ['kanban', 'table'] as const) {
     it(`${view} combines independent scope and task choices, with linked chips and zero-result recovery`, async () => {
       const sample = [
