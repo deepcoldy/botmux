@@ -1,6 +1,8 @@
 import { claudePromptSuggestion } from '../../utils/claude-prompt-suggestion.js';
-import { darwinReadProcessLstart } from '../../utils/darwin-libproc.js';
+import { DARWIN_SZOMB, darwinReadLiveProcessBsdInfo, darwinReadProcessLstart } from '../../utils/darwin-libproc.js';
 import { FLEET_LSTART_UTC_V1_PREFIX, readFleetDurableProcessIdentity } from '../../utils/process-identity.js';
+import { procStatFieldsAfterComm } from '../../utils/proc-stat.js';
+import { probeProcessOpenFiles, type ProcessOpenFilesProbe } from '../../utils/process-open-files.js';
 import { stripBotmuxEnvelopeBlocks, unwrapBotmuxTaskTags } from '../../utils/prompt-display-strip.js';
 import { randomBytes } from 'node:crypto';
 import {
@@ -791,16 +793,27 @@ interface OpenClaudeSessionFiles {
   transcriptPaths: string[];
 }
 
-function probeOpenClaudeSessionFiles(pid: number, dataDir: string): OpenClaudeSessionFiles {
-  const empty: OpenClaudeSessionFiles = { sessionIds: [], transcriptPaths: [] };
-  if (!Number.isInteger(pid) || pid <= 0) return empty;
-  if (process.platform !== 'linux') return empty;
+/** The raw open-file paths of a Linux process, or undefined when its fd table
+ *  is unreadable (a gone process, or permission refused). */
+function readLinuxProcOpenFilePaths(pid: number): string[] | undefined {
   let entries: string[];
   try {
     entries = readdirSync(`/proc/${pid}/fd`);
   } catch {
-    return empty;
+    return undefined;
   }
+  const targets: string[] = [];
+  for (const name of entries) {
+    try {
+      targets.push(readlinkSync(`/proc/${pid}/fd/${name}`));
+    } catch {
+      // The descriptor closed between readdir and readlink.
+    }
+  }
+  return targets;
+}
+
+function classifyOpenClaudeSessionFiles(targets: readonly string[], dataDir: string): OpenClaudeSessionFiles {
   const canonicalDataDir = realpathCwd(dataDir);
   const tasksPrefixes = [...new Set([dataDir, canonicalDataDir])]
     .map(root => join(root, 'tasks') + '/');
@@ -811,13 +824,7 @@ function probeOpenClaudeSessionFiles(pid: number, dataDir: string): OpenClaudeSe
     .map(name => `/${name}/projects/`);
   const sessionIds = new Set<string>();
   const transcriptPaths = new Set<string>();
-  for (const name of entries) {
-    let target: string;
-    try {
-      target = readlinkSync(`/proc/${pid}/fd/${name}`);
-    } catch {
-      continue;
-    }
+  for (const target of targets) {
     const tasksPrefix = tasksPrefixes.find(prefix => target.startsWith(prefix));
     if (tasksPrefix) {
       const sid = target.slice(tasksPrefix.length).split('/')[0];
@@ -839,6 +846,15 @@ function probeOpenClaudeSessionFiles(pid: number, dataDir: string): OpenClaudeSe
     if (relative.split('/').length === 2) transcriptPaths.add(target);
   }
   return { sessionIds: [...sessionIds], transcriptPaths: [...transcriptPaths] };
+}
+
+function probeOpenClaudeSessionFiles(pid: number, dataDir: string): OpenClaudeSessionFiles {
+  const empty: OpenClaudeSessionFiles = { sessionIds: [], transcriptPaths: [] };
+  if (!Number.isInteger(pid) || pid <= 0) return empty;
+  if (process.platform !== 'linux') return empty;
+  const targets = readLinuxProcOpenFilePaths(pid);
+  if (targets === undefined) return empty;
+  return classifyOpenClaudeSessionFiles(targets, dataDir);
 }
 
 /** Linux-only: probe `/proc/<pid>/fd` for any signal that reveals Claude's
@@ -867,15 +883,121 @@ export function findOpenClaudeTranscriptPaths(pid: number, dataDir: string = DEF
   return probeOpenClaudeSessionFiles(pid, dataDir).transcriptPaths;
 }
 
-/** Whether the record's start time is the live process's. Claude records
- *  /proc's starttime on Linux and `ps` lstart in UTC on macOS. */
-function pidStateStartMatches(pid: number, recorded: string): boolean {
-  if (process.platform !== 'darwin') return readProcStarttime(pid) === recorded;
+export type ClaudeLiveProcessState = 'live' | 'zombie' | 'gone';
+
+/** Liveness from the OS, distinguishing a zombie (whose birth time and pid
+ *  record survive until it is reaped) from a live process and from an
+ *  exited/unreadable one. Anything other than `live` must fail closed. */
+function readClaudeProcessState(pid: number, platform: NodeJS.Platform): ClaudeLiveProcessState {
+  if (platform === 'linux') {
+    let raw: string;
+    try {
+      raw = readFileSync(`/proc/${pid}/stat`, 'utf8');
+    } catch {
+      return 'gone';
+    }
+    const state = procStatFieldsAfterComm(raw)?.[0];
+    if (!state) return 'gone';
+    if (state === 'Z') return 'zombie';
+    if (state === 'X' || state === 'x') return 'gone';
+    return 'live';
+  }
+  if (platform === 'darwin') {
+    let info: ReturnType<typeof darwinReadLiveProcessBsdInfo>;
+    try {
+      info = darwinReadLiveProcessBsdInfo(pid, { includeZombie: true });
+    } catch {
+      return 'gone';
+    }
+    if (!info) return 'gone';
+    return info.status === DARWIN_SZOMB ? 'zombie' : 'live';
+  }
+  return 'gone';
+}
+
+/** A failed lsof can consume its whole timeout while the transcript bridge
+ *  polls every second. Back off failures per pid; never cache successful fd
+ *  evidence, which must remain live across in-pane session rotation. */
+const DARWIN_OPEN_FILE_FAILURE_RETRY_MS = 30_000;
+const DARWIN_OPEN_FILE_RETRY_CACHE_MAX = 64;
+const darwinOpenFileFailures = new Map<number, { procStart: string; retryAt: number }>();
+
+/** All filesystem paths the process currently holds open, or undefined when
+ *  the open-file probe is unavailable or incomplete (identity checks fail
+ *  closed). Darwin failures back off so a stalled lsof cannot block every tick. */
+function readClaudeOpenFilePaths(
+  pid: number,
+  platform: NodeJS.Platform,
+  procStart: string,
+  options: ClaudeLiveSessionIdentityOptions,
+): string[] | undefined {
+  if (platform !== 'linux' && platform !== 'darwin') return undefined;
+  const now = platform === 'darwin' ? (options.now?.() ?? Date.now()) : undefined;
+  if (platform === 'darwin') {
+    const failure = darwinOpenFileFailures.get(pid);
+    if (failure) {
+      if (failure.procStart === procStart && failure.retryAt > now!) return undefined;
+      // A new incarnation of the same pid never inherits the old one's stall.
+      darwinOpenFileFailures.delete(pid);
+    }
+  }
+  const probe = options.probeOpenFiles ? options.probeOpenFiles(pid) : probeProcessOpenFiles(pid);
+  if (probe.status === 'ok' && !probe.refused) {
+    if (platform === 'darwin') darwinOpenFileFailures.delete(pid);
+    return probe.targets;
+  }
+  if (platform === 'darwin') {
+    darwinOpenFileFailures.delete(pid);
+    darwinOpenFileFailures.set(pid, { procStart, retryAt: now! + DARWIN_OPEN_FILE_FAILURE_RETRY_MS });
+    if (darwinOpenFileFailures.size > DARWIN_OPEN_FILE_RETRY_CACHE_MAX) {
+      const oldest = darwinOpenFileFailures.keys().next().value as number | undefined;
+      if (oldest !== undefined) darwinOpenFileFailures.delete(oldest);
+    }
+  }
+  return undefined;
+}
+
+/** Live process start token rendered in the same format Claude records in
+ *  `procStart`: Linux `/proc/<pid>/stat` starttime, macOS `ps` lstart in UTC. */
+function readLiveProcessStartToken(pid: number, platform: NodeJS.Platform): string | undefined {
+  if (platform !== 'darwin') return readProcStarttime(pid) ?? undefined;
   let live: string | undefined;
   // Polled every second until the session is bound: spawn `ps` only as a fallback.
   try { live = darwinReadProcessLstart(pid, 'UTC0', { allowNodeBridge: false }); } catch { /* fall back */ }
   live ??= readFleetDurableProcessIdentity(pid)?.slice(FLEET_LSTART_UTC_V1_PREFIX.length);
-  return live?.replace(/\s+/g, ' ') === recorded.replace(/\s+/g, ' ');
+  return live;
+}
+
+export interface ClaudeLiveSessionIdentityOptions {
+  /** Platform override for tests; defaults to process.platform. */
+  platform?: NodeJS.Platform;
+  /** Raw open-file paths held by pid; undefined means the probe is unavailable
+   *  and the identity check fails closed. */
+  listOpenFilePaths?: (pid: number) => string[] | undefined;
+  /** Complete probe injection for deterministic refusal/backoff tests. */
+  probeOpenFiles?: (pid: number) => ProcessOpenFilesProbe;
+  /** Clock for the Darwin failure backoff; defaults to Date.now. */
+  now?: () => number;
+  /** Process liveness: only `live` may produce a native session id. */
+  processState?: (pid: number) => ClaudeLiveProcessState;
+  /** Live process start token in the same format as the record's procStart. */
+  readStartToken?: (pid: number) => string | undefined;
+}
+
+/** Whether the record's start time is the live process's. Claude records
+ *  /proc's starttime on Linux and `ps` lstart in UTC on macOS. */
+function pidStateStartMatches(
+  pid: number,
+  recorded: string,
+  platform: NodeJS.Platform,
+  options: ClaudeLiveSessionIdentityOptions,
+): boolean {
+  const live = options.readStartToken
+    ? options.readStartToken(pid)
+    : readLiveProcessStartToken(pid, platform);
+  if (live === undefined) return false;
+  if (platform !== 'darwin') return live === recorded;
+  return live.replace(/\s+/g, ' ').trim() === recorded.replace(/\s+/g, ' ').trim();
 }
 
 /** The conversation a live Claude process itself declares, for its runtime
@@ -886,15 +1008,36 @@ function pidStateStartMatches(pid: number, recorded: string): boolean {
  *  nothing. Any session file the process holds open must be that same
  *  conversation: a pre-2.1.305 record keeps its spawn-time id across `/clear`,
  *  and an answer that disagrees with what the process has open is no answer.
- *  That last check needs /proc, so on macOS such a pre-2.1.305 record passes. */
-export function readClaudeLiveSessionId(pid: number, dataDir: string = DEFAULT_CLAUDE_DATA_DIR): string | undefined {
+ *  Linux reads `/proc/<pid>/fd`; macOS uses the bounded lsof open-file probe.
+ *  Zombies and exited/unreadable processes always fail closed, and an
+ *  unavailable open-file probe also yields no answer. */
+export function readClaudeLiveSessionId(
+  pid: number,
+  dataDir: string = DEFAULT_CLAUDE_DATA_DIR,
+  options: ClaudeLiveSessionIdentityOptions = {},
+): string | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
+  const platform = options.platform ?? process.platform;
   const parsed: any = readClaudePidState(claudePidStatePath(pid, dataDir));
   if (!parsed || typeof parsed !== 'object' || parsed.pid !== pid) return undefined;
   if (typeof parsed.sessionId !== 'string' || !SESSION_UUID_RE.test(parsed.sessionId)) return undefined;
-  if (typeof parsed.procStart !== 'string' || !pidStateStartMatches(pid, parsed.procStart)) return undefined;
-  const open = findOpenClaudeSessionIds(pid, dataDir);
-  if (open.some(sid => sid !== parsed.sessionId)) return undefined;
+  const readProcessState = () => options.processState
+    ? options.processState(pid)
+    : readClaudeProcessState(pid, platform);
+  if (readProcessState() !== 'live') return undefined;
+  if (typeof parsed.procStart !== 'string'
+    || !pidStateStartMatches(pid, parsed.procStart, platform, options)) return undefined;
+  const openTargets = options.listOpenFilePaths
+    ? options.listOpenFilePaths(pid)
+    : readClaudeOpenFilePaths(pid, platform, parsed.procStart, options);
+  if (openTargets === undefined) return undefined;
+  const open = classifyOpenClaudeSessionFiles(openTargets, dataDir);
+  if (open.sessionIds.some(sid => sid !== parsed.sessionId)) return undefined;
+  // lsof/procfs enumeration can be slow enough for the process to die or the
+  // pid to be recycled. Only a still-live, same-incarnation process may return
+  // the identity validated by the fd evidence above.
+  if (readProcessState() !== 'live'
+    || !pidStateStartMatches(pid, parsed.procStart, platform, options)) return undefined;
   return parsed.sessionId;
 }
 
