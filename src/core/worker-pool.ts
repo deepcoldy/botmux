@@ -24944,6 +24944,10 @@ export async function transferSession(
   ds.session.rootMessageId = targetRootMessageId;
   // The native topic ID belongs to the old routing anchor, even within the same chat.
   delete ds.session.larkThreadId;
+  // A direct-chat peer (or remembered group name) belongs to the old chat. Keep
+  // it for a same-chat topic move. Cross-chat moves persist an explicit empty
+  // tombstone so identity-cache fallback cannot resurrect the previous peer.
+  if (oldChatId !== targetChatId) ds.session.chatDisplayName = '';
   ds.session.scope = targetScope;
   ds.session.chatType = targetChatType;
   ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;

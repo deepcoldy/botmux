@@ -1289,7 +1289,9 @@ export interface Session {
    * session-tag writer may create, advance, replace, or clear this field. */
   sessionTag?: SessionTagState;
   /** Best-effort human-readable chat name. Group sessions use the Lark group
-   *  name when available; p2p sessions fall back to the initiating user name. */
+   *  name when available; p2p sessions fall back to the initiating user name.
+   *  An explicit empty string is a cross-chat relay tombstone: suppress identity
+   *  fallback until the destination chat supplies a fresh name. */
   chatDisplayName?: string;
   /** Immutable first sender, scoped to this bot and session; a user-created thread does not inherit its task's creator. */
   creatorOpenId?: string;
