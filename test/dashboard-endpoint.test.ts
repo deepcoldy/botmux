@@ -886,7 +886,7 @@ describe('discovery is bounded (real sockets)', () => {
     await new Promise<void>(r => probe.listen(0, '127.0.0.1', () => r()));
     const released = (probe.address() as import('node:net').AddressInfo).port;
     await new Promise<void>(r => probe.close(() => r()));
-    expect(await loopbackPortIsDead(released)).toBe(true);
+    expect((await waitForLoopbackPortsDead([released]))[0]).toBe(true);
 
     // The contiguous block holds EVERY port: each accepts a connection, no gaps.
     const span = 6;
