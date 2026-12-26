@@ -2344,7 +2344,7 @@ describe('/rename production routing — must not pre-create a session (review P
 
   it('offers recent workspaces from the same human and group when a real topic opens', async () => {
     const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
-      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true, topicStartConfirm: true });
     bot.resolvedAllowedUsers = [OWNER];
     const order = ['other', 'first', 'second', 'foreign', 'third', 'fourth', 'other-bot', 'new', 'other-assistant'];
     mocks.scanMultipleProjects.mockReturnValue(order.map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
@@ -2383,7 +2383,7 @@ describe('/rename production routing — must not pre-create a session (review P
 
   it('still sends the full workspace picker when recent history cannot be read', async () => {
     const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
-      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true, topicStartConfirm: true });
     bot.resolvedAllowedUsers = [OWNER];
     mocks.scanMultipleProjects.mockReturnValue(['one', 'two'].map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
     const store = await import('../src/services/session-store.js');
@@ -2408,6 +2408,7 @@ describe('/rename production routing — must not pre-create a session (review P
       allowedUsers: [OWNER],
       workingDirs: ['/tmp'],
       disableStreamingCard: true,
+      topicStartConfirm: true,
     });
     bot.resolvedAllowedUsers = [OWNER];
     mocks.scanMultipleProjects.mockReturnValue([{
@@ -5558,6 +5559,28 @@ describe('document comment canonical ownership and single-flight delivery', () =
       }),
     ]);
     removeDocSubscription(config.session.dataDir, APP, sub.fileToken);
+  });
+
+  it('pins the doc-watch bound directory on a dead-worker refork so default-follow cannot override it', async () => {
+    // A session that had been following the bot default carries source
+    // 'bot-default'. The /watch-comment --dir binding is an explicit choice;
+    // the prewarm write must reclassify it as pinned instead of leaving the
+    // stale source that makes the next cold fork re-resolve the default.
+    const fileToken = `doc-prewarm-pin-${Date.now()}`;
+    const sub = { ...docSub(fileToken), workingDir: '/data00/projects/doc-repo' };
+    const ds = seedThreadSession(sub.sessionAnchor, 'prewarm pin');
+    const defaultDir = `/opt/botmux/versions/${'a'.repeat(40)}/bots/assistant`;
+    ds.workingDir = defaultDir;
+    ds.session.workingDir = defaultDir;
+    ds.session.workingDirSource = 'bot-default';
+    mocks.forkWorker.mockClear();
+
+    await expect(prewarmDocCommentSession(ds, sub)).resolves.toBeUndefined();
+
+    expect(ds.session.workingDir).toBe('/data00/projects/doc-repo');
+    expect(ds.session.workingDirSource).toBe('pinned');
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    removeDocSubscription(config.session.dataDir, APP, fileToken);
   });
 
   it('hands concurrent replies on one new comment thread to a single auto-created session', async () => {

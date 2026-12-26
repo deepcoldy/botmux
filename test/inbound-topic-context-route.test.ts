@@ -495,8 +495,8 @@ describe('inbound topic context & bare-@mention (real daemon routes)', () => {
   });
 
   it('strictly respects /context-sharing strict and on-demand policies on real daemon routes', async () => {
-    await setGroupContextSettings(CHAT_STRICT, { enabled: true, allowHistoryLookup: false });
-    await setGroupContextSettings(CHAT_ONDEMAND, { enabled: true, allowHistoryLookup: true });
+    for (const app of [APP_CLAUDE, APP_CODEX]) await setGroupContextSettings(app, CHAT_STRICT, { enabled: true, allowHistoryLookup: false });
+    for (const app of [APP_CLAUDE, APP_CODEX]) await setGroupContextSettings(app, CHAT_ONDEMAND, { enabled: true, allowHistoryLookup: true });
 
     // strict: bare @ in an existing topic must NOT mention botmux history or botmux quoted.
     const strictBare = makeInbound({

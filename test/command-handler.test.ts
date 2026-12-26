@@ -305,6 +305,11 @@ vi.mock('../src/core/project-group-command.js', async importOriginal => {
   return { ...actual, runProjectGroupSlashCommand: vi.fn(actual.runProjectGroupSlashCommand) };
 });
 
+vi.mock('../src/core/group-context-command.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/core/group-context-command.js')>();
+  return { ...actual, runGroupContextSlashCommand: vi.fn(actual.runGroupContextSlashCommand) };
+});
+
 vi.mock('../src/services/project-scanner.js', () => ({
   scanProjects: vi.fn(() => []),
   scanMultipleProjects: vi.fn(() => []),
@@ -492,6 +497,7 @@ vi.mock('../src/utils/logger.js', () => ({
 vi.mock('../src/core/worker-pool.js', () => ({
   resetSessionCodexModelSelection: vi.fn(() => true),
   scheduleStreamingCardTitlePatch: vi.fn(() => false),
+  scheduleActiveRuntimePatch: vi.fn(() => true),
   killWorker: vi.fn(),
   teardownAuthoritativePersistentBackingBeforeClose: vi.fn(),
   suspendWorker: vi.fn(() => false),
@@ -959,6 +965,7 @@ import { createHash } from 'node:crypto';
 import { codexHome } from '../src/services/codex-paths.js';
 import { scanMultipleProjects, describeProjectDir } from '../src/services/project-scanner.js';
 import { runProjectGroupSlashCommand } from '../src/core/project-group-command.js';
+import { runGroupContextSlashCommand } from '../src/core/group-context-command.js';
 import { readGlobalConfig, repoPickerScanOptions } from '../src/global-config.js';
 import { createRepoWorktree, pushWorktreeBranch, isLinkedWorktree, mainWorktreeFor, removeRepoWorktree, withWorktreeTargetLock, worktreeRootFor, worktreeSafetyStatus } from '../src/services/git-worktree.js';
 import { discoverAdoptableSessions, validateAdoptTarget } from '../src/core/session-discovery.js';
@@ -1877,6 +1884,45 @@ describe('/project status', () => {
     const reply = String(vi.mocked(deps.sessionReply).mock.calls.at(-1)?.[1]);
     expect(reply).toContain(body + ' · executing');
     expect(reply).not.toContain('[task:');
+  });
+});
+
+describe('/context-sharing live card refresh', () => {
+  it('repaints every active session for the updated bot and chat only', async () => {
+    vi.mocked(getBot).mockImplementation(((id?: string) => ({
+      ...defaultGetBot(id), resolvedAllowedUsers: ['ou_sender'],
+    })) as any);
+    onTestFinished(() => { vi.mocked(getBot).mockImplementation(defaultGetBot as any); });
+    vi.mocked(runGroupContextSlashCommand).mockResolvedValueOnce({
+      kind: 'updated', enabled: true, changed: true,
+      settings: { enabled: true, allowHistoryLookup: true },
+    } as any);
+    onTestFinished(() => { vi.mocked(runGroupContextSlashCommand).mockReset(); });
+
+    const target = makeDaemonSession();
+    const sameGroup = makeDaemonSession({
+      session: makeSession({ sessionId: 'sess-same-group', rootMessageId: 'om_same_group' }),
+    });
+    const otherBot = makeDaemonSession({
+      larkAppId: 'app-2',
+      session: makeSession({ sessionId: 'sess-other-bot', rootMessageId: 'om_other_bot' }),
+    });
+    const otherChat = makeDaemonSession({
+      chatId: 'oc_other_chat',
+      session: makeSession({ sessionId: 'sess-other-chat', rootMessageId: 'om_other_chat', chatId: 'oc_other_chat' }),
+    });
+    const deps = makeDeps(target);
+    deps.activeSessions.set(sessionKey('om_same_group', LARK_APP_ID), sameGroup);
+    deps.activeSessions.set(sessionKey('om_other_bot', 'app-2'), otherBot);
+    deps.activeSessions.set(sessionKey('om_other_chat', LARK_APP_ID), otherChat);
+    const { scheduleActiveRuntimePatch } = await import('../src/core/worker-pool.js');
+    vi.mocked(scheduleActiveRuntimePatch).mockClear();
+    onTestFinished(() => { vi.mocked(scheduleActiveRuntimePatch).mockClear(); });
+
+    await handleCommand('/context-sharing', ROOT_ID,
+      makeLarkMessage('/context-sharing on', { chatId: CHAT_ID }), deps, LARK_APP_ID);
+
+    expect(vi.mocked(scheduleActiveRuntimePatch).mock.calls.map(call => call[0])).toEqual([target, sameGroup]);
   });
 });
 
@@ -9422,6 +9468,7 @@ describe('handleCommand', () => {
       // carry workingDir so a later restore() doesn't fall back to the bot's
       // default cwd and break `claude --resume`.
       const ds = makeDaemonSession({ pendingRepo: false });
+      ds.session.workingDirSource = 'bot-default';
       const deps = makeDeps(ds);
       deps.lastRepoScan.set(CHAT_ID, [
         { name: 'project-a', path: '/home/testuser/project-a', branch: 'main' },
@@ -9429,6 +9476,7 @@ describe('handleCommand', () => {
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo 1'), deps, LARK_APP_ID);
 
+      expect(ds.session.workingDirSource).toBe('pinned');
       expect(ds.session.workingDir).toBe('/home/testuser/project-a');
       expect(ds.session.larkAppId).toBe(LARK_APP_ID);
       // updateSession must be called AFTER createSession with workingDir set.
@@ -9626,10 +9674,12 @@ describe('handleCommand', () => {
         { name: 'homelab', path: '/home/testuser/homelab', branch: 'main' },
       ]);
       const ds = makeDaemonSession({ pendingRepo: true, pendingPrompt: '', worker: null });
+      ds.session.workingDirSource = 'bot-default';
       const deps = makeDeps(ds);
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo homelab'), deps, LARK_APP_ID);
 
+      expect(ds.session.workingDirSource).toBe('pinned');
       expect(ds.workingDir).toBe('/home/testuser/homelab');
       expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
       expect(buildNewTopicCliInput).not.toHaveBeenCalled();
@@ -9639,6 +9689,28 @@ describe('handleCommand', () => {
     });
 
 
+
+    it('rolls back the prior workingDirSource when a `/repo <name>` launch is rejected', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(scanMultipleProjects).mockReturnValue([
+        { name: 'homelab', path: '/home/testuser/homelab', branch: 'main' },
+      ]);
+      const priorDir = '/home/testuser/prior-default';
+      const ds = makeDaemonSession({ pendingRepo: true, pendingPrompt: '', worker: null, workingDir: priorDir });
+      ds.session.workingDir = priorDir;
+      ds.session.workingDirSource = 'bot-default';
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockReturnValueOnce(false);
+
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo homelab'), deps, LARK_APP_ID);
+
+      // The failed selection must restore both the path and its source so a
+      // rejected launch does not permanently pin a default-following session.
+      expect(ds.workingDir).toBe(priorDir);
+      expect(ds.session.workingDir).toBe(priorDir);
+      expect(ds.session.workingDirSource).toBe('bot-default');
+      expect(ds.pendingRepo).toBe(true);
+    });
 
     it('`/repo here` starts a pending session in its already-pinned current directory', async () => {
       const ds = makeDaemonSession({

@@ -128,6 +128,7 @@ import {
   isSignedPersonalSubstituteMessage,
   isUnprefixedMentionlessCandidate,
   matchPersonalSubstitutePrefix,
+  matchesOwnerCommand,
   personalSubstituteTrustAdmission,
   resolveEffectiveSubstituteMode,
   type EffectiveSubstituteMode,
@@ -145,6 +146,7 @@ import {
   notePersonalSubstituteOwnerSpoke,
   personalSubstituteOwnerSpokeAt,
   isPersonalSubstituteOwnerMessage,
+  isPersonalSubstituteOwnerOutboundEcho,
 } from '../../services/personal-substitute-state-store.js';
 import { buildGrantCard } from './card-builder.js';
 import { normalizeGrantTargetName, type GrantTarget, type GrantTargetIdentity } from './grant-target.js';
@@ -2970,6 +2972,52 @@ function substituteTargetMatchesMention(target: {
 // 在话题外回复）。这类消息一律不触发替身，避免转发误触发。
 const SUBSTITUTE_TRIGGER_MESSAGE_TYPES = new Set(['text', 'post']);
 
+function personalGateText(message: any): string {
+  return stripLeadingMentions((extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? []).trim();
+}
+
+// A native signature @ also addresses the ordinary Bot. The receive event
+// can beat the send receipt, so reconstruct the signed suffix before routing.
+function isPersonalPostEcho(larkAppId: string, message: any, sender: any): boolean {
+  const msgType = message.message_type ?? message.msg_type;
+  if ((msgType !== 'post' && msgType !== 'text') || sender?.sender_type !== 'user') return false;
+  // Provider IDs remain authoritative after a mode or owner change.
+  if (isPersonalSubstituteOwnerMessage(larkAppId, message.chat_id, message.message_id)) return true;
+  // The exact pre-POST body closes the race before that ID is persisted, including
+  // the oversized raw-text fallback. Only rich posts need signature reconstruction.
+  if (isPersonalSubstituteOwnerOutboundEcho(larkAppId, message, sender)) return true;
+  if (msgType !== 'post') return false;
+  const mode = resolveEffectiveSubstituteMode(larkAppId);
+  if (!mode?.personalSubstitute) return false;
+  const identity = {
+    openId: sender.sender_id?.open_id, unionId: sender.sender_id?.union_id,
+    userId: sender.sender_id?.user_id, senderType: sender.sender_type,
+  };
+  if (!isPersonalSubstituteOwnerSender(mode, identity)) return false;
+  const { botOpenId: self, botName } = getBot(larkAppId);
+  try {
+    const body = resolvePostBody(JSON.parse(message.content));
+    for (const row of body.content) {
+      if (!Array.isArray(row)) continue;
+      for (const [i, node] of row.entries()) {
+        if (node?.tag !== 'at') continue;
+        const id = node.user_id;
+        const isSelf = id === larkAppId || (self && (id === self || message.mentions?.some(
+          (m: any) => m.key === id && mentionOpenId(m) === self)));
+        if (!isSelf) continue;
+        row[i] = { tag: 'text', text: '@{{bot}}' };
+      }
+    }
+    // Preserve row boundaries (including empty signature lines) and link
+    // destinations without changing ordinary command/mention routing.
+    const text = body.content.map(row => extractPostListenerText({ content: [row] }) || ' ').join('\n');
+    if (isSignedPersonalSubstituteMessage(mode, identity, text)) return true;
+    // The sender falls back to a literal bot name when no scoped ID is known.
+    return !!mode.personalSubstitute.ownerSendSignature?.includes('@{{bot}}')
+      && isSignedPersonalSubstituteMessage(mode, identity, text.replaceAll('@' + (botName || 'bot'), '@{{bot}}'));
+  } catch { return false; }
+}
+
 function observePersonalSubstituteOwnerMessage(larkAppId: string, data: any): void {
   const mode = resolveEffectiveSubstituteMode(larkAppId);
   if (!mode?.personalSubstitute || (mode.personalSubstitute.ownerPresencePauseMinutes ?? 0) <= 0) return;
@@ -3071,12 +3119,13 @@ export function resolveSubstituteTrigger(
     },
     disclosure: cfg.disclosure ?? 'prefix',
   });
-  const candidate = mention ?? ((chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
+  const text = personalGateText(message);
+  const ownerCommand = chatType === 'group' && !mention
+    && matchesOwnerCommand(cfg, message.chat_id, sender?.sender_type, sender?.sender_id?.open_id, text);
+  const candidate = mention ?? ((ownerCommand || chatType === 'p2p' || cfg.personalSubstitute.requireMention === false)
     ? synthetic() : undefined);
   if (!candidate) return undefined;
 
-  const rawText = extractMessageTextForRouting(message) ?? '';
-  const text = stripLeadingMentions(rawText.trim(), message?.mentions ?? []).trim();
   const signatureText = extractPostSignatureText(message) ?? text;
   const senderIdentity = {
     openId: sender?.sender_id?.open_id,
@@ -3120,6 +3169,7 @@ export function resolveSubstituteTrigger(
     },
     ownerPolicy: {
       personal: true,
+      ...(ownerCommand ? { ownerCommand: true as const } : {}),
       transport: cfg.personalSubstitute.transport ?? 'plugin',
       personalOwner: {
         ...(target.openId ? { openId: target.openId } : {}),
@@ -9181,6 +9231,7 @@ export function createLarkEventDispatcherRuntime(
       const chatId = message.chat_id;
       const chatType = (message.chat_type === 'p2p' ? 'p2p' : 'group') as 'group' | 'p2p';
       const messageId = message.message_id;
+      if (isPersonalPostEcho(larkAppId, message, sender)) return;
       const visibleThreadReply = larkThreadReply(message);
       if (visibleThreadReply) {
         rememberVisibleThreadMessage(larkAppId, visibleThreadReply.rootMessageId, messageId);
@@ -10206,7 +10257,7 @@ export function createLarkEventDispatcherRuntime(
         && SUBSTITUTE_TRIGGER_MESSAGE_TYPES.has(message.message_type ?? message.msg_type)
         && !substituteMention
         && !!matchPersonalSubstitutePrefix(
-          stripLeadingMentions((extractMessageTextForRouting(message) ?? '').trim(), message?.mentions ?? []).trim(),
+          personalGateText(message),
           substituteCfg.personalSubstitute.triggerPrefixes,
         );
       // Explicitly disabling both @mention and prefix requirements makes every
@@ -10416,7 +10467,8 @@ export function createLarkEventDispatcherRuntime(
           && chatType === 'group'
           && (!!substituteMention
             || personalMentionlessPrefixCandidate
-            || (personalMentionlessUnprefixedCandidate && !!substituteChatMode))) {
+            || (personalMentionlessUnprefixedCandidate && !!substituteChatMode)
+            || matchesOwnerCommand(substituteCfg, chatId, sender.sender_type, senderOpenId, personalGateText(message)))) {
         logger.info(`[personal-substitute:${larkAppId}] trigger gates kept message silent msg=${messageId.substring(0, 12)} chat=${chatId.substring(0, 12)}`);
         return;
       }
@@ -10440,7 +10492,11 @@ export function createLarkEventDispatcherRuntime(
         }
       }
       const isolateSubstituteTopics = substituteChatMode === 'group'
-        && getBot(larkAppId).config.substituteTopicSessions === true;
+        && (getBot(larkAppId).config.substituteTopicSessions === true
+          // A group may already own an unrestricted app-server. Never reuse
+          // that runner or its context for a personal reply.
+          || (getBot(larkAppId).config.cliId === 'codex-app' && substituteCfg?.personalSubstitute
+            && substituteCfg.readOnlyTools === true));
       // A direct bot request keeps the regular-group policy even if the user
       // also mentions a configured substitute target in the same message.
       if (isolateSubstituteTopics && explicitlyMentionedThisBot) substituteTrigger = undefined;

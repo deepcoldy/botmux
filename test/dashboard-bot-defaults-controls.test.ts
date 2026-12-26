@@ -1,4 +1,4 @@
-import React, { createElement } from 'react';
+import React, { createElement, useState } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import TestRenderer, { act } from 'react-test-renderer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -6,6 +6,7 @@ import {
   AgentManagedLock,
   AutoStartControls,
   BotAgentSection,
+  BotDefaultsCard,
   BotDefaultsPage,
   buildSubstituteTarget,
   PromptInjectionSection,
@@ -13,6 +14,9 @@ import {
   ReplyDeliverySection,
   SessionTagSection,
   StartupCommandsSection,
+  patchCardPrefsFromBody,
+  serializeCardPrefSave,
+  type PatchBot,
   startupCommandsAgentDrift,
   zeroPromptSupportedFor,
 } from '../src/dashboard/web/bot-defaults-page.js';
@@ -632,6 +636,152 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinCommandEnabled: true });
   });
 
+  it('AutoStartControls no longer hosts the topic startup confirmation switch', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const element = (appId: string) => createElement(AutoStartControls, {
+      bot: { larkAppId: appId, topicStartConfirm: true }, putCardPref,
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(element('app_a')); });
+    activeRenderers.push(renderer);
+    // The switch moved to the working-directory mode card (off mode only); the
+    // auto-topic toggle that shares this fragment still saves via card-prefs.
+    expect(renderer.root.findAllByProps({ 'data-action': 'toggle-topic-start-confirm' })).toHaveLength(0);
+    await act(async () => {
+      renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' }).props.onChange(
+        { currentTarget: { checked: true }, target: { checked: true } },
+      );
+    });
+    expect(putCardPref).toHaveBeenLastCalledWith({ autoStartOnNewTopic: true });
+  });
+
+  it('does not roll back a different bot when the previous bot save fails after switching', async () => {
+    let rejectA: ((value: unknown) => void) | undefined;
+    const putCardPref = vi.fn((patch: { autoStartOnNewTopic?: boolean }) => {
+      if (patch.autoStartOnNewTopic === true) {
+        return new Promise(resolve => {
+          rejectA = () => resolve({ ok: false, status: 500, body: { error: 'write failed' } });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
+    });
+    const element = (appId: string, enabled?: boolean) => createElement(AutoStartControls, {
+      bot: { larkAppId: appId, autoStartOnNewTopic: enabled },
+      putCardPref,
+      flat: true,
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(element('app_a', false)); });
+    activeRenderers.push(renderer);
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
+
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    // A's PUT is still pending; switch to bot B which is already on.
+    act(() => renderer.update(element('app_b', true)));
+    expect(toggle().props.checked).toBe(true);
+
+    await act(async () => { rejectA?.(); });
+
+    // A's late failure must not overwrite B's loaded value.
+    expect(toggle().props.checked).toBe(true);
+  });
+
+  it('does not let an older failed save roll back a newer save after A→B→A switching', async () => {
+    const deferred: Array<{ resolve: (value: unknown) => void }> = [];
+    const putCardPref = vi.fn((patch: { autoStartOnNewTopic?: boolean }) => {
+      if (patch.autoStartOnNewTopic === true) {
+        return new Promise(resolve => {
+          deferred.push({ resolve });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
+    });
+    const element = (appId: string, enabled?: boolean) => createElement(AutoStartControls, {
+      bot: { larkAppId: appId, autoStartOnNewTopic: enabled },
+      putCardPref,
+      flat: true,
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(element('app_a', false)); });
+    activeRenderers.push(renderer);
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
+
+    // First A save stays pending.
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    expect(deferred).toHaveLength(1);
+
+    // Switch A → B → A; the bot-switch effect invalidates the old generation
+    // and clears busy so A can save again.
+    act(() => renderer.update(element('app_b', true)));
+    act(() => renderer.update(element('app_a', false)));
+    expect(toggle().props.disabled).toBe(false);
+
+    // Second A save succeeds.
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    expect(deferred).toHaveLength(2);
+    await act(async () => {
+      deferred[1]!.resolve({ ok: true, status: 200, body: { ok: true, autoStartOnNewTopic: true } });
+    });
+    act(() => renderer.update(element('app_a', true)));
+    expect(toggle().props.checked).toBe(true);
+
+    // First (older) request fails late; it must not roll back the newer value.
+    await act(async () => {
+      deferred[0]!.resolve({ ok: false, status: 500, body: { error: 'write failed' } });
+    });
+    expect(toggle().props.checked).toBe(true);
+  });
+
+  it('preserves newer unrelated fields when an older full-snapshot save response arrives late', () => {
+    const bot = {
+      larkAppId: 'app_response_order',
+      topicStartConfirm: true,
+      autoStartOnNewTopic: true,
+    } as BotDefaultsRow;
+
+    // Topic write A committed first; its snapshot predates the auto-topic write B.
+    const olderTopicSnapshot = { topicStartConfirm: true, autoStartOnNewTopic: false };
+    const mergedA = patchCardPrefsFromBody(bot, olderTopicSnapshot, { topicStartConfirm: true });
+    expect(mergedA.topicStartConfirm).toBe(true);
+    expect(mergedA.autoStartOnNewTopic).toBe(true);
+
+    // B's response applies its own submitted field and keeps the topic value.
+    const mergedB = patchCardPrefsFromBody(
+      bot,
+      { topicStartConfirm: true, autoStartOnNewTopic: true },
+      { autoStartOnNewTopic: true },
+    );
+    expect(mergedB.autoStartOnNewTopic).toBe(true);
+    expect(mergedB.topicStartConfirm).toBe(true);
+  });
+
+  it('still applies server-derived companion fields for the submitted key', () => {
+    const bot = { larkAppId: 'app_derived', replyCardMode: 'legacy', disableStreamingCard: false } as BotDefaultsRow;
+    const merged = patchCardPrefsFromBody(
+      bot,
+      { replyCardMode: 'unified', disableStreamingCard: true },
+      { replyCardMode: 'unified' },
+    );
+    expect(merged.disableStreamingCard).toBe(true);
+  });
+
+  it('patchCardPrefsFromBody keeps a newer topicStartConfirm when an unrelated response arrives late', () => {
+    const bot = { larkAppId: 'app_late_topic', topicStartConfirm: true } as BotDefaultsRow;
+    const unrelatedLateBody = { topicStartConfirm: false, autoStartOnNewTopic: true };
+
+    expect(patchCardPrefsFromBody(bot, unrelatedLateBody, { autoStartOnNewTopic: true }).topicStartConfirm)
+      .toBe(true);
+    // The response to the topicStartConfirm write itself is authoritative.
+    expect(patchCardPrefsFromBody(bot, { topicStartConfirm: false }, { topicStartConfirm: false }).topicStartConfirm)
+      .toBe(false);
+  });
+
   it('AutoStartControls saves and clears the status-card text separately from the kickoff message', async () => {
     const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
     const defaultBody = 'Default: @{botName}';
@@ -654,6 +804,137 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
       // must not render a second copy in the non-flat layout.
       expect(renderer.root.findAllByProps({ 'data-auto-start-status': '' })).toHaveLength(0);
     }
+  });
+
+  it.each([
+    ['the same field', { topicStartConfirm: true }, { topicStartConfirm: false }],
+    ['a derived companion', { replyCardMode: 'unified' }, { disableStreamingCard: true }],
+  ])('serializes %s writes and response application in request order', async (_label, firstPatch, secondPatch) => {
+    const queues = new Map<string, Promise<void>>();
+    const events: string[] = [];
+    let releaseFirst!: () => void;
+    const firstGate = new Promise<void>(resolve => { releaseFirst = resolve; });
+    const first = serializeCardPrefSave(queues, 'app_ordered', firstPatch, async () => {
+      events.push('first:start');
+      await firstGate;
+      events.push('first:end');
+      return 'first';
+    });
+    const second = serializeCardPrefSave(queues, 'app_ordered', secondPatch, async () => {
+      events.push('second:start');
+      return 'second';
+    });
+
+    await vi.waitFor(() => expect(events).toEqual(['first:start']));
+    releaseFirst();
+    await expect(first).resolves.toBe('first');
+    await expect(second).resolves.toBe('second');
+    expect(events).toEqual(['first:start', 'first:end', 'second:start']);
+    expect(queues.size).toBe(0);
+  });
+
+  it('keeps the same field serialized across a keyed A→B→A card remount', async () => {
+    const pending: Array<{ patch: any; resolve(response: Response): void }> = [];
+    vi.stubGlobal('fetch', vi.fn((url: any, init?: RequestInit) => {
+      if (String(url).endsWith('/card-prefs') && init?.method === 'PUT') {
+        let resolve!: (response: Response) => void;
+        const promise = new Promise<Response>(done => { resolve = done; });
+        pending.push({ patch: JSON.parse(String(init.body)), resolve });
+        return promise;
+      }
+      return Promise.resolve(Response.json({}));
+    }));
+
+    let api: any;
+    const initialRows = [
+      { larkAppId: 'app_a', botName: 'A', brand: 'lark', online: true, cliId: 'claude-code', backendType: 'tmux', autoStartOnNewTopic: false },
+      { larkAppId: 'app_b', botName: 'B', brand: 'lark', online: true, cliId: 'claude-code', backendType: 'tmux', autoStartOnNewTopic: false },
+    ];
+    const cardPrefSaveQueues = new Map<string, Promise<void>>();
+    function Profile() {
+      const [rows, setRows] = useState(initialRows);
+      const [selected, setSelected] = useState('app_a');
+      api = { rows, setRows, select: setSelected };
+      const patchBot: PatchBot = (appId, change) => {
+        setRows(current => current.map(row => row.larkAppId === appId
+          ? typeof change === 'function' ? change(row) : { ...row, ...change }
+          : row));
+      };
+      const bot = rows.find(row => row.larkAppId === selected)!;
+      return createElement(BotDefaultsCard, {
+        key: selected,
+        bot,
+        bots: rows,
+        cliState: { options: [{ id: 'claude-code', label: 'Claude' }], ttadkModelDefault: '', ttadkModelSuggestions: [] },
+        patchBot,
+        cardPrefSaveQueues,
+        brandEnabled: false,
+        activeTab: 'common',
+        onTabChange: () => {}, onLocate: () => {}, filterQuery: '', onFilterQuery: () => {},
+        modifiedOnly: false, onModifiedOnly: () => {}, onClearFilter: () => {},
+      });
+    }
+
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(createElement(Profile)); });
+    try {
+      const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
+      const change = (checked: boolean) => toggle().props.onChange({ currentTarget: { checked }, target: { checked } });
+      const flush = () => new Promise(resolve => setTimeout(resolve, 0));
+
+      await act(async () => {
+        change(true);
+        await vi.waitFor(() => expect(pending).toHaveLength(1));
+      });
+      await act(async () => {
+        api.select('app_b');
+        api.setRows((rows: any[]) => rows.map(row => row.larkAppId === 'app_a' ? { ...row, autoStartOnNewTopic: true } : row));
+      });
+      await act(async () => { api.select('app_a'); });
+      expect(toggle().props.checked).toBe(true);
+
+      await act(async () => { change(false); await flush(); });
+      // The second write must wait for the first response even though the keyed
+      // card was remounted. A card-local queue would issue it immediately here.
+      expect(pending).toHaveLength(1);
+
+      await act(async () => {
+        pending[0]!.resolve(Response.json({ ok: true, autoStartOnNewTopic: true }));
+        await flush();
+      });
+      await vi.waitFor(() => expect(pending).toHaveLength(2));
+      await act(async () => {
+        pending[1]!.resolve(Response.json({ ok: true, autoStartOnNewTopic: false }));
+        await flush();
+      });
+
+      expect(api.rows.find((row: any) => row.larkAppId === 'app_a').autoStartOnNewTopic).toBe(false);
+      expect(toggle().props.checked).toBe(false);
+    } finally {
+      for (const call of pending.splice(0)) call.resolve(Response.json({ ok: true }));
+      await act(async () => renderer.unmount());
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('keeps unrelated preference fields concurrent while an overlapping lane is pending', async () => {
+    const queues = new Map<string, Promise<void>>();
+    const events: string[] = [];
+    let releaseTopic!: () => void;
+    const topicGate = new Promise<void>(resolve => { releaseTopic = resolve; });
+    const topic = serializeCardPrefSave(queues, 'app_parallel', { topicStartConfirm: true }, async () => {
+      events.push('topic:start');
+      await topicGate;
+      events.push('topic:end');
+    });
+    const auto = serializeCardPrefSave(queues, 'app_parallel', { autoStartOnNewTopic: true }, async () => {
+      events.push('auto:start');
+    });
+
+    await vi.waitFor(() => expect(events).toContain('auto:start'));
+    releaseTopic();
+    await Promise.all([topic, auto]);
+    expect(queues.size).toBe(0);
   });
 
   it('AutoStartControls discards an unsaved seed draft when switching Bot with identical default copy', () => {

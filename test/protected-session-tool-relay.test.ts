@@ -9,7 +9,7 @@ import { fileURLToPath } from 'node:url';
 import { ProtectedResultStore, PROTECTED_RESULT_PLACEHOLDER, type ProtectedResultContext } from '../src/services/protected-result-store.js';
 import { runRemoteRunnerSessionTool } from '../src/services/remote-runner-session-tool.js';
 import { protectedSessionToolRelayOptions } from '../src/services/protected-session-tool-read.js';
-import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
+import { groupContextReadPolicy, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import { prepareDirectSandbox, startOutboxWatcher } from '../src/adapters/backend/sandbox.js';
 import { buildFsPolicy } from '../src/adapters/cli/fs-policy.js';
 import { managedOriginCapabilityPath, managedOriginScopedCapabilityPath, RELAY_ORIGIN_CAPABILITY_BASENAME, replaceManagedOriginCapabilityFile } from '../src/core/managed-origin-capability.js';
@@ -151,8 +151,8 @@ describe('protected host relay through the real session-tool CLI', () => {
     const source = 'strict-source';
     seedPersistedSessionRows(dataDir, APP, { [source]: { sessionId: source, status: 'active', cliId: 'codex',
       larkAppId: APP, chatId: 'oc_foreign', rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
-    await setGroupContextSettings('oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(APP, 'oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
+    await setGroupContextSettings(APP, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
     for (const args of [['history'], ['quoted', 'om_protected', '--no-download']]) {
       const child = spawnTsScript(fixture, [...args, '--session-id', SID], {
         env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
@@ -172,7 +172,7 @@ describe('protected host relay through the real session-tool CLI', () => {
     const source = 'same-chat-source';
     seedPersistedSessionRows(dataDir, APP, { [source]: { sessionId: source, status: 'active', cliId: 'codex',
       larkAppId: APP, chatId: CHAT, rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(APP, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
     for (const args of [['history'], ['quoted', 'om_protected', '--no-download']]) {
       const child = spawnTsScript(fixture, [...args, '--session-id', SID], {
         env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
@@ -190,9 +190,83 @@ describe('protected host relay through the real session-tool CLI', () => {
     }
   }, 40_000);
 
+  it('does not let a strict bot read through another bot session in the same chat', async () => {
+    const PEER = 'cli_strict_peer';
+    const source = 'strict-peer-source';
+    seedPersistedSessionRows(dataDir, PEER, { [source]: { sessionId: source, status: 'active', cliId: 'codex',
+      larkAppId: PEER, chatId: CHAT, rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
+    await setGroupContextSettings(APP, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(PEER, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: false }, dataDir);
+    // The last caller hides its session, so only the group's configured bots can be consulted.
+    for (const [args, caller] of [[['history'], source], [['quoted', 'om_protected', '--no-download'], source], [['history'], '']] as const) {
+      const child = spawnTsScript(fixture, [...args, '--session-id', SID], {
+        env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: caller, BOTMUX_LARK_APP_ID: '', BOTMUX_TEST_CAPTURE_HTTP: '1' }, timeout: 15_000,
+      });
+      let output = '';
+      child.stdout.on('data', chunk => { output += String(chunk); });
+      child.stderr.on('data', chunk => { output += String(chunk); });
+      const [exitCode] = await once(child, 'close');
+      expect(exitCode, output).toBe(1);
+      expect(output).toContain('当前查阅策略不允许');
+      expect(output).not.toContain('CAPTURE_PROVIDER=');
+    }
+    // A strict peer must not restrict a bot reading through its own session.
+    const own = completed(await run({ tool: 'history', limit: 20, scope: 'thread' }));
+    expect(own.exitCode, own.stderr).toBe(0);
+    expect(own.stdout).toContain(SECRET);
+  }, 40_000);
+
+  it('applies an inherited legacy strict policy only to unidentified cross-bot readers', async () => {
+    writeFileSync(join(dataDir, 'group-context-settings.json'), JSON.stringify({
+      schemaVersion: 1,
+      configs: { [CHAT]: {
+        enabled: true, mode: 'progress', allowHistoryLookup: false,
+        maxContextChars: 24_000, retentionDays: 30, maxMessages: 10_000,
+      } },
+    }));
+    await setGroupContextSettings(APP, CHAT, { allowHistoryLookup: true }, dataDir);
+    expect(groupContextReadPolicy(APP, CHAT, dataDir)).toBe('on-demand');
+    expect(groupContextReadPolicy('cli_legacy_peer', CHAT, dataDir)).toBe('strict');
+
+    const runDirect = async (args: string[], caller: string) => {
+      const child = spawnTsScript(fixture, [...args, '--session-id', SID], {
+        env: { ...process.env, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: caller, BOTMUX_LARK_APP_ID: '', BOTMUX_TEST_CAPTURE_HTTP: '1' }, timeout: 15_000,
+      });
+      let output = '';
+      child.stdout.on('data', chunk => { output += String(chunk); });
+      child.stderr.on('data', chunk => { output += String(chunk); });
+      const [exitCode] = await once(child, 'close');
+      return { exitCode, output };
+    };
+
+    // Without an authenticated ancestor, the caller may be a bot that still
+    // inherits the legacy group setting. It must not borrow the target's own
+    // on-demand override for either session-tool command.
+    for (const args of [['history'], ['quoted', 'om_protected', '--no-download']]) {
+      const { exitCode, output } = await runDirect(args, '');
+      expect(exitCode, output).toBe(1);
+      expect(output).toContain('当前查阅策略不允许');
+      expect(output).not.toContain('CAPTURE_PROVIDER=');
+    }
+
+    // A known caller with its own on-demand override is not an inheriting bot;
+    // the legacy strict entry must not be applied to it a second time.
+    const peer = 'cli_on_demand_peer';
+    const source = 'on-demand-peer-source';
+    seedPersistedSessionRows(dataDir, peer, { [source]: { sessionId: source, status: 'active', cliId: 'codex',
+      larkAppId: peer, chatId: CHAT, rootMessageId: 'om_caller', scope: 'thread', chatType: 'group', workingDir: root } });
+    await setGroupContextSettings(peer, CHAT, { enabled: true, allowHistoryLookup: true }, dataDir);
+    const known = await runDirect(['history'], source);
+    expect(known.exitCode, known.output).toBe(0);
+    expect(known.output).not.toContain('当前查阅策略不允许');
+    expect(known.output).toContain('CAPTURE_PROVIDER=');
+  }, 40_000);
+
   it('does not expand a foreign merge-forward child during on-demand history reads', async () => {
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
-    await setGroupContextSettings('oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
+    await setGroupContextSettings(APP, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(APP, 'oc_foreign', { enabled: true, mode: 'progress' }, dataDir);
     const result = completed(await run({ tool: 'history', limit: 20, scope: 'thread' }, { targetType: 'merge_forward' }));
     expect(result.exitCode, result.stderr).toBe(0);
     expect(JSON.parse(result.stdout).retrieval.detailFailures).toContain('om_forward');
@@ -200,7 +274,7 @@ describe('protected host relay through the real session-tool CLI', () => {
   }, 30_000);
 
   it('drops pending reads when lookup is revoked and granted again before delivery', async () => {
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(APP, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
     for (const request of [
       { tool: 'history', limit: 20, scope: 'thread' },
       { tool: 'quoted', messageId: 'om_protected', download: false },
@@ -217,14 +291,14 @@ describe('protected host relay through the real session-tool CLI', () => {
       { tool: 'history', limit: 20, scope: 'thread' },
       { tool: 'quoted', messageId: 'om_protected', download: false },
     ] as const;
-    await setGroupContextSettings(CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
+    await setGroupContextSettings(APP, CHAT, { enabled: true, mode: 'progress', allowHistoryLookup: true }, dataDir);
     for (const request of requests) {
       const result = completed(await run(request));
       expect(result.exitCode, result.stderr).toBe(0);
       expect(result.stdout).toContain(SECRET);
       expect(result.stdout).not.toContain(OTHER_SECRET);
     }
-    await setGroupContextSettings(CHAT, { allowHistoryLookup: false }, dataDir);
+    await setGroupContextSettings(APP, CHAT, { allowHistoryLookup: false }, dataDir);
     for (const request of requests) {
       const result = completed(await run(request));
       expect(result.exitCode).toBe(1);

@@ -379,6 +379,10 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `defaultWorkingDirAutoWorktree` | 配合 `defaultWorkingDir`（须是 git 仓库）：每个新会话先基于远端默认分支建一个独立 worktree 再启动。建失败时直接用 `defaultWorkingDir` |
 | `botToBotSameDir` | 默认开启：被 @ 进一个已经有其它 bot 在工作的话题时，沿用对方的目录，不再弹选仓库卡片。设 `false` 关闭 |
 
+普通话题如果一直用机器人的默认目录，下次重新启动 CLI 时会跟随最新配置。重新连接仍在运行的终端时，目录保持不变。用 `/cd`、`/repo <目录>` 或选仓卡片指定目录后，会话会一直使用你选的目录，即使它恰好是当时的默认目录。
+
+旧版没有记录目录来源。如果新旧路径都是同一安装根下同一机器人的 `versions/<40 位小写十六进制提交号>/bots/<机器人目录>`，仅版本号不同，旧话题会自动切换。过去手动选过这个版本目录的会话也会切换。其他旧路径保持不变。
+
 ## 会话与运行
 
 | 字段 | 说明 |
@@ -600,6 +604,11 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 
 | 字段 | 说明 |
 |------|------|
+| `replyCardMermaid` | 在飞书最终答复中渲染 Mermaid 图，默认关闭。需要 Linux 隔离渲染环境，见[安装说明](./cards.md#reply-mermaid)。 |
+| `replyCardMermaidMaxDiagrams` | 每次最终答复的不同图表上限，1–32，默认 4。 |
+| `replyCardMermaidTimeoutSeconds` | 渲染及上传的总等待时间，1–60 秒，默认 10 秒。 |
+| `replyCardMermaidCacheHours` | 图片键缓存有效期，0–720 小时，默认 168 小时，0 关闭缓存。 |
+| `replyCardMermaidMaxWidth` | 默认 360 px。278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。点击图片可预览，调整宽度不影响缓存。持久化主队列（durable primary）只保存一种版式，入队时始终使用全宽图片 |
 | `replyCardMode` | `legacy`（默认）：进度和答复分开发；`unified`：同一轮的进度、工具调用和最终答复都更新在一张卡里。支持未开沙盒的 Claude Code / Codex / Grok / TraeX / Pi / Kimi 普通会话，从下一轮生效 |
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
 | `replyCardFinalAsNewMessageAfterMs` | 仅 `unified`，默认关闭：从提问到答完超过这个时长，最终答复就另发一条新消息，不再更新进已经发出的卡，因为飞书更新卡片不会提醒任何人。单位毫秒，范围 0 到 7 天，如 `300000`（5 分钟）；`0` 表示总是另发。没超过的，答复仍写进原卡。时间从每条提问各自算起，排队的追问也一样，守护进程重启不重新计时。另发后原卡收成一行状态加折叠的执行过程，不撤回（`settledReplyCardProcess` 设为 `strip` 时，原卡到点仍会去掉执行过程；设为 `recall` 时仍会撤回）；答复写进原卡时如果被飞书永久拒绝（如卡片已过可编辑时限），没到时长也会另发。失败提示仍更新在原卡里。模型调用 `botmux send --response-kind final` 和 botmux 自动转发的答复都适用。也可用 `/botconfig set replyCardFinalAsNewMessageAfterMs 300000` |
@@ -647,9 +656,10 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
 | `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示（或与 `costDisplay` / `replyFooterTokens` / `replyFooterTemplate` 配合） |
 | `replyFooterTokens` | 关 | 在回复页脚展示会话累计 Token 消耗（`累计 ↑… ↓…`）与缓存命中率（`缓存命中 …%`）；独立于 `usageDisplay`，不泄露上下文占用或账号额度，仍受 `replyFooterEnabled` / `replyFooterUsage` 约束 |
-| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
+| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{contextSharing}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
 | `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
+| `replyFooterContextSharing` | 开 | 回复页脚和实时状态卡显示本机器人在本群的上下文共享状态；私聊不显示 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
 | `replyFooterCompact` | 关 | 精简页脚：缩短品牌、耗时和推理强度（medium → med、minimal → min），等待时间改用 ⏳ 符号，会话名或短会话 ID（开启 `replyFooterSession` 时）排在最前，保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
 | `showReplyTiming` | 关 | 等待和执行耗时；缺少可靠计时时不显示 |

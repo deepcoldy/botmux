@@ -392,7 +392,7 @@ The command works only in ordinary groups and only for the Bot's owner/allowedUs
 
 ## 🧠 Group Context Sharing
 
-In a real Lark group, mention any bot managed by this deployment:
+In a real Lark group, mention the bot to configure:
 
 ```text
 @bot /context-sharing on
@@ -402,7 +402,7 @@ In a real Lark group, mention any bot managed by this deployment:
 @bot /context-sharing off
 ```
 
-The group-wide switch is off by default. Enabling it stores progress, not background message bodies. On its next mention each bot gets only a count and the earliest timestamp for the main chat or the current thread. Mention rules stay unchanged and no additional session or model turn is created.
+The switch belongs to one bot in one group, changes only the bot you mention, and is off by default. Enabling it stores progress, not background message bodies. On its next mention each bot gets only a count and the earliest timestamp for the main chat or the current thread. Mention rules stay unchanged and no additional session or model turn is created.
 
 Only a human owner/member of that bot's `allowedUsers` can inspect or change the switch; ordinary talk grants and other bots do not qualify. DMs and API virtual sessions are unsupported. Sessions configured with `promptInjection=none` explicitly do not receive automatic background.
 

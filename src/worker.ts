@@ -236,6 +236,7 @@ import {
 } from './core/xterm-vendor-assets.js';
 import { handleXtermVendorHttp } from './core/xterm-vendor-serve.js';
 import { WEB_TERMINAL_APPEARANCE } from './core/web-terminal-appearance.js';
+import { closeSuspendedTerminal, WEB_TERMINAL_RECONNECT_SOURCE } from './core/web-terminal-suspend.js';
 import { WEB_TERMINAL_BOOT_ERROR_HANDLER_SOURCE } from './core/web-terminal-boot-error.js';
 import { terminalBufferTextSource } from './core/web-terminal-text.js';
 import {
@@ -471,6 +472,7 @@ import {
 import { TurnExecutionClock } from './services/turn-execution-clock.js';
 import { InputDeliveryEvidenceTracker, inputDeliveryObservedSessionIdAtSpawn } from './services/input-delivery-evidence.js';
 import {
+  antigravityCursorFromState,
   appendBridgeTurnJournalEntry,
   BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS,
   BridgeRestoreGate,
@@ -822,6 +824,7 @@ import {
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
   findCompletedAntigravityTurnIdsPaired,
+  foldOutstandingCommands,
   readAntigravitySideAnswer,
   reconcileAntigravityDaemonHistory,
   resolveAntigravityCandidateMinByteOffset,
@@ -19425,7 +19428,8 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     flushThinkingUpdate(true);
     thinkingTurnKey = key;
     thinkingTurn = { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt };
-    if ((isCodexFamilyCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'traex') && lastInitConfig.codexAppProgress !== 'detailed'
+    if ((isCodexFamilyCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'traex'
+        || isClaudeFamilyCliId(lastInitConfig?.cliId)) && lastInitConfig.codexAppProgress !== 'detailed'
         && sessionLarkTransportEnabled({ chatId: lastInitConfig.chatId, apiOnly: lastInitConfig.apiOnly })) {
       thinkingTurn.compact = new CompactCodexProgress(THINKING_ACCUMULATED_CAP, cotEntryChars, lastInitConfig.cliId);
     }
@@ -20823,25 +20827,10 @@ function checkpointStructuredBridgeRecovery(strict = false): void {
   const path = structuredBridgeJournalPath();
   if (!path || !codexBridgeRolloutPath || !structuredBridgeRecoveryAttempted) return;
   const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
-  const antigravityCursor = structuredBridgeIs('antigravity')
-    && driverState?.transcriptPath && driverState.transcriptFileIdentity
-    ? {
-      transcriptPath: driverState.transcriptPath,
-      transcriptFileIdentity: driverState.transcriptFileIdentity,
-      ...(driverState.transcriptMaxStepIndex !== undefined
-        ? { transcriptMaxStepIndex: driverState.transcriptMaxStepIndex } : {}),
-      ...(driverState.transcriptConsumedSteps
-        ? { transcriptConsumedSteps: driverState.transcriptConsumedSteps } : {}),
-      ...(driverState.transcriptConsumedRecordIds
-        ? { transcriptConsumedRecordIds: driverState.transcriptConsumedRecordIds } : {}),
-      ...(driverState.transcriptTail ? { transcriptTail: driverState.transcriptTail } : {}),
-      ...(driverState.transcriptCursorComplete !== undefined
-        ? { transcriptCursorComplete: driverState.transcriptCursorComplete } : {}),
-      ...(driverState.transcriptGeneration !== undefined
-        ? { transcriptGeneration: driverState.transcriptGeneration } : {}),
-      ...(driverState.releasedOrphanTaskIds?.length
-        ? { releasedOrphanTaskIds: [...driverState.releasedOrphanTaskIds] } : {}),
-    }
+  // The mark can sit between an earlier RUNNING and the next USER_INPUT.
+  // Keep that command's identity so replay can recognize its callbacks.
+  const antigravityCursor = structuredBridgeIs('antigravity') && driverState
+    ? antigravityCursorFromState({ ...driverState, ...foldOutstandingCommands(driverState) })
     : undefined;
   try {
     checkpointCodexAdoptTurns(
@@ -20966,22 +20955,8 @@ function checkpointAntigravityScheduledRecovery(): void {
     // launch/kill, or a held final. The next quiet settled tick will retry.
     if (!state || state.hasOpenTurn || state.provisionalFinal || state.pendingDaemonKills?.length
       || state.pendingDaemonHints || hasAntigravityPendingTasks(state)) return;
-    const cursor = state.transcriptPath && state.transcriptFileIdentity
-      && state.transcriptCursorComplete === true
-      && state.transcriptTail?.endOffset === codexBridgeOffset
-      ? {
-          transcriptPath: state.transcriptPath,
-          transcriptFileIdentity: state.transcriptFileIdentity,
-          ...(state.transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex: state.transcriptMaxStepIndex } : {}),
-          ...(state.transcriptConsumedSteps ? { transcriptConsumedSteps: state.transcriptConsumedSteps } : {}),
-          ...(state.transcriptConsumedRecordIds ? { transcriptConsumedRecordIds: state.transcriptConsumedRecordIds } : {}),
-          transcriptTail: state.transcriptTail,
-          transcriptCursorComplete: true as const,
-          ...(state.transcriptGeneration !== undefined ? { transcriptGeneration: state.transcriptGeneration } : {}),
-          ...(state.releasedOrphanTaskIds?.length
-            ? { releasedOrphanTaskIds: [...state.releasedOrphanTaskIds] } : {}),
-        }
-      : undefined;
+    if (state.transcriptCursorComplete !== true || state.transcriptTail?.endOffset !== codexBridgeOffset) return;
+    const cursor = antigravityCursorFromState(state);
     if (!cursor || !isSameAntigravityConversation(cursor.transcriptPath, codexBridgeRolloutPath)) return;
     scheduledRecoveryMissingFrontierLogged = false;
     const frontier: AntigravityScheduledFrontierEntry = {
@@ -21017,12 +20992,18 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
     // later record (a kill confirmation, a RUNNING, a wake) is folded exactly
     // once, on top of the state as it stood at the baseline.
     const reconciled = reconcileAntigravityDaemonHistory(
-      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline },
+      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline, captureCursor: !structuredBridgeDriverState },
     );
     const scanned = reconciled.state;
+    if (!structuredBridgeDriverState) {
+      // EOF attach has no journal mark. Keep the same cross-turn evidence as
+      // a live quiet flush, without replaying the previous turn's reply.
+      const quiet = clearAntigravityTranscriptTurnState(scanned);
+      if (Object.keys(quiet).length) structuredBridgeDriverState = { ...quiet, ...reconciled.baselineCursor };
+    }
     // A kill awaiting its GENERIC DONE, or a daemon launch whose RUNNING has
     // not landed, straddles the baseline: carry them so the live drain can
-    // settle them. Without either and without a live daemon, nothing to restore.
+    // settle them. Only daemon reconciliation needs to absorb historical events.
     if (!anchored && !scanned.activeDaemonTaskIds?.length && !scanned.pendingDaemonKills?.length
       && !scanned.pendingDaemonHints) return;
     const historical = reconciled.events.filter(event => {
@@ -28165,24 +28146,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       && completeCursorCandidates && cursorGenerations.size === 1
       && cursorIdentities.size === 1 && cursorVariants.size === 1
       ? {
-        transcriptPath: earliestCursor.transcriptPath,
-        transcriptFileIdentity: earliestCursor.transcriptFileIdentity,
-        ...(earliestCursor.transcriptMaxStepIndex !== undefined
-          ? { transcriptMaxStepIndex: earliestCursor.transcriptMaxStepIndex } : {}),
-        ...(earliestCursor.transcriptConsumedSteps
-          ? { transcriptConsumedSteps: earliestCursor.transcriptConsumedSteps } : {}),
-        ...(earliestCursor.transcriptConsumedRecordIds
-          ? { transcriptConsumedRecordIds: earliestCursor.transcriptConsumedRecordIds } : {}),
-        ...(earliestCursor.transcriptTail ? { transcriptTail: earliestCursor.transcriptTail } : {}),
-        ...(earliestCursor.transcriptCursorComplete !== undefined
-          ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
-        ...(earliestCursor.transcriptGeneration !== undefined
-          ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
-        // Released-orphan provenance is identity evidence, not replay state:
-        // restore it so a late stale task notification stays isolated after a
-        // worker restart while the CLI itself is still alive.
-        ...(earliestCursor.releasedOrphanTaskIds?.length
-          ? { releasedOrphanTaskIds: [...earliestCursor.releasedOrphanTaskIds] } : {}),
+        ...earliestCursor,
         // Only the scheduled frontier carries reconciled daemon liveness. The
         // ordinary cursor remains byte/replay evidence, never liveness proof.
         ...antigravityStateFromScheduledFrontier(scheduledFrontierEntry?.scheduledFrontier ?? {}),
@@ -28227,10 +28191,17 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           // fabricate a false turnOpen=true. Warm reattaches keep the candidate
           // provisional in driver state.
           let verifiedColdResumeFinal: { uuid: string; offset: number } | undefined;
+          const cursorHasRestartEvidence = persistedAntigravityCursor?.lastServerRestartStep !== undefined
+            || !!persistedAntigravityCursor?.foldedCommandRuns?.length
+            || !!persistedAntigravityCursor?.backgroundLaunchSteps;
           if (restorable.length > 0 && structuredBridgeIs('antigravity')
             && restartInterruptionScanEligible
             && !pendingRestartInterruption
             && preRestartBeforeMs !== undefined
+            // A later mark can contain stops or launches beyond this scan's cutoff.
+            && (recoveryPlan.fromOffset === 0 || !cursorHasRestartEvidence || recoveryEntries.some(entry =>
+              entry.antigravityCursor && frontierCursors.includes(entry.antigravityCursor)
+              && Math.max(entry.markTimeMs, entry.passedBySuccessor?.replayFloorMs ?? 0) < preRestartBeforeMs))
             && typeof drainAntigravityTranscriptForRestartScan === 'function'
             && typeof antigravityRestartTurnOpen === 'function') {
             const scan = drainAntigravityTranscriptForRestartScan(
@@ -53250,6 +53221,7 @@ async function spawnCliBody(
   // lastInitConfig for the whole generation and must not stay 'transcript'
   // while the new spawn prompts for `botmux send`.
   if (cfg.replyDelivery === 'transcript'
+      && !(isCodexAppCliId(cfg.cliId) && cfg.substituteReadOnly)
       && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
         sandbox: sandboxMode,
         env: cfg.env,
@@ -55226,7 +55198,7 @@ async function spawnCliBody(
   activeClaudeStateJsonPath = cliAdapter.claudeDataDir
     ? (willRedirectCliData && claudeDataDir ? join(claudeDataDir, '.claude.json') : cliAdapter.claudeStateJsonPath)
     : undefined;
-  const perBotInjectEnv = cfg.substituteReadOnly
+  const perBotInjectEnv = cfg.substituteReadOnly && cfg.cliId === 'claude-code'
     ? readSubstituteClaudeProviderEnv({
         settingsPath: join(claudeProfileSettingsDir, 'settings.json'),
         botEnv: botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy),
@@ -55649,6 +55621,7 @@ async function spawnCliBody(
     ...(antigravityStateDir ? { antigravityStateDir } : {}),
     ...(antigravityReattachCliVersion ? { reattachCliVersion: antigravityReattachCliVersion } : {}),
     workingDir: buildArgsWorkingDir,
+    resumeInWorkingDir: cfg.resumeInWorkingDir && !willReattachPersistent,
     resumeSessionId: effectiveCliSessionId,
     onResumeTarget: target => { nativeResumeTarget = target; },
     quietResume: codexAutoUpgrade?.stage === 'restoring',
@@ -64257,6 +64230,7 @@ var wsHasWrite=null;
 // 规则：只在**本连接的第一帧**上尝试，且要求整帧精确匹配。PTY 里跑的进程打出一模
 // 一样的字节也翻不动权限——它永远不可能是第一帧。
 var _wbDecodeWriteFrame=${decodeTerminalWriteFrameSource};
+var _wbReconnect=${WEB_TERMINAL_RECONNECT_SOURCE};
 // 复制面板的取字、快捷指令的默认列表 / 校验 / 按键记法，同样是一份源码两处跑：
 // 见 core/web-terminal-text.ts 与 core/web-terminal-quick-commands.ts。
 var _wbBufferText=${terminalBufferTextSource};
@@ -65003,7 +64977,7 @@ if(typeof ResizeObserver!=='undefined'){
     if(m){try{_clipBuf=new TextDecoder().decode(Uint8Array.from(atob(m[1]),function(c){return c.charCodeAt(0)}));if(_clipBuf)_wbCopyFromTerminal(_clipBuf)}catch(ex){}}
     term.write(data,_settleInitialBottom);
   };
-  ws.onclose=function(){
+  ws.onclose=function(ev){
     ws_=null;el.textContent='disconnected';el.className='err';_wbHideBytes();
     // 关闭当下就把这条连接的写权限退回未知：先复位首帧标志（重连后要等新首帧才恢复
     // 结论），再 _wbSetWsWrite(null) —— 它同时收起输入（term.onData/toolbar/_fwdScroll
@@ -65011,7 +64985,7 @@ if(typeof ResizeObserver!=='undefined'){
     // 到 2 秒后重连的空窗里，页面仍以上一条连接的旧判定放行输入、父页也还显示旧的可写。
     _wbFirstFrame=true;_wbSetWsWrite(null);
     _wbQuickAbort();
-    setTimeout(connect,2000);
+    _wbReconnect(ev.code,connect);
   };
   ws.onerror=function(){ws.close()};
 })();
@@ -72257,6 +72231,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       log('Suspend requested');
+      // Notify viewers before backend teardown can close their terminal sockets.
+      const terminalClosed = wss && closeSuspendedTerminal(wss, msg.willReplace === true);
+      wss = null;
       // suspendWorker sends this only AFTER its exact backing kill + missing
       // proof. An observation worker must not require that retired CLI to be
       // live again, or acquire fresh destructive authority over a successor.
@@ -72309,6 +72286,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (sandboxStopWatcher) { try { sandboxStopWatcher(); } catch { /* */ } sandboxStopWatcher = null; }
       sandboxCleanup = null;           // drop the ref WITHOUT calling it (keep the tree)
       sandboxTeardownDone = true;      // make the process.on('exit') hook a no-op
+      await terminalClosed;
       cleanup();
       process.exit(0);
     }

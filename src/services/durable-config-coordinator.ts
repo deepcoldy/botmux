@@ -208,19 +208,23 @@ function configMap(scope: DurableConfigScope, value: unknown): Map<string, unkno
   }
   if (scope === 'group-context') {
     const registry = value as Record<string, unknown>;
-    const configs = registry.configs && typeof registry.configs === 'object' && !Array.isArray(registry.configs)
-      ? registry.configs as Record<string, unknown>
-      : {};
+    const isObject = (item: unknown): item is Record<string, unknown> =>
+      !!item && typeof item === 'object' && !Array.isArray(item);
     const out = new Map<string, unknown>();
     out.set('schemaVersion', registry.schemaVersion);
-    for (const [chatId, settings] of Object.entries(configs)) {
-      if (!settings || typeof settings !== 'object' || Array.isArray(settings)) {
-        out.set(`configs.${chatId}`, settings);
-        continue;
+    const addChats = (prefix: string, chats: unknown): void => {
+      if (!isObject(chats)) return;
+      for (const [chatId, settings] of Object.entries(chats)) {
+        if (!isObject(settings)) {
+          out.set(`${prefix}.${chatId}`, settings);
+          continue;
+        }
+        for (const [key, field] of Object.entries(settings)) out.set(`${prefix}.${chatId}.${key}`, field);
       }
-      for (const [key, field] of Object.entries(settings)) {
-        out.set(`configs.${chatId}.${key}`, field);
-      }
+    };
+    addChats('configs', registry.configs);
+    if (isObject(registry.botConfigs)) {
+      for (const [appId, chats] of Object.entries(registry.botConfigs)) addChats(`botConfigs.${appId}`, chats);
     }
     return out;
   }

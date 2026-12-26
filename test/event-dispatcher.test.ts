@@ -338,7 +338,8 @@ vi.mock('../src/global-config.js', async importOriginal => {
       : actual.readGlobalConfig(options),
   };
 });
-vi.mock('../src/services/personal-substitute-state-store.js', () => ({
+vi.mock('../src/services/personal-substitute-state-store.js', async importOriginal => ({
+  ...await importOriginal<typeof import('../src/services/personal-substitute-state-store.js')>(),
   isPersonalSubstituteChatPaused: () => personalRuntimeFixture.paused,
   personalSubstituteOwnerSpokeAt: () => personalRuntimeFixture.ownerSpokeAt,
   isPersonalSubstituteOwnerMessage: () => personalRuntimeFixture.echo,
@@ -1873,6 +1874,7 @@ async function flushEventWork() {
 
 function setupBotState(opts?: {
   botOpenId?: string | undefined;
+  botName?: string;
   chatGrants?: Record<string, string[]>;
   globalGrants?: string[];
   /** 整群 talk 授权（owner 在群里裸 `/grant` 写入的 chat_id 列表）。 */
@@ -1910,6 +1912,7 @@ function setupBotState(opts?: {
 	  cardActionAckTimeoutMs?: number;
 	  clientAssertion?: { command: string; args?: string[] };
 	  substituteIntentPlugin?: string;
+  cliId?: 'claude-code' | 'codex-app';
   substituteTopicSessions?: boolean;
   substituteMode?: {
 	    enabled: boolean;
@@ -1928,7 +1931,7 @@ function setupBotState(opts?: {
     config: {
       larkAppId: MY_APP_ID,
       larkAppSecret: 'secret',
-      cliId: 'claude-code',
+      cliId: opts?.cliId ?? 'claude-code',
       // 生产里 config.allowedUsers 是原始配置（启动后 resolvedAllowedUsers 才是解析结果）。
       // 默认镜像, 单测可用 configAllowedUsers 单独构造「配了但解析为空」的 fail-closed 场景。
       allowedUsers: opts?.configAllowedUsers ?? opts?.allowedUsers,
@@ -1966,6 +1969,7 @@ function setupBotState(opts?: {
       substituteTopicSessions: opts?.substituteTopicSessions,
       substituteMode: opts?.substituteMode,
 	    },
+    botName: opts?.botName,
     botOpenId: opts && 'botOpenId' in opts ? opts.botOpenId : MY_OPEN_ID,
     resolvedAllowedUsers: opts?.allowedUsers ?? [],
     // P1c 黑名单字段：假 bot 默认空名单，与 makeBotState 生产默认值对齐；
@@ -10479,6 +10483,245 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
     await flushEventWork();
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+  });
+
+  it.each(['本条消息由AI回答', '🤖 [Demo](https://example.org/open) 回复',
+    '**AI** 回复\n\n[Demo](https://example.org/open) · {{model}}',
+    '🤖 @{{bot}} 回复 · by {{model}}'])('drops a signed owner post without receipt evidence: %s', async signature => {
+    const { substituteOwnerMessage } = await import('../src/core/substitute-owner-post.js');
+    setupBotState({ botOpenId: MY_OPEN_ID, botName: 'Demo', cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', ownerSendSignature: signature, ownerPresencePauseMinutes: 5,
+      requireMention: false, groupRequirePrefix: false,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const send = async (id: string, signed: boolean) => {
+      const suffix = signature.replace('{{model}}', 'Demo 1');
+      const post = substituteOwnerMessage(signed ? 'answer\n\n' + suffix : 'answer', suffix, { name: 'Demo' });
+      expect(post.msg_type).toBe('post');
+      await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: id,
+        messageType: 'post', content: post.content,
+      }));
+      await flushEventWork();
+    };
+    await send('om_echo', true);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+    await send('om_manual', false);
+    expect(personalRuntimeFixture.noteOwner).toHaveBeenCalled();
+  });
+
+  it.each([
+    { kind: 'post' as const, text: 'answer', signatureAppId: MY_APP_ID, scope: 'same-app' },
+    { kind: 'post' as const, text: 'answer', signatureAppId: 'cli_platform', scope: 'cross-app' },
+    { kind: 'text' as const, text: 'x'.repeat(100_001), signatureAppId: MY_APP_ID, scope: 'text-fallback' },
+  ])('suppresses a $kind owner echo before its provider receipt ($scope)', async ({ kind, text, signatureAppId }) => {
+    const dataDir = mkdtempSync(join(tmpdir(), SUBST_TEST_TMP_PREFIX + 'pre-receipt-'));
+    const previousDataDir = config.session.dataDir;
+    let resolvePost!: (value: { status: number; json: unknown }) => void;
+    try {
+      config.session.dataDir = dataDir;
+      const { sendSubstituteOwnerFinal } = await import('../src/core/substitute-owner-reply.js');
+      setupBotState({ botOpenId: MY_OPEN_ID, botName: 'Demo', cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+      const post = vi.fn((_url: string, _body: { content: string }) =>
+        new Promise<{ status: number; json: unknown }>(resolve => { resolvePost = resolve; }));
+      mockGetAllBots.mockImplementation(() => [mockGetBot() as any]);
+      const get = vi.fn(async () => ({ status: 200, json: { code: 0, data: {
+        items: [{ bot_name: 'Demo', bot_id: 'ou_platform' }], has_more: false,
+      } } }));
+      const signature = '🤖 @{{bot}} 回复 · by {{model}}';
+      const pending = sendSubstituteOwnerFinal({
+        bot: { larkAppId: MY_APP_ID, larkAppSecret: 'secret' },
+        global: { plugins: [], personalSubstitute: {
+          enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+          transport: 'platform', ownerSendSignature: signature,
+        } },
+        sessionId: 'session-pre-receipt', chatId: 'oc_hall',
+        target: { mode: 'thread', rootMessageId: 'om_root' }, text, clientRequestId: `pre-receipt-${kind}-${signatureAppId}`,
+        ownerPolicy: { personal: true, transport: 'platform', ownerSendSignature: signature,
+          personalOwner: { openId: USER_OPEN_ID, unionId: 'on_owner' } },
+        platform: {
+          requestGrant: async () => ({ ok: true as const, value: {
+            tool: 'lark-cli' as const, unionId: 'on_owner', expiresAt: Date.now() + 60_000,
+            variables: { LARKSUITE_CLI_APP_ID: signatureAppId, LARKSUITE_CLI_USER_ACCESS_TOKEN: 'token' },
+            grantedScopes: ['im:message.send_as_user', ...(signatureAppId === MY_APP_ID ? [] : ['im:chat.members:read'])],
+          } }),
+          post,
+          get,
+        },
+      });
+      await vi.waitFor(() => expect(post).toHaveBeenCalledOnce());
+      expect(get).toHaveBeenCalledTimes(signatureAppId === MY_APP_ID ? 0 : 1);
+      personalRuntimeFixture.global = {
+        enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], transport: 'platform',
+        ownerSendSignature: 'changed signature', requireMention: false, groupRequirePrefix: false,
+      };
+      personalRuntimeFixture.echo = false;
+      mockGetChatMode.mockResolvedValue('group');
+      const outboundContent = post.mock.calls[0][1].content;
+      let inboundContent = outboundContent;
+      let inboundMentions: TestMention[] = [];
+      if (kind === 'post') {
+        const outbound = JSON.parse(outboundContent);
+        let mentionIndex = 0;
+        const projectMd = (raw: string) => {
+          const visible = raw; // The existing real GET fixture retains quote markers.
+          const nodes: any[] = [];
+          let cursor = 0;
+          for (const match of visible.matchAll(/<at\b[^>]*\buser_id\s*=\s*"([A-Za-z0-9_-]+)"[^>]*>[^<]*<\/at>/gi)) {
+            const before = visible.slice(cursor, match.index);
+            if (before) nodes.push({ tag: 'text', text: before, style: [] });
+            mentionIndex += 1;
+            nodes.push({ tag: 'at', user_id: `@_user_${mentionIndex}`, user_name: 'Demo', style: [] });
+            cursor = match.index + match[0].length;
+          }
+          const tail = visible.slice(cursor);
+          if (tail) nodes.push({ tag: 'text', text: tail, style: [] });
+          return nodes;
+        };
+        const projectedRows = outbound.zh_cn.content.map((row: any[]) => row.flatMap(node => {
+          if (node.tag === 'md') return projectMd(node.text);
+          if (node.tag === 'at') {
+            mentionIndex += 1;
+            return [{ tag: 'at', user_id: `@_user_${mentionIndex}`, user_name: 'Demo', style: [] }];
+          }
+          const { un_escape: _unEscape, ...visible } = node;
+          return [{ ...visible, style: [] }];
+        }));
+        inboundContent = JSON.stringify({ zh_cn: {
+          content: projectedRows,
+          content_v2: [[{ tag: 'md', text: outbound.zh_cn.content.map((row: any[]) => row.map(node =>
+            node.tag === 'at' ? `<at user_id="${node.user_id}">Demo</at>` : node.text ?? '').join('')).join('\n') }]],
+        } });
+        inboundMentions = [{ key: '@_user_1', name: 'Demo', id: { open_id: MY_OPEN_ID, app_id: MY_APP_ID } }];
+      }
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: `om_inbound_pre_receipt_${kind}`, messageType: kind,
+        content: inboundContent, mentions: inboundMentions,
+      });
+      (event.message as any).create_time = String(Date.now());
+      const { isPersonalSubstituteOwnerOutboundEcho } = await import('../src/services/personal-substitute-state-store.js');
+      expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, event.message as any, event.sender)).toBe(true);
+      if (kind === 'post') {
+        // The raw WS body remains valid too. Identity/body/time negatives must not
+        // be weakened by GET placeholder or quote normalization.
+        expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, {
+          ...event.message, content: outboundContent, mentions: [],
+        } as any, event.sender)).toBe(true);
+        expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, {
+          ...event.message, mentions: [{ key: '@_user_1', id: { open_id: 'ou_other', union_id: 'on_other' } }],
+        } as any, event.sender)).toBe(false);
+        const changedBody = JSON.parse(inboundContent);
+        changedBody.zh_cn.content[0][0].text = 'changed ';
+        expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, {
+          ...event.message, content: JSON.stringify(changedBody),
+        } as any, event.sender)).toBe(false);
+        expect(isPersonalSubstituteOwnerOutboundEcho(MY_APP_ID, {
+          ...event.message, create_time: String(Date.now() + 15 * 60_000 + 1),
+        } as any, event.sender)).toBe(false);
+      }
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+      expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+      expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+      resolvePost({ status: 200, json: { code: 0, data: { message_id: `om_pre_receipt_${kind}` } } });
+      await pending;
+
+      personalRuntimeFixture.global = {
+        enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }], transport: 'platform',
+        requireMention: false, groupRequirePrefix: false,
+      };
+      const manual = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_manual_post', messageType: 'post',
+        content: JSON.stringify({ content: [[{ tag: 'at', user_id: MY_OPEN_ID, user_name: 'Demo' }, { tag: 'text', text: ' help' }]] }),
+        mentions: [],
+      });
+      const { resolveSubstituteTrigger } = await import('../src/im/lark/event-dispatcher.js');
+      expect(resolveSubstituteTrigger(MY_APP_ID, manual.message, undefined, manual.sender)).toBeDefined();
+    } finally {
+      config.session.dataDir = previousDataDir;
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['live', 'disabled', 'retargeted'])('suppresses native signature echoes but allows manual mentions (%s)', async change => {
+    setupBotState({ botOpenId: MY_OPEN_ID, cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', ownerSendSignature: '🤖 @{{bot}} 回复 · by {{model}}', ownerPresencePauseMinutes: 5,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const mentions = [{ key: '@_bot', name: 'Demo', id: { open_id: MY_OPEN_ID } }];
+    const send = async (id: string, signed: boolean) => {
+      const at = { tag: 'at', user_id: id, user_name: 'Demo' };
+      const event = makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_' + id + signed,
+        messageType: 'post', mentions,
+        content: JSON.stringify({ content: signed
+          ? [[{ tag: 'text', text: 'Answer' }], [{ tag: 'text', text: '🤖 ' }, at, { tag: 'text', text: ' 回复 · by GPT-6.3 Astra' }]]
+          : [[at, { tag: 'text', text: ' help' }]] }),
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    };
+    if (change !== 'live') {
+      personalRuntimeFixture.echo = true;
+      personalRuntimeFixture.global = change === 'disabled' ? undefined
+        : { ...personalRuntimeFixture.global, targetBotAppId: 'cli_other' };
+    }
+    await send(MY_OPEN_ID, true);
+    await send('@_bot', true);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(personalRuntimeFixture.noteOwner).not.toHaveBeenCalled();
+    personalRuntimeFixture.echo = false;
+    await send(MY_OPEN_ID, false);
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])('freezes scoped owner command evidence with leading colleague mention=%s', async leading => {
+    setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: USER_OPEN_ID }],
+      transport: 'platform', groupRequirePrefix: false, readOnlyTools: true,
+      requireMention: !leading, ownerCommandChats: ['oc_hall'], ownerPresencePauseMinutes: 5,
+      explicitPrefixBypassesPresencePause: false,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_command',
+      content: JSON.stringify({ text: leading ? '@_other ！介绍下自己' : '！介绍下自己' }),
+      mentions: leading ? [{ key: '@_other', name: 'Other', id: { open_id: 'ou_other' } }] : [],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread', substituteTrigger: expect.objectContaining({
+        promptText: '介绍下自己', ownerPolicy: expect.objectContaining({ ownerCommand: true }),
+        personalEvidence: expect.objectContaining({ targetMentioned: false }),
+      }),
+    }));
+  });
+
+  it('personalSubstitute: isolates a Codex App owner reply from the existing group runner', async () => {
+    setupBotState({ cliId: 'codex-app', allowedUsers: [USER_OPEN_ID] });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub' }],
+      transport: 'platform', groupRequirePrefix: false, readOnlyTools: true,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_hall', messageId: 'om_owner_question',
+      content: JSON.stringify({ text: '@_sub question' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledWith(event, expect.objectContaining({
+      scope: 'thread', anchor: 'om_owner_question',
+      substituteTrigger: expect.objectContaining({ personalSubstitute: true }),
+    }));
   });
 
   it('personalSubstitute: routes mention + exact prefix with stripped model text and custom policy', async () => {
