@@ -516,6 +516,7 @@ import {
   ensureGatewayEntry,
   ensureQoderGatewayForEnv,
   removeOwnedClaudeGateway,
+  resolveSharedHomeGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
   syncGatewayEntry,
 } from './core/plugins/mcp/gateway-installer.js';
@@ -4884,14 +4885,10 @@ async function prepareCliPluginGenerationAndGateway(
     && !isolatedRpcHome
     && (!cfg.cliInstanceBinding || cfg.cliInstanceBinding.source === 'legacy'),
   );
-  // Never resolve a workspace-relative BOTMUX_BIN_PATH from the worker cwd when
-  // reconciling a shared-home gateway entry.
-  const envBin = process.env.BOTMUX_BIN_PATH?.trim();
-  const baseEntry = isSharedHomeManagedAdapter ? defaultGatewayEntry() : undefined;
-  const safeSharedHomeEntry = baseEntry
-    ? (envBin && !isAbsolute(envBin)
-        ? { ...baseEntry, command: join(homedir(), '.botmux', 'bin', 'botmux') }
-        : baseEntry)
+  // Bare PATH names stay PATH-resolved; separator-bearing relative paths are
+  // rewritten through the single wrapper resolver rather than the worker cwd.
+  const safeSharedHomeEntry = isSharedHomeManagedAdapter
+    ? resolveSharedHomeGatewayEntry(process.env)
     : undefined;
   if (adapter.mcpGateway && (manifest?.entries.length || cfg.substituteReadOnly)) {
     // Reconcile the shared-home gateway entry when a session starts or restarts

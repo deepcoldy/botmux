@@ -21,6 +21,7 @@ import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../../utils/atomi
 import { withFileLockSync } from '../../../utils/file-lock.js';
 import { expandHomePath } from '../../../utils/working-dir.js';
 import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import { resolveBotmuxWrapperBinDir } from '../../botmux-wrapper.js';
 import { assertValidPluginId } from '../ids.js';
 import { pluginRegistryPath } from '../paths.js';
 import {
@@ -55,11 +56,11 @@ export interface GatewayEntry {
   maxToolTimeoutMs?: number;
 }
 
-export function defaultGatewayEntry(): GatewayEntry {
+export function defaultGatewayEntry(env: NodeJS.ProcessEnv = process.env): GatewayEntry {
   // Data roots may be canonical; executable entries retain their command name.
   let home = homedir();
   try { home = realpathSync(home); } catch { /* keep lexical if unresolvable */ }
-  const envBin = process.env.BOTMUX_BIN_PATH?.trim();
+  const envBin = env.BOTMUX_BIN_PATH?.trim();
   const command = envBin ? (envBin.includes('/') || envBin.includes('\\') ? resolve(envBin) : envBin)
     : join(home, '.botmux', 'bin', 'botmux');
   return {
@@ -67,6 +68,25 @@ export function defaultGatewayEntry(): GatewayEntry {
     args: ['mcp', 'serve'],
     maxToolTimeoutMs: effectiveMcpGatewayMaxToolTimeoutMs(readGlobalConfig().mcpGatewayMaxToolTimeoutMs),
   };
+}
+
+/**
+ * Entry used when a worker reconciles the shared-home CLI config.
+ *
+ * `defaultGatewayEntry()` resolves a separator-bearing relative
+ * `BOTMUX_BIN_PATH` against the current process cwd, but the CLI spawns with
+ * the session working directory. Rewrite only such relative paths through the
+ * single wrapper resolver; a bare command name (e.g. `botmux`) stays PATH
+ * resolved and must not be rewritten to a wrapper path that may not exist
+ * (core-only/dedicated data dirs, PATH-only installs).
+ */
+export function resolveSharedHomeGatewayEntry(env: NodeJS.ProcessEnv = process.env): GatewayEntry {
+  const entry = defaultGatewayEntry(env);
+  const envBin = env.BOTMUX_BIN_PATH?.trim();
+  if (envBin && !isAbsolute(envBin) && (envBin.includes('/') || envBin.includes('\\'))) {
+    return { ...entry, command: join(resolveBotmuxWrapperBinDir(env), 'botmux') };
+  }
+  return entry;
 }
 
 function dropMarkerLines(text: string, ...markers: string[]): string {
@@ -308,10 +328,15 @@ function isOwnedCodexBotmuxTable(tomlText: string): boolean {
       && rec.args[1] === 'serve';
     if (!isMcpServeArgs) return false;
     const cmd = typeof rec.command === 'string' ? rec.command.trim() : '';
-    const cmdBase = cmd ? basename(cmd).toLowerCase() : '';
+    // Exact executable identity only: `notbotmux` / `botmux-lite` are user
+    // servers sharing the substring and must not be treated as Botmux-owned.
+    const cmdBase = cmd ? (cmd.split(/[\\/]/).pop() ?? '').toLowerCase() : '';
+    const isBotmuxExecutable = cmdBase === 'botmux'
+      || cmdBase === 'botmux.exe'
+      || cmdBase === 'botmux.cmd';
     const forwardsGatewaySocket = Array.isArray(rec.env_vars)
       && rec.env_vars.some(v => v === 'BOTMUX_MCP_GATEWAY_SOCKET');
-    return cmdBase.includes('botmux') || forwardsGatewaySocket;
+    return isBotmuxExecutable || forwardsGatewaySocket;
   } catch {
     return false;
   }

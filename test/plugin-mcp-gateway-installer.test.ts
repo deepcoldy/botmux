@@ -2,8 +2,9 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { dirname, join, relative } from 'node:path';
+import { dirname, isAbsolute, join, relative } from 'node:path';
 import { realpathSync } from 'node:fs';
+import { resolveBotmuxWrapperBinDir } from '../src/core/botmux-wrapper.js';
 import { createClaudeCodeAdapter } from '../src/adapters/cli/claude-code.js';
 import { createRelayAdapter } from '../src/adapters/cli/relay.js';
 import { createSeedAdapter } from '../src/adapters/cli/seed.js';
@@ -22,6 +23,7 @@ import {
   hasRegisteredPluginMcpServers,
   inspectGatewayEntry,
   removeGatewayEntry,
+  resolveSharedHomeGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
   syncGatewayEntry,
 } from '../src/core/plugins/mcp/gateway-installer.js';
@@ -1005,6 +1007,66 @@ describe('plugin MCP Gateway installer', () => {
     expect(syncGatewayEntry(adapter).state).toBe('installed');
     expect(readFileSync(path, 'utf8')).toContain('[mcp_servers.botmux]');
     expect(readFileSync(path, 'utf8')).toContain('[mcp_servers.keep]');
+  });
+
+  it('only treats exact botmux executables or the gateway socket env_vars as owned Codex entries', () => {
+    const path = join(home, '.codex', 'config.toml');
+    mkdirSync(dirname(path), { recursive: true });
+    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath: path } };
+
+    // Botmux-like substrings in a user executable are not ownership evidence.
+    for (const command of ['/usr/local/bin/notbotmux', '/usr/local/bin/botmux-lite', 'botmux2']) {
+      writeFileSync(path, [
+        '[mcp_servers.botmux]',
+        `command = ${JSON.stringify(command)}`,
+        'args = ["mcp", "serve"]',
+        '',
+        '[mcp_servers.keep]',
+        'command = "keep"',
+        '',
+      ].join('\n'));
+      expect(syncGatewayEntry(adapter).state, command).toBe('absent');
+      const text = readFileSync(path, 'utf8');
+      expect(text, command).toContain(`command = ${JSON.stringify(command)}`);
+      expect(text).toContain('[mcp_servers.keep]');
+    }
+
+    // The botmux-forwarded socket variable is Botmux-specific evidence even if
+    // the executable name was replaced by a user path.
+    writeFileSync(path, [
+      '[mcp_servers.botmux]',
+      'command = "/usr/local/bin/notbotmux"',
+      'args = ["mcp", "serve"]',
+      'env_vars = ["BOTMUX_MCP_GATEWAY_SOCKET"]',
+      '',
+    ].join('\n'));
+    expect(removeGatewayEntry(adapter).state).toBe('removed');
+    expect(readFileSync(path, 'utf8')).not.toContain('[mcp_servers.botmux]');
+  });
+
+  it('resolveSharedHomeGatewayEntry keeps bare PATH commands and rewrites relative paths via the resolver', () => {
+    const baseEnv = {
+      ...process.env,
+      HOME: home,
+      BOTMUX_WRAPPER_BIN: '',
+      BOTMUX_CORE_ONLY: '',
+    } as NodeJS.ProcessEnv;
+
+    // Bare command names are PATH-resolved by the CLI; never rewrite them to a
+    // wrapper path that may not exist (issue: BOTMUX_BIN_PATH=botmux ENOENT).
+    expect(resolveSharedHomeGatewayEntry({ ...baseEnv, BOTMUX_BIN_PATH: 'botmux' }).command).toBe('botmux');
+
+    // Absolute paths are preserved as-is.
+    const absolute = join(home, 'custom', 'botmux');
+    expect(resolveSharedHomeGatewayEntry({ ...baseEnv, BOTMUX_BIN_PATH: absolute }).command).toBe(absolute);
+
+    // Separator-bearing relative paths must not be resolved against the worker
+    // cwd; they point at the single wrapper resolver directory.
+    const relative = resolveSharedHomeGatewayEntry({ ...baseEnv, BOTMUX_BIN_PATH: join('dist', 'cli.js') });
+    const expectedDir = resolveBotmuxWrapperBinDir(baseEnv);
+    expect(isAbsolute(relative.command)).toBe(true);
+    expect(relative.command).toBe(join(expectedDir, 'botmux'));
+    expect(relative.args).toEqual(['mcp', 'serve']);
   });
 
   it('removeGatewayEntry removes Botmux-owned JSON entries and preserves user servers across JSON formats', () => {
