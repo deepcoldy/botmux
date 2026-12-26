@@ -310,6 +310,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.triggerUserAuthSourceDefault',
     'botDefaults.triggerUserAuthDelegateOnMention',
     'botDefaults.triggerUserAuthAllowSpeakerSwitch',
+    'botDefaults.triggerUserAuthAllowTalkPrincipal',
     'botDefaults.triggerUserAuthAllowBotActorOwner',
     'botDefaults.triggerUserAuthGitCommitIdentity',
     'botDefaults.larkBotDocumentDeliveryToggle',
