@@ -292,10 +292,11 @@ export function createDispatchLaunchOperationStore(input: {
           // one recoverable `preparing` file instead of a dual-file conflict.
           mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
           renameSync(stored.path, targetPath);
-          // Persist the source directory entry removal as well. The durable
-          // write below fsyncs the target directory; without this sync a power
-          // loss can resurrect the old source record and recreate a duplicate.
+          // Persist both sides of the cross-directory rename before replacing
+          // the file contents. A later durable write cannot close a power-loss
+          // window between this rename and its own directory fsync.
           fsyncDirectorySyncPortable(dirname(stored.path));
+          fsyncDirectorySyncPortable(dirname(targetPath));
         }
         input.onBeforeTransitionWrite?.(targetPath, next);
         writeOperation(targetPath, next);
