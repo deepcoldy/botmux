@@ -72262,7 +72262,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       }
       log('Suspend requested');
       // Notify viewers before backend teardown can close their terminal sockets.
-      const terminalClosed = wss && closeSuspendedTerminal(wss);
+      const terminalClosed = wss && closeSuspendedTerminal(wss, msg.willReplace === true);
       wss = null;
       // suspendWorker sends this only AFTER its exact backing kill + missing
       // proof. An observation worker must not require that retired CLI to be

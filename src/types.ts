@@ -3168,7 +3168,8 @@ type DaemonToWorkerBase =
    * backends and Riff keep their owned CLI/task alive for the replacement
   * worker to reattach; PTY keeps its historical cold-resume behavior. */
   | { type: 'detach_for_transfer'; requestId: string }
-  | { type: 'suspend' }
+  /** Keep terminal viewers reconnecting when a successor is about to start. */
+  | { type: 'suspend'; willReplace?: boolean }
   /** The CLI's UserPromptSubmit hook ran. `fingerprint`/`prefix` are the raw
    *  identity of the prompt as the hook received it; `keyCandidates` optionally
    *  adds the one-layer `<pasted_content>`-unwrapped identity for candidate

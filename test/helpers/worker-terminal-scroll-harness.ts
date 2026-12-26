@@ -96,7 +96,10 @@ function waitForReady(child: ChildProcess, logs: readonly string[]): Promise<Rea
   });
 }
 
-export async function startReadOnlyScrollWorker(cliId: TestCliId = 'opencode'): Promise<WorkerHarness> {
+export async function startReadOnlyScrollWorker(
+  cliId: TestCliId = 'opencode',
+  sessionId = `${randomUUID()}-readonly-${cliId}`,
+): Promise<WorkerHarness> {
   const root = mkdtempSync(join(tmpdir(), 'botmux-readonly-scroll-'));
   tempDirs.add(root);
   const dataDir = join(root, 'session');
@@ -118,7 +121,6 @@ setInterval(() => {}, 1_000);
   chmodSync(fakeCli, 0o755);
 
   const logs: string[] = [];
-  const sessionId = `${randomUUID()}-readonly-${cliId}`;
   tmuxSessions.add(TmuxBackend.sessionName(sessionId));
   const child = spawnNodeTsScript(resolve('src/worker.ts'), [], {
     cwd: resolve('.'),
@@ -139,6 +141,7 @@ setInterval(() => {}, 1_000);
   child.send({
     type: 'init',
     sessionId,
+    terminalCardEpoch: 'scroll-fixture',
     chatId: `oc_${sessionId}`,
     rootMessageId: `om_${sessionId}`,
     workingDir: dataDir,

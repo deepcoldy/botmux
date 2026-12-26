@@ -18932,8 +18932,15 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // no longer report a result. Same as killWorker / retireWorkerProcessOnly.
   restartCoordinator.cancelSession(ds.session.sessionId);
   ds.antigravityRotation = clearInFlightAntigravityRotation(ds.antigravityRotation);
+  // An install reclaim only starts the successor for input it can still replay.
+  const willReplace = reason === 'prompt_injection_update' || (
+    reason === CLI_INSTALL_CHANGED_SUSPEND && callbacks?.onInstallChangeReclaimed
+    && ds.initialStartClaimToken === undefined && ds.session.status === 'active'
+    && ds.session.queuedActivationTail?.some(entry =>
+      entry.ownerRuntime === 'new' && !ds.session.cancelledActivationTurnIds?.includes(entry.turnId))
+  );
   try {
-    w.send({ type: 'suspend' } as DaemonToWorker);
+    w.send({ type: 'suspend', ...(willReplace ? { willReplace: true } : {}) } satisfies DaemonToWorker);
   } catch {
     try { w.kill('SIGTERM'); } catch { /* already gone */ }
   }

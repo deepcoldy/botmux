@@ -7,13 +7,16 @@ export const WEB_TERMINAL_RECONNECT_SOURCE = `(function (code, connect) {
   if (code !== ${TERMINAL_SUSPENDED_CLOSE_CODE}) setTimeout(connect, 2000);
 })`;
 
-export function closeSuspendedTerminal(server: WebSocketServer): Promise<void> {
+export function closeSuspendedTerminal(server: WebSocketServer, willReplace = false): Promise<void> {
   return new Promise(resolve => {
     // A stalled viewer must not keep the worker alive waiting for a close reply.
     const timeout = setTimeout(resolve, 250);
     timeout.unref?.();
     for (const client of server.clients) {
-      try { client.close(TERMINAL_SUSPENDED_CLOSE_CODE, 'session suspended'); }
+      try {
+        if (willReplace) client.close(1001, 'worker replacement');
+        else client.close(TERMINAL_SUSPENDED_CLOSE_CODE, 'session suspended');
+      }
       catch { /* A disconnected viewer must not prevent notifying the others. */ }
     }
     const finish = () => {
