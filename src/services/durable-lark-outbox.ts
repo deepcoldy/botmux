@@ -275,12 +275,6 @@ export function reconcileAmbiguousLarkOutbox(
  * the chat is gone: nothing was sent, and nothing ever can be. */
 export const DURABLE_LARK_CHAT_UNAVAILABLE = 'chat_unavailable';
 
-export function isChatUnavailableReceipt(receipt: unknown): boolean {
-  return !!receipt && typeof receipt === 'object' && !Array.isArray(receipt)
-    && (receipt as Record<string, unknown>).disposition === 'discarded'
-    && (receipt as Record<string, unknown>).reason === DURABLE_LARK_CHAT_UNAVAILABLE;
-}
-
 export function isDiscardedLarkOutboxReceipt(receipt: unknown): boolean {
   return !!receipt && typeof receipt === 'object' && !Array.isArray(receipt)
     && (receipt as Record<string, unknown>).disposition === 'discarded';

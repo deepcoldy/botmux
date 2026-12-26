@@ -53,11 +53,6 @@ export function encodeInt32(field: number, value: number | undefined): Buffer | 
   return Buffer.concat([encodeTag(field, WIRE_VARINT), encodeVarint(value)]);
 }
 
-export function encodeBool(field: number, value: boolean | undefined): Buffer | undefined {
-  if (value === undefined) return undefined;
-  return Buffer.concat([encodeTag(field, WIRE_VARINT), encodeVarint(value ? 1 : 0)]);
-}
-
 export function encodeString(field: number, value: string | undefined, opts: { emitEmpty?: boolean } = {}): Buffer | undefined {
   if (value === undefined) return undefined;
   if (value.length === 0 && opts.emitEmpty !== true) return undefined;

@@ -1876,32 +1876,6 @@ export function isActiveRepoCard(ds: DaemonSession, cardMessageId: string | unde
   return ds.repoCardMessageId === cardMessageId;
 }
 
-/**
- * Atomically claim the session's current repo-select card for this action.
- * Succeeds only when `cardMessageId` is the live `ds.repoCardMessageId` (or
- * `cardMessageId` is omitted and a current card exists — text path withdrawing
- * the open card). On success: clears `repoCardMessageId` and marks consumed
- * BEFORE any killWorker / network await so concurrent callbacks cannot
- * double-switch. Returns the claimed id, or undefined if the action must not
- * proceed as a card-driven selection.
- */
-export function claimCurrentRepoCard(ds: DaemonSession, cardMessageId: string | undefined): string | undefined {
-  const current = ds.repoCardMessageId;
-  if (!current) {
-    // No live card — reject any card id (restart / already claimed). Text path
-    // with no cardMessageId also gets undefined (caller proceeds without card).
-    return undefined;
-  }
-  if (cardMessageId && cardMessageId !== current) return undefined;
-  if (isRepoCardConsumed(ds, current)) {
-    ds.repoCardMessageId = undefined;
-    return undefined;
-  }
-  ds.repoCardMessageId = undefined;
-  markRepoCardConsumed(ds, current);
-  return current;
-}
-
 /** Resolve the visible delivery anchor for an active session — chatId for
  * chat-scope sessions, rootMessageId for thread-scope. Principal lanes may use
  * a different runtime ownership anchor; never infer registry ownership from

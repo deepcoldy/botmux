@@ -301,11 +301,6 @@ export async function captureTraexReleaseIdentity(
   return identity;
 }
 
-/** Test seam: the cache is process-wide and must not leak fixtures. */
-export function __testOnly_resetTraexSnapshotCache(): void {
-  releaseIdentityCache.clear();
-}
-
 function snapshotPaths(dir: string) {
   return {
     manifest: join(dir, TRAEX_SNAPSHOT_MANIFEST),

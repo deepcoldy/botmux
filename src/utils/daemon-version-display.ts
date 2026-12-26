@@ -8,7 +8,6 @@
 export const UNDETERMINED_BOTMUX_VERSION = '0.0.0';
 
 export const SESSION_STORE_PROTOCOL = 'occupancy-v1' as const;
-export type SessionStoreProtocol = typeof SESSION_STORE_PROTOCOL;
 
 export function isComparableBotmuxVersion(version: string | undefined | null): version is string {
   const v = version?.trim();

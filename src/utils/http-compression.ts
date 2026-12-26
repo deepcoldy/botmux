@@ -208,10 +208,6 @@ export class CompressedAssetCache {
 /** 进程级默认静态缓存：dashboard-web 是有限静态表，400 条（含两编码）足够。 */
 const sharedAssetCache = new CompressedAssetCache();
 
-export function sharedCompressedAssetCache(): CompressedAssetCache {
-  return sharedAssetCache;
-}
-
 /**
  * 在基础弱 ETag（形如 `W/"<size>-<stamp>"`）上追加编码后缀，
  * 得到 `W/"<size>-<stamp>-br"` / `-gzip`；无后缀的 identity ETag 保持原样。

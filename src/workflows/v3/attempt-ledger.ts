@@ -94,7 +94,3 @@ export function openV3WorkerAttempts(events: readonly StoredEvent[]): V3OpenWork
 
   return [...opened.values()].filter((attempt) => !closed.has(attempt.attemptId));
 }
-
-export function hasOpenV3WorkerAttempts(events: readonly StoredEvent[]): boolean {
-  return openV3WorkerAttempts(events).length > 0;
-}

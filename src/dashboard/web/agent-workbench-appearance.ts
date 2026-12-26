@@ -310,10 +310,6 @@ export const WORKBENCH_TERM_LINE_HEIGHTS: Record<WorkbenchTermStyle, number> = {
   classic: 1,
 };
 
-export function workbenchTermLineHeight(termStyle: WorkbenchTermStyle): number {
-  return WORKBENCH_TERM_LINE_HEIGHTS[termStyle] ?? WORKBENCH_TERM_LINE_HEIGHTS.classic;
-}
-
 /** 终端外壳（安全边距那圈）要刷的底色变量名。见 `workbenchTermCanvasStyle`。 */
 export const WORKBENCH_TERM_CANVAS_BG_VAR = '--term-canvas-bg';
 

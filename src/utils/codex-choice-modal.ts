@@ -253,10 +253,3 @@ export function detectCodexChoiceModal(screen: string): CodexChoiceModal | undef
   if (shouldHoldInputForHookReview(screen)) return { kind: 'hook-review', composerBehind: false };
   return detectChoiceList(viewportLines(screen));
 }
-
-/** True when Enter belongs to a Codex selection surface instead of the composer. */
-export function codexChoiceModalOwnsSubmitKey(screen: string): boolean {
-  return detectCodexChoiceModal(screen) !== undefined;
-}
-
-export const CODEX_CHOICE_MODAL_VIEWPORT_LINES = VIEWPORT_LINES;

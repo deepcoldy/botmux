@@ -1196,19 +1196,6 @@ export function teardownScratchSession(sessionId: string, dataDirInput: string):
   if (meta?.slot) removeTreeUnlessMounted(meta.slot);
 }
 
-/** Whether a scratch session's overlay can be brought back for a COLD resume
- *  (new CLI process after the pane died, possibly post daemon restart).
- *  - disk: always remountable (upper on disk);
- *  - tmpfs: remountable while the tmpfs slot survives (same machine); after a
- *    reboot the slot is gone → unrecoverable. */
-export function scratchSessionRecoverable(sessionId: string, dataDir: string): boolean {
-  const sessionRoot = join(canonical(dataDir), 'sandboxes', sessionId);
-  const meta = readMeta(sessionRoot);
-  if (!meta) return false;
-  if (meta.storage === 'disk') return true;
-  return !!meta.slot && isMountpoint(meta.slot);
-}
-
 /**
  * Reclaim orphan scratch sessions: scratch trees (a scratch.json marker, or
  * mounts without one) whose session is not active and no live process

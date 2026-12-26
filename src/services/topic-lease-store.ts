@@ -57,8 +57,6 @@ export interface GrantTopicLeaseResult {
   refreshed: boolean;
 }
 
-export type TopicLeaseOperation = 'grant' | 'revoke' | 'list';
-
 export interface TopicLeaseRequestInput {
   operation: unknown;
   receiverLarkAppId: string;

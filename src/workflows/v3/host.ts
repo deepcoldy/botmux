@@ -1577,11 +1577,6 @@ export async function cmdWorkflowHost(
   }
 }
 
-/** True when `sub` is a v3 host-controller verb (so cmdWorkflow routes here). */
-export function isHostSub(sub: string): boolean {
-  return ['new', 'spec-finalize', 'approve-spec', 'revise-spec', 'architect', 'revise-dag', 'approve-dag'].includes(sub);
-}
-
 /** Resolve real bot/secret deps and run the architect step. */
 export function resolveArchitectBotSnapshot(
   runDir: string,

@@ -112,10 +112,6 @@ export function openV3HostEffects(events: readonly StoredEvent[]): V3OpenHostEff
   return [...opened.values()].filter((effect) => !closed.has(effect.attemptId));
 }
 
-export function hasOpenV3HostEffects(events: readonly StoredEvent[]): boolean {
-  return openV3HostEffects(events).length > 0;
-}
-
 function sameIdentity(
   left: V3OpenHostEffect,
   right: Extract<StoredEvent, { type: 'hostEffectIntent' }>,

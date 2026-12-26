@@ -219,9 +219,6 @@ export function parseDebugModelCapabilitiesJson(stdout: string): DebugModelCapab
   return capabilities;
 }
 
-/** Backward-compatible rich catalogue name used by callers interested in reasoning metadata. */
-export const parseDebugModelCatalogJson = parseDebugModelCapabilitiesJson;
-
 export function parseDebugModelsJson(stdout: string): string[] {
   return parseDebugModelCapabilitiesJson(stdout).map(model => model.slug);
 }

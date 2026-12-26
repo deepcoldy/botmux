@@ -40,12 +40,6 @@ export type QoderPermissionOptionKind =
   | 'reject_always'
   | (string & {});
 
-export interface QoderPermissionOption {
-  optionId: string;
-  name?: string;
-  kind?: QoderPermissionOptionKind;
-}
-
 export type QoderPermissionResult =
   | { outcome: { outcome: 'selected'; optionId: string } }
   | { outcome: { outcome: 'cancelled' } };

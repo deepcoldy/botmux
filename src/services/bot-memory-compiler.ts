@@ -2943,12 +2943,6 @@ export function getActiveBotMemoryCompileStateDir(appId: string): string | undef
   return activeCompileJobs.get(appId)?.stateDir;
 }
 
-export async function waitForBotMemoryCommitSettlement(appId: string): Promise<void> {
-  const job = activeCompileJobs.get(appId);
-  if (!job?.commitPhasePromise) return;
-  await job.commitPhasePromise.catch(() => undefined);
-}
-
 /**
  * Waits unconditionally for any active Phase 3 commit barrier, and if the job has been
  * aborted (not in commit phase), gives it a brief window to finish its final state settlement

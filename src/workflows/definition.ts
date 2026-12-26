@@ -78,7 +78,6 @@ export type OutputRefSpec = z.infer<typeof OutputRefSpecSchema>;
 
 /** A string field that may either be a literal or a single `$ref`. */
 export const BoundStringSchema = z.union([z.string(), OutputRefSpecSchema]);
-export type BoundString = z.infer<typeof BoundStringSchema>;
 
 /**
  * Recursive JSON allowing `OutputRefSpec` to appear at any leaf or sub-tree.
@@ -166,7 +165,6 @@ export const HostExecutorNodeSchema = z.object({
   executor: z.string().min(1),
   input: BoundJsonValueSchema,
 });
-export type HostExecutorNode = z.infer<typeof HostExecutorNodeSchema>;
 
 /**
  * Executors that produce externally-visible side effects: sending a Feishu
@@ -206,7 +204,6 @@ export function isSideEffectExecutor(executor: string): boolean {
 export const LoopOutputProjectionSchema = z.object({
   from: NodeRefSchema,
 }).strict();
-export type LoopOutputProjection = z.infer<typeof LoopOutputProjectionSchema>;
 
 export const LoopNodeSchema = z.object({
   type: z.literal('loop'),
@@ -228,7 +225,6 @@ export const DecisionNodeSchema = z.object({
   depends: z.array(NodeRefSchema).optional(),
   humanGate: HumanGateSchema,
 }).strict();
-export type DecisionNode = z.infer<typeof DecisionNodeSchema>;
 
 export const WorkflowNodeSchema = z.discriminatedUnion('type', [
   SubagentNodeSchema,

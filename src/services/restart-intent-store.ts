@@ -350,10 +350,6 @@ export function clearRestartIntent(): void {
   clearRestartIntentTo(config.session.dataDir);
 }
 
-export function consumeRestartIntent(nowMs: number = Date.now()): RestartIntent | null {
-  return consumeRestartIntentTo(config.session.dataDir, nowMs);
-}
-
 export function hasActiveRestartLease(nowMs: number = Date.now()): boolean {
   return hasActiveRestartLeaseTo(config.session.dataDir, nowMs);
 }
@@ -375,10 +371,6 @@ export function claimRestartIntentForReport(
   nowMs: number = Date.now(),
 ): RestartIntentReportClaim {
   return claimRestartIntentForReportTo(config.session.dataDir, nowMs);
-}
-
-export function hasPreparedRestartIntent(nowMs: number = Date.now()): boolean {
-  return hasPreparedRestartIntentTo(config.session.dataDir, nowMs);
 }
 
 export function writeManualIntentIfAbsent(nowMs: number = Date.now()): void {

@@ -188,11 +188,6 @@ export function discoverSessionClis(session: string): DiscoveredCli[] {
   return joinPanes(session, parseDumpLayoutPanes(layout), parseListPanesJson(panesJson));
 }
 
-/** Discover CLIs across every live zellij session. */
-export function discoverAllClis(): DiscoveredCli[] {
-  return listLiveSessions().flatMap(discoverSessionClis);
-}
-
 // ─── helpers ────────────────────────────────────────────────────────────────
 
 function attr(line: string, key: string): string | undefined {

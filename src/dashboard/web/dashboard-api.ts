@@ -26,12 +26,6 @@ export async function jsend<T = any>(
   return { status: response.status, body: await readJson<T>(response) };
 }
 
-export const jpost = <T = any>(url: string, body?: unknown): Promise<DashboardApiResult<T>> =>
-  jsend<T>('POST', url, body);
-
-export const jput = <T = any>(url: string, body: unknown): Promise<DashboardApiResult<T>> =>
-  jsend<T>('PUT', url, body);
-
 /** {@link sendJson} 的返回形状：`ok` 已把「HTTP 2xx」与「body.ok !== false」合在一起。 */
 export interface DashboardJsonResponse<T = any> {
   ok: boolean;

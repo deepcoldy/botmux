@@ -82,12 +82,3 @@ export function authorizeClaudeModelWrite(
   }
   return { allowed: true };
 }
-
-/** 模型值是否被当前 Claude 写入策略允许（无约束时放行）。 */
-export function isModelAllowedByClaudeReplace(
-  botConfig: BotConfig | undefined,
-  selectionKey: string,
-  model: string | null | undefined,
-): boolean {
-  return authorizeClaudeModelWrite(botConfig, selectionKey, model).allowed;
-}

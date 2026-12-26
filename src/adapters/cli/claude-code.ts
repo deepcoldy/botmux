@@ -143,16 +143,6 @@ export function resolveClaudeJsonlPath(sessionId: string, cwd: string, dataDir: 
   return hits.length === 1 ? hits[0]! : null;
 }
 
-/** The `<dataDir>/projects/<cwd-hash>` dir holding this cwd's transcripts (and its
- *  `memory/` subdir). Read isolation ALLOWs this back in under the whole-process
- *  Seatbelt wrapper — the projects tree is denied, then the bot's OWN project dir
- *  is re-allowed so its main process can read transcripts (resume) + memory, while
- *  every OTHER bot's project dir stays denied. Always uses realpath(cwd). */
-export function claudeProjectDir(cwd: string, dataDir: string = DEFAULT_CLAUDE_DATA_DIR): string {
-  const projectHash = realpathCwd(cwd).replace(/[^A-Za-z0-9-]/g, '-');
-  return join(dataDir, 'projects', projectHash);
-}
-
 export interface ClaudeResumeTargetSyncResult {
   targetPath: string;
   sourcePath?: string;

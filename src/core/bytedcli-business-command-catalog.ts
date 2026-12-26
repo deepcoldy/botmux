@@ -1,7 +1,7 @@
 /** Data-backed business signatures. Pure and browser-compatible; this module
  * performs no host I/O and executes no code supplied by the registry. */
 import seed from './bytedcli-business-command-seed.json' with { type: 'json' };
-import type { BytedcliConfiguredBusinessCommand, BytedcliConfigValueSchema } from './bytedcli-config-types.js';
+import type { BytedcliConfiguredBusinessCommand } from './bytedcli-config-types.js';
 import { assertBytedcliConfigExpression, assertBytedcliConfigValueSchema, evaluateBytedcliConfigExpression, validateBytedcliConfigValue } from './bytedcli-config-expression.js';
 import { currentBytedcliRegistry } from './bytedcli-registry-context.js';
 
@@ -213,9 +213,4 @@ export function matchBytedcliBusinessHelp(argv: readonly string[], data: readonl
   if (!tokens.values.has('--help') || [...tokens.values.keys()].some(key => !['--help', '--site', '--json'].includes(key))
     || tokens.values.has('--site') && tokens.values.get('--site') !== 'cn') return undefined;
   return data.some(entry => tokens.words.length > 0 && tokens.words.length <= entry.path.length && tokens.words.every((word, i) => word === entry.path[i])) ? tokens.words : undefined;
-}
-/** Compatibility helper delegates to the seed's generic SQL value schema. */
-export function isBytedcliReadOnlySql(sql: string): boolean {
-  const schema = BYTEDCLI_BUSINESS_COMMAND_SEED.find(entry => entry.requiredRuntime === 'db-cli')?.positional[1];
-  return !!schema && validateBytedcliConfigValue(schema as BytedcliConfigValueSchema, sql);
 }
