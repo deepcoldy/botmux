@@ -174,7 +174,7 @@ function unscopedReportBans(text: string): string[] {
 /** Sentences banning botmux send with no exception (as in native-gateway-prompt.test.ts). */
 function unconditionalSendBans(text: string): string[] {
   const sentences = text.split(/\n|(?<=[.;。；])/).map(s => s.trim()).filter(Boolean);
-  return sentences.filter((s, i) => /botmux send/.test(s)
+  return sentences.filter((s, i) => /botmux send\b/.test(s)
     && (/\b(do not|don't|never)\b|不要|禁止|不得/i.test(s))
     && !(/\b(other|unless|except|only)\b|其它|其他|除非|只有/i.test(s))
     && !`${s} ${sentences[i + 1] ?? ''}`.includes(DISPATCH_TURN_PROTOCOL_MARKER));
@@ -291,11 +291,14 @@ describe('codex-app runner instructions in a native gateway core', () => {
       const instructions = await developerInstructions(adapterArgv('bare-core', locale));
       expect(instructions).toContain('— 原话题留档 —');
       expect(instructions).toContain('botmux send --no-mention');
-      // The exception must be one sentence tying the archive heading to the
-      // --no-mention form, so the model reads it as the carve-out for the
-      // general send ban rather than as an unrelated note.
-      const sentences = instructions.split(/\n|(?<=[.;。；])/).map(s => s.trim()).filter(Boolean);
-      expect(sentences.some(s => /botmux send --no-mention/.test(s) && s.includes('— 原话题留档 —'))).toBe(true);
+      // The exception must sit in the same instruction paragraph as the
+      // archive heading, so the model reads it as the carve-out for the
+      // general send ban rather than as an unrelated note. Paragraphs are
+      // separated by blank lines; sentence punctuation (；。 ;) inside the
+      // paragraph must not split the association.
+      const paragraphs = instructions.split(/\n{2,}/);
+      expect(paragraphs.some(p => p.includes('botmux send --no-mention') && p.includes('— 原话题留档 —'))).toBe(true);
+      expect(unconditionalSendBans(instructions)).toEqual([]);
     }
   });
 
