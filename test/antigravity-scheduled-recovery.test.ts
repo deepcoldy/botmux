@@ -71,7 +71,59 @@ function fixture() {
   return { path, rolloutPath, frontier, fire };
 }
 
+function checkpointQuietFrontier(
+  path: string, rolloutPath: string, queue: CodexBridgeQueue, replay: ReturnType<typeof drainAntigravityTranscript>,
+) {
+  loadWorkerFunction<() => void>('checkpointAntigravityScheduledRecovery', {
+    lastInitConfig: { cliId: 'antigravity' },
+    universalOutputHandoff: {},
+    antigravityScheduledRecoveryFilePath: () => path,
+    codexBridgeRolloutPath: rolloutPath, codexBridgeBaselineDone: true, codexBridgeQueue: queue,
+    structuredBridgeDriverState: replay.state, codexBridgeOffset: replay.newOffset,
+    structuredBridgeIs: (id: string) => id === 'antigravity',
+    readAntigravityScheduledRecovery, writeAntigravityScheduledRecovery, clearAntigravityScheduledRecovery,
+    antigravityScheduledFrontierFromState, ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
+    hasAntigravityPendingTasks, isSameAntigravityConversation, scheduledRecoveryMissingFrontierLogged: false,
+    Date: { now: () => 111_000 }, log: () => {},
+  })();
+}
+
 describe('Antigravity scheduled recovery sidecar', () => {
+  it('restores the restart cursor from a quiet scheduled frontier before a late stop arrives', () => {
+    const { path, rolloutPath } = fixture();
+    const cron = 'work/task-cron';
+    const command = 'work/task-build';
+    const stop = (step: number) => ({ step_index: step, type: 'SYSTEM_MESSAGE', status: 'DONE', source: 'SYSTEM',
+      content: '[Message] sender=system priority=MESSAGE_PRIORITY_LOW content=[Notice] All your subagents and background tasks have been stopped due to server restart.' });
+    const running = (step: number, taskId: string, description: string) => ({
+      step_index: step, type: 'GENERIC', status: 'RUNNING',
+      content: `Tool is running as a background task with task id: ${taskId}\nTask Description: ${description}`,
+    });
+    const records = [
+      stop(1), running(2, command, 'Build'),
+      { step_index: 3, type: 'USER_INPUT', source: 'USER_EXPLICIT', content: 'Schedule checks' },
+      { step_index: 6, type: 'PLANNER_RESPONSE', status: 'DONE',
+        tool_calls: [{ name: 'schedule', args: { IsDaemon: true, CronExpression: '0 10 * * *', Prompt: 'Check' } }] },
+      running(7, cron, 'Cron: 0 10 * * *, Prompt: Check'),
+      { step_index: 8, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Scheduled' },
+    ];
+    mkdirSync(dirname(rolloutPath), { recursive: true });
+    writeFileSync(rolloutPath, records.map(r => JSON.stringify(r)).join('\n') + '\n');
+    const live = drainAntigravityTranscript(rolloutPath, 0, {}, { flushTrailingFinal: true });
+    const queue = new CodexBridgeQueue();
+    queue.absorb(live.events);
+    checkpointQuietFrontier(path, rolloutPath, queue, live);
+    const frontier = readAntigravityScheduledRecovery(path).frontier!;
+    expect(frontier.antigravityCursor.lastServerRestartStep).toBe(1);
+    appendFileSync(rolloutPath, JSON.stringify(stop(5)) + '\n');
+    const restarted = drainAntigravityTranscript(rolloutPath, frontier.offsetAtMark, {
+      ...frontier.antigravityCursor, ...antigravityStateFromScheduledFrontier(frontier.scheduledFrontier),
+    });
+    expect(restarted.state.activeDaemonTaskIds).toEqual([cron]);
+    expect(restarted.events.filter(e => e.kind === 'scheduled_task_retired')).toEqual([]);
+    expect(restarted.state.releasedOrphanTaskIds).toContain(command);
+  });
+
   it('round-trips a quiet frontier and stable open-fire identity without marking output delivered', () => {
     const { path, rolloutPath, frontier, fire } = fixture();
     writeAntigravityScheduledRecovery(path, { frontier, openFires: [fire] });
@@ -271,28 +323,7 @@ describe('Antigravity scheduled recovery sidecar', () => {
     expect(readScheduledTaskAnchors(anchorPath).get(timerId)).toBe('om_timer');
     expect([...queue.scheduledTaskIds()]).toEqual([cronId]);
 
-    const scope: Record<string, any> = {
-      lastInitConfig: { cliId: 'antigravity', adoptMode: false },
-      universalOutputHandoff: {},
-      antigravityScheduledRecoveryFilePath: () => path,
-      codexBridgeRolloutPath: rolloutPath,
-      codexBridgeBaselineDone: true,
-      codexBridgeQueue: queue,
-      structuredBridgeDriverState: replay.state,
-      codexBridgeOffset: replay.newOffset,
-      structuredBridgeIs: (id: string) => id === 'antigravity',
-      readAntigravityScheduledRecovery,
-      writeAntigravityScheduledRecovery,
-      clearAntigravityScheduledRecovery,
-      antigravityScheduledFrontierFromState,
-      ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
-      hasAntigravityPendingTasks,
-      isSameAntigravityConversation,
-      scheduledRecoveryMissingFrontierLogged: false,
-      Date: { now: () => 111_000 },
-      log: () => {},
-    };
-    loadWorkerFunction<() => void>('checkpointAntigravityScheduledRecovery', scope)();
+    checkpointQuietFrontier(path, rolloutPath, queue, replay);
 
     const advanced = readAntigravityScheduledRecovery(path);
     expect(advanced.frontier?.offsetAtMark).toBe(replay.newOffset);

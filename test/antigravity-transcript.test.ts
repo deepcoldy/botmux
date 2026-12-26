@@ -2932,6 +2932,52 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
       }
     });
 
+    it('keeps an undescribed folded command through a progress notice and isolates its late completion', () => {
+      const id = 'work/task-old';
+      const first = drainIncrementally(path, [
+        userRec(0, 'Start command'),
+        { ...bgRunningRec(1, id, ''), content: `Tool is running as a background task with task id: ${id}` },
+        userRec(2, 'Follow up', 2),
+        sysMsgRec(3, id, 'Background command is still running after 30s: build'),
+        plannerRec(4, { content: 'Follow-up answer' }, 4),
+      ]);
+      const waiting = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(waiting, BEFORE_MS)).toBe(true);
+      appendFileSync(path, [
+        stop(5),
+        { ...bgRunningRec(6, '', ''), content: 'Tool is running as a background task' },
+        sysMsgRec(7, id, 'Command stopped'),
+        plannerRec(8, { content: 'Waiting for the new command' }, 8),
+      ].map(line).join(''));
+      const late = drainAntigravityTranscript(path, first.offset, first.state, { flushTrailingFinal: true });
+      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      for (const result of [late, scan]) {
+        expect(result.state.hasPendingAnonymousTask).toBe(true);
+        expect(result.events.some(e => e.kind === 'assistant_final' && e.text === 'Waiting for the new command')).toBe(false);
+      }
+    });
+
+    it('keeps a late-confirmed timer launch step while shared-server attribution is blocked', () => {
+      const id = 'work/task-timer';
+      writeFileSync(path, [
+        userRec(0, 'First turn'), userRec(1, 'Overlapping turn', 1),
+        bgRunningRec(8, id, 'Timer: 30s, Prompt: Check', 8),
+        plannerRec(7, { toolCalls: [scheduleCall({ DurationSeconds: 30, Prompt: 'Check' })] }, 7),
+      ].map(line).join(''));
+      const options = { sharedServerMode: true };
+      const before = drainAntigravityTranscript(path, 0, {}, options);
+      expect(before.state.sharedTurnAttributionBlocked).toBe(true);
+      expect(before.state.oneShotScheduleTaskIds).toEqual([id]);
+      expect(before.events.some(e => e.kind === 'scheduled_task_created')).toBe(false);
+      appendFileSync(path, line(stop(5)));
+      const older = drainAntigravityTranscript(path, before.newOffset, before.state, options);
+      expect(older.state.activeDaemonTaskIds).toEqual([id]);
+      expect(older.events.some(e => e.kind === 'scheduled_task_retired')).toBe(false);
+      appendFileSync(path, line(stop(10)));
+      const newer = drainAntigravityTranscript(path, older.newOffset, older.state, options);
+      expect(newer.events.filter(e => e.kind === 'scheduled_task_retired')).toMatchObject([{ scheduledTaskId: id }]);
+    });
+
     it('keeps a new any-condition timer armed when a stopped folded command reports late', () => {
       const oldId = 'work/task-old';
       const timerId = 'work/task-timer';

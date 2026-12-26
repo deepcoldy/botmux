@@ -471,6 +471,7 @@ import {
 import { TurnExecutionClock } from './services/turn-execution-clock.js';
 import { InputDeliveryEvidenceTracker, inputDeliveryObservedSessionIdAtSpawn } from './services/input-delivery-evidence.js';
 import {
+  antigravityCursorFromState,
   appendBridgeTurnJournalEntry,
   BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS,
   BridgeRestoreGate,
@@ -822,6 +823,7 @@ import {
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
   findCompletedAntigravityTurnIdsPaired,
+  foldOutstandingCommands,
   readAntigravitySideAnswer,
   reconcileAntigravityDaemonHistory,
   resolveAntigravityCandidateMinByteOffset,
@@ -20824,25 +20826,10 @@ function checkpointStructuredBridgeRecovery(strict = false): void {
   const path = structuredBridgeJournalPath();
   if (!path || !codexBridgeRolloutPath || !structuredBridgeRecoveryAttempted) return;
   const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
-  const antigravityCursor = structuredBridgeIs('antigravity')
-    && driverState?.transcriptPath && driverState.transcriptFileIdentity
-    ? {
-      transcriptPath: driverState.transcriptPath,
-      transcriptFileIdentity: driverState.transcriptFileIdentity,
-      ...(driverState.transcriptMaxStepIndex !== undefined
-        ? { transcriptMaxStepIndex: driverState.transcriptMaxStepIndex } : {}),
-      ...(driverState.transcriptConsumedSteps
-        ? { transcriptConsumedSteps: driverState.transcriptConsumedSteps } : {}),
-      ...(driverState.transcriptConsumedRecordIds
-        ? { transcriptConsumedRecordIds: driverState.transcriptConsumedRecordIds } : {}),
-      ...(driverState.transcriptTail ? { transcriptTail: driverState.transcriptTail } : {}),
-      ...(driverState.transcriptCursorComplete !== undefined
-        ? { transcriptCursorComplete: driverState.transcriptCursorComplete } : {}),
-      ...(driverState.transcriptGeneration !== undefined
-        ? { transcriptGeneration: driverState.transcriptGeneration } : {}),
-      ...(driverState.releasedOrphanTaskIds?.length
-        ? { releasedOrphanTaskIds: [...driverState.releasedOrphanTaskIds] } : {}),
-    }
+  // The mark can sit between an earlier RUNNING and the next USER_INPUT.
+  // Keep that command's identity so replay can recognize its callbacks.
+  const antigravityCursor = structuredBridgeIs('antigravity') && driverState
+    ? antigravityCursorFromState({ ...driverState, ...foldOutstandingCommands(driverState) })
     : undefined;
   try {
     checkpointCodexAdoptTurns(
@@ -20967,22 +20954,8 @@ function checkpointAntigravityScheduledRecovery(): void {
     // launch/kill, or a held final. The next quiet settled tick will retry.
     if (!state || state.hasOpenTurn || state.provisionalFinal || state.pendingDaemonKills?.length
       || state.pendingDaemonHints || hasAntigravityPendingTasks(state)) return;
-    const cursor = state.transcriptPath && state.transcriptFileIdentity
-      && state.transcriptCursorComplete === true
-      && state.transcriptTail?.endOffset === codexBridgeOffset
-      ? {
-          transcriptPath: state.transcriptPath,
-          transcriptFileIdentity: state.transcriptFileIdentity,
-          ...(state.transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex: state.transcriptMaxStepIndex } : {}),
-          ...(state.transcriptConsumedSteps ? { transcriptConsumedSteps: state.transcriptConsumedSteps } : {}),
-          ...(state.transcriptConsumedRecordIds ? { transcriptConsumedRecordIds: state.transcriptConsumedRecordIds } : {}),
-          transcriptTail: state.transcriptTail,
-          transcriptCursorComplete: true as const,
-          ...(state.transcriptGeneration !== undefined ? { transcriptGeneration: state.transcriptGeneration } : {}),
-          ...(state.releasedOrphanTaskIds?.length
-            ? { releasedOrphanTaskIds: [...state.releasedOrphanTaskIds] } : {}),
-        }
-      : undefined;
+    if (state.transcriptCursorComplete !== true || state.transcriptTail?.endOffset !== codexBridgeOffset) return;
+    const cursor = antigravityCursorFromState(state);
     if (!cursor || !isSameAntigravityConversation(cursor.transcriptPath, codexBridgeRolloutPath)) return;
     scheduledRecoveryMissingFrontierLogged = false;
     const frontier: AntigravityScheduledFrontierEntry = {
@@ -28166,24 +28139,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       && completeCursorCandidates && cursorGenerations.size === 1
       && cursorIdentities.size === 1 && cursorVariants.size === 1
       ? {
-        transcriptPath: earliestCursor.transcriptPath,
-        transcriptFileIdentity: earliestCursor.transcriptFileIdentity,
-        ...(earliestCursor.transcriptMaxStepIndex !== undefined
-          ? { transcriptMaxStepIndex: earliestCursor.transcriptMaxStepIndex } : {}),
-        ...(earliestCursor.transcriptConsumedSteps
-          ? { transcriptConsumedSteps: earliestCursor.transcriptConsumedSteps } : {}),
-        ...(earliestCursor.transcriptConsumedRecordIds
-          ? { transcriptConsumedRecordIds: earliestCursor.transcriptConsumedRecordIds } : {}),
-        ...(earliestCursor.transcriptTail ? { transcriptTail: earliestCursor.transcriptTail } : {}),
-        ...(earliestCursor.transcriptCursorComplete !== undefined
-          ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
-        ...(earliestCursor.transcriptGeneration !== undefined
-          ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
-        // Released-orphan provenance is identity evidence, not replay state:
-        // restore it so a late stale task notification stays isolated after a
-        // worker restart while the CLI itself is still alive.
-        ...(earliestCursor.releasedOrphanTaskIds?.length
-          ? { releasedOrphanTaskIds: [...earliestCursor.releasedOrphanTaskIds] } : {}),
+        ...earliestCursor,
         // Only the scheduled frontier carries reconciled daemon liveness. The
         // ordinary cursor remains byte/replay evidence, never liveness proof.
         ...antigravityStateFromScheduledFrontier(scheduledFrontierEntry?.scheduledFrontier ?? {}),
@@ -28228,10 +28184,17 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           // fabricate a false turnOpen=true. Warm reattaches keep the candidate
           // provisional in driver state.
           let verifiedColdResumeFinal: { uuid: string; offset: number } | undefined;
+          const cursorHasRestartEvidence = persistedAntigravityCursor?.lastServerRestartStep !== undefined
+            || !!persistedAntigravityCursor?.foldedCommandRuns?.length
+            || !!persistedAntigravityCursor?.backgroundLaunchSteps;
           if (restorable.length > 0 && structuredBridgeIs('antigravity')
             && restartInterruptionScanEligible
             && !pendingRestartInterruption
             && preRestartBeforeMs !== undefined
+            // A later mark can contain stops or launches beyond this scan's cutoff.
+            && (recoveryPlan.fromOffset === 0 || !cursorHasRestartEvidence || recoveryEntries.some(entry =>
+              entry.antigravityCursor && frontierCursors.includes(entry.antigravityCursor)
+              && Math.max(entry.markTimeMs, entry.passedBySuccessor?.replayFloorMs ?? 0) < preRestartBeforeMs))
             && typeof drainAntigravityTranscriptForRestartScan === 'function'
             && typeof antigravityRestartTurnOpen === 'function') {
             const scan = drainAntigravityTranscriptForRestartScan(

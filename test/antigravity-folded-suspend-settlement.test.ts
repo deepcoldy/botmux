@@ -40,7 +40,7 @@ import {
   withoutReportedTasks,
 } from '../src/services/restart-interruption.js';
 import { CodexBridgeQueue, selectStaleRestoredJournalTurns } from '../src/services/codex-bridge-queue.js';
-import { restoreCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
+import { checkpointCodexAdoptTurns, restoreCodexAdoptTurns } from '../src/services/codex-adopt-recovery.js';
 import {
   planBridgeTurnRecovery,
   readBridgeTurnJournal,
@@ -1014,9 +1014,6 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
         body: 'Quick status check while task 1 runs?',
         markTimeMs: tFolded - 500,
       };
-      const drainedEvents: Array<{ kind: string; text: string; timestampMs: number }> = [];
-      const emitBatches: Array<Array<{ turnId: string; finalText?: string; terminalStatus?: string }>> = [];
-      const recovery = { restored: 0 };
       writePaired(records);
       const journalPath = join(tempRoot, `${SESSION_ID}.structured`);
       writeBridgeTurnJournal(journalPath, [{
@@ -1027,12 +1024,19 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
         markTimeMs: journalTurn.markTimeMs,
         fingerprint: larkEnvelope(journalTurn.turnId, journalTurn.body),
       }, ...(opts.additionalJournalEntries ?? [])]);
+      return attachJournal(journalPath, opts.preAttachTurn);
+    };
+
+    function attachJournal(journalPath: string, preAttachTurn?: { turnId: string; body: string; markTimeMs: number }) {
+      const drainedEvents: Array<{ kind: string; text: string; timestampMs: number }> = [];
+      const emitBatches: Array<Array<{ turnId: string; finalText?: string; terminalStatus?: string }>> = [];
+      const recovery = { restored: 0 };
       const queue = new CodexBridgeQueue();
-      if (opts.preAttachTurn) {
+      if (preAttachTurn) {
         queue.mark(
-          opts.preAttachTurn.turnId,
-          larkEnvelope(opts.preAttachTurn.turnId, opts.preAttachTurn.body),
-          opts.preAttachTurn.markTimeMs,
+          preAttachTurn.turnId,
+          larkEnvelope(preAttachTurn.turnId, preAttachTurn.body),
+          preAttachTurn.markTimeMs,
         );
       }
       const scope: Record<string, any> = {
@@ -1123,7 +1127,89 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
       const attach = loadWorkerFunction<(path: string, mode: 'baseline-existing') => void>('codexBridgeAttach', scope);
       attach(fullPath, 'baseline-existing');
       return { scope, queue, drainedEvents, emitBatches, recovery };
-    };
+    }
+
+    describe('worker restart cursor', () => {
+      const oldId = 'work/task-old';
+      const body = 'Follow up';
+      const at = (step: number) => new Date(tFolded + step * 100).toISOString();
+      const user = (step: number) => userRecord(step, at(step), FOLDED_TURN_ID, body);
+      const stop = (step: number) => bgDoneSystemRecord(step, at(step), 'system',
+        '[Notice] All your subagents and background tasks have been stopped due to server restart.');
+
+      function checkpointAtMark(markOffset: number, markTimeMs = tFolded) {
+        const journalPath = join(tempRoot, 'worker-checkpoint.json');
+        const queue = new CodexBridgeQueue();
+        queue.mark(FOLDED_TURN_ID, larkEnvelope(FOLDED_TURN_ID, body), markTimeMs, undefined,
+          { jsonlPath: fullPath, offsetAtMark: markOffset });
+        return {
+          journalPath,
+          write(result: ReturnType<typeof drainAntigravityTranscript>) {
+            loadWorkerFunction<(strict: boolean) => void>('checkpointStructuredBridgeRecovery', {
+              structuredBridgeIs: (id: string) => id === 'antigravity',
+              structuredBridgeJournalPath: () => journalPath,
+              structuredBridgeRecoveryAttempted: true, structuredBridgeDriverState: result.state,
+              codexBridgeRolloutPath: fullPath, codexBridgeOffset: result.newOffset, codexBridgeQueue: queue,
+              checkpointCodexAdoptTurns,
+            })(true);
+            expect(readBridgeTurnJournal(journalPath).map(entry => entry.offsetAtMark)).toEqual([markOffset]);
+          },
+        };
+      }
+
+      it.each(['before', 'after'])('protects the anonymous wait when the first checkpoint is %s the folded input', order => {
+        writePaired([userRecord(0, at(0), HOST_TURN_ID, 'Run build'), bgRunningRecord(1, at(1), oldId)]);
+        const previous = drainAntigravityTranscript(fullPath, 0);
+        const checkpoint = checkpointAtMark(previous.newOffset);
+        if (order === 'before') checkpoint.write(previous);
+        appendPaired([user(2)]);
+        const folded = drainAntigravityTranscript(fullPath, previous.newOffset, previous.state);
+        checkpoint.write(folded);
+        appendPaired([
+          stop(3), { ...bgRunningRecord(4, at(4), oldId), content: 'Tool is running as a background task' },
+          bgDoneSystemRecord(5, at(5), oldId, 'Command stopped'), plannerRecord(6, at(6), 'Waiting for new command'),
+        ]);
+        const continuous = drainAntigravityTranscript(fullPath, folded.newOffset, folded.state, { flushTrailingFinal: true });
+        const restarted = attachJournal(checkpoint.journalPath);
+        expect(restarted.recovery.restored).toBe(1);
+        const quiet = drainAntigravityTranscript(fullPath, restarted.scope.codexBridgeOffset,
+          restarted.scope.structuredBridgeDriverState, { flushTrailingFinal: true });
+        for (const state of [continuous.state, quiet.state]) expect(state.hasPendingAnonymousTask).toBe(true);
+        expect([...continuous.events, ...restarted.drainedEvents, ...quiet.events].some(e => e.kind === 'assistant_final')).toBe(false);
+      });
+
+      it('skips a pre-stop RUNNING appended after the worker checkpoint', () => {
+        writePaired([userRecord(0, at(0), HOST_TURN_ID, 'Run build'), bgRunningRecord(1, at(1), oldId), stop(5)]);
+        const stopped = drainAntigravityTranscript(fullPath, 0);
+        const checkpoint = checkpointAtMark(stopped.newOffset);
+        checkpoint.write(stopped);
+        appendPaired([user(6), bgRunningRecord(2, at(7), oldId), plannerRecord(8, at(8), 'Build was stopped')]);
+        const continuous = drainAntigravityTranscript(fullPath, stopped.newOffset, stopped.state, { flushTrailingFinal: true });
+        const restarted = attachJournal(checkpoint.journalPath);
+        expect(restarted.recovery.restored).toBe(1);
+        for (const state of [continuous.state, restarted.scope.structuredBridgeDriverState]) {
+          expect(state.pendingTaskIds).toBeUndefined();
+          expect(state.releasedOrphanTaskIds).toContain(oldId);
+        }
+        for (const events of [continuous.events, restarted.drainedEvents]) {
+          expect(events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Build was stopped']);
+        }
+      });
+
+      it('holds an unstamped reply whose checkpoint was taken after the cold scan cutoff', () => {
+        writePaired([stop(5)]);
+        const stopped = drainAntigravityTranscript(fullPath, 0);
+        const checkpoint = checkpointAtMark(stopped.newOffset, tBefore + 1);
+        checkpoint.write(stopped);
+        appendPaired([{ ...user(6), created_at: undefined }, { ...plannerRecord(7, at(7), 'New reply'), created_at: undefined }]);
+        const restarted = attachJournal(checkpoint.journalPath);
+        expect(restarted.recovery.restored).toBe(1);
+        expect(restarted.drainedEvents.some(event => event.kind === 'assistant_final')).toBe(false);
+        const quiet = drainAntigravityTranscript(fullPath, restarted.scope.codexBridgeOffset,
+          restarted.scope.structuredBridgeDriverState, { flushTrailingFinal: true });
+        expect(quiet.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['New reply']);
+      });
+    });
 
     it('restores a clean final without masking a genuinely unfinished turn', () => {
       // Positive: cleanly completed turn suspended before the 2-tick quiet flush.

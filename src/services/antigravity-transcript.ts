@@ -828,7 +828,7 @@ function foldedCommandState(
   return state?.foldedCommandRuns?.length ? { foldedCommandRuns: state.foldedCommandRuns } : {};
 }
 
-function foldOutstandingCommands(state: AntigravityTranscriptState): Pick<AntigravityTranscriptState, 'foldedCommandRuns'> {
+export function foldOutstandingCommands(state: AntigravityTranscriptState): Pick<AntigravityTranscriptState, 'foldedCommandRuns'> {
   const pending = new Set([...(state.pendingTaskIds ?? []), ...unresolvedRecoveredTaskIds(state)]);
   if (!pending.size) return foldedCommandState(state);
   const folded = new Map(state.foldedCommandRuns?.map(run => [run.taskId, run]));
@@ -1499,23 +1499,19 @@ type AntigravityTaskRun = NonNullable<AntigravityTranscriptState['taskRuns']>[nu
 type AntigravityToolCallBatch = NonNullable<AntigravityTranscriptState['toolCallBatches']>[number];
 type AntigravityTaskNotificationProvenance = Pick<AntigravityTaskRun, 'timerCondition' | 'timerTaskKind'>;
 
-/** NotificationTimeoutSeconds progress is non-terminal only for a journal-proven
- * non-timer command. A Timer/Cron sender may carry arbitrary user text, even the
- * complete reminder template, and must retain sender-terminal semantics.
- *
- * Unknown provenance deliberately fails OPEN (not a progress notice): this keeps
- * the pre-existing arbitrary-sender/schedule contract and avoids a permanent
- * wait when no later completion exists. Unknown includes a missing run or a
- * RUNNING record without a classifying Task Description. The tradeoff is that a
- * progress notice observed before its RUNNING journal (or without a description)
- * can be treated as terminal; ordinary described command RUNNING records are
- * classified `other` and covered by the journal. */
+/** Folded command provenance survives compact RUNNING records without a task
+ * description. Current-turn tasks still need positive command classification:
+ * a schedule can use the entire progress template as its wakeup prompt. */
 function isProvenCommandStillRunningNotice(
   run: AntigravityTaskNotificationProvenance | undefined,
   payload: string,
+  sender: string,
+  foldedCommands: AntigravityTranscriptState['foldedCommandRuns'],
 ): boolean {
-  if (!run || !TASK_STILL_RUNNING_RE.test(payload.trim())) return false;
-  return !run.timerCondition && run.timerTaskKind === 'other';
+  if (run?.timerCondition || !TASK_STILL_RUNNING_RE.test(payload.trim())) return false;
+  return run?.timerTaskKind === undefined
+    ? foldedCommands?.some(command => command.taskId === sender) === true
+    : run.timerTaskKind === 'other';
 }
 
 function batchContainsStep(batch: AntigravityToolCallBatch, step: number | undefined): step is number {
@@ -3075,7 +3071,8 @@ function withActiveLaunchSteps(
   eventsBefore: number,
 ): AntigravityTranscriptState {
   const active = new Set([...(next.pendingSubagentIds ?? []), ...(next.activeDaemonTaskIds ?? [])]);
-  const steps = new Map(Object.entries(previous.backgroundLaunchSteps ?? {}).filter(([id]) => active.has(id)));
+  const launchSteps = next.backgroundLaunchSteps ?? previous.backgroundLaunchSteps ?? {};
+  const steps = new Map(Object.entries(launchSteps).filter(([id]) => active.has(id)));
   const step = recordStepIndex(record);
   if (active.size && step !== undefined && record?.type === 'GENERIC') {
     const launched = isBackgroundTaskRunningRecord(record) ? [backgroundTaskId(record)]
@@ -3463,7 +3460,7 @@ function foldRecordInner(
       && !hasAntigravityPendingTasks(nextPendingState);
     return {
       ...nextPendingState,
-      ...(tracked.lastServerRestartStep !== undefined ? { lastServerRestartStep: tracked.lastServerRestartStep } : {}),
+      ...restartBoundaryState(tracked),
       ...daemonHintState(tracked),
       ...releasedOrphanState(tracked),
       sharedTurnAttributionBlocked: true,
@@ -3914,10 +3911,8 @@ function foldRecordInner(
     // command is still running after Xs: ..."), which share the same task
     // sender while the command is still running.
     const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
-    const taskRun = taskSender && sender !== undefined
-      ? state.taskRuns?.find(run => run.taskId === sender) ?? state.foldedCommandRuns?.find(run => run.taskId === sender)
-      : undefined;
-    const taskStillRunning = taskSender && isProvenCommandStillRunningNotice(taskRun, payload);
+    const taskRun = taskSender ? state.taskRuns?.find(run => run.taskId === sender) : undefined;
+    const taskStillRunning = taskSender && isProvenCommandStillRunningNotice(taskRun, payload, sender, state.foldedCommandRuns);
     const taskCompletion = taskSender && !taskStillRunning;
     // Older builds omit sender and sometimes [Message] itself. Match only a
     // task result at the payload's start, never a quoted result in a reminder
@@ -4453,9 +4448,13 @@ export function drainAntigravityTranscriptForRestartScan(
   let newOffset = step.window.newOffset;
 
   const events: CodexBridgeEvent[] = [];
-  // Restart folding is read-only and starts with no live turn/candidate. Only
-  // the optional exact consumed identities cross from the incremental driver.
-  let state: AntigravityTranscriptState = transcriptCursorState(preamble.state);
+  // A pinned mark (including its re-anchored prefix) can identify earlier
+  // launches and stops. A full-history scan reconstructs these at its cutoff.
+  const atMark = fromOffset > 0 && (preamble.reanchored || cursorState.transcriptTail?.endOffset === fromOffset);
+  let state: AntigravityTranscriptState = {
+    ...transcriptCursorState(preamble.state),
+    ...(atMark ? { ...restartBoundaryState(cursorState), ...foldedCommandState(cursorState) } : {}),
+  };
   const replayed = createAntigravityReplayFilter(cursorState);
   let sawPostRestartRecord = false;
   let sawUnclosedActivitySinceLastClose = false;
@@ -4495,7 +4494,9 @@ export function drainAntigravityTranscriptForRestartScan(
 
     if (isPreRestartBackgroundRecord(state, obj)) {
       const id = isBackgroundTaskRunningRecord(obj) ? backgroundTaskId(obj) : undefined;
-      if (id && !openCrossTurnTasks.has(id)) state = { ...state, ...releasedOrphanState(state, [id]) };
+      if (id && !openCrossTurnTasks.has(id) && !state.foldedCommandRuns?.some(run => run.taskId === id)) {
+        state = { ...state, ...releasedOrphanState(state, [id]) };
+      }
       return;
     }
     if (type === 'GENERIC' && recordStep !== undefined) {
@@ -4608,7 +4609,7 @@ export function drainAntigravityTranscriptForRestartScan(
       serverRestart = message.serverRestart;
       const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
       const taskRun = taskSender && sender !== undefined ? openCrossTurnTasks.get(sender) : undefined;
-      const taskCompletion = taskSender && !isProvenCommandStillRunningNotice(taskRun, payload);
+      const taskCompletion = taskSender && !isProvenCommandStillRunningNotice(taskRun, payload, sender, state.foldedCommandRuns);
       const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
       const legacyTaskId = legacyMatch?.[1];
       if (isReleasedOrphanTaskId(state, sender) || isReleasedOrphanTaskId(state, legacyTaskId)) return;
