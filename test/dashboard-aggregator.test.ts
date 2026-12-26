@@ -368,6 +368,35 @@ describe('primary dashboard Session refresh', () => {
     expect(agg.getSession('discovered')).toMatchObject({ sessionId: 'discovered', chatId: 'oc_fresh' });
     expect(rows?.map((row: any) => row.sessionId).sort()).toEqual(['discovered', 'raced', 'untouched']);
   });
+
+  it.each([
+    { label: 'the earlier old response lands first', order: [0, 1] },
+    { label: 'the earlier old response lands last', order: [1, 0] },
+  ])('keeps the later-started snapshot authoritative when $label (#6270)', async ({ order }) => {
+    const agg = new Aggregator();
+    agg.hydrateSessions('appA', [{ sessionId: 's1', status: 'idle', chatId: 'oc_base' } as any]);
+    const releases: Array<(snapshot: { sessions: any[] }) => void> = [];
+    const fetcher = () => new Promise<{ sessions: any[] }>(resolve => { releases.push(resolve); });
+    const requests = [
+      reconcileDaemonSessions(daemon, agg, new AbortController().signal, fetcher),
+      reconcileDaemonSessions(daemon, agg, new AbortController().signal, fetcher),
+    ];
+    expect(releases).toHaveLength(2);
+
+    for (const index of order) {
+      const chatId = index === 0 ? 'oc_old' : 'oc_new';
+      releases[index]({
+        sessions: [{ sessionId: 's1', status: 'idle', chatId, chatDisplayName: chatId, rootMessageId: `om_${chatId}` }],
+      });
+      await requests[index];
+    }
+
+    expect(agg.getSession('s1')).toMatchObject({
+      chatId: 'oc_new',
+      chatDisplayName: 'oc_new',
+      rootMessageId: 'om_oc_new',
+    });
+  });
 });
 
 describe('subscribeDaemon barrier & reconnect', () => {

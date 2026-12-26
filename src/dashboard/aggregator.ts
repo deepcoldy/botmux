@@ -49,10 +49,9 @@ export class Aggregator {
   private sessions = new Map<string, Row>();
   private schedules = new Map<string, Sched>();
   private listeners = new Set<(e: DashboardEvent & { larkAppId: string }) => void>();
-  /** Monotonic per-row observation sequence (#6270). Every write to a session
-   *  row — an SSE event or a snapshot hydrate — bumps that row's entry, so a
-   *  snapshot read that started at a known point can tell which of its rows
-   *  received newer state while the request was in flight. */
+  /** Monotonic observation clock shared by snapshot request starts and live
+   *  writes. Each row stores the sequence of the newest observation applied to
+   *  it, so responses can be ordered by request start rather than completion. */
   private rowObservationSeq = 0;
   private rowObservations = new Map<string, number>();
 
@@ -60,11 +59,10 @@ export class Aggregator {
     this.rowObservations.set(sessionId, ++this.rowObservationSeq);
   }
 
-  /** Snapshot of the per-row observation sequence, taken BEFORE a slow read
-   *  starts. Pass it back to {@link hydrateSessions} to arbitrate the response
-   *  per row instead of rolling newer observations back. */
-  sessionObservationSnapshot(): Map<string, number> {
-    return new Map(this.rowObservations);
+  /** Allocate a snapshot request's sequence BEFORE its slow read starts. Pass
+   *  it back to {@link hydrateSessions} to arbitrate the response per row. */
+  sessionObservationSnapshot(): number {
+    return ++this.rowObservationSeq;
   }
 
   applyEvent(larkAppId: string, ev: DashboardEvent): void {
@@ -138,31 +136,19 @@ export class Aggregator {
 
   /** Bulk-load on dashboard start before SSE catches up. Idempotent.
    *
-   *  `observedAt` is the per-row observation snapshot taken BEFORE the read
-   *  that produced `rows` started (see {@link sessionObservationSnapshot}). A
-   *  row whose cached observation sequence moved on since then received newer
-   *  state — an SSE event applied while the REST snapshot was in flight — so
-   *  the snapshot's copy of it is stale and is skipped instead of rolling those
-   *  fields back (#6270). Rows the snapshot discovers for the first time, and
-   *  rows nobody touched meanwhile, apply as before.
-   *
-   *  Returns the rows that are authoritative after the call: every accepted
-   *  snapshot row, plus the live cached row for each skipped one. */
-  hydrateSessions(larkAppId: string, rows: Row[], observedAt?: ReadonlyMap<string, number>): Row[] {
-    const authoritative: Row[] = [];
+   *  `requestSeq` comes from {@link sessionObservationSnapshot} BEFORE the read
+   *  that produced `rows`. A row with a newer watermark — from a live event or
+   *  a later-started snapshot — is kept; other rows apply at this request's
+   *  start sequence. Snapshot writes never allocate a fresh completion-time
+   *  sequence, so response order cannot invert request order (#6270). */
+  hydrateSessions(larkAppId: string, rows: Row[], requestSeq?: number): void {
+    const snapshotSeq = requestSeq ?? ++this.rowObservationSeq;
     for (const r of rows) {
-      const current = this.sessions.get(r.sessionId);
-      if (observedAt && current
-        && (this.rowObservations.get(r.sessionId) ?? 0) !== (observedAt.get(r.sessionId) ?? 0)) {
-        authoritative.push(current);
-        continue;
-      }
-      const next = mergeSpawnedRow(current, r, larkAppId);
+      if ((this.rowObservations.get(r.sessionId) ?? 0) > snapshotSeq) continue;
+      const next = mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId);
       this.sessions.set(r.sessionId, next);
-      this.noteRowObservation(r.sessionId);
-      authoritative.push(next);
+      this.rowObservations.set(r.sessionId, snapshotSeq);
     }
-    return authoritative;
   }
   /**
    * Per-daemon reconcile for schedules. Upserts `rows` and REMOVES schedules
