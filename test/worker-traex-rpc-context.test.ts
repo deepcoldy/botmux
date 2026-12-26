@@ -16,6 +16,7 @@ import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { parseScheduledTurnId } from '../src/core/scheduled-turn-provenance.js';
 import { botInjectedEnv } from '../src/core/env-policy.js';
+import { ensureGatewayEntry, syncGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
 
 const prompt = (role: string, text: string) =>
   `<role>${role}</role>\n\n<user_message>${text}</user_message>`;
@@ -705,7 +706,7 @@ function engageHarness(opts: {
 }
 
 describe('actual worker Codex RPC isolated home', () => {
-  it('prepares the isolated config and gateway before plugin generation', async () => {
+  it('prepares the isolated home before plugin generation and reconciles its gateway from the current manifest', async () => {
     const root = mkdtempSync(join(tmpdir(), 'codex-rpc-prepare-'));
     try {
       const home = join(root, 'bots', 'cli_fixture', 'codex');
@@ -720,13 +721,10 @@ describe('actual worker Codex RPC isolated home', () => {
           seedIsolatedCodexHome({ ...opts, hostHome: host }),
         log: vi.fn(),
         withFileLockSync: (_path: string, fn: () => unknown) => fn(),
-        ensureGatewayEntry: vi.fn(() => ({})),
+        syncGatewayEntry: vi.fn(() => ({})),
         refreshCliPluginGeneration: vi.fn(() => {
           expect(env.CODEX_HOME).toBe(realpathSync(home));
           expect(readFileSync(join(home, 'config.toml'), 'utf8')).toBe('model = "fixture-model"\n');
-          expect(scope.ensureGatewayEntry).toHaveBeenCalledWith({
-            id: 'codex', mcpGateway: { format: 'codex-toml', configPath: join(realpathSync(home), 'config.toml') },
-          });
         }),
         config: { session: { dataDir: env.SESSION_DATA_DIR } },
         readSessionMcpRuntimeManifest: () => null,
@@ -736,7 +734,51 @@ describe('actual worker Codex RPC isolated home', () => {
       const prepare = loadWorkerFunction('prepareCliPluginGenerationAndGateway', scope);
       await prepare(cfg, { id: 'codex', mcpGateway: { format: 'codex-toml', configPath: join(host, '.codex', 'config.toml') } }, false, true);
       expect(scope.refreshCliPluginGeneration).toHaveBeenCalledOnce();
+      expect(scope.syncGatewayEntry).toHaveBeenCalledWith({
+        id: 'codex', mcpGateway: { format: 'codex-toml', configPath: join(realpathSync(home), 'config.toml') },
+      }, { required: undefined, lockConfig: true });
     } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('removes a stale isolated Codex gateway when the registry has no MCP contributions', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'codex-rpc-empty-mcp-'));
+    const previousDataDir = process.env.SESSION_DATA_DIR;
+    try {
+      const home = join(root, 'bots', 'cli_fixture', 'codex');
+      const host = join(root, 'host');
+      const hostConfig = join(host, '.codex', 'config.toml');
+      mkdirSync(dirname(hostConfig), { recursive: true });
+      writeFileSync(hostConfig, 'model = "fixture-model"\n');
+      expect(ensureGatewayEntry({
+        id: 'codex', mcpGateway: { format: 'codex-toml', configPath: hostConfig },
+      }).state).toBe('installed');
+      const env: NodeJS.ProcessEnv = { SESSION_DATA_DIR: join(root, 'data') };
+      process.env.SESSION_DATA_DIR = env.SESSION_DATA_DIR;
+      const cfg = { cliId: 'codex', codexAuthSync: 'isolated', larkAppId: 'cli_fixture', sessionId: 'fixture' };
+      const scope: Record<string, any> = {
+        process: { env }, dirname, join, botHomePath, realpathSync,
+        seedIsolatedCodexHome: (opts: Parameters<typeof seedIsolatedCodexHome>[0]) =>
+          seedIsolatedCodexHome({ ...opts, hostHome: host }),
+        log: vi.fn(),
+        withFileLockSync: (_path: string, fn: () => unknown) => fn(),
+        syncGatewayEntry,
+        ensureGatewayEntry,
+        refreshCliPluginGeneration: vi.fn(),
+        config: { session: { dataDir: env.SESSION_DATA_DIR } },
+        readSessionMcpRuntimeManifest: () => null,
+        stopSessionMcpGatewayHost: vi.fn(), clearMcpGatewayLaunchRecord: vi.fn(),
+      };
+      scope.prepareIsolatedCodexRpcHome = loadWorkerFunction('prepareIsolatedCodexRpcHome', scope);
+      const prepare = loadWorkerFunction('prepareCliPluginGenerationAndGateway', scope);
+      await prepare(cfg, { id: 'codex', mcpGateway: { format: 'codex-toml', configPath: hostConfig } }, false, true);
+      const reconciled = readFileSync(join(home, 'config.toml'), 'utf8');
+      expect(reconciled).toContain('model = "fixture-model"');
+      expect(reconciled).not.toContain('[mcp_servers.botmux]');
+    } finally {
+      if (previousDataDir === undefined) delete process.env.SESSION_DATA_DIR;
+      else process.env.SESSION_DATA_DIR = previousDataDir;
       rmSync(root, { recursive: true, force: true });
     }
   });

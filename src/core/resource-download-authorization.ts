@@ -8,7 +8,7 @@ import { isUsableOpenId } from '../utils/open-id.js';
 import { RESOURCE_DOWNLOAD_OAUTH_SCOPES } from '../utils/lark-scope-catalog.js';
 import { logger } from '../utils/logger.js';
 import { requestUserAuthorization } from '../utils/user-token.js';
-import { outOfRangeEscalation } from './auth-link-escalation.js';
+import { outOfRangeEscalation, type OutOfRangeContext } from './auth-link-escalation.js';
 import { AuthLinkWriteCancelledError, type AuthLinkDelivery } from './auth-link-delivery.js';
 import { botAppUserOAuthConfigured } from './lark-tool-platform-credential.js';
 import { deliverUserAuthorizationCard } from './user-authorization-card.js';
@@ -22,6 +22,10 @@ export interface ResourceDownloadAuthorizationInput {
   chatId: string;
   privateChat: boolean;
   kind: ResourceDownloadAuthorizationKind;
+  /** Triggering message / topic anchors for the admin notice. */
+  messageId?: string;
+  rootMessageId?: string;
+  threadId?: string;
   replyText: (text: string) => Promise<unknown>;
   replyCard: (cardJson: string, beforeWrite: () => void | Promise<void>) => Promise<string>;
   isCurrent?: () => boolean;
@@ -172,7 +176,15 @@ export async function offerResourceDownloadAuthorization(
           if (!messageId) throw new Error('authorization card returned no message id');
           return messageId;
         },
-        outOfRange: () => outOfRangeEscalation(cfg.larkAppId, senderOpenId, isCurrent),
+        outOfRange: () => outOfRangeEscalation(cfg.larkAppId, senderOpenId, isCurrent, {
+          chatId: input.chatId,
+          chatType: input.privateChat ? 'p2p' : 'group',
+          ...(input.messageId ? { messageId: input.messageId } : {}),
+          ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+          ...(input.threadId ? { threadId: input.threadId } : {}),
+          reason: input.kind === 'audio' ? 'resource_audio' : 'resource_attachment',
+          scopes: RESOURCE_DOWNLOAD_OAUTH_SCOPES,
+        } satisfies OutOfRangeContext),
         isCurrent,
         beforeWrite: () => {
           if (!isCurrent()) throw new AuthLinkWriteCancelledError();

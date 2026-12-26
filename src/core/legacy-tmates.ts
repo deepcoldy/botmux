@@ -107,14 +107,6 @@ export function legacyTMatesRemoteTaskId(
   return ids.length === 1 ? ids[0] : undefined;
 }
 
-/** A display label that never discards additional runs left by a rebuild. */
-export function legacyTMatesRemoteTaskLabel(
-  session: LegacyTMatesSessionLike | null | undefined,
-): string | undefined {
-  const ids = legacyTMatesRemoteTaskIds(session);
-  return ids.length ? ids.join(', ') : undefined;
-}
-
 /** Rebuild the permanent residual even after its notification was acknowledged. */
 export function legacyTMatesResidualForRow(
   row: Pick<LegacyTMatesSessionLike, 'legacyTMatesResidual' | 'legacyTMatesRetirementNotice'> | null | undefined,

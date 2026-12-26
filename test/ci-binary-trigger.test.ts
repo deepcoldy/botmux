@@ -160,6 +160,7 @@ describe('ci-binary-trigger path classification', () => {
     ['.github/workflows/ci.yml', 'ci-and-release-workflows'],
     ['.github/workflows/release.yml', 'ci-and-release-workflows'],
     ['.github/actions/setup-bun/action.yml', 'ci-and-release-workflows'],
+    ['.github/actions/build-darwin-binaries/action.yml', 'ci-and-release-workflows'],
     ['build/entitlements.mac.plist', 'ci-and-release-workflows'],
     ['scripts/build-bun-binary.mjs', 'packaging-and-smoke-scripts'],
     ['scripts/build-linux-glibc-baseline.sh', 'packaging-and-smoke-scripts'],

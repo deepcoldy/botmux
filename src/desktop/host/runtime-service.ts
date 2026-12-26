@@ -14,11 +14,6 @@ export type BotConfigStatus =
   | { status: 'configured'; count: number }
   | { status: 'invalid'; message: string };
 
-/** True when Desktop is running the local 0-bot onboarding dashboard (no configured bots yet). */
-export function isZeroBotOnboardingRunning(state: DesktopRuntimeState): boolean {
-  return state.status === 'running' && state.botCount === 0;
-}
-
 export interface RunResult {
   code: number;
   stdout: string;
