@@ -290,6 +290,11 @@ export async function updateBotDefaultOncall(
  * `autoWorktree` only applies to 'default' mode (每个新会话自动建 worktree)：写入其中，
  * 其余模式一律清掉（该开关脱离 defaultWorkingDir 无意义，避免残留脏态）。
  *
+ * `topicStartConfirm` is a mode-independent bot preference managed by the same
+ * dashboard form (only shown under 'off'): omitted keeps the stored value, an
+ * explicit boolean writes the same sparse `topicStartConfirm` key as the
+ * card-prefs / bot-config routes (true persists, false deletes).
+ *
  * Caller validates `workingDir` (dir existence) first; it is ignored for 'off'.
  */
 export async function setWorkingDirMode(
@@ -303,8 +308,9 @@ export async function setWorkingDirMode(
   autoWorktreeFailClosed?: boolean,
   traceScope?: TraceScope,
   traceIncludePrivate?: boolean,
+  topicStartConfirm?: boolean,
 ): Promise<
-  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean; defaultWorkingDirAutoWorktreeFailClosed: boolean }
+  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean; defaultWorkingDirAutoWorktreeFailClosed: boolean; topicStartConfirm: boolean }
   | { ok: false; reason: string }
 > {
   let bot;
@@ -315,6 +321,9 @@ export async function setWorkingDirMode(
   }
   if (autoWorktreeFailClosed !== undefined && typeof autoWorktreeFailClosed !== 'boolean') {
     return { ok: false, reason: 'invalid_auto_worktree_fail_closed' };
+  }
+  if (topicStartConfirm !== undefined && typeof topicStartConfirm !== 'boolean') {
+    return { ok: false, reason: 'invalid_topic_start_confirm' };
   }
   const typeError = validateTraceScopePatchTypes({ traceScope, traceIncludePrivate });
   if (typeError) return { ok: false, reason: typeError };
@@ -328,6 +337,7 @@ export async function setWorkingDirMode(
   let nextAutoWorktreeFailClosed = false;
   let removedAutoboundChats: string[] = [];
   let rejectReason: string | undefined;
+  let nextTopicStartConfirm: boolean | undefined;
 
   return runWithOncallTraceSettingsCoordinators(larkAppId, async () => {
     const r = await rmwBotEntry<{
@@ -400,6 +410,11 @@ export async function setWorkingDirMode(
       if (autoWorktreeFailClosed === true) entry.defaultWorkingDirAutoWorktreeFailClosed = true;
       else if (autoWorktreeFailClosed === false) delete entry.defaultWorkingDirAutoWorktreeFailClosed;
       nextAutoWorktreeFailClosed = entry.defaultWorkingDirAutoWorktreeFailClosed === true;
+      // Omitted keeps the stored value (agent-profile sync / older clients).
+      // Explicit false deletes the sparse key, matching card-prefs/bot-config.
+      if (topicStartConfirm === true) entry.topicStartConfirm = true;
+      else if (topicStartConfirm === false) delete entry.topicStartConfirm;
+      nextTopicStartConfirm = entry.topicStartConfirm === true;
       return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, nextAutoWorktreeFailClosed, removedAutoboundChats } };
     }, {
       onCommitted: () => {
@@ -408,6 +423,11 @@ export async function setWorkingDirMode(
         bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
         bot.config.defaultWorkingDirAutoWorktreeNotify = nextAutoWorktreeNotify ? undefined : false;
         bot.config.defaultWorkingDirAutoWorktreeFailClosed = nextAutoWorktreeFailClosed || undefined;
+        // Publish in commit order through the current registry object; an
+        // omitted field must leave the existing in-memory value untouched.
+        if (topicStartConfirm !== undefined) {
+          getBot(larkAppId).config.topicStartConfirm = nextTopicStartConfirm || undefined;
+        }
         if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
           bot.config.oncallChats = bot.config.oncallChats.filter(
             c => !removedAutoboundChats.includes(c.chatId),
@@ -425,7 +445,7 @@ export async function setWorkingDirMode(
         ? `, released autobound chats=[${removedAutoboundChats.join(', ')}]`
         : ''),
     );
-    return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify, defaultWorkingDirAutoWorktreeFailClosed: r.result.nextAutoWorktreeFailClosed };
+    return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify, defaultWorkingDirAutoWorktreeFailClosed: r.result.nextAutoWorktreeFailClosed, topicStartConfirm: nextTopicStartConfirm === true };
   });
 }
 

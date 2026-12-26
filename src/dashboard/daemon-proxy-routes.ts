@@ -81,7 +81,8 @@ const putBotConfig = (segment: string, body: ProxyBody = RAW): ProxyRoute => ({
 });
 
 export const BOT_PROXY_ROUTES: readonly ProxyRoute[] = [
-  // working-dir-mode：`{ mode: 'off'|'default'|'oncall', workingDir }`，三选一互斥的默认目录模式。
+  // working-dir-mode：`{ mode: 'off'|'default'|'oncall', workingDir }`，三选一互斥的默认目录模式；
+  // 另透传可选的 autoWorktree* / trace* / topicStartConfirm（缺省保持原值）。
   putBotConfig('working-dir-mode'),
   // agent：整路由仅限本机 owner；body 可含 wrapperCli / cliRuntime 等宿主执行形状。
   { ...putBotConfig('agent'), legacyOwnerOnly: true },
