@@ -273,6 +273,50 @@ describe('resource download authorization', () => {
     expect(grant.poll).toHaveBeenCalledOnce();
   });
 
+  it('passes message anchors and resource scopes into the admin escalation context', async () => {
+    const factory = vi.spyOn(authEscalation, 'outOfRangeEscalation').mockReturnValue({
+      botName: 'Resource Bot',
+      notifyAdmins: vi.fn(async () => true),
+    });
+    vi.mocked(larkClient.sendUserMessage).mockRejectedValue(
+      new LarkApiError('outside availability (code: 230013)', 230013),
+    );
+    await offerResourceDownloadAuthorization(input({
+      privateChat: false,
+      messageId: 'om_resource_msg',
+      rootMessageId: 'om_resource_root',
+      threadId: 'omt_resource_topic',
+    }));
+    expect(factory).toHaveBeenCalledTimes(1);
+    const [, , isCurrent, context] = factory.mock.calls[0]!;
+    expect(typeof isCurrent).toBe('function');
+    expect(context).toMatchObject({
+      chatId: CHAT,
+      chatType: 'group',
+      messageId: 'om_resource_msg',
+      rootMessageId: 'om_resource_root',
+      threadId: 'omt_resource_topic',
+      reason: 'resource_attachment',
+    });
+    expect(context.scopes).toContain('im:resource');
+    factory.mockRestore();
+  });
+
+  it('labels an audio download with the audio reason', async () => {
+    const factory = vi.spyOn(authEscalation, 'outOfRangeEscalation').mockReturnValue({
+      botName: 'Resource Bot',
+      notifyAdmins: vi.fn(async () => true),
+    });
+    vi.mocked(larkClient.sendUserMessage).mockRejectedValue(
+      new LarkApiError('outside availability (code: 230013)', 230013),
+    );
+    await offerResourceDownloadAuthorization(input({
+      kind: 'audio', privateChat: false, messageId: 'om_audio_msg',
+    }));
+    expect(factory.mock.calls[0]?.[3]).toMatchObject({ reason: 'resource_audio', messageId: 'om_audio_msg' });
+    factory.mockRestore();
+  });
+
   it('shares one app+sender window across attachment/audio and different chats', async () => {
     await expect(offerResourceDownloadAuthorization(input())).resolves.toBe('delivered');
     await expect(offerResourceDownloadAuthorization(input({
