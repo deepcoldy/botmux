@@ -4,7 +4,7 @@ import {
   finalReplyPostRequestBytes,
   FINAL_REPLY_POST_MAX_REQUEST_BYTES,
 } from '../src/im/lark/final-reply-post.js';
-import { normalizeFinalReplyFormat, finalReplyPostEnabled, parseBotConfigsFromText } from '../src/bot-registry.js';
+import { normalizeFinalReplyFormat, parseBotConfigsFromText } from '../src/bot-registry.js';
 
 function rows(content: string): any[][] {
   return JSON.parse(content).zh_cn.content;
@@ -101,10 +101,6 @@ describe('finalReplyFormat bot configuration', () => {
     expect(normalizeFinalReplyFormat('card')).toBe('card');
     expect(normalizeFinalReplyFormat('post')).toBe('post');
     expect(normalizeFinalReplyFormat('rich-text')).toBeUndefined();
-    expect(finalReplyPostEnabled({})).toBe(false);
-    expect(finalReplyPostEnabled({ finalReplyFormat: 'card' })).toBe(false);
-    expect(finalReplyPostEnabled({ finalReplyFormat: 'post' })).toBe(true);
-    expect(finalReplyPostEnabled({ finalReplyAsPost: true })).toBe(false);
   });
 
   it('parses the canonical bots.json field into the live config', () => {
@@ -113,6 +109,5 @@ describe('finalReplyFormat bot configuration', () => {
       finalReplyFormat: 'post',
     }]));
     expect(config.finalReplyFormat).toBe('post');
-    expect(finalReplyPostEnabled(config)).toBe(true);
   });
 });

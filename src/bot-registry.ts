@@ -4226,12 +4226,6 @@ export function normalizeFinalReplyFormat(value: unknown): FinalReplyFormat | un
   return undefined;
 }
 
-/** Resolve whether this bot explicitly opted into ordinary final replies as post rich text. */
-export function finalReplyPostEnabled(rawConfig: unknown): boolean {
-  if (!rawConfig || typeof rawConfig !== 'object') return false;
-  return normalizeFinalReplyFormat((rawConfig as Record<string, unknown>).finalReplyFormat) === 'post';
-}
-
 export function normalizeUsageDisplay(entry: {
   usageDisplay?: unknown;
   showUsageInCardFooter?: unknown;
