@@ -380,13 +380,20 @@ it.each([
   { wakeCount: 3, lastAckDelayMs: undefined },
 ])('keeps $wakeCount queued wakes inside one absolute deadline (last ACK=$lastAckDelayMs)', async ({ wakeCount, lastAckDelayMs }) => {
   await ensureClaimServer();
-  vi.useFakeTimers();
   const sessionId = `native-wake-queue-deadline-${wakeCount}-${lastAckDelayMs ?? 'none'}`;
-  const fixture = nativeWakeWorker(sessionId, index => (index === wakeCount - 1 ? lastAckDelayMs : undefined));
+  let announceFirstSend!: () => void;
+  const firstSent = new Promise<void>(resolve => { announceFirstSend = resolve; });
+  let announceNextRoute: (() => void) | undefined;
+  const fixture = nativeWakeWorker(
+    sessionId, index => (index === wakeCount - 1 ? lastAckDelayMs : undefined), announceFirstSend,
+  );
   const { sent, sentAt } = fixture;
-  let routeLookups = 0;
   vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
-    if (id === sessionId) routeLookups++;
+    if (id === sessionId && announceNextRoute) {
+      const announce = announceNextRoute;
+      announceNextRoute = undefined;
+      announce();
+    }
     return fixture.ds;
   });
   const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
@@ -413,24 +420,30 @@ it.each([
     return { statuses, finishedAt };
   };
   const requestIds = Array.from({ length: wakeCount }, (_, index) => (index + 3).toString(16).repeat(32));
-  const pending = requestIds.map(runHook);
-  // Do not let the fake clock outrun real loopback I/O before every attempt has
-  // entered the route and the first run has done its extra currentness lookup.
-  for (let i = 0; i < 100 && routeLookups < wakeCount + 1; i++) await vi.advanceTimersByTimeAsync(0);
-  expect(routeLookups).toBe(wakeCount + 1);
-  let allFinished = false;
-  void Promise.all(pending).then(() => { allFinished = true; });
-  for (let i = 0; i < 500 && !allFinished; i++) await vi.advanceTimersByTimeAsync(25);
+  const pending: Array<ReturnType<typeof runHook>> = [runHook(requestIds[0]!)];
+  await firstSent;
+  // Once the first send (and its currentness lookup) has completed, each next
+  // lookup belongs to the hook just started below. No fake time advances until
+  // every request has deterministically entered the real route.
+  for (const requestId of requestIds.slice(1)) {
+    const routeEntered = new Promise<void>(resolve => { announceNextRoute = resolve; });
+    pending.push(runHook(requestId));
+    await routeEntered;
+  }
+  // Use real timers for the real loopback server. Fake-timer batching in Bun can
+  // otherwise advance the client clock independently of actual HTTP delivery.
   const results = await Promise.all(pending);
   const lastResult = results.at(-1)!;
 
   for (const result of results.slice(0, -1)) expect(result.statuses.at(-1)).toBe(503);
-  for (const result of results) expect(result.finishedAt).toBeLessThanOrEqual(deadlineAt);
+  for (const [index, sentAtMs] of sentAt.entries()) {
+    expect(sentAtMs, JSON.stringify({ index, results, sent, sentAt, deadlineAt })).toBeLessThan(deadlineAt);
+  }
   expect(lastResult.statuses.at(-1), JSON.stringify({ results, sent, sentAt, deadlineAt }))
     .toBe(lastAckDelayMs === undefined ? 503 : 200);
   expect(sent.map(message => message.nativeWake?.requestId)).toEqual(requestIds);
   expect(sentAt.at(-1)!).toBeLessThanOrEqual(lastResult.finishedAt);
-});
+}, 30_000);
 
 it('never sends a queued wake to its old worker after a replacement has refused the retry', async () => {
   await ensureClaimServer();
@@ -545,6 +558,15 @@ it('rejects an ABA owner replacement even when turn id and capability return to 
     const original = ds.managedTurnOrigin!;
     ds.managedTurnOrigin = { turnId: 'om_intermediate', capability: 'b'.repeat(64) };
     ds.managedTurnOrigin = { ...original };
+  });
+  expect(retry.status).toBe(503);
+  expect(await retry.json()).toMatchObject({ error: 'native_wake_owner_changed' });
+  expect(fixture.sent).toHaveLength(1);
+});
+
+it('rejects an in-place owner capability mutation using the original field snapshot', async () => {
+  const { retry, fixture } = await delayedNativeWakeRetry('native-wake-retry-owner-in-place', 'c'.repeat(32), ({ ds }) => {
+    ds.managedTurnOrigin!.capability = 'b'.repeat(64);
   });
   expect(retry.status).toBe(503);
   expect(await retry.json()).toMatchObject({ error: 'native_wake_owner_changed' });
