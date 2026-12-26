@@ -15694,6 +15694,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
   // substituteIntentPlugin 为空表示不接判定插件，完全沿用旧路由。
   const [topicSessions, setTopicSessions] = useState(props.bot.substituteTopicSessions === true);
   const [substituteSteer, setSubstituteSteer] = useState(props.bot.codexAppSubstituteSteer === true);
+  const [mixedSteer, setMixedSteer] = useState(props.bot.codexAppMixedSubstituteSteer === true);
   const [intentPlugin, setIntentPlugin] = useState<string>(props.bot.substituteIntentPlugin ?? '');
   const [intentPluginOptions, setIntentPluginOptions] = useState<Array<{ id: string; label: string; enabledForBot: boolean }>>([]);
   const [status, setStatus] = useState<StatusMessage>(null);
@@ -15856,12 +15857,13 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
     setTopicActiveSessionTrigger(next?.topicActiveSessionTrigger !== false);
     setTopicSessions(props.bot.substituteTopicSessions === true);
     setSubstituteSteer(props.bot.codexAppSubstituteSteer === true);
+    setMixedSteer(props.bot.codexAppMixedSubstituteSteer === true);
     setIntentPlugin(props.bot.substituteIntentPlugin ?? '');
     const targets = next?.targets ?? [];
     setTargetRows(targets.length ? targets.map(target => makeTargetDraft(target)) : [makeTargetDraft()]);
   }, [props.bot.larkAppId, props.bot.substituteMode]);
 
-  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
+  async function save(body: BotSubstituteMode & { substituteTopicSessions?: boolean; codexAppSubstituteSteer?: boolean; codexAppMixedSubstituteSteer?: boolean; substituteIntentPlugin?: string }): Promise<void> {
     setBusy(true);
     setStatus(null);
     try {
@@ -15934,6 +15936,11 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
             // that so the row never carries a defined false key.
             ? { codexAppSubstituteSteer: body.codexAppSubstituteSteer === true ? true : undefined }
             : {}),
+          ...(body.codexAppMixedSubstituteSteer !== undefined
+            // Default-off is persisted as absent (store deletes false); mirror
+            // that so the row never carries a defined false key.
+            ? { codexAppMixedSubstituteSteer: body.codexAppMixedSubstituteSteer === true ? true : undefined }
+            : {}),
           ...(body.substituteTopicSessions !== undefined
             ? { substituteTopicSessions: body.substituteTopicSessions === true ? true : undefined }
             : {}),
@@ -15975,7 +15982,7 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
       setStatus({ text: `✗ ${tr('botDefaults.substituteTargetsInvalid')}` });
       return;
     }
-    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, substituteIntentPlugin: intentPlugin });
+    void save({ enabled, targets, ignoreMentionsBetweenTargets: ignoreMutual, ignoredSenderOpenIds: parseSubstituteChats(ignoredSenders), keywords: parseSubstituteChats(keywordsText), disclosure, chats: parseSubstituteChats(chatsText), excludedChats: parseSubstituteChats(excludedChatsText), replyMode, disableControlCard: !controlCard, replyAsOwner, readOnlyTools, ownerSendSignature, topicGroups, topicActiveSessionTrigger, substituteTopicSessions: topicSessions, codexAppSubstituteSteer: substituteSteer, codexAppMixedSubstituteSteer: mixedSteer, substituteIntentPlugin: intentPlugin });
   }
 
   const disclosureOptions: DropdownFieldOption<'prefix' | 'none'>[] = [
@@ -16109,6 +16116,14 @@ export function SubstituteModeSection(props: { bot: BotDefaultsRow; patchBot: Pa
         title={tr('botDefaults.codexAppSubstituteSteer')}
         help={tr('botDefaults.codexAppSubstituteSteerHelp')}
         onChange={setSubstituteSteer}
+      />
+      <ToggleRow
+        checked={mixedSteer}
+        disabled={busy || !substituteSteer}
+        dataAction="toggle-codex-app-mixed-substitute-steer"
+        title={tr('botDefaults.codexAppMixedSubstituteSteer')}
+        help={tr('botDefaults.codexAppMixedSubstituteSteerHelp')}
+        onChange={setMixedSteer}
       />
       <ToggleRow
         checked={topicSessions}

@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
+import { boundSteerKey, matchesSteerScope, codexAppRootCanReceiveSteer, codexAppSteerFields } from './utils/codex-app-steerable.js';
 import { spawn, spawnSync, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import { Buffer } from 'node:buffer';
 import { createConnection, type Socket } from 'node:net';
@@ -1047,7 +1047,7 @@ function publishInterruptTarget(): void {
   const replyTurnId = replyOwner(turn)?.replyTurnId;
   const tail = queue.at(-1)?.replyTurnId;
   const batch = tail && turn && !turn.steerInFlight && turn.accepted?.every(m =>
-    m.replyTurnId?.startsWith('om_') || isHistoryInput(m.replyTurnId)) && dutySteerBatch(turn.accepted[0]?.input, queue, tail);
+    m.replyTurnId?.startsWith('om_') || isHistoryInput(m.replyTurnId)) && dutySteerBatch(turn.accepted[0]?.input, queue, tail, turn.accepted);
   emitMarker('interrupt_target', turn && turn.serverStarted && !turn.completed && nativeId
     && nativeId === nativeActiveTurnId && replyTurnId
     ? { turnEpoch: turn.epoch, replyTurnId, ...(batch ? { queueCount: batch.length, queueTail: tail } : {}) } : {});
@@ -2778,7 +2778,7 @@ function canSteer(turn: ActiveTurn, head: QueuedInput, mode?: 'operator-batch' |
     && turn.canonicalNativeTurnId !== undefined
     && turn.accepted !== undefined
     && turn.accepted.length > 0
-    && turn.accepted[0].input.codexAppSubstituteKey === head.codexAppSubstituteKey
+    && matchesSteerScope(boundSteerKey(turn.accepted), head.codexAppSubstituteKey)
     && (mode === 'operator-batch' || (codexAppRootCanReceiveSteer(turn.accepted[0].input)
       && canSteerInputToNativeTurn(head, turn.canonicalNativeTurnId, isDutyTurn(turn.accepted[0].replyTurnId),
         mode === 'upgrade-root' || head.codexAppSteerable === true || !!head.codexAppSubstituteKey)))
@@ -3002,7 +3002,7 @@ async function tryAdmitSteer(tailId?: string): Promise<boolean> {
   if (!turn) return false;
   const group = turn.accepted;
   const batch = tailId !== undefined && group?.every(member => member.replyTurnId?.startsWith('om_') || isHistoryInput(member.replyTurnId))
-    ? dutySteerBatch(group[0]?.input, queue, tailId) : undefined;
+    ? dutySteerBatch(group[0]?.input, queue, tailId, group) : undefined;
   if (tailId !== undefined && !batch) return false;
   const head = batch?.at(-1) ?? queue[0];
   if (!head || (!batch && isHistoryInput(head.replyTurnId)) || (turn.dutyGuided && !batch && !head.replyTurnId?.startsWith('om_'))

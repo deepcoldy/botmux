@@ -1,3 +1,4 @@
+import { codexAppAdmissionPolicy, boundSteerKey, matchesSteerScope } from '../src/utils/codex-app-steerable.js';
 import { dutySteerBatch, isHistoryInput } from '../src/utils/duty-steering.js';
 import { isDutyTurn } from '../src/utils/duty-turn.js';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -34,7 +35,7 @@ function runnerScope(): Record<string, any> {
   const scope: Record<string, any> = {
     generationFenced: false, cleanInputUnsupported: false,
     detectedCodexVersion: () => ({ major: 0, minor: 162, patch: 1 }),
-    isDutyTurn, isHistoryInput, dutySteerBatch, supportsClientUserMessageId,
+    isDutyTurn, isHistoryInput, dutySteerBatch, boundSteerKey, matchesSteerScope, supportsClientUserMessageId,
     codexAsyncSteerTargetMatches, steerAdmitting: false,
     // Runner marker sink extracted out of the steer-driver functions under test.
     publishInterruptTarget: vi.fn(),
@@ -154,6 +155,31 @@ describe('correlated async answer adversarial production probes', () => {
   });
   it('permits exactly the matching attributed live group', () => {
     expect(runnerScope().canSteer(root(), answer())).toBe(true);
+    const turn = root();
+    delete turn.accepted[0].input.codexAppSteerable;
+    Object.assign(turn.accepted[0].input, codexAppAdmissionPolicy({
+      humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false, explicitBotSteer: false,
+      codexAppSubstituteSteer: true, codexAppMixedSubstituteSteer: true, directGroupBotMention: true, substituteTrigger: false,
+      messageListener: false, controlRewrite: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false, vcMeetingReceiver: false,
+    }, 'ou_owner'));
+    expect(runnerScope().canSteer(turn, answer())).toBe(true);
+  });
+  it('keeps another sender out after an unscoped answer joins a mixed direct turn', () => {
+    const scope = runnerScope();
+    const facts = {
+      humanSender: true, adopted: false, isForeignBot: false, isBotSenderType: false, explicitBotSteer: false,
+      codexAppSubstituteSteer: true, codexAppMixedSubstituteSteer: true, directGroupBotMention: true, substituteTrigger: false,
+      messageListener: false, controlRewrite: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false, vcMeetingReceiver: false,
+    };
+    const turn = root();
+    turn.accepted[0].input = codexAppAdmissionPolicy(facts, 'ou_alice');
+    const ordinary = {
+      input: { codexAppSteerable: true }, replyTurnId: 'codex-async-answer-probe', clientUserMessageId: 'codex-async-answer-probe',
+    };
+    turn.accepted.push(ordinary);
+    const bob = { ...codexAppAdmissionPolicy(facts, 'ou_bob'), content: 'bob', replyTurnId: 'om_bob' };
+    expect(scope.canSteer(turn, bob)).toBe(false);
+    expect(scope.canSteer(turn, answer())).toBe(true);
   });
   it('rechecks a newer native Goal after ensureThread awaits without dispatching or losing the answer', async () => {
     vi.useFakeTimers(); const scope = runnerScope(); const input = answer();

@@ -6654,6 +6654,8 @@ export const zh = {
   'botDefaults.substituteTopicSessionsHelp': '开启后，普通群里新的替身问题以触发消息为锚点开独立话题和执行会话，同一话题的追问回到原会话；直接 @ 本机器人的消息仍走该 Bot 原有群路由。默认关闭，关闭时普通群替身沿用共享群会话。',
   'botDefaults.codexAppSubstituteSteer': '合并同一人的替身追问（Codex App）',
   'botDefaults.codexAppSubstituteSteerHelp': '默认关闭。开启后，同一提问人在同一会话连续 @ 同一位被替身人时，可将补充消息加入当前轮并统一回答。会话排队和群串行设置优先。',
+  'botDefaults.codexAppMixedSubstituteSteer': '允许助手与替身追问合并',
+  'botDefaults.codexAppMixedSubstituteSteerHelp': '默认关闭。需先开启替身追问合并。同一人在同一群会话中可交替 @ 助手和同一位被替身人。换人或换目标时分开执行，排队设置优先。',
   'botDefaults.substituteIntentPlugin': '替身意图判定插件',
   'botDefaults.substituteIntentPluginHelp': '选择一个已安装、声明替身意图回调且已在本 Bot 插件列表启用的插件。Botmux 把符合条件的消息文本交给它判定：返回「无需处理」则不启动会话；超时、插件不可用、并发已满或返回异常时沿用原有路由。插件会读到这些消息文本，请只选择可信插件。',
   'botDefaults.substituteIntentPluginNone': '不使用判定插件（沿用现有替身路由）',

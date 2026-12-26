@@ -1,3 +1,4 @@
+import { boundSteerKey, isMixedDirectKey, matchesSteerScope } from './codex-app-steerable.js';
 import { dutyHistoryTurnPrefix, isDutyPublishTurn } from './duty-turn.js';
 import type { CodexAppDispatchLedgerEntry, CodexAppTurnInput, WorkerToDaemon } from '../types.js';
 
@@ -20,17 +21,22 @@ function conversationInput(input: Input, root = false): boolean {
   const substitute = input.replyTurnId?.startsWith('om_') && input.codexAppInput?.additionalContext?.botmux_substitute_policy?.kind === 'application';
   // Publishing permission belongs to one private turn and must never be merged.
   const publicMention = input.replyTurnId?.startsWith('om_')
-    && (input.codexAppSteerable === true || (root && input.codexAppReceiveSteer === true));
+    && (input.codexAppSteerable === true || isMixedDirectKey(input.codexAppSubstituteKey) || (root && input.codexAppReceiveSteer === true));
   return (publicMention || substitute === true || isHistoryInput(input.replyTurnId))
     && !isDutyPublishTurn(input.replyTurnId) && !input.codexAppInput?.steerTargetTurnId;
 }
 
 /** Validate the full queue snapshot, then take only its same-visibility FIFO prefix. */
-export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[], tailId: string): T[] | undefined {
+export function dutySteerBatch<T extends Input>(root: Input | undefined, queue: readonly T[], tailId: string, accepted?: readonly { input: Input }[]): T[] | undefined {
   if (!root || !conversationInput(root, true) || queue.at(-1)?.replyTurnId !== tailId) return;
   const privateRound = isHistoryInput(root.replyTurnId);
-  const boundary = queue.findIndex(input => input.codexAppSubstituteKey !== root.codexAppSubstituteKey
-    || isHistoryInput(input.replyTurnId) !== privateRound || !conversationInput(input));
+  let scope = accepted ? boundSteerKey(accepted) : root.codexAppSubstituteKey;
+  const boundary = queue.findIndex(input => {
+    if (!matchesSteerScope(scope, input.codexAppSubstituteKey)
+        || isHistoryInput(input.replyTurnId) !== privateRound || !conversationInput(input)) return true;
+    if (isMixedDirectKey(scope)) scope = input.codexAppSubstituteKey;
+    return false;
+  });
   if (boundary !== 0) return queue.slice(0, boundary < 0 ? queue.length : boundary);
 }
 
