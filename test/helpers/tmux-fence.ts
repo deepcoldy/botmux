@@ -319,9 +319,15 @@ start_monitored_client() {
   hash_stdin() {
     h=""
     if command -v sha256sum >/dev/null 2>&1; then
-      h=$(sha256sum | cut -d' ' -f1)
+      h=$(sha256sum); rc=$?
+      # Check the tool's own exit status, not cut (whose pipe status masks
+      # a hashing failure and could leave a valid-looking empty key).
+      [ "$rc" -ne 0 ] && return 1
+      h=\${h%%[[:space:]]*}
     elif command -v shasum >/dev/null 2>&1; then
-      h=$(shasum -a 256 | cut -d' ' -f1)
+      h=$(shasum -a 256); rc=$?
+      [ "$rc" -ne 0 ] && return 1
+      h=\${h%%[[:space:]]*}
     fi
     case "$h" in
       ''|*[!0-9a-f]*) return 1 ;;
@@ -355,8 +361,16 @@ start_monitored_client() {
   resolve_registry_closing() {
     d="$registry_dir"
     while [ -n "$d" ]; do
-      k=$(printf '%s' "$d" | hash_stdin) || exit 1
-      if [ -e "$CLOSING_STATE_DIR/$k.closing" ]; then
+      # Canonicalize an existing component (symlink TMPDIR -> session tmp);
+      # a not-yet-created nested suffix keeps its lexical path. The sweep
+      # tombstones the realpath parent, which this walk reaches next.
+      if [ -d "$d" ]; then
+        c=$(cd "$d" 2>/dev/null && pwd -P) || c="$d"
+      else
+        c="$d"
+      fi
+      k=$(printf '%s' "$c" | hash_stdin) || exit 1
+      if [ -d "$CLOSING_STATE_DIR/$k.closing" ]; then
         registry_closing="$CLOSING_STATE_DIR/$k.closing"
         registry_reject="$CLOSING_STATE_DIR/$k.rejected"
         return 0
@@ -371,7 +385,7 @@ start_monitored_client() {
     if resolve_registry_closing; then
       reject_late_writer "$registry_reject" registry-closing
     fi
-    [ -e "$socket_closing" ] && reject_late_writer "$socket_reject" socket-closing
+    [ -d "$socket_closing" ] && reject_late_writer "$socket_reject" socket-closing
     sleep 0.05
     lock_waited=$((lock_waited + 1))
     [ "$lock_waited" -ge 200 ] && reject_late_writer "$registry_reject" lock-timeout
@@ -380,7 +394,7 @@ start_monitored_client() {
     rmdir "$writer_lock" 2>/dev/null || true
     reject_late_writer "$registry_reject" registry-closing
   fi
-  if [ -e "$socket_closing" ]; then
+  if [ -d "$socket_closing" ]; then
     rmdir "$writer_lock" 2>/dev/null || true
     reject_late_writer "$socket_reject" socket-closing
   fi

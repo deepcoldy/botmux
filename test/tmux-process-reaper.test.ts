@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { once } from 'node:events';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -21,6 +21,8 @@ import {
   resolveTmuxBinary,
   socketProbeState,
   testProcessIdentity,
+  tmuxClosingStateDir,
+  tmuxSocketClosingKey,
 } from '../scripts/test-process-reaper.mjs';
 import {
   applyTmuxFenceEnv,
@@ -827,6 +829,36 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(run.status, run.stderr).not.toBe(0);
     expect(String(run.stderr)).toContain('refusing a late tmux start');
     rmSync(link, { force: true });
+  });
+
+  it('reclaims a dangling closing marker so the shim still sees a real directory', () => {
+    // Kimi review 6511510795: a dangling symlink makes mkdir EEXIST while the
+    // shim's -d check treats it as absent. Recovery must replace it.
+    const dir = root('/tmp/bmx-reaper-dangling-marker-');
+    const socket = join(dir, 'tmux-0', 'default');
+    const marker = join(
+      tmuxClosingStateDir(),
+      `s-${tmuxSocketClosingKey(dir, socket)}.closing`,
+    );
+    symlinkSync('/nonexistent-botmux-target', marker);
+    expect(beginSocketClosing(dir, socket).ok).toBe(true);
+    expect(statSync(marker).isDirectory()).toBe(true);
+
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(serverLog, '');
+    const shim = join(dir, 'tmux');
+    writeFileSync(
+      shim,
+      tmuxFenceShimScript(realTmux!, [], join(dir, 'd.log'), serverLog),
+      { mode: 0o755 },
+    );
+    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'g', 'sleep 30'], {
+      encoding: 'utf8',
+      env: { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog },
+      timeout: 15_000,
+    });
+    expect(run.status, run.stderr).not.toBe(0);
+    rmSync(marker, { recursive: true, force: true });
   });
 
   it('registry closing covers nested bmxt-* registries and survives root deletion', () => {

@@ -345,14 +345,40 @@ export function tmuxRegistryClosingKey(registryDir) {
   return sha256Hex(registryDir);
 }
 
-/** Every registry directory reachable under `root` (top + nested bmxt-*). */
+/** Every registry directory reachable under `root` (top + nested bmxt-*).
+ * Always includes the sweep root itself: a root that contains only a nested
+ * registry must still get a tombstone so a later sibling inherits closing. */
 function registryDirsUnder(root) {
-  const dirs = new Set();
+  const dirs = new Set([canonicalRegistryDir(root)]);
   for (const file of registryFiles(root, TMUX_SERVER_LOG_BASENAME)) {
     dirs.add(canonicalRegistryDir(dirname(file)));
   }
-  if (dirs.size === 0) dirs.add(canonicalRegistryDir(root));
   return [...dirs];
+}
+
+/**
+ * Create a closing marker as a real directory. `EEXIST` from mkdir is not
+ * enough: a dangling symlink (or a stray file) makes `mkdir` fail while the
+ * shim's `-d` test treats it as absent and starts a server. Validate the type,
+ * reclaim an invalid marker, and fail closed if it cannot be replaced.
+ */
+function ensureClosingMarker(markerPath) {
+  try {
+    mkdirSync(markerPath);
+    return { ok: true };
+  } catch (error) {
+    if (error?.code !== 'EEXIST') return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}` };
+    let isDir = false;
+    try { isDir = statSync(markerPath).isDirectory(); } catch { /* dangling/unreadable */ }
+    if (isDir) return { ok: true };
+    try {
+      rmSync(markerPath, { recursive: true, force: true });
+      mkdirSync(markerPath);
+      return { ok: true };
+    } catch (retryError) {
+      return { ok: false, reason: `closing-error:${retryError?.code ?? 'UNKNOWN'}` };
+    }
+  }
 }
 
 /**
@@ -375,9 +401,8 @@ function externalClosingMarkerPath(env, registryDir) {
 function externalRejectLogPath(env, registryDir) {
   return join(tmuxClosingStateDir(env), `${tmuxRegistryClosingKey(registryDir)}.rejected`);
 }
-/** Per-socket key hashes registry dir + NUL + socket so equal sockets across
- * registries stay distinct while the filename stays bounded (64 hex chars). */
-function sanitizeKey(registryDir, socket) {
+/** Per-socket key hash of registry dir + NUL + socket (exported for tests). */
+export function tmuxSocketClosingKey(registryDir, socket) {
   return sha256Hex(`${registryDir}\0${socket}`);
 }
 /**
@@ -389,7 +414,7 @@ function sanitizeKey(registryDir, socket) {
 function socketClosingMarkerPath(env, registryDir, socket) {
   return join(
     tmuxClosingStateDir(env),
-    `s-${sanitizeKey(canonicalRegistryDir(registryDir), socket)}.closing`,
+    `s-${tmuxSocketClosingKey(canonicalRegistryDir(registryDir), socket)}.closing`,
   );
 }
 function socketRejectLogPath(env, registryDir, socket) {
@@ -429,11 +454,8 @@ export function beginRegistryClosing(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS, e
   for (const dir of registryDirsUnder(root)) {
     const acquired = acquireRegistryWriterLock(dir, timeoutMs);
     try {
-      mkdirSync(externalClosingMarkerPath(env, dir));
-    } catch (error) {
-      if (error?.code !== 'EEXIST') {
-        failures.push(`${dir}:closing-error:${error?.code ?? 'UNKNOWN'}`);
-      }
+      const ensured = ensureClosingMarker(externalClosingMarkerPath(env, dir));
+      if (!ensured.ok) failures.push(`${dir}:${ensured.reason}`);
     } finally {
       if (acquired.ok) releaseRegistryWriterLock(acquired.lock);
     }
@@ -448,15 +470,12 @@ export function beginRegistryClosing(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS, e
 export function beginSocketClosing(root, socket, timeoutMs = WRITER_LOCK_TIMEOUT_MS, env = process.env) {
   const acquired = acquireRegistryWriterLock(root, timeoutMs);
   try {
-    mkdirSync(socketClosingMarkerPath(env, root, socket));
-  } catch (error) {
+    const ensured = ensureClosingMarker(socketClosingMarkerPath(env, root, socket));
+    if (!ensured.ok) return { ok: false, reason: ensured.reason, lock: acquired.lock };
+    return { ok: true, lock: acquired.lock };
+  } finally {
     if (acquired.ok) releaseRegistryWriterLock(acquired.lock);
-    if (error?.code !== 'EEXIST') {
-      return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}`, lock: acquired.lock };
-    }
   }
-  if (acquired.ok) releaseRegistryWriterLock(acquired.lock);
-  return { ok: true, lock: acquired.lock };
 }
 
 /** Read external registry-wide rejection evidence across root/nested dirs. */
@@ -1150,8 +1169,9 @@ export function reapRegisteredTestProcesses(root, options = {}) {
   // deletion; shim starts after it are rejected and leave evidence. Writers
   // already inside the mutex are drained by the existing pending wait below.
   const registryClosing = beginRegistryClosing(root, options.writerLockTimeoutMs, options.env);
-  const closingUnsupported = !registryClosing.ok && closingPermissionDenied(registryClosing.reason);
-  const closingFailures = registryClosing.ok || closingUnsupported
+  // Any inability to establish the external tombstone is fail-closed: never
+  // silently degrade to ok while writers could start after the marker failed.
+  const closingFailures = registryClosing.ok
     ? []
     : [{ pid: 0, identity: `closing_${registryClosing.reason}`, socket: root }];
   const start = Date.now();

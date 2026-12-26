@@ -132,6 +132,7 @@ export declare function classifyPresentInodes(
 export declare const TMUX_WRITER_LOCK_BASENAME: string;
 export declare function tmuxClosingStateDir(env?: NodeJS.ProcessEnv): string;
 export declare function tmuxRegistryClosingKey(registryDir: string): string;
+export declare function tmuxSocketClosingKey(registryDir: string, socket: string): string;
 export declare function beginRegistryClosing(
   root: string,
   timeoutMs?: number,
