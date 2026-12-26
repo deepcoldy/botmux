@@ -263,7 +263,7 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     mutate(ds);
     expect(__testOnly_canSafelyReclaimWorkerForInstallChange(ds)).toBe(false);
   });
-  it('reclaims with a replacement-owned tail and hands it to the replacement callback', async () => {
+  it.each([false, true])('reclaims with a replacement-owned tail (input cancelled: %s)', async cancelled => {
     const reclaimed = vi.fn();
     initWorkerPool({
       sessionReply: vi.fn(async () => 'om_notice'),
@@ -276,13 +276,15 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
       pendingSuspendReason: 'cli_install_changed',
       pendingSuspendGeneration: 7,
     });
-    ds.session.queuedActivationTail = [{ turnId: 'om_new_tail', ownerRuntime: 'new' } as any];
+    const turnId = 'replacement-turn';
+    expect(sendWorkerInput(ds, 'next input', turnId)).toBe(true);
+    if (cancelled) ds.session.cancelledActivationTurnIds = [turnId];
     expect(__testOnly_canSafelyReclaimWorkerForInstallChange(ds)).toBe(true);
 
     const worker = ds.worker as any;
     __testOnly_runPendingSuspendIfSettled(ds);
     await Promise.resolve();
-    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    expect(worker.send).toHaveBeenCalledWith(cancelled ? { type: 'suspend' } : { type: 'suspend', willReplace: true });
     expect(reclaimed).toHaveBeenCalledWith(ds);
     expect(ds.session.queuedActivationTail?.[0]?.ownerRuntime).toBe('new');
 

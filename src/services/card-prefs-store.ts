@@ -201,6 +201,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   groupJoinStatusCardBody: string;
   /** 主动开工 — 场景②: auto-start on every new topic in a topic group. */
   autoStartOnNewTopic: boolean;
+  /** Confirm directory/worktree and launch model in a combined new-topic form. Default false. */
+  topicStartConfirm: boolean;
   /** 群负责人（默认接待者）开关，默认关。 */
   chatManagerEnabled: boolean;
   /** 共享回复模式下，群负责人免 @ 接的顶层消息也开话题，默认关。 */
@@ -289,6 +291,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       groupJoinStatusCard: c.groupJoinStatusCard === true,
       groupJoinStatusCardBody: c.groupJoinStatusCardBody ?? '',
       autoStartOnNewTopic: c.autoStartOnNewTopic === true,
+      topicStartConfirm: c.topicStartConfirm === true,
       chatManagerEnabled: c.chatManagerEnabled === true,
       chatManagerSharedTopic: c.chatManagerSharedTopic === true,
       autoStartExcludedChats: c.autoStartExcludedChats ?? [],
@@ -357,6 +360,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       groupJoinStatusCard: false,
       groupJoinStatusCardBody: '',
       autoStartOnNewTopic: false,
+      topicStartConfirm: false,
       chatManagerEnabled: false,
       chatManagerSharedTopic: false,
       autoStartExcludedChats: [],
@@ -490,6 +494,7 @@ async function updateBotCardPrefsInternal(
   let committedMermaid: MermaidSettings | undefined;
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
+  let committedTopicStartConfirm: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     Object.assign(entry, diagrams);
     if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
@@ -594,6 +599,10 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'groupJoinStatusCard', patch.groupJoinStatusCard);
     applyStr(entry, 'groupJoinStatusCardBody', patch.groupJoinStatusCardBody);
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
+    apply(entry, 'topicStartConfirm', patch.topicStartConfirm);
+    // Capture the exact committed value for ordered memory publication in
+    // onCommitted; a delayed older write must not resurrect an older value.
+    committedTopicStartConfirm = entry.topicStartConfirm === true ? true : undefined;
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
     if (patch.autoStartExcludedChats !== undefined) {
@@ -679,6 +688,7 @@ async function updateBotCardPrefsInternal(
         groupJoinStatusCard: entry.groupJoinStatusCard === true,
         groupJoinStatusCardBody: typeof entry.groupJoinStatusCardBody === 'string' ? entry.groupJoinStatusCardBody : '',
         autoStartOnNewTopic: entry.autoStartOnNewTopic === true,
+        topicStartConfirm: entry.topicStartConfirm === true,
         chatManagerEnabled: entry.chatManagerEnabled === true,
         chatManagerSharedTopic: entry.chatManagerSharedTopic === true,
         autoStartExcludedChats: entry.autoStartExcludedChats ?? [],
@@ -707,6 +717,7 @@ async function updateBotCardPrefsInternal(
     // post-write bookkeeping fails. Publish only here, never after unlocking.
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
     currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
+    currentBot.config.topicStartConfirm = committedTopicStartConfirm;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
@@ -879,6 +890,9 @@ async function updateBotCardPrefsInternal(
   if (patch.autoStartOnNewTopic !== undefined) {
     bot.config.autoStartOnNewTopic = patch.autoStartOnNewTopic || undefined;
   }
+  // topicStartConfirm is published in onCommitted while holding the lock, in
+  // commit order; assigning here after unlock could let an older delayed call
+  // overwrite a newer committed value.
   if (patch.chatManagerEnabled !== undefined) {
     bot.config.chatManagerEnabled = patch.chatManagerEnabled || undefined;
   }
@@ -945,7 +959,7 @@ async function updateBotCardPrefsInternal(
     `senderTagHideEmail=${r.result.senderTagHideEmail} ` +
     `hideLocalAddresses=${r.result.hideLocalAddresses} ` +
     `overloadAlert=${r.result.overloadAlert} ` +
-    `autoStartOnGroupJoin=${r.result.autoStartOnGroupJoin} autoStartOnNewTopic=${r.result.autoStartOnNewTopic} ` +
+    `autoStartOnGroupJoin=${r.result.autoStartOnGroupJoin} autoStartOnNewTopic=${r.result.autoStartOnNewTopic} topicStartConfirm=${r.result.topicStartConfirm} ` +
     `groupJoinCommandEnabled=${r.result.groupJoinCommandEnabled} groupJoinCommand.len=${r.result.groupJoinCommand.length} ` +
     `regularGroupReplyMode=${r.result.regularGroupReplyMode} regularGroupMentionMode=${r.result.regularGroupMentionMode} ` +
     `botToBotSameDir=${r.result.botToBotSameDir} autoInviteOwnerOnGroupAdd=${r.result.autoInviteOwnerOnGroupAdd} docSubscribeDefaultMode=${r.result.docSubscribeDefaultMode} ` +
