@@ -416,6 +416,43 @@ describe('Codex progress before the shared cap', () => {
     expect(publicReplyCardTools(w.thinkingEntries, true)).toMatchObject([{ id: 'bash-1', failed: true }]);
   });
 
+  it.each(['codex', 'codex-app'])('does not use raw %s apply_patch text as the compact subject without a file header', cliId => {
+    const w = app();
+    w.lastInitConfig = { cliId, locale: 'zh' };
+    const patch = '*** Begin Patch\n*** End Patch\nprivate draft text';
+    const entries = codexCotEntriesFromResponseItem({
+      type: 'custom_tool_call', name: 'apply_patch', call_id: 'patch-1', input: patch,
+    });
+    w.observeCotEntries(entries, turn);
+    w.flushThinkingUpdate(true);
+    expect(publicReplyCardTools(w.thinkingEntries, true)).toMatchObject([
+      { id: 'patch-1', name: 'apply_patch', subject: '' },
+    ]);
+    expect(JSON.stringify(w.thinkingEntries)).not.toContain('private draft text');
+  });
+
+  it.each(['claude-code', 'seed', 'relay', 'genius'])('compacts %s NotebookEdit paths and structured failures', cliId => {
+    const w = app();
+    w.lastInitConfig = { cliId, locale: 'zh' };
+    const entries = [
+      ...extractCotEntries({ type: 'assistant', uuid: 'a-nb', message: { role: 'assistant', content: [
+        { type: 'tool_use', id: 'nb-ok', name: 'NotebookEdit', input: { notebook_path: '/work/analysis.ipynb', new_source: 'print(1)' } },
+        { type: 'tool_use', id: 'nb-bad', name: 'NotebookEdit', input: { notebook_path: '/work/broken.ipynb', new_source: 'bad cell' } },
+      ] } }),
+      ...extractCotEntries({ type: 'user', uuid: 'u-nb', message: { role: 'user', content: [
+        { type: 'tool_result', tool_use_id: 'nb-ok', content: 'updated' },
+        { type: 'tool_result', tool_use_id: 'nb-bad', content: 'cell failed', is_error: true },
+      ] } }),
+    ];
+    w.observeCotEntries(entries, turn);
+    w.flushThinkingUpdate(true);
+    expect(publicReplyCardTools(w.thinkingEntries, true)).toMatchObject([
+      { id: 'nb-ok', subject: 'analysis.ipynb', compactStatus: 'succeeded', result: '✓' },
+      { id: 'nb-bad', subject: 'broken.ipynb', compactStatus: 'failed', result: expect.stringContaining('cell failed') },
+    ]);
+    expect(JSON.stringify(w.thinkingEntries)).not.toContain('/work/');
+  });
+
   it('keeps compact filenames and short diagnostics well-formed at the cut', () => {
     const w = app();
     w.observeCotEntries([{ kind: 'tool_call', id: 'a', name: 'apply_patch', args: JSON.stringify({ path: 'x'.repeat(99) + '📦' }) },

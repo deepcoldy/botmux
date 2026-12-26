@@ -23,20 +23,27 @@ function commandStage(command: string): string | undefined {
 function milestone(call: ToolCall, cliId: ProgressCli): ToolCall | undefined {
   const cli = cliId !== 'codex-app';
   const claude = isClaudeFamilyCliId(cliId);
+  const editNames = ['Write', 'Edit', 'MultiEdit', 'NotebookEdit'];
   const edit = call.name === 'apply_patch'
-    || ((cliId === 'traex' || claude) && ['Write', 'Edit', 'MultiEdit'].includes(call.name));
+    || ((cliId === 'traex' || claude) && editNames.includes(call.name));
   const bash = ((cliId === 'traex' || claude) && call.name === 'Bash') || (cliId === 'traex' && call.name === 'exec');
   if (!edit && call.name !== 'shell' && !(cli && call.name === 'exec_command') && !bash) return;
   // Transcript parsers extract `subject` before truncating args to 600 chars.
-  // Use it as the fallback so long file contents or commands still retain the
-  // file name / build stage after JSON parsing fails.
-  let args: { command?: unknown; cmd?: unknown; path?: unknown; file_path?: unknown } | undefined;
+  // Structured tool calls use it as a fallback. Raw apply_patch text is not
+  // structured: accept only the file-header regex below so patch contents never
+  // become a title.
+  let args: { command?: unknown; cmd?: unknown; path?: unknown; file_path?: unknown; notebook_path?: unknown } | undefined;
   try { args = JSON.parse(call.args); } catch { /* retain the extracted subject */ }
   let subject: string | undefined;
   if (edit) {
-    const file = args?.path ?? args?.file_path;
-    const path = typeof file === 'string' ? file
-      : call.subject || (cli ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(call.args)?.[1] ?? '' : '');
+    const file = args?.path ?? args?.file_path ?? args?.notebook_path;
+    let path: string;
+    if (typeof file === 'string') path = file;
+    else if (call.name === 'apply_patch') {
+      path = cli ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(call.args)?.[1] ?? '' : '';
+    } else {
+      path = call.subject ?? '';
+    }
     // fileChangeArgs puts the count before the paths, even if the tail was cut.
     const count = /^\{"path":"(\d{1,10}) files: /.exec(call.args)?.[1];
     subject = count ? t('cot.compact.files', { count })
