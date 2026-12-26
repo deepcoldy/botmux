@@ -273,6 +273,8 @@ import {
 } from '../services/message-listener-run-preview-store.js';
 import { compactRoleDecision, persistStreamCardState, rememberLastCliInput, prepareFollowUpReforkInput, rebindDshFollowUpDeliveryForRuntime } from './session-manager.js';
 import { BoundedMap } from '../utils/bounded-map.js';
+import { bindSessionWorkingDir, canFollowBotDirectory, resolveColdDefault, resolvesToHome } from './session-working-dir.js';
+import { botConfigUsesAutoWorktree } from './working-dir-range.js';
 import { MissingWorkingDirError } from './working-dir-recovery.js';
 import { spawnWorker, isStandaloneBinary, preloadImportSpecifier, WORKER_ENTRY_SUBCOMMAND } from './self-spawn.js';
 import {
@@ -25575,15 +25577,6 @@ async function forkFromSource(
 
 // ─── Fork worker ────────────────────────────────────────────────────────────
 
-/** True if `p` resolves (via realpath) to the user's home dir. Used to exclude
- *  $HOME — including a symlinked/aliased home or a different textual form — from
- *  the session-workingDir back-fill, so a sibling bot never inherits the home dir.
- *  Falls back to a string compare if realpath can't resolve (e.g. transient race). */
-function resolvesToHome(p: string): boolean {
-  try { return realpathSync(p) === realpathSync(homedir()); }
-  catch { return p === homedir(); }
-}
-
 export function codexAppCleanInputAcceptedForSession(ds: DaemonSession): boolean {
   try {
     const botCfg = getBot(ds.larkAppId).config;
@@ -31692,7 +31685,19 @@ function forkWorkerPrepared(
   // let the chat offer recovery (rebuild the worktree / switch directories).
   // Only re-attaching a backing session that is still alive goes ahead — that
   // CLI keeps running where it was and is not respawned.
-  const rawCwd = cb.getSessionWorkingDir(ds);
+  const coldDefault = !opts.executionCapacityObservation && !opts.reattachLiveBackend
+    && !botConfigUsesAutoWorktree(botCfg) && canFollowBotDirectory(ds);
+  const saved = ds.session.workingDir;
+  const origin = ds.session.workingDirSource;
+  let currentDefault = coldDefault ? resolveColdDefault(ds, cb.getSessionWorkingDir) : undefined;
+  if (currentDefault && currentDefault !== saved) {
+    // A retry or lazy wake can reattach without the startup restore flag.
+    // A surviving pane still owns its old cwd. Change it only on proven absence.
+    const target = persistentBackendTargetForSession(ds);
+    if (target && probePersistentBackendTarget(target) !== 'missing') currentDefault = undefined;
+  }
+  const followsDefault = currentDefault !== undefined;
+  const rawCwd = currentDefault ?? cb.getSessionWorkingDir(ds);
   const workingDirMissing = !!rawCwd && !existsSync(rawCwd);
   if (workingDirMissing && !opts.reattachLiveBackend) {
     logger.warn(`[${t}] workingDir "${rawCwd}" does not exist — refusing to start the CLI elsewhere`);
@@ -31704,36 +31709,19 @@ function forkWorkerPrepared(
   const cwd = rawCwd && !workingDirMissing ? rawCwd : homedir();
   if (cwd !== rawCwd) logger.warn(`[${t}] workingDir "${rawCwd}" does not exist — re-attaching with the worker in ${cwd}`);
 
-  // Materialise the resolved launch dir on the live session. getSessionWorkingDir()
-  // falls back to the bot-default workingDir, but the usage ledger and dashboard read
-  // `ds.workingDir ?? s.workingDir` RAW (without that fallback). A session that inherits
-  // the bot-default workingDir — i.e. one never pinned via /repo or /cd — therefore leaves
-  // ds.workingDir undefined, so getSessionTokenUsage() is handed cwd=undefined, cannot
-  // locate the CLI transcript, and the session's token usage silently never records.
-  // Pinning the resolved cwd here (it equals what the worker actually forked into) closes
-  // that gap without touching the persisted session.workingDir "unset = follow default"
-  // semantics: this is re-derived on every fork/restore. A re-attach past a
-  // deleted directory keeps the real one, so the next cold start still sees
-  // it missing instead of inheriting the worker's $HOME.
-  if (!workingDirMissing) ds.workingDir = cwd;
-
-  // Also persist the effective launch dir onto the SESSION record so a sibling
-  // bot @-ed into the same anchor can inherit it (inherit-peer reads the
-  // persisted session.workingDir cross-process, even across daemons). Without
-  // this, a session running on the bot-default/fallback dir leaves
-  // session.workingDir empty and is invisible to cross-bot same-dir inheritance.
-  // Only FILL IN a missing workingDir (default/fallback-spawned sessions) — never
-  // overwrite an already-pinned value (oncall/repo-card sessions keep their stored
-  // form). Persist only a genuinely-resolved dir, never the homedir() crash-fallback
-  // (cwd !== rawCwd → a transiently-missing dir can't pin to ~). Also exclude a
-  // LEGITIMATELY-resolved homedir: a bot whose workingDir is unset/`~` resolves to
-  // $HOME, and pinning that would let a sibling bot inherit $HOME (launch in the home
-  // dir with no repo context) instead of getting its own repo card. Compared via
-  // realpath so a symlinked/aliased $HOME is excluded too, not just the literal string.
-  if (!opts.executionCapacityObservation && !ds.session.workingDir && cwd === rawCwd && !resolvesToHome(cwd)) {
-    ds.session.workingDir = cwd;
+  // Record the actual launch path for token accounting and same-anchor peer
+  // inheritance. Never advertise HOME (including aliases), a reattach fallback,
+  // or an observer's temporary cwd. An explicit choice always wins.
+  const inheritedDefault = coldDefault && !saved && (!ds.workingDir || origin === 'bot-default');
+  if (!opts.executionCapacityObservation && cwd === rawCwd
+    && (!saved || (followsDefault && (saved !== cwd || origin === undefined)))
+    && !resolvesToHome(cwd)) {
+    bindSessionWorkingDir(ds.session, cwd, inheritedDefault || followsDefault);
     sessionStore.updateSession(ds.session);
   }
+  // updateSession restores the row after a failed write. Publish the matching
+  // runtime path only after that write succeeds, so a retry can resolve again.
+  if (!workingDirMissing) ds.workingDir = cwd;
 
   // Freeze the complete target-address policy (or its explicit absence) on
   // the session after every side-effect-free refusal/defer gate, but before a
@@ -32346,6 +32334,7 @@ function forkWorkerPrepared(
     chatType: ds.chatType,
     rootMessageId: sessionAnchorId(ds),
     workingDir: cwd,
+    ...(followsDefault ? { resumeInWorkingDir: true as const } : {}),
     cliId: agentCfg.cliId,
     ...(agentCfg.cliId === 'antigravity' ? {
       antigravityQuotaHistory: ds.antigravityQuotaHistory ?? ds.session.antigravityQuotaHistory,
