@@ -138,6 +138,11 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
         procStart,
       }));
       expect(readClaudeLiveSessionId(zombiePid, dataDir)).toBeUndefined();
+      // A non-root caller cannot read a zombie's fd table. Do not let that
+      // later fail-closed path hide a broken /proc state check.
+      expect(readClaudeLiveSessionId(zombiePid, dataDir, {
+        listOpenFilePaths: () => [],
+      })).toBeUndefined();
     } finally {
       parent.kill('SIGKILL');
       await parentExited;
