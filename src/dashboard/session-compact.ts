@@ -57,6 +57,7 @@ export const COMPACT_SESSION_FIELDS = [
   'pendingRepo',
   'snapshotStale',
   'provider',
+  'taskStatus',
 ] as const;
 
 export interface SessionListQuery {

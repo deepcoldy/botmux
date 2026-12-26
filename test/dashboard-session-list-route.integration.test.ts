@@ -247,6 +247,13 @@ describe('Dashboard session list route', () => {
     expect(withTaskStatus.status).toBe(200);
     expect(withTaskStatus.body.sessions.find((row: Row) => row.sessionId === 'live-1')?.taskStatus)
       .toMatchObject({ kind: 'working' });
+    const compactWithTaskStatus = await list('?include=taskStatus&compact=1');
+    expect(compactWithTaskStatus.status).toBe(200);
+    expect(compactWithTaskStatus.body.sessions.find((row: Row) => row.sessionId === 'live-1')?.taskStatus)
+      .toMatchObject({ kind: 'working' });
+    const compactWithoutTaskStatus = await list('?compact=1');
+    expect(compactWithoutTaskStatus.body.sessions.find((row: Row) => row.sessionId === 'live-1'))
+      .not.toHaveProperty('taskStatus');
 
     // A new client learns the saved mode from the board without reading
     // management settings. Older list clients keep the original wire shape.

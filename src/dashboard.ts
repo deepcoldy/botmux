@@ -16,7 +16,11 @@ import {
   projectSessionRowsForList,
 } from './dashboard/session-list-transport.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
-import { createSessionContentSearch } from './dashboard/session-content-search.js';
+import {
+  createSessionContentSearch,
+  selectContentMatchesForSessions,
+  type ContentMatch,
+} from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
 import { queryTopicSearchOffMainThread } from './dashboard/topic-search-client.js';
 import { proxySessionStopControl } from './dashboard/session-stop-control.js';
@@ -6359,7 +6363,10 @@ const server = createServer(async (req, res) => {
       // limit. Absent parameters leave `rows` and every downstream step on
       // the legacy path unchanged.
       let sessionListQuery: SessionListQuery;
-      let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
+      type SessionListPage = ReturnType<typeof selectSessionPage<(typeof rows)[number]>> & {
+        contentMatches?: ContentMatch[];
+      };
+      let page: SessionListPage;
       try {
         sessionListQuery = parseSessionListQuery(url.searchParams);
         if (sessionListQuery.limit !== null && url.searchParams.get('cursor') !== null) {
@@ -6413,6 +6420,9 @@ const server = createServer(async (req, res) => {
         sessionTotal = top.total;
         sessionTruncated = top.truncated;
       }
+      const selectedContentMatches = sessionListQuery.limit !== null && page.contentMatches
+        ? selectContentMatchesForSessions(page.contentMatches, listRows)
+        : undefined;
       if (sessionListQuery.compact) {
         listRows = compactSessionRows(listRows, sessionBoardAudience) as typeof listRows;
       }
@@ -6425,6 +6435,7 @@ const server = createServer(async (req, res) => {
         ...providerFields,
         sessionTitleMode,
         ...(sessionTotal !== undefined ? { total: sessionTotal, truncated: sessionTruncated } : {}),
+        ...(selectedContentMatches ? { contentMatches: selectedContentMatches } : {}),
         ...(packed ? { sessionFields: packed.sessionFields, sessionStrings: packed.sessionStrings } : {}),
         sessions: packed ? packed.sessions : listRows,
       });

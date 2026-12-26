@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { createSessionContentSearch } from '../src/dashboard/session-content-search.js';
+import { createSessionContentSearch, selectContentMatchesForSessions } from '../src/dashboard/session-content-search.js';
 import { projectSessionsForAudience, type SessionBoardAudience } from '../src/dashboard/public-redact.js';
 import type { searchTopics } from '../src/services/topic-search/query.js';
 
@@ -56,6 +56,17 @@ describe('Dashboard content search', () => {
       expect(options).not.toHaveProperty('anchors');
     },
   );
+
+  it('aligns snippets with the selected session order after Top-N truncation', () => {
+    const matches = [
+      { sessionId: 'a', snippet: 'alpha', time: 1 },
+      { sessionId: 'b', snippet: 'beta', time: 2 },
+    ];
+    const selected = [{ sessionId: 'b' }, { sessionId: 'missing' }];
+    expect(selectContentMatchesForSessions(matches, selected)).toEqual([
+      { sessionId: 'b', snippet: 'beta', time: 2 },
+    ]);
+  });
 
   it('passes visible session ids to the query worker so a result beyond global rank 20 is not discarded', async () => {
     const f = fixture();
