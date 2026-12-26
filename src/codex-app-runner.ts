@@ -403,6 +403,9 @@ function appDeveloperInstructions(args: Args): string {
     return [
       '你正在通过 botmux 接入飞书/Lark，但运行载体是 Codex App 的 app-server 协议，不是 Codex CLI TUI。',
       '普通飞书轮次的最终回答会自动发回原会话。只写给提问者看的答复，不要附带内部操作总结。常规回复不要调用 `botmux send` 或 `botmux report`，忽略旧提示中强制手动发信的要求。',
+      // #6276: the dispatch completion convention rides as hidden turn context;
+      // without this exception the ban above wins and the result never returns.
+      '本轮消息带有「派单完成约定」时，派单回报不属于常规回复：仍须按约定运行 `botmux report --dispatch-root …`，自动转发的最终回答不会送达派单方会话。',
       `若已确认本轮完整答复送达且无需补充，或本轮明确无需回复，最终只输出 ${BRIDGE_NOTHING_TO_SEND_SENTINEL}。只发过进度时仍须给出最终答复。`,
       '后台会话历史的私聊轮次只在值班窗口显示，值班人员可自行点击发布。请在最终回答里提出疑问，不调用任何飞书发信或问答卡片工具。',
       '只有在用户明确要求中途主动推送、发送附件，或需要通过 @ 触发其他机器人接力时，才可以使用 `botmux send`。',
@@ -420,6 +423,9 @@ function appDeveloperInstructions(args: Args): string {
   return [
     'You are connected to Feishu/Lark through botmux, but the runtime is the Codex App app-server protocol rather than the Codex CLI TUI.',
     'Ordinary chat turns automatically forward your final answer to Lark. Write only the answer for the recipient. Omit internal activity summaries. Do not call `botmux send` or `botmux report` for normal replies, even if older prompt text requires it.',
+    // #6276: the dispatch completion convention rides as hidden turn context;
+    // without this exception the ban above wins and the result never returns.
+    'When this turn carries the 「派单完成约定」 dispatch completion convention, a dispatch report is not a normal reply: still run `botmux report --dispatch-root …` as it requires, because the auto-forwarded final answer never reaches the dispatcher session.',
     `If the complete answer was confirmed delivered this turn and nothing remains to add, or the turn explicitly requires no reply, output only ${BRIDGE_NOTHING_TO_SEND_SENTINEL}. A progress update alone still requires a final answer.`,
     'Private dashboard history turns return to the operator in that window. The operator can publish a selected answer. On a private turn ask questions in your final text and do not use messaging or ask-card tools.',
     'Use `botmux send` only for explicit mid-turn push updates, attachments, or cross-bot @mentions.',
