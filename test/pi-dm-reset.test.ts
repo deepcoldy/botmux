@@ -10,11 +10,11 @@ import {
 } from '../src/core/pi-dm-reset.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 import { runSessionTurn } from '../src/core/session-turn-queue.js';
-import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
+import { setActiveSessionsRegistry, type WorkerPoolCallbacks } from '../src/core/worker-pool.js';
 import {
   __testOnly_activeSessions,
   __testOnly_executeThreadSlash,
-  __testOnly_settlePiDmResetFromPersistence,
+  initWorkerPoolWithPiDmResetObservers,
   type ThreadSlashContext,
 } from '../src/daemon.js';
 import { t as translate, localeForBot } from '../src/i18n/index.js';
@@ -26,8 +26,8 @@ const CHAT_ID = 'oc_pi_dm_reset';
 const ROOT_ID = 'om_root_pi_dm_reset';
 const OWNER_ID = 'ou_pi_dm_owner';
 
-function resetText(key: string): string {
-  return translate(key, undefined, localeForBot(APP_ID));
+function resetText(key: string, params?: Record<string, string | number>): string {
+  return translate(key, params, localeForBot(APP_ID));
 }
 
 /** Minimal flat-DM admission input: everything already satisfied, override per case. */
@@ -157,6 +157,7 @@ function makePiDmSession(overrides: {
   chatId?: string;
   ownerOpenId?: string;
   cliSessionId?: string;
+  cliId?: string;
   cliReady?: boolean;
   workerReady?: boolean;
   lastScreenStatus?: DaemonSession['lastScreenStatus'];
@@ -186,12 +187,12 @@ function makePiDmSession(overrides: {
       larkAppId: APP_ID,
       ownerOpenId: overrides.ownerOpenId ?? OWNER_ID,
       workingDir: '/tmp',
-      cliId: 'pi',
+      cliId: overrides.cliId ?? 'pi',
       cliSessionId: overrides.cliSessionId ?? 'pi_native_old',
       backendType: overrides.backendType ?? 'pty',
       queued: overrides.queued,
     },
-    initConfig: { cliId: 'pi', backendType: overrides.backendType ?? 'pty' },
+    initConfig: { cliId: overrides.cliId ?? 'pi', backendType: overrides.backendType ?? 'pty' },
     worker,
     workerReady: overrides.workerReady ?? true,
     cliReady: overrides.cliReady ?? true,
@@ -283,6 +284,33 @@ async function waitForCondition(check: () => boolean, label: string): Promise<vo
   }
 }
 
+/** Drive the real production observer registration through the actual pool IPC branch. */
+function loadPiPersistenceHandler(
+  ds: DaemonSession,
+  options: { workerGeneration?: number; updateSession?: () => void } = {},
+) {
+  let registered: WorkerPoolCallbacks | undefined;
+  initWorkerPoolWithPiDmResetObservers({} as WorkerPoolCallbacks, callbacks => { registered = callbacks; });
+  expect(registered?.onCliSessionIdPersisted).toBeTypeOf('function');
+  expect(registered?.onCliSessionIdPersistenceFailed).toBeTypeOf('function');
+  return loadWorkerPoolMessageHandlers(['cli_session_id'], {
+    ds,
+    workerGeneration: options.workerGeneration ?? ds.workerGeneration,
+    effectiveCliId: 'pi',
+    isLocalCliOpenReady: () => false,
+    sessionStore: { updateSession: options.updateSession ?? (() => {}) },
+    recordOwnershipForDaemonSession: vi.fn(),
+    noteProjectAssociationChanged: vi.fn(),
+    managedAuxUiSuppressed: () => true,
+    syncAntigravityGroupTitle: vi.fn(),
+    cb: registered,
+  });
+}
+
+function persistPiNativeId(ds: DaemonSession, cliSessionId: string, turnId: string): void {
+  loadPiPersistenceHandler(ds)({ type: 'cli_session_id', cliSessionId, turnId });
+}
+
 describe('executeThreadSlash controlled Pi DM reset wiring', () => {
   beforeEach(() => {
     vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => undefined as any);
@@ -314,7 +342,7 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     // No success reply before the new native id is durably persisted.
     expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
 
-    __testOnly_settlePiDmResetFromPersistence(ds, 'pi_native_new');
+    persistPiNativeId(ds, 'pi_native_new', 'om_pi_reset_ok');
     expect(await handledPromise).toBe(true);
 
     const log = replyLog(replySpy);
@@ -328,7 +356,7 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     expect(ds.session.chatId).toBe(CHAT_ID);
     expect(ds.session.rootMessageId).toBe(ROOT_ID);
     expect(ds.session.ownerOpenId).toBe(OWNER_ID);
-    expect(ds.session.cliSessionId).toBe('pi_native_old');
+    expect(ds.session.cliSessionId).toBe('pi_native_new');
   });
 
   it('keeps the previous session binding and reports failure when persistence fails', async () => {
@@ -340,7 +368,15 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     const sendMock = ds.worker!.send as ReturnType<typeof vi.fn>;
     await waitForCondition(() => sendMock.mock.calls.length > 0, 'reset delivery to worker');
 
-    __testOnly_settlePiDmResetFromPersistence(ds, 'pi_native_new', new Error('disk full'));
+    const error = new Error('disk full');
+    const handle = loadPiPersistenceHandler(ds, {
+      updateSession: () => {
+        // Match the real store: a failed durable write restores the live row.
+        ds.session.cliSessionId = 'pi_native_old';
+        throw error;
+      },
+    });
+    expect(() => handle({ type: 'cli_session_id', cliSessionId: 'pi_native_new', turnId: 'om_pi_reset_persist_fail' })).toThrow(error);
     expect(await handledPromise).toBe(true);
 
     const log = replyLog(replySpy);
@@ -360,7 +396,7 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     await waitForCondition(() => sendMock.mock.calls.length > 0, 'reset delivery to worker');
 
     expect(sendMock.mock.calls[0]![0]).toMatchObject({ type: 'raw_input', content: '/new' });
-    __testOnly_settlePiDmResetFromPersistence(ds, 'pi_native_new');
+    persistPiNativeId(ds, 'pi_native_new', 'om_pi_reset_deny_generic');
     expect(await handledPromise).toBe(true);
     expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_done'));
   });
@@ -431,6 +467,167 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     }
   });
 
+  it('rejects a grant-only session owner through the ordinary slash restriction', async () => {
+    const { bot, replySpy } = setupBot();
+    bot.resolvedAllowedUsers = ['ou_real_admin'];
+    bot.config.restrictGrantCommands = true;
+    bot.config.globalGrants = [OWNER_ID];
+    const ds = makePiDmSession();
+    registerSession(ds);
+
+    const handled = await __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_grant_only'));
+    expect(handled).toBe(true);
+    expect(ds.worker!.send).not.toHaveBeenCalled();
+    expect(replyLog(replySpy)).toContain(resetText('cmd.grant_restricted', { cmd: '/new' }));
+    expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+  });
+
+  it.each(['listener', 'completion', 'commandTrigger'] as const)('does not treat %s content as an explicit reset command', async kind => {
+    setupBot();
+    const ds = makePiDmSession();
+    registerSession(ds);
+    const slash = threadSlashContext(`om_pi_reset_synthetic_${kind}`);
+    if (kind === 'listener') {
+      slash.ctx.messageListener = {
+        execution: { turnId: `om_pi_reset_synthetic_${kind}`, revision: 'listener-one' },
+        name: 'listener', prompt: 'observe only', messageText: '/new', msgType: 'text',
+        senderOpenId: OWNER_ID, senderType: 'user', replyMode: 'thread',
+      } as any;
+    } else if (kind === 'completion') {
+      slash.ctx.completionProposalContinuation = true;
+    } else {
+      slash.ctx.commandTrigger = {} as any;
+    }
+
+    await __testOnly_executeThreadSlash(slash);
+    expect(ds.worker!.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ['a cascade is in flight', { cascadeInFlight: true }],
+    ['cascade items are deferred', { cascadeDeferred: [{}] }],
+  ] as const)('rejects /new while %s', async (_label, override) => {
+    const { replySpy } = setupBot();
+    const ds = makePiDmSession();
+    Object.assign(ds, override);
+    registerSession(ds);
+
+    const handled = await __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_cascade_busy'));
+    expect(handled).toBe(true);
+    expect(ds.worker!.send).not.toHaveBeenCalled();
+    expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_busy'));
+  });
+
+  it.each([
+    ['replacement worker generation', { workerGeneration: 2, currentWorkerGeneration: 2, previousCliSessionId: 'pi_native_old' }],
+    ['stale worker after replacement', { workerGeneration: 1, currentWorkerGeneration: 2, previousCliSessionId: 'pi_native_old' }],
+    ['previous native binding', { workerGeneration: 1, currentWorkerGeneration: 1, previousCliSessionId: 'pi_unrelated_previous' }],
+  ] as const)('does not settle success from an unrelated %s observation', async (_label, unrelated) => {
+    vi.useFakeTimers();
+    try {
+      const { replySpy } = setupBot();
+      const ds = makePiDmSession();
+      registerSession(ds);
+      const handledPromise = __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_unrelated'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ds.worker!.send).toHaveBeenCalledTimes(1);
+
+      ds.session.cliSessionId = unrelated.previousCliSessionId;
+      ds.workerGeneration = unrelated.currentWorkerGeneration;
+      ds.session.workerGeneration = unrelated.currentWorkerGeneration;
+      loadPiPersistenceHandler(ds, { workerGeneration: unrelated.workerGeneration })({
+        type: 'cli_session_id', cliSessionId: 'pi_unrelated_resumed_conversation', turnId: 'om_pi_reset_unrelated',
+      });
+      expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(await handledPromise).toBe(true);
+      expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_timeout', { seconds: 8 }));
+      expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not settle from a same-worker same-baseline terminal /resume', async () => {
+    vi.useFakeTimers();
+    try {
+      const { replySpy } = setupBot();
+      const ds = makePiDmSession();
+      registerSession(ds);
+      const handledPromise = __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_competing_turn'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ds.worker!.send).toHaveBeenCalledTimes(1);
+
+      loadPiPersistenceHandler(ds)({
+        type: 'cli_session_id', cliSessionId: 'pi_terminal_resume_not_blank', turnId: 'om_terminal_resume',
+      });
+      expect(ds.session.cliSessionId).toBe('pi_terminal_resume_not_blank');
+      expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(await handledPromise).toBe(true);
+      expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_timeout', { seconds: 8 }));
+      expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('does not let the first attempt\'s late ID settle a second reset', async () => {
+    vi.useFakeTimers();
+    try {
+      const { replySpy } = setupBot();
+      const ds = makePiDmSession();
+      registerSession(ds);
+      const first = __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_attempt_1'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ds.worker!.send).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(await first).toBe(true);
+
+      ds.rawInputFence = undefined;
+      ds.lastScreenStatus = 'idle';
+      ds.cliReady = true;
+      ds.workerReady = true;
+      const second = __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_attempt_2'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ds.worker!.send).toHaveBeenCalledTimes(2);
+
+      loadPiPersistenceHandler(ds)({
+        type: 'cli_session_id', cliSessionId: 'pi_late_id_from_attempt_1', turnId: 'om_pi_reset_attempt_1',
+      });
+      expect(ds.session.cliSessionId).toBe('pi_late_id_from_attempt_1');
+      expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(await second).toBe(true);
+      expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_timeout', { seconds: 8 }));
+      expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('reports an indeterminate timeout and allows a late durable ID without claiming rollback', async () => {
+    vi.useFakeTimers();
+    try {
+      const { replySpy } = setupBot();
+      const ds = makePiDmSession();
+      registerSession(ds);
+      const handledPromise = __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_timeout'));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ds.worker!.send).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(8_000);
+      expect(await handledPromise).toBe(true);
+      expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_timeout', { seconds: 8 }));
+      expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_failed'));
+
+      persistPiNativeId(ds, 'pi_late_after_timeout', 'om_pi_reset_timeout');
+      expect(ds.session.cliSessionId).toBe('pi_late_after_timeout');
+      expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('rejects a second /new while the first reset is awaiting persistence', async () => {
     const { replySpy } = setupBot();
     const ds = makePiDmSession();
@@ -445,7 +642,7 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     expect(sendMock).toHaveBeenCalledTimes(1);
     expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_inflight'));
 
-    __testOnly_settlePiDmResetFromPersistence(ds, 'pi_native_new');
+    persistPiNativeId(ds, 'pi_native_new', 'om_pi_reset_first');
     expect(await first).toBe(true);
     expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_done'));
   });
@@ -470,6 +667,17 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     expect(replyLog(enabledReplySpy)).not.toContain(resetText('cmd.pi.reset_busy'));
   });
 
+  it('keeps another CLI on its ordinary passthrough route even when the Pi opt-in is on', async () => {
+    const { replySpy } = setupBot({ cliId: 'claude-code', piDmReset: true });
+    const ds = makePiDmSession({ cliId: 'claude-code' });
+    registerSession(ds);
+
+    await __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_other_cli'));
+    expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_done'));
+    expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_busy'));
+    expect(replyLog(replySpy)).not.toContain(resetText('cmd.pi.reset_unauthorized'));
+  });
+
   it('does not affect another user\'s session in the same bot', async () => {
     const { replySpy } = setupBot();
     const ownerDs = makePiDmSession({ sessionId: 'sess-pi-owner', chatId: CHAT_ID, cliSessionId: 'pi_owner_old' });
@@ -484,7 +692,7 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     const handledPromise = __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_scoped'));
     const sendMock = ownerDs.worker!.send as ReturnType<typeof vi.fn>;
     await waitForCondition(() => sendMock.mock.calls.length > 0, 'owner reset delivery');
-    __testOnly_settlePiDmResetFromPersistence(ownerDs, 'pi_owner_new');
+    persistPiNativeId(ownerDs, 'pi_owner_new', 'om_pi_reset_scoped');
     expect(await handledPromise).toBe(true);
 
     expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_done'));
@@ -496,6 +704,16 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
 });
 
 describe('cli_session_id persistence observer bridge', () => {
+  it('registers both persistence observers through the production initWorkerPool wrapper', () => {
+    const base = { larkAppId: APP_ID } as WorkerPoolCallbacks;
+    let registered: WorkerPoolCallbacks | undefined;
+    initWorkerPoolWithPiDmResetObservers(base, callbacks => { registered = callbacks; });
+    expect(registered).not.toBe(base);
+    expect(registered?.larkAppId).toBe(APP_ID);
+    expect(registered?.onCliSessionIdPersisted).toBeTypeOf('function');
+    expect(registered?.onCliSessionIdPersistenceFailed).toBeTypeOf('function');
+  });
+
   function loadCliSessionIdHandler(
     callbacks: {
       onCliSessionIdPersisted?: (ds: unknown, context: unknown) => void;
@@ -531,7 +749,7 @@ describe('cli_session_id persistence observer bridge', () => {
       onCliSessionIdPersistenceFailed: failed,
     });
 
-    handle({ type: 'cli_session_id', cliSessionId: 'pi_native_new' });
+    handle({ type: 'cli_session_id', cliSessionId: 'pi_native_new', turnId: 'om_bridge_success' });
 
     expect(persisted).toHaveBeenCalledTimes(1);
     expect(persisted.mock.calls[0]![0]).toBe(ds);
@@ -539,6 +757,7 @@ describe('cli_session_id persistence observer bridge', () => {
       cliSessionId: 'pi_native_new',
       previousCliSessionId: 'pi_native_old',
       workerGeneration: 1,
+      turnId: 'om_bridge_success',
     });
     expect(failed).not.toHaveBeenCalled();
   });
@@ -553,13 +772,14 @@ describe('cli_session_id persistence observer bridge', () => {
       onCliSessionIdPersistenceFailed: failed,
     }, updateSession);
 
-    expect(() => handle({ type: 'cli_session_id', cliSessionId: 'pi_native_new' })).toThrow(error);
+    expect(() => handle({ type: 'cli_session_id', cliSessionId: 'pi_native_new', turnId: 'om_bridge_failure' })).toThrow(error);
     expect(persisted).not.toHaveBeenCalled();
     expect(failed).toHaveBeenCalledTimes(1);
     expect(failed.mock.calls[0]![1]).toMatchObject({
       cliSessionId: 'pi_native_new',
       previousCliSessionId: 'pi_native_old',
       workerGeneration: 1,
+      turnId: 'om_bridge_failure',
     });
     expect((failed.mock.calls[0]![1] as { error: unknown }).error).toBe(error);
   });

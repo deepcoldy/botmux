@@ -39,6 +39,8 @@ export interface CommandSpec {
   readonly aliases?: readonly string[];
   /** 仅指定 CLI 由 daemon 处理；不加入全局命令集合，保留其它 CLI 的透传行为。 */
   readonly cliId?: string | readonly string[];
+  /** CLI 限定变体还需调用方显式开启对应路由面；缺省输入继续走冻结的旧路由。 */
+  readonly routingOptIn?: 'piDmReset';
   /**
    * 仅在**无会话**时由 botmux 认领；话题/群里已有会话时按未知命令原样转发给 CLI（保留 CLI
    * 自带同名命令）。同 `cliId` 命令一样不进全局集合：不遮蔽自定义透传、不进 canTalk 名单。
@@ -223,6 +225,10 @@ export const COMMANDS: readonly CommandSpec[] = [
   { name: '/effort', cliId: ['codex-app', 'codex', 'atomcode', 'qodercli', 'onlyloops'], sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['cmd.effort.usage'] },
   // OnlyLoops ACP has no raw TUI. Other CLIs keep their native slash handling.
   { name: '/new', aliases: ['/clear'], cliId: 'onlyloops', sessionPolicy: 'existingOnly', help: ['cmd.onlyloops.reset_usage'] },
+  // Pi's controlled DM reset claims only /new, only when the caller enables its
+  // eligible routing surface. Multiline/argument shapes still reach the handler
+  // so it can reject them instead of forwarding them to the model.
+  { name: '/new', cliId: 'pi', sessionPolicy: 'existingOnly', multiline: true, literalBody: true, routingOptIn: 'piDmReset', help: [] },
   { name: '/model', cliId: 'onlyloops', sessionPolicy: 'existingOnly', help: ['cmd.onlyloops.model_usage'] },
   { name: '/mode', cliId: 'qodercli', sessionPolicy: 'existingOnly', help: ['cmd.mode.qoder_usage'] },
   { name: '/btw', cliId: 'codex-app', permission: 'talk', sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['help.codex_app_btw'] },
@@ -241,13 +247,29 @@ function namesOf(spec: CommandSpec): string[] {
   return [spec.name, ...(spec.aliases ?? [])];
 }
 
-const BY_NAME: ReadonlyMap<string, CommandSpec> = new Map(
-  COMMANDS.flatMap(spec => namesOf(spec).map(n => [n, spec] as const)),
-);
+const BY_NAME: ReadonlyMap<string, CommandSpec> = (() => {
+  const byName = new Map<string, CommandSpec>();
+  // CLI-specific variants may share a token when their CLI scopes are disjoint.
+  // Keep the first declaration as the generic lookup compatibility view; routing
+  // uses commandSpecForCli to select the matching variant explicitly.
+  for (const spec of COMMANDS) {
+    for (const name of namesOf(spec)) if (!byName.has(name)) byName.set(name, spec);
+  }
+  return byName;
+})();
 
-/** 按命令 token（含别名，小写）查 spec。 */
+/** 按命令 token（含别名，小写）查兼容的默认 spec。 */
 export function commandSpec(cmd: string): CommandSpec | undefined {
   return BY_NAME.get(cmd.trim().toLowerCase());
+}
+
+/** Select a CLI-specific variant before falling back to the generic lookup. */
+export function commandSpecForCli(cmd: string, cliId: string | undefined): CommandSpec | undefined {
+  const key = cmd.trim().toLowerCase();
+  for (const spec of COMMANDS) {
+    if (spec.cliId !== undefined && commandCliIdMatches(spec.cliId, cliId) && namesOf(spec).includes(key)) return spec;
+  }
+  return commandSpec(key);
 }
 
 /**

@@ -681,6 +681,7 @@ import { parseCodexAsyncQuestions } from './services/codex-async-user-input.js';
 import { codexConsumedRolloutEvents, codexEventsWithStableIds, isSameRolloutFile } from './services/codex-rollout-replay.js';
 import {
   PI_CREDENTIAL_ERROR_CODE,
+  PiSessionPersistenceOwnerTracker,
   adoptPiTranscriptIntoBotmuxDir,
   clearPiSessionStateFile,
   decidePiSessionRotation,
@@ -694,6 +695,7 @@ import {
   readPiSessionStateFile,
   resetPiPendingTurnState,
   type PiActiveSessionState,
+  type PiSessionPersistenceOwner,
 } from './services/pi-transcript.js';
 import { CodexServiceTierTracker, resolveCodexServiceTierSnapshot } from './services/codex-service-tier.js';
 import { CodexCapacityMonitor } from './services/codex-capacity-monitor.js';
@@ -10893,7 +10895,14 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
       const previousNativeId = isCodebuddy
         ? cliAdapter?.resolveActiveSessionId?.(adapterInputHandle(targetBackend))
         : undefined;
-      if (isPiRawSessionSwitch) previousPiSessionId = currentPiObservedSessionId();
+      if (isPiRawSessionSwitch) {
+        previousPiSessionId = currentPiObservedSessionId();
+        if (msg.content.trim().toLowerCase() === '/new'
+          && typeof piSessionPersistenceOwners !== 'undefined'
+          && !piSessionPersistenceOwners.arm({ turnId: msg.turnId })) {
+          log('Pi raw /new turn attribution saturated; subsequent native ids stay unowned');
+        }
+      }
       const rawCommandContent = isCodebuddy
         ? cliAdapter?.prepareRawCommand?.(msg.content) ?? msg.content
         : msg.content;
@@ -10975,6 +10984,10 @@ async function deliverRawInput(msg: Extract<DaemonToWorker, { type: 'raw_input' 
         sent = false;
       }
     } catch (err: any) {
+      if (isPiRawSessionSwitch && msg.content.trim().toLowerCase() === '/new'
+        && typeof piSessionPersistenceOwners !== 'undefined') {
+        piSessionPersistenceOwners.cancel(msg.turnId);
+      }
       recoveryFailureReason = err instanceof SubmissionWriteError
         ? err.recoveryFailureReason
         : undefined;
@@ -20062,6 +20075,8 @@ type NcaTranscriptFloorEvidence = {
 };
 let ncaPendingTranscriptFloor: NcaTranscriptFloorEvidence | undefined;
 let piSessionPersistencePending: string | undefined;
+let piSessionPersistenceOwner: PiSessionPersistenceOwner | undefined;
+const piSessionPersistenceOwners = new PiSessionPersistenceOwnerTracker();
 /** Prevents re-entrant rotation checks while the outgoing path is being drained. */
 let piRotationReconciling = false;
 /** High-resolution wall receive times. State files use the same wall-clock
@@ -29665,8 +29680,10 @@ function currentPiObservedSessionId(): string | undefined {
 function flushPiSessionPersistencePending(): void {
   if (!piSessionPersistencePending) return;
   try {
-    persistCliSessionId(piSessionPersistencePending);
+    if (piSessionPersistenceOwner) persistCliSessionId(piSessionPersistencePending, piSessionPersistenceOwner);
+    else persistCliSessionId(piSessionPersistencePending);
     piSessionPersistencePending = undefined;
+    piSessionPersistenceOwner = undefined;
   } catch (err: any) {
     log(`Pi native session id publication failed; retrying next tick: ${err?.message ?? err}`);
   }
@@ -29892,6 +29909,15 @@ function maybeFollowPiSessionRotation(): void {
   }
 
   if (action.persistSessionId) {
+    const selection = typeof piSessionPersistenceOwners !== 'undefined'
+      ? piSessionPersistenceOwners.next(observed?.reason)
+      : { inheritCurrentTurn: true as const };
+    if (typeof piSessionPersistenceOwners !== 'undefined') {
+      piSessionPersistenceOwner = selection.inheritCurrentTurn ? undefined : {
+        turnId: selection.turnId,
+        dispatchAttempt: selection.dispatchAttempt,
+      };
+    }
     piSessionPersistencePending = action.persistSessionId;
   }
   flushPiSessionPersistencePending();
@@ -33169,6 +33195,8 @@ function stopCodexBridge(): void {
   piPendingSessionAttachMode = undefined;
   piPendingSessionOffset = undefined;
   piSessionPersistencePending = undefined;
+  piSessionPersistenceOwner = undefined;
+  if (typeof piSessionPersistenceOwners !== 'undefined') piSessionPersistenceOwners.reset();
   grokBridgePidProbeLastMs = 0;
   traexBridgePidProbeLastMs = 0;
   traexFileSourceLogKey = undefined;
@@ -43482,7 +43510,7 @@ function markPromptReady(source?: IdleEvidenceSource, opts?: {
   }
 }
 
-function persistCliSessionId(cliSessionId: string, owner = {
+function persistCliSessionId(cliSessionId: string, owner: PiSessionPersistenceOwner = {
   turnId: currentBotmuxTurnId,
   dispatchAttempt: currentBotmuxDispatchAttempt,
 }): boolean {
@@ -59510,6 +59538,8 @@ async function spawnCliBody(
   piPendingSessionAttachMode = undefined;
   piPendingSessionOffset = undefined;
   piSessionPersistencePending = undefined;
+  piSessionPersistenceOwner = undefined;
+  if (typeof piSessionPersistenceOwners !== 'undefined') piSessionPersistenceOwners.reset();
   if (cfg.cliId === 'pi' && !cfg.adoptMode && !isRemoteBackendType(effectiveBackendType)) {
     // A later sandbox migration may need the previous directory even when
     // the preceding generation used a plain PTY.

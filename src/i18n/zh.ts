@@ -51,6 +51,7 @@ export const messages: Record<string, string> = {
   'cmd.onlyloops.reset_usage': '/new 或 /clear — 在当前话题开始空白会话，保留目录、模型和旧会话记录。',
   'cmd.pi.reset_done': '已切换到空白 Pi 上下文，当前会话、授权和聊天历史保留，可按需回查。',
   'cmd.pi.reset_failed': 'Pi 上下文重置未完成，仍保留原会话绑定，请稍后重试。',
+  'cmd.pi.reset_timeout': '{seconds} 秒内未确认 Pi 上下文重置结果；迟到的会话更新仍可能切换绑定，请先检查当前会话再重试。',
   'cmd.pi.reset_busy': '当前会话正在工作、有排队输入或待交付回复，暂时不能重置上下文。',
   'cmd.pi.reset_inflight': '上一次 Pi 上下文重置尚未完成，请稍后再试。',
   'cmd.pi.reset_unauthorized': '仅当前私聊的所有者本人可以重置 Pi 上下文。',

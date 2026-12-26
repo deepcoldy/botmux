@@ -6246,6 +6246,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // 'group' are meaningful and persist; 'chat' (and anything else)
       // normalizes to undefined so bots.json stays clean.
       p2pMode: entry.p2pMode === 'thread' ? 'thread' : entry.p2pMode === 'group' ? 'group' : undefined,
+      piDmReset: entry.piDmReset === true || undefined,
       sessionGroup: (() => {
         const sg = entry.sessionGroup;
         if (!sg || typeof sg !== 'object' || Array.isArray(sg)) return undefined;

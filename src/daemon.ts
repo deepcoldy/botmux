@@ -819,6 +819,7 @@ import {
   scheduleUsageLimitPersistenceRetry,
   resolveSessionEnvForSession,
   rawInputFenceFor,
+  type WorkerPoolCallbacks,
 } from './core/worker-pool.js';
 import { notePromptCacheKeepaliveTurnStarted, runPromptCacheKeepaliveSweep, statuslineContextTokens } from './core/prompt-cache-keepalive.js';
 import { IDLE_AUTO_COMPACT_DEFAULT_MINUTES, idleAutoCompactNoticeAllowed, idleAutoCompactInFlight, idleAutoCompactTurnStarting, invalidateIdleAutoCompactRetryForTurn, isLocalCliCommand, followIdleAutoCompactDefault, noteIdleAutoCompactTurnStarted, runIdleAutoCompactSweep, type IdleAutoCompactNotice, type IdleAutoCompactRefusalReason } from './core/idle-auto-compact.js';
@@ -1056,7 +1057,7 @@ import { commandSpec } from './core/command-schema.js';
 import { groupCommandStartsTaskForRouting, isGroupCommandText, type GroupRoutingBotDefaults } from './services/group-creation-options.js';
 import { groupTaskSenderIsBot } from './core/group-task-start.js';
 import { deriveSessionPhase } from './core/session-phase.js';
-import { evaluatePiDmReset, isPiDmResetEnabled, PI_DM_RESET_COMMAND } from './core/pi-dm-reset.js';
+import { evaluatePiDmReset, isPiDmResetEnabled, isPiDmResetSurfaceEligible, PI_DM_RESET_COMMAND } from './core/pi-dm-reset.js';
 import { noteObservedCliVersion } from './core/cli-version-history.js';
 import { cascadeTiming, waitForCliIdle, waitForCommandSettled } from './core/cli-idle-wait.js';
 import { parseTopicHeader, isTopicHeader, isTopicHeaderError, topicHeaderDeclaresSpec } from './core/topic-header.js';
@@ -39422,9 +39423,18 @@ type PiDmResetOutcome =
   | { ok: true; cliSessionId: string }
   | { ok: false; reason: 'timeout' | 'persistence_failed' | 'delivery_failed' };
 
+interface PiDmResetPersistenceContext {
+  cliSessionId: string;
+  previousCliSessionId?: string;
+  workerGeneration: number;
+  turnId?: string;
+}
+
 interface PiDmResetPending {
   token: symbol;
   previousSessionId?: string;
+  workerGeneration?: number;
+  turnId: string;
   timer: ReturnType<typeof setTimeout>;
   resolve: (outcome: PiDmResetOutcome) => void;
 }
@@ -39437,30 +39447,54 @@ const piDmResetInFlight = new WeakSet<DaemonSession>();
 // the binding, so the next `/new` starts from the rotated session.
 const PI_DM_RESET_PERSIST_TIMEOUT_MS = 8_000;
 
-function piDmResetPendingMatches(ds: DaemonSession, pending: PiDmResetPending, cliSessionId: string): boolean {
-  if (!pending.previousSessionId) return true;
-  return cliSessionId.toLowerCase() !== pending.previousSessionId.toLowerCase();
+function samePiDmResetNativeId(left: string | undefined, right: string | undefined): boolean {
+  if (left === undefined || right === undefined) return left === right;
+  return left.toLowerCase() === right.toLowerCase();
+}
+
+function piDmResetPendingMatches(ds: DaemonSession, pending: PiDmResetPending, context: PiDmResetPersistenceContext): boolean {
+  return pending.workerGeneration === context.workerGeneration
+    && pending.turnId === context.turnId
+    && ds.workerGeneration === pending.workerGeneration
+    && (ds.session.workerGeneration === undefined || ds.session.workerGeneration === pending.workerGeneration)
+    && samePiDmResetNativeId(pending.previousSessionId, context.previousCliSessionId)
+    && !samePiDmResetNativeId(context.previousCliSessionId, context.cliSessionId);
 }
 
 function settlePiDmResetFromPersistence(
   ds: DaemonSession,
-  cliSessionId: string,
+  context: PiDmResetPersistenceContext,
   error?: unknown,
 ): void {
   const pending = piDmResetPending.get(ds);
-  if (!pending || !piDmResetPendingMatches(ds, pending, cliSessionId)) return;
+  if (!pending || !piDmResetPendingMatches(ds, pending, context)) return;
   piDmResetPending.delete(ds);
   clearTimeout(pending.timer);
   pending.resolve(error !== undefined
     ? { ok: false, reason: 'persistence_failed' }
-    : { ok: true, cliSessionId });
+    : { ok: true, cliSessionId: context.cliSessionId });
 }
 
-export const __testOnly_settlePiDmResetFromPersistence = settlePiDmResetFromPersistence;
+function createPiDmResetWorkerPoolObservers(): Pick<WorkerPoolCallbacks,
+  'onCliSessionIdPersisted' | 'onCliSessionIdPersistenceFailed'> {
+  return {
+    onCliSessionIdPersisted: (ds, context) => settlePiDmResetFromPersistence(ds, context),
+    onCliSessionIdPersistenceFailed: (ds, context) => settlePiDmResetFromPersistence(ds, context, context.error),
+  };
+}
+
+/** Production initWorkerPool wrapper; tests capture the exact registered callbacks. */
+export function initWorkerPoolWithPiDmResetObservers(
+  callbacks: WorkerPoolCallbacks,
+  init: (callbacks: WorkerPoolCallbacks) => void = initWorkerPool,
+): void {
+  init({ ...callbacks, ...createPiDmResetWorkerPoolObservers() });
+}
 
 function watchPiDmResetPersistence(
   ds: DaemonSession,
   previousSessionId: string | undefined,
+  turnId: string,
 ): { promise: Promise<PiDmResetOutcome>; cancel: (outcome?: PiDmResetOutcome) => void } {
   const token = Symbol('pi-dm-reset');
   let resolvePromise!: (outcome: PiDmResetOutcome) => void;
@@ -39475,6 +39509,8 @@ function watchPiDmResetPersistence(
   piDmResetPending.set(ds, {
     token,
     previousSessionId,
+    workerGeneration: ds.workerGeneration,
+    turnId,
     timer,
     resolve: resolvePromise,
   });
@@ -39497,6 +39533,31 @@ function isLocalPiDmResetBackend(ds: DaemonSession): boolean {
     && !ds.session.principalLane && !ds.session.headless && !ds.session.assistantOwnerOpenId;
 }
 
+/** Synthetic/replayed bodies are ordinary content, never an explicit human /new. */
+function isSyntheticPiDmResetTurn(slash: ThreadSlashContext): boolean {
+  const { ctx } = slash;
+  return !!(slash.trustedCaller || ctx.messageListener || ctx.completionProposalContinuation
+    || ctx.crossChatThreadFollowUp || ctx.cascadeBodyReentry || ctx.effortTaskReentry
+    || ctx.dormantRawPassthroughReentry || ctx.personalBridgeInbound || ctx.askTextReplyOnly
+    || ctx.commandTrigger || ctx.summaryCommand || ctx.promptOverride !== undefined);
+}
+
+function isPiDmResetRouteSurface(
+  slash: ThreadSlashContext,
+  ds: DaemonSession,
+  effectiveCliId: string | undefined,
+): boolean {
+  const botCfg = getBot(slash.larkAppId).config;
+  return isPiDmResetSurfaceEligible({
+    enabled: isPiDmResetEnabled(botCfg),
+    chatType: slash.chatType ?? ds.chatType,
+    scope: slash.scope ?? ds.scope,
+    p2pMode: botCfg.p2pMode,
+    cliId: effectiveCliId,
+    localInteractiveBackend: isLocalPiDmResetBackend(ds),
+  });
+}
+
 function piDmResetSessionIdle(ds: DaemonSession): boolean {
   return ds.session.status === 'active'
     && !!ds.worker && !ds.worker.killed
@@ -39504,6 +39565,7 @@ function piDmResetSessionIdle(ds: DaemonSession): boolean {
     && ds.lastScreenStatus === 'idle'
     && !ds.pendingRepo && !ds.worktreeCreating && !ds.pendingRepoCommitInFlight
     && !ds.activeInteractiveTurn && !ds.rawInputFence
+    && !ds.cascadeInFlight && !(ds.cascadeDeferred && ds.cascadeDeferred.length > 0)
     && !hasQueuedActivationAdmissionGate(ds)
     && !hasPendingOrdinaryImInput(ds)
     && !hasPendingSessionTurns(ds.session.sessionId)
@@ -39523,6 +39585,7 @@ async function maybeHandlePiDmResetSlash(slash: ThreadSlashContext): Promise<boo
     routingChatId, chatType, chatId, senderOpenId,
     isBotSenderType, isForeignBotSender, substituteTrigger,
   } = slash;
+  if (isSyntheticPiDmResetTurn(slash)) return false;
   const botCfg = getBot(larkAppId).config;
   if (!isPiDmResetEnabled(botCfg)) return false;
   const existingDs = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? anchor, larkAppId));
@@ -39530,6 +39593,7 @@ async function maybeHandlePiDmResetSlash(slash: ThreadSlashContext): Promise<boo
   const effectiveCliId = existingDs.session.cliLaunchSnapshot?.cliId
     ?? existingDs.session.cliId
     ?? botCfg.cliId;
+  if (!isPiDmResetRouteSurface(slash, existingDs, effectiveCliId)) return false;
   const decision = evaluatePiDmReset({
     enabled: true,
     commandText: cmdContent,
@@ -39570,7 +39634,7 @@ async function maybeHandlePiDmResetSlash(slash: ThreadSlashContext): Promise<boo
     return true;
   }
   piDmResetInFlight.add(existingDs);
-  const watch = watchPiDmResetPersistence(existingDs, existingDs.session.cliSessionId);
+  const watch = watchPiDmResetPersistence(existingDs, existingDs.session.cliSessionId, parsed.messageId);
   let delivered = false;
   try {
     delivered = deliverPassthroughToExistingSession(
@@ -39595,7 +39659,11 @@ async function maybeHandlePiDmResetSlash(slash: ThreadSlashContext): Promise<boo
     );
     if (!delivered) watch.cancel();
     const outcome = await watch.promise;
-    await reply(tr(outcome.ok ? 'cmd.pi.reset_done' : 'cmd.pi.reset_failed', undefined, localeForBot(larkAppId)));
+    const resultKey = outcome.ok ? 'cmd.pi.reset_done'
+      : outcome.reason === 'timeout' ? 'cmd.pi.reset_timeout' : 'cmd.pi.reset_failed';
+    const resultParams = !outcome.ok && outcome.reason === 'timeout'
+      ? { seconds: Math.round(PI_DM_RESET_PERSIST_TIMEOUT_MS / 1000) } : undefined;
+    await reply(tr(resultKey, resultParams, localeForBot(larkAppId)));
   } finally {
     watch.cancel();
     piDmResetInFlight.delete(existingDs);
@@ -39657,7 +39725,16 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // fresh opening with an entry snapshot it must match the launch env contract
   // (bot env set skipped), so resolve it the same way the spawn will.
   const passthroughTransport = resolveOpeningSessionTransport(botCfg, cliLaunchSnapshot, existingDs);
-  if (await maybeHandlePiDmResetSlash(slash)) return true;
+  const piDmResetSurface = !!existingDs && isPiDmResetRouteSurface(slash, existingDs, passthroughCliId);
+  const syntheticPiDmReset = piDmResetSurface && isSyntheticPiDmResetTurn(slash);
+  const piDmResetRouting = piDmResetSurface && !syntheticPiDmReset;
+  const configuredPassthrough = resolvePassthroughCommands(larkAppId, passthroughCliId, true, passthroughTransport);
+  // A synthetic/body turn must not reach Pi's native reset through the generic
+  // passthrough fallback either. Other commands and non-opted-in surfaces keep
+  // their frozen routing input unchanged.
+  const passthroughForRouting = syntheticPiDmReset
+    ? new Set([...configuredPassthrough].filter(command => command !== PI_DM_RESET_COMMAND))
+    : configuredPassthrough;
   // 分类交给纯函数路由器（core/command-router.ts）：相位按 existingDs 推导，透传集按
   // 冻结的会话 CLI 求值（R2）。thread 入口今天与新话题入口的差异（/card /cot 无前置特判、
   // /term 在透传闸之后）由 schema 的 special.thread 如实保留。
@@ -39665,12 +39742,13 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
     ? null
     : classifySlash({
       cliId: passthroughCliId,
+      piDmResetEnabled: piDmResetRouting,
       text: cmdContent,
       context: 'thread',
       phase: deriveSessionPhase(existingDs),
       sessionIsCommandScratch: !!existingDs && isResumeRecoveryPlaceholder(existingDs),
       sessionHasBackendState: existingDs?.session.remoteBackendState !== undefined,
-      passthrough: resolvePassthroughCommands(larkAppId, passthroughCliId, true, passthroughTransport),
+      passthrough: passthroughForRouting,
       coldStartPassthrough: coldStartPassthroughCommands(larkAppId, passthroughCliId),
       senderIsBot: isBotSenderType || isForeignBotSender,
       acceptSlashFromBots: botAcceptsSlashFromBots(larkAppId),
@@ -39934,6 +40012,16 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
     const restrictedText = grantRestrictedSlashCommandText(larkAppId, effectiveThreadChatId, senderOpenId, cmd);
     if (restrictedText) {
       await invocationDeps.sessionReply(anchor, restrictedText, 'text', larkAppId);
+      return true;
+    }
+    // This is the router's opted-in Pi daemon decision, not a pre-classifier
+    // command hook. Grant/collab/cascade gates above always run first; the
+    // session-owner check remains specific to this destructive native reset.
+    if (piDmResetRouting && slashDecision.kind === 'daemon' && cmd === PI_DM_RESET_COMMAND) {
+      const handled = await maybeHandlePiDmResetSlash(slash);
+      if (!handled) {
+        await invocationDeps.sessionReply(anchor, tr('cmd.pi.reset_failed', undefined, localeForBot(larkAppId)), 'text', larkAppId);
+      }
       return true;
     }
     if (slashDecision.kind === 'delegated_turn') {
@@ -42792,7 +42880,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
   }
   let bytedcliRetireSession: ((sessionId: string, workerGeneration?: number) => Promise<void>) | undefined;
   installCredentialRecovery(() => [...activeSessions.values()]);
-  initWorkerPool({
+  initWorkerPoolWithPiDmResetObservers({
     onOwnerDiagnostic: (ds, diagnostic) =>
       workerOwnerDiagnostics.report(ds.larkAppId, ds.session.sessionId, diagnostic),
     larkAppId: cfg.larkAppId,
@@ -42808,12 +42896,6 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onMemoryAdmissionBlocked: (ds, decision) =>
       memoryAdmissionOwnerAlerts.report(ds.larkAppId, ds.session.sessionId, decision),
     onProtectedResultDeliverySettled,
-    onCliSessionIdPersisted: (ds, context) => {
-      settlePiDmResetFromPersistence(ds, context.cliSessionId);
-    },
-    onCliSessionIdPersistenceFailed: (ds, context) => {
-      settlePiDmResetFromPersistence(ds, context.cliSessionId, context.error);
-    },
     sessionReply,
     onZeroPromptFinal: reportZeroPromptFinal,
     getSessionWorkingDir,

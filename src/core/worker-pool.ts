@@ -2580,12 +2580,12 @@ export interface WorkerPoolCallbacks {
   /** The exact native CLI session id was persisted onto the durable row. */
   onCliSessionIdPersisted?: (
     ds: DaemonSession,
-    context: { cliSessionId: string; previousCliSessionId?: string; workerGeneration: number },
+    context: { cliSessionId: string; previousCliSessionId?: string; workerGeneration: number; turnId?: string },
   ) => void;
   /** Persisting a native CLI session id failed and the old binding was kept. */
   onCliSessionIdPersistenceFailed?: (
     ds: DaemonSession,
-    context: { cliSessionId: string; previousCliSessionId?: string; workerGeneration: number; error: unknown },
+    context: { cliSessionId: string; previousCliSessionId?: string; workerGeneration: number; turnId?: string; error: unknown },
   ) => void;
   /** A routing transfer is detaching the old worker (`detachWorkerForTransfer`
    *  marks transfer retirement, so its exit bypasses `onWorkerExit` and a
@@ -39161,6 +39161,7 @@ function setupWorkerHandlers(
                 cliSessionId: msg.cliSessionId,
                 previousCliSessionId: previousNativeId,
                 workerGeneration,
+                turnId: msg.turnId,
                 error,
               });
             } catch { /* observer failure must not hide the persistence error */ }
@@ -39171,6 +39172,7 @@ function setupWorkerHandlers(
               cliSessionId: msg.cliSessionId,
               previousCliSessionId: previousNativeId,
               workerGeneration,
+              turnId: msg.turnId,
             });
           } catch (error) {
             logger.warn(`[${t}] cli_session_id persisted observer failed: ${error instanceof Error ? error.message : String(error)}`);

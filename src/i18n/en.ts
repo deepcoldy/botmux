@@ -48,6 +48,7 @@ export const messages: Record<string, string> = {
   'cmd.onlyloops.reset_usage': '/new or /clear — Start fresh here, keeping the directory, model and previous session record.',
   'cmd.pi.reset_done': 'Switched to a blank Pi context. This session, its authorization and chat history are preserved for lookup.',
   'cmd.pi.reset_failed': 'Pi context reset did not complete; the previous session binding is kept. Please retry later.',
+  'cmd.pi.reset_timeout': 'Pi context reset is unconfirmed after {seconds}s. A late update may still switch the session binding; check the current session before retrying.',
   'cmd.pi.reset_busy': 'This session is working, has queued input, or has a pending reply, so its context cannot be reset now.',
   'cmd.pi.reset_inflight': 'The previous Pi context reset is still in progress. Please retry shortly.',
   'cmd.pi.reset_unauthorized': 'Only the current DM owner can reset the Pi context.',
