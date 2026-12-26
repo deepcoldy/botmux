@@ -1,5 +1,9 @@
 import { config } from '../config.js';
 import { findAncestorSessionContext } from './session-marker.js';
+import {
+  registryEntryProvesHumanSender,
+  registryTurnMayAuthenticateHuman,
+} from './reply-target.js';
 import * as sessionStore from '../services/session-store.js';
 import type { Session } from '../types.js';
 
@@ -19,7 +23,8 @@ import type { Session } from '../types.js';
 export interface HeadlessTurnOrigin {
   /** The session whose CLI dispatched this turn. */
   sessionId: string;
-  /** That session's live turn (its inbound turn id) at dispatch time. */
+  /** The execution principal's original turn when the marker preserves it;
+   *  otherwise the session's current inbound turn at dispatch time. */
   turnId?: string;
   /** The person that turn belongs to, resolved from daemon-side provenance. */
   openId?: string;
@@ -38,14 +43,24 @@ export interface ResolveHeadlessTurnOriginInput {
   dataDir?: string;
 }
 
+type HeadlessOriginSessionRow = Pick<Session,
+  | 'larkAppId'
+  | 'replyTargets'
+  | 'turnReplyContexts'
+  | 'ordinaryTurnRecovery'
+  | 'failedTurnRecovery'
+  | 'readonlyTaskContinuation'
+>;
+type CallerSessionContext = { sessionId?: string; turnId?: string; identityTurnId?: string };
+
 export interface ResolveHeadlessTurnOriginDeps {
   /** Test seam: marker walk of the caller process tree. */
-  findAncestor?: (dataDir: string, startPid: number) => { sessionId?: string; turnId?: string } | null;
+  findAncestor?: (dataDir: string, startPid: number) => CallerSessionContext | null;
   /** Test seam: the daemon's own session row for an origin session. */
-  readSession?: (sessionId: string) => Pick<Session, 'larkAppId' | 'replyTargets' | 'lastCallerOpenId'> | undefined;
+  readSession?: (sessionId: string) => HeadlessOriginSessionRow | undefined;
 }
 
-function readSessionRow(sessionId: string): Pick<Session, 'larkAppId' | 'replyTargets' | 'lastCallerOpenId'> | undefined {
+function readSessionRow(sessionId: string): HeadlessOriginSessionRow | undefined {
   try {
     return sessionStore.getOwnedSession(sessionId) ?? sessionStore.getSession(sessionId);
   } catch {
@@ -67,7 +82,7 @@ export function resolveHeadlessTurnOrigin(
   const callerPid = input.callerPid;
   if (typeof callerPid !== 'number' || !Number.isSafeInteger(callerPid) || callerPid <= 1) return undefined;
   const findAncestor = deps.findAncestor ?? findAncestorSessionContext;
-  let context: { sessionId?: string; turnId?: string } | null;
+  let context: CallerSessionContext | null;
   try {
     context = findAncestor(input.dataDir ?? config.session.dataDir, callerPid);
   } catch {
@@ -78,13 +93,24 @@ export function resolveHeadlessTurnOrigin(
   // A headless session re-entering itself is not an origin.
   if (sessionId === input.childSessionId) return undefined;
   const readSession = deps.readSession ?? readSessionRow;
-  let row: Pick<Session, 'larkAppId' | 'replyTargets' | 'lastCallerOpenId'> | undefined;
+  let row: HeadlessOriginSessionRow | undefined;
   try { row = readSession(sessionId); } catch { row = undefined; }
   // The origin must be one of THIS daemon's sessions for the same bot: a pid
   // that walks up into another bot's tree records nothing.
   if (!row || row.larkAppId !== input.larkAppId) return undefined;
-  const turnId = typeof context?.turnId === 'string' && context.turnId ? context.turnId : undefined;
-  const openId = (turnId ? row.replyTargets?.[turnId]?.senderOpenId : undefined) ?? row.lastCallerOpenId;
+  // When a newer envelope overtakes the worker without replacing the executing
+  // principal, the marker's identityTurnId is the turn that actually dispatched.
+  const envelopeTurnId = typeof context?.turnId === 'string' && context.turnId ? context.turnId : undefined;
+  const identityTurnId = typeof context?.identityTurnId === 'string' && context.identityTurnId
+    ? context.identityTurnId : undefined;
+  const turnId = identityTurnId ?? envelopeTurnId;
+  const turnEntry = turnId ? row.replyTargets?.[turnId] : undefined;
+  // `lastCallerOpenId` is mutable session-wide state and can belong to a later
+  // or synthetic turn. Only the exact execution turn's durable registry may
+  // name the person; otherwise leave openId absent while retaining the turn.
+  const openId = turnId && registryTurnMayAuthenticateHuman(row, turnId)
+    && registryEntryProvesHumanSender(turnEntry)
+    ? turnEntry.senderOpenId : undefined;
   return {
     sessionId,
     ...(turnId ? { turnId } : {}),

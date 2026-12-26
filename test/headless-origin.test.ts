@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest';
 import {
   resolveHeadlessTurnOrigin,
   writeHeadlessOrigin,
+  type ResolveHeadlessTurnOriginDeps,
 } from '../src/core/headless-origin.js';
 import {
   createHeadlessRecord,
@@ -14,25 +15,32 @@ const APP = 'cli_origin_test';
 const CHILD = 'child-session-1';
 const PARENT = 'parent-session-1';
 
+type OriginContext = ReturnType<NonNullable<ResolveHeadlessTurnOriginDeps['findAncestor']>>;
+type OriginRow = NonNullable<ReturnType<NonNullable<ResolveHeadlessTurnOriginDeps['readSession']>>>;
+
+function humanEntry(senderOpenId: string) {
+  return { senderOpenId, participants: [{ openId: senderOpenId, isBot: false }] };
+}
+
 function deps(overrides: {
-  context?: { sessionId?: string; turnId?: string } | null;
-  row?: { larkAppId: string; replyTargets?: Record<string, { senderOpenId?: string }>; lastCallerOpenId?: string };
-} = {}) {
+  context?: OriginContext;
+  row?: OriginRow & { lastCallerOpenId?: string };
+} = {}): ResolveHeadlessTurnOriginDeps {
   return {
     findAncestor: () => overrides.context ?? null,
-    readSession: () => overrides.row as never,
+    readSession: () => overrides.row,
   };
 }
 
 describe('resolveHeadlessTurnOrigin', () => {
-  it('resolves session, turn and person from the caller process ancestry', () => {
+  it('resolves session, turn and person from exact-turn human evidence', () => {
     const origin = resolveHeadlessTurnOrigin(
       { callerPid: 4242, larkAppId: APP, childSessionId: CHILD },
       deps({
         context: { sessionId: PARENT, turnId: 'om_turn_1' },
         row: {
           larkAppId: APP,
-          replyTargets: { om_turn_1: { senderOpenId: 'ou_alice' } },
+          replyTargets: { om_turn_1: humanEntry('ou_alice') },
           lastCallerOpenId: 'ou_stale',
         },
       }),
@@ -40,21 +48,80 @@ describe('resolveHeadlessTurnOrigin', () => {
     expect(origin).toEqual({ sessionId: PARENT, turnId: 'om_turn_1', openId: 'ou_alice' });
   });
 
-  it('falls back to the session last caller when the turn has no reply target', () => {
+  it('keeps a scheduled turn but omits the person instead of borrowing the last caller', () => {
     const origin = resolveHeadlessTurnOrigin(
       { callerPid: 4242, larkAppId: APP, childSessionId: CHILD },
       deps({
-        context: { sessionId: PARENT, turnId: 'om_turn_2' },
-        row: { larkAppId: APP, lastCallerOpenId: 'ou_bob' },
+        context: { sessionId: PARENT, turnId: 'schedule:task-1:run-1' },
+        row: { larkAppId: APP, lastCallerOpenId: 'ou_previous_human' },
       }),
     );
-    expect(origin).toEqual({ sessionId: PARENT, turnId: 'om_turn_2', openId: 'ou_bob' });
+    expect(origin).toEqual({ sessionId: PARENT, turnId: 'schedule:task-1:run-1' });
+  });
+
+  it('rejects synthetic-turn sender evidence even when a participant looks human', () => {
+    const origin = resolveHeadlessTurnOrigin(
+      { callerPid: 4242, larkAppId: APP, childSessionId: CHILD },
+      deps({
+        context: { sessionId: PARENT, turnId: 'schedule:task-1:run-1' },
+        row: {
+          larkAppId: APP,
+          replyTargets: { 'schedule:task-1:run-1': humanEntry('ou_not_an_inbound_caller') },
+        },
+      }),
+    );
+    expect(origin).toEqual({ sessionId: PARENT, turnId: 'schedule:task-1:run-1' });
+  });
+
+  it('omits a bot sender even when the exact turn has a registry entry', () => {
+    const origin = resolveHeadlessTurnOrigin(
+      { callerPid: 4242, larkAppId: APP, childSessionId: CHILD },
+      deps({
+        context: { sessionId: PARENT, turnId: 'om_bot_turn' },
+        row: {
+          larkAppId: APP,
+          replyTargets: {
+            om_bot_turn: {
+              senderOpenId: 'ou_bot',
+              participants: [{ openId: 'ou_bot', isBot: true }],
+            },
+          },
+          lastCallerOpenId: 'ou_unrelated',
+        },
+      }),
+    );
+    expect(origin).toEqual({ sessionId: PARENT, turnId: 'om_bot_turn' });
+  });
+
+  it('uses the preserved execution identity instead of an overtaking envelope', () => {
+    const origin = resolveHeadlessTurnOrigin(
+      { callerPid: 4242, larkAppId: APP, childSessionId: CHILD },
+      deps({
+        context: {
+          sessionId: PARENT,
+          turnId: 'om_new_envelope',
+          identityTurnId: 'om_execution_principal',
+        },
+        row: {
+          larkAppId: APP,
+          replyTargets: {
+            om_execution_principal: humanEntry('ou_original'),
+            om_new_envelope: humanEntry('ou_overtaking'),
+          },
+        },
+      }),
+    );
+    expect(origin).toEqual({
+      sessionId: PARENT,
+      turnId: 'om_execution_principal',
+      openId: 'ou_original',
+    });
   });
 
   it('records only the session when no turn or person can be resolved', () => {
     const origin = resolveHeadlessTurnOrigin(
       { callerPid: 4242, larkAppId: APP, childSessionId: CHILD },
-      deps({ context: { sessionId: PARENT }, row: { larkAppId: APP } }),
+      deps({ context: { sessionId: PARENT }, row: { larkAppId: APP, lastCallerOpenId: 'ou_stale' } }),
     );
     expect(origin).toEqual({ sessionId: PARENT });
   });

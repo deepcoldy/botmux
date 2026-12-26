@@ -88,7 +88,7 @@ import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
 import type { NativeGatewayScheduleRegistration } from './native-gateway-contract.js';
 import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updateHeadlessSession } from '../services/headless-session-store.js';
-import { resolveHeadlessTurnOrigin, writeHeadlessOrigin } from './headless-origin.js';
+import { resolveHeadlessTurnOrigin, writeHeadlessOrigin, type HeadlessTurnOrigin } from './headless-origin.js';
 
 export interface TriggerSessionDeps {
   larkAppId: string;
@@ -117,6 +117,10 @@ export interface TriggerSessionDeps {
    *  headless origin is derived from this process's ancestry, never from a
    *  caller-supplied session id. */
   callerPid?: number;
+  /** Immutable daemon-resolved origin captured once at trigger entry, before
+   *  admission or worker acceptance can allow the caller's marker to advance.
+   *  `triggerSessionTurn` always overwrites this from its trusted callerPid. */
+  headlessOrigin?: HeadlessTurnOrigin;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -1425,6 +1429,7 @@ async function dispatchSessionTurn(
   const dashboardOperator = internal?.dashboardOperator;
   const hostInstructionOnly = !!dashboardOperator || ownerActor || (runAs !== undefined && !deps.verifiedUserWebhook);
   const triggerId = webhookCredential?.id ?? (stableTurnId || `trg_${ownerActor ? 'owner_' : runAs !== undefined ? 'runas_' : ''}${randomUUID()}`);
+  const headlessOrigin = deps.headlessOrigin;
   rememberTriggerTurn(triggerId, req.source.type);
   if (deps.externalRequest === true) rememberExternalTriggerTurn(triggerId);
   if (isHumanReplyCardTriggerRequest(req, triggerId, {
@@ -1530,19 +1535,13 @@ async function dispatchSessionTurn(
     const headless = target.session.headless;
     if (!headless) return;
     const nowIso = new Date().toISOString();
-    // Provenance for this dispatch only. A headless session can be dispatched
-    // by different people over its life, so the origin follows EVERY trigger
-    // instead of being frozen at create time. The daemon resolves it from the
-    // calling process's own ancestry (never from a CLI-supplied session id)
-    // and records nothing when it cannot be resolved.
-    const origin = resolveHeadlessTurnOrigin({
-      callerPid: deps.callerPid,
-      larkAppId: deps.larkAppId,
-      childSessionId: target.session.sessionId,
-    });
+    // Provenance for this dispatch was snapshotted before admission. Never
+    // re-read the mutable parent marker after a worker-acceptance boundary.
+    // A headless session can be dispatched by different people over its life,
+    // so every accepted trigger replaces (or clears) the previous origin.
     headless.latestTriggerId = triggerId;
     headless.lastRunAt = nowIso;
-    writeHeadlessOrigin(headless, origin);
+    writeHeadlessOrigin(headless, headlessOrigin);
     try {
       sessionStore.updateSession(target.session);
     } catch (error) {
@@ -1552,7 +1551,7 @@ async function dispatchSessionTurn(
       updateHeadlessSession(headless.id, record => {
         record.latestTriggerId = triggerId;
         record.lastRunAt = nowIso;
-        writeHeadlessOrigin(record, origin);
+        writeHeadlessOrigin(record, headlessOrigin);
       });
     } catch (error) {
       logger.warn(`[headless] sidecar metadata update failed for ${headless.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -2473,6 +2472,7 @@ async function dispatchSessionTurn(
               });
               if (!accepted) throw new Error('worker refused trigger input before acceptance');
               recordAcceptedInput();
+              recordHeadlessTurn(target);
             } catch (err) {
               abortSharedTopicDispatch();
               throw err;
@@ -2604,6 +2604,7 @@ async function dispatchSessionTurn(
         };
       }
       recordAcceptedInput();
+      recordHeadlessTurn(target);
       return {
         ok: true,
         triggerId,
@@ -2643,6 +2644,7 @@ async function dispatchSessionTurn(
               turnId: triggerId,
               ...(dispatchAttempt !== undefined ? { dispatchAttempt } : {}),
             });
+            recordHeadlessTurn(target);
           } catch (err) {
             abortSharedTopicDispatch();
             throw err;
@@ -2739,6 +2741,7 @@ async function dispatchSessionTurn(
       disarmLoudFinalSuppression(target);
       throw err;
     }
+    recordHeadlessTurn(target);
     return {
       ok: true,
       triggerId,
@@ -2902,20 +2905,15 @@ async function dispatchSessionTurn(
     session.scope = scope;
     if (shouldOpenOwnTopic && topicMessage === null) session.externalTriggerTopicless = true;
     if (requestedHeadlessId) {
-      const origin = resolveHeadlessTurnOrigin({
-        callerPid: deps.callerPid,
-        larkAppId,
-        childSessionId: session.sessionId,
-      });
       session.headless = {
         id: requestedHeadlessId,
         createdAt: nowIso,
         source: 'cli',
         latestTriggerId: triggerId,
         lastRunAt: nowIso,
-        ...(origin ? { originSessionId: origin.sessionId } : {}),
-        ...(origin?.turnId ? { originTurnId: origin.turnId } : {}),
-        ...(origin?.openId ? { originOpenId: origin.openId } : {}),
+        ...(headlessOrigin ? { originSessionId: headlessOrigin.sessionId } : {}),
+        ...(headlessOrigin?.turnId ? { originTurnId: headlessOrigin.turnId } : {}),
+        ...(headlessOrigin?.openId ? { originOpenId: headlessOrigin.openId } : {}),
       };
     }
     session.lastMessageAt = nowIso;
@@ -2936,11 +2934,6 @@ async function dispatchSessionTurn(
     }
     sessionStore.updateSession(session);
     if (requestedHeadlessId) {
-      const origin = resolveHeadlessTurnOrigin({
-        callerPid: deps.callerPid,
-        larkAppId,
-        childSessionId: session.sessionId,
-      });
       saveHeadlessSession({
         schemaVersion: 1,
         id: requestedHeadlessId,
@@ -2954,9 +2947,9 @@ async function dispatchSessionTurn(
         updatedAt: nowIso,
         latestTriggerId: triggerId,
         lastRunAt: nowIso,
-        ...(origin ? { originSessionId: origin.sessionId } : {}),
-        ...(origin?.turnId ? { originTurnId: origin.turnId } : {}),
-        ...(origin?.openId ? { originOpenId: origin.openId } : {}),
+        ...(headlessOrigin ? { originSessionId: headlessOrigin.sessionId } : {}),
+        ...(headlessOrigin?.turnId ? { originTurnId: headlessOrigin.turnId } : {}),
+        ...(headlessOrigin?.openId ? { originOpenId: headlessOrigin.openId } : {}),
       });
     }
     messageQueue.ensureQueue(anchor);
@@ -3646,6 +3639,20 @@ export async function triggerSessionTurn(
   internal?: TriggerSessionInternalOptions,
 ): Promise<TriggerResponse> {
   if (req.options?.env !== undefined) return { ok: false, errorCode: 'trigger_env_not_allowed' };
+  // Resolve once before bot admission, fresh-trigger locking or worker acceptance.
+  // A caller's long-lived CLI may advance its marker during any of those windows;
+  // every later write must use this same immutable result for this request.
+  const dispatchDeps: TriggerSessionDeps = req.source.type === 'headless'
+    ? {
+        ...deps,
+        headlessOrigin: resolveHeadlessTurnOrigin({
+          callerPid: deps.callerPid,
+          larkAppId: deps.larkAppId,
+          // Fresh targets have no session id yet and cannot be their own origin.
+          childSessionId: req.target.sessionId ?? '',
+        }),
+      }
+    : deps;
   const admit = () => withBotTurnAdmission(
     deps.larkAppId,
     () => {
@@ -3653,14 +3660,14 @@ export async function triggerSessionTurn(
         return Promise.resolve<TriggerResponse>({ ok: false, errorCode: 'bad_request', error: 'runAs with turnIdempotencyKey requires asyncReturnSessionId' });
       }
       if (!req.options?.turnIdempotencyKey || req.options.asyncReturnSessionId) {
-        return triggerSessionTurnAdmitted(req, deps, internal);
+        return triggerSessionTurnAdmitted(req, dispatchDeps, internal);
       }
       if (!req.target.sessionId || req.options.waitForFinalOutput || req.options.dryRun || internal) {
         return Promise.resolve<TriggerResponse>({ ok: false, errorCode: 'bad_request', error: 'Lark turn idempotency requires an existing session without wait/dryRun/internal dispatch controls' });
       }
       const { turnIdempotencyKey: _key, ...options } = req.options;
       return withLarkTurnIdempotency(req, deps.larkAppId, (triggerId, beforeDispatch) =>
-        triggerSessionTurnAdmitted({ ...req, options }, deps, {
+        triggerSessionTurnAdmitted({ ...req, options }, dispatchDeps, {
           stableTurnId: triggerId, atMostOnce: true,
           beforeDispatch: () => {
             beforeDispatch();

@@ -9,7 +9,7 @@
  * Real CLI login and a real model reply were not exercised.
  */
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { config } from '../src/config.js';
@@ -17,12 +17,16 @@ import { createHeadlessSession } from '../src/core/session-manager.js';
 import { triggerSessionTurn } from '../src/core/trigger-session.js';
 import type { DaemonSession } from '../src/core/types.js';
 import { lookup, recordCompleted } from '../src/services/async-trigger-store.js';
+import { readHeadlessSession } from '../src/services/headless-session-store.js';
 
 const state = vi.hoisted(() => ({
   rows: new Map<string, any>(),
   forks: [] as any[],
   sends: [] as any[],
   feishuCalls: [] as string[],
+  apiOnly: true,
+  onSend: undefined as undefined | (() => void),
+  onUpdateSession: undefined as undefined | ((row: any) => void),
 }));
 const appId = 'local_harness';
 
@@ -31,7 +35,7 @@ vi.mock('../src/bot-registry.js', async importOriginal => ({
   getBot: () => ({
     config: {
       larkAppId: 'local_harness',
-      apiOnly: true,
+      apiOnly: state.apiOnly,
       localIdentity: true,
       cliId: 'codex',
       backendType: 'pty',
@@ -49,7 +53,10 @@ vi.mock('../src/services/session-store.js', async importOriginal => ({
   },
   getSession: (id: string) => state.rows.get(id),
   getOwnedSession: (id: string) => state.rows.get(id),
-  updateSession: (row: any) => state.rows.set(row.sessionId, row),
+  updateSession: (row: any) => {
+    state.onUpdateSession?.(row);
+    state.rows.set(row.sessionId, row);
+  },
   closeSession: () => {},
 }));
 vi.mock('../src/core/worker-pool.js', async importOriginal => ({
@@ -59,9 +66,12 @@ vi.mock('../src/core/worker-pool.js', async importOriginal => ({
     ds.worker = { killed: false, pid: 4242 };
     ds.hasHistory = true;
     ds.session.cliSessionId = 'harness-cli-session';
+    for (const waiter of ds.pendingWaitPromises?.values() ?? []) waiter.resolve('harness done');
   },
   sendWorkerInput: (ds: any, input: any) => {
     state.sends.push({ ds, input });
+    state.onSend?.();
+    for (const waiter of ds.pendingWaitPromises?.values() ?? []) waiter.resolve('harness done');
     return true;
   },
   getCurrentCliVersion: () => 'test',
@@ -100,6 +110,9 @@ beforeEach(() => {
   state.forks.length = 0;
   state.sends.length = 0;
   state.feishuCalls.length = 0;
+  state.apiOnly = true;
+  state.onSend = undefined;
+  state.onUpdateSession = undefined;
 });
 afterEach(() => {
   config.session.dataDir = previousDataDir;
@@ -156,4 +169,166 @@ it('continues one headless session for a second turn and reads the harness resul
   expect(stored?.result.status).toBe('completed');
   if (stored?.result.status === 'completed') expect(stored.result.content).toBe('apricot');
   expect(state.feishuCalls).toEqual([]);
+});
+
+function setCallerTurn(turnId: string): void {
+  const markers = join(root, '.botmux-cli-pids');
+  mkdirSync(markers, { recursive: true });
+  writeFileSync(join(markers, String(process.pid)), JSON.stringify({ sessionId: 'parent', turnId }));
+}
+
+function humanEntry(senderOpenId: string) {
+  return { senderOpenId, participants: [{ openId: senderOpenId, isBot: false }] };
+}
+
+it.each([
+  { liveness: 'live' as const, mode: 'plain' as const },
+  { liveness: 'live' as const, mode: 'wait' as const },
+  { liveness: 'dormant' as const, mode: 'plain' as const },
+  { liveness: 'dormant' as const, mode: 'wait' as const },
+])('overwrites headless origin on a $liveness $mode follow-up', async ({ liveness, mode }) => {
+  state.apiOnly = false;
+  const activeSessions = new Map<string, DaemonSession>();
+  const created = await createHeadlessSession(activeSessions, undefined, {
+    larkAppId: appId,
+    title: 'origin matrix',
+    workingDir: root,
+  });
+  expect(created.ok).toBe(true);
+  if (!created.ok) throw new Error(created.error);
+
+  state.rows.set('parent', {
+    sessionId: 'parent',
+    larkAppId: appId,
+    replyTargets: { om_first: humanEntry('ou_first'), om_second: humanEntry('ou_second') },
+  });
+
+  setCallerTurn('om_first');
+  const first = await triggerSessionTurn({
+    source: { type: 'headless', requestId: created.headlessId },
+    target: { kind: 'turn', botId: appId, sessionId: created.sessionId },
+    envelope: { format: 'text', sourceName: 'headless-harness', trusted: false },
+    instruction: 'first dispatch',
+    options: { asyncReturnSessionId: true },
+  }, { larkAppId: appId, activeSessions, callerPid: process.pid });
+  expect(first.ok).toBe(true);
+  expect(readHeadlessSession(created.headlessId)).toMatchObject({
+    originSessionId: 'parent', originTurnId: 'om_first', originOpenId: 'ou_first',
+  });
+
+  const target = state.forks[0].ds as DaemonSession;
+  if (liveness === 'dormant') target.worker = undefined;
+  setCallerTurn('om_second');
+  const second = await triggerSessionTurn({
+    source: { type: 'headless', requestId: created.headlessId },
+    target: { kind: 'turn', botId: appId, sessionId: created.sessionId },
+    envelope: { format: 'text', sourceName: 'headless-harness', trusted: false },
+    instruction: 'second dispatch',
+    options: mode === 'wait' ? { waitForFinalOutput: true, timeoutMs: 1000 } : {},
+  }, { larkAppId: appId, activeSessions, callerPid: process.pid });
+  expect(second.ok, JSON.stringify(second)).toBe(true);
+  if (mode === 'wait') expect(second.action).toBe('completed');
+
+  const expected = {
+    latestTriggerId: second.triggerId,
+    originSessionId: 'parent',
+    originTurnId: 'om_second',
+    originOpenId: 'ou_second',
+  };
+  expect(readHeadlessSession(created.headlessId)).toMatchObject(expected);
+  expect(target.session.headless).toMatchObject(expected);
+  expect(state.feishuCalls).toEqual([]);
+});
+
+it('uses the admission-time origin when the parent turn changes during acceptance', async () => {
+  state.apiOnly = false;
+  const activeSessions = new Map<string, DaemonSession>();
+  const created = await createHeadlessSession(activeSessions, undefined, {
+    larkAppId: appId,
+    title: 'origin acceptance snapshot',
+    workingDir: root,
+  });
+  expect(created.ok).toBe(true);
+  if (!created.ok) throw new Error(created.error);
+  state.rows.set('parent', {
+    sessionId: 'parent',
+    larkAppId: appId,
+    replyTargets: {
+      om_first: humanEntry('ou_first'),
+      om_caller: humanEntry('ou_caller'),
+      om_intervention: humanEntry('ou_intervention'),
+    },
+  });
+
+  setCallerTurn('om_first');
+  const first = await triggerSessionTurn({
+    source: { type: 'headless', requestId: created.headlessId },
+    target: { kind: 'turn', botId: appId, sessionId: created.sessionId },
+    envelope: { format: 'text', sourceName: 'headless-harness', trusted: false },
+    instruction: 'first dispatch',
+    options: { asyncReturnSessionId: true },
+  }, { larkAppId: appId, activeSessions, callerPid: process.pid });
+  expect(first.ok).toBe(true);
+
+  setCallerTurn('om_caller');
+  state.onSend = () => setCallerTurn('om_intervention');
+  const accepted = await triggerSessionTurn({
+    source: { type: 'headless', requestId: created.headlessId },
+    target: { kind: 'turn', botId: appId, sessionId: created.sessionId },
+    envelope: { format: 'text', sourceName: 'headless-harness', trusted: false },
+    instruction: 'accepted during intervention',
+  }, { larkAppId: appId, activeSessions, callerPid: process.pid });
+  expect(accepted.ok).toBe(true);
+
+  const expected = {
+    latestTriggerId: accepted.triggerId,
+    originSessionId: 'parent',
+    originTurnId: 'om_caller',
+    originOpenId: 'ou_caller',
+  };
+  expect(readHeadlessSession(created.headlessId)).toMatchObject(expected);
+  expect(state.forks[0].ds.session.headless).toMatchObject(expected);
+});
+
+it('uses one immutable origin for a fresh session row and its sidecar', async () => {
+  state.apiOnly = false;
+  const activeSessions = new Map<string, DaemonSession>();
+  const headlessId = 'hl_fresh_origin';
+  state.rows.set('parent', {
+    sessionId: 'parent',
+    larkAppId: appId,
+    replyTargets: {
+      om_fresh_caller: humanEntry('ou_fresh_caller'),
+      om_fresh_intervention: humanEntry('ou_fresh_intervention'),
+    },
+  });
+  setCallerTurn('om_fresh_caller');
+  let switched = false;
+  state.onUpdateSession = row => {
+    if (!switched && row.headless?.id === headlessId && row.headless.latestTriggerId) {
+      switched = true;
+      setCallerTurn('om_fresh_intervention');
+    }
+  };
+
+  const response = await triggerSessionTurn({
+    source: { type: 'headless', requestId: headlessId },
+    target: { kind: 'turn', botId: appId, chatId: `headless_${headlessId}` },
+    envelope: { format: 'text', sourceName: 'headless-harness', trusted: false },
+    instruction: 'fresh direct dispatch',
+    options: { asyncReturnSessionId: true },
+  }, { larkAppId: appId, activeSessions, callerPid: process.pid });
+  expect(response.ok).toBe(true);
+  expect(switched).toBe(true);
+  const sessionId = response.target?.sessionId;
+  if (!sessionId) throw new Error('fresh dispatch did not return a session id');
+
+  const expected = {
+    latestTriggerId: response.triggerId,
+    originSessionId: 'parent',
+    originTurnId: 'om_fresh_caller',
+    originOpenId: 'ou_fresh_caller',
+  };
+  expect(state.rows.get(sessionId)?.headless).toMatchObject(expected);
+  expect(readHeadlessSession(headlessId)).toMatchObject(expected);
 });
