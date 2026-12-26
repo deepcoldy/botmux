@@ -102,8 +102,11 @@ export function mergeSessionUpdatePatch(
       if (!patchHas(key)) delete next[key];
     }
   }
-  if (patchHas('chatId') && patch.chatId !== cur.chatId && !patchHas('feishuChatLink')) {
-    delete next.feishuChatLink;
+  if (patchHas('chatId') && patch.chatId !== cur.chatId) {
+    if (!patchHas('feishuChatLink')) delete next.feishuChatLink;
+    // A relay patch only carries the new route identity; the cached p2p peer
+    // name belongs to the previous chat and must not survive the merge.
+    if (!patchHas('chatDisplayName')) delete next.chatDisplayName;
   }
   if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
     delete next.credits;
