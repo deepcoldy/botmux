@@ -17,6 +17,7 @@ import {
   V3_CHECKPOINT_LABEL,
   resolveLoopTerminalNode,
   v3RunIdFromHash,
+  workflowNodeCountKey,
 } from '../src/dashboard/web/v3-model.js';
 import {
   cancelV3Run,
@@ -85,6 +86,21 @@ describe('v3 dashboard model', () => {
     expect(v3RunIdFromHash('#/workflows/r-260602-0907')).toBe('r-260602-0907');
     expect(v3RunIdFromHash('#/workflows/run%20with%20space?tab=dag')).toBe('run with space');
     expect(v3RunIdFromHash('#/legacy-workflow/r-1')).toBeNull();
+  });
+
+  it('uses singular English node-count copy only for one node', () => {
+    const en = createDashboardTranslator('en');
+    const zh = createDashboardTranslator('zh');
+    for (const prefix of ['workflow.v3m.nodeCount', 'workflow.v3m.nodes'] as const) {
+      expect(en(workflowNodeCountKey(1, prefix), { n: 1 })).toBe('1 node');
+      expect(en(workflowNodeCountKey(2, prefix), { n: 2 })).toBe('2 nodes');
+      expect(zh(workflowNodeCountKey(1, prefix), { n: 1 })).toBe(
+        prefix === 'workflow.v3m.nodeCount' ? '节点 1' : '1 个节点',
+      );
+      expect(zh(workflowNodeCountKey(2, prefix), { n: 2 })).toBe(
+        prefix === 'workflow.v3m.nodeCount' ? '节点 2' : '2 个节点',
+      );
+    }
   });
 
   it('lays out the main DAG without loop body instances and marks live edges', () => {
