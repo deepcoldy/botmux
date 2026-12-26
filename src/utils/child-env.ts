@@ -762,6 +762,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // carry both through strict workers/panes and scrub stale values on reuse.
   'BOTMUX_LARK_MENTION_POLICY',
   'BOTMUX_LARK_MENTION_APP_ID',
+  // Send hard-gate kill-switch: an operator-set false must reach the `botmux
+  // send` CLI inside tmux/zellij panes (the default backend), not just the
+  // worker. Non-secret boolean; per-pane forwarding also scrubs stale values.
+  'BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION',
   // Trusted runtime wrapper root, refreshed by the worker after env scrubbing.
   'BOTMUX_WRAPPER_BIN',
   // Per-launch Aiden Codex shim configuration. Forward only into the owning
@@ -838,6 +842,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   //    (BOTS_CONFIG is the TOP of the registry precedence chain — a stale value
   //    silently redirects the child to a foreign registry).
   'BOTS_CONFIG',
+  // Host-owned global config path (config.json by default, but deployments can
+  // pin another file). The substitute file guard needs the exact external path
+  // in tmux/hc panes and strict child env, not just the default HOME location.
+  'BOTMUX_GLOBAL_CONFIG_FILE',
   'BOTMUX_ROOT_MESSAGE_ID',
   // Session owner (standard name; `__OWNER_OPEN_ID` above is the legacy
   // channel). Custom CLI wrappers read it for per-user permission isolation.

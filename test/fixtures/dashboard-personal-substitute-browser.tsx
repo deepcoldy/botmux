@@ -25,6 +25,7 @@ const platformReady = ![
 ].includes(platformScenarioName);
 const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
+const emptyPrefixesScenario = fixtureParams.get('prefixes') === 'empty';
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
   ? ownerScenarioParam
@@ -50,7 +51,7 @@ const personalSubstitute = {
   allowExternal: false,
   replyMode: 'quote',
   requireMention: true,
-  triggerPrefixes: ['/ai', '!ai'],
+  triggerPrefixes: emptyPrefixesScenario ? [] : ['/ai', '!ai'],
   groupRequirePrefix: true,
   dmRequirePrefix: true,
   keywords: ['请代答', '帮忙回复'],

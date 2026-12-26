@@ -10,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   caller: vi.fn(),
   remember: vi.fn(),
   loginListeners: [] as Array<(openId: string, tenant: 'dcar' | undefined) => void>,
+  notSavedListeners: [] as Array<(openId: string, tenant: 'dcar' | undefined) => void>,
 }));
 vi.mock('../src/core/worker-pool.js', () => ({
   sendWorkerInput: mocks.send,
@@ -30,6 +31,10 @@ vi.mock('../src/bot-registry.js', () => ({
 vi.mock('../src/services/meego-auth.js', () => ({
   onMeegoLoginCompleted: (listener: (openId: string, tenant: 'dcar' | undefined) => void) => {
     mocks.loginListeners.push(listener);
+    return () => undefined;
+  },
+  onMeegoLoginNotSaved: (listener: (openId: string, tenant: 'dcar' | undefined) => void) => {
+    mocks.notSavedListeners.push(listener);
     return () => undefined;
   },
 }));
@@ -94,6 +99,60 @@ describe('Meego authorization continuation', () => {
     expect(turnId).toMatch(/^bmx-authorized-[0-9a-f-]{36}:turn_one$/);
     expect(options).toMatchObject({ atMostOnce: true, trustedCaller: caller });
     expect(waits.loginCompleted('ou_actor', undefined)).toBe(0);
+  });
+
+  it('settles the wait with a host-failure prompt instead of a success retry', async () => {
+    const ds = session();
+    waits.register(ds, { openId: 'ou_actor', tenant: 'dcar', turnId: 'turn_one' });
+    expect(waits.loginNotSaved('ou_actor', 'dcar')).toBe(1);
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    const content = mocks.send.mock.calls[0][1].content;
+    expect(content).toContain('[BOTMUX_MEEGO_AUTHORIZATION_NOT_SAVED]');
+    expect(content).toContain('/login meego dcar');
+    expect(content).not.toContain('[BOTMUX_MEEGO_AUTHORIZATION_COMPLETED]');
+    expect(waits.loginCompleted('ou_actor', 'dcar')).toBe(0);
+  });
+
+  it('reconciles a not-saved event that landed before the wait was registered', async () => {
+    const ds = session();
+    const since = clock - 1;
+    expect(waits.loginNotSaved('ou_actor', undefined)).toBe(0);
+    waits.register(ds, { openId: 'ou_actor', turnId: 'turn_one', since, channel: 'meego-login-event' });
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.send.mock.calls[0][1].content).toContain('[BOTMUX_MEEGO_AUTHORIZATION_NOT_SAVED]');
+  });
+
+  it('does not mistake a strictly prior same-millisecond failure for this request', async () => {
+    const ds = session();
+    const since = clock;
+    expect(waits.loginNotSaved('ou_actor', undefined)).toBe(0);
+    waits.register(ds, { openId: 'ou_actor', turnId: 'turn_one', since, channel: 'meego-login-event' });
+    await settle();
+    expect(mocks.send).not.toHaveBeenCalled();
+  });
+
+  it('uses an entry event baseline to accept a later event in the same millisecond', async () => {
+    const ds = session();
+    const eventBaseline = waits.eventBaseline('ou_actor', undefined, ds.larkAppId);
+    expect(waits.loginNotSaved('ou_actor', undefined)).toBe(0);
+    waits.register(ds, { openId: 'ou_actor', turnId: 'turn_one', since: clock, eventBaseline, channel: 'meego-login-event' });
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.send.mock.calls[0][1].content).toContain('[BOTMUX_MEEGO_AUTHORIZATION_NOT_SAVED]');
+  });
+
+  it('lets a later authorized event win over an earlier failure in the same millisecond', async () => {
+    const ds = session();
+    const eventBaseline = waits.eventBaseline('ou_actor', undefined, ds.larkAppId);
+    expect(waits.loginNotSaved('ou_actor', undefined)).toBe(0);
+    expect(waits.loginCompleted('ou_actor', undefined)).toBe(0);
+    waits.register(ds, { openId: 'ou_actor', turnId: 'turn_one', since: clock, eventBaseline, channel: 'meego-login-event' });
+    await settle();
+    expect(mocks.send).toHaveBeenCalledOnce();
+    expect(mocks.send.mock.calls[0][1].content).toContain('[BOTMUX_MEEGO_AUTHORIZATION_COMPLETED]');
+    expect(mocks.send.mock.calls[0][1].content).not.toContain('[BOTMUX_MEEGO_AUTHORIZATION_NOT_SAVED]');
   });
 
   it('ignores a login of another person or another tenant', async () => {

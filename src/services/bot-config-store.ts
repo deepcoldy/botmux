@@ -91,6 +91,7 @@ import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-ch
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
   ANTIGRAVITY_REASONING_EFFORTS,
+  LINBO_REASONING_EFFORTS,
   cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   isBackendVariantCliId,
@@ -100,6 +101,7 @@ import {
   reasoningEffortsForCliModel,
   type ReasoningCatalog,
 } from './codex-reasoning-effort.js';
+import { isLinboLocalModel } from '../linbo-protocol.js';
 import {
   formatClearedRemoteRunnerOptions,
   unsupportedRemoteRunnerModelOptions,
@@ -252,7 +254,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'privateCard', configKey: 'privateCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '/card 发 owner-only 私有快照 on|off' },
   { key: 'replyCardActions', configKey: 'replyCardActions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡右下角操作菜单（打开终端/切换模型/关闭会话）on|off，默认关闭' },
   { key: 'replyCardNextStep', configKey: 'replyCardNextStep', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复卡「下一步」按钮 on|off（默认 on）：把 CLI 给出的下一轮推荐输入（目前是 Claude Code 输入框里的置灰提示）放在本轮最后一张回复卡签名上方，点击即以点击人身份发给本会话；不支持的 CLI 不显示；显式 off 会持久化，on 恢复默认' },
-  { key: 'taskProgressInCard', configKey: 'taskProgressInCard', kind: 'boolean', effect: 'immediate', clearable: true, hint: '卡片内嵌话题任务与子会话进度 on|off；unset 跟随全局设置（默认 off）：旁路读取 CLI 步骤计划（TodoWrite/update_plan/update_steps）与关联子话题/原生 Subagent 进度，嵌入流式卡与统一回复卡。Codex App 以及开启中途回复的 Codex、Antigravity 工作卡还会自动展示公开进展并折叠历史' },
+  { key: 'taskProgressInCard', configKey: 'taskProgressInCard', kind: 'boolean', effect: 'immediate', clearable: true, hint: '卡片内嵌话题任务与子会话进度 on|off；unset 跟随全局设置（默认 off）：旁路读取 CLI 步骤计划（TodoWrite/update_plan/update_steps）与关联子话题/原生 Subagent 进度，嵌入流式卡与统一回复卡。Codex App、Claude Code 家族以及开启中途回复的 Codex、Antigravity 工作卡还会自动展示公开进展并折叠历史' },
   { key: 'botToBotSerialInput', configKey: 'botToBotSerialInput', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Bot 间消息串行排队 on|off；unset 跟随全局 config.json 的 botToBotSerialInput（默认 on）：on 时其他 Bot 发来的消息在本 Bot 当前回合结束后再输入，仅正文首行显式 @steer 可插队；off 时其他 Bot 的消息与真人一样，在支持忙时输入的 CLI（Claude Code、Codex、Codex App、Remote Runner）上可直接插入当前回合；群级 groupSerialInput 仍独立生效；立即生效，无需重启' },
   { key: 'taskProgressMinSteps', configKey: 'taskProgressMinSteps', kind: 'number', effect: 'immediate', clearable: true, min: 2, max: 10, hint: '卡片内展示任务进度的最少步数阈值（2–10，unset 跟随全局默认 3）：步骤数达到阈值或存在关联子话题/子会话时自动显示' },
   { key: 'replyCardRecap', configKey: 'replyCardRecap', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复卡「本轮回顾」on|off（普通会话默认 on；沙箱/独立凭据目录会话默认 off，可显式 on）：Claude Code 会话每轮结束、空闲且输入框为空时，botmux 让它认为终端失焦，它约 3 分钟后自己写一段回顾，放到本轮最后一张回复卡签名上方的折叠面板里；下一条消息、打开 Web 终端或回顾写完时恢复聚焦。每轮多一次后台总结（主模型以缓存读取的方式读一遍当前上下文，输出几十 token）；Claude 跳过的回合、其它 CLI 都不出面板；显式 off 会持久化；on 也保留显式 true，避免冻结或后续隔离会话丢失 opt-in' },
@@ -1065,6 +1067,8 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'reasoning_effort_not_supported' };
     }
     // An unrelated field preserves the raw pair, even if config load filters its effort.
+    // Linbo local/peer models retain an inherited shared legal level for a later
+    // cloud launch; only an illegal inherited level is purged. Explicit writes fail.
     // When switching model/CLI to an Antigravity model that cannot honor the
     // inherited effort, reconcile it instead of rejecting the switch:
     //   - a real model/CLI change clears the inherited effort;
@@ -1079,20 +1083,27 @@ async function applyConfigFieldInternal(
       if (spec.configKey === 'reasoningEffort') {
         return { write: false, result: 'reasoning_effort_not_supported_by_model' };
       }
-      if (nextCliId !== 'antigravity') {
+      if (nextCliId === 'linbo' && isLinboLocalModel(nextModel)) {
+        // A model/CLI write inherits the old preference. Keep a shared legal
+        // level dormant on local/peer disk state; purge only an illegal level.
+        if (!(LINBO_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort)) {
+          clearedIncompatibleEffort = true;
+        }
+      } else if (nextCliId !== 'antigravity') {
         return { write: false, result: 'reasoning_effort_not_supported_by_model' };
-      }
-      // Antigravity model ids are matched case-insensitively by its predicates
-      // and pin resolution, so a case-only rewrite (Gemini-X-High -> gemini-x-high)
-      // is the same tier and must not be treated as a real switch that drops the
-      // restorable legacy effort. Claude etc. keep exact comparison elsewhere.
-      const modelChanged = (nextModel ?? undefined)?.toLowerCase() !== currentModel?.toLowerCase();
-      const modelOrCliChanged = nextCliId !== currentCliId || modelChanged;
-      const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort);
-      if (!modelOrCliChanged && effortIsVerifiedAgyLevel) {
-        // Preserve the untouched legacy pair on disk; launch resolution filters it.
       } else {
-        clearedIncompatibleEffort = true;
+        // Antigravity model ids are matched case-insensitively by its predicates
+        // and pin resolution, so a case-only rewrite (Gemini-X-High -> gemini-x-high)
+        // is the same tier and must not be treated as a real switch that drops the
+        // restorable legacy effort. Claude etc. keep exact comparison elsewhere.
+        const modelChanged = (nextModel ?? undefined)?.toLowerCase() !== currentModel?.toLowerCase();
+        const modelOrCliChanged = nextCliId !== currentCliId || modelChanged;
+        const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort);
+        if (!modelOrCliChanged && effortIsVerifiedAgyLevel) {
+          // Preserve the untouched legacy pair on disk; launch resolution filters it.
+        } else {
+          clearedIncompatibleEffort = true;
+        }
       }
     }
     const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'

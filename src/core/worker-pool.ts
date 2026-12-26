@@ -316,7 +316,8 @@ import {
 } from './bot-actor-owner-actor.js';
 import { codexServiceTierBadge, isCodexServiceTierCliId, type CodexServiceTier } from '../services/codex-service-tier.js';
 import { isFableModelId, normalizeClaudeModelId, ABSORBED_REPLY_MAX_CHARS } from '../services/claude-transcript.js';
-import { ATOMCODE_REASONING_EFFORTS, ONLYLOOPS_REASONING_EFFORTS, antigravityModelDisallowsEffortFlag, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { ATOMCODE_REASONING_EFFORTS, LINBO_REASONING_EFFORTS, ONLYLOOPS_REASONING_EFFORTS, antigravityModelDisallowsEffortFlag, cliModelMayKeepReasoningEffort, cliModelSupportsReasoningEffort, isBackendVariantCliId, isCodexReasoningEffort, isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
+import { isLinboLocalModel } from '../linbo-protocol.js';
 import { isQoderReasoningEffort, type QoderReasoningEffort } from '../services/qoder-model-catalog.js';
 import { RPC_CAPABLE_CLIS } from '../codex-rpc-lifecycle.js';
 import { resolveCodexRpcInput } from '../services/codex-rpc-input-policy.js';
@@ -1770,7 +1771,7 @@ import { isBotMentionEntry, knownBotOpenIdsFromCrossRef, type BotMentionEntry } 
 import { emitSessionLifecycleHook, emitSessionStateTransitionHook } from '../services/session-lifecycle-hooks.js';
 import { offerSessionTagOnSpawn } from '../services/session-tag.js';
 import { anchorUsageForDaemonSession, recordOwnershipForDaemonSession, recordUsageForDaemonSession, reconcileUsageForDaemonSession } from '../services/usage-ledger.js';
-import { isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
+import { isClaudeFamilyCliId, isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import { isStructuredBridgeAdoptCli, isStructuredBridgeLifecycleBlockingCli } from '../services/structured-bridge-clis.js';
 import { hasTurnTerminalCapability, hasStructuredBridgeTurnTerminal } from '../services/turn-terminal-capability.js';
 import { ensureGatewayEntry, removeOwnedClaudeGateway } from './plugins/mcp/gateway-installer.js';
@@ -1815,7 +1816,7 @@ import {
   activeSessionKey,
   sessionKey,
   sessionAnchorId,
-  storedSessionAnchorId,
+  storedRuntimeSessionAnchorId,
   isDocNativeSession,
   isHttpVirtualSession,
   isHeadlessSessionChatId,
@@ -6866,9 +6867,17 @@ function sessionAgentConfig(
   // the worker's launch check decides.
   const antigravityEncodesTier = ds.session.cliId === 'antigravity'
     && antigravityModelDisallowsEffortFlag(model);
+  // Linbo local models do not accept `--thinking`, so the launch resolver omits
+  // it without erasing a valid saved cloud preference on disk. Illegal levels
+  // (e.g. `ultra`) still fall through and get purged.
+  const linboLocalModelPreservesEffort = ds.session.cliId === 'linbo'
+    && isLinboLocalModel(model)
+    && Boolean(ds.session.reasoningEffort
+      && (LINBO_REASONING_EFFORTS as readonly string[]).includes(ds.session.reasoningEffort));
   if (ds.session.reasoningEffort && !modelChoice.traexAutoModel
       && ds.session.cliId !== 'traex' && ds.session.cliId !== 'claude-code'
       && !antigravityEncodesTier
+      && !linboLocalModelPreservesEffort
       && !cliModelMayKeepReasoningEffort(ds.session.cliId, model, ds.session.reasoningEffort)
       && !(config.terminalEffortWriteback && hasConfirmedNativeGrokEffort(ds.session, model))) {
     ds.session.reasoningEffort = undefined;
@@ -21284,7 +21293,7 @@ function persistedActiveSessionKey(
   // normal chat anchor — this must stay in lockstep with activeSessionKey()
   // (core/types.ts) so a restored meeting row re-registers at the SAME slot the
   // live path uses. The vcMeetingReceiver marker is delivery metadata only.
-  return sessionKey(storedSessionAnchorId(session), larkAppId);
+  return sessionKey(storedRuntimeSessionAnchorId(session), larkAppId);
 }
 
 /**
@@ -24901,6 +24910,8 @@ export async function transferSession(
   //                 the same anchor.
   ds.session.chatId = targetChatId;
   ds.session.rootMessageId = targetRootMessageId;
+  // The native topic ID belongs to the old routing anchor, even within the same chat.
+  delete ds.session.larkThreadId;
   ds.session.scope = targetScope;
   ds.session.chatType = targetChatType;
   ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
@@ -24928,6 +24939,13 @@ export async function transferSession(
   forgetPublishedStreamingCardIdentity(ds);
   forgetStreamCardDisplayTarget(ds);
   rehomeReplyTargetState(ds);
+  // Personal lanes derive their process-isolation key from the visible route.
+  // Relay changed that route, so retaining the old explicit anchor would leave
+  // the live worker registered at the source while destination turns spawn a
+  // second process. Principal-lane virtual anchors keep their existing rules.
+  if (ds.session.personalSubstituteSessionLane) {
+    ds.runtimeRoutingAnchor = storedRuntimeSessionAnchorId(ds.session);
+  }
 
   sessionStore.updateSession(ds.session);
 
@@ -36581,7 +36599,8 @@ function setupWorkerHandlers(
         break;
       }
       case 'codex_commentary': {
-        if (!ownsLifecycleMutation() || (!isCodexAppCliId(effectiveCliId) && effectiveCliId !== 'traex')
+        if (!ownsLifecycleMutation()
+          || (!isCodexAppCliId(effectiveCliId) && effectiveCliId !== 'traex' && !isClaudeFamilyCliId(effectiveCliId))
           || managedAuxUiSuppressed(msg.turnId, msg.dispatchAttempt)) break;
         // A accepted note is a discrete state edge: request a stateChange
         // repaint even when the working-only usage timer gate is closed
@@ -46290,6 +46309,14 @@ function setupWorkerHandlers(
     // turn_input_committed, session_ready_ack): dropping them silently strands
     // workerReady or parks deferred scheduled runs until timeout.
     const logRejected = (reason: string) => {
+      if (msg.type === 'managed_turn_origin' && msg.requestId && ds.worker === worker && worker.connected) {
+        try {
+          worker.send({ type: 'managed_turn_origin_applied', sessionId: msg.sessionId,
+            requestId: msg.requestId, workerGeneration: msg.workerGeneration ?? 0,
+            turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt, capability: msg.capability,
+            ok: false, error: reason } satisfies DaemonToWorker);
+        } catch { /* A disconnected worker retains its bounded fail-closed timeout. */ }
+      }
       if (msg.type === 'plugin_result_delivery' && ds.worker === worker) {
         const delivery = /^host_[a-f0-9]{64}$/.test(msg.deliveryId) ? msg.deliveryId.slice(0, 24) : '-';
         logger.warn(`[${t}] Plugin result scope rejected reason=${reason} delivery=${delivery}`);
@@ -46509,7 +46536,11 @@ function setupWorkerHandlers(
     if (ingestedNativeDelivery) {
       completeWorkerOrdinaryImDelivery(worker, ingestedNativeDelivery.turnId, ingestedNativeDelivery.context);
     }
-    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg));
+    admission = sessionController.gateway.admit(msg.type, admission.context, contractWorker, recoveredOrigin, isStructuredNoticeProtocolMessage(msg),
+      sessionController.preparedOriginFor(
+        msg as unknown as import('./session-controller.js').ControlledWorkerMessage,
+        admission.context,
+      ));
     if (admission.kind === 'reject') {
       logRejected(admission.reason);
       applyLiveWorkerRevokeBackstop(admission.reason);
@@ -49383,7 +49414,7 @@ function deliverFinalOutput(
       const zeroPromptFooterRecipient = zeroPromptReply && requesterEvidence === 'unknown'
         ? undefined
         : requesterOpenId;
-      const zeroPromptAddressed = zeroPromptReply && msg.turnFailed !== true
+      const zeroPromptAddressed = zeroPromptReply && msg.turnFailed !== true && msg.emptyCompletedNotice !== true
         ? addressZeroPromptReply(ds, renderedAssistantText,
           zeroPromptBodyInitiator, zeroPromptFooterRecipient,
           reportInsteadOfAt ? effectiveRequesterOpenId : undefined, t, msg.turnId)
@@ -49394,7 +49425,8 @@ function deliverFinalOutput(
       const zeroPromptBodyWakeDelivered = zeroPromptAddressed !== undefined && !reportInsteadOfAt
         && ds.chatType !== 'p2p' && zeroPromptBodyInitiator !== null
         && zeroPromptBodyInitiator.isBot !== false;
-      const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId : requesterOpenId;
+      const recipientOpenId = zeroPromptAddressed ? zeroPromptAddressed.recipientOpenId
+        : msg.emptyCompletedNotice ? zeroPromptFooterRecipient : requesterOpenId;
       // Stdout-runner CLIs cannot issue an explicit `botmux send`. Preserve
       // their deliberate dispatcher wakeup as a body mention; the signed footer
       // remains human-only and the receiver can safely reject legacy footer-only
@@ -50345,7 +50377,7 @@ function deliverFinalOutput(
       if (preparedListenerReply?.kind === 'send' || preparedListenerReply?.kind === 'succeeded') {
         finishVcMeetingImReply(config.session.dataDir, preparedListenerReply.ref, messageId);
       }
-      if (!managedReceiver && (!msg.kind || msg.kind === 'bridge')
+      if (!managedReceiver && !msg.emptyCompletedNotice && (!msg.kind || msg.kind === 'bridge')
         && sessionPromptInjection(ds) === 'none' && (!zeroPromptBodyWakeOnActualCard || !!explicit)) {
         // A real @ already returns this result to the initiating bot. Do not
         // also inject an HTTP report and make it process the same result twice.

@@ -14336,7 +14336,7 @@ tbody tr[data-chat]:hover {
   min-width: 0;
 }
 
-.schedule-chip-strip span,
+.schedule-chip-strip > span,
 .schedule-state {
   display: inline-flex;
   align-items: center;
@@ -14357,7 +14357,7 @@ tbody tr[data-chat]:hover {
   white-space: nowrap;
 }
 
-.schedule-chip-strip span.schedule-chat-chip {
+.schedule-chip-strip > span.schedule-chat-chip {
   display: inline-block;
   max-width: min(320px, 100%);
   overflow: hidden;
@@ -14367,7 +14367,40 @@ tbody tr[data-chat]:hover {
   text-align: left;
 }
 
-.schedule-chip-strip span.schedule-precondition-chip {
+.schedule-chip-strip > span.schedule-chat-chip.has-disambiguator {
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+}
+
+.schedule-chip-strip > span.schedule-chat-chip.has-multi-disambiguator {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  height: auto;
+  min-height: 24px;
+  padding: 2px 9px;
+  border-radius: var(--radius-md);
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 2px;
+  white-space: normal;
+  text-overflow: clip;
+  line-height: 1.45;
+}
+
+.schedule-chip-strip > span.schedule-chat-chip > span.schedule-chat-chip-prefix {
+  flex: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  white-space: pre;
+  overflow: visible;
+  text-overflow: clip;
+}
+
+.schedule-chip-strip > span.schedule-precondition-chip {
   gap: 5px;
 }
 
@@ -14375,7 +14408,7 @@ tbody tr[data-chat]:hover {
   font-style: normal;
 }
 
-.schedule-chip-strip span.schedule-precondition-chip.is-paused {
+.schedule-chip-strip > span.schedule-precondition-chip.is-paused {
   border-color: color-mix(in srgb, var(--warning) 35%, var(--border-soft));
   background: color-mix(in srgb, var(--warning) 8%, var(--surface));
   color: var(--warning);
@@ -16035,7 +16068,15 @@ main:has(.whiteboards-page) {
 }
 
 .roles-profile-apply-controls .roles-apply-group-menu .sect-sort-value {
-  max-width: calc(100% - 44px);
+  display: inline-flex;
+  align-items: baseline;
+  flex: 1 1 auto;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.roles-profile-apply-controls .roles-apply-group-menu .sect-sort-value .group-label-disambiguated {
+  max-width: 100%;
 }
 
 .roles-profile-apply-bot {
@@ -30898,6 +30939,12 @@ button.schedule-run-log-row:focus-visible {
   white-space: nowrap;
 }
 
+.schedule-chat-picker-summary.is-multi-disambiguated {
+  white-space: normal;
+  text-overflow: clip;
+  line-height: 1.4;
+}
+
 .schedule-chat-picker-trigger small {
   flex: none;
   color: var(--muted);
@@ -34169,11 +34216,15 @@ body:has(.workbench-route-host) { min-width: 0; }
   }
   .agent-workbench-page .wb-session-row-actions > *,
   .agent-workbench-dock .wb-session-row-actions > * {
-    flex: 1;
-    width: 52px;
+    /* 中文两字标签恰好落在 52px 格内；英文等长标签（如 Terminal）比两个汉字宽，
+       固定 52px + padding 0 会让文字溢出并和相邻按钮相撞。格宽随内容增长，
+       52px 仍是下限，指尖目标不缩小。 */
+    flex: 0 0 auto;
+    width: auto;
     min-width: 52px;
     height: 56px;
-    padding: 0;
+    padding: 0 8px;
+    white-space: nowrap;
     border-radius: 0;
     font-size: 12px;
   }
@@ -45341,4 +45392,99 @@ dialog.skills-detail-drawer::backdrop {
     padding-left: 14px;
     padding-right: 14px;
   }
+}
+
+/* 同名飞书群消歧标识：长群名溢出时优先截断群名正文，保留尾部 (oc_…xxxxxx) 可见。 */
+span.group-label-disambiguated {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  min-width: 0;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  vertical-align: bottom;
+}
+
+span.group-label-disambiguated > span.group-label-name {
+  min-width: 0;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+span.group-label-disambiguated > span.group-label-id {
+  flex: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre;
+}
+
+/* 多目标标签行：窄容器自动折行，每个名称（含无后缀唯一群）各自截断，ID 后缀保持可见 */
+span.group-label-list {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 2px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 100%;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: normal;
+}
+
+span.group-label-list > span.group-label-item {
+  display: inline-flex;
+  align-items: baseline;
+  min-width: 0;
+  flex: 0 1 auto;
+  max-width: 100%;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: nowrap;
+}
+
+span.group-label-list > span.group-label-item > span.group-label-disambiguated {
+  min-width: 0;
+  max-width: 100%;
+}
+
+span.group-label-list > span.group-label-item > span.group-label-sep {
+  flex: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre;
+}
+
+.schedule-chip-strip > span.schedule-chat-chip > span.schedule-chat-chip-more {
+  flex: none;
+  color: inherit;
+  font-size: inherit;
+  font-weight: inherit;
+  line-height: inherit;
+  overflow: visible;
+  text-overflow: clip;
+  white-space: pre;
 }

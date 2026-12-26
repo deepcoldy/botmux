@@ -3,6 +3,7 @@ import { EventEmitter } from 'node:events';
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { bytedcliSpawnArgs } from './helpers/bytedcli-spawn-args.js';
 
 let home: string;
 let defaultDelayMs = 1;
@@ -19,7 +20,8 @@ vi.mock('node:child_process', () => ({
   // execFile at module top level; these timing probes only drive spawn.
   execFile: vi.fn(),
   spawn: vi.fn((_cmd: string, args: string[], options: { env: Record<string, string> }) => {
-    calls.push([...args]);
+    const actualArgs = bytedcliSpawnArgs(args);
+    calls.push(actualArgs);
     active += 1;
     maxActive = Math.max(maxActive, active);
     const child = new EventEmitter() as EventEmitter & { stdout: EventEmitter & { destroy(): void }; stderr: EventEmitter & { destroy(): void }; kill(): void };
@@ -27,9 +29,9 @@ vi.mock('node:child_process', () => ({
     child.stderr = Object.assign(new EventEmitter(), { destroy() {} });
     child.kill = () => {};
     const authorized = existsSync(join(options.env.HOME, 'authorized'));
-    const isDefault = args[0] === 'auth' && args[1] === 'get-bytecloud-jwt-token';
-    const isStatus = args[0] === 'auth' && args[1] === 'status';
-    const isBegin = args[0] === 'auth' && args[1] === 'login' && args.includes('--begin');
+    const isDefault = actualArgs[0] === 'auth' && actualArgs[1] === 'get-bytecloud-jwt-token';
+    const isStatus = actualArgs[0] === 'auth' && actualArgs[1] === 'status';
+    const isBegin = actualArgs[0] === 'auth' && actualArgs[1] === 'login' && actualArgs.includes('--begin');
     // A provider request already accepted before a local logout can still
     // finish successfully; later requests observe the deleted authorization.
     const reply = isStatus ? JSON.stringify({ status: 'success', data: { authenticated: authorized } })

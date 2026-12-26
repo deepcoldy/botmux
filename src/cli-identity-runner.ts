@@ -4,6 +4,7 @@ import { CurrentExecutionIdentityError, resolveCurrentExecutionIdentity, resolve
 import { IDENTITY_ROUTE_TOOLS } from './services/trigger-user-auth.js';
 import { isBytedcliIdentityRegion } from './platform/bytedcli-grant-regions.js';
 import { identityRefusalLines } from './cli/identity-refusal-guidance.js';
+import { writeAndFlush } from './cli/stdout-flush.js';
 
 // Governed tools plus the Codebase and Bits CLI companions that mirror bytedcli's
 // identity; kept in sync with the companion tools in core/cli-identity.ts
@@ -50,7 +51,12 @@ async function main(): Promise<void> {
   // ASSIGNMENTS themselves. Print only the body for the wrapper to eval. The
   // body is chosen by the daemon alone; the only path it may carry is the
   // per-person HOME the daemon derived (bytedcli), never one the session picks.
-  process.stdout.write(execution.env);
+  // The compiled entry calls process.exit() immediately after this module
+  // settles (src/cli.ts __cli-identity-runner dispatch). Await the write
+  // callback: on a saturated or degraded pipe the chunk is still buffered in
+  // user space when write() returns, and exiting then truncates the body the
+  // wrapper evals. The callback only fires once the stream has flushed.
+  await writeAndFlush(process.stdout, execution.env);
 }
 
 await main().catch(error => {

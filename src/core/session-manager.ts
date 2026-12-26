@@ -140,6 +140,7 @@ import {
   sessionKey,
   sessionAnchorId,
   storedSessionAnchorId,
+  storedRuntimeSessionAnchorId,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
@@ -163,7 +164,7 @@ import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
 import { currentNextStepTurnId, nextStepReplyStartedAt } from './reply-card-turn-ownership.js';
-import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName } from './attachment-path.js';
+import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName, STRICT_ATTACHMENTS_ROOT_ENV } from './attachment-path.js';
 import { resolveRegularGroupMode } from '../services/chat-reply-mode-store.js';
 import { beginReplyTargetTurn, pickTurnReplyTarget } from './reply-target.js';
 import { readDeferredTopicBinding, removeDeferredTopicBinding } from './deferred-topic-binding.js';
@@ -186,7 +187,7 @@ import { readTopicSessions } from '../services/topic-search/sources.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from '../services/claude-transcript.js';
 import { hasInstalledPromptHookCached, hasInstalledSessionRulesHookCached } from '../adapters/hook-installer.js';
 import { restoreCodexCleanupArchive } from '../services/codex-cleanup-archive.js';
-import { isSharedAdoptPersistedSession, isSharedAdoptSession } from './shared-adopt.js';
+import { isSharedAdoptSession } from './shared-adopt.js';
 import { readGroupCollaborationMode } from '../services/group-collaboration-mode-store.js';
 import { createHeadlessRecord, headlessChatId, newHeadlessId, saveHeadlessSession } from '../services/headless-session-store.js';
 import type { WorkflowSessionKind } from '../workflows/session-kind.js';
@@ -200,10 +201,10 @@ import {
 } from './principal-lane-recovery.js';
 import {
   legacyTMatesRemoteTaskIds,
-  sessionHasLegacyTMatesRetirement,
   sessionIsLegacyTMates,
   type LegacyTMatesRetirementStartupNotice,
 } from './legacy-tmates.js';
+import { evaluateSessionResumeEligibility } from './session-resume-eligibility.js';
 
 export { getAttachmentsDir } from './attachment-path.js';
 
@@ -227,6 +228,13 @@ async function resumeRestoredPendingRepoSetup(
   const setup = ds.session.pendingRepoSetup;
   if (!setup || ds.session.queuedActivationPending || !ds.pendingRepo) return;
   const anchor = sessionAnchorId(ds);
+  if (setup.requiresConfirmation) {
+    const { publishTopicStartCard } = await import('../im/lark/topic-start-card.js');
+    const { replyMessage } = await import('../im/lark/client.js');
+    await publishTopicStartCard(ds, activeSessions, (root, content, msgType = 'text') =>
+      replyMessage(ds.larkAppId, root, content, msgType, true));
+    return;
+  }
   const notify = async (content: string): Promise<unknown> => {
     const { sendMessage, replyMessage } = await import('../im/lark/client.js');
     return ds.scope === 'thread'
@@ -809,7 +817,9 @@ export async function downloadResources(
       // attachment. They can see what they just posted, and the download is
       // attributed to them rather than to whoever happens to be logged in.
       await downloadMessageResource(larkAppId, resMessageId, res.key, res.type, savePath, senderOpenId,
-        { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(), ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
+        { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(),
+          ...(process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' ? { realRootAnchor: config.session.dataDir } : {}),
+          ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
       const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key };
       // Sniffing is best-effort: a successfully downloaded attachment must remain available.
       try {
@@ -821,6 +831,11 @@ export async function downloadResources(
     } catch (err: any) {
       // Per-failure log stays at info to aid retries.
       logger.info(`Failed to download ${res.type} ${res.key}: ${err.message}`);
+      // A strict substitute root is a security boundary, not an optional
+      // best-effort bucket: containment/symlink/provider failures must reach the
+      // structured MCP error path instead of looking like "no attachments".
+      // Missing user authorization retains the existing needLogin DTO below.
+      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' && !(err instanceof UserTokenMissingError)) throw err;
       // Only prompt /login when the token is genuinely missing or rejected
       // (UserTokenMissingError). A plain download failure — cross-tenant /
       // card-image / withdrawn resource that 4xx/5xx's even WITH a valid token
@@ -4942,6 +4957,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
         continue;
       }
       restoredRuntimeRoutingAnchor = hydrated.runtimeRoutingAnchor;
+    } else if (session.personalSubstituteSessionLane) {
+      // Personal-substitute lanes need no external hydration: their durable
+      // privilege lane and visible session anchor fully determine the same
+      // virtual registry key that authenticated admission selected.
+      restoredRuntimeRoutingAnchor = storedRuntimeSessionAnchorId(session);
     }
     // New worker generation ⇒ no registered preview port. Runs before every
     // branch below (adopt / queued / ordinary / close / quarantine — including
@@ -6308,7 +6328,7 @@ export async function takeOverDurableActiveRemoteSession(
   if (unsupported) return { ok: false, error: 'unsupported_session', detail: unsupported };
   const expectedAppId = canonical.larkAppId!;
   const expectedSessionId = canonical.sessionId;
-  const expectedAnchor = storedSessionAnchorId(canonical);
+  const expectedAnchor = storedRuntimeSessionAnchorId(canonical);
   const key = sessionKey(expectedAnchor, expectedAppId);
 
   return withActiveSessionKeyLock(activeSessions, key, async () => {
@@ -6346,7 +6366,7 @@ export async function takeOverDurableActiveRemoteSession(
       && (!session.larkAppId || session.larkAppId === expectedAppId)
       && (session.scope === 'chat' ? 'chat' : 'thread')
         === (canonical.scope === 'chat' ? 'chat' : 'thread')
-      && storedSessionAnchorId(session) === expectedAnchor,
+      && storedRuntimeSessionAnchorId(session) === expectedAnchor,
     );
     if (localConflict) {
       return {
@@ -6377,7 +6397,7 @@ export async function takeOverDurableActiveRemoteSession(
     const persisted = sessionStore.getOwnedSession(expectedSessionId);
     if (!persisted || persisted.status !== 'active'
         || persisted.larkAppId !== expectedAppId
-        || storedSessionAnchorId(persisted) !== expectedAnchor) {
+        || storedRuntimeSessionAnchorId(persisted) !== expectedAnchor) {
       return {
         ok: false,
         error: 'materialization_failed',
@@ -6419,6 +6439,7 @@ export async function takeOverDurableActiveRemoteSession(
       lastCodexAppInput: persisted.lastCodexAppInput,
       replyThreadAliases: persisted.replyThreadAliases,
       currentReplyTarget: persisted.currentReplyTarget,
+      ...(persisted.personalSubstituteSessionLane ? { runtimeRoutingAnchor: expectedAnchor } : {}),
       suppressRecoveryCard: true,
     };
     messageQueue.ensureQueue(expectedAnchor);
@@ -6498,37 +6519,22 @@ export async function resumeSession(
 | { ok: false; error: 'codex_unarchive_failed' | 'not_found' | 'not_closed' | 'anchor_occupied' | 'adopt_unsupported' | 'deferred_unmaterialized' | 'resume_cancelled' | 'workspace_retired' | 'legacy_tmates_retirement' | 'resume_start_failed' | 'resume_reconciliation_required'; activeSessionId?: string }> {
   let session = sessionStore.getSession(sessionId);
   if (!session) return { ok: false, error: 'not_found' };
-  if (session.workspaceRetirement) return { ok: false, error: 'workspace_retired' };
-  if (sessionHasLegacyTMatesRetirement(session)) return { ok: false, error: 'legacy_tmates_retirement' };
-  if (session.status !== 'closed') return { ok: false, error: 'not_closed' };
+  const preCheck = evaluateSessionResumeEligibility(session, {
+    hasDeferredTopicBinding: id => !!readDeferredTopicBinding(config.session.dataDir, id),
+  });
+  if (!preCheck.resumable) return { ok: false, error: preCheck.error };
 
   // Plan B: a VC meeting agent is an ordinary chat-scope session, so a closed one
   // resumes into its normal (chatId, appId) slot like any chat session — the old
   // `vc_receiver_managed` refusal is gone. (Reviving into the ordinary slot is now
   // the intended behavior, not a hazard; the meeting lifecycle re-stamps the
   // delivery binding via ensureVcMeetingReceiverSession when the meeting is live.)
-
-  // Auto-closed invisible schedule runs are audit records, not conversations.
-  // Without a materialized binding, resuming one would wake a virtual chat-
-  // scope anchor that no inbound Lark message can reach; a later botmux send
-  // would also fall through to the ordinary group top level. Keep it closed.
-  if (session.deferredScheduleRun
-    && !readDeferredTopicBinding(config.session.dataDir, session.sessionId)) {
-    return { ok: false, error: 'deferred_unmaterialized' };
-  }
-
-  // Adopt sessions don't survive /close — the user's tmux pane and original
-  // CLI pid have already moved on, and bringing the bridge back without a live
-  // pane is meaningless.
-  if (session.title?.startsWith('Adopt:') || isSharedAdoptPersistedSession(session)) {
-    return { ok: false, error: 'adopt_unsupported' };
-  }
   let remoteRunnerResume = session.backendType === 'remote-runner'
     || session.cliId === 'remote-runner';
 
   const scope: 'thread' | 'chat' = session.scope === 'chat' ? 'chat' : 'thread';
   const larkAppId = session.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '';
-  const anchor = storedSessionAnchorId(session);
+  const anchor = storedRuntimeSessionAnchorId(session);
   const key = sessionKey(anchor, larkAppId);
 
   return withActiveSessionKeyLock(activeSessions, key, async () => {
@@ -6536,16 +6542,10 @@ export async function resumeSession(
   // durable row and keep the already-active creator as first owner.
   const latest = sessionStore.getSession(sessionId);
   if (!latest) return { ok: false as const, error: 'not_found' as const };
-  if (latest.workspaceRetirement) return { ok: false as const, error: 'workspace_retired' as const };
-  if (sessionHasLegacyTMatesRetirement(latest)) return { ok: false as const, error: 'legacy_tmates_retirement' as const };
-  if (latest.status !== 'closed') return { ok: false as const, error: 'not_closed' as const };
-  if (latest.deferredScheduleRun
-    && !readDeferredTopicBinding(config.session.dataDir, latest.sessionId)) {
-    return { ok: false as const, error: 'deferred_unmaterialized' as const };
-  }
-  if (latest.title?.startsWith('Adopt:') || isSharedAdoptPersistedSession(latest)) {
-    return { ok: false as const, error: 'adopt_unsupported' as const };
-  }
+  const lockedCheck = evaluateSessionResumeEligibility(latest, {
+    hasDeferredTopicBinding: id => !!readDeferredTopicBinding(config.session.dataDir, id),
+  });
+  if (!lockedCheck.resumable) return { ok: false as const, error: lockedCheck.error };
   session = latest;
   remoteRunnerResume = session.backendType === 'remote-runner'
     || session.cliId === 'remote-runner';
@@ -6616,7 +6616,7 @@ export async function resumeSession(
     // otherwise a disk-only legacy anchor can be ghosted by the resumed row.
     && (!s.larkAppId || s.larkAppId === larkAppId)
     && (s.scope === 'chat' ? 'chat' : 'thread') === scope
-    && storedSessionAnchorId(s) === anchor,
+    && storedRuntimeSessionAnchorId(s) === anchor,
   );
   const realConflict = conflicts.find(s =>
     hasProtectedSessionMutationOwnership(s)
@@ -6720,6 +6720,7 @@ export async function resumeSession(
     lastCodexAppInput: session.lastCodexAppInput,
     replyThreadAliases: session.replyThreadAliases,
     currentReplyTarget: session.currentReplyTarget,
+    ...(session.personalSubstituteSessionLane ? { runtimeRoutingAnchor: anchor } : {}),
     // A Remote Runner resume is only provisionally active until its rebuilt
     // provider generation publishes a durable remoteSessionId. Do not let the
     // worker's ready/screen events overwrite the still-canonical closed card;

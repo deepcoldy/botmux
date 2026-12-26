@@ -1249,6 +1249,7 @@ describe('historical follow-up reply delivery', () => {
       ingest: () => admission,
       flushPrimary: async () => {},
       gateway: { admit: () => admission },
+      preparedOriginFor: () => false,
       store: { acknowledgeDeferred: () => { effects.push('ack'); } },
       run: async (_admission: unknown, work: () => Promise<void>) => work(),
     };
@@ -1284,6 +1285,7 @@ describe('historical follow-up reply delivery', () => {
       ingest: () => admission,
       flushPrimary: async () => {},
       gateway: { admit: () => admission },
+      preparedOriginFor: () => false,
       store: { acknowledgeDeferred: () => { effects.push('ack'); } },
       run: async (_admission: unknown, work: () => Promise<void>) => work(),
     };

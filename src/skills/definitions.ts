@@ -882,6 +882,8 @@ const SEND_FLAGS = `## 参数
 | \`--top-level\` | 发顶层消息（不回复进当前话题）；自动跳过"发送给/cc" footer |
 | \`--chat-id <oc_xxx>\` | 指定目标群（默认当前会话所在群）；常和 \`--top-level\` 一起用做跨群发布 |
 | \`--into <om_xxx>\` | 指定回复进目标群的话题根消息（root_id）；跨群话题回复用 \`--chat-id <oc_xxx> --into <om_xxx>\` |
+| \`--reply-origin\` | 跨群/跨话题回源回合专用：直接发回本轮来源群与来源话题（免手写 \`--chat-id\` / \`--into\`），并自动按来源提问者处理默认 @ |
+| \`--to-session\` | 跨群/跨话题回源回合专用：显式确认将消息发回原会话自身（满足跨话题目标硬门） |
 | \`--follow-thread-at\` | 跨群发送默认开启；同群话题会话用 \`--top-level\` / \`--into <其他话题>\` 发送时显式传此项，追踪其话题内的 @本bot 回复回源会话 |
 | \`--no-follow-thread\` | 关闭本次发送话题内的 @本bot 回复追踪回源会话 |
 | \`--session-id <id>\` | 手动指定 session（通常自动推断，不需要传） |`;
@@ -892,7 +894,7 @@ const SEND_RECEIPT = `## 输出
 正文与文件/视频附件会关联为交付记录，成功输出的 \`replyDeliveryId\` 标识这次附件交付；后续 quoted 主消息可找到各附件的真实 messageId。返回 \`failedAttachments\` / \`failedVideoAttachments\` 时，应向用户说明具体失败项；\`attachmentTrackingErrors\` 表示关联记录未完整保存，已成功发送的正文和附件仍然有效，请勿因此重发。
 
 其中 \`quotedMessageId\` 是实际引用的消息（纯发为 null），\`mentioned\` 是实际 @ 的对象。stderr 另给一行人类可读摘要。
-失败 exit 1；**未做 @ 决策 exit 2**（按提示补 \`--mention\`/\`--mention-back\`/\`--no-mention\`）。`;
+失败 exit 1；**未做 @ 决策或跨话题回源未指定目标 exit 2**（按提示补 \`--mention\`/\`--mention-back\`/\`--no-mention\` 或 \`--reply-origin\`/\`--to-session\`）。`;
 
 
 // Keep the complete editable factory body for customization. Session guides
