@@ -940,19 +940,19 @@ function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | u
   const platformRule = platformOwnerSend
     ? locale === 'en'
       ? hasBridge
-        ? `- To post to another chat or thread as the owner, prefer \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\` whenever it can express the target. ${platformSendDetails}`
+        ? `- To post text as the owner to another chat or thread, prefer \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\` when the request is text-only and the CLI can express it. The native lane accepts text only and returns \`attachments_unsupported\` for images (\`image\`) or files (\`file\`). ${platformSendDetails}`
         : `- To post to another chat or thread as the owner without a user-bridge plugin, use \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`. ${platformSendDetails}`
       : hasBridge
-        ? `- 要以 owner 身份发往其他群或话题时，优先用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`，只要它能表达目标。${platformSendDetails}`
+        ? `- 要以 owner 身份发往其他群或话题，且请求是 CLI 可表达的纯文本时，优先用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`。原生通道只接受文本，图片（\`image\`）或文件（\`file\`）会返回 \`attachments_unsupported\`。${platformSendDetails}`
         : `- 不装用户桥插件、要以 owner 身份发往其他群或话题时，用 \`botmux steward send-as-owner --chat-id <oc_...> --text "…"\`；${platformSendDetails}`
     : '';
   const bridgeRule = hasBridge
     ? locale === 'en'
       ? platformOwnerSend
-        ? `- Fallback only when \`botmux steward send-as-owner\` cannot express the target or is unavailable: use the \`send_message\` MCP tool exposed by the enabled Lark user-bridge plugin(s) ${plugins} (for example, \`open_lark_send_message\`). botmux provides these tools per bot regardless of the current project directory: do not look for a project-local script or use \`botmux send\` as a substitute for owner identity.`
+        ? `- For images (\`image\`) or files (\`file\`), use the \`send_message\` MCP tool exposed by the enabled Lark user-bridge plugin(s) ${plugins} (for example, \`open_lark_send_message\` with an \`attachments\` array) when that tool supports attachments. Use the same bridge as fallback only when \`botmux steward send-as-owner\` cannot express the target or is unavailable. botmux provides these tools per bot regardless of the current project directory: do not look for a project-local script or use \`botmux send\` as a substitute for owner identity.`
         : `- To post to another chat or thread as the owner, use the \`send_message\` MCP tool exposed by the enabled Lark user-bridge plugin(s) ${plugins} (for example, \`open_lark_send_message\`). botmux provides these tools per bot regardless of the current project directory: do not look for a project-local script or use \`botmux send\` as a substitute for owner identity.`
       : platformOwnerSend
-        ? `- 仅当 \`botmux steward send-as-owner\` 无法表达目标或不可用时，再兜底使用已启用的 Lark 用户桥插件 ${plugins} 暴露的 \`send_message\` MCP 工具（例如 \`open_lark_send_message\`）。botmux 按 bot 提供这些工具，与当前项目目录无关：不要寻找项目内脚本，也不要用 \`botmux send\` 代替 owner 身份。`
+        ? `- 图片（\`image\`）或文件（\`file\`）等附件，用已启用的 Lark 用户桥插件 ${plugins} 暴露的 \`send_message\` MCP 工具（例如 \`open_lark_send_message\`，通过 \`attachments\` 参数发送；以该工具实际支持的附件能力为准）。仅当 \`botmux steward send-as-owner\` 无法表达目标或不可用时，再把同一用户桥作为兜底。botmux 按 bot 提供这些工具，与当前项目目录无关：不要寻找项目内脚本，也不要用 \`botmux send\` 代替 owner 身份。`
         : `- 要以 owner 身份发往其他群或话题时，直接使用已启用的 Lark 用户桥插件 ${plugins} 暴露的 \`send_message\` MCP 工具（例如 \`open_lark_send_message\`）。botmux 按 bot 提供这些工具，与当前项目目录无关：不要寻找项目内脚本，也不要用 \`botmux send\` 代替 owner 身份。`
     : '';
   const readRule = platformOwnerSend
@@ -992,7 +992,7 @@ function withOwnerSendRules(text: string, locale: Locale, cfg: StewardConfig | u
   const at = text.indexOf(before);
   if (at < 0) return text;
   const heading = platformOwnerSend && hasBridge
-    ? locale === 'en' ? '## Central-platform steward tools with user-bridge fallback' : '## 中心化平台管家能力（用户桥兜底）'
+    ? locale === 'en' ? '## Central-platform steward tools and user-bridge messages' : '## 中心化平台管家能力与用户桥消息'
     : platformOwnerSend
       ? locale === 'en' ? '## Central-platform steward tools' : '## 中心化平台管家能力'
       : locale === 'en' ? '## Owner user-bridge messages' : '## 用户桥发消息';

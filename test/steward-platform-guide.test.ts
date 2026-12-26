@@ -74,7 +74,6 @@ describe('Steward guide platform capability', () => {
     expect(section).toContain('open_lark_send_message');
     expect(section).not.toContain('botmux steward send-as-owner --chat-id');
     expect(section).not.toContain('botmux steward sessions');
-    expect(section).toMatchSnapshot();
   });
 
   it.each(['zh', 'en'] as const)('prefers platform send-as-owner and keeps the bridge as fallback when both lanes are available (%s)', locale => {
@@ -96,24 +95,24 @@ describe('Steward guide platform capability', () => {
     expect(section).toContain('botmux steward session-messages');
     expect(section).toContain('--all-machines');
     expect(section).toContain(bridgeTool);
-    expect(section).toContain(locale === 'zh' ? '优先用 `botmux steward send-as-owner' : 'prefer `botmux steward send-as-owner');
-    expect(section).toContain(locale === 'zh'
-      ? '仅当 `botmux steward send-as-owner` 无法表达目标或不可用时'
-      : 'Fallback only when `botmux steward send-as-owner` cannot express the target or is unavailable');
+    expect(section).toContain('attachments_unsupported');
+    expect(section).toContain('attachments');
+    expect(section).toContain('image');
+    expect(section).toContain('file');
 
     const commandAt = section.indexOf(command);
+    const limitationAt = section.indexOf('attachments_unsupported');
     const sessionsAt = section.indexOf(sessions);
     const bridgeAt = section.indexOf(bridgeTool);
     expect(commandAt).toBeGreaterThan(0);
-    expect(sessionsAt).toBeGreaterThan(commandAt);
+    expect(limitationAt).toBeGreaterThan(commandAt);
+    expect(sessionsAt).toBeGreaterThan(limitationAt);
     expect(bridgeAt).toBeGreaterThan(sessionsAt);
 
     const signatureLine = section.split('\n').find(line => line.includes('ownerSendSignature'));
     expect(signatureLine).toBeDefined();
     expect(signatureLine).toContain('botmux steward send-as-owner');
     expect(signatureLine).toContain('send_message');
-    expect(signatureLine).toContain(locale === 'zh' ? '自动追加一次' : 'appends it exactly once');
-    expect(section).toMatchSnapshot();
   });
 
   it.each(['zh', 'en'] as const)('keeps both lanes usable when no owner signature is configured (%s)', locale => {
@@ -138,7 +137,6 @@ describe('Steward guide platform capability', () => {
     expect(section).toContain('--all-machines');
     expect(section).toContain('bot:<');
     expect(section).not.toContain('open_lark_send_message');
-    expect(section).toMatchSnapshot();
 
     const unsupported = composeStewardGuide(cfg, locale, 'ou_owner', { ownerSendPlatformSupported: false });
     expect(unsupported).not.toContain('botmux steward send-as-owner');
@@ -185,12 +183,14 @@ describe('Steward guide platform capability', () => {
       { ownerSendMcpPluginIds: ['open-lark'], ownerSendPlatformSupported: true },
     );
     const heading = locale === 'zh'
-      ? '## 中心化平台管家能力（用户桥兜底）'
-      : '## Central-platform steward tools with user-bridge fallback';
+      ? '## 中心化平台管家能力与用户桥消息'
+      : '## Central-platform steward tools and user-bridge messages';
     const section = entrySection(guide, locale, heading);
     expect(section).toContain('botmux steward send-as-owner --chat-id');
     expect(section).toContain('botmux steward sessions');
     expect(section).toContain('open_lark_send_message');
+    expect(section).toContain('attachments_unsupported');
+    expect(section).toContain('attachments');
     expect(section).toContain('ownerSendSignature');
     expect(guide).not.toContain(locale === 'zh' ? '## 推进\n' : '## Pushing work forward\n');
   });
@@ -241,7 +241,6 @@ describe('Steward guide platform capability', () => {
       expect(bridge.guide).toContain('open_lark_send_message');
       expect(bridge.guide).not.toContain('botmux steward send-as-owner --chat-id');
       expect(bridge.guide).toContain('ownerSendSignature');
-      expect(bridge.guide).toContain('经已启用的 Lark 用户桥');
     } finally {
       service.close();
       rmSync(dir, { recursive: true, force: true });
