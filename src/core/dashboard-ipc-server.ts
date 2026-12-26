@@ -4991,7 +4991,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   const wakeTasks = nativeWakeRequested ? nativeWakeTaskIds(body.nativeWakeTaskIds) : undefined;
   // Nobody watches a background wake, so a refusal left no trace anywhere but
   // the hook's own stderr. Record the error code with the session it refused.
-  const blockedNativeWake = (error: string): Response => {
+  const blockedNativeWake = (error: string): void => {
     logger.warn(`[native-wake] refused background wake for session ${params.sessionId}: ${error}`);
     return jsonRes(res, 503, { ok: false, error });
   };

@@ -77,9 +77,11 @@ function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => numb
   ds: import('../src/core/types.js').DaemonSession;
   worker: EventEmitter;
   sent: Array<{ nativeWake?: { requestId: string } }>;
+  sentAt: number[];
 } {
   const worker = new EventEmitter();
   const sent: Array<{ nativeWake?: { requestId: string } }> = [];
+  const sentAt: number[] = [];
   const ds = {
     session: { sessionId, status: 'active', cliId: 'claude-code' },
     managedTurnOrigin: { turnId: 'om_current', capability: 'a'.repeat(64) },
@@ -89,6 +91,7 @@ function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => numb
       killed: false,
       send(message: { nativeWake?: { requestId: string } }) {
         sent.push(message);
+        sentAt.push(Date.now());
         const delay = ackDelayMs(sent.length - 1);
         const ack = () => worker.emit('message', {
           type: 'prompt_submitted_processed', requestId: message.nativeWake?.requestId, disposition: 'ordinary',
@@ -99,7 +102,7 @@ function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => numb
     }),
   };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as import('../src/core/types.js').DaemonSession);
-  return { ds: ds as unknown as import('../src/core/types.js').DaemonSession, worker, sent };
+  return { ds: ds as unknown as import('../src/core/types.js').DaemonSession, worker, sent, sentAt };
 }
 
 it.each(['revoked', 'stale'] as const)('returns a native wake only after the correct daemon disposition (%s)', async (disposition) => {
@@ -202,7 +205,7 @@ it('answers a slow worker with a retryable unconfirmed code and resolves the ret
 });
 
 it('queues a second background wake for the same worker behind the first instead of dropping it', async () => {
-  const { sent } = nativeWakeWorker('native-wake-queue', index => (index === 0 ? 400 : 30));
+  const { sent, sentAt } = nativeWakeWorker('native-wake-queue', index => (index === 0 ? 400 : 30));
 
   const [first, second] = await Promise.all([
     claim('native-wake-queue', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'a'.repeat(32)),
@@ -211,6 +214,9 @@ it('queues a second background wake for the same worker behind the first instead
   expect(first.status).toBe(200);
   expect(second.status).toBe(200);
   expect(sent.map(message => message.nativeWake?.requestId)).toEqual(['a'.repeat(32), 'b'.repeat(32)]);
+  // The second send waits for the first acknowledgement, rather than racing both
+  // native wake episodes into the same worker.
+  expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(300);
 });
 
 it('still reports a dead worker as unavailable rather than as unconfirmed', async () => {
