@@ -779,19 +779,25 @@ export class SessionContractStore {
     const known = this.runtime(ref, runtime.runtimeId);
     return sameRuntime(known?.ref, runtime) && !!this.db.prepare('SELECT worker_id FROM runtime_producers WHERE session_key=? AND runtime_id=? AND worker_id=? AND generation=?').get(sessionKey(ref), runtime.runtimeId, worker.workerId, worker.generation);
   }
+  executionObserverSource(ref: ContractSessionRef, worker: WorkerRef, execution: ExecutionRef) {
+    const state = this.read(ref); const current = this.runtime(ref);
+    const attempt = this.execution(ref, execution.executionId);
+    const source = attempt?.runtime && this.runtime(ref, attempt.runtime.runtimeId);
+    const lineage = source ? [source.ref, ...this.continuedRuntimes(ref, source.ref, source.worker)] : [];
+    const survivor = lineage.length ? this.runtime(ref, lineage.at(-1)!.runtimeId) : undefined;
+    if (!state || state.lifecycle !== 'active' || state.activeOperationId || !sameWorker(state.worker, worker)
+        || !current || !sameWorker(current.worker, worker) || !['starting', 'ready'].includes(current.phase)
+        || !sameExecution(attempt?.ref, execution) || !['submitting', 'accepted', 'reconciling'].includes(attempt!.phase) || attempt?.terminal
+        || !source || !sameRuntime(attempt.runtime, source.ref) || sameWorker(source.worker, worker)
+        || !survivor || (survivor.phase !== 'unresolved' && !sameRuntime(survivor.ref, current.ref)) || sameRuntime(source.ref, current.ref)
+        || !current.identity?.nativeSessionId || !reusableRuntimeIdentity(survivor.identity, current.identity)) return undefined;
+    return { source, state };
+  }
   authorizeExecutionObserver(ref: ContractSessionRef, worker: WorkerRef, execution: ExecutionRef): boolean {
     return this.transaction(() => {
-      const state = this.read(ref); const current = this.runtime(ref);
-      const attempt = this.execution(ref, execution.executionId);
-      const source = attempt?.runtime && this.runtime(ref, attempt.runtime.runtimeId);
-      const lineage = source ? [source.ref, ...this.continuedRuntimes(ref, source.ref, source.worker)] : [];
-      const survivor = lineage.length ? this.runtime(ref, lineage.at(-1)!.runtimeId) : undefined;
-      if (!state || state.lifecycle !== 'active' || state.activeOperationId || !sameWorker(state.worker, worker)
-          || !current || !sameWorker(current.worker, worker) || !['starting', 'ready'].includes(current.phase)
-          || !sameExecution(attempt?.ref, execution) || !['submitting', 'accepted', 'reconciling'].includes(attempt!.phase) || attempt?.terminal
-          || !source || !sameRuntime(attempt.runtime, source.ref) || sameWorker(source.worker, worker)
-          || !survivor || (survivor.phase !== 'unresolved' && !sameRuntime(survivor.ref, current.ref)) || sameRuntime(source.ref, current.ref)
-          || !current.identity?.nativeSessionId || !reusableRuntimeIdentity(survivor.identity, current.identity)) return false;
+      const eligible = this.executionObserverSource(ref, worker, execution);
+      if (!eligible) return false;
+      const { source, state } = eligible;
       if (this.authorizedExecutionObserver(ref, source.ref, worker, execution)) return true;
       this.saveEntity(ref, 'execution_observer', JSON.stringify([worker.workerId, worker.generation, execution.executionId]),
         'authorized', { worker, execution, runtime: source.ref });

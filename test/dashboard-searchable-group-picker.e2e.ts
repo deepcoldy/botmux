@@ -20,11 +20,46 @@ describe('SearchableGroupPicker keyboard and layering', () => {
           import { createRoot } from 'react-dom/client';
           import { SearchableGroupPicker } from './src/dashboard/web/searchable-group-picker.tsx';
           import { BotPickerChips } from './src/dashboard/web/bot-picker-chips.tsx';
+          import { renderGroupLabelList } from './src/dashboard/web/group-label.tsx';
+          import { buildGroupLabelMap } from './src/dashboard/web/group-disambiguation.ts';
 
           const groups = [
             { chatId: 'oc_alpha', name: 'Alpha 群' },
             { chatId: 'oc_beta', name: 'Beta 群' },
             { chatId: 'oc_gamma', name: 'Gamma 群' },
+          ];
+          const dupGroups = [
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa111111', name: '发布值班群' },
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa222222', name: '发布值班群 ' },
+            { chatId: 'oc_cccccccccccccccccccccccccc333333', name: '核心基础设施与生产发布协同群' },
+            { chatId: 'oc_cccccccccccccccccccccccccc444444', name: '核心基础设施与生产发布协同群' },
+            { chatId: 'oc_bbbbbbbbbbbbbbbbbbbbbbbbbb555555', name: '运维告警群' },
+          ];
+          const midGroups = [
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa1abcdef', name: '同名群' },
+          ];
+          const threeGroups = [
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
+            { chatId: 'oc_baaaaaaaaaaaaaaaaaaaaaaa0abcdef', name: '同名群' },
+            { chatId: 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg', name: '同名群' },
+          ];
+          const listMap = buildGroupLabelMap([
+            { chatId: 'oc_cccccccccccccccccccccccccc333333', name: '核心基础设施与生产发布协同群' },
+            { chatId: 'oc_cccccccccccccccccccccccccc444444', name: '核心基础设施与生产发布协同群' },
+          ]);
+          const listParts = [
+            listMap.get('oc_cccccccccccccccccccccccccc333333')!,
+            listMap.get('oc_cccccccccccccccccccccccccc444444')!,
+          ];
+          const mixedMap = buildGroupLabelMap([
+            { chatId: 'oc_dddddddddddddddddddddddddd111111', name: '核心基础设施与生产发布协同群' },
+            { chatId: 'oc_dddddddddddddddddddddddddd222222', name: '核心基础设施与生产发布协同群' },
+            { chatId: 'oc_eeeeeeeeeeeeeeeeeeeeeeeeee333333', name: '另一个超长的唯一名称协作平台群' },
+          ]);
+          const mixedParts = [
+            mixedMap.get('oc_eeeeeeeeeeeeeeeeeeeeeeeeee333333')!,
+            mixedMap.get('oc_dddddddddddddddddddddddddd111111')!,
           ];
           window.changes = [];
 
@@ -32,6 +67,9 @@ describe('SearchableGroupPicker keyboard and layering', () => {
             const [single, setSingle] = useState('');
             const [multi, setMulti] = useState([]);
             const [chips, setChips] = useState(['oc_alpha']);
+            const [dup, setDup] = useState('oc_cccccccccccccccccccccccccc444444');
+            const [mid, setMid] = useState('oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdef');
+            const [three, setThree] = useState('oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg');
             const dialogRef = useRef(null);
             useEffect(() => { dialogRef.current?.showModal(); }, []);
             const record = (name, value) => window.changes.push([name, value]);
@@ -44,6 +82,32 @@ describe('SearchableGroupPicker keyboard and layering', () => {
                 allLabel="全部群" placeholder="不限" searchPlaceholder="搜索群" emptyLabel="无匹配"
                 selectedCountLabel={n => '已选 ' + n}
                 onChange={v => { record('multi', v); setMulti(v); }} />
+              <SearchableGroupPicker id="dup" label="同名群" groups={dupGroups}
+                disabledGroups={{ 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa111111': '已在「规则 1」使用' }}
+                value={dup}
+                placeholder="选择群" searchPlaceholder="搜索群" emptyLabel="无匹配"
+                selectedCountLabel={n => '已选 ' + n}
+                onChange={v => { record('dup', v); setDup(v); }} />
+              <div style={{ width: 240 }}>
+                <SearchableGroupPicker id="mid" label="中段碰撞" groups={midGroups}
+                  value={mid}
+                  placeholder="选择群" searchPlaceholder="搜索群" emptyLabel="无匹配"
+                  selectedCountLabel={n => '已选 ' + n}
+                  onChange={v => { record('mid', v); setMid(v); }} />
+              </div>
+              <div style={{ width: 240 }}>
+                <SearchableGroupPicker id="three" label="三群混合碰撞" groups={threeGroups}
+                  value={three}
+                  placeholder="选择群" searchPlaceholder="搜索群" emptyLabel="无匹配"
+                  selectedCountLabel={n => '已选 ' + n}
+                  onChange={v => { record('three', v); setThree(v); }} />
+              </div>
+              <div id="label-list" style={{ width: 240 }}>
+                {renderGroupLabelList(listParts)}
+              </div>
+              <div id="label-list-mixed" className="schedule-chat-picker-summary" style={{ width: 240, flex: 'none' }}>
+                {renderGroupLabelList(mixedParts)}
+              </div>
               <dialog ref={dialogRef} id="modal" style={{ width: 420 }}>
                 <SearchableGroupPicker id="in-dialog" label="弹窗内" groups={groups} value={chips} multiple
                   placeholder="选择" searchPlaceholder="搜索群" emptyLabel="无匹配"
@@ -227,5 +291,140 @@ describe('SearchableGroupPicker keyboard and layering', () => {
     // 给浮层一个打开的机会再断言它没开。
     await page.waitForTimeout(150);
     expect(await visibleOptions().count()).toBe(0);
+  });
+
+  it('disambiguates duplicate-name groups before selection, during ID search, and inside a narrow confirmed trigger', async () => {
+    // 1. Long duplicate-name confirmed trigger keeps the trailing (oc_…444444) visible within trigger bounds.
+    const dupTrigger = page.locator('#dup');
+    expect(await dupTrigger.textContent()).toBe('核心基础设施与生产发布协同群 (oc_…444444)');
+    const geometry = await dupTrigger.evaluate(btn => {
+      const btnRect = btn.getBoundingClientRect();
+      const idEl = btn.querySelector('.group-label-id');
+      const idRect = idEl?.getBoundingClientRect();
+      return {
+        btnRight: btnRect.right,
+        idRight: idRect?.right ?? null,
+        idWidth: idRect?.width ?? 0,
+      };
+    });
+    expect(geometry.idRight).not.toBeNull();
+    expect(geometry.idWidth).toBeGreaterThan(20);
+    expect(geometry.idRight!).toBeLessThanOrEqual(geometry.btnRight);
+
+    // 2. Opening shows distinct labels for duplicates (including disabled duplicate with chatId retained) and plain name for unique control.
+    await openPicker('dup');
+    const allTexts = await visibleOptions().allTextContents();
+    expect(allTexts[0]).toContain('发布值班群 (oc_…111111)');
+    expect(allTexts[0]).toContain('oc_aaaaaaaaaaaaaaaaaaaaaaaaaa111111');
+    expect(allTexts[0]).toContain('已在「规则 1」使用');
+    expect(allTexts[1]).toContain('发布值班群 (oc_…222222)');
+    expect(allTexts[4]).toContain('运维告警群');
+    expect(allTexts[4]).not.toContain('(oc_…555555)');
+
+    // 3. Searching by ID matches only one duplicate yet still shows its disambiguated label, and Enter submits raw chatId.
+    await page.locator('#dup-search').fill('222222');
+    await expect.poll(() => visibleOptions().count()).toBe(1);
+    expect(await visibleOptions().first().textContent()).toContain('发布值班群 (oc_…222222)');
+    await page.keyboard.press('Enter');
+    expect((await changes()).at(-1)).toEqual(['dup', 'oc_aaaaaaaaaaaaaaaaaaaaaaaaaa222222']);
+    expect(await dupTrigger.textContent()).toBe('发布值班群 (oc_…222222)');
+  });
+
+  it('keeps the distinguishing middle segment visible when suffix compactions collide in a narrow trigger', async () => {
+    const midTrigger = page.locator('#mid');
+    expect(await midTrigger.textContent()).toContain('oc_…0abcdef');
+
+    // The differing character sits inside the fixed prefix/suffix collision;
+    // it must not be clipped by the trigger's overflow:hidden.
+    const visibleWidth = await midTrigger.evaluate(btn => {
+      const clip = btn.querySelector('span:first-child') as HTMLElement;
+      const idEl = btn.querySelector('.group-label-id') as HTMLElement;
+      const pos = idEl.textContent!.indexOf('0abcdef');
+      const range = document.createRange();
+      range.setStart(idEl.firstChild!, pos);
+      range.setEnd(idEl.firstChild!, pos + 1);
+      const charRect = range.getBoundingClientRect();
+      const clipRect = clip.getBoundingClientRect();
+      return Math.max(0, Math.min(charRect.right, clipRect.right) - Math.max(charRect.left, clipRect.left));
+    });
+    expect(visibleWidth).toBeGreaterThan(5);
+
+    await openPicker('mid');
+    const texts = await visibleOptions().allTextContents();
+    expect(texts.some(t => t.includes('oc_…0abcdef'))).toBe(true);
+    expect(texts.some(t => t.includes('oc_…1abcdef'))).toBe(true);
+
+    // Choosing the second group still submits the raw chatId.
+    await page.locator('#mid-search').fill('1abcdef');
+    await expect.poll(() => visibleOptions().count()).toBe(1);
+    await page.keyboard.press('Enter');
+    expect((await changes()).at(-1)).toEqual(['mid', 'oc_aaaaaaaaaaaaaaaaaaaaaaaa1abcdef']);
+    expect(await midTrigger.textContent()).toContain('oc_…1abcdef');
+  });
+
+  it('keeps a short unique suffix for a third group when A/B need a long suffix', async () => {
+    const threeTrigger = page.locator('#three');
+    expect(await threeTrigger.textContent()).toContain('oc_…abcdeg');
+
+    // C differs from A only in the final character; that difference must stay
+    // visible instead of being pushed past the clip edge by the group-long token.
+    const gVisibleWidth = await threeTrigger.evaluate(btn => {
+      const clip = btn.querySelector('span:first-child') as HTMLElement;
+      const idEl = btn.querySelector('.group-label-id') as HTMLElement;
+      const pos = idEl.textContent!.indexOf('g');
+      const range = document.createRange();
+      range.setStart(idEl.firstChild!, pos);
+      range.setEnd(idEl.firstChild!, pos + 1);
+      const charRect = range.getBoundingClientRect();
+      const clipRect = clip.getBoundingClientRect();
+      return Math.max(0, Math.min(charRect.right, clipRect.right) - Math.max(charRect.left, clipRect.left));
+    });
+    expect(gVisibleWidth).toBeGreaterThan(5);
+
+    await openPicker('three');
+    const texts = await visibleOptions().allTextContents();
+    expect(texts.some(t => t.includes('oc_…abcdeg'))).toBe(true);
+    expect(texts.some(t => t.includes('oc_…aaaaaaaaaaaaaaaaaaaaaaaa0abcdef'))).toBe(true);
+    expect(texts.some(t => t.includes('oc_…baaaaaaaaaaaaaaaaaaaaaaa0abcdef'))).toBe(true);
+
+    await page.locator('#three-search').fill('abcdeg');
+    await expect.poll(() => visibleOptions().count()).toBe(1);
+    await page.keyboard.press('Enter');
+    expect((await changes()).at(-1)).toEqual(['three', 'oc_aaaaaaaaaaaaaaaaaaaaaaaa0abcdeg']);
+    expect(await threeTrigger.textContent()).toContain('oc_…abcdeg');
+  });
+
+  it('keeps every ID suffix visible in a truncated multi-target label list', async () => {
+    const list = page.locator('#label-list');
+    const items = list.locator('.group-label-item');
+    expect(await items.count()).toBe(2);
+    const visibleSuffixWidths = await list.evaluate(el => {
+      const root = el.getBoundingClientRect();
+      return [...el.querySelectorAll('.group-label-id')].map(idEl => {
+        const range = document.createRange();
+        range.selectNodeContents(idEl);
+        const rect = range.getBoundingClientRect();
+        return Math.max(0, Math.min(rect.right, root.right) - Math.max(rect.left, root.left));
+      });
+    });
+    expect(visibleSuffixWidths).toHaveLength(2);
+    for (const width of visibleSuffixWidths) expect(width).toBeGreaterThan(20);
+  });
+
+  it('keeps the disambiguator visible when a unique long-name item is mixed into the list', async () => {
+    const mixed = page.locator('#label-list-mixed');
+    // Even the unique-name item is wrapped in a shrinkable name element.
+    const uniqueItem = mixed.locator('.group-label-item').first();
+    expect(await uniqueItem.locator('.group-label-name').count()).toBe(1);
+    const suffixWidth = await mixed.evaluate(el => {
+      const root = el.getBoundingClientRect();
+      const idEl = el.querySelector('.group-label-id') as HTMLElement | null;
+      if (!idEl) return -1;
+      const range = document.createRange();
+      range.selectNodeContents(idEl);
+      const rect = range.getBoundingClientRect();
+      return Math.max(0, Math.min(rect.right, root.right) - Math.max(rect.left, root.left));
+    });
+    expect(suffixWidth).toBeGreaterThan(20);
   });
 });

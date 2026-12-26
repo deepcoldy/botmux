@@ -377,6 +377,10 @@ Requirements and limits:
 | `defaultWorkingDirAutoWorktree` | Together with `defaultWorkingDir` (must be a git repo): each new session first gets its own worktree based on the remote default branch. Falls back to `defaultWorkingDir` if that fails |
 | `botToBotSameDir` | On by default: when the bot is @-mentioned into a topic where another bot is already working, it reuses that directory instead of showing the repo picker. Set `false` to turn off |
 
+Topics using the bot default pick up the current directory the next time the CLI starts. Reconnecting to a running terminal keeps its directory. Choosing a directory with `/cd`, `/repo <directory>`, or the repo picker pins that choice, even if it matches the current default.
+
+Older sessions did not record how their directory was selected. They follow releases only when the old and current paths share the same installation root and bot name and differ only in the revision in `versions/<40 lowercase hex digits>/bots/<bot name>`. This includes older sessions where someone explicitly chose that exact release directory. Other saved paths stay unchanged.
+
 ## Sessions and runtime
 
 | Field | Description |

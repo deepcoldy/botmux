@@ -1,18 +1,19 @@
+import { t } from './ui.js';
 import type { RunNodeView, RunView } from '../../workflows/v3/ops-projection.js';
 
 export const V3_POLL_MS = 2000;
 
-export const V3_NODE_LABEL: Record<RunNodeView['status'], string> = {
-  pending: '待机',
-  gateWaiting: '等审批',
-  running: '运行中',
-  done: '完成',
-  skipped: '已跳过',
-  cancelled: '已取消',
-  blocked: '受阻',
-  superseded: '已刷新',
-  failed: '失败',
-};
+/** A label map whose values resolve through i18n at read time, so the maps
+ *  keep their `MAP[key]` shape yet follow the live dashboard locale. */
+function i18nLabels<K extends string>(prefix: string, keys: readonly K[]): Record<K, string> {
+  const labels = {} as Record<K, string>;
+  for (const key of keys) {
+    Object.defineProperty(labels, key, { enumerable: true, get: () => t(`${prefix}.${key}`) });
+  }
+  return labels;
+}
+
+export const V3_NODE_LABEL: Record<RunNodeView['status'], string> = i18nLabels('workflow.v3m.node', ['pending', 'gateWaiting', 'running', 'done', 'skipped', 'cancelled', 'blocked', 'superseded', 'failed']);
 
 /**
  * The five states people read a workflow by, plus the three "this path did
@@ -41,45 +42,29 @@ export const V3_DISPLAY_STATUS: Record<RunNodeView['status'], V3DisplayStatus> =
   superseded: 'superseded',
 };
 
-export const V3_DISPLAY_LABEL: Record<V3DisplayStatus, string> = {
-  waiting: '等待',
-  running: '进行中',
-  done: '完成',
-  failed: '失败',
-  needsHuman: '等人工确认',
-  skipped: '已跳过',
-  cancelled: '已取消',
-  superseded: '已替代',
-};
+export const V3_DISPLAY_LABEL: Record<V3DisplayStatus, string> = i18nLabels('workflow.v3m.display', ['waiting', 'running', 'done', 'failed', 'needsHuman', 'skipped', 'cancelled', 'superseded']);
 
 /** Legend order: the five states first, then the not-run states. */
 export const V3_DISPLAY_LEGEND: V3DisplayStatus[] = [
   'waiting', 'running', 'done', 'failed', 'needsHuman', 'skipped', 'cancelled',
 ];
 
-export const V3_ATTEMPT_OUTCOME_LABEL: Record<string, string> = {
-  succeeded: '完成',
-  failed: '失败',
-  blocked: '受阻',
-  cancelled: '已取消',
-  interrupted: '中断',
-  superseded: '已替代',
-};
+export const V3_ATTEMPT_OUTCOME_LABEL: Record<string, string> = i18nLabels('workflow.v3m.attempt', ['succeeded', 'failed', 'blocked', 'cancelled', 'interrupted', 'superseded']);
 
-/** Compact duration for an SVG node row: 45秒 / 6分 / 1时20分 / 2天3时. */
+/** Compact duration for an SVG node row: 45秒 / 6分 / 1时20分 / 2天3时 (zh). */
 export function formatV3Duration(ms: number): string {
   const totalSeconds = Math.max(0, Math.floor(ms / 1000));
-  if (totalSeconds < 60) return `${totalSeconds}秒`;
+  if (totalSeconds < 60) return t('workflow.v3m.dur.s', { n: totalSeconds });
   const totalMinutes = Math.floor(totalSeconds / 60);
-  if (totalMinutes < 60) return `${totalMinutes}分`;
+  if (totalMinutes < 60) return t('workflow.v3m.dur.m', { n: totalMinutes });
   const totalHours = Math.floor(totalMinutes / 60);
   if (totalHours < 24) {
     const minutes = totalMinutes % 60;
-    return minutes ? `${totalHours}时${minutes}分` : `${totalHours}时`;
+    return minutes ? t('workflow.v3m.dur.hm', { h: totalHours, m: minutes }) : t('workflow.v3m.dur.h', { n: totalHours });
   }
   const days = Math.floor(totalHours / 24);
   const hours = totalHours % 24;
-  return hours ? `${days}天${hours}时` : `${days}天`;
+  return hours ? t('workflow.v3m.dur.dh', { d: days, h: hours }) : t('workflow.v3m.dur.d', { n: days });
 }
 
 /** How long the node has been working (running) or worked (finished), measured
@@ -103,49 +88,36 @@ export function nodeHandedToHuman(node: RunNodeView): boolean {
   return node.status === 'blocked' && node.errorCode === 'HANDED_TO_HUMAN';
 }
 
-export const V3_INTERVENTION_LABEL: Record<NonNullable<RunNodeView['interventions']>[number]['kind'], string> = {
-  retry: '主 Bot 自动重试',
-  reassign: '主 Bot 自动改派',
-  rerun: '主 Bot 自动重做',
-  handedToHuman: '交给人决定',
-};
+export const V3_INTERVENTION_LABEL: Record<NonNullable<RunNodeView['interventions']>[number]['kind'], string> = i18nLabels('workflow.v3m.intervention', ['retry', 'reassign', 'rerun', 'handedToHuman']);
 
-export const V3_CHECKPOINT_LABEL: Record<NonNullable<RunNodeView['checkpoint']>, string> = {
-  holding: '检查点：等主 Bot 看完结果，后续节点暂停',
-  reviewed: '检查点：主 Bot 已看过结果',
-  notReviewed: '检查点：没等到主 Bot 看结果，已按原流程继续',
-};
+export const V3_CHECKPOINT_LABEL: Record<NonNullable<RunNodeView['checkpoint']>, string> = i18nLabels('workflow.v3m.checkpoint', ['holding', 'reviewed', 'notReviewed']);
 
-export const V3_INTERVENTION_ROLE_LABEL: Record<NonNullable<RunNodeView['interventions']>[number]['by'], string> = {
-  mainBot: '主 Bot',
-  initiator: '发起人',
-  other: '其他成员',
-};
+export const V3_INTERVENTION_ROLE_LABEL: Record<NonNullable<RunNodeView['interventions']>[number]['by'], string> = i18nLabels('workflow.v3m.role', ['mainBot', 'initiator', 'other']);
 
 /** Third row of a graph node: display state, then elapsed / attempt count. */
 export function nodeStatusLine(node: RunNodeView, generatedAt: number | undefined): string {
   const label = V3_DISPLAY_LABEL[V3_DISPLAY_STATUS[node.status]];
   const parts = [label];
-  if (node.status === 'gateWaiting') parts.push('审批');
-  else if (node.status === 'pending' && node.waitingOnCheckpoint?.length) parts.push('等检查点');
-  else if (nodeHandedToHuman(node)) parts.push('交给人决定');
-  else if (node.status === 'blocked') parts.push('受阻');
+  if (node.status === 'gateWaiting') parts.push(t('workflow.v3m.line.approval'));
+  else if (node.status === 'pending' && node.waitingOnCheckpoint?.length) parts.push(t('workflow.v3m.line.checkpoint'));
+  else if (nodeHandedToHuman(node)) parts.push(t('workflow.v3m.line.handedToHuman'));
+  else if (node.status === 'blocked') parts.push(t('workflow.v3m.line.blocked'));
   if (generatedAt !== undefined) {
     const elapsed = nodeElapsedMs(node, generatedAt);
     if (elapsed !== undefined && (node.status === 'running' || node.status === 'done' || node.status === 'failed')) {
       parts.push(formatV3Duration(elapsed));
     }
   }
-  if (node.attempts.length > 1 && node.status !== 'pending') parts.push(`第${node.attempts.length}次`);
+  if (node.attempts.length > 1 && node.status !== 'pending') parts.push(t('workflow.v3m.line.attempt', { n: node.attempts.length }));
   return parts.join(' · ');
 }
 
 /** Second row of a graph node: who executes it. */
 export function nodeBotLine(node: RunNodeView): string {
-  if (node.host) return `宿主动作 · ${node.host.executor}`;
+  if (node.host) return t('workflow.v3m.hostAction', { executor: node.host.executor });
   const bot = node.bot;
   if (!bot) return '';
-  const who = bot.name ?? bot.larkAppId ?? bot.selector ?? '默认 Bot';
+  const who = bot.name ?? bot.larkAppId ?? bot.selector ?? t('workflow.v3m.defaultBot');
   return bot.cliId ? `${who} · ${bot.cliId}` : who;
 }
 
@@ -159,14 +131,10 @@ export function nodeInMainTopic(node: RunNodeView): boolean {
 export function nodeBoxBotLine(node: RunNodeView): string {
   const line = nodeBotLine(node);
   if (!line || !nodeInMainTopic(node)) return line;
-  return node.handoff?.queued ? `${line} · 主话题 · 排队中` : `${line} · 主话题`;
+  return node.handoff?.queued ? `${line} · ${t('workflow.v3m.mainTopic')} · ${t('workflow.v3m.queued')}` : `${line} · ${t('workflow.v3m.mainTopic')}`;
 }
 
-export const V3_DECISION_LABEL: Record<string, string> = {
-  exit: '✓ 通过',
-  continue: '↻ 继续返工',
-  exhausted: '⛔ 轮数耗尽',
-};
+export const V3_DECISION_LABEL: Record<string, string> = i18nLabels('workflow.v3m.decision', ['exit', 'continue', 'exhausted']);
 
 export const V3_GRAPH = {
   nodeWidth: 196,
@@ -542,20 +510,20 @@ export function buildRoundMiniDagLayout(
 /** Graph badge for a node a runtime flow revision added / changed, or one a
  *  pending proposal would add / remove / change (design §13.7). */
 export function nodeRevisionBadge(node: RunNodeView): string | undefined {
-  if (node.pendingChange === 'add') return '待确认 · 新增';
-  if (node.pendingChange === 'remove') return '待确认 · 删除';
-  if (node.pendingChange === 'change') return '待确认 · 修改';
-  if (node.revisionMark === 'added') return '新增';
-  if (node.revisionMark === 'changed') return '已修改';
+  if (node.pendingChange === 'add') return t('workflow.v3m.badge.pendingAdd');
+  if (node.pendingChange === 'remove') return t('workflow.v3m.badge.pendingRemove');
+  if (node.pendingChange === 'change') return t('workflow.v3m.badge.pendingChange');
+  if (node.revisionMark === 'added') return t('workflow.v3m.badge.added');
+  if (node.revisionMark === 'changed') return t('workflow.v3m.badge.changed');
   return undefined;
 }
 
 /** One-character form of {@link nodeRevisionBadge} for a box too narrow for
  *  the full badge (the box styling still tells add / remove / change apart). */
 function nodeRevisionMark(node: RunNodeView): string | undefined {
-  if (node.pendingChange) return '待';
-  if (node.revisionMark === 'added') return '新';
-  if (node.revisionMark === 'changed') return '改';
+  if (node.pendingChange) return t('workflow.v3m.mark.pending');
+  if (node.revisionMark === 'added') return t('workflow.v3m.mark.added');
+  if (node.revisionMark === 'changed') return t('workflow.v3m.mark.changed');
   return undefined;
 }
 
@@ -602,14 +570,6 @@ export function nodeBoxHeading(
   return { idChars: Math.max(1, Math.min(plainIdChars, room(short))), badge: short, badgeTitle: full };
 }
 
-export const V3_REVISION_ROLE_LABEL: Record<NonNullable<RunView['revision']>['history'][number]['by'], string> = {
-  mainBot: '主 Bot',
-  initiator: '发起人',
-  other: '其他成员',
-};
+export const V3_REVISION_ROLE_LABEL: Record<NonNullable<RunView['revision']>['history'][number]['by'], string> = i18nLabels('workflow.v3m.role', ['mainBot', 'initiator', 'other']);
 
-export const V3_REVISION_STATE_LABEL: Record<NonNullable<RunView['revision']>['history'][number]['state'], string> = {
-  applied: '已生效',
-  pending: '待确认',
-  rejected: '未生效',
-};
+export const V3_REVISION_STATE_LABEL: Record<NonNullable<RunView['revision']>['history'][number]['state'], string> = i18nLabels('workflow.v3m.revState', ['applied', 'pending', 'rejected']);

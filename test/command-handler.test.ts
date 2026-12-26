@@ -9422,6 +9422,7 @@ describe('handleCommand', () => {
       // carry workingDir so a later restore() doesn't fall back to the bot's
       // default cwd and break `claude --resume`.
       const ds = makeDaemonSession({ pendingRepo: false });
+      ds.session.workingDirSource = 'bot-default';
       const deps = makeDeps(ds);
       deps.lastRepoScan.set(CHAT_ID, [
         { name: 'project-a', path: '/home/testuser/project-a', branch: 'main' },
@@ -9429,6 +9430,7 @@ describe('handleCommand', () => {
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo 1'), deps, LARK_APP_ID);
 
+      expect(ds.session.workingDirSource).toBe('pinned');
       expect(ds.session.workingDir).toBe('/home/testuser/project-a');
       expect(ds.session.larkAppId).toBe(LARK_APP_ID);
       // updateSession must be called AFTER createSession with workingDir set.
@@ -9626,10 +9628,12 @@ describe('handleCommand', () => {
         { name: 'homelab', path: '/home/testuser/homelab', branch: 'main' },
       ]);
       const ds = makeDaemonSession({ pendingRepo: true, pendingPrompt: '', worker: null });
+      ds.session.workingDirSource = 'bot-default';
       const deps = makeDeps(ds);
 
       await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo homelab'), deps, LARK_APP_ID);
 
+      expect(ds.session.workingDirSource).toBe('pinned');
       expect(ds.workingDir).toBe('/home/testuser/homelab');
       expect(forkWorker).toHaveBeenCalledWith(ds, '', false);
       expect(buildNewTopicCliInput).not.toHaveBeenCalled();
@@ -9639,6 +9643,28 @@ describe('handleCommand', () => {
     });
 
 
+
+    it('rolls back the prior workingDirSource when a `/repo <name>` launch is rejected', async () => {
+      vi.mocked(existsSync).mockReturnValue(true);
+      vi.mocked(scanMultipleProjects).mockReturnValue([
+        { name: 'homelab', path: '/home/testuser/homelab', branch: 'main' },
+      ]);
+      const priorDir = '/home/testuser/prior-default';
+      const ds = makeDaemonSession({ pendingRepo: true, pendingPrompt: '', worker: null, workingDir: priorDir });
+      ds.session.workingDir = priorDir;
+      ds.session.workingDirSource = 'bot-default';
+      const deps = makeDeps(ds);
+      vi.mocked(forkWorker).mockReturnValueOnce(false);
+
+      await handleCommand('/repo', ROOT_ID, makeLarkMessage('/repo homelab'), deps, LARK_APP_ID);
+
+      // The failed selection must restore both the path and its source so a
+      // rejected launch does not permanently pin a default-following session.
+      expect(ds.workingDir).toBe(priorDir);
+      expect(ds.session.workingDir).toBe(priorDir);
+      expect(ds.session.workingDirSource).toBe('bot-default');
+      expect(ds.pendingRepo).toBe(true);
+    });
 
     it('`/repo here` starts a pending session in its already-pinned current directory', async () => {
       const ds = makeDaemonSession({

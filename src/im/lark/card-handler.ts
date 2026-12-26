@@ -1,3 +1,4 @@
+import { bindSessionWorkingDir } from '../../core/session-working-dir.js';
 import { sessionCliPathOverride } from '../../core/cli-selection-snapshot.js';
 import { ONCALL_IMPROVEMENT_ACTION, ONCALL_IMPROVEMENT_PAIR_ACTION } from './oncall-improvement-card.js';
 import { BOT_MEMORY_PROPOSAL_ACTION, buildBotMemoryProposalCard } from './bot-memory-card.js';
@@ -1325,7 +1326,7 @@ export async function commitRepoSelection(
       const applyDirectory = (): void => {
         if (pinWorkingDir) {
           ds.workingDir = dirPath;
-          ds.session.workingDir = dirPath;
+          bindSessionWorkingDir(ds.session, dirPath);
         }
         // riff 多仓 stamp：只有多仓 worktree 流显式传入（保留用户选择顺序，首仓=primary）；
         // 其它选仓路径一律清除旧 stamp——workingDir 变了，旧的多仓组合不再成立。
@@ -1583,6 +1584,7 @@ export async function commitRepoSelection(
       } else {
         const prior = {
           runtimeDir: ds.workingDir, workingDir: ds.session.workingDir,
+          workingDirSource: ds.session.workingDirSource,
           riffRepoDirs: ds.session.riffRepoDirs, modelPin: ds.session.modelPin,
         };
         const writeOptions = topicStart.model ? { modelPinWrite: true as const } : undefined;
@@ -1605,6 +1607,7 @@ export async function commitRepoSelection(
             ds.pendingFollowUpInput = priorPendingFollowUpInput;
             ds.workingDir = prior.runtimeDir;
             ds.session.workingDir = prior.workingDir;
+            ds.session.workingDirSource = prior.workingDirSource;
             ds.session.riffRepoDirs = prior.riffRepoDirs;
             ds.session.modelPin = prior.modelPin;
             if (saved) sessionStore.updateSession(ds.session, writeOptions);
@@ -1819,7 +1822,7 @@ export async function commitRepoSelection(
         current.lastCliInput = undefined;
         current.lastCliInputTurnId = undefined;
         current.workingDir = dirPath;
-        session.workingDir = dirPath;
+        bindSessionWorkingDir(session, dirPath);
         session.larkAppId = current.larkAppId;
         if (sessionContractPrimary(current.larkAppId)) {
           session.durablePrimaryPredecessor = {

@@ -331,6 +331,8 @@ export interface CliAdapter {
     workingDir?: string;
     /** CLI-native session id used for resume when it differs from botmux's session id. */
     resumeSessionId?: string;
+    /** A default-following session must not restore an older native cwd. */
+    resumeInWorkingDir?: boolean;
     /** Report the exact native resume target emitted in this launch's arguments. */
     onResumeTarget?: (sessionId: string) => void;
     /** Maintenance resume with no new input: suppress automatic recap/inference

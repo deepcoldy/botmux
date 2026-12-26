@@ -3,6 +3,7 @@ import { describe, it } from 'vitest';
 import { readFileSync } from 'node:fs';
 import ts from 'typescript';
 import { sessionCliPathOverride } from '../src/core/cli-selection-snapshot.js';
+import { bindSessionWorkingDir } from '../src/core/session-working-dir.js';
 import { executionDisplayTurnId } from '../src/core/session-execution-activity.js';
 import { retainQueuedActivationRawInput } from '../src/core/pending-repo-journal.js';
 import * as pendingOpeningStop from '../src/core/pending-opening-stop.js';
@@ -162,7 +163,7 @@ async function runCase(name: string, options: Record<string, any> = {}) {
     // stop-before-start state machine; provide the real pure predicates so the
     // eval harness does not drift from the production import graph.
     ...pendingOpeningStop,
-    activeSessions, sessionCliPathOverride, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
+    activeSessions, sessionCliPathOverride, bindSessionWorkingDir, logger: { info: noop, warn: noop, error: (message: string) => errors.push(message) }, tag: () => 'test',
     sessionReply: async () => '', prepareTurnCliIdentity,
     freezeSessionSandboxDecision: noop, getBot: () => ({ config: {}, botName: 'test', botOpenId: 'bot' }),
     // The extracted runAutoWorktreeCommit/commitRepoSelection now reference the

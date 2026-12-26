@@ -33,6 +33,13 @@ import {
 } from './groups-api.js';
 import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { MemberAccessSection } from './member-access-section.js';
+import {
+  buildGroupLabelMap,
+  formatDisambiguatedGroupLabel,
+  resolveGroupLabelParts,
+  type GroupLabelParts,
+} from './group-disambiguation.js';
+import { renderGroupLabel } from './group-label.js';
 import { botAvatarHtml, botOrbStyle, chatAvatarUrlFor } from './ui.js';
 import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
@@ -298,12 +305,13 @@ function GroupMemberChips(props: {
 export const GroupListRow = memo(function GroupListRow(props: {
   chat: GroupChat;
   bots: GroupBot[];
+  labelParts?: GroupLabelParts;
   tr: Translator;
   onAddBots(chat: GroupChat): void;
   onClone(chat: GroupChat): void;
   onManage(chat: GroupChat, botId?: string): void;
 }) {
-  const { chat, tr } = props;
+  const { chat, tr, labelParts } = props;
   const inCount = inChatMembers(chat).length;
   // Grey out "添加 bot" when every roster bot is already in this chat — there is
   // nothing to add, so opening the dialog would only show an empty picker. Derived
@@ -326,8 +334,13 @@ export const GroupListRow = memo(function GroupListRow(props: {
       <ChatAvatar chat={chat} />
       <OverviewListMain>
         <div className="groups-row-head">
-          <button type="button" className="groups-row-title" onClick={() => props.onManage(chat)}>
-            {chat.name ?? chat.chatId}
+          <button
+            type="button"
+            className="groups-row-title"
+            title={labelParts?.disambiguator ? labelParts.tooltip : undefined}
+            onClick={() => props.onManage(chat)}
+          >
+            {labelParts ? renderGroupLabel(labelParts) : (chat.name ?? chat.chatId)}
           </button>
           {chat.collaborationMode === 'project' ? (
             <span className="groups-row-tag groups-row-project-tag">{tr('groups.projectModeBadge')}</span>
@@ -363,11 +376,12 @@ export const GroupListRow = memo(function GroupListRow(props: {
  */
 export const SessionGroupRow = memo(function SessionGroupRow(props: {
   chat: GroupChat;
+  labelParts?: GroupLabelParts;
   now: number;
   tr: Translator;
   onManage(chat: GroupChat, botId?: string): void;
 }) {
-  const { chat, tr } = props;
+  const { chat, tr, labelParts } = props;
   const meta = chat.sessionGroupMeta;
   const members = inChatMembers(chat);
   const onRowClick = (event: MouseEvent<HTMLLIElement>) => {
@@ -380,8 +394,13 @@ export const SessionGroupRow = memo(function SessionGroupRow(props: {
       <ChatAvatar chat={chat} />
       <OverviewListMain>
         <div className="groups-row-head">
-          <button type="button" className="groups-row-title" onClick={() => props.onManage(chat)}>
-            {chat.name ?? chat.chatId}
+          <button
+            type="button"
+            className="groups-row-title"
+            title={labelParts?.disambiguator ? labelParts.tooltip : undefined}
+            onClick={() => props.onManage(chat)}
+          >
+            {labelParts ? renderGroupLabel(labelParts) : (chat.name ?? chat.chatId)}
           </button>
           {meta?.sessionStatus ? (
             <span className={`groups-session-state groups-session-state-${meta.sessionStatus}`} data-session-state={meta.sessionStatus}>
@@ -725,6 +744,7 @@ function CreateInviteNote(props: { resp: any }) {
 
 export function AddBotsDialog(props: {
   chat: GroupChat;
+  displayName?: string;
   bots: GroupBot[];
   tr: Translator;
   onClose(): void;
@@ -803,7 +823,7 @@ export function AddBotsDialog(props: {
 
   return (
     <article className="g-add-bots-dialog">
-      <header><h3>{tr('groups.addBots')} · {chat.name ?? chat.chatId}</h3></header>
+      <header><h3>{tr('groups.addBots')} · {props.displayName ?? chat.name ?? chat.chatId}</h3></header>
       <p>{tr('groups.createHelp')}</p>
       <form id="g-addform" onSubmit={ev => void submit(ev)}>
         <BotCheckboxes
@@ -1664,6 +1684,7 @@ function BotSettingsPane(props: {
 
 export function ManageDialog(props: {
   chat: GroupChat;
+  displayName?: string;
   available?: boolean;
   initialBotId?: string;
   tr: Translator;
@@ -1671,6 +1692,7 @@ export function ManageDialog(props: {
   onReloadGroups(options?: { force?: boolean; strictStaleFailure?: boolean }): Promise<GroupsSnapshot>;
 }) {
   const { chat, tr } = props;
+  const displayName = props.displayName ?? chat.name ?? chat.chatId;
   const available = props.available !== false;
   const inChat = inChatMembers(chat);
   const ownerAppId = typeof chat.ownerId === 'string' ? chat.ownerId : '';
@@ -1818,7 +1840,7 @@ export function ManageDialog(props: {
     if (!isAlive() || inChat.length === 0) return;
     const confirmed = await confirm({
       title: tr('groups.disband'),
-      message: tr('groups.disbandConfirmMessage', { name: chat.name ?? chat.chatId }),
+      message: tr('groups.disbandConfirmMessage', { name: displayName }),
       danger: true,
     });
     if (!isAlive() || !confirmed) return;
@@ -1877,7 +1899,7 @@ export function ManageDialog(props: {
       <header className="g-manage-head">
         <ChatAvatar chat={chat} />
         <div className="g-manage-title">
-          <h3>{chat.name ?? chat.chatId}</h3>
+          <h3>{displayName}</h3>
           <div className="g-manage-facts">
             {chat.collaborationMode === 'project' ? (
               <span className="groups-row-tag groups-row-project-tag">{tr('groups.projectModeBadge')}</span>
@@ -2041,6 +2063,7 @@ export function ManageDialog(props: {
 function DialogHost(props: {
   dialog: DialogState | null;
   snapshot: GroupsSnapshot;
+  groupLabelMap: ReadonlyMap<string, GroupLabelParts>;
   tr: Translator;
   onClose(): void;
   onCreated(resp: any, selectedIds: string[], name: string): void;
@@ -2082,6 +2105,7 @@ function DialogHost(props: {
     content = (
       <AddBotsDialog
         chat={props.dialog.chat}
+        displayName={formatDisambiguatedGroupLabel(props.groupLabelMap, props.dialog.chat.chatId, props.dialog.chat.name)}
         bots={props.snapshot.bots}
         tr={props.tr}
         onClose={props.onClose}
@@ -2096,6 +2120,7 @@ function DialogHost(props: {
       <ManageDialog
         key={capturedChat.chatId}
         chat={chat}
+        displayName={formatDisambiguatedGroupLabel(props.groupLabelMap, chat.chatId, chat.name)}
         available={!!currentChat}
         initialBotId={props.dialog.botId}
         tr={props.tr}
@@ -2282,6 +2307,8 @@ function GroupsPage() {
   // 会话群（p2pMode=group 自动创建，session-groups-store 分型标记）与常驻群
   // 分两个视图：会话群由 bot 自动创建/命名/管理，数量随会话增长，混排会淹没
   // 真正需要人工管理的常驻群。两个视图共用同一个限高滚动列表 + 分页。
+  // 全量群列表上构建同名消歧映射：即使搜索或按 bot 筛选后只剩其中一个同名群，仍保持消歧显示。
+  const groupLabelMap = useMemo(() => buildGroupLabelMap(snapshot.chats), [snapshot.chats]);
   const standardChats = useMemo(() => snapshot.chats.filter(c => !c.sessionGroup), [snapshot.chats]);
   const sessionChats = useMemo(() => snapshot.chats.filter(c => c.sessionGroup), [snapshot.chats]);
   const rows = useMemo(() => {
@@ -2390,19 +2417,23 @@ function GroupsPage() {
   }
 
   const unreadBots = snapshot.bots.filter(bot => snapshot.unavailableBotIds?.includes(bot.larkAppId));
-  const renderRow = (chat: GroupChat) => (view === 'session' ? (
-    <SessionGroupRow chat={chat} now={now} tr={tr} key={chat.chatId} onManage={openManageDialog} />
-  ) : (
-    <GroupListRow
-      chat={chat}
-      bots={snapshot.bots}
-      tr={tr}
-      key={chat.chatId}
-      onAddBots={openAddBotsDialog}
-      onClone={openCloneDialog}
-      onManage={openManageDialog}
-    />
-  ));
+  const renderRow = (chat: GroupChat) => {
+    const labelParts = resolveGroupLabelParts(groupLabelMap, chat.chatId, chat.name);
+    return view === 'session' ? (
+      <SessionGroupRow chat={chat} labelParts={labelParts} now={now} tr={tr} key={chat.chatId} onManage={openManageDialog} />
+    ) : (
+      <GroupListRow
+        chat={chat}
+        bots={snapshot.bots}
+        labelParts={labelParts}
+        tr={tr}
+        key={chat.chatId}
+        onAddBots={openAddBotsDialog}
+        onClone={openCloneDialog}
+        onManage={openManageDialog}
+      />
+    );
+  };
   const sessionSortOptions: Array<{ value: SessionGroupSort; label: string }> = [
     { value: 'active', label: tr('groups.sessionSortActive') },
     { value: 'created', label: tr('groups.sessionSortCreated') },
@@ -2530,6 +2561,7 @@ function GroupsPage() {
       <DialogHost
         dialog={dialog}
         snapshot={snapshot}
+        groupLabelMap={groupLabelMap}
         tr={tr}
         onClose={() => setDialog(null)}
         onCreated={handleCreated}
