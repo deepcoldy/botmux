@@ -350,6 +350,63 @@ describe('dashboard-usage-patch pure validation, clearing, and dedup', () => {
 });
 
 describe('Frontend SSE session.update merge & Aggregator clearing semantics', () => {
+  it('drops stale topic links when a session route anchor changes', () => {
+    const row = {
+      sessionId: 'relay-live-1',
+      status: 'working',
+      chatId: 'oc_old',
+      rootMessageId: 'om_old',
+      scope: 'thread',
+      feishuChatLink: 'https://example.invalid/old-chat',
+      feishuThreadLink: 'https://example.invalid/old-thread',
+      threadId: 'omt_old',
+      larkThreadId: 'omt_old',
+    };
+
+    const relayed = mergeSessionUpdatePatch(row, {
+      chatId: 'oc_new',
+      rootMessageId: 'om_new',
+      scope: 'chat',
+      chatType: 'group',
+    });
+
+    expect(relayed.chatId).toBe('oc_new');
+    expect(relayed.rootMessageId).toBe('om_new');
+    expect('feishuThreadLink' in relayed).toBe(false);
+    expect('threadId' in relayed).toBe(false);
+    expect('larkThreadId' in relayed).toBe(false);
+    expect('feishuChatLink' in relayed).toBe(false);
+
+    const crossTopic = mergeSessionUpdatePatch(row, {
+      rootMessageId: 'om_new-topic',
+      scope: 'thread',
+    });
+    expect(crossTopic.chatId).toBe('oc_old');
+    expect('feishuThreadLink' in crossTopic).toBe(false);
+    expect('threadId' in crossTopic).toBe(false);
+    expect('larkThreadId' in crossTopic).toBe(false);
+    expect(crossTopic.feishuChatLink).toBe('https://example.invalid/old-chat');
+
+    const withNewLink = mergeSessionUpdatePatch(row, {
+      chatId: 'oc_new',
+      rootMessageId: 'om_new',
+      feishuThreadLink: 'https://example.invalid/new-thread',
+      threadId: 'omt_new',
+      larkThreadId: 'omt_new',
+      feishuChatLink: 'https://example.invalid/new-chat',
+    });
+    expect(withNewLink.feishuThreadLink).toBe('https://example.invalid/new-thread');
+    expect(withNewLink.threadId).toBe('omt_new');
+    expect(withNewLink.larkThreadId).toBe('omt_new');
+    expect(withNewLink.feishuChatLink).toBe('https://example.invalid/new-chat');
+
+    const unrelated = mergeSessionUpdatePatch(row, { lastMessageAt: 3_000 });
+    expect(unrelated.feishuThreadLink).toBe('https://example.invalid/old-thread');
+    expect(unrelated.threadId).toBe('omt_old');
+    expect(unrelated.larkThreadId).toBe('omt_old');
+    expect(unrelated.feishuChatLink).toBe('https://example.invalid/old-chat');
+  });
+
   it('merges live contextUsage/credits patches onto Store and updates SessionsTableBase & SessionDetailsDrawer', () => {
     const clientStore = new Store();
     const baseRow = {

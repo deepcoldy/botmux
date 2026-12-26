@@ -91,6 +91,20 @@ export function mergeSessionUpdatePatch(
 ): Session {
   if (!patch || typeof patch !== 'object') return cur;
   const next: Session = { ...cur, ...patch };
+  const patchHas = (key: string) => Object.prototype.hasOwnProperty.call(patch, key);
+  const routeIdentityChanged = (
+    (patchHas('chatId') && patch.chatId !== cur.chatId)
+    || (patchHas('rootMessageId') && patch.rootMessageId !== cur.rootMessageId)
+    || (patchHas('scope') && patch.scope !== cur.scope)
+  );
+  if (routeIdentityChanged) {
+    for (const key of ['feishuThreadLink', 'threadId', 'larkThreadId'] as const) {
+      if (!patchHas(key)) delete next[key];
+    }
+  }
+  if (patchHas('chatId') && patch.chatId !== cur.chatId && !patchHas('feishuChatLink')) {
+    delete next.feishuChatLink;
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
     delete next.credits;
   }
