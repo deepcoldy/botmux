@@ -32396,7 +32396,8 @@ function forkWorkerPrepared(
     // /config set noProgressNotify takes effect on the next worker fork
     // without recreating the session (same pattern as turnTimeoutMs).
     noProgressNotify: isCodexAppCliId(agentCfg.cliId) || agentCfg.cliId === 'codex' || agentCfg.cliId === 'onlyloops' ? botCfg.noProgressNotify : undefined,
-    codexAppProgress: isCodexFamilyCliId(agentCfg.cliId) || agentCfg.cliId === 'traex' ? botCfg.codexAppProgress : undefined,
+    codexAppProgress: (isCodexFamilyCliId(agentCfg.cliId) || agentCfg.cliId === 'traex'
+      || isClaudeFamilyCliId(agentCfg.cliId)) ? botCfg.codexAppProgress : undefined,
     codexBrowser: botCfg.codexBrowser,
     // Existing App Server attachment owns neither an app-server nor a JSON-RPC
     // input channel. It is a normal official remote TUI, so all user input goes
@@ -51088,7 +51089,8 @@ function forkAdoptWorkerUnmetered(
     // Same live-read pattern as the primary init: adopt re-forks gate on the
     // adopted CLI id.
     noProgressNotify: isCodexAppCliId(adoptedCliId) ? botCfg.noProgressNotify : undefined,
-    codexAppProgress: isCodexFamilyCliId(adoptedCliId) || adoptedCliId === 'traex' ? botCfg.codexAppProgress : undefined,
+    codexAppProgress: (isCodexFamilyCliId(adoptedCliId) || adoptedCliId === 'traex'
+      || isClaudeFamilyCliId(adoptedCliId)) ? botCfg.codexAppProgress : undefined,
     // 同主 init：adopt 重新 fork 时带上已探测版本（按 adopt 的 CLI id 取）。
     cliVersion: getCurrentCliVersion(runtimeInstallationKey({
       cliId: adoptedCliId,
