@@ -4,8 +4,8 @@ import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
 
 import {
-  applyDispatchLaunchBinding,
   dispatchLaunchBindingsPath,
+  evaluateDispatchLaunchBindingApplication,
   registerDispatchLaunchBinding,
 } from '../src/core/dispatch-launch-binding.js';
 import type { Session } from '../src/types.js';
@@ -49,17 +49,20 @@ describe('dispatch launch binding', () => {
     expect(() => registerDispatchLaunchBinding(dir, {
       ...binding(), effective: { model: 'gpt-5.6-sol', reasoningEffort: 'high' },
     })).toThrow(/conflicts/);
-    expect(applyDispatchLaunchBinding(dir, session(), 'cli_other')).toBeNull();
+    expect(evaluateDispatchLaunchBindingApplication(dir, session(), 'cli_other').status).toBe('none');
     const claimed = session();
-    expect(applyDispatchLaunchBinding(dir, claimed, 'cli_target')).toMatchObject(selection);
+    expect(evaluateDispatchLaunchBindingApplication(dir, claimed, 'cli_target')).toMatchObject({
+      status: 'applied',
+      binding: selection,
+    });
     expect(claimed.dispatchLaunchSpec).toMatchObject(selection);
     expect(claimed.reasoningEffort).toBe('high');
-    expect(() => applyDispatchLaunchBinding(dir, session('session-2'), 'cli_target')).toThrow(/another session/);
+    expect(() => evaluateDispatchLaunchBindingApplication(dir, session('session-2'), 'cli_target')).toThrow(/another session/);
   });
 
   it('does not let a stale dispatch message claim a new session', () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-launch-'));
     registerDispatchLaunchBinding(dir, { ...binding(), expiresAt: '2020-01-01T00:00:00.000Z' });
-    expect(applyDispatchLaunchBinding(dir, session(), 'cli_target')).toBeNull();
+    expect(evaluateDispatchLaunchBindingApplication(dir, session(), 'cli_target').status).toBe('none');
   });
 });

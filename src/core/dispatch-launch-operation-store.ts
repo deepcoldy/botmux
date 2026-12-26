@@ -1,8 +1,9 @@
 import { createHash } from 'node:crypto';
-import { existsSync, mkdirSync, readFileSync, readdirSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { fsyncDirectorySyncPortable } from '../utils/fs-durability.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
   DISPATCH_LAUNCH_ID_RE,
@@ -110,14 +111,29 @@ export interface DispatchLaunchOperationStore {
 
 type StoredOperation = { path: string; operation: DispatchLaunchOperationV1 };
 
+/** Records using schema extensions added after `operations-v2` (`workingDir`
+ *  new-topic overrides, or non-Codex managed overrides) must live in their own
+ *  subdirectory so an older daemon scanning the legacy/v2 directories cannot
+ *  abort recovery on an unrecognized record. */
+function requiresExtendedStore(operation: DispatchLaunchOperationV1): boolean {
+  if (operation.kickoff.payload.workingDir !== undefined) return true;
+  const launchIdentity = 'launchIdentity' in operation ? operation.launchIdentity : undefined;
+  return operation.requestedOverride !== null
+    && launchIdentity !== undefined
+    && launchIdentity.cliId !== 'codex';
+}
+
 /** Durable, per-owner CAS store. A daemon must construct this only for its own app id. */
 export function createDispatchLaunchOperationStore(input: {
   dataDir: string;
   ownerLarkAppId: string;
+  /** @internal Test hook invoked after rename-first promotion and before writing `next`. */
+  onBeforeTransitionWrite?: (targetPath: string, next: DispatchLaunchOperationV1) => void;
 }): DispatchLaunchOperationStore {
   const legacyDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, false);
   const pathsFor = (dispatchId: string) => ({
     legacy: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, false),
+    extended: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'extended', `${dispatchId}.json`),
     shared: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'shared-runs', `${dispatchId}.json`),
     defaults: join(ownerDirectory(input.dataDir, input.ownerLarkAppId, true), 'target-defaults', `${dispatchId}.json`),
     topicStart: operationPath(input.dataDir, input.ownerLarkAppId, dispatchId, true),
@@ -154,7 +170,13 @@ export function createDispatchLaunchOperationStore(input: {
     const seen = new Set<string>();
     const conflictIds = new Set<string>();
     const topicDirectory = ownerDirectory(input.dataDir, input.ownerLarkAppId, true);
-    for (const directory of [legacyDirectory, topicDirectory, join(topicDirectory, 'target-defaults'), join(topicDirectory, 'shared-runs')]) {
+    for (const directory of [
+      legacyDirectory,
+      topicDirectory,
+      join(topicDirectory, 'target-defaults'),
+      join(topicDirectory, 'shared-runs'),
+      join(topicDirectory, 'extended'),
+    ]) {
       if (!existsSync(directory)) continue;
       for (const name of readdirSync(directory).sort()) {
         if (!name.endsWith('.json')) continue;
@@ -212,7 +234,15 @@ export function createDispatchLaunchOperationStore(input: {
           return { created: false, operation: existing.operation };
         }
         const extended = operation.kickoff.payload.topicStart || operation.sourceProofVerified === true;
-        const path = operation.kickoff.payload.topicStart?.shared ? paths.shared : operation.requestedOverride === null ? paths.defaults : extended ? paths.topicStart : paths.legacy;
+        const path = requiresExtendedStore(operation)
+          ? paths.extended
+          : operation.kickoff.payload.topicStart?.shared
+            ? paths.shared
+            : operation.requestedOverride === null
+              ? paths.defaults
+              : extended
+                ? paths.topicStart
+                : paths.legacy;
         writeOperation(path, operation);
         return { created: true, operation };
       });
@@ -234,7 +264,7 @@ export function createDispatchLaunchOperationStore(input: {
         if (!sameIdentity(current, next)) {
           throw new DispatchLaunchOperationConflictError('transition changed immutable operation identity', current);
         }
-        if (stored.path === paths.legacy && next.sourceProofVerified === true) {
+        if (current.sourceProofVerified !== true && next.sourceProofVerified === true) {
           throw new DispatchLaunchOperationConflictError('cannot add source proof to a legacy operation record', current);
         }
         if (current.sourceProofVerified === true && next.sourceProofVerified !== true) {
@@ -255,7 +285,21 @@ export function createDispatchLaunchOperationStore(input: {
         if (Date.parse(next.updatedAt) < Date.parse(current.updatedAt)) {
           throw new DispatchLaunchOperationConflictError('updatedAt moved backwards', current);
         }
-        writeOperation(stored.path, next);
+        const targetPath = requiresExtendedStore(next) ? paths.extended : stored.path;
+        if (targetPath !== stored.path) {
+          // Move the single durable file into the extended bucket before
+          // overwriting it so a crash between rename and write leaves exactly
+          // one recoverable `preparing` file instead of a dual-file conflict.
+          mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
+          renameSync(stored.path, targetPath);
+          // Persist the new target entry before removing the source entry.
+          // If power loss occurs between the two directory syncs, the target
+          // directory must already contain the renamed record.
+          fsyncDirectorySyncPortable(dirname(targetPath));
+          fsyncDirectorySyncPortable(dirname(stored.path));
+        }
+        input.onBeforeTransitionWrite?.(targetPath, next);
+        writeOperation(targetPath, next);
         return next;
       });
     },

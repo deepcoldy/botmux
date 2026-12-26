@@ -9,7 +9,7 @@ import { computeInputHash } from '../src/utils/canonical-input-hash.js';
 import { pickTurnReplyTarget } from '../src/core/reply-target.js';
 import { ProtectedResultStore } from '../src/services/protected-result-store.js';
 import { isSilentMessageListenerSession, messageListenerSendBlocked } from '../src/core/message-listener-silence.js';
-import { decodeDispatchBriefBase64, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory } from '../src/cli/dispatch-args.js';
+import { decodeDispatchBriefBase64, isNewTopicRepoDispatch, parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, validateNewTopicRepoDispatchArgs } from '../src/cli/dispatch-args.js';
 import { readMessageWithinContext } from '../src/im/lark/message-read-context.js';
 import { LarkCallTimeoutError, withLarkCallTimeout } from '../src/im/lark/lark-get.js';
 import { buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
@@ -149,7 +149,7 @@ function harness(mode: Mode, options: {
     randomUUID, createHash, buildDispatchHandoffRequest, decodeDispatchBriefBase64,
     SHARED_ROUTE, sharedKey, sharedSpec, authoritativeSharedFailures, computeInputHash,
     findDaemon: () => ({ sharedDispatchProtocol: 'v1' }),
-    parseDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
+    parseDispatchArgs, isNewTopicRepoDispatch, validateNewTopicRepoDispatchArgs, shouldUseLegacyPublishFallback, topicDispatchDirectory, buildDispatchCompletionBrief, buildDispatchKickoffDelivery, buildDispatchMessages, buildProjectDispatchSyncAction,
     buildRepoPrimeText, parseDispatchBotSpec, resolveSendTarget, pickTurnReplyTarget,
     isSilentMessageListenerSession, messageListenerSendBlocked, isDutyTurn,
     isTrustedVcMeetingHostRelayParent, resolveReportRelayFallbackTarget,
@@ -319,7 +319,7 @@ describe('direct topic launches', () => {
       canonicalizeDispatchLaunchKickoff: vi.fn(), resolveCliDispatchSourceCredential: vi.fn(),
       createDispatchLaunchOperationStore: vi.fn(), sharedLaunchStage: vi.fn(), dispatchLaunchInspection: vi.fn(),
       requireSessionById: async (sessionId: string) => ({ sessionId, chatId: 'oc_chat', larkAppId: 'cli_source', followThreadEpoch: 'e1' }),
-      createCliAdapterSync: vi.fn(), createDispatchModelDetector: vi.fn(),
+      createCliAdapterSync: vi.fn(), createDispatchModelProbe: vi.fn(),
       resolveDispatchLaunchSpec: async () => ({ ok: true, requested: { model: 'm' }, effective: { model: 'm' } }),
       recordDispatchFollowThread: record,
       createDispatchLaunchSourceCoordinator: () => ({
@@ -356,7 +356,7 @@ describe('direct topic launches', () => {
       canonicalizeDispatchLaunchKickoff: vi.fn(), resolveCliDispatchSourceCredential: vi.fn(),
       createDispatchLaunchOperationStore: vi.fn(), sharedLaunchStage: vi.fn(), dispatchLaunchInspection: vi.fn(),
       requireSessionById: async (sessionId: string) => ({ sessionId, chatId: 'oc_chat', larkAppId: 'cli_source', followThreadEpoch: 'e1' }),
-      createCliAdapterSync: vi.fn(), createDispatchModelDetector: vi.fn(),
+      createCliAdapterSync: vi.fn(), createDispatchModelProbe: vi.fn(),
       resolveDispatchLaunchSpec: async () => ({ ok: true, requested: { model: 'm' }, effective: { model: 'm' } }),
       recordDispatchFollowThread: record,
       createDispatchLaunchSourceCoordinator: () => ({
@@ -370,6 +370,35 @@ describe('direct topic launches', () => {
     expect(record).toHaveBeenCalledWith(expect.objectContaining({
       sourceTurnId: 'om_new_turn', dispatchId: 'launch',
     }));
+  });
+
+  it('routes new-topic --repo + --model through direct launch with workingDir and rejects unsupported combinations before side effects', async () => {
+    const h = harness('dispatch', { freshTurnId: 'om_source' });
+    const launchRequests: any[] = [];
+    Object.assign(h.state, {
+      isAbsolute: (p: string) => p.startsWith('/'), createDispatchLaunchId: () => 'launch-repo',
+      canonicalizeDispatchLaunchKickoff: (kickoff: any) => kickoff, resolveCliDispatchSourceCredential: vi.fn(),
+      createDispatchLaunchOperationStore: vi.fn(), sharedLaunchStage: vi.fn(), dispatchLaunchInspection: vi.fn(),
+      requireSessionById: async (sessionId: string) => ({ sessionId, chatId: 'oc_chat', larkAppId: 'cli_source', followThreadEpoch: 'e1' }),
+      createCliAdapterSync: vi.fn(), createDispatchModelProbe: vi.fn(),
+      resolveDispatchLaunchSpec: async () => ({ ok: true, requested: { model: 'gemini-4-neon-high' }, effective: { model: 'gemini-4-neon-high' } }),
+      recordDispatchFollowThread: vi.fn(() => true),
+      createDispatchLaunchSourceCoordinator: () => ({
+        prepare: async (request: any) => { launchRequests.push(request); return { ok: true, operation: { state: 'prepared' } }; },
+        start: async () => ({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: h.root } }),
+      }),
+    });
+
+    await h.command(['--session-id', 'source', '--title', 'Repo task', '--repo', '/srv/target', '--model', 'gemini-4-neon-high',
+      '--bot-app', 'cli_target', '--brief', 'task']);
+    expect(launchRequests).toHaveLength(1);
+    expect(launchRequests[0]!.kickoff.workingDir).toBe('/srv/target');
+    expect(launchRequests[0]!.requestedOverride).toEqual({ model: 'gemini-4-neon-high' });
+
+    await expect(h.command(['--session-id', 'source', '--title', 'Bad combo', '--repo', '/srv/target',
+      '--result-delivery', 'publish', '--bot-app', 'cli_target', '--brief', 'task']))
+      .rejects.toThrow('exit:2');
+    expect(launchRequests).toHaveLength(1);
   });
 });
 

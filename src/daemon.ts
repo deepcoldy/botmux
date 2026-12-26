@@ -1025,7 +1025,7 @@ import { buildDispatchHandoffRequest, resolveDispatchHandoffThreadRoot } from '.
 import { recordDispatchRegistryEntry, updateDispatchRegistry, updateDispatchRegistrySync } from './core/dispatch-registry.js';
 import { recordDispatchLastReport } from './core/dispatch-task-tree.js';
 import { initialDispatchLifecycle } from './core/dispatch-lifecycle.js';
-import { applyDispatchLaunchBinding, registerDispatchLaunchBinding } from './core/dispatch-launch-binding.js';
+import { evaluateDispatchLaunchBindingApplication, registerDispatchLaunchBinding } from './core/dispatch-launch-binding.js';
 import { projectCoordinator, resolveProjectGroupCardRuntime } from './services/project-coordinator-runtime.js';
 import { createProjectCardRuntimeSync } from './services/project-card-runtime-sync.js';
 import { listProjectGroups, type ProjectGroupState } from './services/project-group-store.js';
@@ -1199,12 +1199,16 @@ import { findOnlineDaemon, listOnlineDaemons } from './utils/daemon-discovery.js
 import {
   DISPATCH_LAUNCH_ID_RE,
   effectiveOverrideSchema,
-  evaluateDispatchLaunchPolicy,
   requestedOverrideSchema,
 } from './core/dispatch-launch-contract.js';
 import { createDispatchLaunchOperationStore } from './core/dispatch-launch-operation-store.js';
 import { createDispatchLaunchAdmissionStore } from './core/dispatch-launch-admission-store.js';
-import { assertDispatchLaunchWorkerIdentity, isDispatchLaunchWorkerForkAccepted, resolveDispatchLaunchIdentity } from './core/dispatch-launch-identity.js';
+import {
+  assertDispatchLaunchWorkerIdentity,
+  isDispatchLaunchWorkerForkAccepted,
+  resolveDispatchLaunchIdentity,
+  validateDispatchLaunchBindingTarget,
+} from './core/dispatch-launch-identity.js';
 import { createDispatchLaunchTargetCoordinator, type DispatchLaunchTargetCoordinator } from './core/dispatch-launch-target.js';
 import { parseDispatchLaunchIpcBody, type DispatchLaunchIpcMutation } from './core/dispatch-launch-ipc-body.js';
 import { handleDispatchLaunchIpcAction } from './core/dispatch-launch-ipc-action.js';
@@ -12062,7 +12066,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   }
   // Zod-parse both sides at the daemon boundary so a malformed enum, extra key,
   // or missing model can never reach on-disk bindings — nor (via
-  // applyDispatchLaunchBinding) the codex `-c model_reasoning_effort=` argv.
+  // evaluateDispatchLaunchBindingApplication) the codex `-c model_reasoning_effort=` argv.
   // The classic `--repo` path used to trust `as any` truthiness only.
   let requestedLaunch: import('./core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | undefined;
   let effectiveRuntime: import('./core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | undefined;
@@ -12100,23 +12104,37 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   // policy, or a spec that fails the enum/allow-list, must fail closed so
   // untrusted requested strings never enter the on-disk binding or codex argv.
   let policyDigest: string | undefined;
-  if (hasLaunchSpec && effectiveRuntime) {
+  let bindingConfigDigest: string | undefined;
+  if (hasLaunchSpec && requestedLaunch && effectiveRuntime) {
     const targetAppId = targetAppIds[0]!;
     const targetBotCfg = getAllBots().find(bot => bot.config.larkAppId === targetAppId)?.config;
-    const evaluation = evaluateDispatchLaunchPolicy({
-      policy: targetBotCfg?.dispatchLaunchPolicy,
-      sourceLarkAppId: ds.larkAppId,
-      effective: effectiveRuntime,
-    });
-    if (!evaluation.ok) {
+    if (!targetBotCfg) {
       return jsonRes(res, 403, {
         ok: false,
         error: 'dispatch_launch_policy_denied',
-        errorCode: evaluation.errorCode,
-        message: evaluation.message,
+        errorCode: 'POLICY_DENIED',
+        message: 'target has no dispatch launch policy',
       });
     }
-    policyDigest = evaluation.policyDigest;
+    const validation = validateDispatchLaunchBindingTarget({
+      targetBot: targetBotCfg,
+      requested: requestedLaunch,
+      effective: effectiveRuntime,
+      sourceLarkAppId: ds.larkAppId,
+    });
+    if (!validation.ok) {
+      if (validation.reason === 'effective_override_drift') {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_dispatch_launch_spec' });
+      }
+      return jsonRes(res, 403, {
+        ok: false,
+        error: 'dispatch_launch_policy_denied',
+        errorCode: validation.errorCode,
+        message: validation.message,
+      });
+    }
+    policyDigest = validation.policyDigest;
+    bindingConfigDigest = validation.bindingConfigDigest;
   }
 
   const ownerTurn = ds.managedTurnOrigin?.turnId;
@@ -12152,10 +12170,11 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   }
   if (requestedLaunch && effectiveRuntime) {
     registerDispatchLaunchBinding(config.session.dataDir, {
-      version: 1, targetLarkAppId: targetAppIds[0]!, chatId: targetChatId,
+      version: 1, targetLarkAppId: targetAppIds[0]!, sourceLarkAppId: ds.larkAppId, chatId: targetChatId,
       rootMessageId: dispatchRoot, requested: requestedLaunch, effective: effectiveRuntime,
       createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       ...(policyDigest !== undefined ? { policyDigest } : {}),
+      ...(bindingConfigDigest !== undefined ? { bindingConfigDigest } : {}),
     });
   }
   const bindingSecret = loadOrCreateDispatchReportBindingSecret(config.session.dataDir);
@@ -37988,12 +38007,23 @@ async function handleThreadReplyAdmittedInner(
       workflowNodeDaemon.onRegistered(session.sessionId, session.workflowNode);
     }
     fillNativeTopicId(session, scope, parsed.threadId);
-    applyDispatchLaunchBinding(
+    const launchBindingOutcome = evaluateDispatchLaunchBindingApplication(
       config.session.dataDir,
       session,
       larkAppId,
-      getBot(larkAppId).config.dispatchLaunchPolicy,
+      getBot(larkAppId).config,
+      threadTeamTrustAppId,
     );
+    if (launchBindingOutcome.status === 'rejected') {
+      sessionStore.closeSession(session.sessionId);
+      await sessionReply(
+        anchor,
+        `⚠️ 派单启动规格校验失败（${launchBindingOutcome.errorCode}）：${launchBindingOutcome.message}；已拒绝按默认模型降级启动。`,
+        'text',
+        larkAppId,
+      ).catch(() => undefined);
+      return;
+    }
     const groupChatName = await groupChatNamePromise;
     const displayName = groupChatName ?? await traceChatNamePromise;
     if (displayName) session.chatDisplayName = displayName;
@@ -40066,12 +40096,23 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         session.lastMessageAt = new Date(now).toISOString();
         session.scope = scope;
         fillNativeTopicId(session, scope, parsed.threadId);
-        applyDispatchLaunchBinding(
+        const launchBindingOutcome = evaluateDispatchLaunchBindingApplication(
           config.session.dataDir,
           session,
           larkAppId,
-          getBot(larkAppId).config.dispatchLaunchPolicy,
+          getBot(larkAppId).config,
+          teamTrustAppId,
         );
+        if (launchBindingOutcome.status === 'rejected') {
+          sessionStore.closeSession(session.sessionId);
+          await sessionReply(
+            anchor,
+            `⚠️ 派单启动规格校验失败（${launchBindingOutcome.errorCode}）：${launchBindingOutcome.message}；已拒绝按默认模型降级启动。`,
+            'text',
+            larkAppId,
+          ).catch(() => undefined);
+          return true;
+        }
         // Twin of the new-topic pre-create block: resolve the pinned dir for
         // EVERY session-needing daemon command, not just `/repo`, and skip the
         // pin when it would have meant auto-worktree. This record becomes the
@@ -43300,6 +43341,19 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         larkAppId: cfg.larkAppId, cliId: cfg.cliId, model: cfg.model,
         reasoningEffort: cfg.reasoningEffort, policy: cfg.dispatchLaunchPolicy,
       },
+      resolveLiveTarget: () => {
+        const live = getBot(cfg.larkAppId).config;
+        return {
+          target: {
+            larkAppId: live.larkAppId,
+            cliId: live.cliId,
+            model: live.model,
+            reasoningEffort: live.reasoningEffort,
+            policy: live.dispatchLaunchPolicy,
+          },
+          resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(live, targetDefaults),
+        };
+      },
       operationStore, admissionStore, now: () => new Date(),
       resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(getBot(cfg.larkAppId).config, targetDefaults),
       resolvePolicy: () => getBot(cfg.larkAppId).config.dispatchLaunchPolicy,
@@ -43328,6 +43382,24 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         if (sessionStore.listSessionsStrict().some(s => s.rootMessageId === rootMessageId && s.scope !== 'chat'
             && (s.dispatchLaunchId !== operation.dispatchId || s.status !== 'active'))) {
           return { ok: false, errorCode: 'ROOT_CONFLICT', message: 'target bot already has a session in this topic' };
+        }
+        const sandbox = resolveSandboxMode({ configSandbox: live.sandbox, readIsolation: live.readIsolation, envValue: process.env.BOTMUX_SANDBOX });
+        if (!isAbsolute(workingDir) || live.assistantMode || sandbox === 'scratch') {
+          return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'target requires an absolute, selectable host directory' };
+        }
+        const checked = checkBotWorkingDir(live, workingDir);
+        if (!checked.ok) return { ok: false, errorCode: 'WORKDIR_REQUIRED', message: describeBotWorkingDirRefusal(checked) };
+        return { ok: true, workingDir: checked.path };
+      },
+      resolveRequestedWorkingDir: async (operation, sourceOpenId, chatType) => {
+        const workingDir = operation.kickoff.payload.workingDir!;
+        const live = getBot(cfg.larkAppId).config;
+        if (!operation.sourceProofVerified || !botAcceptsSlashFromBots(cfg.larkAppId) || grantCommandRestriction(cfg.larkAppId, operation.chatId, sourceOpenId).blocked
+            || !canRunAuthenticatedLocalBotDaemonCommand({
+              larkAppId: cfg.larkAppId, chatId: operation.chatId, senderOpenId: sourceOpenId,
+              senderAppId: operation.sourceLarkAppId, cmd: '/repo', chatType,
+            })) {
+          return { ok: false, errorCode: 'POLICY_DENIED', message: 'source bot lacks target /repo permission' };
         }
         const sandbox = resolveSandboxMode({ configSandbox: live.sandbox, readIsolation: live.readIsolation, envValue: process.env.BOTMUX_SANDBOX });
         if (!isAbsolute(workingDir) || live.assistantMode || sandbox === 'scratch') {

@@ -634,4 +634,264 @@ describe('dispatch launch target coordinator', () => {
     expect(operationStore.get(DISPATCH_ID)).toMatchObject({ state: 'delivery_unknown', errorCode: 'DELIVERY_UNKNOWN' });
     expect(admissionStore.get(DISPATCH_ID)).toMatchObject({ state: 'released' });
   });
+
+  it('supports new-topic --repo alone (target defaults) with verified source proof and rechecks directory at start', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-new-topic-repo-'));
+    const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
+    const admissionStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
+    const checkDir = vi.fn(async () => ({ ok: true as const, workingDir: '/canonical/override-repo' }));
+    const ensureRoot = vi.fn(async () => 'om_new_root');
+    const ensureSession = vi.fn(async () => ({ sessionId: 'target-session' }));
+    const ensureWorker = vi.fn(async () => ({ kickoffTurnId: 'source-turn', workerGeneration: 1 }));
+    const agyIdentity: DispatchLaunchIdentityV1 = { ...identity, cliId: 'antigravity', executable: 'agy' };
+    const coordinator = createDispatchLaunchTargetCoordinator({
+      target: { larkAppId: 'cli_target', cliId: 'antigravity' },
+      operationStore, admissionStore, now: () => new Date('2026-09-03T10:00:00.000Z'),
+      resolveIdentity: () => agyIdentity,
+      resolveWorkingDir: () => '/default/workdir',
+      resolveRequestedWorkingDir: checkDir,
+      resolveChatType: async () => 'group',
+      capacityAvailable: () => true,
+      resolveSourceOpenId: async () => 'ou_source',
+      authorizeTalk: () => ({ allowed: true, reason: 'sameOwnerBot' }),
+      consumeQuotaOnce: async () => ({ allow: true }),
+      ensureRoot, ensureSession, ensureWorker,
+    });
+    const req: DispatchLaunchPrepareRequestV1 = {
+      ...request(),
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Repo Task', brief: 'Work in custom repo', sourceDisplay: 'Coordinator',
+        targetLarkAppId: 'cli_target', workingDir: '/workspace/override-repo',
+      }),
+      requestedOverride: null,
+    };
+
+    // Unverified source proof fails closed before directory check or admission.
+    expect(await coordinator.prepare(req)).toMatchObject({ ok: false, errorCode: 'UNAUTHORIZED_SOURCE' });
+    expect(checkDir).not.toHaveBeenCalled();
+
+    // Verified source proof succeeds and pins the verified directory onto admission.
+    const req2: DispatchLaunchPrepareRequestV1 = { ...req, dispatchId: `dl_${'7'.repeat(32)}` };
+    const prepared = await coordinator.prepare(req2, { sourceProofVerified: true });
+    expect(prepared).toMatchObject({ ok: true, operation: { state: 'prepared', effectiveOverride: null } });
+    expect(admissionStore.get(req2.dispatchId)?.workingDir).toBe('/canonical/override-repo');
+
+    const started = await coordinator.start({
+      schemaVersion: 1, protocol: 'v1', dispatchId: req2.dispatchId,
+      kickoffDigest: req2.kickoff.digest, policyDigest: agyIdentity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(agyIdentity),
+    });
+    expect(started).toMatchObject({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: 'om_new_root' } });
+    expect(checkDir).toHaveBeenCalledTimes(2);
+    expect(ensureRoot).toHaveBeenCalledTimes(1);
+    expect(ensureWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects a changed canonical working directory between prepare and start', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-repo-dir-drift-'));
+    const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
+    const admissionStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
+    const checkDir = vi.fn()
+      .mockResolvedValueOnce({ ok: true as const, workingDir: '/canonical/a' })
+      .mockResolvedValueOnce({ ok: true as const, workingDir: '/canonical/b' });
+    const ensureRoot = vi.fn(async () => 'om_root');
+    const ensureWorker = vi.fn(async () => ({ kickoffTurnId: 'turn', workerGeneration: 1 }));
+    const claudeIdentity: DispatchLaunchIdentityV1 = { ...identity, cliId: 'claude-code', executable: 'claude' };
+    const coordinator = createDispatchLaunchTargetCoordinator({
+      target: { larkAppId: 'cli_target', cliId: 'claude-code' },
+      operationStore, admissionStore, now: () => new Date('2026-09-03T10:00:00.000Z'),
+      resolveIdentity: () => claudeIdentity,
+      resolveWorkingDir: () => '/default/workdir',
+      resolveRequestedWorkingDir: checkDir,
+      resolveChatType: async () => 'group',
+      capacityAvailable: () => true,
+      resolveSourceOpenId: async () => 'ou_source',
+      authorizeTalk: () => ({ allowed: true, reason: 'sameOwnerBot' }),
+      consumeQuotaOnce: async () => ({ allow: true }),
+      ensureRoot, ensureSession: async () => ({ sessionId: 'session' }), ensureWorker,
+    });
+    const req: DispatchLaunchPrepareRequestV1 = {
+      ...request(),
+      dispatchId: `dl_${'d'.repeat(32)}`,
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Repo drift', brief: 'Work', sourceDisplay: 'Coordinator',
+        targetLarkAppId: 'cli_target', workingDir: '/workspace/a',
+      }),
+      requestedOverride: null,
+    };
+
+    await expect(coordinator.prepare(req, { sourceProofVerified: true }))
+      .resolves.toMatchObject({ ok: true, operation: { state: 'prepared' } });
+    const started = await coordinator.start({
+      schemaVersion: 1, protocol: 'v1', dispatchId: req.dispatchId,
+      kickoffDigest: req.kickoff.digest, policyDigest: claudeIdentity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(claudeIdentity),
+    });
+    expect(started).toMatchObject({ ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'target directory changed' });
+    expect(ensureRoot).not.toHaveBeenCalled();
+    expect(ensureWorker).not.toHaveBeenCalled();
+    expect(operationStore.get(req.dispatchId)).toMatchObject({ state: 'failed', errorCode: 'WORKDIR_REQUIRED' });
+  });
+
+  it('supports combined new-topic --repo + --model on antigravity and claude-code, and refuses directory revocation at start', async () => {
+    const agyPolicy: DispatchLaunchPolicyV1 = {
+      schemaVersion: 1, enabled: true, allowedSourceAppIds: ['cli_source'],
+      allowedModels: ['gemini-4-neon-xhigh'], allowedReasoningEfforts: [],
+    };
+    const agyIdentity: DispatchLaunchIdentityV1 = {
+      ...identity, cliId: 'antigravity', executable: 'agy',
+      policyDigest: dispatchLaunchPolicyDigest(agyPolicy),
+    };
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-combo-'));
+    const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
+    const admissionStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
+    const checkDir = vi.fn()
+      .mockResolvedValueOnce({ ok: true as const, workingDir: '/canonical/project-a' })
+      .mockResolvedValueOnce({ ok: true as const, workingDir: '/canonical/project-a' })
+      .mockResolvedValueOnce({ ok: true as const, workingDir: '/canonical/project-b' })
+      .mockResolvedValueOnce({ ok: false as const, errorCode: 'WORKDIR_REQUIRED' as const, message: 'dir outside range' });
+    const ensureWorker = vi.fn(async () => ({ kickoffTurnId: 'source-turn', workerGeneration: 1 }));
+    const coordinator = createDispatchLaunchTargetCoordinator({
+      target: { larkAppId: 'cli_target', cliId: 'antigravity', model: 'gemini-4-neon', reasoningEffort: 'high', policy: agyPolicy },
+      operationStore, admissionStore, now: () => new Date('2026-09-03T10:00:00.000Z'),
+      resolveIdentity: () => agyIdentity,
+      resolveWorkingDir: () => '/default/workdir',
+      resolveRequestedWorkingDir: checkDir,
+      resolveChatType: async () => 'group',
+      capacityAvailable: () => true,
+      resolveSourceOpenId: async () => 'ou_source',
+      authorizeTalk: () => ({ allowed: true, reason: 'sameOwnerBot' }),
+      consumeQuotaOnce: async () => ({ allow: true }),
+      ensureRoot: async () => 'om_combo_root',
+      ensureSession: async () => ({ sessionId: 'combo-session' }),
+      ensureWorker,
+    });
+
+    const comboReq: DispatchLaunchPrepareRequestV1 = {
+      ...request(),
+      dispatchId: `dl_${'8'.repeat(32)}`,
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Combo', brief: 'Run in project-a with xhigh model', sourceDisplay: 'Coordinator',
+        targetLarkAppId: 'cli_target', workingDir: '/workspace/project-a',
+      }),
+      requestedOverride: { model: 'gemini-4-neon-xhigh' },
+    };
+    const prepared = await coordinator.prepare(comboReq, { sourceProofVerified: true });
+    expect(prepared).toMatchObject({
+      ok: true,
+      operation: { state: 'prepared', effectiveOverride: { model: 'gemini-4-neon-xhigh' } },
+    });
+    expect(prepared.ok && 'effectiveOverride' in prepared.operation && prepared.operation.effectiveOverride?.reasoningEffort).toBeUndefined();
+    expect(admissionStore.get(comboReq.dispatchId)?.workingDir).toBe('/canonical/project-a');
+    expect(await coordinator.start({
+      schemaVersion: 1, protocol: 'v1', dispatchId: comboReq.dispatchId,
+      kickoffDigest: comboReq.kickoff.digest, policyDigest: agyIdentity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(agyIdentity),
+    })).toMatchObject({ ok: true, operation: { state: 'awaiting_proof', rootMessageId: 'om_combo_root' } });
+    expect(ensureWorker).toHaveBeenCalledTimes(1);
+
+    // If directory authorization is revoked between prepare and start, start fails closed.
+    const revokedReq: DispatchLaunchPrepareRequestV1 = {
+      ...comboReq,
+      dispatchId: `dl_${'9'.repeat(32)}`,
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Combo 2', brief: 'Revoked dir', sourceDisplay: 'Coordinator',
+        targetLarkAppId: 'cli_target', workingDir: '/workspace/project-b',
+      }),
+    };
+    expect((await coordinator.prepare(revokedReq, { sourceProofVerified: true })).ok).toBe(true);
+    expect(await coordinator.start({
+      schemaVersion: 1, protocol: 'v1', dispatchId: revokedReq.dispatchId,
+      kickoffDigest: revokedReq.kickoff.digest, policyDigest: agyIdentity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(agyIdentity),
+    })).toMatchObject({ ok: false, errorCode: 'WORKDIR_REQUIRED' });
+    expect(ensureWorker).toHaveBeenCalledTimes(1);
+  });
+
+  it('rejects existingAppServer bots with UNSUPPORTED_HARNESS on dispatch launch override', async () => {
+    const agyPolicy: DispatchLaunchPolicyV1 = {
+      schemaVersion: 1, enabled: true, allowedSourceAppIds: ['cli_source'],
+      allowedModels: ['gemini-4-neon-high'], allowedReasoningEfforts: [],
+    };
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-shared-reject-'));
+    const coordinator = createDispatchLaunchTargetCoordinator({
+      target: { larkAppId: 'cli_target', cliId: 'antigravity', policy: agyPolicy },
+      operationStore: createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' }),
+      admissionStore: createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' }),
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity({
+        larkAppId: 'cli_target',
+        cliId: 'antigravity',
+        existingAppServer: { newTopics: 'create' },
+        dispatchLaunchPolicy: agyPolicy,
+      } as unknown as BotConfig, targetDefaults),
+      resolveWorkingDir: () => '/default',
+      resolveChatType: async () => 'group',
+      capacityAvailable: () => true,
+      resolveSourceOpenId: async () => 'ou_source',
+      authorizeTalk: () => ({ allowed: true, reason: 'sameOwnerBot' }),
+      consumeQuotaOnce: async () => ({ allow: true }),
+      ensureRoot: async () => 'om_never',
+      ensureSession: async () => ({ sessionId: 'never' }),
+      ensureWorker: async () => ({ kickoffTurnId: 'never', workerGeneration: 1 }),
+    });
+    const req: DispatchLaunchPrepareRequestV1 = {
+      ...request(),
+      dispatchId: `dl_${'c'.repeat(32)}`,
+      requestedOverride: { model: 'gemini-4-neon-high' },
+    };
+    expect(await coordinator.prepare(req, { sourceProofVerified: true })).toMatchObject({
+      ok: false,
+      errorCode: 'UNSUPPORTED_HARNESS',
+      message: expect.stringContaining('existing app server'),
+    });
+  });
+
+  it('new-topic --repo alone distinguishes absent policy (allowed) from disabled or source-excluded policy (denied)', async () => {
+    const mkRepoReq = (hex: string): DispatchLaunchPrepareRequestV1 => ({
+      ...request(),
+      dispatchId: `dl_${hex.repeat(32)}`,
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Repo Policy', brief: 'Work', sourceDisplay: 'Source',
+        targetLarkAppId: 'cli_target', workingDir: '/workspace/proj',
+      }),
+      requestedOverride: null,
+    });
+    const run = async (policyConfig?: DispatchLaunchPolicyV1, hex = 'e') => {
+      const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-repo-pol-'));
+      const agyIdentity: DispatchLaunchIdentityV1 = {
+        ...identity, cliId: 'antigravity', executable: 'agy',
+        policyDigest: policyConfig ? dispatchLaunchPolicyDigest(policyConfig) : identity.policyDigest,
+      };
+      const coordinator = createDispatchLaunchTargetCoordinator({
+        target: { larkAppId: 'cli_target', cliId: 'antigravity', ...(policyConfig ? { policy: policyConfig } : {}) },
+        operationStore: createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' }),
+        admissionStore: createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' }),
+        now: () => new Date('2026-09-03T10:00:00.000Z'),
+        resolveIdentity: () => agyIdentity,
+        resolveWorkingDir: () => '/default',
+        resolveRequestedWorkingDir: async () => ({ ok: true as const, workingDir: '/canonical/proj' }),
+        resolveChatType: async () => 'group',
+        capacityAvailable: () => true,
+        resolveSourceOpenId: async () => 'ou_source',
+        authorizeTalk: () => ({ allowed: true, reason: 'sameOwnerBot' }),
+        consumeQuotaOnce: async () => ({ allow: true }),
+        ensureRoot: async () => 'om_root',
+        ensureSession: async () => ({ sessionId: 'sess' }),
+        ensureWorker: async () => ({ kickoffTurnId: 'source-turn', workerGeneration: 1 }),
+      });
+      return coordinator.prepare(mkRepoReq(hex), { sourceProofVerified: true });
+    };
+
+    // Absent policy: allowed via target defaults + /repo permission.
+    expect(await run(undefined, 'a')).toMatchObject({ ok: true, operation: { state: 'prepared' } });
+    // Explicitly disabled policy: denied.
+    expect(await run({
+      schemaVersion: 1, enabled: false, allowedSourceAppIds: ['cli_source'], allowedModels: [], allowedReasoningEfforts: [],
+    }, 'b')).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'dispatchLaunchPolicy is disabled' });
+    // Enabled policy excluding source: denied.
+    expect(await run({
+      schemaVersion: 1, enabled: true, allowedSourceAppIds: ['cli_other'], allowedModels: [], allowedReasoningEfforts: [],
+    }, 'c')).toMatchObject({ ok: false, errorCode: 'POLICY_DENIED', message: 'source is not in dispatchLaunchPolicy.allowedSourceAppIds' });
+  });
 });

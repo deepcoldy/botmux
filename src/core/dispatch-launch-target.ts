@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import {
   DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION,
   DISPATCH_LAUNCH_OPERATION_SCHEMA_VERSION,
+  dispatchLaunchHasDirectoryOverride,
   dispatchLaunchIdentityDigest,
   evaluateDispatchLaunchPolicy,
   resolveDispatchLaunchOverride,
@@ -27,6 +28,13 @@ export interface DispatchLaunchTargetConfig {
 
 export interface DispatchLaunchTargetDependencies {
   target: DispatchLaunchTargetConfig;
+  /** Optional live target snapshot getter so `prepare` and `start` evaluate
+   *  override resolution, policy, and launch identity from the same live
+   *  `BotConfig` generation after hot reloads. */
+  resolveLiveTarget?(): {
+    target: DispatchLaunchTargetConfig;
+    resolveIdentity(targetDefaults?: boolean): DispatchLaunchIdentityV1;
+  };
   operationStore: DispatchLaunchOperationStore;
   admissionStore: DispatchLaunchAdmissionStore;
   now(): Date;
@@ -36,6 +44,11 @@ export interface DispatchLaunchTargetDependencies {
   resolveWorkingDir(chatId: string): Promise<string | undefined> | string | undefined;
   resolveTopicStart?(operation: DispatchLaunchOperationV1, sourceOpenId: string):
     Promise<{ ok: true; workingDir: string } | DispatchLaunchFailure>;
+  resolveRequestedWorkingDir?(
+    operation: DispatchLaunchOperationV1,
+    sourceOpenId: string,
+    chatType: 'group' | 'p2p',
+  ): Promise<{ ok: true; workingDir: string } | DispatchLaunchFailure>;
   resolveChatType(chatId: string): Promise<'group' | 'p2p' | undefined>;
   capacityAvailable(): boolean;
   resolveSourceOpenId(chatId: string, sourceLarkAppId: string): Promise<string>;
@@ -176,18 +189,25 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     if (created.state === 'prepared' || created.state === 'starting' || created.state === 'awaiting_proof' || terminal(created)) {
       return { ok: true, operation: created };
     }
-    if (created.kickoff.payload.topicStart && created.sourceProofVerified !== true) {
+    if (dispatchLaunchHasDirectoryOverride(created.kickoff.payload) && created.sourceProofVerified !== true) {
       failOperation(created, 'UNAUTHORIZED_SOURCE');
-      return fail('UNAUTHORIZED_SOURCE', 'topic start requires verified source app proof');
+      return fail('UNAUTHORIZED_SOURCE', 'directory override launch requires verified source app proof');
     }
 
     const targetDefaults = request.requestedOverride === null;
+    // Read one live target snapshot when supplied so override resolution,
+    // policy evaluation, and identity derivation cannot split across a hot reload.
+    const live = deps.resolveLiveTarget?.();
+    const liveTarget = live ? live.target : deps.target;
     // An injected getter is authoritative even when the live policy is absent;
     // falling back to the boot snapshot on undefined would revive a removed policy.
-    const targetPolicy = deps.resolvePolicy ? deps.resolvePolicy() : deps.target.policy;
-    if (targetDefaults && (!created.kickoff.payload.topicStart || request.source.callerUnionId)) {
+    const targetPolicy = live
+      ? liveTarget.policy
+      : (deps.resolvePolicy ? deps.resolvePolicy() : deps.target.policy);
+    const resolveIdentity = live ? live.resolveIdentity : deps.resolveIdentity;
+    if (targetDefaults && (!dispatchLaunchHasDirectoryOverride(created.kickoff.payload) || request.source.callerUnionId)) {
       failOperation(created, 'BAD_REQUEST');
-      return fail('BAD_REQUEST', 'target defaults require an authenticated topic start without caller delegation');
+      return fail('BAD_REQUEST', 'target defaults require an authenticated directory override without caller delegation');
     }
     if (targetDefaults && (targetPolicy || created.kickoff.payload.topicStart?.shared) &&
         (!targetPolicy?.enabled || !targetPolicy.allowedSourceAppIds.includes(request.source.larkAppId))) {
@@ -196,12 +216,12 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
         : !targetPolicy.enabled ? 'dispatchLaunchPolicy is disabled' : 'source is not in dispatchLaunchPolicy.allowedSourceAppIds');
     }
     const resolved = request.requestedOverride === null ? { ok: true as const, effective: null } : resolveDispatchLaunchOverride({
-      cliId: deps.target.cliId, requested: request.requestedOverride,
-      targetModel: deps.target.model, targetReasoningEffort: deps.target.reasoningEffort,
+      cliId: liveTarget.cliId, requested: request.requestedOverride,
+      targetModel: liveTarget.model, targetReasoningEffort: liveTarget.reasoningEffort,
     });
     if (!resolved.ok) { failOperation(created, resolved.errorCode); return resolved; }
     let identity: DispatchLaunchIdentityV1;
-    try { identity = deps.resolveIdentity(targetDefaults); }
+    try { identity = resolveIdentity(targetDefaults); }
     catch (error) { failOperation(created, 'UNSUPPORTED_HARNESS'); return fail('UNSUPPORTED_HARNESS', error instanceof Error ? error.message : String(error)); }
     // Directory selection is authorized by the target's existing /repo check.
     // An explicit model override additionally requires the managed launch policy.
@@ -270,7 +290,15 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       ? await deps.resolveTopicStart?.(created, sourceOpenId) ?? fail('PROTOCOL_UNSUPPORTED', 'target does not support topic starts')
       : undefined;
     if (topic && !topic.ok) { failOperation(created, topic.errorCode); return topic; }
-    const workingDir = topic ? topic.workingDir : await deps.resolveWorkingDir(request.chatId);
+    const requestedDir = !topic && request.kickoff.payload.workingDir
+      ? await deps.resolveRequestedWorkingDir?.(created, sourceOpenId, chatType) ?? fail('PROTOCOL_UNSUPPORTED', 'target does not support working directory overrides')
+      : undefined;
+    if (requestedDir && !requestedDir.ok) { failOperation(created, requestedDir.errorCode); return requestedDir; }
+    const workingDir = topic
+      ? topic.workingDir
+      : requestedDir
+        ? requestedDir.workingDir
+        : await deps.resolveWorkingDir(request.chatId);
     if (!workingDir) { failOperation(created, 'WORKDIR_REQUIRED'); return fail('WORKDIR_REQUIRED', 'target has no concrete working directory'); }
 
     deps.admissionStore.authorize({
@@ -320,12 +348,15 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       });
       return { ok: true, operation };
     }
-    if (operation.kickoff.payload.topicStart && operation.sourceProofVerified !== true) {
+    if (dispatchLaunchHasDirectoryOverride(operation.kickoff.payload) && operation.sourceProofVerified !== true) {
       operation = failOperation(operation, 'UNAUTHORIZED_SOURCE');
       return { ok: true, operation };
     }
+    const liveStart = deps.resolveLiveTarget?.();
     if (operation.kickoff.payload.topicStart?.shared) {
-      const currentPolicy = deps.resolvePolicy ? deps.resolvePolicy() : deps.target.policy;
+      const currentPolicy = liveStart
+        ? liveStart.target.policy
+        : (deps.resolvePolicy ? deps.resolvePolicy() : deps.target.policy);
       if (!currentPolicy?.enabled || !currentPolicy.allowedSourceAppIds.includes(operation.sourceLarkAppId)) {
         // Persist the terminal operation, but return a concrete failure envelope
         // so the source/CLI labels this as a fresh start refusal (stage=start)
@@ -341,7 +372,7 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
       return { ok: true, operation };
     }
     let currentIdentity: DispatchLaunchIdentityV1;
-    try { currentIdentity = deps.resolveIdentity(operation.requestedOverride === null); }
+    try { currentIdentity = (liveStart ? liveStart.resolveIdentity : deps.resolveIdentity)(operation.requestedOverride === null); }
     catch {
       // A persisted starting row may already own a root, session, or worker
       // attempt. Without its generation checkpoint we cannot prove delivery;
@@ -378,6 +409,17 @@ export function createDispatchLaunchTargetCoordinator(deps: DispatchLaunchTarget
     }
     if (starting.kickoff.payload.topicStart) {
       const checked = await deps.resolveTopicStart?.(starting, admission.sourceOpenId);
+      if (!checked?.ok || checked.workingDir !== admission.workingDir) {
+        const refusal = checked && !checked.ok ? checked : fail('WORKDIR_REQUIRED', 'target directory changed');
+        failOperation(starting, refusal.errorCode);
+        return refusal;
+      }
+    } else if (starting.kickoff.payload.workingDir) {
+      const checked = await deps.resolveRequestedWorkingDir?.(
+        starting,
+        admission.sourceOpenId,
+        admission.chatType ?? 'group',
+      );
       if (!checked?.ok || checked.workingDir !== admission.workingDir) {
         const refusal = checked && !checked.ok ? checked : fail('WORKDIR_REQUIRED', 'target directory changed');
         failOperation(starting, refusal.errorCode);

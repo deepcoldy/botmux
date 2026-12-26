@@ -110,4 +110,190 @@ describe('dispatch launch live target policy', () => {
     });
     expect(worker).not.toHaveBeenCalled();
   });
+
+  function makeLiveCoordinator(appId: string, initial: BotConfig) {
+    registerBot(initial);
+    const dataDir = mkdtempSync(join(tmpdir(), `dispatch-live-target-${appId}-`));
+    const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: appId });
+    const coordinator = createDispatchLaunchTargetCoordinator({
+      target: {
+        larkAppId: appId,
+        cliId: initial.cliId,
+        model: initial.model,
+        reasoningEffort: initial.reasoningEffort,
+        policy: initial.dispatchLaunchPolicy,
+      },
+      resolveLiveTarget: () => {
+        const live = getBot(appId).config;
+        return {
+          target: {
+            larkAppId: live.larkAppId,
+            cliId: live.cliId,
+            model: live.model,
+            reasoningEffort: live.reasoningEffort,
+            policy: live.dispatchLaunchPolicy,
+          },
+          resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(live, targetDefaults),
+        };
+      },
+      operationStore,
+      admissionStore: createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: appId }),
+      now: () => new Date('2026-09-03T10:00:00.000Z'),
+      resolveIdentity: targetDefaults => resolveDispatchLaunchIdentity(getBot(appId).config, targetDefaults),
+      resolvePolicy: () => getBot(appId).config.dispatchLaunchPolicy,
+      resolveWorkingDir: () => '/workspace/live',
+      resolveChatType: async () => 'group' as const,
+      capacityAvailable: () => true,
+      resolveSourceOpenId: async () => 'ou_source',
+      authorizeTalk: () => ({ allowed: true, reason: 'chatGrant' }),
+      consumeQuotaOnce: async () => ({ allow: true }),
+      ensureRoot: async () => 'om_root',
+      ensureSession: async () => ({ sessionId: 'target-session' }),
+      ensureWorker: async () => ({ kickoffTurnId: 'source-turn', workerGeneration: 1 }),
+    });
+    return { coordinator, operationStore };
+  }
+
+  it('evaluates override against live cliId after hot-reloading Antigravity to Claude Code (rejects haiku + high)', async () => {
+    const appId = 'cli_LiveHarnessReload';
+    const initial = {
+      larkAppId: appId,
+      larkAppSecret: 'test-secret',
+      cliId: 'antigravity',
+      model: 'gemini-4-neon',
+      reasoningEffort: 'medium',
+      backendType: 'tmux',
+      dispatchLaunchPolicy: policy({
+        allowedModels: ['gemini-4-neon', 'haiku'],
+        allowedReasoningEfforts: ['medium', 'high'],
+      }),
+    } as BotConfig;
+    const { coordinator } = makeLiveCoordinator(appId, initial);
+
+    hotReloadBotConfigSnapshot(appId, {
+      ...initial,
+      cliId: 'claude-code',
+      model: 'opus',
+    });
+
+    const prepared = await coordinator.prepare({
+      schemaVersion: 1,
+      protocol: 'v1',
+      dispatchId: `dl_${'1'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 'source-session', turnId: 'source-turn' },
+      targetLarkAppId: appId,
+      chatId: 'oc_chat',
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Task', brief: 'Do work', sourceDisplay: 'Source', targetLarkAppId: appId,
+      }),
+      requestedOverride: { model: 'haiku', reasoningEffort: 'high' },
+      expiresAt: '2026-09-03T11:00:00.000Z',
+    }, { sourceProofVerified: true });
+
+    expect(prepared).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+  });
+
+  it('evaluates effort-only override against live default model after hot-reloading Opus to Haiku', async () => {
+    const appId = 'cli_LiveModelReload';
+    const initial = {
+      larkAppId: appId,
+      larkAppSecret: 'test-secret',
+      cliId: 'claude-code',
+      model: 'opus',
+      reasoningEffort: 'medium',
+      backendType: 'tmux',
+      dispatchLaunchPolicy: policy({
+        allowedModels: ['opus', 'haiku'],
+        allowedReasoningEfforts: ['medium', 'high'],
+      }),
+    } as BotConfig;
+    const { coordinator } = makeLiveCoordinator(appId, initial);
+
+    hotReloadBotConfigSnapshot(appId, {
+      ...initial,
+      model: 'haiku',
+      reasoningEffort: undefined,
+    });
+
+    const prepared = await coordinator.prepare({
+      schemaVersion: 1,
+      protocol: 'v1',
+      dispatchId: `dl_${'2'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 'source-session', turnId: 'source-turn' },
+      targetLarkAppId: appId,
+      chatId: 'oc_chat',
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Task', brief: 'Do work', sourceDisplay: 'Source', targetLarkAppId: appId,
+      }),
+      requestedOverride: { reasoningEffort: 'high' },
+      expiresAt: '2026-09-03T11:00:00.000Z',
+    }, { sourceProofVerified: true });
+
+    expect(prepared).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+  });
+
+  it('evaluates inherited default reasoningEffort against live config after hot reload', async () => {
+    const appId = 'cli_LiveEffortReload';
+    const initial = {
+      larkAppId: appId,
+      larkAppSecret: 'test-secret',
+      cliId: 'codex',
+      model: 'gpt-5.6-sol',
+      reasoningEffort: 'medium',
+      backendType: 'tmux',
+      dispatchLaunchPolicy: policy({
+        allowedModels: ['gpt-5.6-sol', 'gpt-5.4'],
+        allowedReasoningEfforts: ['medium', 'high', 'ultra'],
+      }),
+    } as BotConfig;
+    const { coordinator } = makeLiveCoordinator(appId, initial);
+
+    // Hot-reload default effort to ultra: model-only override to gpt-5.4 must
+    // see live ultra and fail closed instead of inheriting boot-time medium.
+    hotReloadBotConfigSnapshot(appId, {
+      ...initial,
+      reasoningEffort: 'ultra',
+    });
+    const rejected = await coordinator.prepare({
+      schemaVersion: 1,
+      protocol: 'v1',
+      dispatchId: `dl_${'3'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 'source-session', turnId: 'source-turn' },
+      targetLarkAppId: appId,
+      chatId: 'oc_chat',
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Task', brief: 'Do work', sourceDisplay: 'Source', targetLarkAppId: appId,
+      }),
+      requestedOverride: { model: 'gpt-5.4' },
+      expiresAt: '2026-09-03T11:00:00.000Z',
+    }, { sourceProofVerified: true });
+    expect(rejected).toMatchObject({ ok: false, errorCode: 'INVALID_MODEL_EFFORT_COMBINATION' });
+
+    // Hot-reload default effort to high: model-only override to gpt-5.4 must
+    // inherit live high and match the live identity digest.
+    hotReloadBotConfigSnapshot(appId, {
+      ...initial,
+      reasoningEffort: 'high',
+    });
+    const accepted = await coordinator.prepare({
+      schemaVersion: 1,
+      protocol: 'v1',
+      dispatchId: `dl_${'4'.repeat(32)}`,
+      source: { larkAppId: 'cli_source', sessionId: 'source-session', turnId: 'source-turn' },
+      targetLarkAppId: appId,
+      chatId: 'oc_chat',
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Task', brief: 'Do work', sourceDisplay: 'Source', targetLarkAppId: appId,
+      }),
+      requestedOverride: { model: 'gpt-5.4' },
+      expiresAt: '2026-09-03T11:00:00.000Z',
+    }, { sourceProofVerified: true });
+    expect(accepted).toMatchObject({
+      ok: true,
+      operation: {
+        state: 'prepared',
+        effectiveOverride: { model: 'gpt-5.4', reasoningEffort: 'high' },
+      },
+    });
+  });
 });
