@@ -9165,6 +9165,23 @@ export function WorkingDirSection(props: {
     });
   }
 
+  // Agent workspace 托管时目录字段在 inert 锁内，且可能与服务端 Agent 配置漂移。
+  // 锁外的 topic 保存只走 card-prefs 稀疏单字段链路：绝不回带旧的 mode/workingDir
+  // 快照，以免一次模型选择保存删掉 Agent 托管目录（card-prefs 只 patch 提交键）。
+  async function saveTopicOnly(): Promise<void> {
+    setStatus(null);
+    await saveBotField({
+      request: () => props.putCardPref({ topicStartConfirm }),
+      strict: false,
+      setStatus,
+      setBusy,
+      saved: tr('botDefaults.cardPrefSaved'),
+    });
+  }
+
+  const topicDirty = manageTopicStartConfirm
+    && topicStartConfirm !== (bot.topicStartConfirm === true);
+
   const workingDirDirty = mode !== initial.mode
     || workingDir.trim() !== initial.workingDir.trim()
     || (manageTopicStartConfirm && topicStartConfirm !== (bot.topicStartConfirm === true))
@@ -9224,7 +9241,7 @@ export function WorkingDirSection(props: {
         <div className="bd-wd-topic-unlocked" data-wd-topic-unlocked>
           <TopicStartConfirmRow checked={topicStartConfirm} disabled={busy}
             onChange={checked => setTopicStartConfirm(checked)} />
-          <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} dirty={workingDirDirty} onSave={()=>void save()}/>
+          <BotSettingActions action="save-working-dir" label={tr('botDefaults.save')} busy={busy} dirty={topicDirty} onSave={()=>void saveTopicOnly()}/>
         </div>
       ) : null}
       {props.capabilities?.autoStart !== false && !props.onOpenOncall && <div>

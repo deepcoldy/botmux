@@ -165,12 +165,13 @@ describe('WorkingDirSection launch-model confirmation sub-switch', () => {
     patchBot: ReturnType<typeof vi.fn>,
     capabilities: any = undefined,
     lock: any = undefined,
+    putCardPref: ReturnType<typeof vi.fn> = vi.fn(),
   ) {
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request },
         createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
-          bot, patchBot, putCardPref: vi.fn(),
+          bot, patchBot, putCardPref,
           ...(capabilities === undefined ? {} : { capabilities }),
           ...(lock === undefined ? {} : { lock }),
         })));
@@ -323,13 +324,18 @@ describe('WorkingDirSection launch-model confirmation sub-switch', () => {
     expect(renderer.root.findByProps({ 'data-input': 'topicStartConfirm' }).props.checked).toBe(true);
   });
 
-  it('keeps the Bot-level switch editable outside the Agent workspace inert lock and saves through its own chain', async () => {
+  it('keeps the Bot-level switch editable outside the Agent workspace inert lock and saves via card-prefs without the directory snapshot', async () => {
+    // 服务端 Agent 已托管 /managed，但本页行仍是旧 off 快照（inert 锁内不可改）。
     const request = echoingRequest();
     const patchBot = vi.fn();
+    const putCardPref = vi.fn(async () => ({
+      ok: true, status: 200, body: { ok: true, topicStartConfirm: true },
+    }));
     const renderer = await renderSection(
       { larkAppId: 'app_topic_locked', topicStartConfirm: false },
       request, patchBot, undefined,
       { id: 'agent-1', name: 'Ops Agent', sections: ['workspace'] },
+      putCardPref,
     );
 
     const lockBody = renderer.root.findByProps({ className: 'bd-agent-lock-body' });
@@ -346,11 +352,12 @@ describe('WorkingDirSection launch-model confirmation sub-switch', () => {
 
     await act(async () => checkbox.props.onChange({ currentTarget: { checked: true } }));
     await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
-    expect(request).toHaveBeenCalledWith(
-      'PUT', '/api/bots/app_topic_locked/working-dir-mode',
-      expect.objectContaining({ mode: 'off', topicStartConfirm: true }),
-    );
-    expect(patchBot).toHaveBeenCalledWith('app_topic_locked', expect.objectContaining({ topicStartConfirm: true }));
+
+    // Must NOT replay the stale mode/directory snapshot (would delete the managed dir).
+    expect(request).not.toHaveBeenCalled();
+    // Sparse single-field card-prefs write touches only the Bot preference.
+    expect(putCardPref).toHaveBeenCalledTimes(1);
+    expect(putCardPref).toHaveBeenCalledWith({ topicStartConfirm: true });
   });
 });
 
