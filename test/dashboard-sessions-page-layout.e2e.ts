@@ -207,6 +207,56 @@ describe('sessions page full-height layout in Chromium', () => {
     });
   }
 
+  it('keeps the columns menu open while Escape closes the details drawer', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const trigger = menu.locator('summary');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      await trigger.click();
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+
+      const detailsButton = page.locator('#sessions-table tbody tr[data-id] button.open').first();
+      await detailsButton.focus();
+      await page.keyboard.press('Enter');
+      const drawer = page.locator('#drawer');
+      await drawer.waitFor({ state: 'visible' });
+      expect(await isOpen()).toBe(true);
+
+      await page.keyboard.press('Escape');
+      await drawer.waitFor({ state: 'hidden' });
+      expect(await isOpen()).toBe(true);
+
+      await page.keyboard.press('Escape');
+      await expect.poll(isOpen).toBe(false);
+      expect(await trigger.evaluate(element => element === document.activeElement)).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('keeps the columns menu open when the details drawer is closed with a pointer', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      await menu.locator('summary').click();
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+
+      await page.locator('#sessions-table tbody tr[data-id] button.open').first().focus();
+      await page.keyboard.press('Enter');
+      const drawer = page.locator('#drawer');
+      await drawer.waitFor({ state: 'visible' });
+      expect(await isOpen()).toBe(true);
+
+      await page.locator('#drawer-close').click();
+      await drawer.waitFor({ state: 'hidden' });
+      expect(await isOpen()).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
   for (const view of ['kanban', 'table'] as const) {
     it(`${view} combines independent scope and task choices, with linked chips and zero-result recovery`, async () => {
       const sample = [
