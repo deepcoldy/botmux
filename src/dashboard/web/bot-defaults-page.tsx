@@ -12294,7 +12294,7 @@ export function CardBehaviorSection(props: {
               <p className="bd-section-note bd-warn" data-reply-card-sandbox-blocked="">{tr('botDefaults.replyCardSandboxBlocked')}</p>
             ) : null}
           </div>
-          {providerOf(bot) === 'lark' && supports('finalReplyFormat') && (
+          {providerOf(bot) === 'lark' && !bot.apiOnly && supports('finalReplyFormat') && (
             <div className="bd-row bd-card-display" data-final-reply-format>
               <div className="bd-field">
                 <FieldTitle help={tr('botDefaults.finalReplyFormatHelp')}>{tr('botDefaults.finalReplyFormat')}</FieldTitle>

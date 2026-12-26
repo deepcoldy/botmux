@@ -565,7 +565,7 @@ import { isLegacyPtyBackend } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, finalReplyPostEnabled, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, normalizeFinalReplyFormat, DEFAULT_COST_DISPLAY, type CostDisplayMode, type FinalReplyFormat } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL, normalizeClaudeAdvisorButtonModel, resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
@@ -48726,6 +48726,30 @@ interface HandoffDeliveryContext {
   rejectedReason?: string;
 }
 
+// Freeze the delivery format for a turn across in-process retries. The output
+// journal additionally freezes the actual transport; this keeps a Dashboard
+// change between a lost response and its retry from switching carriers.
+const finalReplyFormatSnapshots = new WeakMap<DaemonSession, Map<string, FinalReplyFormat>>();
+
+function finalReplyFormatForTurn(
+  ds: DaemonSession,
+  turnId: string,
+  config: ReturnType<typeof getBot>['config'],
+): FinalReplyFormat {
+  let byTurn = finalReplyFormatSnapshots.get(ds);
+  if (!byTurn) {
+    byTurn = new Map();
+    finalReplyFormatSnapshots.set(ds, byTurn);
+  }
+  const key = turnId || ds.currentTurnId || '';
+  const existing = byTurn.get(key);
+  if (existing) return existing;
+  const format = normalizeFinalReplyFormat(config.finalReplyFormat) ?? 'card';
+  byTurn.set(key, format);
+  if (byTurn.size > 512) byTurn.delete(byTurn.keys().next().value!);
+  return format;
+}
+
 // The explicit sequence is passed through every retry, including LinkRef paths
 // that clone the message. A daemon replacement has no old in-memory target to
 // order against and starts a fresh delivery epoch.
@@ -49789,8 +49813,17 @@ function deliverFinalOutput(
       // turns, meeting receivers, substitute owners, unified cards and other
       // special delivery paths on their existing carriers.
       const postReplyConfig = getBot(ds.larkAppId).config;
-      const postFinalReplyEligible = finalReplyPostEnabled(postReplyConfig)
+      const postUuid = msg.codexAppSettlement
+        ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50)
+        : bridgeFinalOutputUuid(ds, msg);
+      const recoveredPostTransport = handoff?.record.transport?.msgType === 'post'
+        || outputControl?.readTransport?.(`post:${postUuid}`)?.msgType === 'post';
+      const postFinalReplyFormat = recoveredPostTransport
+        ? 'post'
+        : finalReplyFormatForTurn(ds, replyTurnId, postReplyConfig);
+      const postFinalReplyEligible = postFinalReplyFormat === 'post'
         && !managedReceiver && !scheduledOutput && !remoteReply && !imOrigin && !listenerOutputOwner
+        && !privateReplyEnabled(ds.session)
         && !msg.turnFailed && !msg.emptyCompletedNotice
         && (!msg.kind || msg.kind === 'bridge')
         && isHumanInboundTurnId(replyTurnId)
@@ -49824,9 +49857,6 @@ function deliverFinalOutput(
             : {}),
         });
         if (postBuilt) {
-          const postUuid = msg.codexAppSettlement
-            ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50)
-            : bridgeFinalOutputUuid(ds, msg);
           if (Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES
             || finalReplyPostRequestBytes(postBuilt.content, ds.chatId, postUuid) > FINAL_REPLY_POST_MAX_REQUEST_BYTES) {
             // Long answers keep the existing reply.md attachment delivery.
@@ -49843,6 +49873,9 @@ function deliverFinalOutput(
               msg.replyTurnId ?? msg.turnId,
               postOptions,
             );
+            if (!managedReceiver) {
+              recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, postMessageId);
+            }
             if (!isStillOwned()) {
               confirmLinkRefDraft();
               onComplete?.(true, postMessageId);
@@ -49850,7 +49883,6 @@ function deliverFinalOutput(
             }
             ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
             if (!managedReceiver) {
-              recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, postMessageId);
               recordTurnTerminalCarrier(ds, msg.turnId, {
                 messageId: postMessageId,
                 kind: 'non_patchable',
@@ -50965,6 +50997,7 @@ function deliverFinalOutput(
 /** Test-only alias so the retry pipeline can be exercised without a real
  *  fork. Intentionally underscored to discourage non-test callers. */
 export const __testOnly_deliverFinalOutput = deliverFinalOutput;
+export const __testOnly_finalReplyFormatForTurn = finalReplyFormatForTurn;
 export const __testOnly_deliverFinalOutputWithOutputControl = deliverFinalOutputWithOutputControl;
 export const __testOnly_deliverDirectFinalOutputWithJournal = deliverDirectFinalOutputWithJournal;
 export const __testOnly_deliverReadonlyTaskContinuationPending = deliverReadonlyTaskContinuationPending;

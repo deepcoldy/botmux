@@ -38,14 +38,18 @@ it('offers the final reply format only for Lark default-mode bots and saves it',
   }
 });
 
-it('does not show the Lark-only format control for WeCom bots', async () => {
+it('hides the Lark-only format control for WeCom and API-only bots', async () => {
   const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: {} }));
-  const bot = { larkAppId: 'wecom_final_reply', provider: 'wecom', replyCardMode: 'legacy' } as BotDefaultsRow;
-  const renderer = renderSection(bot, putCardPref);
-  try {
-    expect(renderer.root.findAllByProps({ 'data-input': 'finalReplyFormat' })).toHaveLength(0);
-  } finally {
-    await act(async () => renderer.unmount());
+  for (const bot of [
+    { larkAppId: 'wecom_final_reply', provider: 'wecom', replyCardMode: 'legacy' },
+    { larkAppId: 'api_final_reply', apiOnly: true, replyCardMode: 'legacy' },
+  ] as BotDefaultsRow[]) {
+    const renderer = renderSection(bot, putCardPref);
+    try {
+      expect(renderer.root.findAllByProps({ 'data-input': 'finalReplyFormat' })).toHaveLength(0);
+    } finally {
+      await act(async () => renderer.unmount());
+    }
   }
 });
 
