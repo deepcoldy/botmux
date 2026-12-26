@@ -286,6 +286,8 @@ import { dashboardHostFacts } from '../dashboard/host-facts.js';
 import { ensureBackendAvailable } from '../services/backend-availability.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import * as persistentBackend from './persistent-backend.js';
+import { mermaidPatch, mermaidSettings, type MermaidInput, type MermaidSettings } from '../services/reply-mermaid-settings.js';
+import { checkMermaidDependencies } from '../im/lark/reply-mermaid.js';
 import * as cardPrefsStore from '../services/card-prefs-store.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji } from './reaction-emoji.js';
 import {
@@ -17340,6 +17342,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     costDisplaySupported: cliSupportsNativeUsage(cliId) || cliId === 'remote-runner',
     usageQuotaSupported,
     disableStreamingCard: cardPrefs.disableStreamingCard,
+    ...mermaidSettings(cardPrefs),
     replyCardMode: cardPrefs.replyCardMode,
     hiddenStreamingCardButtons: cardPrefs.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: cardPrefs.streamingCardFoldedLayout,
@@ -17610,10 +17613,16 @@ ipcRoute('PUT', '/api/bot-quota-fallback-chain', requireBoundBot(async (req, res
   }
 }, NOT_BOUND_BODY.okFalse));
 
+// Fixed-input local smoke test. Never render request data or upload a test image.
+ipcRoute('POST', '/api/bot-mermaid-check', requireBoundBot(async (_req, res) => {
+  const result = await checkMermaidDependencies(config.session.dataDir);
+  jsonRes(res, 200, { ok: true, ...result });
+}));
+
 // Per-bot card-behaviour toggles. Body may carry any subset of booleans; only
 // present keys are applied.
 ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{
+  const body = await readJsonBodyOrBadJson<MermaidInput & {
     replyFooterEnabled?: unknown;
     replyFooterBrand?: unknown;
     replyFooterConsole?: unknown;
@@ -17624,6 +17633,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterTemplate?: unknown;
     replyFooterRecipients?: unknown;
     replyFooterSession?: unknown;
+    replyFooterContextSharing?: unknown;
     replyFooterVoice?: unknown;
     replyFooterCompact?: unknown;
     showReplyTiming?: unknown;
@@ -17654,7 +17664,9 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }>(req, res);
   if (body === BAD_JSON) return;
 
-  const patch: Omit<ReplyFooterPreferences, 'replyFooterTemplate'> & {
+  const diagrams = body && mermaidPatch(body);
+  if (!diagrams) return jsonRes(res, 400, { ok: false, error: 'invalid_mermaid_settings' });
+  const patch: Omit<ReplyFooterPreferences, 'replyFooterTemplate'> & Partial<MermaidSettings> & {
     replyFooterTemplate?: string | null;
     showReplyTiming?: boolean;
     thinkingCardToolResult?: boolean;
@@ -17717,6 +17729,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     }
     patch.costDisplay = body.costDisplay;
   }
+  Object.assign(patch, diagrams);
   if (body.replyCardMode !== undefined) {
     if (body.replyCardMode !== 'legacy' && body.replyCardMode !== 'unified') {
       return jsonRes(res, 400, { ok: false, error: 'invalid_reply_card_mode' });

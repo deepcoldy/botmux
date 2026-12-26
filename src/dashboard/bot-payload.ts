@@ -29,6 +29,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
 import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
+import { mermaidSettings } from '../services/reply-mermaid-settings.js';
 import { replyCardRecapDefaultOn, resolveReplyCardRecap } from '../services/reply-card-recap-policy.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeSuperAgentConfig } from '../core/superagent/model.js';
@@ -358,6 +359,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     usageSupported: j?.usageSupported === true,
     usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
+    ...(typeof j?.replyCardMermaid === 'boolean' ? mermaidSettings(j) : {}),
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),

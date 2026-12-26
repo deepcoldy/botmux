@@ -282,6 +282,7 @@ Claude Code 会话的实时卡上可以加最多 4 个按钮，每个按钮点�
 | `replyFooterTemplate` | 自定义页脚模板（支持 `{model}` / `{cost}` / `{tokensRaw}` / `{cacheHitPct}` / `{waiting}` / `{duration}` / `{extra}` 等占位符；配合 `botmux send --footer-extra` 可传入单条回复自定义信息；收件人固定在末尾） | 关 |
 | `replyFooterRecipients` | 收件人及 @ 通知；关掉后页脚不再 @，正文里显式写的 @ 不受影响 | 开 |
 | `replyFooterSession` | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 | 关 |
+| `replyFooterContextSharing` | 本群上下文共享状态（同时控制实时状态卡） | 开 |
 | `replyFooterVoice` | 语音总结按钮 | 开 |
 | `showReplyTiming` | 等待与执行耗时 | 关 |
 
@@ -393,6 +394,54 @@ botmux send --layout result --mention-back "构建通过，已发布到测试环
 可选 `result`（结果）、`progress`（进度）、`risk`（需要确认）、`blocked`（受阻）、`handoff`（交接）。不加 `--layout` 就是普通回复卡。对自定义卡片、语音消息不生效。
 
 Dashboard「Bot 配置 → 回复风格」可以调整：是否给 agent 注入这五种写作配方、是否允许 `--layout` 生成卡头、主题（默认 / 极简 / 鲜明），以及每种卡头的颜色和标签。已在跑的会话要重启后才用新设置。
+
+### 在最终答复中显示 Mermaid 图（Linux） {#reply-mermaid}
+
+在 Dashboard 的 **Bot 配置 → 消息卡片 → 任务卡片 → Mermaid 图表** 中，点「检测依赖」会在本机沙箱里试绘内置示例，不读取对话、不上传图片。开关即时保存。修改参数后点「保存参数」，下一次生成答复时生效，无需重启。
+
+![Mermaid 配置示例](/img/reply-mermaid-settings-zh.png)
+
+也可以在 `bots.json` 中手动编辑目标机器人，重启 Botmux 后生效。
+
+也可以用 `/botconfig set` 修改下列字段，例如 `/botconfig set replyCardMermaidMaxDiagrams 8`。
+
+| 配置项 | 默认值 | 范围 |
+| --- | --- | --- |
+| `replyCardMermaid` | `false` | `true` 或 `false` |
+| `replyCardMermaidMaxDiagrams` | 4 | 1–32，每条答复中不同图表的数量上限 |
+| `replyCardMermaidTimeoutSeconds` | 10 | 1–60 秒，整条答复共用，含上传 |
+| `replyCardMermaidCacheHours` | 168 | 0–720 小时，0 跳过缓存读写 |
+| `replyCardMermaidMaxWidth` | 360 | 278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。飞书明确拒绝限宽卡片时，自动用原图重试一次全宽卡片。点击图片可预览，调整宽度不影响缓存。持久化主队列（durable primary）只保存一种版式，入队时始终使用全宽图片 |
+
+启用后，飞书最终答复里的顶层 `mermaid` 代码块会在原位置显示为可预览的 PNG。适用于普通话题的 `botmux send --response-kind final`、自动转发的答复和 Codex App 共享对话中的助手正文。保留会话原文、引用的提问、进度消息和普通代码块。自定义卡、文件沙盒与只读隔离会话不启用此转换。
+
+````markdown
+```mermaid
+flowchart LR
+  A[提交任务] --> B{测试通过？}
+  B -->|通过| C[发布]
+  B -->|失败| D[修改代码]
+  D --> B
+```
+````
+
+![使用示例源码实际渲染的 PNG](/img/reply-mermaid.png)
+
+在运行 Botmux 的 Linux 账户下准备独立的渲染环境。需要支持非特权用户命名空间、`/usr/bin/bwrap`（bubblewrap）、`/usr/bin/node` ≥ 22.13（渲染器固定执行该路径，PATH 里的其他 Node 不会被使用）、Chrome 运行库和所需字体。以下示例使用 Node 22；以 root 运行 Botmux 也支持，渲染进程在命名空间内以非 root 身份运行，Chrome 沙箱保持启用。
+
+```bash
+mkdir -p "$HOME/.local/share/mermaid-cli"
+cd "$HOME/.local/share/mermaid-cli"
+# 安装 npm 依赖时跳过浏览器下载；再用同一缓存目录显式安装 mmdc 默认使用的 chrome-headless-shell
+PUPPETEER_SKIP_DOWNLOAD=true \
+  npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
+PUPPETEER_CACHE_DIR="$PWD/browser" \
+  npx puppeteer browsers install chrome-headless-shell
+```
+
+安装后可在 Dashboard 的「Mermaid 图表」中点击「检测依赖」试绘验证；它不会上传图片。
+
+渲染器使用独立网络和文件系统，仅挂载系统运行库、字体、Node 与专用渲染环境，保留 Chrome 沙箱。不要在渲染目录放凭据或项目数据。没有可用沙箱时保留源码。使用白底、2 倍缩放，每图上限 16 KiB，整份答复超过 128 KiB 时不转换，同一数据目录最多并行渲染 2 个；两个渲染槽都忙碌时，新的图立即保留源码而不排队等待。相同图表只计一次。超过上限的图、包含外部资源或配置指令的图、未闭合或嵌套的代码块保持原样。渲染失败、上传失败或超时的图保留源码。独立缓存 `mermaid-images/` 按应用与图内容区分，仅保存摘要、时间戳和飞书图片键。缩短有效期也会限制旧缓存。关闭缓存不会删除已上传的图片。`--dry-run` 不执行渲染或上传。
 
 ### 在消息里画图表（vega-lite）
 

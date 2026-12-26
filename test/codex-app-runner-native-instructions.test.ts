@@ -178,6 +178,9 @@ describe('codex-app runner instructions in a native gateway core', () => {
     expect(native).not.toMatch(/botmux (history|quoted|bots)/);
     expect(unconditionalSendBans(native)).toEqual([]);
     expect(native).toContain('request_user_input');
+    expect(native).toContain('--no-custom');
+    expect(native).toContain('--quick');
+    expect(native).toContain('--layout row');
     expect(native).not.toContain('open_id');
     expect(native).not.toContain(APP);
     // Same runner, same identity, without the flag: the existing instructions
@@ -185,15 +188,29 @@ describe('codex-app runner instructions in a native gateway core', () => {
     const bare = await developerInstructions(adapterArgv('bare-core', locale));
     expect(bare).not.toBe(native);
     expect(bare).toMatch(/Lark/);
+    expect(bare).toContain('--no-custom');
+    expect(bare).toContain('--quick');
+    expect(bare).toContain('--layout row');
     expect(bare).toContain('BOTMUX_NOTHING_TO_SEND');
     expect(bare).toContain('botmux report');
     expect(native).not.toContain('BOTMUX_NOTHING_TO_SEND');
     if (locale === 'zh') {
       expect(bare).toContain('短进度优先纯文本');
       expect(native).not.toContain('短进度优先纯文本');
+      // 原生网关为 Lark/企微共用：只能承诺频道中性的自定义回复能力，不能写死卡内输入框。
+      expect(native).toContain('自定义回复能力');
+      expect(native).not.toContain('输入框');
+      expect(bare).toContain('自定义回复输入框');
+      expect(native).toContain('不要自行加');
+      expect(bare).toContain('不要自行加');
     } else {
       expect(bare).toContain('Prefer plain text for short progress updates');
       expect(native).not.toContain('Prefer plain text for short progress updates');
+      expect(native).toContain('custom replies enabled');
+      expect(native).not.toContain('custom reply input');
+      expect(bare).toContain('custom reply input');
+      expect(native).toContain('omit --no-custom');
+      expect(bare).toContain('omit --no-custom');
     }
   });
 

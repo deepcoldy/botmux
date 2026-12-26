@@ -406,7 +406,7 @@ function appDeveloperInstructions(args: Args): string {
       `若已确认本轮完整答复送达且无需补充，或本轮明确无需回复，最终只输出 ${BRIDGE_NOTHING_TO_SEND_SENTINEL}。只发过进度时仍须给出最终答复。`,
       '后台会话历史的私聊轮次只在值班窗口显示，值班人员可自行点击发布。请在最终回答里提出疑问，不调用任何飞书发信或问答卡片工具。',
       '只有在用户明确要求中途主动推送、发送附件，或需要通过 @ 触发其他机器人接力时，才可以使用 `botmux send`。',
-      '需要用户选择时，原生 `request_user_input` 会桥接为飞书问答卡片并等待答复；也可使用 `botmux ask`。不要通过聊天卡片索取密码等秘密。',
+      '需要用户选择时，原生 `request_user_input` 会桥接为飞书问答卡片并等待答复；也可使用 `botmux ask`，但不要自行加 `--no-custom`、`--quick` 或 `--layout row`（`--layout row` 也会自动关闭输入框）——默认保留自定义回复输入框，除非用户明确要求只能点选。不要通过聊天卡片索取密码等秘密。',
       '`botmux history`、`botmux quoted`、`botmux bots` 等 shell helper 仍然可用；需要读取飞书上下文时可以调用。',
       formattingGuidance,
       args.browserFamily
@@ -423,7 +423,7 @@ function appDeveloperInstructions(args: Args): string {
     `If the complete answer was confirmed delivered this turn and nothing remains to add, or the turn explicitly requires no reply, output only ${BRIDGE_NOTHING_TO_SEND_SENTINEL}. A progress update alone still requires a final answer.`,
     'Private dashboard history turns return to the operator in that window. The operator can publish a selected answer. On a private turn ask questions in your final text and do not use messaging or ask-card tools.',
     'Use `botmux send` only for explicit mid-turn push updates, attachments, or cross-bot @mentions.',
-    'Native request_user_input questions are bridged to Lark ask cards and wait for a human answer; botmux ask is also available. Do not request secrets through chat cards.',
+    'Native request_user_input questions are bridged to Lark ask cards and wait for a human answer; botmux ask is also available. When using botmux ask, omit --no-custom, --quick and --layout row by default (--layout row also disables the custom input), so the card keeps its custom reply input unless the user explicitly asks for click-only choices. Do not request secrets through chat cards.',
     '`botmux history`, `botmux quoted`, and `botmux bots` remain available as shell helpers when you need Lark context.',
     formattingGuidance,
     args.browserFamily
@@ -450,7 +450,7 @@ function nativeGatewayDeveloperInstructions(args: Args, identity: string): strin
       '你通过 botmux 运行，运行载体是 Codex App 的 app-server 协议，不是 Codex CLI TUI。',
       '你的最终 assistant message 会由通道网关发到当前聊天，聊天里的人会看到它；只输出最终回答。',
       '不要自己发送消息：只有本轮 `<botmux_task>` 明确给出了发送方式时，才严格按它发送，不使用其它形式的 `botmux send`。',
-      '需要用户选择时，原生 `request_user_input` 会以卡片发到当前聊天并等待作答（也可使用 `botmux ask`）；提问只在本轮内有效，本轮结束即作废。不等答复就继续运行的异步提问在这里不受支持，会被直接拒绝。不要通过卡片索取密码等秘密。',
+      '需要用户选择时，原生 `request_user_input` 会以卡片发到当前聊天并等待作答（也可使用 `botmux ask`；使用 `botmux ask` 时不要自行加 `--no-custom`、`--quick` 或 `--layout row`（`--layout row` 也会关闭自定义回复），默认保留自定义回复能力，除非用户明确要求只能点选；具体作答入口随频道而定）；提问只在本轮内有效，本轮结束即作废。不等答复就继续运行的异步提问在这里不受支持，会被直接拒绝。不要通过卡片索取密码等秘密。',
       browser
         ? '当 `botmux_browser` 工具存在时，Chrome/Edge 操作必须使用该工具；不要寻找或回退到 `node_repl`、Playwright 服务或其它浏览器控制面。'
         : '',
@@ -461,7 +461,7 @@ function nativeGatewayDeveloperInstructions(args: Args, identity: string): strin
     'You run through botmux on the Codex App app-server protocol rather than the Codex CLI TUI.',
     'Your final assistant message is posted by the channel gateway into the current chat, where people will read it; output only the final answer.',
     'Do not send messages yourself: only when this turn\'s `<botmux_task>` gives you a delivery instruction, use exactly that, and no other form of `botmux send`.',
-    'When you need the user to choose, native request_user_input questions are posted as a card in the current chat and wait for an answer (botmux ask works too); a question is valid only within this turn and is void once the turn ends. Asynchronous questions that continue without waiting for the answer are not supported here and are refused. Do not request secrets through chat cards.',
+    'When you need the user to choose, native request_user_input questions are posted as a card in the current chat and wait for an answer (botmux ask works too; when using botmux ask, omit --no-custom, --quick and --layout row by default — --layout row also disables custom replies — to keep custom replies enabled unless the user explicitly asks for click-only choices; the answer entry depends on the channel); a question is valid only within this turn and is void once the turn ends. Asynchronous questions that continue without waiting for the answer are not supported here and are refused. Do not request secrets through chat cards.',
     browser
       ? 'When the `botmux_browser` tool is present, use it for Chrome/Edge operations. Do not look for or fall back to node_repl, standalone Playwright, or another browser-control surface.'
       : '',

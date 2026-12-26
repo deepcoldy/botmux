@@ -41,6 +41,7 @@ import type { BackendType } from '../adapters/backend/types.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
+import { mermaidLimits, validMermaidLimit } from './reply-mermaid-settings.js';
 import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
 import { MAX_TURN_INACTIVITY_TIMEOUT_MS } from './turn-inactivity-watchdog.js';
 import { syncStewardBoardSyncHooks } from '../adapters/hook-installer.js';
@@ -205,9 +206,10 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyFooterEffortSource', configKey: 'replyFooterEffortSource', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚与流式卡推理强度来源后缀 on|off（默认 on）；off 隐藏已选/最近执行，保留模型名、推理强度与后台来源数据' },
   { key: 'replyFooterUsage', configKey: 'replyFooterUsage', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚用量信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterTokens', configKey: 'replyFooterTokens', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话累计 token 消耗与缓存命中率 on|off（默认 off）；与 usageDisplay 独立，不泄露上下文占用或账号额度' },
-  { key: 'replyFooterTemplate', configKey: 'replyFooterTemplate', kind: 'string', effect: 'immediate', clearable: true, maxLen: REPLY_FOOTER_TEMPLATE_MAX_CHARS, hint: '自定义回复页脚模板（≤256 字符），支持占位符 {model} {cost} {tokens} {tokensRaw} {inputTokens} {outputTokens} {cacheHit} {cacheHitPct} {context} {quota} {credits} {extension} {waiting} {duration} {timing} {usage} {session} {brand} {console} {extra}；空值段与空括号自动折叠，收件人固定在末尾；unset 恢复默认' },
+  { key: 'replyFooterTemplate', configKey: 'replyFooterTemplate', kind: 'string', effect: 'immediate', clearable: true, maxLen: REPLY_FOOTER_TEMPLATE_MAX_CHARS, hint: '自定义回复页脚模板（≤256 字符），支持占位符 {model} {cost} {tokens} {tokensRaw} {inputTokens} {outputTokens} {cacheHit} {cacheHitPct} {context} {quota} {credits} {extension} {waiting} {duration} {timing} {usage} {session} {contextSharing} {brand} {console} {extra}；空值段与空括号自动折叠，收件人固定在末尾；unset 恢复默认' },
   { key: 'replyFooterRecipients', configKey: 'replyFooterRecipients', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚收件人及其 @ 通知 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterSession', configKey: 'replyFooterSession', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话名，没有会话名时显示会话 ID 前 8 位 on|off（默认 off）' },
+  { key: 'replyFooterContextSharing', configKey: 'replyFooterContextSharing', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚和实时状态卡显示本机器人在本群的上下文共享状态 on|off（默认 on）' },
   { key: 'replyFooterVoice', configKey: 'replyFooterVoice', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚语音总结按钮 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterCompact', configKey: 'replyFooterCompact', kind: 'boolean', effect: 'immediate', clearable: false, hint: '精简回复页脚 on|off（默认 off）：缩短品牌、耗时与推理强度（medium → med）、会话名排在最前、保留 @ 提醒，省去常规完成状态；开启耗时显示后仅等待超过 5 秒才显示等待时间（⏳）' },
   { key: 'usageDisplay', configKey: 'usageDisplay', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['streaming', 'footer', 'off'], hint: '用量显示位置:streaming=流式卡正文(默认)｜footer=回复卡页脚｜off=不显示' },
@@ -241,6 +243,11 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'settledReplyCardRecallDelayMs', configKey: 'settledReplyCardRecallDelayMs', kind: 'number', effect: 'immediate', clearable: true, min: 0, max: MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS, hint: 'recall 要整张撤回的卡（AI 判断无需回复、答复已另发）等多久（毫秒，默认 10000 即 10 秒）；其余卡仍按 settledReplyCardProcessDelayMs；unset 回默认' },
   { key: 'replyCardFinalAsNewMessageAfterMs', configKey: 'replyCardFinalAsNewMessageAfterMs', kind: 'number', effect: 'immediate', clearable: true, min: 0, max: MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS, hint: '动态单卡：从提问到答完超过多久，最终答复就另发一条新消息（毫秒，0–7 天，如 300000 即 5 分钟；0=总是另发；unset=关闭，默认）。飞书更新已有卡片不会提醒，另发后提问人能收到提醒，原卡收成一行状态加折叠的执行过程；没超过的、失败提示仍更新在原卡里；仅 replyCardMode=unified 生效' },
   { key: 'replyCardNativeCot', configKey: 'replyCardNativeCot', kind: 'boolean', effect: 'immediate', clearable: false, hint: '动态单卡的 CoT 思考与工具过程 on|off（默认 off）：在答案卡外显示飞书原生 CoT，与卡内展示执行过程独立；/cot off 同时暂停两处过程展示，切换回答模式保留该值' },
+  { key: 'replyCardMermaidMaxDiagrams', configKey: 'replyCardMermaidMaxDiagrams', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidMaxDiagrams, hint: '每条飞书最终答复中可转换的不同 Mermaid 图数量（1–32，默认 4）' },
+  { key: 'replyCardMermaidTimeoutSeconds', configKey: 'replyCardMermaidTimeoutSeconds', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidTimeoutSeconds, hint: '每条答复渲染与上传的总时间（1–60 秒，默认 10）' },
+  { key: 'replyCardMermaidCacheHours', configKey: 'replyCardMermaidCacheHours', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidCacheHours, hint: 'Mermaid 图片键缓存时长（0–720 小时，默认 168，0 关闭缓存）' },
+  { key: 'replyCardMermaidMaxWidth', configKey: 'replyCardMermaidMaxWidth', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidMaxWidth, hint: '飞书 Mermaid 图片最大展示宽度（278–580 px，默认 360，0 为全宽）' },
+  { key: 'replyCardMermaid', configKey: 'replyCardMermaid', kind: 'boolean', effect: 'immediate', clearable: false, hint: '飞书最终答复中的 Mermaid 图 on|off（默认 off）：需在 Linux 上按文档安装隔离的 Mermaid CLI 渲染环境；未安装或沙箱不可用时保留源码' },
   { key: 'replyCardShowTools', configKey: 'replyCardShowTools', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '动态单卡是否显示工具调用 on|off（默认 on）：仅 replyCardMode=unified 时生效，legacy 模式无效（切换模式保留该值）；off 时卡片隐藏工具节点、命令、结果与工具次数，思考摘要和公开进度仍显示；不影响原生思考气泡，/cot show 也不会显示被隐藏的工具' },
   { key: 'silentTurnReactions', configKey: 'silentTurnReactions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '关闭无卡片模式下的 GoGoGo/DONE reaction 和 Codex App 追加指令确认回执 on|off' },
   { key: 'hideClosedCardWorkingDir', configKey: 'hideClosedCardWorkingDir', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡工作目录 on|off（默认 off）：同时隐藏该卡清理 worktree 结果中的路径；恢复指令可能含路径，需一并隐藏' },
@@ -1874,6 +1881,10 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
   }
   if (spec.kind === 'number') {
     const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+    if (spec.configKey === 'replyCardMermaidMaxWidth') {
+      return String(raw ?? '').trim() && validMermaidLimit('replyCardMermaidMaxWidth', n)
+        ? { ok: true, value: n } : { ok: false, reason: 'invalid_number' };
+    }
     return isConfigNumberInRange(spec, n) ? { ok: true, value: n } : { ok: false, reason: 'invalid_number' };
   }
   if (spec.configKey === 'openApiBaseUrl') {

@@ -38,6 +38,31 @@ describe('Aggregator cache merge', () => {
     expect(a.getSessions()[0].status).toBe('idle');
   });
 
+  it('drops a stale chatDisplayName only when a patch changes chatId', () => {
+    const row = {
+      sessionId: 'relay-p2p-1',
+      larkAppId: 'appA',
+      status: 'idle',
+      chatId: 'oc_old',
+      chatType: 'p2p',
+      chatDisplayName: 'Old Peer',
+    };
+    const applyPatch = (patch: Record<string, unknown>) => {
+      const a = new Aggregator();
+      a.hydrateSessions('appA', [row]);
+      a.applyEvent('appA', {
+        type: 'session.update',
+        body: { sessionId: row.sessionId, patch },
+      });
+      return a.getSession(row.sessionId);
+    };
+
+    expect(applyPatch({ chatId: 'oc_new', chatType: 'p2p' })?.chatDisplayName).toBeUndefined();
+    expect(applyPatch({ chatId: 'oc_new', chatDisplayName: 'New Peer' })?.chatDisplayName).toBe('New Peer');
+    expect(applyPatch({ status: 'working' })?.chatDisplayName).toBe('Old Peer');
+    expect(applyPatch({ chatId: 'oc_old', status: 'working' })?.chatDisplayName).toBe('Old Peer');
+  });
+
   it('marks closed on session.exited (keeps row for closed-session view)', () => {
     const a = new Aggregator();
     a.applyEvent('appA', {

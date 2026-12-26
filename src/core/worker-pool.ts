@@ -444,6 +444,7 @@ import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
   buildBtwReplyCard,
   buildCanonicalFinalReplyCard,
+  fullWidthMermaidCard,
   buildContextualReplyCard,
   type CardUsageSnapshot,
   type LocalHomeLinkMode,
@@ -465,8 +466,9 @@ import {
   trackTraceSettledTask,
 } from '../services/oncall-trace-runtime.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
-import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
+import { replyWithImageFallback, replyWithMermaidWidthFallback } from '../im/lark/card-image-fallback.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
+import { renderReplyMermaid } from '../im/lark/reply-mermaid.js';
 import { normalizeDoubaoReplyImages } from '../services/doubao-rich-media.js';
 import { doubaoWorkspaceForSession } from '../services/doubao-transcript.js';
 import { getSessionUsageSnapshot, getSessionUsageWithContext } from './cost-calculator.js';
@@ -483,6 +485,7 @@ import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, record
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
+import { groupContextSharingStatus, type GroupContextSharingStatus } from '../services/group-context-settings-store.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
@@ -528,7 +531,7 @@ import {
   noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
 import { normalizeReplyFooter, resolveReplyFooterPolicy, selectFooterUsageFields, type ReplyFooterPreferences } from '../services/reply-footer.js';
-import { measureReplyTiming, replyFooterPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
+import { measureReplyTiming, replyFooterPresentation, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
 import {
@@ -1324,6 +1327,7 @@ export function getDaemonReplyCardRenderSnapshot(
   }
   return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(footerPrefs, ds.session.sessionId,
     footerSessionNameForTurn(ds, footerPrefs, options.footerTurnId ?? options.turnId)),
+    ...footerContextSharingForTurn(ds, options.footerTurnId ?? options.turnId),
     ...(remoteReplyCardCanStop(ds) ? { remoteInterrupt: true } : {}),
     ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
 }
@@ -1413,6 +1417,11 @@ export function discardPublicCommentaryText(ds: DaemonSession, turnId: string, a
   return true;
 }
 
+/** 本机器人在本会话所在群的上下文共享状态；私聊没有这个开关。 */
+function sessionContextSharing(ds: DaemonSession): GroupContextSharingStatus | undefined {
+  return ds.chatType === 'group' && ds.larkAppId ? groupContextSharingStatus(ds.larkAppId, ds.chatId) : undefined;
+}
+
 /** Streaming-card metrics obey usageDisplay; known model/effort do not depend
  * on transcript availability. Hidden metrics must not trigger transcript I/O. */
 export function getDaemonStreamingCardUsageSnapshot(
@@ -1430,6 +1439,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     reasoningControl.onlyloops.models = onlyLoopsCardModels(ds);
   }
   const idleAutoCompact = idleAutoCompactCardState(ds);
+  const contextSharing = sessionContextSharing(ds);
   const kimiCacheExpiryAutoCompact = kimiCacheExpiryAutoCompactCardState(ds);
   const commandButtons = streamingCardCommandButtonsFor(ds);
   const advisorControl = claudeAdvisorControl(ds);
@@ -1465,6 +1475,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     modelPin: sessionModelPinView(ds),
     ...(reasoningControl ? { reasoningControl } : {}),
     ...(idleAutoCompact ? { idleAutoCompact } : {}),
+    ...(contextSharing ? { contextSharing } : {}),
     ...(codexAppFollowUpMode ? { codexAppFollowUpMode } : {}),
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
@@ -7298,11 +7309,13 @@ function runnerDeliveryBotRecipientOpenId(
 
 // 旁问、进度等轻量回复没有用量快照，仍遵循同一组页脚偏好。
 // turnId 必须是这张卡实际投递用的轮次：定时任务注入在跑的会话时不改 currentTurnId。
-function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefined) {
+/** bodyOnly：进展卡只有正文，不能因共享状态多出页脚。 */
+function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefined, bodyOnly = false) {
   let cfg: BotConfig;
   try { cfg = getBot(ds.larkAppId).config; } catch { return undefined; }
   const preferences = normalizeReplyFooter(cfg);
-  return replyFooterPresentation(preferences, ds.session.sessionId, footerSessionNameForTurn(ds, preferences, turnId));
+  return { ...replyFooterPresentation(preferences, ds.session.sessionId, footerSessionNameForTurn(ds, preferences, turnId)),
+    ...(bodyOnly ? {} : footerContextSharingForTurn(ds, turnId)) };
 }
 
 /** 会话名只在本会话所在的群和话题里显示：卡片所属轮次改投定时结果目标或私聊提问人时只留短 ID。
@@ -7312,14 +7325,25 @@ function footerSessionNameForTurn(
   ds: DaemonSession, preferences: ReplyFooterPreferences, turnId: string | undefined,
 ): string | undefined {
   if (!resolveReplyFooterPolicy(preferences).session) return undefined;
+  return footerTurnLeavesChat(ds, turnId) ? undefined : resolveNamedSessionTitle(ds.session);
+}
+
+function footerTurnLeavesChat(ds: DaemonSession, turnId: string | undefined): boolean {
   try {
-    if (privateReplyEnabled(ds.session, fallbackTurnId(ds, turnId))) return undefined;
-    // 没拿到卡片轮次时，当前轮次若改投别处也不带名字（多判一次只会少显示名字）。
-    if (turnId === undefined && ds.currentTurnId && privateReplyEnabled(ds.session, ds.currentTurnId)) return undefined;
+    if (privateReplyEnabled(ds.session, fallbackTurnId(ds, turnId))) return true;
+    // 没拿到卡片轮次时，当前轮次若改投别处也按离开本群算（多判一次只会少显示）。
+    return turnId === undefined && !!ds.currentTurnId && privateReplyEnabled(ds.session, ds.currentTurnId);
   } catch {
-    return undefined;
+    return true;
   }
-  return resolveNamedSessionTitle(ds.session);
+}
+
+/** 上下文共享状态只对本群有意义，改投别处的卡片不带。 */
+function footerContextSharingForTurn(
+  ds: DaemonSession, turnId: string | undefined,
+): Partial<Pick<ReplyCardPresentation, 'contextSharing'>> {
+  const contextSharing = sessionContextSharing(ds);
+  return contextSharing && !footerTurnLeavesChat(ds, turnId) ? { contextSharing } : {};
 }
 
 function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined {
@@ -24944,6 +24968,10 @@ export async function transferSession(
   ds.session.rootMessageId = targetRootMessageId;
   // The native topic ID belongs to the old routing anchor, even within the same chat.
   delete ds.session.larkThreadId;
+  // A direct-chat peer (or remembered group name) belongs to the old chat. Keep
+  // it for a same-chat topic move. Cross-chat moves persist an explicit empty
+  // tombstone so identity-cache fallback cannot resurrect the previous peer.
+  if (oldChatId !== targetChatId) ds.session.chatDisplayName = '';
   ds.session.scope = targetScope;
   ds.session.chatType = targetChatType;
   ds.session.projectRouteRevision = (ds.session.projectRouteRevision ?? 1) + 1;
@@ -45929,7 +45957,7 @@ function setupWorkerHandlers(
         const answer = text.length > ABSORBED_REPLY_MAX_CHARS
           ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : text;
-        const presentation = auxiliaryReplyPresentation(ds, msg.turnId);
+        const presentation = auxiliaryReplyPresentation(ds, msg.turnId, !!msg.progress);
         // Mid-turn progress matches `botmux send --response-kind progress`: a
         // plain body-only card without the heavy contextual title/label chrome.
         // Folded follow-up answers keep the contextual header so users can tell
@@ -47426,7 +47454,7 @@ async function deliverAntigravityBackgroundCarriers(
     const answer = text.length > ABSORBED_REPLY_MAX_CHARS
       ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
     const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
-      presentation: auxiliaryReplyPresentation(ds, identity.turnId),
+      presentation: auxiliaryReplyPresentation(ds, identity.turnId, !final),
       workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
     state.snapshot = { sessionId, card };
   }
@@ -47777,6 +47805,7 @@ async function deliverFinalOutputWithOutputControl(
     'final', nativeFinalPublicationContent(control.record), async (uuid, execContext) => {
       control.publicationUuid = uuid;
       control.reusedPublication = execContext?.reusedPublication === true;
+      control.checkRetryWindow = execContext?.checkRetryWindow;
       control.recoveredFinalPublication = execContext?.reusedPublication === true;
       delete control.noSideEffectError;
       receipt = await dispatch(control.recoveredFinalPublication);
@@ -49162,6 +49191,7 @@ function deliverFinalOutput(
     msgType?: string,
     turnId?: string,
     opts?: Omit<WorkerSessionReplyOptions, 'sourceSessionId'>,
+    standaloneCard = false,
   ) => {
     opts = { ...opts, responseKind: 'final' };
     content = prepareLocalAddressContent(content, msgType ?? 'interactive',
@@ -49173,12 +49203,29 @@ function deliverFinalOutput(
       const transport = handoff.store.freezeTransport(handoff.record.intentId, handoff.record.claim!, {
         content, msgType: msgType ?? 'interactive', providerUuid: opts?.uuid ?? bridgeFinalOutputUuid(ds, msg),
       });
+      // Both layouts represent one publication. Normalizing the fingerprint
+      // lets the same ledger fence survive a crash after the handoff switches
+      // transport and before the full-width request reaches the provider.
+      const identity = standaloneCard ? fullWidthMermaidCard(transport.content) : transport.content;
       const ledger = new TurnSendLedger(config.session.dataDir);
       return ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt }, 'final',
-        JSON.stringify([handoff.record.target, transport.msgType, transport.content]),
-        uuid => replayVettedBody(transport.content, transport.msgType, () => withAuditRedaction(transport.content, transport.msgType, body => cb.sessionReply(sessionAnchorId(ds), body, transport.msgType, ds.larkAppId, msg.turnId,
-          { ...opts, uuid, beforeWrite: async () => { await handoff.control.beforeEffect(); assertProtectedFinalOpen(); }, replyTarget: handoff.record.target, sourceSessionId: ds.session.sessionId }))),
+        JSON.stringify([handoff.record.target, transport.msgType, identity]),
+        (uuid, context) => {
+          const send = (card: string) => replayVettedBody(card, transport.msgType, () => withAuditRedaction(card, transport.msgType,
+            body => cb.sessionReply(sessionAnchorId(ds), body, transport.msgType, ds.larkAppId, msg.turnId,
+              { ...opts, uuid, beforeWrite: async () => { await handoff.control.beforeEffect(); assertProtectedFinalOpen(); context?.checkRetryWindow(); },
+                replyTarget: handoff.record.target, sourceSessionId: ds.session.sessionId })));
+          if (identity === transport.content) return send(transport.content);
+          if (context?.reusedPublication) imageFallback.hadUncertainCardAttempt = true;
+          return replyWithMermaidWidthFallback(transport.content, send, imageFallback, widened => {
+            handoff.store.replaceRejectedTransport(handoff.record.intentId, handoff.record.claim!, { ...transport, content: widened });
+          });
+        },
         { fenced: true, providerUuid: transport.providerUuid, reuseExistingFinal: true, beforeDispatch: handoff.control.beforeEffect,
+          // Older builds fingerprinted the exact limited transport.
+          ...(identity === transport.content ? {} : {
+            legacyRenderedContent: JSON.stringify([handoff.record.target, transport.msgType, transport.content]),
+          }),
           noSideEffect: error => !hasPriorUncertainCardAttempt(error)
             && (error instanceof LocalAddressOutboundError || isLarkContentAuditError(error)
               || isDefiniteInvalidUserResourceError(error)
@@ -49205,21 +49252,35 @@ function deliverFinalOutput(
         .finally(() => ledger.close());
     }
     let frozen: { content: string; msgType: string } | undefined;
+    let saveFullWidth: ((body: string) => void) | undefined;
+    const providerUuid = opts?.uuid ?? outputControl?.publicationUuid ?? bridgeFinalOutputUuid(ds, msg);
+    const prefix = `${msgType ?? 'interactive'}:${providerUuid}`;
     if (outputControl?.record.sink.kind === 'im' && !outputControl.rejectedReason
-      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text')) {
-      const providerUuid = opts?.uuid ?? outputControl.publicationUuid ?? bridgeFinalOutputUuid(ds, msg);
-      const transportKey = msgType === 'text'
-        ? `text:${providerUuid}`
-        : `${msgType ?? 'interactive'}:${providerUuid}:${imageFallback.omitImages ? 'omit-images' : 'images'}`;
+      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text'
+        // An answer sent apart from a unified card may already have a frozen
+        // diagram even if the bot settings changed before this attempt.
+        || (standaloneCard && (fullWidthMermaidCard(content) !== content || outputControl.readTransport?.(`${prefix}:images`))))) {
+      // Keep the frozen full-width variant across retries and daemon restarts.
+      // Reusing the initial transport key would replay the rejected layout.
+      if ((msgType ?? 'interactive') === 'interactive') {
+        if (outputControl.readTransport?.(`${prefix}:omit-images`)) imageFallback.omitImages = true;
+        else if (outputControl.readTransport?.(`${prefix}:mermaid-full-width`)) imageFallback.mermaidFullWidth = true;
+      }
+      const variant = imageFallback.omitImages ? 'omit-images' : imageFallback.mermaidFullWidth ? 'mermaid-full-width' : 'images';
+      const transportKey = msgType === 'text' ? prefix : `${prefix}:${variant}`;
       const transport = outputControl.freezeTransport(transportKey,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
+      saveFullWidth = body => {
+        outputControl.freezeTransport(`${prefix}:mermaid-full-width`, { ...transport, content: body });
+        legacyFinalTransportContent = body;
+      };
       if (transport.msgType === 'interactive') legacyFinalTransportContent = transport.content;
       content = transport.content; msgType = transport.msgType;
       opts = { ...opts, uuid: transport.providerUuid };
     }
     const replyMsgType = msgType;
-    const reply = () => withAuditRedaction(content, replyMsgType, body => cb.sessionReply(
+    const reply = (card: string) => withAuditRedaction(card, replyMsgType, body => cb.sessionReply(
       sessionAnchorId(ds),
       body,
       replyMsgType,
@@ -49230,12 +49291,14 @@ function deliverFinalOutput(
         ...(topicMessageLookup ? { topicMessageLookup } : {}),
         beforeWrite: async () => {
           if (opts?.beforeWrite) await opts.beforeWrite();
+          outputControl?.checkRetryWindow?.();
           assertFinalStillNeeded();
           if (!isStillOwned() || ds.session.status === 'closed') throw new Error('Final output no longer owns delivery');
         },
         ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}) },
     ));
-    return frozen ? replayVettedBody(frozen.content, frozen.msgType, reply) : reply();
+    const send = (card: string) => frozen ? replayVettedBody(card, frozen.msgType, () => reply(card)) : reply(card);
+    return standaloneCard ? replyWithMermaidWidthFallback(content, send, imageFallback, saveFullWidth) : send(content);
   };
   const ownsOpenSession = () => { assertProtectedFinalOpen(); return isStillOwned() && ds.session.status !== 'closed'; };
   let followedThreadWaitDeadline: number | undefined;
@@ -49448,7 +49511,27 @@ function deliverFinalOutput(
       const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && !managedReceiver && !imOrigin
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
-      const renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
+      const mermaidWidths = new Map<string, number>();
+      let renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
+      // Only the assistant body goes through this step. Local App turns keep
+      // their quoted prompt, and history/receipts keep safeAssistantText.
+      if (!imageFallback.omitImages && !managedReceiver && !scheduledOutput && !msg.turnFailed
+        && (!msg.kind || msg.kind === 'bridge' || msg.kind === 'local-turn' || msg.kind === 'local-turn-headless')
+        && ds.chatId.startsWith('oc_') && /mermaid/i.test(renderedAssistantText)
+        && getBot(ds.larkAppId).config.replyCardMermaid === true && !replyCardSandboxBlocked(ds)) {
+        // Apply the same egress policy as explicit sends *before* a cache
+        // lookup or rendering. The card scrubber cannot inspect PNG pixels.
+        const displayText = sanitizeLocalAddressText(renderedAssistantText,
+          localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
+        renderedAssistantText = await renderReplyMermaid(displayText, {
+          mermaidWidths,
+          get settings() { return getBot(ds.larkAppId).config; },
+          appId: ds.larkAppId, dataDir: config.session.dataDir,
+          owns: () => isStillOwned() && ds.session.status !== 'closed' && !replyCardSandboxBlocked(ds)
+            && getBot(ds.larkAppId).config.replyCardMermaid === true,
+          upload: (png, signal) => uploadImage(ds.larkAppId, png, { sensitive: true, signal }),
+        });
+      }
       if (!isStillOwned()) { onComplete?.(false); return; }
       const zeroPromptDispatchRoot = frozenReplyTarget?.mode === 'thread' ? frozenReplyTarget.rootMessageId
         : ds.scope === 'chat' ? ds.session.replyTargets?.[msg.turnId]?.rootMessageId
@@ -49716,6 +49799,7 @@ function deliverFinalOutput(
       let cardJson = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
         ? buildContextualReplyCard({
             title: localTurnTitle,
+            mermaidWidths,
             userText: msg.kind === 'local-turn' ? safeUserText ?? '' : undefined,
             assistantText: repairReplyMarkdown(renderedAssistantText),
             assistantLabel: storedSessionCliDisplayName(ds),
@@ -49731,6 +49815,7 @@ function deliverFinalOutput(
           })
         : buildCanonicalFinalReplyCard({
             effortMenu,
+            mermaidWidths,
             markdown: repairReplyMarkdown(msg.restoredTurn && !managedReceiver
               ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${finalMarkdown}`
               : finalMarkdown),
@@ -50038,7 +50123,8 @@ function deliverFinalOutput(
             turnId: msg.turnId,
             ...(scheduledTurnAuthority ? { frozenScheduledTurnId: scheduledTurnAuthority } : {}),
             ...(sendReplyFile ? { replyFileDigest: imageFallback.replyFile!.digest } : {}),
-            content: providerOutput.content,
+            // The durable outbox cannot select a second layout after enqueue.
+            content: providerOutput.msgType === 'interactive' ? fullWidthMermaidCard(providerOutput.content) : providerOutput.content,
             msgType: providerOutput.msgType,
             providerUuid: deliveryReplyOptions.uuid,
             target: durableTarget,
@@ -50097,6 +50183,7 @@ function deliverFinalOutput(
         frozenReplyTarget && !managedReceiver
           ? { ...deliveryReplyOptions, replyTarget: frozenReplyTarget }
           : deliveryReplyOptions,
+        !managedReceiver && providerOutput.msgType === 'interactive',
       );
       const plainTextFallbackAllowed = !managedReceiver
         && !resolveDocCommentTarget(ds, msg.turnId)
@@ -50214,7 +50301,7 @@ function deliverFinalOutput(
           // retain their audited payload; only legacy replies use this fallback.
           messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? knownFinalReceipt?.messageId ?? unifiedReply?.messageId ?? answeredMessageId ?? await (managedReceiver
             ? sendFinal(providerOutput.content)
-            : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+            : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback, { widthHandledByTransport: true }));
         } catch (cardErr) {
           if (!plainTextFallbackAllowed
             || imageFallback.hadUncertainCardAttempt

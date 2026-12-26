@@ -68,6 +68,7 @@ import {
   notifyPinStreamingCardChanged,
   serializePinStreamingCardConfigChange,
 } from './pin-streaming-card-change.js';
+import { mermaidPatch, mermaidSettings, type MermaidSettings } from './reply-mermaid-settings.js';
 import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
@@ -82,7 +83,7 @@ import { normalizeCodexBrowserConfig, type CodexBrowserConfig } from '../core/co
 class BrowserBridgeDisabledError extends Error {}
 const pendingCardVisibilityWrites = new Map<string, number>();
 
-export interface BotCardPrefs extends ReplyFooterPreferences {
+export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   showReplyTiming: boolean;
   /** Where to show native Context / Token usage:
    *  'streaming' (default) = live streaming card body, 'footer' = ordinary
@@ -238,6 +239,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       showUsageQuota: c.showUsageQuota !== false,
       costDisplay: normalizeCostDisplay(c),
       disableStreamingCard: c.disableStreamingCard === true,
+      ...mermaidSettings(c),
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
       streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(c),
@@ -310,6 +312,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       showUsageQuota: true,
       costDisplay: DEFAULT_COST_DISPLAY,
       disableStreamingCard: false,
+      ...mermaidSettings(),
       replyCardMode: 'legacy',
       hiddenStreamingCardButtons: [],
       streamingCardFoldedLayout: true,
@@ -411,6 +414,8 @@ async function updateBotCardPrefsInternal(
   // Validate the whole submitted pair before entering the write transaction.
   // Omitted fields never clear existing (including legacy/custom) values.
   patch = { ...patch };
+  const diagrams = mermaidPatch(patch);
+  if (!diagrams) return { ok: false, reason: 'invalid_mermaid_settings' };
   if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
   for (const key of REACTION_EMOJI_KEYS) {
     if (patch[key] === undefined) continue;
@@ -486,10 +491,14 @@ async function updateBotCardPrefsInternal(
     else delete entry.hiddenStreamingCardButtons;
   };
 
+  let committedMermaid: MermaidSettings | undefined;
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
   let committedTopicStartConfirm: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
+    Object.assign(entry, diagrams);
+    if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
+    committedMermaid = mermaidSettings(entry);
     if (entry.replyCardMode === 'final-only') {
       entry.replyCardMode = 'unified';
       entry.disableStreamingCard = true;
@@ -625,6 +634,7 @@ async function updateBotCardPrefsInternal(
         showUsageQuota: entry.showUsageQuota !== false,
         costDisplay: normalizeCostDisplay(entry),
         disableStreamingCard: entry.disableStreamingCard === true,
+        ...committedMermaid,
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
         streamingCardFoldedLayout: entry.streamingCardFoldedLayout !== false,
@@ -700,6 +710,8 @@ async function updateBotCardPrefsInternal(
     // and before the durable coordinator's post-write bookkeeping. A registry
     // reload during the await must update the current bot, not the old object.
     const currentBot = getBot(larkAppId);
+    Object.assign(currentBot.config, committedMermaid);
+    if (!committedMermaid?.replyCardMermaid) delete currentBot.config.replyCardMermaid;
     for (const key of REACTION_EMOJI_KEYS) currentBot.config[key] = committedReactionEmojis![key] ?? undefined;
     // A committed privacy choice must already govern card rendering even if
     // post-write bookkeeping fails. Publish only here, never after unlocking.
