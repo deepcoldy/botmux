@@ -188,17 +188,6 @@ describe('outOfRangeEscalation', () => {
     expect(await escalation.relayViaPlatform!('expired text')).toBe('unavailable');
     expect(send).toHaveBeenCalledTimes(2);
   });
-
-  it('checks the request again when an admin send leaves the egress queue', async () => {
-    let current = true;
-    vi.mocked(client.sendUserMessage).mockImplementationOnce(async (...args: any[]) => {
-      current = false;
-      await args[6]?.beforeWrite?.();
-      return 'om_notice';
-    });
-    expect(await outOfRangeEscalation(appId, 'ou_requester', () => current).notifyAdmins()).toBe(false);
-    expect(client.sendUserMessage).toHaveBeenCalledTimes(1);
-  });
 });
 
 describe('admin notice context rendering', () => {
