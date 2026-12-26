@@ -7,7 +7,7 @@ import { logger } from '../utils/logger.js';
 import { isSilentMessageListenerSession } from './message-listener-silence.js';
 import { RECEIVED_REACTION_EMOJI_TYPE, SUBSTITUTE_RECEIVED_REACTION_EMOJI_TYPE } from './pending-response.js';
 import { privateReplyEnabled } from './private-reply.js';
-import { isSubstituteTurn } from './reply-target.js';
+import { isPersonalSubstituteTurn, isSubstituteTurn } from './reply-target.js';
 import type { DaemonSession } from './types.js';
 import type { ForkWorkerOptions } from './worker-pool.js';
 
@@ -15,6 +15,7 @@ export function streamingCardDisabledFor(ds: DaemonSession, turnId?: string): bo
   if (dutyStreamingCardSuppressed(ds, turnId)) return true;
   if (isSilentMessageListenerSession(ds.session)) return true;
   if (privateReplyEnabled(ds.session, turnId ?? ds.currentTurnId)) return true;
+  if (isPersonalSubstituteTurn(ds, turnId)) return true;
   if (ds.streamingCardForced) return false;
   try {
     const cfg = getBot(ds.larkAppId).config;

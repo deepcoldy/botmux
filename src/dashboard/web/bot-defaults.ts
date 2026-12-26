@@ -13,6 +13,7 @@ import type { TriggerUserAuthCredentialSourceConfig } from '../../services/trigg
 import type { ScratchCapability } from '../../adapters/backend/scratch-capability.js';
 import type { ProviderId } from './providers/types.js';
 import { FEEDBACK_CHAT_OVERRIDE_FIELD_KEYS } from './providers/profile.js';
+import { mermaidLimitKeys, mermaidLimits } from '../../services/reply-mermaid-settings.js';
 import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS } from '../../services/reply-footer.js';
 import { DEFAULT_LONG_TASK_REMINDER } from '../../services/long-task-reminder-policy.js';
 import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminder-config.js';
@@ -166,7 +167,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.autoStartJoin', 'botDefaults.groupJoinStatusCard', 'botDefaults.groupJoinStatusCardBody',
       'botDefaults.autoStartJoinPrompt',
-      'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
+      'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.topicStartConfirm', 'botDefaults.autoInviteOwnerOnGroupAdd',
       'botDefaults.groupJoinCommand', 'botDefaults.groupJoinCommandField', 'botDefaults.autoStartExcludedChats',
       'botDefaults.autoStartJoinPromptSave', 'botDefaults.autoStartJoinSeedSave',
       'botDefaults.groupJoinCommandSave',
@@ -355,13 +356,14 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     tab: 'cards',
     titleKey: 'botDefaults.sectionCard',
     fieldKeys: [
+      'botDefaults.replyCardMermaidTitle', 'botDefaults.mermaidCount', 'botDefaults.mermaidSeconds', 'botDefaults.mermaidHours', 'botDefaults.mermaidWidth',
       'botDefaults.replyCardMode', 'botDefaults.autoStreaming', 'botDefaults.goalStatusCard', 'botDefaults.followUpReply', 'botDefaults.foldBackgroundUpdates', 'botDefaults.pinStreamingCard',
       'botDefaults.privateCard', 'botDefaults.writableLink', 'botDefaults.sessionHistoryLink', 'botDefaults.footerTiming', 'botDefaults.replyFooterCompact',
       'botDefaults.usageDisplay', 'botDefaults.showUsageQuota', 'botDefaults.costDisplay', 'botDefaults.silentTurnReactions', 'botDefaults.receivedReactionEmoji', 'botDefaults.doneReactionEmoji', 'botDefaults.suppressResumeSuccessNotice', 'botDefaults.hideClosedCardWorkingDir', 'botDefaults.hideClosedCardResumeCommand', 'botDefaults.replyCardActions', 'botDefaults.replyCardNextStep',
       'botDefaults.replyCardRecap', 'botDefaults.taskProgressInCard', 'botDefaults.taskProgressMinSteps',
       'botDefaults.cotEnabled', 'botDefaults.cotShowThinking', 'botDefaults.replyCardTools', 'botDefaults.replyCardShowTools',
       'botDefaults.replyFooterEnabled', 'botDefaults.replyFooterBrand', 'botDefaults.replyFooterConsole', 'botDefaults.replyFooterModel', 'botDefaults.replyFooterEffortSource',
-      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterVoice',
+      'botDefaults.replyFooterUsage', 'botDefaults.replyFooterTokens', 'botDefaults.replyFooterTemplate', 'botDefaults.replyFooterRecipients', 'botDefaults.replyFooterSession', 'botDefaults.replyFooterContextSharing', 'botDefaults.replyFooterVoice',
       'botDefaults.streamingButton.output', 'botDefaults.streamingButton.terminal',
       'botDefaults.streamingButton.writeLink', 'botDefaults.streamingButton.compact',
       'botDefaults.streamingButton.stop', 'botDefaults.streamingButton.close',
@@ -670,7 +672,7 @@ export type BotSubstituteMode = {
   topicActiveSessionTrigger?: boolean;
 };
 
-export type BotDefaultsRow = {
+export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settings.js').MermaidSettings> & {
   provider?: ProviderId;
   providerBotId?: string;
   ownerReminderStates?:readonly string[];
@@ -857,6 +859,7 @@ export type BotDefaultsRow = {
   replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   replyFooterSession?: boolean;
+  replyFooterContextSharing?: boolean;
   replyFooterVoice?: boolean;
   replyFooterCompact?: boolean;
   showReplyTiming?: boolean;
@@ -1026,6 +1029,7 @@ export type BotDefaultsRow = {
   groupJoinCommandEnabled?: boolean;
   groupJoinCommand?: string;
   autoStartOnNewTopic?: boolean;
+  topicStartConfirm?: boolean;
   chatManagerEnabled?: boolean;
   chatManagerSharedTopic?: boolean;
   autoStartExcludedChats?: string[];
@@ -1116,7 +1120,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.defaultWorkingDirAutoWorktreeFailClosed === true],
     [legacyAutomation ? 'working-dir' : 'oncall-owner-group-follow', follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
       || follow?.maxOncallChatMembers != null || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)],
-    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.groupJoinStatusCard || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
+    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.groupJoinStatusCard || bot.autoStartOnNewTopic || bot.topicStartConfirm || bot.autoStartExcludedChats?.length
       || text(bot.groupJoinStatusCardBody) || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],
@@ -1164,7 +1168,8 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
       || bot.sessionHistoryLinkInCard
       || bot.showReplyTiming || bot.showUsageQuota === false || (bot.usageDisplay != null && bot.usageDisplay !== 'streaming') || (bot.costDisplay != null && bot.costDisplay !== 'off')
       || bot.replyCardActions || bot.replyCardNextStep === false || (bot.replyCardRecap !== undefined && bot.replyCardRecap !== (bot.replyCardRecapDefault ?? true)) || bot.taskProgressInCard != null || bot.taskProgressMinSteps != null || bot.cotEnabled === false || bot.cotShowThinking === false
-      || bot.replyCardShowTools === false || bot.replyCardNativeCot
+      || bot.replyCardShowTools === false || bot.replyCardNativeCot || bot.replyCardMermaid
+      || mermaidLimitKeys.some(key => bot[key] !== undefined && bot[key] !== mermaidLimits[key].initial)
       || REPLY_FOOTER_KEYS.some(key => bot[key] !== undefined && bot[key] !== REPLY_FOOTER_DEFAULTS[key])
       || Boolean(bot.replyFooterTemplate)],
     ['long-task-reminder', bot.longTaskReminder && (bot.longTaskReminder.enabled

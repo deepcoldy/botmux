@@ -286,6 +286,8 @@ import { dashboardHostFacts } from '../dashboard/host-facts.js';
 import { ensureBackendAvailable } from '../services/backend-availability.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import * as persistentBackend from './persistent-backend.js';
+import { mermaidPatch, mermaidSettings, type MermaidInput, type MermaidSettings } from '../services/reply-mermaid-settings.js';
+import { checkMermaidDependencies } from '../im/lark/reply-mermaid.js';
 import * as cardPrefsStore from '../services/card-prefs-store.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji } from './reaction-emoji.js';
 import {
@@ -17340,6 +17342,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     costDisplaySupported: cliSupportsNativeUsage(cliId) || cliId === 'remote-runner',
     usageQuotaSupported,
     disableStreamingCard: cardPrefs.disableStreamingCard,
+    ...mermaidSettings(cardPrefs),
     replyCardMode: cardPrefs.replyCardMode,
     hiddenStreamingCardButtons: cardPrefs.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: cardPrefs.streamingCardFoldedLayout,
@@ -17393,6 +17396,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     // 当前生效的内置默认 seed 文案（按 bot locale），供前端 placeholder 展示。
     autoStartOnGroupJoinSeedDefault: t('daemon.auto_start_join_seed', undefined, localeForBot(cachedLarkAppId)),
     autoStartOnNewTopic: cardPrefs.autoStartOnNewTopic,
+    topicStartConfirm: cardPrefs.topicStartConfirm,
     chatManagerEnabled: cardPrefs.chatManagerEnabled,
     chatManagerSharedTopic: cardPrefs.chatManagerSharedTopic,
     autoStartExcludedChats: cardPrefs.autoStartExcludedChats,
@@ -17609,10 +17613,16 @@ ipcRoute('PUT', '/api/bot-quota-fallback-chain', requireBoundBot(async (req, res
   }
 }, NOT_BOUND_BODY.okFalse));
 
+// Fixed-input local smoke test. Never render request data or upload a test image.
+ipcRoute('POST', '/api/bot-mermaid-check', requireBoundBot(async (_req, res) => {
+  const result = await checkMermaidDependencies(config.session.dataDir);
+  jsonRes(res, 200, { ok: true, ...result });
+}));
+
 // Per-bot card-behaviour toggles. Body may carry any subset of booleans; only
 // present keys are applied.
 ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{
+  const body = await readJsonBodyOrBadJson<MermaidInput & {
     replyFooterEnabled?: unknown;
     replyFooterBrand?: unknown;
     replyFooterConsole?: unknown;
@@ -17623,6 +17633,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterTemplate?: unknown;
     replyFooterRecipients?: unknown;
     replyFooterSession?: unknown;
+    replyFooterContextSharing?: unknown;
     replyFooterVoice?: unknown;
     replyFooterCompact?: unknown;
     showReplyTiming?: unknown;
@@ -17639,7 +17650,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     disableStreamingCard?: unknown; streamingCardFoldedLayout?: unknown; claudeEffortApplyNow?: unknown; claudeAdvisorButton?: unknown; streamingCardAutoTitle?: unknown; hiddenStreamingCardButtons?: unknown; pinStreamingCard?: unknown; silentTurnReactions?: unknown; suppressResumeSuccessNotice?: unknown; hideClosedCardWorkingDir?: unknown; hideClosedCardResumeCommand?: unknown; codexAppCleanInput?: unknown; codexBrowser?: unknown; codexBrowserAutoApproveOrigins?: unknown; writableTerminalLinkInCard?: unknown; goalStatusCard?: unknown; followUpReply?: unknown; foldBackgroundUpdates?: unknown; privateCard?: unknown; replyCardActions?: unknown; replyCardNextStep?: unknown; replyCardRecap?: unknown; taskProgressInCard?: unknown; taskProgressMinSteps?: unknown; cotEnabled?: unknown; thinkingCard?: unknown;
     botToBotSerialInput?: unknown;
     botToBotSameDir?: unknown;
-    autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
+    autoStartOnGroupJoin?: unknown; autoStartOnGroupJoinPrompt?: unknown; autoStartOnGroupJoinSeed?: unknown; autoStartOnGroupJoinSeedDefault?: unknown; groupJoinStatusCard?: unknown; autoStartOnNewTopic?: unknown; topicStartConfirm?: unknown; autoStartExcludedChats?: unknown; autoInviteOwnerOnGroupAdd?: unknown;
     groupJoinStatusCardBody?: unknown;
     groupJoinCommandEnabled?: unknown; groupJoinCommand?: unknown;
     sessionHistoryLinkInCard?: unknown;
@@ -17653,7 +17664,9 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }>(req, res);
   if (body === BAD_JSON) return;
 
-  const patch: Omit<ReplyFooterPreferences, 'replyFooterTemplate'> & {
+  const diagrams = body && mermaidPatch(body);
+  if (!diagrams) return jsonRes(res, 400, { ok: false, error: 'invalid_mermaid_settings' });
+  const patch: Omit<ReplyFooterPreferences, 'replyFooterTemplate'> & Partial<MermaidSettings> & {
     replyFooterTemplate?: string | null;
     showReplyTiming?: boolean;
     thinkingCardToolResult?: boolean;
@@ -17669,7 +17682,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     disableStreamingCard?: boolean; streamingCardFoldedLayout?: boolean; claudeEffortApplyNow?: boolean; claudeAdvisorButton?: boolean; streamingCardAutoTitle?: boolean; hiddenStreamingCardButtons?: StreamingCardButtonId[]; pinStreamingCard?: boolean; silentTurnReactions?: boolean; suppressResumeSuccessNotice?: boolean; hideClosedCardWorkingDir?: boolean; hideClosedCardResumeCommand?: boolean; codexAppCleanInput?: boolean; codexBrowser?: boolean; codexBrowserAutoApproveOrigins?: boolean; writableTerminalLinkInCard?: boolean; goalStatusCard?: boolean; followUpReply?: boolean; foldBackgroundUpdates?: boolean; privateCard?: boolean; replyCardActions?: boolean; replyCardNextStep?: boolean; replyCardRecap?: boolean; taskProgressInCard?: boolean | null; taskProgressMinSteps?: number | null; cotEnabled?: boolean;
     botToBotSerialInput?: boolean | null;
     botToBotSameDir?: boolean;
-    autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
+    autoStartOnGroupJoin?: boolean; autoStartOnGroupJoinPrompt?: string; autoStartOnGroupJoinSeed?: string; groupJoinStatusCard?: boolean; autoStartOnNewTopic?: boolean; topicStartConfirm?: boolean; autoStartExcludedChats?: string[]; autoInviteOwnerOnGroupAdd?: boolean;
     groupJoinStatusCardBody?: string;
     groupJoinCommandEnabled?: boolean; groupJoinCommand?: string;
     sessionHistoryLinkInCard?: boolean;
@@ -17716,6 +17729,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     }
     patch.costDisplay = body.costDisplay;
   }
+  Object.assign(patch, diagrams);
   if (body.replyCardMode !== undefined) {
     if (body.replyCardMode !== 'legacy' && body.replyCardMode !== 'unified') {
       return jsonRes(res, 400, { ok: false, error: 'invalid_reply_card_mode' });
@@ -17870,6 +17884,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     patch.autoStartOnGroupJoinSeed = looksDefault ? '' : seed;
   }
   if (typeof body.autoStartOnNewTopic === 'boolean') patch.autoStartOnNewTopic = body.autoStartOnNewTopic;
+  if (typeof body.topicStartConfirm === 'boolean') patch.topicStartConfirm = body.topicStartConfirm;
   if (typeof body.chatManagerEnabled === 'boolean') patch.chatManagerEnabled = body.chatManagerEnabled;
   if (typeof body.chatManagerSharedTopic === 'boolean') patch.chatManagerSharedTopic = body.chatManagerSharedTopic;
   if (body.autoStartExcludedChats !== undefined) {

@@ -2344,7 +2344,7 @@ describe('/rename production routing — must not pre-create a session (review P
 
   it('offers recent workspaces from the same human and group when a real topic opens', async () => {
     const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
-      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true, topicStartConfirm: true });
     bot.resolvedAllowedUsers = [OWNER];
     const order = ['other', 'first', 'second', 'foreign', 'third', 'fourth', 'other-bot', 'new', 'other-assistant'];
     mocks.scanMultipleProjects.mockReturnValue(order.map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
@@ -2383,7 +2383,7 @@ describe('/rename production routing — must not pre-create a session (review P
 
   it('still sends the full workspace picker when recent history cannot be read', async () => {
     const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
-      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true, topicStartConfirm: true });
     bot.resolvedAllowedUsers = [OWNER];
     mocks.scanMultipleProjects.mockReturnValue(['one', 'two'].map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
     const store = await import('../src/services/session-store.js');
@@ -2408,6 +2408,7 @@ describe('/rename production routing — must not pre-create a session (review P
       allowedUsers: [OWNER],
       workingDirs: ['/tmp'],
       disableStreamingCard: true,
+      topicStartConfirm: true,
     });
     bot.resolvedAllowedUsers = [OWNER];
     mocks.scanMultipleProjects.mockReturnValue([{

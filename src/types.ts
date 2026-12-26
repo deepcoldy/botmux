@@ -285,6 +285,8 @@ export interface TurnParticipant {
  * routing metadata. `substituteOwnerDelivery` is scope-independent and never
  * participates in card suppression or footer addressing. */
 export interface SubstituteOwnerTurnPolicy {
+  /** Explicit owner-only group invocation. Recheck permission before posting. */
+  ownerCommand?: true;
   /** True only for the machine-wide personal-substitute path. */
   personal: boolean;
   /** Frozen substitute signature; personal undefined means the fixed AI Twin
@@ -1287,7 +1289,9 @@ export interface Session {
    * session-tag writer may create, advance, replace, or clear this field. */
   sessionTag?: SessionTagState;
   /** Best-effort human-readable chat name. Group sessions use the Lark group
-   *  name when available; p2p sessions fall back to the initiating user name. */
+   *  name when available; p2p sessions fall back to the initiating user name.
+   *  An explicit empty string is a cross-chat relay tombstone: suppress identity
+   *  fallback until the destination chat supplies a fresh name. */
   chatDisplayName?: string;
   /** Immutable first sender, scoped to this bot and session; a user-created thread does not inherit its task's creator. */
   creatorOpenId?: string;
@@ -1425,6 +1429,8 @@ export interface Session {
   /** Session created for owner-identity substitute replies. Missing per-turn
    * owner policy in this session is unknown and must fail closed. */
   substituteOwnerSession?: boolean;
+  /** Personal twin thread: never publish live Bot UI before turn admission. */
+  substitutePersonalSession?: true;
   /** Authenticated personal-bridge origin. Bot chat metadata and message
    * reactions are unavailable when the selected Bot is not in the chat. */
   substitutePersonalBridge?: true;
@@ -3168,7 +3174,8 @@ type DaemonToWorkerBase =
    * backends and Riff keep their owned CLI/task alive for the replacement
   * worker to reattach; PTY keeps its historical cold-resume behavior. */
   | { type: 'detach_for_transfer'; requestId: string }
-  | { type: 'suspend' }
+  /** Keep terminal viewers reconnecting when a successor is about to start. */
+  | { type: 'suspend'; willReplace?: boolean }
   /** The CLI's UserPromptSubmit hook ran. `fingerprint`/`prefix` are the raw
    *  identity of the prompt as the hook received it; `keyCandidates` optionally
    *  adds the one-layer `<pasted_content>`-unwrapped identity for candidate

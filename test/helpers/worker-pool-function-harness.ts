@@ -1,5 +1,6 @@
 import { hasInternalTaskWorkerSession } from '../../src/services/internal-task-transport.js';
 import { normalizeReplyFooter, resolveReplyFooterPolicy } from '../../src/services/reply-footer.js';
+import { groupContextSharingStatus } from '../../src/services/group-context-settings-store.js';
 import { replyFooterPresentation } from '../../src/services/reply-card-render.js';
 import { resolveNamedSessionTitle } from '../../src/core/cli-auto-title.js';
 import { privateReplyEnabled } from '../../src/core/private-reply.js';
@@ -203,6 +204,10 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
   if (key === 'fallbackTurnId') return fallbackTurnId;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  if (key === 'footerTurnLeavesChat' || key === 'footerContextSharingForTurn' || key === 'sessionContextSharing') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
+  if (key === 'groupContextSharingStatus') return groupContextSharingStatus;
   if (key === 'auxiliaryReplyPresentation') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'deliverAntigravityBackgroundCarriers') return scope[key] ??= loadWorkerPoolFunction('deliverAntigravityBackgroundCarriers', scope);
   if (key === 'ANTIGRAVITY_PROVIDER_DEDUP_MS') return ANTIGRAVITY_PROVIDER_DEDUP_MS;
