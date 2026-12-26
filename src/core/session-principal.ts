@@ -57,7 +57,8 @@ function sessionPrincipalAdmissionSync(
 ): SessionPrincipalAdmission {
   try {
     if (canOperate(larkAppId, chatId, openId)) return { allowed: true, requiresMembership: false };
-    if (getBot(larkAppId).config.larkTransport?.mode !== 'hosted') return { allowed: false, requiresMembership: false };
+    const { larkTransport, triggerUserAuth } = getBot(larkAppId).config;
+    if (larkTransport?.mode !== 'hosted' && triggerUserAuth?.allowTalkPrincipal !== true) return { allowed: false, requiresMembership: false };
     const person = personOf(openId);
     const { verdict, sourceChatId, sourceChatType } = evaluateRecoveryTalk(
       larkAppId, chatId, openId, undefined, person?.appId === larkAppId ? person.unionId : undefined, chatType,

@@ -325,3 +325,16 @@ describe('delegateOnMention', () => {
       .toThrow(/delegateOnMention must be a boolean/);
   });
 });
+
+describe('allowTalkPrincipal', () => {
+  it('is off by default and stored only when turned on', () => {
+    expect(parseTriggerUserAuthConfig({ enabled: true })).not.toHaveProperty('allowTalkPrincipal');
+    expect(parseTriggerUserAuthConfig({ enabled: true, allowTalkPrincipal: false })).not.toHaveProperty('allowTalkPrincipal');
+    expect(parseTriggerUserAuthConfig({ enabled: true, allowTalkPrincipal: true })?.allowTalkPrincipal).toBe(true);
+  });
+
+  it.each(['yes', 1, null])('rejects %j', bad => {
+    expect(() => parseTriggerUserAuthConfig({ enabled: true, allowTalkPrincipal: bad }))
+      .toThrow(/allowTalkPrincipal must be a boolean/);
+  });
+});

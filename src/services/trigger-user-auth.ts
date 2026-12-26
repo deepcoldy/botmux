@@ -114,6 +114,15 @@ export interface TriggerUserAuthConfig {
    * prompts do not mention it.
    */
   allowSpeakerSwitch?: boolean;
+  /**
+   * On a bot whose transport is not hosted, whether someone who may only talk
+   * to it in a chat can be the session principal (hosted bots already allow
+   * it). Someone admitted by an allowed chat group, on-call or a per-chat grant
+   * must still be a member of that chat, looked up on every use; other talk
+   * permissions are only re-evaluated. Default off; only an explicit `true` is
+   * stored.
+   */
+  allowTalkPrincipal?: boolean;
   allowOwnerActor?: boolean;
   /**
    * Whether a positively identified bot turn whose caller matched this bot's
@@ -287,6 +296,9 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
     && typeof rec.allowSpeakerSwitch !== 'boolean') {
     throw new TriggerUserAuthConfigError('triggerUserAuth.allowSpeakerSwitch must be a boolean');
   }
+  if (rec.allowTalkPrincipal !== undefined && typeof rec.allowTalkPrincipal !== 'boolean') {
+    throw new TriggerUserAuthConfigError('triggerUserAuth.allowTalkPrincipal must be a boolean');
+  }
   if (rec.allowOwnerActor !== undefined && typeof rec.allowOwnerActor !== 'boolean') {
     throw new TriggerUserAuthConfigError('triggerUserAuth.allowOwnerActor must be a boolean');
   }
@@ -343,6 +355,7 @@ export function parseTriggerUserAuthConfig(raw: unknown): TriggerUserAuthConfig 
     // Equal to the default → not stored.
     ...(rec.delegateOnMention === false ? { delegateOnMention: false } : {}),
     ...(rec.allowSpeakerSwitch === true ? { allowSpeakerSwitch: true } : {}),
+    ...(rec.allowTalkPrincipal === true ? { allowTalkPrincipal: true } : {}),
     ...(rec.allowOwnerActor === true ? { allowOwnerActor: true } : {}),
     ...(rec.allowBotActorOwner === true ? { allowBotActorOwner: true } : {}),
     ...(dispatchOnly ? { dispatchOnly } : {}),

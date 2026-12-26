@@ -585,6 +585,33 @@ describe('a person the bot only lets talk', () => {
     expect(grants).toEqual([]);
   });
 
+  it.each([
+    ['an allowed chat group', { allowedChatGroups: ['oc_replay'] }],
+    ['on-call', { oncallChats: [{ chatId: 'oc_replay', workingDir: '/tmp' }] }],
+    ['a per-chat grant', { chatGrants: { oc_replay: [CAROL] } }],
+  ])('serves a direct bot only with allowTalkPrincipal, while %s still finds them in the chat', async (_name, grant) => {
+    Object.assign(botConfig, grant);
+    vi.spyOn(registry, 'findOncallChat').mockImplementation((_app, chatId) =>
+      botConfig.oncallChats?.find((entry: { chatId: string }) => entry.chatId === chatId));
+    expect([(await bytedcliIdentity()).status, (await actor()).status, (await larkUser()).status]).toEqual([403, 403, 403]);
+    expect(grants).toEqual([]);
+    botConfig.triggerUserAuth.allowTalkPrincipal = true;
+    expect([(await bytedcliIdentity()).status, (await actor()).status, (await larkUser()).status]).toEqual([200, 200, 200]);
+    vi.mocked(larkClient.findCurrentChatUserMembers).mockRejectedValueOnce(new Error('chat dissolved'));
+    expect((await bytedcliIdentity()).status).toBe(403);
+    chatMembers.clear();
+    expect((await bytedcliIdentity()).status).toBe(403);
+  });
+
+  it('allowTalkPrincipal admits nobody the bot does not let talk', async () => {
+    botConfig.triggerUserAuth.allowTalkPrincipal = true;
+    expect((await bytedcliIdentity()).status).toBe(403);
+    botConfig.allowedChatGroups = ['oc_replay'];
+    vi.mocked(registry.getBot).mockImplementation(() => ({ config: botConfig, resolvedAllowedUsers: [OWNER], resolvedBlockedUsers: [CAROL] }) as any);
+    expect((await bytedcliIdentity()).status).toBe(403);
+    expect(grants).toEqual([]);
+  });
+
   it('fails closed when current chat membership cannot be read completely', async () => {
     botConfig.larkTransport = { mode: 'hosted' };
     botConfig.allowedChatGroups = ['oc_replay'];
