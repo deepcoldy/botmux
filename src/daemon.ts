@@ -905,6 +905,7 @@ async function tryDispatchSuperAgentInbound(
     messageId: string;
     rootId?: string;
     parentId?: string;
+    threadId?: string;
     text: string;
     senderOpenId?: string;
     resources?: MessageResource[];
@@ -943,6 +944,7 @@ async function tryDispatchSuperAgentInbound(
               anchor: ctx.runtimeRoutingAnchor ?? ctx.anchor,
               messageId: input.messageId,
               ...(input.rootId ? { rootMessageId: input.rootId } : {}),
+              ...(input.threadId ? { threadId: input.threadId } : {}),
               silentMessageListener: ctx.messageListener?.replyMode === 'none',
               kind: 'attachment',
               isCurrent: () => crossChatFollowUpIsCurrent(ctx),
@@ -33593,6 +33595,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       messageId,
       rootId: parsed.rootId,
       parentId: parsed.parentId,
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       text: content,
       senderOpenId,
       resources,
@@ -37147,6 +37150,7 @@ async function handleThreadReplyAdmittedInner(
       messageId: parsed.messageId,
       rootId: parsed.rootId,
       parentId: parsed.parentId,
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       text: parsed.content,
       senderOpenId: quotaSenderOpenId,
       resources,

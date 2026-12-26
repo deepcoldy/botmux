@@ -118,7 +118,7 @@ function cleanDisplayName(value: unknown): string | undefined {
   cleaned = cleaned.replace(/https?:\/\/[^\s<>"'`]+/gi, '');
   // Bare domains are often linkified by Feishu too; strip them so a group name
   // cannot carry a phishing destination into the admin notice.
-  cleaned = cleaned.replace(/(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d+)?(?:\/[^\s]*)?/g, '');
+  cleaned = cleaned.replace(/(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d+)?(?:[/?#][^\s]*)?/g, '');
   cleaned = cleaned.replace(/[<>[\]()`*_~\\]/g, '');
   // Strip control characters and Unicode bidirectional overrides/isolates.
   cleaned = cleaned.replace(/[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, ' ');
@@ -241,8 +241,13 @@ function personMention(openId: string, asCard: boolean): string {
 }
 
 function reasonText(ctx: SanitizedOutOfRangeContext, loc: Locale): string {
-  if (ctx.reason === 'provider_auth' && ctx.provider) {
-    return t('auth_link.admin_reason_provider_auth', { provider: ctx.provider }, loc);
+  if (ctx.reason === 'provider_auth') {
+    // A provider_auth code without a valid provider would otherwise leave the
+    // literal "{provider}" placeholder in the rendered notice.
+    if (ctx.provider) {
+      return t('auth_link.admin_reason_provider_auth', { provider: ctx.provider }, loc);
+    }
+    return t('auth_link.admin_reason_generic', undefined, loc);
   }
   return t(`auth_link.admin_reason_${ctx.reason}`, undefined, loc);
 }
@@ -380,19 +385,21 @@ export interface RenderedAdminNotice {
   title: string;
 }
 
-/** Render the notice for one bot/person/context. The chat name is taken from
- *  the supplied context only; {@link outOfRangeEscalation} additionally resolves
- *  the cached/fetched name before sending. Exported for tests. */
+/** Render the notice for one bot/person/context. `resolvedChatName` is the
+ *  name after cache/chat.get resolution in {@link outOfRangeEscalation};
+ *  callers without one get the name supplied in the context. Exported so the
+ *  same rendering the sender uses is covered directly by tests. */
 export function renderAdminOutOfRangeNotice(
   larkAppId: string,
   openId: string,
   botName: string,
   context: OutOfRangeContext | undefined,
   locale: Locale,
+  resolvedChatName?: string,
 ): RenderedAdminNotice {
   const ctx = sanitizeOutOfRangeContext(context);
   const brand = normalizeBrand(getBot(larkAppId)?.config?.brand);
-  const sections = buildSections(openId, botName, ctx, ctx.chatName, brand, locale);
+  const sections = buildSections(openId, botName, ctx, resolvedChatName ?? ctx.chatName, brand, locale);
   return {
     title: sections.title,
     card: buildAdminOutOfRangeCard(sections.title, cardMarkdown(sections, locale)),
@@ -414,7 +421,6 @@ export function outOfRangeEscalation(
 ): OutOfRangeEscalation {
   const bot = getBot(larkAppId);
   const botName = effectiveBotDisplayName(bot);
-  const brand = normalizeBrand(bot?.config?.brand);
   const sanitizedContext = sanitizeOutOfRangeContext(context);
   return {
     botName,
@@ -445,9 +451,11 @@ export function outOfRangeEscalation(
           if (!chatName && !sanitizedContext.isP2p && sanitizedContext.chatId) {
             chatName = await resolveChatName(larkAppId, sanitizedContext);
           }
-          const sections = buildSections(openId, botName, sanitizedContext, chatName, brand, locale);
-          const card = buildAdminOutOfRangeCard(sections.title, cardMarkdown(sections, locale));
-          const text = textBody(sections, locale);
+          const rendered = renderAdminOutOfRangeNotice(
+            larkAppId, openId, botName, context, locale, chatName,
+          );
+          const card = rendered.card;
+          const text = rendered.text;
           let told = false;
           const beforeWrite = () => {
             if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();

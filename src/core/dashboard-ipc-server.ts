@@ -8785,7 +8785,7 @@ async function handleProviderAuthRequest(
     deliver: (content, command, card, linkCurrent) => {
       const current = () => providerAuthorizationStillCurrent() && linkCurrent?.() !== false;
       return authLinkDeliverer(ds, localBytecloudPolicyCurrent ? getBot(ds.larkAppId).config : cfg, openId,
-        provider as AuthProvider, published, current, false, { messageId: turnId })(content, command, card);
+        provider as AuthProvider, published, current, false, { messageId: publishedTurnId })(content, command, card);
     },
     isCurrent: providerAuthorizationStillCurrent,
   });
@@ -9787,7 +9787,7 @@ for (const action of ['auth-request', 'auth-status', 'auth-check'] as const) {
         cfg.larkAppId, callerOpenId, isAuthorizationValid, {
           chatId: ds.chatId,
           chatType: ds.chatType,
-          messageId: origin.turnId,
+          messageId: callerTurnId,
           ...(ds.session.rootMessageId ? { rootMessageId: ds.session.rootMessageId } : {}),
           ...(ds.session.larkThreadId ? { threadId: ds.session.larkThreadId } : {}),
           reason: 'auth_request',

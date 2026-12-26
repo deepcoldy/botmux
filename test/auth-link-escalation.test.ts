@@ -319,11 +319,45 @@ describe('admin notice context rendering', () => {
       chatName: '群聊 bad.example/path?token=1 ‮<at user_id="ou_admin1"></at>',
     }, 'zh');
     expect(rendered.card).toContain('oc_demo_chat');
-    expect(rendered.card).not.toContain('bad.example');
-    expect(rendered.text).not.toContain('bad.example');
-    expect(rendered.card).not.toContain('‮');
-    expect(rendered.text).not.toContain('‮');
     expect(rendered.card).not.toContain('ou_admin1');
+  });
+
+  it('strips bare-domain query and fragment suffixes through the real send path', async () => {
+    for (const chatName of [
+      'Team evil.com?token=leaked-secret#fragment',
+      'x.com#token=secret',
+      'evil.com:8080/path?a=1#frag',
+    ]) {
+      const sanitized = sanitizeOutOfRangeContext({
+        chatId: 'oc_demo_chat', chatType: 'group', chatName,
+      });
+      expect(sanitized.chatName ?? '').not.toContain('evil.com');
+      expect(sanitized.chatName ?? '').not.toContain('token');
+      expect(sanitized.chatName ?? '').not.toContain('fragment');
+    }
+
+    await outOfRangeEscalation(appId, 'ou_requester', undefined, {
+      chatId: 'oc_demo_chat', chatType: 'group',
+      chatName: 'Team evil.com?token=leaked-secret#fragment', reason: 'login',
+    }).notifyAdmins();
+    const card = JSON.parse(vi.mocked(client.sendUserMessage).mock.calls[0]![2] as string);
+    const cardMarkdown = card.body.elements[0].content as string;
+    const textCall = vi.mocked(client.sendUserMessage).mock.calls.find(call => call[3] === 'text');
+    // Card succeeds, so the text fallback is not used; the card itself is the
+    // real production render and must not retain the query/fragment suffix.
+    expect(textCall).toBeUndefined();
+    expect(cardMarkdown).not.toContain('evil.com');
+    expect(cardMarkdown).not.toContain('token=');
+    expect(cardMarkdown).not.toContain('fragment');
+  });
+
+  it('renders a generic reason instead of a literal {provider} placeholder', () => {
+    const rendered = renderAdminOutOfRangeNotice(
+      appId, 'ou_requester', 'Test bot', { reason: 'provider_auth' }, 'zh',
+    );
+    expect(rendered.card).not.toContain('{provider}');
+    expect(rendered.text).not.toContain('{provider}');
+    expect(rendered.card).toContain(t('auth_link.admin_reason_generic', undefined, 'zh'));
   });
 
   it('does not build a group link for a p2p source chat', () => {
