@@ -21,6 +21,16 @@ const CI = parseYaml(readFileSync(resolve(import.meta.dirname, '../.github/workf
   concurrency: { group: string; 'cancel-in-progress': boolean | string };
 };
 
+const CODEQL = parseYaml(readFileSync(resolve(import.meta.dirname, '../.github/workflows/codeql.yml'), 'utf-8')) as {
+  on: {
+    push?: { branches?: string[]; 'paths-ignore'?: string[] };
+    schedule?: Array<{ cron: string }>;
+    workflow_dispatch?: unknown;
+    pull_request?: unknown;
+  };
+  concurrency: { 'cancel-in-progress': boolean };
+};
+
 const unwrap = (value: string) => value.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
 
 /** cancel-in-progress 在给定事件下的取值，按 Actions 的表达式语义求值。 */
@@ -89,5 +99,23 @@ describe('ci.yml concurrency per trigger', () => {
     expect(sameGenerationRetry.group).toBe(older.group);
     expect(older.cancel).toBe(true);
     expect(newer.cancel).toBe(true);
+  });
+});
+
+// 机器可校验的一致性(K4)：直接核对 CodeQL 的真实触发与路径豁免，确保省槽不削弱代码/周检覆盖。
+describe('CodeQL hosted queue controls', () => {
+  it('skips pure docs/test pushes while retaining master code, manual, weekly, and latest-run coverage', () => {
+    expect(CODEQL.on.pull_request).toBeUndefined();
+    expect(CODEQL.on.push?.branches).toEqual(['master']);
+    expect(CODEQL.on.push?.['paths-ignore']).toEqual(expect.arrayContaining([
+      'docs/**/*.md',
+      'docs-site/**/*.md',
+      'test/**',
+    ]));
+    expect(CODEQL.on.push?.['paths-ignore']).not.toContain('src/**');
+    expect(CODEQL.on.push?.['paths-ignore']).not.toContain('.github/**');
+    expect(CODEQL.on.schedule).toHaveLength(1);
+    expect(CODEQL.on).toHaveProperty('workflow_dispatch');
+    expect(CODEQL.concurrency['cancel-in-progress']).toBe(true);
   });
 });

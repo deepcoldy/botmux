@@ -23,6 +23,7 @@ import {
   evaluateDispatchGates,
   evaluatePreApiGate,
   extractDispatchRunIdsFromReceipts,
+  extractDispatchRunIdsFromStatuses,
   formatDispatchReceiptComment,
   formatGateRejectionComment,
   isDispatchSuperseded,
@@ -39,7 +40,7 @@ import {
 import { synthesizePrTestMerge } from '../scripts/ci-checkout-pr-merge.mjs';
 import { resolvePullRequestChangedFiles } from '../scripts/ci-binary-trigger.mjs';
 import { isDeferredFromBunLeg } from './helpers/bun-leg-selectors.js';
-import { evaluateExpression, isTruthy } from './helpers/github-expression.js';
+import { evaluateExpression, format, isTruthy } from './helpers/github-expression.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const SELF_FILE_PATH = resolve(import.meta.dirname, 'ci-review-dispatch-policy.test.ts');
@@ -709,7 +710,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     for (const post of statusPosts) {
       expect(post.body).toMatchObject({
         state: 'pending',
-        target_url: `https://github.com/${REPO}/actions/runs/987654?botmux_ci_generation=987654.1`,
+        target_url: `https://github.com/${REPO}/actions/runs/987654?botmux_ci_generation=987654.1&botmux_ci_pr=4242`,
       });
     }
 
@@ -966,6 +967,7 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
         GITHUB_API_URL: 'https://api.github.com',
         GITHUB_RUN_ID: '555',
         DISPATCH_HEAD_SHA: HEAD_SHA,
+        DISPATCH_PR_NUMBER: '4242',
         DISPATCH_GENERATION: '555.1',
         GITHUB_RUN_ATTEMPT: '1',
         // Even if workflow_call dropped outputs because sibling job failed, Jobs API reports exact truth!
@@ -980,9 +982,9 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     });
 
     expect(posted).toEqual([
-      expect.objectContaining({ context: 'build', state: 'success', target_url: 'https://github.com/r/j/1?botmux_ci_generation=555.1' }),
-      expect.objectContaining({ context: 'test', state: 'failure', target_url: 'https://github.com/r/j/2?botmux_ci_generation=555.1' }),
-      expect.objectContaining({ context: 'bun-test', state: 'success', target_url: 'https://github.com/r/j/3?botmux_ci_generation=555.1' }),
+      expect.objectContaining({ context: 'build', state: 'success', target_url: 'https://github.com/r/j/1?botmux_ci_generation=555.1&botmux_ci_pr=4242' }),
+      expect.objectContaining({ context: 'test', state: 'failure', target_url: 'https://github.com/r/j/2?botmux_ci_generation=555.1&botmux_ci_pr=4242' }),
+      expect.objectContaining({ context: 'bun-test', state: 'success', target_url: 'https://github.com/r/j/3?botmux_ci_generation=555.1&botmux_ci_pr=4242' }),
     ]);
 
     // Merge conflict failure surfaces in description and marks core statuses failed.
@@ -1003,6 +1005,9 @@ describe('End-to-end GitHub API gate & Commit Status writeback', () => {
     });
     expect(conflictPayloads.every((p) => p.state === 'failure')).toBe(true);
     expect(conflictPayloads[0]!.description).toContain('merge conflict');
+    // Reporters whose pre-existing workflow has no DISPATCH_PR_NUMBER still
+    // write final statuses; only their cancellation candidacy is withheld.
+    expect(conflictPayloads.every((p) => !p.target_url.includes('botmux_ci_pr='))).toBe(true);
 
     // Pending payloads and receipt comment formatting sanity.
     expect(computePendingStatusPayloads({ headSha: HEAD_SHA, runUrl: 'https://example.invalid/run/1', useSelfHosted: false }))
@@ -1038,6 +1043,7 @@ describe('Commit Status finalization freshness and partial failures', () => {
     GITHUB_RUN_ID: runId,
     GITHUB_RUN_ATTEMPT: '1',
     DISPATCH_HEAD_SHA: HEAD_SHA,
+    DISPATCH_PR_NUMBER: '4242',
     DISPATCH_GENERATION: `${runId}.1`,
   });
   const jobsPayload = (conclusion: string) => JSON.stringify({
@@ -1960,6 +1966,75 @@ describe('Superseded /ci dispatch cancellation', () => {
     ])).toEqual([5002]);
   });
 
+  it('extracts only canonical generation-bound core status run URLs', () => {
+    const status = (runId: number, suffix = '') => ({
+      context: 'build',
+      target_url: `https://github.com/${REPO}/actions/runs/${runId}${suffix}?botmux_ci_generation=${runId}.1&botmux_ci_pr=4242`,
+    });
+    expect(extractDispatchRunIdsFromStatuses([
+      status(100),
+      status(101, '/job/999'),
+      { ...status(102), context: 'unrelated' },
+      { ...status(103), target_url: `https://example.invalid/${REPO}/actions/runs/103?botmux_ci_generation=103.1&botmux_ci_pr=4242` },
+      { ...status(104), target_url: `https://github.com/other/repo/actions/runs/104?botmux_ci_generation=104.1&botmux_ci_pr=4242` },
+      { ...status(105), target_url: `https://github.com/${REPO}/actions/runs/105` },
+      { ...status(106), target_url: `https://github.com/${REPO}/actions/runs/106/logs?botmux_ci_generation=106.1&botmux_ci_pr=4242` },
+      { ...status(107), target_url: status(107).target_url.replace('botmux_ci_pr=4242', 'botmux_ci_pr=4243') },
+      // Legacy statuses have a generation but no PR binding. They remain valid
+      // for freshness/writeback, but are not safe same-PR cancellation evidence.
+      { ...status(108), target_url: `https://github.com/${REPO}/actions/runs/108?botmux_ci_generation=108.1` },
+      null,
+    ], { serverUrl: 'https://github.com', repository: REPO, prNumber: 4242 })).toEqual([100, 101]);
+  });
+
+  it('cancels queued, pending, waiting, requested, and in_progress runs recovered from statuses without receipts', async () => {
+    const states = ['queued', 'pending', 'waiting', 'requested', 'in_progress'];
+    const statusFor = (runId: number) => ({
+      context: CORE_STATUS_CONTEXTS[(runId - 100) % CORE_STATUS_CONTEXTS.length],
+      target_url: `https://github.com/${REPO}/actions/runs/${runId}?botmux_ci_generation=${runId}.1&botmux_ci_pr=4242`,
+    });
+    const canceled: number[] = [];
+    const fetchImpl = async (url: string, init?: { method?: string }) => {
+      const method = init?.method ?? 'GET';
+      if (method === 'GET' && url.includes('/issues/4242/comments')) {
+        // No receipt was posted (or it is not visible yet); status candidates
+        // must still reach the workflow-path verification below.
+        return { ok: true, status: 200, text: async () => '[]' };
+      }
+      const runMatch = url.match(/\/actions\/runs\/(\d+)(?:\/cancel)?/);
+      if (method === 'GET' && runMatch) {
+        const runId = Number(runMatch[1]);
+        return {
+          ok: true,
+          status: 200,
+          text: async () => JSON.stringify(dispatchRunJson(runId, runId <= 104 ? states[runId - 100] : 'completed')),
+        };
+      }
+      if (method === 'POST' && url.endsWith('/cancel')) {
+        canceled.push(Number(runMatch![1]));
+        return { ok: true, status: 202, text: async () => '' };
+      }
+      throw new Error(`unexpected ${method} ${url}`);
+    };
+
+    const result = await cancelSupersededDispatchRuns({
+      fetchImpl: fetchImpl as unknown as typeof fetch,
+      sleepImpl: async () => {},
+      token: 't',
+      repository: REPO,
+      serverUrl: 'https://github.com',
+      prNumber: 4242,
+      currentRunId: 200,
+      statuses: [...states.map((_, index) => statusFor(100 + index)), statusFor(105)],
+    });
+
+    expect(result.candidates).toEqual([100, 101, 102, 103, 104, 105]);
+    expect(result.canceled).toEqual([100, 101, 102, 103, 104]);
+    expect(canceled).toEqual([100, 101, 102, 103, 104]);
+    expect(result.alreadyFinished).toEqual([105]);
+    expect(result.errors).toEqual([]);
+  });
+
   it('cancels only receipt run ids strictly older than the current run after workflow-path verification', async () => {
     const cancelCalls: string[] = [];
     const fetchImpl = async (url: string, init?: { method?: string }) => {
@@ -2202,7 +2277,10 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     permissions: Record<string, string>;
     jobs: Record<string, {
       if?: string;
-      steps?: Array<{ name?: string; if?: string; uses?: string; run?: string }>;
+      needs?: string | string[];
+      'runs-on'?: string | string[];
+      permissions?: Record<string, string>;
+      steps?: Array<{ name?: string; if?: string; uses?: string; run?: string; with?: Record<string, unknown> }>;
     }>;
   };
 
@@ -2257,7 +2335,12 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
           comment: { body, author_association: authorAssociation },
         },
       },
-    }, { contains }));
+    }, {
+      contains,
+      format,
+      fromjson: (value) => JSON.parse(String(value)),
+      startswith: (haystack, needle) => String(haystack ?? '').toLowerCase().startsWith(String(needle ?? '').toLowerCase()),
+    }));
 
     for (const association of ['OWNER', 'MEMBER', 'COLLABORATOR']) {
       expect(evalGateIf(true, `/ci ${HEAD_SHA}`, association)).toBe(true);
@@ -2265,8 +2348,39 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     for (const association of ['NONE', 'CONTRIBUTOR', 'FIRST_TIME_CONTRIBUTOR', '']) {
       expect(evalGateIf(true, `/ci ${HEAD_SHA}`, association)).toBe(false);
     }
-    expect(evalGateIf(true, `LGTM\n/ci ${HEAD_SHA} --runner=hosted`)).toBe(true);
-    expect(evalGateIf(true, 'Looks good!')).toBe(false);
+    for (const body of [
+      `LGTM\n/ci ${HEAD_SHA} --runner=hosted`,
+      `Review looks clean.\r\n\r\n/ci ${HEAD_SHA} --runner=self-hosted\r\nThanks!`,
+      `  /ci ${HEAD_SHA}`,
+      `Reviewed.\n   /ci ${HEAD_SHA} --runner=hosted`,
+      '/ci',
+    ]) {
+      expect(evalGateIf(true, body), body).toBe(true);
+    }
+    for (const body of [
+      `<!-- reviewed -->/ci ${HEAD_SHA}`,
+      `<!-- reviewed -->  /ci ${HEAD_SHA} --runner=self-hosted`,
+      `<!--\nnote\n-->/ci ${HEAD_SHA}`,
+      `<!-->/ci ${HEAD_SHA}`,
+      `<!--->   /ci ${HEAD_SHA} --runner=hosted`,
+      `  <!-- one --><!-- two --> /ci ${HEAD_SHA}`,
+    ]) {
+      // Joint contract: the zero-runner prefilter must never swallow a command
+      // that the authoritative Markdown/HTML parser accepts.
+      expect(parseCiCommand(body), body).toMatchObject({ kind: 'valid', requestedSha: HEAD_SHA });
+      expect(evalGateIf(true, body), body).toBe(true);
+    }
+    for (const body of [
+      `Please run /ci ${HEAD_SHA} when ready`,
+      `<!-- reviewed --> Please run /ci ${HEAD_SHA}`,
+      `Use /ci <sha> --runner=self-hosted after review`,
+      `LGTM\n    /ci ${HEAD_SHA}`,
+      `LGTM\n> /ci ${HEAD_SHA}`,
+      'See https://example.invalid/ci for the syntax',
+      'Looks good!',
+    ]) {
+      expect(evalGateIf(true, body), body).toBe(false);
+    }
     expect(evalGateIf(false, `/ci ${HEAD_SHA}`)).toBe(false);
   });
 
@@ -2284,24 +2398,35 @@ describe('ci-dispatch.yml and ci.yml workflow security & hygiene invariants', ()
     const reportStep = dispatch.jobs['report-status']?.steps?.find((step) => step.run?.includes('report-status'));
     expect(gateStep?.env?.GITHUB_RUN_ATTEMPT).toBe('${{ github.run_attempt }}');
     expect(reportStep?.env).toMatchObject({
+      DISPATCH_PR_NUMBER: '${{ needs.gate.outputs.pr_number }}',
       DISPATCH_GENERATION: '${{ needs.gate.outputs.dispatch_generation }}',
     });
     expect(reportStep?.env).not.toHaveProperty('GITHUB_RUN_ATTEMPT');
   });
 
-  it('wires workflow_call synthetic merge into every checkout job of ci.yml and supports issue_comment binary gating', () => {
+  it('wires workflow_call synthetic merge into every PR execution job of ci.yml and supports issue_comment binary gating', () => {
     expect(ci.on.workflow_call?.inputs).toHaveProperty('base_sha');
     expect(ci.on.workflow_call?.inputs).toHaveProperty('head_sha');
     expect(ci.on.workflow_call?.inputs).toHaveProperty('pr_number');
     expect(ci.on.workflow_call?.inputs).toHaveProperty('use_self_hosted');
     expect(ci.on.workflow_call?.inputs).toHaveProperty('dispatch_generation');
 
-    for (const jobId of ['build', 'test', 'bun-test-shards', 'bun-test', 'bun-binary', 'bun-binary-musl', 'bun-binary-darwin']) {
+    for (const jobId of ['build', 'test', 'bun-test-shards', 'bun-binary', 'bun-binary-musl', 'bun-binary-darwin']) {
       const steps = ci.jobs[jobId]?.steps ?? [];
       const mergeStep = steps.find((s) => s.name === 'Synthesize verified PR test merge');
       expect(mergeStep, `${jobId} must synthesize verified PR test merge in workflow_call mode`).toBeDefined();
       expect(mergeStep?.if).toBe("inputs.head_sha != ''");
     }
+
+    // Aggregators stay read-only. bun-test may read trusted base merge scripts,
+    // but neither aggregator checks out or synthesizes the exact PR head.
+    for (const jobId of ['test-ok', 'bun-test']) {
+      expect(ci.jobs[jobId]?.permissions).toEqual({ contents: 'read' });
+      expect(ci.jobs[jobId]?.steps?.some((step) => step.name === 'Synthesize verified PR test merge')).toBe(false);
+    }
+    expect(ci.jobs['test-ok']?.steps?.some((step) => step.uses?.startsWith('actions/checkout@'))).toBe(false);
+    const aggregateCheckout = ci.jobs['bun-test']?.steps?.find((step) => step.uses?.startsWith('actions/checkout@'));
+    expect(aggregateCheckout?.with?.ref).toBe('${{ inputs.base_sha || github.event.pull_request.base.sha || github.sha }}');
 
     // Binary jobs honor run_binaries gating under issue_comment just like pull_request.
     const unwrap = (expr: string) => expr.replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');

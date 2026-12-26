@@ -22,11 +22,39 @@ permissions:
 jobs:
   gate:
     name: Dispatch Gate
-    # Block arbitrary public commenters before allocating a hosted runner. The
-    # trusted policy script still performs the exact maintainer allowlist check.
+    # Block arbitrary public commenters and prose that merely mentions /ci before
+    # allocating a hosted runner. The line-start filter is deliberately only a
+    # cheap conservative prefilter: parseCiCommand remains authoritative for
+    # strict SHA syntax, Markdown fences/comments, and blockquote handling.
+    # fromJSON('"\n"') supplies a real LF because expression strings have no
+    # backslash escape for newlines. Keep 0–3 leading spaces in sync with the
+    # parser so every previously accepted standalone command line still enters.
+    # The parser also strips HTML comments before recognizing a command, so keep
+    # conservative close-marker + 0–3-space forms (including multiline comments
+    # and both complete empty-comment spellings) instead of dropping those live
+    # directives at this zero-runner layer.
     if: >-
       github.event.issue.pull_request != null &&
-      contains(github.event.comment.body, '/ci') &&
+      (startsWith(github.event.comment.body, '/ci') ||
+       startsWith(github.event.comment.body, ' /ci') ||
+       startsWith(github.event.comment.body, '  /ci') ||
+       startsWith(github.event.comment.body, '   /ci') ||
+       contains(github.event.comment.body, format('{0}/ci', fromJSON('"\n"'))) ||
+       contains(github.event.comment.body, format('{0} /ci', fromJSON('"\n"'))) ||
+       contains(github.event.comment.body, format('{0}  /ci', fromJSON('"\n"'))) ||
+       contains(github.event.comment.body, format('{0}   /ci', fromJSON('"\n"'))) ||
+       contains(github.event.comment.body, '-->/ci') ||
+       contains(github.event.comment.body, '--> /ci') ||
+       contains(github.event.comment.body, '-->  /ci') ||
+       contains(github.event.comment.body, '-->   /ci') ||
+       contains(github.event.comment.body, '<!-->/ci') ||
+       contains(github.event.comment.body, '<!--> /ci') ||
+       contains(github.event.comment.body, '<!-->  /ci') ||
+       contains(github.event.comment.body, '<!-->   /ci') ||
+       contains(github.event.comment.body, '<!--->/ci') ||
+       contains(github.event.comment.body, '<!---> /ci') ||
+       contains(github.event.comment.body, '<!--->  /ci') ||
+       contains(github.event.comment.body, '<!--->   /ci')) &&
       (github.event.comment.author_association == 'OWNER' ||
        github.event.comment.author_association == 'MEMBER' ||
        github.event.comment.author_association == 'COLLABORATOR')
@@ -134,6 +162,7 @@ jobs:
           GITHUB_API_URL: ${{ github.api_url }}
           GITHUB_RUN_ID: ${{ github.run_id }}
           DISPATCH_HEAD_SHA: ${{ needs.gate.outputs.head_sha }}
+          DISPATCH_PR_NUMBER: ${{ needs.gate.outputs.pr_number }}
           DISPATCH_GENERATION: ${{ needs.gate.outputs.dispatch_generation }}
           BUILD_RESULT: ${{ needs.ci.outputs.build_result }}
           TEST_RESULT: ${{ needs.ci.outputs.test_result }}

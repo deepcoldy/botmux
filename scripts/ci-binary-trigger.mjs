@@ -1829,7 +1829,10 @@ export function decideCiGates({
 
 function main(env = process.env) {
   const decision = decideCiGates({
-    eventName: env.GITHUB_EVENT_NAME || '',
+    // GITHUB_EVENT_NAME is a reserved Actions variable and cannot be overridden
+    // by workflow `env:`. Reusable dispatch therefore supplies CI_EVENT_NAME;
+    // direct PR/push runs and local invocation retain the standard fallback.
+    eventName: env.CI_EVENT_NAME || env.GITHUB_EVENT_NAME || '',
     cwd: process.cwd(),
     baseRef: env.PR_BASE_REF || env.GITHUB_BASE_REF || '',
     baseSha: env.PR_BASE_SHA || '',

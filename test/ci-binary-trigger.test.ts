@@ -399,6 +399,40 @@ describe('ci-binary-trigger event and git diff resolution', () => {
     expect(broken.strategy).toBe('fail-closed');
   });
 
+  it('classifies an issue_comment reusable dispatch via CI_EVENT_NAME even when the reserved GitHub event remains issue_comment', () => {
+    const repo = setupSyntheticPrRepo({
+      baseFiles: {
+        'src/im/lark/card-handler.ts': 'export const card = 1;\n',
+        'test/vitest-only-allowlist.json': '[]\n',
+      },
+      prCommits: [
+        (w) => writeRel(w, 'src/im/lark/card-handler.ts', 'export const card = 2;\n'),
+      ],
+    });
+    const runner = checkoutDepth(repo.root, repo.remote, 'refs/pull/42/merge', 2);
+    symlinkSync(join(ROOT, 'node_modules'), join(runner, 'node_modules'), 'dir');
+    const output = join(repo.root, 'github-output-dispatch.txt');
+    const run = spawnSyncTsScript(SCRIPT, [], {
+      cwd: runner,
+      encoding: 'utf8',
+      env: {
+        ...GIT_ENV,
+        // Actions does not allow env: to replace this reserved variable. This
+        // is the exact reusable-dispatch shape that used to select non-pr-event.
+        GITHUB_EVENT_NAME: 'issue_comment',
+        CI_EVENT_NAME: 'pull_request',
+        PR_BASE_REF: 'master',
+        PR_BASE_SHA: repo.baseSha,
+        PR_HEAD_SHA: repo.headSha,
+        GITHUB_OUTPUT: output,
+      },
+    });
+    expect(run.status, run.stderr).toBe(0);
+    expect(run.stdout).toContain('strategy=pr-merge-commit');
+    expect(run.stdout).not.toContain('strategy=non-pr-event');
+    expect(readFileSync(output, 'utf8')).toContain('run_binaries=false\n');
+  });
+
   it('rejects flag-like or unsafe PR_BASE_REF values rather than passing them to git', () => {
     const seen: string[][] = [];
     const res = resolvePullRequestChangedFiles({
@@ -436,7 +470,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: repo.baseSha,
         PR_HEAD_SHA: repo.headSha,
@@ -475,7 +509,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: localizedRepo.baseSha,
         PR_HEAD_SHA: localizedRepo.headSha,
@@ -519,7 +553,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: bunOnlyRepo.baseSha,
         PR_HEAD_SHA: bunOnlyRepo.headSha,
@@ -553,7 +587,7 @@ describe('ci-binary-trigger event and git diff resolution', () => {
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: docsRepo.baseSha,
         PR_HEAD_SHA: docsRepo.headSha,
@@ -813,15 +847,21 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     if (!step.if) return true;
     return isTruthy(evaluateExpression(unwrap(step.if), context, { format, always: () => true }));
   };
-  const gateSteps = (['build', 'test', 'bun-test-shards', 'bun-test'] as const).map((jobId) => {
+  const gateSteps = (['build', 'test', 'bun-test-shards'] as const).map((jobId) => {
     const step = (ci.jobs[jobId]?.steps ?? []).find(s => s.run?.includes('ci-binary-trigger-base.mjs'));
     expect(step, `${jobId} must use the trusted base classifier`).toBeDefined();
     return step!;
   });
   const trustedGateRun = gateSteps[0]!.run!;
 
-  it('pins all four gates to the same trusted HEAD^1 classifier with fail-safe outputs', () => {
+  it('pins all three producer gates to the same trusted HEAD^1 classifier with fail-safe outputs and an unreserved event override', () => {
     expect(new Set(gateSteps.map(step => step.run)).size).toBe(1);
+    for (const step of gateSteps) {
+      expect(step.env?.CI_EVENT_NAME).toBe("${{ inputs.head_sha != '' && 'pull_request' || github.event_name }}");
+      expect(step.env).not.toHaveProperty('GITHUB_EVENT_NAME');
+    }
+    expect(trustedGateRun).toContain('${CI_EVENT_NAME}');
+    expect(trustedGateRun).not.toContain('${GITHUB_EVENT_NAME}');
     expect(trustedGateRun).toContain("git show 'HEAD^1:scripts/ci-binary-trigger.mjs'");
     expect(trustedGateRun).toContain("'HEAD^2^{commit}'");
     expect(trustedGateRun).toContain("'HEAD^3^{commit}'");
@@ -856,7 +896,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: repo.baseSha,
         PR_HEAD_SHA: repo.headSha,
@@ -888,7 +928,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: prePartitionRepo.baseSha,
         PR_HEAD_SHA: prePartitionRepo.headSha,
@@ -908,7 +948,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: repo.baseSha,
         PR_HEAD_SHA: '0'.repeat(40),
@@ -945,7 +985,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: repo.baseSha,
         PR_HEAD_SHA: repo.headSha,
@@ -976,7 +1016,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: splitRepo.baseSha,
         PR_HEAD_SHA: splitRepo.headSha,
@@ -1007,7 +1047,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       encoding: 'utf8',
       env: {
         ...GIT_ENV,
-        GITHUB_EVENT_NAME: 'pull_request',
+        CI_EVENT_NAME: 'pull_request',
         PR_BASE_REF: 'master',
         PR_BASE_SHA: inconsistentRepo.baseSha,
         PR_HEAD_SHA: inconsistentRepo.headSha,
@@ -1030,6 +1070,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(gate?.id).toBeTruthy();
     expect(build.outputs?.run_binaries).toBe(`\${{ steps.${gate!.id}.outputs.run_binaries }}`);
     expect(build.outputs?.docs_only).toBe(`\${{ steps.${gate!.id}.outputs.docs_only }}`);
+    expect(build.outputs?.bun_mode).toBe(`\${{ steps.${gate!.id}.outputs.bun_mode }}`);
 
     const domainAudit = (build.steps ?? []).find((s) => s.run?.includes('scripts/audit-public-domains.mjs'));
     const fullBuild = (build.steps ?? []).find((s) => s.run?.trim() === 'bun run build');
@@ -1216,17 +1257,22 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
       }
     }
 
-    // Aggregator `bun-test` checks out with fetch-depth: 2 and skips download/merge/upload on docs-only or targeted PRs.
+    // Aggregator `bun-test` consumes build's trusted classification and never
+    // synthesizes the PR head. Full runs check out only trusted base scripts.
     const aggSteps = ci.jobs['bun-test'].steps ?? [];
+    expect(aggSteps.some((step) => step.name === 'Synthesize verified PR test merge')).toBe(false);
+    expect(aggSteps.some((step) => step.run?.includes('ci-binary-trigger-base.mjs'))).toBe(false);
     const aggCheckout = aggSteps.find((s) => s.uses?.startsWith('actions/checkout@'));
-    expect(aggCheckout?.with?.['fetch-depth']).toBe(2);
-    const aggGate = aggSteps.find((s) => s.run?.includes('scripts/ci-binary-trigger.mjs'));
-    expect(aggGate?.id).toBeTruthy();
+    expect(aggCheckout?.with?.['fetch-depth']).toBe(1);
+    expect(aggCheckout?.with?.ref).toBe('${{ inputs.base_sha || github.event.pull_request.base.sha || github.sha }}');
+    for (const script of ['merge-bun-test-timings.mjs', 'bun-test-shards.mjs', 'duration-shards.mjs']) {
+      expect(String(aggCheckout?.with?.['sparse-checkout'] ?? '')).toContain(`scripts/${script}`);
+    }
     const aggDownload = aggSteps.find((s) => s.uses?.startsWith('actions/download-artifact@'));
     const aggMerge = aggSteps.find((s) => s.run?.includes('merge-bun-test-timings.mjs'));
     const aggUpload = aggSteps.find((s) => s.uses?.startsWith('actions/upload-artifact@'));
     const aggCtx = (docsOnly: string, bunMode: string) => ({
-      steps: { [aggGate!.id!]: { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
+      needs: { build: { outputs: { docs_only: docsOnly, bun_mode: bunMode } } },
     });
 
     for (const [docsOnly, bunMode] of [['true', 'skip'], ['false', 'targeted'], ['false', 'skip']] as const) {
@@ -1315,6 +1361,7 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(ci.jobs.build.name ?? 'build').toBe('build');
     expect(ci.jobs['test-ok']?.name).toBe('test');
     expect(ci.jobs['bun-test']?.name ?? 'bun-test').toBe('bun-test');
+    expect(ci.jobs['bun-test']?.needs).toEqual(['build', 'bun-test-shards']);
     expect(ci.jobs.test.strategy?.matrix?.shard).toEqual([1, 2]);
     expect(ci.jobs.test['timeout-minutes']).toBeGreaterThanOrEqual(10);
     expect(ci.jobs.test['timeout-minutes']).toBeLessThanOrEqual(20);
