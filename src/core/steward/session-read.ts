@@ -3,7 +3,6 @@ export const STEWARD_MESSAGE_LIMIT_MAX = 100;
 export const STEWARD_MESSAGES_MAX_BYTES = 512 * 1024;
 export const STEWARD_SESSION_LIMIT_MAX = 500;
 const MESSAGE_CONTENT_MAX_BYTES = 64 * 1024;
-const SAFE_ERROR_RE = /^[a-z][a-z0-9_:-]{0,127}$/;
 const BOT_APP_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export interface StewardSessionSummary {
@@ -145,11 +144,6 @@ function projectMessage(value: unknown): StewardSessionMessage | undefined {
   };
 }
 
-function safeHistoryError(body: unknown): string {
-  const error = record(body)?.error;
-  return typeof error === 'string' && SAFE_ERROR_RE.test(error) ? error : 'history_unavailable';
-}
-
 /** Convert the existing structured /history response into the bounded Steward
  * wire shape. Raw cards, resource keys, reactions and process metadata never
  * cross this boundary. If the byte budget is reached, oldest rows are dropped. */
@@ -191,8 +185,4 @@ export function projectStewardMessagesDocument(
     ...result,
     ...(dropped > 0 || contentTruncated ? { truncated: true } : {}),
   };
-}
-
-export function stewardHistoryError(status: number, body: unknown): { status: number; body: { ok: false; error: string } } {
-  return { status, body: { ok: false, error: safeHistoryError(body) } };
 }

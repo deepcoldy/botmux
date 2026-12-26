@@ -21,8 +21,6 @@ export const FRAME_AUTOMATIC_INPUT = 6;
 export const STREAM_WINDOW = 256 * 1024;
 /** Largest DATA payload the core puts on a stream. */
 export const STREAM_CHUNK = 16 * 1024;
-/** Backlog past which the core drops a viewer's output (repaint) or an event stream's (`missed`). */
-export const STREAM_MAX_PENDING = 4 << 20;
 
 export const RPC_CHANNEL = 0;
 

@@ -50,7 +50,6 @@ export const V2RunArchiveVerdictSchema = z.object({
   }).strict(),
   liveTerminalSidecars: z.number().int().nonnegative(),
 }).strict();
-export type V2RunArchiveVerdict = z.infer<typeof V2RunArchiveVerdictSchema>;
 
 export const V2RunArchiveRunSchema = z.object({
   runId: z.string().min(1).max(128),

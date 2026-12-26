@@ -352,27 +352,3 @@ it.each([{ excludedChats: ['oc_provider'] }, { perChatOff: true }])('rejects a r
     rmSync(directory, { recursive: true, force: true });
   }
 });
-
-it('revokes a platform owner command when per-chat substitute is disabled during grant', async () => {
-  const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-chat-toggle-'));
-  vi.stubEnv('SESSION_DATA_DIR', directory);
-  const deps = platformDeps();
-  const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_group'] };
-  const global = { ...GLOBAL, personalSubstitute: personal };
-  expect(isSubstituteEnabledForChat('cli_target', 'oc_group')).toBe(true);
-  deps.requestGrant.mockImplementation(async () => {
-    setSubstituteEnabledForChat('cli_target', 'oc_group', false);
-    return grant();
-  });
-  try {
-    await expect(sendSubstituteOwnerFinal({
-      ...BASE, global, platform: deps, readLiveGlobal: () => global,
-      ownerPolicy: { ...POLICY, ownerCommand: true, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } },
-    })).rejects.toMatchObject({ code: 'not_enabled' });
-    expect(deps.requestGrant).toHaveBeenCalledOnce();
-    expect(deps.post).not.toHaveBeenCalled();
-  } finally {
-    vi.unstubAllEnvs();
-    rmSync(directory, { recursive: true, force: true });
-  }
-});

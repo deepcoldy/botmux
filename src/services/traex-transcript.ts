@@ -56,7 +56,6 @@ import { isTraexModelAccessError, TRAEX_MODEL_ACCESS_ERROR_CODE } from './traex-
 import { isTraexToolImageUploadError, TRAEX_TOOL_IMAGE_UPLOAD_ERROR_CODE } from './traex-tool-image-recovery.js';
 import {
   splitCodexEventsByCutoff,
-  extractLastCodexTurn,
   type CodexBridgeEvent,
   type CodexCotEntry,
   type CodexDrainResult,
@@ -84,10 +83,6 @@ import { traeHome, traeSessionsRoot, traeStateDbPath } from './traex-paths.js';
 import { traexHistoryInputMatches, traexSkillInputAliases, stripTraexInputCorrelation } from './traex-skill-input.js';
 import { probeProcessOpenFiles, type ProcessOpenFilesDenial } from '../utils/process-open-files.js';
 import type { TraexNativeTurnLifecycleEvent } from '../core/traex-native-continuation.js';
-
-export { splitCodexEventsByCutoff as splitTraexEventsByCutoff };
-export { extractLastCodexTurn as extractLastTraexTurn };
-export type { CodexBridgeEvent as TraexBridgeEvent };
 
 export const TRAEX_CAPACITY_ERROR_CODE = 'traex_capacity_exceeded';
 

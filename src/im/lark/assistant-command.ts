@@ -22,8 +22,6 @@ import { isValidAssistantOpenId, notifyAssistantOwnerChanged, resolveAssistantOw
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission } from '../../core/assistant-spawn.js';
 import { logger } from '../../utils/logger.js';
 
-export const ASSISTANT_COMMAND_RE = /^\/assistant(?:\s|$)/i;
-
 const MULTI_USER_NOTICE_MS = 10 * 60_000;
 const multiUserNoticeAt = new Map<string, number>();
 

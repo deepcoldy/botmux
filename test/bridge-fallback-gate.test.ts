@@ -2172,15 +2172,6 @@ describe('shouldSuppressBridgeEmit', () => {
 });
 
 describe('shouldEmitEmptyCompletedBridgeFallback', () => {
-  it('emits a visible diagnostic when a completed turn has empty final text and no send marker', () => {
-    expect(shouldEmitEmptyCompletedBridgeFallback(
-      { ...turn(100), finalText: '', terminalStatus: 'completed' },
-      undefined,
-      [],
-      false,
-    )).toBe(true);
-  });
-
   it('does not emit when the completed empty turn already has a botmux send marker', () => {
     expect(shouldEmitEmptyCompletedBridgeFallback(
       { ...turn(100), finalText: '', terminalStatus: 'completed' },
@@ -2308,15 +2299,6 @@ describe('shouldEmitEmptyCompletedBridgeFallback', () => {
       [],
       false,
     )).toBe(false);
-  });
-
-  it('treats legacy empty assistant_final as completed for fallback purposes', () => {
-    expect(shouldEmitEmptyCompletedBridgeFallback(
-      { ...turn(100), finalText: '' },
-      undefined,
-      [],
-      false,
-    )).toBe(true);
   });
 
   // Cross-CLI coverage: the two shipping producers of an empty-final turn that

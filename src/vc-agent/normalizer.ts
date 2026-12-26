@@ -764,8 +764,3 @@ export function normalizeVcMeetingEvents(
     } : {}),
   };
 }
-
-export const _testOnly = {
-  parseTimeMs,
-  eventTypeOf,
-};

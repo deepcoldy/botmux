@@ -217,14 +217,6 @@ export function autoWorktreeFailClosedCause(
   }
 }
 
-/** Backward-compatible boolean view of {@link autoWorktreeFailClosedCause}. */
-export function autoWorktreeMustFailClosed(
-  larkAppId: string,
-  snapshot?: AutoWorktreeSandboxSnapshot,
-): boolean {
-  return autoWorktreeFailClosedCause(larkAppId, snapshot) !== undefined;
-}
-
 export interface AutoWorktreeResult {
   /** Dir to spawn the session into: the new worktree on success, else `baseDir`
    *  (opt-out / non-git / failure). "A worktree was created" ⇔ `dir !== baseDir`. */

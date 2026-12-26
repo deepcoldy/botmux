@@ -29,10 +29,6 @@ function forgivingOverride(raw: unknown, source: string): string | undefined {
   }
 }
 
-export function __testOnly_resetRuntimeOpenApiBaseUrlWarnings(): void {
-  warnedInvalidValues.clear();
-}
-
 /** Bot > brand env > user config > bound-platform default > official endpoint. */
 export function larkHosts(brand: Brand = 'feishu', openApiBaseUrl?: string): LarkHosts {
   const base = officialLarkHosts(brand);

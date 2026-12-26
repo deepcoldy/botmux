@@ -59,8 +59,3 @@ export function parseEditableBackendType(value: unknown): BackendType | undefine
     ? normalized as BackendType
     : undefined;
 }
-
-/** Legacy rows and IPC snapshots can outlive the union's removed 'pty' member. */
-export function backendTypeOrDefault(value: unknown, fallback: BackendType = DEFAULT_LOCAL_BACKEND): BackendType {
-  return normalizeBackendType(value) ?? fallback;
-}

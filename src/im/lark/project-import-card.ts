@@ -10,8 +10,6 @@
 import { safeScrubAndTruncate } from '../../services/insight/scrub.js';
 import type { ProjectAttachmentSourceKind } from '../../services/project-workstream-attachments.js';
 import { escapeLarkMd } from './dash-card-common.js';
-
-export const PROJECT_IMPORT_CARD_ACTION_PREFIX = 'project_import_';
 export const PROJECT_IMPORT_CONFIRM_ACTION = 'project_import_confirm';
 
 export type ProjectImportUnattachedReason =
