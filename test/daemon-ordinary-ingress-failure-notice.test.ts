@@ -3610,6 +3610,32 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(ds.session.modelPin?.model).toBe('choose-me');
   });
 
+  it('keeps the confirmation form when the switch flips off between bare /t precheck and staging', async () => {
+    const bot = getBot(APP);
+    bot.config.topicStartConfirm = true;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_bare_flip_during_admission';
+    const defaultCreateSession = mocks.createSession.getMockImplementation()!;
+    // The precheck passed while on; simulate the toggle being switched off
+    // after admission started but before durable staging reads the bot again.
+    mocks.createSession.mockImplementationOnce((chatId: string, rootMessageId: string, title: string, chatType?: string) => {
+      bot.config.topicStartConfirm = false;
+      return defaultCreateSession(chatId, rootMessageId, title, chatType);
+    });
+
+    await handleNewTopic(makeEventData(anchor, '/t'), makeCtx(anchor, anchor));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const cardCall = calls.find(call => call[3] === 'interactive');
+    expect(cardCall).toBeDefined();
+    expect(String(cardCall?.[2])).toContain(tr('card.topic_start.title', undefined, localeForBot(APP)));
+  });
+
   it.each(['fixed workspace', 'unsupported CLI', 'explicit model'] as const)('starts directly with %s', async (kind) => {
     const bot = getBot(APP);
     bot.config.workingDir = mocks.dataDir;

@@ -1039,7 +1039,9 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     groupJoinCommandEnabled: body.groupJoinCommandEnabled,
     groupJoinCommand: body.groupJoinCommand,
     autoStartOnNewTopic: body.autoStartOnNewTopic,
-    topicStartConfirm: body.topicStartConfirm,
+    // 与 hideClosedCard* 同理：无关偏好的旧快照响应不得回滚更新的开关值。
+    topicStartConfirm: submittedPatch && !Object.hasOwn(submittedPatch, 'topicStartConfirm')
+      ? bot.topicStartConfirm : body.topicStartConfirm,
     chatManagerEnabled: body.chatManagerEnabled,
     chatManagerSharedTopic: body.chatManagerSharedTopic,
     autoStartExcludedChats: body.autoStartExcludedChats,
@@ -9497,7 +9499,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.groupJoinCommand,
   ]);
 
-  async function savePatch(patch: CardPrefPatch, key: string): Promise<void> {
+  async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     setStatusKey(key);
     await saveBotField({
       request: () => putCardPref(patch),
@@ -9506,6 +9508,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
       setBusy: on => setBusy(on ? key : null),
       saved: tr('botDefaults.cardPrefSaved'),
       errorText: res => res.body?.error === 'invalid_auto_start_excluded_chats' ? tr('botDefaults.autoStartExcludedChatsInvalid') : responseErrorText(res),
+      rollback,
     });
   }
 
@@ -9612,8 +9615,9 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
       title={tr('botDefaults.topicStartConfirm')}
       help={tr('botDefaults.topicStartConfirmHelp')}
       onChange={checked => {
+        const previous = topicStartConfirm;
         setTopicStartConfirm(checked);
-        void savePatch({ topicStartConfirm: checked }, 'topicStartConfirm');
+        void savePatch({ topicStartConfirm: checked }, 'topicStartConfirm', () => setTopicStartConfirm(previous));
       }}
     />
   </>;
@@ -9674,7 +9678,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   if (props.flat) return <div className="bd-subsection">
     <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
     {inviteAndJoin}{newTopic}
-    {['inviteOwner', 'join', 'joinStatusCard', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
+    {['inviteOwner', 'join', 'joinStatusCard', 'topic', 'topicStartConfirm'].includes(statusKey ?? '') && <StatusSpan status={status} />}
     <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
     {greeting}{promptActions}
     <h3 className="bd-section-title" data-oc-section="command">{tr('oncallBoard.command')}</h3>

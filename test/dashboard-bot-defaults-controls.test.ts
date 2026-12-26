@@ -13,6 +13,7 @@ import {
   ReplyDeliverySection,
   SessionTagSection,
   StartupCommandsSection,
+  patchCardPrefsFromBody,
   startupCommandsAgentDrift,
   zeroPromptSupportedFor,
 } from '../src/dashboard/web/bot-defaults-page.js';
@@ -659,6 +660,42 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(toggle().props.checked).toBe(true);
     act(() => renderer.update(element('app_b')));
     expect(toggle().props.checked).toBe(false);
+  });
+
+  it('AutoStartControls rolls back a failed topicStartConfirm save and shows the error in flat mode', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: false, status: 500, body: { error: 'write failed' } }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(AutoStartControls, {
+        bot: { larkAppId: 'app_topic_fail', topicStartConfirm: false },
+        putCardPref,
+        flat: true,
+      }));
+    });
+    activeRenderers.push(renderer);
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
+    expect(toggle().props.checked).toBe(false);
+
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+
+    expect(putCardPref).toHaveBeenCalledWith({ topicStartConfirm: true });
+    // Failed write must not leave the optimistic value visible.
+    expect(toggle().props.checked).toBe(false);
+    const statuses = renderer.root.findAllByProps({ role: 'status' });
+    expect(statuses.some(node => String(node.props.children).includes('write failed'))).toBe(true);
+  });
+
+  it('patchCardPrefsFromBody keeps a newer topicStartConfirm when an unrelated response arrives late', () => {
+    const bot = { larkAppId: 'app_late_topic', topicStartConfirm: true } as BotDefaultsRow;
+    const unrelatedLateBody = { topicStartConfirm: false, autoStartOnNewTopic: true };
+
+    expect(patchCardPrefsFromBody(bot, unrelatedLateBody, { autoStartOnNewTopic: true }).topicStartConfirm)
+      .toBe(true);
+    // The response to the topicStartConfirm write itself is authoritative.
+    expect(patchCardPrefsFromBody(bot, { topicStartConfirm: false }, { topicStartConfirm: false }).topicStartConfirm)
+      .toBe(false);
   });
 
   it('AutoStartControls saves and clears the status-card text separately from the kickoff message', async () => {
