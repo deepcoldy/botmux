@@ -53251,6 +53251,7 @@ async function spawnCliBody(
   // lastInitConfig for the whole generation and must not stay 'transcript'
   // while the new spawn prompts for `botmux send`.
   if (cfg.replyDelivery === 'transcript'
+      && !(isCodexAppCliId(cfg.cliId) && cfg.substituteReadOnly)
       && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
         sandbox: sandboxMode,
         env: cfg.env,
@@ -55227,7 +55228,7 @@ async function spawnCliBody(
   activeClaudeStateJsonPath = cliAdapter.claudeDataDir
     ? (willRedirectCliData && claudeDataDir ? join(claudeDataDir, '.claude.json') : cliAdapter.claudeStateJsonPath)
     : undefined;
-  const perBotInjectEnv = cfg.substituteReadOnly
+  const perBotInjectEnv = cfg.substituteReadOnly && cfg.cliId === 'claude-code'
     ? readSubstituteClaudeProviderEnv({
         settingsPath: join(claudeProfileSettingsDir, 'settings.json'),
         botEnv: botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy),

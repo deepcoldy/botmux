@@ -759,6 +759,11 @@ function handle(request) {
     return;
   }
   if (request.method === 'thread/start') {
+    if (request.params.isolatedDynamicTools && !process.env.FAKE_IGNORE_ISOLATION) {
+      respond(request.id, { isolatedDynamicTools: true, thread: { id: 'thread-fake', ephemeral: true },
+        model: 'gpt-6-astra', sandbox: { type: 'readOnly', networkAccess: false } });
+      return;
+    }
     respond(request.id, { thread: { id: 'thread-fake', path: process.env.FAKE_CODEX_THREAD_PATH }, model: 'gpt-6-astra' });
     return;
   }
