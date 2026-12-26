@@ -148,4 +148,83 @@ describe('chat-mode baseline restoration', () => {
       vi.useRealTimers();
     }
   });
+
+  it.each([
+    {
+      name: 'DM',
+      abortedCommand: '/reply-mode group',
+      skippedCommand: '/reply-mode topic',
+      nextCommand: '/reply-mode chat',
+      withMode: (mode: string, run: () => Promise<void>) =>
+        withDmMode(session, 'Claude', mode as 'chat' | 'topic' | 'group', run),
+      restore: fake.restoreDmModeViaDaemon,
+    },
+    {
+      name: 'group reply',
+      abortedCommand: '/reply-mode new-topic',
+      skippedCommand: '/reply-mode chat',
+      nextCommand: '/reply-mode topic',
+      withMode: (mode: string, run: () => Promise<void>) =>
+        withGroupSetting(session, 'Claude', 'reply', mode, run),
+      restore: fake.restoreGroupModeWithUiFallback,
+    },
+  ])('skips the set of a queued $name attempt aborted behind an in-flight restore', async ({ abortedCommand, skippedCommand, nextCommand, withMode, restore }) => {
+    const events: string[] = [];
+    let rejectFirstSet!: (error: Error) => void;
+    let finishFirstRestore!: () => void;
+    fake.sendAndAwaitReply.mockImplementation(async (_page, _send, command: string) => {
+      if (command === abortedCommand) {
+        events.push('old-set');
+        return new Promise((_resolve, reject) => { rejectFirstSet = reject; });
+      }
+      if (command === skippedCommand) events.push('skipped-set');
+      else events.push('next-set');
+      return [''] as any;
+    });
+    restore.mockImplementationOnce(() => new Promise<void>((resolve) => {
+      finishFirstRestore = () => { events.push('old-restored'); resolve(); };
+    }));
+
+    // First attempt aborts while its daemon-side restore is still in flight.
+    const firstSignal = new AbortController();
+    const first = runWithScenarioLifecycle(firstSignal.signal, async () => {
+      registerScenarioResource(async () => {
+        rejectFirstSet(new Error('Target closed'));
+      });
+      await withMode(abortedCommand.slice('/reply-mode '.length), async () => {});
+    }).catch((error) => error);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    firstSignal.abort(new Error('first attempt cancelled'));
+    await first;
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(restore).toHaveBeenCalledOnce();
+
+    // A second attempt queues behind the restore, then is itself cancelled.
+    const secondSignal = new AbortController();
+    let secondInner!: Promise<void>;
+    const secondRun = vi.fn(async () => { events.push('skipped-run'); });
+    const second = runWithScenarioLifecycle(secondSignal.signal, async () => {
+      secondInner = withMode(skippedCommand.slice('/reply-mode '.length), secondRun);
+      await secondInner;
+    }).catch((error) => error);
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    secondSignal.abort(new Error('queued attempt cancelled'));
+    await second;
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    expect(events).toEqual(['old-set']);
+
+    // Let the old restore finish: the cancelled waiter must not perform its set.
+    finishFirstRestore();
+    for (let i = 0; i < 20; i++) await Promise.resolve();
+    await expect(secondInner).rejects.toThrow('queued attempt cancelled');
+    expect(secondRun).not.toHaveBeenCalled();
+    expect(events).toEqual(['old-set', 'old-restored']);
+
+    // The gate tail is removed, so a later attempt on the same key proceeds.
+    restore.mockImplementation(async () => { events.push('next-restored'); });
+    await withMode(nextCommand.slice('/reply-mode '.length), async () => {
+      events.push('next-run');
+    });
+    expect(events).toEqual(['old-set', 'old-restored', 'next-set', 'next-run', 'next-restored']);
+  });
 });
