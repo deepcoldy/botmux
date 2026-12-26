@@ -17,7 +17,6 @@
  * module stays free of feature-specific metadata.
  */
 import type { Locale } from '../i18n/types.js';
-import { t } from '../i18n/index.js';
 
 export type FragmentKind =
   | 'editable'      // plain overridable text
@@ -515,11 +514,6 @@ export function overridableFragmentKeys(): string[] {
   return PROMPT_FRAGMENTS.map((f) => f.key);
 }
 
-/** True if `key` is a known conditional-line fragment. */
-export function isConditionalFragment(key: string): boolean {
-  return FRAGMENT_BY_KEY.get(key)?.kind === 'conditional';
-}
-
 /**
  * Validate a candidate override value for a fragment. For placeholder fragments
  * every declared `{token}` must still be present, else the runtime interpolation
@@ -574,12 +568,4 @@ export const NATIVE_GATEWAY_SHARED_FRAGMENT_KEYS: readonly string[] = [
 export function nativeGatewayCatalogFragments(): PromptFragmentSpec[] {
   const shared = new Set(NATIVE_GATEWAY_SHARED_FRAGMENT_KEYS);
   return PROMPT_FRAGMENT_CATALOG.filter((f) => f.channel === 'native-gateway' || (f.channel === undefined && shared.has(f.key)));
-}
-
-/** The shipped (factory) rendered string for a fragment key + locale. Used by
- *  the CLI/dashboard to prefill editors and compute "modified" state. Reads
- *  through `t()` — but callers must ensure the override resolver is NOT masking
- *  it; see {@link shippedFragmentText} which bypasses overrides. */
-export function currentFragmentText(key: string, locale: Locale): string {
-  return t(key, undefined, locale);
 }

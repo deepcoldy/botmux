@@ -533,11 +533,6 @@ export interface WorkflowDraftView {
   };
 }
 
-/** 「改目标」 on a copied draft (§6): keep the flow and only change the text,
- *  or re-orchestrate for the new goal — straight to the Architect (the
- *  requirement text changed) or back to clarifying first. */
-export type WorkflowCopyGoalMode = 'text_only' | 'rearchitect' | 'reclarify';
-
 /** 存为模板 (§5.1): what the confirm dialog shows before anything is written. */
 export interface WorkflowDraftTemplateSavePreview {
   displayName: string;
