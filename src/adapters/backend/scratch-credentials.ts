@@ -325,9 +325,3 @@ export function enumerateScratchSecretPaths(input: ScratchSecretInput): ScratchS
     ...(nativeReadWriteCarve.size ? { nativeReadWriteCarvePaths: [...nativeReadWriteCarve] } : {}),
   };
 }
-
-/** Back-compat flat list (deny + ro-carve are all "secret-adjacent"); used by
- *  callers that only need the full denied set. */
-export function enumerateScratchSecretPathList(input: ScratchSecretInput): string[] {
-  return enumerateScratchSecretPaths(input).denyPaths;
-}

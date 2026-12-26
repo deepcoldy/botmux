@@ -153,12 +153,6 @@ function label(ds: DaemonSession): string {
   return ds.session.sessionId.slice(0, 8);
 }
 
-export function __testOnly_remoteRunnerShutdownOperationTimeoutMs(
-  operationTimeoutMs: number | undefined,
-): number {
-  return __testOnly_remoteRunnerShutdownProviderTimeoutMs(operationTimeoutMs) + 5_000;
-}
-
 export function __testOnly_remoteRunnerShutdownProviderTimeoutMs(
   operationTimeoutMs: number | undefined,
 ): number {

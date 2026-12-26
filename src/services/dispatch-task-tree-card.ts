@@ -311,5 +311,3 @@ export function createDispatchTaskTreeCards(deps: DispatchTaskTreeCardDeps) {
     },
   };
 }
-
-export type DispatchTaskTreeCards = ReturnType<typeof createDispatchTaskTreeCards>;
