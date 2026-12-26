@@ -239,6 +239,24 @@ export function nodeTsRunnerPrefix(pathValue: string = process.env.PATH ?? ''): 
   return { command: nodeBin, prefixArgs: ['--import', 'tsx'] };
 }
 
+/**
+ * Run a plain JavaScript file with the real Node binary and NO tsx loader.
+ * Use this when the production caller is plain `node file.mjs`: the TS helper
+ * deliberately resolves extensionless/TypeScript imports and can otherwise hide
+ * a production-only ESM resolution failure, especially under a Bun parent test.
+ */
+export function spawnSyncNodeJsScript(
+  script: string,
+  args: readonly string[] = [],
+  options: SpawnSyncOptions = {},
+): SpawnSyncReturns<string | Buffer> {
+  const nodeBin = resolveNodeExecutable();
+  if (!nodeBin) {
+    throw new Error('node not found on PATH; this test needs a real Node executable');
+  }
+  return spawnSync(nodeBin, [script, ...args], options);
+}
+
 /** Spawn a TS/JS script under Node+tsx regardless of the parent runtime. */
 export function spawnNodeTsScript(
   script: string,
