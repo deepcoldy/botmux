@@ -5301,6 +5301,7 @@ function dashboardRestartObserver(ds: DaemonSession): RestartObserver {
   const larkAppId = ds.larkAppId;
   const loc = localeForBot(larkAppId);
   const botCfg = getBot(larkAppId).config;
+  if (botCfg.suppressDashboardRestartNotice) return { source: 'dashboard', notify: warnUnsettled };
   const cliName = sessionConfiguredRuntimeDisplayName(ds.session, botCfg.cliRuntime)
     ?? getCliDisplayName(ds.session.cliId ?? botCfg.cliId ?? 'claude-code');
   const post = async (card: string): Promise<string | undefined> => {

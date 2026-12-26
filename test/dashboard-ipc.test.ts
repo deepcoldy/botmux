@@ -74,7 +74,7 @@ import * as costCalculator from '../src/core/cost-calculator.js';
 import { clearMessageListenerRunPreviewStore, markMessageListenerRunPreviewReplied, markMessageListenerRunPreviewCompleted, markMessageListenerRunPreviewRunning } from '../src/services/message-listener-run-preview-store.js';
 import { findMessageListenerForChat } from '../src/services/message-listener.js';
 import * as persistentBackend from '../src/core/persistent-backend.js';
-import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from '../src/bot-registry.js';
+import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, parseBotConfigsFromText, registerBot } from '../src/bot-registry.js';
 import { config } from '../src/config.js';
 import { botDefaultsPayload } from '../src/dashboard/bot-payload.js';
 import { createTurnResultRuntime, setTurnResultRuntime } from '../src/core/turn-result-runtime.js';
@@ -7097,6 +7097,39 @@ describe('POST /api/sessions/:sessionId/restart', () => {
     // restart_result is what lifts the workerReady fence after the respawn.
     expect(send).toHaveBeenCalledWith(expect.objectContaining({ type: 'restart', attemptId: expect.any(String), reason: 'operator' }));
     findSpy.mockRestore();
+  });
+
+  it.each(['chat', 'thread'] as const)('Dashboard restart stays silent in %s', async scope => {
+    const [bot] = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'restart-test', larkAppSecret: 'fake', cliId: 'pi', suppressDashboardRestartNotice: true,
+    }]));
+    registerBot(bot);
+    const find = vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+      larkAppId: 'restart-test', chatId: 'oc_test', scope, worker: { send: vi.fn(), killed: false },
+      session: { sessionId: 's-quiet', cliId: 'pi', rootMessageId: 'om_root' },
+    } as any);
+    const restart = vi.spyOn(workerPool, 'requestSessionRestart')
+      .mockReturnValue({ attemptId: 'test', joined: false });
+    const mode = vi.spyOn(larkClient, 'getChatMode').mockResolvedValue('p2p');
+    const update = vi.spyOn(larkClient, 'updateMessage').mockResolvedValue(undefined);
+    const send = vi.spyOn(larkClient, 'sendMessage').mockResolvedValue('om_test');
+    const reply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_test');
+    try {
+      handle = await startIpcServer({ port: 0, host: '127.0.0.1' });
+      const res = await fetch(`http://127.0.0.1:${handle.port}/api/sessions/s-quiet/restart`, { method: 'POST' });
+      expect(res.status).toBe(200);
+      expect(restart).toHaveBeenCalledOnce();
+      const observer = restart.mock.calls[0]![1]!;
+      await observer.notify('in_progress', 'test');
+      await observer.notify('succeeded', 'test');
+      await observer.notify('failed', 'failed-attempt');
+      await observer.notify('timed_out', 'timeout-attempt');
+      expect(update).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+      expect(reply).not.toHaveBeenCalled();
+    } finally {
+      for (const spy of [find, restart, mode, send, reply, update]) spy.mockRestore();
+    }
   });
 
   it('uses the frozen compatible runtime name in the restart notice', async () => {
