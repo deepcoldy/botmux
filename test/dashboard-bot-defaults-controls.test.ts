@@ -770,6 +770,47 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(toggle().props.checked).toBe(true);
   });
 
+  it('still rolls back a failed topicStartConfirm save after an unrelated field saves', async () => {
+    let rejectTopic: ((value: unknown) => void) | undefined;
+    const putCardPref = vi.fn((patch: { topicStartConfirm?: boolean; autoStartOnNewTopic?: boolean }) => {
+      if (patch.topicStartConfirm === true) {
+        return new Promise(resolve => {
+          rejectTopic = () => resolve({ ok: false, status: 500, body: { error: 'write failed' } });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(AutoStartControls, {
+        bot: { larkAppId: 'app_field_gen', topicStartConfirm: false, autoStartOnNewTopic: false },
+        putCardPref,
+        flat: true,
+      }));
+    });
+    activeRenderers.push(renderer);
+    const topicToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
+    const topicAutoToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
+
+    // Topic save stays pending.
+    await act(async () => {
+      topicToggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    expect(topicToggle().props.checked).toBe(true);
+
+    // An unrelated field (auto-start topic) saves successfully while topic is pending.
+    await act(async () => {
+      topicAutoToggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    expect(putCardPref).toHaveBeenCalledWith({ autoStartOnNewTopic: true });
+
+    // The topic request then fails; its rollback must still run.
+    await act(async () => { rejectTopic?.(); });
+    expect(topicToggle().props.checked).toBe(false);
+    const statuses = renderer.root.findAllByProps({ role: 'status' });
+    expect(statuses.some(node => String(node.props.children).includes('write failed'))).toBe(true);
+  });
+
   it('patchCardPrefsFromBody keeps a newer topicStartConfirm when an unrelated response arrives late', () => {
     const bot = { larkAppId: 'app_late_topic', topicStartConfirm: true } as BotDefaultsRow;
     const unrelatedLateBody = { topicStartConfirm: false, autoStartOnNewTopic: true };

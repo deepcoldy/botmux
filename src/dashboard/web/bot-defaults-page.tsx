@@ -9470,14 +9470,16 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   // 同一块里有两排按钮，状态提示跟着最后操作的那一排显示。
   const [statusKey, setStatusKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  // 组件实例在 Bot 间复用，且同一 Bot 可能有新旧两次保存：在途保存的迟到回调
-  // （回滚/状态/busy）只能作用于发起时的 Bot 与最新保存代际，避免 A→B→A 后
-  // 第一次旧请求的失败回滚覆盖第二次成功保存后的当前值。
+  // 组件实例在 Bot 间复用，且同一字段可能有新旧两次保存：在途保存的迟到回调
+  // （回滚/状态/busy）只能作用于发起时的 Bot 会话与该字段的最新代际。Bot 切换
+  // 用会话代际失效全部旧请求；无关字段（如 prompt）的保存只推进自己的字段代际，
+  // 不能抑制本字段失败时的回滚。
   const botIdRef = useRef(bot.larkAppId);
   botIdRef.current = bot.larkAppId;
-  const requestGenerationRef = useRef(0);
+  const botSessionRef = useRef(0);
+  const fieldGenerationRef = useRef<Record<string, number>>({});
   useEffect(() => {
-    requestGenerationRef.current += 1;
+    botSessionRef.current += 1;
     setBusy(null);
     setStatus(null);
     setStatusKey(null);
@@ -9513,9 +9515,12 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     const requestBotId = bot.larkAppId;
-    const generation = ++requestGenerationRef.current;
+    const requestBotSession = botSessionRef.current;
+    const fieldGeneration = (fieldGenerationRef.current[key] ?? 0) + 1;
+    fieldGenerationRef.current[key] = fieldGeneration;
     const isCurrentRequest = () => botIdRef.current === requestBotId
-      && requestGenerationRef.current === generation;
+      && botSessionRef.current === requestBotSession
+      && (fieldGenerationRef.current[key] ?? 0) === fieldGeneration;
     setStatusKey(key);
     await saveBotField({
       request: () => putCardPref(patch),
