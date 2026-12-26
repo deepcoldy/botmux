@@ -14,6 +14,7 @@
  * against a live daemon.
  */
 import { describe, it, beforeAll, afterAll } from './midscene-suite.js';
+import { scenarioSignal } from './scenario-lifecycle.js';
 import type { Browser, Page, BrowserContext } from 'playwright';
 import { PlaywrightAgent } from '@midscene/web/playwright';
 import {
@@ -157,6 +158,31 @@ async function restoreWithRetry(label: string, restore: () => Promise<void>): Pr
   throw lastError;
 }
 
+/**
+ * A page lease ends as soon as an aborted attempt closes its page, while the
+ * daemon-side mode restore may still be running. Chain each mode key across
+ * attempts so a retry cannot set a new mode before that restore has finished.
+ * Different bots and setting kinds keep their independent lanes.
+ */
+const modeOperationTails = new Map<string, Promise<void>>();
+
+async function withSerializedModeOperation<T>(key: string, run: () => Promise<T>): Promise<T> {
+  const previous = modeOperationTails.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const tail = previous.then(() => gate, () => gate);
+  modeOperationTails.set(key, tail);
+  try {
+    await previous;
+    // A cancelled waiter must not perform its set when the predecessor ends.
+    scenarioSignal()?.throwIfAborted();
+    return await run();
+  } finally {
+    release();
+    if (modeOperationTails.get(key) === tail) modeOperationTails.delete(key);
+  }
+}
+
 /** Run `run`, then `restore` even if `run` failed; a restore failure never hides `run`'s error. */
 async function withRestore(run: () => Promise<void>, restore: () => Promise<void>): Promise<void> {
   let failure: unknown;
@@ -207,7 +233,7 @@ async function setDmMode(session: BrowserSession, bot: ChatModeBot, label: strin
   );
 }
 
-async function withDmMode(
+export async function withDmMode(
   session: BrowserSession,
   bot: ChatModeBot,
   mode: 'chat' | 'topic' | 'group',
@@ -217,29 +243,36 @@ async function withDmMode(
   // Before openChat: no other lane may use this bot's DM while its mode differs.
   await holdLeaseForPage(page, dmLeaseKey(bot), 'exclusive');
   await openChat(page, agent, bot);
-  const original = await baselineMode(`dm:${bot}`, async () => {
-    if (localTestDaemonEnabled()) return readDmModeViaDaemon(bot);
-    const [, label] = await sendAndAwaitReply(
-      page,
-      () => typeChatMessage(agent, page, '/reply-mode'),
-      '/reply-mode',
-      /当前私聊会话模式：\s*([a-z-]+)/,
-      MODE_REPLY_MS,
-      () => reopenDm(session, bot),
+  await withSerializedModeOperation(`dm:${bot}`, async () => {
+    const original = await baselineMode(`dm:${bot}`, async () => {
+      if (localTestDaemonEnabled()) return readDmModeViaDaemon(bot);
+      const [, label] = await sendAndAwaitReply(
+        page,
+        () => typeChatMessage(agent, page, '/reply-mode'),
+        '/reply-mode',
+        /当前私聊会话模式：\s*([a-z-]+)/,
+        MODE_REPLY_MS,
+        () => reopenDm(session, bot),
+      );
+      return label;
+    });
+    await withRestore(async () => {
+      // The daemon may accept the mode even when its UI confirmation never
+      // renders. Keep the initial set inside the restore scope too: otherwise a
+      // missed confirmation leaks this mode into every later case on the lane.
+      await setDmMode(session, bot, mode);
+      await run();
+    }, () =>
+      restoreWithRetry(`${bot} DM mode ${original}`, async () => {
+        if (localTestDaemonEnabled()) {
+          await restoreDmModeViaDaemon(bot, original);
+          return;
+        }
+        await reopenDm(session, bot);
+        await setDmMode(session, bot, original);
+      }),
     );
-    return label;
   });
-  await setDmMode(session, bot, mode);
-  await withRestore(run, () =>
-    restoreWithRetry(`${bot} DM mode ${original}`, async () => {
-      if (localTestDaemonEnabled()) {
-        await restoreDmModeViaDaemon(bot, original);
-        return;
-      }
-      await reopenDm(session, bot);
-      await setDmMode(session, bot, original);
-    }),
-  );
 }
 
 /** chat: replies inline in the DM, and every DM message shares one session. */
@@ -402,7 +435,7 @@ async function backToGroup(session: BrowserSession): Promise<void> {
 }
 
 /** Set a per-group mode for `bot`, run, then put the previous mode back. */
-async function withGroupSetting(
+export async function withGroupSetting(
   session: BrowserSession,
   bot: ChatModeBot,
   kind: keyof typeof GROUP_SETTINGS,
@@ -432,26 +465,33 @@ async function withGroupSetting(
     );
     return label;
   };
-  const restoreViaChat = async (): Promise<void> => {
-    await backToGroup(session);
-    await set(original);
-  };
-  const original = await baselineMode(`${kind}:${bot}`, async () => {
-    if (localTestDaemonEnabled()) {
-      return readGroupModeWithUiFallback(bot, getGroupChatName(), kind, readViaChat);
-    }
-    return readViaChat();
-  });
-  await set(mode);
-  await withRestore(run, () =>
-    restoreWithRetry(`${bot} group ${kind} ${original}`, async () => {
+  await withSerializedModeOperation(`${kind}:${bot}`, async () => {
+    const original = await baselineMode(`${kind}:${bot}`, async () => {
       if (localTestDaemonEnabled()) {
-        await restoreGroupModeWithUiFallback(bot, getGroupChatName(), kind, original, restoreViaChat);
-        return;
+        return readGroupModeWithUiFallback(bot, getGroupChatName(), kind, readViaChat);
       }
-      await restoreViaChat();
-    }),
-  );
+      return readViaChat();
+    });
+    const restoreViaChat = async (): Promise<void> => {
+      await backToGroup(session);
+      await set(original);
+    };
+    await withRestore(async () => {
+      // A mode command can land on the daemon while its reply is missing from a
+      // stale view. Restore even when that observation throws, or later cases
+      // inherit the mode and wait for replies in the wrong chat/topic view.
+      await set(mode);
+      await run();
+    }, () =>
+      restoreWithRetry(`${bot} group ${kind} ${original}`, async () => {
+        if (localTestDaemonEnabled()) {
+          await restoreGroupModeWithUiFallback(bot, getGroupChatName(), kind, original, restoreViaChat);
+          return;
+        }
+        await restoreViaChat();
+      }),
+    );
+  });
 }
 
 function resetGroupSession(session: BrowserSession, bot: ChatModeBot): Promise<void> {
