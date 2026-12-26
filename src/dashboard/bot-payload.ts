@@ -9,7 +9,7 @@ import { selectionKeyForBot } from '../setup/cli-selection.js';
 import { normalizeReplyFooter, type ReplyFooterPreferences } from '../services/reply-footer.js';
 import { normalizeDocCommentEditPolicy, parseDocCommentEditPolicy, type DocCommentEditPolicy } from '../core/doc-comment-edit-authority.js';
 import { readReactionEmoji } from '../core/reaction-emoji.js';
-import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
+import { DEFAULT_COST_DISPLAY, normalizeCostDisplay, normalizeUsageDisplay, normalizeCotEnabled, normalizeFinalReplyFormat, type BotConfig, type CostDisplayMode } from '../bot-registry.js';
 import { normalizeHiddenStreamingCardButtons, resolveStreamingCardFoldedLayout } from '../im/lark/streaming-card-buttons.js';
 import type { CliRuntimeConfig } from '../adapters/cli/runtime.js';
 import { normalizeHerdrBackendConfig, type HerdrBackendConfig } from '../adapters/backend/types.js';
@@ -361,6 +361,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
     ...(typeof j?.replyCardMermaid === 'boolean' ? mermaidSettings(j) : {}),
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
+    finalReplyFormat: normalizeFinalReplyFormat(j?.finalReplyFormat) ?? 'card',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
     claudeEffortApplyNow: j?.claudeEffortApplyNow === true,
@@ -575,6 +576,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   disableStreamingCard: boolean;
   costDisplay: CostDisplayMode | undefined;
   replyCardMode: 'legacy' | 'unified';
+  finalReplyFormat: 'card' | 'post';
   replyCardRecap: boolean;
   replyCardRecapDefault: boolean;
   streamingCardFoldedLayout: boolean | undefined;
@@ -630,6 +632,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
       ? undefined
       : normalizeCostDisplay(rawEntry ?? {}),
     replyCardMode: rawEntry?.replyCardMode === 'unified' || rawEntry?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
+    finalReplyFormat: normalizeFinalReplyFormat(rawEntry?.finalReplyFormat) ?? 'card',
     // Offline rows need the same context-dependent effective/default pair as
     // the live daemon, including a preserved isolated explicit true.
     replyCardRecap: resolveReplyCardRecap(rawEntry ?? {}),

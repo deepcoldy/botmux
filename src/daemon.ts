@@ -7046,7 +7046,7 @@ async function sessionReply(
   }
   let effectiveGroupUuid = opts?.uuid;
   const explicitScheduledResult = ds ? scheduledResultDeliveryForTurn(ds.session, turnId) : undefined;
-  if (ds && (explicitScheduledResult || privateReplyEnabled(ds.session))) {
+  if (ds && (explicitScheduledResult || privateReplyEnabled(ds.session)) && !opts?.preserveReplyTargetRoute) {
     if (!explicitScheduledResult) await assertSendTopicsAvailable(appId,
       [opts?.replyTarget?.mode === 'thread' ? opts.replyTarget.rootMessageId : anchor],
       opts?.topicMessageLookup ?? getTopicMessageDetail, getBot(appId).config.topicUnavailablePolicy);

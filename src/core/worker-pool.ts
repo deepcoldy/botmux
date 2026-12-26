@@ -467,6 +467,7 @@ import {
 } from '../services/oncall-trace-runtime.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback, replyWithMermaidWidthFallback } from '../im/lark/card-image-fallback.js';
+import { buildFinalReplyPostPayload, finalReplyPostRequestBytes, FINAL_REPLY_POST_MAX_REQUEST_BYTES } from '../im/lark/final-reply-post.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
 import { renderReplyMermaid } from '../im/lark/reply-mermaid.js';
 import { normalizeDoubaoReplyImages } from '../services/doubao-rich-media.js';
@@ -2312,6 +2313,9 @@ export interface WorkerSessionReplyOptions {
   sourceSessionId?: string;
   /** Exact daemon-frozen destination for a durable turn. */
   replyTarget?: FrozenSessionReplyTarget;
+  /** Replay a durable publication to its frozen public target even if current
+   * per-chat private-reply policy changed after the transport was created. */
+  preserveReplyTargetRoute?: boolean;
   /** Sender captured with the original output route, including private replies. */
   replyContext?: import('../types.js').FrozenSessionReplyContext;
   /** Automatic VC delivery presentation. Explicit human IM replies omit this
@@ -48758,6 +48762,32 @@ interface HandoffDeliveryContext {
   rejectedReason?: string;
 }
 
+// Freeze the delivery format for a turn across in-process retries. The output
+// journal additionally freezes the actual transport; this keeps a Dashboard
+// change between a lost response and its retry from switching carriers.
+type FinalReplyFormat = 'card' | 'post';
+
+const finalReplyFormatSnapshots = new WeakMap<DaemonSession, Map<string, FinalReplyFormat>>();
+
+function finalReplyFormatForTurn(
+  ds: DaemonSession,
+  turnId: string,
+  config: ReturnType<typeof getBot>['config'],
+): FinalReplyFormat {
+  let byTurn = finalReplyFormatSnapshots.get(ds);
+  if (!byTurn) {
+    byTurn = new Map();
+    finalReplyFormatSnapshots.set(ds, byTurn);
+  }
+  const key = turnId || ds.currentTurnId || '';
+  const existing = byTurn.get(key);
+  if (existing) return existing;
+  const format: FinalReplyFormat = config.finalReplyFormat === 'post' ? 'post' : 'card';
+  byTurn.set(key, format);
+  if (byTurn.size > 512) byTurn.delete(byTurn.keys().next().value!);
+  return format;
+}
+
 // The explicit sequence is passed through every retry, including LinkRef paths
 // that clone the message. A daemon replacement has no old in-memory target to
 // order against and starts a fresh delivery epoch.
@@ -49319,7 +49349,7 @@ function deliverFinalOutput(
     const providerUuid = opts?.uuid ?? outputControl?.publicationUuid ?? bridgeFinalOutputUuid(ds, msg);
     const prefix = `${msgType ?? 'interactive'}:${providerUuid}`;
     if (outputControl?.record.sink.kind === 'im' && !outputControl.rejectedReason
-      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text'
+      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text' || msgType === 'post'
         // An answer sent apart from a unified card may already have a frozen
         // diagram even if the bot settings changed before this attempt.
         || (standaloneCard && (fullWidthMermaidCard(content) !== content || outputControl.readTransport?.(`${prefix}:images`))))) {
@@ -49330,7 +49360,7 @@ function deliverFinalOutput(
         else if (outputControl.readTransport?.(`${prefix}:mermaid-full-width`)) imageFallback.mermaidFullWidth = true;
       }
       const variant = imageFallback.omitImages ? 'omit-images' : imageFallback.mermaidFullWidth ? 'mermaid-full-width' : 'images';
-      const transportKey = msgType === 'text' ? prefix : `${prefix}:${variant}`;
+      const transportKey = msgType === 'text' || msgType === 'post' ? prefix : `${prefix}:${variant}`;
       const transport = outputControl.freezeTransport(transportKey,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
@@ -49816,6 +49846,127 @@ function deliverFinalOutput(
         && !resolveReplyFooterPolicy(renderSnapshot.footerPreferences).recipients;
       const finalMarkdown = requesterInBody
         ? `<at id=${cardRecipientOpenId}></at> ${deliveredAssistantText}` : deliveredAssistantText;
+      // Opt-in ordinary final replies can use a Lark post rich-text message
+      // instead of a final interactive card. Keep failures, images, scheduled
+      // turns, meeting receivers, substitute owners, unified cards and other
+      // special delivery paths on their existing carriers.
+      const postReplyConfig = getBot(ds.larkAppId).config;
+      const postUuid = msg.codexAppSettlement
+        ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50)
+        : bridgeFinalOutputUuid(ds, msg);
+      const recoveredPostTransport = handoff?.record.transport?.msgType === 'post'
+        ? handoff.record.transport
+        : outputControl?.record.sink.kind === 'im'
+          ? outputControl.readTransport?.(`post:${postUuid}`)
+          : undefined;
+      const postFinalReplyFormat = recoveredPostTransport?.msgType === 'post'
+        ? 'post'
+        : finalReplyFormatForTurn(ds, replyTurnId, postReplyConfig);
+      const postCurrentEligible = postFinalReplyFormat === 'post'
+        && !managedReceiver && !scheduledOutput && !remoteReply && !imOrigin && !listenerOutputOwner
+        && !privateReplyEnabled(ds.session)
+        && !msg.turnFailed && !msg.emptyCompletedNotice
+        && (!msg.kind || msg.kind === 'bridge')
+        && isHumanInboundTurnId(replyTurnId)
+        && !zeroPromptReply
+        && !isSubstituteTurn(ds, msg.turnId)
+        && substituteOwnerDeliveryDecision(ds, msg.replyTurnId ?? msg.turnId) === 'not_requested'
+        && replyCardModeFor(ds, msg.turnId) === 'legacy'
+        && !feedback
+        && postReplyConfig.replyCardActions !== true
+        && postReplyConfig.oncallGroup === undefined
+        && !ds.session.workflowNode
+        && !durableBridgeFinalOutputHandler
+        && !imageFallback.omitImages
+        && !/!\[[^\]]*\]\(/.test(renderedAssistantText)
+        && !/!\[[^\]]*\]\(/.test(safeAssistantText)
+        && !/mermaid/i.test(renderedAssistantText);
+      // A transport already frozen as `post` must replay after configuration
+      // changes; current eligibility only decides whether a new post is built.
+      const postFinalReplyEligible = recoveredPostTransport?.msgType === 'post' || postCurrentEligible;
+      if (postFinalReplyEligible && !sendReplyFile) {
+        const recoveredPost = recoveredPostTransport?.msgType === 'post'
+          ? recoveredPostTransport
+          : undefined;
+        const postMentions = ds.chatType === 'p2p' ? [] : [
+          failureDispatcherOpenId,
+          adminFallbackOpenId,
+          runnerBotRecipientOpenId,
+          ...(zeroPromptAddressed?.resolvedMentionOpenIds ?? []),
+          cardRecipientOpenId,
+        ];
+        const postBuilt = recoveredPost
+          ? { content: recoveredPost.content, mentionsIncluded: [] as string[] }
+          : buildFinalReplyPostPayload({
+              markdown: automaticAssistantText,
+              chatType: ds.chatType,
+              trustedMentionOpenIds: postMentions,
+              ...(msg.restoredTurn && !managedReceiver
+                ? { restoredNotice: restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId)) }
+                : {}),
+            });
+        if (postBuilt) {
+          if (!recoveredPost && (Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES
+            || finalReplyPostRequestBytes(postBuilt.content, ds.chatId, postUuid) > FINAL_REPLY_POST_MAX_REQUEST_BYTES)) {
+            // Long answers keep the existing reply.md attachment delivery.
+            sendReplyFile = true;
+          } else {
+            assertFinalStillNeeded();
+            const postOptions = {
+              uuid: recoveredPost?.providerUuid ?? postUuid,
+              ...(frozenReplyTarget && !managedReceiver ? { replyTarget: frozenReplyTarget } : {}),
+              preserveReplyTargetRoute: Boolean(recoveredPost),
+            };
+            const postMessageId = await scopedReply(
+              postBuilt.content,
+              'post',
+              msg.replyTurnId ?? msg.turnId,
+              postOptions,
+            );
+            if (!managedReceiver) {
+              recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, postMessageId);
+            }
+            if (!isStillOwned()) {
+              confirmLinkRefDraft();
+              onComplete?.(true, postMessageId);
+              return;
+            }
+            ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
+            if (!managedReceiver) {
+              recordTurnTerminalCarrier(ds, msg.turnId, {
+                messageId: postMessageId,
+                kind: 'non_patchable',
+                responseKind: 'final',
+              });
+              if (outputControl?.record.sink.kind !== 'im' || !outputControl.record.sink.answerRequired) {
+                noteFinalOutputReceipt(ds, msg.turnId, {
+                  turnFailed: msg.turnFailed,
+                  emptyCompletedNotice: msg.emptyCompletedNotice,
+                  text: safeAssistantText,
+                });
+              }
+            }
+            if (msg.turnId.startsWith('mlrp_turn_')) {
+              markMessageListenerRunPreviewReplied(msg.turnId, {
+                sessionId: ds.session.sessionId,
+                replyMessageId: postMessageId,
+              });
+            }
+            markTurnReplyDelivered(ds, msg, effectiveCliId);
+            logger.info(`[${t}] Bridge final_output forwarded as post (turn ${msg.turnId.substring(0, 8)}, ${msg.content.length} chars, attempt ${attempt + 1})`);
+            if (postMessageId && !managedReceiver) {
+              await persistFinalOutputDelivery(ds, msg, safeAssistantText, effectiveCliId, postMessageId,
+                undefined, undefined, undefined, postReplyConfig.feedbackWebhooks?.destinations, t);
+            }
+            observeTurnResultDelivery(resultBinding,
+              { status: 'available', format: 'markdown', content: safeAssistantText, source: 'transcript' },
+              resultReceipt('delivered', [{ kind: 'primary', messageId: postMessageId }]));
+            confirmLinkRefDraft();
+            onComplete?.(true, postMessageId);
+            return;
+          }
+        }
+      }
       const localTurnTitle = msg.kind === 'local-turn-headless'
         ? tr('card.local_turn_resumed', undefined, localeForBot(ds.larkAppId))
         : ds.session.sharedServer?.transport === 'agy-connect'
@@ -50896,6 +51047,8 @@ function deliverFinalOutput(
 /** Test-only alias so the retry pipeline can be exercised without a real
  *  fork. Intentionally underscored to discourage non-test callers. */
 export const __testOnly_deliverFinalOutput = deliverFinalOutput;
+export const __testOnly_bridgeFinalOutputUuid = bridgeFinalOutputUuid;
+export const __testOnly_finalReplyFormatForTurn = finalReplyFormatForTurn;
 export const __testOnly_deliverFinalOutputWithOutputControl = deliverFinalOutputWithOutputControl;
 export const __testOnly_deliverDirectFinalOutputWithJournal = deliverDirectFinalOutputWithJournal;
 export const __testOnly_deliverReadonlyTaskContinuationPending = deliverReadonlyTaskContinuationPending;

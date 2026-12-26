@@ -1040,6 +1040,9 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
       ? bot.disableStreamingCard : body.disableStreamingCard,
     ...(!submittedPatch && mermaidPatch(body)),
     replyCardMode: body.replyCardMode,
+    finalReplyFormat: submittedPatch && !Object.hasOwn(submittedPatch, 'finalReplyFormat')
+      ? (bot.finalReplyFormat ?? 'card')
+      : (body.finalReplyFormat === 'post' ? 'post' : 'card'),
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
     claudeEffortApplyNow: body.claudeEffortApplyNow,
@@ -12149,6 +12152,7 @@ export function CardBehaviorSection(props: {
   };
   const disableStreaming = props.saveCardVisibility ? visibilityValues.disableStreamingCard : localDisableStreaming;
   const [replyMode, setReplyMode] = useState(bot.replyCardMode ?? 'legacy');
+  const [finalReplyFormat, setFinalReplyFormat] = useState<'card' | 'post'>(bot.finalReplyFormat ?? 'card');
   const [hiddenButtons, setHiddenButtons] = useState<StreamingCardButtonId[]>(bot.hiddenStreamingCardButtons ?? []);
   const [foldedLayout, setFoldedLayout] = useState(resolveStreamingCardFoldedLayout(bot));
   const [effortApplyNow, setEffortApplyNow] = useState(bot.claudeEffortApplyNow === true);
@@ -12203,6 +12207,7 @@ export function CardBehaviorSection(props: {
     setCostDisplay(bot.costDisplay ?? 'off');
     setDisableStreaming(bot.disableStreamingCard === true);
     setReplyMode(bot.replyCardMode ?? 'legacy');
+    setFinalReplyFormat(bot.finalReplyFormat ?? 'card');
     setHiddenButtons(bot.hiddenStreamingCardButtons ?? []);
     setFoldedLayout(resolveStreamingCardFoldedLayout(bot));
     setEffortApplyNow(bot.claudeEffortApplyNow === true);
@@ -12225,7 +12230,7 @@ export function CardBehaviorSection(props: {
     setCotShowThinking(bot.cotShowThinking !== false);
     setShowTools(bot.replyCardShowTools !== false);
     setNativeCot(bot.replyCardNativeCot === true);
-  }, [bot.replyCardMode, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
+  }, [bot.replyCardMode, bot.finalReplyFormat, bot.disableStreamingCard, bot.hiddenStreamingCardButtons, bot.streamingCardFoldedLayout, bot.streamingCardAutoTitle, bot.claudeEffortApplyNow, bot.claudeAdvisorButton, bot.pinStreamingCard, bot.privateCard, bot.replyCardActions, bot.replyCardNextStep, bot.replyCardRecap, bot.replyCardRecapDefault, bot.taskProgressInCard, bot.taskProgressMinSteps, bot.cotEnabled, bot.cotShowThinking, bot.replyCardShowTools, bot.replyCardNativeCot, bot.usageDisplay, bot.showUsageQuota, bot.costDisplay, bot.silentTurnReactions, bot.suppressResumeSuccessNotice, bot.writableTerminalLinkInCard, bot.goalStatusCard, bot.followUpReply, bot.foldBackgroundUpdates]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     if (props.saveCardVisibility && CARD_VISIBILITY_FIELDS.some(field => Object.hasOwn(patch, field))) {
@@ -12365,6 +12370,33 @@ export function CardBehaviorSection(props: {
               <p className="bd-section-note bd-warn" data-reply-card-sandbox-blocked="">{tr('botDefaults.replyCardSandboxBlocked')}</p>
             ) : null}
           </div>
+          {providerOf(bot) === 'lark' && !bot.apiOnly && supports('finalReplyFormat') && (
+            <div className="bd-row bd-card-display" data-final-reply-format>
+              <div className="bd-field">
+                <FieldTitle help={tr('botDefaults.finalReplyFormatHelp')}>{tr('botDefaults.finalReplyFormat')}</FieldTitle>
+                <DropdownField
+                  dataInput="finalReplyFormat"
+                  ariaLabel={tr('botDefaults.finalReplyFormat')}
+                  value={finalReplyFormat}
+                  disabled={busy !== null || replyMode !== 'legacy'}
+                  options={[
+                    { value: 'card', label: tr('botDefaults.finalReplyFormatCard') },
+                    { value: 'post', label: tr('botDefaults.finalReplyFormatPost') },
+                  ]}
+                  onChange={next => {
+                    const previous = finalReplyFormat;
+                    setFinalReplyFormat(next);
+                    void savePatch({ finalReplyFormat: next }, 'final-reply-format', () => setFinalReplyFormat(previous));
+                  }}
+                />
+              </div>
+              <p className="bd-card-setting-copy">
+                {replyMode === 'unified'
+                  ? tr('botDefaults.finalReplyFormatUnifiedNote')
+                  : tr('botDefaults.finalReplyFormatDescription')}
+              </p>
+            </div>
+          )}
           <ToggleRow
             className="bd-card-primary-toggle"
             checked={!disableStreaming}

@@ -19,6 +19,8 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry,
   __testOnly_deliverFinalOutput as deliverFinalOutput,
+  __testOnly_bridgeFinalOutputUuid,
+  __testOnly_finalReplyFormatForTurn,
   __testOnly_setupWorkerHandlers,
   recordTurnExplicitMention, setDurableBridgeFinalOutputHandler,
 } from '../src/core/worker-pool.js';
@@ -90,10 +92,16 @@ afterEach(() => {
   vi.unstubAllEnvs(); __testOnly_resetLarkGate();
 });
 
-function final(target?: FrozenSessionReplyTarget, owns: () => boolean = () => true, content = 'answer'): Promise<{ owned: boolean; messageId?: string }> {
+function final(
+  target?: FrozenSessionReplyTarget,
+  owns: () => boolean = () => true,
+  content = 'answer',
+  outputControl?: Record<string, unknown>,
+): Promise<{ owned: boolean; messageId?: string }> {
   return new Promise(resolve => deliverFinalOutput(ds, {
     type: 'final_output', turnId: 'om_turn_old', content, lastUuid: 'output-1',
-  }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), owns, target));
+  }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), owns, target,
+  undefined, undefined, undefined, undefined, outputControl as never));
 }
 
 async function waitFor(check: () => boolean): Promise<void> {
@@ -193,6 +201,135 @@ describe('worker final-output topic transport', () => {
       expect(request?.data?.msg_type).toBe('interactive');
       expect(mocks.create).not.toHaveBeenCalled();
     } finally { vi.useRealTimers(); }
+  });
+
+  it('sends an eligible ordinary final as a rich-text post when configured', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: 'legacy', finalReplyFormat: 'post' });
+    const result = await final(undefined, () => true, '**answer** [docs](https://example.com)');
+    expect(result).toEqual({ owned: true, messageId: 'om_sent' });
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    const request = mocks.reply.mock.calls[0]![0] as { data: { msg_type: string; content: string } };
+    expect(request.data.msg_type).toBe('post');
+    const post = JSON.parse(request.data.content) as { zh_cn: { content: Array<Array<{ tag: string; text?: string }>> } };
+    expect(post.zh_cn.content).toHaveLength(1);
+    expect(post.zh_cn.content[0]![0]).toMatchObject({ tag: 'md' });
+    expect(post.zh_cn.content[0]![0]!.text).toContain('**answer**');
+  });
+
+  it('freezes the final reply format for a turn after a config change', () => {
+    const config: { finalReplyFormat?: 'post' | 'card' } = { finalReplyFormat: 'post' };
+    expect(__testOnly_finalReplyFormatForTurn(ds, 'om_freeze', config)).toBe('post');
+    config.finalReplyFormat = 'card';
+    expect(__testOnly_finalReplyFormatForTurn(ds, 'om_freeze', config)).toBe('post');
+    expect(__testOnly_finalReplyFormatForTurn(ds, 'om_other', config)).toBe('card');
+  });
+
+  it('freezes the post transport key through outputControl', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: 'legacy', finalReplyFormat: 'post' });
+    const freezeTransport = vi.fn((_key: string, proposed: unknown) => proposed);
+    const outputControl = {
+      record: { sink: { kind: 'im', context: {} } },
+      rejectedReason: undefined,
+      owns: () => true,
+      freezeTransport,
+      readTransport: () => undefined,
+    };
+    const result = await final(undefined, () => true, 'answer', outputControl);
+    expect(result).toEqual({ owned: true, messageId: 'om_sent' });
+    const key = String(freezeTransport.mock.calls[0]?.[0]);
+    expect(key.startsWith('post:')).toBe(true);
+    expect(freezeTransport.mock.calls[0]?.[1]).toMatchObject({ msgType: 'post' });
+  });
+
+  it('recovers a post transport after a restart even if config changed to card', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: 'legacy', finalReplyFormat: 'card' });
+    const freezeTransport = vi.fn((_key: string, proposed: unknown) => proposed);
+    const outputControl = {
+      record: { sink: { kind: 'im', context: {} } },
+      rejectedReason: undefined,
+      owns: () => true,
+      freezeTransport,
+      readTransport: () => ({ msgType: 'post', content: 'stored', providerUuid: 'bf_stable' }),
+    };
+    const result = await final(undefined, () => true, 'answer', outputControl);
+    expect(result).toEqual({ owned: true, messageId: 'om_sent' });
+    expect(freezeTransport.mock.calls[0]?.[1]).toMatchObject({ msgType: 'post' });
+  });
+
+  it('replays the keyed post transport even after switching to unified mode', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: 'unified', finalReplyFormat: 'card' });
+    const msg = { type: 'final_output', turnId: 'om_turn_old', content: 'stored answer', lastUuid: 'output-1' } as const;
+    const uuid = __testOnly_bridgeFinalOutputUuid(ds, msg as never);
+    const key = `post:${uuid}`;
+    const storedContent = JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: 'stored answer' }]] } });
+    const transports = new Map<string, unknown>([[key, { content: storedContent, msgType: 'post', providerUuid: uuid }]]);
+    const freezeTransport = vi.fn((transportKey: string, proposed: unknown) => {
+      const existing = transports.get(transportKey);
+      if (existing) return existing;
+      transports.set(transportKey, proposed);
+      return proposed;
+    });
+    const outputControl = {
+      record: { sink: { kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_source' } } } },
+      rejectedReason: undefined,
+      owns: () => true,
+      freezeTransport,
+      readTransport: (transportKey: string) => transports.get(transportKey) as
+        | { content: string; msgType: string; providerUuid: string }
+        | undefined,
+    };
+    await new Promise<void>((resolve, reject) => deliverFinalOutput(ds, {
+      ...msg,
+    } as never, 'fixture', 0, (owned) => {
+      if (!owned) reject(new Error('delivery not owned'));
+      resolve();
+    }, () => true, undefined, undefined, undefined, undefined, undefined, outputControl as never));
+    const request = mocks.reply.mock.calls.at(-1)?.[0] as { data?: { msg_type?: string } } | undefined;
+    expect(request?.data?.msg_type).toBe('post');
+    expect(mocks.reply.mock.calls.some(call => call[0]?.data?.msg_type === 'interactive')).toBe(false);
+  });
+
+  it('keeps private role replies on the existing card path even when post is enabled', async () => {
+    const { writeRoleReplyPrivately } = await import('../src/core/role-resolver.js');
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: 'legacy', finalReplyFormat: 'post' });
+    ds.session.scope = 'thread';
+    ds.session.chatType = 'group';
+    ds.session.turnReplyContexts!.om_turn_old = {
+      target: { mode: 'thread', rootMessageId: 'om_source' },
+      sourceMessageId: 'om_turn_old',
+      senderOpenId: 'ou_requester_123456',
+    };
+    ds.session.replyTargets = { om_turn_old: {
+      rootMessageId: 'om_source', senderOpenId: 'ou_requester_123456', updatedAt: new Date().toISOString(),
+    } };
+    writeRoleReplyPrivately(APP, 'oc_source', true);
+    const result = await final(undefined, () => true, 'answer');
+    expect(result).toEqual({ owned: true, messageId: 'om_sent' });
+    const request = mocks.create.mock.calls.at(-1)?.[0] as { data?: { msg_type?: string } } | undefined;
+    expect(request?.data?.msg_type).toBe('interactive');
+  });
+
+  it.each(['unified', 'failed'] as const)('keeps the existing carrier for %s turns despite post opt-in', async kind => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: kind === 'unified' ? 'unified' : 'legacy',
+      finalReplyFormat: 'post' });
+    if (kind === 'failed') {
+      const result = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: 'om_turn_old', content: 'failure', lastUuid: 'output-failed',
+        turnFailed: true, turnFailureCode: 'worker_turn_failed',
+      }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true));
+      expect(result.owned).toBe(true);
+    } else {
+      const result = await final(undefined, () => true, 'answer');
+      expect(result).toEqual({ owned: true, messageId: 'om_sent' });
+    }
+    const request = mocks.reply.mock.calls.at(-1)?.[0] as { data?: { msg_type?: string } } | undefined;
+    expect(request?.data?.msg_type).toBe('interactive');
   });
 
   it.each(['send', 'reply'] as const)('durable automatic %s reuses a protected receipt at provider boundary', async method => {

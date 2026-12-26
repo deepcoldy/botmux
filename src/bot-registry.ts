@@ -2713,6 +2713,12 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   disableStreamingCard?: boolean;
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
+  /**
+   * Message format for ordinary non-streaming final Lark replies. Absent keeps
+   * the existing interactive reply card. `post` sends a rich-text post using a
+   * `md` node and no card footer or action buttons.
+   */
+  finalReplyFormat?: FinalReplyFormat;
   /** Main controls omitted from live streaming cards. Missing means show all. */
   hiddenStreamingCardButtons?: StreamingCardButtonId[];
   /** Fold low-frequency live-card controls. Default on; false restores the classic layout. */
@@ -4212,6 +4218,14 @@ export function normalizeCostDisplay(entry?: { costDisplay?: unknown }): CostDis
  *  `showUsageInCardFooter: false` maps to `'off'`; everything else is the
  *  default (`'streaming'`). Single source of truth for both the in-memory parse
  *  and the disk-fallback resolver so they cannot drift. */
+export type FinalReplyFormat = 'card' | 'post';
+
+/** Normalize the per-Bot ordinary final-reply message format. */
+export function normalizeFinalReplyFormat(value: unknown): FinalReplyFormat | undefined {
+  if (value === 'post' || value === 'card') return value;
+  return undefined;
+}
+
 export function normalizeUsageDisplay(entry: {
   usageDisplay?: unknown;
   showUsageInCardFooter?: unknown;
@@ -6189,6 +6203,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Retired final-only preference must not opt into an extra terminal card.
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
+      finalReplyFormat: normalizeFinalReplyFormat(entry.finalReplyFormat) === 'post' ? 'post' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
