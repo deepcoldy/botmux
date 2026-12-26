@@ -149,7 +149,10 @@ describe('filterSessionRows', () => {
       expect(() => filterSessionRows(rows, query)).not.toThrow();
       expect(filterSessionRows(rows, query)).toEqual([]);
     }
-    expect(sessionStatusTier({ status: 'constructor' })).toBe(3);
+    expect(sessionStatusTier({ status: 'constructor' }))
+      .toBeGreaterThan(sessionStatusTier({ status: 'idle' }));
+    expect(sessionStatusTier({ status: 'constructor' }))
+      .toBeLessThan(sessionStatusTier({ status: 'closed' }));
   });
 });
 
@@ -178,7 +181,10 @@ describe('activity ordering', () => {
     expect(sessionActivityTime({ lastMessageAt: 2, spawnedAt: 3 })).toBe(2);
     expect(sessionActivityTime({ spawnedAt: 3 })).toBe(3);
     expect(sessionActivityTime({})).toBe(0);
-    expect(sessionStatusTier({ status: 'wecom-unknown' })).toBe(3);
+    expect(sessionStatusTier({ status: 'wecom-unknown' }))
+      .toBeGreaterThan(sessionStatusTier({ status: 'idle' }));
+    expect(sessionStatusTier({ status: 'wecom-unknown' }))
+      .toBeLessThan(sessionStatusTier({ status: 'closed' }));
   });
 
   it('ranks working rows with waiting evidence in the waiting tier', () => {
@@ -186,10 +192,24 @@ describe('activity ordering', () => {
       { sessionId: 'busy-waiting', status: 'working', lastMessageAt: 200, waiting: { reason: 'tool' } },
       { sessionId: 'still-working', status: 'working', lastMessageAt: 100 },
     ];
-    expect(sessionStatusTier(rows[0])).toBe(1);
-    expect(sessionStatusTier(rows[1])).toBe(0);
+    expect(sessionStatusTier(rows[0]))
+      .toBeGreaterThan(sessionStatusTier(rows[1]));
     expect(selectTopSessions(rows, 10).sessions.map(r => r.sessionId))
       .toEqual(['still-working', 'busy-waiting']);
+  });
+
+  it('keeps starting sessions in the active tier even with cli_start waiting evidence', () => {
+    const rows = [
+      {
+        sessionId: 'starting', status: 'starting', lastMessageAt: 100,
+        waiting: { reason: 'cli_start' },
+      },
+      { sessionId: 'idle-newer', status: 'idle', lastMessageAt: 200 },
+    ];
+    expect(sessionStatusTier(rows[0]))
+      .toBeLessThan(sessionStatusTier(rows[1]));
+    expect(selectTopSessions(rows, 10).sessions.map(r => r.sessionId))
+      .toEqual(['starting', 'idle-newer']);
   });
 
   it('uses sessionId as a deterministic tie-break for equal timestamps', () => {

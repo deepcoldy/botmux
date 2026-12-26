@@ -254,9 +254,9 @@ export function sessionStatusTier(row: unknown): number {
   const record = recordOf(row);
   const status = typeof record.status === 'string' ? record.status.toLowerCase() : '';
   const tier = STATUS_TIER.get(status) ?? UNKNOWN_STATUS_TIER;
-  // A live waiting evidence marker means the turn is blocked on tool/input even
-  // when the screen status still says working; rank it with the waiting tier.
-  if (tier === 0 && hasWaitingEvidence(record.waiting)) return 1;
+  // Only a working screen with live waiting evidence is treated as blocked;
+  // starting with reason=cli_start is normal startup and stays in the active tier.
+  if (status === 'working' && hasWaitingEvidence(record.waiting)) return 1;
   return tier;
 }
 
