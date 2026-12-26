@@ -467,13 +467,14 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     const sessionId = 'e2e-native-retry-request-id';
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
     const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
-    const requests: Array<{ nativeWakeRequestId?: unknown }> = [];
+    const requests: Array<{ nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown }> = [];
+    const deadlineFloor = Date.now();
     const server = createServer((req, res) => {
       let raw = '';
       req.on('data', chunk => { raw += chunk; });
       req.on('end', () => {
         try {
-          requests.push(JSON.parse(raw) as { nativeWakeRequestId?: unknown });
+          requests.push(JSON.parse(raw) as { nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown });
         } catch {
           requests.push({});
         }
@@ -497,6 +498,12 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       const firstId = requests[0]?.nativeWakeRequestId;
       expect(firstId).toMatch(/^[a-f0-9]{32}$/);
       expect(requests[1]?.nativeWakeRequestId).toBe(firstId);
+      // Every retry carries the one absolute deadline: the daemon must not keep
+      // queueing or notify the worker for a hook that already blocked the wake.
+      const deadline = requests[0]?.nativeWakeDeadlineAt;
+      expect(deadline).toBeTypeOf('number');
+      expect(deadline as number).toBeGreaterThanOrEqual(deadlineFloor);
+      expect(requests[1]?.nativeWakeDeadlineAt).toBe(deadline);
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));

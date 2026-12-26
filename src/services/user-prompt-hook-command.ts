@@ -72,6 +72,12 @@ export async function runUserPromptHook(): Promise<void> {
   // to the same wake, so the daemon answers from the one attempt it already
   // made instead of asking the worker to process the same notice twice.
   const nativeWakeRequestId = nativeWakeTaskIds ? randomBytes(16).toString('hex') : undefined;
+  // The same absolute deadline for every retry: the daemon's wake attempt must
+  // not queue, wait or notify the worker past the moment this hook gives up and
+  // blocks the wake. Both processes share one clock (the same host).
+  const nativeWakeDeadlineAt = nativeWakeTaskIds
+    ? Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS
+    : undefined;
 
   // A recognized native wake is allowed only by a final 200 from the daemon's
   // native branch. Ordinary prompts never consult this flag and stay fail-open.
@@ -135,7 +141,9 @@ export async function runUserPromptHook(): Promise<void> {
         const init = {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ...body, ...(nativeWakeTaskIds ? { nativeWakeTaskIds, nativeWakeRequestId } : {}) }),
+          body: JSON.stringify({ ...body, ...(nativeWakeTaskIds
+            ? { nativeWakeTaskIds, nativeWakeRequestId, nativeWakeDeadlineAt }
+            : {}) }),
         } satisfies RequestInit;
         const response = await (hostSecret
           ? fetchDaemonIpc(attemptPort, path, init, hostSecret)

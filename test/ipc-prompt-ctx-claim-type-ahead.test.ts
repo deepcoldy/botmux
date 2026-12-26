@@ -47,6 +47,7 @@ async function claim(
   hookPrompt = prompt,
   nativeWakeTaskIds?: string[],
   nativeWakeRequestId?: string,
+  nativeWakeDeadlineAt?: number,
 ): Promise<Response> {
   if (!handle) {
     setIpcAuthSecret(HOST_SECRET);
@@ -64,16 +65,22 @@ async function claim(
     }),
     body: JSON.stringify({
       fingerprint: fingerprintPromptText(hookPrompt), prefix: prefixOf(hookPrompt),
-      nativeWakeTaskIds, ...(nativeWakeRequestId ? { nativeWakeRequestId } : {}),
+      nativeWakeTaskIds,
+      ...(nativeWakeRequestId ? { nativeWakeRequestId } : {}),
+      ...(nativeWakeDeadlineAt !== undefined ? { nativeWakeDeadlineAt } : {}),
     }),
   });
 }
 
 const NATIVE_WAKE_PROMPT = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
 
+type NativeWakeAck = number
+  | { delayMs: number; disposition: 'retained' | 'revoked' | 'ordinary' | 'stale' }
+  | undefined;
+
 /** A live worker that acknowledges each background wake after `ackDelayMs`
  * (never, when it returns undefined, so the caller can end it itself). */
-function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => number | undefined): {
+function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => NativeWakeAck): {
   ds: import('../src/core/types.js').DaemonSession;
   worker: EventEmitter;
   sent: Array<{ nativeWake?: { requestId: string } }>;
@@ -84,7 +91,8 @@ function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => numb
   const sentAt: number[] = [];
   const ds = {
     session: { sessionId, status: 'active', cliId: 'claude-code' },
-    managedTurnOrigin: { turnId: 'om_current', capability: 'a'.repeat(64) },
+    managedTurnOrigin: { turnId: 'om_current', capability: 'a'.repeat(64) } as
+      { turnId: string; capability: string } | undefined,
     workerGeneration: 1,
     worker: Object.assign(worker, {
       connected: true,
@@ -92,12 +100,14 @@ function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => numb
       send(message: { nativeWake?: { requestId: string } }) {
         sent.push(message);
         sentAt.push(Date.now());
-        const delay = ackDelayMs(sent.length - 1);
-        const ack = () => worker.emit('message', {
-          type: 'prompt_submitted_processed', requestId: message.nativeWake?.requestId, disposition: 'ordinary',
-        });
-        if (delay === undefined) return;
-        setTimeout(ack, delay);
+        const ack = ackDelayMs(sent.length - 1);
+        if (ack === undefined) return;
+        const { delayMs, disposition } = typeof ack === 'number'
+          ? { delayMs: ack, disposition: 'ordinary' as const }
+          : ack;
+        setTimeout(() => worker.emit('message', {
+          type: 'prompt_submitted_processed', requestId: message.nativeWake?.requestId, disposition,
+        }), delayMs);
       },
     }),
   };
@@ -217,6 +227,63 @@ it('queues a second background wake for the same worker behind the first instead
   // The second send waits for the first acknowledgement, rather than racing both
   // native wake episodes into the same worker.
   expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(300);
+});
+
+// A wake queued behind one that never acknowledges must not be sent after the
+// hook that asked for it already blocked it: the CLI runs nothing for it, so a
+// worker told to start it would record a phantom episode.
+it('never sends a queued wake after the asking hook ran out of budget', async () => {
+  const { sent } = nativeWakeWorker('native-wake-expired-budget', () => undefined);
+  const deadline = Date.now() + 300;
+
+  const [first, second] = await Promise.all([
+    claim('native-wake-expired-budget', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'd'.repeat(32), deadline),
+    claim('native-wake-expired-budget', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'e'.repeat(32), deadline),
+  ]);
+  expect(first.status).toBe(503);
+  expect(second.status).toBe(503);
+  expect(await second.json()).toMatchObject({ error: 'native_wake_attempt_expired' });
+  // The queued wake was refused, not delivered.
+  expect(sent.map(message => message.nativeWake?.requestId)).toEqual(['d'.repeat(32)]);
+});
+
+// The ACK of an old wake belongs to the turn that asked for it. A successor
+// owner must not turn it into permission to run that wake under its own turn.
+it('refuses a late retained ACK for the previous owner after the owner changes', async () => {
+  const { ds, sent } = nativeWakeWorker('native-wake-owner-switched',
+    () => ({ delayMs: 900, disposition: 'retained' }));
+  const wakeId = '1'.repeat(32);
+
+  const first = await claim('native-wake-owner-switched', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
+  expect(first.status).toBe(503);
+  expect(await first.json()).toMatchObject({ error: 'native_wake_worker_unconfirmed' });
+
+  // The daemon advances to a successor turn while the old wake is unconfirmed.
+  ds.managedTurnOrigin = { turnId: 'om_successor', capability: 'b'.repeat(64) };
+  const retry = await claim('native-wake-owner-switched', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
+  expect(retry.status).toBe(503);
+  expect(await retry.json()).toMatchObject({ error: 'native_wake_owner_changed' });
+  expect(sent).toHaveLength(1);
+});
+
+// The attempt key is session + hook request id. A different wake that reuses both
+// must not inherit the stored attempt's acknowledgement.
+it('refuses to answer a different wake from a stored attempt with the same id', async () => {
+  const { sent } = nativeWakeWorker('native-wake-reused-id', () => 20);
+  const wakeId = '2'.repeat(32);
+
+  const first = await claim('native-wake-reused-id', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['task-a'], wakeId);
+  expect(first.status).toBe(200);
+
+  const otherTask = await claim('native-wake-reused-id', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['task-b'], wakeId);
+  expect(otherTask.status).toBe(503);
+  expect(await otherTask.json()).toMatchObject({ error: 'native_wake_request_mismatch' });
+
+  const otherPrompt = '<task-notification>\n<task-id>task-a</task-id>\n<status>failed</status>\n</task-notification>';
+  const otherWake = await claim('native-wake-reused-id', otherPrompt, otherPrompt, ['task-a'], wakeId);
+  expect(otherWake.status).toBe(503);
+  expect(await otherWake.json()).toMatchObject({ error: 'native_wake_request_mismatch' });
+  expect(sent).toHaveLength(1);
 });
 
 it('still reports a dead worker as unavailable rather than as unconfirmed', async () => {
