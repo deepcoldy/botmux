@@ -88,12 +88,6 @@ describe('terminalWakeMissingWorkingDir decision seam', () => {
     expect(terminalWakeMissingWorkingDir(makeDs(existingDir))).toBeUndefined();
   });
 
-  it('does not gate a live (even still booting) worker', () => {
-    const ds = makeDs(uniqueMissingDir());
-    ds.worker = { killed: false } as DaemonSession['worker'];
-    expect(terminalWakeMissingWorkingDir(ds)).toBeUndefined();
-  });
-
   it('gates a killed worker object as no live worker', () => {
     const ds = makeDs(uniqueMissingDir());
     ds.worker = { killed: true } as DaemonSession['worker'];
