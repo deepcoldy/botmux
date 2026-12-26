@@ -489,7 +489,13 @@ import { groupContextSharingStatus, type GroupContextSharingStatus } from '../se
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
-import { replyToDocComment, chunkCommentText, unsubscribeDocFile, removeCommentReaction } from '../im/lark/doc-comment.js';
+import { replyToDocComment, chunkCommentText, unsubscribeDocFile, addCommentReactionChecked, removeCommentReaction } from '../im/lark/doc-comment.js';
+import {
+  LEGACY_DOC_COMMENT_REACTION_TYPE,
+  planDocCommentCompletionReaction,
+  resolveDocCommentReactionConfigForApp,
+  resolvePendingDocCommentReactionType,
+} from './doc-comment-reaction.js';
 import { listDocSubscriptionsForSession, removeDocSubscription } from '../services/doc-subs-store.js';
 import { TmuxBackend } from '../adapters/backend/tmux-backend.js';
 import { managedTmuxCandidateSockets, preferredManagedTmuxSocket, tmuxServerLabel } from '../adapters/backend/tmux-socket.js';
@@ -20009,7 +20015,7 @@ function rejectDocCommentTurnBeforeAdmission(ds: DaemonSession, turnId: string, 
     } catch (err: any) {
       logger.error(`[doc-comment] failed to report rejected turn ${turnId.substring(0, 16)}: ${err?.message ?? err}`);
     }
-    const reactionType = docTurn.reactionType ?? (docTurn.replyId ? 'Typing' : undefined);
+    const reactionType = resolvePendingDocCommentReactionType(docTurn);
     if (reactionType && docTurn.replyId) {
       try {
         await removeCommentReaction(ds.larkAppId, file, docTurn.commentId, docTurn.replyId, reactionType,
@@ -20030,7 +20036,7 @@ function collectDocCommentReactionTargets(
     // Old persisted targets may contain only replyId because update_reaction
     // succeeded with its documented empty response. Such pending targets still
     // own the legacy Typing indicator and must be cleaned during close.
-    const reactionType = target.reactionType ?? (target.replyId ? 'Typing' : undefined);
+    const reactionType = resolvePendingDocCommentReactionType(target);
     if (!target.replyId || !reactionType) return;
     const key = `${target.fileToken}\0${target.commentId}\0${target.replyId}\0${reactionType}\0${target.reactionIdentity ?? ''}`;
     unique.set(key, target);
@@ -21070,18 +21076,19 @@ async function closeSessionBody(
   const cleanupAppId = ds?.larkAppId ?? stored?.larkAppId;
   if (cleanupAppId) {
     for (const target of docReactionTargets) {
+      const reactionType = resolvePendingDocCommentReactionType(target) ?? LEGACY_DOC_COMMENT_REACTION_TYPE;
       try {
         await removeCommentReaction(
           cleanupAppId,
           { fileToken: target.fileToken, fileType: target.fileType },
           target.commentId,
           target.replyId!,
-          target.reactionType ?? 'Typing',
+          reactionType,
           { identity: target.reactionIdentity },
         );
       } catch (err: any) {
         logger.debug(
-          `[doc-comment] close cleanup could not remove reaction ${target.reactionType ?? 'Typing'}: ${err?.message ?? err}`,
+          `[doc-comment] close cleanup could not remove reaction ${reactionType}: ${err?.message ?? err}`,
         );
       }
     }
@@ -49403,17 +49410,36 @@ function deliverFinalOutput(
         // reaction must never retry and duplicate the document comment.
         consumeDocCommentTurn(ds, msg.turnId);
         ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
-        const reactionType = docTurn.reactionType ?? (docTurn.replyId ? 'Typing' : undefined);
-        if (reactionType && docTurn.replyId) {
-          try {
-            await removeCommentReaction(ds.larkAppId,
-              { fileToken: docTurn.fileToken, fileType: docTurn.fileType },
-              docTurn.commentId, docTurn.replyId, reactionType,
-              { identity: docTurn.reactionIdentity });
-          } catch (err: any) {
-            logger.debug(
-              `[doc-comment] failed to remove completed reaction ${reactionType}: ${err?.message ?? err}`,
-            );
+        if (docTurn.replyId) {
+          const reactionConfig = resolveDocCommentReactionConfigForApp(
+            ds.larkAppId,
+            { forceSilent: isSilentMessageListenerSession(ds.session) },
+          );
+          const reactionPlan = planDocCommentCompletionReaction(docTurn, reactionConfig);
+          const docFile = { fileToken: docTurn.fileToken, fileType: docTurn.fileType };
+          if (reactionPlan.removeType) {
+            try {
+              await removeCommentReaction(ds.larkAppId,
+                docFile,
+                docTurn.commentId, docTurn.replyId, reactionPlan.removeType,
+                { identity: docTurn.reactionIdentity });
+            } catch (err: any) {
+              logger.debug(
+                `[doc-comment] failed to remove completed reaction ${reactionPlan.removeType}: ${err?.message ?? err}`,
+              );
+            }
+          }
+          if (reactionPlan.addDoneType) {
+            try {
+              await addCommentReactionChecked(ds.larkAppId,
+                docFile,
+                docTurn.commentId, docTurn.replyId, reactionPlan.addDoneType,
+                { tenantOnly: true });
+            } catch (err: any) {
+              logger.debug(
+                `[doc-comment] failed to add done reaction ${reactionPlan.addDoneType}: ${err?.message ?? err}`,
+              );
+            }
           }
         }
         logger.info(`[${t}] doc-comment final_output → posted ${chunks.length} comment(s) on file=${docTurn.fileToken.slice(0, 12)} (turn ${msg.turnId.substring(0, 8)})`);
