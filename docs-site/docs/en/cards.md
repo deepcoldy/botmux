@@ -394,6 +394,43 @@ Choose `result`, `progress`, `risk` (needs confirmation), `blocked` or `handoff`
 
 In the Dashboard under "Bot config → Reply Style" you can set whether the five writing recipes are injected for the agent, whether `--layout` may add headers, the theme (default / minimal / vivid), and each header's color and tag. Running sessions pick up the new settings after a restart.
 
+### Mermaid diagrams in final replies (Linux) {#reply-mermaid}
+
+Open **Dashboard → Bot Config → Message cards → Task Cards → Mermaid diagrams** for a Feishu bot. Use **Check dependencies** to render a built-in sample inside the local sandbox. Nothing is uploaded and the test doesn't use a conversation. The switch saves immediately. Edit the settings and select **Save limits**. The new settings apply to subsequent replies without restarting.
+
+![Mermaid controls with example settings](/img/reply-mermaid-settings-en.png)
+
+You can also set these fields in the target bot's `bots.json` entry and restart Botmux.
+
+The same keys are available through `/botconfig set`, for example `/botconfig set replyCardMermaidMaxDiagrams 8`.
+
+| Field | Default | Accepted values |
+| --- | --- | --- |
+| `replyCardMermaid` | `false` | `true` or `false` |
+| `replyCardMermaidMaxDiagrams` | 4 | 1–32 distinct diagrams per reply |
+| `replyCardMermaidTimeoutSeconds` | 10 | 1–60 seconds total, including uploads |
+| `replyCardMermaidCacheHours` | 168 | 0–720 hours. Set to 0 to bypass cache reads and writes |
+| `replyCardMermaidMaxWidth` | 360 | 278–580 px for Mermaid images in Feishu cards. Set to 0 for full width. If Feishu rejects the layout, BotMux retries once with the same images at full width. Click to preview. Width changes reuse cached images. The durable primary outbox stores a single layout and always uses full-width images |
+
+A top-level `mermaid` fence becomes an inline PNG at the same position in the final Feishu reply. This covers ordinary `botmux send --response-kind final` replies, automatic forwarding and assistant answers synced from the Codex App. The original conversation, quoted question, progress messages and ordinary code stay intact. Custom cards and sessions with file sandboxing or read isolation are excluded.
+
+Install a dedicated renderer under the account running Botmux. The host needs unprivileged Linux user namespaces, bubblewrap at `/usr/bin/bwrap`, Node at `/usr/bin/node` ≥ 22.13 (the renderer executes that exact path; another Node on PATH is not used), Chrome runtime libraries and fonts. This example uses Node 22. Running Botmux as root is supported: the renderer runs as an unprivileged uid inside the namespace while Chrome sandboxing stays enabled.
+
+```bash
+mkdir -p "$HOME/.local/share/mermaid-cli"
+cd "$HOME/.local/share/mermaid-cli"
+# Skip browser download during npm install, then explicitly install the
+# chrome-headless-shell that mmdc uses by default into the same cache dir
+PUPPETEER_SKIP_DOWNLOAD=true \
+  npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
+PUPPETEER_CACHE_DIR="$PWD/browser" \
+  npx puppeteer browsers install chrome-headless-shell
+```
+
+After installing, use **Check dependencies** in the Dashboard's Mermaid diagrams section to render a sample without uploading anything.
+
+The renderer runs without external networking, with only the system runtime, fonts, Node and dedicated installation mounted. Chrome sandboxing stays enabled. Keep credentials and projects out of the renderer directory. If sandboxing is unavailable, the source stays visible. PNGs use a white background and 2× scale. The renderer accepts up to 16 KiB per diagram and skips the whole answer when it exceeds 128 KiB, with two concurrent renders per data directory; when both slots are busy, new diagrams keep their source immediately instead of queuing. Repeated diagrams count once. Extra diagrams, nested or unfinished fences, configuration directives and external references stay as code. A failed render or upload, or a timeout, leaves the affected source in place. The app-scoped `mermaid-images/` cache stores a digest, timestamps and a Feishu image key. Shorter lifetimes also apply to existing entries. Disabling the cache does not delete uploaded images. Dry runs skip rendering and uploads.
+
 ### Charts in messages (vega-lite)
 
 A ` ```vega-lite ` block in the body renders as a native Lark chart:

@@ -202,6 +202,7 @@ import {
   type TraexAutoModelConfig,
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
+import { mermaidSettings, type MermaidSettings } from './services/reply-mermaid-settings.js';
 import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
@@ -1648,7 +1649,7 @@ export interface SessionGroupConfig {
 }
 
 
-export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
+export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
   internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
   /** Independent internal execution pool; never inferred from legacy taskRouting. */
@@ -6186,6 +6187,8 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
       replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
+      ...mermaidSettings(entry),
+      replyCardMermaid: entry.replyCardMermaid === true || undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
       streamingCardCommandButtons: normalizeStreamingCardCommandButtons(entry.streamingCardCommandButtons),

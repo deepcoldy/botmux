@@ -25031,6 +25031,43 @@ dialog select[multiple]:hover:not(:disabled):not(:where([data-plugin-dashboard-r
   line-height: 1.5;
 }
 
+.bot-defaults-page .bd-mermaid .toggle-tx,
+.bot-defaults-page .bd-mermaid .ui-field-title,
+.bot-defaults-page .bd-mermaid .ui-field-title-text,
+.bot-defaults-page .bd-mermaid span[role=status] {
+  min-width: 0;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+/* FieldTitle 的 grid 轨道默认 max-content，长标题不会换行；把文本列改为可收缩。 */
+.bot-defaults-page .bd-mermaid .ui-field-title {
+  width: 100%;
+  grid-auto-columns: minmax(0, 1fr) auto;
+}
+.bot-defaults-page .bd-mermaid-inputs {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 155px), 1fr));
+  gap: 12px;
+}
+.bot-defaults-page .bd-mermaid-inputs label { display: grid; gap: 5px; min-width: 0; font-size: 12px; }
+.bot-defaults-page .bd-mermaid-inputs input { width: 100%; min-width: 0; }
+.bot-defaults-page .bd-mermaid-inputs small { color: var(--muted); font-size: 11px; }
+.bot-defaults-page .bd-mermaid-actions,
+.bot-defaults-page .bd-mermaid-check {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 12px;
+}
+.bot-defaults-page .bd-mermaid-check { margin-bottom: 14px; }
+.bot-defaults-page .bd-mermaid-check [data-result],
+.bot-defaults-page .bd-mermaid [data-error=true] { color: var(--danger); }
+.bot-defaults-page .bd-mermaid-check [data-result=ready] { color: var(--success); }
+.bot-defaults-page .bd-mermaid input[aria-invalid=true] { border-color: var(--danger); }
+
 .bot-defaults-page .bd-card-settings .toggle-row {
   min-width: 0;
   margin: 0;

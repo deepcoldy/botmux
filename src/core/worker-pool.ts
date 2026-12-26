@@ -444,6 +444,7 @@ import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
   buildBtwReplyCard,
   buildCanonicalFinalReplyCard,
+  fullWidthMermaidCard,
   buildContextualReplyCard,
   type CardUsageSnapshot,
   type LocalHomeLinkMode,
@@ -465,8 +466,9 @@ import {
   trackTraceSettledTask,
 } from '../services/oncall-trace-runtime.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
-import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
+import { replyWithImageFallback, replyWithMermaidWidthFallback } from '../im/lark/card-image-fallback.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
+import { renderReplyMermaid } from '../im/lark/reply-mermaid.js';
 import { normalizeDoubaoReplyImages } from '../services/doubao-rich-media.js';
 import { doubaoWorkspaceForSession } from '../services/doubao-transcript.js';
 import { getSessionUsageSnapshot, getSessionUsageWithContext } from './cost-calculator.js';
@@ -47781,6 +47783,7 @@ async function deliverFinalOutputWithOutputControl(
     'final', nativeFinalPublicationContent(control.record), async (uuid, execContext) => {
       control.publicationUuid = uuid;
       control.reusedPublication = execContext?.reusedPublication === true;
+      control.checkRetryWindow = execContext?.checkRetryWindow;
       control.recoveredFinalPublication = execContext?.reusedPublication === true;
       delete control.noSideEffectError;
       receipt = await dispatch(control.recoveredFinalPublication);
@@ -49166,6 +49169,7 @@ function deliverFinalOutput(
     msgType?: string,
     turnId?: string,
     opts?: Omit<WorkerSessionReplyOptions, 'sourceSessionId'>,
+    standaloneCard = false,
   ) => {
     opts = { ...opts, responseKind: 'final' };
     content = prepareLocalAddressContent(content, msgType ?? 'interactive',
@@ -49177,12 +49181,29 @@ function deliverFinalOutput(
       const transport = handoff.store.freezeTransport(handoff.record.intentId, handoff.record.claim!, {
         content, msgType: msgType ?? 'interactive', providerUuid: opts?.uuid ?? bridgeFinalOutputUuid(ds, msg),
       });
+      // Both layouts represent one publication. Normalizing the fingerprint
+      // lets the same ledger fence survive a crash after the handoff switches
+      // transport and before the full-width request reaches the provider.
+      const identity = standaloneCard ? fullWidthMermaidCard(transport.content) : transport.content;
       const ledger = new TurnSendLedger(config.session.dataDir);
       return ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt }, 'final',
-        JSON.stringify([handoff.record.target, transport.msgType, transport.content]),
-        uuid => replayVettedBody(transport.content, transport.msgType, () => withAuditRedaction(transport.content, transport.msgType, body => cb.sessionReply(sessionAnchorId(ds), body, transport.msgType, ds.larkAppId, msg.turnId,
-          { ...opts, uuid, beforeWrite: async () => { await handoff.control.beforeEffect(); assertProtectedFinalOpen(); }, replyTarget: handoff.record.target, sourceSessionId: ds.session.sessionId }))),
+        JSON.stringify([handoff.record.target, transport.msgType, identity]),
+        (uuid, context) => {
+          const send = (card: string) => replayVettedBody(card, transport.msgType, () => withAuditRedaction(card, transport.msgType,
+            body => cb.sessionReply(sessionAnchorId(ds), body, transport.msgType, ds.larkAppId, msg.turnId,
+              { ...opts, uuid, beforeWrite: async () => { await handoff.control.beforeEffect(); assertProtectedFinalOpen(); context?.checkRetryWindow(); },
+                replyTarget: handoff.record.target, sourceSessionId: ds.session.sessionId })));
+          if (identity === transport.content) return send(transport.content);
+          if (context?.reusedPublication) imageFallback.hadUncertainCardAttempt = true;
+          return replyWithMermaidWidthFallback(transport.content, send, imageFallback, widened => {
+            handoff.store.replaceRejectedTransport(handoff.record.intentId, handoff.record.claim!, { ...transport, content: widened });
+          });
+        },
         { fenced: true, providerUuid: transport.providerUuid, reuseExistingFinal: true, beforeDispatch: handoff.control.beforeEffect,
+          // Older builds fingerprinted the exact limited transport.
+          ...(identity === transport.content ? {} : {
+            legacyRenderedContent: JSON.stringify([handoff.record.target, transport.msgType, transport.content]),
+          }),
           noSideEffect: error => !hasPriorUncertainCardAttempt(error)
             && (error instanceof LocalAddressOutboundError || isLarkContentAuditError(error)
               || isDefiniteInvalidUserResourceError(error)
@@ -49209,21 +49230,35 @@ function deliverFinalOutput(
         .finally(() => ledger.close());
     }
     let frozen: { content: string; msgType: string } | undefined;
+    let saveFullWidth: ((body: string) => void) | undefined;
+    const providerUuid = opts?.uuid ?? outputControl?.publicationUuid ?? bridgeFinalOutputUuid(ds, msg);
+    const prefix = `${msgType ?? 'interactive'}:${providerUuid}`;
     if (outputControl?.record.sink.kind === 'im' && !outputControl.rejectedReason
-      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text')) {
-      const providerUuid = opts?.uuid ?? outputControl.publicationUuid ?? bridgeFinalOutputUuid(ds, msg);
-      const transportKey = msgType === 'text'
-        ? `text:${providerUuid}`
-        : `${msgType ?? 'interactive'}:${providerUuid}:${imageFallback.omitImages ? 'omit-images' : 'images'}`;
+      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text'
+        // An answer sent apart from a unified card may already have a frozen
+        // diagram even if the bot settings changed before this attempt.
+        || (standaloneCard && (fullWidthMermaidCard(content) !== content || outputControl.readTransport?.(`${prefix}:images`))))) {
+      // Keep the frozen full-width variant across retries and daemon restarts.
+      // Reusing the initial transport key would replay the rejected layout.
+      if ((msgType ?? 'interactive') === 'interactive') {
+        if (outputControl.readTransport?.(`${prefix}:omit-images`)) imageFallback.omitImages = true;
+        else if (outputControl.readTransport?.(`${prefix}:mermaid-full-width`)) imageFallback.mermaidFullWidth = true;
+      }
+      const variant = imageFallback.omitImages ? 'omit-images' : imageFallback.mermaidFullWidth ? 'mermaid-full-width' : 'images';
+      const transportKey = msgType === 'text' ? prefix : `${prefix}:${variant}`;
       const transport = outputControl.freezeTransport(transportKey,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
+      saveFullWidth = body => {
+        outputControl.freezeTransport(`${prefix}:mermaid-full-width`, { ...transport, content: body });
+        legacyFinalTransportContent = body;
+      };
       if (transport.msgType === 'interactive') legacyFinalTransportContent = transport.content;
       content = transport.content; msgType = transport.msgType;
       opts = { ...opts, uuid: transport.providerUuid };
     }
     const replyMsgType = msgType;
-    const reply = () => withAuditRedaction(content, replyMsgType, body => cb.sessionReply(
+    const reply = (card: string) => withAuditRedaction(card, replyMsgType, body => cb.sessionReply(
       sessionAnchorId(ds),
       body,
       replyMsgType,
@@ -49234,12 +49269,14 @@ function deliverFinalOutput(
         ...(topicMessageLookup ? { topicMessageLookup } : {}),
         beforeWrite: async () => {
           if (opts?.beforeWrite) await opts.beforeWrite();
+          outputControl?.checkRetryWindow?.();
           assertFinalStillNeeded();
           if (!isStillOwned() || ds.session.status === 'closed') throw new Error('Final output no longer owns delivery');
         },
         ...(groupContextAuthorOrigin ? { groupContextAuthorOrigin } : {}) },
     ));
-    return frozen ? replayVettedBody(frozen.content, frozen.msgType, reply) : reply();
+    const send = (card: string) => frozen ? replayVettedBody(card, frozen.msgType, () => reply(card)) : reply(card);
+    return standaloneCard ? replyWithMermaidWidthFallback(content, send, imageFallback, saveFullWidth) : send(content);
   };
   const ownsOpenSession = () => { assertProtectedFinalOpen(); return isStillOwned() && ds.session.status !== 'closed'; };
   let followedThreadWaitDeadline: number | undefined;
@@ -49452,7 +49489,27 @@ function deliverFinalOutput(
       const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && !managedReceiver && !imOrigin
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
-      const renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
+      const mermaidWidths = new Map<string, number>();
+      let renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
+      // Only the assistant body goes through this step. Local App turns keep
+      // their quoted prompt, and history/receipts keep safeAssistantText.
+      if (!imageFallback.omitImages && !managedReceiver && !scheduledOutput && !msg.turnFailed
+        && (!msg.kind || msg.kind === 'bridge' || msg.kind === 'local-turn' || msg.kind === 'local-turn-headless')
+        && ds.chatId.startsWith('oc_') && /mermaid/i.test(renderedAssistantText)
+        && getBot(ds.larkAppId).config.replyCardMermaid === true && !replyCardSandboxBlocked(ds)) {
+        // Apply the same egress policy as explicit sends *before* a cache
+        // lookup or rendering. The card scrubber cannot inspect PNG pixels.
+        const displayText = sanitizeLocalAddressText(renderedAssistantText,
+          localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
+        renderedAssistantText = await renderReplyMermaid(displayText, {
+          mermaidWidths,
+          get settings() { return getBot(ds.larkAppId).config; },
+          appId: ds.larkAppId, dataDir: config.session.dataDir,
+          owns: () => isStillOwned() && ds.session.status !== 'closed' && !replyCardSandboxBlocked(ds)
+            && getBot(ds.larkAppId).config.replyCardMermaid === true,
+          upload: (png, signal) => uploadImage(ds.larkAppId, png, { sensitive: true, signal }),
+        });
+      }
       if (!isStillOwned()) { onComplete?.(false); return; }
       const zeroPromptDispatchRoot = frozenReplyTarget?.mode === 'thread' ? frozenReplyTarget.rootMessageId
         : ds.scope === 'chat' ? ds.session.replyTargets?.[msg.turnId]?.rootMessageId
@@ -49720,6 +49777,7 @@ function deliverFinalOutput(
       let cardJson = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
         ? buildContextualReplyCard({
             title: localTurnTitle,
+            mermaidWidths,
             userText: msg.kind === 'local-turn' ? safeUserText ?? '' : undefined,
             assistantText: repairReplyMarkdown(renderedAssistantText),
             assistantLabel: storedSessionCliDisplayName(ds),
@@ -49735,6 +49793,7 @@ function deliverFinalOutput(
           })
         : buildCanonicalFinalReplyCard({
             effortMenu,
+            mermaidWidths,
             markdown: repairReplyMarkdown(msg.restoredTurn && !managedReceiver
               ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${finalMarkdown}`
               : finalMarkdown),
@@ -50042,7 +50101,8 @@ function deliverFinalOutput(
             turnId: msg.turnId,
             ...(scheduledTurnAuthority ? { frozenScheduledTurnId: scheduledTurnAuthority } : {}),
             ...(sendReplyFile ? { replyFileDigest: imageFallback.replyFile!.digest } : {}),
-            content: providerOutput.content,
+            // The durable outbox cannot select a second layout after enqueue.
+            content: providerOutput.msgType === 'interactive' ? fullWidthMermaidCard(providerOutput.content) : providerOutput.content,
             msgType: providerOutput.msgType,
             providerUuid: deliveryReplyOptions.uuid,
             target: durableTarget,
@@ -50101,6 +50161,7 @@ function deliverFinalOutput(
         frozenReplyTarget && !managedReceiver
           ? { ...deliveryReplyOptions, replyTarget: frozenReplyTarget }
           : deliveryReplyOptions,
+        !managedReceiver && providerOutput.msgType === 'interactive',
       );
       const plainTextFallbackAllowed = !managedReceiver
         && !resolveDocCommentTarget(ds, msg.turnId)
@@ -50218,7 +50279,7 @@ function deliverFinalOutput(
           // retain their audited payload; only legacy replies use this fallback.
           messageId = substituteOwnerDelivery?.messageId ?? recoveredBackgroundMessageId ?? durableDelivery?.messageId ?? knownFinalReceipt?.messageId ?? unifiedReply?.messageId ?? answeredMessageId ?? await (managedReceiver
             ? sendFinal(providerOutput.content)
-            : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback));
+            : replyWithImageFallback(providerOutput.content, providerOutput.msgType, sendFinal, imageFallback, { widthHandledByTransport: true }));
         } catch (cardErr) {
           if (!plainTextFallbackAllowed
             || imageFallback.hadUncertainCardAttempt
