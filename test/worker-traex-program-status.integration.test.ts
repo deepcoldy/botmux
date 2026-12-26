@@ -498,9 +498,16 @@ async function waitForTmuxPipeAttached(env: NodeJS.ProcessEnv, timeoutMs = 30_00
   let output = '';
   while (Date.now() < deadline) {
     try {
+      const callTimeoutMs = Math.max(1, Math.min(5_000, deadline - Date.now()));
       output = execFileSync('tmux', [
         ...socketArgs, 'list-panes', '-a', '-F', '#{pane_pipe}',
-      ], { env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
+      ], {
+        env,
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'pipe'],
+        timeout: callTimeoutMs,
+        killSignal: 'SIGKILL',
+      });
       if (output.split(/\r?\n/).some(line => line.trim() === '1')) return;
     } catch (error) {
       output = error instanceof Error ? error.message : String(error);
