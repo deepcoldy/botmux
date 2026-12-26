@@ -136,6 +136,30 @@ describe('getDaemonSessionUsageSnapshot × Claude statusline quota', () => {
       quota: { fiveHourPercent: 12, sevenDayPercent: 24 },
     });
 
+    // Legacy f21 display name `Gemini Orchestrator` (pre-Carbon alias) must still
+    // accept the bare orchestrator slug snapshot instead of dropping the whole frame.
+    writeStatuslineSnapshot(dataDir, 's-agy-orch-legacy', {
+      ts: now, model: 'gemini-pro-orchestrator', contextPercent: 41, fiveHourPercent: 12, sevenDayPercent: 24,
+    });
+    expect(getDaemonSessionUsageSnapshot({
+      session: { sessionId: 's-agy-orch-legacy', model: 'gemini-pro-orchestrator' },
+      activeModel: 'Gemini Orchestrator',
+      workingDir: '/repo',
+    } as any, 'antigravity')).toEqual({
+      ...base,
+      quota: { contextPercent: 41, fiveHourPercent: 12, sevenDayPercent: 24 },
+    });
+
+    // The legacy alias must not accept a variant-specific (Neon) snapshot.
+    writeStatuslineSnapshot(dataDir, 's-agy-orch-legacy-neon', {
+      ts: now, model: 'gemini-pro-orchestrator-neon', fiveHourPercent: 9, sevenDayPercent: 9,
+    });
+    expect(getDaemonSessionUsageSnapshot({
+      session: { sessionId: 's-agy-orch-legacy-neon', model: 'gemini-pro-orchestrator-neon' },
+      activeModel: 'Gemini Orchestrator',
+      workingDir: '/repo',
+    } as any, 'antigravity')).toBe(base);
+
     // Cross-family switch (Claude 3P snapshot left on disk after switching to Gemini Neon) → rejected
     writeStatuslineSnapshot(dataDir, 's-agy-3p-stale', {
       ts: now, model: 'Claude Opus 5.5 (High)', fiveHourPercent: 60, sevenDayPercent: 15,

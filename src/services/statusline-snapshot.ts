@@ -180,6 +180,16 @@ function normalizeAntigravityModelKey(raw: string): string {
   if (tokens.length === 3 && tokens[0] === 'orchestrator' && tokens[1] === 'g1' && tokens[2] === 'pro') {
     return 'orchestrator argon';
   }
+  // Legacy unqualified Orchestrator identity: older agy display names
+  // `Gemini Orchestrator` (and the `gemini-orchestrator` slug) normalized to the
+  // bare `orchestrator` key, which is the pre-Carbon name of the same bare
+  // entry that agy >= 1.6 labels `Orchestrator (Carbon)` /
+  // `gemini-pro-orchestrator`. Converge it so old sessions keep accepting fresh
+  // snapshots; variant suffixes (`orchestrator neon` / `orchestrator argon`)
+  // stay distinct and `Native Orchestrator` keeps its own key.
+  if (tokens.length === 1 && tokens[0] === 'orchestrator') {
+    return 'orchestrator carbon';
+  }
   // `agy >= 1.6` reports slug `gemini-4-neon-high` alongside display name
   // `Gemini Neon (High)` (omitting the numeric generation token before Gemini
   // codenames). Strip numeric version tokens between `gemini` and a known
@@ -207,8 +217,8 @@ function claudeModelFamily(raw: string): 'fable' | 'opus' | 'sonnet' | 'haiku' |
  * 校验盘上 statusline 快照里的模型是否与会话当前期望模型兼容：
  * - 任一侧缺失模型信息时放行（由时间戳/启动代际守卫兜底，保持未配模型会话兼容）；
  * - Antigravity：规范化 slug 与 display_name（如 `gemini-4-neon-high` ↔ `Gemini Neon (High)` /
- *   `Gemini 4 Neon (XHigh)`、`gemini-pro-orchestrator` ↔ `Orchestrator (Carbon)`、
- *   `gemini-pro-orchestrator-g1-pro` ↔ `Orchestrator (Argon)`），跨族（Gemini ↔ 3P）或
+ *   `Gemini 4 Neon (XHigh)`、`gemini-pro-orchestrator` ↔ `Orchestrator (Carbon)` 及旧显示名
+ *   `Gemini Orchestrator`、`gemini-pro-orchestrator-g1-pro` ↔ `Orchestrator (Argon)`），跨族（Gemini ↔ 3P）或
  *   跨模型/跨 variant（Neon ↔ Argon / Carbon / Flash / Hydrogen）均拒绝合并；
  * - Claude Code：两侧均识别出明确的单一 Claude 家族（fable/opus/sonnet/haiku）且不一致时拒绝；
  *   别名（`opus` ↔ `claude-opus-5[1m]`）、meta 别名（`default`/`opusplan`）及自定义代理名均放行。

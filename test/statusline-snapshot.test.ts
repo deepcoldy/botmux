@@ -509,6 +509,12 @@ describe('isStatuslineModelCompatible', () => {
     expect(isStatuslineModelCompatible('antigravity', 'Orchestrator (Neon)', 'gemini-pro-orchestrator-neon')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Orchestrator (Carbon)')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'Orchestrator (Carbon)', 'gemini-pro-orchestrator')).toBe(true);
+    // Legacy native display name `Gemini Orchestrator` is the pre-Carbon alias of the bare entry.
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Gemini Orchestrator')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'gemini-pro-orchestrator')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'Orchestrator (Carbon)')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'Orchestrator (Carbon)', 'Gemini Orchestrator')).toBe(true);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-orchestrator', 'Gemini Orchestrator')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'Claude Opus 5.5 (High)', 'claude-opus-5-5-high')).toBe(true);
     expect(isStatuslineModelCompatible('antigravity', 'GPT-OSS 120B (Medium)', 'gpt-oss-120b-medium')).toBe(true);
 
@@ -521,6 +527,12 @@ describe('isStatuslineModelCompatible', () => {
     expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Orchestrator (Neon)')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Orchestrator (Argon)')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Gemini Carbon (High)')).toBe(false);
+    // The legacy unqualified alias must not swallow variant-specific Orchestrator buckets or Native.
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'Orchestrator (Neon)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'Orchestrator (Argon)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'Gemini Carbon (High)')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'Gemini Orchestrator', 'gemini-pro-orchestrator-neon')).toBe(false);
+    expect(isStatuslineModelCompatible('antigravity', 'gemini-pro-orchestrator', 'Native Orchestrator')).toBe(false);
     expect(isStatuslineModelCompatible('antigravity', 'gemini-2.5-pro', 'gemini-3-pro')).toBe(false);
     // Only pure numeric generation tokens between `gemini` and a codename are stripped;
     // a tier token in that position must keep the slug fail-closed.
