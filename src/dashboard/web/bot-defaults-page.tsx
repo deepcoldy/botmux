@@ -975,7 +975,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
   const replyFooterTemplate = submittedPatch && !Object.hasOwn(submittedPatch, 'replyFooterTemplate')
     ? bot.replyFooterTemplate
     : footer.replyFooterTemplate;
-  return {
+  const merged: BotDefaultsRow = {
     ...bot,
     ...footer,
     replyFooterTemplate,
@@ -1049,6 +1049,32 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     regularGroupMentionMode: body.regularGroupMentionMode,
     docSubscribeDefaultMode: body.docSubscribeDefaultMode,
   };
+
+  if (submittedPatch) {
+    // The response is a full snapshot captured when THIS request committed.
+    // Concurrent writes may have committed later and their responses may already
+    // have been applied; for fields this request did not write, keep the current
+    // row instead of letting the older snapshot roll back newer values. Fields
+    // the server derives as a side effect of a submitted key stay body-authoritative.
+    const serverDerivedCompanions: Record<string, readonly string[]> = {
+      replyCardMode: ['disableStreamingCard'],
+      codexBrowser: ['codexBrowserAutoApproveOrigins'],
+    };
+    const derivedKeys = new Set<string>();
+    for (const key of Object.keys(submittedPatch)) {
+      for (const companion of serverDerivedCompanions[key] ?? []) derivedKeys.add(companion);
+    }
+    for (const key of Object.keys(merged) as (keyof BotDefaultsRow)[]) {
+      const name = key as string;
+      if (!Object.hasOwn(submittedPatch, name) && !derivedKeys.has(name) && name in bot) {
+        (merged as Record<string, unknown>)[name] = (bot as Record<string, unknown>)[name];
+      }
+    }
+    for (const name of derivedKeys) {
+      if (name in body) (merged as Record<string, unknown>)[name] = (body as Record<string, unknown>)[name];
+    }
+  }
+  return merged;
 }
 
 export type BotDefaultsDeepLink = { tab: BotDefaultsTab; section: BotDefaultsSection | null; field: string | null };

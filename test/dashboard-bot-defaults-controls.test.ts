@@ -811,6 +811,39 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(statuses.some(node => String(node.props.children).includes('write failed'))).toBe(true);
   });
 
+  it('preserves newer unrelated fields when an older full-snapshot save response arrives late', () => {
+    const bot = {
+      larkAppId: 'app_response_order',
+      topicStartConfirm: true,
+      autoStartOnNewTopic: true,
+    } as BotDefaultsRow;
+
+    // Topic write A committed first; its snapshot predates the auto-topic write B.
+    const olderTopicSnapshot = { topicStartConfirm: true, autoStartOnNewTopic: false };
+    const mergedA = patchCardPrefsFromBody(bot, olderTopicSnapshot, { topicStartConfirm: true });
+    expect(mergedA.topicStartConfirm).toBe(true);
+    expect(mergedA.autoStartOnNewTopic).toBe(true);
+
+    // B's response applies its own submitted field and keeps the topic value.
+    const mergedB = patchCardPrefsFromBody(
+      bot,
+      { topicStartConfirm: true, autoStartOnNewTopic: true },
+      { autoStartOnNewTopic: true },
+    );
+    expect(mergedB.autoStartOnNewTopic).toBe(true);
+    expect(mergedB.topicStartConfirm).toBe(true);
+  });
+
+  it('still applies server-derived companion fields for the submitted key', () => {
+    const bot = { larkAppId: 'app_derived', replyCardMode: 'legacy', disableStreamingCard: false } as BotDefaultsRow;
+    const merged = patchCardPrefsFromBody(
+      bot,
+      { replyCardMode: 'unified', disableStreamingCard: true },
+      { replyCardMode: 'unified' },
+    );
+    expect(merged.disableStreamingCard).toBe(true);
+  });
+
   it('patchCardPrefsFromBody keeps a newer topicStartConfirm when an unrelated response arrives late', () => {
     const bot = { larkAppId: 'app_late_topic', topicStartConfirm: true } as BotDefaultsRow;
     const unrelatedLateBody = { topicStartConfirm: false, autoStartOnNewTopic: true };
