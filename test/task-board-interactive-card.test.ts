@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildInteractiveTaskBoardCard,
+  decodeTaskBoardUi,
+  encodeTaskBoardUi,
   TASK_BOARD_ACTION_INTERACT,
   TASK_BOARD_CHOICE_FIELD,
   TASK_BOARD_CLOSE_REASON_FIELD,
@@ -20,11 +22,11 @@ const NOW = Date.parse('2026-12-27T12:00:00Z');
 function ui(patch: Partial<TaskBoardUiState> = {}): TaskBoardUiState {
   return {
     revision: 0, view: 'all', page: 1, query: '', sort: 'updatedDesc', showSearch: false, showCloseForm: false,
-    showHistory: false, editText: '', itemNonce: '12345678-item', batchNonce: '12345678-batch', ...patch,
+    showHistory: false, itemNonce: '12345678-item', batchNonce: '12345678-batch', ...patch,
   };
 }
 function entry(seq: number, state: BoardState = 'active', patch: any = {}): InteractiveTaskBoardEntry {
-  const { links = [], itemUrl, ...fields } = patch;
+  const { links = [], itemUrl, openDescendants = 0, ...fields } = patch;
   return {
     item: {
       seq, title: `Task ${seq}`, state, options: [], rev: 1,
@@ -33,6 +35,7 @@ function entry(seq: number, state: BoardState = 'active', patch: any = {}): Inte
       ...fields,
     },
     links,
+    openDescendants,
     ...(itemUrl === null ? {} : { itemUrl: itemUrl ?? `https://dash.example/board/cli_s/${seq}` }),
   };
 }
@@ -137,7 +140,10 @@ describe('interactive task board rendering', () => {
     const detail = detailFor(value, {
       parent: { seq: 2, title: 'Parent', state: 'active' },
       children: [{ seq: 9, title: 'Child', state: 'waiting', stage: 'deploy' }],
-      events: Array.from({ length: 6 }, (_, index) => ({ id: index + 1, seq: 8, at: NOW - index, actor: 'steward', kind: 'note', text: `event ${index}`, fileIds: [] })),
+      events: [
+        { id: 99, seq: 8, at: NOW + 1, actor: 'owner', kind: 'draft', text: 'ARCHIVED PRIVATE DRAFT', fileIds: [] },
+        ...Array.from({ length: 6 }, (_, index) => ({ id: index + 1, seq: 8, at: NOW - index, actor: 'steward', kind: 'note', text: `event ${index}`, fileIds: [] })),
+      ],
       links: [{ kind: 'pr', ref: 'deepcoldy/botmux#8', text: 'PR #8', url: 'https://github.com/deepcoldy/botmux/pull/8' }],
       pendingDecisions: [{ batchId: 4, seq: 8, text: 'wait', fileIds: [], itemRev: 1 }],
       draft: { seq: 8, author: 'owner', text: 'saved note', fileIds: [], baseRev: 1, updatedAt: NOW },
@@ -147,6 +153,8 @@ describe('interactive task board rendering', () => {
     for (const expected of ['Release candidate', 'Summary text', 'Ship now?', 'Tests are green', 'Build', 'Verify', 'release owner', 'PR #8', 'event 5', '批次']) {
       expect(json).toContain(expected);
     }
+    expect(json).not.toContain('ARCHIVED PRIVATE DRAFT');
+    expect(json).not.toContain('saved note');
     expect(callbacks(card, 'detail').map(value => value.seq)).toEqual([2, 9]);
     expect(callbacks(card, 'back')).toHaveLength(1);
     expect(callbacks(card, 'history_toggle')).toHaveLength(1);
@@ -154,41 +162,51 @@ describe('interactive task board rendering', () => {
     expect(nodes(card).some(node => node.tag === 'button' && node.behaviors?.[0]?.type === 'open_url')).toBe(true);
   });
 
-  it('uses option buttons up to six choices and select_static above six, with draft and submit forms', () => {
+  it('keeps option selection in the native form and exposes only immediate submit', () => {
     const options = Array.from({ length: 6 }, (_, index) => ({ key: `A${index}`, label: `Option ${index}` }));
+    const secret = 'PRIVATE_SAVED_DRAFT_NEVER_RENDER';
     const sixEntry = entry(1, 'decide', { options });
-    const six = buildInteractiveTaskBoardCard(input([sixEntry], { detail: detailFor(sixEntry), ui: ui({ selectedSeq: 1 }) }));
-    expect(callbacks(six, 'choose')).toHaveLength(6);
-    expect(callbacks(six, 'save_draft')).toHaveLength(1);
-    expect(callbacks(six, 'submit_item')[0]).toMatchObject({ rev: 1, ask: expect.any(String), draftAsk: expect.any(String), nonce: '12345678-item' });
+    const sixDetail = detailFor(sixEntry, { draft: { seq: 1, author: 'owner', choice: 'A1', text: secret, fileIds: [], baseRev: 1, updatedAt: NOW } });
+    const six = buildInteractiveTaskBoardCard(input([sixEntry], { detail: sixDetail, ui: ui({ selectedSeq: 1 }) }));
+    const sixSelect = nodes(six).find(node => node.tag === 'select_static');
+    expect(sixSelect).toMatchObject({ name: TASK_BOARD_CHOICE_FIELD });
+    expect(sixSelect?.options).toHaveLength(6);
+    expect(sixSelect).not.toHaveProperty('initial_option');
+    expect(callbacks(six, 'choose')).toHaveLength(0);
+    expect(callbacks(six, 'save_draft')).toHaveLength(0);
+    expect(callbacks(six, 'clear_draft')).toHaveLength(0);
+    expect(callbacks(six, 'submit_item')).toHaveLength(1);
+    expect(callbacks(six, 'submit_item')[0]).toMatchObject({ rev: 1, ask: expect.any(String), nonce: '12345678-item' });
+    expect(callbacks(six, 'submit_item')[0]).not.toHaveProperty('choice');
     expect(nodes(six).find(node => node.tag === 'input' && node.name === TASK_BOARD_TEXT_FIELD)).toMatchObject({ input_type: 'multiline_text', max_length: 1000 });
+    expect(JSON.stringify(six)).not.toContain(secret);
 
     const sevenEntry = entry(2, 'decide', { options: [...options, { key: 'A6', label: 'Option 6' }] });
     const seven = buildInteractiveTaskBoardCard(input([sevenEntry], { detail: detailFor(sevenEntry), ui: ui({ selectedSeq: 2 }) }));
-    expect(callbacks(seven, 'choose')).toHaveLength(0);
-    const select = nodes(seven).find(node => node.tag === 'select_static');
-    expect(select).toMatchObject({ name: TASK_BOARD_CHOICE_FIELD });
-    expect(select.options).toHaveLength(7);
+    expect(nodes(seven).find(node => node.tag === 'select_static')?.options).toHaveLength(7);
     expect(callbacks(seven, 'submit_item')).toHaveLength(1);
 
     const activeEntry = entry(3, 'active', { options: [...options, { key: 'A6', label: 'Stale option' }] });
     const active = buildInteractiveTaskBoardCard(input([activeEntry], { detail: detailFor(activeEntry), ui: ui({ selectedSeq: 3 }) }));
-    expect(callbacks(active, 'choose')).toHaveLength(0);
     expect(nodes(active).some(node => node.tag === 'select_static')).toBe(false);
     expect(nodes(active).some(node => node.tag === 'input' && node.name === TASK_BOARD_TEXT_FIELD)).toBe(true);
   });
 
-  it('renders draft batch and failed-batch actions with confirmation and stable nonces', () => {
-    const drafts = [{ seq: 1, author: 'owner', text: 'one', fileIds: [], baseRev: 1, updatedAt: NOW }];
+  it('renders draft counts and failed-batch actions without exposing saved draft content', () => {
+    const secret = 'PRIVATE_DRAFT_NEVER_RENDER';
+    const drafts = [{ seq: 1, author: 'owner', text: secret, fileIds: [], baseRev: 1, updatedAt: NOW }];
     const batches = [{ id: 7, author: 'owner', createdAt: NOW, delivery: 'failed' as const, attempts: 1, error: 'offline' }];
     const card = buildInteractiveTaskBoardCard(input([entry(1)], { drafts, batches }));
     expect(callbacks(card, 'submit_drafts')[0]).toMatchObject({ nonce: '12345678-batch', drafts: expect.any(String) });
     expect(callbacks(card, 'redeliver')).toEqual([expect.objectContaining({ batchId: 7 })]);
+    expect(JSON.stringify(card)).not.toContain(secret);
     const submit = buttons(card).find(button => button.behaviors?.[0]?.value?.kind === 'submit_drafts');
     expect(submit.confirm.text.content).toContain('1');
     const withDraft = entry(1, 'decide', { options: [{ key: 'A', label: 'Go' }] });
-    const detail = buildInteractiveTaskBoardCard(input([withDraft], { detail: detailFor(withDraft, { draft: drafts[0] }), ui: ui({ selectedSeq: 1 }) }));
-    expect(callbacks(detail, 'clear_draft')).toHaveLength(1);
+    const detail = buildInteractiveTaskBoardCard(input([withDraft], { drafts, detail: detailFor(withDraft, { draft: drafts[0] }), ui: ui({ selectedSeq: 1 }) }));
+    expect(callbacks(detail, 'clear_draft')).toHaveLength(0);
+    expect(callbacks(detail, 'save_draft')).toHaveLength(0);
+    expect(JSON.stringify(detail)).not.toContain(secret);
   });
 
   it('shows a close form with optional reason, single/cascade confirmation and cancel', () => {
@@ -210,7 +228,7 @@ describe('interactive task board rendering', () => {
     const detail = detailFor(value);
     const card = buildInteractiveTaskBoardCard(input([value], { locale: 'en', detail, ui: ui({ selectedSeq: 1, showCloseForm: true }) }));
     const json = JSON.stringify(card);
-    for (const expected of ['Back to list', 'Accept', 'Save draft', 'Submit now', 'Close only this item', 'Open in Dashboard (images / HTML / video)']) expect(json).toContain(expected);
+    for (const expected of ['Back to list', 'Accept', 'Submit now', 'Close only this item', 'Open in Dashboard (images / HTML / video)']) expect(json).toContain(expected);
   });
 
   it('escapes Markdown/HTML injection and refuses non-HTTP link destinations', () => {
@@ -247,6 +265,21 @@ describe('interactive task board rendering', () => {
     const card = buildInteractiveTaskBoardCard(input([huge], { detail, ui: ui({ selectedSeq: 1, showHistory: true }) }));
     expectCard2WithinBudget(card);
     expect(callbacks(card, 'back').length + (JSON.stringify(card).includes('返回列表') ? 1 : 0)).toBeGreaterThan(0);
+  });
+
+  it('adopts legacy navigation snapshots while discarding private form text and choice', () => {
+    const legacy = Buffer.from(JSON.stringify([
+      4, 'decide', 2, 8, 'release', 'createdDesc', 7, 'A', 'LEGACY_PRIVATE_TEXT', '12345678-item', '12345678-batch',
+    ])).toString('base64url');
+    const decoded = decodeTaskBoardUi(legacy);
+    expect(decoded).toEqual(ui({
+      revision: 4, view: 'decide', page: 2, selectedSeq: 8, query: 'release', sort: 'createdDesc',
+      showSearch: true, showCloseForm: true, showHistory: true,
+    }));
+    expect(JSON.stringify(decoded)).not.toContain('LEGACY_PRIVATE_TEXT');
+    const roundTrip = JSON.parse(Buffer.from(encodeTaskBoardUi(decoded!), 'base64url').toString('utf8'));
+    expect(roundTrip).toHaveLength(9);
+    expect(JSON.stringify(roundTrip)).not.toContain('LEGACY_PRIVATE_TEXT');
   });
 
   it('falls back safely when callback identity alone cannot fit the wire budget', () => {

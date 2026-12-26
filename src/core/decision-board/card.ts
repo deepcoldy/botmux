@@ -16,7 +16,7 @@ import { threadAppLink, type Brand } from '../../im/lark/lark-hosts.js';
 import { turnReplyCardRequestBytes } from '../../im/lark/turn-reply-card-size.js';
 import type { ThreadPositionRefresh } from '../../im/lark/thread-position-cache.js';
 import { countCardElements } from '../../im/lark/ask-card-look.js';
-import type { BoardCardRecord, DecisionBoardStore } from '../../services/decision-board-store.js';
+import type { BoardCardRecord, DecisionBoardStore, ItemSummary } from '../../services/decision-board-store.js';
 import {
   BOARD_STATE_LABELS,
   DECISION_CARD_MAX_OPTIONS,
@@ -50,8 +50,6 @@ import {
   encodeTaskBoardUi,
   TASK_BOARD_QUERY_FIELD,
   TASK_BOARD_QUERY_MAX_CHARS,
-  TASK_BOARD_TEXT_FIELD,
-  TASK_BOARD_TEXT_MAX_CHARS,
   TASK_BOARD_VIEWS,
   taskBoardFormString,
   type InteractiveTaskBoardDetail,
@@ -2440,6 +2438,40 @@ export interface TaskBoardCardDeps extends DecisionCardDeps {
   fileUrl?(fileId: string): string | undefined;
 }
 
+type BoardTreeSummary = Pick<ItemSummary, 'seq' | 'parentSeq' | 'state'>;
+
+/** Full descendant counts from the same list snapshot, without one subtree query per rendered row. */
+function openDescendantCounts(items: readonly BoardTreeSummary[]): Map<number, number> {
+  const childrenByParent = new Map<number, BoardTreeSummary[]>();
+  for (const item of items) {
+    if (item.parentSeq === undefined) continue;
+    const siblings = childrenByParent.get(item.parentSeq) ?? [];
+    siblings.push(item);
+    childrenByParent.set(item.parentSeq, siblings);
+  }
+  const counts = new Map<number, number>();
+  for (const item of items) {
+    const stack: Array<{ seq: number; expanded: boolean }> = [{ seq: item.seq, expanded: false }];
+    while (stack.length) {
+      const current = stack.pop()!;
+      if (counts.has(current.seq)) continue;
+      const children = childrenByParent.get(current.seq) ?? [];
+      if (!current.expanded && children.some(child => !counts.has(child.seq))) {
+        stack.push({ seq: current.seq, expanded: true });
+        for (const child of children) if (!counts.has(child.seq)) stack.push({ seq: child.seq, expanded: false });
+        continue;
+      }
+      let count = 0;
+      for (const child of children) {
+        if (child.state !== 'done' && child.state !== 'closed') count += 1;
+        count += counts.get(child.seq) ?? 0;
+      }
+      counts.set(current.seq, count);
+    }
+  }
+  return counts;
+}
+
 /** seq=0 is reserved for the single task board card. */
 export class TaskBoardCard {
   private chain: Promise<void> = Promise.resolve();
@@ -2459,7 +2491,7 @@ export class TaskBoardCard {
     return {
       view: 'all', page: 1, query: '', sort: sort.startsWith('created') ? 'createdDesc' : 'updatedDesc',
       revision: 0,
-      showSearch: false, showCloseForm: false, showHistory: false, editText: '',
+      showSearch: false, showCloseForm: false, showHistory: false,
       itemNonce: randomUUID(), batchNonce: randomUUID(),
     };
   }
@@ -2545,36 +2577,18 @@ export class TaskBoardCard {
       return true;
     }
     if (kind === 'back') {
-      Object.assign(state, { selectedSeq: undefined, selectedChoice: undefined, editText: '', showCloseForm: false, showHistory: false, itemNonce: randomUUID() });
+      Object.assign(state, { selectedSeq: undefined, showCloseForm: false, showHistory: false, itemNonce: randomUUID() });
       return true;
     }
     if (kind === 'history_toggle' && seq !== undefined && state.selectedSeq === seq) { state.showHistory = !state.showHistory; return true; }
     if (kind === 'close_toggle' && seq !== undefined && state.selectedSeq === seq) { state.showCloseForm = !state.showCloseForm; return true; }
-    if (kind === 'choose' && seq !== undefined && state.selectedSeq === seq
-      && typeof value.choice === 'string' && /^[A-Za-z0-9]{1,8}$/.test(value.choice)) {
-      state.selectedChoice = value.choice;
-      state.editText = taskBoardFormString(formValue, TASK_BOARD_TEXT_FIELD, TASK_BOARD_TEXT_MAX_CHARS);
-      return true;
-    }
     return false;
-  }
-
-  itemNonceMatches(messageId: string, nonce: string): boolean {
-    return this.viewFor(messageId).itemNonce === nonce;
-  }
-
-  /** Keep the just-saved form visible without changing the action nonce or invalidating a same-click retry. */
-  noteDraftSaved(messageId: string, nonce: string, editText: string, selectedChoice?: string): void {
-    const state = this.viewFor(messageId);
-    if (state.itemNonce !== nonce) return;
-    state.editText = editText;
-    state.selectedChoice = selectedChoice;
   }
 
   noteItemSubmitted(messageId: string, nonce: string): boolean {
     const state = this.viewFor(messageId);
     if (state.itemNonce !== nonce) return false;
-    Object.assign(state, { itemNonce: randomUUID(), selectedChoice: undefined, editText: '', showCloseForm: false });
+    Object.assign(state, { itemNonce: randomUUID(), showCloseForm: false });
     state.revision += 1;
     return true;
   }
@@ -2593,12 +2607,13 @@ export class TaskBoardCard {
     state.revision += 1;
   }
 
-  private interactiveEntry(summary: ReturnType<DecisionBoardStore['listItems']>[number]): InteractiveTaskBoardEntry {
+  private interactiveEntry(summary: ReturnType<DecisionBoardStore['listItems']>[number], openDescendants: number): InteractiveTaskBoardEntry {
     const { links, ...item } = summary;
     const url = this.deps.links(item.seq).url;
     return {
       item,
       links: this.deps.renderLinks?.(links, item.primaryChat) ?? links,
+      openDescendants,
       ...(url ? { itemUrl: url } : {}),
     };
   }
@@ -2608,35 +2623,35 @@ export class TaskBoardCard {
     const store = this.deps.store();
     const state = this.postingFresh ? (this.freshView ??= this.newView()) : this.viewFor(messageId);
     const all = store.listItems(app, 'all', { author: 'owner' });
+    const descendantCounts = openDescendantCounts(all);
     const items = (state.query ? store.listItems(app, 'all', { author: 'owner', query: state.query }) : all)
-      .map(summary => this.interactiveEntry(summary));
+      .map(summary => this.interactiveEntry(summary, descendantCounts.get(summary.seq) ?? 0));
     const counts = Object.fromEntries(['decide', 'accept', 'active', 'waiting', 'done', 'closed']
       .map(key => [key, all.filter(item => item.state === key).length])) as Record<BoardState, number>;
     let detail: InteractiveTaskBoardDetail | undefined;
     if (state.selectedSeq !== undefined) {
       const found = store.detail(app, state.selectedSeq, 'owner');
       if (!found) {
-        Object.assign(state, { selectedSeq: undefined, selectedChoice: undefined, editText: '', showCloseForm: false, showHistory: false });
+        Object.assign(state, { selectedSeq: undefined, showCloseForm: false, showHistory: false });
         state.revision += 1;
       } else {
         const links: RenderedBoardLink[] = [...(this.deps.renderLinks?.(found.links, found.item.primaryChat) ?? found.links)];
-        for (const file of found.files) {
+        for (const file of store.sharedFiles(app, found.item.seq, found.files)) {
           const url = this.deps.fileUrl?.(file.id);
           if (url) links.push({ kind: 'doc', ref: url, label: `📎 ${file.name}`, text: `📎 ${file.name}`, url });
         }
         const target = this.deps.links(found.item.seq);
         const subtree = store.subtreeSeqs(app, found.item.seq);
-        const openDescendants = subtree.slice(1).filter(seq => {
-          const child = store.getItem(app, seq);
-          return !!child && child.state !== 'done' && child.state !== 'closed';
-        }).length;
+        const subtreeItems = subtree.map(seq => seq === found.item.seq ? found.item : store.getItem(app, seq));
+        const openDescendants = subtreeItems.slice(1)
+          .filter(child => !!child && child.state !== 'done' && child.state !== 'closed').length;
         detail = {
           ...found,
           links,
           ...(target.url ? { itemUrl: target.url } : {}),
           ...(target.appLink ? { appLink: target.appLink } : {}),
           openDescendants,
-          closeTree: boardSubtreeFingerprint(subtree),
+          closeTree: boardSubtreeFingerprint(subtreeItems.filter((child): child is BoardItem => !!child)),
         };
       }
     }

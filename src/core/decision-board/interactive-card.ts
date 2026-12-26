@@ -11,7 +11,7 @@ import type { Brand } from '../../im/lark/lark-hosts.js';
 import { countCardElements } from '../../im/lark/ask-card-look.js';
 import { turnReplyCardRequestBytes } from '../../im/lark/turn-reply-card-size.js';
 import type { BoardItemRef, ItemDetail, ItemSummary } from '../../services/decision-board-store.js';
-import { decisionAskKey, draftAskKey } from './ask-key.js';
+import { decisionAskKey } from './ask-key.js';
 import {
   BOARD_STATE_LABELS,
   formatBoardClock,
@@ -55,9 +55,6 @@ export interface TaskBoardUiState {
   showSearch: boolean;
   showCloseForm: boolean;
   showHistory: boolean;
-  selectedChoice?: string;
-  /** Unsaved form text survives an in-place option selection, but is never persisted. */
-  editText: string;
   /** Stable for the rendered action, so a Lark retry cannot create another batch. */
   itemNonce: string;
   batchNonce: string;
@@ -68,31 +65,40 @@ export function encodeTaskBoardUi(state: TaskBoardUiState): string {
   const flags = Number(state.showSearch) | (Number(state.showCloseForm) << 1) | (Number(state.showHistory) << 2);
   return Buffer.from(JSON.stringify([
     state.revision, state.view, state.page, state.selectedSeq ?? 0, state.query, state.sort, flags,
-    state.selectedChoice ?? '', state.editText, state.itemNonce, state.batchNonce,
+    state.itemNonce, state.batchNonce,
   ])).toString('base64url');
 }
 
-/** Callback payloads are untrusted input even after the owner gate; decode with an exact shape and bounds. */
+/**
+ * Callback payloads are untrusted input even after the owner gate; decode with an exact shape and bounds.
+ * Legacy 11-field snapshots may contain draft text/choice. Accept their navigation identity but discard
+ * those two fields: this shared group card must never adopt or re-render unsubmitted owner content.
+ */
 export function decodeTaskBoardUi(raw: unknown): TaskBoardUiState | undefined {
   if (typeof raw !== 'string' || raw.length < 16 || raw.length > 8_000 || !/^[A-Za-z0-9_-]+$/.test(raw)) return undefined;
   try {
     const value = JSON.parse(Buffer.from(raw, 'base64url').toString('utf8'));
-    if (!Array.isArray(value) || value.length !== 11) return undefined;
-    const [revision, view, page, selectedSeq, query, sort, flags, selectedChoice, editText, itemNonce, batchNonce] = value;
+    if (!Array.isArray(value) || (value.length !== 9 && value.length !== 11)) return undefined;
+    const legacy = value.length === 11;
+    const [revision, view, page, selectedSeq, query, sort, flags] = value;
+    const legacyChoice = legacy ? value[7] : '';
+    const legacyText = legacy ? value[8] : '';
+    const itemNonce = value[legacy ? 9 : 7];
+    const batchNonce = value[legacy ? 10 : 8];
     if (!Number.isSafeInteger(revision) || revision < 0 || !Number.isSafeInteger(page) || page < 1 || page > 1_000_000) return undefined;
     if (typeof view !== 'string' || !(TASK_BOARD_VIEWS as readonly string[]).includes(view)) return undefined;
     if (!Number.isSafeInteger(selectedSeq) || selectedSeq < 0 || selectedSeq > 999_999_999) return undefined;
     if (typeof query !== 'string' || [...query].length > TASK_BOARD_QUERY_MAX_CHARS) return undefined;
     if (sort !== 'updatedDesc' && sort !== 'createdDesc') return undefined;
     if (!Number.isSafeInteger(flags) || flags < 0 || flags > 7) return undefined;
-    if (typeof selectedChoice !== 'string' || (selectedChoice && !/^[A-Za-z0-9]{1,8}$/.test(selectedChoice))) return undefined;
-    if (typeof editText !== 'string' || [...editText].length > TASK_BOARD_TEXT_MAX_CHARS) return undefined;
+    if (typeof legacyChoice !== 'string' || (legacyChoice && !/^[A-Za-z0-9]{1,8}$/.test(legacyChoice))) return undefined;
+    if (typeof legacyText !== 'string' || [...legacyText].length > TASK_BOARD_TEXT_MAX_CHARS) return undefined;
     const validNonce = (nonce: unknown) => typeof nonce === 'string' && /^[A-Za-z0-9-]{8,64}$/.test(nonce);
     if (!validNonce(itemNonce) || !validNonce(batchNonce)) return undefined;
     return {
       revision, view: view as TaskBoardView, page, ...(selectedSeq ? { selectedSeq } : {}), query, sort,
       showSearch: !!(flags & 1), showCloseForm: !!(flags & 2), showHistory: !!(flags & 4),
-      ...(selectedChoice ? { selectedChoice } : {}), editText, itemNonce, batchNonce,
+      itemNonce, batchNonce,
     };
   } catch { return undefined; }
 }
@@ -102,7 +108,8 @@ export type InteractiveTaskBoardEntry = {
   item: Omit<ItemSummary, 'links'>;
   links: readonly RenderedBoardLink[];
   itemUrl?: string;
-  openDescendants?: number;
+  /** Full unfinished descendant set, not just direct children; used by cascade Done confirmation. */
+  openDescendants: number;
 };
 export type InteractiveTaskBoardDetail = Omit<ItemDetail, 'links'> & {
   links: readonly RenderedBoardLink[];
@@ -338,8 +345,7 @@ function listRow(input: InteractiveTaskBoardInput, entry: InteractiveTaskBoardEn
     .map(({ link, url }) => noticeMarkdownLink(clip(oneLine(link.text || link.label || link.ref), 40), url))
     .join(' · ');
   const left = markdown(`**${position}. ${title}**\n<text_tag color='${item.state === 'decide' || item.state === 'accept' ? 'orange' : ended(item.state) ? 'grey' : 'blue'}'>${text(state, 30)}</text_tag> ${meta}${topicLine ? `\n${topicLine}` : ''}`);
-  const openChildren = entry.openDescendants ?? entry.item.children?.filter(child => !ended(child.state)).length
-    ?? Math.max(0, (entry.item.childStats?.total ?? 0) - (entry.item.childStats?.done ?? 0) - (entry.item.childStats?.closed ?? 0));
+  const openChildren = entry.openDescendants;
   const controls: El[] = [button(input, en ? 'Details' : '详情', 'detail', { seq: item.seq })];
   if (!ended(item.state)) controls.push(interactiveDoneButton(input, item, openChildren));
   return {
@@ -427,7 +433,7 @@ const STEP_LABELS: Record<Locale, Record<BoardStepStatus, string>> = {
 
 function eventLines(detail: InteractiveTaskBoardDetail, input: InteractiveTaskBoardInput, limit: number): string {
   const en = input.locale === 'en';
-  return detail.events.slice(0, limit).map(event => {
+  return detail.events.filter(event => event.kind !== 'draft').slice(0, limit).map(event => {
     const at = formatBoardClock(event.at, input.timeZone);
     const batch = event.batchId !== undefined ? ` · #${event.batchId}` : '';
     return `· ${at} · ${EVENT_LABELS[en ? 'en' : 'zh'][event.kind]}${batch} — ${text(event.text, shortTextLimit(input))}`;
@@ -435,49 +441,38 @@ function eventLines(detail: InteractiveTaskBoardDetail, input: InteractiveTaskBo
 }
 function shortTextLimit(input: InteractiveTaskBoardInput): number { return input.ui.showHistory ? 300 : 160; }
 
-function detailForm(input: InteractiveTaskBoardInput, detail: InteractiveTaskBoardDetail, short: boolean): El[] {
+function detailForm(input: InteractiveTaskBoardInput, detail: InteractiveTaskBoardDetail): El[] {
   const en = input.locale === 'en';
   const item = detail.item;
   if (ended(item.state)) return [];
-  const ask = decisionAskKey(item);
-  const choice = input.ui.selectedChoice ?? detail.draft?.choice;
-  const common = { seq: item.seq, rev: item.rev, ask, draftAsk: draftAskKey(item), nonce: input.ui.itemNonce,
-    ...(choice ? { choice } : {}) };
-  const initialText = input.ui.editText || detail.draft?.text || '';
+  const common = { seq: item.seq, rev: item.rev, ask: decisionAskKey(item), nonce: input.ui.itemNonce };
   const fields: El[] = [];
   const asking = item.state === 'decide' || item.state === 'accept';
-  if (asking && item.options.length > 0 && item.options.length <= 6) {
-    fields.push(markdown(en ? '**Choose an option** (clicking keeps your note in this view)' : '**选择选项**（点选会保留当前说明并原地刷新）'));
-    for (const option of item.options) {
-      fields.push(button(input, clip(`${option.key} · ${oneLine(option.label)}${option.effect ? ` → ${oneLine(option.effect)}` : ''}`, short ? 60 : 100), 'choose', {
-        seq: item.seq, choice: option.key,
-      }, { primary: choice === option.key, form: true }));
-    }
-  } else if (asking && item.options.length > 6) {
+  if (asking && item.options.length > 0) {
+    // Selection stays in the native form until Submit. A callback-driven choice would echo
+    // unsubmitted text/choice into this shared group card and persist it in the UI snapshot.
     fields.push({
       tag: 'select_static', name: TASK_BOARD_CHOICE_FIELD, width: 'fill', required: false,
-      ...(choice && item.options.some(option => option.key === choice) ? { initial_option: choice } : {}),
       placeholder: plain(en ? 'Choose an option' : '请选择选项'),
-      options: item.options.map(option => ({ text: plain(clip(`${option.key} · ${oneLine(option.label)}${option.effect ? ` → ${oneLine(option.effect)}` : ''}`, 100)), value: option.key })),
+      options: item.options.map(option => ({
+        text: plain(clip(`${option.key} · ${oneLine(option.label)}${option.effect ? ` → ${oneLine(option.effect)}` : ''}`, 100)),
+        value: option.key,
+      })),
     });
   }
   fields.push({
     tag: 'input', name: TASK_BOARD_TEXT_FIELD, input_type: 'multiline_text', width: 'fill', required: false,
-    rows: 3, max_rows: 8, auto_resize: true, max_length: TASK_BOARD_TEXT_MAX_CHARS, default_value: initialText,
+    rows: 3, max_rows: 8, auto_resize: true, max_length: TASK_BOARD_TEXT_MAX_CHARS,
     placeholder: plain(item.state === 'decide' || item.state === 'accept'
       ? (en ? 'Decision note / acceptance instructions (optional with a choice)' : '拍板说明 / 验收指示（选择选项时可选填）')
       : (en ? 'Instructions for the steward' : '写给管家的补充指示')),
   });
   fields.push(actionRow([
-    button(input, en ? 'Save draft' : '暂存草稿', 'save_draft', common, { form: true }),
     button(input, en ? 'Submit now' : '立即提交', 'submit_item', common, { primary: true, form: true, confirm: {
       title: en ? 'Submit this decision?' : '确认立即提交',
       text: en ? `Create a single-item batch for #${item.seq} and deliver it after this acknowledgement.`
         : `将为 #${item.seq} 建一个单事项批次，并在卡片应答后交给管家。`,
     } }),
-    ...(detail.draft ? [button(input, en ? 'Clear draft' : '清空草稿', 'clear_draft', common, { danger: true, confirm: {
-      title: en ? 'Clear this draft?' : '确认清空草稿', text: en ? 'Only the unsubmitted draft is removed.' : '只删除尚未提交的草稿，不影响历史决定。',
-    } })] : []),
   ]));
   return [{ tag: 'form', name: `board_task_item_${item.seq}`, elements: fields }];
 }
@@ -516,6 +511,7 @@ function renderDetail(input: InteractiveTaskBoardInput, detail: InteractiveTaskB
   const item = detail.item;
   const labels = BOARD_STATE_LABELS[en ? 'en' : 'zh'];
   const short = level > 0;
+  const historyEventCount = detail.events.filter(event => event.kind !== 'draft').length;
   const elements: unknown[] = [actionRow([
     button(input, en ? '← Back to list' : '← 返回列表', 'back'),
     button(input, en ? 'Refresh' : '刷新', 'refresh'),
@@ -539,8 +535,10 @@ function renderDetail(input: InteractiveTaskBoardInput, detail: InteractiveTaskB
     elements.push(markdown(en ? `Pending batches: ${detail.pendingDecisions.map(decision => `#${decision.batchId}`).join(', ')}`
       : `待执行批次：${detail.pendingDecisions.map(decision => `#${decision.batchId}`).join('、')}`));
   }
-  if (detail.draft) elements.push(markdown(en ? `Draft saved · revision ${detail.draft.baseRev}` : `当前草稿已暂存 · 基于版本 ${detail.draft.baseRev}`));
-  elements.push(...batchBars(input), { tag: 'hr' }, ...detailForm(input, detail, short));
+  if (detail.draft) elements.push(markdown(en
+    ? 'A saved draft is available in Dashboard; its content is not shown on this shared card.'
+    : '有已暂存草稿；请到 Dashboard 查看或编辑，共享卡不显示草稿内容。'));
+  elements.push(...batchBars(input), { tag: 'hr' }, ...detailForm(input, detail));
   if (!ended(item.state)) {
     const openChildren = detail.openDescendants ?? detail.children.filter(child => !ended(child.state)).length;
     elements.push(actionRow([interactiveDoneButton(input, item, openChildren, true)]));
@@ -550,10 +548,10 @@ function renderDetail(input: InteractiveTaskBoardInput, detail: InteractiveTaskB
     const historyLimit = input.ui.showHistory ? (short ? 8 : 20) : 3;
     elements.push({
       tag: 'collapsible_panel', expanded: true,
-      header: { title: plain(en ? `History (${detail.events.length})` : `历史记录（${detail.events.length}）`), icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' }, icon_position: 'right', icon_expanded_angle: -180 },
+      header: { title: plain(en ? `History (${historyEventCount})` : `历史记录（${historyEventCount}）`), icon: { tag: 'standard_icon', token: 'down_outlined', color: 'grey' }, icon_position: 'right', icon_expanded_angle: -180 },
       elements: [markdown(eventLines(detail, input, historyLimit))],
     });
-    if (detail.events.length > 3) elements.push(button(input,
+    if (historyEventCount > 3) elements.push(button(input,
       input.ui.showHistory ? (en ? 'Show less history' : '收起较多历史') : (en ? 'Show more history' : '展开更多历史'),
       'history_toggle', { seq: item.seq }));
   }

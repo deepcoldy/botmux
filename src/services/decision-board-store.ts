@@ -1475,15 +1475,20 @@ export class DecisionBoardStore {
         throw new BoardError('item_changed', '事项刚改过，请刷新后再确认关闭');
       }
       const targetSeqs = options.closeChildren ? this.subtreeSeqs(appId, seq) : [seq];
+      const targetRows = new Map<number, ItemRow>();
+      for (const target of targetSeqs) {
+        const targetRow = target === seq ? row : this.itemRow(appId, target);
+        if (targetRow) targetRows.set(target, targetRow);
+      }
       if (options.closeChildren && options.expectedTree !== undefined
-        && boardSubtreeFingerprint(targetSeqs) !== options.expectedTree) {
-        throw new BoardError('item_changed', '子任务范围刚变化，请按最新卡片重新确认级联关闭');
+        && boardSubtreeFingerprint([...targetRows.values()].map(rowToItem)) !== options.expectedTree) {
+        throw new BoardError('item_changed', '子任务范围或状态刚变化，请按最新卡片重新确认级联关闭');
       }
       const targets = new Set<number>(targetSeqs);
       const closedSeqs: number[] = [];
       const parentHints = new Set<number>();
       for (const target of targets) {
-        const targetRow = target === seq ? row : this.itemRow(appId, target);
+        const targetRow = targetRows.get(target);
         if (!targetRow) continue;
         const before = rowToItem(targetRow);
         if (isEndedState(before.state)) continue;
@@ -1831,6 +1836,18 @@ export class DecisionBoardStore {
   /** 每项的最近进展（历史、字段更新、建项里最晚的），有子任务的取它和子孙里最晚的。 */
   private treeActivity(appId: string, all: readonly BoardItem[], events = this.lastActivityTimes(appId)): Map<number, number> {
     return subtreeLatest(all, new Map(all.map(i => [i.seq, Math.max(events.get(i.seq) ?? 0, i.updatedAt, i.createdAt)])));
+  }
+
+  /**
+   * Files safe to render on the shared steward-group card. Owner uploads stay private until a
+   * non-draft event publishes them; inspect the complete event ledger, not detail()'s bounded window.
+   */
+  sharedFiles(appId: string, seq: number, files: readonly BoardFile[]): BoardFile[] {
+    const rows = this.stmt(`SELECT file_ids_json FROM board_events
+      WHERE app_id = ? AND seq = ? AND kind <> 'draft' AND file_ids_json IS NOT NULL`).all(appId, seq) as Array<{ file_ids_json: string | null }>;
+    const published = new Set<string>();
+    for (const row of rows) for (const id of parseIds(row.file_ids_json)) published.add(id);
+    return files.filter(file => file.by === 'steward' || published.has(file.id));
   }
 
   markSeen(appId: string, seq: number, now = Date.now()): void {

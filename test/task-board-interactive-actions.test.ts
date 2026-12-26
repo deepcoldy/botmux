@@ -95,9 +95,10 @@ describe('interactive task board actions', () => {
     expect(click(detail, {}, 'ou_other').toast).toMatchObject({ type: 'error' });
     expect(service.store().getItem(APP, item.seq)?.ownerSeenAt).toBeUndefined();
     const ownerDetail = openDetail(item.seq).card;
-    const save = values(ownerDetail, 'save_draft')[0];
-    const denied = click(save, { [TASK_BOARD_TEXT_FIELD]: 'must not save' }, 'ou_other');
-    expect(denied.toast?.type).toBe('error');
+    const submit = values(ownerDetail, 'submit_item')[0];
+    const denied = click(submit, { [TASK_BOARD_TEXT_FIELD]: 'must not submit' }, 'ou_other');
+    expect(denied.toast).toMatchObject({ type: 'error' });
+    expect(service.store().listBatches(APP)).toEqual([]);
     expect(service.store().getDraft(APP, item.seq, 'owner')).toBeUndefined();
     expect(currentCard()).toEqual(ownerDetail);
   });
@@ -180,23 +181,18 @@ describe('interactive task board actions', () => {
     expect(JSON.stringify(service.taskBoardCard!.render(undefined, 'om_lru_69').card)).toContain('第 2 / 2 页');
   });
 
-  it('saves button and dropdown drafts, submits one idempotent batch after ACK, and clears drafts', async () => {
+  it('batch-submits Dashboard drafts after ACK without exposing their content on the shared card', async () => {
     const decide = add('Choose release', { state: 'decide', options: [{ key: 'A', label: 'Go' }, { key: 'B', label: 'Wait' }] });
     const active = add('Supplement progress');
+    const secrets = ['PRIVATE_DECISION_DRAFT', 'PRIVATE_PROGRESS_DRAFT'];
+    service.putDraft(decide.seq, 'owner', { choice: 'A', text: secrets[0], fileIds: [], baseRev: decide.rev, askKey: draftAskKey(decide) });
+    service.putDraft(active.seq, 'owner', { text: secrets[1], fileIds: [], baseRev: active.rev, askKey: draftAskKey(active) });
     await service.taskBoardCard!.refresh();
 
-    let detail = openDetail(decide.seq).card;
-    const chosen = click(values(detail, 'choose').find(value => value.choice === 'A'), { [TASK_BOARD_TEXT_FIELD]: 'ship carefully' });
-    expect(values(chosen.card, 'save_draft')[0].choice).toBe('A');
-    const saved = click(values(chosen.card, 'save_draft')[0], { [TASK_BOARD_TEXT_FIELD]: 'ship carefully · edited' });
-    expect(saved.toast?.type).toBe('success');
-    expect(nodes(saved.card).find(node => node.name === TASK_BOARD_TEXT_FIELD)?.default_value).toBe('ship carefully · edited');
-    expect(service.store().getDraft(APP, decide.seq, 'owner')).toMatchObject({ choice: 'A', text: 'ship carefully · edited', baseRev: decide.rev });
-
-    click(values(saved.card, 'back')[0]);
-    detail = openDetail(active.seq).card;
-    click(values(detail, 'save_draft')[0], { [TASK_BOARD_TEXT_FIELD]: 'continue with tests' });
     const board = currentCard();
+    expect(values(board, 'save_draft')).toHaveLength(0);
+    expect(values(board, 'clear_draft')).toHaveLength(0);
+    for (const secret of secrets) expect(JSON.stringify(board)).not.toContain(secret);
     const submit = values(board, 'submit_drafts')[0];
     expect(submit).toMatchObject({ nonce: expect.any(String), drafts: expect.any(String) });
     const submitted = click(submit);
@@ -205,6 +201,7 @@ describe('interactive task board actions', () => {
     expect(service.store().listBatches(APP)[0]).toMatchObject({ delivery: 'pending' });
     expect(service.store().batchDecisions(APP, 1).map(decision => decision.seq).sort()).toEqual([decide.seq, active.seq].sort());
     expect(service.store().listDrafts(APP, 'owner')).toEqual([]);
+    for (const secret of secrets) expect(JSON.stringify(submitted.card)).not.toContain(secret);
     await submitted.deliver!();
     expect(deliver).toHaveBeenCalledTimes(1);
     expect(service.store().getBatch(APP, 1)?.delivery).toBe('delivered');
@@ -217,18 +214,33 @@ describe('interactive task board actions', () => {
     expect(deliver).toHaveBeenCalledTimes(1);
   });
 
-  it('clears an existing draft without creating a batch', async () => {
-    add('Clear me');
+  it('keeps current and archived Dashboard drafts private and safely rejects legacy card editing', async () => {
+    const item = add('Private draft', { state: 'decide', question: 'Old?', options: [{ key: 'A', label: 'Go' }] });
+    const secret = 'CURRENT PRIVATE DRAFT';
+    service.putDraft(item.seq, 'owner', { choice: 'A', text: secret, fileIds: [], baseRev: item.rev, askKey: draftAskKey(item) });
     await service.taskBoardCard!.refresh();
-    const detail = openDetail(1).card;
-    click(values(detail, 'save_draft')[0], { [TASK_BOARD_TEXT_FIELD]: 'temporary' });
-    expect(service.store().getDraft(APP, 1, 'owner')?.text).toBe('temporary');
-    const withDraft = currentCard();
-    const cleared = click(values(withDraft, 'clear_draft')[0]);
-    expect(cleared.toast?.type).toBe('success');
-    expect(service.store().getDraft(APP, 1, 'owner')).toBeUndefined();
-    expect(service.store().listBatches(APP)).toEqual([]);
-    expect(deliver).not.toHaveBeenCalled();
+    const detail = openDetail(item.seq).card;
+    expect(JSON.stringify(detail)).not.toContain(secret);
+    expect(values(detail, 'save_draft')).toHaveLength(0);
+    expect(values(detail, 'clear_draft')).toHaveLength(0);
+    expect(values(detail, 'choose')).toHaveLength(0);
+    expect(nodes(detail).find(node => node.tag === 'select_static')).not.toHaveProperty('initial_option');
+
+    const before = service.store().getDraft(APP, item.seq, 'owner');
+    const submit = values(detail, 'submit_item')[0];
+    for (const kind of ['save_draft', 'choose']) {
+      const legacySecret = `LEGACY_${kind}_PRIVATE`;
+      const rejected = click({ ...submit, kind, choice: 'A', draftAsk: draftAskKey(item) }, { [TASK_BOARD_TEXT_FIELD]: legacySecret });
+      expect(rejected.toast?.type).toBe('error');
+      expect(JSON.stringify(rejected.card)).not.toContain(legacySecret);
+      expect(service.store().getDraft(APP, item.seq, 'owner')).toEqual(before);
+    }
+
+    service.store().updateItem(APP, item.seq, { question: 'New?' }, 'steward');
+    expect(JSON.stringify(service.store().events(APP, item.seq))).toContain(secret); // archived fixture exists
+    const withArchivedDraft = currentCard();
+    expect(JSON.stringify(withArchivedDraft)).not.toContain(secret);
+    expect(JSON.stringify(withArchivedDraft)).toContain('New?');
   });
 
   it('supports immediate submit for more than six options and text-only active items with optimistic checks', async () => {
@@ -240,6 +252,9 @@ describe('interactive task board actions', () => {
     const submit = values(detail, 'submit_item')[0];
     const submitted = click(submit, { [TASK_BOARD_CHOICE_FIELD]: 'A6', [TASK_BOARD_TEXT_FIELD]: 'last option' });
     expect(submitted.toast?.type).toBe('success');
+    expect(nodes(submitted.card).find(node => node.name === TASK_BOARD_TEXT_FIELD)).not.toHaveProperty('default_value');
+    expect(nodes(submitted.card).find(node => node.tag === 'select_static')).not.toHaveProperty('initial_option');
+    expect(values(submitted.card, 'submit_item')[0].nonce).not.toBe(submit.nonce);
     expect(deliver).not.toHaveBeenCalled();
     const decision = service.store().batchDecisions(APP, 1)[0]!;
     expect(decision).toMatchObject({ seq: item.seq, choice: 'A6', text: 'last option' });
@@ -259,35 +274,36 @@ describe('interactive task board actions', () => {
     expect(service.store().batchDecisions(APP, 2)[0]).toMatchObject({ seq: active.seq, text: 'continue' });
   });
 
-  it('rejects stale draft ask/rev and unknown choices without overwriting the saved draft', async () => {
+  it('rejects stale submit ask/rev and unknown choices without consuming a Dashboard draft', async () => {
     const item = add('Changing question', { state: 'decide', question: 'Old?', options: [{ key: 'A', label: 'Go' }] });
+    service.putDraft(item.seq, 'owner', { choice: 'A', text: 'original', fileIds: [], baseRev: item.rev, askKey: draftAskKey(item) });
     await service.taskBoardCard!.refresh();
     const first = openDetail(item.seq).card;
-    click(values(first, 'save_draft')[0], { [TASK_BOARD_TEXT_FIELD]: 'original' });
+    const submit = values(first, 'submit_item')[0];
     const before = service.store().getDraft(APP, item.seq, 'owner')!;
-    const second = openDetail(item.seq).card;
-    const save = values(second, 'save_draft')[0];
-    const badChoice = click(save, { [TASK_BOARD_CHOICE_FIELD]: 'NO', [TASK_BOARD_TEXT_FIELD]: 'bad' });
+    const badChoice = click(submit, { [TASK_BOARD_CHOICE_FIELD]: 'NO', [TASK_BOARD_TEXT_FIELD]: 'bad' });
     expect(badChoice.toast?.type).toBe('error');
     expect(service.store().getDraft(APP, item.seq, 'owner')).toEqual(before);
+    expect(service.store().listBatches(APP)).toEqual([]);
+
     service.store().updateItem(APP, item.seq, { stage: 'new stage' });
-    const staleRev = click(save, { [TASK_BOARD_TEXT_FIELD]: 'wrong revision' });
+    const staleRev = click(submit, { [TASK_BOARD_TEXT_FIELD]: 'wrong revision' });
     expect(staleRev.toast?.type).toBe('error');
     expect(service.store().getDraft(APP, item.seq, 'owner')).toEqual(before);
+
     service.store().updateItem(APP, item.seq, { question: 'New?' });
     const current = service.store().getItem(APP, item.seq)!;
     // Keep rev current so this specifically exercises the old askKey guard, not the revision guard.
-    const stale = click({ ...save, rev: current.rev }, { [TASK_BOARD_TEXT_FIELD]: 'stale overwrite' });
+    const stale = click({ ...submit, rev: current.rev }, { [TASK_BOARD_TEXT_FIELD]: 'stale decision' });
     expect(stale.toast?.type).toBe('error');
-    expect(service.store().getDraft(APP, item.seq, 'owner')?.text).not.toBe('stale overwrite');
+    expect(service.store().listBatches(APP)).toEqual([]);
     expect(JSON.stringify(service.store().detail(APP, item.seq)?.events)).toContain('original');
   });
 
   it('redelivers the visible failed batch only after ACK', async () => {
-    add('Draft');
+    const item = add('Draft');
+    service.putDraft(item.seq, 'owner', { text: 'note', fileIds: [], baseRev: item.rev, askKey: draftAskKey(item) });
     await service.taskBoardCard!.refresh();
-    const detail = openDetail(1).card;
-    click(values(detail, 'save_draft')[0], { [TASK_BOARD_TEXT_FIELD]: 'note' });
     const submitted = click(values(currentCard(), 'submit_drafts')[0]);
     deliver.mockRejectedValueOnce(new Error('offline'));
     await submitted.deliver!();
@@ -330,38 +346,59 @@ describe('interactive task board actions', () => {
     expect(duplicateClose.toast?.type).toBe('error');
   });
 
-  it('preserves Dashboard image attachments when editing and submitting a draft from the card', async () => {
+  it('preserves Dashboard image attachments when batch-submitting from the card', async () => {
     const item = add('Image draft');
     const image = service.store().addFile(APP, { bytes: Buffer.from('fake-png'), mime: 'image/png', name: 'pixel.png', by: 'owner' });
     service.store().putDraft(APP, item.seq, 'owner', { text: 'original', fileIds: [image.id], baseRev: item.rev });
     await service.taskBoardCard!.refresh();
-    const detail = openDetail(item.seq).card;
-    click(values(detail, 'save_draft')[0], { [TASK_BOARD_TEXT_FIELD]: 'edited in card' });
-    expect(service.store().getDraft(APP, item.seq, 'owner')).toMatchObject({ text: 'edited in card', fileIds: [image.id] });
-    const submitted = click(values(currentCard(), 'submit_drafts')[0]);
+    const card = currentCard();
+    expect(JSON.stringify(card)).not.toContain('original');
+    const submitted = click(values(card, 'submit_drafts')[0]);
     expect(service.store().batchDecisions(APP, 1)[0]?.fileIds).toEqual([image.id]);
     await submitted.deliver!();
     expect(deliver.mock.calls[0]?.[0]?.attachments).toHaveLength(1);
   });
 
+  it('hides draft-only archived attachments until a visible decision publishes them', async () => {
+    const item = add('Private attachment', { state: 'decide', question: 'Old?', options: [{ key: 'A', label: 'Go' }] });
+    const image = service.store().addFile(APP, {
+      bytes: Buffer.from('private-image'), mime: 'image/png', name: 'UNSUBMITTED PRIVATE PLAN.png', by: 'owner',
+    });
+    service.putDraft(item.seq, 'owner', { text: 'PRIVATE ARCHIVED TEXT', fileIds: [image.id], baseRev: item.rev, askKey: draftAskKey(item) });
+    service.store().updateItem(APP, item.seq, { question: 'New?' }, 'steward');
+    await service.taskBoardCard!.refresh();
+    const archived = openDetail(item.seq).card;
+    expect(JSON.stringify(archived)).not.toContain('PRIVATE ARCHIVED TEXT');
+    expect(JSON.stringify(archived)).not.toContain(image.name);
+    expect(JSON.stringify(archived)).not.toContain(image.id);
+
+    const current = service.store().getItem(APP, item.seq)!;
+    service.putDraft(item.seq, 'owner', { text: 'visible submission', fileIds: [image.id], baseRev: current.rev, askKey: draftAskKey(current) });
+    const submitted = click(values(currentCard(), 'submit_drafts')[0]);
+    expect(service.store().batchDecisions(APP, 1)[0]?.fileIds).toEqual([image.id]);
+    expect(JSON.stringify(submitted.card)).toContain(image.name);
+    expect(JSON.stringify(submitted.card)).toContain(image.id);
+  });
+
   it('restores validated UI context on another live replica and carries a subsequent write back', async () => {
     const item = add('Replica decision', { state: 'decide', options: [{ key: 'A', label: 'Go' }, { key: 'B', label: 'Wait' }] });
     await service.taskBoardCard!.refresh();
-    const first = openDetail(item.seq).card;
-    const choose = values(first, 'choose').find(value => value.choice === 'B');
+    const initial = currentCard();
+    const detail = values(initial, 'detail').find(value => value.seq === item.seq);
     const peer = makePeer();
     try {
-      const selected = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: choose,
-        formValue: { [TASK_BOARD_TEXT_FIELD]: 'written before switching replica' } });
+      const selected = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: detail, formValue: {} });
       expect(selected.toast?.type).not.toBe('error');
       expect(values(selected.card, 'back')).toHaveLength(1);
-      expect(values(selected.card, 'save_draft')[0].choice).toBe('B');
-      expect(nodes(selected.card).find(node => node.name === TASK_BOARD_TEXT_FIELD)?.default_value).toBe('written before switching replica');
+      expect(nodes(selected.card).find(node => node.tag === 'select_static')?.options).toHaveLength(2);
 
-      // The next callback can return to the first process: its newer revision replaces the older local detail state.
-      const saved = click(values(selected.card, 'save_draft')[0], { [TASK_BOARD_TEXT_FIELD]: 'written before switching replica' });
-      expect(saved.toast?.type).toBe('success');
-      expect(service.store().getDraft(APP, item.seq, 'owner')).toMatchObject({ choice: 'B', text: 'written before switching replica' });
+      // The next callback can return to the first process: its newer revision replaces the older local list state.
+      const submitted = click(values(selected.card, 'submit_item')[0], {
+        [TASK_BOARD_CHOICE_FIELD]: 'B', [TASK_BOARD_TEXT_FIELD]: 'submitted after switching replica',
+      });
+      expect(submitted.toast?.type).toBe('success');
+      expect(service.store().batchDecisions(APP, 1)[0]).toMatchObject({ seq: item.seq, choice: 'B', text: 'submitted after switching replica' });
+      expect(nodes(submitted.card).find(node => node.name === TASK_BOARD_TEXT_FIELD)).not.toHaveProperty('default_value');
     } finally { peer.close(); }
   });
 
@@ -380,14 +417,13 @@ describe('interactive task board actions', () => {
       expect(values(a.card, 'back')).toHaveLength(1);
       expect(values(b.card, 'back')).toHaveLength(1);
 
-      const choose = values(b.card, 'choose')[0];
-      const conflict = click(choose);
+      const navigation = values(b.card, 'close_toggle')[0];
+      const conflict = click(navigation);
       expect(conflict.toast?.type).toBe('warning');
       expect(conflict.card).toBeUndefined();
-      const save = values(b.card, 'save_draft')[0];
-      expect(click(save, { [TASK_BOARD_TEXT_FIELD]: 'wrong item' }).toast?.type).toBe('warning');
-      expect(service.store().getDraft(APP, first.seq, 'owner')).toBeUndefined();
-      expect(service.store().getDraft(APP, second.seq, 'owner')).toBeUndefined();
+      const submit = values(b.card, 'submit_item')[0];
+      expect(click(submit, { [TASK_BOARD_TEXT_FIELD]: 'wrong item' }).toast?.type).toBe('warning');
+      expect(service.store().listBatches(APP)).toEqual([]);
       expect(JSON.stringify(currentCard())).toContain('Replica item 1');
 
       // Refresh is the explicit convergence point: adopt the snapshot of the physical card being viewed.
@@ -451,30 +487,187 @@ describe('interactive task board actions', () => {
     expect(service.store().listBatches(APP)).toEqual([]);
   });
 
-  it('does not clear newer unsaved input when a duplicate submit arrives during a long delivery', async () => {
+  it('retires an exact duplicate nonce even after the item revision changes', async () => {
+    const item = add('Edited after submit', { state: 'decide', options: [{ key: 'A', label: 'Go' }] });
+    await service.taskBoardCard!.refresh();
+    const detail = openDetail(item.seq).card;
+    const submit = values(detail, 'submit_item')[0];
+    click(submit, { [TASK_BOARD_TEXT_FIELD]: 'first' });
+    service.store().updateItem(APP, item.seq, { stage: 'edited later' }, 'steward');
+    const peer = makePeer();
+    try {
+      const duplicate = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: submit,
+        formValue: { [TASK_BOARD_TEXT_FIELD]: 'first' } });
+      expect(duplicate.toast?.type).toBe('success');
+      const next = values(duplicate.card, 'submit_item')[0];
+      expect(next.rev).toBe(item.rev + 1);
+      expect(next.nonce).not.toBe(submit.nonce);
+      const second = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: next,
+        formValue: { [TASK_BOARD_TEXT_FIELD]: 'second after edit' } });
+      expect(second.toast?.type).toBe('success');
+      expect(service.store().listBatches(APP)).toHaveLength(2);
+    } finally { peer.close(); }
+  });
+
+  it('refreshes the action nonce when a persisted submission key is reused for different content', async () => {
+    const item = add('Changed duplicate content');
+    await service.taskBoardCard!.refresh();
+    const detail = openDetail(item.seq).card;
+    const submit = values(detail, 'submit_item')[0];
+    click(submit, { [TASK_BOARD_TEXT_FIELD]: 'first' });
+    const peer = makePeer();
+    try {
+      const rejected = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: submit,
+        formValue: { [TASK_BOARD_TEXT_FIELD]: 'different under old key' } });
+      expect(rejected.toast?.type).toBe('error');
+      expect(service.store().listBatches(APP)).toHaveLength(1);
+      const next = values(rejected.card, 'submit_item')[0];
+      expect(next.nonce).not.toBe(submit.nonce);
+      const second = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: next,
+        formValue: { [TASK_BOARD_TEXT_FIELD]: 'second with fresh key' } });
+      expect(second.toast?.type).toBe('success');
+      expect(service.store().listBatches(APP)).toHaveLength(2);
+    } finally { peer.close(); }
+  });
+
+  it('retires a duplicate item nonce on a fresh replica while the first delivery is still in flight', async () => {
     const item = add('Long delivery', { state: 'decide', options: [{ key: 'A', label: 'Go' }, { key: 'B', label: 'Wait' }] });
     await service.taskBoardCard!.refresh();
     const detail = openDetail(item.seq).card;
-    const chosen = click(values(detail, 'choose').find(value => value.choice === 'A'), { [TASK_BOARD_TEXT_FIELD]: 'first' });
-    const submit = values(chosen.card, 'submit_item')[0];
+    const submit = values(detail, 'submit_item')[0];
     let release!: (value: { sessionId: string }) => void;
     deliver.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
     const submitted = click(submit, { [TASK_BOARD_TEXT_FIELD]: 'first' });
     const inFlight = submitted.deliver!();
     await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
-    const editing = click(values(submitted.card, 'choose').find(value => value.choice === 'B'),
-      { [TASK_BOARD_TEXT_FIELD]: 'UNSAVED_NEW_INPUT' });
-    expect(values(editing.card, 'save_draft')[0].choice).toBe('B');
+    const peer = makePeer();
+    try {
+      const duplicate = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: submit,
+        formValue: { [TASK_BOARD_TEXT_FIELD]: 'first' } });
+      expect(duplicate.toast?.type).toBe('success');
+      expect(service.store().listBatches(APP)).toHaveLength(1);
+      await duplicate.deliver!();
+      expect(service.store().getBatch(APP, 1)).toMatchObject({ delivery: 'dispatched', attempts: 1 });
+      const next = values(duplicate.card, 'submit_item')[0];
+      expect(next.nonce).not.toBe(submit.nonce);
+      expect(nodes(duplicate.card).find(node => node.name === TASK_BOARD_TEXT_FIELD)).not.toHaveProperty('default_value');
 
-    const duplicate = click(submit, { [TASK_BOARD_TEXT_FIELD]: 'first' });
-    expect(duplicate.toast?.type).toBe('success');
-    expect(values(duplicate.card, 'save_draft')[0].choice).toBe('B');
-    expect(nodes(duplicate.card).find(node => node.name === TASK_BOARD_TEXT_FIELD)?.default_value).toBe('UNSAVED_NEW_INPUT');
+      const second = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: next,
+        formValue: { [TASK_BOARD_TEXT_FIELD]: 'SECOND_INSTRUCTION_WHILE_FIRST_IN_FLIGHT' } });
+      expect(second.toast?.type).toBe('success');
+      expect(service.store().listBatches(APP)).toHaveLength(2);
+      expect(service.store().batchDecisions(APP, 2)[0]?.text).toBe('SECOND_INSTRUCTION_WHILE_FIRST_IN_FLIGHT');
+    } finally {
+      release({ sessionId: 'steward-session' });
+      await inFlight;
+      peer.close();
+    }
+  });
+
+  it('retires a duplicate batch nonce without aliasing a later Dashboard draft', async () => {
+    const item = add('Batch retry');
+    service.putDraft(item.seq, 'owner', { text: 'FIRST_DRAFT', fileIds: [], baseRev: item.rev, askKey: draftAskKey(item) });
+    await service.taskBoardCard!.refresh();
+    const submit = values(currentCard(), 'submit_drafts')[0];
+    let release!: (value: { sessionId: string }) => void;
+    deliver.mockImplementationOnce(() => new Promise(resolve => { release = resolve; }));
+    const submitted = click(submit);
+    const inFlight = submitted.deliver!();
+    await vi.waitFor(() => expect(deliver).toHaveBeenCalledTimes(1));
+    const peer = makePeer();
+    try {
+      const current = service.store().getItem(APP, item.seq)!;
+      service.putDraft(item.seq, 'owner', { text: 'NEW_DASHBOARD_DRAFT', fileIds: [], baseRev: current.rev, askKey: draftAskKey(current) });
+      const duplicate = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: submit, formValue: {} });
+      expect(duplicate.toast?.type).toBe('success');
+      expect(JSON.stringify(duplicate.card)).not.toContain('NEW_DASHBOARD_DRAFT');
+      await duplicate.deliver!();
+      expect(service.store().getBatch(APP, 1)).toMatchObject({ delivery: 'dispatched', attempts: 1 });
+      const next = values(duplicate.card, 'submit_drafts')[0];
+      expect(next.nonce).not.toBe(submit.nonce);
+
+      const second = peer.cardClick({ operatorOpenId: 'ou_owner', messageId: 'om_1', value: next, formValue: {} });
+      expect(second.toast?.type).toBe('success');
+      expect(service.store().listBatches(APP)).toHaveLength(2);
+      expect(service.store().batchDecisions(APP, 2)[0]?.text).toBe('NEW_DASHBOARD_DRAFT');
+      expect(service.store().listDrafts(APP, 'owner')).toEqual([]);
+    } finally {
+      release({ sessionId: 'steward-session' });
+      await inFlight;
+      peer.close();
+    }
+  });
+
+  it('drops a legacy detail form after its Dashboard draft was batch-submitted', async () => {
+    const item = add('Legacy detail batch', { state: 'decide', options: [{ key: 'A', label: 'Go' }] });
+    const secret = 'SEND_ONLY_ONCE';
+    service.putDraft(item.seq, 'owner', { choice: 'A', text: secret, fileIds: [], baseRev: item.rev, askKey: draftAskKey(item) });
+    await service.taskBoardCard!.refresh();
+    const detail = openDetail(item.seq).card;
+    const submit = values(detail, 'submit_drafts')[0];
+    const tuple = JSON.parse(Buffer.from(submit.ui, 'base64url').toString('utf8'));
+    const legacyUi = Buffer.from(JSON.stringify([
+      ...tuple.slice(0, 7), 'A', secret, tuple[7], tuple[8],
+    ])).toString('base64url');
+    const submitted = click({ ...submit, ui: legacyUi });
+    expect(submitted.toast?.type).toBe('success');
+    expect(service.store().listDrafts(APP, 'owner')).toEqual([]);
+    expect(JSON.stringify(submitted.card)).not.toContain(secret);
+    expect(nodes(submitted.card).find(node => node.name === TASK_BOARD_TEXT_FIELD)).not.toHaveProperty('default_value');
+    expect(nodes(submitted.card).find(node => node.tag === 'select_static')).not.toHaveProperty('initial_option');
+
+    const emptySubmit = values(submitted.card, 'submit_item')[0];
+    const rejected = click(emptySubmit);
+    expect(rejected.toast?.type).toBe('error');
     expect(service.store().listBatches(APP)).toHaveLength(1);
-    await duplicate.deliver!();
-    expect(deliver).toHaveBeenCalledTimes(1);
-    release({ sessionId: 'steward-session' });
-    await inFlight;
+  });
+
+  it('uses the full unfinished subtree for list Done confirmation and cascade behavior', async () => {
+    const root = add('root');
+    const child = add('child', { parentSeq: root.seq });
+    const grand = add('grand', { parentSeq: child.seq });
+    await service.taskBoardCard!.refresh();
+    const firstCard = currentCard();
+    const firstDone = values(firstCard, 'task_done').find(value => value.seq === root.seq);
+    expect(firstDone.cascade).toBe(true);
+    const firstButton = nodes(firstCard).find(node => node.tag === 'button'
+      && node.behaviors?.some((behavior: any) => behavior.value === firstDone));
+    expect(firstButton?.confirm?.text?.content).toContain('2');
+    click(firstDone);
+    for (const item of [root, child, grand]) expect(service.store().getItem(APP, item.seq)?.state).toBe('done');
+
+    const secondRoot = add('second root');
+    const endedChild = add('ended child', { parentSeq: secondRoot.seq, state: 'done' });
+    const openGrand = add('open grand', { parentSeq: endedChild.seq });
+    const secondCard = currentCard();
+    const secondDone = values(secondCard, 'task_done').find(value => value.seq === secondRoot.seq);
+    expect(secondDone.cascade).toBe(true);
+    const secondButton = nodes(secondCard).find(node => node.tag === 'button'
+      && node.behaviors?.some((behavior: any) => behavior.value === secondDone));
+    expect(secondButton?.confirm?.text?.content).toContain('1');
+    click(secondDone);
+    expect(service.store().getItem(APP, secondRoot.seq)?.state).toBe('done');
+    expect(service.store().getItem(APP, openGrand.seq)?.state).toBe('done');
+  });
+
+  it('invalidates cascade Close when an ended descendant reopens after confirmation', async () => {
+    const parent = add('Parent');
+    const child = add('Child', { parentSeq: parent.seq });
+    const doneChild = add('Done child', { parentSeq: parent.seq, state: 'done' });
+    await service.taskBoardCard!.refresh();
+    const detail = openDetail(parent.seq).card;
+    const opened = click(values(detail, 'close_toggle')[0]).card;
+    const close = values(opened, 'close').find(value => value.closeChildren === true);
+    service.store().updateItem(APP, doneChild.seq, { state: 'active' }, 'steward');
+
+    const stale = click(close);
+    expect(stale.toast?.type).toBe('error');
+    for (const item of [parent, child, doneChild]) expect(service.store().getItem(APP, item.seq)?.state).toBe('active');
+    const currentClose = values(stale.card, 'close').find(value => value.closeChildren === true);
+    expect(currentClose.closeTree).not.toBe(close.closeTree);
+    const closed = click(currentClose);
+    expect(closed.toast?.type).toBe('success');
+    for (const item of [parent, child, doneChild]) expect(service.store().getItem(APP, item.seq)?.state).toBe('closed');
   });
 
   it('keeps accept completion on the legacy task_done protocol without creating a batch', async () => {

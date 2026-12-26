@@ -217,7 +217,7 @@ export interface BoardCardClickResult {
   deliver?: () => Promise<void>;
 }
 
-const TASK_BOARD_NAVIGATION_KINDS = new Set(['view', 'page', 'sort', 'refresh', 'search_toggle', 'search', 'search_clear', 'detail', 'back', 'history_toggle', 'close_toggle', 'choose']);
+const TASK_BOARD_NAVIGATION_KINDS = new Set(['view', 'page', 'sort', 'refresh', 'search_toggle', 'search', 'search_clear', 'detail', 'back', 'history_toggle', 'close_toggle']);
 
 const CARD_TOASTS = {
   zh: {
@@ -1330,6 +1330,12 @@ export class DecisionBoardService {
     await this.deliverBatch(batchId);
   }
 
+  /** Interactive-board ACK retries must not diagnose another replica's live dispatch as interrupted. */
+  private taskBoardDispatchInFlightElsewhere(batchId: number): boolean {
+    const batch = this.store().getBatch(this.appId, batchId);
+    return batch?.delivery === 'dispatched' && !this.delivering.has(batchId);
+  }
+
   /** 批次投递状态变了：这一批里每一项的卡片跟着刷新（已选 X → 已交给管家 / 投递失败）。 */
   private syncBatchCards(batchId: number): void {
     if (!this.cards) return;
@@ -1627,9 +1633,6 @@ export class DecisionBoardService {
           ? 'This view changed on another replica; use Refresh on the card you see, then retry'
           : '视图已在另一副本变化；请在当前卡片点「刷新」后重试' } };
       }
-      if (uiStatus === 'stale' && (v.kind === 'save_draft' || v.kind === 'clear_draft')) {
-        throw new BoardError('card_stale', '表单已在别处更新，请按当前卡片重试');
-      }
       if (uiStatus === 'stale' && v.action === TASK_BOARD_ACTION_INTERACT && TASK_BOARD_NAVIGATION_KINDS.has(String(v.kind))) {
         return this.taskBoardResponse(click, { type: 'info', content: this.deps.locale() === 'en'
           ? 'This card already shows a newer view' : '卡片已处于更新的视图' });
@@ -1678,14 +1681,12 @@ export class DecisionBoardService {
     return messages[error.code] ?? 'The action was rejected; refresh and review the latest state';
   }
 
-  private taskBoardItem(value: Record<string, unknown>, lock: 'draft' | 'submit' | 'close'): BoardItem {
+  private taskBoardCloseItem(value: Record<string, unknown>): BoardItem {
     const seq = typeof value.seq === 'number' && Number.isSafeInteger(value.seq) && value.seq > 0 ? value.seq : NaN;
     if (!Number.isSafeInteger(seq)) throw new BoardError('item_not_found', '事项编号无效');
     const item = this.store().getItem(this.appId, seq);
     if (!item) throw new BoardError('item_not_found', `没有 #${seq}`);
     if (value.rev !== item.rev) throw new BoardError('item_changed', `#${seq} 已更新，请按最新卡片操作`);
-    if (lock === 'draft' && value.draftAsk !== draftAskKey(item)) throw new BoardError('draft_outdated', '待拍板问题或状态已变化');
-    if (lock === 'submit' && value.ask !== decisionAskKey(item)) throw new BoardError('card_stale', '待拍板内容已变化');
     return item;
   }
 
@@ -1694,16 +1695,11 @@ export class DecisionBoardService {
     return value;
   }
 
-  private taskBoardChoice(value: Record<string, unknown>, formValue: unknown, item: BoardItem): string | undefined {
+  private taskBoardChoiceValue(value: Record<string, unknown>, formValue: unknown): string | undefined {
     const fromForm = taskBoardFormString(formValue, TASK_BOARD_CHOICE_FIELD, 8).trim();
     const raw = fromForm || (typeof value.choice === 'string' ? value.choice.trim() : '');
     if (!raw) return undefined;
-    if (!/^[A-Za-z0-9]{1,8}$/.test(raw) || !item.options.some(option => option.key === raw)) {
-      throw new BoardError('unknown_choice', '这个选项已经不存在');
-    }
-    if (item.state !== 'decide' && item.state !== 'accept') {
-      throw new BoardError('choice_not_deciding', '这一项现在不能选选项，请只提交文字说明');
-    }
+    if (!/^[A-Za-z0-9]{1,8}$/.test(raw)) throw new BoardError('unknown_choice', '这个选项已经不存在');
     return raw;
   }
 
@@ -1712,62 +1708,57 @@ export class DecisionBoardService {
     const v = click.value;
     const en = this.deps.locale() === 'en';
     if (TASK_BOARD_NAVIGATION_KINDS.has(String(v.kind))) {
-      if (v.kind === 'detail' || v.kind === 'choose') {
+      if (v.kind === 'detail') {
         const seq = typeof v.seq === 'number' && Number.isSafeInteger(v.seq) && v.seq > 0 ? v.seq : NaN;
         const item = Number.isSafeInteger(seq) ? this.store().getItem(this.appId, seq) : undefined;
         if (!item) throw new BoardError('item_not_found', '这一项已经不在看板上了');
-        if (v.kind === 'choose' && (typeof v.choice !== 'string' || !item.options.some(option => option.key === v.choice))) {
-          throw new BoardError('unknown_choice', '这个选项已经不存在');
-        }
         if (!board.applyNavigation(click.messageId ?? '', v, click.formValue)) throw new BoardError('invalid_action', '无效的卡片操作');
-        if (v.kind === 'detail') this.markSeen(seq);
+        this.markSeen(seq);
       } else if (!board.applyNavigation(click.messageId ?? '', v, click.formValue)) {
         throw new BoardError('invalid_action', '无效的卡片操作');
       }
       return this.taskBoardResponse(click, v.kind === 'refresh' ? { type: 'info', content: en ? 'Board refreshed' : '看板已刷新' } : undefined);
     }
 
-    if (v.kind === 'save_draft' || v.kind === 'clear_draft') {
-      const item = this.taskBoardItem(v, 'draft');
-      const nonce = this.taskBoardNonce(v.nonce);
-      if (!board.itemNonceMatches(click.messageId ?? '', nonce)) throw new BoardError('card_stale', '表单已更新，请重试');
-      const clearing = v.kind === 'clear_draft';
-      const text = clearing ? '' : taskBoardFormString(click.formValue, TASK_BOARD_TEXT_FIELD, TASK_BOARD_TEXT_MAX_CHARS);
-      const choice = clearing ? undefined : this.taskBoardChoice(v, click.formValue, item);
-      const fileIds = clearing ? [] : (this.store().getDraft(this.appId, item.seq, 'owner')?.fileIds ?? []);
-      this.putDraft(item.seq, 'owner', {
-        ...(choice ? { choice } : {}), text, fileIds, baseRev: item.rev, askKey: draftAskKey(item),
-      });
-      board.noteDraftSaved(click.messageId ?? '', nonce, text, choice);
-      void board.refresh();
-      return this.taskBoardResponse(click, { type: 'success', content: clearing
-        ? (en ? 'Draft cleared' : '草稿已清空')
-        : (en ? 'Draft saved' : '草稿已暂存') });
-    }
-
     if (v.kind === 'submit_item') {
-      const item = this.taskBoardItem(v, 'submit');
-      if (item.state === 'done' || item.state === 'closed') throw new BoardError('item_ended', `#${item.seq} 已结束`);
+      const seq = typeof v.seq === 'number' && Number.isSafeInteger(v.seq) && v.seq > 0 ? v.seq : NaN;
+      if (!Number.isSafeInteger(seq)) throw new BoardError('item_not_found', '事项编号无效');
       const text = taskBoardFormString(click.formValue, TASK_BOARD_TEXT_FIELD, TASK_BOARD_TEXT_MAX_CHARS);
-      const choice = this.taskBoardChoice(v, click.formValue, item);
+      const choice = this.taskBoardChoiceValue(v, click.formValue);
       if (!choice && !text.trim()) throw new BoardError('nothing_to_submit', '要选一个选项或写一句说明');
       const nonce = this.taskBoardNonce(v.nonce);
       const submitted = this.store().submitCard(this.appId, {
-        seq: item.seq, ...(choice ? { choice } : {}), text, submitter: actor, nonce: `task-board:${nonce}`,
+        seq, ...(choice ? { choice } : {}), text, submitter: actor, nonce: `task-board:${nonce}`,
         verify: current => {
-          if (current.state === 'done' || current.state === 'closed') throw new BoardError('item_ended');
-          if (current.rev !== item.rev || decisionAskKey(current) !== v.ask) throw new BoardError('card_stale');
+          // submitSingle looks up an existing nonce before entering this callback. Exact transport
+          // duplicates therefore stay idempotent even after the live item has moved on or ended.
+          if (current.state === 'done' || current.state === 'closed') throw new BoardError('item_ended', `#${seq} 已结束`);
+          if (current.rev !== v.rev) throw new BoardError('item_changed', `#${seq} 已更新，请按最新卡片操作`);
+          if (decisionAskKey(current) !== v.ask) throw new BoardError('card_stale', '待拍板内容已变化');
+          if (choice && !current.options.some(option => option.key === choice)) {
+            throw new BoardError('unknown_choice', '这个选项已经不存在');
+          }
+          if (choice && current.state !== 'decide' && current.state !== 'accept') {
+            throw new BoardError('choice_not_deciding', '这一项现在不能选选项，请只提交文字说明');
+          }
         },
       });
-      if (submitted.duplicate && ((submitted.decision.choice ?? undefined) !== choice || submitted.decision.text !== text)) {
+      // Always retire a consumed action identity, including a duplicate with mismatched content:
+      // the error card must offer a fresh nonce instead of poisoning the next intentional instruction.
+      board.noteItemSubmitted(click.messageId ?? '', nonce);
+      if (submitted.duplicate && (submitted.decision.seq !== seq
+        || (submitted.decision.choice ?? undefined) !== choice || submitted.decision.text !== text)) {
         throw new BoardError('request_id_reused', '这个提交标识已经用于别的内容');
       }
-      if (!submitted.duplicate) {
-        this.syncCard(item.seq);
-        board.noteItemSubmitted(click.messageId ?? '', nonce);
-      }
+      if (!submitted.duplicate) this.syncCard(seq);
       const toast = { type: 'success' as const, content: en ? `Batch #${submitted.batch.id} created; delivering` : `批次 #${submitted.batch.id} 已建立，正在投递` };
-      return { ...this.taskBoardResponse(click, toast), deliver: () => this.retryStuckBatch(submitted.batch.id) };
+      return {
+        ...this.taskBoardResponse(click, toast),
+        deliver: async () => {
+          if (this.taskBoardDispatchInFlightElsewhere(submitted.batch.id)) return;
+          await this.retryStuckBatch(submitted.batch.id);
+        },
+      };
     }
 
     if (v.kind === 'submit_drafts') {
@@ -1789,11 +1780,16 @@ export class DecisionBoardService {
             contentHash: boardDraftContentFingerprint(draft) })),
         });
       }
-      if (!res.duplicate) board.noteBatchSubmitted(click.messageId ?? '', nonce);
+      board.noteBatchSubmitted(click.messageId ?? '', nonce);
       const toast = { type: 'success' as const, content: en ? `Batch #${res.batch.id} created; delivering` : `批次 #${res.batch.id} 已建立，正在投递` };
       return {
         ...this.taskBoardResponse(click, toast),
-        deliver: async () => { await this.settlePreparedSubmission(res); },
+        deliver: async () => {
+          // The dispatch may be live on another replica. Never turn it into failed from this
+          // process merely for an acknowledgement retry; startup/manual reconciliation owns that decision.
+          if (this.taskBoardDispatchInFlightElsewhere(res.batch.id)) return;
+          await this.settlePreparedSubmission(res);
+        },
       };
     }
 
@@ -1808,7 +1804,7 @@ export class DecisionBoardService {
     }
 
     if (v.kind === 'close') {
-      const item = this.taskBoardItem(v, 'close');
+      const item = this.taskBoardCloseItem(v);
       const reason = taskBoardFormString(click.formValue, TASK_BOARD_CLOSE_REASON_FIELD, TASK_BOARD_CLOSE_REASON_MAX_CHARS).trim();
       const closeChildren = v.closeChildren === true;
       if (closeChildren && (typeof v.closeTree !== 'string' || !/^[a-f0-9]{64}$/.test(v.closeTree))) {
