@@ -1541,11 +1541,14 @@ it('adds a second time window and promotes it after removing the first', async (
   const activeHours = { enabled: true, start: '12:00', end: '14:00' };
   const { renderer, onSave } = await mountEditor(value({ enabled: false, activeHours }));
   const field = (id: string) => renderer.root.findByProps({ 'data-testid': id }).props;
+  const toggle = () => renderer.root.findByProps({ 'data-action': 'personal-substitute-weekend-all-day' }).props;
+  expect(toggle().checked).toBe(false);
+  await act(async () => toggle().onChange({ currentTarget: { checked: true } }));
   await act(async () => field('personal-hours-add').onClick());
   expect(field('personal-substitute-save').disabled).toBe(true);
   await act(async () => field('personal-hours-start-1').onChange({ currentTarget: { value: '22:00' } }));
   await act(async () => field('personal-hours-end-1').onChange({ currentTarget: { value: '10:30' } }));
   await act(async () => field('personal-hours-remove-0').onClick());
   await act(async () => field('personal-substitute-save').onClick());
-  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ activeHours: { enabled: true, start: '22:00', end: '10:30' } }));
+  expect(onSave).toHaveBeenCalledWith(expect.objectContaining({ activeHours: { enabled: true, weekendAllDay: true, start: '22:00', end: '10:30' } }));
 });

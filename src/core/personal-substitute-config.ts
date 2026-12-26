@@ -42,12 +42,13 @@ export interface PersonalSubstituteHours {
   /** Daily wall clock times in Beijing (UTC+8), end exclusive. */
   start: string;
   end: string;
+  weekendAllDay?: boolean;
   additional?: Array<{ start: string; end: string }>;
 }
 
 export function validPersonalSubstituteHours(value: unknown): value is PersonalSubstituteHours {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
-  const { enabled, additional } = value as Partial<PersonalSubstituteHours>;
+  const { enabled, additional, weekendAllDay } = value as Partial<PersonalSubstituteHours>;
   const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
   const valid = (range: unknown) => {
     if (!range || typeof range !== 'object' || Array.isArray(range)) return false;
@@ -56,6 +57,7 @@ export function validPersonalSubstituteHours(value: unknown): value is PersonalS
       && typeof end === 'string' && clock.test(end) && start !== end;
   };
   return typeof enabled === 'boolean' && valid(value)
+    && (weekendAllDay === undefined || typeof weekendAllDay === 'boolean')
     && (additional === undefined || (Array.isArray(additional) && additional.every(valid)));
 }
 
@@ -226,8 +228,9 @@ export function normalizePersonalSubstituteConfig(
     ? input.ownerPresencePauseMinutes : undefined, value => { out.ownerPresencePauseMinutes = value; });
 
   read('activeHours', validPersonalSubstituteHours(input.activeHours) ? input.activeHours : undefined,
-    ({ enabled, start, end, additional }) => {
+    ({ enabled, start, end, additional, weekendAllDay }) => {
       out.activeHours = { enabled, start, end,
+        ...(weekendAllDay !== undefined ? { weekendAllDay } : {}),
         ...(additional?.length ? { additional: additional.map(({ start, end }) => ({ start, end })) } : {}) };
     });
   read('dutyMode', input.dutyMode && typeof input.dutyMode === 'object' && !Array.isArray(input.dutyMode)

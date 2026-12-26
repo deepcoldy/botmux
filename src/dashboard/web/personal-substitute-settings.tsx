@@ -706,7 +706,7 @@ export function PersonalSubstituteSettingsEditor(props: {
   const hours = draft.activeHours ?? { enabled: false, start: '21:00', end: '10:00' };
   const ranges = [{ start: hours.start, end: hours.end }, ...(hours.additional ?? [])];
   const setRanges = ([first, ...additional]: typeof ranges) => {
-    if (first) patch({ activeHours: { enabled: hours.enabled, ...first, ...(additional.length ? { additional } : {}) } });
+    if (first) patch({ activeHours: { ...hours, ...first, additional: additional.length ? additional : undefined } });
   };
   const invalidHours = !validPersonalSubstituteHours(hours);
   const validation = invalidHours ? 'hours' : ownerCommandsInvalid ? 'ownerCommands' : !presenceValid
@@ -1420,6 +1420,9 @@ export function PersonalSubstituteSettingsEditor(props: {
           <ToggleRow title={tr('settings.personalHours')} checked={hours.enabled} disabled={controlsDisabled}
             dataAction="personal-substitute-hours" onChange={enabled => patch({ activeHours: { ...hours, enabled } })} />
           {(hours.enabled || invalidHours) && <>
+            <ToggleRow title={tr('settings.personalWeekendAllDay')} checked={hours.weekendAllDay === true}
+              disabled={controlsDisabled} dataAction="personal-substitute-weekend-all-day"
+              onChange={weekendAllDay => patch({ activeHours: { ...hours, weekendAllDay } })} />
             {ranges.map((range, index) => (
               <div className="personal-substitute-policy-grid" key={index}>
                 {(['start', 'end'] as const).map(key => (
