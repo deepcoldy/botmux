@@ -173,6 +173,14 @@ describe('Bot settings summaries', () => {
     expect(modified).not.toContain('oncall-owner-group-follow');
     expect(modified).not.toContain('oncall-auto-start');
   });
+
+  it('attributes the launch-model confirmation switch to the working-directory section', () => {
+    const modified = botModifiedSectionIds({ ...maple, topicStartConfirm: true });
+    expect(modified).toContain('working-dir');
+    expect(modified).not.toContain('oncall-auto-start');
+    expect(botModifiedSectionIds({ ...maple, topicStartConfirm: false })).not.toContain('working-dir');
+    expect(botModifiedSectionIds({ ...maple, topicStartConfirm: undefined })).not.toContain('working-dir');
+  });
 });
 
 describe('BdTabGrid filter with capability-gated Fragment children', () => {

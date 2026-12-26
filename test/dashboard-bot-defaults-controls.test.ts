@@ -636,64 +636,29 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinCommandEnabled: true });
   });
 
-  it('AutoStartControls saves the topic startup confirmation toggle and follows bot switches', async () => {
+  it('AutoStartControls no longer hosts the topic startup confirmation switch', async () => {
     const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
-    const element = (appId: string, enabled?: boolean) => createElement(AutoStartControls, {
-      bot: { larkAppId: appId, topicStartConfirm: enabled }, putCardPref,
+    const element = (appId: string) => createElement(AutoStartControls, {
+      bot: { larkAppId: appId, topicStartConfirm: true }, putCardPref,
     });
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => { renderer = TestRenderer.create(element('app_a')); });
     activeRenderers.push(renderer);
-    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
-    expect(toggle().props.checked).toBe(false);
-
+    // The switch moved to the working-directory mode card (off mode only); the
+    // auto-topic toggle that shares this fragment still saves via card-prefs.
+    expect(renderer.root.findAllByProps({ 'data-action': 'toggle-topic-start-confirm' })).toHaveLength(0);
     await act(async () => {
-      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+      renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' }).props.onChange(
+        { currentTarget: { checked: true }, target: { checked: true } },
+      );
     });
-    expect(putCardPref).toHaveBeenLastCalledWith({ topicStartConfirm: true });
-    expect(toggle().props.checked).toBe(true);
-
-    await act(async () => {
-      toggle().props.onChange({ currentTarget: { checked: false }, target: { checked: false } });
-    });
-    expect(putCardPref).toHaveBeenLastCalledWith({ topicStartConfirm: false });
-    expect(toggle().props.checked).toBe(false);
-
-    act(() => renderer.update(element('app_b', true)));
-    expect(toggle().props.checked).toBe(true);
-    act(() => renderer.update(element('app_b')));
-    expect(toggle().props.checked).toBe(false);
-  });
-
-  it('AutoStartControls rolls back a failed topicStartConfirm save and shows the error in flat mode', async () => {
-    const putCardPref = vi.fn(async () => ({ ok: false, status: 500, body: { error: 'write failed' } }));
-    let renderer!: TestRenderer.ReactTestRenderer;
-    act(() => {
-      renderer = TestRenderer.create(createElement(AutoStartControls, {
-        bot: { larkAppId: 'app_topic_fail', topicStartConfirm: false },
-        putCardPref,
-        flat: true,
-      }));
-    });
-    activeRenderers.push(renderer);
-    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
-    expect(toggle().props.checked).toBe(false);
-
-    await act(async () => {
-      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
-    });
-
-    expect(putCardPref).toHaveBeenCalledWith({ topicStartConfirm: true });
-    // Failed write must not leave the optimistic value visible.
-    expect(toggle().props.checked).toBe(false);
-    const statuses = renderer.root.findAllByProps({ role: 'status' });
-    expect(statuses.some(node => String(node.props.children).includes('write failed'))).toBe(true);
+    expect(putCardPref).toHaveBeenLastCalledWith({ autoStartOnNewTopic: true });
   });
 
   it('does not roll back a different bot when the previous bot save fails after switching', async () => {
     let rejectA: ((value: unknown) => void) | undefined;
-    const putCardPref = vi.fn((patch: { topicStartConfirm?: boolean }) => {
-      if (patch.topicStartConfirm === true) {
+    const putCardPref = vi.fn((patch: { autoStartOnNewTopic?: boolean }) => {
+      if (patch.autoStartOnNewTopic === true) {
         return new Promise(resolve => {
           rejectA = () => resolve({ ok: false, status: 500, body: { error: 'write failed' } });
         });
@@ -701,14 +666,14 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
       return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
     });
     const element = (appId: string, enabled?: boolean) => createElement(AutoStartControls, {
-      bot: { larkAppId: appId, topicStartConfirm: enabled },
+      bot: { larkAppId: appId, autoStartOnNewTopic: enabled },
       putCardPref,
       flat: true,
     });
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => { renderer = TestRenderer.create(element('app_a', false)); });
     activeRenderers.push(renderer);
-    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
 
     await act(async () => {
       toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
@@ -725,8 +690,8 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
 
   it('does not let an older failed save roll back a newer save after A→B→A switching', async () => {
     const deferred: Array<{ resolve: (value: unknown) => void }> = [];
-    const putCardPref = vi.fn((patch: { topicStartConfirm?: boolean }) => {
-      if (patch.topicStartConfirm === true) {
+    const putCardPref = vi.fn((patch: { autoStartOnNewTopic?: boolean }) => {
+      if (patch.autoStartOnNewTopic === true) {
         return new Promise(resolve => {
           deferred.push({ resolve });
         });
@@ -734,14 +699,14 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
       return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
     });
     const element = (appId: string, enabled?: boolean) => createElement(AutoStartControls, {
-      bot: { larkAppId: appId, topicStartConfirm: enabled },
+      bot: { larkAppId: appId, autoStartOnNewTopic: enabled },
       putCardPref,
       flat: true,
     });
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => { renderer = TestRenderer.create(element('app_a', false)); });
     activeRenderers.push(renderer);
-    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
 
     // First A save stays pending.
     await act(async () => {
@@ -761,7 +726,7 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     });
     expect(deferred).toHaveLength(2);
     await act(async () => {
-      deferred[1]!.resolve({ ok: true, status: 200, body: { ok: true, topicStartConfirm: true } });
+      deferred[1]!.resolve({ ok: true, status: 200, body: { ok: true, autoStartOnNewTopic: true } });
     });
     act(() => renderer.update(element('app_a', true)));
     expect(toggle().props.checked).toBe(true);
@@ -771,56 +736,6 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
       deferred[0]!.resolve({ ok: false, status: 500, body: { error: 'write failed' } });
     });
     expect(toggle().props.checked).toBe(true);
-  });
-
-  it('still rolls back a failed topicStartConfirm save after an unrelated field saves', async () => {
-    let rejectTopic: ((value: unknown) => void) | undefined;
-    const putCardPref = vi.fn((patch: { topicStartConfirm?: boolean; autoStartOnNewTopic?: boolean }) => {
-      if (patch.topicStartConfirm === true) {
-        return new Promise(resolve => {
-          rejectTopic = () => resolve({ ok: false, status: 500, body: { error: 'write failed' } });
-        });
-      }
-      return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
-    });
-    let renderer!: TestRenderer.ReactTestRenderer;
-    act(() => {
-      renderer = TestRenderer.create(createElement(AutoStartControls, {
-        bot: { larkAppId: 'app_field_gen', topicStartConfirm: false, autoStartOnNewTopic: false },
-        putCardPref,
-        flat: true,
-      }));
-    });
-    activeRenderers.push(renderer);
-    const topicToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
-    const topicAutoToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
-
-    // Topic save stays pending.
-    await act(async () => {
-      topicToggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
-    });
-    expect(topicToggle().props.checked).toBe(true);
-
-    // An unrelated field (auto-start topic) saves successfully while topic is pending.
-    await act(async () => {
-      topicAutoToggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
-    });
-    expect(putCardPref).toHaveBeenCalledWith({ autoStartOnNewTopic: true });
-    await act(async () => {
-      renderer.update(createElement(AutoStartControls, {
-        bot: { larkAppId: 'app_field_gen', topicStartConfirm: false, autoStartOnNewTopic: true },
-        putCardPref,
-        flat: true,
-      }));
-    });
-    // An unrelated response must not reset the still-pending optimistic topic value.
-    expect(topicToggle().props.checked).toBe(true);
-
-    // The topic request then fails; its rollback must still run.
-    await act(async () => { rejectTopic?.(); });
-    expect(topicToggle().props.checked).toBe(false);
-    const statuses = renderer.root.findAllByProps({ role: 'status' });
-    expect(statuses.some(node => String(node.props.children).includes('write failed'))).toBe(true);
   });
 
   it('preserves newer unrelated fields when an older full-snapshot save response arrives late', () => {
@@ -932,8 +847,8 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
 
     let api: any;
     const initialRows = [
-      { larkAppId: 'app_a', botName: 'A', brand: 'lark', online: true, cliId: 'claude-code', backendType: 'tmux', topicStartConfirm: false },
-      { larkAppId: 'app_b', botName: 'B', brand: 'lark', online: true, cliId: 'claude-code', backendType: 'tmux', topicStartConfirm: false },
+      { larkAppId: 'app_a', botName: 'A', brand: 'lark', online: true, cliId: 'claude-code', backendType: 'tmux', autoStartOnNewTopic: false },
+      { larkAppId: 'app_b', botName: 'B', brand: 'lark', online: true, cliId: 'claude-code', backendType: 'tmux', autoStartOnNewTopic: false },
     ];
     const cardPrefSaveQueues = new Map<string, Promise<void>>();
     function Profile() {
@@ -963,7 +878,7 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => { renderer = TestRenderer.create(createElement(Profile)); });
     try {
-      const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
+      const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
       const change = (checked: boolean) => toggle().props.onChange({ currentTarget: { checked }, target: { checked } });
       const flush = () => new Promise(resolve => setTimeout(resolve, 0));
 
@@ -973,7 +888,7 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
       });
       await act(async () => {
         api.select('app_b');
-        api.setRows((rows: any[]) => rows.map(row => row.larkAppId === 'app_a' ? { ...row, topicStartConfirm: true } : row));
+        api.setRows((rows: any[]) => rows.map(row => row.larkAppId === 'app_a' ? { ...row, autoStartOnNewTopic: true } : row));
       });
       await act(async () => { api.select('app_a'); });
       expect(toggle().props.checked).toBe(true);
@@ -984,16 +899,16 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
       expect(pending).toHaveLength(1);
 
       await act(async () => {
-        pending[0]!.resolve(Response.json({ ok: true, topicStartConfirm: true }));
+        pending[0]!.resolve(Response.json({ ok: true, autoStartOnNewTopic: true }));
         await flush();
       });
       await vi.waitFor(() => expect(pending).toHaveLength(2));
       await act(async () => {
-        pending[1]!.resolve(Response.json({ ok: true, topicStartConfirm: false }));
+        pending[1]!.resolve(Response.json({ ok: true, autoStartOnNewTopic: false }));
         await flush();
       });
 
-      expect(api.rows.find((row: any) => row.larkAppId === 'app_a').topicStartConfirm).toBe(false);
+      expect(api.rows.find((row: any) => row.larkAppId === 'app_a').autoStartOnNewTopic).toBe(false);
       expect(toggle().props.checked).toBe(false);
     } finally {
       for (const call of pending.splice(0)) call.resolve(Response.json({ ok: true }));
@@ -1020,69 +935,6 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     releaseTopic();
     await Promise.all([topic, auto]);
     expect(queues.size).toBe(0);
-  });
-
-  it('does not roll back a newer authoritative same-bot value when the old save fails', async () => {
-    let fail!: () => void;
-    const putCardPref = vi.fn(() => new Promise<any>(resolve => {
-      fail = () => resolve({ ok: false, status: 500, body: { error: 'old write failed' } });
-    }));
-    const element = (enabled: boolean) => createElement(AutoStartControls, {
-      bot: { larkAppId: 'app_authoritative', topicStartConfirm: enabled }, putCardPref, flat: true,
-    });
-    let renderer!: TestRenderer.ReactTestRenderer;
-    act(() => { renderer = TestRenderer.create(element(false)); });
-    activeRenderers.push(renderer);
-    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
-
-    await act(async () => {
-      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
-    });
-    await act(async () => { renderer.update(element(true)); });
-    expect(toggle().props.checked).toBe(true);
-
-    await act(async () => { fail(); });
-    expect(toggle().props.checked).toBe(true);
-  });
-
-  it('rolls back to the last confirmed value when both overlapping saves fail', async () => {
-    const topicWrites: Array<(value: unknown) => void> = [];
-    const putCardPref = vi.fn((patch: any) => {
-      if (Object.hasOwn(patch, 'topicStartConfirm')) {
-        return new Promise(resolve => { topicWrites.push(resolve); });
-      }
-      return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
-    });
-    let renderer!: TestRenderer.ReactTestRenderer;
-    act(() => {
-      renderer = TestRenderer.create(createElement(AutoStartControls, {
-        bot: { larkAppId: 'app_double_failure', topicStartConfirm: false, autoStartOnNewTopic: false },
-        putCardPref, flat: true,
-      }));
-    });
-    activeRenderers.push(renderer);
-    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
-    const autoToggle = () => renderer.root.findByProps({ 'data-action': 'toggle-auto-topic' });
-
-    await act(async () => {
-      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
-    });
-    await act(async () => {
-      autoToggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
-    });
-    await act(async () => {
-      toggle().props.onChange({ currentTarget: { checked: false }, target: { checked: false } });
-    });
-    expect(topicWrites).toHaveLength(2);
-
-    await act(async () => {
-      topicWrites[1]!({ ok: false, status: 500, body: { error: 'newer write failed' } });
-    });
-    expect(toggle().props.checked).toBe(false);
-    await act(async () => {
-      topicWrites[0]!({ ok: false, status: 500, body: { error: 'older write failed' } });
-    });
-    expect(toggle().props.checked).toBe(false);
   });
 
   it('AutoStartControls discards an unsaved seed draft when switching Bot with identical default copy', () => {
