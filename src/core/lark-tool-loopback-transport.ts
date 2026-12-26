@@ -33,6 +33,9 @@ interface RequestMessage extends LarkToolLoopbackRequest {
 }
 
 type HelperMessage = {
+  type: 'response-start';
+  id: number;
+} | {
   type: 'response';
   id: number;
   status: number;
@@ -42,6 +45,13 @@ type HelperMessage = {
   id: number;
   error: 'timeout' | 'transport';
 };
+
+// The helper owns the network deadline and reports its timeout explicitly. The
+// parent watchdogs only cover a live helper that stops answering: a small
+// control message has a short grace period, while a response body gets its own
+// bounded transfer phase. At most one phase of each kind can run per request.
+const RESPONSE_CONTROL_GRACE_MS = 5_000;
+const RESPONSE_TRANSFER_TIMEOUT_MS = 30_000;
 
 function isRequestMessage(value: unknown): value is RequestMessage {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
@@ -100,7 +110,13 @@ export async function runLarkToolLoopbackHelper(): Promise<void> {
     ).then(message => {
       clearTimeout(timer);
       controllers.delete(id);
-      if (!closing && process.connected) process.send!(message);
+      if (!closing && process.connected) {
+        // Announce completion before serializing the potentially large body.
+        // The parent then switches from the network/control phase to its
+        // independent, bounded body-transfer watchdog.
+        if (message.type === 'response') process.send!({ type: 'response-start', id } satisfies HelperMessage);
+        process.send!(message);
+      }
     }).catch(close);
   });
   // Keep the event loop alive until the parent closes the IPC channel.
@@ -166,6 +182,7 @@ export function createLarkToolLoopbackTransport(options: {
     resolve: (response: LarkToolLoopbackResponse) => void;
     reject: (error: Error) => void;
     timer: NodeJS.Timeout;
+    responseStarted: boolean;
   }>();
 
   const transportError = (name: 'AbortError' | 'Error'): Error => {
@@ -188,6 +205,16 @@ export function createLarkToolLoopbackTransport(options: {
     const entry = pending.get(id);
     // A response may legitimately arrive after the parent's deadline expired.
     if (!entry) return;
+    if (message.type === 'response-start') {
+      if (entry.responseStarted) return failChild();
+      entry.responseStarted = true;
+      clearTimeout(entry.timer);
+      entry.timer = setTimeout(() => {
+        pending.delete(id);
+        entry.reject(transportError('AbortError'));
+      }, RESPONSE_TRANSFER_TIMEOUT_MS);
+      return;
+    }
     if (message.type === 'response' && Number.isSafeInteger(message.status)
       && Number(message.status) >= 100 && Number(message.status) <= 599 && typeof message.body === 'string') {
       pending.delete(id);
@@ -240,8 +267,8 @@ export function createLarkToolLoopbackTransport(options: {
         const timer = setTimeout(() => {
           pending.delete(id);
           rejectRequest(transportError('AbortError'));
-        }, input.timeoutMs + 250);
-        pending.set(id, { resolve: resolveRequest, reject: rejectRequest, timer });
+        }, input.timeoutMs + RESPONSE_CONTROL_GRACE_MS);
+        pending.set(id, { resolve: resolveRequest, reject: rejectRequest, timer, responseStarted: false });
         const message: RequestMessage = { type: 'request', id, ...input };
         try {
           target.send(message, error => {

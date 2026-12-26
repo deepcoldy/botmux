@@ -7,6 +7,7 @@ import {
   larkToolLoopbackHelperEnvironment,
   type LarkToolLoopbackRequest,
 } from '../src/core/lark-tool-loopback-transport.js';
+import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 
 class FakeChild extends EventEmitter {
   readonly sent: Array<Record<string, unknown>> = [];
@@ -16,7 +17,10 @@ class FakeChild extends EventEmitter {
     this.sent.push(message);
     if (message.type === 'close') queueMicrotask(() => this.emit('exit', 0));
     if (this.autoRespond && message.type === 'request') {
-      queueMicrotask(() => this.emit('message', { type: 'response', id: message.id, status: 200, body: '{"ok":true}' }));
+      queueMicrotask(() => {
+        this.emit('message', { type: 'response-start', id: message.id });
+        this.emit('message', { type: 'response', id: message.id, status: 200, body: '{"ok":true}' });
+      });
     }
     callback?.(null);
     return true;
@@ -33,12 +37,19 @@ function fixture() {
   const transport = createLarkToolLoopbackTransport({ useHelper: true, spawnHelper: () => child as unknown as ChildProcess });
   return { child, transport };
 }
+function observe<T>(promise: Promise<T>) {
+  return promise.then(
+    value => ({ status: 'fulfilled' as const, value }),
+    error => ({ status: 'rejected' as const, error }),
+  );
+}
 
 describe('lark-tool loopback helper IPC', () => {
   it('matches responses by request id and rejects malformed helper output', async () => {
     const first = fixture();
     const success = first.transport.request(request);
     const id = first.child.sent[0].id;
+    first.child.emit('message', { type: 'response-start', id });
     first.child.emit('message', { type: 'response', id, status: 200, body: '{"ok":true}' });
     await expect(success).resolves.toEqual({ status: 200, body: '{"ok":true}' });
     await first.transport.close();
@@ -52,19 +63,70 @@ describe('lark-tool loopback helper IPC', () => {
   });
 
   it('fails pending calls when the helper exits and ignores a late timed-out response', async () => {
-    const exited = fixture();
-    const pending = exited.transport.request(request);
-    exited.child.emit('exit', 1);
-    await expect(pending).rejects.toThrow('lark_tool_loopback_transport_failed');
-    await exited.transport.close();
+    vi.useFakeTimers();
+    try {
+      const exited = fixture();
+      const pending = exited.transport.request(request);
+      exited.child.emit('exit', 1);
+      await expect(pending).rejects.toThrow('lark_tool_loopback_transport_failed');
+      await exited.transport.close();
 
-    const late = fixture();
-    await expect(late.transport.request({ ...request, timeoutMs: 20 })).rejects.toMatchObject({ name: 'AbortError' });
-    late.child.emit('message', { type: 'response', id: late.child.sent[0].id, status: 200, body: 'late' });
-    late.child.autoRespond = true;
-    await expect(late.transport.request(request)).resolves.toEqual({ status: 200, body: '{"ok":true}' });
-    await late.transport.close();
+      const late = fixture();
+      const timedOut = late.transport.request({ ...request, timeoutMs: 20 });
+      const observedTimeout = observe(timedOut);
+      await vi.advanceTimersByTimeAsync(6_000);
+      expect(await observedTimeout).toMatchObject({ status: 'rejected', error: { name: 'AbortError' } });
+      late.child.emit('message', { type: 'response', id: late.child.sent[0].id, status: 200, body: 'late' });
+      late.child.autoRespond = true;
+      await expect(late.transport.request(request)).resolves.toEqual({ status: 200, body: '{"ok":true}' });
+      await late.transport.close();
+    } finally {
+      vi.useRealTimers();
+    }
   });
+  it('keeps direct and helper results equivalent for a large body across response phases', async () => {
+    const body = 'x'.repeat(Math.ceil(8 * 1024 * 1024 / 3) * 4);
+    const largeRequest = { ...request, timeoutMs: 5_000 };
+    const previous = __setLoopbackTransportForTests(async () => new Response(body, { status: 200 }));
+    const direct = createLarkToolLoopbackTransport({ useHelper: false });
+    try {
+      await expect(direct.request(largeRequest)).resolves.toEqual({ status: 200, body });
+    } finally {
+      __setLoopbackTransportForTests(previous);
+      await direct.close();
+    }
+
+    vi.useFakeTimers();
+    try {
+      const { child, transport } = fixture();
+      const pending = transport.request(largeRequest);
+      const observed = observe(pending);
+      await vi.advanceTimersByTimeAsync(5_500);
+      child.emit('message', { type: 'response-start', id: child.sent[0].id });
+      await vi.advanceTimersByTimeAsync(1_000);
+      child.emit('message', { type: 'response', id: child.sent[0].id, status: 200, body });
+      expect(await observed).toEqual({ status: 'fulfilled', value: { status: 200, body } });
+      await transport.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('keeps a bounded transfer watchdog after response-start', async () => {
+    vi.useFakeTimers();
+    try {
+      const { child, transport } = fixture();
+      const pending = transport.request(request);
+      const observed = observe(pending);
+      child.emit('message', { type: 'response-start', id: child.sent[0].id });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(await observed).toMatchObject({ status: 'rejected', error: { name: 'AbortError' } });
+      await transport.close();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('closes without the fallback wait when the helper already exited', async () => {
     vi.useFakeTimers();
     try {

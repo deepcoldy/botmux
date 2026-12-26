@@ -15,6 +15,7 @@ interface HarnessResult {
   direct: ProbeBody & { status: number };
   helper: ProbeBody & { status: number };
   cross: ProbeBody & { status: number };
+  protocol: Array<{ id?: unknown; type?: unknown }>;
   concurrent: Array<ProbeBody & { status: number }>;
 }
 
@@ -46,6 +47,8 @@ describe.skipIf(process.platform !== 'linux')('non-dumpable lark-tool runner loo
       expect(result.helper.peer.ok).toBe(true);
       expect(result.helper.turnId).toBe('om_helper_turn');
       expect(result.helper.peer.peer?.pid).not.toBe(result.runnerPid);
+      expect(result.protocol.filter(message => message.id === 1).map(message => message.type))
+        .toEqual(['response-start', 'response']);
       expect(result.cross.status).toBe(403);
       expect(result.cross.peer.ok).toBe(true);
       expect(result.cross.proofRefusal).toContain('no trusted root reached');

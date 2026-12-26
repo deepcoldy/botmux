@@ -8,6 +8,7 @@ import { attestCurrentExecutionLoopbackPeer } from '../../src/core/current-actor
 import { readProcStart, resolveLoopbackPeerProcesses } from '../../src/core/loopback-peer-process.js';
 import {
   createLarkToolLoopbackTransport,
+  spawnLarkToolLoopbackHelper,
   type LarkToolLoopbackResponse,
 } from '../../src/core/lark-tool-loopback-transport.js';
 import { loopbackFetch } from '../../src/core/loopback-fetch.js';
@@ -105,7 +106,20 @@ async function runNonDumpableRunner(port: number): Promise<void> {
     method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', signal: AbortSignal.timeout(20_000),
   });
   const direct = { status: directResponse.status, ...await directResponse.json() as Record<string, unknown> };
-  const transport = createLarkToolLoopbackTransport({ useHelper: true });
+  const protocol: Array<{ id?: unknown; type?: unknown }> = [];
+  const transport = createLarkToolLoopbackTransport({
+    useHelper: true,
+    spawnHelper: () => {
+      const child = spawnLarkToolLoopbackHelper();
+      child.on('message', value => {
+        if (value && typeof value === 'object') {
+          const message = value as { id?: unknown; type?: unknown };
+          protocol.push({ id: message.id, type: message.type });
+        }
+      });
+      return child;
+    },
+  });
   try {
     const request = (path: string): Promise<LarkToolLoopbackResponse> => transport.request({
       url: `${origin}${path}`, method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}', timeoutMs: 20_000,
@@ -116,7 +130,7 @@ async function runNonDumpableRunner(port: number): Promise<void> {
     const cross = { status: crossResponse.status, ...JSON.parse(crossResponse.body) as Record<string, unknown> };
     const concurrent = await Promise.all(Array.from({ length: 4 }, () => request('/helper')));
     console.log(JSON.stringify({
-      dumpable: libc.dumpable(), runnerPid: process.pid, direct, helper, cross,
+      dumpable: libc.dumpable(), runnerPid: process.pid, direct, helper, cross, protocol,
       concurrent: concurrent.map(response => ({ status: response.status, ...JSON.parse(response.body) as Record<string, unknown> })),
     }));
   } finally {
