@@ -14,6 +14,7 @@ import {
   ReplyDeliverySection,
   SessionTagSection,
   StartupCommandsSection,
+  TriggerUserAuthSection,
   patchCardPrefsFromBody,
   serializeCardPrefSave,
   type PatchBot,
@@ -144,6 +145,55 @@ describe('QuotaFallbackChainSection', () => {
     await act(async () => { await h.root.findByProps({ 'data-action': 'save-quota-fallback-chain' }).props.onClick(); });
     expect(h.saves()).toEqual([]);
     expect(h.patchBot).not.toHaveBeenCalled();
+  });
+});
+
+describe('TriggerUserAuthSection', () => {
+  function renderSection(policy: Record<string, unknown>) {
+    const saves: Array<{ url: string; body: any }> = [];
+    vi.stubGlobal('fetch', vi.fn(async (url: any, init?: RequestInit) => {
+      const href = String(url);
+      if (href.endsWith('/trigger-user-auth-status')) {
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }
+      if (init?.method === 'PUT' && href.endsWith('/trigger-user-auth')) {
+        const body = JSON.parse(String(init.body));
+        saves.push({ url: href, body });
+        return new Response(JSON.stringify({ ok: true, triggerUserAuth: body.triggerUserAuth }), { status: 200 });
+      }
+      return new Response('{}', { status: 404 });
+    }));
+    const patchBot = vi.fn();
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(TriggerUserAuthSection, {
+        bot: { larkAppId: 'cli_talk_principal', triggerUserAuth: policy } as any,
+        patchBot,
+      }));
+    });
+    activeRenderers.push(renderer);
+    return { renderer, saves, patchBot };
+  }
+
+  it('saves the talk-only principal switch with the full policy', async () => {
+    const h = renderSection({ enabled: true, tools: ['bytedcli'] });
+    const toggle = () => h.renderer.root.findByProps({
+      'data-action': 'toggle-trigger-user-auth-allow-talk-principal',
+    });
+    expect(toggle().props.checked).toBe(false);
+
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true } });
+    });
+
+    expect(h.saves.at(-1)?.body.triggerUserAuth).toMatchObject({
+      enabled: true,
+      tools: ['bytedcli'],
+      allowTalkPrincipal: true,
+    });
+    expect(h.patchBot).toHaveBeenCalledWith('cli_talk_principal', {
+      triggerUserAuth: expect.objectContaining({ allowTalkPrincipal: true }),
+    });
   });
 });
 
