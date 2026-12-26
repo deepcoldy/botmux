@@ -414,10 +414,11 @@ describe('R2 review fixes — native Swift structural guards', () => {
 describe('prepare-macos-desktop-binaries.sh — control flow with stub toolchain', () => {
   const scriptPath = resolve(ROOT, 'scripts/prepare-macos-desktop-binaries.sh');
 
-  function harness(lipoMode: 'correct' | 'always-arm64') {
+  function harness(lipoMode: 'correct' | 'always-arm64', hostArch: 'arm64' | 'x64' = 'arm64') {
     const root = mkdtempSync(join(tmpdir(), 'pr4332-prepare-'));
     const bin = join(root, 'bin');
     const dist = join(root, 'dist-bin');
+    const compileLog = join(root, 'compile.log');
     mkdirSync(bin, { recursive: true });
     mkdirSync(dist, { recursive: true });
 
@@ -428,6 +429,7 @@ describe('prepare-macos-desktop-binaries.sh — control flow with stub toolchain
       '#!/usr/bin/env bash',
       'set -euo pipefail',
       'if [ "${1:-}" = "run" ]; then exit 0; fi',
+      'printf \'%s\\n\' "$*" >> "$BUN_COMPILE_LOG"',
       'prev=""',
       'for a in "$@"; do',
       '  if [ "$prev" = "--out" ]; then mkdir -p "$(dirname "$a")"; : > "$a"; chmod +x "$a"; fi',
@@ -436,6 +438,12 @@ describe('prepare-macos-desktop-binaries.sh — control flow with stub toolchain
       'exit 0',
     ].join('\n'));
     chmodSync(bunStub, 0o755);
+
+    // Stub only the host-arch query; the real script uses the same Node probe
+    // as the normal tag-push builder to decide which target is cross-compiled.
+    const nodeStub = join(bin, 'node');
+    writeFileSync(nodeStub, `#!/usr/bin/env bash\nprintf '%s\\n' '${hostArch}'\n`);
+    chmodSync(nodeStub, 0o755);
 
     // Stub lipo: report the Mach-O arch the real tool would print for the
     // output path (x64 asset -> x86_64), or force arm64 to trigger the gate.
@@ -453,12 +461,16 @@ describe('prepare-macos-desktop-binaries.sh — control flow with stub toolchain
     ].join('\n'));
     chmodSync(lipoStub, 0o755);
 
-    return { root, bin, dist };
+    return { root, bin, dist, compileLog };
   }
 
   function runPrepare(h: ReturnType<typeof harness>) {
     return execFileSync('bash', [scriptPath, h.dist], {
-      env: { ...process.env, PATH: `${h.bin}${process.env.PATH ? `:${process.env.PATH}` : ''}` },
+      env: {
+        ...process.env,
+        PATH: `${h.bin}${process.env.PATH ? `:${process.env.PATH}` : ''}`,
+        BUN_COMPILE_LOG: h.compileLog,
+      },
       encoding: 'utf-8',
     });
   }
@@ -471,6 +483,26 @@ describe('prepare-macos-desktop-binaries.sh — control flow with stub toolchain
       expect(out).toContain('botmux-darwin-x64 (x86_64)');
       expect(existsSync(join(h.dist, 'botmux-darwin-arm64'))).toBe(true);
       expect(existsSync(join(h.dist, 'botmux-darwin-x64'))).toBe(true);
+    } finally {
+      rmSync(h.root, { recursive: true, force: true });
+    }
+  });
+
+  it.each([
+    { hostArch: 'arm64' as const, crossArch: 'x64' as const },
+    { hostArch: 'x64' as const, crossArch: 'arm64' as const },
+  ])('passes --no-aot only to the cross target on a $hostArch host', ({ hostArch, crossArch }) => {
+    const h = harness('correct', hostArch);
+    try {
+      runPrepare(h);
+      const commands = readFileSync(h.compileLog, 'utf8').trim().split('\n');
+      expect(commands).toHaveLength(2);
+      const nativeCompile = commands.find((line) => line.includes(`--target bun-darwin-${hostArch} `));
+      const crossCompile = commands.find((line) => line.includes(`--target bun-darwin-${crossArch} `));
+      expect(nativeCompile).toBeDefined();
+      expect(crossCompile).toBeDefined();
+      expect(nativeCompile!).not.toMatch(/(?:^|\s)--no-aot(?:\s|$)/);
+      expect(crossCompile!).toMatch(/(?:^|\s)--no-aot(?:\s|$)/);
     } finally {
       rmSync(h.root, { recursive: true, force: true });
     }

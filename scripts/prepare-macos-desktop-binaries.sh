@@ -32,6 +32,7 @@ mkdir -p "$DIST_DIR"
 # the single-file compile, matching the `bun-binary-darwin` CI leg.
 NODE_OPTIONS=--max-old-space-size=6144 bun run build
 
+host_arch="$(node -p 'process.arch')"
 for arch in arm64 x64; do
   # Loop keys are the Bun/asset arch names (arm64/x64); `lipo -archs` reports
   # the Mach-O arch (arm64 / x86_64). Keep this mapping identical to
@@ -45,7 +46,13 @@ for arch in arm64 x64; do
   esac
   out="$DIST_DIR/botmux-darwin-$arch"
   echo "▶ building botmux-darwin-$arch from the pinned tag source"
-  bun scripts/build-bun-binary.mjs --target "bun-darwin-$arch" --out "$out"
+  compile_mode=()
+  if [ "$arch" != "$host_arch" ]; then
+    # Match the normal tag-push builder: Bun 1.5 AOT only supports the native
+    # OS/arch, so the other darwin target must use the legacy JIT runtime.
+    compile_mode=(--no-aot)
+  fi
+  bun scripts/build-bun-binary.mjs --target "bun-darwin-$arch" --out "$out" "${compile_mode[@]}"
   chmod +x "$out"
   got="$(lipo -archs "$out" | tr -d '[:space:]')"
   [ "$got" = "$macho_arch" ] || {

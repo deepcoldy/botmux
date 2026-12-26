@@ -221,6 +221,9 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
     expect(jobRuns('desktop-retry', { results: cancelled })).toBe(true);
     expect(jobs['desktop-retry']['runs-on']).toBe('macos-26');
     expect(jobs['desktop-retry'].environment).toBe('macos-signing');
+    expect(JSON.stringify(jobs['desktop-retry'].steps)).not.toContain('prepare-macos-desktop-binaries.sh');
+    const signedCli = (jobs['desktop-retry'].steps ?? []).find((s) => s.name === 'Download signed darwin CLI binaries');
+    expect(signedCli?.with?.name).toBe('bun-binaries-darwin');
     for (const desktopResult of ['success', 'failure', 'skipped']) {
       expect(jobRuns('desktop-retry', { results: { ...cancelled, desktop: desktopResult } })).toBe(false);
     }
