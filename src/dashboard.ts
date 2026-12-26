@@ -1,9 +1,13 @@
 import { parseByteRange } from './core/decision-board/files.js';
 import { resolveBotLoopBreaker } from './core/bot-loop-breaker-config.js';
 import { WecomDashboard } from './dashboard/wecom/index.js';
-import { DingtalkDashboard } from './dashboard/dingtalk/index.js';
-import { DingtalkDashboardError } from './dashboard/dingtalk/config.js';
+import { detectLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
+import {
+  acceptsPackedSessionPage,
+  packSessionRows,
+  projectSessionRowsForList,
+} from './dashboard/session-list-transport.js';
 import { DEFAULT_SESSION_TITLE_MODE, type SessionTitleMode } from './core/session-title-mode.js';
 import { createSessionContentSearch } from './dashboard/session-content-search.js';
 import { TopicIndexError } from './services/topic-search/query.js';
@@ -89,6 +93,7 @@ import {
   roleWriteShouldInvalidate,
   type GroupsMatrix,
 } from './dashboard/groups-matrix-snapshot.js';
+import { createInsightsSummaryCache } from './dashboard/insights-summary-cache.js';
 import {
   parseDashboardAskAnswerRequest,
   proxyDashboardAskAnswer,
@@ -149,13 +154,16 @@ import {
   resolveApiTokensPath,
 } from './dashboard/api-tokens.js';
 import { BOT_PROXY_ROUTES, handleDaemonProxyRoute, handleOncallImprovementProxy, type DaemonProxyDeps } from './dashboard/daemon-proxy-routes.js';
+import { hasSchedulePreconditionMutation, isHostOwnerOnlyPluginManagementRoute } from './dashboard/host-owner-guards.js';
 import { handleBotMemoryProxy } from './dashboard/bot-memory-proxy.js';
 import { handleTriggerUserAuthProxy } from './dashboard/trigger-user-auth-api.js';
 import { handleSchedulePersonalRunAuthorizationProxy } from './dashboard/schedule-personal-run-authorization-api.js';
 import { handleSessionEnvRoute } from './dashboard/session-env-api.js';
+import { handleHostFilesystemListRoute } from './dashboard/host-filesystem-api.js';
 import { handleNativeSlashCommandsProxy } from './dashboard/native-slash-commands-proxy.js';
 import { handleConnectorApi } from './dashboard/connector-api.js';
 import { decisionBoardAccess, decisionBoardEntryRedirect, handleDecisionBoardApi } from './dashboard/decision-board-api.js';
+import { sessionHistoryRedirect } from './core/session-history-route.js';
 import { handleTaskRoutingApi } from './dashboard/task-routing-api.js';
 import { handleSuperAgentApi } from './dashboard/superagent-api.js';
 import { SUPERAGENT_EXTERNAL_INBOUND_ROUTE } from './core/superagent/service.js';
@@ -196,10 +204,12 @@ import {
 import { handleUsageAnalyticsApi } from './dashboard/usage-analytics-api.js';
 import { canUseSubstituteRouteBot, handleSubstituteRoutesApi } from './dashboard/substitute-routes-api.js';
 import { createUsageAnalytics } from './services/usage-analytics.js';
+import { createLocalUsageCallerResolver } from './services/usage-caller-resolver.js';
 import { handleFeedbackAnalyticsApi } from './dashboard/feedback-analytics-api.js';
 import { handleFeedbackStorageApi } from './dashboard/feedback-storage-api.js';
 import { handleBytedcliAuditApi } from './dashboard/bytedcli-audit-api.js';
 import { handleBytedcliFailureReportsApi } from './dashboard/bytedcli-failure-reports-api.js';
+import { localSessionHistoryAllowed, localHistoryResponsePermitted } from './dashboard/session-history-local.js';
 import { handleBytedcliConfigApi } from './dashboard/bytedcli-config-api.js';
 import { handleFeedbackExtensionApi } from './dashboard/feedback-extension-api.js';
 import { getFeedbackStorage, closeFeedbackStorage } from './services/feedback-storage.js';
@@ -278,10 +288,12 @@ import {
 } from './dashboard/model-catalog-request.js';
 import { loadCodexServiceTierCatalog } from './services/codex-service-tier-catalog.js';
 import { checkCliAvailability, preliminaryCliAvailability } from './setup/cli-availability.js';
+import { validateNewBotWorkingDir } from './core/working-dir.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
-import { applyGlobalSessionEnvOps, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, mergeDashboardConfig, mergeGlobalConfig, readBuiltinCodexUpdateSource, readGlobalConfig, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { applyGlobalSessionEnvOps, assertGlobalConfigReadable, isWorkflowFeatureEnabled, workflowNodeExecutorMode, globalConfigPath, ignoredScheduleBotGrantCount, invalidateGlobalConfigCache, isRemoteAccessEnabled, mergeDashboardConfig, readBuiltinCodexUpdateSource, readGlobalConfig, updateGlobalConfigBlock, type MaintenanceConfig, type PersonalSubstituteGlobalConfig, type RepoPickerMode, type ScheduleBotGrant, type WhiteboardConfig, type SessionCleanupHours } from './global-config.js';
+import { personalSubstituteRevision } from './core/personal-substitute-revision.js';
 import { migratePersonalSubstitute, defaultPersonalSubstituteMigrationDeps } from './services/personal-substitute-migration.js';
-import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES } from './core/personal-substitute-config.js';
+import { DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE, effectivePersonalSubstituteTriggerPrefixes } from './core/personal-substitute-config.js';
 import { substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
 import { validatePersonalSubstituteTargetBot } from './core/personal-substitute-target-policy.js';
 import { resolveOAuthRedirectBase, type OAuthRedirectBaseSource } from './utils/oauth-redirect.js';
@@ -315,7 +327,13 @@ import type { WorkspaceMetadata } from './core/workspace-metadata.js';
 import { deleteWhiteboard, listWhiteboards, readWhiteboard, whiteboardEnabled } from './services/whiteboard-store.js';
 import { isLocalDevInstall, botmuxVersionAt, diskVersionAt, botmuxCliEntryAt, botmuxInstallRoot, bakedBinaryVersion } from './utils/install-info.js';
 import { formatRunningDaemonsRestartSummary } from './utils/daemon-version-display.js';
-import { checkNode, detectBotmuxInstalls, resolveCurrentVersion, resolveCurrentVersionAt } from './utils/install-diagnostics.js';
+import {
+  checkNode,
+  detectBotmuxInstalls,
+  resolveCurrentVersion,
+  resolveCurrentVersionAt,
+  invalidateResolveCurrentVersionCache,
+} from './utils/install-diagnostics.js';
 import {
   fetchLatestVersion,
   fetchReleaseLatestVersion,
@@ -375,6 +393,7 @@ import { SourceReleaseInstall } from './core/source-release-install.js';
 import {
   applySettingsWrite,
   defaultSettingsWriteApplierDeps,
+  hasHostOwnerOnlySettingsKey,
   hasResolvedCodexNotifierRecipient,
   resolveCodexNotifierRecipientView,
   resolveGroupCreationSettings,
@@ -412,10 +431,14 @@ import {
   buildSkillInstallAuditSummary,
   installLocalSkillCopiesAsync,
   installLocalSkillLinks,
+  MAX_SKILL_CONTENT_BYTES,
+  MAX_SKILL_CONTENT_REQUEST_BYTES,
+  readInstalledSkillContent,
   readSkillRegistry,
   recoverLocalSkillCopyTransactions,
   removeInstalledSkill,
   removeInstalledSkills,
+  saveInstalledSkillContent,
   sweepStoreTrash,
   updateInstalledSkillAsync,
 } from './services/skill-registry-store.js';
@@ -487,13 +510,21 @@ import {
   readPlatformBindings,
   readPlatformBindingByUrl,
   addPendingPlatformRemoval,
+  addPendingPlatformRemovals,
   removePendingPlatformRemoval,
   readPendingPlatformRemovals,
   removePlatformBinding,
+  onPlatformBindingAuthScopeChange,
+  platformBindingAuthScopeOrigin,
   type PlatformBinding,
 } from './platform/binding.js';
 import { startPlatformTunnelClient, type PlatformTeamSyncMessage } from './platform/tunnel-client.js';
 import { readPlatformBotsInfo } from './platform/bots-info.js';
+import { probeLarkCapabilities } from './platform/lark-capabilities-client.js';
+import {
+  handlePersonalSubstitutePlatformStatusApi,
+  validatePersonalSubstitutePlatformConfig,
+} from './dashboard/personal-substitute-platform-api.js';
 import { PlatformTunnelSupervisor } from './platform/tunnel-supervisor.js';
 import {
   HostedTunnelStateReporter,
@@ -645,7 +676,9 @@ const BOT_DEFAULTS_IPC_TIMEOUT_MS = 1_500;
 // holding the aggregate forever.
 const ROLE_PROFILE_IPC_TIMEOUT_MS = 5_000;
 const BOTS_JSON_PATH = resolveBotsConfigFile();
-const queryDashboardUsage = createUsageAnalytics();
+const queryDashboardUsage = createUsageAnalytics(undefined, {
+  resolveCaller: createLocalUsageCallerResolver(),
+});
 const REGISTRY_DIR = join(resolveBotmuxDataDir(), 'dashboard-daemons');
 // The dashboard probes upward if its configured port is busy (e.g. a second
 // botmux instance on this host). The actually-bound port is persisted here so
@@ -755,7 +788,6 @@ const wecom = new WecomDashboard({
   isAuthSessionLive: terminalAuthSessionLive,
   dashboardPort: () => boundDashboardPort,
 });
-const dingtalk = new DingtalkDashboard();
 const terminalControl = new TerminalControlManager({
   secret: SECRET,
   audit: dashboardControlAudit,
@@ -872,7 +904,7 @@ function dashboardRequestIdentity(
     actorHeader: req.headers['x-botmux-actor'],
     scopesHeader: req.headers['x-botmux-scopes'],
     platformMachineId: platformBinding?.machineId ?? null,
-    platformUrl: platformBinding?.platformUrl ?? null,
+    platformUrl: resolution.authScopePlatformUrl ?? platformBinding?.platformUrl ?? null,
     platformActorScope: platformDashboardActorScope,
     legacyAuthSessionId: legacyDashboardAuthSessionId,
     h5: dashboardH5Auth.resolve(req),
@@ -1568,6 +1600,28 @@ const sessionPresentation = createSessionPresentationCoordinator(aggregator, asy
 const groupsMatrixSnapshot = createGroupsMatrixSnapshot(buildGroupsMatrix, {
   onRefreshError: error => logger.warn(`[dashboard] groups matrix refresh failed: ${String(error)}`),
 });
+async function buildAggregatedInsightsSummary(limit: number): Promise<SafeInsightOverview> {
+  // Per-daemon timeout + isolate failures: an upstream insight parse can be
+  // heavy, so a slow/hung daemon must not stall the aggregated summary. A
+  // timed-out / errored chunk drops to null and is filtered out below.
+  const chunks = await Promise.all(registry.list().map(async d => {
+    try {
+      const upstream = await proxyToDaemon(d.larkAppId, `/api/insights/summary?limit=${limit}`, {
+        method: 'GET',
+        signal: AbortSignal.timeout(INSIGHT_FANOUT_TIMEOUT_MS),
+      });
+      if (!upstream.ok) return null;
+      const body = await upstream.json().catch(() => null) as { overview?: SafeInsightOverview } | null;
+      return body?.overview ?? null;
+    } catch {
+      return null;
+    }
+  }));
+  return mergeSafeInsightOverviews(chunks.filter((x): x is SafeInsightOverview => !!x), { limit });
+}
+const insightsSummaryCache = createInsightsSummaryCache(buildAggregatedInsightsSummary, {
+  onRefreshError: error => logger.warn(`[dashboard] insights summary refresh failed: ${String(error)}`),
+});
 let groupsRosterSignature = botsRosterSignature(registry.list());
 registry.on((online) => {
   const next = botsRosterSignature(online);
@@ -1861,7 +1915,7 @@ interface ResolvedDashboardSettings {
     }>;
     targetDaemonOnline: boolean;
   };
-  personalSubstitute: Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
+  personalSubstitute: { revision: string } & Omit<PersonalSubstituteGlobalConfig, 'targetBotAppId'> & {
     targetBotAppId: string | null;
     botOptions: Array<{
       larkAppId: string;
@@ -1870,6 +1924,7 @@ interface ResolvedDashboardSettings {
       online: boolean;
       legacyReplyAsOwner: boolean;
       readOnlySupported: boolean;
+      ownerGroupFollow: { enabled: boolean };
       /** Safe, already-resolved owner suggestion for this app; never a write. */
       defaultOwnerTarget?: SubstituteTarget;
     }>;
@@ -2092,6 +2147,7 @@ function personalSubstituteBotOptions(
       online: onlineByAppId.has(bot.larkAppId),
       legacyReplyAsOwner: bot.substituteMode?.replyAsOwner === true,
       readOnlySupported: substituteReadOnlySupportReason(bot) === undefined,
+      ownerGroupFollow: { enabled: bot.ownerGroupFollow?.enabled === true },
       ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
     };
   });
@@ -2617,9 +2673,9 @@ async function preflightVcMeetingBot(appId: string): Promise<{ ok: true } | { ok
 function resolveDashboardSettings(): ResolvedDashboardSettings {
   const global = readGlobalConfig();
   const dashboard = global.dashboard ?? {};
-  const remoteAccess = global.remoteAccess === true;
-  // Use the same config snapshot for both switches: an environment override in
-  // isRemoteAccessEnabled() must not make this display disagree with the write.
+  // 展示值与所有链接派生点同源：已绑定且未显式 false 才为 true（缺省随绑定默认开）。
+  // 同一个布尔再传给 OAuth 回调派生，保证设置开关、回调基址与实际链接口径一致。
+  const remoteAccess = isRemoteAccessEnabled();
   const oauthRedirect = resolveOAuthRedirectBase({ global, remoteAccess });
   const codexNotifier = resolveCodexNotifierConfig();
   const botSnapshot = settingsBotSnapshot();
@@ -2691,6 +2747,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
     },
     personalSubstitute: {
       ...personalSubstitute,
+      revision: personalSubstituteRevision(personalSubstitute),
       enabled: personalSubstitute?.enabled === true,
       targetBotAppId: personalSubstitute?.targetBotAppId ?? null,
       enableGroup: personalSubstitute?.enableGroup !== false,
@@ -2702,7 +2759,7 @@ function resolveDashboardSettings(): ResolvedDashboardSettings {
       topicActiveSessionTrigger: personalSubstitute?.topicActiveSessionTrigger !== false,
       disableControlCard: personalSubstitute?.disableControlCard === true,
       requireMention: personalSubstitute?.requireMention !== false,
-      triggerPrefixes: personalSubstitute?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES],
+      triggerPrefixes: effectivePersonalSubstituteTriggerPrefixes(personalSubstitute),
       groupRequirePrefix: personalSubstitute?.groupRequirePrefix !== false,
       dmRequirePrefix: personalSubstitute?.dmRequirePrefix !== false,
       ownerSendSignature: personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
@@ -2836,6 +2893,14 @@ async function disableCrossPrincipalInterruptionOnAllDaemons(): Promise<void> {
 // the board and its authenticated event streams, never the settings document.
 const currentTitleMode = () => readGlobalConfig().dashboard?.sessionTitleMode ?? DEFAULT_SESSION_TITLE_MODE;
 const titleModeListeners = new Set<() => void>();
+const personalSubstitutePlatformApiDeps = {
+  readPersonal: () => readGlobalConfig().personalSubstitute,
+  loadBot: (appId: string) => loadBotConfigs().find(bot => bot.larkAppId === appId),
+  readBinding: (platformUrl?: string) => platformUrl === undefined
+    ? readPlatformBinding()
+    : readPlatformBindingByUrl(platformUrl),
+  probe: probeLarkCapabilities,
+};
 const settingsWriteApplierDeps = defaultSettingsWriteApplierDeps(
   resolveDashboardSettings,
   reloadLocaleOnAllDaemons,
@@ -2845,6 +2910,8 @@ settingsWriteApplierDeps.isAutoUpdateSupportedInstall = dashboardAutoUpdateSuppo
 settingsWriteApplierDeps.validateCodexNotifierTargetBotAppId = validateCodexNotifierTargetBotAppId;
 settingsWriteApplierDeps.validateHostOverloadAlertTargetBotAppId = validateHostOverloadAlertTargetBotAppId;
 settingsWriteApplierDeps.validatePersonalSubstituteTarget = validatePersonalSubstituteTarget;
+settingsWriteApplierDeps.validatePersonalSubstitutePlatform = config =>
+  validatePersonalSubstitutePlatformConfig(config, personalSubstitutePlatformApiDeps);
 settingsWriteApplierDeps.runConfigMutation = mutation => runDurableConfigMutation({
   scope: 'global',
   path: globalConfigPath(),
@@ -3206,6 +3273,9 @@ async function runLocalDevUpdate(forceToken?: string): Promise<{ dir: string; ch
     throw e;
   }
   const after = gitHeadSha(dir);
+  // The update rewrites HEAD/refs in this same process; drop the cached
+  // describe result for this checkout before reading the post-update version.
+  invalidateResolveCurrentVersionCache(dir);
   const newVersion = resolveCurrentVersionAt(dir);
   return { dir, changed: before === '' || after === '' ? true : before !== after, oldVersion, newVersion, head: after, backupRef };
 }
@@ -3790,11 +3860,22 @@ async function writeGlobalPluginBinding(pluginId: string, enabled: boolean): Pro
     path: globalConfigPath(),
     mutation: async () => {
       invalidateGlobalConfigCache();
-      const current = normalizePluginIdList(readGlobalConfig().plugins) ?? [];
-      assertPluginBindingTransition(pluginId, enabled, current);
-      if (enabled) materializePlugin(pluginId);
-      const next = enabled ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
-      mergeGlobalConfig({ plugins: next.length > 0 ? next : null });
+      // Compose from the latest on-disk plugins list inside the global lock so
+      // two concurrent enable/disable toggles cannot overwrite each other's id
+      // (#5997). Validation/materialization stay in the same critical section
+      // and still abort the write when the transition is illegal.
+      updateGlobalConfigBlock('plugins', (rawPlugins) => {
+        // Fail fast on a corrupt/unreadable document BEFORE the materialize
+        // side effect: the helper's composition read is forgiving (returns {}),
+        // while mergeGlobalConfigUnlocked's strict read would only reject after
+        // this updater ran. Mirrors the pre-#5997 readGlobalConfig() failure.
+        assertGlobalConfigReadable();
+        const current = normalizePluginIdList(rawPlugins) ?? [];
+        assertPluginBindingTransition(pluginId, enabled, current);
+        if (enabled) materializePlugin(pluginId);
+        const next = enabled ? addPluginId(current, pluginId) : removePluginId(current, pluginId);
+        return next.length > 0 ? next : null;
+      });
     },
   });
 }
@@ -3841,9 +3922,14 @@ async function handlePluginManagementApi(
   req: IncomingMessage,
   res: ServerResponse,
   url: URL,
+  legacyAuthed: boolean,
 ): Promise<boolean> {
   if (req.method === 'GET' && url.pathname === '/api/plugins') {
     return pluginJson(res, 200, await listDashboardPluginsPayload());
+  }
+
+  if (!legacyAuthed && isHostOwnerOnlyPluginManagementRoute(req.method ?? 'GET', url.pathname)) {
+    return pluginJson(res, 403, { ok: false, error: 'legacy_owner_required' });
   }
 
   const settingsMatch = url.pathname.match(/^\/api\/plugins\/([^/]+)\/settings$/);
@@ -4192,7 +4278,8 @@ type RetiredCliStartupBlock = { reason: 'retired_cli'; cliId: string; replacemen
  * the unavailable daemon to proxy its own configuration. */
 async function configuredBotDefaultsRecoveryRows(
   onlineAppIds: ReadonlySet<string>,
-  snapshot?: { configs: readonly BotConfig[]; raw: any[] },
+  snapshot: { configs: readonly BotConfig[]; raw: any[] } | undefined,
+  audience: { hostOwner: boolean },
 ): Promise<any[]> {
   try {
     const configs = snapshot?.configs ?? loadBotConfigs();
@@ -4267,8 +4354,8 @@ async function configuredBotDefaultsRecoveryRows(
           blockedUsersConfigured: Boolean(bot.blockedUsers?.length),
           // 离线行也要带上磁盘里的保存值（如竖放排版、默认关的 larkToolBinding），
           // 否则 daemon 不在线时 Dashboard 会把已保存的非默认态显示回默认态。
-          ...sparseOverridesFromRawBotConfig(rawEntry),
-        });
+          ...sparseOverridesFromRawBotConfig(rawEntry, audience),
+        }, undefined, audience);
         return {
           ...payload,
           botIndex,
@@ -5128,7 +5215,6 @@ const server = createServer(async (req, res) => {
   try {
     if (earlyGuardPluginProxyRequest(req, res)) return;
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
-    if (url.pathname.startsWith('/api/dingtalk/')) res.setHeader('Cache-Control', 'no-store');
 
     // Loopback self-identification (no auth): echoes this process's nonce so the
     // post-bind shadow check (listen-with-probe verifyBound) can distinguish our
@@ -5552,12 +5638,6 @@ const server = createServer(async (req, res) => {
           localPeer,
         });
     const { legacyAuthed, allowOwnerActor, canManageHost, workbenchOnlyIdentity, decision } = gateResult;
-    // Private platform diagnostics have a JSON 403 gate even when the generic
-    // Dashboard would redirect/401 a public or Workbench-only viewer.
-    if (url.pathname.startsWith('/api/dingtalk/')
-      && !(legacyAuthed && requestIdentity?.kind === 'legacy-dashboard')) {
-      return jsonRes(res, 403, { error: 'dingtalk_host_admin_required' });
-    }
     // `authed` is the HOST MANAGEMENT capability: the local management cookie, or
     // a platform co-manager the platform granted `dashboard:manage`. It is still
     // NOT "any valid Workbench/platform identity" — H5 authentication cannot widen
@@ -5598,8 +5678,15 @@ const server = createServer(async (req, res) => {
         h5: dashboardH5AuthConfig,
       })
       : null;
-    if (boardEntry) {
-      res.writeHead(302, { location: boardEntry, 'cache-control': 'no-store' });
+    const historyEntry = (req.method === 'GET' || req.method === 'HEAD') && decision.kind !== 'allow+set-cookie'
+      ? sessionHistoryRedirect(url.pathname)
+      : undefined;
+    const historyLogin = historyEntry && (!requestIdentity || requestIdentity.anonymous)
+      ? buildPlatformDashboardLoginUrl(url.pathname)
+      : undefined;
+    const dashboardEntry = boardEntry ?? historyLogin ?? historyEntry;
+    if (dashboardEntry) {
+      res.writeHead(302, { location: dashboardEntry, 'cache-control': 'no-store' });
       res.end();
       return;
     }
@@ -5760,6 +5847,20 @@ const server = createServer(async (req, res) => {
         return dashboardControlJson(res, 400, { ok: false, error: terminalControlMatch.error });
       }
       const sessionId = terminalControlMatch.sessionId;
+      const nativeTarget = url.searchParams.get('target') === 'native';
+      const nativeRow = aggregator.getSession(sessionId)?.nativeSessionWeb === true;
+      if (nativeTarget || nativeRow) {
+        if (req.method !== 'POST' || terminalControlMatch.action !== 'takeover') {
+          return dashboardControlJson(res, 409, { ok: false, error: 'terminal_external_only' });
+        }
+        if (requestIdentity.terminalCapability === 'readonly') {
+          return dashboardControlJson(res, 403, { ok: false, error: 'terminal_operation_forbidden' });
+        }
+        const owner = aggregator.ownerOf(sessionId);
+        if (!owner) return dashboardControlJson(res, 404, { ok: false, error: 'unknown_session' });
+        const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sessionId)}/write-link?target=native`, { method: 'GET' });
+        return dashboardControlJson(res, upstream.status, await upstream.json());
+      }
       const availability = terminalControlAvailability(sessionId);
       if (!availability.ok) {
         return dashboardControlJson(res, availability.status, { ok: false, error: availability.error });
@@ -5841,25 +5942,6 @@ const server = createServer(async (req, res) => {
         csrfValid: () => true,
       });
       if (handled) return;
-    }
-    if (url.pathname.startsWith('/api/dingtalk/')) {
-      const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
-      const csrfValid = req.method === 'GET'
-        || Boolean(hostAdmin && requestIdentity && enforceControlCsrf(req, res, requestIdentity));
-      if (!csrfValid) return; // enforceControlCsrf already wrote the no-store denial.
-      await dingtalk.handleConnectionsApi(req, res, url, {
-        hostAdmin, csrfValid,
-        readBody: async () => {
-          try { return await readJsonBody(req, 64 * 1024); }
-          catch (error) {
-            throw new DingtalkDashboardError(
-              error instanceof DashboardJsonBodyTooLargeError ? 413 : 400,
-              error instanceof DashboardJsonBodyTooLargeError ? 'dingtalk_body_too_large' : 'dingtalk_invalid_json',
-            );
-          }
-        },
-      });
-      return;
     }
     if (url.pathname.startsWith('/api/wecom/')) {
       const hostAdmin = legacyAuthed && requestIdentity?.kind === 'legacy-dashboard';
@@ -5970,7 +6052,7 @@ const server = createServer(async (req, res) => {
     }
 
     if ((url.pathname === '/api/plugins' || url.pathname.startsWith('/api/plugins/'))
-      && await handlePluginManagementApi(req, res, url)) {
+      && await handlePluginManagementApi(req, res, url, legacyAuthed)) {
       return;
     }
 
@@ -6100,7 +6182,10 @@ const server = createServer(async (req, res) => {
       ...(replicaPoolRegistry ? { registry: replicaPoolRegistry } : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
@@ -6148,7 +6233,10 @@ const server = createServer(async (req, res) => {
         : {}),
       localFallback: {
         localReplicaId: replicaPoolConfig.replicaId,
-        versionTag: readBotmuxVersion(),
+        // Lazy: constructing these route deps happens for every request before
+        // route matching; the git describe derivation must only run when the
+        // replica/cluster fallback snapshot is actually built.
+        versionTag: () => readBotmuxVersion(),
         startedAt: dashboardStartedAt,
         listLocalBots: () => {
           const rows = aggregator.getSessions();
@@ -6248,13 +6336,16 @@ const server = createServer(async (req, res) => {
       // WeCom sessions to read and both provider fields are omitted: a Feishu-only deployment
       // gets exactly the pre-WeCom body.
       const wecomConnections = hostAdmin ? wecom.connectionCount() : 0;
-      const dingtalkConnections = hostAdmin ? dingtalk.connectionCount() : 0;
+      // Migration presence is host-admin-only, just like the retired private
+      // provider roster. The detector lists/lstats only; it never opens config
+      // text or secrets. `unknown` must not turn a damaged old host into Lark.
+      const dingtalkLegacyMigration = hostAdmin ? detectLegacyDingtalkConfig() : 'absent';
       const privateSnapshot = wecomConnections > 0 ? await wecom.sessionSnapshot() : { sessions: [], complete: false };
       const merged = wecom.mergeSessionSnapshot<Record<string, unknown> & { sessionId: string }>(aggregator.getSessions(), hostAdmin, privateSnapshot);
       const providerFields = {
         ...(merged.wecomSessionIds ? { wecomSessionIds: merged.wecomSessionIds } : {}),
         ...(wecomConnections > 0 ? { wecomConnectionCount: wecomConnections } : {}),
-        ...(dingtalkConnections > 0 ? { dingtalkConnectionCount: dingtalkConnections } : {}),
+        ...(dingtalkLegacyMigration !== 'absent' ? { dingtalkLegacyMigration } : {}),
       };
       const rows=merged.sessions;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
@@ -6292,7 +6383,19 @@ const server = createServer(async (req, res) => {
       const sessionTitleMode = url.searchParams.get('view') === 'board'
         && (sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench')
         ? currentTitleMode() : undefined;
-      return jsonRes(res,200,{...page,...providerFields,sessionTitleMode,sessions:attachSessionTaskStatus(sessions, includeTaskStatus)});
+      const view = url.searchParams.get('view');
+      const listRows = projectSessionRowsForList(attachSessionTaskStatus(sessions, includeTaskStatus), view);
+      const packed = acceptsPackedSessionPage(req.headers.accept) && (view === 'board' || view === 'closed')
+        ? packSessionRows(listRows)
+        : undefined;
+      res.setHeader('vary', 'Accept');
+      return jsonRes(res,200,{
+        ...page,
+        ...providerFields,
+        sessionTitleMode,
+        ...(packed ? { sessionFields: packed.sessionFields, sessionStrings: packed.sessionStrings } : {}),
+        sessions: packed ? packed.sessions : listRows,
+      });
     }
 
     // Desktop / operator UI: aggregate pending ask-hooks across daemons.
@@ -6392,23 +6495,7 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'GET' && url.pathname === '/api/insights/summary') {
       const limit = Math.min(Math.max(parseInt(url.searchParams.get('limit') ?? '200', 10) || 200, 1), 500);
-      // Per-daemon timeout + isolate failures: an upstream insight parse can be
-      // heavy, so a slow/hung daemon must not stall the aggregated summary. A
-      // timed-out / errored chunk drops to null and is filtered out below.
-      const chunks = await Promise.all(registry.list().map(async d => {
-        try {
-          const upstream = await proxyToDaemon(d.larkAppId, `/api/insights/summary?limit=${limit}`, {
-            method: 'GET',
-            signal: AbortSignal.timeout(INSIGHT_FANOUT_TIMEOUT_MS),
-          });
-          if (!upstream.ok) return null;
-          const body = await upstream.json().catch(() => null) as { overview?: SafeInsightOverview } | null;
-          return body?.overview ?? null;
-        } catch {
-          return null;
-        }
-      }));
-      const overview = mergeSafeInsightOverviews(chunks.filter((x): x is SafeInsightOverview => !!x), { limit });
+      const overview = await insightsSummaryCache.get(limit, { force: url.searchParams.get('refresh') === '1' });
       return jsonRes(res, 200, { ok: true, overview });
     }
     if (req.method === 'GET' && url.pathname === '/api/schedules') {
@@ -6425,6 +6512,9 @@ const server = createServer(async (req, res) => {
       // zone), so the web schedule/overview lists match cron/card/CLI displays.
       return jsonRes(res, 200, { schedules, timezone: scheduleTimeZone() });
     }
+    if (await handlePersonalSubstitutePlatformStatusApi(
+      req, res, url, requestIdentity, personalSubstitutePlatformApiDeps,
+    )) return;
     if (req.method === 'GET' && url.pathname === '/api/settings') {
       const dashboardSettings = resolveDashboardSettings();
       // `authed` lets the Settings page disable toggles for read-only
@@ -6460,11 +6550,14 @@ const server = createServer(async (req, res) => {
       } catch {
         return jsonRes(res, 400, { ok: false, error: 'bad_json' });
       }
-      const result = await applySettingsWrite(parsed, settingsWriteApplierDeps);
+      if (!legacyAuthed && hasHostOwnerOnlySettingsKey(parsed)) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
+      }
+      const result = await applySettingsWrite(parsed, settingsWriteApplierDeps, { allowHostOwnerKeys: legacyAuthed });
       if (!result.ok) {
         const body: Record<string, unknown> = { ok: false, error: result.error };
         if ('feishuLoginQr' in result && result.feishuLoginQr) body.feishuLoginQr = result.feishuLoginQr;
-        return jsonRes(res, 400, body);
+        return jsonRes(res, result.error === 'personalSubstitute_config_changed' ? 409 : 400, body);
       }
       if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)
           && Object.hasOwn(parsed, 'larkOpenApiBaseUrls')) {
@@ -6493,17 +6586,19 @@ const server = createServer(async (req, res) => {
         ? rawRetryIds.filter((value): value is string => typeof value === 'string') : [];
       try {
         const deps = defaultPersonalSubstituteMigrationDeps();
-        deps.writeGlobal = async personal => {
+        deps.validatePlatform = config => validatePersonalSubstitutePlatformConfig(config, personalSubstitutePlatformApiDeps);
+        deps.writeGlobal = async (personal, expectedCurrent) => {
           await runDurableConfigMutation({
             scope: 'global', path: globalConfigPath(),
             mutation: async () => {
               invalidateGlobalConfigCache();
               const { writePersonalSubstituteMigrationConfig } = await import('./global-config.js');
-              writePersonalSubstituteMigrationConfig(personal);
+              writePersonalSubstituteMigrationConfig(personal, { current: expectedCurrent });
             },
           });
         };
         const result = await migratePersonalSubstitute({
+          revision: record?.revision,
           targetBotAppId,
           ...(rawConfig !== undefined ? { config: rawConfig as PersonalSubstituteGlobalConfig } : {}),
         }, deps);
@@ -6531,6 +6626,7 @@ const server = createServer(async (req, res) => {
         });
       } catch (error) {
         const reason = error instanceof Error ? error.message : String(error);
+        if (reason === 'personalSubstitute_config_changed') return jsonRes(res, 409, { ok: false, error: reason });
         const status = reason.startsWith('personalSubstitute_') || reason.startsWith('invalid_personalSubstitute') ? 400 : 500;
         return jsonRes(res, status, { ok: false, error: reason });
       }
@@ -7399,8 +7495,15 @@ const server = createServer(async (req, res) => {
         path: globalConfigPath(),
         mutation: async () => {
           invalidateGlobalConfigCache();
-          const currentSkills = readGlobalConfig().skills ?? {};
-          mergeGlobalConfig({ skills: { ...currentSkills, ...patch } });
+          // Merge the patch over the latest on-disk skills block inside the
+          // global lock; concurrent updates to trustProjectSkills/delivery
+          // (or another subkey) must not drop each other (#5997).
+          updateGlobalConfigBlock('skills', (currentSkills) => ({
+            ...(currentSkills && typeof currentSkills === 'object' && !Array.isArray(currentSkills)
+              ? currentSkills as Record<string, unknown>
+              : {}),
+            ...patch,
+          }));
         },
       });
       return jsonRes(res, 200, { ok: true, ...dashboardSkillsPayload() });
@@ -7473,6 +7576,78 @@ const server = createServer(async (req, res) => {
       const job = skillJobs.get(decodeURIComponent(mSkillJob[1]));
       if (!job) return jsonRes(res, 404, { ok: false, error: 'job_not_found' });
       return jsonRes(res, 200, { ok: true, job: publicSkillJob(job) });
+    }
+
+    let mSkillContent: RegExpMatchArray | null;
+    if ((req.method === 'GET' || req.method === 'PUT')
+      && (mSkillContent = url.pathname.match(/^\/api\/skills\/([^/]+)\/content$/))) {
+      let name: string;
+      try {
+        name = decodeURIComponent(mSkillContent[1]);
+      } catch {
+        return jsonRes(res, 400, { ok: false, error: 'invalid_skill_name' });
+      }
+      if (req.method === 'GET') {
+        const result = readInstalledSkillContent(name);
+        if (!result.ok) {
+          const status = result.error === 'skill_not_installed'
+            || result.error === 'skill_root_missing'
+            || result.error === 'skill_entrypoint_missing'
+            ? 404
+            : result.error === 'skill_content_too_large'
+              ? 413
+              : result.error === 'skill_entrypoint_outside_root'
+                ? 403
+                : 400;
+          return jsonRes(res, status, result);
+        }
+        return jsonRes(res, 200, {
+          ...result,
+          skill: sanitizeSkillForDashboard(result.skill),
+        });
+      }
+
+      let parsed: unknown;
+      try {
+        // Envelope cap accounts for JSON escaping overhead above the decoded
+        // 256 KiB content limit (see MAX_SKILL_CONTENT_REQUEST_BYTES).
+        parsed = await readJsonBody(req, MAX_SKILL_CONTENT_REQUEST_BYTES);
+      } catch (err) {
+        if (err instanceof DashboardJsonBodyTooLargeError) {
+          return jsonRes(res, 413, { ok: false, error: 'skill_content_too_large', maxBytes: MAX_SKILL_CONTENT_BYTES });
+        }
+        return jsonRes(res, 400, { ok: false, error: 'bad_json' });
+      }
+      const body = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? parsed as Record<string, unknown>
+        : {};
+      const result = saveInstalledSkillContent(name, {
+        content: body.content,
+        expectedRevision: body.expectedRevision,
+      });
+      if (!result.ok) {
+        const status = result.error === 'skill_not_installed'
+          || result.error === 'skill_root_missing'
+          || result.error === 'skill_entrypoint_missing'
+          ? 404
+          : result.error === 'skill_content_conflict'
+            ? 409
+            : result.error === 'skill_content_too_large'
+              ? 413
+              : result.error === 'bundled_read_only'
+                || result.error === 'file_not_writable'
+                || result.error === 'skill_entrypoint_outside_root'
+                ? 403
+                : 400;
+        return jsonRes(res, status, {
+          ...result,
+          ...(result.skill ? { skill: sanitizeSkillForDashboard(result.skill) } : {}),
+        });
+      }
+      return jsonRes(res, 200, {
+        ...result,
+        skill: sanitizeSkillForDashboard(result.skill),
+      });
     }
 
     let mSkillUpdate: RegExpMatchArray | null;
@@ -8024,15 +8199,6 @@ const server = createServer(async (req, res) => {
           message: `所选 Agent 当前无法启动：${availability.reason ?? '本地启动依赖不可用'}。请先在 dashboard 所在机器安装后重试。`,
         });
       }
-      // 工作目录: 留空 → '~'; 在 daemon 主机上校验目录确实存在 (对齐 setup 的
-      // ensureBotWorkingDirsExist). 失败 fail-fast, 让用户在扫码前就改对.
-      const workingDir = typeof parsed.workingDir === 'string' && parsed.workingDir.trim()
-        ? parsed.workingDir.trim()
-        : '~';
-      const bad = invalidWorkingDirs({ workingDir });
-      if (bad.length > 0) {
-        return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${bad.join(', ')}` });
-      }
       // 目录模式: 'fixed' → defaultWorkingDir（直接启动）；'card' → workingDir（弹卡）。
       // 缺省不传按 'card' 处理，兼容不带该字段的旧客户端。
       const dirModeRaw = typeof parsed.dirMode === 'string' ? parsed.dirMode.trim() : '';
@@ -8040,6 +8206,26 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'invalid_dir_mode', message: 'dirMode 必须是 fixed 或 card' });
       }
       const dirMode = dirModeRaw === 'fixed' ? 'fixed' as const : dirModeRaw === 'card' ? 'card' as const : undefined;
+      const rawWorkingDir = typeof parsed.workingDir === 'string' ? parsed.workingDir : undefined;
+      const isCloneRequest = typeof parsed.cloneSourceAppId === 'string' && parsed.cloneSourceAppId.trim().length > 0;
+      // Only a NEW fixed bot with a BLANK directory opts into the isolated
+      // workspace that this one path may create. Every other case keeps the
+      // historical list-aware validation: card scan roots may be a
+      // comma-separated list, and clones ultimately adopt the source dir.
+      let workingDir: string;
+      if (!isCloneRequest && dirMode === 'fixed' && !rawWorkingDir?.trim()) {
+        const directory = validateNewBotWorkingDir(undefined, 'fixed');
+        if (!directory.validation.ok) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${directory.validation.path}` });
+        }
+        workingDir = directory.workingDir;
+      } else {
+        workingDir = rawWorkingDir?.trim() || '~';
+        const badWorkingDirs = invalidWorkingDirs({ workingDir });
+        if (badWorkingDirs.length > 0) {
+          return jsonRes(res, 400, { ok: false, error: 'invalid_working_dir', message: `目录不存在或不是目录: ${badWorkingDirs.join(', ')}` });
+        }
+      }
       const model = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model.trim() : undefined;
       const appName = typeof parsed.appName === 'string' && parsed.appName.trim() ? parsed.appName.trim() : undefined;
       if (appName && Array.from(appName).length > 64) {
@@ -8530,11 +8716,20 @@ const server = createServer(async (req, res) => {
     // 会话历史（飞书消息实时拉取）。不在公开读白名单 → 只读访客 401。
     if (req.method === 'GET' && (m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/history$/))) {
       const sid = decodeURIComponent(m[1]);
+      if (!localSessionHistoryAllowed(aggregator.getSession(sid)?.chatId as string | undefined, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
       const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/history${url.search ?? ''}`, { method: 'GET' });
+      const historyBody = await upstream.text();
+      // A stale/missing aggregate row must not let the Feishu-history capability
+      // widen into native local transcripts after the owning daemon resolves it.
+      if (!localHistoryResponsePermitted(historyBody, legacyAuthed)) {
+        return jsonRes(res, 403, { ok: false, error: 'local_history_requires_host_auth' });
+      }
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
-      res.end(await upstream.text());
+      res.end(historyBody);
       return;
     }
 
@@ -8759,7 +8954,8 @@ const server = createServer(async (req, res) => {
       const sid = decodeURIComponent(m[1]);
       const owner = aggregator.ownerOf(sid);
       if (!owner) return jsonRes(res, 404, { ok: false, error: 'unknown_session' });
-      const upstream = await proxyToDaemon(owner, `/api/sessions/${sid}/write-link`, { method: 'GET' });
+      const target = url.searchParams.get('target') === 'preferred' ? '?target=preferred' : '';
+      const upstream = await proxyToDaemon(owner, `/api/sessions/${encodeURIComponent(sid)}/write-link${target}`, { method: 'GET' });
       res.writeHead(upstream.status, { 'content-type': 'application/json' });
       res.end(await upstream.text());
       return;
@@ -8880,9 +9076,10 @@ const server = createServer(async (req, res) => {
     }
 
     // Test the current unsaved Bash precondition draft on the selected bot's
-    // daemon. This remains a management-only mutation route and intentionally
-    // has no schedule id, so testing cannot alter any task or dispatch a model.
+    // daemon. Executes arbitrary host Bash, so it is strictly local-owner-only
+    // (`legacyAuthed`) and intentionally has no schedule id.
     if (req.method === 'POST' && url.pathname === '/api/schedules/precondition/test') {
+      if (!legacyAuthed) return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       let body: unknown;
       try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       if (body === null || typeof body !== 'object' || Array.isArray(body)) {
@@ -8911,6 +9108,9 @@ const server = createServer(async (req, res) => {
         return jsonRes(res, 400, { ok: false, error: 'body_must_be_object' });
       }
       const b = body as Record<string, unknown>;
+      if (!legacyAuthed && hasSchedulePreconditionMutation(b, 'create')) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
+      }
       const larkAppId = typeof b.larkAppId === 'string' ? b.larkAppId : '';
       if (!larkAppId) return jsonRes(res, 400, { ok: false, error: 'larkAppId_required' });
       const upstream = await proxyToDaemon(larkAppId, '/api/schedules', {
@@ -8934,6 +9134,9 @@ const server = createServer(async (req, res) => {
       try { body = await readJsonBody(req); } catch { return jsonRes(res, 400, { ok: false, error: 'bad_json' }); }
       if (body === null || typeof body !== 'object') {
         return jsonRes(res, 400, { ok: false, error: 'body_must_be_object' });
+      }
+      if (!legacyAuthed && hasSchedulePreconditionMutation(body as Record<string, unknown>, 'update')) {
+        return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       }
       const upstream = await proxyToDaemon(owner, `/api/schedules/${id}`, {
         method: 'PATCH',
@@ -9893,17 +10096,18 @@ const server = createServer(async (req, res) => {
             },
           );
           if (!result.ok) {
-            return { ...botDefaultsPayload(d, undefined, `http_${result.status}`), botIndex: d.botIndex };
+            return { ...botDefaultsPayload(d, undefined, `http_${result.status}`, { hostOwner: legacyAuthed }), botIndex: d.botIndex };
           }
           const j = result.json;
-          return { ...botDefaultsPayload(mergeBotOncallFields(d, j), j), botIndex: d.botIndex };
+          return { ...botDefaultsPayload(mergeBotOncallFields(d, j), j, undefined, { hostOwner: legacyAuthed }), botIndex: d.botIndex };
         } catch (e: any) {
-          return { ...botDefaultsPayload(d, undefined, e?.message ?? String(e)), botIndex: d.botIndex };
+          return { ...botDefaultsPayload(d, undefined, e?.message ?? String(e), { hostOwner: legacyAuthed }), botIndex: d.botIndex };
         }
       }));
       const recoveryRows = await configuredBotDefaultsRecoveryRows(
         new Set(onlineBots.map(bot => bot.larkAppId)),
         rawConfigs ? { configs, raw: rawConfigs } : undefined,
+        { hostOwner: legacyAuthed },
       );
       const out = [...onlineOut, ...recoveryRows]
         .sort((a, b) => Number(a.botIndex ?? Number.MAX_SAFE_INTEGER) - Number(b.botIndex ?? Number.MAX_SAFE_INTEGER));
@@ -10026,7 +10230,10 @@ const server = createServer(async (req, res) => {
     if (await handleOncallImprovementProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens,
       activeToken && parseCookie(req.headers.cookie) === activeToken ? process.env.BOTMUX_ONCALL_PERSONAL_APP_ID : undefined)) return;
     if (await handleBotMemoryProxy(req, res, url, daemonProxyDeps, requestIdentity, controlCsrfTokens)) return;
-    if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, daemonProxyDeps)) return;
+    if (await handleDaemonProxyRoute(BOT_PROXY_ROUTES, req, res, url, {
+      ...daemonProxyDeps,
+      isLegacyOwner: legacyAuthed,
+    })) return;
 
     // GET  /api/bots/:appId/slash-commands — native Lark slash-command catalog.
     // POST /api/bots/:appId/slash-commands/{sync,sync-one,delete} — writes go
@@ -10044,11 +10251,7 @@ const server = createServer(async (req, res) => {
     // tree picker. Not bot-specific (the filesystem is shared with this host's
     // daemons — the dashboard process runs on the SAME machine), so serve it
     // locally instead of proxying. Returns immediate child directories only.
-    if (req.method === 'GET' && url.pathname === '/api/fs/list') {
-      res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify(listDirLocally(url.searchParams.get('path') ?? '')));
-      return;
-    }
+    if (handleHostFilesystemListRoute(req, res, url, { legacyOwner: legacyAuthed, listDir: listDirLocally })) return;
 
     // GET /api/dsh/profiles — list available DSH profiles under ~/.dsh/profiles/
     if (req.method === 'GET' && url.pathname === '/api/dsh/profiles') {
@@ -10059,6 +10262,7 @@ const server = createServer(async (req, res) => {
 
     // POST /api/dsh/profiles — create a new DSH profile with default base plugins
     if (req.method === 'POST' && url.pathname === '/api/dsh/profiles') {
+      if (!legacyAuthed) return jsonRes(res, 403, { ok: false, error: 'legacy_owner_required' });
       const chunks: Buffer[] = [];
       for await (const c of req) chunks.push(c as Buffer);
       const raw = Buffer.concat(chunks).toString('utf8') || '{}';
@@ -10845,12 +11049,15 @@ const platformTunnels = new PlatformTunnelSupervisor({
   pendingStore: {
     load: readPendingPlatformRemovals,
     add: addPendingPlatformRemoval,
+    addAll: addPendingPlatformRemovals,
     remove: removePendingPlatformRemoval,
   },
   onBindingRemoved: revokeRemovedPlatformBinding,
+  isPrimary: binding => readPlatformBinding()?.platformUrl === binding.platformUrl,
   signature: binding => JSON.stringify({
     machineId: binding.machineId,
     machineToken: binding.machineToken,
+    bindingGeneration: binding.bindingGeneration ?? 0,
     name: binding.name,
     primary: readPlatformBinding()?.platformUrl === binding.platformUrl,
   }),
@@ -10873,6 +11080,8 @@ const platformTunnels = new PlatformTunnelSupervisor({
     let secondaryTeamSyncRev = '';
     const handle = startPlatformTunnelClient({
       binding,
+      representedBindings: hooks.representedBindings,
+      onRepresentedBindingsChanged: hooks.onRepresentedBindingsChanged,
       getDashboardPort: () => boundDashboardPort,
       getDashboardToken: currentDashboardToken,
       getVersion: () => version,
@@ -10893,6 +11102,11 @@ const platformTunnels = new PlatformTunnelSupervisor({
     return handle;
   },
   log: (message, error) => logger.warn(`[platform-tunnel] ${message}: ${error instanceof Error ? error.message : String(error ?? '')}`),
+});
+onPlatformBindingAuthScopeChange(({ previous, next }) => {
+  if (platformBindingAuthScopeOrigin(previous) !== platformBindingAuthScopeOrigin(next)) {
+    revokeRemovedPlatformBinding(previous);
+  }
 });
 onPlatformClientDefaultsChange(() => {
   void broadcastOpenApiTransportReload();

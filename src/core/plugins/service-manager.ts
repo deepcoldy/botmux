@@ -52,12 +52,15 @@ import {
 } from '../native-gateway-contract.js';
 import { resolveNativeGatewayCoreLaunch } from './native-gateway-launch.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from './service-runtime.js';
+import { readStandalonePluginSupervisorSwapJournal } from './standalone-update-journal.js';
 import { changeAllPluginServicesStopped, changePluginService, pluginSupervisorAlive, readPluginProcesses, shutdownPluginSupervisor, supervisorIdentityConflict, type PluginProcessInfo } from './supervisor-client.js';
 import {
   ensurePluginServicePreload, pluginServiceName, pluginSupervisorDir,
-  readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState, type PluginServiceSpec,
+  readPluginSupervisorDesired, readPluginSupervisorResult, readPluginSupervisorState,
+  PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME, type PluginServiceSpec,
 } from './supervisor-store.js';
-import { isStandaloneBinary } from '../self-spawn.js';
+import { isAotBinary, isStandaloneBinary } from '../self-spawn.js';
+import { AOT_EXTERNAL_SERVICE_SUBCOMMAND } from './external-service-entry.js';
 import type { InstalledPluginRecord, PluginServiceMode, PluginServiceState } from './types.js';
 
 export interface PluginServiceReport {
@@ -333,19 +336,24 @@ export function resolvePluginServiceSpec(
     ...baseEnv,
     BOTMUX_PLUGIN_LINKED: linked ? '1' : '0',
   };
-  // A standalone botmux executable contains the Bun runtime. BUN_BE_BUN runs
-  // the installed JS service with that runtime instead of entering botmux CLI.
+  // A standalone JIT executable contains the Bun CLI, so BUN_BE_BUN runs the
+  // installed JS service with that runtime. AOT has no CLI: enter through our
+  // hidden external-service module and require/import the disk entry instead.
   // https://bun.sh/docs/bundler/executables#act-as-the-bun-cli
   delete env.BUN_BE_BUN;
   const runtimeArgs: string[] = [];
-  // Recognized JS uses the host runtime, so Node gets no Bun-only flag.
-  // Direct executables are derived separately on every spawn below.
-  if (javascript && envInheritance === 'system' && hostBun) {
-    runtimeArgs.push('--no-env-file');
-  }
-  if (javascript && standalone) {
-    env.BUN_BE_BUN = '1';
-    runtimeArgs.push('--preload', ensurePluginServicePreload());
+  if (javascript && isAotBinary()) {
+    runtimeArgs.push(AOT_EXTERNAL_SERVICE_SUBCOMMAND, envInheritance === 'system' ? '--no-dotenv' : '--dotenv');
+  } else {
+    // Recognized JS uses the host runtime, so Node gets no Bun-only flag.
+    // Direct executables are derived separately on every spawn below.
+    if (javascript && envInheritance === 'system' && hostBun) {
+      runtimeArgs.push('--no-env-file');
+    }
+    if (javascript && standalone) {
+      env.BUN_BE_BUN = '1';
+      runtimeArgs.push('--preload', ensurePluginServicePreload());
+    }
   }
   const watchDelayMs = Number.isFinite(definition.pm2.watchDelayMs)
     ? Math.max(0, Number(definition.pm2.watchDelayMs))
@@ -354,6 +362,15 @@ export function resolvePluginServiceSpec(
     ? Math.max(0, Number(definition.pm2.killTimeoutMs))
     : undefined;
   const baseConfigHash = serviceConfigHash(record, definition, linked, baseEnv);
+  const jsRuntime = javascript
+    ? {
+        resolveOnSpawn: 'javascript' as const,
+        pluginId: record.id,
+        script,
+        args: [...(definition.pm2.args ?? [])],
+        baseConfigHash,
+      }
+    : undefined;
   const runtime = !javascript && envInheritance === 'system'
     ? {
         resolveOnSpawn: 'shebang' as const,
@@ -372,14 +389,21 @@ export function resolvePluginServiceSpec(
       cwd: definitionCwd(record, definition), env,
       ...(envInheritance === 'system' ? { envInheritance } : {}),
       ...(runtime ? { runtime } : {}),
+      ...(jsRuntime ? { jsRuntime } : {}),
       autorestart: definition.pm2.autorestart !== false,
       ...(killTimeoutMs !== undefined ? { killTimeoutMs } : {}),
       configHash: baseConfigHash,
     },
     ...(linked ? { watch: { path: linkedWatchPath(record), delayMs: watchDelayMs } } : {}),
   };
-  if (!runtime) return spec;
+  if (!runtime && !jsRuntime) return spec;
   const resolved = resolvePluginServiceRuntime(spec);
+  if (jsRuntime) {
+    // Keep the fully-resolved JIT BUN_BE_BUN launch environment in desired.json:
+    // a <= v3.83.1 supervisor ignores jsRuntime and must be able to run this
+    // command/argv directly. New supervisors delete and derive it on every spawn.
+    return resolved;
+  }
   const persistedEnv = { ...resolved.external.env };
   delete persistedEnv.BUN_BE_BUN;
   return {
@@ -595,10 +619,26 @@ function ensureBotmuxBinWrapperIfAbsent(): void {
   }
 }
 
+async function convergePluginSupervisorRuntime(): Promise<void> {
+  const journal = readStandalonePluginSupervisorSwapJournal();
+  const current = readPluginSupervisorResult();
+  const alive = current !== undefined && pluginSupervisorAlive(current);
+  if (!journal && (!alive || current.capabilities?.includes(PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME))) return;
+  // Reuse the durable compile-mode handoff so a crash between stop and resume
+  // cannot erase operator intent. The dynamic import avoids a module cycle:
+  // standalone-update-handoff uses this module's lifecycle lock.
+  const { prepareStandalonePluginSupervisorSwap } = await import('./standalone-update-handoff.js');
+  const resume = await prepareStandalonePluginSupervisorSwap({
+    requireCapabilities: [PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME],
+  });
+  await resume();
+}
+
 export async function startPluginServices(
   pluginIds?: readonly string[],
   options: { autoOnly?: boolean } = {},
 ): Promise<PluginServiceReport[]> {
+  await convergePluginSupervisorRuntime();
   return withPluginServiceLock(async () => {
     const records = selectedRecords(pluginIds, options.autoOnly === true);
     if (records.length > 0) ensureBotmuxBinWrapperIfAbsent();
@@ -682,10 +722,20 @@ export async function stopPluginServices(
       }
     }
     if (options.shutdownSupervisor) {
+      // When a handoff is pending, publish an explicit stop-all fence even if
+      // its projection already stopped every member. Otherwise a later resume
+      // from its own internal stops. No host is spawned solely for this fence.
+      let fenceError: unknown;
+      if (readStandalonePluginSupervisorSwapJournal()) {
+        try {
+          await changePluginService('', 'stop-all', undefined, { allowSupervisorLaunch: false });
+        } catch (error) { fenceError = error; }
+      }
       const failures = reports.filter(report => report.action === 'failed');
       if (failures.length > 0) {
         throw new Error(`plugin_service_stop_failed:${failures.map(report => `${report.pluginId}:${report.warning}`).join(';')}`);
       }
+      if (fenceError) throw fenceError;
       await shutdownPluginSupervisor();
     }
     return reports;

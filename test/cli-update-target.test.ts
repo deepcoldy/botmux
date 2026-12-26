@@ -59,4 +59,18 @@ describe('botmux update/upgrade target arguments validation', () => {
     expect(res.stderr).toContain('当前为本地 git checkout 开发环境，不支持切换到 npm 频道/版本');
     expect(res.stdout).not.toContain('本地 checkout 更新');
   });
+
+  it('accepts --restart without rejecting it as an unknown flag', () => {
+    const res = runCli(['update', '--restart', 'canary']);
+    expect(res.status).toBe(1);
+    expect(res.stderr).not.toContain('未知参数');
+    expect(res.stderr).toContain('当前为本地 git checkout 开发环境，不支持切换到 npm 频道/版本');
+  });
+
+  it('rejects multiple targets even when --restart is present', () => {
+    const res = runCli(['update', '--restart', '--canary', 'latest']);
+    expect(res.status).toBe(2);
+    expect(res.stderr).toContain('不能同时指定多个升级目标');
+    expect(res.stderr).not.toContain('--restart');
+  });
 });

@@ -4,7 +4,7 @@ import { readProcessStartIdentity } from '../core/session-marker.js';
 import { pidNotProvablyGone } from '../utils/process-alive.js';
 import { executionCapacityRecoveryReceipt, recoveryReceiptMatches, archiveExecutionCapacityTerminal,
   type ExecutionCapacityRecord, type ExecutionCapacityRecoveryReceipt } from './execution-capacity.js';
-import { mutateExecutionCapacity, readExecutionCapacityState, getOwnedSession, getSessionFresh } from './session-store.js';
+import { mutateExecutionCapacity, readExecutionCapacityRecord, getOwnedSession, getSessionFresh } from './session-store.js';
 import type { SessionContractStore, ExecutionObservationAlias } from './session-contract-store.js';
 import { readClaudeCapacityObservation, claudeCapacityObservationMatches, observationInputDigest,
   type CapacityObservationInput, type ClaudeCapacityObservation } from './claude-capacity-observation.js';
@@ -112,7 +112,7 @@ export function reconcileExecutionCapacityObserverWorkerLoss(input: {
   const unprovenSuccessor = new Error('unproven observer successor');
   try { return contracts.atomic(() => {
     const row = getOwnedSession(sessionId) && getSessionFresh(sessionId);
-    const record = readExecutionCapacityState(botId)?.records[sessionId];
+    const record = readExecutionCapacityRecord(botId, sessionId);
     const state = contracts.read(controller.ref);
     const runtime = contracts.runtime(controller.ref);
     const interruptedAttach = !!row?.pid && !!row.pidProcStart && !!record?.workerGeneration
@@ -136,7 +136,7 @@ export function reconcileExecutionCapacityObserverWorkerLoss(input: {
     // The contract transaction rolls back if a concurrent capacity owner or
     // process observation changed while recording the missing exit event.
     const currentRow = getOwnedSession(sessionId) && getSessionFresh(sessionId);
-    const currentRecord = readExecutionCapacityState(botId)?.records[sessionId];
+    const currentRecord = readExecutionCapacityRecord(botId, sessionId);
     const currentState = contracts.read(controller.ref);
     const currentRuntime = contracts.runtime(controller.ref);
     if (!eligibleRow(currentRow, botId) || !currentRecord || observationSessionIdentity(currentRow) !== sessionIdentity
@@ -178,7 +178,7 @@ export function prepareExecutionCapacityObservation(input: {
 }): ExecutionCapacityObservationReceipt | undefined {
   const { botId, sessionId, bootId, contracts } = input;
   const row = getOwnedSession(sessionId) && getSessionFresh(sessionId);
-  const record = readExecutionCapacityState(botId)?.records[sessionId];
+  const record = readExecutionCapacityRecord(botId, sessionId);
   const ref = { appId: botId, sessionId };
   const state = contracts.read(ref);
   if (!eligibleRow(row, botId) || !record || !submitted(record)
@@ -261,7 +261,7 @@ export function assertExecutionCapacityObservation(input: {
 }): void {
   const { botId, sessionId, receipt, contracts } = input;
   const row = getOwnedSession(sessionId) && getSessionFresh(sessionId);
-  const record = readExecutionCapacityState(botId)?.records[sessionId];
+  const record = readExecutionCapacityRecord(botId, sessionId);
   const state = contracts.read({ appId: botId, sessionId });
   if (!eligibleRow(row, botId) || !record || !submitted(record)) throw new Error('execution capacity observation no longer eligible');
   if (observationSessionIdentity(row) !== receipt.sessionIdentity) {

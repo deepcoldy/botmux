@@ -10,6 +10,7 @@ import { parseAgentAliases, type AgentAlias } from './core/agent-template-select
 import { normalizeExecutionConcurrencyConfig } from './core/execution-capacity-policy.js';
 import { normalizeBotLoopBreakerConfig, type BotLoopBreakerConfig } from './core/bot-loop-breaker-config.js';
 import { isBotEntryDisabled } from './core/bot-entry-disabled.js';
+import { isLegacyPtyBackend, normalizeBackendType } from './core/backend-type.js';
 import { normalizeOncallSelfImprovementConfig, type OncallSelfImprovementConfig } from './services/oncall-improvement/policy.js';
 import { CORE_ONLY_BACKENDS, validateCoreOnlyBotProfile } from './core/core-only-bot-profile.js';
 import { coreOnlyBotProfileJson, isCoreOnlyEnv } from './core/runtime-mode.js';
@@ -126,6 +127,7 @@ import { shouldWarnDroppedReservedEnv } from './core/dropped-env-warn-latch.js';
 import { botEnvLayer } from './core/session-env.js';
 import { normalizeDispatchLaunchPolicy } from './core/dispatch-launch-contract.js';
 import { normalizeEnvPolicy, type EnvPolicy } from './core/env-policy.js';
+import { parseDocCommentEditPolicy, type DocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { normalizeCredentialsSourceDir } from './services/cli-credential-source.js';
 import { resolveBotmuxConfigDir, resolveBotsConfigFile, type BotsConfigProvenance } from './core/config-dir.js';
 import { normalizeSubstituteMode } from './services/substitute-mode-normalize.js';
@@ -200,6 +202,7 @@ import {
   type TraexAutoModelConfig,
 } from './services/traex-auto-model.js';
 import { normalizeCardActionAckTimeoutMs } from './core/card-action-ack.js';
+import { mermaidSettings, type MermaidSettings } from './services/reply-mermaid-settings.js';
 import { normalizeSettledReplyCardProcess, normalizeSettledReplyCardProcessDelayMs } from './services/settled-reply-card-process.js';
 import { validateCodexConfigHome } from './services/codex-config-home.js';
 import { cliConfigDirEnvKey, cliSupportsConfigDir, normalizeCliConfigDir } from './core/cli-config-dir.js';
@@ -1394,6 +1397,38 @@ export interface OncallChat {
 }
 
 /**
+ * Canonicalize raw `oncallChats` from bots.json / a committed RMW snapshot to
+ * the in-memory {@link OncallChat} shape: drop entries that are not objects
+ * with string `chatId`/`workingDir` and keep only those two fields (strips
+ * legacy extra keys). This is the single normalization boundary shared by
+ * `loadBotConfigs`, the mtime disk refresh, and post-commit memory publish, so
+ * a raw committed snapshot can never bypass loader filtering (#5885 review).
+ */
+export function normalizeOncallChats(raw: unknown): OncallChat[] {
+  if (!Array.isArray(raw)) return [];
+  const out: OncallChat[] = [];
+  for (const c of raw) {
+    if (c && typeof c === 'object'
+      && typeof (c as { chatId?: unknown }).chatId === 'string'
+      && typeof (c as { workingDir?: unknown }).workingDir === 'string') {
+      out.push({ chatId: (c as { chatId: string }).chatId, workingDir: (c as { workingDir: string }).workingDir });
+    }
+  }
+  return out;
+}
+
+/**
+ * Canonicalize the auto-bind tombstone list to strings only. Mirrors the
+ * `loadBotConfigs` filter; a missing/non-array field normalizes to `[]` so a
+ * post-commit publish always represents the authoritative empty list instead
+ * of skipping the in-memory update (#5885 review).
+ */
+export function normalizeAutoboundChats(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw.filter((x): x is string => typeof x === 'string');
+}
+
+/**
  * Per-bot default for new group chats:
  *   - `enabled`     — when true, group chats first observed after `since` are
  *                     auto-bound to oncall on their first new-topic.
@@ -1614,7 +1649,7 @@ export interface SessionGroupConfig {
 }
 
 
-export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
+export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePolicy, PermissionRequestApprovalPolicy {
   /** Opt-in internal protocol inbox; receive-only until execution runtime is wired. */
   internalTaskIngress?: import('./services/internal-task-protocol.js').InternalTaskIngressConfig;
   /** Independent internal execution pool; never inferred from legacy taskRouting. */
@@ -2155,6 +2190,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** LEGACY: extra read-deny paths — auto-migrated into sandboxPaths.deny. */
   readDenyExtraPaths?: string[];
   backendType?: BackendType;
+  /**
+   * Transient migration origin: set in memory when a bots.json/config entry still
+   * spells the retired `pty` backend (which normalizes to `hc`). Never written
+   * back to bots.json. Lets the spawn path preserve the legacy OSC-CLI → tmux
+   * preference after the spelling has been normalized away.
+   */
+  backendTypeMigratedFrom?: 'pty';
   /** Register this bot's hc sessions as tabs on the private core's Herdr layout. */
   hcHerdrTabs?: boolean;
   /**
@@ -2648,9 +2690,15 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   /** Show selected/last-execution qualifiers beside reasoning effort. Default on; display only. */
   replyFooterEffortSource?: boolean;
   replyFooterUsage?: boolean;
+  /** Show session cumulative token counts and cache hit rate in reply footers. Default off; display only. */
+  replyFooterTokens?: boolean;
+  /** Custom template for reply-card footers (supports `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{cacheHit}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.). Recipients always stay last. */
+  replyFooterTemplate?: string;
   replyFooterRecipients?: boolean;
   /** 在回复页脚显示 Botmux 会话 ID 的前 8 位，默认关闭。 */
   replyFooterSession?: boolean;
+  /** 页脚和状态卡显示本机器人在本群的上下文共享状态，默认开。 */
+  replyFooterContextSharing?: boolean;
   replyFooterVoice?: boolean;
 
   /** Show per-turn waiting and native execution time on final reply cards. Default off. */
@@ -2725,6 +2773,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   settledReplyCardProcessDelayMs?: number;
   /** Delay for cards that recall withdraws (no answer stays on the card). Default 10000 (10 s). */
   settledReplyCardRecallDelayMs?: number;
+  /**
+   * Unified reply cards: once a turn has run this long since its question, send the
+   * answer as its own message instead of editing it into the card already on screen,
+   * because Feishu does not notify for card edits. The card then stays behind as a
+   * short receipt with the collapsed activity. 0 always does; unset (default) never.
+   */
+  replyCardFinalAsNewMessageAfterMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
@@ -2785,6 +2840,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * {@link disableStreamingCard} is on (no card to embed it in).
    */
   writableTerminalLinkInCard?: boolean;
+  sessionHistoryLinkInCard?: boolean;
   /**
    * Opt-in (default off): when a Codex / TRAE session sets a native goal, post
    * one goal status card in the conversation and update it in place (status,
@@ -3023,6 +3079,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * persists so all of this bot's future sessions default to it. Default false.
    */
   worktreeMultiPicker?: boolean;
+  /**
+   * Opt into the combined new-topic startup form for confirming a working
+   * directory/worktree and launch model. Default OFF preserves direct starts
+   * when no repositories are found and the legacy repo-select card otherwise.
+   * Already-persisted confirmation sessions remain completable when this is off.
+   */
+  topicStartConfirm?: boolean;
   /** Optional attribution card. Explicit enabled=true is required; command
    * paths are managed by bots.json/Dashboard, never by group config commands. */
   sessionTag?: SessionTagConfig;
@@ -3067,6 +3130,19 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    */
   autoAvoidApproval?: boolean;
   /**
+   * 文档评论里 @ 本 bot 时允许直接修改文档正文的授权策略（默认 'owner'）：
+   *   - 'owner'：仅 bot owner 在评论里 @ 本 bot 时允许直接修改（默认）
+   *   - 'allowed-users'：本 bot 的允许名单成员（含 owner）在评论里 @ 本 bot 时允许直接修改
+   *   - 'doc-editors'：拥有该文档飞书编辑权限的评论人在评论里 @ 本 bot 时允许直接修改
+   *   - 'always'：任何人在评论里 @ 本 bot 时均允许直接修改
+   */
+  docCommentEditPolicy?: DocCommentEditPolicy;
+  /**
+   * 非 bot owner 在云文档评论里 @ 本 bot 时，是否先私信通知 bot owner（默认 true）。
+   * 设为 false 关闭该通知与通知失败拒答门禁，非 owner 评论直接响应。
+   */
+  docCommentNotifyOwner?: boolean;
+  /**
    * 允许 `botmux send --mention` @ 群内任意成员（用完整邮箱 / 手机号 / union_id /
    * open_id 指定），而不仅是本轮触发者（--mention-back）。默认 false：关闭时
    * --mention 只接受字面 open_id，传入邮箱等非 open_id 标识会被拒绝，避免模型
@@ -3088,6 +3164,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   substituteIntentPlugin?: string;
   /** Keep regular-group substitute conversations scoped to the source topic. */
   substituteTopicSessions?: boolean;
+  codexAppSubstituteSteer?: boolean;
   /**
    * 飞书文档评论监听（/watch-comment；/subscribe-lark-doc 也复用）新绑定的默认触发范围：
    *   • 'mention-only'（或 undefined）— 仅评论里 @bot 才触发（默认，防噪声）
@@ -3204,6 +3281,7 @@ export function __testOnly_resetBotRegistry(): void {
   usageDisplayCache = null;
   showUsageQuotaCache = null;
   costDisplayCache = null;
+  pricingOverridesCache = null;
   replyStyleCache = null;
 }
 
@@ -4017,16 +4095,8 @@ function refreshRegisteredOncallChatsFromDisk(): void {
     const chats = new Map<string, OncallChat>();
     for (const entry of raw) {
       if (!entry || typeof entry.larkAppId !== 'string') continue;
-      const botChats: OncallChat[] = [];
-      if (Array.isArray(entry.oncallChats)) {
-        for (const chat of entry.oncallChats) {
-          if (chat && typeof chat.chatId === 'string' && typeof chat.workingDir === 'string') {
-            const normalized = { chatId: chat.chatId, workingDir: chat.workingDir };
-            botChats.push(normalized);
-            chats.set(normalized.chatId, normalized);
-          }
-        }
-      }
+      const botChats = normalizeOncallChats(entry.oncallChats);
+      for (const chat of botChats) chats.set(chat.chatId, chat);
       byAppId.set(entry.larkAppId, botChats);
     }
 
@@ -4108,6 +4178,23 @@ let brandLabelCache: { mtimeMs: number; map: Map<string, string | undefined> } |
 let usageDisplayCache: { mtimeMs: number; map: Map<string, UsageDisplayMode> } | null = null;
 let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
 let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
+interface PricingDiskEntry {
+  appId: string | undefined;
+  /** Mirrors the rows `loadBotConfigs` actually starts: not disabled, not a
+   *  retired CLI, and free of managed-activation lifecycle markers. */
+  runnable: boolean;
+  pricing: PricingOverrides | undefined;
+}
+
+let pricingOverridesCache: {
+  path: string;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  /** Index-aligned with the raw bots.json array (disabled slots keep position). */
+  entries: PricingDiskEntry[];
+  byAppId: Map<string, number[]>;
+} | null = null;
 let replyStyleCache: { mtimeMs: number; map: Map<string, ReplyStyleConfig | undefined> } | null = null;
 
 /** Default ON: only an explicit `false` hides the 5h / 7d quota segments. */
@@ -4354,17 +4441,124 @@ export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
 }
 
 /**
+ * Whether a raw bots.json row is one a normal daemon/worker process can run.
+ * Mirrors the skip set in {@link loadBotConfigs}: disabled slots, retired CLIs
+ * and rows still inside managed activation (pending/deactivating/starting/
+ * committed) never own a session, so without BOTMUX_BOT_INDEX they must not
+ * count as a candidate for an appId. The indexed path still selects the exact
+ * slot (a managed-activation daemon boots that slot under matching env).
+ */
+function isRunnablePricingEntry(entry: Record<string, unknown>): boolean {
+  if (isBotEntryDisabled(entry)) return false;
+  if (retiredCli(entry.cliId)) return false;
+  if (
+    entry.activationPending === true
+    || entry.activationDeactivating !== undefined
+    || entry.activationStarting !== undefined
+    || entry.activationCommitted !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Choose the bots.json row this process runs as. Duplicate hosted/direct rows
+ * can share one larkAppId, and disabled/pending rows keep their raw array slot,
+ * so a last-row-wins Map may return another slot's pricing. The supervisor pins
+ * the exact slot via BOTMUX_BOT_INDEX (still present in the worker control
+ * process, stripped from CLI panes). Without that index, trust disk only when
+ * exactly one runnable row matches; multiple runnable duplicates are ambiguous
+ * and the caller should use the worker-transported own-bot env snapshot instead.
+ */
+function selectPricingDiskEntry(
+  cache: NonNullable<typeof pricingOverridesCache>,
+  larkAppId: string,
+): { status: 'found'; pricing: PricingOverrides | undefined }
+  | { status: 'ambiguous' } {
+  const indexRaw = process.env.BOTMUX_BOT_INDEX;
+  if (indexRaw !== undefined && /^\d+$/.test(indexRaw)) {
+    const indexed = cache.entries[Number(indexRaw)];
+    if (indexed && indexed.appId === larkAppId) {
+      return { status: 'found', pricing: indexed.pricing };
+    }
+  }
+  const indices = cache.byAppId.get(larkAppId) ?? [];
+  const runnable = indices
+    .map((i) => cache.entries[i])
+    .filter((entry): entry is PricingDiskEntry => entry !== undefined && entry.runnable);
+  if (runnable.length === 1) return { status: 'found', pricing: runnable[0]!.pricing };
+  if (runnable.length > 1) return { status: 'ambiguous' };
+  // No runnable row (missing, or only disabled/pending/retired slots): the
+  // disk is not authoritative for a running process; use the own-bot env.
+  return { status: 'ambiguous' };
+}
+
+/**
  * Raw per-bot `pricing` overrides (custom `usdCny` / model prices) for transport
  * into sandboxed / offline `botmux send` processes that cannot read bots.json.
+ * Live registry first, mtime-cached disk bots.json second (so worker processes
+ * and host CLIs that never populate `bots` still read configured overrides),
+ * own-bot `BOTMUX_CARD_PRICING` env fallback for sandboxed / remote sessions
+ * where bots.json is unreadable or the row is ambiguous (duplicate appId).
  * Returns undefined when the bot or its pricing block is unavailable; callers
  * must then fall back to the built-in table + default rate (display only).
  */
 export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides | undefined {
-  try {
-    return getBot(larkAppId)?.config?.pricing;
-  } catch {
-    return undefined;
+  const inMem = bots.get(larkAppId);
+  if (inMem) return inMem.config.pricing;
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const stat = statSync(path);
+      if (
+        !pricingOverridesCache
+        || pricingOverridesCache.path !== path
+        || pricingOverridesCache.mtimeMs !== stat.mtimeMs
+        || pricingOverridesCache.ctimeMs !== stat.ctimeMs
+        || pricingOverridesCache.size !== stat.size
+      ) {
+        const raw = JSON.parse(readFileSync(path, 'utf-8'));
+        const entries: PricingDiskEntry[] = Array.isArray(raw)
+          ? raw.map((value: unknown): PricingDiskEntry => {
+              if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                return { appId: undefined, runnable: false, pricing: undefined };
+              }
+              const entry = value as Record<string, unknown>;
+              return {
+                appId: typeof entry.larkAppId === 'string' ? entry.larkAppId : undefined,
+                runnable: isRunnablePricingEntry(entry),
+                pricing: normalizePricingOverrides(entry.pricing),
+              };
+            })
+          : [];
+        const byAppId = new Map<string, number[]>();
+        entries.forEach((entry, index) => {
+          if (entry.appId === undefined) return;
+          const indices = byAppId.get(entry.appId);
+          if (indices) indices.push(index);
+          else byAppId.set(entry.appId, [index]);
+        });
+        pricingOverridesCache = {
+          path,
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          size: stat.size,
+          entries,
+          byAppId,
+        };
+      }
+      const selection = selectPricingDiskEntry(pricingOverridesCache, larkAppId);
+      if (selection.status === 'found') return selection.pricing;
+      // Ambiguous (multiple runnable rows without an index, or no runnable
+      // row): do not guess a slot; fall through to the own-bot env snapshot.
+    } catch { /* isolated send: disk is intentionally unreadable */ }
   }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId
+    && 'BOTMUX_CARD_PRICING' in process.env) {
+    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
+  }
+  return undefined;
 }
 
 /** Parse the `BOTMUX_CARD_PRICING` JSON snapshot transported to child processes. */
@@ -4509,11 +4703,15 @@ function maybeSynthesizeCoreOnlyConfig(env: NodeJS.ProcessEnv = process.env): Bo
   // configuration and passes the choice here); anything else fails instead of
   // falling back. The choice is limited to this synthetic apiOnly Bot and never
   // changes fleet defaults.
-  const coreBackend = env.BOTMUX_CORE_BACKEND;
+  const coreBackendRaw = env.BOTMUX_CORE_BACKEND;
+  const coreBackend = normalizeBackendType(coreBackendRaw);
   if (coreBackend !== undefined && !(CORE_ONLY_BACKENDS as readonly string[]).includes(coreBackend)) {
     throw new Error(`Core-only BOTMUX_CORE_BACKEND must be a supported session backend, got: ${coreBackend}`);
   }
-  if (coreBackend) entry.backendType = coreBackend;
+  // Pass the RAW spelling into the parser: for the retired `pty` it normalizes
+  // to hc AND records backendTypeMigratedFrom so the OSC-CLI redirect survives.
+  // Assigning the already-normalized `hc` here would erase that origin.
+  if (coreBackendRaw) entry.backendType = coreBackendRaw;
   if (env.BOTMUX_CORE_MODEL) entry.model = env.BOTMUX_CORE_MODEL;
   if (env.BOTMUX_CORE_CODEX_AUTH_SYNC === 'isolated') entry.codexAuthSync = 'isolated';
   // Route through the normal parser so the synthesized entry gets identical
@@ -5208,12 +5406,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let oncallChats: OncallChat[] | undefined;
     if (Array.isArray(entry.oncallChats)) {
-      oncallChats = entry.oncallChats
-        .filter((c: any) => c && typeof c.chatId === 'string' && typeof c.workingDir === 'string')
-        .map((c: any) => ({
-          chatId: c.chatId,
-          workingDir: c.workingDir,
-        }));
+      oncallChats = normalizeOncallChats(entry.oncallChats);
     }
 
     let allowedChatGroups: string[] | undefined;
@@ -5258,8 +5451,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
 
     let defaultOncallAutoboundChats: string[] | undefined;
     if (Array.isArray(entry.defaultOncallAutoboundChats)) {
-      defaultOncallAutoboundChats = entry.defaultOncallAutoboundChats
-        .filter((x: any): x is string => typeof x === 'string');
+      defaultOncallAutoboundChats = normalizeAutoboundChats(entry.defaultOncallAutoboundChats);
     }
 
     // Shared normalizer (with substitute-mode-store): keeps a disabled config's
@@ -5535,7 +5727,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
     const normalizedQuotaFallbackChain = normalizeQuotaFallbackChainConfig(entry.quotaFallbackChain, {
       cliId: entryCliId,
       model,
-      backendType: typeof entry.backendType === 'string' ? entry.backendType : undefined,
+      backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5846,7 +6041,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       ...(entry.sandboxNetworkPolicy !== undefined ? { sandboxNetworkPolicy: parseSandboxNetworkPolicy(entry.sandboxNetworkPolicy) } : {}),
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
-      backendType: entry.backendType,
+      backendType: normalizeBackendType(entry.backendType),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
@@ -5996,7 +6194,10 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
+      replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
+      ...mermaidSettings(entry),
+      replyCardMermaid: entry.replyCardMermaid === true || undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
       streamingCardCommandButtons: normalizeStreamingCardCommandButtons(entry.streamingCardCommandButtons),
@@ -6080,6 +6281,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.noCardChats.filter((x: any): x is string => typeof x === 'string' && x.trim().length > 0).map((x: string) => x.trim())
         : undefined,
       writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true || undefined,
+      sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true || undefined,
       goalStatusCard: entry.goalStatusCard === true || undefined,
       followUpReply: entry.followUpReply === true || undefined,
       foldBackgroundUpdates: entry.foldBackgroundUpdates === false ? false : undefined,
@@ -6177,6 +6379,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       messageListeners: legacyMessageListeners,
       commandTriggers,
       worktreeMultiPicker: entry.worktreeMultiPicker === true || undefined,
+      topicStartConfirm: entry.topicStartConfirm === true || undefined,
       sessionTag: normalizeSessionTagConfig(entry.sessionTag, entry.larkAppId),
       // Per-bot regular-group default mode. Default is 'chat-topic' (顶层平铺
       // 连续会话；群内原生话题各自独立会话), so only the NON-default modes
@@ -6196,9 +6399,15 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       soloGroupMentionBypass: entry.soloGroupMentionBypass === false ? false : undefined,
       autoAvoidApproval: entry.autoAvoidApproval === false ? false : undefined,
+      docCommentEditPolicy: (() => {
+        const p = parseDocCommentEditPolicy(entry.docCommentEditPolicy);
+        return p && p !== 'owner' ? p : undefined;
+      })(),
+      docCommentNotifyOwner: entry.docCommentNotifyOwner === false ? false : undefined,
       substituteMode,
       substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,
+      codexAppSubstituteSteer: entry.codexAppSubstituteSteer === true,
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,

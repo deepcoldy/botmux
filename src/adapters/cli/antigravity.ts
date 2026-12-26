@@ -1,6 +1,6 @@
 import { ANTIGRAVITY_HOOK_INSTALL } from '../hook-installer.js';
-import { detectModelsViaExec } from './model-catalog-json.js';
-import { parseAntigravityModels } from './antigravity-models.js';
+import { capabilitySlugs } from './model-catalog-json.js';
+import { detectAntigravityModelCapabilities } from './antigravity-models.js';
 import { existsSync, statSync, openSync, readSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -16,7 +16,7 @@ import {
   isAntigravityNativeLimit,
   type CliUsageLimitState,
 } from '../../utils/cli-usage-limit.js';
-import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec } from './types.js';
+import type { CliAdapter, PtyHandle, SubmitRecheckResult, StructuredBridgeSpec, WriteInputContext } from './types.js';
 import { CLI_MODEL_CHOICES } from './model-choices.js';
 import { discoverAntigravitySessions } from '../../services/resumable-session-discovery.js';
 import { findAntigravityConversationId, findAntigravityConversationIdByPid } from '../../services/antigravity-discovery.js';
@@ -889,6 +889,116 @@ export function hasAntigravitySideQuestionComposer(screen: string): boolean {
     && !/^[ \t]*┃.*Enter\/Esc to cancel/im.test(plain);
 }
 
+export interface AntigravityEligibilityScreenFailure {
+  readonly detail: string;
+  /** Raw newline-preserving wrapped detail lines for narrow-pane fail-closed classification. */
+  readonly rawDetail: string;
+}
+
+const ANTIGRAVITY_ELIGIBILITY_HEADER_RE = /^⚠(?:️)?[ \t]+Eligibility Check[ \t]*$/;
+const ANTIGRAVITY_ELIGIBILITY_DETAIL_RE = /^[ \t]*⎿[ \t]+Eligibility check failed:[ \t]*(.*)$/i;
+// Only short notice blocks are supported. Longer wrapped details deliberately
+// fail closed: screen text no longer authorizes failure/recovery by itself, and
+// the native log remains the required authority for automatic recovery.
+const ANTIGRAVITY_ELIGIBILITY_SCAN_MAX_ROWS = 8;
+const ANTIGRAVITY_ELIGIBILITY_FOOTER_TAIL_MAX_ROWS = 4;
+
+/** Anchor the Eligibility Check detector on an empty ready composer, tolerating
+ *  up to 4 trailing statusLine/wrap rows below `? for shortcuts` (as rendered
+ *  on `agy >= 1.5.8` when `statusLine.stack_with_default: true` or narrow panes
+ *  wrap the footer). */
+function eligibilityComposerRowAbove(plain: string): number | undefined {
+  const direct = readyComposerRowAbove(plain);
+  if (direct !== undefined) return direct;
+  const rawRows = plain.split('\n');
+  let end = rawRows.length;
+  while (end > 0 && rawRows[end - 1]!.trim() === '') end--;
+  if (end === 0) return undefined;
+  const minIdx = Math.max(0, end - 1 - ANTIGRAVITY_ELIGIBILITY_FOOTER_TAIL_MAX_ROWS);
+  for (let i = end - 1; i >= minIdx; i--) {
+    const trimmed = rawRows[i]!.trim();
+    if (/^\? for shortcuts(?:\s|$)/.test(trimmed)) {
+      return readyComposerRowAbove(rawRows.slice(0, i + 1).join('\n'));
+    }
+    if (!trimmed) continue;
+    // Do not cross a composer divider or working footer when scanning past statusLine tails.
+    if (/^(?:─{10,}|>)|esc to cancel/i.test(trimmed)) return undefined;
+  }
+  return undefined;
+}
+
+/** Detect Antigravity's native `⚠ Eligibility Check` / `⎿ Eligibility check
+ *  failed: ...` block rendered immediately above an EMPTY composer and its
+ *  `? for shortcuts` ready footer.
+ *
+ *  Strict structural guards prevent spoofing from user prompts or model/tool
+ *  output:
+ *    - rejects working screens via the footer-scoped `isAntigravityWorkingScreen`
+ *      (without rejecting earlier conversation text mentioning "esc to cancel");
+ *    - anchors via `eligibilityComposerRowAbove` (empty composer + ready footer,
+ *      tolerating stacked statusLine / wrapped footer tails);
+ *    - requires the header at column 0 (echoed user prompts in agy's TUI are
+ *      prefixed with `> ` or 2-space indentation);
+ *    - scans only the immediately preceding notice block (bounded to 8 rows). */
+export function detectAntigravityEligibilityFailureScreen(
+  screen: string,
+): AntigravityEligibilityScreenFailure | undefined {
+  const plain = stripAnsiScreenText(screen).replace(/\r\n?/g, '\n');
+  const rawRows = plain.split('\n');
+  const nonEmptyTail = rawRows.filter(r => r.trim() !== '').slice(-6);
+  if (nonEmptyTail.some(r => ANTIGRAVITY_BUSY_FOOTER_RE.test(r))) return undefined;
+  const rowAbove = eligibilityComposerRowAbove(plain);
+  if (rowAbove === undefined || rowAbove < 0) return undefined;
+  let tailIdx = rowAbove;
+  while (tailIdx >= 0 && rawRows[tailIdx]!.trim() === '') tailIdx--;
+  if (tailIdx < 1) return undefined;
+
+  const minScanIdx = Math.max(0, tailIdx - ANTIGRAVITY_ELIGIBILITY_SCAN_MAX_ROWS);
+  let headerIdx = -1;
+  for (let i = tailIdx; i >= minScanIdx; i--) {
+    const raw = rawRows[i]!;
+    if (ANTIGRAVITY_ELIGIBILITY_HEADER_RE.test(raw)) {
+      headerIdx = i;
+      break;
+    }
+    const trimmed = raw.trim();
+    if (!trimmed) continue;
+    // Stop at prompt/tool/divider boundaries so scrollback banners above an
+    // unrelated turn or assistant reply can never be matched.
+    if (
+      /^(?:>|●|─{10,})/.test(trimmed)
+      || /^⚠(?:️)?(?:\s|$)/.test(raw)
+    ) {
+      return undefined;
+    }
+  }
+  if (headerIdx < 0) return undefined;
+
+  let detailIdx = headerIdx + 1;
+  while (detailIdx <= tailIdx && rawRows[detailIdx]!.trim() === '') detailIdx++;
+  if (detailIdx > tailIdx) return undefined;
+  const detailMatch = ANTIGRAVITY_ELIGIBILITY_DETAIL_RE.exec(rawRows[detailIdx]!);
+  if (!detailMatch) return undefined;
+
+  const parts: string[] = [];
+  const first = (detailMatch[1] ?? '').trim();
+  if (first) parts.push(first);
+  for (let i = detailIdx + 1; i <= tailIdx; i++) {
+    const line = rawRows[i]!.trim();
+    if (!line) continue;
+    if (/^(?:>|●|─{10,}|⚠)/.test(line)) return undefined;
+    parts.push(line.replace(/^⎿[ \t]*/, ''));
+  }
+  const detail = parts.join(' ').trim();
+  const rawDetail = parts.join('\n').trim();
+  if (!detail) return undefined;
+  return { detail, rawDetail };
+}
+
+export function isAntigravityEligibilityFailureScreen(screen: string): boolean {
+  return detectAntigravityEligibilityFailureScreen(screen) !== undefined;
+}
+
 /** Cancellation can leave the transcript at a tool result forever. Accept only
  * the CLI's explicit interruption notice followed immediately by an EMPTY
  * composer and its ready footer at the end of the current viewport. Old notices
@@ -1204,6 +1314,9 @@ export const antigravityBridgeSpec: StructuredBridgeSpec = {
       expectedTrailingFinal: ctx.expectedTrailingFinal,
       adoptMode: ctx.adoptMode,
       sharedServerMode: ctx.sharedServerMode,
+      ...(ctx.sharedTurnOverlapSinceMs !== undefined
+        ? { sharedTurnOverlapSinceMs: ctx.sharedTurnOverlapSinceMs }
+        : {}),
       ...(ctx.knownScheduledTaskIds?.size ? { knownScheduledTaskIds: ctx.knownScheduledTaskIds } : {}),
     },
   ),
@@ -1310,6 +1423,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // is a spawn-time concern.
   const rawBin = pathOverride ?? 'agy';
   let cachedBin: string | undefined;
+  const executable = (): string => (cachedBin ??= resolveCommand(rawBin));
+  const detectModelCapabilities: NonNullable<CliAdapter['detectModelCapabilities']> = options =>
+    detectAntigravityModelCapabilities(executable(), options?.env);
   let sessionLog: AntigravitySessionLog | undefined;
   let stateDir: string | undefined;
   let sharedServerAttached = false;
@@ -1436,13 +1552,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     // drains the same transcript the CLI writes. The worker pre-creates the
     // dir at spawn (bwrap cannot bind a missing source).
     authPaths: ['~/.gemini'],
-    get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
+    get resolvedBin(): string { return executable(); },
     modelChoices: CLI_MODEL_CHOICES['antigravity'],
-    /** Discover account-visible models without starting a conversation. */
+    detectModelCapabilities,
     async detectModels(options) {
-      return detectModelsViaExec(this.resolvedBin, ['models'], parseAntigravityModels, {
-        ...(options?.env ?? process.env), AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
-      });
+      return capabilitySlugs(await detectModelCapabilities(options));
     },
 
     buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
@@ -1597,7 +1711,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       return discoverAntigravitySessions(HISTORY_PATH, limit, exclude);
     },
 
-    async writeInput(pty: PtyHandle, content: string) {
+    writeInputDefersPreparation: true,
+
+    async writeInput(pty: PtyHandle, content: string, context?: WriteInputContext) {
       const writeId = ++writeInputSeq;
       if (fragmentFenceWriteId !== undefined) {
         // Lifting this mutation fence requires fresh, authoritative viewport
@@ -1634,7 +1750,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           // is unchanged and the caller keeps the conservative line path.
           const cliPid = pty.cliPid;
           bracketedPasteSupported = await antigravityLiveBinaryIsOnDiskReady(
-            cliPid, (cachedBin ??= resolveCommand(rawBin)),
+            cliPid, executable(),
           );
         }
       }
@@ -1642,6 +1758,18 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         // ESC can terminate a paste frame and turn payload into live keys.
         if (content.includes('\x1b')) return { submitted: false, failureReason: 'antigravity_paste_control_character' };
         content = content.replace(/\r\n?/g, '\n');
+      } else if (sharedServerAttached) {
+        // Shared Server (`--server`, agy >= 1.6.0) must not fall back to the
+        // multi-line legacy M-Enter + 300ms delay path: external WebUI/SSH
+        // turns can start during those awaits before the trailing Enter and
+        // trigger `antigravity_shared_turn_overlap` with partial composer text.
+        // Refuse cleanly before `beforeSubmit()` so the worker keeps the item
+        // untouched and respawns a fresh thin client with verified paste.
+        return {
+          submitted: false,
+          submissionDisposition: 'untouched',
+          failureReason: 'antigravity_shared_server_paste_unverified',
+        };
       }
       try {
         const screen = pty.captureCurrentScreen?.();
@@ -1655,6 +1783,14 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           await delay(50);
         }
       } catch { /* Screen probe or Escape dismiss is best-effort before normal submit. */ }
+      context?.onInputPrepared?.(content);
+      if (context?.beforeSubmit?.() === false) {
+        return {
+          submitted: false,
+          submissionDisposition: 'untouched',
+          failureReason: 'Antigravity input ownership changed before submission',
+        };
+      }
       // agy 1.5.4 accepts complete bracketed-paste frames. Older/unknown
       // versions retain the original M-Enter soft-newline contract. A write
       // acknowledgement is not submission evidence: both paths still use the
@@ -1670,10 +1806,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       try {
         const preWriteScreen = pty.captureCurrentScreen?.();
         if (preWriteScreen) {
-          const preWritePlain = stripAnsiScreenText(preWriteScreen).replace(/\r\n/g, '\n');
+          const preWritePlain = stripAnsiScreenText(preWriteScreen).replace(/\r\n?/g, '\n');
           preWriteScreenKey = preWritePlain;
           preWriteCancelScreen = isAntigravityInterruptedScreen(preWriteScreen)
-            || testAntigravityErrorComposer(preWritePlain);
+            || testAntigravityErrorComposer(preWritePlain)
+            || isAntigravityEligibilityFailureScreen(preWriteScreen);
         }
       } catch { /* no baseline: probe-side cancel evidence still applies */ }
       const initialCid = activeSessionId(pty) ?? knownCliSessionId;
@@ -2002,8 +2139,10 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
         try {
           const screen = getCurrentScreen?.();
           if (!screen) return false;
-          const plain = stripAnsiScreenText(screen).replace(/\r\n/g, '\n');
-          if (!(isAntigravityInterruptedScreen(screen) || testAntigravityErrorComposer(plain))) {
+          const plain = stripAnsiScreenText(screen).replace(/\r\n?/g, '\n');
+          if (!(isAntigravityInterruptedScreen(screen)
+            || testAntigravityErrorComposer(plain)
+            || isAntigravityEligibilityFailureScreen(screen))) {
             return false;
           }
           // The same cancel/error viewport that was already on screen before
@@ -2134,8 +2273,8 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
       if (step === undefined) return false;
       try {
         const screen = getCurrentScreen?.();
-        const plain = screen ? stripAnsiScreenText(screen).replace(/\r\n/g, '\n') : '';
-        if (screen && (isAntigravityInterruptedScreen(screen) || testAntigravityErrorComposer(plain))) return false;
+        const plain = screen ? stripAnsiScreenText(screen).replace(/\r\n?/g, '\n') : '';
+        if (screen && (isAntigravityInterruptedScreen(screen) || testAntigravityErrorComposer(plain) || isAntigravityEligibilityFailureScreen(screen))) return false;
         // The composer also accepts type-ahead between live tool calls. Only
         // use it to dismiss work already present before a cold resume.
         if (screen && coldResumeTail?.conversationId === effectiveCid && coldResumeTail.step === step

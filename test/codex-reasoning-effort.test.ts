@@ -237,6 +237,31 @@ describe('TraeX model-aware reasoning efforts', () => {
     expect(cliModelSupportsReasoningEffort('traex', model, 'ultra')).toBe(false);
   });
 
+  it.each([
+    'GLM-5.4', 'glm-5.4',
+    'DeepSeek-V4.1-Flash', 'deepseek-v4.1-flash',
+    // Current 0.221 catalog slug with the dated revision suffix.
+    'DeepSeek-V4.1-Flash-1214', 'deepseek-v4.1-flash-1214',
+  ])(
+    'offers low/medium/high/max static TraeX levels for %s (#5428)',
+    model => {
+      expect(reasoningEffortsForCliModel('traex', model)).toEqual(['low', 'medium', 'high', 'max']);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'max')).toBe(true);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'xhigh')).toBe(false);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'ultra')).toBe(false);
+    },
+  );
+
+  it.each(['Seed-Code-UltraFast', 'Doubao-Seed-2.1-Lite', 'Doubao-Seed-Evolving'])(
+    'reports no static TraeX reasoning levels for non-reasoning catalog model %s (#5428)',
+    model => {
+      expect(reasoningEffortsForCliModel('traex', model)).toEqual([]);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'low')).toBe(false);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'medium')).toBe(false);
+      expect(cliModelSupportsReasoningEffort('traex', model, 'high')).toBe(false);
+    },
+  );
+
   it('uses the TraeX catalog levels for known models and fails closed otherwise', () => {
     expect(reasoningEffortsForCliModel('traex', 'GPT-5.5')).toEqual(['low', 'medium', 'high', 'xhigh']);
     expect(cliModelSupportsReasoningEffort('traex', 'GPT-5.5', 'xhigh')).toBe(true);

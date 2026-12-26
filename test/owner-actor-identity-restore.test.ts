@@ -246,6 +246,11 @@ function world(opts: {
   };
 }
 
+/** The worker republishes the same turn's origin with a new capability token. */
+function rotateOriginCapability(w: ReturnType<typeof world>, capability: string): void {
+  w.ds.managedTurnOrigin = { ...w.ds.managedTurnOrigin, capability };
+}
+
 describe('owner actor identity restoration — authority and timing fences', () => {
   it('restores the current owner identity', async () => {
     resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
@@ -712,6 +717,28 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
       expect(w.singleMaterial()).not.toContain('/home/ou_boundowner');
       expect(w.ds.lastPublishedIdentityModel).toBe('single');
     });
+
+  it('keeps the bound owner published when the origin capability rotates while credentials resolve', async () => {
+    const entered = deferred<void>();
+    const home = deferred<string>();
+    resolveLarkCliHomeForTurn
+      .mockImplementationOnce(async () => { entered.resolve(); return home.promise; })
+      .mockImplementation(async openId => `/home/${openId}`);
+    const w = world({
+      turn: 'om_bot_actor_turn',
+      allowBotActorOwner: true,
+      botReplyParticipant: true,
+      botActor: { trustedCaller: botCaller },
+    });
+    rotateOriginCapability(w, 'capability-at-dispatch');
+    const dispatchRestore = w.restore();
+    await entered.promise;
+    rotateOriginCapability(w, 'capability-at-prompt-ready');
+    const promptReadyRestore = w.restore();
+    home.resolve('/home/ou_boundowner');
+    await Promise.all([dispatchRestore, promptReadyRestore]);
+    expect(w.material()).toContain('/home/ou_boundowner');
+  });
 
   it('does not republish an earlier-published bot turn whose sender has no bound owner', async () => {
     resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);

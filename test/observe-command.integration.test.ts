@@ -60,7 +60,7 @@ describe('botmux observe real daemon IPC', () => {
         cliId: 'codex',
         runtimeId: 'codex',
         runtimeDisplayName: 'Codex',
-        backendType: 'pty',
+        backendType: 'tmux',
         workerPid: 4242,
         adopt: false,
         status: 'working',
@@ -113,7 +113,7 @@ describe('botmux observe real daemon IPC', () => {
       schemaVersion: 1,
       identity: expect.objectContaining({ sessionId: 'session-live-1' }),
       cli: expect.objectContaining({ id: 'codex' }),
-      backend: expect.objectContaining({ type: 'pty', workerPid: 4242 }),
+      backend: expect.objectContaining({ type: 'tmux', workerPid: 4242 }),
       liveness: 'alive',
       turn: 'working',
       phase: 'unknown',
@@ -140,7 +140,7 @@ describe('botmux observe real daemon IPC', () => {
     };
     const baseRow = {
       sessionId: 'session-ctx-1', larkAppId: 'cli_observe_ctx', chatId: 'oc_observe', rootMessageId: 'om_observe',
-      scope: 'thread', botName: 'observe-ctx', cliId: 'claude-code', backendType: 'pty', adopt: false,
+      scope: 'thread', botName: 'observe-ctx', cliId: 'claude-code', backendType: 'tmux', adopt: false,
       status: 'idle', queued: false, workingDir: '/workspace/demo',
     };
     // Mirrors the daemon: the bulk listing skips transcript scans, the
@@ -218,7 +218,7 @@ describe('botmux observe real daemon IPC', () => {
     };
     const baseRow = {
       sessionId: 'session-qoder-1', larkAppId: 'cli_observe_qoder', chatId: 'oc_observe', rootMessageId: 'om_observe',
-      scope: 'thread', botName: 'observe-qoder', cliId: 'qodercli', backendType: 'pty', adopt: false,
+      scope: 'thread', botName: 'observe-qoder', cliId: 'qodercli', backendType: 'tmux', adopt: false,
       status: 'idle', queued: false, workingDir: '/workspace/demo',
     };
     server = createServer((req, res) => {
@@ -296,7 +296,7 @@ describe('botmux observe task block and active filter over real daemon IPC', () 
     const HOUR = 60 * 60_000;
     const base = {
       larkAppId: 'cli_observe_task', chatId: 'oc_observe', rootMessageId: 'om_observe', scope: 'thread',
-      botName: 'observe-task', cliId: 'claude-code', backendType: 'pty', adopt: false, queued: false,
+      botName: 'observe-task', cliId: 'claude-code', backendType: 'tmux', adopt: false, queued: false,
     };
     const interrupted = {
       ...base, sessionId: 'unstarted', status: 'idle', lastMessageAt: now - 2 * 60_000,
@@ -408,12 +408,19 @@ describe('botmux observe --tail-lines over a signed mock daemon IPC', () => {
     requests = [];
     const baseRow = {
       sessionId: 'placeholder', larkAppId: APP_ID, chatId: 'oc_observe', rootMessageId: 'om_observe',
-      scope: 'thread', botName: 'observe-tail', cliId: 'claude-code', backendType: 'pty',
+      scope: 'thread', botName: 'observe-tail', cliId: 'claude-code', backendType: 'tmux',
       adopt: false, status: 'idle', queued: false, workingDir: '/workspace/demo',
     };
     server = createServer((req, res) => {
       const port = (server!.address() as { port: number }).port;
       const pathname = new URL(req.url ?? '/', `http://127.0.0.1:${port}`).pathname;
+      // The host's external health monitor probes newly-bound loopback ports
+      // with GET /. Keep that traffic out of the HMAC/business-route recording;
+      // every observe API route below still requires its own valid signature.
+      if (req.method === 'GET' && pathname === '/' && !req.headers['x-botmux-cli-auth']) {
+        res.writeHead(200, { 'content-type': 'text/plain' }).end('ok');
+        return;
+      }
       const authOk = verifyHmac(
         SECRET,
         {
@@ -500,8 +507,7 @@ describe('botmux observe --tail-lines over a signed mock daemon IPC', () => {
     expect(result.status, result.stderr).toBe(0);
     const parsed = JSON.parse(result.stdout);
     expect(parsed).not.toHaveProperty('terminalTail');
-    expect(requests).toHaveLength(1);
-    expect(requests[0]).toMatchObject({ method: 'GET', pathname: '/api/sessions/plain-session', authOk: true });
+    expect(requests).toEqual([{ method: 'GET', pathname: '/api/sessions/plain-session', authOk: true }]);
     expect(requests.some(r => r.pathname.includes('terminal-tail'))).toBe(false);
   });
 

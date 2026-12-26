@@ -5,8 +5,10 @@ import { createInterface } from 'node:readline';
 import { defaultLedgerReadDirs } from './usage-ledger.js';
 import { normalizeModelTokenUsage, type ModelTokenUsage } from './model-token-usage.js';
 import { emptyUsageMetrics, usageBreakdown, UsageMetricsAccumulator } from './usage-metrics.js';
+import type { ResolvedUsageCaller, UsageCallerResolver } from './usage-caller-resolver.js';
 import type {
   UsageAgentProviderBreakdown,
+  UsageCallerBreakdown,
   UsageGroup,
   UsageQuery,
   UsageReport,
@@ -47,7 +49,9 @@ export function validateUsageQuery(query: UsageQuery): UsageQuery {
     || (query.bot?.length ?? 0) > 256
     || (query.cliId?.length ?? 0) > 256
     || (query.provider?.length ?? 0) > 256
-    || (query.model?.length ?? 0) > 256) {
+    || (query.model?.length ?? 0) > 256
+    || (query.caller?.length ?? 0) > 256
+    || (query.caller !== undefined && CONTROL_CHAR_RE.test(query.caller))) {
     throw new UsageQueryError('usage_invalid_filter');
   }
   return { ...query };
@@ -65,6 +69,7 @@ type AttributedPart = Omit<UsageTotals, 'totalTokens' | 'records' | 'pricedRecor
   cliId: string;
   provider: string;
   model: string;
+  callerOpenId: string;
   sessionId: string;
   title: string;
 };
@@ -96,7 +101,8 @@ function normalizeRecord(raw: unknown): RecordDelta | LedgerControlRecord | null
   try { ts = instant(r.ts); } catch { return null; }
   const cliId = optionalShortString(r.cliId);
   const provider = optionalShortString(r.provider);
-  if (cliId === null || provider === null) return null;
+  const callerOpenId = optionalShortString(r.callerOpenId);
+  if (cliId === null || provider === null || callerOpenId === null) return null;
   const keys = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
   if (keys.some(k => !Number.isSafeInteger(r[k]) || (r[k] as number) < 0)) return null;
   let inputTokens = r.inputTokens as number;
@@ -135,10 +141,12 @@ function normalizeRecord(raw: unknown): RecordDelta | LedgerControlRecord | null
   return {
     recordId: r.recordId, ts, inputTokens, outputTokens, cacheReadTokens, cacheCreateTokens, costCny,
     ...(normalizedModels ? { models: normalizedModels } : {}),
-    bot: typeof r.larkAppId === 'string' ? r.larkAppId : '',
+    bot: typeof r.larkAppId === 'string' ? r.larkAppId.trim() : '',
     cliId,
     provider,
-    model: typeof r.model === 'string' ? r.model : '', sessionId: r.sessionId,
+    model: typeof r.model === 'string' ? r.model.trim() : '',
+    callerOpenId,
+    sessionId: r.sessionId,
     title: typeof r.title === 'string' ? r.title.slice(0, 500) : '',
   };
 }
@@ -168,6 +176,7 @@ function combineParts(base: RecordDelta, parts: AttributedPart[]): AttributedPar
     cliId: base.cliId,
     provider: uniformProvider,
     model: '',
+    callerOpenId: base.callerOpenId,
     sessionId: base.sessionId,
     title: base.title,
     inputTokens,
@@ -213,6 +222,51 @@ function groupAgentProvider(
   return row;
 }
 
+type CallerGroupState = UsageGroup & {
+  name: string;
+  openIds: Set<string>;
+  sessions: Set<string>;
+  bots: Set<string>;
+};
+
+function groupCaller(
+  map: Map<string, CallerGroupState>,
+  caller: ResolvedUsageCaller,
+): CallerGroupState {
+  let row = map.get(caller.id);
+  if (!row) {
+    row = {
+      id: caller.id,
+      name: caller.name,
+      openIds: new Set<string>(),
+      sessions: new Set<string>(),
+      bots: new Set<string>(),
+      ...emptyUsageTotals(),
+    };
+    map.set(caller.id, row);
+  }
+  if (caller.name && !row.name) row.name = caller.name;
+  if (caller.openId) row.openIds.add(caller.openId);
+  return row;
+}
+
+type SessionCallerStat = { tokens: number; records: number; name: string };
+
+function pickPrimarySessionCaller(
+  stats: Map<string, SessionCallerStat> | undefined,
+): { id: string; name: string; count: number } {
+  if (!stats || stats.size === 0) return { id: '', name: '', count: 0 };
+  const attributed = [...stats.entries()].filter(([id]) => id !== '');
+  const pool = attributed.length > 0 ? attributed : [...stats.entries()];
+  pool.sort((a, b) =>
+    b[1].tokens - a[1].tokens
+    || b[1].records - a[1].records
+    || a[0].localeCompare(b[0]),
+  );
+  const [bestId, bestStat] = pool[0]!;
+  return { id: bestId, name: bestStat.name, count: attributed.length };
+}
+
 function dateBucket(formatter: Intl.DateTimeFormat, ms: number): string {
   const p = formatter.formatToParts(ms);
   const get = (key: string) => p.find(x => x.type === key)!.value.padStart(key === 'year' ? 4 : 2, '0');
@@ -246,7 +300,13 @@ export interface UsageLedgerSample {
 }
 export async function queryUsageLedger(
   queryInput: UsageQuery,
-  options: { ledgerDir?: string; ledgerDirs?: readonly string[]; now?: Date; onSample?:(sample:UsageLedgerSample)=>void } = {},
+  options: {
+    ledgerDir?: string;
+    ledgerDirs?: readonly string[];
+    now?: Date;
+    onSample?: (sample: UsageLedgerSample) => void;
+    resolveCaller?: UsageCallerResolver;
+  } = {},
 ): Promise<UsageReport> {
   const query = validateUsageQuery(queryInput);
   const from = instant(query.from), to = instant(query.to);
@@ -254,11 +314,13 @@ export async function queryUsageLedger(
   const rateEnd = Math.min(to, snapshotAt);
   const metrics = new UsageMetricsAccumulator();
   const candidateDirs = resolveCandidateDirs(options);
+  const resolveCaller: UsageCallerResolver = options.resolveCaller
+    ?? ((_bot, openId) => ({ id: openId, name: '', openId }));
   const report: UsageReport = {
     query, generatedAt: new Date(snapshotAt).toISOString(),
     summary: emptyUsageTotals(), metrics: emptyUsageMetrics(new Date(rateEnd).toISOString()),
-    trend: [], bots: [], clis: [], providers: [], botProviders: [], models: [], sessions: [], sessionCount: 0,
-    options: { bots: [], clis: [], providers: [], models: [] },
+    trend: [], bots: [], clis: [], providers: [], botProviders: [], models: [], callers: [], sessions: [], sessionCount: 0,
+    options: { bots: [], clis: [], providers: [], models: [], callers: [] },
     coverage: {
       ledgerMissing: false, filesRead: 0, invalidRecords: 0,
       duplicateRecords: 0, futureRecords: 0, firstRecordAt: null, lastRecordAt: null,
@@ -302,10 +364,20 @@ export async function queryUsageLedger(
   const providers = new Map<string, UsageGroup>();
   const botProviders = new Map<string, AgentProviderGroup>();
   const models = new Map<string, UsageGroup>();
+  const callers = new Map<string, CallerGroupState>();
   const sessions = new Map<string, UsageSession>();
   const sessionTitleTs = new Map<string, number>();
+  const sessionLastTs = new Map<string, number>();
+  const sessionCallers = new Map<string, Map<string, SessionCallerStat>>();
   const botOptions = new Set<string>(), cliOptions = new Set<string>();
   const providerOptions = new Set<string>(), modelOptions = new Set<string>();
+  const callerOptions = new Map<string, string>();
+  // Identity resolution hits the filesystem (stat per identity/person file) and
+  // a single caller can appear in hundreds of thousands of ledger records. Memoize
+  // per query on the normalized (bot, openId) pair so repeated records resolve
+  // once; negative results are cached too. Cross-query freshness stays with the
+  // resolver's mtime caches.
+  const resolvedCallerCache = new Map<string, ResolvedUsageCaller>();
   const seen = new Set<string>();
   let bytes = 0, lines = 0, first: number | null = null, last: number | null = null;
   const deadline = Date.now() + 15000;
@@ -337,6 +409,18 @@ export async function queryUsageLedger(
         seen.add(key);
         if (delta.bot) botOptions.add(delta.bot);
         if (delta.cliId) cliOptions.add(delta.cliId);
+        const callerCacheKey = `${delta.bot}\0${delta.callerOpenId}`;
+        let resolvedCaller = resolvedCallerCache.get(callerCacheKey);
+        if (!resolvedCaller) {
+          resolvedCaller = resolveCaller(delta.bot, delta.callerOpenId);
+          resolvedCallerCache.set(callerCacheKey, resolvedCaller);
+        }
+        if (resolvedCaller.id) {
+          const prevName = callerOptions.get(resolvedCaller.id);
+          if (prevName === undefined || (!prevName && resolvedCaller.name)) {
+            callerOptions.set(resolvedCaller.id, resolvedCaller.name);
+          }
+        }
         const attributed: AttributedPart[] = delta.models
           ? delta.models.map(model => ({ ...delta, ...model }))
           : [delta];
@@ -346,6 +430,7 @@ export async function queryUsageLedger(
         }
         if (query.bot && delta.bot !== query.bot) continue;
         if (query.cliId && delta.cliId !== query.cliId) continue;
+        if (query.caller && resolvedCaller.id !== query.caller && delta.callerOpenId !== query.caller) continue;
         const hasPartFilter = Boolean(query.provider || query.model);
         const matchedParts = hasPartFilter
           ? attributed.filter(part => (!query.provider || part.provider === query.provider)
@@ -377,11 +462,31 @@ export async function queryUsageLedger(
           add(groupAgentProvider(botProviders, delta.bot, delta.cliId, providerName), providerDelta);
         }
         const sessionKey = `${delta.bot}\0${delta.sessionId}`;
+        const callerRow = groupCaller(callers, resolvedCaller);
+        callerRow.sessions.add(sessionKey);
+        if (delta.bot) callerRow.bots.add(delta.bot);
+        add(callerRow, selected);
+
         let session = sessions.get(sessionKey);
         if (!session) { session = { id: delta.sessionId, bot: delta.bot, title: delta.title, ...emptyUsageTotals() }; sessions.set(sessionKey, session); }
         if (delta.title && delta.ts >= (sessionTitleTs.get(sessionKey) ?? -Infinity)) {
           session.title = delta.title;
           sessionTitleTs.set(sessionKey, delta.ts);
+        }
+        const prevLastTs = sessionLastTs.get(sessionKey);
+        if (prevLastTs === undefined || delta.ts > prevLastTs) {
+          sessionLastTs.set(sessionKey, delta.ts);
+        }
+        let scMap = sessionCallers.get(sessionKey);
+        if (!scMap) { scMap = new Map(); sessionCallers.set(sessionKey, scMap); }
+        const selectedTokens = selected.inputTokens + selected.outputTokens + selected.cacheReadTokens + selected.cacheCreateTokens;
+        const scStat = scMap.get(resolvedCaller.id);
+        if (scStat) {
+          scStat.tokens += selectedTokens;
+          scStat.records += 1;
+          if (!scStat.name && resolvedCaller.name) scStat.name = resolvedCaller.name;
+        } else {
+          scMap.set(resolvedCaller.id, { tokens: selectedTokens, records: 1, name: resolvedCaller.name });
         }
         add(session, selected);
         first = first === null ? delta.ts : Math.min(first, delta.ts);
@@ -411,6 +516,21 @@ export async function queryUsageLedger(
     provider: row.provider,
   }));
   report.models = ranked(models.values()).map(row => usageBreakdown(row, elapsedMinutes));
+  report.callers = ranked(callers.values()).map((row): UsageCallerBreakdown => ({
+    ...usageBreakdown(row, elapsedMinutes),
+    name: row.name,
+    openIds: [...row.openIds].sort(),
+    sessionCount: row.sessions.size,
+    botCount: row.bots.size,
+  }));
+  for (const [sessionKey, session] of sessions) {
+    const primary = pickPrimarySessionCaller(sessionCallers.get(sessionKey));
+    session.primaryCallerId = primary.id;
+    session.primaryCallerName = primary.name;
+    session.callerCount = primary.count;
+    const lastTs = sessionLastTs.get(sessionKey);
+    if (lastTs !== undefined) session.lastActiveAt = new Date(lastTs).toISOString();
+  }
   report.sessions = ranked(sessions.values()).slice(0, 100); report.sessionCount = sessions.size;
   report.metrics = metrics.finish(report.summary, report.sessionCount, from, rateEnd);
   report.options = {
@@ -418,6 +538,9 @@ export async function queryUsageLedger(
     clis: [...cliOptions].sort(),
     providers: [...providerOptions].sort(),
     models: [...modelOptions].sort(),
+    callers: [...callerOptions.entries()]
+      .map(([id, name]) => ({ id, name }))
+      .sort((a, b) => (a.name || a.id).localeCompare(b.name || b.id) || a.id.localeCompare(b.id)),
   };
   report.coverage.firstRecordAt = first === null ? null : new Date(first).toISOString();
   report.coverage.lastRecordAt = last === null ? null : new Date(last).toISOString();
@@ -425,7 +548,10 @@ export async function queryUsageLedger(
 }
 
 /** Coalesce refreshes and cap cached filter variants; never mutate the ledger. */
-export function createUsageAnalytics(ledgerDir?: string | readonly string[]): (query: UsageQuery) => Promise<UsageReport> {
+export function createUsageAnalytics(
+  ledgerDir?: string | readonly string[],
+  options: { resolveCaller?: UsageCallerResolver } = {},
+): (query: UsageQuery) => Promise<UsageReport> {
   const cache = new Map<string, { expires: number; result: Promise<UsageReport> }>();
   return queryInput => {
     const query = validateUsageQuery(queryInput);
@@ -438,7 +564,10 @@ export function createUsageAnalytics(ledgerDir?: string | readonly string[]): (q
     const old = cache.get(key);
     if (old && old.expires > Date.now()) return old.result;
     if (cache.size >= 16) cache.delete(cache.keys().next().value!);
-    const result = queryUsageLedger(query, { ledgerDirs: dirs }).catch(error => { cache.delete(key); throw error; });
+    const result = queryUsageLedger(query, {
+      ledgerDirs: dirs,
+      ...(options.resolveCaller ? { resolveCaller: options.resolveCaller } : {}),
+    }).catch(error => { cache.delete(key); throw error; });
     cache.set(key, { expires: Date.now() + 5000, result });
     return result;
   };

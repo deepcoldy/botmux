@@ -483,6 +483,13 @@ describe('#3748 Scenario 1: recheck=false + authoritative structured-transcript 
       content: 'third message M3',
     });
     const tok3 = d.worker.send.mock.calls[1][0].queuedActivationToken as string;
+    // A legacy cancelled display key must survive the final activation-journal
+    // cleanup just as it survives opening settlement.
+    d.ds.session.pendingRepoSetup = {
+      mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: 'om_legacy_ack_card',
+    };
+    d.ds.session.cancelledActivationTurnIds = ['om_legacy_ack_card'];
+    sessionStore.updateSession(d.ds.session);
     await workerPool.handleQueuedActivationSubmittedAck({
       ds: d.ds,
       msg: { sessionId: d.session.sessionId, activationToken: tok3 },
@@ -495,6 +502,8 @@ describe('#3748 Scenario 1: recheck=false + authoritative structured-transcript 
     expect(finalRow.queuedActivationPending).toBeUndefined();
     expect(finalRow.queuedActivationToken).toBeUndefined();
     expect(finalRow.queuedActivationTail).toBeUndefined();
+    expect(finalRow.pendingRepoSetup).toBeUndefined();
+    expect(finalRow.cancelledPreparationTurnIds).toEqual(['om_legacy_ack_card']);
     expect(d.ds.initialStartPending).toBe(false);
   });
 
@@ -688,6 +697,55 @@ describe('#3748 Scenario 1: recheck=false + authoritative structured-transcript 
     await vi.advanceTimersByTimeAsync(20_000);
     expect(hRace.ackMessages()).toHaveLength(1);
     expect(hRace.scope.recordStructuredInput).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('NCA transcript floor evidence in queued activation settlement', () => {
+  const receipt = {
+    submitted: true as const,
+    cliSessionId: 'sid',
+    transcriptFloorOffset: 485,
+    transcriptFloorPath: '/v2/session.v2.jsonl',
+    transcriptFloorFileIdentity: '7:9',
+  };
+  function expectFloorNotify(h: ReturnType<typeof createActivationSubmitHarness>) {
+    const notify = h.scope.codexBridgeNotifyCliSessionId;
+    expect(notify).toHaveBeenCalled();
+    for (const [sid, options] of notify.mock.calls) {
+      expect(sid).toBe('sid');
+      expect(options).toMatchObject({
+        transcriptFloorOffset: 485,
+        transcriptFloorPath: '/v2/session.v2.jsonl',
+        transcriptFloorFileIdentity: '7:9',
+      });
+    }
+    expect(h.queuedActivationReceipts.size()).toBe(0);
+    expect(h.submitFailureChains.size()).toBe(0);
+    expect(h.ackMessages()).toHaveLength(1);
+  }
+
+  it('keeps the evidence when the activation observer settles before the deferred chain', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({ cliId: 'nca' });
+    h.recheck.mockResolvedValue(receipt);
+    await h.flush();
+    expect(h.queuedActivationReceipts.size()).toBe(1);
+    expect(h.submitFailureChains.size()).toBe(1);
+    await vi.advanceTimersToNextTimerAsync();
+    expectFloorNotify(h);
+  });
+
+  it('keeps the evidence when the deferred chain settles before the observer', async () => {
+    vi.useFakeTimers();
+    const h = createActivationSubmitHarness({ cliId: 'nca' });
+    let releaseObserver!: (value: typeof receipt) => void;
+    const observerPending = new Promise<typeof receipt>(resolve => { releaseObserver = resolve; });
+    h.recheck.mockImplementationOnce(() => observerPending).mockResolvedValue(receipt);
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(20_000);
+    releaseObserver(receipt);
+    await Promise.resolve();
+    expectFloorNotify(h);
   });
 });
 

@@ -10,9 +10,9 @@ First, check whether it fits:
 | A long-lived CLI that survives daemon restarts, plus the Web Terminal | Yes, same as tmux |
 | A file sandbox (`sandbox`) | Yes, same as tmux |
 | `/adopt` an existing terminal session | No, use tmux / Herdr / Zellij |
-| A daemon running on macOS | Yes, with herdr-core installed |
+| A daemon running on macOS | Yes, using the officially signed herdr-core archive |
 
-hc is **explicit opt-in**: the default backend is still tmux, botmux does not install hc, and finding `hc` on the machine never makes botmux pick it automatically.
+The default backend is still tmux, but **when tmux is missing, fails its probe, or is blocked by the runtime, botmux automatically prepares and falls back to hc**. hc is integrated out of the box and can also be selected explicitly. A session is refused only when both tmux and hc are unavailable.
 
 ## Why switch
 
@@ -22,25 +22,24 @@ hc pushes output to botmux, which keeps a local screen mirror, so reading a scre
 
 ## 1. Get herdr-core
 
-You need **herdr-core 0.1.19 or newer** on **Linux or macOS**.
+The minimum supported version is **herdr-core 0.1.19** on **Linux or macOS**; the integrated pinned release is **0.1.23**.
 
 botmux looks for the executable in this order and uses the first one it finds:
 
-1. The absolute path in the `BOTMUX_HC_BIN` environment variable. When it is set, botmux uses only that path and looks nowhere else.
-2. `~/.botmux/bin/herdr-core` (`bin/herdr-core` under the botmux data root; it moves with a custom data directory).
+1. The absolute path in `BOTMUX_HC_BIN`. When set, only that path is probed; a failure never falls through or triggers a download.
+2. The embedded/managed `bin/herdr-core` under the botmux data root (default `~/.botmux/bin/herdr-core`; it moves with a custom data directory).
 3. `herdr-core` on `PATH`.
 4. `hc` on `PATH`.
 
-The file must run `--version` and print `hc X.Y.Z` with a version of at least 0.1.19; otherwise it counts as unavailable. The second location is recommended, so botmux's binary stays separate from any `hc` you use yourself:
+If none is usable, botmux releases the embedded 0.1.23 asset or downloads that exact platform archive. Both the archive and binary must match their pinned SHA256 digests, `--version` must pass, and installation into location 2 is atomic. Linux binaries are fully static (one binary serves glibc and musl); macOS uses the officially signed archive. Unowned existing binaries are never overwritten, and your own `~/.local/bin/hc` is never modified.
+
+To pin your own binary, set `BOTMUX_HC_BIN` to its absolute path. As the **same system user** that runs the daemon, you can check:
 
 ```bash
-mkdir -p ~/.botmux/bin
-cp /path/to/herdr-core ~/.botmux/bin/herdr-core
-chmod +x ~/.botmux/bin/herdr-core
-~/.botmux/bin/herdr-core --version   # should print hc 0.1.19 or newer
+/path/to/herdr-core --version   # should print hc 0.1.19 or newer
 ```
 
-Do this as the **same system user** that runs the botmux daemon. Checking the version starts no core; don't use this binary to run other subcommands by hand, for the reason given under "botmux's private core" below.
+Checking the version starts no core; don't use this binary to run other subcommands by hand, for the reason given under "botmux's private core" below.
 
 ## 2. Turn on hc
 
@@ -67,9 +66,16 @@ BACKEND_TYPE=hc
 
 A per-bot `backendType` takes priority over this global default.
 
-Before every new hc session, botmux checks that herdr-core runs and is new enough. If not, it refuses to start and tells you in the topic why and where to put the binary. It **never silently switches to another backend**.
+Before every new hc session, botmux checks that herdr-core runs and is new enough. A default-tmux session checks tmux first and falls back to hc only when tmux is unavailable and there is no tmux session to reattach. It logs the fallback and freezes the effective backend and terminal address. If both are unavailable, startup is refused with both diagnoses.
 
-The daemon also checks once at startup: when any bot uses hc it prints the version it found, or a warning when it found none. The daemon refuses to start only when herdr-core is missing entirely and every bot and every active session uses hc; while other backends are in use it only warns and leaves them alone.
+The daemon also prepares and checks hc at startup: when tmux is unavailable but hc works, startup continues with an automatic-fallback notice. It hard-fails only when tmux and hc are both unavailable, or when every bot and active session is explicitly pinned to an unusable hc.
+
+Historical `backendType: "pty"` / `BACKEND_TYPE=pty` values are normalized to hc with a one-time warning. New and edited configurations no longer offer pty.
+
+The Dashboard backend selector lists only valid backends in both light and dark themes:
+
+![Session backend selector in the light theme](/img/hc-backend-dashboard-light.png)
+![Session backend selector in the dark theme](/img/hc-backend-dashboard-dark.png)
 
 :::warning Check old sessions before switching
 Each session remembers the backend it was created with, so changing a bot's `backendType` does not move existing sessions. The exception is sessions created by very early versions that never recorded a backend: they follow the bot's new setting, their original tmux session can no longer be reattached, and the next message cold-starts them.

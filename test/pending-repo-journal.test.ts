@@ -104,15 +104,44 @@ describe('pending repository setup journal', () => {
     expect(ds.pendingLinkRefMode).toBe('disabled');
   });
 
+  it('restores a scoped substitute opening after a daemon restart', () => {
+    const ds = makeDs();
+    ds.pendingCodexAppSubstituteKey = 'pair';
+    stagePendingRepoSetup(ds, { mode: 'picker', turnId: 'turn-scoped' });
+    const restored = {
+      ...makeDs(),
+      session: structuredClone(ds.session),
+      pendingCodexAppSubstituteKey: undefined,
+    } as DaemonSession;
+    expect(restorePendingRepoRuntime(restored)).toBe(true);
+    expect(restored.pendingCodexAppSubstituteKey).toBe('pair');
+  });
+
+  it('migrates an older cancelled card key when a replacement stages a new setup', () => {
+    const ds = makeDs();
+    ds.session.pendingRepoSetup = {
+      mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: 'om_cancelled_m1',
+    };
+    ds.session.cancelledActivationTurnIds = ['om_cancelled_m1'];
+
+    stagePendingRepoSetup(ds, { mode: 'auto_worktree', turnId: 'om_replacement_m2' });
+
+    expect(ds.session.pendingRepoSetup?.turnId).toBe('om_replacement_m2');
+    expect(ds.session.pendingRepoSetup?.cancelledCardTurnId).toBeUndefined();
+    expect(ds.session.cancelledPreparationTurnIds).toEqual(['om_cancelled_m1']);
+    expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
   it('rolls every durable field back when setup persistence fails', () => {
     const ds = makeDs();
-    const oldSetup = { mode: 'picker' as const, prompt: 'OLD' };
+    const oldSetup = { mode: 'picker' as const, prompt: 'OLD', cancelledCardTurnId: 'om_cancelled_m1' };
     Object.assign(ds.session, {
       queued: false,
       queuedPrompt: 'old prompt',
       queuedCodexAppText: 'old text',
       queuedCodexAppMessageContext: 'old context',
       pendingRepoSetup: oldSetup,
+      cancelledActivationTurnIds: ['om_cancelled_m1'],
     });
     vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => {
       throw new Error('disk unavailable');
@@ -126,6 +155,7 @@ describe('pending repository setup journal', () => {
       queuedCodexAppMessageContext: 'old context',
       pendingRepoSetup: oldSetup,
     });
+    expect(ds.session.cancelledPreparationTurnIds).toBeUndefined();
   });
 
   it('persists card identity transactionally and reconstructs isolated runtime buffers', () => {

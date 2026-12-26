@@ -12,7 +12,7 @@ The one exception is the ZMX backend, which has no Web Terminal. Run `botmux lis
 
 | You want to | Do this | You get |
 |------|------|------|
-| See what the CLI is doing | Click "🖥️ Open Web Terminal" on the terminal status card | Read-only terminal |
+| See what the CLI is doing | Click "🖥️ Terminal", the first primary button on the streaming status card (standalone cards such as the session card still show the full "🖥️ Open Web Terminal") | Read-only terminal |
 | Operate the CLI yourself | Click "🔑 Get Write Link" on the card | Writable terminal, sent to you privately |
 | The card isn't handy | Send `/term` in the topic | Writable terminal, sent to you privately |
 | Look from the Dashboard | "Open read-only terminal" / "Take over terminal" on the Sessions page | See [Dashboard](/en/dashboard) |
@@ -53,10 +53,12 @@ The Lark topic, the Web Terminal, and the host's tmux all show the **same** CLI 
 
 ## If you see a status page
 
+Opening, refreshing, or restoring a terminal tab leaves a suspended session asleep. If you are signed in to the Dashboard or have a valid write link, click **Wake session** to reopen the terminal. With only a read-only link, send a message in the session's topic to wake it, then refresh the tab.
+
 | Message | Meaning | What to do |
 |------|------|------|
 | Terminal is starting | The session is restoring its terminal | Wait and refresh, or reopen from the latest card |
-| Session suspended | The session is asleep, and a read-only link won't wake it | Send a message in the Lark topic, or sign in and reopen |
+| Session suspended | The session is asleep | Click **Wake session** if the button appears, or send a message in the Lark topic |
 | Terminal unavailable | The session still exists, but its terminal can't be restored right now | Try again later, or send `/restart` in the Lark topic to restart the CLI |
 | Terminal link expired | The credential in the link no longer matches | Go back to Lark and reopen from the session's **latest card** |
 | This session is closed | The session has ended | Can't be viewed anymore; start a new topic if needed |

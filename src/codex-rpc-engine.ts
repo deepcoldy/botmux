@@ -1211,18 +1211,37 @@ export class CodexRpcEngine {
   private waitReady(timeoutMs: number): Promise<void> {
     const deadline = Date.now() + timeoutMs;
     return new Promise<void>((resolve, reject) => {
+      const startupStoppedError = (): Error | undefined => {
+        if (this.closed) return new Error('engine closed during startup');
+        if (this.deadNotified) {
+          return new Error(`app-server exited during startup${this.lastStderr ? `\n${this.lastStderr}` : ''}`);
+        }
+        return undefined;
+      };
       const attempt = (): void => {
-        if (this.closed) return reject(new Error('engine closed during startup'));
+        const stopped = startupStoppedError();
+        if (stopped) return reject(stopped);
         const req = httpGet({ host: '127.0.0.1', port: this.port, path: '/readyz', timeout: 1500 }, res => {
           res.resume();
-          if (res.statusCode && res.statusCode < 500) return resolve();
+          // Only an explicit 200 proves readiness; a 404 here can be an
+          // unrelated server that reused the port after findFreePort() closed,
+          // and accepting it would surface as a WS upgrade 404 race.
+          if (res.statusCode === 200) {
+            const stopped = startupStoppedError();
+            if (stopped) return reject(stopped);
+            if (Date.now() > deadline) {
+              return reject(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
+            }
+            return resolve();
+          }
           retry();
         });
         req.once('error', retry);
         req.once('timeout', () => { req.destroy(); retry(); });
       };
       const retry = (): void => {
-        if (this.closed) return reject(new Error('engine closed during startup'));
+        const stopped = startupStoppedError();
+        if (stopped) return reject(stopped);
         if (Date.now() > deadline) return reject(new Error(`app-server not ready in ${timeoutMs}ms${this.lastStderr ? `\n${this.lastStderr}` : ''}`));
         setTimeout(attempt, 250);
       };

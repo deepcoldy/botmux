@@ -99,7 +99,7 @@ describe('/secretary 薄入口', () => {
     expect(mockCanOperate).toHaveBeenCalledWith(OWNER_OPEN, OWNER_UNION);
 
     await tryHandleSecretaryV2Command(APP, message('/secretary', 'p2p'), user(), dataDir);
-    expect(lastReply()).toBe('秘书已开启，总账正常记录中。');
+    expect(lastReply()).toContain('共用会话');
 
     await tryHandleSecretaryV2Command(APP, message('/SECRETARY off', 'p2p'), user(), dataDir);
     expect(lastReply()).toContain('秘书已关闭');

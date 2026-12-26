@@ -172,6 +172,14 @@ describe('dashboard bot payload helpers', () => {
     expect(botDefaultsPayload({ larkAppId: 'app' }, { replyCardShowTools: 'false' as unknown as boolean }).replyCardShowTools).toBe(true);
   });
 
+  it('keeps topicStartConfirm off unless explicitly enabled and preserves it in offline recovery', () => {
+    expect(botDefaultsPayload({ larkAppId: 'app' }, {}).topicStartConfirm).toBe(false);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { topicStartConfirm: true }).topicStartConfirm).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'app' }, { topicStartConfirm: 'true' }).topicStartConfirm).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({ topicStartConfirm: true }).topicStartConfirm).toBe(true);
+    expect(sparseOverridesFromRawBotConfig({}).topicStartConfirm).toBeUndefined();
+  });
+
   it('keeps every editable Bot Defaults field in the aggregated /api/bots row', () => {
     const row = botDefaultsPayload(
       {
@@ -199,7 +207,7 @@ describe('dashboard bot payload helpers', () => {
       'cotEnabled', 'cotShowThinking', 'replyCardShowTools', 'senderTag', 'senderTagHideEmail', 'overloadAlert', 'botToBotSameDir', 'autoInviteOwnerOnGroupAdd', 'quotaFallbackBot',
       'autoStartOnGroupJoin', 'autoStartOnGroupJoinPrompt', 'autoStartOnGroupJoinSeed', 'autoStartOnGroupJoinSeedDefault',
       'groupJoinCommandEnabled', 'groupJoinCommand',
-      'autoStartOnNewTopic',
+      'autoStartOnNewTopic', 'topicStartConfirm',
       'summaryRange', 'summaryMemory', 'summaryMemoryPath',
       'regularGroupReplyMode', 'regularGroupMentionMode', 'docSubscribeDefaultMode',
       'substituteMode', 'feedback', 'replyStyle', 'askOptionLayout',
@@ -969,6 +977,32 @@ describe('dashboard bot payload helpers', () => {
     expect(mergeBotOncallFields({ larkAppId: 'local_old', apiOnly: true }, {}).apiOnly).toBe(true);
     expect(mergeBotOncallFields({ larkAppId: 'local_new' }, { apiOnly: true }).apiOnly).toBe(true);
     expect(mergeBotOncallFields({ larkAppId: 'local_old', apiOnly: true }, { apiOnly: false }).apiOnly).toBe(false);
+  });
+
+  it('normalizes docCommentEditPolicy in live and offline recovery payloads', () => {
+    expect(botDefaultsPayload({ larkAppId: 'cli_default' }, {}).docCommentEditPolicy).toBe('owner');
+    expect(botDefaultsPayload({ larkAppId: 'cli_bad' }, { docCommentEditPolicy: 'bogus' }).docCommentEditPolicy).toBe('owner');
+    for (const policy of ['allowed-users', 'doc-editors', 'always'] as const) {
+      expect(botDefaultsPayload({ larkAppId: 'cli_live' }, { docCommentEditPolicy: policy }).docCommentEditPolicy).toBe(policy);
+      const offline = botDefaultsPayload(
+        { larkAppId: 'cli_offline' },
+        { displayName: null, larkBotName: null, ...sparseOverridesFromRawBotConfig({ docCommentEditPolicy: policy }) },
+      );
+      expect(offline.docCommentEditPolicy).toBe(policy);
+    }
+    expect(sparseOverridesFromRawBotConfig({ docCommentEditPolicy: 'owner' }).docCommentEditPolicy).toBeUndefined();
+    expect(sparseOverridesFromRawBotConfig({ docCommentEditPolicy: 'invalid' }).docCommentEditPolicy).toBeUndefined();
+  });
+
+  it('preserves docCommentNotifyOwner in live and offline recovery payloads', () => {
+    expect(botDefaultsPayload({ larkAppId: 'cli_default' }, {}).docCommentNotifyOwner).toBe(true);
+    expect(botDefaultsPayload({ larkAppId: 'cli_off' }, { docCommentNotifyOwner: false }).docCommentNotifyOwner).toBe(false);
+    const offlineOff = botDefaultsPayload(
+      { larkAppId: 'cli_offline_off' },
+      { displayName: null, larkBotName: null, ...sparseOverridesFromRawBotConfig({ docCommentNotifyOwner: false }) },
+    );
+    expect(offlineOff.docCommentNotifyOwner).toBe(false);
+    expect(sparseOverridesFromRawBotConfig({}).docCommentNotifyOwner).toBeUndefined();
   });
 
   it('keeps apiOnly when merging an older daemon descriptor with config fallbacks', () => {

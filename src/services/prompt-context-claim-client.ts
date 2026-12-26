@@ -6,11 +6,24 @@
  * retried: a transport error may mean the daemon already returned 200 and the
  * response was lost, so retrying it could consume a later candidate after the
  * first successful pop.
+ *
+ * Every request also tells the daemon that the CLI submitted a prompt. A 404
+ * that answers `submissionReported` has passed that on; later requests say so,
+ * or the daemon would report the same prompt again, as typed in the terminal.
  */
 export interface PromptContextClaimRetryOptions {
   retryForMs?: number;
   retryIntervalMs?: number;
   retryOriginUnproven?: boolean;
+  /** Daemon refusal codes that mean "not settled yet, ask again" rather than
+   * "refused". Only codes that authorize nothing and consume nothing (a
+   * background wake its live worker has not acknowledged yet) may be listed:
+   * the caller repeats the same request and the daemon answers it from the
+   * single attempt it already made. */
+  retryErrorCodes?: readonly string[];
+  /** Opt in only for requests with a server-deduplicated stable identity. This
+   * must stay off for ordinary context pops: a lost response may hide a success. */
+  retryTransportErrors?: boolean;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -73,9 +86,12 @@ export function claimPromptContextEnvelopeWithLiveOrigin(input: {
   request: (body: Record<string, unknown>, claim?: PromptContextOriginClaim) => Promise<Response>;
 }, options: PromptContextClaimRetryOptions = {}): Promise<string | undefined> {
   return claimPromptContextEnvelopeWithRetry(
-    () => {
+    submissionReported => {
       const claim = input.readOrigin?.();
-      return input.request(buildPromptContextClaimBody(input.fingerprint, input.prefix, claim, input.keyCandidates), claim);
+      return input.request({
+        ...buildPromptContextClaimBody(input.fingerprint, input.prefix, claim, input.keyCandidates),
+        ...(submissionReported ? { submissionReported } : {}),
+      }, claim);
     },
     {
       ...options,
@@ -84,8 +100,16 @@ export function claimPromptContextEnvelopeWithLiveOrigin(input: {
   );
 }
 
+async function responseErrorCode(res: Response): Promise<unknown> {
+  try {
+    return (JSON.parse(await res.text()) as { error?: unknown } | null)?.error;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function claimPromptContextEnvelopeWithRetry(
-  request: () => Promise<Response>,
+  request: (submissionReported: boolean) => Promise<Response>,
   options: PromptContextClaimRetryOptions = {},
 ): Promise<string | undefined> {
   const now = options.now ?? Date.now;
@@ -95,26 +119,39 @@ export async function claimPromptContextEnvelopeWithRetry(
   const retryForMs = Math.max(0, options.retryForMs ?? DEFAULT_RETRY_FOR_MS);
   const retryIntervalMs = Math.max(1, options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS);
   const retryOriginUnproven = options.retryOriginUnproven === true;
+  const retryErrorCodes = new Set(options.retryErrorCodes ?? []);
   const deadline = now() + retryForMs;
+  let submissionReported = false;
 
   for (;;) {
-    const res = await request();
+    let res: Response;
+    try {
+      res = await request(submissionReported);
+    } catch (error) {
+      if (options.retryTransportErrors !== true) throw error;
+      const remaining = deadline - now();
+      if (remaining <= 0) return undefined;
+      await sleep(Math.min(retryIntervalMs, remaining));
+      continue;
+    }
     if (res.status === 200) {
       const data = await res.json() as { envelope?: unknown };
       return typeof data?.envelope === 'string' ? data.envelope : undefined;
     }
-    if (res.status === 403 && retryOriginUnproven) {
-      let errorCode: unknown;
-      try {
-        const parsed = JSON.parse(await res.text()) as { error?: unknown };
-        errorCode = parsed?.error;
-      } catch {
-        errorCode = undefined;
-      }
+    if (res.status === 503 && retryErrorCodes.size > 0) {
+      // A wake the daemon has not settled with its worker yet: nothing was
+      // granted and nothing was consumed, so asking again is safe.
+      const errorCode = await responseErrorCode(res);
+      if (typeof errorCode !== 'string' || !retryErrorCodes.has(errorCode)) return undefined;
+    } else if (res.status === 403 && retryOriginUnproven) {
+      const errorCode = await responseErrorCode(res);
       if (errorCode !== 'origin_unproven') return undefined;
     } else if (res.status === 404) {
-      // Drain the small JSON error body before reusing the loopback connection.
-      await res.arrayBuffer();
+      // Read the small JSON error body to the end before reusing the loopback connection.
+      const answer = await res.text();
+      try {
+        if ((JSON.parse(answer) as { submissionReported?: unknown } | null)?.submissionReported === true) submissionReported = true;
+      } catch { /* not this route's answer */ }
     } else {
       return undefined;
     }

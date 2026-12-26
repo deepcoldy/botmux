@@ -6,8 +6,10 @@ import { dirname, join } from 'node:path';
 import { resolveBotToBotSerialInput } from '../src/core/bot-to-bot-serial-input.js';
 import { computeCodexAppSteerable } from '../src/utils/codex-app-steerable.js';
 import {
+  codexAppFollowUpModeState,
   foreignBotInputWaitsForActiveTurn,
   isSerialGroupInput,
+  resolveThreadReplyCodexAppSteerPolicy,
   shouldQueueAfterActiveTurn,
 } from '../src/core/trusted-session-controller.js';
 import {
@@ -274,6 +276,101 @@ describe('PTY/TUI queue policy — foreignBotInputWaitsForActiveTurn / shouldQue
     writeGlobalConfig({ botToBotSerialInput: 'off' });
     expect(readGlobalConfig().botToBotSerialInput).toBeUndefined();
     expect(foreignBotInputWaitsForActiveTurn(ptyDs(), { foreignBotSender: true })).toBe(true);
+  });
+
+  it('defaults Codex App to Steer, scopes Queue to the session, and honors a locked group', () => {
+    seedBots([botEntry({ groupSerialInput: { [GROUP_CHAT]: true } })]);
+    const session = ptyDs({ chatType: 'p2p', session: { cliId: 'codex-app' } });
+    expect(codexAppFollowUpModeState(session)).toEqual({ mode: 'steer', revision: 0, groupLocked: false });
+    const queued = { mode: 'queue', revision: 1 } as const;
+    session.session.codexAppFollowUpMode = queued;
+    expect(codexAppFollowUpModeState(session)).toEqual({ ...queued, groupLocked: false });
+    expect(codexAppFollowUpModeState(ptyDs({ session: { cliId: 'codex-app' } })))
+      .toEqual({ mode: 'queue', revision: 0, groupLocked: true });
+    expect(codexAppFollowUpModeState(ptyDs({ chatId: OTHER_CHAT, session: { cliId: 'codex-app' } })))
+      .toEqual({ mode: 'steer', revision: 0, groupLocked: false });
+    for (const target of [
+      ptyDs({ session: { cliId: 'codex', codexAppFollowUpMode: queued } }),
+      ptyDs({ session: { cliId: 'codex-app', codexAppFollowUpMode: queued, backendType: 'remote-runner' } }),
+      ptyDs({ session: { cliId: 'codex-app', codexAppFollowUpMode: queued, sharedThreadOpening: { endpoint: 'ws://127.0.0.1:1' } } }),
+      ptyDs({ adoptedFrom: { cliId: 'codex-app' }, session: { cliId: 'codex-app', codexAppFollowUpMode: queued } }),
+    ]) {
+      expect(codexAppFollowUpModeState(target)).toBeUndefined();
+    }
+  });
+
+  it('keeps substitute steering scoped and respects session and group queues', () => {
+    seedBots([botEntry({ groupSerialInput: { [GROUP_CHAT]: true } })]);
+    const session = ptyDs({ chatId: OTHER_CHAT, session: { cliId: 'codex-app' } });
+    const facts = {
+      humanSender: true, isBotSenderType: false, isForeignBot: false, explicitBotSteer: false,
+      adopted: false, substituteTrigger: true, codexAppSubstituteSteer: true, controlRewrite: false, messageListener: false,
+      vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
+    };
+    const trigger = { target: { openId: 'ou_target' }, observedMention: { openId: 'ou_target' } };
+    const policy = () => resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, trigger);
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: undefined }, trigger)).toEqual({});
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, codexAppSubstituteSteer: false }, trigger)).toEqual({});
+    expect(policy().codexAppSubstituteKey).toBeTruthy();
+    expect(policy().codexAppSteerable).toBeUndefined();
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, undefined, facts, trigger)).toEqual({});
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, { target: { name: 'Owner' } })).toEqual({});
+    // Mention-less synthetic personal-DM / prefix-free triggers stay serial even
+    // with the merge switch on; only explicit mention evidence opens the lane.
+    const syntheticDm = { target: { openId: 'ou_owner' }, personalSubstitute: true, personalEvidence: { targetMentioned: false } };
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, syntheticDm)).toEqual({});
+    const explicitPersonalAt = { target: { openId: 'ou_owner' }, observedMention: { openId: 'ou_owner' }, personalSubstitute: true, personalEvidence: { targetMentioned: true } };
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, explicitPersonalAt).codexAppSubstituteKey).toBeTruthy();
+    // App-only (bot/app) substitute targets carry a stable appId and must merge too.
+    const appTrigger = { target: { appId: 'cli_target_app' }, observedMention: { appId: 'cli_target_app' } };
+    const appPolicy = resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts, appTrigger);
+    expect(appPolicy.codexAppSubstituteKey).toBe(JSON.stringify(['ou_b2b_owner', 'cli_target_app', null, null, null]));
+    expect(resolveThreadReplyCodexAppSteerPolicy(
+      session, humanCaller, { ...facts, codexAppSubstituteSteer: false }, appTrigger,
+    )).toEqual({});
+    // Different target identities produce distinct scoped keys.
+    expect(appPolicy.codexAppSubstituteKey).not.toBe(policy().codexAppSubstituteKey);
+    expect(resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, { ...facts, messageListener: true }, trigger)).toEqual({});
+    session.session.codexAppFollowUpMode = { mode: 'queue', revision: 1 };
+    expect(policy()).toEqual({});
+    session.session.codexAppFollowUpMode = { mode: 'steer', revision: 2 };
+    session.chatId = GROUP_CHAT;
+    expect(policy()).toEqual({});
+  });
+
+  it('queues ordinary human and relaxed peer-bot messages without taking away their future root authority', () => {
+    seedBots([botEntry({ groupSerialInput: { [GROUP_CHAT]: true } })]);
+    const session = ptyDs({ chatId: OTHER_CHAT, session: { cliId: 'codex-app' } });
+    const human = {
+      humanSender: true, isBotSenderType: false, isForeignBot: false, explicitBotSteer: false,
+      adopted: false, substituteTrigger: false, controlRewrite: false, messageListener: false,
+      vcMeetingReceiver: false, vcMeetingImTurnOrigin: false, crossChatFollowUp: false,
+    };
+    const bot = { ...human, humanSender: false, isBotSenderType: true, isForeignBot: true };
+    const policy = (facts: Parameters<typeof resolveThreadReplyCodexAppSteerPolicy>[2]) =>
+      resolveThreadReplyCodexAppSteerPolicy(session, humanCaller, facts);
+    expect(policy(human)).toEqual({ codexAppSteerable: true });
+    session.session.codexAppFollowUpMode = { mode: 'queue', revision: 1 };
+    expect(policy(human)).toEqual({ codexAppReceiveSteer: true });
+    expect(policy({ ...human, messageListener: true })).toEqual({});
+    expect(policy(bot)).toEqual({});
+    expect(policy({ ...bot, allowForeignBotSteer: true })).toEqual({ codexAppReceiveSteer: true });
+    expect(policy({ ...bot, explicitBotSteer: true })).toEqual({ codexAppSteerable: true });
+    session.session.codexAppFollowUpMode = { mode: 'steer', revision: 2 };
+    expect(policy(human)).toEqual({ codexAppSteerable: true });
+    session.chatId = GROUP_CHAT;
+    expect(policy({ ...bot, explicitBotSteer: true })).toEqual({});
+  });
+
+  // 源码结构护栏(K3)：daemon 整个话题准入闭包无法离线驱动。守住策略传入实际投递，
+  // 防止排队输入被提前合并进其他任务并丢失自己的独立回复。
+  it('freezes the Codex App policy before thread admission and forwards it at the live-worker boundary', () => {
+    const source = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf8');
+    const reply = source.slice(source.indexOf('async function handleThreadReplyAdmittedInner('));
+    // 共用秘书的合成回合显式关闭 Codex App steer（三元的 {} 支）；其余回合仍
+    // 必须以 ds + threadTrustedCaller 调用同一策略解析器，护栏不变。
+    expect(reply).toMatch(/const steerPolicy\s*=\s*(?:ctx\.secretaryOrigin\s*\?\s*\{\}\s*:\s*)?resolveThreadReplyCodexAppSteerPolicy\(ds,\s*threadTrustedCaller,/);
+    expect(reply).toMatch(/accepted\s*=\s*sendWorkerInput\(ds,\s*cliInput,\s*parsed\.messageId,\s*\{[\s\S]{0,1500}?\.\.\.steerPolicy,/);
   });
 
   it('groupSerialInput stays an independent intercept when the bot-to-bot switch is OFF', () => {

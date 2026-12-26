@@ -190,8 +190,12 @@ const patches = () => updateMessageMock.mock.calls.map(call => ({
 }));
 const titleOf = (card: any): string => card.header.title.content;
 const statusOf = (card: any): string => titleOf(card).slice(titleOf(card).lastIndexOf(' — ') + ' — '.length);
-const buttonsOf = (card: any): any[] =>
-  card.elements.filter((el: any) => el.tag === 'action').flatMap((el: any) => el.actions);
+const buttonsOf = (node: any): any[] => {
+  if (!node || typeof node !== 'object') return [];
+  if (node.tag === 'button') return [node];
+  return Object.values(node).flatMap(value =>
+    Array.isArray(value) ? value.flatMap(buttonsOf) : buttonsOf(value));
+};
 const hasStopButton = (card: any): boolean =>
   buttonsOf(card).some(b => b.value?.action === 'stop_turn' || b.text?.content === STOP);
 const markdownOf = (card: any): string[] =>
@@ -538,7 +542,9 @@ describe('Web Terminal link on a restored session', () => {
   // next fork's preferred listen port), so a restored session still carries it.
   const PERSISTED_PORT = 31219;
   const VIEW_TOKEN = 'view_cap'.padEnd(43, '0');
-  const OPEN = label('card.btn.open_terminal');
+  // The streaming card pins its terminal entry to the primary row with the
+  // compact label (card.btn.terminal); other card surfaces keep the long label.
+  const OPEN = label('card.btn.terminal');
   const terminalLinkOf = (card: any): string | undefined =>
     buttonsOf(card).find(b => b.text?.content === OPEN)?.multi_url?.url;
   const restored = (overrides?: Partial<DaemonSession>): DaemonSession => {

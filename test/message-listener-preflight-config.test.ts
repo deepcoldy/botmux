@@ -40,7 +40,7 @@ describe('listener screening launch scope', () => {
     expect(supports({ cliId })).toBe(true);
   });
 
-  it.each([undefined, 'pty', 'tmux', 'hc', 'herdr'])('supports the local backend %s', backendType => {
+  it.each([undefined, 'tmux', 'hc', 'herdr'])('supports the local backend %s', backendType => {
     expect(supports({ backendType })).toBe(true);
   });
 
@@ -52,7 +52,8 @@ describe('listener screening launch scope', () => {
     ['pinned runtime', { cliRuntime: {} }],
     ['override path', { cliPathOverride: '/example/codex' }],
     ['override config dir', { cliConfigDir: '/example/config' }],
-    ['named profile', { codexProfile: 'example' }],
+    ['profile on a different adapter', { cliId: 'codex-app', codexProfile: 'example' }],
+    ['profile with wrapper', { wrapperCli: 'wrapper', codexProfile: 'example' }],
     ['existing app server', { existingAppServer: {} }],
     ['instance pool', { codexInstancePool: { enabled: true } }],
     ['isolated auth', { codexAuthSync: 'isolated' }],
@@ -62,6 +63,10 @@ describe('listener screening launch scope', () => {
     ['remote backend', { backendType: 'riff' }],
   ] as const)('rejects %s', (_name, launch) => {
     expect(supports(launch)).toBe(false);
+  });
+
+  it('allows a native Codex bot to screen with its profile', () => {
+    expect(supports({ backendType: 'tmux', codexProfile: 'example' })).toBe(true);
   });
 
   it('allows inactive overrides that leave the standard host in use', () => {

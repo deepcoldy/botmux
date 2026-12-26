@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import MarkdownIt from 'markdown-it';
@@ -9,6 +9,7 @@ import { parseBotConfigsFromText } from '../src/bot-registry.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../src/im/lark/turn-reply-card-size.js';
 import { stampBotmuxCallbackMarkers } from '../src/im/lark/callback-button-marker.js';
 import type { CotEntry } from '../src/types.js';
+import { hasPriorUncertainCardAttempt } from '../src/im/lark/card-text-fallback.js';
 import { buildCanonicalFinalReplyCard } from '../src/im/lark/md-card.js';
 import { cardMarkdownImageReferences, FEISHU_IMG_KEY } from '../src/im/lark/card-markdown-image-references.js';
 import { shouldSuppressBridgeEmit } from '../src/services/bridge-fallback-gate.js';
@@ -149,6 +150,22 @@ describe('one reply card per turn', () => {
     expect(io.send).toHaveBeenCalledTimes(1);
     expect(io.beforeCreate).toHaveBeenCalledTimes(1);
     expect(reopened.read(nativeKey)).toMatchObject({ finalDelivered: true, phase: 'completed', finalText: 'Verified answer' });
+  });
+
+  it.each([true, false])('keeps a single provider progress surface and receipt (native live=%s)', async live => {
+    const nativeKey = await nativeTurn('om_provider_receipt', live);
+    await store.update(nativeKey, { kind: 'start' }, io);
+    const progress = await store.update(nativeKey, { kind: 'progress', text: 'Checking totals', requireMessageId: true }, io);
+    expect(progress.messageId).toEqual(expect.any(String));
+    const reopened = new TurnReplyCardStore(dir);
+    const record = reopened.read(nativeKey)!;
+    expect(record.nativeCotVisible).toBeFalsy();
+    if (live) expect(record.nativeCotHandedBack).toBe(true);
+    await reopened.update(nativeKey, { kind: 'tools', tools: [{ id: 'lookup', name: 'Lookup' }] }, io);
+    const final = await reopened.update(nativeKey, finalEvent('12 records'), io);
+    expect(final.messageId).toBe(progress.messageId);
+    expect(processPanelContent(final.record)).toContain('Lookup');
+    expect(io.send).toHaveBeenCalledTimes(1);
   });
 
   it.each([false, 'legacy'] as const)('keeps the answer card as the progress surface when native thinking is not live (barrier=%s)', async live => {
@@ -554,6 +571,66 @@ describe('one reply card per turn', () => {
     expect(cards.size).toBe(1);
   });
 
+  it('persists a sent next-step through failed publication and recovery without restoring the form', async () => {
+    const next = { text: 'draft', payload: 'p', sig: 's', editable: true as const };
+    await store.update(key, finalEvent('answer'), io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    const messageId = store.read(key)!.messageId!;
+    expect(store.findByMessageId(key.larkAppId, messageId)).toMatchObject(key);
+    expect(store.findByMessageId('other-app', messageId)).toBeUndefined();
+    const patch = io.patch;
+    io.patch = vi.fn(async () => { throw new Error('ACK lost'); });
+    await expect(store.update(key, { kind: 'next_step_sent', messageId, payload: 'p', sig: 's', prompt: 'edited' }, io))
+      .rejects.toThrow('ACK lost');
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    io.patch = vi.fn(patch);
+    await new TurnReplyCardStore(dir).update(key, { kind: 'recover' }, io);
+    expect(store.read(key)?.lastCard).not.toContain('botmux_next_step_prompt');
+    expect(store.read(key)?.lastCard).toContain('edited');
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    await store.update(key, { kind: 'next_step', nextStep: { ...next, text: 'late draft', payload: 'new-p', sig: 'new-s' } }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    await store.update(key, { kind: 'next_step' }, io);
+    expect(store.read(key)?.nextStep).toMatchObject({ text: 'edited', sent: true });
+    expect(store.read(key)?.lastCard).not.toContain('botmux_next_step_prompt');
+    expect(io.send).toHaveBeenCalledTimes(1);
+  });
+
+  it('skips a corrupt earlier record when finding a valid card by message id', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    const corrupt = join(store.directory, '00000000000000000000000000000000.json');
+    writeFileSync(corrupt, '{broken');
+    expect(store.findByMessageId(key.larkAppId, store.read(key)!.messageId!)).toMatchObject(key);
+    expect(store.findByMessageId(key.larkAppId, 'missing')).toBeUndefined();
+  });
+
+  it('never follows a symlink while finding a card by message id', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    const original = store.read(key)!;
+    const otherKey = { ...key, turnId: 'om_symlink' };
+    const target = join(dir, 'outside.json');
+    writeFileSync(target, JSON.stringify({ ...original, ...otherKey, messageId: 'om_outside' }));
+    symlinkSync(target, join(store.directory, store.id(otherKey) + '.json'));
+    expect(store.findByMessageId(key.larkAppId, 'om_outside')).toBeUndefined();
+    expect(store.findByMessageId(key.larkAppId, original.messageId!)).toMatchObject(key);
+  });
+
+  it('ignores a submission for a different message or signed suggestion', async () => {
+    const next = { text: 'draft', payload: 'p', sig: 's', editable: true as const };
+    await store.update(key, finalEvent('answer'), io);
+    await store.update(key, { kind: 'terminal', phase: 'completed' }, io);
+    await store.update(key, { kind: 'next_step', nextStep: next }, io);
+    const messageId = store.read(key)!.messageId!;
+    vi.mocked(io.patch).mockClear();
+    for (const overrides of [{ messageId: 'other' }, { payload: 'other' }, { sig: 'other' }]) {
+      await store.update(key, { kind: 'next_step_sent', messageId, payload: 'p', sig: 's', prompt: 'edited', ...overrides }, io);
+    }
+    expect(store.read(key)?.nextStep).toEqual(next);
+    expect(io.patch).not.toHaveBeenCalled();
+  });
+
   it('sets and clears the next-step row after completion, never by overflowing the answer', async () => {
     const next = { text: 'CI 绿了就合', payload: 'p', sig: 's' };
     await store.update(key, { kind: 'start' }, io);
@@ -912,6 +989,75 @@ describe('one reply card per turn', () => {
     expect(io.patch).not.toHaveBeenCalled();
   });
 
+  it('keeps the pending diagram POST unchanged when its first receipt is missing', async () => {
+    const event = { ...finalEvent(), card: buildCanonicalFinalReplyCard({
+      markdown: '![Mermaid](img_v3_flow)', mermaidWidths: new Map([['img_v3_flow', 360]]),
+    }) };
+    const rejected = new Error('ErrCode: 10002; img mode is not supported (code: 230099)');
+    const send = vi.fn(io.send).mockRejectedValueOnce(new Error('ACK lost')).mockRejectedValueOnce(rejected);
+    await expect(store.update(key, event, { ...io, send })).rejects.toThrow('ACK lost');
+    await expect(new TurnReplyCardStore(dir).update(key, event, { ...io, send })).rejects.toBe(rejected);
+    expect(send).toHaveBeenCalledTimes(2);
+    expect(send.mock.calls[1]).toEqual(send.mock.calls[0]);
+    expect(hasPriorUncertainCardAttempt(rejected)).toBe(true);
+    expect(store.read(key)?.pendingCreate?.content).toContain('360px');
+  });
+
+  it('rechecks the POST deduplication window after a slow diagram rejection', async () => {
+    const now = vi.spyOn(Date, 'now').mockReturnValue(Date.now());
+    try {
+      const event = { ...finalEvent(), card: buildCanonicalFinalReplyCard({
+        markdown: '![Mermaid](img_v3_flow)', mermaidWidths: new Map([['img_v3_flow', 360]]),
+      }) };
+      const send = vi.fn(async () => {
+        now.mockReturnValue(Date.now() + 241_000);
+        throw new Error('ErrCode: 10002; invalid column width (code: 230099)');
+      });
+      await expect(store.update(key, event, { ...io, send })).rejects.toThrow('window expired');
+      expect(send).toHaveBeenCalledTimes(1);
+    } finally { now.mockRestore(); }
+  });
+
+  it.each([false, true])('persists full-width diagrams before an interrupted retry (existing=%s)', async existing => {
+    if (existing) await store.update(key, { kind: 'start' }, io);
+    const event = { ...finalEvent('source', 'bridge'), card: buildCanonicalFinalReplyCard({
+      markdown: '**Title**\n\n![Mermaid](img_v3_flow)\n\nEnd',
+      mermaidWidths: new Map([['img_v3_flow', 360]]),
+    }) };
+    const attempts: { content: string; identity: string }[] = [];
+    const send = io.send;
+    const patch = io.patch;
+    const deliver = async (content: string, identity: string) => {
+      attempts.push({ content, identity });
+      if (attempts.length === 1) throw new Error('ErrCode: 10002; invalid column width (code: 230099)');
+      if (existing) await patch(identity, content);
+      else await send(content, identity);
+      if (attempts.length === 2) throw new Error('connection reset after acceptance');
+      return identity;
+    };
+    io.send = (content, uuid) => deliver(content, uuid);
+    io.patch = async (id, content) => { await deliver(content, id); };
+    await expect(store.update(key, event, io)).rejects.toThrow('connection reset');
+    const record = store.read(key)!;
+    expect(record.finalText).toBe('source');
+    expect(record.finalCard).not.toContain('bm_mermaid_');
+    expect(record.omitImages).not.toBe(true);
+    expect((record.pendingPatch ?? record.pendingCreate)?.content).toBe(attempts[1].content);
+    expect(attempts[0].content).toContain('360px');
+    const result = await new TurnReplyCardStore(dir).update(key, event, io);
+    expect(attempts).toHaveLength(3);
+    expect(new Set(attempts.map(a => a.identity)).size).toBe(1);
+    if (!existing) expect(attempts[1]).toEqual(attempts[2]);
+    for (const { content } of attempts.slice(1)) {
+      expect(content).not.toContain('bm_mermaid_');
+      expect(content).toContain('![](img_v3_flow)');
+      expect(content).toContain('**Title**');
+    }
+    expect(result.record.lastCard).toBe(attempts[2].content);
+    expect(result.record.finalDelivered).toBe(true);
+    expect(cards.size).toBe(1);
+  });
+
   it.each([false, true])('persists an image-free final after provider rejection with an existing card=%s', async existing => {
     if (existing) await store.update(key, { kind: 'start' }, io);
     const send = io.send;
@@ -1236,6 +1382,58 @@ describe('one reply card per turn', () => {
     expect(bodies).toHaveLength(1);
     expect(bodies[0].content).toContain('正在核对');
     expect(buildTurnReplyCard(store.read(key)!, presentation)).not.toContain(silentReceipt());
+  });
+
+  it('shrinks the card to a receipt once the answer went out apart, keeping progress in the collapsed activity', () => {
+    const base = { ...key, version: 1 as const, mode: 'unified' as const, chatId: 'oc_test', rootId: 'om_root', createdAtMs: 1,
+      phase: 'completed' as const, durationMs: 3000, progress: ['earlier note', 'latest note'], tools: [], externalFinal: true };
+    const elements = (over: object) => JSON.parse(buildTurnReplyCard({ ...base, ...over } as any,
+      { showProcess: true, showToolResults: false, canStop: false })).body.elements as any[];
+    const receipt = elements({ answerApart: true });
+    expect(receipt.map(e => e.element_id).filter((id: string) => id?.startsWith('botmux_turn_')))
+      .toEqual(['botmux_turn_status', 'botmux_turn_process']);
+    expect(receipt.find(e => e.element_id === 'botmux_turn_process')).toMatchObject({ expanded: false });
+    expect(JSON.stringify(receipt)).toContain('latest note');
+    // Still running, or another reason for the separate message: unchanged.
+    for (const over of [{ answerApart: true, phase: 'working' }, {}]) {
+      expect(elements(over).find(e => e.element_id === 'botmux_turn_progress_0')?.content).toContain('latest note');
+    }
+  });
+
+  it('hands a refused answer\'s attachment over, so a later answer repeating earlier progress is not taken for it', async () => {
+    let refuse = true;
+    const refusing = { ...io, sendOverflow: async () => 'om_attachment', patch: async () => { if (refuse) throw new Error('refused'); } };
+    await store.update(key, { kind: 'progress', text: 'short' }, { ...refusing, patch: async () => {} });
+    const long = '长'.repeat(20_000);
+    const card = (text: string) => JSON.stringify({ schema: '2.0', body: { elements: [{ tag: 'markdown', content: text }] } });
+    await expect(store.update(key, { kind: 'final', text: long, card: card(long), source: 'explicit' }, refusing)).rejects.toThrow('refused');
+    expect(await store.noteRejectedFinalDeliveredExternally(key, input.chatId, { delivered: false, source: 'explicit', apart: true }))
+      .toMatchObject({ updated: true, attachmentMessageId: 'om_attachment' });
+    refuse = false;
+    await store.update(key, { kind: 'final', text: 'short', card: card('short'), source: 'explicit' }, refusing);
+    expect(store.read(key)).toMatchObject({ finalDelivered: true, finalText: 'short' });
+    expect(store.read(key)?.overflowMessageId).toBeUndefined();
+  });
+
+  it('keeps final-patch uncertainty through a failed re-render and clears it only on delivery', async () => {
+    await store.update(key, { kind: 'start' }, io);
+    vi.mocked(io.patch).mockRejectedValueOnce(new Error('provider ACK lost'));
+    await expect(store.update(key, finalEvent(), io)).rejects.toThrow('provider ACK lost');
+    expect(store.read(key)?.pendingPatch?.final).toBe(true);
+
+    // The next state revision invalidates the old body, then fails before it can
+    // install another pendingPatch. The historical uncertainty must survive.
+    await expect(store.update(key, finalEvent(), {
+      ...io, render: () => { throw new Error('render interrupted'); },
+    })).rejects.toThrow('render interrupted');
+    let saved = store.read(key)!;
+    expect(saved.pendingPatch).toBeUndefined();
+    expect(saved.finalPatchMayHaveCommitted).toBe(true);
+
+    await store.update(key, finalEvent(), io);
+    saved = store.read(key)!;
+    expect(saved.finalDelivered).toBe(true);
+    expect(saved.finalPatchMayHaveCommitted).toBeUndefined();
   });
 
   it('does not set a refresh flag when externalFinal is marked before the terminal settles', async () => {

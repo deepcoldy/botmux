@@ -739,18 +739,39 @@ export function doubaoExportAnswer(frontier: DoubaoExportFrontier, exported: unk
 }
 
 /** One status paragraph Doubao writes into an export `response` per tool call:
- *  a single line in one of the shapes observed in 2.39–2.41.1 (#5225). A bare
+ *  a single line in one of the shapes observed in 2.39–2.41.1 (#5225, #828). A bare
  *  已…/正在… prefix is not enough: answers often open with 已修复… or 已完成…,
- *  so only these shapes count, and never a line ending like a sentence. */
+ *  so only these shapes count, and never a line ending like a sentence.
+ *
+ *  The Read status is a bare constant whose exact wording is rendered by the
+ *  export layer and has varied across server copies/read shapes: a whole-file
+ *  read is stably `读取文件内容`; ranged reads have been observed as
+ *  `读取文件片段` (2.41.1 early history) and `读取文件指定内容` /
+ *  `读取文件部分内容` / `读取文件指定范围内容` (2026-12-23). Every observed
+ *  constant is listed whole, never as a broad 读取… prefix. */
 const DOUBAO_EXPORT_TOOL_STATUS_RE = new RegExp('^(?:'
   + '已使用相关工具'
   + '|已读取 [^\\n]{1,300} 技能'
   + '|已获取[^\\s。！？.!?]{1,30}'
   + '|搜索 \\d+ 个关键词，参考 \\d+ 篇资料'
+  + '|搜索相关工具'
   + '|已切换到设备 · [^\\n]{1,200}'
   + '|已查找文件(?:内容)? [^\\n]{1,300} in [^\\n]{1,300}'
   + '|(?:已|正在)阅读内容: [^\\n]{1,300}'
+  + '|读取文件内容'
   + '|读取文件片段'
+  + '|读取文件指定内容'
+  + '|读取文件部分内容'
+  + '|读取文件指定范围内容'
+  // File-operation blocks render `<Verb> file <basename>` with NOTHING after
+  // the name (same operation_type→verb table 2 Write / 3 Edit / 5 Replace in
+  // the 2.41.1 chat bundle; Write/Edit confirmed in exports). The renderer
+  // takes `file_name || path.split(/[\\/]/).pop()`, so the tail is a basename
+  // with no `/` or `\\` separator. It is also a single path token: whitespace
+  // or clause punctuation means the line is prose continuation, not a bare
+  // status, so it must not match. File names containing spaces are proven by
+  // the exact args-derived anchor instead.
+  + '|(?:Write|Edit|Replace) file [^\\s。！？!?，；：、,;/\\\\]{1,200}'
   + ')$', 'u');
 const SENTENCE_END_RE = /[。！？!?]$/u;
 const ASCII_DOT_END_RE = /\.$/u;
@@ -996,15 +1017,59 @@ function doubaoExportAnchorComponent(value: unknown): value is string {
   return typeof value === 'string' && !!value.trim() && !/[\r\n]/.test(value);
 }
 
+/** Basename the export's file-operation status appends (`Write file <name>`).
+ *  The renderer uses the block file name or the path tail split on either
+ *  separator, so derive the same portable tail. */
+function doubaoExportFileBaseName(value: unknown): string | undefined {
+  if (!doubaoExportAnchorComponent(value)) return undefined;
+  const base = String(value).split(/[\\/]/u).pop()?.trim();
+  return base || undefined;
+}
+
+/** Unwrap a deferred tool call (`execute_defer_tool`) to its real tool name
+ *  and params. Doubao 2.41.1 loads NotebookEdit this way. */
+function doubaoDeferredTool(args: Record<string, unknown>): { name: string; params: Record<string, unknown> } | undefined {
+  if (typeof args.toolName !== 'string' || !args.toolName) return undefined;
+  let params = args.params;
+  if (typeof params === 'string') {
+    try { params = JSON.parse(params); } catch { return undefined; }
+  }
+  return params && typeof params === 'object' && !Array.isArray(params)
+    ? { name: args.toolName, params: params as Record<string, unknown> }
+    : { name: args.toolName, params: {} };
+}
+
 /** Read the verbatim description and, when absent, construct the deterministic
  *  export text of a known built-in. Parse full arguments once before the CoT
- *  preview truncation; unknown/multiline shapes remain anchor-less. */
+ *  preview truncation; unknown/multiline shapes remain anchor-less.
+ *
+ *  Bare constants (the several Read wordings, `已使用相关工具`,
+ *  `搜索相关工具`) are NOT anchored here: the export layer renders them under
+ *  server-copy variants and a single hard anchor would suppress the strict
+ *  fixed-shape fallback for the others. They are proven by
+ *  DOUBAO_EXPORT_TOOL_STATUS_RE instead. Anchors are reserved for variable
+ *  shapes whose exact text only the arguments/result can determine. */
 function extractDoubaoToolExportMetadata(
   name: string,
   argumentsValue: unknown,
 ): { description?: string; anchor?: string } {
   const args = parseDoubaoToolArguments(argumentsValue);
   if (!args) return {};
+  // TaskCreate's schema `description` is the task body, not the export label
+  // (its export paragraph is the bare constant `已使用相关工具`). Drop it before
+  // the verbatim-description rule so the task body is never used as an anchor;
+  // the constant regex proves the paragraph.
+  if (name === 'TaskCreate') return {};
+  // NotebookEdit reaches the transcript wrapped in execute_defer_tool; derive
+  // the same `Write file <basename>` status the export writes. Other deferred
+  // tools fall through to the ordinary description/anchor rules.
+  if (name === 'execute_defer_tool') {
+    const deferred = doubaoDeferredTool(args);
+    if (deferred?.name === 'NotebookEdit') {
+      const notebookBase = doubaoExportFileBaseName(deferred.params.notebook_path);
+      if (notebookBase) return { anchor: `Write file ${notebookBase}` };
+    }
+  }
   const description = normaliseDoubaoToolDescription(args.description);
   if (description) return { description };
   // An explicitly present but invalid/overlong description is still what the
@@ -1019,6 +1084,9 @@ function extractDoubaoToolExportMetadata(
     anchor = name === 'Grep'
       ? `已查找文件内容 "${args.pattern}" in ${args.path}`
       : `已查找文件 "${args.pattern}" in ${args.path}`;
+  } else if (name === 'Write' || name === 'Edit') {
+    const fileBase = doubaoExportFileBaseName(args.file_path);
+    if (fileBase) anchor = `${name} file ${fileBase}`;
   }
   const normalisedAnchor = normaliseDoubaoToolDescription(anchor);
   return normalisedAnchor ? { anchor: normalisedAnchor } : {};

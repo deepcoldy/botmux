@@ -46,6 +46,11 @@ function fixture(cliId = 'codex') {
   pool.setActiveSessionsRegistry(new Map([[sessionKey(row.rootMessageId, appId), ds]]));
   return { row, ds };
 }
+function useHcBackend(f: ReturnType<typeof fixture>): void {
+  f.ds.initConfig!.backendType = 'hc';
+  f.row.backendType = 'hc';
+  store.updateSession(f.row);
+}
 async function tick() { await vi.advanceTimersByTimeAsync(1000); }
 function initMessages() { return messages.filter((message): message is Extract<DaemonToWorker, { type: 'init' }> => message.type === 'init'); }
 
@@ -67,7 +72,7 @@ afterEach(() => {
 });
 
 describe('bulk mode update through the real worker pool', () => {
-  it.each([['codex', 'resume'], ['codex', 'adopt'], ['traex', 'resume'], ['traex', 'adopt']])(
+  it.each([['codex', 'resume'], ['codex', 'adopt'], ['traex', 'resume'], ['traex', 'adopt'], ['claude-code', 'resume'], ['claude-code', 'adopt']])(
     'forwards the detailed progress preference to a %s worker on %s', async (cliId, mode) => {
     registerBot({ larkAppId: appId, larkAppSecret: 'review-test-secret', cliId, backendType: 'tmux',
       sandbox: false, defaultWorkingDir: dataDir, codexAppProgress: 'detailed' });
@@ -80,13 +85,16 @@ describe('bulk mode update through the real worker pool', () => {
       await pool.updateExistingSessionPromptInjection(appId, 'none');
       await tick();
     }
-    expect(initMessages()[0]).toMatchObject({ cliId, codexAppProgress: 'detailed', cliSessionId: 'native-original' });
+    expect(initMessages()[0]).toMatchObject({
+      cliId, codexAppProgress: 'detailed',
+      ...(cliId === 'claude-code' && mode === 'adopt' ? {} : { cliSessionId: 'native-original' }),
+    });
   });
 
   it('cold-suspends once and launches the requested mode with the same native conversation', async () => {
     const f = fixture(); const old = f.ds.worker!;
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
-    expect(old.send).toHaveBeenCalledWith({ type: 'suspend' });
+    expect(old.send).toHaveBeenCalledWith({ type: 'suspend', willReplace: true });
     expect(transport.spawn).toHaveBeenCalledTimes(1);
     expect(initMessages()).toHaveLength(1);
     expect(initMessages()[0]).toMatchObject({ promptInjection: 'none', resume: true, cliSessionId: 'native-original' });
@@ -102,7 +110,7 @@ describe('bulk mode update through the real worker pool', () => {
     const f = fixture(); (f.ds as any)[field] = held; const old = f.ds.worker!;
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick(); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
-    expect(old.send).not.toHaveBeenCalledWith({ type: 'suspend' });
+    expect(old.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'suspend' }));
     expect((f.ds as any)[field]).toBe(held);
     expect(store.getSessionFresh(f.row.sessionId)?.promptInjection).toBe('default');
     (f.ds as any)[field] = cleared; await tick();
@@ -173,26 +181,26 @@ describe('bulk mode update through the real worker pool', () => {
     expect(transport.spawn).not.toHaveBeenCalled();
   });
 
-  it('updates a workerless PTY session without starting a worker', async () => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; store.updateSession(f.row);
+  it('updates a workerless hc session without starting a worker', async () => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    f.row.backendTypeMigratedFrom = 'pty'; store.updateSession(f.row);
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'none', promptInjectionUpdate: { state: 'applied', resume: false } });
   });
 
-  it.each(['pendingRawInput', 'pendingPrompt', 'pendingFollowUpInput'])('keeps a workerless PTY %s intact until its accepted input settles', async field => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; store.updateSession(f.row); (f.ds as any)[field] = 'accepted-task';
+  it.each(['pendingRawInput', 'pendingPrompt', 'pendingFollowUpInput'])('keeps a workerless hc %s intact until its accepted input settles', async field => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    (f.ds as any)[field] = 'accepted-task';
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect((f.ds as any)[field]).toBe('accepted-task');
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'default', promptInjectionUpdate: { state: 'pending' } });
   });
 
-  it('does not classify a workerless PTY as cold while its recorded worker PID is alive', async () => {
-    const f = fixture(); f.ds.worker = null; f.ds.initConfig!.backendType = 'pty';
-    f.row.backendType = 'pty'; f.row.pid = process.pid; store.updateSession(f.row);
+  it('does not classify a workerless hc as cold while its recorded worker PID is alive', async () => {
+    const f = fixture(); f.ds.worker = null; useHcBackend(f);
+    f.row.pid = process.pid; store.updateSession(f.row);
     await pool.updateExistingSessionPromptInjection(appId, 'none'); await tick();
     expect(transport.spawn).not.toHaveBeenCalled();
     expect(store.getSessionFresh(f.row.sessionId)).toMatchObject({ promptInjection: 'default', promptInjectionUpdate: { state: 'pending' } });

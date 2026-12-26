@@ -1,6 +1,13 @@
 import {
   fetchGroupsNamesSnapshot,
 } from './groups-api.js';
+import {
+  buildGroupLabelMap,
+  buildNameAwareLabelResolver,
+  type GroupDisambiguationInput,
+  type GroupLabelParts,
+  type NameAwareLabelResolver,
+} from './group-disambiguation.js';
 
 import {
   DASHBOARD_LOCALE_STORAGE_KEY,
@@ -353,6 +360,7 @@ const botNameByAppId = new Map<string, string>();
 const registryBotAppIds = new Set<string>();
 const chatNameById = new Map<string, string>();
 const chatAvatarById = new Map<string, string>();
+let knownChatLabelMapCache: Map<string, GroupLabelParts> | null = null;
 let nameMapsPromise: Promise<void> | null = null;
 
 // 头像 URL / 展示名本地持久化：飞书 CDN 的图本身有 14 天 HTTP 缓存，但「先渲染
@@ -378,6 +386,7 @@ function hydrateAvatarCache(): void {
     for (const [k, v] of Object.entries(c.chatById ?? {})) chatAvatarById.set(k, v);
     for (const [k, v] of Object.entries(c.nameByAppId ?? {})) botNameByAppId.set(k, v);
     for (const [k, v] of Object.entries(c.chatNameById ?? {})) chatNameById.set(k, v);
+    knownChatLabelMapCache = null;
   } catch { /* 损坏/无 localStorage 时静默 */ }
 }
 
@@ -423,6 +432,7 @@ export function __testOnly_resetNameMaps(): void {
   registryBotAppIds.clear();
   chatNameById.clear();
   chatAvatarById.clear();
+  knownChatLabelMapCache = null;
   nameMapsPromise = null;
   nameMapsGeneration = 0;
   hydrateAvatarCache();
@@ -466,6 +476,7 @@ export function loadNameMaps(options: { force?: boolean } = {}): Promise<void> {
         if (c.chatId && c.name) chatNameById.set(c.chatId, String(c.name));
         if (c.chatId && c.avatar) chatAvatarById.set(c.chatId, String(c.avatar));
       }
+      knownChatLabelMapCache = null;
       persistAvatarCache(); // 刷新本地缓存，下次冷加载首屏即出头像
       nameMapsGeneration += 1;
       for (const listener of nameMapListeners) listener();
@@ -515,6 +526,33 @@ export function chatDisplayTitle(s: Record<string, any>): string | null {
   const rowName = String(s.chatDisplayName ?? '').trim();
   if (rowName) return rowName;
   return (s.chatId && chatNameById.get(s.chatId)) || null;
+}
+
+/**
+ * 基于已加载的全局 `/api/groups?view=names` 群名表构建同名群消歧映射，
+ * 复用模块级缓存。只适用于按 chatId 取唯一名册名的入口。
+ */
+export function buildKnownChatLabelMap(): Map<string, GroupLabelParts> {
+  knownChatLabelMapCache ??= buildGroupLabelMap(
+    [...chatNameById.entries()].map(([chatId, name]) => ({ chatId, name })),
+  );
+  return knownChatLabelMapCache;
+}
+
+/**
+ * 定时任务卡片专用：把全局名册名与每个任务行保存的 `chatDisplayName`
+ * 都作为“有效名称出现”保留。同一个 chatId 在不同历史任务行里可能有不同
+ * 别名，因此不能合并成单个 id→name；解析器按卡片实际使用的名称分组计算
+ * 碰撞，结果与行顺序无关。
+ */
+export function buildScheduleLabelResolver(
+  extraChats?: ReadonlyArray<GroupDisambiguationInput>,
+): NameAwareLabelResolver {
+  const occurrences: GroupDisambiguationInput[] = [
+    ...[...chatNameById.entries()].map(([chatId, name]) => ({ chatId, name })),
+    ...(extraChats ?? []),
+  ];
+  return buildNameAwareLabelResolver(occurrences, chatNameById);
 }
 
 export function sessionDisplayTitle(row: Record<string, any>): string {

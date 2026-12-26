@@ -45,7 +45,7 @@ export interface RuntimeExecutionContinuationFailure {
  * botmux, so neither can supply the required physical process proof. hc runs
  * botmux's own pane launcher as a local process on this host, like tmux. The
  * host gate and the Worker rotation gate must use this same set. */
-export const TRAEX_CONTINUATION_BACKENDS = ['pty', 'tmux', 'zellij', 'herdr', 'hc'] as const;
+export const TRAEX_CONTINUATION_BACKENDS = ['tmux', 'zellij', 'herdr', 'hc'] as const;
 export interface RuntimeIdentity {
   backend: string;
   physicalId: string;
@@ -133,7 +133,7 @@ export type ContractEvent =
   | { type: 'runtime_lost'; runtime: RuntimeRef; confirmed: boolean; reason?: string }
   | { type: 'execution_admitted'; execution: ExecutionContract }
   | { type: 'execution_phase'; execution: ExecutionRef; runtime: RuntimeRef; phase: Exclude<ExecutionPhase, 'succeeded' | 'failed' | 'cancelled'> }
-  | { type: 'execution_continued'; execution: ExecutionRef; from: RuntimeRef; runtime: RuntimeRef }
+  | { type: 'execution_continued'; execution: ExecutionRef; from: RuntimeRef; runtime: RuntimeRef; deploymentWorkerLost?: true }
   /** A successor worker re-attached the very CLI process `from` ran in, with
    * the same native conversation, and that process now is `runtime`. */
   | { type: 'execution_reattached'; execution: ExecutionRef; from: RuntimeRef; runtime: RuntimeRef }
@@ -256,7 +256,10 @@ export function reduceSessionContract(input: ContractTransitionInput, event: Con
       if (!sameExecution(state.execution?.ref, event.execution) || !sameRuntime(state.execution?.runtime, event.from)
         || !sameRuntime(state.runtime?.ref, event.runtime) || !sameRuntime(session.activeRuntime, event.runtime)
         || session.lifecycle !== 'active' || session.activeOperationId || state.execution?.cancelRequested
-        || state.execution?.terminal || !['submitting', 'accepted', 'running'].includes(state.execution?.phase ?? '')
+        || state.execution?.terminal
+        || (event.deploymentWorkerLost
+          ? state.execution?.phase !== 'reconciling' || event.execution.dispatchAttempt !== undefined
+          : !['submitting', 'accepted', 'running'].includes(state.execution?.phase ?? ''))
         || sameRuntime(event.from, event.runtime)) return finish('stale');
       // This logical request was already accepted by the old CLI. Do not
       // make its original bytes runnable again on a fresh worker bootstrap.

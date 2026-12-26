@@ -26,6 +26,7 @@ import {
   fetchBotDefaults,
   fetchCliOptions,
   fetchDetectedModels,
+  liveLinboReasoningEfforts,
   mergeModelCandidates,
   modelSuggestionsForOption,
   selectedCliOption,
@@ -37,7 +38,7 @@ import { lookupCliSelection } from '../../setup/cli-selection.js';
 import { cliSupportsConfigDir } from '../../core/cli-config-dir.js';
 import { BackendTypeField, BdTabGrid, SandboxModeFields, WorkingDirModeFields } from './bot-defaults-page.js';
 import { CONFIG_INVARIANT_TEXT_KEYS } from './bot-defaults-save.js';
-import { reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
+import { isCodexReasoningEffort, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
 import {
   AGENT_SANDBOX_MODES,
   AGENT_SECTIONS,
@@ -195,7 +196,7 @@ const SYNC_FAILURE_TEXT_KEYS: Readonly<Record<string, string>> = {
   ...CONFIG_INVARIANT_TEXT_KEYS,
   offline: 'agents.stateOffline',
   zero_prompt_unsupported: 'agents.syncZeroPromptUnsupported',
-  sandbox_network_policy_requires_local_pty_oncall: 'agents.syncNetworkPolicyBlocksChange',
+  sandbox_network_policy_requires_local_hc_oncall: 'agents.syncNetworkPolicyBlocksChange',
   invalid_sandbox_network_policy: 'agents.syncNetworkPolicyStoredInvalid',
   auto_worktree_notify_unconfirmed: 'botDefaults.autoWorktreeNotifyUnconfirmed',
 };
@@ -1143,6 +1144,7 @@ export function ExecFields(props: {
     key: string;
     models: string[];
     modelCapabilities?: ModelCapabilities[];
+    reasoningEffortsByModel?: Record<string, string[]>;
     live: number;
     replace: boolean;
   } | null>(null);
@@ -1154,6 +1156,7 @@ export function ExecFields(props: {
           key: draft.cliId,
           models: result?.models ?? [],
           modelCapabilities: result?.modelCapabilities,
+          reasoningEffortsByModel: result?.reasoningEffortsByModel,
           live: result?.source === 'live' ? result.models.length : 0,
           replace: result?.claudePickerReplace === true,
         });
@@ -1168,7 +1171,14 @@ export function ExecFields(props: {
     detected?.key === draft.cliId ? detected.models : null,
   );
   const cliId = realCliId(draft.cliId);
-  const efforts = reasoningEffortsForCliModel(cliId, draft.model || undefined);
+  const effortsFor = (targetCliId: string, targetModel: string) => {
+    if (targetCliId === 'linbo' && detected?.key === draft.cliId) {
+      const live = liveLinboReasoningEfforts(detected.reasoningEffortsByModel, targetModel);
+      if (live !== undefined) return live.filter(isCodexReasoningEffort);
+    }
+    return reasoningEffortsForCliModel(targetCliId, targetModel || undefined);
+  };
+  const efforts = effortsFor(cliId, draft.model);
   const cliOptions = [...cliState.options]
     .sort((a, b) => a.label.localeCompare(b.label))
     .map(item => ({
@@ -1226,7 +1236,7 @@ export function ExecFields(props: {
             detectedLabel={detected?.live ? tr('botDefaults.modelPickerDetected', { count: detected.live }) : undefined}
             strictCatalogue={detected?.replace === true}
             onChange={model => {
-              const allowed = reasoningEffortsForCliModel(cliId, model || undefined);
+              const allowed = effortsFor(cliId, model);
               props.onChange({ model, reasoningEffort: allowed.includes(draft.reasoningEffort as never) ? draft.reasoningEffort : '' });
             }}
           />

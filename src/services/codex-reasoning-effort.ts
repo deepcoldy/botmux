@@ -1,4 +1,5 @@
 import { findQoderBuiltinModel, resolveQoderModelId } from './qoder-model-catalog.js';
+import { isLinboLocalModel, linboHybridCloudModel } from '../linbo-protocol.js';
 
 export const CODEX_REASONING_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max', 'ultra'] as const;
 /** Common verified effort levels honored by both Antigravity terminal and ACP. */
@@ -18,9 +19,28 @@ export function isAntigravityThinkingModel(model: string | undefined): boolean {
 export function isAntigravityParenthesizedTierModel(model: string | undefined): boolean {
   return /\((?:low|medium|high|xhigh|max|ultra)\)\s*$/i.test(model?.trim() ?? '');
 }
+/** Antigravity catalog slugs ending in a hyphenated tier token such as
+ *  `gemini-4-neon-high`, `gemini-4-neon-xhigh`, or `claude-opus-5-5-medium`
+ *  encode the tier in the model id itself; agy hard-rejects any disagreeing
+ *  `--effort` and ignores a matching one as redundant. */
+export function isAntigravityHyphenatedTierModel(model: string | undefined): boolean {
+  return /-(?:low|medium|high|xhigh|max|ultra)$/i.test(model?.trim() ?? '');
+}
+/** Antigravity orchestrator models (`gemini-pro-orchestrator`,
+ *  `gemini-pro-orchestrator-neon`, `Orchestrator (Carbon)`, and native display
+ *  labels such as `Gemini Orchestrator` / `Native Orchestrator`) do not accept
+ *  a standalone `--effort` flag (`--effort is not supported for model %q`). The
+ *  left boundary accepts whitespace because display labels separate the family
+ *  word with a space rather than a hyphen. */
+export function isAntigravityOrchestratorModel(model: string | undefined): boolean {
+  return /(?:^|[\s\-/])orchestrator(?:$|[-(\s])/i.test(model?.trim() ?? '');
+}
 /** Whether `agy` rejects or drops a standalone `--effort` flag for `model`. */
 export function antigravityModelDisallowsEffortFlag(model: string | undefined): boolean {
-  return isAntigravityThinkingModel(model) || isAntigravityParenthesizedTierModel(model);
+  return isAntigravityThinkingModel(model)
+    || isAntigravityParenthesizedTierModel(model)
+    || isAntigravityHyphenatedTierModel(model)
+    || isAntigravityOrchestratorModel(model);
 }
 /** Doubao's model-independent CLI flag accepts these BotMux levels; the
  * selected provider decides how to honour them. `ultra` is rejected by the CLI. */
@@ -115,8 +135,10 @@ const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoning
   ['gpt-6.2-sol', CODEX_COMMON_REASONING_EFFORTS],
   ['gpt-6.2-astra', CODEX_COMMON_REASONING_EFFORTS],
   ['seed-evolving', []],
+  ['doubao-seed-evolving', []],
   ['seed-2.1-pro', []],
   ['seed-2.1-turbo', []],
+  ['doubao-seed-2.1-lite', []],
   ['openrouter-3o', CODEX_REASONING_EFFORTS.slice(0, 5)],
   ['openrouter-2o', CODEX_REASONING_EFFORTS.slice(0, 5)],
   ['gpt-5.6-sol', ['low', 'medium', 'high', 'xhigh', 'ultra']],
@@ -130,8 +152,14 @@ const TRAEX_REASONING_EFFORTS_BY_MODEL = new Map<string, readonly CodexReasoning
   ['codex-auto-review', CODEX_COMMON_REASONING_EFFORTS],
   ['deepseek-v4-pro', TRAEX_COMMON_REASONING_EFFORTS],
   ['deepseek-v4-flash', TRAEX_COMMON_REASONING_EFFORTS],
+  ['deepseek-v4.1-flash', ['low', 'medium', 'high', 'max']],
+  // The current 0.221 catalog lists the dated revision slug; the bare slug is
+  // the 2026-12 catalog name and may appear in saved configs. Same levels.
+  ['deepseek-v4.1-flash-1214', ['low', 'medium', 'high', 'max']],
+  ['glm-5.4', ['low', 'medium', 'high', 'max']],
   ['seed-dogfooding-2.0', TRAEX_COMMON_REASONING_EFFORTS],
   ['seed-code', []],
+  ['seed-code-ultrafast', []],
   ['openrouter-1o', ['low', 'medium', 'high', 'max']],
   ['openrouter-1', ['low', 'medium', 'high', 'max']],
   ['gemini-3.1-pro-preview', TRAEX_COMMON_REASONING_EFFORTS],
@@ -338,7 +366,11 @@ export function codexModelSupportsReasoningEffort(
  * catalogue. An empty model ("whatever the CLI defaults to") keeps only the
  * common four: no catalogue row can vouch for it.
  *
- * Every other CLI keeps its existing contract.
+ * Linbo keeps every shared legal level as a restorable preference, including
+ * while a local/peer launch cannot receive it. Launch and presentation must
+ * still use cliModelSupportsReasoningEffort for the current model.
+ *
+ * Other non-Codex CLIs keep their existing contract.
  */
 export function cliModelMayKeepReasoningEffort(
   cliId: string | undefined,
@@ -346,6 +378,7 @@ export function cliModelMayKeepReasoningEffort(
   effort: CodexReasoningEffort,
   catalog?: ReasoningCatalog | null,
 ): boolean {
+  if (cliId === 'linbo') return (LINBO_REASONING_EFFORTS as readonly string[]).includes(effort);
   if (!isCodexReasoningCliId(cliId)) return cliModelSupportsReasoningEffort(cliId, model, effort, catalog);
   const verdict = codexStaticTableVerdict(model);
   if (verdict?.direct) return verdict.levels.includes(effort);
@@ -494,9 +527,38 @@ export function doubaoReasoningEffortsForModel(
   return DOUBAO_REASONING_EFFORTS;
 }
 
+/** Linbo `chat models --json` advertises per-model `supportedEffortLevels` and
+ *  explicitly marks local Sophon models with `supportsEffort: false` (`[]`).
+ *  When a live catalogue names the model (or the cloud leg of a `hybrid:` spec)
+ *  with an explicit array, that array decides — including `[]` to disable effort
+ *  for models that do not support it. Without a catalogue entry, local specs
+ *  (`local`, `local:*`, `local@*`) statically report `[]` and other specs fall
+ *  back to `LINBO_REASONING_EFFORTS`. */
+export function linboReasoningEffortsForModel(
+  model: string | undefined,
+  catalog?: ReasoningCatalog | null,
+): readonly CodexReasoningEffort[] {
+  const name = model?.trim();
+  if (name && catalog) {
+    const lookup = (target: string) => {
+      const lower = target.toLowerCase();
+      return catalog.find(item => item.slug === target)
+        ?? catalog.find(item => item.slug.trim().toLowerCase() === lower);
+    };
+    const hybridCloud = linboHybridCloudModel(name);
+    const entry = lookup(name) ?? (hybridCloud ? lookup(hybridCloud) : undefined);
+    if (entry && Array.isArray(entry.reasoningEfforts)) {
+      const advertised = new Set(entry.reasoningEfforts);
+      return LINBO_REASONING_EFFORTS.filter(effort => advertised.has(effort));
+    }
+  }
+  if (isLinboLocalModel(name)) return [];
+  return LINBO_REASONING_EFFORTS;
+}
+
 /** Reasoning choices exposed by a CLI's Botmux control plane. `catalog` is the
  *  live catalogue of the runtime that will launch the model, when the caller
- *  has one; Codex and Qoder CLI consult it when provided. */
+ *  has one; Codex, Qoder, Doubao, and Linbo consult it when provided. */
 export function reasoningEffortsForCliModel(
   cliId: string | undefined,
   model: string | undefined,
@@ -510,7 +572,7 @@ export function reasoningEffortsForCliModel(
   }
   if (cliId === 'atomcode') return ATOMCODE_REASONING_EFFORTS;
   if (cliId === 'onlyloops') return ONLYLOOPS_REASONING_EFFORTS;
-  if (cliId === 'linbo') return LINBO_REASONING_EFFORTS;
+  if (cliId === 'linbo') return linboReasoningEffortsForModel(model, catalog);
   if (cliId === 'codebuddy') return CODEBUDDY_REASONING_EFFORTS;
   if (cliId === 'qodercli') return qodercliReasoningEffortsForModel(model, catalog);
   if (cliId === 'doubao') return doubaoReasoningEffortsForModel(model, catalog);

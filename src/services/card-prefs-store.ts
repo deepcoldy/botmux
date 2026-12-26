@@ -1,4 +1,4 @@
-import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, type ReplyFooterPreferences } from './reply-footer.js';
+import { REPLY_FOOTER_DEFAULTS, REPLY_FOOTER_KEYS, normalizeReplyFooter, normalizeReplyFooterTemplate, type ReplyFooterPreferences } from './reply-footer.js';
 /**
  * Per-bot card-behaviour preferences. Mirrors the brand-store / oncall-store
  * pattern: cross-process file lock + atomic write of bots.json, plus an
@@ -68,6 +68,7 @@ import {
   notifyPinStreamingCardChanged,
   serializePinStreamingCardConfigChange,
 } from './pin-streaming-card-change.js';
+import { mermaidPatch, mermaidSettings, type MermaidSettings } from './reply-mermaid-settings.js';
 import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
@@ -82,7 +83,7 @@ import { normalizeCodexBrowserConfig, type CodexBrowserConfig } from '../core/co
 class BrowserBridgeDisabledError extends Error {}
 const pendingCardVisibilityWrites = new Map<string, number>();
 
-export interface BotCardPrefs extends ReplyFooterPreferences {
+export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   showReplyTiming: boolean;
   /** Where to show native Context / Token usage:
    *  'streaming' (default) = live streaming card body, 'footer' = ordinary
@@ -127,6 +128,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   codexBrowser: boolean;
   codexBrowserAutoApproveOrigins: boolean;
   writableTerminalLinkInCard: boolean;
+  sessionHistoryLinkInCard: boolean;
   /** Codex / TRAE native-goal status card. Default false; only true persists. */
   goalStatusCard: boolean;
   /** Mid-turn replies (see BotConfig.followUpReply). Default false; only true persists. */
@@ -199,6 +201,8 @@ export interface BotCardPrefs extends ReplyFooterPreferences {
   groupJoinStatusCardBody: string;
   /** 主动开工 — 场景②: auto-start on every new topic in a topic group. */
   autoStartOnNewTopic: boolean;
+  /** Confirm directory/worktree and launch model in a combined new-topic form. Default false. */
+  topicStartConfirm: boolean;
   /** 群负责人（默认接待者）开关，默认关。 */
   chatManagerEnabled: boolean;
   /** 共享回复模式下，群负责人免 @ 接的顶层消息也开话题，默认关。 */
@@ -235,6 +239,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       showUsageQuota: c.showUsageQuota !== false,
       costDisplay: normalizeCostDisplay(c),
       disableStreamingCard: c.disableStreamingCard === true,
+      ...mermaidSettings(c),
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
       streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(c),
@@ -257,6 +262,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardShowTools: c.replyCardShowTools !== false,
       replyCardNativeCot: c.replyCardNativeCot === true,
       writableTerminalLinkInCard: c.writableTerminalLinkInCard === true,
+      sessionHistoryLinkInCard: c.sessionHistoryLinkInCard === true,
       goalStatusCard: c.goalStatusCard === true,
       followUpReply: c.followUpReply === true,
       foldBackgroundUpdates: c.foldBackgroundUpdates !== false,
@@ -285,6 +291,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       groupJoinStatusCard: c.groupJoinStatusCard === true,
       groupJoinStatusCardBody: c.groupJoinStatusCardBody ?? '',
       autoStartOnNewTopic: c.autoStartOnNewTopic === true,
+      topicStartConfirm: c.topicStartConfirm === true,
       chatManagerEnabled: c.chatManagerEnabled === true,
       chatManagerSharedTopic: c.chatManagerSharedTopic === true,
       autoStartExcludedChats: c.autoStartExcludedChats ?? [],
@@ -305,6 +312,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       showUsageQuota: true,
       costDisplay: DEFAULT_COST_DISPLAY,
       disableStreamingCard: false,
+      ...mermaidSettings(),
       replyCardMode: 'legacy',
       hiddenStreamingCardButtons: [],
       streamingCardFoldedLayout: true,
@@ -327,6 +335,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       replyCardShowTools: true,
       replyCardNativeCot: false,
       writableTerminalLinkInCard: false,
+      sessionHistoryLinkInCard: false,
       goalStatusCard: false,
       followUpReply: false,
       foldBackgroundUpdates: true,
@@ -351,6 +360,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       groupJoinStatusCard: false,
       groupJoinStatusCardBody: '',
       autoStartOnNewTopic: false,
+      topicStartConfirm: false,
       chatManagerEnabled: false,
       chatManagerSharedTopic: false,
       autoStartExcludedChats: [],
@@ -374,7 +384,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
  */
 export async function updateBotCardPrefs(
   larkAppId: string,
-  patch: Partial<BotCardPrefs>,
+  patch: Partial<Omit<BotCardPrefs, 'replyFooterTemplate'>> & { replyFooterTemplate?: string | null },
 ): Promise<{ ok: true; prefs: BotCardPrefs } | { ok: false; reason: string }> {
   const visibilityWrite = patch.disableStreamingCard !== undefined
     || patch.hideClosedCardWorkingDir !== undefined || patch.hideClosedCardResumeCommand !== undefined;
@@ -397,13 +407,15 @@ export async function updateBotCardPrefs(
 
 async function updateBotCardPrefsInternal(
   larkAppId: string,
-  patch: Partial<BotCardPrefs>,
+  patch: Partial<Omit<BotCardPrefs, 'replyFooterTemplate'>> & { replyFooterTemplate?: string | null },
 ): Promise<{ ok: true; prefs: BotCardPrefs } | { ok: false; reason: string }> {
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   // Validate the whole submitted pair before entering the write transaction.
   // Omitted fields never clear existing (including legacy/custom) values.
   patch = { ...patch };
+  const diagrams = mermaidPatch(patch);
+  if (!diagrams) return { ok: false, reason: 'invalid_mermaid_settings' };
   if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
   for (const key of REACTION_EMOJI_KEYS) {
     if (patch[key] === undefined) continue;
@@ -466,6 +478,12 @@ async function updateBotCardPrefsInternal(
     if (isCardCostCurrency(val)) entry[key] = val;
     else delete entry[key];
   };
+  const applyFooterTemplate = (entry: any, val: string | null | undefined) => {
+    if (val === undefined) return;
+    const normalized = val === null ? undefined : normalizeReplyFooterTemplate(val);
+    if (normalized) entry.replyFooterTemplate = normalized;
+    else delete entry.replyFooterTemplate;
+  };
   const applyHiddenButtons = (entry: any, val: StreamingCardButtonId[] | undefined) => {
     if (val === undefined) return;
     const normalized = normalizeHiddenStreamingCardButtons(val);
@@ -473,9 +491,14 @@ async function updateBotCardPrefsInternal(
     else delete entry.hiddenStreamingCardButtons;
   };
 
+  let committedMermaid: MermaidSettings | undefined;
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
+  let committedTopicStartConfirm: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
+    Object.assign(entry, diagrams);
+    if (diagrams.replyCardMermaid === false) delete entry.replyCardMermaid;
+    committedMermaid = mermaidSettings(entry);
     if (entry.replyCardMode === 'final-only') {
       entry.replyCardMode = 'unified';
       entry.disableStreamingCard = true;
@@ -483,6 +506,7 @@ async function updateBotCardPrefsInternal(
     for (const key of REPLY_FOOTER_KEYS) {
       (REPLY_FOOTER_DEFAULTS[key] ? applyDefaultTrue : apply)(entry, key, patch[key]);
     }
+    applyFooterTemplate(entry, patch.replyFooterTemplate);
     apply(entry, 'showReplyTiming', patch.showReplyTiming);
     applyUsageDisplay(entry, 'usageDisplay', patch.usageDisplay);
     applyDefaultTrue(entry, 'showUsageQuota', patch.showUsageQuota);
@@ -524,6 +548,7 @@ async function updateBotCardPrefsInternal(
     applyDefaultTrue(entry, 'replyCardShowTools', patch.replyCardShowTools);
     apply(entry, 'replyCardNativeCot', patch.replyCardNativeCot);
     apply(entry, 'writableTerminalLinkInCard', patch.writableTerminalLinkInCard);
+    apply(entry, 'sessionHistoryLinkInCard', patch.sessionHistoryLinkInCard);
     apply(entry, 'goalStatusCard', patch.goalStatusCard);
     apply(entry, 'followUpReply', patch.followUpReply);
     applyDefaultTrue(entry, 'foldBackgroundUpdates', patch.foldBackgroundUpdates);
@@ -574,6 +599,10 @@ async function updateBotCardPrefsInternal(
     apply(entry, 'groupJoinStatusCard', patch.groupJoinStatusCard);
     applyStr(entry, 'groupJoinStatusCardBody', patch.groupJoinStatusCardBody);
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
+    apply(entry, 'topicStartConfirm', patch.topicStartConfirm);
+    // Capture the exact committed value for ordered memory publication in
+    // onCommitted; a delayed older write must not resurrect an older value.
+    committedTopicStartConfirm = entry.topicStartConfirm === true ? true : undefined;
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
     if (patch.autoStartExcludedChats !== undefined) {
@@ -605,6 +634,7 @@ async function updateBotCardPrefsInternal(
         showUsageQuota: entry.showUsageQuota !== false,
         costDisplay: normalizeCostDisplay(entry),
         disableStreamingCard: entry.disableStreamingCard === true,
+        ...committedMermaid,
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
         streamingCardFoldedLayout: entry.streamingCardFoldedLayout !== false,
@@ -627,6 +657,7 @@ async function updateBotCardPrefsInternal(
         replyCardShowTools: entry.replyCardShowTools !== false,
         replyCardNativeCot: entry.replyCardNativeCot === true,
         writableTerminalLinkInCard: entry.writableTerminalLinkInCard === true,
+        sessionHistoryLinkInCard: entry.sessionHistoryLinkInCard === true,
         goalStatusCard: entry.goalStatusCard === true,
         followUpReply: entry.followUpReply === true,
         foldBackgroundUpdates: entry.foldBackgroundUpdates !== false,
@@ -657,6 +688,7 @@ async function updateBotCardPrefsInternal(
         groupJoinStatusCard: entry.groupJoinStatusCard === true,
         groupJoinStatusCardBody: typeof entry.groupJoinStatusCardBody === 'string' ? entry.groupJoinStatusCardBody : '',
         autoStartOnNewTopic: entry.autoStartOnNewTopic === true,
+        topicStartConfirm: entry.topicStartConfirm === true,
         chatManagerEnabled: entry.chatManagerEnabled === true,
         chatManagerSharedTopic: entry.chatManagerSharedTopic === true,
         autoStartExcludedChats: entry.autoStartExcludedChats ?? [],
@@ -678,11 +710,14 @@ async function updateBotCardPrefsInternal(
     // and before the durable coordinator's post-write bookkeeping. A registry
     // reload during the await must update the current bot, not the old object.
     const currentBot = getBot(larkAppId);
+    Object.assign(currentBot.config, committedMermaid);
+    if (!committedMermaid?.replyCardMermaid) delete currentBot.config.replyCardMermaid;
     for (const key of REACTION_EMOJI_KEYS) currentBot.config[key] = committedReactionEmojis![key] ?? undefined;
     // A committed privacy choice must already govern card rendering even if
     // post-write bookkeeping fails. Publish only here, never after unlocking.
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
     currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
+    currentBot.config.topicStartConfirm = committedTopicStartConfirm;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
@@ -692,6 +727,11 @@ async function updateBotCardPrefsInternal(
   // Sync in-memory config so live card builders / routing react without a restart.
   for (const key of REPLY_FOOTER_KEYS) {
     if (patch[key] !== undefined) bot.config[key] = patch[key] === REPLY_FOOTER_DEFAULTS[key] ? undefined : patch[key];
+  }
+  if (patch.replyFooterTemplate !== undefined) {
+    bot.config.replyFooterTemplate = patch.replyFooterTemplate === null
+      ? undefined
+      : normalizeReplyFooterTemplate(patch.replyFooterTemplate);
   }
   if (patch.showReplyTiming !== undefined) bot.config.showReplyTiming = patch.showReplyTiming || undefined;
   if (patch.usageDisplay !== undefined) {
@@ -748,6 +788,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.writableTerminalLinkInCard !== undefined) {
     bot.config.writableTerminalLinkInCard = patch.writableTerminalLinkInCard || undefined;
+  }
+  if (patch.sessionHistoryLinkInCard !== undefined) {
+    bot.config.sessionHistoryLinkInCard = patch.sessionHistoryLinkInCard || undefined;
   }
   if (patch.goalStatusCard !== undefined) {
     bot.config.goalStatusCard = patch.goalStatusCard || undefined;
@@ -847,6 +890,9 @@ async function updateBotCardPrefsInternal(
   if (patch.autoStartOnNewTopic !== undefined) {
     bot.config.autoStartOnNewTopic = patch.autoStartOnNewTopic || undefined;
   }
+  // topicStartConfirm is published in onCommitted while holding the lock, in
+  // commit order; assigning here after unlock could let an older delayed call
+  // overwrite a newer committed value.
   if (patch.chatManagerEnabled !== undefined) {
     bot.config.chatManagerEnabled = patch.chatManagerEnabled || undefined;
   }
@@ -913,7 +959,7 @@ async function updateBotCardPrefsInternal(
     `senderTagHideEmail=${r.result.senderTagHideEmail} ` +
     `hideLocalAddresses=${r.result.hideLocalAddresses} ` +
     `overloadAlert=${r.result.overloadAlert} ` +
-    `autoStartOnGroupJoin=${r.result.autoStartOnGroupJoin} autoStartOnNewTopic=${r.result.autoStartOnNewTopic} ` +
+    `autoStartOnGroupJoin=${r.result.autoStartOnGroupJoin} autoStartOnNewTopic=${r.result.autoStartOnNewTopic} topicStartConfirm=${r.result.topicStartConfirm} ` +
     `groupJoinCommandEnabled=${r.result.groupJoinCommandEnabled} groupJoinCommand.len=${r.result.groupJoinCommand.length} ` +
     `regularGroupReplyMode=${r.result.regularGroupReplyMode} regularGroupMentionMode=${r.result.regularGroupMentionMode} ` +
     `botToBotSameDir=${r.result.botToBotSameDir} autoInviteOwnerOnGroupAdd=${r.result.autoInviteOwnerOnGroupAdd} docSubscribeDefaultMode=${r.result.docSubscribeDefaultMode} ` +

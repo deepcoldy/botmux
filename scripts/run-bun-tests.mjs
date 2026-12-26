@@ -27,13 +27,14 @@
 // --timings-output records per-file JUnit time plus its share of batch startup,
 // preserving total wall time and the existing merge schema.
 //
-// A subset of files cannot run here yet: `vi.doMock` / `vi.doUnmock` /
-// `vi.resetModules`, the `importOriginal` / `importActual` mock-factory callbacks,
-// and `vi.hoisted` are module-registry or transform semantics, not missing
-// functions. `test/bun-test-shim.ts` deliberately does NOT fake them — a fake
-// would report success while silently not mocking (or, for `hoisted`, run the
-// factory too late), which is worse than the current red. Those files keep running
-// under vitest until they are rewritten to use dependency injection.
+// A subset of files cannot run here yet: `vi.doMock` / `vi.doUnmock` still
+// re-point the module registry mid-file, and Vitest's globalSetup `inject`
+// channel is unavailable. Bun 1.5 covers hoisted vi.mock/jest.mock, vi.hoisted,
+// vi.resetModules, importOriginal/importActual and per-file mock isolation.
+// `test/bun-test-shim.ts` deliberately does NOT fake the remaining registry
+// APIs — a fake would report success while silently not mocking, which is worse
+// than the current red. Those files keep running under vitest until Bun supports
+// them or they are rewritten to use dependency injection.
 //
 // The exclusion list is COMPUTED, never hardcoded: a stale literal list would
 // quietly start skipping files (or fail on files that have since been fixed).
@@ -43,7 +44,7 @@ import { basename, dirname, join, resolve } from 'node:path';
 import { spawn, spawnSync } from 'node:child_process';
 import { availableParallelism, tmpdir as realTmpdir } from 'node:os';
 import { acquireTestSlot, resolveTestConcurrency } from './test-concurrency.mjs';
-import { reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
+import { resolveTmuxBinary, reapRegisteredTestProcesses, TMUX_FENCE_ROOTS_BASENAME } from './test-process-reaper.mjs';
 import { bunSuiteHash, collectBunTestFiles, createBunPostResultIdleMonitor, diffDeferredAllowlist, loadBunShardTimings, parseBunRunnerArgs, partitionBunTestFiles, selectBunShard, selectBunTargetFiles, writeBunTimingReport } from './bun-test-shards.mjs';
 import { createDurationWeigher } from './duration-shards.mjs';
 import {
@@ -302,7 +303,7 @@ const skipped = all.filter(f => deferred.has(f));
 // exactly equal the checked-in Vitest-only allowlist. Enforcing this inside the
 // Bun runner — for self-check, full shards and targeted runs alike — means the
 // invariant cannot be bypassed when the guard suite file is deleted OR itself
-// becomes deferred (e.g. a future edit adds a `vi.hoisted` call to the guard,
+// becomes deferred (e.g. a future edit adds a `vi.doMock` call to the guard,
 // so Bun skips it and the allowlist-only Vitest leg never selects it).
 // Synthetic runner fixtures (integration tests) ship no allowlist JSON; the
 // standalone scripts/check-vitest-partition.mjs CI step owns the real repo.
@@ -332,7 +333,7 @@ if (existsSync(allowlistPath)) {
     for (const file of partitionDiff.duplicateAllowlist) {
       console.error(`  duplicate allowlist entry: ${file}`);
     }
-    console.error('Migrate the test into the allowlist flow (test/vitest-only-allowlist.json) or fix the test/selector; do not bypass this gate.');
+    console.error('Make the test Bun-runnable or fix a stale selector; the completed Vitest-only allowlist is capped at zero. Do not bypass this gate.');
     exitCleanly(1);
   }
 }
@@ -429,7 +430,7 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // (~7.3x) — cross-file cold-start contention, not a wrong/absent signal.
   // Keep the 15s deadline intact and remove sibling overlap instead.
   'test/worker-pi-cot.integration.test.ts',
-  // TraeX auto-model suites spawn a real Worker + node-pty + fake TraeX CLI +
+  // TraeX auto-model suites spawn a real Worker + terminal backend + fake TraeX CLI +
   // app-server RPC tree per case and share one heavy fixture helper. Under the
   // self-hosted pool's 30/30 slot saturation their cold-start herds stretch
   // the attribution/readiness windows; each file passes alone and the victim
@@ -454,7 +455,7 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // preferred-model relaunch; both go green on a single-job rerun.
   'test/traex-auto-model-capacity-policy.integration.test.ts',
   'test/traex-auto-model-capacity-recovery.integration.test.ts',
-  // traex-terminal-pty-desync.repro spawns the same real Worker + node-pty +
+  // traex-terminal-pty-desync.repro spawns the same real Worker + terminal backend +
   // fake TraeX tree with several long restart/reselect cases (~98s measured)
   // and tight 12s IPC-delivery barriers. On PR #5560 head c66bfaf its parallel
   // shard failed twice under the 30/30 self-hosted saturation with migrating
@@ -485,6 +486,97 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // while the same file passes 4/4 serially on the merged tree. Same sibling
   // process-tree starvation as worker-dsh-turn; pin to the serial tail.
   'test/worker-agy-acp.integration.test.ts',
+  // worker-doubao-acp spawns a real Worker + node-pty + doubao ACP runner +
+  // fake ACP peer per case; the first PTY case streams ~14KB of multibyte text
+  // through the PTY and its condition wait is a wall budget that the shard
+  // cold-start herd starves. It fired at 20.4-20.6s on hosted run
+  // 50470767006 bun 3/12 (issue #5647) and recurred on run 50568594575 bun
+  // 3/12 (PR #5701 head d826699), while the same file passes 5/5 alone in
+  // ~16s. Same sibling process-tree starvation as worker-dsh-turn and
+  // worker-agy-acp; remove overlap with the serial tail instead of relying on
+  // the widened budget alone. The 45s budget stays as host-load margin and the
+  // early-exit guard keeps worker crashes failing fast.
+  'test/worker-doubao-acp.integration.test.ts',
+  // --- 2026-12-24 self-hosted botmux-ci high-load wave (#6119/#6134/#6145/#6146) ---
+  // Evidence comments below cite the exact run/job where each file failed while
+  // passing in isolation; the shared mechanism is sibling process-tree/CPU
+  // starvation on the saturated 30-slot pool, and several also surfaced the
+  // tmux cleanup pid-0 false failure (root-sweep reconciliation fixed
+  // separately). Keep this set evidence-driven; do not bulk-add all
+  // integration files (serial tail is weighted into shard planning).
+  // argv-reaction-status (80.6s measured): the working-card admission
+  // assertion read turn_execution_started before its IPC message was ingested
+  // under load. Test now waits for the admission; serial placement removes the
+  // sibling process-tree overlap. #6134 run 51565285767 attempt 1 bun 1/12
+  // job 159402753998.
+  'test/worker-argv-reaction-status.integration.test.ts',
+  // doubao-parked-draft-clear is the heaviest suite in the wave (~172s measured,
+  // real Worker+tmux tree); it failed on the same run 51565285767 attempt 1
+  // bun 11/12 job 159402753971, alongside pid-0 tmux cleanup records.
+  'test/worker-doubao-parked-draft-clear.integration.test.ts',
+  // desktop-zero-bot-cli spawns the compiled CLI + Supervisor + Dashboard and
+  // asserts loopback/Desktop-lease lifecycle; its start/stop cases ran
+  // 28-46s under load vs the 25s exec budget and exited 1. #6134 run
+  // 51565285767 attempt 1 bun 9/12 job 159402753966; run 51640467708 bun 9/12
+  // job 159634316705 (30.4/32.1s code 1; #6038 family).
+  'test/desktop-zero-bot-cli.integration.test.ts',
+  // plugin-supervisor tears down a real built-in supervisor/recovery host;
+  // the torn-capability compensation case timed out under the herd. #6134 run
+  // 51565285767 attempt 1 bun 9/12 job 159402753966.
+  'test/plugin-supervisor.integration.test.ts',
+  // grok activity worker tree failed on master push run 51627402193 bun 6/12
+  // job 159579918443 (zero intersection with the merged PR).
+  'test/worker-grok-activity.integration.test.ts',
+  // structured-missing-final late/progress worker tree failed on the same
+  // master push run bun 11/12 job 159579918725; its two sibling suites share
+  // the harness and stay in the parallel pool unless they recur with evidence.
+  'test/worker-structured-missing-final-late-and-progress.integration.test.ts',
+  // restart-startup-commands: the case itself passed but the file was red on
+  // unconfirmed tmux cleanup ("tmux server pid 0 is still alive"). #6134
+  // run 51640467708 bun 5/12 (issue comment 2026-12-24 18:30 UTC; #5785).
+  // Reconciliation clears dead sockets; serial placement removes overlap.
+  'test/worker-restart-startup-commands.integration.test.ts',
+  // pi-sandbox-session-dir: 11 pass / 3 skip / 0 fail but the file was judged
+  // failed on pid-0 tmux cleanup across its sandbox dirs. #6146 run
+  // 51625569713 bun 7/12 job 159571852558.
+  'test/worker-pi-sandbox-session-dir.integration.test.ts',
+  // claude-carryover restart tree hit its 55s worker timeout on baseline master
+  // run 51549655480 bun 9/12 (same window as #6119 companion).
+  'test/worker-restart-interruption-claude-carryover.integration.test.ts',
+  // atomcode-program-status: all 6 cases passed but the file was red on pid-0
+  // tmux cleanup (#6134 run 51570919813 bun 8/12 job 159421145474). It also
+  // remains pinned in BUN_ISOLATED_FILES for the classifier guard; the serial
+  // phase is what removes sibling overlap for this integration suite.
+  'test/worker-atomcode-program-status.integration.test.ts',
+  // --- 2026-12-25 snapshot-compile herd follow-up (post-#6150 master runs) ---
+  // worker-runtime-reservation-late runs a real Worker + private tmux backend +
+  // fake Claude per generation and compiles its own tsc worker snapshot on the
+  // first startWorker (~82s measured in test/bun-shard-timings.json). In the
+  // parallel pool its cold compile herds with sibling integration files:
+  // run 51699399590 (master cdb6e64527) bun-test 8/12 job 159816894525 hit the
+  // 120s WORKER_SNAPSHOT_COMPILE_TIMEOUT_MS spawnSync ETIMEDOUT in four files
+  // at once (worker-traex-startup-admission-guards, worker-agy-native-consumption,
+  // traex-auto-model-quota and this file; stack createWorkerSnapshot <-
+  // workerTestModules <- startWorker, test line 73). Run 51715331673 (master
+  // 24c1810fe9) bun-test 8/12 job 159869626993 then failed both cases of this
+  // file at ~39s with the compiler child exiting 1 with empty output while the
+  // other 383 files in the shard passed; it had run in the parallel pool (only
+  // the pre-existing 4 serial-after files ran late). The integration filename
+  // rule already gives it one process per file; pin it to the serial tail so its
+  // compile/worker/tmux process tree no longer overlaps sibling cold compiles.
+  // Readiness/test budgets stay intact; the harness afterEach kills every
+  // generation's worker/CLI/tmux server and removes its temp root.
+  'test/worker-runtime-reservation-late.integration.test.ts',
+  // --- 2026-12-25 tmux cleanup protocol wave (run 51781908749 head c87ec6e) ---
+  // The reaper unit suite spawns many real tmux servers/holders and the runner
+  // integration spawns the full Bun runner; both run real process trees with
+  // wall-clock settle budgets (5-30s). In the parallel pool under the #6134
+  // self-hosted saturation wave their sibling files starve spawns and fd
+  // release, so cases hit their budgets (shard 10/12: holder release,
+  // dead+live sweep, custom-socket registry, client-exit recheck). Pin both to
+  // the serial tail; the runner integration also remains the #6225 subject.
+  'test/tmux-process-reaper.test.ts',
+  'test/bun-runner-process-reaper.integration.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
@@ -633,6 +725,9 @@ function readScratchFenceRoots(scratch) {
 function reapScratchProcesses(scratch) {
   let roots = [scratch];
   let ok = true;
+  // Resolve once: the runner's own PATH carries the real tmux on CI; the
+  // resolver skips a fence shim if this runner was itself started under one.
+  const tmuxBin = resolveTmuxBinary(process.env);
   try {
     const parsed = readScratchFenceRoots(scratch);
     roots.push(...parsed.roots);
@@ -651,7 +746,7 @@ function reapScratchProcesses(scratch) {
   }
   roots = [...new Set(roots)];
   for (const root of roots) {
-    const reaped = reapRegisteredTestProcesses(root);
+    const reaped = reapRegisteredTestProcesses(root, { tmux: tmuxBin, env: process.env });
     for (const ref of reaped.tmuxFailed) {
       process.stderr.write(`[runner] tmux server pid ${ref.pid} is still alive for ${ref.socket}\n`);
     }

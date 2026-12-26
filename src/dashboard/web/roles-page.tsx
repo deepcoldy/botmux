@@ -19,6 +19,13 @@ import { mountReactPage, type PageDisposer } from './react-mount.js';
 import { GroupDefaultModelsRow } from './group-default-models.js';
 import { GroupProfileStatus } from './group-profile-status.js';
 import {
+  buildGroupLabelMap,
+  formatDisambiguatedGroupLabel,
+  resolveGroupLabelParts,
+  type GroupLabelParts,
+} from './group-disambiguation.js';
+import { renderGroupLabel } from './group-label.js';
+import {
   applyRoleProfile,
   botInChatCount,
   botRoleCount,
@@ -621,7 +628,7 @@ export function RolesPage(props: { tab: RolesTab }) {
     const botId = selectedBotId;
     if (!groupId || !botId || !selectedRole) return;
     const serial = selectSerial.current;
-    if (!await confirm({ title: '删除角色', message: tr('roles.confirmDelete'), danger: true })) return;
+    if (!await confirm({ title: tr('roles.deleteTitle'), message: tr('roles.confirmDelete'), danger: true })) return;
     if (!alive.current) return;
     setRoleDeleting(true);
     try {
@@ -868,7 +875,7 @@ export function RolesPage(props: { tab: RolesTab }) {
 
   async function handleDeleteProfileEntry(): Promise<void> {
     if (!selectedProfileId || !selectedProfileBotId) return;
-    if (!await confirm({ title: '删除配置项', message: tr('roles.confirmDeleteProfileEntry'), danger: true })) return;
+    if (!await confirm({ title: tr('roles.deleteProfileEntryTitle'), message: tr('roles.confirmDeleteProfileEntry'), danger: true })) return;
     setProfileDeleting(true);
     try {
       const deletedOk = await deleteProfileEntry(selectedProfileId, selectedProfileBotId);
@@ -932,6 +939,7 @@ export function RolesPage(props: { tab: RolesTab }) {
     }
   }
 
+  const groupLabelMap = useMemo(() => buildGroupLabelMap(groups), [groups]);
   const savingCurrentRole = roleSaving && roleSaveSerial.current === selectSerial.current;
   const roleSaveDisabled = roleSaving || roleDeleting || roleByteLen > MAX_ROLE_BYTES || editingContent.trim().length === 0;
   const profileSaveDisabled = profileSaving || profileByteLen > MAX_ROLE_BYTES || profileEditingContent.trim().length === 0;
@@ -962,6 +970,7 @@ export function RolesPage(props: { tab: RolesTab }) {
             {loadingTree ? <LoadingState label={tr('common.loading')} /> : (
               <GroupsTree
                 groups={filteredGroups}
+                groupLabelMap={groupLabelMap}
                 profiles={profiles}
                 context={roleContext}
                 contextLoaded={roleContextLoaded}
@@ -987,7 +996,9 @@ export function RolesPage(props: { tab: RolesTab }) {
               <div className="roles-editor-head">
                 <div>
                   <div className="roles-editor-breadcrumb">
-                    <span id="roles-editor-group-name">{selectedGroup?.name ?? selectedGroupId}</span>
+                    <span id="roles-editor-group-name">
+                      {formatDisambiguatedGroupLabel(groupLabelMap, selectedGroupId, selectedGroup?.name)}
+                    </span>
                     <span className="roles-breadcrumb-sep">›</span>
                     <span id="roles-editor-bot-name">{selectedBot?.botName ?? selectedBotId}</span>
                   </div>
@@ -1252,11 +1263,13 @@ export function RolesPage(props: { tab: RolesTab }) {
                     className="roles-apply-group-menu"
                     ariaLabel={tr('roles.applyToGroup')}
                     disabled={groups.length === 0}
-                    label={selectedApplyGroup?.name ?? selectedApplyGroupId ?? tr('roles.noChats')}
+                    label={selectedApplyGroupId
+                      ? renderGroupLabel(resolveGroupLabelParts(groupLabelMap, selectedApplyGroupId, selectedApplyGroup?.name))
+                      : tr('roles.noChats')}
                     value={selectedApplyGroupId ?? ''}
                     options={groups.map(group => ({
                       value: group.chatId,
-                      label: group.name ?? group.chatId,
+                      label: formatDisambiguatedGroupLabel(groupLabelMap, group.chatId, group.name),
                     }))}
                     onChange={groupId => setSelectedApplyGroupId(groupId)}
                   />
@@ -1326,6 +1339,7 @@ function Flash(props: { flash: FlashState }) {
 
 function GroupsTree(props: {
   groups: GroupInfo[];
+  groupLabelMap: ReadonlyMap<string, GroupLabelParts>;
   profiles: RoleProfileSummary[];
   context: RoleProfileContext;
   contextLoaded: boolean;
@@ -1357,7 +1371,12 @@ function GroupsTree(props: {
                 <svg viewBox="0 0 16 16"><circle cx="5.6" cy="5.8" r="2.4" /><path d="M1.8 13.2c.5-2.4 2-3.6 3.8-3.6s3.3 1.2 3.8 3.6" /><circle cx="11" cy="6.8" r="1.9" /><path d="M9.8 12.6c.4-1.7 1.5-2.6 2.8-2.6 1 0 1.9.5 2.4 1.6" /></svg>
               </span>
               <div className="roles-group-info">
-                <div className="roles-group-name">{group.name ?? group.chatId}</div>
+                <div
+                  className="roles-group-name"
+                  title={resolveGroupLabelParts(props.groupLabelMap, group.chatId, group.name).tooltip}
+                >
+                  {renderGroupLabel(resolveGroupLabelParts(props.groupLabelMap, group.chatId, group.name))}
+                </div>
                 <div className="roles-group-meta">{roleCount}/{totalInChat} {tr('roles.botsWithRoles')}</div>
                 <GroupProfileStatus
                   className="roles-profile-match"

@@ -378,6 +378,10 @@ export const INVOKER_TERMINAL_ENV_KEYS = [
   // CI / agent-harness flags
   'CI',
   'CODEX_CI',
+  // The thread whose shell this is. Handed on to a session, it makes the hooks of
+  // the session's own Codex take that for one nested in the thread
+  // (user-prompt-hook-command.ts).
+  'CODEX_THREAD_ID',
   // Non-interactive pager pins agent shells export for their own subcommands
   'PAGER',
   'GIT_PAGER',
@@ -758,6 +762,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   // carry both through strict workers/panes and scrub stale values on reuse.
   'BOTMUX_LARK_MENTION_POLICY',
   'BOTMUX_LARK_MENTION_APP_ID',
+  // Send hard-gate kill-switch: an operator-set false must reach the `botmux
+  // send` CLI inside tmux/zellij panes (the default backend), not just the
+  // worker. Non-secret boolean; per-pane forwarding also scrubs stale values.
+  'BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION',
   // Trusted runtime wrapper root, refreshed by the worker after env scrubbing.
   'BOTMUX_WRAPPER_BIN',
   // Per-launch Aiden Codex shim configuration. Forward only into the owning
@@ -834,6 +842,10 @@ export const BOTMUX_INJECTED_ENV_KEYS = [
   //    (BOTS_CONFIG is the TOP of the registry precedence chain — a stale value
   //    silently redirects the child to a foreign registry).
   'BOTS_CONFIG',
+  // Host-owned global config path (config.json by default, but deployments can
+  // pin another file). The substitute file guard needs the exact external path
+  // in tmux/hc panes and strict child env, not just the default HOME location.
+  'BOTMUX_GLOBAL_CONFIG_FILE',
   'BOTMUX_ROOT_MESSAGE_ID',
   // Session owner (standard name; `__OWNER_OPEN_ID` above is the legacy
   // channel). Custom CLI wrappers read it for per-user permission isolation.
@@ -1525,6 +1537,7 @@ const TMUX_SERVER_GLOBAL_SCRUB_KEYS: ReadonlySet<string> = new Set([
   // an already-running server — this is what heals a fleet whose tmux server
   // was born from a poisoned daemon without waiting for the server to die.
   ...CLAUDE_SESSION_MARKER_ENV_KEYS,
+  'CODEX_THREAD_ID',
 ]);
 
 /**
@@ -1571,12 +1584,9 @@ export function isBotmuxManagedTmuxServerGlobalEnvKey(key: string): boolean {
  * Build the base environment for a spawned CLI child: copy the worker's env
  * and REMOVE the keys in REDACTED_CHILD_ENV_KEYS.
  *
- * Why `delete` and not `{ ...env, KEY: undefined }`: node-pty stringifies an
- * `undefined` env value to the literal string "undefined" rather than omitting
- * the key (verified against the bundled node-pty). So `{ ...env, LARK_APP_ID:
- * undefined }` hands the child `LARK_APP_ID="undefined"` — still truthy, so any
- * SDK probing `process.env.LARK_APP_ID` takes the Lark path with appId
- * "undefined". Only deleting the key truly unsets it.
+ * Why `delete` and not `{ ...env, KEY: undefined }`: terminal spawn env values
+ * must stay strings; some spawn paths stringify `undefined` instead of omitting
+ * the key. Only deleting the key truly unsets it.
  *
  * NOTE: this covers the PTY path and the tmux *client* env. The tmux *server*
  * global-env vector is closed separately by the wrapper's `unset` — see the

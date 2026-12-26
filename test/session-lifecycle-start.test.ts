@@ -137,7 +137,9 @@ vi.mock('../src/im/lark/card-builder.js', () => ({
   })),
 }));
 
-vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
+vi.mock('../src/bot-registry.js', () => ({
+  effectiveDefaultWorkingDir: (cfg: { defaultWorkingDir?: string }) => cfg.defaultWorkingDir,
+  normalizeCostDisplay: () => 'off', resolveCostDisplay: () => 'off', DEFAULT_COST_DISPLAY: 'off',
   getBotClient: vi.fn(() => ({})),
   durableImRepliesEnabled: vi.fn(() => false),
   getBot: vi.fn(() => ({
@@ -176,10 +178,14 @@ vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', re
   loadKnownBotOpenIdsForApp: vi.fn(() => new Set<string>()),
 }));
 
+const sessionDataDirOverride = vi.hoisted(() => ({ value: undefined as string | undefined }));
 vi.mock('../src/config.js', () => ({
   config: {
     web: { externalHost: 'localhost' },
-    session: { dataDir: '/tmp/test-sessions' },
+    session: {
+      get dataDir() { return sessionDataDirOverride.value ?? SESSION_DATA_DIR; },
+      set dataDir(value: string) { sessionDataDirOverride.value = value; },
+    },
     daemon: { backendType: 'tmux', cliId: 'codex' },
   },
 }));
@@ -228,6 +234,7 @@ vi.mock('../src/core/session-manager.js', async (importOriginal) => {
     ensureSessionWhiteboard: vi.fn(),
     persistStreamCardState: vi.fn(),
     prepareFollowUpReforkInput: actual.prepareFollowUpReforkInput,
+    rebindDshFollowUpDeliveryForRuntime: actual.rebindDshFollowUpDeliveryForRuntime,
   };
 });
 
@@ -365,6 +372,7 @@ import { resolveDaemonCurrentExecution } from '../src/core/current-execution.js'
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { spawnTsEval } from './helpers/ts-runner.js';
 import * as sessionStore from '../src/services/session-store.js';
+import { repinSessionWorkingDir } from '../src/core/session-cwd.js';
 import { readWorkerProcessStart } from '../src/core/session-worker-identity.js';
 import { spawnTsScript } from './helpers/ts-runner.js';
 import { getBot, getLoadedConfigPath, getOwnerOpenId } from '../src/bot-registry.js';
@@ -393,7 +401,11 @@ if (!isInsideDir(homedir(), process.env.__TEST_DATA_DIR_FENCE)) {
 // back to $HOME), and a fixed path like `/repo` exists on some hosts but not on
 // CI, which is how a missing-directory failure once hid behind a green local run.
 const REPO = mkdtempSync(join(tmpdir(), 'botmux-lifecycle-repo-'));
-afterAll(() => { rmSync(REPO, { recursive: true, force: true }); });
+const SESSION_DATA_DIR = mkdtempSync(join(tmpdir(), 'botmux-lifecycle-data-'));
+afterAll(() => {
+  rmSync(REPO, { recursive: true, force: true });
+  rmSync(SESSION_DATA_DIR, { recursive: true, force: true });
+});
 
 function makeFakeWorker() {
   const worker = new EventEmitter() as any;
@@ -527,6 +539,109 @@ describe('new topics on the existing shared server', () => {
       sharedThreadDefaults: { model: 'gpt-5.4', reasoningEffort: 'medium' },
       cliSessionId: 'agent-default-thread', existingAppServerEndpoint: 'unix:///tmp/shared-test.sock',
     });
+  });
+
+  it('yields an old shared-client exit to the correlated operator restart', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-restart';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      expect(request?.startFailure).toBeUndefined();
+      worker.emit('message', { type: 'claude_exit', code: 17, signal: null });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(ds.worker).toBe(worker);
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'close' });
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('ignores a predecessor exit even after the newer restart episode has settled', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-restart';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      worker.emit('message', { type: 'cli_restart_begin', episode: 1 });
+      worker.emit('message', { type: 'restart_result', attemptId: request!.attemptId, status: 'succeeded' });
+      await vi.waitFor(() => expect(isSessionRestartInFlight(ds)).toBe(false));
+
+      worker.emit('message', { type: 'claude_exit', code: 17, signal: null, episode: 0 });
+      await new Promise(resolve => setTimeout(resolve, 20));
+      expect(ds.worker).toBe(worker);
+      expect(worker.send).not.toHaveBeenCalledWith({ type: 'close' });
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('still retires a shared client that exits in the current restart episode', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-restart';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      worker.emit('message', { type: 'cli_restart_begin', episode: 1 });
+      worker.emit('message', { type: 'restart_result', attemptId: request!.attemptId, status: 'succeeded' });
+      await vi.waitFor(() => expect(isSessionRestartInFlight(ds)).toBe(false));
+      worker.emit('message', { type: 'claude_exit', code: 17, signal: null, episode: 1 });
+      await vi.waitFor(() => expect(ds.worker).toBeNull());
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('keeps a native shared conversation change restartable after persisting its new identity', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-clear';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-after-clear' });
+    await vi.waitFor(() => expect(ds.session.cliSessionId).toBe('native-after-clear'));
+    expect(ds.initConfig?.cliSessionId).toBe('native-after-clear');
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      expect(request?.startFailure).toBeUndefined();
+      expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'restart', attemptId: request!.attemptId, reason: 'operator',
+      }));
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
+  });
+
+  it('keeps restart fail-closed when a native identity cannot be persisted', async () => {
+    const ds = setup();
+    ds.session.cliSessionId = 'native-before-clear';
+    ds.session.existingAppServerEndpoint = ds.session.sharedThreadOpening!.endpoint;
+    forkWorker(ds, 'first', false);
+    const worker = forkMock.mock.results.at(-1)!.value;
+    vi.mocked(sessionStore.updateSession).mockImplementationOnce(() => {
+      // Match the real store's failure semantics: the live row is restored to
+      // the durable old identity even though the worker already advanced.
+      ds.session.cliSessionId = 'native-before-clear';
+      throw new Error('native-id store busy');
+    });
+    worker.emit('message', { type: 'cli_session_id', cliSessionId: 'native-after-clear' });
+    await new Promise(resolve => setTimeout(resolve, 20));
+    expect(ds.session.cliSessionId).toBe('native-before-clear');
+    expect(ds.initConfig?.cliSessionId).toBe('native-before-clear');
+    expect(ds.nativeCliSessionIdPersistenceFailed).toBe('native-after-clear');
+    try {
+      const request = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() });
+      expect(request?.startFailure).toBeDefined();
+      expect(worker.send).not.toHaveBeenCalledWith(expect.objectContaining({ type: 'restart' }));
+    } finally {
+      __testOnly_resetRestartCoordinator();
+    }
   });
 
   it('retries an unacknowledged first attach and never replays defaults after a confirmed prompt', () => {
@@ -1163,6 +1278,9 @@ beforeEach(() => {
   vi.mocked(sessionStore.updateSessionPid).mockImplementation(() => undefined);
   tmuxProbeMock.mockReturnValue('exists');
   __testOnly_resetOrdinaryImDeliveries();
+  config.session.dataDir = SESSION_DATA_DIR;
+  rmSync(config.session.dataDir, { recursive: true, force: true });
+  mkdirSync(config.session.dataDir, { recursive: true, mode: 0o700 });
   __testOnly_resetBytedcliWorkerRetirement();
   vi.mocked(getBot).mockImplementation(() => defaultBot());
   __testOnly_resetSessionLifecycleHooks();
@@ -1370,7 +1488,9 @@ describe('worker start operation', () => {
       controller.controlResult(resumeId, 'confirmed');
       expect(store.read(controller.ref)?.lifecycle).toBe('active');
 
-      const second = requestSessionRestart(ds, { source: 'slash', notify: vi.fn() })!;
+      // This case exercises daemon recovery/coordinator state, not the user entry
+      // point (which rejects traditional adoption before reaching the pool).
+      const second = requestSessionRestart(ds, { source: 'cli_crash', notify: vi.fn() })!;
       expect(second.joined).toBe(false);
       expect(second.attemptId).not.toBe(first.attemptId);
       expect(second.attemptId).not.toBe(resumeId);
@@ -5117,6 +5237,9 @@ describe('TraeX task continuation', () => {
     process.env.BOTMUX_TASK_CONTINUATION_ENABLED = 'true';
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'traex', ...botOverrides }));
     const ds = makeDs();
+    if (botOverrides.backendType === 'pty') {
+      ds.session.backendType = 'hc';
+    }
     forkWorker(ds, 'original task', 'om_original');
     const worker = forkMock.mock.results.at(-1)!.value;
     ds.workerReady = true;
@@ -5772,7 +5895,7 @@ describe('TraeX task continuation', () => {
         && message?.turnId?.startsWith('bmx-continuation-'))).toHaveLength(0);
   });
 
-  it('does not replace a crashed PTY worker while awaiting user', async () => {
+  it('fails visibly when a crashed hc worker leaves its backend unverified while awaiting user', async () => {
     const { ds, worker } = startTraexLease({ backendType: 'pty' });
 
     worker.emit('exit', 9, null);
@@ -5780,10 +5903,10 @@ describe('TraeX task continuation', () => {
     await Promise.resolve();
 
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
-      status: 'awaiting_user',
+      status: 'failed',
       currentTurnId: 'om_original',
       continuationsStarted: 0,
-      lastErrorCode: 'cli_exit',
+      lastErrorCode: 'continuation_worker_exit_backend_unverified',
     });
     expect(forkMock).toHaveBeenCalledTimes(1);
     await vi.advanceTimersByTimeAsync(5_000);
@@ -5864,9 +5987,9 @@ describe('TraeX task continuation', () => {
     expect(firstWorkerContinuations).toHaveLength(1);
     expect(forkMock).toHaveBeenCalledTimes(1);
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
-      status: 'awaiting_user',
+      status: 'failed',
       continuationsStarted: 1,
-      lastErrorCode: 'cli_exit',
+      lastErrorCode: 'continuation_worker_exit_backend_unverified',
     });
   });
 
@@ -5895,6 +6018,7 @@ describe('TraeX task continuation', () => {
     process.env.BOTMUX_TASK_CONTINUATION_ENABLED = 'true';
     vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'traex', backendType: 'pty' }));
     const ds = makeDs();
+    Object.assign(ds.session, { backendType: 'hc' });
     forkWorker(ds, 'first', 'om_first');
     const staleWorker = forkMock.mock.results.at(-1)!.value;
     forkWorker(ds, 'replacement', { resume: true, turnId: 'om_replacement' });
@@ -6213,7 +6337,10 @@ describe('TraeX task continuation', () => {
     setActiveSessionsRegistry(new Map([['om_root::app_test', ds]]));
 
     expect(ensureReadonlyTaskContinuationAttached(ds)).toBe(true);
-    await vi.advanceTimersByTimeAsync(20_000);
+    await vi.advanceTimersByTimeAsync(0);
+    for (let pump = 0; pump < 3 && sessionReply.mock.calls.length < 3; pump++) {
+      await vi.advanceTimersByTimeAsync(20_000);
+    }
     expect(sessionReply).toHaveBeenCalledTimes(3);
     expect(ds.session.readonlyTaskContinuation).toMatchObject({
       status: 'failed',
@@ -6224,9 +6351,10 @@ describe('TraeX task continuation', () => {
     expect(firstUuid).toMatch(/^bf_/);
     expect(sessionReply.mock.calls.every(call => call[5]?.uuid === firstUuid)).toBe(true);
 
+    await vi.waitFor(() => expect(ds.session.readonlyTaskContinuation?.pendingWarning?.nextAttemptAt).toBeDefined());
+    const retryAt = ds.session.readonlyTaskContinuation?.pendingWarning?.nextAttemptAt;
     reject = false;
-    await vi.advanceTimersByTimeAsync(60_000);
-    await vi.advanceTimersByTimeAsync(1);
+    await vi.advanceTimersByTimeAsync(Math.max(0, retryAt! - Date.now()) + 1);
 
     await vi.waitFor(() => expect(ds.session.readonlyTaskContinuation).toMatchObject({
       warningDispatched: true,
@@ -8112,6 +8240,209 @@ describe('Codex App clean-input feature gate', () => {
       }),
     ]);
     expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
+  it('keeps a dsh payload on the existing official worker when live TUI config meets the double-fork guard', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true });
+    ds.initConfig = { cliId: 'dsh', dshRuntime: 'official' } as any;
+    const runnerReminder = tr('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const transcriptTail = tr('ai.whiteboard.block_tail_transcript', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`,
+      '',
+      '<whiteboard id="wb_dsh">', transcriptTail, '</whiteboard>',
+      '',
+      '<user_message>', 'FROZEN_OFFICIAL_FOLLOWER', '</user_message>',
+    ].join('\n');
+    Object.assign(ds.session, {
+      cliId: 'dsh',
+      queuedActivationPending: true,
+      queuedActivationToken: 'opening-token',
+      queuedActivationInput: { content: 'OPENING_N' },
+      queuedActivationTurnId: 'turn-opening',
+    });
+
+    forkWorker(ds, { content: original, isFollowUp: true }, {
+      resume: true,
+      turnId: 'turn-dsh-follower',
+    });
+
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(worker.send).not.toHaveBeenCalled();
+    expect(worker.kill).not.toHaveBeenCalled();
+    expect(ds.session.queuedActivationTail).toEqual([
+      expect.objectContaining({
+        turnId: 'turn-dsh-follower',
+        cliInput: expect.objectContaining({ content: original }),
+      }),
+    ]);
+  });
+
+  it('rebinds an official-source payload when the protected live worker already runs TUI', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true });
+    ds.initConfig = { cliId: 'dsh', dshRuntime: 'tui' } as any;
+    const runnerReminder = tr('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const standardReminder = tr('ai.followup.reminder', undefined, 'zh');
+    const sendTail = tr('ai.whiteboard.block_tail_send', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`, '',
+      '<whiteboard id="wb_dsh">', tr('ai.whiteboard.block_tail_transcript', undefined, 'zh'), '</whiteboard>', '',
+      '<user_message>', 'OFFICIAL_SOURCE_FOR_TUI_WORKER', '</user_message>',
+    ].join('\n');
+    Object.assign(ds.session, {
+      cliId: 'dsh', queuedActivationPending: true, queuedActivationToken: 'opening-token',
+      queuedActivationInput: { content: 'OPENING_N' }, queuedActivationTurnId: 'turn-opening',
+    });
+
+    forkWorker(ds, { content: original, isFollowUp: true }, { resume: true, turnId: 'turn-tui-follower' });
+
+    const staged = ds.session.queuedActivationTail?.[0]?.cliInput;
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(staged?.content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(staged?.content).toContain(sendTail);
+    expect(staged?.content).not.toContain(runnerReminder);
+    expect(staged?.dshFollowUpDelivery).toMatchObject({ runtime: 'tui', reminder: standardReminder });
+  });
+
+  it('rebinds a persisted official tail during promotion into the live TUI worker', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, hasHistory: true });
+    ds.initConfig = { cliId: 'dsh', dshRuntime: 'tui' } as any;
+    ds.session.cliId = 'dsh';
+    const runnerReminder = tr('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const standardReminder = tr('ai.followup.reminder', undefined, 'zh');
+    const transcriptTail = tr('ai.whiteboard.block_tail_transcript', undefined, 'zh');
+    const sendTail = tr('ai.whiteboard.block_tail_send', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`, '',
+      '<whiteboard id="wb_dsh">', transcriptTail, '</whiteboard>', '',
+      '<user_message>', 'PERSISTED_OFFICIAL_TAIL', '</user_message>',
+    ].join('\n');
+    const tailEntry = {
+      id: 'tail-dsh-tui', order: 1, userPrompt: original, turnId: 'turn-dsh-tail',
+      cliInput: {
+        content: original, isFollowUp: true as const,
+        dshFollowUpDelivery: { runtime: 'official' as const, reminder: runnerReminder, whiteboardTail: transcriptTail },
+      },
+    };
+    ds.session.queuedActivationTail = [tailEntry];
+
+    expect(promoteQueuedActivationTail(ds)).toBe(true);
+
+    const sent = vi.mocked(worker.send).mock.calls.at(-1)?.[0];
+    expect(sent).toMatchObject({ type: 'message', turnId: 'turn-dsh-tail' });
+    expect(sent.content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(sent.content).toContain(sendTail);
+    expect(sent.content).not.toContain(runnerReminder);
+    expect(ds.session.queuedActivationInput?.content).toBe(sent.content);
+    expect(ds.session.queuedActivationInput?.dshFollowUpDelivery).toMatchObject({ runtime: 'tui', reminder: standardReminder });
+    expect(tailEntry.cliInput.content).toBe(original);
+  });
+
+  it('keeps legacy official direct-route payloads without initConfig when live config is TUI', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, hasHistory: true });
+    ds.session.cliId = 'dsh';
+    ds.session.codexAppDispatchLedger = [{ dispatchId: 'old', turnId: 'turn-old', state: 'prepared', content: 'old' }];
+    const runnerReminder = tr('ai.followup.reminder_runner_auto', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${runnerReminder}</botmux_reminder>`, '',
+      '<whiteboard id="wb_dsh">', tr('ai.whiteboard.block_tail_transcript', undefined, 'zh'), '</whiteboard>', '',
+      '<user_message>', 'LEGACY_OFFICIAL_DIRECT', '</user_message>',
+    ].join('\n');
+
+    forkWorker(ds, { content: original, isFollowUp: true }, { resume: true, turnId: 'turn-legacy-official' });
+
+    const sent = vi.mocked(worker.send).mock.calls.at(-1)?.[0];
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(sent).toMatchObject({ type: 'message', content: original, turnId: 'turn-legacy-official' });
+  });
+
+  it('uses persisted TUI provenance for a legacy direct-route worker without initConfig', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'official', wrapperCli: undefined }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, hasHistory: true });
+    ds.session.cliId = 'dsh';
+    ds.session.codexAppDispatchLedger = [{ dispatchId: 'old', turnId: 'turn-old', state: 'prepared', content: 'old' }];
+    const standardReminder = tr('ai.followup.reminder', undefined, 'zh');
+    const sendTail = tr('ai.whiteboard.block_tail_send', undefined, 'zh');
+    const original = [
+      `<botmux_reminder>${standardReminder}</botmux_reminder>`, '',
+      '<whiteboard id="wb_dsh">', sendTail, '</whiteboard>', '',
+      '<user_message>', 'LEGACY_TUI_PROVENANCE_DIRECT', '</user_message>',
+    ].join('\n');
+
+    forkWorker(ds, {
+      content: original, isFollowUp: true,
+      dshFollowUpDelivery: { runtime: 'tui', reminder: standardReminder, whiteboardTail: sendTail },
+    }, { resume: true, turnId: 'turn-legacy-tui' });
+
+    const sent = vi.mocked(worker.send).mock.calls.at(-1)?.[0];
+    expect(sent.content).toContain(`<botmux_reminder>${standardReminder}</botmux_reminder>`);
+    expect(sent.content).toContain(sendTail);
+    expect(sent.content).not.toContain(tr('ai.followup.reminder_runner_auto', undefined, 'zh'));
+  });
+
+  it('preserves dsh delivery provenance behind a real protected-DNS pending queue', async () => {
+    standaloneBinaryMock.mockReturnValue(true);
+    collectProtectedHttpEgressPoliciesMock.mockReturnValue([{
+      pluginId: 'fixture-plugin', capabilityId: 'fixture.actor-write',
+      policy: {
+        id: 'fixture.write.v1',
+        targets: [{ scheme: 'https' as const, host: 'fixture.internal.example', port: 443,
+          denyRoutes: [{ methods: ['POST'], path: '/v1/items/update' }] }],
+      },
+      policyDigest: 'd'.repeat(64),
+    }]);
+    let finishLookup!: (addresses: string[][]) => void;
+    resolveProtectedHttpEgressTargetsMock.mockReturnValue(new Promise(resolve => { finishLookup = resolve; }));
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'dsh', dshRuntime: 'tui', wrapperCli: undefined }));
+    const ds = makeDs({ hasHistory: true });
+    ds.session.cliId = 'dsh';
+    forkWorker(ds, 'DSH_DNS_OPENING', { turnId: 'om_dsh_dns_open' });
+    const reminder = 'RETIRED_DNS_TUI BOTMUX_NOTHING_TO_SEND';
+    const input = {
+      content: `<botmux_reminder>${reminder}</botmux_reminder>\n\n<user_message>\nDNS_TAIL\n</user_message>`,
+      isFollowUp: true as const,
+      dshFollowUpDelivery: { runtime: 'tui' as const, reminder },
+    };
+    const admissions: string[] = [];
+    forkWorker(ds, input, { resume: true, turnId: 'om_dsh_dns_tail' }, {
+      onAdmission: admission => admissions.push(admission),
+    });
+
+    const queued = ds.session.queuedActivationTail?.find(entry => entry.turnId === 'om_dsh_dns_tail');
+    expect(queued?.cliInput.dshFollowUpDelivery).toEqual(input.dshFollowUpDelivery);
+    finishLookup([['10.20.30.41']]);
+    await vi.waitFor(() => expect(forkMock).toHaveBeenCalledTimes(1));
+    const worker = forkMock.mock.results[0]!.value;
+    worker.emit('message', { type: 'worker_ipc_ready' });
+    await vi.waitFor(() => expect(admissions).toContain('accepted'));
+  });
+
+  it('preserves non-dsh declaration compensation on protected double-fork tails', () => {
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId: 'codex' }));
+    const worker = makeFakeWorker();
+    const ds = makeDs({ worker, initialStartPending: true });
+    Object.assign(ds.session, {
+      cliId: 'codex', queuedActivationPending: true, queuedActivationToken: 'opening-token',
+      queuedActivationInput: { content: 'OPENING_N' }, queuedActivationTurnId: 'turn-opening',
+    });
+    const original = '<user_message>\nCODEX_DOUBLE_FORK_DECLARATIONS\n</user_message>';
+
+    forkWorker(ds, { content: original, isFollowUp: true }, { resume: true, turnId: 'turn-codex-follower' });
+
+    const staged = ds.session.queuedActivationTail?.[0]?.cliInput.content;
+    expect(forkMock).not.toHaveBeenCalled();
+    expect(staged).toContain(`<session_id>${ds.session.sessionId}</session_id>`);
+    expect(staged).toContain('<botmux_formatting>');
+    expect(staged).toContain(original);
   });
 
   it('rejects a gated non-Codex double-fork when exact-tail persistence fails', () => {
@@ -10924,7 +11255,7 @@ describe('managed turn authority worker generations', () => {
     const channelId = 'd1'.repeat(32);
     const capability = 'a1'.repeat(32);
     const claimDir = managedOriginCapabilityDirectory(
-      '/tmp/test-sessions',
+      config.session.dataDir,
       ds.session.sessionId,
       channelId,
     );
@@ -10942,7 +11273,7 @@ describe('managed turn authority worker generations', () => {
       });
 
       expect(readManagedOriginCapability(
-        '/tmp/test-sessions',
+        config.session.dataDir,
         ds.session.sessionId,
         undefined,
         channelId,
@@ -12946,10 +13277,13 @@ describe('forkWorker session agent config freeze', () => {
 // are the correctness boundary — keep them covered.
 describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', () => {
   let tmp = '';
-  beforeEach(() => { tmp = mkdtempSync(join(tmpdir(), 'botmux-backfill-')); });
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), 'botmux-backfill-'));
+    tmuxProbeMock.mockReturnValue('missing');
+  });
   afterEach(() => { rmSync(tmp, { recursive: true, force: true }); });
 
-  function initPool(getSessionWorkingDir: () => string) {
+  function initPool(getSessionWorkingDir: (ds?: DaemonSession) => string) {
     initWorkerPool({ sessionReply: vi.fn(async () => 'om_reply'), getSessionWorkingDir, getActiveCount: () => 1, closeSession: vi.fn() });
   }
 
@@ -12960,6 +13294,110 @@ describe('forkWorker session.workingDir back-fill (cross-bot inherit enabler)', 
     forkWorker(ds, 'hi', false);
     expect(ds.session.workingDir).toBe(tmp);
     expect(vi.mocked(sessionStore.updateSession)).toHaveBeenCalledWith(ds.session);
+  });
+
+  function deployment(revision: string, bot = 'assistant', root = tmp) {
+    const dir = join(root, 'versions', revision.repeat(40), 'bots', bot);
+    mkdirSync(dir, { recursive: true });
+    return dir;
+  }
+
+  function coldLaunch(ds: DaemonSession, current: string, expected: string, reattach = false) {
+    initPool((live?: DaemonSession) => live?.workingDir ?? current);
+    forkMock.mockClear();
+    forkWorker(ds, '', true, { reattachLiveBackend: reattach });
+    expect(forkMock.mock.calls[0]?.[2]).toMatchObject({ cwd: expected });
+    expect(ds.initConfig).toMatchObject({ workingDir: expected, sessionId: ds.session.sessionId });
+    expect(ds.session.workingDir).toBe(expected);
+  }
+
+  it.each(['codex', 'traex'])('cold-resumes a legacy %s topic in the current deployment after the old one was pruned', cliId => {
+    const old = deployment('a');
+    const next = deployment('b');
+    rmSync(old, { recursive: true });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ cliId, wrapperCli: undefined, workingDir: next }));
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    Object.assign(ds.session, { workingDir: old, cliId, cliSessionId: 'native-id', creationSource: 'ordinary-feishu' });
+    coldLaunch(ds, next, next);
+    expect(ds.initConfig?.resumeInWorkingDir).toBe(true);
+    expect(ds.session.cliSessionId).toBe('native-id');
+    expect(ds.session.workingDirSource).toBe('bot-default');
+    expect(sessionStore.updateSession).toHaveBeenCalledWith(ds.session);
+  });
+
+  it('persists a fallback as a default, tracks a later release and honors /cd to that very same directory', () => {
+    const first = makeDs({ workingDir: undefined });
+    first.session.workingDir = undefined;
+    first.session.workingDirSource = 'pinned';
+    initPool(() => tmp);
+    forkWorker(first, 'hi', false);
+    const restart = (ds: DaemonSession) => makeDs({
+      session: JSON.parse(JSON.stringify(ds.session)), workingDir: ds.session.workingDir, hasHistory: true,
+    });
+    const second = restart(first);
+    const next = deployment('b');
+    coldLaunch(second, next, next);
+    repinSessionWorkingDir(second, next);
+    coldLaunch(restart(second), deployment('c'), next);
+  });
+
+  it('preserves other bots, other installations, subdirectories, and arbitrary user checkouts', () => {
+    const next = deployment('b');
+    const child = join(deployment('a'), 'project');
+    mkdirSync(child);
+    for (const old of [deployment('a', 'sibling'), deployment('a', 'assistant', join(tmp, 'other')), child, tmp]) {
+      const ds = makeDs({ workingDir: old, hasHistory: true });
+      ds.session.workingDir = old;
+      coldLaunch(ds, next, old);
+    }
+  });
+
+  it('leaves the backing process in its original directory when reattaching', () => {
+    const old = deployment('a');
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    Object.assign(ds.session, { workingDir: old, workingDirSource: 'bot-default' });
+    coldLaunch(ds, deployment('b'), old, true);
+  });
+
+  it.each(['exists', 'unknown'] as const)('does not migrate a retry when the pane probe returns %s', probe => {
+    const old = deployment('a');
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    Object.assign(ds.session, { workingDir: old, workingDirSource: 'bot-default', backendType: 'tmux' });
+    tmuxProbeMock.mockReturnValue(probe);
+    coldLaunch(ds, deployment('b'), old);
+    expect(ds.initConfig?.resumeInWorkingDir).toBeUndefined();
+  });
+
+  it('re-resolves the default after a failed directory write and store rollback', () => {
+    const old = deployment('a');
+    const next = deployment('b');
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    Object.assign(ds.session, { workingDir: old, workingDirSource: 'bot-default' });
+    initPool(live => live?.workingDir ?? next);
+    vi.mocked(sessionStore.updateSession).mockImplementation(row => {
+      if (row.workingDir !== next) return;
+      row.workingDir = old;
+      throw new Error('write failed');
+    });
+    expect(() => forkWorker(ds, '', true)).toThrow('write failed');
+    expect(ds.workingDir).toBe(old);
+    const latest = deployment('c');
+    coldLaunch(ds, latest, latest);
+  });
+
+  it('allows terminal cold wake after pruning the old release, but honors a manual pin to the removed path', async () => {
+    const { terminalWakeMissingWorkingDir } = await vi.importActual<typeof import('../src/core/session-manager.js')>(
+      '../src/core/session-manager.js',
+    );
+    const old = deployment('a');
+    const next = deployment('b');
+    rmSync(old, { recursive: true });
+    vi.mocked(getBot).mockImplementation(() => defaultBot({ workingDir: next }));
+    const ds = makeDs({ workingDir: old, hasHistory: true });
+    ds.session.workingDir = old;
+    expect(terminalWakeMissingWorkingDir(ds)).toBeUndefined();
+    repinSessionWorkingDir(ds, old);
+    expect(terminalWakeMissingWorkingDir(ds)).toBe(old);
   });
 
   it('NEVER overwrites an already-pinned session.workingDir', () => {
@@ -13539,6 +13977,7 @@ describe('ordinary-turn recovery admission (scheduled turns, type-ahead)', () =>
       currentTurnId: 'om_second',
       continuationsStarted: 0,
       status: 'running',
+      recoveredPredecessorTurnIds: ['om_first'],
       retryInputs: { om_second: { cliInput: 'second question' } },
     });
 
@@ -14142,7 +14581,7 @@ describe('Codex capacity recovery', () => {
     vi.mocked(getBot).mockImplementation(() => defaultBot({ codexCapacityRecovery: false }));
     worker.emit('message', { type: 'final_output', turnId: 'om_capacity', lastUuid: 'before-opt-off-timer', content: 'capacity diagnostic', turnFailed: true, turnFailureCode: 'codex_capacity_exceeded' });
     await vi.advanceTimersByTimeAsync(0);
-    expect(sessionReply).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledOnce());
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
     await vi.advanceTimersByTimeAsync(60_000);
     expect(continuations(worker)).toHaveLength(0);
@@ -14292,9 +14731,10 @@ describe('Codex capacity recovery', () => {
     expect(sendWorkerSessionInput(ds, { type: 'term_action', key })).toBe(true);
     expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
     worker.emit('message', { type: 'final_output', turnId: 'om_capacity', lastUuid: 'late-after-stop', content: 'late capacity diagnostic', turnFailed: true, turnFailureCode: 'codex_capacity_exceeded' });
+    await vi.advanceTimersByTimeAsync(0);
     await vi.advanceTimersByTimeAsync(60_000);
     expect(continuations(worker)).toHaveLength(0);
-    expect(sessionReply).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledOnce());
   });
 
   it('a timer persistence failure stops recovery without crashing or executing input', async () => {
@@ -14725,7 +15165,7 @@ describe('Codex transient (gateway 5xx / connection) recovery', () => {
     const { bot, ds, worker, sessionReply } = await boot({ codexTransientRecovery: undefined, codexCapacityRecovery: true });
     diagnostic(worker, 'om_gateway', 'codex_upstream_error');
     await vi.advanceTimersByTimeAsync(0);
-    expect(sessionReply).toHaveBeenCalledOnce();
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledOnce());
     bot.config.codexTransientRecovery = true;
     terminal(ds, worker, 'om_gateway', 'codex_upstream_error');
     await vi.advanceTimersByTimeAsync(600_000);
@@ -15882,5 +16322,613 @@ describe('protected rollback live-cache fork projection', () => {
     const after = vi.mocked(forkMock.mock.results.at(-1)!.value.send).mock.calls[0][0];
     expect(after.protectedResults).toBeUndefined();
     expect(after.protectedResultTools).toBeUndefined();
+  });
+});
+
+describe('providerRecovery switch (Antigravity executor error auto-continue)', () => {
+  async function bootAntigravity(
+    botConfig: Record<string, unknown>,
+    prepare?: (ds: any) => void,
+  ) {
+    vi.useFakeTimers();
+    const bot = defaultBot({ cliId: 'antigravity', ...botConfig });
+    vi.mocked(getBot).mockImplementation(() => bot as any);
+    const sessionReply = vi.fn(async () => 'om_card');
+    initWorkerPool({
+      sessionReply,
+      getSessionWorkingDir: () => REPO,
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+    });
+    const ds = makeDs({ backendType: 'tmux' });
+    ds.session.cliId = 'antigravity';
+    prepare?.(ds);
+    forkWorker(ds, 'check mr 102', 'om_agy_orig');
+    const worker = forkMock.mock.results.at(-1)!.value;
+    worker.emit('message', { type: 'ready', port: 3456, token: 'token' });
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_agy_orig' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_agy_orig' });
+    vi.mocked(worker.send).mockImplementation((_message: any, callback?: (err?: Error | null) => void) => {
+      callback?.(null);
+      return true;
+    });
+    return { bot, ds, worker, sessionReply };
+  }
+
+  const continuations = (worker: any) => vi.mocked(worker.send).mock.calls.map(call => call[0])
+    .filter(message => message?.type === 'message' && message?.turnId?.startsWith('bmx-recovery-'));
+  const cardsOf = (sessionReply: any, type: string) => sessionReply.mock.calls
+    .filter((call: unknown[]) => call[2] === 'interactive' && JSON.parse(call[1] as string).type === type);
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    invalidateGlobalConfigCache();
+    disposeOrdinaryTurnRecovery({ sessionId: 'sid-start-test' });
+  });
+
+  it('auto-continues retryable Antigravity provider_server_error (404) when providerRecovery is enabled and suppresses duplicate failure cards', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    // Channel B structured failed fallback precedes turn_terminal — recovery
+    // owns the failure so the fallback notice must be suppressed.
+    worker.emit('message', {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '模型服务连接失败',
+      turnFailed: true,
+      turnFailureCode: 'provider_server_error',
+    });
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_agy_orig',
+      status: 'backoff',
+      lastErrorCode: 'provider_server_error',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+    expect(cardsOf(sessionReply, 'turn-failed')).toHaveLength(0);
+    // No Channel B failed text fallback leaked to the chat.
+    expect(sessionReply).not.toHaveBeenCalled();
+
+    // First backoff step (2s) dispatches [BOTMUX_RECOVERY] continuation.
+    await vi.advanceTimersByTimeAsync(2_000);
+    const sent = continuations(worker);
+    expect(sent).toHaveLength(1);
+    expect(sent[0].content).toContain('[BOTMUX_RECOVERY]');
+
+    // Continuation completes cleanly.
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: sent[0].turnId,
+      status: 'completed',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+  });
+
+  it('posts one unified recovery-failed card without auto-continuing when providerRecovery is off (default)', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({});
+
+    worker.emit('message', {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '模型服务连接失败',
+      turnFailed: true,
+      turnFailureCode: 'provider_server_error',
+    });
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_agy_orig',
+      status: 'attention_required',
+      lastErrorCode: 'recovery_off',
+      causeErrorCode: 'provider_server_error',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    expect(cardsOf(sessionReply, 'turn-failed')).toHaveLength(0);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('never auto-continues non-retryable Antigravity auth errors even with providerRecovery enabled', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_authentication_failed',
+      retryable: false,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      status: 'attention_required',
+      lastErrorCode: 'provider_authentication_failed',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('cancels a pending Antigravity backoff when a newer human message arrives', async () => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    expect(sendWorkerInput(ds, '卡住了吗', 'om_agy_followup')).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_agy_followup',
+      status: 'running',
+    }));
+  });
+
+  it.each([
+    ['adopted', { adoptedFrom: { sessionId: 'ext-agy' } }, {}],
+    ['Antigravity ACP', {}, { env: { AGY_BOTMUX_TRANSPORT: 'acp' } }],
+    ['non-Lark http_async', { chatId: 'http_async_agy' }, {}],
+    ['vc meeting receiver', { session: { vcMeetingReceiver: { listenerAppId: 'app', meetingId: 'm', memberId: 'u', memberEpoch: 1 } } }, {}],
+  ])('does not attach ordinary recovery for %s Antigravity sessions', async (_label, shape, botOverrides) => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true }, ...botOverrides }, target => {
+      const { session: sessionShape, ...daemonShape } = shape as any;
+      Object.assign(target, daemonShape);
+      if (sessionShape) Object.assign(target.session, sessionShape);
+    });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it.each([
+    ['zmx', (ds: any) => { ds.session.backendType = 'zmx'; }],
+    ['orca', (ds: any) => { ds.session.backendType = 'orca'; }],
+    ['scratch COW sandbox', (ds: any) => { ds.session.sandbox = 'scratch'; }],
+  ])('R7#5 does not attach providerRecovery for Antigravity on %s without a structured terminal producer', async (_label, mutate) => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } }, mutate);
+
+    // No recovery row is created at admission/attach for these targets.
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('R9#3 excludes Antigravity recovery under machine-wide BOTMUX_SANDBOX=scratch even when the frozen session is off', async () => {
+    vi.stubEnv('BOTMUX_SANDBOX', 'scratch');
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } }, (target: any) => {
+      // Session frozen off; the operator-level force is not materialised here.
+      target.session.sandbox = 'off';
+    });
+
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(ds.session.ordinaryTurnRecovery).toBeUndefined();
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('stops a pending Antigravity backoff and posts a failure card when providerRecovery is turned off mid-wait', async () => {
+    const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    (bot.config as any).providerRecovery = { enabled: false };
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      status: 'attention_required',
+      lastErrorCode: 'recovery_disabled',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+  });
+
+  it('settles a pending Antigravity backoff with one notice when transport hot-switches to ACP', async () => {
+    const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    // Hot-switch the live Bot transport to ACP while the backoff is pending.
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+    await vi.advanceTimersByTimeAsync(2_000);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      status: 'attention_required',
+      lastErrorCode: 'recovery_disabled',
+    }));
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+  });
+
+  it('settles a running Antigravity owner with final_output then terminal after transport hot-switches to ACP, with one notice', async () => {
+    const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
+
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+
+    // The ordered final_output diagnostic arrives first (before terminal). It
+    // must be suppressed as an exact provider owner so it does not post a second
+    // visible failure card; the terminal owns the single recovery notice.
+    worker.emit('message', {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '模型服务连接失败',
+      turnFailed: true,
+      turnFailureCode: 'provider_server_error',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('attention_required');
+    expect(ds.session.ordinaryTurnRecovery?.nextAttemptAt).toBeUndefined();
+    // Exactly one interactive failure notice across final_output + terminal.
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    expect(sessionReply.mock.calls.filter((call: unknown[]) => call[2] === 'interactive')).toHaveLength(1);
+  });
+
+  it('consumes a completed terminal after transport hot-switch to ACP instead of leaving durable running', async () => {
+    const { bot, ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
+
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'completed',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
+  });
+
+  it('R7#4 keeps a running owner attached when ensureAttached re-runs after ACP switch so a later completed terminal is consumed', async () => {
+    const { bot, ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
+
+    // Hot-switch to ACP (eligibility flips false) BEFORE the owner terminal.
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+
+    // A re-attach/restore-style ensureAttached call must not detach the in-flight
+    // running coordinator before its terminal IPC is consumed.
+    expect(ensureOrdinaryTurnRecoveryAttached(ds)).toBe(true);
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'completed',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('completed');
+  });
+
+  it('R7#4 settles an ineligible running owner with one notice when ensureAttached re-runs and a failed provider terminal arrives', async () => {
+    const { bot, ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('running');
+
+    (bot.config as any).env = { ...((bot.config as any).env ?? {}), AGY_BOTMUX_TRANSPORT: 'acp' };
+    if (ds.initConfig?.env) (ds.initConfig as any).env.AGY_BOTMUX_TRANSPORT = 'acp';
+    expect(ensureOrdinaryTurnRecoveryAttached(ds)).toBe(true);
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('attention_required');
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+  });
+
+  it('keeps antigravity_turn_superseded and antigravity_conversation_retired silent and promotes queued successors for 404 recovery', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    // Queue follow-up while om_agy_orig is still running.
+    expect(sendWorkerInput(ds, 'follow up', 'om_agy_next')).toBe(true);
+    worker.emit('message', { type: 'turn_input_received', turnId: 'om_agy_next' });
+    worker.emit('message', { type: 'turn_input_committed', turnId: 'om_agy_next' });
+
+    // Original turn is silently superseded by the follow-up.
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'ambiguous',
+      errorCode: 'antigravity_turn_superseded',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+    expect(ds.agentAttention).toBeUndefined();
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      logicalTurnId: 'om_agy_next',
+      currentTurnId: 'om_agy_next',
+      status: 'running',
+    }));
+
+    // The promoted follow-up hits 404 and auto-continues normally.
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_next',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(2_000);
+    expect(continuations(worker)).toHaveLength(1);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+
+    // Conversation rotation (/new or /fork) also stays silent.
+    const { ds: ds2, worker: worker2, sessionReply: reply2 } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    worker2.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds2.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'ambiguous',
+      errorCode: 'antigravity_conversation_retired',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cardsOf(reply2, 'recovery-failed')).toHaveLength(0);
+    expect(ds2.agentAttention).toBeUndefined();
+  });
+
+  it('cancels a pending Antigravity backoff on manual Esc / Ctrl-C stop', async () => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'esc' } as any)).toBe(true);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
+  });
+
+  it('does not resume an Antigravity backoff after stop cancellation write failure and daemon restart', async () => {
+    const { ds, worker } = await bootAntigravity({ providerRecovery: { enabled: true } });
+    worker.emit('message', {
+      type: 'turn_terminal', sessionId: ds.session.sessionId, turnId: 'om_agy_orig',
+      status: 'failed', errorCode: 'provider_server_error', retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    const durableBackoff = structuredClone(ds.session.ordinaryTurnRecovery!);
+    expect(durableBackoff.status).toBe('backoff');
+
+    vi.mocked(sessionStore.updateSession).mockImplementation(s => {
+      if (s.ordinaryTurnRecovery?.status === 'cancelled') throw new Error('stop write failed');
+    });
+    expect(sendWorkerSessionInput(ds, { type: 'term_action', key: 'esc' } as any)).toBe(true);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
+
+    // The last successful durable row is still backoff. Restore it through the
+    // real Antigravity attach policy, not a hand-built coordinator default.
+    disposeOrdinaryTurnRecovery(ds.session);
+    ds.session.ordinaryTurnRecovery = durableBackoff;
+    expect(ensureOrdinaryTurnRecoveryAttached(ds)).toBe(true);
+    expect(ds.session.ordinaryTurnRecovery).toMatchObject({
+      status: 'attention_required', lastErrorCode: 'recovery_restart_unverified',
+    });
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(continuations(worker)).toHaveLength(0);
+  });
+
+  it('does not double-post failure cards for non-provider Antigravity failures or adopted sessions', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'final_output',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      lastUuid: 'om_agy_orig',
+      content: '执行失败',
+      turnFailed: true,
+      turnFailureCode: 'execution_failed',
+    });
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'execution_failed',
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(0);
+    expect(sessionReply).toHaveBeenCalledTimes(1);
+
+    const { ds: adoptedDs, worker: adoptedWorker, sessionReply: adoptedReply } = await bootAntigravity(
+      { providerRecovery: { enabled: true } },
+      target => { target.adoptedFrom = { sessionId: 'ext-agy' }; },
+    );
+    adoptedWorker.emit('message', {
+      type: 'final_output',
+      sessionId: adoptedDs.session.sessionId,
+      turnId: 'om_agy_adopted',
+      lastUuid: 'om_agy_adopted',
+      content: '模型服务连接失败',
+      turnFailed: true,
+      turnFailureCode: 'provider_server_error',
+    });
+    adoptedWorker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: adoptedDs.session.sessionId,
+      turnId: 'om_agy_adopted',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(cardsOf(adoptedReply, 'turn-failed')).toHaveLength(0);
+    expect(cardsOf(adoptedReply, 'recovery-failed')).toHaveLength(0);
+    await vi.waitFor(() => expect(adoptedReply).toHaveBeenCalledTimes(1));
+  });
+
+  it('raises recovery_superseded_by_schedule when a scheduled task preempts an Antigravity backoff wait', async () => {
+    const { ds, worker, sessionReply } = await bootAntigravity({ providerRecovery: { enabled: true } });
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('backoff');
+
+    const scheduleTurnId = 'schedule:task_42:11111111-1111-4111-8111-111111111111';
+    expect(sendWorkerInput(ds, 'run scheduled check', scheduleTurnId)).toBe(true);
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(cardsOf(sessionReply, 'recovery-failed')).toHaveLength(1);
+    expect(vi.mocked(buildRecoveryFailedCard)).toHaveBeenLastCalledWith(expect.objectContaining({
+      outcomeKey: 'card.recovery_failed.outcome.superseded_by_schedule',
+    }));
+  });
+
+  it('cancels a pending Antigravity backoff when a local web-terminal turn completes and never leaks Claude 1h promptCache TTL', async () => {
+    const { ds, worker } = await bootAntigravity({
+      providerRecovery: { enabled: true },
+      promptCache: { ttl: '1h' },
+    });
+    // Simulate restored session before initConfig is populated.
+    ds.initConfig = undefined;
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'om_agy_orig',
+      status: 'failed',
+      errorCode: 'provider_server_error',
+      retryable: true,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(ds.session.ordinaryTurnRecovery).toEqual(expect.objectContaining({
+      status: 'backoff',
+      windowMinutes: 15,
+    }));
+    expect(ds.session.ordinaryTurnRecovery?.windowFollowsCache).toBeUndefined();
+
+    worker.emit('message', {
+      type: 'turn_terminal',
+      sessionId: ds.session.sessionId,
+      turnId: 'local-abc123',
+      status: 'completed',
+    });
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(continuations(worker)).toHaveLength(0);
+    expect(ds.session.ordinaryTurnRecovery?.status).toBe('cancelled');
   });
 });

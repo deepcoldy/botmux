@@ -363,6 +363,24 @@ describe('CodexIsolatedConfigInfo — isolated config.toml path + re-sync', () =
     expect(status).toContain('/srv/bots/app_a/codex/AGENTS.md.bak-x');
   });
 
+  it.each([false, true])('confirms override instructions and reports their backup (base=%s)', async withBase => {
+    confirmMock.mockResolvedValue(true);
+    const info = {
+      ...INFO,
+      agentsPath: '/srv/bots/app_a/codex/AGENTS.md', hostAgentsPath: '/home/u/.codex/AGENTS.md', hostAgentsExists: withBase,
+      agentsOverridePath: '/srv/bots/app_a/codex/AGENTS.override.md', hostAgentsOverridePath: '/home/u/.codex/AGENTS.override.md', hostAgentsOverrideExists: true,
+    };
+    const view = await mountInfo(info);
+    const backup = '/srv/bots/app_a/codex/AGENTS.override.md.bak-x';
+    responder = call => call.method === 'GET' ? { body: info } : { body: { ok: true, agentsOverrideBackupPath: backup } };
+    await act(async () => { await resyncButton(view).props.onClick(); });
+    const asked = JSON.stringify(confirmMock.mock.calls[0][0]);
+    expect(asked).toContain(info.agentsOverridePath);
+    expect(asked).toContain(info.hostAgentsOverridePath);
+    expect(JSON.parse(posts()[0].body!)).toMatchObject({ expectedHostAgents: withBase, expectedHostAgentsOverride: true });
+    expect(JSON.stringify(view.root.findByProps({ 'data-codex-config-status': '' }).props)).toContain(backup);
+  });
+
   it('keeps the config.toml-only confirm when the host has no AGENTS.md', async () => {
     confirmMock.mockResolvedValue(false);
     const view = await mountInfo({ ...INFO, agentsPath: '/srv/bots/app_a/codex/AGENTS.md', hostAgentsPath: '/home/u/.codex/AGENTS.md', hostAgentsExists: false });

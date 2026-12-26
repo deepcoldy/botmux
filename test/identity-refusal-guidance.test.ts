@@ -3,6 +3,18 @@ import { identityRefusalLines } from '../src/cli/identity-refusal-guidance.js';
 import { CurrentExecutionIdentityError, resolveCurrentExecutionIdentity } from '../src/cli/current-execution.js';
 
 describe('identityRefusalLines', () => {
+  it('treats a peer scan budget timeout as transient and explicitly avoids re-authorization', () => {
+    const lines = identityRefusalLines('lark-cli', 'current_execution_unverified', 'peer_scan_timeout');
+    const generic = identityRefusalLines('lark-cli', 'current_execution_unverified', 'unspecified');
+    const persistent = identityRefusalLines('lark-cli', 'current_execution_unverified', 'peer_unresolved');
+    expect(lines[0]).toBe('botmux: current_execution_unverified [reason=peer_scan_timeout]');
+    expect(lines).toHaveLength(3);
+    expect(lines.slice(1)).not.toEqual(generic.slice(1));
+    expect(lines.slice(1)).not.toEqual(persistent.slice(1));
+    expect(lines.join('\n')).not.toMatch(/\/login|auth request|OAuth/i);
+    expect(lines.join('\n')).not.toMatch(/pid|fd|proc|load|负载|\d+ms/i);
+  });
+
   it('embeds the platform credentials URL for platform re-authorization reasons', () => {
     const url = 'https://platform.example.test/credentials';
     const regionLines = identityRefusalLines(

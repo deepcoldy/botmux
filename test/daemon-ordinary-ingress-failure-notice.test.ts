@@ -28,7 +28,7 @@ import { putDocSubscription, type DocSubscription } from '../src/services/doc-su
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mocks = vi.hoisted(() => {
-  const dataDir = `${process.env.TMPDIR ?? '/tmp'}/botmux-ingress-notice-${process.pid}`;
+  const dataDir = `${process.env.TMPDIR ?? '/tmp'}/botmux-ingress-notice-${crypto.randomUUID()}`;
   process.env.SESSION_DATA_DIR = dataDir;
   process.env.BOTS_CONFIG = `${dataDir}/bots.json`;
   delete process.env.BOTMUX_SESSION_ID;
@@ -83,6 +83,7 @@ const mocks = vi.hoisted(() => {
       return { session: draft, result, rows };
     }),
     updateSession: vi.fn((session: any) => { sessions.set(session.sessionId, session); }),
+    updateSessionPid: vi.fn(),
     getSession: vi.fn((sessionId: string) => sessions.get(sessionId)),
     listSessionsStrict: vi.fn(() => [...sessions.values()]),
     mutateOwnedSessionsAtomically: vi.fn((ids: string[], mutate: (fresh: Map<string, any>) => unknown) => {
@@ -112,7 +113,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -143,6 +144,7 @@ vi.mock('../src/services/session-store.js', async () => {
     createSession: mocks.createSession,
     createSessionWithOwnedMutation: mocks.createSessionWithOwnedMutation,
     updateSession: mocks.updateSession,
+    updateSessionPid: mocks.updateSessionPid,
     getSession: mocks.getSession,
     getOwnedSession: mocks.getSession,
     listSessionsStrict: mocks.listSessionsStrict,
@@ -202,8 +204,11 @@ vi.mock('../src/core/next-step-io.js', () => {
 });
 
 import { mkdirSync, readFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
 
 import { getBot, registerBot } from '../src/bot-registry.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { truncateUtf8Bytes } from '../src/im/lark/session-model-picker.js';
 import { sessionKey } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -218,7 +223,18 @@ import {
   __testOnly_resolveXpiHumanOpenId as resolveXpiHumanOpenId,
   __testOnly_restoreSessionsAndScheduleStartupRecovery as restoreSessionsAndScheduleStartupRecovery,
 } from '../src/daemon.js';
-import { getActiveSessionsRegistry, setActiveSessionsRegistry, stampIdleSinceAt } from '../src/core/worker-pool.js';
+import {
+  getActiveSessionsRegistry,
+  setActiveSessionsRegistry,
+  stampIdleSinceAt,
+  initWorkerPool,
+  __testOnly_resetOrdinaryImDeliveries,
+  __testOnly_setupWorkerHandlers,
+  __testOnly_setSuspendBackingVerifier,
+  suspendWorker,
+  hasCurrentDurableRawInputDispatch,
+  hasCurrentDurableRawInputPreparation,
+} from '../src/core/worker-pool.js';
 import {
   applyIdleAutoCompactSetting,
   runIdleAutoCompactSweep,
@@ -227,6 +243,7 @@ import {
 import { noteReforkTurnStarted } from '../src/core/refork-turn-start.js';
 import { XpiSharedCwdQueueFullError } from '../src/core/xpi-shared-cwd-admission.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
+import { ExistingAppServerAdoptRequiredError } from '../src/core/existing-app-server.js';
 import {
   findPendingAskByAnchor,
   setCardDispatcher,
@@ -300,6 +317,24 @@ function makeCtx(anchor: string, messageId: string): any {
     anchor,
     larkAppId: APP,
   };
+}
+
+function makeFakeIpcWorker(pid = 12345): any {
+  const worker = new EventEmitter() as any;
+  worker.killed = false;
+  worker.connected = true;
+  worker.pid = pid;
+  worker.send = vi.fn(() => true);
+  worker.kill = vi.fn();
+  worker.stdout = new EventEmitter();
+  worker.stderr = new EventEmitter();
+  return worker;
+}
+
+function rawWrites(worker: any, content?: string): any[] {
+  return worker.send.mock.calls
+    .map((call: any[]) => call[0])
+    .filter((message: any) => message?.type === 'raw_input' && (content === undefined || message.content === content));
 }
 
 function seedThreadSession(anchor: string, title: string): DaemonSession {
@@ -1157,6 +1192,30 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     expect(repliedText()).toContain(tr('daemon.xpi_shared_cwd_queue_full', undefined, localeForBot(APP)));
   });
 
+  it.each([
+    ['codex', 'Codex App'],
+    ['antigravity', 'Antigravity'],
+  ] as const)(
+    'replies with /adopt guidance instead of the generic resend notice for %s adopt-only bots',
+    async (target, label) => {
+      const anchor = `om_thread_adopt_${target}`;
+      const ctx = makeCtx(anchor, `om_msg_adopt_${target}`);
+      ctx.ingressAdmission = { admitted: false };
+      const error = new ExistingAppServerAdoptRequiredError(
+        target,
+        `this BotMux bot attaches only to an existing ${label} conversation; use /adopt first`,
+      );
+
+      await expect(notifyOrdinaryIngressFailure(ctx, error)).rejects.toBe(error);
+
+      expect(ctx.ingressAdmission.admitted).toBe(false);
+      expect(repliedText()).toContain(
+        tr('daemon.existing_app_server_adopt_required', { target: label }, localeForBot(APP)),
+      );
+      expect(repliedText()).not.toContain(expectedNotice());
+    },
+  );
+
   it('terminalises historical XPI records without notifying when the switch is off', async () => {
     const previousXpi = process.env.BOTMUX_XPI_ENABLED;
     process.env.BOTMUX_XPI_ENABLED = 'false';
@@ -1426,9 +1485,11 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
   });
 
   it.each([
-    { mode: 'leased', leaseHeld: true, expectedForkCalls: 0 },
-    { mode: 'refork-rejected', leaseHeld: false, expectedForkCalls: 1 },
-  ])('preserves an inline mention through dead-worker shared-cwd restart dispatch ($mode)', async ({ mode, leaseHeld, expectedForkCalls }) => {
+    { mode: 'dead-leased', live: false, leaseHeld: true, expectedForkCalls: 0 },
+    { mode: 'live-leased', live: true, leaseHeld: true, expectedForkCalls: 0 },
+    { mode: 'live-acquired', live: true, leaseHeld: false, expectedForkCalls: 0 },
+    { mode: 'refork-rejected', live: false, leaseHeld: false, expectedForkCalls: 1 },
+  ])('preserves the inline mention and Queue policy through shared-cwd dispatch ($mode)', async ({ mode, live, leaseHeld, expectedForkCalls }) => {
     const previousXpi = process.env.BOTMUX_XPI_ENABLED;
     process.env.BOTMUX_XPI_ENABLED = 'true';
     const anchor = `om_thread_inline_refork_restart_${mode}`;
@@ -1440,9 +1501,15 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     ds.hasHistory = true;
     ds.session.cliSessionId = `native-refork-restart-${mode}`;
     Object.assign(ds.session, {
+      cliId: 'codex-app',
+      codexAppFollowUpMode: { mode: 'queue', revision: 1 },
       xpiSharedCwdAdmissionGroupId: groupId,
       xpiSharedCwdAdmissionCoordinatorSessionId: coordinatorId,
     });
+    if (live) {
+      ds.worker = { killed: false, connected: true, send: vi.fn() };
+      ds.workerGeneration = ds.session.workerGeneration = 1;
+    }
     const coordinator = {
       sessionId: coordinatorId,
       chatId: CHAT,
@@ -1478,8 +1545,15 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
       const queued = mocks.sessions.get(ds.session.sessionId)
         .xpiSharedCwdQueuedTurns?.find((turn: any) => turn.turnId === turnId);
       expect(mocks.forkWorker).toHaveBeenCalledTimes(expectedForkCalls);
-      expect(queued).toMatchObject({ turnId, explicitMention: true, dispatchState: 'queued' });
+      expect(queued).toMatchObject({
+        turnId,
+        explicitMention: true,
+        dispatchState: mode === 'live-acquired' ? 'attempting' : 'queued',
+        cliInput: { codexAppReceiveSteer: true },
+      });
+      expect(queued.cliInput.codexAppSteerable).toBeUndefined();
       expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
+      if (mode === 'live-acquired') return;
 
       // Restart loses only runtime memory; the durable queue survives.
       ds.turnExplicitMentions = new Set<string>();
@@ -1498,9 +1572,10 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
 
       expect(await driveNextXpiSharedCwdTurn(groupId)).toBe(true);
       expect(send).toHaveBeenCalledTimes(1);
-      expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'message', turnId });
+      expect(send.mock.calls[0]?.[0]).toMatchObject({ type: 'message', turnId, codexAppReceiveSteer: true });
       expect(ds.turnExplicitMentions?.has(turnId)).toBe(true);
     } finally {
+      __testOnly_resetOrdinaryImDeliveries();
       if (previousXpi === undefined) delete process.env.BOTMUX_XPI_ENABLED;
       else process.env.BOTMUX_XPI_ENABLED = previousXpi;
     }
@@ -3267,6 +3342,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
       larkAppSecret: 's',
       cliId: 'claude-code',
       allowedUsers: [OWNER],
+      topicStartConfirm: true,
     });
     bot.resolvedAllowedUsers = [OWNER];
   });
@@ -3304,15 +3380,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(ds.session.pendingRepoSetup?.turnId).toBe('om_msg_pr2');
   });
 
-  // A failing repo card used to escape this handler and land here as an
-  // "admitted, do not resend" notice. That was the least-bad reading of a wedge:
-  // the turn was durably staged behind a picker that did not exist, so every
-  // follow-up hit 「请先在上方卡片中选择仓库」 and a restart re-published the same
-  // card. The publish sites now degrade instead — no picker means fork with the
-  // default cwd — so the turn actually runs. The invariant this case was written
-  // for still holds and is what it now pins: a failed card never advises a
-  // resend and never duplicates the queue item.
-  it('new topic staged + queued durably: a failing repo card degrades to a working session instead of wedging', async () => {
+  it('a failing startup form keeps the opening staged without forking or asking for a resend', async () => {
     const anchor = 'om_msg_nt_admitted';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3330,15 +3398,262 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await handleNewTopic(makeEventData(anchor, 'start a durable task'), makeCtx(anchor, anchor));
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({ requiresConfirmation: true, turnId: anchor });
     expect(ds?.repoCardMessageId).toBeUndefined();
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
     expect(repliedText()).not.toContain(chooseRepoNotice());
     expect(readFileSync(`${mocks.dataDir}/queues/${anchor}.jsonl`, 'utf-8').split('\n').filter(Boolean)).toHaveLength(1);
+
+    mocks.replyMessage.mockResolvedValue('om_reopened_startup');
+    const repoMessageId = 'om_reopen_form';
+    await handleThreadReply(makeEventData(repoMessageId, '/repo', anchor), makeCtx(anchor, repoMessageId));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+    expect(ds.pendingRepo).toBe(true);
+    const restartMessageId = 'om_restart_unconfirmed';
+    await handleThreadReply(makeEventData(restartMessageId, '/restart', anchor), makeCtx(anchor, restartMessageId));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('lets only the talk-only topic owner reopen a failed startup form with /repo', async () => {
+    const bot = getBot(APP);
+    bot.config.allowedUsers = ['ou_admin'];
+    bot.resolvedAllowedUsers = ['ou_admin'];
+    bot.config.p2pOpen = true;
+    const anchor = 'om_talk_only_startup';
+    mocks.scanMultipleProjects.mockReturnValue([
+      { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
+    ] as any);
+    mocks.replyMessage.mockImplementation(async (...args: any[]) => {
+      if (args[3] === 'interactive') throw new Error('lark card send failure');
+      return 'om_reply';
+    });
+    mocks.sendMessage.mockImplementation(async (...args: any[]) => {
+      if (args[3] === 'interactive') throw new Error('lark card send failure');
+      return 'om_top';
+    });
+    await handleNewTopic(makeEventData(anchor, 'start as talk only'), { ...makeCtx(anchor, anchor), chatType: 'p2p' as const });
+    const ds: any = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(ds?.repoCardMessageId).toBeUndefined();
+
+    mocks.replyMessage.mockResolvedValue('om_reopened_startup');
+    await handleThreadReply(makeEventData('om_talk_only_reopen', '/repo', anchor), { ...makeCtx(anchor, 'om_talk_only_reopen'), chatType: 'p2p' as const });
+    expect(repliedText()).not.toContain(tr('daemon.cmd_allowed_users_only', { cmd: '/repo' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+
+    const other = makeEventData('om_talk_only_other', '/repo', anchor);
+    other.sender.sender_id.open_id = 'ou_other_talk_only';
+    await handleThreadReply(other, { ...makeCtx(anchor, 'om_talk_only_other'), chatType: 'p2p' as const });
+    expect(mocks.replyMessage.mock.calls.at(-1)?.[2]).toBe(tr('daemon.cmd_allowed_users_only', { cmd: '/repo' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+
+    await handleThreadReply(makeEventData('om_talk_only_restart', '/restart', anchor), { ...makeCtx(anchor, 'om_talk_only_restart'), chatType: 'p2p' as const });
+    expect(mocks.replyMessage.mock.calls.at(-1)?.[2]).toBe(tr('daemon.cmd_allowed_users_only', { cmd: '/restart' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+  });
+
+  it.each([
+    ['ordinary message', 'start in the empty workspace', false],
+    ['bare /t', '/t', false],
+    ['initial passthrough command', '/goal ship the fix', false],
+    ['first reply', 'open from a reply', true],
+  ] as const)('offers model confirmation for an empty workspace from %s', async (kind, content, reply) => {
+    const bot = getBot(APP);
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_empty_workspace';
+    const messageId = reply ? 'om_empty_workspace_reply' : anchor;
+    const event = makeEventData(messageId, content, reply ? anchor : undefined);
+    const ctx = makeCtx(anchor, messageId);
+    await (reply ? handleThreadReply(event, ctx) : handleNewTopic(event, ctx));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({ requiresConfirmation: true, turnId: messageId });
+    if (kind === 'initial passthrough command') expect(ds?.session.pendingRepoSetup?.rawInput).toBe(content);
+    expect(ds?.repoCardMessageId).toBeTruthy();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const card = calls.find(call => call[3] === 'interactive');
+    expect(card).toBeDefined();
+    const elements = JSON.parse(String(card?.[2])).body.elements[0].elements;
+    expect(elements).toContainEqual(expect.objectContaining({
+      tag: 'div', text: { tag: 'plain_text', content: expect.stringContaining(truncateUtf8Bytes(mocks.dataDir, 100)) },
+    }));
+    expect(elements).toContainEqual(expect.objectContaining({ name: 'topic_start_model', tag: 'select_static' }));
+    const names = elements.map((element: { name?: string }) => element.name);
+    expect(names).not.toContain('topic_start_repo');
+    expect(names).not.toContain('topic_start_worktree_repos');
+
+    const submit = elements.find((element: { name?: string }) => element.name === 'topic_start_submit');
+    expect(submit?.action_type).toBe('form_submit');
+    const cardEvent = {
+      operator: { open_id: OWNER },
+      action: { value: submit.value, form_value: { topic_start_model: 'choose-me' } },
+      context: { open_message_id: ds?.repoCardMessageId },
+    };
+    mocks.forkWorker.mockImplementationOnce(runtime => {
+      expect(runtime.session.modelPin?.model).toBe('choose-me');
+      expect(mocks.getSession(runtime.session.sessionId)?.modelPin?.model).toBe('choose-me');
+    });
+    const deps = { activeSessions, sessionReply: async () => 'om_confirmed', lastRepoScan: new Map() };
+    await handleCardAction(cardEvent, deps, APP);
+    await handleCardAction(cardEvent, deps, APP);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds?.pendingRepo).toBe(false);
+  });
+
+  it.each([
+    ['ordinary message', 'start in the empty workspace', false],
+    ['initial passthrough command', '/goal ship the fix', false],
+    ['first reply', 'open from a reply', true],
+  ] as const)('keeps the no-repository direct start from %s by default or when topicStartConfirm is off', async (_kind, content, reply) => {
+    const bot = getBot(APP);
+    if (_kind === 'ordinary message') delete bot.config.topicStartConfirm;
+    else bot.config.topicStartConfirm = false;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_empty_workspace_legacy';
+    const messageId = reply ? 'om_empty_workspace_legacy_reply' : anchor;
+    const event = makeEventData(messageId, content, reply ? anchor : undefined);
+    const ctx = makeCtx(anchor, messageId);
+
+    await (reply ? handleThreadReply(event, ctx) : handleNewTopic(event, ctx));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).not.toBe(true);
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    expect(calls.some(call => call[3] === 'interactive')).toBe(false);
+  });
+
+  it('bare /t restores force_topic_ready for an empty model-capable workspace by default', async () => {
+    const bot = getBot(APP);
+    bot.config.topicStartConfirm = false;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_bare_empty_workspace_legacy';
+
+    await handleNewTopic(makeEventData(anchor, '/t'), makeCtx(anchor, anchor));
+
+    expect(mocks.createSession).not.toHaveBeenCalled();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(activeSessions.size).toBe(0);
+    expect(mocks.replyMessage.mock.calls[0]?.slice(0, 5)).toEqual([
+      APP, anchor, tr('daemon.force_topic_ready', undefined, localeForBot(APP)), 'text', true,
+    ]);
+  });
+
+  it('uses the legacy repository card with direct start when the switch is off', async () => {
+    const bot = getBot(APP);
+    bot.config.topicStartConfirm = false;
+    bot.config.workingDir = mocks.dataDir;
+    mocks.scanMultipleProjects.mockReturnValue([
+      { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
+    ] as any);
+    const anchor = 'om_legacy_repo_picker';
+
+    await handleNewTopic(makeEventData(anchor, 'start with a repository'), makeCtx(anchor, anchor));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).not.toBe(true);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const cardCall = calls.find(call => call[3] === 'interactive');
+    expect(cardCall).toBeDefined();
+    const cardJson = String(cardCall?.[2]);
+    expect(cardJson).toContain(tr('card.repo.title', undefined, localeForBot(APP)));
+    expect(cardJson).toContain(tr('card.btn.skip_repo', undefined, localeForBot(APP)));
+    expect(cardJson).toContain('"action":"skip_repo"');
+    expect(cardJson).not.toContain(tr('card.topic_start.title', undefined, localeForBot(APP)));
+  });
+
+  it('completes an already-staged startup form after the bot switch is turned off', async () => {
+    const bot = getBot(APP);
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    mocks.scanMultipleProjects.mockReturnValue([
+      { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
+    ] as any);
+    const anchor = 'om_staged_before_opt_out';
+    await handleNewTopic(makeEventData(anchor, 'finish the staged opening'), makeCtx(anchor, anchor));
+    const ds: any = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const cardCall = calls.find(call => call[3] === 'interactive');
+    const elements = JSON.parse(String(cardCall?.[2])).body.elements[0].elements;
+    const submit = elements.find((element: { name?: string }) => element.name === 'topic_start_submit');
+
+    bot.config.topicStartConfirm = false;
+    await handleCardAction({
+      operator: { open_id: OWNER },
+      action: {
+        value: submit.value,
+        form_value: { topic_start_path: mocks.dataDir, topic_start_model: 'choose-me' },
+      },
+      context: { open_message_id: ds.repoCardMessageId },
+    }, { activeSessions, sessionReply: async () => 'om_confirmed', lastRepoScan: new Map() }, APP);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds.pendingRepo).toBe(false);
+    expect(ds.session.modelPin?.model).toBe('choose-me');
+  });
+
+  it('keeps the confirmation form when the switch flips off between bare /t precheck and staging', async () => {
+    const bot = getBot(APP);
+    bot.config.topicStartConfirm = true;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_bare_flip_during_admission';
+    const defaultCreateSession = mocks.createSession.getMockImplementation()!;
+    // The precheck passed while on; simulate the toggle being switched off
+    // after admission started but before durable staging reads the bot again.
+    mocks.createSession.mockImplementationOnce((chatId: string, rootMessageId: string, title: string, chatType?: string) => {
+      bot.config.topicStartConfirm = false;
+      return defaultCreateSession(chatId, rootMessageId, title, chatType);
+    });
+
+    await handleNewTopic(makeEventData(anchor, '/t'), makeCtx(anchor, anchor));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const cardCall = calls.find(call => call[3] === 'interactive');
+    expect(cardCall).toBeDefined();
+    expect(String(cardCall?.[2])).toContain(tr('card.topic_start.title', undefined, localeForBot(APP)));
+  });
+
+  it.each(['fixed workspace', 'unsupported CLI', 'explicit model'] as const)('starts directly with %s', async (kind) => {
+    const bot = getBot(APP);
+    bot.config.workingDir = mocks.dataDir;
+    if (kind === 'fixed workspace') bot.config.defaultWorkingDir = mocks.dataDir;
+    if (kind === 'unsupported CLI') bot.config.cliId = 'dsh-tui';
+    const anchor = 'om_empty_workspace_direct';
+    const content = kind === 'explicit model' ? '/t /model sonnet run the task' : 'run the task';
+    await handleNewTopic(makeEventData(anchor, content), makeCtx(anchor, anchor));
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(activeSessions.get(sessionKey(anchor, APP))?.repoCardMessageId).toBeUndefined();
+    if (kind === 'explicit model') {
+      expect(activeSessions.get(sessionKey(anchor, APP))?.session.modelPin?.model).toBe('sonnet');
+    }
   });
 
   it('keeps the real new-topic handler pending until marginal admission reaches a terminal decision', async () => {
+    getBot(APP).config.defaultWorkingDir = mocks.dataDir;
     const anchor = 'om_primary_marginal_handler';
     const ctx = makeCtx(anchor, anchor);
     const queuePostAdmissionOutput = vi.fn();
@@ -3376,10 +3691,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     }));
   });
 
-  // 同一降级的另外两个发卡点。三处的 fallback 各自不同（raw passthrough 走
-  // forkReservedInitialRawSession，auto-create 走 noteTurnReceived +
-  // forkReservedInitialSession），所以分别钉住，避免只在一处补了兜底。
-  it('initial raw passthrough: a failing repo card runs the command on the default cwd', async () => {
+  it('initial raw passthrough: a failing startup form retains the command for confirmation', async () => {
     const anchor = 'om_msg_raw_passthrough';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3397,15 +3709,16 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await handleNewTopic(makeEventData(anchor, '/goal ship the fix'), makeCtx(anchor, anchor));
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
     expect(ds?.repoCardMessageId).toBeUndefined();
-    // The raw command survives the degradation — it is what gets executed.
-    expect(ds?.pendingRawInput).toBe('/goal ship the fix');
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({
+      requiresConfirmation: true, rawInput: '/goal ship the fix',
+    });
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
   });
 
-  it('thread auto-create: a failing repo card forks the new session on the default cwd', async () => {
+  it('thread auto-create: a failing startup form keeps the first reply pending', async () => {
     const anchor = 'om_autocreate_root';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3426,9 +3739,12 @@ describe('durable admission then failing status reply → no resend advice (PR #
     );
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({
+      requiresConfirmation: true, turnId: 'om_autocreate_msg',
+    });
     expect(ds?.repoCardMessageId).toBeUndefined();
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
     expect(repliedText()).not.toContain(chooseRepoNotice());
   });
@@ -3476,6 +3792,374 @@ describe('durable admission then failing status reply → no resend advice (PR #
       handleThreadReply(makeEventData('om_msg_refork', 'run the task', anchor), makeCtx(anchor, 'om_msg_refork')),
     ).rejects.toThrow('fork failed: EAGAIN');
 
+    expect(repliedText()).toContain(resendNotice());
+    expect(repliedText()).not.toContain(admittedNotice());
+  });
+
+  it.each([
+    ['claude-code', 'a null worker', null],
+    ['codex', 'a null worker', null],
+    ['traex', 'a killed worker', { killed: true }],
+  ] as const)('cold-resumes a suspended %s session for literal /goal passthrough with %s', async (cliId, label, worker) => {
+    const anchor = `om_thread_dormant_goal_${cliId}_${label.replaceAll(' ', '_')}`;
+    const messageId = `${anchor}_input`;
+    const command = '/goal continue the previous analysis';
+    getBot(APP).config.cliId = cliId;
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.worker = worker;
+    ds.session.cliId = cliId;
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    mocks.forkWorker.mockImplementation((target: any) => {
+      target.worker = { killed: false, send: vi.fn() };
+      return true;
+    });
+    const ctx = makeCtx(anchor, messageId);
+
+    await handleThreadReply(makeEventData(messageId, command, anchor), ctx);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    const resume = mocks.forkWorker.mock.calls[0]![2];
+    expect(resume === true || resume?.resume === true).toBe(true);
+    expect(ds.pendingRawInput).toBe(command);
+    expect(ds.pendingRawTurnId).toBe(messageId);
+    expect(ctx.ingressAdmission?.admitted).toBe(true);
+    expect(repliedText()).not.toContain(tr('daemon.cmd_needs_active_cli', { cmd: '/goal' }, localeForBot(APP)));
+  });
+
+  it('does not wake a suspended session for non-cold-start /model passthrough', async () => {
+    const anchor = 'om_thread_dormant_model';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.cliId = 'claude-code';
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+
+    await handleThreadReply(
+      makeEventData('om_msg_dormant_model', '/model opus', anchor),
+      makeCtx(anchor, 'om_msg_dormant_model'),
+    );
+
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(repliedText()).toContain(tr('daemon.cmd_needs_active_cli', { cmd: '/model' }, localeForBot(APP)));
+  });
+
+  it('does not resurrect a closed session for /goal passthrough', async () => {
+    const anchor = 'om_thread_closed_goal';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.status = 'closed';
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+
+    await handleThreadReply(
+      makeEventData('om_msg_closed_goal', '/goal must stay closed', anchor),
+      makeCtx(anchor, 'om_msg_closed_goal'),
+    );
+
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(repliedText()).toContain(tr('daemon.cmd_needs_active_cli', { cmd: '/goal' }, localeForBot(APP)));
+  });
+
+  it('uses raw fork admission without waiting for or inventing durable provider proof', async () => {
+    const anchor = 'om_thread_dormant_goal_primary';
+    const turnId = 'om_msg_dormant_goal_primary';
+    const command = '/goal raw admission must not replay';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.workerGeneration = 4;
+    ds.session.workerGeneration = 4;
+    ds.session.cliId = 'claude-code';
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    const ctx = makeCtx(anchor, turnId);
+    ctx.durablePrimaryDispatch = {
+      attempt: 7,
+      signal: new AbortController().signal,
+      admissionEvidence: { inputReachedWorker: false },
+    };
+    ctx.queuePostAdmissionOutput = vi.fn();
+    mocks.forkWorker.mockImplementationOnce((target: any, input: unknown, resume: any, options: any) => {
+      expect(input).toBe('');
+      expect(resume).toMatchObject({
+        resume: true,
+        turnId,
+        dispatchAttempt: 7,
+        durablePrimaryInbox: true,
+      });
+      target.workerGeneration = 5;
+      target.session.workerGeneration = 5;
+      target.worker = { killed: false, send: vi.fn() };
+      options.onAdmission?.('accepted');
+      return true;
+    });
+
+    await handleThreadReply(makeEventData(turnId, command, anchor), ctx);
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ctx.ingressAdmission).toEqual({ admitted: true });
+    expect(ctx.durablePrimaryDispatch.admissionEvidence.inputReachedWorker).toBe(false);
+    expect(ds.session.durablePrimaryInputCommits).toBeUndefined();
+    expect(ds.pendingRawInput).toBe(command);
+    expect(ds.pendingRawTurnId).toBe(turnId);
+  });
+
+  it('serializes a same-turn durable retry through preparing and then accepted raw IPC evidence', async () => {
+    vi.useFakeTimers();
+    let releasePrepare: (() => void) | undefined;
+    try {
+      const anchor = 'om_thread_dormant_goal_prepare_window';
+      const turnId = `${anchor}_input`;
+      const command = '/goal this exact command must run once';
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      ds.hasHistory = true;
+      ds.session.cliId = 'claude-code';
+      ds.session.sessionLifecycle = 'suspended';
+      ds.session.suspendedColdResume = true;
+      ds.workerGeneration = 4;
+      ds.session.workerGeneration = 4;
+      const worker = makeFakeIpcWorker();
+      let announcePrepare!: () => void;
+      const prepareStarted = new Promise<void>(resolve => { announcePrepare = resolve; });
+      initWorkerPool({
+        sessionReply: vi.fn(async () => 'om_probe_card'),
+        getSessionWorkingDir: () => '/tmp',
+        getActiveCount: () => 1,
+        closeSession: vi.fn(),
+        prepareRawInputTurn: async () => {
+          announcePrepare();
+          await new Promise<void>(resolve => { releasePrepare = resolve; });
+        },
+      });
+      setActiveSessionsRegistry(activeSessions);
+      mocks.forkWorker.mockImplementationOnce((target: any, _input: unknown, _resume: unknown, options: any) => {
+        target.worker = worker;
+        target.workerGeneration = 5;
+        target.session.workerGeneration = 5;
+        target.session.sessionLifecycle = 'active';
+        target.session.suspendedColdResume = undefined;
+        target.workerReady = true;
+        options.onAdmission?.('accepted');
+        return true;
+      });
+      const event = makeEventData(turnId, command, anchor);
+      const first = makeCtx(anchor, turnId);
+      first.durablePrimaryDispatch = { attempt: 1, signal: new AbortController().signal };
+      first.queuePostAdmissionOutput = vi.fn();
+      await handleThreadReply(event, first);
+      expect(ds.pendingRawInput).toBe(command);
+
+      __testOnly_setupWorkerHandlers(ds, worker);
+      worker.emit('message', { type: 'prompt_ready' });
+      await prepareStarted;
+      expect(ds.pendingRawInput).toBeUndefined();
+      expect(ds.rawInputFence?.holding).toBe(true);
+      expect(hasCurrentDurableRawInputPreparation(ds, turnId)).toBe(true);
+      expect(hasCurrentDurableRawInputDispatch(ds, turnId)).toBe(false);
+
+      const preparingRetry = makeCtx(anchor, turnId);
+      preparingRetry.durablePrimaryDispatch = { attempt: 2, signal: new AbortController().signal };
+      await handleThreadReply(event, preparingRetry);
+      expect(preparingRetry.ingressAdmission?.retryReason).toBe('raw passthrough is preparing CLI turn identity');
+      expect(rawWrites(worker, command)).toHaveLength(0);
+
+      releasePrepare?.();
+      await vi.advanceTimersByTimeAsync(0);
+      expect(ds.durableRawInputPreparation).toBeUndefined();
+      expect(rawWrites(worker, command)).toHaveLength(1);
+      expect(hasCurrentDurableRawInputDispatch(ds, turnId)).toBe(true);
+
+      const acceptedRetry = makeCtx(anchor, turnId);
+      acceptedRetry.durablePrimaryDispatch = { attempt: 3, signal: new AbortController().signal };
+      await handleThreadReply(event, acceptedRetry);
+      expect(acceptedRetry.ingressAdmission?.admitted).toBe(true);
+      expect(acceptedRetry.ingressAdmission?.retryReason).toBeUndefined();
+      expect(rawWrites(worker, command)).toHaveLength(1);
+    } finally {
+      releasePrepare?.();
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(['synchronous rejected', 'deferred then rejected'] as const)('keeps %s with fork=true unadmitted and clears its exact raw turn', async admissionTiming => {
+    vi.useFakeTimers();
+    try {
+      const anchor = `om_thread_dormant_goal_${admissionTiming.replaceAll(' ', '_')}`;
+      const turnId = `${anchor}_input`;
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      ds.hasHistory = true;
+      ds.session.sessionLifecycle = 'suspended';
+      ds.session.suspendedColdResume = true;
+      let admissionOptions: any;
+      mocks.forkWorker.mockImplementationOnce((_target: any, _input: unknown, _resume: unknown, options: any) => {
+        admissionOptions = options;
+        if (admissionTiming === 'deferred then rejected') options.marginalReclaimScheduled = true;
+        options.onAdmission?.(admissionTiming === 'deferred then rejected' ? 'deferred' : 'rejected');
+        return true;
+      });
+      const ctx = makeCtx(anchor, turnId);
+      ctx.durablePrimaryDispatch = { attempt: 1, signal: new AbortController().signal };
+      ctx.queuePostAdmissionOutput = vi.fn();
+      const handling = handleThreadReply(makeEventData(turnId, '/goal rejected despite boolean true', anchor), ctx);
+      if (admissionTiming === 'deferred then rejected') {
+        await vi.advanceTimersByTimeAsync(0);
+        expect(admissionOptions).toBeDefined();
+        admissionOptions.onAdmission('rejected');
+      }
+      await handling;
+
+      expect({
+        pendingRawInput: ds.pendingRawInput,
+        pendingRawTurnId: ds.pendingRawTurnId,
+        pendingRawInputForkAccepted: ds.pendingRawInputForkAccepted,
+        admitted: ctx.ingressAdmission?.admitted,
+      }).toEqual({
+        pendingRawInput: undefined,
+        pendingRawTurnId: undefined,
+        pendingRawInputForkAccepted: undefined,
+        admitted: false,
+      });
+      expect(repliedText()).not.toContain(admittedNotice());
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('cold-resumes the exact accepted raw buffer after suspend and writes it once on the replacement worker', async () => {
+    vi.useFakeTimers();
+    try {
+      initWorkerPool({
+        sessionReply: vi.fn(async () => 'om_probe_card'),
+        getSessionWorkingDir: () => '/tmp',
+        getActiveCount: () => 1,
+        closeSession: vi.fn(),
+      });
+      setActiveSessionsRegistry(activeSessions);
+      __testOnly_setSuspendBackingVerifier(() => true);
+      const anchor = 'om_thread_dormant_goal_suspend_before_ready';
+      const turnId = `${anchor}_input`;
+      const command = '/goal survive a manual suspend';
+      const ds = seedThreadSession(anchor, 'seeded') as any;
+      ds.hasHistory = true;
+      ds.session.cliId = 'claude-code';
+      ds.session.sessionLifecycle = 'suspended';
+      ds.session.suspendedColdResume = true;
+      ds.initConfig = { backendType: 'tmux' };
+      const workers: any[] = [];
+      mocks.forkWorker.mockImplementation((target: any, _input: unknown, _resume: unknown, options: any) => {
+        const worker = makeFakeIpcWorker(12345 + workers.length);
+        workers.push(worker);
+        target.worker = worker;
+        target.workerGeneration = (target.workerGeneration ?? 4) + 1;
+        target.session.workerGeneration = target.workerGeneration;
+        target.session.sessionLifecycle = 'active';
+        target.session.suspendedColdResume = undefined;
+        target.initConfig = { backendType: 'tmux' };
+        target.workerReady = true;
+        options?.onAdmission?.('accepted');
+        return true;
+      });
+      const event = makeEventData(turnId, command, anchor);
+      const first = makeCtx(anchor, turnId);
+      first.durablePrimaryDispatch = { attempt: 1, signal: new AbortController().signal };
+      await handleThreadReply(event, first);
+      const firstWorker = workers[0];
+      __testOnly_setupWorkerHandlers(ds, firstWorker);
+      expect(ds.pendingRawInput).toBe(command);
+      expect(ds.pendingRawInputForkAccepted).toBe(true);
+
+      expect(suspendWorker(ds, 'manual_suspend')).toBe(true);
+      expect(ds.worker).toBeNull();
+      firstWorker.emit('message', { type: 'prompt_ready' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(rawWrites(firstWorker, command)).toHaveLength(0);
+
+      const retry = makeCtx(anchor, turnId);
+      retry.durablePrimaryDispatch = { attempt: 2, signal: new AbortController().signal };
+      await handleThreadReply(event, retry);
+      expect(mocks.forkWorker).toHaveBeenCalledTimes(2);
+      expect(retry.ingressAdmission?.retryReason).toBeUndefined();
+      expect(retry.ingressAdmission?.admitted).toBe(true);
+      expect(ds.pendingRawInput).toBe(command);
+
+      const replacementWorker = workers[1];
+      expect(replacementWorker).not.toBe(firstWorker);
+      __testOnly_setupWorkerHandlers(ds, replacementWorker);
+      replacementWorker.emit('message', { type: 'prompt_ready' });
+      await vi.advanceTimersByTimeAsync(0);
+
+      expect(rawWrites(firstWorker, command)).toHaveLength(0);
+      expect(rawWrites(replacementWorker, command)).toHaveLength(1);
+      expect(rawWrites(firstWorker, command).length + rawWrites(replacementWorker, command).length).toBe(1);
+      expect(ds.durableRawInputPreparation).toBeUndefined();
+      expect(hasCurrentDurableRawInputDispatch(ds, turnId)).toBe(true);
+    } finally {
+      __testOnly_setSuspendBackingVerifier();
+      vi.useRealTimers();
+    }
+  });
+
+  it('clears the raw buffer and stays unadmitted when a dormant refork is rejected', async () => {
+    const anchor = 'om_thread_dormant_goal_rejected';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    mocks.forkWorker.mockReturnValue(false);
+    const ctx = makeCtx(anchor, 'om_msg_dormant_goal_rejected');
+
+    await handleThreadReply(
+      makeEventData(ctx.messageId, '/goal rejected before launch', anchor),
+      ctx,
+    );
+
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingRawTurnId).toBeUndefined();
+    expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+  });
+
+  it('does not wake a dormant /goal session when the ordinary quota gate rejects the sender', async () => {
+    const anchor = 'om_thread_dormant_goal_quota';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    getBot(APP).resolvedAllowedUsers = ['ou_someone_else'];
+    const ctx = makeCtx(anchor, 'om_msg_dormant_goal_quota');
+
+    await handleThreadReply(
+      makeEventData(ctx.messageId, '/goal must not bypass quota', anchor),
+      ctx,
+    );
+
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+    expect(repliedText()).not.toContain(tr('daemon.cmd_needs_active_cli', { cmd: '/goal' }, localeForBot(APP)));
+  });
+
+  it('keeps a dormant /goal unadmitted and advises a resend when its resume fork fails', async () => {
+    const anchor = 'om_thread_dormant_goal_fork_fail';
+    const ds = seedThreadSession(anchor, 'seeded') as any;
+    ds.hasHistory = true;
+    ds.session.sessionLifecycle = 'suspended';
+    ds.session.suspendedColdResume = true;
+    mocks.forkWorker.mockImplementation(() => {
+      throw new Error('dormant raw fork failed: EAGAIN');
+    });
+    const ctx = makeCtx(anchor, 'om_msg_dormant_goal_fork_fail');
+
+    await expect(handleThreadReply(
+      makeEventData(ctx.messageId, '/goal retry only after failure', anchor),
+      ctx,
+    )).rejects.toThrow('dormant raw fork failed: EAGAIN');
+
+    expect(ctx.ingressAdmission?.admitted).not.toBe(true);
+    expect(ds.pendingRawInput).toBeUndefined();
+    expect(ds.pendingRawTurnId).toBeUndefined();
     expect(repliedText()).toContain(resendNotice());
     expect(repliedText()).not.toContain(admittedNotice());
   });

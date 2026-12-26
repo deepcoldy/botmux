@@ -414,16 +414,29 @@ export function stripTrailingBridgeSentinelLine(finalText: string): string {
 
 /** Parse the explicit needs-input trailer without inspecting natural language.
  * A bare token has no user-visible request and therefore does not authorise a
- * delivery bypass. Repeated trailing token lines are peeled as one signal. */
+ * delivery bypass. Complete citation envelopes may follow or separate repeated
+ * needs-input lines. Preserve silence trailers for the downstream send-marker
+ * gate; only this parser interprets the non-silent needs-input token. */
 export function parseTrailingBridgeNeedsInput(finalText: string): { needsInput: boolean; content: string } {
-  const { pos, hit } = trailingTokenLineTailCutAt(
-    finalText,
-    finalText.length,
-    [BRIDGE_NEEDS_INPUT_SENTINEL],
-  );
-  if (!hit) return { needsInput: false, content: finalText };
-  const content = finalText.slice(0, pos);
-  return { needsInput: bridgePostText(content, false).length > 0, content };
+  let end = finalText.length;
+  let foundNeedsInput = false;
+  for (;;) {
+    const memoryEnd = memoryCitationTailCutAt(finalText, end);
+    if (memoryEnd !== undefined) end = memoryEnd;
+    const { pos, hit } = trailingTokenLineTailCutAt(
+      finalText,
+      end,
+      [BRIDGE_NEEDS_INPUT_SENTINEL],
+    );
+    if (!hit) {
+      if (!foundNeedsInput) return { needsInput: false, content: finalText };
+      const content = finalText.slice(0, end);
+      return { needsInput: bridgePostText(content, false).length > 0, content };
+    }
+    foundNeedsInput = true;
+    // The line helper cuts at LF; consume its paired CR without trimming prose.
+    end = pos > 0 && finalText[pos - 1] === '\r' && finalText[pos] === '\n' ? pos - 1 : pos;
+  }
 }
 
 /** The text a transcript-drain emit path should actually post for `finalText`.

@@ -11,6 +11,7 @@ import {
 import {
   normalizePersonalSubstituteConfig,
 } from '../core/personal-substitute-config.js';
+import { checkPersonalSubstituteRevision } from '../core/personal-substitute-revision.js';
 import { validatePersonalSubstituteTargetBot } from '../core/personal-substitute-target-policy.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
@@ -30,7 +31,12 @@ export interface PersonalSubstituteMigrationResult {
 export interface PersonalSubstituteMigrationDeps {
   loadBots: () => readonly BotConfig[];
   readCurrent: () => PersonalSubstituteGlobalConfig | undefined;
-  writeGlobal: (config: PersonalSubstituteGlobalConfig) => void | Promise<void>;
+  writeGlobal: (
+    config: PersonalSubstituteGlobalConfig,
+    expectedCurrent: PersonalSubstituteGlobalConfig | undefined,
+  ) => void | Promise<void>;
+  /** Dashboard's live platform capability gate; legacy-only migrations skip it. */
+  validatePlatform?: (config: PersonalSubstituteGlobalConfig) => Promise<{ ok: true } | { ok: false; error: string }>;
   clearLegacyOwner: (larkAppId: string) => Promise<void>;
 }
 
@@ -82,7 +88,9 @@ export function defaultPersonalSubstituteMigrationDeps(): PersonalSubstituteMigr
   return {
     loadBots: loadBotConfigsCached,
     readCurrent: () => readGlobalConfig({ fresh: true }).personalSubstitute,
-    writeGlobal: config => { writePersonalSubstituteMigrationConfig(config); },
+    writeGlobal: (config, expectedCurrent) => {
+      writePersonalSubstituteMigrationConfig(config, { current: expectedCurrent });
+    },
     clearLegacyOwner: clearLegacyOwnerProduction,
   };
 }
@@ -90,13 +98,15 @@ export function defaultPersonalSubstituteMigrationDeps(): PersonalSubstituteMigr
 /** Global authority is committed BEFORE any legacy cleanup. A crash or failed
  * cleanup therefore leaves duplicate suppression active and is safe to retry. */
 export async function migratePersonalSubstitute(
-  input: { targetBotAppId: string; config?: PersonalSubstituteGlobalConfig },
+  input: { targetBotAppId: string; revision?: unknown; config?: PersonalSubstituteGlobalConfig },
   deps: PersonalSubstituteMigrationDeps = defaultPersonalSubstituteMigrationDeps(),
 ): Promise<PersonalSubstituteMigrationResult> {
   const bots = deps.loadBots();
   const target = bots.find(bot => bot.larkAppId === input.targetBotAppId);
   if (!target) throw new Error('personalSubstitute_target_unknown');
   const current = deps.readCurrent();
+  checkPersonalSubstituteRevision(current, input.revision, input.config);
+  const expectedCurrent = structuredClone(current);
   if (current?.enabled === true && current.targetBotAppId
       && current.targetBotAppId !== input.targetBotAppId) {
     throw new Error('personalSubstitute_target_conflict');
@@ -114,8 +124,12 @@ export async function migratePersonalSubstitute(
   }, { strict: true })!;
   const validation = validatePersonalSubstituteTargetBot(target, normalized);
   if (!validation.ok) throw new Error(validation.error);
+  if (deps.validatePlatform && normalized.transport === 'platform') {
+    const platform = await deps.validatePlatform(normalized);
+    if (!platform.ok) throw new Error(platform.error);
+  }
 
-  await deps.writeGlobal(normalized);
+  await deps.writeGlobal(normalized, expectedCurrent);
   const clearedBotAppIds: string[] = [];
   const failed: PersonalSubstituteMigrationFailure[] = [];
   // Re-read after the global commit: a concurrent per-bot edit is neither

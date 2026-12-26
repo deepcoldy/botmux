@@ -18,10 +18,12 @@ import {
   EXISTING_SESSION_ONLY_DAEMON_COMMANDS,
   FORCE_TOPIC_COMMANDS,
   MULTILINE_COMMANDS,
+  NATIVE_MENU_PRE_ROUTING_COMMANDS,
   ROUTE_SPECIAL_COMMANDS,
   SESSIONLESS_DAEMON_COMMANDS,
   commandCliIdMatches,
   commandSpec,
+  isBuiltinSlashCommandName,
 } from '../src/core/command-schema.js';
 import { PASSTHROUGH_COMMANDS } from '../src/core/passthrough-commands.js';
 import { messages as zh } from '../src/i18n/zh.js';
@@ -35,13 +37,14 @@ import {
 
 const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const sorted = (s: ReadonlySet<string>) => [...s].sort();
-const INTENTIONAL_NEW_COMMANDS = new Set(['/context-sharing', '/queue', '/dash', '/logout', '/rewind', '/idlecompact', '/models', '/modelpin', '/tag']);
+const INTENTIONAL_NEW_COMMANDS = new Set(['/connections', '/context-sharing', '/queue', '/dash', '/logout', '/rewind', '/idlecompact', '/models', '/modelpin', '/tag']);
 const withoutIntentional = (s: ReadonlySet<string>) => new Set([...s].filter(c => !INTENTIONAL_NEW_COMMANDS.has(c)));
 
 describe('command schema ↔ 冻结的 legacy 集合', () => {
   it('DAEMON_COMMANDS 逐字相等', () => {
     expect(sorted(withoutIntentional(DAEMON_COMMANDS))).toEqual(sorted(ORACLE_DAEMON_COMMANDS));
-    expect(sorted(INTENTIONAL_NEW_COMMANDS)).toEqual(['/context-sharing', '/dash', '/idlecompact', '/logout', '/modelpin', '/models', '/queue', '/rewind', '/tag']);
+    expect(sorted(INTENTIONAL_NEW_COMMANDS)).toEqual(['/connections', '/context-sharing', '/dash', '/idlecompact', '/logout', '/modelpin', '/models', '/queue', '/rewind', '/tag']);
+    expect(commandSpec('/connections')).toMatchObject({ sessionPolicy: 'sessionless' });
     expect(commandSpec('/context-sharing')).toMatchObject({ sessionPolicy: 'sessionless' });
     expect(commandSpec('/queue')).toMatchObject({ sessionPolicy: 'existingOnly', multiline: true });
     expect(commandSpec('/dash')).toMatchObject({ sessionPolicy: 'sessionless', mentionless: true });
@@ -90,6 +93,11 @@ describe('command schema ↔ /help 文案', () => {
         expect(key in zh, `zh 缺 ${key}（${spec.name}）`).toBe(true);
         expect(key in en, `en 缺 ${key}（${spec.name}）`).toBe(true);
       }
+    }
+    for (const spec of NATIVE_MENU_PRE_ROUTING_COMMANDS) {
+      expect(isBuiltinSlashCommandName(spec.name), `${spec.name} 未登记为内置命令`).toBe(true);
+      expect(spec.helpKey in zh, `zh 缺 ${spec.helpKey}（${spec.name}）`).toBe(true);
+      expect(spec.helpKey in en, `en 缺 ${spec.helpKey}（${spec.name}）`).toBe(true);
     }
   });
   it('/adopt 帮助同时覆盖通用目标与实验性 Orca 直连', () => {

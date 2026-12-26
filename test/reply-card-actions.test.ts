@@ -183,3 +183,31 @@ it.each(['codex-app', 'antigravity'] as const)('shows one borderless effort sele
   expect(cols[2].elements[0].options.map((o: any) => o.value)).toEqual(['low','medium','high']);
   expect(buildCanonicalFinalReplyCard({ ...options, usage: { ...options.usage, model: 'other' } })).not.toContain('reply_effort_nonce');
 });
+
+it('abbreviates the effort selector placeholder only in the compact footer', () => {
+  const options = {
+    markdown: 'Answer', recipientOpenId: 'ou_recipient', executionDurationMs: 1000,
+    usage: { context: null, tokens: null, model: 'gpt-6.3-astra', reasoningEffort: 'medium' },
+    effortMenu: { ...binding, nonce: 'nonce', control: { inline: { cli: 'codex-app' as const, model: 'gpt-6.3-astra' },
+      selected: 'medium', pending: false, choices: ['low', 'medium', 'high'] as const } },
+  };
+  const select = (compact: boolean) => JSON.parse(buildCanonicalFinalReplyCard({ ...options,
+    presentation: { footerPreferences: { replyFooterCompact: compact } } })).body.elements.at(-1).columns[2].elements[0];
+  expect(select(true).placeholder.content).toBe('med');
+  // 选项值和回调里的档位仍是全称。
+  expect(select(true).options.map((o: any) => o.value)).toEqual(['low', 'medium', 'high']);
+  expect(select(true).behaviors[0].value.expected_effort).toBe('medium');
+  expect(select(false).placeholder.content).toBe('medium');
+});
+
+it('leads the split compact footer with the session name when the effort selector takes its own column', () => {
+  const columns = (compact: boolean) => JSON.parse(buildCanonicalFinalReplyCard({
+    markdown: 'Answer', brand: 'SIGNATURE', recipientOpenId: 'ou_recipient', executionDurationMs: 1000,
+    usage: { context: null, tokens: null, model: 'gpt-6.3-astra', reasoningEffort: 'medium' },
+    presentation: { footerPreferences: { replyFooterCompact: compact, replyFooterSession: true }, shortSessionId: 'a1b2c3d4', sessionName: '接口改造' },
+    effortMenu: { ...binding, nonce: 'nonce', control: { inline: { cli: 'codex-app' as const, model: 'gpt-6.3-astra' },
+      selected: 'medium', pending: false, choices: ['low', 'medium', 'high'] as const } },
+  })).body.elements.at(-1).columns.map((column: any) => column.elements[0].content?.replace(/<\/?font[^>]*>|\u2063/g, ''));
+  expect(columns(true).slice(0, 2)).toEqual(['接口改造 · SIGNATURE · ⏱ 1s · <at id=ou_recipient></at>', '**gpt-6.3-astra**']);
+  expect(columns(false)[0]).toMatch(/^SIGNATURE · .+ · 接口改造 · /);
+});

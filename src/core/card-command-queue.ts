@@ -15,27 +15,17 @@ import { getBot } from '../bot-registry.js';
 import { localeForBot, t } from '../i18n/index.js';
 import { resolveStreamingCardCommandButtons, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
 import { sessionAnchorId, type DaemonSession } from './types.js';
+import {
+  deleteQueuedCardCommand,
+  getQueuedCardCommand,
+  hasQueuedCardCommand as hasQueuedCardCommandState,
+  removeQueuedCardCommand,
+  setQueuedCardCommand,
+  type QueuedCardCommand,
+} from './card-command-queue-state.js';
+export type { QueuedCardCommand } from './card-command-queue-state.js';
 import { findActiveBySessionId, liveSessionAtTurnBoundary, scheduleClaudeAdvisorNoteRefresh } from './worker-pool.js';
 import { logger } from '../utils/logger.js';
-
-export interface QueuedCardCommand {
-  /** Position in the bot's button list and its fingerprint at click time. The
-   *  command itself is re-read from live config when it is delivered. */
-  index: number;
-  digest: string;
-  label: string;
-  operatorOpenId?: string;
-  operatorUnionId?: string;
-  cardMessageId?: string;
-  /** The card's root_id (the chat id on a chat-scope card). */
-  rootId?: string;
-  /** The botmux session the click was made against; a DaemonSession that now
-   *  carries another session forgets the entry silently. */
-  sessionId: string;
-  /** The native conversation the click was made in; another conversation in
-   *  between drops the entry. Unknown at click time ⇒ not checked. */
-  nativeSessionId?: string;
-}
 
 export type QueuedCardCommandDrop = 'session_changed' | 'config_changed' | 'forbidden' | 'failed';
 
@@ -74,25 +64,19 @@ export interface CardCommandQueueRuntime {
   log?: (ds: DaemonSession, line: string) => void;
 }
 
-const queued = new WeakMap<DaemonSession, QueuedCardCommand>();
-
 /** Replace the session's queued click; returns the entry the new click displaced. */
 export function queueCardCommand(ds: DaemonSession, entry: QueuedCardCommand): QueuedCardCommand | undefined {
-  const previous = queued.get(ds);
-  queued.set(ds, entry);
-  return previous;
+  return setQueuedCardCommand(ds, entry);
 }
 
 export function hasQueuedCardCommand(ds: DaemonSession): boolean {
-  return queued.has(ds);
+  return hasQueuedCardCommandState(ds);
 }
 
 /** Close or replacement owns the old entry; a reused DaemonSession must not revive it.
  *  Returns the removed entry so callers can tell the displaced clicker. */
 export function cancelQueuedCardCommand(ds: DaemonSession): QueuedCardCommand | undefined {
-  const previous = queued.get(ds);
-  queued.delete(ds);
-  return previous;
+  return removeQueuedCardCommand(ds);
 }
 
 /** Type one card command into the live CLI through the passthrough path. */
@@ -147,14 +131,14 @@ export function drainQueuedCardCommand(
   ds: DaemonSession,
   deps: CardCommandDrainDeps,
 ): 'none' | 'waiting' | 'delivered' | 'dropped' {
-  const entry = queued.get(ds);
+  const entry = getQueuedCardCommand(ds);
   if (!entry) return 'none';
   if (!deps.isCurrent() || ds.session.sessionId !== entry.sessionId || ds.session.status !== 'active') {
-    queued.delete(ds);
+    deleteQueuedCardCommand(ds);
     return 'dropped';
   }
   const drop = (reason: QueuedCardCommandDrop) => {
-    queued.delete(ds);
+    deleteQueuedCardCommand(ds);
     deps.log?.(`queued card command "${entry.label}" dropped: ${reason}`);
     deps.notifyDropped(entry, reason);
     return 'dropped' as const;
@@ -168,7 +152,7 @@ export function drainQueuedCardCommand(
   const button = buttons[entry.index];
   if (!button || streamingCardCommandDigest(button) !== entry.digest) return drop('config_changed');
   if (!deps.canOperate(entry)) return drop('forbidden');
-  queued.delete(ds);
+  deleteQueuedCardCommand(ds);
   let delivered = false;
   try {
     delivered = deliverCardCommand(ds, button.command, entry, deps.deliver);
@@ -185,7 +169,7 @@ export function drainQueuedCardCommand(
 
 /** Drain this session's queued click, if any, under the runtime's lock. */
 export async function resumeQueuedCardCommand(ds: DaemonSession, rt: CardCommandQueueRuntime): Promise<void> {
-  if (!queued.has(ds)) return;
+  if (!hasQueuedCardCommandState(ds)) return;
   const sessionId = ds.session.sessionId;
   await rt.serialize(ds, () => {
     drainQueuedCardCommand(ds, {

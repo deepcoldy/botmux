@@ -14,7 +14,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -26,6 +26,7 @@ vi.mock('node-pty', () => ({
 
 import { parseBotConfigsFromText, registerBot, getBot, __testOnly_resetBotRegistry } from '../src/bot-registry.js';
 import { canRunDaemonCommand, canRunAuthenticatedLocalBotDaemonCommand, canOperate, canTalk } from '../src/im/lark/event-dispatcher.js';
+import { canRunPendingRepoSelection } from '../src/core/command-handler.js';
 import { parseCanTalkDaemonCommandsInput } from '../src/core/passthrough-commands.js';
 import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 import { config } from '../src/config.js';
@@ -103,7 +104,7 @@ describe('canRunDaemonCommand gate', () => {
     expect(canRunDaemonCommand('ct1', 'oc_other', 'ou_stranger', undefined, '/status')).toBe(false);
   });
 
-  it.each(['/resume', '/btw'])('schema talk-level command (%s) needs only canTalk, without any downgrade list', cmd => {
+  it.each(['/resume', '/btw', '/queue'])('schema talk-level command (%s) needs only canTalk, without any downgrade list', cmd => {
     getBot('ct1').config.canTalkDaemonCommands = undefined;
     expect(canOperate('ct1', 'oc_1', 'ou_guest')).toBe(false);
     expect(canRunDaemonCommand('ct1', 'oc_1', 'ou_guest', undefined, cmd)).toBe(true);
@@ -340,6 +341,30 @@ describe('canRunDaemonCommand /repo trusted same-deployment peer exception', () 
     expect(repoGate('ou_human', '/repo', false)).toBe(false);
     expect(repoGate('ou_granted', '/repo', false)).toBe(false);
     expect(repoGate('ou_external_bot', '/repo', true)).toBe(false);
+  });
+
+  it('preserves pending-owner and verified-sibling authority at the commit-time /repo recheck', () => {
+    const bot = getBot('repo1');
+    bot.config.allowedUsers = ['ou_admin'];
+    bot.resolvedAllowedUsers = ['ou_admin'];
+    const ds = {
+      larkAppId: 'repo1', chatId: 'oc_repo', chatType: 'group', pendingRepo: true,
+      session: {
+        status: 'active', ownerOpenId: 'ou_pending_owner',
+        pendingRepoSetup: { requiresConfirmation: true as const },
+      },
+    } as any;
+    const owner = { senderId: 'ou_pending_owner', senderType: 'user' } as any;
+    expect(canRunPendingRepoSelection(ds, owner)).toBe(true);
+
+    const sibling = {
+      senderId: 'ou_sibling', senderUnionId: 'on_sibling', senderType: 'app',
+    } as any;
+    expect(canRunPendingRepoSelection(ds, sibling)).toBe(true);
+    expect(canRunPendingRepoSelection(ds, { ...sibling, senderUnionId: 'on_wrong' })).toBe(false);
+
+    delete ds.session.pendingRepoSetup.requiresConfirmation;
+    expect(canRunPendingRepoSelection(ds, owner)).toBe(false);
   });
 
   it('preserves existing cross-deployment team bot operate semantics', () => {

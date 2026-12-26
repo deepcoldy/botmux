@@ -61,6 +61,9 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'o3',
     'Doubao_1_8',
     'DeepSeek-V4-Pro',
+    'DeepSeek-V4.1-Flash',
+    'DeepSeek-V4.1-Flash-1214',
+    'GLM-5.4',
     'kimi-k2.6',
   ],
   'pi': undefined,
@@ -85,6 +88,7 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
     'deepseek-pro/deepseek-v4-pro',
   ],
   'dsh': DSH_MODEL_CHOICES,
+  'dsh-web': [],
   'dsh-tui': DSH_MODEL_CHOICES,
   'mojo': [
     'doubao-seed-2.0-dogfooding',
@@ -116,6 +120,6 @@ export const CLI_MODEL_CHOICES: Readonly<Record<CliId, readonly string[] | undef
   doubao: ['Auto', '豆包 2.1 Lite', '豆包 2.1 Pro', 'DeepSeek V4.1 Flash', 'GPT-6.1 Sol', '豆包 2.1 Turbo'],
   // Local providers and models are discovered on demand via `onlyloops providers --json`.
   onlyloops: ['auto'],
-  // Local and cloud models are discovered on demand via `linbo model list --json`.
-  linbo: ['local'],
+  // Cloud, local, peer, and hybrid models are discovered on demand via `linbo chat models --json`.
+  linbo: undefined,
 };

@@ -194,6 +194,7 @@ export function classifyOfflineColdRestoreSettlement(input: {
   hasContract: boolean;
   turnId?: string;
   contractPhase?: ExecutionPhase;
+  deploymentActivationConsumed?: boolean;
 }): 'settle_offline' | 'defer_to_fork' {
   if (!input.queuedActivationPending || input.isCodexApp || input.isRemoteBackend) {
     return 'defer_to_fork';
@@ -201,11 +202,9 @@ export function classifyOfflineColdRestoreSettlement(input: {
   if (input.backingMode !== 'cold_restore') {
     return 'defer_to_fork';
   }
-  if (input.isDurableArgvCli && !input.isRawInput
-    && !isExecutionPhaseConfirmedBeyondSubmitting(input.contractPhase)) {
-    return 'defer_to_fork';
-  }
-  if (!input.hasContract || !input.turnId || !isExecutionPhaseConfirmedBeyondSubmitting(input.contractPhase)) {
+  const confirmedByHistory = input.deploymentActivationConsumed && input.contractPhase === 'reconciling'
+    && !input.isRawInput && !input.isDurableArgvCli;
+  if (!input.hasContract || !input.turnId || (!confirmedByHistory && !isExecutionPhaseConfirmedBeyondSubmitting(input.contractPhase))) {
     return 'defer_to_fork';
   }
   return 'settle_offline';
@@ -231,6 +230,27 @@ export function decideOrdinaryImRejectionAction(
   return reason === 'execution_reconciliation_required'
     ? 'clear_without_retry'
     : 'default';
+}
+
+/** Beyond-submission phases that only a native/structured receipt advances to. */
+const ORDINARY_IM_CONSUMED_PHASES: ReadonlySet<ExecutionPhase> = new Set([
+  'accepted',
+  'running',
+  'waiting_input',
+  'blocked',
+]);
+
+/** Whether this persisted row alone proves ordinary-IM input consumption.
+ * Failed/cancelled boundaries can precede submission even when the worker
+ * labels them native_terminal. Their earlier native-consumption receipts are
+ * settled separately; only native success is terminal ingestion proof. */
+export function isOrdinaryImExecutionConsumed(execution?: {
+  phase?: ExecutionPhase;
+  terminal?: { evidence?: string };
+}): boolean {
+  if (!execution?.phase) return false;
+  if (ORDINARY_IM_CONSUMED_PHASES.has(execution.phase)) return true;
+  return execution.phase === 'succeeded' && execution.terminal?.evidence === 'native_terminal';
 }
 
 export function decideCodexAppSettlementActivationToken(input: {

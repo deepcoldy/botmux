@@ -2,14 +2,26 @@
 
 ## Codex App execution details
 
-For a regular Codex App turn with a live Feishu status card, **View execution
-details** appears once there is visible activity. The first click publishes
-one native execution message in the same conversation. Anyone who can read
-that conversation can see it. While the task runs, the message receives new
-events. A first click after completion, failure or cancellation shows the
-retained events and closes the message with the corresponding status.
-Repeated clicks do not post another copy. The count refers to visible tool
-records, which may group several calls.
+For a regular Codex App turn with a live Feishu status card, execution
+details follow the bot-level `cotEnabled` master switch (default on).
+
+- **`cotEnabled` on (default):** visible activity is streamed automatically
+  into a native execution message in the same conversation; the status card
+  does not show a duplicate "View execution details" entry.
+- **`cotEnabled` off:** nothing is published automatically. Once there is
+  visible activity, the status card shows **View execution details**. The
+  first click publishes one native execution message with the retained events
+  and the message keeps receiving new events while the task runs. A first
+  click after completion, failure or cancellation shows the retained events
+  and closes the message with the corresponding status. Repeated clicks do
+  not post another copy. The count refers to visible tool records, which may
+  group several calls.
+
+Turning the switch off mid-turn stops the automatic implicit stream; the card
+reveals the manual entry and a click grants continuation for the retained
+turn. Turning it back on resumes automatic streaming. The manual entry still
+respects `apiOnly`, private replies, silent listener sessions, `noCotChats`
+and hidden turns. Anyone who can read that conversation can see the message.
 
 The button uses the current turn's bounded event snapshot in daemon memory.
 Use it before the next turn, worker replacement or daemon restart. The usual
@@ -34,11 +46,12 @@ This adds an optional body-verbosity preference to the single-switch design
 introduced in #1477. It intentionally keeps the master switch, defaults and tool
 completion events unchanged, at the cost of one additional bot preference.
 
-## Codex CLI, Codex App and TraeX progress on Feishu
+## Codex CLI, Codex App, TraeX and Claude Code progress on Feishu
 
-Codex CLI, Codex App and TraeX share the original setting `codexAppProgress` and
-default to `compact`. Existing configurations need no migration. To inspect
-command arguments and output during debugging,
+Codex CLI, Codex App, TraeX and the Claude Code family (`claude-code`, `seed`,
+`relay`, `genius`) share the original setting `codexAppProgress` and default
+to `compact`. Existing configurations need no migration. To inspect command
+arguments and output during debugging,
 run `/botconfig set codexAppProgress detailed`. Use
 `/botconfig unset codexAppProgress` to restore the default. The setting applies
 when the bot next starts a worker. It does not rewrite a running timeline.
@@ -48,10 +61,13 @@ progress messages, milestones, failures and the end of each attempt. It shows
 file names or a file count, recognizes common build and test commands, and
 keeps status and elapsed time when available. Failures can include one short
 line from the output. TraeX matches completion events by turn and tool call,
-including parallel results. Both CLIs use recorded status, so a check
-mark printed by a tool cannot turn a failed command into a success. Milestones
-with no confirmed outcome show an unknown status. This display preference
-does not redact secrets.
+including parallel results. Claude Code uses the structured `is_error` flag on
+its tool results (never stdout text) to distinguish failed tool calls from
+successful ones: a milestone result without `is_error` is succeeded, and a
+milestone still open when the attempt ends is unknown. All of these CLIs use
+recorded status, so a check mark printed by a tool cannot turn a failed command
+into a success. Milestones with no confirmed outcome show an unknown status.
+This display preference does not redact secrets.
 
 The setting covers Feishu's native progress messages and the unified card
 where supported. Core-only bots, virtual HTTP sessions and other CLIs keep

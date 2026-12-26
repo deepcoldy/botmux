@@ -41,9 +41,10 @@ import type { BackendType } from '../adapters/backend/types.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
+import { mermaidLimits, validMermaidLimit } from './reply-mermaid-settings.js';
 import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
 import { MAX_TURN_INACTIVITY_TIMEOUT_MS } from './turn-inactivity-watchdog.js';
-import { syncAntigravityBoardSyncHooks } from '../adapters/hook-installer.js';
+import { syncStewardBoardSyncHooks } from '../adapters/hook-installer.js';
 import { normalizeOpenApiBaseUrl } from '../im/lark/open-api-base-url.js';
 import { assertEffectiveClientAssertionCombo, normalizeBrand } from '../im/lark/lark-runtime-hosts.js';
 import { normalizeLarkClientAssertionConfig } from '../im/lark/client-assertion.js';
@@ -90,6 +91,9 @@ import { notifyFollowUpReplyChanged } from './follow-up-reply-change.js';
 import { notifyFoldBackgroundUpdatesChanged } from './fold-background-updates-change.js';
 import { notifyStreamingCardAutoTitleChanged } from './streaming-card-auto-title-change.js';
 import {
+  ANTIGRAVITY_REASONING_EFFORTS,
+  LINBO_REASONING_EFFORTS,
+  cliModelMayKeepReasoningEffort,
   cliModelSupportsReasoningEffort,
   isBackendVariantCliId,
   isCodexReasoningCliId,
@@ -98,6 +102,7 @@ import {
   reasoningEffortsForCliModel,
   type ReasoningCatalog,
 } from './codex-reasoning-effort.js';
+import { isLinboLocalModel } from '../linbo-protocol.js';
 import {
   formatClearedRemoteRunnerOptions,
   unsupportedRemoteRunnerModelOptions,
@@ -113,6 +118,7 @@ import {
 } from '../core/card-action-ack.js';
 import { MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS } from './settled-reply-card-process.js';
 import { normalizeClaudeAdvisorButtonModel, parseHiddenStreamingCardButtonsInput, parseStreamingCardCommandButtonsConfig } from '../im/lark/streaming-card-buttons.js';
+import { normalizeReplyFooterTemplate, REPLY_FOOTER_TEMPLATE_MAX_CHARS } from './reply-footer.js';
 import { validateCliLaunchModeConfig } from '../core/cli-launch-mode.js';
 import { defaultReplyDeliveryFor, openCodeTranscriptEnvironmentForBot, supportsTranscriptReplyDeliveryForBot } from '../core/reply-delivery.js';
 import {
@@ -199,10 +205,13 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyFooterModel', configKey: 'replyFooterModel', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚模型信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
   { key: 'replyFooterEffortSource', configKey: 'replyFooterEffortSource', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚与流式卡推理强度来源后缀 on|off（默认 on）；off 隐藏已选/最近执行，保留模型名、推理强度与后台来源数据' },
   { key: 'replyFooterUsage', configKey: 'replyFooterUsage', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚用量信息 on|off（默认 on）；总开关关闭时保留各信息块配置' },
+  { key: 'replyFooterTokens', configKey: 'replyFooterTokens', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话累计 token 消耗与缓存命中率 on|off（默认 off）；与 usageDisplay 独立，不泄露上下文占用或账号额度' },
+  { key: 'replyFooterTemplate', configKey: 'replyFooterTemplate', kind: 'string', effect: 'immediate', clearable: true, maxLen: REPLY_FOOTER_TEMPLATE_MAX_CHARS, hint: '自定义回复页脚模板（≤256 字符），支持占位符 {model} {cost} {tokens} {tokensRaw} {inputTokens} {outputTokens} {cacheHit} {cacheHitPct} {context} {quota} {credits} {extension} {waiting} {duration} {timing} {usage} {session} {contextSharing} {brand} {console} {extra}；空值段与空括号自动折叠，收件人固定在末尾；unset 恢复默认' },
   { key: 'replyFooterRecipients', configKey: 'replyFooterRecipients', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚收件人及其 @ 通知 on|off（默认 on）；总开关关闭时保留各信息块配置' },
-  { key: 'replyFooterSession', configKey: 'replyFooterSession', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话 ID 前 8 位 on|off（默认 off）' },
+  { key: 'replyFooterSession', configKey: 'replyFooterSession', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复页脚显示会话名，没有会话名时显示会话 ID 前 8 位 on|off（默认 off）' },
+  { key: 'replyFooterContextSharing', configKey: 'replyFooterContextSharing', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚和实时状态卡显示本机器人在本群的上下文共享状态 on|off（默认 on）' },
   { key: 'replyFooterVoice', configKey: 'replyFooterVoice', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复页脚语音总结按钮 on|off（默认 on）；总开关关闭时保留各信息块配置' },
-  { key: 'replyFooterCompact', configKey: 'replyFooterCompact', kind: 'boolean', effect: 'immediate', clearable: false, hint: '精简回复页脚 on|off（默认 off）：缩短品牌与耗时、保留 @ 提醒，省去常规完成状态；开启耗时显示后仅等待超过 5 秒才显示等待时间' },
+  { key: 'replyFooterCompact', configKey: 'replyFooterCompact', kind: 'boolean', effect: 'immediate', clearable: false, hint: '精简回复页脚 on|off（默认 off）：缩短品牌、耗时与推理强度（medium → med）、会话名排在最前、保留 @ 提醒，省去常规完成状态；开启耗时显示后仅等待超过 5 秒才显示等待时间（⏳）' },
   { key: 'usageDisplay', configKey: 'usageDisplay', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['streaming', 'footer', 'off'], hint: '用量显示位置:streaming=流式卡正文(默认)｜footer=回复卡页脚｜off=不显示' },
   { key: 'showUsageQuota', configKey: 'showUsageQuota', kind: 'boolean', effect: 'immediate', clearable: true, defaultOn: true, hint: '卡片用量行是否显示 5h / 7d 账号额度 on|off（默认 on）；仅影响卡片展示，关闭后保留上下文占用与 token 统计，不影响后台额度检测' },
   { key: 'costDisplay', configKey: 'costDisplay', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['off', 'usd', 'cny'], enumDefault: 'off', hint: '卡片会话累计费用显示:off=不显示(默认)｜usd=美元($)｜cny=人民币(¥)；流式卡与回复卡页脚均显示，未配 pricing 时回退内置价格表，不影响 Usage Ledger 记账' },
@@ -232,20 +241,27 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'settledReplyCardProcess', configKey: 'settledReplyCardProcess', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['keep', 'strip', 'recall'], enumDefault: 'keep', hint: '动态单卡正常结束后的执行过程 keep|strip|recall（默认 keep）：strip=延迟后去掉卡里的执行过程区，只留答复和页脚；recall=延迟后撤回整张卡，仅当答复已作为独立消息发出或本轮无需回复，否则退化为 strip；失败、等待输入、带待操作按钮的卡不动；延迟见 settledReplyCardProcessDelayMs（默认 10 分钟），要整张撤回的卡用 settledReplyCardRecallDelayMs（默认 10 秒）；仅 replyCardMode=unified 生效' },
   { key: 'settledReplyCardProcessDelayMs', configKey: 'settledReplyCardProcessDelayMs', kind: 'number', effect: 'immediate', clearable: true, min: 0, max: MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS, hint: '轮次结束后多久处理执行过程（毫秒，0–7 天，默认 600000 即 10 分钟）；只对 settledReplyCardProcess 为 strip/recall 时有效；unset 回默认' },
   { key: 'settledReplyCardRecallDelayMs', configKey: 'settledReplyCardRecallDelayMs', kind: 'number', effect: 'immediate', clearable: true, min: 0, max: MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS, hint: 'recall 要整张撤回的卡（AI 判断无需回复、答复已另发）等多久（毫秒，默认 10000 即 10 秒）；其余卡仍按 settledReplyCardProcessDelayMs；unset 回默认' },
+  { key: 'replyCardFinalAsNewMessageAfterMs', configKey: 'replyCardFinalAsNewMessageAfterMs', kind: 'number', effect: 'immediate', clearable: true, min: 0, max: MAX_SETTLED_REPLY_CARD_PROCESS_DELAY_MS, hint: '动态单卡：从提问到答完超过多久，最终答复就另发一条新消息（毫秒，0–7 天，如 300000 即 5 分钟；0=总是另发；unset=关闭，默认）。飞书更新已有卡片不会提醒，另发后提问人能收到提醒，原卡收成一行状态加折叠的执行过程；没超过的、失败提示仍更新在原卡里；仅 replyCardMode=unified 生效' },
   { key: 'replyCardNativeCot', configKey: 'replyCardNativeCot', kind: 'boolean', effect: 'immediate', clearable: false, hint: '动态单卡的 CoT 思考与工具过程 on|off（默认 off）：在答案卡外显示飞书原生 CoT，与卡内展示执行过程独立；/cot off 同时暂停两处过程展示，切换回答模式保留该值' },
+  { key: 'replyCardMermaidMaxDiagrams', configKey: 'replyCardMermaidMaxDiagrams', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidMaxDiagrams, hint: '每条飞书最终答复中可转换的不同 Mermaid 图数量（1–32，默认 4）' },
+  { key: 'replyCardMermaidTimeoutSeconds', configKey: 'replyCardMermaidTimeoutSeconds', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidTimeoutSeconds, hint: '每条答复渲染与上传的总时间（1–60 秒，默认 10）' },
+  { key: 'replyCardMermaidCacheHours', configKey: 'replyCardMermaidCacheHours', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidCacheHours, hint: 'Mermaid 图片键缓存时长（0–720 小时，默认 168，0 关闭缓存）' },
+  { key: 'replyCardMermaidMaxWidth', configKey: 'replyCardMermaidMaxWidth', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidMaxWidth, hint: '飞书 Mermaid 图片最大展示宽度（278–580 px，默认 360，0 为全宽）' },
+  { key: 'replyCardMermaid', configKey: 'replyCardMermaid', kind: 'boolean', effect: 'immediate', clearable: false, hint: '飞书最终答复中的 Mermaid 图 on|off（默认 off）：需在 Linux 上按文档安装隔离的 Mermaid CLI 渲染环境；未安装或沙箱不可用时保留源码' },
   { key: 'replyCardShowTools', configKey: 'replyCardShowTools', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '动态单卡是否显示工具调用 on|off（默认 on）：仅 replyCardMode=unified 时生效，legacy 模式无效（切换模式保留该值）；off 时卡片隐藏工具节点、命令、结果与工具次数，思考摘要和公开进度仍显示；不影响原生思考气泡，/cot show 也不会显示被隐藏的工具' },
   { key: 'silentTurnReactions', configKey: 'silentTurnReactions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '关闭无卡片模式下的 GoGoGo/DONE reaction 和 Codex App 追加指令确认回执 on|off' },
   { key: 'hideClosedCardWorkingDir', configKey: 'hideClosedCardWorkingDir', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡工作目录 on|off（默认 off）：同时隐藏该卡清理 worktree 结果中的路径；恢复指令可能含路径，需一并隐藏' },
   { key: 'hideClosedCardResumeCommand', configKey: 'hideClosedCardResumeCommand', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏关闭卡终端恢复指令 on|off（默认 off）：保留恢复会话按钮和历史无法接回的提示' },
   { key: 'suppressResumeSuccessNotice', configKey: 'suppressResumeSuccessNotice', kind: 'boolean', effect: 'immediate', clearable: false, hint: '静默恢复成功回执 on|off（默认 off）：开启后，话题恢复按钮、/resume、/adopt <id> 与 Dashboard 恢复不再发送普通「会话已恢复」成功消息；恢复卡片原地更新、远端恢复进度、失败提示和历史无法接回时的新会话提醒仍会发送' },
   { key: 'writableTerminalLinkInCard', configKey: 'writableTerminalLinkInCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '卡片内嵌可写终端链接 on|off' },
+  { key: 'sessionHistoryLinkInCard', configKey: 'sessionHistoryLinkInCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '状态卡显示会话工作台入口 on|off（默认 off）：仅对支持后台私聊的飞书群会话生效；链接不含登录凭证，打开后沿用 Dashboard 现有会话访问控制' },
   { key: 'goalStatusCard', configKey: 'goalStatusCard', kind: 'boolean', effect: 'next-session', clearable: false, hint: '目标状态卡 on|off（默认 off）：Codex / TRAE 设定原生目标时，在会话里发一张状态卡并原地更新进行中、完成等状态和 CLI 累计时长；新会话或会话重启后开始读取目标，关闭后已有的卡立即停止更新' },
   { key: 'followUpReply', configKey: 'followUpReply', kind: 'boolean', effect: 'mixed', clearable: false, hint: '执行中途的即时回复 on|off（默认 off）：CLI 把执行中途收到的飞书消息并入当前一轮时（Claude Code adopt 会话、Codex 同轮转向），模型一答完就引用那条消息回复，不用等整轮结束；Codex 与 Antigravity 每轮执行中途说的进展（说完接着干活的那几句）也会回复到对应消息下。关闭立即停止普通中途播报与在途重试；Antigravity 后台任务/子代理的等待汇报不受此开关影响，仍自动送达。开启后 Antigravity 与 Claude Code adopt 会话立即生效，Codex 需新会话或会话重启' },
   { key: 'foldBackgroundUpdates', configKey: 'foldBackgroundUpdates', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '折叠后台任务的等待进展 on|off（默认 on）：AI 帮你在后台盯着 CI、构建、日志等长任务时，等待期间的中间进展收进思考/进度折叠区，不再刷屏发新消息；开头的回复、原生提问卡片或带 BOTMUX_NEEDS_INPUT 尾部信号的求助、以及任务完成/失败/超时后的最终汇报照常发送；普通自然语言问句不会被猜测为求助信号；立即生效' },
   { key: 'privateCard', configKey: 'privateCard', kind: 'boolean', effect: 'immediate', clearable: false, hint: '/card 发 owner-only 私有快照 on|off' },
   { key: 'replyCardActions', configKey: 'replyCardActions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '回复卡右下角操作菜单（打开终端/切换模型/关闭会话）on|off，默认关闭' },
   { key: 'replyCardNextStep', configKey: 'replyCardNextStep', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复卡「下一步」按钮 on|off（默认 on）：把 CLI 给出的下一轮推荐输入（目前是 Claude Code 输入框里的置灰提示）放在本轮最后一张回复卡签名上方，点击即以点击人身份发给本会话；不支持的 CLI 不显示；显式 off 会持久化，on 恢复默认' },
-  { key: 'taskProgressInCard', configKey: 'taskProgressInCard', kind: 'boolean', effect: 'immediate', clearable: true, hint: '卡片内嵌话题任务与子会话进度 on|off；unset 跟随全局设置（默认 off）：旁路读取 CLI 步骤计划（TodoWrite/update_plan/update_steps）与关联子话题/原生 Subagent 进度，嵌入流式卡与统一回复卡。Codex App 以及开启中途回复的 Codex、Antigravity 工作卡还会自动展示公开进展并折叠历史' },
+  { key: 'taskProgressInCard', configKey: 'taskProgressInCard', kind: 'boolean', effect: 'immediate', clearable: true, hint: '卡片内嵌话题任务与子会话进度 on|off；unset 跟随全局设置（默认 off）：旁路读取 CLI 步骤计划（TodoWrite/update_plan/update_steps）与关联子话题/原生 Subagent 进度，嵌入流式卡与统一回复卡。Codex App、Claude Code 家族以及开启中途回复的 Codex、Antigravity 工作卡还会自动展示公开进展并折叠历史' },
   { key: 'botToBotSerialInput', configKey: 'botToBotSerialInput', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Bot 间消息串行排队 on|off；unset 跟随全局 config.json 的 botToBotSerialInput（默认 on）：on 时其他 Bot 发来的消息在本 Bot 当前回合结束后再输入，仅正文首行显式 @steer 可插队；off 时其他 Bot 的消息与真人一样，在支持忙时输入的 CLI（Claude Code、Codex、Codex App、Remote Runner）上可直接插入当前回合；群级 groupSerialInput 仍独立生效；立即生效，无需重启' },
   { key: 'taskProgressMinSteps', configKey: 'taskProgressMinSteps', kind: 'number', effect: 'immediate', clearable: true, min: 2, max: 10, hint: '卡片内展示任务进度的最少步数阈值（2–10，unset 跟随全局默认 3）：步骤数达到阈值或存在关联子话题/子会话时自动显示' },
   { key: 'replyCardRecap', configKey: 'replyCardRecap', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '回复卡「本轮回顾」on|off（普通会话默认 on；沙箱/独立凭据目录会话默认 off，可显式 on）：Claude Code 会话每轮结束、空闲且输入框为空时，botmux 让它认为终端失焦，它约 3 分钟后自己写一段回顾，放到本轮最后一张回复卡签名上方的折叠面板里；下一条消息、打开 Web 终端或回顾写完时恢复聚焦。每轮多一次后台总结（主模型以缓存读取的方式读一遍当前上下文，输出几十 token）；Claude 跳过的回合、其它 CLI 都不出面板；显式 off 会持久化；on 也保留显式 true，避免冻结或后续隔离会话丢失 opt-in' },
@@ -254,10 +270,11 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'autoStartOnGroupJoin', configKey: 'autoStartOnGroupJoin', kind: 'boolean', effect: 'immediate', clearable: false, hint: '被拉进新群即主动开工 on|off' },
   { key: 'autoInviteOwnerOnGroupAdd', configKey: 'autoInviteOwnerOnGroupAdd', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: 'bot 被拉进新群时自动把 owner 拉进群 on|off（默认 on）；off 适用于告警/oncall 批量事件群' },
   { key: 'autoStartOnNewTopic', configKey: 'autoStartOnNewTopic', kind: 'boolean', effect: 'immediate', clearable: false, hint: '话题群每个新话题自动开工 on|off' },
+  { key: 'topicStartConfirm', configKey: 'topicStartConfirm', kind: 'boolean', effect: 'immediate', clearable: false, hint: '新话题启动确认表单 on|off（默认 off）：off 时无仓库直接启动、有仓库弹传统选仓卡；on 时在同一张「启动话题会话」表单确认目录/worktree 与启动模型；已暂存的确认会话不受关闭影响' },
   { key: 'ownerGroupFollow', configKey: 'ownerGroupFollow', kind: 'json', effect: 'immediate', clearable: true, hint: '主人进新群时自动邀请本机器人，默认关闭；JSON 支持 enabled、excludeChatIds、按群名或描述匹配的 includeRules / excludeRules、pollIntervalSeconds、默认 Oncall 启用时的人数上限 maxOncallChatMembers。仅使用主人本人的用户授权，首次扫描只建立基线；被移出后不再补拉；unset 关闭' },
-  { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"boardSyncHook":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；boardSyncHook=Antigravity 重派同步与回合结束补漏，默认关；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
+  { key: 'steward', configKey: 'steward', kind: 'json', effect: 'immediate', clearable: true, hint: '管家（决策看板）JSON：{"enabled":true,"chatId":"oc_…","guideMode":"append|replace","guideText":"自定义规则","autoJoinNewGroups":false,"autoJoinSoloGroups":true,"closeHints":true,"decisionCards":false,"taskHints":true,"boardSyncHook":true,"taskBoardCard":true,"vars":{"键":"值"}}；默认关闭；autoJoinNewGroups=拉新群时带上管家，默认开，只在关掉时写 false；autoJoinSoloGroups=只有你和一个 bot 的新群也带，默认关；closeHints=后台巡检提示可以关 / 可以推进 / 过了复查时间的事项（只提示不改状态），默认关；decisionCards=待拍板时往管家群发拍板卡片，默认开，只在关掉时写 false；taskHints=关联群里一轮交付、举手或中断时提醒管家（只提示不改状态），默认关，只在打开时写 true；boardSyncHook=回合同步看板（重派自动改进行中 + 回合结束前防漏更新，支持 Antigravity / Claude / Seed / Relay / Codex / Codex App / Cursor / Grok），默认关；taskBoardCard=私聊任务看板卡片，默认关；vars=规则模板变量；unset 关闭（看板数据保留）' },
   { key: 'taskRouting', configKey: 'taskRouting', kind: 'json', effect: 'immediate', clearable: true, hint: '任务分配画像 JSON：{"enabled":true,"costTier":"low|medium|high","strengths":"擅长说明","limitations":"不擅长与限制"}；默认不参与分配（enabled 须显式为 true），管家与 apiOnly Bot 默认排除；unset 清除' },
-  { key: 'superAgent', configKey: 'superAgent', kind: 'json', effect: 'immediate', clearable: true, hint: 'Super-Agent 全局路由 JSON：{"enabled":true,"globalScope":"allowlist|all_chats","includeDm":true,"globalChatIds":["oc_…"],"excludedChatIds":["oc_…"],"defaultWorkerChatId":"oc_…","defaultWorkerAppId":"cli_…","maxInlineTickets":12,"maxHandbacksPerMessage":2,"stickySingleActiveWindowMs":0}；allowlist=仅私聊+白名单群，all_chats=任意群（外部群仅对 Owner 生效防串漏）；默认关闭，unset 关闭' },
+  { key: 'superAgent', configKey: 'superAgent', kind: 'json', effect: 'immediate', clearable: true, hint: 'Super-Agent 全局路由 JSON：{"enabled":true,"globalScope":"allowlist|all_chats","includeDm":true,"globalChatIds":["oc_…"],"excludedChatIds":["oc_…"],"finalOnlyOriginChats":["oc_…"],"defaultWorkerChatId":"oc_…","defaultWorkerAppId":"cli_…","maxInlineTickets":12,"maxHandbacksPerMessage":2,"stickySingleActiveWindowMs":0}；allowlist=仅私聊+白名单群，all_chats=任意群（外部群仅对 Owner 生效防串漏）；finalOnlyOriginChats=只向这些来源会话交付整理后的最终结果，不发路由回执/relay 卡；默认关闭，unset 关闭' },
   { key: 'internalTaskIngress', configKey: 'internalTaskIngress', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '固定群内部任务接收，默认关闭。示例 {"enabled":true,"fixedChatId":"oc_协作群","presentation":"text","peers":[{"appId":"cli_对端应用","receiverOpenId":"ou_对端","unionId":"on_可选"}]}。所有接收端升级后可将 presentation 设为 card，默认折叠协议数据。仅信任飞书事件和已配置身份。执行另需开启 internalTaskExecution。重启后生效。' },
   { key: 'internalTaskExecution', configKey: 'internalTaskExecution', kind: 'json', effect: 'daemon-restart', clearable: true, hint: '内部任务执行池，独立于 assign/taskRouting；默认关闭。配置 hostId、agents 能力与内部群 peers；需重启 daemon 生效。实验链路完整验收前不要启用业务写入；unset 关闭' },
   { key: 'chatManagerEnabled', configKey: 'chatManagerEnabled', kind: 'boolean', effect: 'immediate', clearable: false, hint: '允许本 bot 被设为普通群负责人（默认接待者）on|off（默认 off）：开启后才提供会话内群负责人工具并允许 set，关闭后不免 @ 接话；clear/status 不受影响' },
@@ -266,7 +283,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'disableCliBypass', configKey: 'disableCliBypass', kind: 'boolean', effect: 'next-session', clearable: false, hint: '不加 CLI 审批/sandbox 绕过参数 on|off' },
   { key: 'autoApprovePermissionRequests', configKey: 'autoApprovePermissionRequests', kind: 'boolean', effect: 'immediate', clearable: false, hint: '自动允许 Claude 终端权限确认 on|off（默认 off）：仅在 bypassPermissions 模式下生效，开启后跳过飞书确认卡直接放行；即时生效，无需重启' },
   { key: 'codexAppCleanInput', configKey: 'codexAppCleanInput', kind: 'boolean', effect: 'immediate', clearable: false, hint: '实验性：Codex App 用户气泡只保留真实输入，Botmux 元数据走隐藏上下文；默认 off，从下一次 turn 派发生效，不改已有历史' },
-  { key: 'codexAppProgress', configKey: 'codexAppProgress', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['compact', 'detailed'], enumDefault: 'compact', hint: 'Codex CLI、Codex App 和 TraeX 的飞书执行过程 compact|detailed，默认精简，调试可切换为详细。下次启动 worker 时生效，沿用原有工具和结果显示开关。' },
+  { key: 'codexAppProgress', configKey: 'codexAppProgress', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['compact', 'detailed'], enumDefault: 'compact', hint: 'Codex CLI、Codex App、TraeX 和 Claude Code 家族的飞书执行过程 compact|detailed，默认精简，调试可切换为详细。下次启动 worker 时生效，沿用原有工具和结果显示开关。' },
   { key: 'codexCapacityRecovery', configKey: 'codexCapacityRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 模型容量不足时自动续跑 on|off（默认 off）：仅明确 server_overloaded；每个任务最多注入两条续跑输入，可能留在原生上下文；非普通限流重试' },
   { key: 'codexTransientRecovery', configKey: 'codexTransientRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Codex 网关/上游 5xx（如 503）或连接中断时自动续跑 on|off（默认 off）：15/30/60/120/240 秒后最多 5 次；每个任务最多注入五条续跑输入，可能留在原生上下文；鉴权、限流、额度错误不续跑' },
   { key: 'codexListenerTransientRecovery', configKey: 'codexListenerTransientRecovery', kind: 'boolean', effect: 'immediate', clearable: true, hint: '仅 Codex CLI 自动监听的 bot 消息：网关/上游 5xx（含原生 internal_server_error）或连接中断时按原消息身份自动续跑 on|off（默认 off）：15/30/60/120/240 秒后最多 5 次；普通输入、Codex App 和定时任务不因此开启；鉴权、请求无效、限流、额度错误不续跑' },
@@ -274,13 +291,13 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'noProgressNotify', configKey: 'noProgressNotify', kind: 'json', effect: 'immediate', clearable: true, hint: 'Codex App 默认开启，Codex CLI 用 {"cliEnabled":true} 开启。默认 90 秒仅更新原卡，5/15 分钟分级提醒，确认异常时即时告警。{"enabled":false} 静默推送并保留看板状态。{"timeoutMs":300000} 调整首次提醒（10000–3600000ms），不影响对账超时。unset 恢复默认' },
   { key: 'executionConcurrency', configKey: 'executionConcurrency', kind: 'json', effect: 'immediate', clearable: true, hint: '执行会话并发限额 JSON：enabled、defaultPerInitiator、perInitiator、totalPerBot、maxQueuedSessions、maxWaitMs、maxInputsPerSession、maxInputBytes、exemptScheduledPerCreator；默认关闭，空字段继承全局，0 拒绝新名额，null/unlimited 取消对应阈值；unset 回落全局' },
   { key: 'promptCache', configKey: 'promptCache', kind: 'json', effect: 'immediate', clearable: true, hint: 'Claude Code 提示缓存：{"ttl":"1h","keepalive":{"enabled":true,"idleMinutes":54,"maxPings":2,"activeHours":"10:00-23:00","minContextTokens":50000}}；逐字段覆盖全局 promptCache，未设的字段继承全局；ttl 下个会话生效，保活立即生效；unset 回落全局' },
-  { key: 'providerRecovery', configKey: 'providerRecovery', kind: 'json', effect: 'immediate', clearable: true, hint: 'Claude Code 暂态模型服务故障后自动续跑（默认关）：{"enabled":true,"maxWaitMinutes":30}；开启后按上游给的恢复时间排期、读不到就退避，最长从最后一次成功请求算起 maxWaitMinutes 分钟（1–240，未设时 1 小时提示缓存为 55、否则 15）；关闭时失败直接发失败卡；逐字段覆盖全局 providerRecovery，unset 回落全局' },
+  { key: 'providerRecovery', configKey: 'providerRecovery', kind: 'json', effect: 'immediate', clearable: true, hint: 'Claude Code / Antigravity 暂态模型服务故障后自动续跑（默认关）：{"enabled":true,"maxWaitMinutes":30}；Claude Code 开启后按上游给的恢复时间排期、读不到就退避，Antigravity 目前走默认退避阶梯（尚未解析原生日志的上游恢复时间）；最长从最后一次成功请求算起 maxWaitMinutes 分钟（1–240，未设时默认 15 分钟，Claude Code 配置 1 小时提示缓存时为 55 分钟）；关闭时失败直接发失败卡；逐字段覆盖全局 providerRecovery，unset 回落全局' },
   { key: 'botLoopBreaker', configKey: 'botLoopBreaker', kind: 'json', effect: 'immediate', clearable: true, hint: 'Bot↔Bot 互@熔断的单 Bot 覆盖：{"enabled":true,"limit":100}；默认开启、每发送方 30 分钟上限 100（1–10000），计数按发送方隔离；逐字段覆盖全局 config.json botLoopBreaker，unset 回落全局；关闭用 enabled:false，不用 limit:0' },
   { key: 'idleAutoCompact', configKey: 'idleAutoCompact', kind: 'json', effect: 'immediate', clearable: true, hint: '闲置自动压缩（/idlecompact）的 bot 默认值与通知：{"enabled":true,"minutes":50,"notify":"compacted"}；enabled/minutes 只作用于没单独设置过的会话（会话里 /idlecompact on|off 或卡片按钮优先，含显式 off），minutes 1–59 默认 55；notify=all（默认，每条都发）|compacted（不发「上下文太小跳过」，压缩完成与失败照发）|none（只写日志）；逐字段覆盖全局 idleAutoCompact，unset 回落全局，都没设=默认关' },
   { key: 'autoCompact', configKey: 'autoCompact', kind: 'json', effect: 'immediate', clearable: true, hint: '空闲时按上下文百分比或绝对 token 上限自动投递 /compact（与 55 分钟闲置压缩是两条独立触发，都在空闲时执行）：{"enabled":true,"threshold":75,"maxTokens":250000}；enabled 逐字段覆盖全局 dashboard.autoCompactEnabled，threshold（1–100）覆盖 autoCompactThreshold，maxTokens（正整数）是绝对用量上限，任一触发即压缩；maxTokens 设 0 或 null 时关闭全局上限；unset 回落全局，都没设=默认关' },
   { key: 'promptInjection', configKey: 'promptInjection', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['default', 'none'], enumDefault: 'default', hint: '零 botmux 注入：none=仅传任务与附件，自动回传最终回复；default=恢复原有提示/技能配置。支持可自动获取最终回复的本地 CLI；新会话完整生效，已有历史不清除' },
   { key: 'topicUnavailablePolicy', configKey: 'topicUnavailablePolicy', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['legacy', 'stop'], enumDefault: () => 'legacy', hint: '原话题不可用时：legacy=保持原有发送和兜底行为（默认）｜stop=停止发送，查询异常暂停且不改发；unset 回 legacy' },
-  { key: 'replyDelivery', configKey: 'replyDelivery', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['send', 'transcript'], enumDefault: cfg => defaultReplyDeliveryFor(cfg.cliId), hint: '最终回复投递方式：send=模型自己执行 botmux send（除 doubao 外所有 CLI 的默认）｜transcript=自动转发最终回复，由 botmux 从 CLI 会话记录自动取本轮最后一段回答发回飞书（默认关闭，需显式 set transcript 开启；仅 doubao 缺省 transcript）；支持 claude-code、atomcode、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy、qodercli、opencode、opencode2，当前沙盒读不到会话记录时运行时回落 send（scratch 下仅 claude-code、atomcode、codex、traex、qodercli 可用，oncall 下 hermes 回落 send）；系统提示与转发方式在 /restart 或 CLI 重新拉起后换新值，逐轮信封立即生效；unset 回该 CLI 默认' },
+  { key: 'replyDelivery', configKey: 'replyDelivery', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['send', 'transcript'], enumDefault: cfg => defaultReplyDeliveryFor(cfg.cliId), hint: '最终回复投递方式：send=模型自己执行 botmux send（除 doubao 外所有 CLI 的默认）｜transcript=自动转发最终回复，由 botmux 从 CLI 会话记录自动取本轮最后一段回答发回飞书（默认关闭，需显式 set transcript 开启；仅 doubao 缺省 transcript）；支持 claude-code、atomcode、codex、traex、coco、hermes、mtr、pi、oh-my-pi、ebsd、grok、cursor、doubao、nca、codebuddy、qodercli、onlyloops、opencode、opencode2，当前沙盒读不到会话记录时运行时回落 send（scratch 下仅 claude-code、atomcode、codex、traex、qodercli、onlyloops 可用，oncall 下 hermes 回落 send）；系统提示与转发方式在 /restart 或 CLI 重新拉起后换新值，逐轮信封立即生效；unset 回该 CLI 默认' },
   { key: 'senderTagHideEmail', configKey: 'senderTagHideEmail', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏 <sender> 邮箱 on|off（默认 off）：开启后只省略 email，保留姓名和 ID；不影响鉴权与 --mention-back。下一次新构造的输入生效，不清理历史或用户正文中的邮箱' },
   { key: 'hideLocalAddresses', configKey: 'hideLocalAddresses', kind: 'boolean', effect: 'immediate', clearable: false, hint: '隐藏开发机地址 on|off（默认 off）：开启后模型回复发到飞书前，由确定性输出策略把开发机文件路径和本机服务地址换成仓库相对引用或「【内部文件】」，卡片按钮指向本机的整条拒发（宿主自己的终端/Dashboard 链接除外）；适合给别人用的 bot，只给自己用、要在回复里看到排障路径的保持 off。回复处理从下一条消息起生效' },
   { key: 'senderTag', configKey: 'senderTag', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '每轮注入 <sender> 发言人标签 on|off（默认 on）：标注本轮是谁在说话（open_id/姓名/邮箱）。关掉后模型看不到发言人身份，多人会话里无法区分谁说的；--mention-back 不受影响（走 daemon 侧独立记录）。代价：/adopt 少一条识别本 bot 自产会话的指纹，dashboard 洞察无法从标签判断发言人类型与 A2A 对方名字' },
@@ -316,7 +333,9 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'larkToolBinding', configKey: 'larkToolBinding', kind: 'boolean', defaultOn: true, effect: 'next-session', clearable: true, hint: 'lark-cli 绑定当前机器人应用身份 on|off（默认 on）：会话内 lark-cli 默认使用当前 bot 凭证并允许 --profile 切换宿主 profile；设为 off 则完全不注入当前 bot 凭据；需 /restart 重启或新建会话生效' },
   { key: 'larkBotDocumentDelivery', configKey: 'larkBotDocumentDelivery', kind: 'boolean', effect: 'immediate', clearable: true, hint: 'Bot 创建文档并转交发起人 on|off（默认 off）：仅混合模式、未勾选飞书用户身份且应用绑定开启时生效。无真人发起人时转交机器 lark-cli 登录用户，Bot 保留编辑权限；切换模式保留休眠选择；unset 关闭' },
   { key: 'autoAvoidApproval', configKey: 'autoAvoidApproval', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '飞书开放平台卡审批自动避开 on|off（默认 on）：仅在提交版本前审批预判会命中企业管理员人工审批时介入，草稿态自动二分跳过需审权限并提示手动申请链接；免审账号零改动；off 则直接按原清单提交审批' },
-  { key: 'backendType', configKey: 'backendType', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['pty', 'tmux', 'herdr', 'zellij', 'zmx', 'hc', 'riff', 'mojo', 'remote-runner'], hint: '会话后端类型：pty=本地 PTY 子进程（默认）｜tmux=tmux 会话｜herdr=herdr 终端复用｜zellij=zellij 多路复用｜zmx=ZMX >=0.7.0 纯文本持久会话（无 Web TUI）｜hc=herdr-core 持久会话（显式选用，需 herdr-core >=0.1.19，支持 Linux 和 macOS，botmux 不自动安装）｜riff=远程 riff agent 服务｜mojo=远程 mojo agent（headless mojo CLI）｜remote-runner=外置 provider；选 riff 时需配置 riff 字段，mojo/remoteRunner 字段可选；unset 回 pty' },
+  { key: 'docCommentEditPolicy', configKey: 'docCommentEditPolicy', kind: 'enum', effect: 'immediate', clearable: true, enumValues: ['owner', 'allowed-users', 'doc-editors', 'always'], enumDefault: 'owner', hint: '文档评论 @ 本 bot 时谁可直接修改文档正文：owner=仅 Bot 主人（默认）｜allowed-users=允许名单成员｜doc-editors=文档编辑者（需核验评论人飞书编辑权限，核验失败默认拒绝）｜always=始终允许（任何 @ 本 bot 的评论人）；即时生效，unset 回 owner' },
+  { key: 'docCommentNotifyOwner', configKey: 'docCommentNotifyOwner', kind: 'boolean', defaultOn: true, effect: 'immediate', clearable: true, hint: '非 bot owner 在云文档评论里 @ 本 bot 时是否私信通知 bot owner on|off（默认 on）：关闭后不再向 owner 发私信通知，也不会因通知失败而拒答；即时生效' },
+  { key: 'backendType', configKey: 'backendType', kind: 'enum', effect: 'next-session', clearable: true, enumValues: ['tmux', 'hc', 'herdr', 'zellij', 'zmx', 'riff', 'mojo', 'remote-runner'], hint: '会话后端类型：tmux=tmux 持久会话（默认，不可用时自动兜底 hc）｜hc=集成的 herdr-core 持久会话（自动释放内嵌版本或下载固定版本）｜herdr=herdr 终端复用｜zellij=zellij 多路复用｜zmx=ZMX >=0.7.0 纯文本持久会话（无 Web TUI）｜riff=远程 riff agent 服务｜mojo=远程 mojo agent（headless mojo CLI）｜remote-runner=外置 provider；选 riff 时需配置 riff 字段，mojo/remoteRunner 字段可选；unset 回全局默认' },
   { key: 'hcHerdrTabs', configKey: 'hcHerdrTabs', kind: 'boolean', effect: 'next-session', clearable: true, hint: '自动为此 bot 的 hc 会话创建 Herdr 标签页 on|off（默认 off），从下次启动或重新接入 worker 起生效' },
   { key: 'herdrIdlePollMaxMs', configKey: 'herdrIdlePollMaxMs', kind: 'number', effect: 'next-session', clearable: true, min: MIN_HERDR_IDLE_POLL_MAX_MS, max: MAX_HERDR_IDLE_POLL_MAX_MS, hint: 'herdr 后端空闲会话读屏退避上限（毫秒，500–120000，默认 5000）；画面不变时轮询间隔逐步翻倍到此上限，新消息、输入或状态变化立即回到 500ms；会话多时可调大（如 30000）以减少 herdr 子进程；从下次启动或重新接入 worker 起生效；unset 回默认' },
   { key: 'riff', configKey: 'riff', kind: 'json', effect: 'next-session', clearable: true, hint: 'riff 后端配置 JSON（baseUrl/agent/model/jwt 等），仅 backendType=riff 时生效；多用户共享主机上，用 jwtHome 指向该 bot 归属用户的 home（绝对路径）以读到他自己的 ByteCloud 登录态；unset 清除' },
@@ -779,7 +798,7 @@ async function applyConfigFieldInternal(
       value = parseSandboxNetworkPolicy(value);
       // Judge the backend new sessions launch on: the override, else the
       // daemon default (tmux unless BACKEND_TYPE says otherwise), CLI-paired.
-      const backendType = resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'pty';
+      const backendType = resolvePairedBackendId(bot.config.cliId, bot.config.backendType, config.daemon.backendType) ?? 'tmux';
       const reason = networkPolicySupportError({ platform: process.platform, backendType, sandbox: bot.config.sandbox, policy: value });
       if (reason) return { ok: false, reason };
     } catch (error) { return { ok: false, reason: (error as Error).message }; }
@@ -855,17 +874,36 @@ async function applyConfigFieldInternal(
   }
 
   let clearedRemoteOptions: RemoteRunnerModelOptions = {};
+  let clearedIncompatibleEffort = false;
+  let committedReasoningEffort: BotConfig['reasoningEffort'];
+  let syncReasoningEffortMemory = false;
+  // Authoritative committed model captured under the lock and published in
+  // onCommitted, so a delayed older model write cannot overwrite a newer
+  // base/tier switch after the lock releases (reverse-interleave regression).
+  let committedModel: string | undefined;
+  let syncModelMemory = false;
+  let committedModelBackendVariant: BotConfig['modelBackendVariant'];
+  let syncModelBackendVariantMemory = false;
   // Authoritative committed qoder value captured under the lock; published to
   // memory in onCommitted so concurrent writes apply in commit order rather than
   // in the (possibly inverted) order their post-lock continuations run.
   let committedQoderPermissionMode: QoderPermissionMode | undefined;
   let committedDisableCliBypass = false;
   let qoderMemoryPublish = false;
+  let committedTopicStartConfirm: boolean | undefined;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
+    clearedIncompatibleEffort = false;
+    committedReasoningEffort = undefined;
+    syncReasoningEffortMemory = false;
+    committedModel = undefined;
+    syncModelMemory = false;
+    committedModelBackendVariant = undefined;
+    syncModelBackendVariantMemory = false;
     committedQoderPermissionMode = undefined;
     committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = false;
+    committedTopicStartConfirm = undefined;
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
     const prevEnvLayer = spec.configKey === 'env' || spec.configKey === 'envUnset'
@@ -1039,9 +1077,44 @@ async function applyConfigFieldInternal(
       return { write: false, result: 'reasoning_effort_not_supported' };
     }
     // An unrelated field preserves the raw pair, even if config load filters its effort.
+    // Linbo local/peer models retain an inherited shared legal level for a later
+    // cloud launch; only an illegal inherited level is purged. Explicit writes fail.
+    // When switching model/CLI to an Antigravity model that cannot honor the
+    // inherited effort, reconcile it instead of rejecting the switch:
+    //   - a real model/CLI change clears the inherited effort;
+    //   - an unchanged tier/orchestrator pair carrying a verified low/medium/high
+    //     level is a restorable legacy preference (the tier id encodes it), so
+    //     keep the disk value;
+    //   - a permanently illegal level (xhigh/max/ultra on any Antigravity model)
+    //     is purged even on an unchanged pair.
+    // Explicit reasoningEffort writes still fail closed.
     if (effortPairWrite && nextReasoningEffort && isConfigurableReasoningCliId(nextCliId)
         && !cliModelSupportsReasoningEffort(nextCliId, nextModel, nextReasoningEffort, reasoningCatalog)) {
-      return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      if (spec.configKey === 'reasoningEffort') {
+        return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      }
+      if (nextCliId === 'linbo' && isLinboLocalModel(nextModel)) {
+        // A model/CLI write inherits the old preference. Keep a shared legal
+        // level dormant on local/peer disk state; purge only an illegal level.
+        if (!(LINBO_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort)) {
+          clearedIncompatibleEffort = true;
+        }
+      } else if (nextCliId !== 'antigravity') {
+        return { write: false, result: 'reasoning_effort_not_supported_by_model' };
+      } else {
+        // Antigravity model ids are matched case-insensitively by its predicates
+        // and pin resolution, so a case-only rewrite (Gemini-X-High -> gemini-x-high)
+        // is the same tier and must not be treated as a real switch that drops the
+        // restorable legacy effort. Claude etc. keep exact comparison elsewhere.
+        const modelChanged = (nextModel ?? undefined)?.toLowerCase() !== currentModel?.toLowerCase();
+        const modelOrCliChanged = nextCliId !== currentCliId || modelChanged;
+        const effortIsVerifiedAgyLevel = (ANTIGRAVITY_REASONING_EFFORTS as readonly string[]).includes(nextReasoningEffort);
+        if (!modelOrCliChanged && effortIsVerifiedAgyLevel) {
+          // Preserve the untouched legacy pair on disk; launch resolution filters it.
+        } else {
+          clearedIncompatibleEffort = true;
+        }
+      }
     }
     const currentModelBackendVariant = entry.modelBackendVariant === 'standard' || entry.modelBackendVariant === 'max'
       ? entry.modelBackendVariant
@@ -1188,7 +1261,32 @@ async function applyConfigFieldInternal(
       delete entry.modelBackendVariant;
     }
     if (clearedRemoteOptions.modelBackendVariant) delete entry.modelBackendVariant;
-    if (clearedRemoteOptions.reasoningEffort) delete entry.reasoningEffort;
+    if (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort) delete entry.reasoningEffort;
+    if (effortPairWrite || clearedIncompatibleEffort || clearedRemoteOptions.reasoningEffort) {
+      // Publish the reconciled effort to live memory in commit order so
+      // switching from a filtered legacy tier model back to an effort-capable
+      // base model restores the persisted effort without requiring a restart,
+      // and a delayed older write cannot resurrect a cleared value. The disk
+      // pair may retain a restorable level that the FINAL model filters (e.g. a
+      // tier id encodes it); mirror config load's keep-rule so memory never
+      // carries a level the launch resolver would omit.
+      const rawCommittedEffort = isConfigurableReasoningCliId(nextCliId) && isCodexReasoningEffort(entry.reasoningEffort)
+        ? entry.reasoningEffort
+        : undefined;
+      committedReasoningEffort = rawCommittedEffort
+        && cliModelMayKeepReasoningEffort(nextCliId, nextModel, rawCommittedEffort, reasoningCatalog)
+        ? rawCommittedEffort
+        : undefined;
+      syncReasoningEffortMemory = true;
+    }
+    if (spec.configKey === 'model') {
+      committedModel = typeof entry.model === 'string' && entry.model.trim() ? entry.model.trim() : undefined;
+      syncModelMemory = true;
+    }
+    if (clearedRemoteOptions.modelBackendVariant || spec.configKey === 'modelBackendVariant') {
+      committedModelBackendVariant = entry.modelBackendVariant ?? undefined;
+      syncModelBackendVariantMemory = true;
+    }
     // Legacy /botconfig env / envUnset writes share the retained layer budget.
     // Private pane-launch files removed the old deterministic tmux failure, but
     // keep shrinking (including clear) allowed so an already-oversized legacy
@@ -1222,6 +1320,9 @@ async function applyConfigFieldInternal(
     committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
     committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = true;
+    if (spec.configKey === 'topicStartConfirm') {
+      committedTopicStartConfirm = entry.topicStartConfirm === true ? true : undefined;
+    }
     return { write: true, result: null };
   }, {
     onCommitted: () => {
@@ -1245,7 +1346,16 @@ async function applyConfigFieldInternal(
         if (!isCodexServiceTierCliId(cliSelection.cliId)) currentConfig.serviceTier = undefined;
         if (!isBackendVariantCliId(cliSelection.cliId)) currentConfig.modelBackendVariant = undefined;
         if (clearedRemoteOptions.modelBackendVariant) currentConfig.modelBackendVariant = undefined;
-        if (clearedRemoteOptions.reasoningEffort) currentConfig.reasoningEffort = undefined;
+        if (clearedRemoteOptions.reasoningEffort || clearedIncompatibleEffort) currentConfig.reasoningEffort = undefined;
+      }
+      if (syncReasoningEffortMemory) {
+        getBot(larkAppId).config.reasoningEffort = committedReasoningEffort;
+      }
+      if (syncModelMemory) {
+        getBot(larkAppId).config.model = committedModel;
+      }
+      if (syncModelBackendVariantMemory) {
+        getBot(larkAppId).config.modelBackendVariant = committedModelBackendVariant;
       }
       if (qoderMemoryPublish) {
         const committedBot = getBot(larkAppId);
@@ -1258,6 +1368,11 @@ async function applyConfigFieldInternal(
         const currentBot = getBot(larkAppId);
         currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
         currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
+      }
+      if (spec.configKey === 'topicStartConfirm') {
+        // Publish the committed value in lock/commit order so a delayed older
+        // write cannot resurrect a value a newer write already changed.
+        getBot(larkAppId).config.topicStartConfirm = committedTopicStartConfirm;
       }
       if (spec.configKey === 'autoApprovePermissionRequests') {
         // A losing card/Desktop rollback may only precede this explicit write,
@@ -1279,8 +1394,15 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'env' || spec.configKey === 'envUnset') {
     // Published to the current registry object in onCommitted, in commit order.
     // A delayed older call must not assign its captured value after unlocking.
-  } else if (effective === null && spec.configKey !== 'qoderPermissionMode') {
-    // qoderPermissionMode memory is published in commit order via onCommitted.
+  } else if (spec.configKey === 'topicStartConfirm') {
+    // Published to the current registry object in onCommitted, in commit order.
+    // A delayed older call must not assign its captured value after unlocking.
+  } else if (effective === null && spec.configKey !== 'qoderPermissionMode'
+      && spec.configKey !== 'reasoningEffort' && spec.configKey !== 'model'
+      && spec.configKey !== 'modelBackendVariant') {
+    // qoderPermissionMode / reasoningEffort / model / modelBackendVariant memory
+    // is published in commit order via onCommitted. A delayed older write must
+    // not resurrect a value a newer concurrent commit already changed.
     (bot.config as any)[spec.configKey] = undefined;
   } else if (spec.kind === 'boolean') {
     if (spec.configKey === 'replyCardRecap') {
@@ -1296,14 +1418,25 @@ async function applyConfigFieldInternal(
   } else if (spec.configKey === 'qoderPermissionMode') {
     // Memory is published in commit order via onCommitted (see above); assigning
     // here post-lock could apply an older call after a newer concurrent commit.
+  } else if (spec.configKey === 'reasoningEffort') {
+    // The reconciled effort is published in commit order via onCommitted
+    // (committedReasoningEffort); a post-lock assignment here could let a stale
+    // older write overwrite a newer model-switch cleanup after the lock releases.
+  } else if (spec.configKey === 'model') {
+    // The committed model is published in commit order via onCommitted
+    // (committedModel); a delayed older model write must not clobber a newer
+    // base/tier switch in live memory after the lock releases.
+  } else if (spec.configKey === 'modelBackendVariant') {
+    // The committed backend variant is likewise published only via onCommitted
+    // (committedModelBackendVariant); a post-lock enum/null assignment here
+    // could invert a newer value/clear commit (TraeX/remote-runner interleaving).
   } else {
     (bot.config as any)[spec.configKey] = effective;
   }
-  // CLI selection cleanup (reasoning/service-tier/backend-variant/remote
-  // options) is published in onCommitted against the CURRENT registry object.
-  // qoderPermissionMode memory is likewise published in onCommitted in order.
-  if (!cliSelection && clearedRemoteOptions.modelBackendVariant) bot.config.modelBackendVariant = undefined;
-  if (!cliSelection && clearedRemoteOptions.reasoningEffort) bot.config.reasoningEffort = undefined;
+  // Model/effort/backend-variant reconciliation clears are all published in
+  // onCommitted against the CURRENT registry object in commit order; do not
+  // repeat them here on the captured bot, where a delayed continuation could
+  // overwrite a newer commit (reverse-interleave regression).
   const cleared = formatClearedRemoteRunnerOptions(clearedRemoteOptions) ? clearedRemoteOptions : undefined;
   const newText = spec.kind === 'cli'
     ? cliSelection ? selectionKeyForBot(cliSelection.cliId, cliSelection.wrapperCli, cliSelection.cliLaunchMode) : oldText
@@ -1322,8 +1455,8 @@ async function applyConfigFieldInternal(
       logger.warn(`[config:${larkAppId}] failed to refresh sandbox feedback policy: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (spec.configKey === 'steward' || spec.configKey === 'cliId') {
-    syncAntigravityBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
+  if (spec.configKey === 'steward' || spec.configKey === 'cliId' || spec.configKey === 'cliConfigDir') {
+    syncStewardBoardSyncHooks(() => loadBotConfigsCached({ strictRead: true }));
   }
   if (spec.configKey === 'ownerGroupFollow') {
     try { notifyOwnerGroupFollowChanged(larkAppId); } catch { logger.warn('[owner-group-follow] config reconciliation failed'); }
@@ -1672,7 +1805,7 @@ export type CoerceResult =
   | { ok: true; value: unknown }
   // A few reasons carry detail (e.g. which keys were rejected), so this is a
   // union of literals plus those prefixed forms rather than a closed literal set.
-  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
+  | { ok: false; reason: 'invalid_bool' | 'invalid_enum' | 'invalid_cli' | 'invalid_dir' | 'invalid_number' | 'invalid_json' | 'invalid_env' | 'reserved_env' | 'empty' | 'too_long' | `invalid_mojo_config: ${string}` | `invalid_herdr_config: ${string}` | `invalid_remote_runner_config: ${string}` | `invalid_trigger_user_auth: ${string}` | `invalid_external_actor_authorization: ${string}` | `invalid_no_progress_notify: ${string}` | `invalid_execution_concurrency: ${string}` | `invalid_prompt_cache: ${string}` | `invalid_bot_loop_breaker: ${string}` | `invalid_provider_recovery: ${string}` | `invalid_idle_auto_compact: ${string}` | `invalid_auto_compact: ${string}` | `invalid_steward: ${string}` | `invalid_task_routing: ${string}` | `invalid_super_agent: ${string}` | `invalid_feedback_presentation: ${string}` | `invalid_streaming_card_command_buttons: ${string}` | 'invalid_claude_advisor_button_model' | 'invalid_reply_footer_template' | 'invalid_open_api_base_url' | 'invalid_idle_spin_suspend' };
 
 /** herdr 块全部可写字段；与 normalizeHerdrBackendConfig 接受的键必须一致（有 parity 测试）。 */
 export const HERDR_FIELD_NAMES = ['sessionName', 'placement', 'workspace', 'tab', 'splitDirection', 'chatTypes'] as const;
@@ -1748,6 +1881,10 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
   }
   if (spec.kind === 'number') {
     const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+    if (spec.configKey === 'replyCardMermaidMaxWidth') {
+      return String(raw ?? '').trim() && validMermaidLimit('replyCardMermaidMaxWidth', n)
+        ? { ok: true, value: n } : { ok: false, reason: 'invalid_number' };
+    }
     return isConfigNumberInRange(spec, n) ? { ok: true, value: n } : { ok: false, reason: 'invalid_number' };
   }
   if (spec.configKey === 'openApiBaseUrl') {
@@ -1759,6 +1896,10 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
   if (spec.configKey === 'claudeAdvisorButtonModel') {
     const model = normalizeClaudeAdvisorButtonModel(s);
     return model ? { ok: true, value: model } : { ok: false, reason: 'invalid_claude_advisor_button_model' };
+  }
+  if (spec.configKey === 'replyFooterTemplate') {
+    const template = normalizeReplyFooterTemplate(s);
+    return template ? { ok: true, value: template } : { ok: false, reason: 'invalid_reply_footer_template' };
   }
   if (spec.configKey === 'env') {
     // JSON object, `{"env":{...}}` settings snippet, or dotenv/shell lines (see
@@ -2065,7 +2206,7 @@ export function getConfigCardData(larkAppId: string, modelChoices: readonly stri
       // backendType is not written (the common config), and a non-remote CLI
       // resolved onto a remote backend reconciles to the daemon default / pty.
       // Pass cfg.mojo so a provably-remote mojo session is exempt too.
-      const backendType = resolvePairedBackendId(cfg.cliId, cfg.backendType, config.daemon.backendType) ?? 'pty';
+      const backendType = resolvePairedBackendId(cfg.cliId, cfg.backendType, config.daemon.backendType) ?? 'tmux';
       const localApplies = localSandboxApplies(backendType, cfg.mojo);
       // The worker's spawn gate, exactly: even a LOCAL backend may refuse a file
       // sandbox (herdr / zellij / zmx / orca; local mojo without a remote

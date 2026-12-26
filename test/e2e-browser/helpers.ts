@@ -1727,7 +1727,10 @@ export async function waitForStreamingCard(
     const tag = msgHint ? messageTag(msgHint) : '';
     await waitForCardButtons(
       {
-        cardShown: async () => (await pageTextCount(page, '打开 Web 终端')) > 0,
+        // The close button is always rendered on the streaming card (the compact
+        // terminal entry is also in the primary row, but 关闭会话 stays a stable
+        // signal across statuses).
+        cardShown: async () => (await pageTextCount(page, '关闭会话')) > 0,
         nudge: async () => {
           await revealNewMessages(page);
           if (tag) await clickDirectStartAfter(page, tag);
@@ -1744,10 +1747,15 @@ export async function waitForStreamingCard(
     );
   }
 
-  // Step 5: Wait for streaming card.
+  // Step 5: Wait for streaming card. Identify it by the status header and the
+  // stable session controls (关闭会话 etc.). The Web terminal button is NOT a
+  // universal prerequisite: it is omitted when there is no terminal URL or the
+  // terminal button is hidden (hiddenStreamingCardButtons). Its first-position
+  // contract is asserted only by the terminal-specific suite / unit tests.
   await agent.aiWaitFor(
     '主内容区正在显示的测试话题里出现当前会话的流式卡片；' +
-      '卡片主行必须带有"打开 Web 终端"、"压缩"、"停止"或"关闭会话"这类会话操作按钮' +
+      '卡片带有"压缩"、"停止"、"重启"或"关闭会话"这类会话操作按钮（"关闭会话"通常稳定存在）；' +
+      'Web 终端按钮可能因无终端链接或被配置隐藏而不出现，不能把它当作卡片存在的前提；' +
       '（"显示输出"等低频操作收在下方默认折叠的"更多操作"里，看不到是正常的）；' +
       '卡片标题包含"启动中"、"工作中"、"等待输入"或"正在分析"之一，或正文已经出现 Codex 的 usage/rate limit/model switch 提示；' +
       '"项目仓库管理"和"直接开启会话"的仓库选择卡不能算作流式卡片',
@@ -2328,7 +2336,8 @@ export async function showStreamingOutput(
   opts?: { reopen?: () => Promise<void> },
 ): Promise<void> {
   const cardClause =
-    '主内容区正在显示的测试话题里，当前会话的流式卡片（主行带"打开 Web 终端"和"关闭会话"的那张，可能在 ACK 文本气泡上方）。' +
+    '主内容区正在显示的测试话题里，当前会话的流式卡片（带"关闭会话"等会话操作按钮的那张，可能在 ACK 文本气泡上方；Web 终端按钮可能因无链接或被隐藏而不存在，不要把它作为识别前提）。' +
+    '"显示输出"在下方"更多操作"折叠面板里。' +
     '不要把文本气泡右侧的点赞、复制、转发或更多选项当成卡片按钮。';
   const moreHeader = () => lastVisible(page.getByText(MORE_ACTIONS_LABEL, { exact: true }));
   // The ACK text bubble is the last item after a successful reply, so "the

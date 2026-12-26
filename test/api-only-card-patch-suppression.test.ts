@@ -99,4 +99,15 @@ describe('API-only: aux-UI card patch produces zero Feishu calls', () => {
     expect(scheduleCardPatch(ds, JSON.stringify({ type: 'streaming', content: 'x' }))).toBe(true);
     expect(updateMessageMock).toHaveBeenCalledTimes(1);
   });
+
+  it('never patches a prior card for a private scheduled execution on a normal bot', () => {
+    getBotMock.mockReturnValueOnce({
+      config: { larkAppId: 'app_normal', larkAppSecret: 's', cliId: 'codex', apiOnly: false },
+      resolvedAllowedUsers: [], botOpenId: 'ou_bot',
+    } as any);
+    const ds = makeNoTransportSession({ larkAppId: 'app_normal', chatId: 'schedule-private:abcdef12:run' });
+    expect(scheduleCardPatch(ds, JSON.stringify({ type: 'streaming', content: 'task progress' }))).toBe(false);
+    expect(updateMessageMock).not.toHaveBeenCalled();
+    expect(sendMessageMock).not.toHaveBeenCalled();
+  });
 });

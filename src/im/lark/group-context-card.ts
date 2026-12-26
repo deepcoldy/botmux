@@ -1,4 +1,5 @@
 import { REPLY_CARD_FOOTER_ELEMENT_ID, REPLY_CARD_FOOTER_MARKER } from './reply-card-footer-signature.js';
+import { REPLY_FOOTER_SESSION_NAME_DELIMITER, repairReplyFooterSessionName } from '../../services/reply-card-render.js';
 import { messages as zhMessages } from '../../i18n/zh.js';
 import { messages as enMessages } from '../../i18n/en.js';
 
@@ -22,6 +23,7 @@ const PURPOSE_BY_LENGTH = new Map(Object.entries(PURPOSE_LENGTH).flatMap(([purpo
 const CHART_PURPOSE_BY_ID = new Map(Object.keys(PURPOSE_LENGTH).map(purpose =>
   [`botmux_group_context_chart_${purpose.replace('-', '_')}`, purpose as GroupContextCardPurpose]));
 const CARRIER = /\u2063{4,}/g;
+const PURPOSE_CARRIER = /(?<!\u2063)\u2063{12,17}(?!\u2063)/g;
 const TRAILING_PURPOSE_CARRIER = /(?<!\u2063)\u2063{12,17}$/;
 const TRAILING_MEDIA_CARRIER = /(?<!\u2063)\u2063{15,17}$/;
 
@@ -55,6 +57,43 @@ export function stripTrailingGroupContextCardPurposeMarker(value: string): strin
 
 export function hasTrailingGroupContextMediaPurposeMarker(value: string): boolean {
   return TRAILING_MEDIA_CARRIER.test(value);
+}
+
+/** Keep a distinct footer signature alongside the purpose carrier. Without it,
+ * B→A flattening cannot distinguish an arbitrary custom-brand footer from an
+ * ordinary footerless body paragraph carrying the same purpose. */
+function stampFooterPurposeCarrier(value: string, marker: string): string {
+  const content = repairReplyFooterSessionName(value).replace(PURPOSE_CARRIER, '');
+  const closing = /<\/font>\s*$/.exec(content);
+  const end = closing?.index ?? content.length;
+  let head = content.slice(0, end);
+  const tail = content.slice(end);
+  const opening = /^<font\b[^>]*>/i.exec(head);
+  const contentStart = opening?.[0].length ?? 0;
+  const insertAtStart = (text: string) => `${head.slice(0, contentStart)}${text}${head.slice(contentStart)}`;
+  // A signature moved in front of a session name touches the name's opening
+  // delimiter (4 + 2). Count that run too, or re-stamping signs the footer
+  // again and the delimiter is lost with the oversized run.
+  const hasSignature = [...head.matchAll(CARRIER)].some(match => match[0].length === REPLY_CARD_FOOTER_MARKER.length
+    || (match.index === contentStart
+      && match[0].length === REPLY_CARD_FOOTER_MARKER.length + REPLY_FOOTER_SESSION_NAME_DELIMITER.length));
+  if (!hasSignature) head = insertAtStart(REPLY_CARD_FOOTER_MARKER);
+
+  // A signature already at the end (recipient-only footers) would merge with
+  // an appended carrier. Move it before the existing visible content instead.
+  const trailingSignature = hasSignature ? /\u2063{4}\s*$/.exec(head) : null;
+  if (trailingSignature) {
+    const before = head.slice(contentStart, trailingSignature.index).replace(/<[^>]+>/g, '').trim();
+    if (before) {
+      head = `${head.slice(0, trailingSignature.index)}${trailingSignature[0].slice(REPLY_CARD_FOOTER_MARKER.length)}`;
+      head = insertAtStart(REPLY_CARD_FOOTER_MARKER);
+    }
+  }
+  // Keep the carrier apart from a run already at the end: the signature of an
+  // empty compatibility footer, or the closing delimiter of a trailing session
+  // name (2 + 13 would read as the runtime purpose).
+  const separator = head.endsWith('\u2063') ? ' ' : '';
+  return `${head}${separator}${marker}${tail}`;
 }
 
 function inlinePurposeCarrier(root: any[], marker: string): boolean {
@@ -151,8 +190,7 @@ export function markGroupContextCardPurpose(card: string | Record<string, any>, 
   const mediaMarker = '\u2063'.repeat(PURPOSE_LENGTH[purpose] + 3);
   const footer = nodes(root).find(node => node.element_id === REPLY_CARD_FOOTER_ELEMENT_ID && typeof node.content === 'string');
   if (footer) {
-    if (footer.content.includes(REPLY_CARD_FOOTER_MARKER)) footer.content = footer.content.replace(CARRIER, marker);
-    else footer.content = footer.content.replace(/(?=<\/font>\s*$)|$/, marker);
+    footer.content = stampFooterPurposeCarrier(footer.content, marker);
   } else if (!inlinePurposeCarrier(root, marker)
     && !inlineMediaPurposeCarrier(root, mediaMarker, 'table')
     && !chartPurposeCarrier(root, purpose)
@@ -160,7 +198,7 @@ export function markGroupContextCardPurpose(card: string | Record<string, any>, 
     && !inlineRuntimePurposeCarrier(root, marker)) {
     // Unsupported custom shapes retain the compatibility carrier.
     root.push({ tag: 'markdown', element_id: REPLY_CARD_FOOTER_ELEMENT_ID, text_size: 'notation',
-      content: `<font color='grey'>${marker}</font>` });
+      content: stampFooterPurposeCarrier("<font color='grey'></font>", marker) });
   }
   return typeof card === 'string' ? JSON.stringify(clone) : clone;
 }
@@ -425,6 +463,8 @@ interface CardAnalysis {
   authored: boolean;
   /** Depth/shape could not be fully analyzed -> fail closed. */
   uncertain: boolean;
+  /** An unrecognized labeled action prevents proving the card is runtime-only. */
+  unknownAction?: boolean;
 }
 
 const EMPTY_ANALYSIS: CardAnalysis = { runtimeSignal: false, authored: false, uncertain: false };
@@ -434,6 +474,7 @@ function combineAnalysis(parts: CardAnalysis[]): CardAnalysis {
     runtimeSignal: parts.some(part => part.runtimeSignal),
     authored: parts.some(part => part.authored),
     uncertain: parts.some(part => part.uncertain),
+    unknownAction: parts.some(part => part.unknownAction),
   };
 }
 
@@ -481,6 +522,9 @@ function normalizeActionLabel(raw: string): string {
  *  a hand-maintained string list. */
 const DESKTOP_ACTION_I18N_KEYS = [
   'card.btn.open_terminal',
+  // #5921：流式状态卡改用精简文案 card.btn.terminal，必须一并纳入，否则
+  // analyzeCardValue 会把这个带链接的运行时控件当成未知动作 / 作者内容。
+  'card.btn.terminal',
   'card.btn.open_writable_terminal',
   'card.btn.get_write_link',
   'card.btn.close_session',
@@ -614,7 +658,7 @@ function analyzeCardValue(value: unknown, depth: number, ctx: CardAnalyzeContext
     if (buttonHasHref(node)) return { runtimeSignal: false, authored: true, uncertain: false };
     if (!rawLabel) return EMPTY_ANALYSIS;
     // Unknown labeled action: cannot prove it is a runtime control -> fail closed.
-    return { runtimeSignal: false, authored: false, uncertain: true };
+    return { runtimeSignal: false, authored: false, uncertain: true, unknownAction: true };
   }
   if (typeof node.tag === 'string' && MEDIA_OR_DATA_TAG.test(node.tag)) {
     return { runtimeSignal: false, authored: true, uncertain: false };
@@ -645,14 +689,12 @@ function analyzeCardValue(value: unknown, depth: number, ctx: CardAnalyzeContext
   return combineAnalysis(childValues.map(child => analyzeCardValue(child, depth + 1, ctx)));
 }
 
-/** Counting-only guard for LEGACY runtime cards that predate purpose markers.
- *  True only when the card is fully analyzable, contains a runtime status/
- *  control signal, and has NO authored text/media/data. Any uncertainty or
- *  authored content makes this false so countSince stays fail-closed. */
-export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
+/** Parse and structurally analyze a legacy card. Returns null for malformed
+ *  input or cards without a renderable root. */
+export function analyzeLegacyCard(rawContent: string): CardAnalysis | null {
   let card: CardNode;
-  try { card = JSON.parse(rawContent); } catch { return false; }
-  if (!card || typeof card !== 'object' || Array.isArray(card)) return false;
+  try { card = JSON.parse(rawContent); } catch { return null; }
+  if (!card || typeof card !== 'object' || Array.isArray(card)) return null;
   if (typeof card.user_dsl === 'string') {
     try {
       const inner = JSON.parse(card.user_dsl);
@@ -660,11 +702,19 @@ export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
     } catch { /* keep outer */ }
   }
   const root = elements(card);
-  if (!Array.isArray(root) || root.length === 0) return false;
-  const analysis = analyzeCardValue(
+  if (!Array.isArray(root) || root.length === 0) return null;
+  return analyzeCardValue(
     { header: card.header, body: card.body, elements: root },
     0,
     { desktop: cardHasDesktopProvenance(card) },
   );
-  return !analysis.uncertain && analysis.runtimeSignal && !analysis.authored;
+}
+
+/** Counting-only guard for LEGACY runtime cards that predate purpose markers.
+ *  True only when the card is fully analyzable, contains a runtime status/
+ *  control signal, and has NO authored text/media/data. Any uncertainty or
+ *  authored content makes this false so countSince stays fail-closed. */
+export function isRuntimeOnlyLegacyCard(rawContent: string): boolean {
+  const analysis = analyzeLegacyCard(rawContent);
+  return Boolean(analysis && !analysis.uncertain && analysis.runtimeSignal && !analysis.authored);
 }

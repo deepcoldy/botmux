@@ -5,7 +5,7 @@
  * (the latest person a turn of this session ran as, else the bot owner).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, rmSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
@@ -45,6 +45,7 @@ const cloudJwt = (who: string, kind = 'cloud', email?: string) =>
   `e30.${Buffer.from(JSON.stringify({ region: 'cn', exp: CLOUD_JWT_EXP, who, kind, ...(email ? { email } : {}) })).toString('base64url')}.fixture`;
 
 let ipc: IpcServerHandle | undefined;
+let fixtureRoot: string;
 let dataDir: string;
 let previousDataDir: string;
 let ds: any;
@@ -55,24 +56,28 @@ let platformGrants: (req: CredentialGrantRequest) => CredentialGrantResult | Pro
 function liveSession(): any {
   const procStart = readAttestedProcessStartIdentity(process.pid);
   return {
-    session: { sessionId: SID, status: 'active', backendType: 'pty', chatId: 'oc_replay', larkAppId: APP },
+    session: { sessionId: SID, status: 'active', backendType: 'tmux', chatId: 'oc_replay', larkAppId: APP },
     larkAppId: APP, chatId: 'oc_replay', workerGeneration: 7,
     worker: { pid: process.pid, killed: false },
     reportedIdentityModel: { model: 'proven', sandboxEngaged: false, loopbackShared: true,
       workerPid: process.pid, workerGeneration: 7, reportedAt: 1 },
-    localProcessAttestation: { backendType: 'pty', workerGeneration: 7, cliPid: process.pid, cliProcStart: procStart },
+    localProcessAttestation: { backendType: 'tmux', workerGeneration: 7, cliPid: process.pid, cliProcStart: procStart },
     managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'om_turn', dispatchAttempt: 1, callerOpenId: ALICE,
       preexistingProcessIdentities: [`${process.pid}:${procStart}`] },
   };
 }
 
 beforeEach(async () => {
-  dataDir = mkdtempSync(join(tmpdir(), 'session-principal-replay-'));
+  fixtureRoot = mkdtempSync(join(tmpdir(), 'session-principal-replay-'));
+  // A normal daemon keeps its shared dispatch secret beside dataDir. Give that
+  // fleet layout a private parent instead of resolving the secret below /tmp.
+  dataDir = join(fixtureRoot, 'data');
+  mkdirSync(dataDir);
   previousDataDir = config.session.dataDir;
   config.session.dataDir = dataDir;
   ds = liveSession();
   botConfig = {
-    larkAppId: APP, larkAppSecret: 'secret', brand: 'feishu', larkToolBinding: true, backendType: 'pty',
+    larkAppId: APP, larkAppSecret: 'secret', brand: 'feishu', larkToolBinding: true, backendType: 'tmux',
     triggerUserAuth: parseTriggerUserAuthConfig({ enabled: true, tools: ['bytedcli', 'lark-cli'], credentialSource: 'platform' }),
   };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === SID ? ds : undefined);
@@ -109,7 +114,7 @@ afterEach(async () => {
   __resetPlatformAuthorizationRequestForTest();
   config.session.dataDir = previousDataDir;
   vi.restoreAllMocks();
-  rmSync(dataDir, { recursive: true, force: true });
+  rmSync(fixtureRoot, { recursive: true, force: true });
 });
 
 /** The caller is a process the daemon cannot place inside the live turn. */
@@ -436,6 +441,41 @@ describe('lark-cli --as user outside the live turn', () => {
     const response = await larkUser();
     expect(response.status).toBe(200);
     expect(response.body).toMatchObject({ ok: true, mode: 'user', appId: 'cli_platform', credential: 'uat-on_alice' });
+  });
+
+  it.each([
+    { change: 'unchanged', expectedStatus: 200 },
+    { change: 'binding-disabled', expectedStatus: 403 },
+    { change: 'headless-added', expectedStatus: 403 },
+    { change: 'stored-chat', expectedStatus: 403 },
+  ] as const)('handles $change during a private session-principal grant', async ({ change, expectedStatus }) => {
+    ds.chatId = 'schedule-private:abcdef12:run';
+    ds.session.chatId = ds.chatId;
+    ds.managedTurnOrigin = undefined;
+    ds.session.identityPrincipalOpenId = ALICE;
+    let releaseGrant!: () => void;
+    const grantGate = new Promise<void>(resolve => { releaseGrant = resolve; });
+    const immediateGrant = platformGrants;
+    platformGrants = async req => { await grantGate; return immediateGrant(req); };
+
+    const pending = larkUser();
+    await vi.waitFor(() => expect(grants).toHaveLength(1));
+    if (change === 'binding-disabled') botConfig.larkToolBinding = false;
+    if (change === 'headless-added') {
+      ds.session.headless = { id: 'hl_11111111-1111-4111-8111-111111111111', source: 'cli' };
+    }
+    if (change === 'stored-chat') ds.session.chatId = 'oc_transferred';
+    releaseGrant();
+    const response = await pending;
+
+    expect(response.status).toBe(expectedStatus);
+    expect(grants).toHaveLength(1);
+    if (expectedStatus === 200) {
+      expect(response.body).toMatchObject({ ok: true, credential: 'uat-on_alice' });
+    } else {
+      expect(response.body.credential).toBeUndefined();
+      expect(JSON.stringify(response.body)).not.toContain('uat-on_alice');
+    }
   });
 
   it('refuses a caller that cannot be traced to the session unless the bot opted into sessionKeyProof', async () => {

@@ -4,6 +4,7 @@ import {
   normalizeRemoteRunnerUsageReport,
 } from '../adapters/backend/remote-runner-protocol.js';
 import type { CardUsageSnapshot } from '../im/lark/md-card.js';
+import { reasoningEffortsForCliModel } from '../services/codex-reasoning-effort.js';
 import type { DaemonSession } from './types.js';
 
 /**
@@ -58,8 +59,15 @@ export function withCardRuntimeIdentity(
     || (effectiveCliId === 'antigravity' && candidate?.cliId === 'antigravity');
   // CLI-local settings can change independently of the frozen launch preference.
   // Suppress the saved default where it doesn't represent the live effort.
-  const reasoningEffort = (effectiveCliId !== 'grok' ? ds.activeReasoningEffort?.trim() : undefined)
+  const fallbackEffort = (effectiveCliId !== 'grok' ? ds.activeReasoningEffort?.trim() : undefined)
     || (!strictEffort ? ds.session.reasoningEffort?.trim() : undefined);
+  // Antigravity encodes tiers in model ids; Linbo local/peer models accept no
+  // effort flag. Both may retain a preference for a later compatible model, but
+  // a kept-but-not-sent level must not be reported as the running one.
+  const filtersEffortByRuntimeModel = effectiveCliId === 'antigravity' || effectiveCliId === 'linbo';
+  const reasoningEffort = filtersEffortByRuntimeModel && fallbackEffort
+    && !(reasoningEffortsForCliModel(effectiveCliId, runtimeModel) as readonly string[]).includes(fallbackEffort)
+    ? undefined : fallbackEffort;
   const remoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner';
   const remoteUsage = remoteRunner ? normalizeRemoteRunnerUsageReport(ds.session.remoteRunnerUsage) : undefined;
   const remoteState = remoteRunner ? normalizeRemoteRunnerBackendState(ds.session.remoteBackendState) : undefined;

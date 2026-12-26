@@ -17,7 +17,7 @@ describe('host workspace resolver', () => {
     const sub = join(root, 'src'); mkdirSync(sub);
     const alias = join(dir(), 'alias'); symlinkSync(root, alias);
     const resolve = createWorkspaceResolver(() => 'host-a');
-    const [a, b, c, d] = await Promise.all([resolve(root, 'pty'), resolve(sub, 'tmux'), resolve(alias, 'zellij'), resolve(sub, 'hc')]);
+    const [a, b, c, d] = await Promise.all([resolve(root, 'hc'), resolve(sub, 'tmux'), resolve(alias, 'zellij'), resolve(sub, 'hc')]);
     expect(a).toMatchObject({ kind: 'git', branch: 'main', state: 'resolved' });
     expect(b.rootPath).toBe(a.rootPath); expect(c.rootPath).toBe(a.rootPath); expect(d.rootPath).toBe(a.rootPath);
   });
@@ -26,18 +26,18 @@ describe('host workspace resolver', () => {
     git(root, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', 'commit', '--allow-empty', '-m', 'init');
     const linked = join(dir(), 'linked'); git(root, 'worktree', 'add', '--detach', linked);
     const resolve = createWorkspaceResolver(() => 'host');
-    const a = await resolve(root, 'pty'); const b = await resolve(linked, 'tmux');
+    const a = await resolve(root, 'hc'); const b = await resolve(linked, 'tmux');
     expect(b.kind).toBe('git'); expect(b.rootPath).not.toBe(a.rootPath); expect(b.branch).toBeUndefined();
   });
   it('returns explicit directory and missing fallbacks and caches concurrent calls', async () => {
     const root = dir(); const resolve = createWorkspaceResolver(() => 'host');
-    const [a, b] = await Promise.all([resolve(root, 'pty'), resolve(root, 'pty', true)]);
+    const [a, b] = await Promise.all([resolve(root, 'hc'), resolve(root, 'hc', true)]);
     expect(a).toBe(b); expect(a).toMatchObject({ kind: 'directory', state: 'resolved' });
-    expect(await resolve(join(root, 'missing'), 'pty')).toMatchObject({ state: 'missing', kind: 'directory' });
+    expect(await resolve(join(root, 'missing'), 'hc')).toMatchObject({ state: 'missing', kind: 'directory' });
   });
   it('does not probe remote or unknown backend paths even when they exist locally', async () => {
     const root = dir(); git(root, 'init'); const resolve = createWorkspaceResolver(() => 'host');
-    for (const backend of ['riff', 'mojo', undefined]) expect(await resolve(root, backend)).toEqual({
+    for (const backend of ['pty', 'riff', 'mojo', undefined]) expect(await resolve(root, backend)).toEqual({
       sourceId: 'host', kind: 'unknown', state: 'unsupported',
     });
   });

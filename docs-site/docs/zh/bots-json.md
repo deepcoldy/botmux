@@ -379,6 +379,10 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `defaultWorkingDirAutoWorktree` | 配合 `defaultWorkingDir`（须是 git 仓库）：每个新会话先基于远端默认分支建一个独立 worktree 再启动。建失败时直接用 `defaultWorkingDir` |
 | `botToBotSameDir` | 默认开启：被 @ 进一个已经有其它 bot 在工作的话题时，沿用对方的目录，不再弹选仓库卡片。设 `false` 关闭 |
 
+普通话题如果一直用机器人的默认目录，下次重新启动 CLI 时会跟随最新配置。重新连接仍在运行的终端时，目录保持不变。用 `/cd`、`/repo <目录>` 或选仓卡片指定目录后，会话会一直使用你选的目录，即使它恰好是当时的默认目录。
+
+旧版没有记录目录来源。如果新旧路径都是同一安装根下同一机器人的 `versions/<40 位小写十六进制提交号>/bots/<机器人目录>`，仅版本号不同，旧话题会自动切换。过去手动选过这个版本目录的会话也会切换。其他旧路径保持不变。
+
 ## 会话与运行
 
 | 字段 | 说明 |
@@ -503,6 +507,8 @@ botmux 用 app-server 协议运行 Codex 时，拿不到 Codex App 内置的 Chr
 | `codexAuthSync` | Codex 登录策略：`shared`（默认）沿用全局登录；`isolated` 始终用这个 bot 自己的 `CODEX_HOME`，不读也不复制全局凭证 |
 | `triggerUserAuth` | 默认关闭。开启后，会话里的 `lark-cli` 等工具以「发这条消息的人」自己的授权调用；没授权的人会收到授权链接 |
 | `larkToolBinding` | 默认开启：会话里的 `lark-cli` 默认用当前 bot 的应用身份调用，可用 `--as user`、`--profile` 切换。设 `false` 完全不注入 bot 凭据 |
+| `docCommentEditPolicy` | 文档评论里 `@bot` 时谁可直接修改文档正文：`owner`（默认，仅主人）、`allowed-users`（允许名单成员）、`doc-editors`（核验具备文档编辑权限的评论人）、`always`（始终允许）。即时生效 |
+| `docCommentNotifyOwner` | 默认开启：非 bot owner 在云文档评论里 `@bot` 时先私信通知 owner（通知失败则拒答）。设 `false` 关闭通知，直接回复。即时生效 |
 
 > ZMX 后端没法执行文件沙盒，开着沙盒的配置组合会直接拒绝启动，见 [ZMX 后端](/zmx)。
 
@@ -598,8 +604,14 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 
 | 字段 | 说明 |
 |------|------|
+| `replyCardMermaid` | 在飞书最终答复中渲染 Mermaid 图，默认关闭。需要 Linux 隔离渲染环境，见[安装说明](./cards.md#reply-mermaid)。 |
+| `replyCardMermaidMaxDiagrams` | 每次最终答复的不同图表上限，1–32，默认 4。 |
+| `replyCardMermaidTimeoutSeconds` | 渲染及上传的总等待时间，1–60 秒，默认 10 秒。 |
+| `replyCardMermaidCacheHours` | 图片键缓存有效期，0–720 小时，默认 168 小时，0 关闭缓存。 |
+| `replyCardMermaidMaxWidth` | 默认 360 px。278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。点击图片可预览，调整宽度不影响缓存。持久化主队列（durable primary）只保存一种版式，入队时始终使用全宽图片 |
 | `replyCardMode` | `legacy`（默认）：进度和答复分开发；`unified`：同一轮的进度、工具调用和最终答复都更新在一张卡里。支持未开沙盒的 Claude Code / Codex / Grok / TraeX / Pi / Kimi 普通会话，从下一轮生效 |
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
+| `replyCardFinalAsNewMessageAfterMs` | 仅 `unified`，默认关闭：从提问到答完超过这个时长，最终答复就另发一条新消息，不再更新进已经发出的卡，因为飞书更新卡片不会提醒任何人。单位毫秒，范围 0 到 7 天，如 `300000`（5 分钟）；`0` 表示总是另发。没超过的，答复仍写进原卡。时间从每条提问各自算起，排队的追问也一样，守护进程重启不重新计时。另发后原卡收成一行状态加折叠的执行过程，不撤回（`settledReplyCardProcess` 设为 `strip` 时，原卡到点仍会去掉执行过程；设为 `recall` 时仍会撤回）；答复写进原卡时如果被飞书永久拒绝（如卡片已过可编辑时限），没到时长也会另发。失败提示仍更新在原卡里。模型调用 `botmux send --response-kind final` 和 botmux 自动转发的答复都适用。也可用 `/botconfig set replyCardFinalAsNewMessageAfterMs 300000` |
 | `settledReplyCardProcess` | 仅 `unified`：一轮正常结束后，卡里的「📋 执行过程」区过一段时间自动怎么处理。`keep`（默认）原样保留；`strip` 到点把卡改成不带执行过程区，只留答复和页脚；`recall` 到点撤回整张卡（飞书会留一条「撤回了一条消息」的灰条），**仅当**这一轮的答复已经作为独立消息发出（如 `botmux send --response-kind final`）、或 AI 判断无需回复（`BOTMUX_NOTHING_TO_SEND`，卡上本来就没有答复）时才撤，否则退化为 `strip`。失败、已停止、等待输入、还有待回答的提问、oncall 群里的卡一律不动；进行中的卡不受影响。也可用 `/botconfig set settledReplyCardProcess strip` |
 | `settledReplyCardProcessDelayMs` | 上一项生效前等多久（要整张撤回的卡改用下面的 `settledReplyCardRecallDelayMs`），从轮次结束算起，单位毫秒，默认 `600000`（10 分钟），范围 0 到 7 天。延迟设得很短（几秒以内）时，晚到的下一步提示或答复可能赶上已撤回的卡，建议保持分钟级。守护进程重启后，还没到期的卡按剩余时间补上，已到期不超过 24 小时的立刻处理；到期更久的卡保持原样 |
 | `settledReplyCardRecallDelayMs` | `recall` 要整张撤回的卡（AI 判断无需回复、或答复已作为独立消息发出）单独的延迟，单位毫秒，默认 `10000`（10 秒），范围同上。这类卡留在话题里最容易让人困惑，所以默认比上一项短得多；到点时如果卡里已经有了答复（答复晚到），不会提前收起，改按上一项的延迟处理。撤回走飞书公开的撤回消息接口，会话里会留一行「撤回了一条消息」 |
@@ -642,11 +654,14 @@ Dashboard 的「Bot 配置 → 消息卡片 → 实时卡片按钮」可以直�
 | `replyFooterBrand` | 开 | 品牌签名，仍受 `brandLabel` 和全局签名开关约束 |
 | `replyFooterConsole` | 开 | 页脚的平台控制台入口；仅远程访问开启、绑定中心平台且品牌签名显示时出现，关闭不影响远程访问终端能力 |
 | `replyFooterModel` | 开 | 最终答复页脚和飞书动态单卡处理中摘要行的模型名、思考强度和后端规格 |
-| `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示 |
+| `replyFooterUsage` | 开 | 页脚里的用量，只在 `usageDisplay: "footer"` 时显示（或与 `costDisplay` / `replyFooterTokens` / `replyFooterTemplate` 配合） |
+| `replyFooterTokens` | 关 | 在回复页脚展示会话累计 Token 消耗（`累计 ↑… ↓…`）与缓存命中率（`缓存命中 …%`）；独立于 `usageDisplay`，不泄露上下文占用或账号额度，仍受 `replyFooterEnabled` / `replyFooterUsage` 约束 |
+| `replyFooterTemplate` | 关（默认布局） | 自定义回复页脚模板（≤256 字符），支持 `{model}`、`{cost}`、`{tokens}`、`{tokensRaw}`、`{inputTokens}`、`{outputTokens}`、`{cacheHit}`、`{cacheHitPct}`、`{context}`、`{quota}`、`{credits}`、`{extension}`、`{waiting}`、`{duration}`、`{timing}`、`{usage}`、`{session}`、`{contextSharing}`、`{brand}`、`{console}`、`{extra}`（对应 `botmux send --footer-extra`）；空值段与空括号自动折叠，收件人固定在末尾 |
 | `replyFooterRecipients` | 开 | 「发送给」以及对应的 @ 通知；正文里的 @ 不受影响 |
-| `replyFooterSession` | 关 | 会话 ID 前 8 位，如 `sid: a1b2c3d4`。没有会话 ID 时省略 |
+| `replyFooterSession` | 关 | 会话名；本会话有名字时只显示名字，没有名字时显示会话 ID 前 8 位，发出本会话话题时换回短 ID；没有可用短 ID 时省略 |
+| `replyFooterContextSharing` | 开 | 回复页脚和实时状态卡显示本机器人在本群的上下文共享状态；私聊不显示 |
 | `replyFooterVoice` | 开 | 配了语音服务时的「语音总结」按钮 |
-| `replyFooterCompact` | 关 | 精简页脚：缩短品牌和耗时写法、保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
+| `replyFooterCompact` | 关 | 精简页脚：缩短品牌、耗时和推理强度（medium → med、minimal → min），等待时间改用 ⏳ 符号，会话名或短会话 ID（开启 `replyFooterSession` 时）排在最前，保留 @ 提醒，常规完成不再重复状态；开启耗时显示后，等待超过 5 秒才展示等待时间。授权等待、静默和异常处理不受影响 |
 | `showReplyTiming` | 关 | 等待和执行耗时；缺少可靠计时时不显示 |
 
 - 关掉总开关不会清空各项设置，重新打开后恢复原样。所有块都关了或没内容时，整个页脚和分隔线都会省略。

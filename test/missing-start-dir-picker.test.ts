@@ -12,7 +12,6 @@
  *
  * Run: bun x vitest run --project unit test/missing-start-dir-picker.test.ts
  */
-import { cardVisibleText } from './helpers/card-visible-text.js';
 import { afterAll, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const mocks = vi.hoisted(() => {
@@ -70,7 +69,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -133,7 +132,7 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
 
 import { mkdirSync, mkdtempSync, rmSync } from 'node:fs';
 import { join } from 'node:path';
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import { sessionKey } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -185,12 +184,27 @@ function publishedCards(): string[] {
     .map(call => String((call as unknown[])[2]));
 }
 
-function makeManualEvent(rootId: string, path: string) {
+function topicStartControls(cardJson: string, rootId: string, sessionId: string): any[] {
+  const card = JSON.parse(cardJson);
+  const form = card.body?.elements?.find((element: any) => element.tag === 'form' && element.name === 'topic_start');
+  expect(form).toBeDefined();
+  const submit = form.elements.find((element: any) => element.name === 'topic_start_submit');
+  expect(submit?.value).toMatchObject({ action: 'topic_start_submit', root_id: rootId, session_id: sessionId });
+  return form.elements;
+}
+
+function topicStartControl(elements: any[], name: string): any {
+  const control = elements.find(element => element.name === name);
+  expect(control, `startup form control ${name}`).toBeDefined();
+  return control;
+}
+
+function makeManualEvent(rootId: string, path: string, sessionId: string) {
   return {
     operator: { open_id: OWNER },
     action: {
-      value: { action: 'repo_manual_submit', root_id: rootId },
-      form_value: { repo_manual_path: path },
+      value: { action: 'topic_start_submit', root_id: rootId, session_id: sessionId },
+      form_value: { topic_start_path: path },
     },
     context: { open_message_id: CARD_ID },
   };
@@ -203,6 +217,7 @@ function registerTestBot(defaultWorkingDir: string, workingDir?: string): void {
     cliId: 'claude-code',
     allowedUsers: [OWNER],
     defaultWorkingDir,
+    topicStartConfirm: true,
     ...(workingDir ? { workingDir } : {}),
   });
   bot.resolvedAllowedUsers = [OWNER];
@@ -234,15 +249,36 @@ describe('default working dir missing → the repo picker, not a start in that d
     expect(ds.initialStartPending).toBe(false);
     const cards = publishedCards();
     expect(cards).toHaveLength(1);
-    // Manual entry even with an empty scan; no 「直接开启会话」 into the missing dir.
-    expect(cards[0]).toContain('repo_manual_submit');
-    expect(cards[0]).not.toContain('skip_repo');
-    expect(cardVisibleText(cards[0])).toContain(GONE);
-    expect(cards[0]).toContain('不用重发');
+    // Manual entry remains available with an empty scan; the missing default is
+    // not offered as a selectable destination and the opening stays staged.
+    const elements = topicStartControls(cards[0]!, anchor, ds.session.sessionId);
+    expect(topicStartControl(elements, 'topic_start_path').tag).toBe('input');
+    expect(elements.find(element => element.name === 'topic_start_repo')).toBeUndefined();
+    expect(elements.some(element => element.value?.action === 'skip_repo')).toBe(false);
     expect(ds.repoCardMessageId).toBe(CARD_ID);
-    expect(ds.workingDirRecovery?.cardMessageId).toBe(CARD_ID);
+    expect(ds.workingDirRecovery).toBeUndefined();
     // The picker is the staged opening's picker: a restart replaces exactly it.
-    expect(ds.session.pendingRepoSetup).toMatchObject({ mode: 'picker', prompt: OPENING, repoCardMessageId: CARD_ID });
+    expect(ds.session.pendingRepoSetup).toMatchObject({
+      mode: 'picker', requiresConfirmation: true, prompt: OPENING, repoCardMessageId: CARD_ID,
+    });
+  });
+
+  it('restores the legacy missing-directory picker when topicStartConfirm is off', async () => {
+    getBot(APP).config.topicStartConfirm = false;
+    const anchor = 'om_missing_legacy_picker';
+
+    await handleNewTopic(makeEventData(anchor, OPENING), makeCtx(anchor, anchor));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP)) as DaemonSession;
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.session.pendingRepoSetup?.requiresConfirmation).not.toBe(true);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+    const [card] = publishedCards();
+    expect(card).toBeDefined();
+    expect(card).toContain('"action":"repo_manual_submit"');
+    expect(card).not.toContain('"name":"topic_start"');
+    // The missing default is still not a valid direct-start destination.
+    expect(card).not.toContain('"action":"skip_repo"');
   });
 
   it('new topic with projects: the picker lists them, still without 「直接开启会话」', async () => {
@@ -256,13 +292,15 @@ describe('default working dir missing → the repo picker, not a start in that d
     await handleNewTopic(makeEventData(anchor, OPENING), makeCtx(anchor, anchor));
 
     expect(mocks.forkWorker).not.toHaveBeenCalled();
+    const ds = activeSessions.get(sessionKey(anchor, APP)) as DaemonSession;
     const [card] = publishedCards();
-    expect(card).toContain('"key":"repo_switch"');
-    expect(card).toContain('demo (main)');
-    expect(card).not.toContain('skip_repo');
+    const elements = topicStartControls(card!, anchor, ds.session.sessionId);
+    expect(topicStartControl(elements, 'topic_start_repo').options.map((option: any) => option.value)).toContain(join(tmpRoot, 'demo'));
+    expect(topicStartControl(elements, 'topic_start_path').tag).toBe('input');
+    expect(elements.some(element => element.value?.action === 'skip_repo')).toBe(false);
   });
 
-  it('「使用此目录」 on that picker starts the held message in the chosen directory — same session, no resend', async () => {
+  it('confirming a manually entered directory starts the held message in place — same session, no resend', async () => {
     const anchor = 'om_missing_then_manual';
     const chosen = mkdtempSync(join(tmpRoot, 'chosen-'));
     await handleNewTopic(makeEventData(anchor, OPENING), makeCtx(anchor, anchor));
@@ -271,7 +309,7 @@ describe('default working dir missing → the repo picker, not a start in that d
     const cardReply = vi.fn(async () => 'om_card_reply');
 
     await handleCardAction(
-      makeManualEvent(anchor, chosen),
+      makeManualEvent(anchor, chosen, sessionId),
       { activeSessions, sessionReply: cardReply, lastRepoScan: new Map() },
       APP,
     );
@@ -300,8 +338,10 @@ describe('default working dir missing → the repo picker, not a start in that d
     const ds = activeSessions.get(sessionKey(anchor, APP)) as DaemonSession;
     expect(ds.pendingRepo).toBe(true);
     const [card] = publishedCards();
-    expect(card).toContain('repo_manual_submit');
-    expect(card).not.toContain('skip_repo');
+    const elements = topicStartControls(card!, anchor, ds.session.sessionId);
+    expect(topicStartControl(elements, 'topic_start_path').tag).toBe('input');
+    expect(ds.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(ds.pendingPrompt).toBe(OPENING);
   });
 
   it('an initial raw passthrough waits on the same picker instead of running in the missing dir', async () => {
@@ -315,8 +355,9 @@ describe('default working dir missing → the repo picker, not a start in that d
     expect(ds.pendingRepo).toBe(true);
     expect(ds.pendingRawInput).toBe('/goal ship the fix');
     const [card] = publishedCards();
-    expect(card).toContain('repo_manual_submit');
-    expect(card).not.toContain('skip_repo');
+    const elements = topicStartControls(card!, anchor, ds.session.sessionId);
+    expect(topicStartControl(elements, 'topic_start_path').tag).toBe('input');
+    expect(ds.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
   });
 
   it('without a card it says to use /repo and keeps the message for that selection', async () => {
@@ -335,7 +376,9 @@ describe('default working dir missing → the repo picker, not a start in that d
       .filter(call => (call as unknown[])[3] !== 'interactive')
       .map(call => String((call as unknown[])[2]))
       .join('\n');
-    expect(texts).toContain(GONE);
+    expect(ds.pendingPrompt).toBe(OPENING);
+    expect(ds.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(ds.repoCardMessageId).toBeUndefined();
     expect(texts).toContain('/repo');
   });
 

@@ -3,10 +3,10 @@ import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFile
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { execFileSync, spawn, type ChildProcess, type SpawnOptions } from 'node:child_process';
-import { expect, it } from 'vitest';
-import { spawnNodeTsScript } from './helpers/ts-runner.js';
+import { beforeAll, expect, it } from 'vitest';
 import { killProcessTree } from './helpers/process-tree.js';
 import { privateTmuxEnv } from './helpers/private-tmux-env.js';
+import { useWorkerTestModulesCleanup, workerTestModules, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS } from './helpers/worker-test-modules.js';
 import { probeTmuxFunctional } from '../src/setup/ensure-tmux.js';
 import { preferredManagedTmuxSocket, tmuxSocketArgs } from '../src/adapters/backend/tmux-socket.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
@@ -18,6 +18,13 @@ import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 //   turn     idle on the first keystroke → working → [blocked on an
 //            approval → working] → done.
 const tmuxAvailable = probeTmuxFunctional().ok;
+// Precompile src/ once so all three worker spawns skip cold `node --import tsx`
+// transforms on both Vitest and Bun (this harness always spawns Node workers).
+let workerModules: ReturnType<typeof workerTestModules> | undefined;
+useWorkerTestModulesCleanup();
+beforeAll(() => {
+  if (!process.env.BOTMUX_TEST_WORKER_BINARY) workerModules = workerTestModules();
+}, WORKER_TEST_MODULES_SETUP_TIMEOUT_MS);
 const SID = '22222222-3333-4444-8555-666666666666';
 const HEADER = '\x1b[2J\x1b[H\r\n  >_ OpenAI Codex (v0.167.0)\r\n     /tmp/work\r\n';
 const PROVISIONAL = `${HEADER}\r\n\r\n› Ask Codex to do anything\x1b[6;3H`;
@@ -39,7 +46,7 @@ interface Run {
 }
 
 async function withWorker(
-  backendType: 'pty' | 'tmux',
+  backendType: 'tmux',
   cliVersion: string,
   approval: boolean,
   body: (h: Run) => Promise<void>,
@@ -132,7 +139,7 @@ setInterval(() => {
     };
     child = process.env.BOTMUX_TEST_WORKER_BINARY
       ? spawn(process.env.BOTMUX_TEST_WORKER_BINARY, ['__worker'], spawnOptions)
-      : spawnNodeTsScript(resolve('src/worker.ts'), [], spawnOptions);
+      : (workerModules ??= workerTestModules()).spawn(workerModules.path('worker.ts'), [], spawnOptions);
     child.on('message', m => messages.push(m as WorkerToDaemon));
     child.stdout?.on('data', b => logs.push(b.toString()));
     child.stderr?.on('data', b => logs.push(b.toString()));
@@ -169,7 +176,7 @@ setInterval(() => {
 const pasted = (text: string, content: string) => text.split(`\x1b[200~${content}\x1b[201~`).length - 1;
 const readyCount = (messages: WorkerToDaemon[]) => messages.filter(m => m.type === 'prompt_ready').length;
 
-for (const backendType of process.env.BOTMUX_TEST_WORKER_BINARY ? ['tmux'] as const : ['pty', 'tmux'] as const) {
+for (const backendType of ['tmux'] as const) {
   it.skipIf(backendType === 'tmux' && !tmuxAvailable)(`codex ${backendType}: the provisional-composer idle report does not release the first message (#3289)`, async () => {
     await withWorker(backendType, '0.167.0', false, async h => {
       await h.waitFor(() => h.pastesAt('turn-1-start') !== undefined, 'first message written', 30_000);

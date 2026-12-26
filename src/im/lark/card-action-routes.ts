@@ -19,6 +19,7 @@
  */
 import { localeForBot, type Locale } from '../../i18n/index.js';
 import { CLEANUP_SESSION_WORKTREE_ACTION } from './session-worktree-cleanup-card.js';
+import { TOPIC_START_ACTION } from './topic-start-card.js';
 import type { CardActionData, CardHandlerDeps } from './card-handler.js';
 import {
   handleV3GateAction,
@@ -288,6 +289,7 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['skip_repo', { pendingRepoOwnerException: true }],
   ['repo_manual_submit', { pendingRepoOwnerException: true }],
   ['repo_worktree_submit', { pendingRepoOwnerException: true }],
+  [TOPIC_START_ACTION, { pendingRepoOwnerException: true }],
   ['repo_rebuild_worktree', NO_META],
   ['worktree_toggle_mode', NO_META],
   ['retry_last_task', NO_META],
@@ -321,6 +323,7 @@ export const SENSITIVE_CARD_ACTIONS: ReadonlyMap<string, SensitiveCardActionMeta
   ['run_card_command', NO_META],
   // 闲置自动压缩开关（core/idle-auto-compact.ts）：改的是会话持久设置，同样过 canOperate。
   ['toggle_idle_compact', { denyToastKey: 'card.idle_compact.no_permission' }],
+  ['set_codex_app_follow_up_mode', { denyToastKey: 'card.follow_up.no_permission' }],
   // 缓存过期自动压缩开关（core/kimi-cache-expiry.ts）：同样是会话持久设置，过 canOperate。
   ['toggle_kimi_expiry_compact', { denyToastKey: 'card.kimi_expiry_compact.no_permission' }],
   // 本群替身模式开关：写 per-bot + per-chat 运行态设置，同样过 canOperate。

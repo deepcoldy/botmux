@@ -201,6 +201,59 @@ export function __testOnly_resetLarkGate(): void {
 // ─── 错误分类（镜像 ask-card.classifyAskDispatchError，自包含） ────────────────
 
 /**
+ * 判断错误是否为飞书限流 / 频控响应（HTTP 429、通用频控 99991400、单会话频控 230020）。
+ * 排除 230049（消息发送中）、HTTP 5xx 与网络断连，后几类仍走常规重试策略。
+ */
+export function isLarkRateLimitError(err: unknown): boolean {
+  const code = extractLarkBusinessCode(err);
+  if (code === LARK_CODE_FREQUENCY_LIMITED || code === LARK_CODE_CHAT_RATE_LIMITED) return true;
+  const e = err as { response?: { status?: unknown }; status?: unknown } | null | undefined;
+  const status = e?.response?.status ?? e?.status;
+  return status === 429;
+}
+
+/** 是否为限流响应或本 app 熔断冷却（两者都属于调用方应按窗口退避、不硬撞重试的场景）。 */
+export function isLarkRateLimitOrCooldownError(err: unknown): boolean {
+  if (err instanceof LarkCircuitOpenError) return true;
+  if (err && typeof err === 'object' && (err as { name?: unknown }).name === 'LarkCircuitOpenError') return true;
+  return isLarkRateLimitError(err);
+}
+
+/** 进度更新自主退避基数（ms）与无头指数退避上限（ms）。 */
+const PROGRESS_RATE_LIMIT_BASE_MS = 1_000;
+const PROGRESS_RATE_LIMIT_MAX_MS = 30_000;
+
+/**
+ * 计算进度类更新收到 429 / 熔断冷却后的自主退避时长：
+ *   - 熔断开路：优先对齐至下一次半开探测窗口（不绕过全局冷却，也不做 0ms 忙等）；
+ *   - 带 Retry-After / x-ogw-ratelimit-reset 头：遵循服务端重置时间（与网关同上限 cap）；
+ *   - 无头：指数退避 1s, 2s, 4s, 8s, 16s, 30s...
+ */
+export function computeLarkProgressRateLimitBackoffMs(
+  err: unknown,
+  streak: number,
+  now = Date.now(),
+  cfg: Pick<LarkGateConfig, 'circuitProbeIntervalMs' | 'retryMaxMs'> = resolveLarkGateConfig(),
+): number {
+  const maxMs = Math.max(PROGRESS_RATE_LIMIT_MAX_MS, cfg.retryMaxMs * 4);
+  if (err instanceof LarkCircuitOpenError
+    || (!!err && typeof err === 'object' && (err as { name?: unknown }).name === 'LarkCircuitOpenError')) {
+    const openedAt = typeof (err as { openedAt?: unknown }).openedAt === 'number'
+      ? (err as { openedAt: number }).openedAt
+      : now;
+    const remaining = openedAt + cfg.circuitProbeIntervalMs - now;
+    if (remaining > 0) return Math.min(Math.max(100, remaining), maxMs);
+  }
+  const headerMs = larkRetryAfterMs(err);
+  if (headerMs !== undefined) {
+    return Math.min(Math.max(100, headerMs), maxMs);
+  }
+  const safeStreak = Math.max(1, Math.floor(streak));
+  const exp = PROGRESS_RATE_LIMIT_BASE_MS * 2 ** Math.min(safeStreak - 1, 10);
+  return Math.min(exp, PROGRESS_RATE_LIMIT_MAX_MS);
+}
+
+/**
  * 判断错误是否值得重试：
  *   - 命中 TRANSIENT_LARK_CODES 的业务码 → 重试（即使 HTTP 4xx）
  *   - axios 形态：无 response（网络错误）→ 重试；429 / 5xx → 重试；其他 4xx → 不重试
@@ -377,11 +430,20 @@ export async function executeWithLarkGate<T>(
   larkAppId: string,
   op: string,
   fn: () => Promise<T>,
-  options?: { signal?: AbortSignal; retryMaxAttempts?: number; singleAttempt?: boolean },
+  options?: {
+    signal?: AbortSignal;
+    retryMaxAttempts?: number;
+    /** 仅对限流响应（429 / 99991400 / 230020）生效的重试上限（如进度更新传 0，将等待移交给可取消的进度定时器）。 */
+    maxRateLimitRetries?: number;
+    singleAttempt?: boolean;
+  },
 ): Promise<T> {
   const cfg = resolveLarkGateConfig();
   const signal = options?.signal;
   const retryMaxAttempts = options?.retryMaxAttempts ?? cfg.retryMaxAttempts;
+  const maxRateLimitRetries = options?.maxRateLimitRetries !== undefined
+    ? Math.max(0, Math.floor(options.maxRateLimitRetries))
+    : undefined;
   const priorAttemptErrors: unknown[] = [];
   let attempt = 0;
   const throwWithHistory = (err: unknown): never => {
@@ -417,11 +479,14 @@ export async function executeWithLarkGate<T>(
       return result;
     } catch (err) {
       const retryable = isRetryableLarkError(err);
-      if (retryable && !options?.singleAttempt && attempt < retryMaxAttempts) {
+      const effectiveMaxAttempts = isLarkRateLimitError(err) && maxRateLimitRetries !== undefined
+        ? Math.min(retryMaxAttempts, maxRateLimitRetries)
+        : retryMaxAttempts;
+      if (retryable && !options?.singleAttempt && attempt < effectiveMaxAttempts) {
         priorAttemptErrors.push(err);
         const backoffMs = computeBackoffMs(cfg, attempt, err);
         attempt += 1;
-        logger.warn(`[lark-gate] ${larkAppId} retry ${attempt}/${retryMaxAttempts} op=${op} backoff=${backoffMs}ms`);
+        logger.warn(`[lark-gate] ${larkAppId} retry ${attempt}/${effectiveMaxAttempts} op=${op} backoff=${backoffMs}ms`);
         if (signal?.aborted) throwWithHistory(gateAbortError(signal));
         try {
           await sleep(backoffMs, signal);

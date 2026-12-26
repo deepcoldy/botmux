@@ -309,7 +309,7 @@ setInterval(() => {}, 1_000);
       cliId: 'traex',
       cliPathOverride: fakeTraex,
       modelBackendVariant: 'max',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -367,7 +367,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'oh-my-pi',
       cliPathOverride: fakeOmp,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -382,13 +382,12 @@ setInterval(() => {}, 1_000);
     } satisfies DaemonToWorker);
     await waitForLog(child, logs, 'Writing to PTY (flush): "ordinary OMP turn');
 
+    expect(messages.some(message =>
+      message.type === 'final_output' && message.turnId === 'om_omp_turn'), logs.join('')).toBe(false);
+
     appendFileSync(transcriptPath,
       ompTranscriptRecord('u1', null, 'user', 'ordinary OMP turn')
       + ompTranscriptRecord('a1', 'u1', 'assistant', 'OMP final answer', 'stop'));
-
-    await new Promise(resolvePromise => setTimeout(resolvePromise, 2_200));
-    expect(messages.some(message =>
-      message.type === 'final_output' && message.turnId === 'om_omp_turn')).toBe(false);
 
     const finalMessage = await waitForMessage(
       child,
@@ -455,7 +454,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'ebsd',
       cliPathOverride: fakeEbsd,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: '',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -583,7 +582,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -681,7 +680,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -783,7 +782,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId: 'deadbeef-1234-4678-9abc-def01234567a',
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -867,7 +866,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1015,7 +1014,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1048,6 +1047,10 @@ setInterval(() => {}, 1_000);
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
     // Raw worker output alone is insufficient: the old cold start emitted a
     // working frame whose execution had never been bound, so the host refused it.
+    // Wait for the IPC message to be delivered and ingested: the publisher log
+    // can appear before the ordered message handler has pushed the admission
+    // under load (CI #6134 run 51565285767 attempt 1 bun 1/12, got []).
+    await waitForMessage(child, messages, 'turn_execution_started', logs);
     expect(admissions.filter(value => value.type === 'turn_execution_started').map(value => value.kind)).toEqual(['current']);
     expect(admissions, JSON.stringify(admissions)).toContainEqual({ type: 'screen_update', status: 'working', kind: 'current' });
     expect(store.execution(controller.ref, execution.executionId)).toMatchObject({ phase: 'submitting' });
@@ -1144,7 +1147,7 @@ setInterval(() => {
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1243,7 +1246,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1334,7 +1337,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1424,7 +1427,7 @@ setInterval(() => {}, 1_000);
       cliId: 'pi',
       cliPathOverride: fakePi,
       cliSessionId,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1474,7 +1477,7 @@ setInterval(() => {}, 1_000);
     mkdirSync(dataDir, { recursive: true });
     const ds: any = {
       session: { sessionId: 'sid-worker-grok-first-turn', status: 'active', cliId: 'grok', workerGeneration: 1 },
-      initConfig: { cliId: 'grok', backendType: 'pty' },
+      initConfig: { cliId: 'grok', backendType: 'tmux' },
       larkAppId: 'app_test', workerGeneration: 1,
     };
     const store = new SessionContractStore(root, 'app_test');
@@ -1549,7 +1552,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'grok',
       cliPathOverride: fakeGrok,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',
@@ -1793,7 +1796,7 @@ setInterval(() => {}, 1_000);
       workingDir: dataDir,
       cliId: 'mtr',
       cliPathOverride: fakeMtr,
-      backendType: 'pty',
+      backendType: 'tmux',
       prompt: 'hello from argv',
       larkAppId: 'app_test',
       larkAppSecret: 'secret',

@@ -335,7 +335,7 @@ describe('identity fetch refusal reasons', () => {
   };
   const reply = (status: number, body: unknown) => async () => new Response(JSON.stringify(body), { status });
 
-  it.each(['peer_unresolved', 'lineage_unproven', 'identity_decision_missing', 'identity_decision_conflict', 'identity_model_single'])(
+  it.each(['peer_unresolved', 'peer_scan_timeout', 'lineage_unproven', 'identity_decision_missing', 'identity_decision_conflict', 'identity_model_single'])(
     'carries the daemon reason %s of a refusal', async reason => {
       expect(await refusal(reply(403, { schema: CURRENT_EXECUTION_IDENTITY_SCHEMA, status: 'blocked',
         error: 'current_execution_unverified', reason }))).toEqual({ code: 'current_execution_unverified', reason });

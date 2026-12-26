@@ -3,6 +3,18 @@ import { createHash } from 'node:crypto';
 /** A marker carried in the native classic hook child's environment by the
  * engine-owned prompt.submit hook. It never authorizes an IPC request. */
 export const CLAUDE_NATIVE_WAKE_MARKER = 'BOTMUX_CLAUDE_NATIVE_WAKE';
+
+/** One synchronous IPC request waits this long for the current wake attempt. */
+export const NATIVE_WAKE_SYNC_WAIT_MS = 700;
+/** A wake that reached its worker may await one ACK for this long. */
+export const NATIVE_WAKE_ATTEMPT_WINDOW_MS = 3_000;
+/** Total budget for one hook invocation. Two full worker ACK windows plus two
+ * response windows cover a third wake after two maximally slow predecessors.
+ * The same absolute deadline goes to the daemon on every retry; each queued run
+ * gets the smaller of one ACK window and the budget remaining at actual send. */
+export const NATIVE_WAKE_CLAIM_RETRY_MS = 2 * NATIVE_WAKE_ATTEMPT_WINDOW_MS
+  + 2 * NATIVE_WAKE_SYNC_WAIT_MS;
+
 const PROMPT_ID = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i;
 
 export function isClaudeNativeWakeHook(input: {
@@ -18,7 +30,15 @@ export function isClaudeNativeWakeHook(input: {
     && marker === input.prompt_id + ':' + createHash('sha256').update(input.prompt).digest('hex');
 }
 
-/** The scoped environment bridge has been verified on these native releases. */
+/**
+ * The scoped environment bridge was introduced in the verified 2.1.332 line.
+ * Patch releases keep the Mod API contract; a new minor/major still requires a
+ * real compatibility check. Missing/changed Mod APIs produce no marker, so the
+ * classic hook and worker retain their ordinary fail-closed wake path.
+ */
 export function supportsClaudeNativeWakeMod(version: string | undefined): boolean {
-  return /^2\.1\.(332|333|336|337)(?: \(Claude Code\))?$/.test(version?.trim() ?? '');
+  const match = /^2\.1\.(0|[1-9]\d*)(?: \(Claude Code\))?$/.exec(version?.trim() ?? '');
+  if (!match) return false;
+  const patch = Number(match[1]);
+  return Number.isSafeInteger(patch) && patch >= 332;
 }

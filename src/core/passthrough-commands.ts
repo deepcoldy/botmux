@@ -122,7 +122,7 @@ export const SLASH_COMMAND_SHAPE = /^\/[a-z0-9][a-z0-9:_-]*$/;
  * left 11 PTY quick-action buttons that silently did nothing. Any gate deciding
  * "can this CLI receive typed input" must call the predicate below, never
  * hand-write a member of this set. */
-const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff', 'onlyloops', 'linbo']);
+const NO_RAW_PASSTHROUGH_CLI_IDS: ReadonlySet<string> = new Set(['codex-app', 'mira', 'mir', 'dsh', 'dsh-web', 'ebsd', 'minimax', 'atomcode', 'qodercli', 'riff', 'onlyloops', 'linbo']);
 
 /**
  * True for a CLI with no raw-passthrough surface (see
@@ -206,6 +206,33 @@ export function cliSupportsSessionModelAction(
   opts?: { dshRuntime?: 'official' | 'tui' },
 ): boolean {
   return cliId === 'onlyloops' || !cliHasNoRawPassthroughSurface(cliId, opts);
+}
+
+/**
+ * Whether a session model pick is applied through the managed restart's launch
+ * path instead of a raw `/model <slug>` write into the CLI generation that is
+ * about to be torn down. Sending both races the writer's text/Enter window
+ * against restart teardown and can surface a false `raw_input_write_failed`
+ * even though the replacement process already starts with the pinned model.
+ *
+ * - codex / onlyloops: dedicated branches (one-shot native-thread pin apply for
+ *   Codex RPC app-server sessions; framed ACP live switch for OnlyLoops).
+ * - traex: the ordinary tmux/hc respawn argv carries `--model <pin>`. Hybrid
+ *   RPC (`codexRpcInput`) sessions are the exception: their `--remote resume`
+ *   argv deliberately omits `--model` and has no settings/update pin channel
+ *   yet, so they still need the native `/model` write today.
+ *
+ * Other CLIs keep the legacy passthrough + restart path: this predicate only
+ * claims restart application where the launch path was verified to carry the
+ * pin; an unverified resume semantics must not silently lose the native switch.
+ */
+export function modelPickUsesManagedRestart(
+  cliId: string | undefined,
+  opts: { rpcHybrid?: boolean } = {},
+): boolean {
+  if (cliId === 'codex' || cliId === 'onlyloops') return true;
+  if (cliId === 'traex' && opts.rpcHybrid !== true) return true;
+  return false;
 }
 
 /**

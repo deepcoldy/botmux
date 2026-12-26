@@ -377,6 +377,10 @@ Requirements and limits:
 | `defaultWorkingDirAutoWorktree` | Together with `defaultWorkingDir` (must be a git repo): each new session first gets its own worktree based on the remote default branch. Falls back to `defaultWorkingDir` if that fails |
 | `botToBotSameDir` | On by default: when the bot is @-mentioned into a topic where another bot is already working, it reuses that directory instead of showing the repo picker. Set `false` to turn off |
 
+Topics using the bot default pick up the current directory the next time the CLI starts. Reconnecting to a running terminal keeps its directory. Choosing a directory with `/cd`, `/repo <directory>`, or the repo picker pins that choice, even if it matches the current default.
+
+Older sessions did not record how their directory was selected. They follow releases only when the old and current paths share the same installation root and bot name and differ only in the revision in `versions/<40 lowercase hex digits>/bots/<bot name>`. This includes older sessions where someone explicitly chose that exact release directory. Other saved paths stay unchanged.
+
 ## Sessions and runtime
 
 | Field | Description |
@@ -490,6 +494,8 @@ Details in [File sandbox](/en/sandbox).
 | `codexAuthSync` | Codex login policy: `shared` (default) uses the global login; `isolated` always uses this bot's own `CODEX_HOME` and never reads or copies global credentials |
 | `triggerUserAuth` | Off by default. When on, tools such as `lark-cli` in the session run with the authorization of the person who sent the message; people who haven't authorized get an authorization link |
 | `larkToolBinding` | On by default: `lark-cli` in the session uses the current bot's app identity, and `--as user` / `--profile` can switch. `false` injects no bot credentials at all |
+| `docCommentEditPolicy` | Who can trigger direct document edits by mentioning the bot in a Feishu document comment: `owner` (default), `allowed-users`, `doc-editors` (verifies Feishu edit permission, fail-closed), or `always`. Takes effect immediately |
+| `docCommentNotifyOwner` | On by default: DM the bot owner whenever someone else mentions the bot in a document comment (refuses if the DM fails). Set `false` to skip owner notifications and reply directly. Takes effect immediately |
 
 > The ZMX backend can't enforce the file sandbox; sandboxed combinations are refused at startup. See [ZMX backend](/en/zmx).
 
@@ -585,8 +591,14 @@ What the cards look like and what each switch does: see [Live streaming cards](/
 
 | Field | Description |
 |------|------|
+| `replyCardMermaid` | Enable Mermaid in final Feishu replies. Off by default. Requires a [sandboxed Linux renderer](./cards.md#reply-mermaid). |
+| `replyCardMermaidMaxDiagrams` | Distinct diagrams per final reply, 1–32. Default 4. |
+| `replyCardMermaidTimeoutSeconds` | Shared render and upload deadline, 1–60 seconds. Default 10. |
+| `replyCardMermaidCacheHours` | Image key lifetime, 0–720 hours. Default 168. Zero disables caching. |
+| `replyCardMermaidMaxWidth` | Default 360 px. 278–580 px for Mermaid images in Feishu cards. Set to 0 for full width. Click to preview. Width changes reuse cached images. The durable primary outbox stores a single layout and always uses full-width images |
 | `replyCardMode` | `legacy` (default): progress and answer are sent separately; `unified`: a turn's progress, tool calls and final answer all update one card. Works for non-sandboxed Claude Code / Codex / Grok / TraeX / Pi / Kimi sessions, from the next turn |
 | `replyCardShowTools` | `unified` only: `false` hides tool calls on the card; thinking summaries and progress still show |
+| `replyCardFinalAsNewMessageAfterMs` | `unified` only, off by default: once a turn has run this long since its question, the final answer goes out as a new message instead of being edited into the card already on screen, because Lark does not notify anyone when a card is edited. Milliseconds, range 0 to 7 days, for example `300000` (5 minutes); `0` always sends a new message. Faster turns keep the answer on the card. The wait starts at each question, queued follow-ups included, and a daemon restart does not reset it. The original card stays behind as a one-line status plus the collapsed activity, unless `settledReplyCardProcess` says otherwise: `strip` later removes the activity and `recall` withdraws the card. If Lark permanently refuses an answer's card update (for example the card is past its edit window), that answer goes out as a new message even before the wait is over. Failure notices still update the card. Applies to both `botmux send --response-kind final` and answers botmux forwards on its own. Also settable with `/botconfig set replyCardFinalAsNewMessageAfterMs 300000` |
 | `settledReplyCardProcess` | `unified` only: what to do with the "📋 Activity" panel of a normally finished turn after a delay. `keep` (default) leaves it; `strip` re-renders the card without the panel, keeping the answer and footer; `recall` withdraws the whole card (Lark leaves a grey "message recalled" notice) **only when** the answer already went out as its own message (for example `botmux send --response-kind final`) or the turn deliberately sent nothing (`BOTMUX_NOTHING_TO_SEND`, so the card has no answer); otherwise it falls back to `strip`. Failed, stopped, waiting-for-input cards, cards with an unanswered question and cards in oncall groups are never touched; running cards are unaffected. Also settable with `/botconfig set settledReplyCardProcess strip` |
 | `settledReplyCardProcessDelayMs` | How long to wait (cards that `recall` withdraws entirely use `settledReplyCardRecallDelayMs` below), counted from the end of the turn, before the option above applies. Milliseconds, default `600000` (10 minutes), range 0 to 7 days. Very short delays (a few seconds) risk racing a late next-step hint or answer against a card that is already gone; keep it at minutes. After a daemon restart, unprocessed cards that are not yet due are scheduled for their remaining time and cards overdue by at most 24 hours are processed right away; cards overdue for longer stay as they are |
 | `settledReplyCardRecallDelayMs` | Separate delay for cards that `recall` withdraws entirely (the turn deliberately sent nothing, or the answer went out as its own message). Milliseconds, default `10000` (10 seconds), same range as above. These cards are the most confusing ones to leave in a thread, hence the much shorter default; if an answer has landed on the card by the time it fires, the card is not stripped early but handled with the delay above. Recall uses Lark's public recall-message API, which leaves a "message recalled" notice in the chat |
@@ -629,11 +641,14 @@ The footer is the small line at the bottom of an answer card: signature, model, 
 | `replyFooterBrand` | on | Brand signature, still subject to `brandLabel` and the global signature switch |
 | `replyFooterConsole` | on | Platform console entry in the footer; appears only with remote access on, a bound central platform, and the brand signature shown. Turning it off does not affect remote terminal access |
 | `replyFooterModel` | on | Model name, reasoning effort and backend tier in final reply footers and the progress summary of unified Feishu cards |
-| `replyFooterUsage` | on | Usage in the footer; only shows with `usageDisplay: "footer"` |
+| `replyFooterUsage` | on | Usage in the footer; shows with `usageDisplay: "footer"` (or alongside `costDisplay` / `replyFooterTokens` / `replyFooterTemplate`) |
+| `replyFooterTokens` | off | Show session-cumulative token usage (`Total ↑… ↓…`) and cache hit rate (`Cache hit …%`) in reply footers; independent of `usageDisplay` without leaking context or quota metrics, still governed by `replyFooterEnabled` / `replyFooterUsage` |
+| `replyFooterTemplate` | unset (default layout) | Custom reply footer template (≤256 chars) supporting `{model}`, `{cost}`, `{tokens}`, `{tokensRaw}`, `{inputTokens}`, `{outputTokens}`, `{cacheHit}`, `{cacheHitPct}`, `{context}`, `{quota}`, `{credits}`, `{extension}`, `{waiting}`, `{duration}`, `{timing}`, `{usage}`, `{session}`, `{contextSharing}`, `{brand}`, `{console}`, and `{extra}` (from `botmux send --footer-extra`); empty segments and empty brackets collapse automatically, and recipients always stay last |
 | `replyFooterRecipients` | on | "Sent to" and its @ notification; @-mentions in the body are unaffected |
-| `replyFooterSession` | off | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available |
+| `replyFooterSession` | off | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID |
+| `replyFooterContextSharing` | on | Show this bot's context sharing status for the group in reply footers and on the live status card; never shown in DMs |
 | `replyFooterVoice` | on | The "voice summary" button when a voice service is configured |
-| `replyFooterCompact` | off | Compact footer: shorter branding and durations, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
+| `replyFooterCompact` | off | Compact footer: shorter branding, durations and reasoning effort (medium → med, minimal → min), waits use the ⏳ symbol, the session name or short session ID (with `replyFooterSession` on) comes first, keeps @-mentions, and omits the routine completion status. When timing is enabled, waits are shown only after 5 seconds. Authorization waits, silent turns and error handling are unaffected |
 | `showReplyTiming` | off | Wait and run time; omitted when no reliable timing is available |
 
 - Turning the master switch off doesn't clear the individual settings; turning it back on restores them. If every part is off or empty, the footer and divider are left out entirely.

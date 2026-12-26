@@ -5,7 +5,7 @@ import { TraexNativeContinuationTracker } from '../src/core/traex-native-continu
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { ProgramStatusFramingStream } from '../src/utils/program-status-parser.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
-import { TraexAutoModelController, traexAutoModelPreflightEnabled } from '../src/services/traex-auto-model.js';
+import { TraexAutoModelController, traexAutoModelPolicyKey, traexAutoModelPreflightEnabled } from '../src/services/traex-auto-model.js';
 import { traexCapacityQueueVisible, traexModelProgressVisible, traexQueuedTypeAheadVisible } from '../src/adapters/cli/traex.js';
 import { loadWorkerFunction, loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 import { workerSubmitHarness } from './helpers/worker-submit-harness.js';
@@ -447,6 +447,50 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
   });
 
+  it.each([false, true])('flushes a late follow-up after the retired owner completed and a rename settled (resubmit: %s)', async resubmit => {
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const successor = scope.pendingMessages.pop()!;
+    const generation = scope.cliSpawnGeneration;
+    const gate = scope.traexRetiredOwnerIdleGate;
+    scope.traexAutoModelController.markInputSubmitted('previous');
+    scope.currentBotmuxTurnId = undefined;
+    gate.beginOwner({ turnId: 'previous', generation, nativeSequence: 0, nativeTurnOpen: false });
+    scope.retiredTurnIds.add('previous');
+    gate.retire('previous', generation);
+    gate.noteNativeStarted(generation);
+    gate.noteCompleted(generation, 1);
+
+    Object.assign(scope, {
+      pendingSessionRename: 'Example thread',
+      sessionRenamePhase: 'idle',
+      sessionRenameInFlight: () => scope.sessionRenamePhase !== 'idle',
+      armSessionRenameIdleTimeout: vi.fn(),
+      sendRawCommandLineWithRecoveryFence: vi.fn(async () => {}),
+      webTerminalInputWireDirty: () => false,
+    });
+    scope.hasPendingInputForFlush = () => scope.pendingMessages.length > 0 || scope.pendingSessionRename !== null;
+    scope.cliAdapter.buildSessionRenameCommand = (title: string) => `/rename ${title}`;
+    await h.flush();
+    expect(scope.sendRawCommandLineWithRecoveryFence).toHaveBeenCalledWith(scope.backend, '/rename Example thread');
+    expect(scope.sessionRenamePhase).toBe('sent');
+    if (resubmit) {
+      scope.backend.write = vi.fn(() => true);
+      expect(loadWorkerFunction<() => boolean>('resubmitSessionRename', scope)()).toBe(true);
+      expect(scope.backend.write).toHaveBeenCalledWith('\r');
+    }
+
+    // The administrative command returns to the prompt without opening a model turn.
+    scope.sessionRenamePhase = 'idle';
+    scope.isPromptReady = true;
+    scope.pendingMessages.push({ ...successor, queueAfterActiveTurn: true });
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+    expect(scope.pendingMessages).toEqual([]);
+    await h.flush();
+    expect(scope.cliAdapter.writeInput).toHaveBeenCalledOnce();
+  });
+
   it('retains proof for a flush-entry probe but invalidates it for a concrete write cycle', () => {
     const { scope } = idleAdmissionHarness();
     const gate = scope.traexRetiredOwnerIdleGate;
@@ -567,6 +611,45 @@ describe('idle auto-model input after a transient admission refusal', () => {
     expect(scope.isPromptReady).toBe(false);
     expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
     expect(scope.pendingMessages).toHaveLength(1);
+  });
+
+  it('reselects the preferred model when the terminal publishes ready inside a busy flush', async () => {
+    vi.useFakeTimers();
+    const h = idleAdmissionHarness();
+    const { scope } = h;
+    const config = { ...scope.traexAutoModelController.config, reselectPerTurn: true };
+    const controller = new TraexAutoModelController(config, {
+      model: 'backup', nativeSessionId: 'native', waitingOnFinalModel: true,
+      policyKey: traexAutoModelPolicyKey(config),
+    });
+    scope.traexAutoModelController = controller;
+    scope.lastInitConfig.cliSessionId = 'native';
+    scope.isPromptReady = false;
+    scope.activeTurnAuthority.reserve({ turnId: 'previous' });
+    scope.activeTurnAuthority.markStarted({ turnId: 'previous' });
+    scope.flushPending = h.flush;
+    scope.retryTraexAutoModelAdmission = loadWorkerFunction('retryTraexAutoModelAdmission', scope);
+    scope.schedulePostTerminalFenceRecheck = vi.fn();
+    scope.executeTraexAutoModelSwitch = vi.fn(action => controller.commitSwitch(action));
+    scope.cliAdapter.postTerminalPromptFence = true;
+    scope.postTerminalInputIsBlocked = vi.fn(async () => false)
+      .mockResolvedValueOnce(false)
+      .mockImplementationOnce(async () => {
+        // The inner bridge drain observes completion. Its ready edge cannot
+        // start a second flush, and the idle composer never redraws.
+        expect(scope.isFlushing).toBe(true);
+        scope.activeTurnAuthority.releaseExact({ turnId: 'previous' });
+        scope.isPromptReady = true;
+        scope.promptReadyEdges++;
+        await h.flush();
+        return false;
+      });
+
+    await h.flush();
+    await vi.advanceTimersByTimeAsync(200);
+    expect(controller.currentModel()).toBe('core');
+    expect(scope.cliAdapter.writeInput).not.toHaveBeenCalled();
+    expect(scope.pendingMessages[0].turnId).toBe('next');
   });
 
   it('preserves an accepted-ready that arrives after capture invalidation and retries a serial head', async () => {

@@ -277,6 +277,21 @@ describe('POST /api/doc-watches（登记）', () => {
     expect(getDocSubscription(dir, APP, TOKEN)?.commentTriggerMode).toBe('all');
   });
 
+  it('POST 支持直接登记 owner-mention 替身模式并初始化轮询基线状态', async () => {
+    const base = await server();
+    vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
+    vi.spyOn(docComment, 'fetchDocTitle').mockResolvedValue('替身文档');
+    const r = await fetch(`${base}/api/doc-watches`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ docRef: TOKEN, commentTriggerMode: 'owner-mention' }),
+    });
+    expect(r.status).toBe(200);
+    const after = getDocSubscription(dir, APP, TOKEN)!;
+    expect(after.commentTriggerMode).toBe('owner-mention');
+    expect(after.pollBaselineReady).toBe(false);
+  });
+
   it('抓不到标题（fetchDocTitle 按契约 resolve undefined、绝不抛）不阻断登记', async () => {
     const base = await server();
     vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
@@ -393,6 +408,119 @@ describe('PUT 基线重置的写入顺序', () => {
     expect(getDocSubscription(dir, APP, TOKEN)).toMatchObject({
       commentTriggerMode: 'mention-only', pollCursorReplyId: 'ancient', pollBaselineReady: true,
     });
+  });
+});
+
+describe('触发模式能力硬闸（owner / 旧式订阅）', () => {
+  it('ownerless bot POST owner-mention → 400 owner_required 且不落盘', async () => {
+    const base = await server({ allowedUsers: [] });
+    vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
+    const r = await fetch(`${base}/api/doc-watches`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ docRef: TOKEN, commentTriggerMode: 'owner-mention' }),
+    });
+    expect(r.status).toBe(400);
+    expect((await r.json()).error).toBe('owner_required');
+    expect(getDocSubscription(dir, APP, TOKEN)).toBeNull();
+  });
+
+  it('PUT owner-mention 到无 owner 可回落的旧行 → 400 且模式不变', async () => {
+    const base = await server({ allowedUsers: [] });
+    putDocSubscription(dir, APP, sub({ ownerOpenId: undefined }));
+    const r = await fetch(`${base}/api/doc-watches/${TOKEN}`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commentTriggerMode: 'owner-mention' }),
+    });
+    expect(r.status).toBe(400);
+    expect((await r.json()).error).toBe('owner_required');
+    expect(getDocSubscription(dir, APP, TOKEN)!.commentTriggerMode).toBe('mention-only');
+  });
+
+  it('PUT owner-mention 到缺 owner 但本 app 已配 owner 的旧行 → 200 并回填 owner', async () => {
+    const base = await server();
+    putDocSubscription(dir, APP, sub({ ownerOpenId: undefined }));
+    const r = await fetch(`${base}/api/doc-watches/${TOKEN}`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commentTriggerMode: 'owner-mention' }),
+    });
+    expect(r.status).toBe(200);
+    const after = getDocSubscription(dir, APP, TOKEN)!;
+    expect(after.commentTriggerMode).toBe('owner-mention');
+    expect(after.ownerOpenId).toBe('ou_owner_real');
+  });
+
+  it('旧式 subscribe-lark-doc 行 PUT 轮询模式 → 400 legacy_polling_unsupported；mention-only 放行', async () => {
+    const base = await server();
+    putDocSubscription(dir, APP, sub({ managedBy: 'subscribe-lark-doc', ownerOpenId: 'ou_owner_real' }));
+    for (const mode of ['owner-mention', 'all'] as const) {
+      const r = await fetch(`${base}/api/doc-watches/${TOKEN}`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ commentTriggerMode: mode }),
+      });
+      expect(r.status).toBe(400);
+      expect((await r.json()).error).toBe('legacy_polling_unsupported');
+    }
+    expect(getDocSubscription(dir, APP, TOKEN)!.commentTriggerMode).toBe('mention-only');
+    const r = await fetch(`${base}/api/doc-watches/${TOKEN}`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commentTriggerMode: 'mention-only' }),
+    });
+    expect(r.status).toBe(200);
+  });
+
+  it('watch-comment 且有 owner 的行 PUT owner-mention → 200', async () => {
+    const base = await server();
+    putDocSubscription(dir, APP, sub({ ownerOpenId: 'ou_owner_real' }));
+    const r = await fetch(`${base}/api/doc-watches/${TOKEN}`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ commentTriggerMode: 'owner-mention' }),
+    });
+    expect(r.status).toBe(200);
+  });
+
+  it('物理缺 managedBy 的最老记录按 legacy 处理：PUT 轮询 → 400 且 mode/owner/游标/基线全不变', async () => {
+    const base = await server();
+    const row = sub({
+      commentTriggerMode: 'mention-only',
+      ownerOpenId: 'ou_owner_real',
+      pollCursorAt: 123, pollCursorReplyId: 'r1', pollBaselineReady: true,
+    });
+    delete (row as Partial<DocSubscription>).managedBy;
+    putDocSubscription(dir, APP, row);
+    for (const mode of ['owner-mention', 'all'] as const) {
+      const r = await fetch(`${base}/api/doc-watches/${TOKEN}`, {
+        method: 'PUT', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ commentTriggerMode: mode }),
+      });
+      expect(r.status, mode).toBe(400);
+      expect((await r.json()).error).toBe('legacy_polling_unsupported');
+      const after = getDocSubscription(dir, APP, TOKEN)!;
+      expect(after.commentTriggerMode).toBe('mention-only');
+      expect(after.ownerOpenId).toBe('ou_owner_real');
+      expect(after.pollCursorAt).toBe(123);
+      expect(after.pollCursorReplyId).toBe('r1');
+      expect(after.pollBaselineReady).toBe(true);
+      expect(after.managedBy).toBeUndefined();
+    }
+  });
+
+  it('POST 重登缺 owner 的旧真实绑定行：回落当前 owner 并迁移为 watch-comment', async () => {
+    const base = await server();
+    putDocSubscription(dir, APP, sub({
+      managedBy: 'subscribe-lark-doc', ownerOpenId: undefined,
+      sessionAnchor: 'oc_realchat', chatId: 'oc_realchat',
+    }));
+    vi.spyOn(docComment, 'resolveDocFile').mockResolvedValue({ fileToken: TOKEN, fileType: 'docx' });
+    vi.spyOn(docComment, 'fetchDocTitle').mockResolvedValue('替身文档');
+    const r = await fetch(`${base}/api/doc-watches`, {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ docRef: TOKEN, commentTriggerMode: 'owner-mention' }),
+    });
+    expect(r.status).toBe(200);
+    const after = getDocSubscription(dir, APP, TOKEN)!;
+    expect(after.ownerOpenId).toBe('ou_owner_real');
+    expect(after.managedBy).toBe('watch-comment');
+    expect(after.commentTriggerMode).toBe('owner-mention');
   });
 });
 

@@ -105,9 +105,16 @@ function runFixtureScript(
 ): Promise<{ status: number | null; stdout: string; stderr: string }> {
   return new Promise((resolveRun, rejectRun) => {
     const compiled = compiledFixtures.get(script);
+    const childEnv = { ...env };
+    // A developer running this suite from inside a managed topic carries hosted
+    // forwarding markers. They are not part of the fixture and would make the
+    // spawned direct CLI conflict with its own local configuration.
+    for (const key of ['BOTMUX_RIFF_HOST_TOOLS', 'BOTMUX_RIFF_HOST_BINDING', 'BOTMUX_LARK_HOSTED', 'BOTMUX_READ_ISOLATION']) {
+      delete childEnv[key];
+    }
     const child = compiled && nodeExecutable
-      ? spawn(nodeExecutable, [compiled, ...args], { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] })
-      : spawnTsScript(script, args, { cwd: repo, env, stdio: ['ignore', 'pipe', 'pipe'] });
+      ? spawn(nodeExecutable, [compiled, ...args], { cwd: repo, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] })
+      : spawnTsScript(script, args, { cwd: repo, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
     liveChildren.add(child);
     let stdout = '';
     let stderr = '';
@@ -239,7 +246,7 @@ function prepareIncomingNormalWrite(
     writeBackend: {},
     writeRpcEngine: undefined,
     writeAdapter: h.scope.cliAdapter,
-    effectiveBackendType: 'pty',
+    effectiveBackendType: 'tmux',
     stuckDetector: undefined,
     noteCliInputWritten: () => {},
     msg: item.content,
@@ -1715,6 +1722,7 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
           'send', '--no-mention', '--response-kind', 'final', ...(kind === 'voice' ? ['--voice'] : []), 'Final answer',
         ], {
           ...process.env,
+          BOTMUX_LARK_HOSTED: undefined,
           PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
           SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
           BOTMUX_SESSION_ID: 'sid', BOTMUX_LARK_APP_ID: 'cli_test',
@@ -1818,7 +1826,8 @@ describe('adversarial regression matrix (crash recovery, multi-destination, priv
       const run = () => runFixtureScript(voiceDocFixture, [
         'send', '--voice', '--no-mention', '--response-kind', 'final', '--reply-to', 'om_A', 'Answer A only',
       ], {
-        ...process.env, PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
+        ...process.env, BOTMUX_LARK_HOSTED: undefined,
+        PATH: [binDir, process.env.PATH].join(delimiter), HOME: root,
         SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
         BOTMUX_SESSION_ID: 'sid', BOTMUX_LARK_APP_ID: 'cli_test', BOTMUX_TURN_ID: 'om_A',
       });

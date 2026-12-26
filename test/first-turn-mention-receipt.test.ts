@@ -66,7 +66,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -126,15 +126,17 @@ vi.mock('../src/im/lark/identity-cache.js', async () => {
 });
 
 import { mkdirSync } from 'node:fs';
-import { registerBot } from '../src/bot-registry.js';
+import { getBot, registerBot } from '../src/bot-registry.js';
 import {
   __testOnly_activeSessions as activeSessions,
   __testOnly_handleNewTopic as handleNewTopic,
   __testOnly_handleThreadReply as handleThreadReply,
 } from '../src/daemon.js';
 import { restorePendingRepoRuntime } from '../src/core/pending-repo-journal.js';
+import { lastRepoScan } from '../src/core/repo-scan-cache.js';
+import { publishTopicStartCard } from '../src/im/lark/topic-start-card.js';
 import { initWorkerPool, promoteQueuedActivationTail, __testOnly_setupWorkerHandlers } from '../src/core/worker-pool.js';
-import { commitRepoSelection } from '../src/im/lark/card-handler.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
 import { t as tr, localeForBot } from '../src/i18n/index.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
 
@@ -224,6 +226,8 @@ function wireFirstFork(): { ds: DaemonSession; turnId: string } {
 }
 
 async function startFirstTurn(data: any, ctx: any): Promise<{ ds: DaemonSession; turnId: string }> {
+  // These cases exercise the immediate opening, which uses a fixed workspace.
+  getBot(APP).config.defaultWorkingDir = '/tmp';
   await handleNewTopic(data, ctx);
   return wireFirstFork();
 }
@@ -231,6 +235,7 @@ async function startFirstTurn(data: any, ctx: any): Promise<{ ds: DaemonSession;
 /** Open a new topic on a bot without a default directory: the opening is
  *  staged behind the repo picker card and nothing is forked yet. */
 async function stageBehindRepoPicker(messageId: string, data = newTopicEvent(messageId, { mentionBot: true })): Promise<DaemonSession> {
+  getBot(APP).config.topicStartConfirm = true;
   mocks.scanMultipleProjects.mockReturnValue([
     { name: 'demo', path: '/tmp', type: 'repo', branch: 'main' },
   ] as any);
@@ -240,6 +245,23 @@ async function stageBehindRepoPicker(messageId: string, data = newTopicEvent(mes
   expect(ds.repoCardMessageId).toBeTruthy();
   expect(forks).toHaveLength(0);
   return ds;
+}
+
+/** Commit through the actual schema-2.0 startup form, not the legacy card helper. */
+async function confirmTopicStartForReceipt(ds: DaemonSession, rootId: string): Promise<void> {
+  await handleCardAction({
+    operator: { open_id: OWNER },
+    action: {
+      value: { action: 'topic_start_submit', root_id: rootId, session_id: ds.session.sessionId },
+      form_value: { topic_start_path: '/tmp' },
+    },
+    context: { open_message_id: ds.repoCardMessageId },
+  }, {
+    activeSessions,
+    sessionReply: vi.fn(async () => 'om_confirm'),
+    lastRepoScan: new Map(),
+  }, APP);
+  expect(ds.pendingRepo).toBe(false);
 }
 
 describe('new-topic first turn: explicit-@ silent receipt', () => {
@@ -307,8 +329,7 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
       cmd.message.content = JSON.stringify({ text: '/repo 1' });
       await handleThreadReply(cmd, newTopicCtx('om_unblock', { anchor: id }));
     } else {
-      await commitRepoSelection({ ds, rootId: id, cardMessageId: ds.repoCardMessageId,
-        larkAppId: APP, activeSessions, sessionReply: vi.fn(async () => 'om_confirm') }, '/tmp', 'demo');
+      await confirmTopicStartForReceipt(ds, id);
     }
     const { turnId } = wireFirstFork();
     silentTerminal(ds, turnId);
@@ -338,8 +359,7 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
       await handleThreadReply(reply, newTopicCtx(id, { anchor: root }));
     }
     expect(ds.session.queuedActivationTail?.map(turn => turn.turnId)).toEqual(followers.map(([id]) => id));
-    await commitRepoSelection({ ds, rootId: root, cardMessageId: ds.repoCardMessageId,
-      larkAppId: APP, activeSessions, sessionReply: vi.fn(async () => 'om_confirm') }, '/tmp', 'demo');
+    await confirmTopicStartForReceipt(ds, root);
     wireFirstFork();
     // Rebuild from the durable FIFO. Mere admission should not arm a receipt.
     expect(ds.turnExplicitMentions?.has('om_mention_follower')).not.toBe(true);
@@ -423,15 +443,7 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
   it('repo picker card: the first turn forked after the selection posts the receipt', async () => {
     const ds = await stageBehindRepoPicker('om_picker_at');
 
-    const started = await commitRepoSelection({
-      ds,
-      rootId: 'om_picker_at',
-      cardMessageId: ds.repoCardMessageId,
-      larkAppId: APP,
-      activeSessions,
-      sessionReply: vi.fn(async () => 'om_confirm'),
-    }, '/tmp', 'demo');
-    expect(started).toBe(true);
+    await confirmTopicStartForReceipt(ds, 'om_picker_at');
     const { turnId } = wireFirstFork();
     expect(turnId).toBe('om_picker_at');
 
@@ -440,12 +452,199 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
     await vi.waitFor(() => expect(receiptTurnIds()).toEqual([turnId]));
   });
 
-  it('text /repo <n>: the first turn forked by the command posts the receipt for the opening', async () => {
+  it.each(['new', 'legacy'] as const)('an empty Codex App bare /t confirmation boots idle for the next real opening (%s journal)', async journal => {
+    const bot = getBot(APP);
+    bot.config.cliId = 'codex-app';
+    bot.config.topicStartConfirm = true;
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    mocks.scanMultipleProjects.mockReturnValue([]);
+    const id = 'om_empty_codex_bare';
+    const event = newTopicEvent(id, { mentionBot: false });
+    event.message.content = JSON.stringify({ text: '/t' });
+    await handleNewTopic(event, newTopicCtx(id));
+    const ds = activeSessions.get(sessionKey(id, APP))!;
+    expect(ds.pendingRepo).toBe(true);
+    if (journal === 'legacy') {
+      ds.session.pendingRepoSetup!.codexAppText = '';
+      expect(restorePendingRepoRuntime(ds)).toBe(true);
+    }
+    expect(ds.pendingCodexAppText).toBeUndefined();
+    await confirmTopicStartForReceipt(ds, id);
+    expect(forks).toHaveLength(1);
+    expect(ds.session.initialUserTurnPending).toBe(true);
+  });
+
+  it('numeric /repo follows the restored card after its in-memory scan cache is lost', async () => {
+    const root = 'om_repo_cache_lost';
+    const ds = await stageBehindRepoPicker(root);
+    lastRepoScan.clear();
+    ds.repoCardMessageId = undefined;
+    ds.session.pendingRepoSetup!.repoCardMessageId = undefined;
+    await publishTopicStartCard(ds, activeSessions, async () => 'om_restored_card');
+    expect(ds.topicStartRepoChoices?.[0]?.path).toBe('/tmp');
+    const repoCmd = newTopicEvent('om_repo_cache_lost_cmd', { mentionBot: false });
+    repoCmd.message.content = JSON.stringify({ text: '/repo 1' });
+    repoCmd.message.root_id = root;
+    await handleThreadReply(repoCmd, newTopicCtx('om_repo_cache_lost_cmd', { anchor: root }));
+    expect(forks).toHaveLength(1);
+  });
+
+  it('does not use a sibling topic scan when the restored picker cannot be published', async () => {
+    const root = 'om_repo_unpublished';
+    const ds = await stageBehindRepoPicker(root);
+    delete ds.topicStartRepoChoices;
+    expect(restorePendingRepoRuntime(ds)).toBe(true);
+    lastRepoScan.set(CHAT, [{ name: 'sibling', path: '/tmp', type: 'repo', branch: 'main' }]);
+    await publishTopicStartCard(ds, activeSessions, async (_anchor, _content, msgType) => {
+      if (msgType === 'interactive') throw new Error('picker unavailable');
+      return 'om_reopen_hint';
+    });
+
+    const repoCmd = newTopicEvent('om_repo_unpublished_cmd', { mentionBot: false });
+    repoCmd.message.content = JSON.stringify({ text: '/repo 1' });
+    repoCmd.message.root_id = root;
+    await handleThreadReply(repoCmd, newTopicCtx('om_repo_unpublished_cmd', { anchor: root }));
+
+    expect(forks).toHaveLength(0);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.topicStartRepoChoices).toBeUndefined();
+  });
+
+  it('uses only visible repository choices for numeric /repo after publishing a card', async () => {
+    const root = 'om_repo_visible_choices';
+    const ds = await stageBehindRepoPicker(root);
+    const visible = { name: 'visible', path: '/tmp', type: 'repo', branch: 'main' } as const;
+    await publishTopicStartCard(ds, activeSessions, async () => 'om_visible_card', {
+      projects: [
+        { ...visible, name: 'filtered', path: `/${'x'.repeat(513)}` },
+        visible,
+      ],
+    });
+    expect(ds.topicStartRepoChoices).toEqual([visible]);
+    const repoCmd = newTopicEvent('om_repo_visible_choices_cmd', { mentionBot: false });
+    repoCmd.message.content = JSON.stringify({ text: '/repo 1' });
+    repoCmd.message.root_id = root;
+    await handleThreadReply(repoCmd, newTopicCtx('om_repo_visible_choices_cmd', { anchor: root }));
+
+    expect(forks).toHaveLength(1);
+    expect(ds.session.workingDir).toBe(visible.path);
+  });
+
+  it.each(['reply', 'persist'] as const)('keeps the visible card and its numeric choices when a refresh fails (%s)', async failure => {
+    const root = `om_repo_refresh_${failure}`;
+    const ds = await stageBehindRepoPicker(root);
+    const oldCard = ds.repoCardMessageId;
+    mocks.scanMultipleProjects.mockReturnValue([
+      { name: 'replacement', path: mocks.dataDir, type: 'repo', branch: 'main' },
+    ] as any);
+    if (failure === 'persist') {
+      mocks.updateSession.mockImplementationOnce(() => { throw new Error('persist unavailable'); });
+    }
+    await publishTopicStartCard(ds, activeSessions, async (_anchor, _content, msgType) => {
+      if (failure === 'reply' && msgType === 'interactive') throw new Error('reply unavailable');
+      return 'om_refresh_failed';
+    });
+    expect(ds.repoCardMessageId).toBe(oldCard);
+    expect(ds.topicStartRepoChoices?.[0]?.path).toBe('/tmp');
+
+    const repoCmd = newTopicEvent(`om_repo_refresh_${failure}_cmd`, { mentionBot: false });
+    repoCmd.message.content = JSON.stringify({ text: '/repo 1' });
+    repoCmd.message.root_id = root;
+    await handleThreadReply(repoCmd, newTopicCtx(`om_repo_refresh_${failure}_cmd`, { anchor: root }));
+    expect(forks).toHaveLength(1);
+    expect(ds.session.workingDir).toBe('/tmp');
+  });
+
+  it('keeps numeric choices isolated between pending topics in the same chat', async () => {
+    getBot(APP).config.topicStartConfirm = true;
+    const alpha = { name: 'alpha', path: '/tmp', type: 'repo', branch: 'main' } as any;
+    const beta = { name: 'beta', path: mocks.dataDir, type: 'repo', branch: 'main' } as any;
+    mocks.scanMultipleProjects
+      .mockReturnValueOnce([alpha, beta])
+      .mockReturnValueOnce([beta, alpha]);
+    await handleNewTopic(newTopicEvent('om_topic_order_a', { mentionBot: true }), newTopicCtx('om_topic_order_a'));
+    await handleNewTopic(newTopicEvent('om_topic_order_b', { mentionBot: true }), newTopicCtx('om_topic_order_b'));
+    const a = activeSessions.get(sessionKey('om_topic_order_a', APP))!;
+    const b = activeSessions.get(sessionKey('om_topic_order_b', APP))!;
+    expect(a.topicStartRepoChoices?.map(project => project.path)).toEqual(['/tmp', mocks.dataDir]);
+    expect(b.topicStartRepoChoices?.map(project => project.path)).toEqual([mocks.dataDir, '/tmp']);
+    expect(lastRepoScan.get(CHAT)?.[0]?.path).toBe(mocks.dataDir);
+
+    const repoCmd = newTopicEvent('om_topic_order_a_cmd', { mentionBot: false });
+    repoCmd.message.content = JSON.stringify({ text: '/repo 1' });
+    repoCmd.message.root_id = 'om_topic_order_a';
+    await handleThreadReply(repoCmd, newTopicCtx('om_topic_order_a_cmd', { anchor: 'om_topic_order_a' }));
+    expect(forks).toHaveLength(1);
+    expect(a.session.workingDir).toBe('/tmp');
+  });
+
+  it.each([true, false])('revalidates explicit /repo authorization after the roster wait (requiresConfirmation=%s)', async requiresConfirmation => {
+    const root = requiresConfirmation ? 'om_repo_revoke_confirmed' : 'om_repo_revoke_legacy';
+    const ds = await stageBehindRepoPicker(root);
+    if (!requiresConfirmation) delete ds.session.pendingRepoSetup!.requiresConfirmation;
+    // An administrator may unblock somebody else's pending topic. The owner
+    // exception must not keep that administrator authorized after revocation.
+    ds.session.ownerOpenId = 'ou_topic_owner';
+    const priorWorkingDir = ds.session.workingDir;
+    const repoCmd = newTopicEvent('om_repo_revoke_msg', { mentionBot: false });
+    repoCmd.message.content = JSON.stringify({ text: '/repo /tmp' });
+    repoCmd.message.root_id = root;
+    let releaseRoster!: (bots: []) => void;
+    mocks.getAvailableBots.mockReturnValueOnce(new Promise(resolve => { releaseRoster = resolve; }));
+    const running = handleThreadReply(repoCmd, newTopicCtx('om_repo_revoke_msg', { anchor: root }));
+    try {
+      await vi.waitFor(() => expect(mocks.getAvailableBots).toHaveBeenCalledOnce());
+      const bot = getBot(APP);
+      bot.config.allowedUsers = ['ou_admin'];
+      bot.resolvedAllowedUsers = ['ou_admin'];
+    } finally {
+      releaseRoster([]);
+      await running;
+    }
+
+    expect(forks).toHaveLength(0);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.session.workingDir).toBe(priorWorkingDir);
+    expect(ds.pendingPrompt).toContain('看一下这条告警');
+    expect(mocks.replyMessage.mock.calls.map(call => String(call[2])).join('\n'))
+      .toContain(tr('daemon.cmd_allowed_users_only', { cmd: '/repo' }, localeForBot(APP)));
+  });
+
+  it('reports a rejected explicit /repo launch and allows a later retry', async () => {
+    const root = 'om_repo_rejected_retry';
+    const ds = await stageBehindRepoPicker(root);
+    const cardId = ds.repoCardMessageId;
+    const priorWorkingDir = ds.session.workingDir;
+    mocks.forkWorker.mockImplementationOnce(() => false);
+    const rejected = newTopicEvent('om_repo_rejected_msg', { mentionBot: false });
+    rejected.message.content = JSON.stringify({ text: '/repo /tmp' });
+    rejected.message.root_id = root;
+    await handleThreadReply(rejected, newTopicCtx('om_repo_rejected_msg', { anchor: root }));
+
+    expect(forks).toHaveLength(0);
+    expect(ds.pendingRepo).toBe(true);
+    expect(ds.session.workingDir).toBe(priorWorkingDir);
+    expect(ds.repoCardMessageId).toBe(cardId);
+    expect(mocks.replyMessage.mock.calls.map(call => String(call[2])).join('\n'))
+      .toContain(tr('card.topic_start.failed', undefined, localeForBot(APP)));
+
+    const retry = newTopicEvent('om_repo_retry_msg', { mentionBot: false });
+    retry.message.content = JSON.stringify({ text: '/repo /tmp' });
+    retry.message.root_id = root;
+    await handleThreadReply(retry, newTopicCtx('om_repo_retry_msg', { anchor: root }));
+    expect(forks).toHaveLength(1);
+    expect(ds.pendingRepo).toBe(false);
+  });
+
+  it.each(['/repo 1', '/repo /tmp'] as const)('text %s: the first turn forked by the command posts the receipt for the opening', async command => {
     const ds = await stageBehindRepoPicker('om_repo_cmd_at');
     // The /repo message itself does not @ the bot: the receipt is owed by the
-    // opening message it unblocks.
+    // opening message it unblocks. An explicit number/path keeps the published
+    // direct-start command semantics rather than reopening the startup form.
     const repoCmd = newTopicEvent('om_repo_cmd_msg', { mentionBot: false });
-    repoCmd.message.content = JSON.stringify({ text: '/repo 1' });
+    repoCmd.message.content = JSON.stringify({ text: command });
     repoCmd.message.root_id = 'om_repo_cmd_at';
     await handleThreadReply(repoCmd, newTopicCtx('om_repo_cmd_msg', { anchor: 'om_repo_cmd_at' }));
     const { turnId } = wireFirstFork();

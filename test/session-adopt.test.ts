@@ -109,6 +109,22 @@ vi.mock('../src/adapters/cli/registry.js', async (importOriginal) => {
   };
 });
 
+// Live-picker expiry cases need an empty discovery result; all other tests keep
+// the real discovery implementation through this static, controllable mock.
+const liveDiscovery = vi.hoisted(() => ({ empty: false }));
+vi.mock('../src/core/session-discovery.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../src/core/session-discovery.js')>();
+  return {
+    ...actual,
+    discoverAdoptableSessions: vi.fn((...args: Parameters<typeof actual.discoverAdoptableSessions>) =>
+      liveDiscovery.empty ? [] : actual.discoverAdoptableSessions(...args)),
+    discoverAdoptableSessionByTarget: vi.fn((...args: Parameters<typeof actual.discoverAdoptableSessionByTarget>) =>
+      liveDiscovery.empty ? undefined : actual.discoverAdoptableSessionByTarget(...args)),
+    excludeOwnedHerdrAdoptTargets: vi.fn((...args: Parameters<typeof actual.excludeOwnedHerdrAdoptTargets>) =>
+      liveDiscovery.empty ? args[0] : actual.excludeOwnedHerdrAdoptTargets(...args)),
+  };
+});
+
 vi.mock('../src/services/codex-app-threads.js', () => ({
   listCodexAppThreads: vi.fn(async () => []),
 }));
@@ -190,8 +206,10 @@ import * as sessionStore from '../src/services/session-store.js';
 import { deleteMessage, getMessageDetail } from '../src/im/lark/client.js';
 import { getBot } from '../src/bot-registry.js';
 import { listCodexAppThreads } from '../src/services/codex-app-threads.js';
+import { rememberNamedPicker } from '../src/services/codex-named-adopt.js';
 import { __setLoopbackTransportForTests } from '../src/core/loopback-fetch.js';
 import { sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 // ─── Helpers ──────────────────────────────────────────────────────────────
@@ -232,6 +250,22 @@ function makeDeps(activeSessions: Map<string, DaemonSession>): CardHandlerDeps {
     sessionReply: vi.fn(async () => 'om_reply_1'),
     lastRepoScan: new Map(),
   };
+}
+
+function makeMixedPersonalLaneSessions() {
+  const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(ROOT_ID, 'read-only');
+  const lane = makeDaemonSession({ worker: null });
+  lane.session.sessionId = 'uuid-read-only-lane';
+  lane.session.personalSubstituteSessionLane = 'read-only';
+  lane.session.substituteReadOnly = { schemaVersion: 1, external: false, trust: 'internal' };
+  lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+  const legacy = makeDaemonSession({ worker: null });
+  legacy.session.sessionId = 'uuid-unrestricted-legacy';
+  const sessions = new Map<string, DaemonSession>([
+    [sessionKey(ROOT_ID, APP_ID), legacy],
+    [sessionKey(runtimeRoutingAnchor, APP_ID), lane],
+  ]);
+  return { lane, legacy, sessions, deps: makeDeps(sessions) };
 }
 
 function makeDisconnectEvent(rootId: string, operatorOpenId = 'ou_user') {
@@ -290,6 +324,7 @@ function flush(): Promise<void> {
 
 describe('Adopt card actions', () => {
   beforeEach(() => {
+    liveDiscovery.empty = false;
     vi.clearAllMocks();
     vi.mocked(getBot).mockReturnValue({
       config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' },
@@ -301,6 +336,9 @@ describe('Adopt card actions', () => {
     vi.mocked(getMessageDetail).mockResolvedValue({
       items: [{ chat_id: 'oc_chat', thread_id: 'omt_adopt_picker' }],
     });
+  });
+  afterEach(() => {
+    liveDiscovery.empty = false;
   });
 
   // ── Disconnect ──────────────────────────────────────────────────────────
@@ -465,15 +503,8 @@ describe('Adopt card actions', () => {
 
   describe('adopt_confirm (live)', () => {
     it('should show error when target CLI has exited', async () => {
-      // Mock discoverAdoptableSessions to return empty (target gone)
-      vi.doMock('../src/core/session-discovery.js', () => ({
-        discoverAdoptableSessions: vi.fn(() => []),
-        // 单 pane 快路径同样解析不到（pane 已经没了），card-handler 会回落全量扫描。
-        discoverAdoptableSessionByTarget: vi.fn(() => undefined),
-        excludeOwnedHerdrAdoptTargets: vi.fn((sessions: unknown[]) => sessions),
-        adoptTargetKey: vi.fn((s: any) => `tmux:${s.tmuxTarget}:${s.cliPid}`),
-        adoptTargetLabel: vi.fn(() => ''),
-      }));
+      // Force empty discovery to model a target that has exited.
+      liveDiscovery.empty = true;
 
       const ds = makeDaemonSession();
       const sessions = new Map<string, DaemonSession>();
@@ -495,18 +526,10 @@ describe('Adopt card actions', () => {
         { replyTarget: { mode: 'thread', rootMessageId: 'om_card_msg' } },
       );
       expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
-
-      vi.doUnmock('../src/core/session-discovery.js');
     });
 
     it('falls back to the legacy route when the picker placement probe fails', async () => {
-      vi.doMock('../src/core/session-discovery.js', () => ({
-        discoverAdoptableSessions: vi.fn(() => []),
-        discoverAdoptableSessionByTarget: vi.fn(() => undefined),
-        excludeOwnedHerdrAdoptTargets: vi.fn((sessions: unknown[]) => sessions),
-        adoptTargetKey: vi.fn((s: any) => `tmux:${s.tmuxTarget}:${s.cliPid}`),
-        adoptTargetLabel: vi.fn(() => ''),
-      }));
+      liveDiscovery.empty = true;
       vi.mocked(getMessageDetail).mockRejectedValueOnce(new Error('placement unavailable'));
       const sessions = new Map<string, DaemonSession>();
       sessions.set(sessionKey(ROOT_ID, APP_ID), makeDaemonSession());
@@ -518,18 +541,10 @@ describe('Adopt card actions', () => {
       expect(deps.sessionReply).toHaveBeenCalled();
       expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[5]).toBeUndefined();
       expect(deleteMessage).toHaveBeenCalledWith(APP_ID, 'om_card_msg');
-
-      vi.doUnmock('../src/core/session-discovery.js');
     });
 
     it('freezes a top-level picker confirmation to its trusted chat', async () => {
-      vi.doMock('../src/core/session-discovery.js', () => ({
-        discoverAdoptableSessions: vi.fn(() => []),
-        discoverAdoptableSessionByTarget: vi.fn(() => undefined),
-        excludeOwnedHerdrAdoptTargets: vi.fn((sessions: unknown[]) => sessions),
-        adoptTargetKey: vi.fn((s: any) => `tmux:${s.tmuxTarget}:${s.cliPid}`),
-        adoptTargetLabel: vi.fn(() => ''),
-      }));
+      liveDiscovery.empty = true;
       vi.mocked(getMessageDetail).mockResolvedValueOnce({ items: [{ chat_id: 'oc_chat' }] });
       const sessions = new Map<string, DaemonSession>();
       sessions.set(sessionKey(ROOT_ID, APP_ID), makeDaemonSession());
@@ -541,8 +556,6 @@ describe('Adopt card actions', () => {
       expect(vi.mocked(deps.sessionReply).mock.calls[0]?.[5]).toEqual({
         replyTarget: { mode: 'plain', chatId: 'oc_chat' },
       });
-
-      vi.doUnmock('../src/core/session-discovery.js');
     });
 
     it('should return early when entry_key or rootId is missing', async () => {
@@ -630,6 +643,35 @@ describe('Adopt card actions', () => {
 
     const replies = (deps: CardHandlerDeps) =>
       vi.mocked(deps.sessionReply).mock.calls.map(c => c[1]).join('\n');
+
+    it('uses the exact source personal lane for adopt_confirm instead of the visible legacy sibling', async () => {
+      const { lane, legacy, sessions, deps } = makeMixedPersonalLaneSessions();
+      await cacheSnapshot(sessions, Date.now());
+      const click = makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`);
+      click.action.value.source_session_id = lane.session.sessionId;
+
+      await handleCardAction(click, deps, APP_ID);
+      await flush();
+
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(forkWorker).toHaveBeenCalledWith(lane, '', true, expect.objectContaining({
+        onAdmission: expect.any(Function),
+      }));
+      expect(lane.session.cliSessionId).toBe(PICKED);
+      expect(legacy.session.cliSessionId).toBeUndefined();
+    });
+
+    it('fails closed for an old adopt card when personal lanes share its visible root', async () => {
+      const { lane, legacy, sessions, deps } = makeMixedPersonalLaneSessions();
+      await cacheSnapshot(sessions, Date.now());
+
+      await handleCardAction(makeAdoptSelectEvent(ROOT_ID, `resume:${PICKED}`), deps, APP_ID);
+      await flush();
+
+      expect(forkWorker).not.toHaveBeenCalled();
+      expect(lane.session.cliSessionId).toBeUndefined();
+      expect(legacy.session.cliSessionId).toBeUndefined();
+    });
 
     it('imports a history entry that is in the card only because live duplicates were skipped', async () => {
       const { ds, sessions, deps } = setup();
@@ -794,6 +836,120 @@ describe('Adopt card actions', () => {
   });
 
   describe('codex-app thread select', () => {
+    it.each(['before click', 'during lookup', 'waiting for the mutation gate'])('rejects a named picker after a newer Codex App adoption (%s)', async timing => {
+      vi.mocked(getBot).mockReturnValue({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'codex-app' },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const ds = makeDaemonSession();
+      const sessions = new Map([[sessionKey(ROOT_ID, APP_ID), ds]]);
+      const deps = makeDeps(sessions);
+      const query = { project: 'demo', cwd: '/demo/workspace', title: 'search' };
+      const old = { threadId: 'old-thread', name: 'Search results', cwd: query.cwd, preview: '' };
+      const pickerId = rememberNamedPicker(ds.session, 'ou_user', query, [old]);
+      const event = makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: old.threadId }));
+      Object.assign(event.action.value, { picker_id: pickerId });
+
+      const { startCodexAppThreadSession } = await import('../src/core/command-handler.js');
+      const adoptNewer = () => startCodexAppThreadSession(
+        { ...old, threadId: 'newer-thread' }, ds, { ...deps, getActiveCount: () => 0 }, APP_ID,
+      );
+      if (timing === 'before click') await adoptNewer();
+      vi.mocked(listCodexAppThreads).mockImplementation(async () => {
+        if (timing === 'during lookup') await adoptNewer();
+        return [old];
+      });
+
+      if (timing === 'waiting for the mutation gate') {
+        const gate = await import('../src/core/bot-turn-mutation-gate.js');
+        let release!: () => void;
+        const held = new Promise<void>(resolve => { release = resolve; });
+        let entered!: () => void;
+        const ready = new Promise<void>(resolve => { entered = resolve; });
+        const peer = gate.withBotTurnMutation(APP_ID, async () => {
+          entered();
+          await held;
+          await adoptNewer();
+        });
+        await ready;
+
+        // Observe the real gate so the peer switches only after the card's post-list check.
+        const queued = vi.spyOn(gate, 'withBotTurnMutation');
+        const click = handleCardAction(event, deps, APP_ID);
+        try {
+          await vi.waitFor(() => expect(queued).toHaveBeenCalledWith(APP_ID, expect.any(Function)));
+          expect(listCodexAppThreads).toHaveBeenCalledTimes(1);
+        } finally {
+          queued.mockRestore();
+          release();
+          await Promise.all([peer, click]);
+        }
+      } else {
+        await handleCardAction(event, deps, APP_ID);
+      }
+      await flush();
+      expect(ds.session.cliSessionId).toBe('newer-thread');
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(sessionStore.updateSession).toHaveBeenCalledTimes(1);
+      if (timing === 'before click') expect(listCodexAppThreads).not.toHaveBeenCalled();
+    });
+
+    it.each(['valid', 'moved', 'renamed', 'wrong operator'])('revalidates a named candidate (%s)', async state => {
+      const endpoint = 'unix:///tmp/test-app-server.sock';
+      vi.mocked(getBot).mockReturnValue({
+        config: { larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'codex', existingAppServer: { endpoint } },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const ds = makeDaemonSession();
+      const deps = makeDeps(new Map([[sessionKey(ROOT_ID, APP_ID), ds]]));
+      const query = { project: 'demo', cwd: '/demo/workspace', title: '搜索' };
+      const row = { threadId: 'session-2', name: '搜索 (2)', cwd: query.cwd, preview: '' };
+      const pickerId = rememberNamedPicker(ds.session, 'ou_user', query, [row]);
+      const event = makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: row.threadId }),
+        state === 'wrong operator' ? 'ou_other' : 'ou_user');
+      Object.assign(event.action.value, { picker_id: pickerId });
+      if (state !== 'wrong operator') {
+        vi.mocked(listCodexAppThreads).mockResolvedValueOnce([{
+          ...row, cwd: state === 'moved' ? '/other/workspace' : row.cwd, name: state === 'renamed' ? 'different' : row.name,
+        }]);
+      }
+      await handleCardAction(event, deps, APP_ID);
+      await flush();
+      if (state === 'valid') {
+        expect(listCodexAppThreads).toHaveBeenCalledWith(expect.objectContaining({ projectCwd: query.cwd }));
+        expect(ds.session.cliSessionId).toBe(row.threadId);
+        expect(ds.session.existingAppServerEndpoint).toBe(endpoint);
+        expect(forkWorker).toHaveBeenCalledWith(ds, '', true);
+      } else {
+        expect(forkWorker).not.toHaveBeenCalled();
+        expect(sessionStore.updateSession).not.toHaveBeenCalled();
+      }
+    });
+
+    it('uses the exact source personal lane for a Codex App thread selection', async () => {
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'codex-app', cliPathOverride: '/opt/codex',
+        },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      vi.mocked(listCodexAppThreads).mockResolvedValueOnce([{
+        threadId: 'thread-cross-lane', name: 'Cross lane thread', preview: 'preview',
+        cwd: '/repo/codex-app', updatedAtMs: 1780000000000,
+      }]);
+      const { lane, legacy, deps } = makeMixedPersonalLaneSessions();
+      const click = makeCodexAppThreadSelectEvent(ROOT_ID, JSON.stringify({ threadId: 'thread-cross-lane' }));
+      click.action.value.source_session_id = lane.session.sessionId;
+
+      await handleCardAction(click, deps, APP_ID);
+      await flush();
+
+      expect(forkWorker).toHaveBeenCalledTimes(1);
+      expect(forkWorker).toHaveBeenCalledWith(lane, '', true);
+      expect(lane.session.cliSessionId).toBe('thread-cross-lane');
+      expect(legacy.session.cliSessionId).toBeUndefined();
+    });
+
     it('should resume selected Codex App thread without adopt metadata', async () => {
       vi.mocked(getBot).mockReturnValue({
         config: {
@@ -915,6 +1071,41 @@ describe('Adopt card actions', () => {
   });
 
   describe('antigravity shared conversation select', () => {
+    it('uses the exact source personal lane for a shared conversation selection', async () => {
+      const home = mkdtempSync(join(tmpdir(), 'agy-shared-lane-card-'));
+      const discoveryDir = join(home, '.gemini', 'antigravity-cli', 'daemon');
+      mkdirSync(discoveryDir, { recursive: true });
+      writeFileSync(join(discoveryDir, 'cli-server.json'), JSON.stringify({
+        schemaVersion: 1, protocolVersion: 1, pid: process.pid, port: 13733,
+        csrfToken: 'card-lane-token', mode: 'local', version: '1.6.1',
+      }), { mode: 0o600 });
+      __setLoopbackTransportForTests(async () => new Response(JSON.stringify({
+        conversation: { id: 'conv-cross-lane', annotations: { title: 'Cross lane target' } },
+      }), { status: 200, headers: { 'content-type': 'application/json' } }));
+      vi.mocked(getBot).mockReturnValue({
+        config: {
+          larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'antigravity',
+          existingAppServer: { serverFile: '~/.gemini/antigravity-cli/daemon/cli-server.json' },
+          env: { HOME: home },
+        },
+        resolvedAllowedUsers: [], resolvedBlockedUsers: [], botOpenId: 'ou_bot',
+      } as any);
+      const { lane, legacy, deps } = makeMixedPersonalLaneSessions();
+      const click = makeAntigravitySharedSelectEvent(ROOT_ID, JSON.stringify({ conversationId: 'conv-cross-lane' }));
+      click.action.value.source_session_id = lane.session.sessionId;
+      try {
+        await handleCardAction(click, deps, APP_ID);
+
+        expect(forkWorker).toHaveBeenCalledTimes(1);
+        expect(forkWorker).toHaveBeenCalledWith(lane, '', true, { onAdmission: expect.any(Function) });
+        expect(lane.session.cliSessionId).toBe('conv-cross-lane');
+        expect(legacy.session.cliSessionId).toBeUndefined();
+      } finally {
+        __setLoopbackTransportForTests(undefined);
+        rmSync(home, { recursive: true, force: true });
+      }
+    });
+
     it('resolves the selected conversation and carries the frozen HOME through a real card click', async () => {
       const home = mkdtempSync(join(tmpdir(), 'agy-shared-card-'));
       const discoveryDir = join(home, '.gemini', 'antigravity-cli', 'daemon');

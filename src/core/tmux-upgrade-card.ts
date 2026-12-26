@@ -102,15 +102,15 @@ const HEADER_TEMPLATE: Record<TmuxUpgradePhase, string> = {
   done: 'green',
 };
 
-const PREBUILT_UNAVAILABLE_KEY: Record<string, string> = {
-  platform: 'tmux_upgrade.prebuilt.unavailable.platform',
-  arch: 'tmux_upgrade.prebuilt.unavailable.arch',
-  glibc: 'tmux_upgrade.prebuilt.unavailable.glibc',
-  extractor: 'tmux_upgrade.prebuilt.unavailable.extractor',
-  libraries: 'tmux_upgrade.prebuilt.unavailable.libraries',
-  outdated: 'tmux_upgrade.prebuilt.unavailable.outdated',
-  managed_modified: 'tmux_upgrade.prebuilt.unavailable.managed_modified',
-};
+const PREBUILT_UNAVAILABLE_KEY: ReadonlyMap<string, string> = new Map([
+  ['platform', 'tmux_upgrade.prebuilt.unavailable.platform'],
+  ['arch', 'tmux_upgrade.prebuilt.unavailable.arch'],
+  ['glibc', 'tmux_upgrade.prebuilt.unavailable.glibc'],
+  ['extractor', 'tmux_upgrade.prebuilt.unavailable.extractor'],
+  ['libraries', 'tmux_upgrade.prebuilt.unavailable.libraries'],
+  ['outdated', 'tmux_upgrade.prebuilt.unavailable.outdated'],
+  ['managed_modified', 'tmux_upgrade.prebuilt.unavailable.managed_modified'],
+]);
 
 const TITLE_KEY: Record<TmuxUpgradePhase, string> = {
   needs_upgrade: 'tmux_upgrade.title.needs_upgrade',
@@ -194,7 +194,7 @@ function manualLines(plan: TmuxUpgradePlanView | undefined, model: TmuxUpgradeCa
   if (plan.hint) lines.push(plan.hint);
   const unavailable = plan.prebuiltUnavailable;
   if (unavailable) {
-    const key = PREBUILT_UNAVAILABLE_KEY[unavailable.reason] ?? 'tmux_upgrade.prebuilt.unavailable.platform';
+    const key = PREBUILT_UNAVAILABLE_KEY.get(unavailable.reason) ?? 'tmux_upgrade.prebuilt.unavailable.platform';
     lines.push(t(key, {
       detail: unavailable.detail ?? '?',
       libs: (unavailable.missingLibraries ?? []).join(', ') || '?',

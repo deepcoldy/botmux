@@ -188,6 +188,22 @@ describe('idle auto-compact after a physical Claude exit', () => {
     expect(getSession(session.sessionId)?.idleAutoCompact?.retry).toBeUndefined();
   });
 
+  it('keeps a deferred compact retry untouched by non-submit recovery input', async () => {
+    const { session, finishUserTurn, emit, compact, sweep } = fixture();
+    await finishUserTurn('om_turn');
+    vi.setSystemTime(T0 + 30 * MIN);
+    expect(sweep(Date.now())).toBe(1);
+    const turnId = compact.mock.calls[0][1];
+    await emit({
+      type: 'turn_terminal', sessionId: session.sessionId, turnId, status: 'failed',
+      errorCode: 'safe_composer_required', composerRefusal: 'prompt_not_framed',
+    });
+    const retry = structuredClone(session.idleAutoCompact?.retry);
+    expect(retry).toBeDefined();
+    await emit({ type: 'terminal_input', submitted: false, at: Date.now() });
+    expect(session.idleAutoCompact?.retry).toEqual(retry);
+  });
+
   it('keeps an already dispatched compact available for its own terminal receipt', async () => {
     const { ds, session, finishUserTurn, emit, compact, sweep, crash } = fixture();
     await finishUserTurn('om_turn');

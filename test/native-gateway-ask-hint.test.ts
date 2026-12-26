@@ -29,6 +29,13 @@ import { readRequestBodyJson } from './helpers/read-request-body.js';
 const APP = 'local_wecom_askhint';
 const SID = '11111111-2222-4333-8444-555555555555';
 const CLI_IDS = Object.keys(CLI_DISPLAY_NAMES) as CliId[];
+// CLIs without a skillsDir/pluginDir that newly join the injectsSessionContext
+// family: the native core now delivers the ask hint through their system prompt
+// via builtinSkillBlockForInjectsSessionContext. The bare-core snapshot in global
+// skill mode emits no skill block and these CLIs have no skill file, so the
+// heuristic below cannot classify them as informed; the native-mode assertion
+// still requires the hint in the system prompt.
+const SYSTEM_PROMPT_ASK_HINT_CLI_IDS = new Set<CliId>(['onlyloops']);
 // The catalog entry, the command, or `ask` in the help pointer's capability list.
 const MENTIONS_ASK = /botmux-ask|botmux ask|(?:[（(]|\/ )ask \//;
 
@@ -101,7 +108,7 @@ describe('the ask hint replaces exactly what each CLI learned about botmux ask',
       const now = channels(core, cli);
       const inOpening = now.opening.includes('<botmux_ask>');
       const inSystemPrompt = now.systemPrompt.includes('<botmux_ask>');
-      if (learnedBefore && !now.adapter.asksViaHook) {
+      if ((learnedBefore || SYSTEM_PROMPT_ASK_HINT_CLI_IDS.has(cli)) && !now.adapter.asksViaHook) {
         informed.push(cli);
         expect({ cli, inOpening, inSystemPrompt }).toEqual({
           cli,
@@ -142,19 +149,16 @@ describe('the command in the ask hint', () => {
     return out.stdout.split('\0').slice(0, -1);
   }
 
-  it.each(['zh', 'en'] as const)('[%s] is accepted by the real botmux ask CLI and prints the chosen key', async (locale) => {
+  /** Run the hint example against a fake daemon returning `reply`. */
+  async function runHintExample(locale: 'zh' | 'en', reply: Record<string, unknown>) {
     const argv = exampleArgv(locale);
-    expect(argv.slice(0, 2)).toEqual(['botmux', 'ask']);
-    const optionsRaw = argv[argv.indexOf('--options') + 1];
-    const expectedOptions = parseAskOptions(optionsRaw);
-
     const dataDir = mkdtempSync(join(tmpdir(), 'botmux-ask-hint-cli-')); dirs.push(dataDir);
     let body: Record<string, any> | undefined;
     const server = createServer(async (req: IncomingMessage, res) => {
       if (req.method !== 'POST' || req.url !== '/api/asks') { req.resume(); res.writeHead(404).end(); return; }
       body = await readRequestBodyJson<Record<string, any>>(req, { strict: true });
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(JSON.stringify({ kind: 'answered', answers: [[expectedOptions[0].key]], by: 'user_fake', comment: null, timedOut: false }));
+      res.end(JSON.stringify(reply));
     });
     await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
     try {
@@ -176,13 +180,55 @@ describe('the command in the ask hint', () => {
         child.once('error', reject);
         child.once('close', status => resolve({ status, stdout, stderr }));
       });
-      expect(result.stderr).toBe('');
-      expect(result.status).toBe(0);
-      expect(result.stdout).toBe(`${expectedOptions[0].key}\n`);
-      expect(body?.options).toEqual(expectedOptions);
-      expect(body?.prompt).toBe(argv[argv.length - 1]);
-    } finally {
-      await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+      return {
+        argv, body, result,
+        close: () => new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve())),
+      };
+    } catch (error) {
+      await new Promise<void>(resolve => server.close(() => resolve()));
+      throw error;
     }
+  }
+
+  it.each(['zh', 'en'] as const)('[%s] hint example uses --json and returns the chosen key', async (locale) => {
+    const argv = exampleArgv(locale);
+    expect(argv).toContain('--json');
+    const optionsRaw = argv[argv.indexOf('--options') + 1];
+    const expectedOptions = parseAskOptions(optionsRaw);
+    const h = await runHintExample(locale, { kind: 'answered', answers: [[expectedOptions[0].key]], by: 'user_fake', comment: null, timedOut: false });
+    try {
+      expect(h.result.stderr).toBe('');
+      expect(h.result.status).toBe(0);
+      const json = JSON.parse(h.result.stdout);
+      expect(json.answers).toEqual([[expectedOptions[0].key]]);
+      expect(json.selected).toBe(expectedOptions[0].key);
+      expect(h.body?.options).toEqual(expectedOptions);
+      expect(h.body?.prompt).toBe(h.argv[h.argv.length - 1]);
+    } finally { await h.close(); }
+  });
+
+  it.each(['zh', 'en'] as const)('[%s] JSON example returns per-question customAnswers to the waiting agent', async (locale) => {
+    const h = await runHintExample(locale, {
+      kind: 'answered', answers: [[]], customAnswers: ['改用隔离环境，先不要继续'], by: 'user_fake', comment: null, timedOut: false,
+    });
+    try {
+      expect(h.result.status).toBe(0);
+      expect(h.result.stderr).toBe('');
+      const json = JSON.parse(h.result.stdout);
+      expect(json.answers).toEqual([[]]);
+      expect(json.customAnswers).toEqual(['改用隔离环境，先不要继续']);
+    } finally { await h.close(); }
+  });
+
+  it.each(['zh', 'en'] as const)('[%s] JSON example returns a whole-card text reply as comment', async (locale) => {
+    const h = await runHintExample(locale, {
+      kind: 'answered', answers: [[]], comment: '整体改用隔离环境', by: 'user_fake', timedOut: false,
+    });
+    try {
+      expect(h.result.status).toBe(0);
+      expect(h.result.stderr).toBe('');
+      const json = JSON.parse(h.result.stdout);
+      expect(json.comment).toBe('整体改用隔离环境');
+    } finally { await h.close(); }
   });
 });

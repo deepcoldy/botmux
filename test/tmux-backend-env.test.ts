@@ -28,7 +28,7 @@ import { spawnSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as tmuxBackend from '../src/adapters/backend/tmux-backend.js';
-import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
+import { BunTerminalBackend } from './helpers/bun-terminal-backend.js';
 import { isBunRuntime } from './helpers/ts-runner.js';
 import { buildWrappedLaunch } from '../src/setup/cli-selection.js';
 import { installAidenCodexShim } from '../src/services/aiden-codex-shim.js';
@@ -351,6 +351,20 @@ describe('buildBotmuxEnvAssignments()', () => {
     // A non-allowlisted BOTMUX_* knob is not forwarded just by sharing the prefix.
     expect(buildBotmuxEnvAssignments({ BOTMUX: '1', BOTMUX_NOT_A_REAL_KNOB: 'x' }))
       .not.toContain('BOTMUX_NOT_A_REAL_KNOB=x');
+  });
+
+  it('forwards the cross-thread route gate kill-switch into panes', () => {
+    // The advertised rollback BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false
+    // is read by the in-pane `botmux send` CLI. tmux/zellij only receive
+    // allowlisted keys via the per-pane assignment, so the switch must travel
+    // this channel (same shape as the dispatch card switch).
+    const off = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION: 'false',
+    });
+    expect(off).toContain('BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false');
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' })
+      .some(a => a.startsWith('BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION='))).toBe(false);
   });
 
   it('re-publishes the fenced-run marker so a tmux-family pane cannot derive the host user bus (issue #3174)', () => {
@@ -816,12 +830,12 @@ describe('shellLaunchArgv()', () => {
   });
 });
 
-describe('PtyBackend launchShell boundary', () => {
+describe('BunTerminalBackend launchShell boundary', () => {
   // bun 进程内 node-pty 对短命 `sh -c printf` 经常不回调 onData、立刻 onExit，
   // buffer 为空（CI bun-test：Expected "DIRECT:cli-zero:arg-one", Received ""）。
   // 同一断言的 bun 覆盖在 pty-backend-launch-shell.test.ts（mock spawn 参数）。
-  it.runIf(!isBunRuntime())('passes the requested CLI directly and ignores launchShell wrapping', async () => {
-    const backend = new PtyBackend();
+  it.runIf(isBunRuntime())('passes the requested CLI directly and ignores launchShell wrapping', async () => {
+    const backend = new BunTerminalBackend();
     try {
       const output = await new Promise<string>((resolve) => {
         let buffer = '';

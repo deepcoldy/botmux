@@ -14,6 +14,8 @@ import { backendCliCompatibilityError } from '../src/adapters/backend/capabiliti
 import { ensureGatewayEntry, inspectGatewayEntry } from '../src/core/plugins/mcp/gateway-installer.js';
 import { isConfigurableReasoningCliId, reasoningEffortsForCliModel } from '../src/services/codex-reasoning-effort.js';
 import { cliSupportsSessionModelAction } from '../src/core/passthrough-commands.js';
+import { supportsTranscriptReplyDelivery } from '../src/services/structured-bridge-clis.js';
+import { supportsTranscriptReplyDeliveryForBot, zeroPromptInjectionUnsupportedReason } from '../src/core/zero-prompt-support.js';
 
 const tempDirs: string[] = [];
 function makeTempDir(prefix: string): string {
@@ -289,5 +291,52 @@ describe('OnlyLoops CLI adapter', () => {
       env: { ONLYLOOPS_HOME: home },
     });
     expect(unsupportedArgs).not.toContain('--reasoning-effort');
+  });
+
+  it('injects session context via --append-system-prompt, omits it in zero-prompt mode, and supports transcript delivery', () => {
+    const home = makeTempDir('botmux-onlyloops-sp-home-');
+    const adapter = createOnlyLoopsAdapter('/bin/true');
+    expect(adapter.injectsSessionContext).toBe(true);
+    expect(adapter.systemHints).toEqual([]);
+
+    expect(supportsTranscriptReplyDelivery('onlyloops')).toBe(true);
+    expect(supportsTranscriptReplyDeliveryForBot('onlyloops')).toBe(true);
+    expect(supportsTranscriptReplyDeliveryForBot('onlyloops', { sandbox: 'oncall' })).toBe(true);
+    expect(supportsTranscriptReplyDeliveryForBot('onlyloops', { sandbox: 'scratch' })).toBe(true);
+    expect(zeroPromptInjectionUnsupportedReason('onlyloops', { backendType: 'tmux', sandbox: 'off' })).toBeNull();
+    expect(zeroPromptInjectionUnsupportedReason('onlyloops', { backendType: 'tmux', sandbox: 'oncall' })).toBeNull();
+    expect(zeroPromptInjectionUnsupportedReason('onlyloops', { backendType: 'tmux', sandbox: 'scratch' })).toBeNull();
+
+    const defaultArgs = adapter.buildArgs({
+      sessionId: 'S-sp-1',
+      resume: false,
+      botName: 'Azu',
+      botOpenId: 'ou_bot',
+      env: { ONLYLOOPS_HOME: home },
+    });
+    expect(defaultArgs).toContain('--append-system-prompt');
+    const spText = defaultArgs[defaultArgs.indexOf('--append-system-prompt') + 1]!;
+    expect(spText).toContain('<botmux_routing>');
+    expect(spText).toContain('<identity>');
+
+    const transcriptArgs = adapter.buildArgs({
+      sessionId: 'S-sp-2',
+      resume: false,
+      replyDelivery: 'transcript',
+      solo: true,
+      env: { ONLYLOOPS_HOME: home },
+    });
+    expect(transcriptArgs).toContain('--append-system-prompt');
+    const transcriptSp = transcriptArgs[transcriptArgs.indexOf('--append-system-prompt') + 1]!;
+    expect(transcriptSp).toContain('<botmux_routing>');
+    expect(transcriptSp).not.toContain('botmux send --response-kind final');
+
+    const zeroArgs = adapter.buildArgs({
+      sessionId: 'S-sp-3',
+      resume: false,
+      promptInjection: 'none',
+      env: { ONLYLOOPS_HOME: home },
+    });
+    expect(zeroArgs).not.toContain('--append-system-prompt');
   });
 });

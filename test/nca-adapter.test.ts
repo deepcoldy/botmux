@@ -1,4 +1,4 @@
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
@@ -46,6 +46,11 @@ describe('NCA local CLI adapter', () => {
       };
       const defaultPath = transcript(join(home, '.nca', 'harness'));
       expect(adapter.bridgeSpec?.locate.bySessionId(NATIVE_ID)).toBe(defaultPath);
+      const nativePath = join(dirname(defaultPath), 'session.v2.jsonl');
+      writeFileSync(nativePath, '');
+      expect(adapter.bridgeSpec?.locate.bySessionId(NATIVE_ID)).toBeUndefined();
+      rmSync(defaultPath);
+      expect(adapter.bridgeSpec?.locate.bySessionId(NATIVE_ID)).toBe(nativePath);
       expect(adapter.authPaths).toEqual(['~/.nca']);
 
       const configuredHome = join(home, 'custom');
@@ -161,15 +166,40 @@ describe('NCA local CLI adapter', () => {
     try {
       mkdirSync(oldDir, { recursive: true });
       mkdirSync(newDir, { recursive: true });
-      writeFileSync(join(newDir, 'session.jsonl'), '');
+      writeFileSync(join(newDir, 'session.v2.jsonl'), '');
       probe.mockImplementation(pid => pid === 6 ? [newLock] : []);
       const adapter = createCliAdapterSync('nca');
-      expect(adapter.bridgeSpec?.locate.byPid(1)).toBe(join(newDir, 'session.jsonl'));
+      expect(adapter.bridgeSpec?.locate.byPid(1)).toBe(join(newDir, 'session.v2.jsonl'));
       probe.mockImplementation(pid => pid === 1 ? [oldLock] : pid === 6 ? [newLock] : []);
       expect(adapter.bridgeSpec?.locate.byPid(1)).toBeUndefined();
     } finally {
       probe.mockRestore();
       children.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('fails closed on byPid when a coexisting log is ambiguous, even with another writer', () => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-nca-ambiguous-'));
+    const ambiguousDir = join(root, 'v3', 'sessions', NATIVE_ID);
+    const otherId = '11111111-2222-3333-4444-555555555555';
+    const otherDir = join(root, 'v3', 'sessions', otherId);
+    const ambiguousLock = join(ambiguousDir, 'writer.lock');
+    const otherLock = join(otherDir, 'writer.lock');
+    const probe = vi.spyOn(processOpenFiles, 'listProcessOpenFiles');
+    try {
+      mkdirSync(ambiguousDir, { recursive: true });
+      mkdirSync(otherDir, { recursive: true });
+      // Both logs present but the rebuilt header is not committed yet.
+      writeFileSync(join(ambiguousDir, 'session.jsonl'), '{"version":1}\n');
+      writeFileSync(join(ambiguousDir, 'session.v2.jsonl'), '');
+      // A second, unambiguous legacy writer must not be substituted.
+      writeFileSync(join(otherDir, 'session.jsonl'), '');
+      probe.mockReturnValue([ambiguousLock, otherLock]);
+      const adapter = createCliAdapterSync('nca');
+      expect(adapter.bridgeSpec?.locate.byPid(1)).toBeUndefined();
+    } finally {
+      probe.mockRestore();
       rmSync(root, { recursive: true, force: true });
     }
   });
@@ -295,7 +325,73 @@ describe('NCA local CLI adapter', () => {
         write: vi.fn(),
         sendSpecialKeys: () => appendFileSync(join(dirs[1], 'session.jsonl'), input(rotatedId)),
       }, text);
-      expect(result).toEqual({ submitted: true, cliSessionId: rotatedId });
+      expect(result).toEqual({ submitted: true, cliSessionId: rotatedId, transcriptFloorOffset: 0,
+        transcriptFloorPath: join(dirs[1], 'session.jsonl'), transcriptFloorFileIdentity: expect.any(String) });
+    } finally {
+      probe.mockRestore();
+      children.mockRestore();
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it.each(['before-paste', 'on-enter', 'on-enter-restamp'] as const)('derives the rebuilt v2 admission floor in the %s scenario', async timing => {
+    const root = mkdtempSync(join(tmpdir(), 'botmux-nca-v2-floor-'));
+    const dir = join(root, 'v3', 'sessions', NATIVE_ID);
+    const v2 = join(dir, 'session.v2.jsonl');
+    const text = 'new turn text';
+    const probe = vi.spyOn(processOpenFiles, 'listProcessOpenFiles');
+    const children = vi.spyOn(sessionDiscovery, 'snapshotChildPids').mockReturnValue(() => []);
+    const v2Record = (seq: number, type: string, data: object, extra: object = {}) => JSON.stringify({
+      version: 2, seq, recorded_at: Date.now() - 60_000, session: NATIVE_ID, id: `e-${seq}`,
+      commit_group: 'g-old', event: { type, data }, ...extra,
+    }) + '\n';
+    try {
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(join(dir, 'session.jsonl'), JSON.stringify({ version: 1, session: NATIVE_ID }) + '\n');
+      // Valid rebuilt header group (seq 1..3) plus an old committed turn group.
+      const header = [
+        JSON.stringify({ version: 2, seq: 1, recorded_at: Date.now() - 120_000, session: NATIVE_ID, id: 'h1', commit_group: 'gH', event: { type: 'session/created', data: {} } }),
+        JSON.stringify({ version: 2, seq: 2, recorded_at: Date.now() - 120_000, session: NATIVE_ID, id: 'h2', commit_group: 'gH', event: { type: 'legacy/rebuilt', data: {} } }),
+        JSON.stringify({ version: 2, seq: 3, recorded_at: Date.now() - 120_000, session: NATIVE_ID, id: 'gH', event: { type: 'commit/group', data: { first_seq: 1, count: 2 } } }),
+      ].join('\n') + '\n';
+      const oldAdmission = (at: number) => [
+        JSON.stringify({ version: 2, seq: 4, recorded_at: at, session: NATIVE_ID, id: 'o1', commit_group: 'g-old-user', event: { type: 'message/added', data: { surface: { type: 'main' }, message: { id: 'm-old', role: 'user', source: { kind: 'user', form: 'text' }, content: [{ type: 'text', text }] } } } }),
+        JSON.stringify({ version: 2, seq: 5, recorded_at: at, session: NATIVE_ID, id: 'o2', commit_group: 'g-old-user', event: { type: 'input/admitted', data: { message: 'm-old' } } }),
+        JSON.stringify({ version: 2, seq: 6, recorded_at: at, session: NATIVE_ID, id: 'g-old-user', event: { type: 'commit/group', data: { first_seq: 4, count: 2 } } }),
+      ].join('\n') + '\n';
+      const oldGroup = v2Record(7, 'turn/end', { turn: 'T-old', status: 'completed' })
+        + JSON.stringify({ version: 2, seq: 8, recorded_at: Date.now() - 60_000, session: NATIVE_ID, id: 'g-old', event: { type: 'commit/group', data: { first_seq: 7, count: 1 } } }) + '\n';
+      const oldContent = (at: number) => header + oldAdmission(at) + oldGroup;
+      const prefix = oldContent(Date.now() - 60_000);
+      if (timing === 'before-paste') writeFileSync(v2, prefix);
+      const floor = Buffer.byteLength(prefix, 'utf8');
+      probe.mockReturnValue([join(dir, 'writer.lock')]);
+      const newGroup = () => {
+        const at = Date.now();
+        const rows = [
+          JSON.stringify({ version: 2, seq: 10, recorded_at: at, session: NATIVE_ID, id: 'n1', commit_group: 'g-new', event: { type: 'message/added', data: { surface: { type: 'main' }, message: { id: 'm-new', role: 'user', source: { kind: 'user', form: 'text' }, content: [{ type: 'text', text }] } } } }),
+          JSON.stringify({ version: 2, seq: 11, recorded_at: at, session: NATIVE_ID, id: 'n2', commit_group: 'g-new', event: { type: 'input/admitted', data: { message: 'm-new' } } }),
+        ].join('\n') + '\n';
+        const marker = JSON.stringify({ version: 2, seq: 12, recorded_at: at, session: NATIVE_ID, id: 'g-new', event: { type: 'commit/group', data: { first_seq: 10, count: 2 } } }) + '\n';
+        return rows + marker;
+      };
+      const adapter = createCliAdapterSync('nca');
+      const result = await adapter.writeInput({
+        cliPid: 123,
+        write: vi.fn(),
+        sendBracketedPaste: vi.fn(),
+        sendSpecialKeys: () => {
+          if (timing === 'before-paste') appendFileSync(v2, newGroup());
+          else writeFileSync(v2, oldContent(timing === 'on-enter-restamp' ? Date.now() : Date.now() - 60_000) + newGroup());
+        },
+      }, text);
+      expect(result?.submitted).toBe(true);
+      expect(result?.cliSessionId).toBe(NATIVE_ID);
+      expect(result?.transcriptFloorOffset).toBe(floor);
+      expect(result?.transcriptFloorPath).toBe(v2);
+      const stats = statSync(v2);
+      expect(result?.transcriptFloorFileIdentity).toBe(`${stats.dev}:${stats.ino}`);
+      expect(floor).toBeGreaterThan(0);
     } finally {
       probe.mockRestore();
       children.mockRestore();
@@ -364,7 +460,8 @@ describe('NCA local CLI adapter', () => {
       expect(result?.submitted).toBe(false);
       expect(await result?.recheck?.()).toBe(false);
       appendFileSync(transcript, record(Date.now()));
-      expect(await result?.recheck?.()).toEqual({ submitted: true, cliSessionId: NATIVE_ID });
+      expect(await result?.recheck?.()).toEqual({ submitted: true, cliSessionId: NATIVE_ID, transcriptFloorOffset: 0,
+        transcriptFloorPath: transcript, transcriptFloorFileIdentity: expect.any(String) });
       expect(enter).toHaveBeenCalledTimes(1);
     } finally {
       vi.unstubAllEnvs();

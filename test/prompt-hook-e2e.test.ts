@@ -59,8 +59,12 @@ import {
   removePromptContextDir,
   writePromptContext,
 } from '../src/services/prompt-context-store.js';
+import { keepSessionRules } from '../src/services/codex-session-rules.js';
 import * as workerPool from '../src/core/worker-pool.js';
 import type { DaemonSession } from '../src/core/types.js';
+import { WrittenInputLedger } from '../src/services/prompt-submission-match.js';
+import type { DaemonToWorker } from '../src/types.js';
+import { loadWorkerMessageHandler } from './helpers/worker-function-harness.js';
 
 const REPO_ROOT = resolve(import.meta.dirname, '..');
 const CLI_ENTRY = join(REPO_ROOT, 'src', 'cli.ts');
@@ -83,6 +87,12 @@ async function runUserPromptHook(opts: {
   entry?: string;
   promptId?: string;
   nativeWakePromptId?: string;
+  /** The whole stdin payload, for hook events other than UserPromptSubmit. */
+  payload?: Record<string, unknown>;
+  /** The Codex thread whose model ran the CLI this hook belongs to. */
+  codexThreadId?: string;
+  /** The command an installed hooks.json has for it, run the way Codex does. */
+  installed?: string;
 }): Promise<{ status: number | null; stdout: string; stderr: string }> {
   const { command, prefixArgs } = tsRunnerPrefix();
   const env: NodeJS.ProcessEnv = {
@@ -94,6 +104,8 @@ async function runUserPromptHook(opts: {
     BOTMUX_DAEMON_IPC_PORT: String(opts.ipcPort),
   };
   delete env.BOTMUX_RIFF_HOST_TOOLS;
+  if (opts.codexThreadId) env.CODEX_THREAD_ID = opts.codexThreadId;
+  else delete env.CODEX_THREAD_ID;
   if (opts.relayDir) env.BOTMUX_SEND_RELAY = opts.relayDir;
   else delete env.BOTMUX_SEND_RELAY;
   if (opts.nativeWakePromptId) {
@@ -101,7 +113,10 @@ async function runUserPromptHook(opts: {
   } else delete env[CLAUDE_NATIVE_WAKE_MARKER];
 
   return new Promise((resolveDone, rejectDone) => {
-    const child = spawn(command, [...prefixArgs, opts.entry ?? CLI_ENTRY, 'user-prompt-hook'], {
+    const [file, args] = opts.installed
+      ? ['sh', ['-c', opts.installed]] as const
+      : [command, [...prefixArgs, opts.entry ?? CLI_ENTRY, 'user-prompt-hook']] as const;
+    const child = spawn(file, args, {
       cwd: REPO_ROOT,
       env,
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -125,7 +140,7 @@ async function runUserPromptHook(opts: {
         stderr: Buffer.concat(stderrChunks).toString('utf8'),
       });
     });
-    child.stdin.end(JSON.stringify({ prompt: opts.prompt,
+    child.stdin.end(JSON.stringify(opts.payload ?? { prompt: opts.prompt,
       ...(opts.promptId ? { hook_event_name: 'UserPromptSubmit', prompt_id: opts.promptId } : {}),
     }));
   });
@@ -211,6 +226,188 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     rmSync(rootDir, { recursive: true, force: true });
   });
 
+  const codexRollout = (...records: object[]) => {
+    const path = join(rootDir, 'rollout-2026-12-24T10-00-00-e2e.jsonl');
+    writeFileSync(path, [{ type: 'session_meta', payload: { id: 'e2e' } }, ...records].map(record => JSON.stringify(record) + '\n').join(''));
+    return path;
+  };
+  const hookRecord = (text: string) => ({ type: 'response_item', payload: {
+    type: 'message', role: 'developer', content: [{ type: 'input_text', text }],
+  } });
+  const declarations = (sessionId: string) => `<botmux_routing>规则</botmux_routing>\n\n<session_id>${sessionId}</session_id>`;
+
+  it.each(PROMPT_HOOK_ENTRIES)('repeats the fixed declarations after a Codex compaction without a daemon via $name', async ({ entry }) => {
+    const sessionId = 'e2e-compact';
+    const rules = declarations(sessionId);
+    const run = (payload: Record<string, unknown>) => runUserPromptHook({
+      homeDir, dataDir, sessionId, ipcPort: 1, prompt: '', entry, payload: { hook_event_name: 'SessionStart', source: 'compact', ...payload },
+    });
+    const compacted = { type: 'compacted', payload: { message: '', replacement_history: [] } };
+    const restored = { hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: rules } };
+    // The session was closed since, and its kept copy with it.
+    const fromRollout = await run({ transcript_path: codexRollout(hookRecord(`${rules}\n\n<sender name="A" />`), compacted) });
+    expect(fromRollout.status, fromRollout.stderr).toBe(0);
+    expect(JSON.parse(fromRollout.stdout)).toEqual(restored);
+    // A conversation whose opening went inline has nothing to repeat.
+    expect(await run({ transcript_path: codexRollout(compacted) })).toMatchObject({ status: 0, stdout: '' });
+    expect(await run({})).toMatchObject({ status: 0, stdout: '' });
+    keepSessionRules(sessionId, rules, dataDir);
+    const older = hookRecord(rules.replace('规则', '旧规则'));
+    expect(JSON.parse((await run({ transcript_path: codexRollout(older, compacted) })).stdout)).toEqual(restored);
+  });
+
+  it('sends the declarations with a Codex turn only while the conversation lacks them', async () => {
+    const sessionId = 'e2e-lost-opening';
+    const rules = declarations(sessionId);
+    const reminder = '<botmux_reminder>提醒</botmux_reminder>';
+    let turn = 0;
+    const ask = async (transcript_path: string) => {
+      const turnId = `om_${++turn}`;
+      vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue({
+        session: { sessionId, status: 'active', cliId: 'codex' }, managedTurnOrigin: { turnId, capability: CAPABILITY },
+      } as unknown as DaemonSession);
+      writePromptContext(sessionId, turnId, `继续 ${turn}`, reminder);
+      const hook = await runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt: '',
+        payload: { hook_event_name: 'UserPromptSubmit', prompt: `继续 ${turn}`, transcript_path } });
+      return JSON.parse(hook.stdout).hookSpecificOutput.additionalContext;
+    };
+    keepSessionRules(sessionId, rules, dataDir);
+    expect(await ask(codexRollout())).toBe(`${rules}\n\n${reminder}`);
+    expect(await ask(codexRollout(hookRecord(rules)))).toBe(reminder);
+  });
+
+  it('tells a message typed in the terminal the declarations, but not a Codex the model runs', async () => {
+    const sessionId = 'e2e-nested';
+    const rules = declarations(sessionId);
+    keepSessionRules(sessionId, rules, dataDir);
+    const run = (codexThreadId?: string) => runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: 1, prompt: '', codexThreadId,
+      payload: { hook_event_name: 'UserPromptSubmit', prompt: '检查改动', transcript_path: codexRollout() } });
+    expect(JSON.parse((await run()).stdout).hookSpecificOutput.additionalContext).toBe(rules);
+    expect(await run('01a2a8e2-af4e-74d0-8bed-878d7e302388')).toMatchObject({ status: 0, stdout: '' });
+  });
+
+  describe('of a bot with a CODEX_HOME of its own, run in the home directory: Codex starts the hook of both', () => {
+    const sessionId = 'e2e-two-hooks';
+    const reminder = '<botmux_reminder>提醒</botmux_reminder>';
+    let commands: string[];
+    let userPromptSubmitCommand: string;
+    let transcript_path: string;
+    const start = async (installed: string, payload: Record<string, unknown>, ipcPort = 1) => {
+      const { status, stdout, stderr } = await runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort, prompt: '', installed,
+        payload: { transcript_path, cwd: homeDir, ...payload } });
+      expect(status, stderr).toBe(0);
+      return stdout ? JSON.parse(stdout).hookSpecificOutput.additionalContext as string : '';
+    };
+    const startBoth = (payload: Record<string, unknown>) => Promise.all(commands.map(command => start(command, payload)));
+    beforeEach(() => {
+      const { command, prefixArgs } = tsRunnerPrefix();
+      userPromptSubmitCommand = [command, ...prefixArgs, CLI_ENTRY, 'user-prompt-hook'].map(arg => JSON.stringify(arg)).join(' ')
+        .replace(/"user-prompt-hook"$/, 'user-prompt-hook');
+      const codexHome = join(rootDir, 'bots', APP_ID, 'codex');
+      commands = [codexHome, join(homeDir, '.codex')].map(dir => {
+        const configPath = join(dir, 'hooks.json');
+        mkdirSync(dir, { recursive: true });
+        installHook('codex', { configPath, format: 'codex-hooks', userPromptSubmitCommand }, 'botmux hook codex');
+        return JSON.parse(readFileSync(configPath, 'utf8')).hooks.UserPromptSubmit[0].hooks[0].command;
+      });
+      transcript_path = join(codexHome, 'sessions', 'rollout-2026-12-24T10-00-00-e2e.jsonl');
+      mkdirSync(join(codexHome, 'sessions'));
+      keepSessionRules(sessionId, declarations(sessionId), dataDir);
+    });
+
+    /** The daemon hands a context out once; `claimer` is the one that asks first. */
+    it.each([
+      ['its own hook gets the opening\'s context', 0, false],
+      ['the other hook gets the opening\'s context', 1, false],
+      ['the answer to its own hook is lost', 0, true],
+      ['the answer to the other hook is lost', 1, true],
+    ])('they add the declarations once when %s', async (_label, claimer, lost) => {
+      writeFileSync(transcript_path, readFileSync(codexRollout()));
+      const opening = `${declarations(sessionId)}\n\n${reminder}`;
+      let claims = 0;
+      const server = createServer((req, res) => {
+        req.resume();
+        req.on('end', () => {
+          if (req.method !== 'POST') { res.writeHead(404).end(); return; } // someone else on this host
+          const first = claims++ === 0;
+          if (first && lost) req.socket.destroy();
+          else res.writeHead(200, { 'content-type': 'application/json' }).end(JSON.stringify({ ok: true, ...(first ? { envelope: opening } : {}) }));
+        });
+      });
+      await new Promise<void>(done => server.listen(0, '127.0.0.1', done));
+      const { port } = server.address() as { port: number };
+      try {
+        const turn = { hook_event_name: 'UserPromptSubmit', prompt: '继续' };
+        const added = [await start(commands[claimer]!, turn, port), await start(commands[1 - claimer]!, turn, port)].join('');
+        expect(claims).toBe(2);
+        expect(added.split(declarations(sessionId))).toHaveLength(2);
+        expect(added.split(reminder)).toHaveLength(lost ? 1 : 2);
+      } finally {
+        server.closeAllConnections();
+        await new Promise<void>(done => server.close(() => done()));
+      }
+    });
+
+    it('they add the declarations once for a message typed in the terminal, and after a compaction', async () => {
+      writeFileSync(transcript_path, readFileSync(codexRollout()));
+      expect(await startBoth({ hook_event_name: 'UserPromptSubmit', prompt: '继续' })).toEqual([declarations(sessionId), '']);
+      writeFileSync(transcript_path, readFileSync(codexRollout(
+        hookRecord(declarations(sessionId)), { type: 'compacted', payload: { message: '', replacement_history: [] } })));
+      expect(await startBoth({ hook_event_name: 'SessionStart', source: 'compact' })).toEqual([declarations(sessionId), '']);
+    });
+
+    it('neither leaves them to the other in a Codex that loaded both before an upgrade', async () => {
+      commands = [userPromptSubmitCommand, userPromptSubmitCommand];
+      writeFileSync(transcript_path, readFileSync(codexRollout()));
+      expect(await startBoth({ hook_event_name: 'UserPromptSubmit', prompt: '继续' }))
+        .toEqual([declarations(sessionId), declarations(sessionId)]);
+    });
+  });
+
+  describe('a hook that has to ask more than once still reports one submission', () => {
+    const sessionId = 'e2e-asks-again';
+    const prompt = '帮我查下登录报错';
+    /** What the worker tells the daemon about the prompt, given what it wrote itself. */
+    async function submit(written: string[], onReport?: (ds: { typeAheadPromptTurnIds: string[] }) => void) {
+      const events: Array<{ type: string; turnId?: string }> = [];
+      const ledger = new WrittenInputLedger();
+      for (const turnId of written) ledger.noteWritten(turnId, prompt);
+      const onPromptSubmitted = loadWorkerMessageHandler('prompt_submitted', {
+        isPromptReady: false, revokePromptReadiness: () => {}, idleDetector: undefined, log: () => {},
+        writtenInputs: ledger, inFlightKeepaliveFingerprints: new Map(), KEEPALIVE_HOOK_CLAIM_MS: 30_000,
+        send: ({ type, turnId }: { type: string; turnId?: string }) => { events.push({ type, ...(turnId ? { turnId } : {}) }); },
+      });
+      const ds = {
+        session: { sessionId, status: 'active', cliId: 'claude-code' },
+        managedTurnOrigin: { turnId: 'om_running', capability: CAPABILITY },
+        typeAheadPromptTurnIds: [] as string[],
+        worker: { killed: false, connected: true, send: (message: DaemonToWorker) => {
+          void onPromptSubmitted(message);
+          onReport?.(ds);
+        } },
+      };
+      vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as DaemonSession);
+      const hook = await runUserPromptHook({ homeDir, dataDir, sessionId, ipcPort: handle!.port, prompt });
+      expect(hook.status, hook.stderr).toBe(0);
+      return { events, stdout: hook.stdout };
+    }
+
+    it('for a turn whose context went inline', async () => {
+      expect(await submit(['om_inline'])).toEqual({ events: [{ type: 'prompt_submitted_input', turnId: 'om_inline' }], stdout: '' });
+    });
+
+    it('for a queued message the daemon learns about only after the first request', async () => {
+      writePromptContext(sessionId, 'om_queued', prompt, '<sender name="A" />');
+      const { events, stdout } = await submit(['om_queued'], ds => { setTimeout(() => { ds.typeAheadPromptTurnIds = ['om_queued']; }, 100); });
+      expect(events).toEqual([{ type: 'prompt_submitted_input', turnId: 'om_queued' }]);
+      expect(JSON.parse(stdout).hookSpecificOutput.additionalContext).toBe('<sender name="A" />');
+    });
+
+    it('for a message typed in the terminal', async () => {
+      expect((await submit([])).events).toEqual([{ type: 'direct_submit_started' }]);
+    });
+  });
+
   it.each(PROMPT_HOOK_ENTRIES)('keeps ordinary same-prefix claims working after a native wake via $name', async ({ entry }) => {
     const sessionId = 'e2e-native-wake';
     const turnId = 'om_existing';
@@ -264,6 +461,91 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       expect(result.stdout).toBe('');
       expect(result.stderr).toContain('Botmux could not check this background wake');
     });
+  });
+
+  it.each(PROMPT_HOOK_ENTRIES)('retries an unconfirmed native wake with the same request id via $name', async ({ entry }) => {
+    const sessionId = 'e2e-native-retry-request-id';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const requests: Array<{ nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown }> = [];
+    const server = createServer((req, res) => {
+      let raw = '';
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        try {
+          requests.push(JSON.parse(raw) as { nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown });
+        } catch {
+          requests.push({});
+        }
+        const unconfirmed = requests.length === 1;
+        res.writeHead(unconfirmed ? 503 : 200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify(unconfirmed
+          ? { ok: false, error: 'native_wake_worker_unconfirmed' }
+          : { ok: true }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const result = await runUserPromptHook({
+        homeDir, dataDir, sessionId,
+        ipcPort: (server.address() as { port: number }).port,
+        prompt, promptId, nativeWakePromptId: promptId, entry,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(requests).toHaveLength(2);
+      const firstId = requests[0]?.nativeWakeRequestId;
+      expect(firstId).toMatch(/^[a-f0-9]{32}$/);
+      expect(requests[1]?.nativeWakeRequestId).toBe(firstId);
+      const firstDeadlineAt = requests[0]?.nativeWakeDeadlineAt;
+      expect(Number.isSafeInteger(firstDeadlineAt)).toBe(true);
+      expect(requests[1]?.nativeWakeDeadlineAt).toBe(firstDeadlineAt);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it.each(PROMPT_HOOK_ENTRIES)('retries a lost native-wake response with the same identity via $name', async ({ entry }) => {
+    const sessionId = 'e2e-native-response-loss';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const requests: Array<{ nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown }> = [];
+    const server = createServer((req, res) => {
+      let raw = '';
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        try {
+          requests.push(JSON.parse(raw) as { nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown });
+        } catch {
+          requests.push({});
+        }
+        // The complete request reached the server, but its response channel
+        // disappeared. Native idempotency makes a same-identity retry safe.
+        if (requests.length === 1) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const result = await runUserPromptHook({
+        homeDir, dataDir, sessionId,
+        ipcPort: (server.address() as { port: number }).port,
+        prompt, promptId, nativeWakePromptId: promptId, entry,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.nativeWakeRequestId).toBe(requests[0]?.nativeWakeRequestId);
+      expect(requests[1]?.nativeWakeDeadlineAt).toBe(requests[0]?.nativeWakeDeadlineAt);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
   });
 
   it.each(PROMPT_HOOK_ENTRIES)('blocks a native wake on a dead port and accepts ordinary prompts via $name', async ({ entry }) => {

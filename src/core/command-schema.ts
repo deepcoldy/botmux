@@ -101,10 +101,11 @@ export const COMMANDS: readonly CommandSpec[] = [
     name: '/idlecompact', sessionPolicy: 'existingOnly', help: ['help.idlecompact'],
     notes: '可选 `on` / `off` / `<分钟 1–59>`，不带参数看状态；只改本会话的闲置自动压缩设置，只对 Claude Code / tmux 后端 Codex 生效',
   },
-  { name: '/queue', sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['help.queue'],
+  { name: '/queue', permission: 'talk', sessionPolicy: 'existingOnly', multiline: true, literalBody: true, help: ['help.queue'],
     notes: 'Codex App 活会话中的文字消息按原生 FIFO 新轮次执行；其它 CLI 明确拒绝，不创建会话' },
   { name: '/help', sessionPolicy: 'default', help: ['help.help'] },
   { name: '/insight', sessionPolicy: 'default', help: ['help.insight'] },
+  { name: '/connections', sessionPolicy: 'sessionless', help: ['help.connections'] },
   { name: '/detach', aliases: ['/disconnect'], sessionPolicy: 'default', help: ['help.detach'] },
   { name: '/cd', sessionPolicy: 'default', help: ['help.cd'], notes: '剥命令名的正则大小写敏感' },
   {
@@ -258,6 +259,24 @@ const PRE_ROUTING_COMMANDS: ReadonlySet<string> = new Set([
   '/grant', '/revoke', '/introduce', '/summary', '/tabs', '/tab', '/mention-mode', '/secretary', '/assistant',
   '/substitute', '/reply-mode', '/workflow', '/template', '/invite',
 ]);
+
+export interface NativeMenuPreRoutingCommandSpec {
+  readonly name: string;
+  readonly helpKey: string;
+}
+
+/**
+ * High-frequency pre-routing commands (intercepted before slash routing) that
+ * should also be exposed in Feishu's native `/` menu catalog. Every name here
+ * must be registered in `PRE_ROUTING_COMMANDS` and have a bilingual `help.*` key.
+ */
+export const NATIVE_MENU_PRE_ROUTING_COMMANDS: readonly NativeMenuPreRoutingCommandSpec[] = [
+  { name: '/grant', helpKey: 'help.grant' },
+  { name: '/revoke', helpKey: 'help.revoke' },
+  { name: '/summary', helpKey: 'help.summary' },
+  { name: '/reply-mode', helpKey: 'help.reply_mode' },
+  { name: '/mention-mode', helpKey: 'help.mention_mode' },
+];
 
 /**
  * Every slash token Botmux itself owns: table names and aliases (including

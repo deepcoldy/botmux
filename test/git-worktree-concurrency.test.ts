@@ -12,14 +12,104 @@
  * Checkouts themselves run outside the per-repository lock, side by side.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { execFileSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { tmpdir } from 'node:os';
+import { availableParallelism, tmpdir } from 'node:os';
 
-import { createRepoWorktree, removeCleanWorktree } from '../src/services/git-worktree.js';
+import { createRepoWorktree, GitWorktreeCommandError, removeCleanWorktree } from '../src/services/git-worktree.js';
 
 let tempRoot: string;
+
+// Readiness waits cross a real process chain (test git shim -> git -> its
+// internal symbolic-ref child). On a congested Bun shard where several files
+// oversubscribe a few vCPU runners, a marker that normally appears in tens of
+// milliseconds can be stalled past the flat budget: CI run 51125052620 shard 9
+// showed 0/4 cap `.ready` markers after 30s while the same tests pass in ~15s on
+// an unloaded machine and under local 2-core CPU stress. That first wait is the
+// RAW `git worktree add` chain, which bypasses botmux's repository lock/retry,
+// so the evidence points to scheduling starvation rather than a deadlock.
+//
+// Keep the tight 30s budget on developer machines so real regressions surface
+// quickly; give constrained CI runners a larger, still bounded ceiling. The
+// predicates/assertions are unchanged, so contention buys wall-clock headroom,
+// never weaker checks. A genuine deadlock still hits the ceiling and the
+// diagnostic dump records which markers/logs/locks existed.
+const CI_CONSTRAINED = process.env.CI === 'true' && availableParallelism() <= 4;
+// Explicit override lets a maintenance run pin the budget (e.g. reproduce the
+// original ubuntu-latest shape with a known value) without editing the test.
+const READY_TIMEOUT_MS = Number(process.env.WT_READY_TIMEOUT_MS) > 0
+  ? Number(process.env.WT_READY_TIMEOUT_MS)
+  : (CI_CONSTRAINED ? 120_000 : 30_000);
+// Leave room inside the outer `it` timeout for the failure diagnostic and the
+// finally cleanup, so the inner dump always fires before the test runner kills
+// the case.
+const CLEANUP_MARGIN_MS = 30_000;
+const HEAD_RACE_OUTER_MS = CI_CONSTRAINED ? 480_000 : 90_000;
+const FOUR_HEAD_OUTER_MS = CI_CONSTRAINED ? 600_000 : 120_000;
+
+let budgetLogged = false;
+function logReadinessBudget(): void {
+  if (budgetLogged) return;
+  budgetLogged = true;
+  // Recorded in CI logs so a run proves which budget branch took effect.
+  console.log(
+    `[git-worktree] readiness budget: cpus=${availableParallelism()} CI=${process.env.CI ?? ''} `
+    + `CI_CONSTRAINED=${CI_CONSTRAINED} READY_TIMEOUT_MS=${READY_TIMEOUT_MS} `
+    + `WT_READY_TIMEOUT_MS=${process.env.WT_READY_TIMEOUT_MS ?? '<unset>'}`,
+  );
+}
+
+function dumpReadinessDiagnostic(label: string): string {
+  const lines = [
+    `[git-worktree] readiness "${label}" timed out (CI_CONSTRAINED=${CI_CONSTRAINED}, cpus=${availableParallelism()}, READY_TIMEOUT_MS=${READY_TIMEOUT_MS})`,
+  ];
+  try {
+    const walk = (dir: string, depth: number): void => {
+      if (depth > 2) return;
+      for (const entry of readdirSync(dir, { withFileTypes: true })) {
+        const full = join(dir, entry.name);
+        if (entry.isDirectory()) { walk(full, depth + 1); continue; }
+        try {
+          const st = statSync(full);
+          lines.push(`  ${full.replace(tempRoot, '<tmp>')} size=${st.size} ageMs=${Math.round(Date.now() - st.mtimeMs)}`);
+        } catch { /* vanished */ }
+      }
+    };
+    walk(tempRoot, 0);
+  } catch { /* tempRoot gone */ }
+  return lines.join('\n');
+}
+
+async function waitForReadiness(
+  label: string,
+  predicate: () => boolean,
+  sharedDeadline?: number,
+): Promise<void> {
+  logReadinessBudget();
+  // Self-managed polling: vi.waitFor only retries when the callback THROWS, so a
+  // boolean predicate returning false would resolve immediately. Poll until the
+  // predicate is truthy. elapsed/deadline use performance.now() (monotonic,
+  // unaffected by clock changes). A shared per-test deadline bounds the SUM of
+  // serial waits so the diagnostic fires before the outer `it` timeout.
+  const nowMs = (): number => performance.now();
+  const perWaitCeiling = nowMs() + READY_TIMEOUT_MS;
+  const hardDeadline = sharedDeadline === undefined
+    ? perWaitCeiling
+    : Math.min(perWaitCeiling, Math.max(nowMs(), sharedDeadline));
+  let lastError: unknown;
+  for (;;) {
+    try {
+      if (predicate()) return;
+    } catch (error) {
+      lastError = error; // an expect()-style predicate may throw until ready
+    }
+    if (nowMs() >= hardDeadline) {
+      throw new Error(`${dumpReadinessDiagnostic(label)}\nlast predicate error: ${lastError instanceof Error ? lastError.message : String(lastError)}`);
+    }
+    await new Promise(resolvePromise => setTimeout(resolvePromise, 25));
+  }
+}
 
 function git(cwd: string, ...args: string[]): string {
   return execFileSync('git', args, {
@@ -61,15 +151,64 @@ function useGitShim(env: Record<string, string>): void {
   writeFileSync(join(dir, 'git'), [
     '#!/bin/sh',
     'if [ "$1" = fetch ]; then',
+    // A released cap add falls through to the REAL worktree add below, which
+    // has its own brief null-HEAD prologue. Before the next real fetch, wait
+    // for every released add to finish so that second prologue is not mistaken
+    // for another observation of the four injected registrations.
+    '  if [ -n "$WT_TEST_HOLD_CAP_HEADS_DIR" ]; then',
+    '    for cap_go in "$WT_TEST_HOLD_CAP_HEADS_DIR"/*.go; do',
+    '      [ -e "$cap_go" ] || continue',
+    '      cap_done="${cap_go%.go}.done"',
+    '      i=0; while [ ! -e "$cap_done" ] && [ "$i" -lt 60000 ]; do i=$((i+1)); sleep 0.01; done',
+    '    done',
+    '  fi',
     '  if [ -n "$WT_TEST_FETCH_LOG" ]; then echo "$3" >> "$WT_TEST_FETCH_LOG"; fi',
     '  if [ -n "$WT_TEST_FETCH_HOLD_READY" ] && [ ! -e "$WT_TEST_FETCH_HOLD_READY" ]; then',
     '    touch "$WT_TEST_FETCH_HOLD_READY"',
-    '    i=0; while [ ! -e "$WT_TEST_FETCH_HOLD_GO" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
+    '    while [ ! -e "$WT_TEST_FETCH_HOLD_GO" ]; do sleep 0.01; done',
     '  fi',
     '  if [ -n "$WT_TEST_BRANCH_ON_FETCH" ] && [ "$3" = "$WT_TEST_BRANCH_ON_FETCH" ]; then',
     `    "${real}" branch "$3" "$WT_TEST_BRANCH_AT"`,
     '  fi',
+    // Expose the exact fetch failure to the test while preserving its exit
+    // status and stderr. The half-initialized HEAD test releases the add only
+    // after a real fetch has observed it and failed.
+    // Record each real bad-worktree-HEAD error and preserve the fetch's stderr
+    // for production parsing. In the four-head case, release that exact add in
+    // the shim itself: runner scheduling must not hold a transient Git state
+    // open past production's 5s monotonic recovery deadline.
+    '  if [ -n "$WT_TEST_FETCH_BAD_HEAD_LOG" ]; then',
+    '    stderr="$WT_TEST_FETCH_BAD_HEAD_LOG.$$.stderr"',
+    `    "${real}" "$@" 2> "$stderr"`,
+    '    status=$?',
+    '    while IFS= read -r line || [ -n "$line" ]; do',
+    '      printf "%s\\n" "$line" >&2',
+    '      case "$line" in',
+    '        "fatal: bad object worktrees/"*"/HEAD")',
+    '          ref=${line#fatal: bad object worktrees/}',
+    '          printf "%s\\n" "${ref%/HEAD}" >> "$WT_TEST_FETCH_BAD_HEAD_LOG"',
+    '          if [ -n "$WT_TEST_HOLD_CAP_HEADS_DIR" ]; then touch "$WT_TEST_HOLD_CAP_HEADS_DIR/${ref%/HEAD}.go"; fi',
+    '          ;;',
+    '      esac',
+    '    done < "$stderr"',
+    '    rm -f "$stderr"',
+    '    exit "$status"',
+    '  fi',
+    '  if [ -n "$WT_TEST_FETCH_FAILURE_LOG" ]; then',
+    `    "${real}" "$@"`,
+    '    status=$?',
+    '    if [ "$status" -ne 0 ]; then printf "%s\\n" "$3" >> "$WT_TEST_FETCH_FAILURE_LOG"; fi',
+    '    exit "$status"',
+    '  fi',
     'fi',
+    // The null-HEAD holds for the race tests are implemented at the OUTER
+    // `git worktree add` shim below (after add_target is parsed), not by
+    // intercepting the internal `symbolic-ref` child: git 2.56 on current
+    // GitHub-hosted ubuntu images no longer routes that child through the
+    // GIT_EXEC_PATH/PATH shim, so the old hold never fired there (verified on
+    // ubuntu-latest and ubuntu-24.04 images, both git 2.56.1; git 2.39 works).
+    // The outer-add injection is version-independent and is the same mechanism
+    // the transient-null-HEAD retry test uses.
     // Records that a creation has passed its requestedAt timestamp (the
     // timestamp is taken immediately before this call). The burst test waits
     // for every queued creation to reach this point before releasing the held
@@ -126,8 +265,104 @@ function useGitShim(env: Record<string, string>): void {
     '  touch "$WT_TEST_SECOND_ADD_READY"',
     '  i=0; while [ ! -e "$WT_TEST_CLEANUP_DONE" ] && [ "$i" -lt 500 ]; do i=$((i+1)); sleep 0.01; done',
     'fi',
+    // Git writes a linked worktree HEAD with the null OID before finishing the
+    // registration. Hold that real transient state until another fetch has
+    // observed it, then let the real add complete. When WT_TEST_NULL_HEAD_GO is
+    // set the test controls release explicitly (so it can assert the null HEAD
+    // is still present after the observing fetch fails); otherwise release as
+    // soon as the failed fetch marker appears.
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_NULL_HEAD_TARGET" ] && [ -n "$WT_TEST_NULL_HEAD_TARGET" ]; then',
+    `  mkdir -p "$WT_TEST_NULL_HEAD_METADATA" "$add_target"`,
+    `  printf "%s/.git\\n" "$add_target" > "$WT_TEST_NULL_HEAD_METADATA/gitdir"`,
+    '  printf "../..\\n" > "$WT_TEST_NULL_HEAD_METADATA/commondir"',
+    '  printf "0000000000000000000000000000000000000000\\n" > "$WT_TEST_NULL_HEAD_METADATA/HEAD"',
+    `  printf "gitdir: %s\\n" "$WT_TEST_NULL_HEAD_METADATA" > "$add_target/.git"`,
+    '  touch "$WT_TEST_NULL_HEAD_READY"',
+    '  wait_file="$WT_TEST_NULL_HEAD_FETCH_FAILED"',
+    '  if [ -n "$WT_TEST_NULL_HEAD_GO" ]; then wait_file="$WT_TEST_NULL_HEAD_GO"; fi',
+    '  max_iters="${WT_TEST_NULL_HEAD_MAX_ITERS:-3000}"',
+    '  i=0; while [ ! -e "$wait_file" ] && [ "$i" -lt "$max_iters" ]; do i=$((i+1)); sleep 0.01; done',
+    '  rm -f "$WT_TEST_NULL_HEAD_METADATA/HEAD" "$WT_TEST_NULL_HEAD_METADATA/gitdir" "$WT_TEST_NULL_HEAD_METADATA/commondir"',
+    '  rmdir "$WT_TEST_NULL_HEAD_METADATA" 2>/dev/null || true',
+    '  rm -rf "$add_target"',
+    '  if [ -n "$WT_TEST_NULL_HEAD_FAIL" ]; then exit "${WT_TEST_NULL_HEAD_FAIL_CODE:-1}"; fi',
+    'fi',
+    // Version-independent multi-target hold for the four concurrent raw adds:
+    // fabricate a COHERENT linked-worktree registration per add (admin null HEAD
+    // plus a target .git back-pointer) so git 2.56 maintenance does not prune
+    // the held entries; publish <dir>/<id>.ready and wait for <dir>/<id>.go.
+    // id is the add target basename (the worktree admin id). This runs on every
+    // git version because the outer `git worktree add` always passes this shim.
+    'if [ "$1" = worktree ] && [ "$2" = add ] && [ -n "$WT_TEST_HOLD_CAP_HEADS_DIR" ]; then',
+    '  cap_id=${add_target##*/}',
+    '  case "$cap_id" in',
+    '    repo-wt-cap*)',
+    '      cap_meta="$WT_TEST_REPO/.git/worktrees/$cap_id"',
+    '      mkdir -p "$cap_meta" "$add_target"',
+    `      printf "%s/.git\\n" "$add_target" > "$cap_meta/gitdir"`,
+    '      printf "../..\\n" > "$cap_meta/commondir"',
+    '      printf "0000000000000000000000000000000000000000\\n" > "$cap_meta/HEAD"',
+    `      printf "gitdir: %s\\n" "$cap_meta" > "$add_target/.git"`,
+    '      touch "$WT_TEST_HOLD_CAP_HEADS_DIR/$cap_id.ready"',
+    '      i=0; while [ ! -e "$WT_TEST_HOLD_CAP_HEADS_DIR/$cap_id.go" ] && [ "$i" -lt 60000 ]; do i=$((i+1)); sleep 0.01; done',
+    '      rm -f "$cap_meta/HEAD" "$cap_meta/gitdir" "$cap_meta/commondir"',
+    '      rmdir "$cap_meta" 2>/dev/null || true',
+    '      rm -rf "$add_target"',
+    `      "${real}" "$@"`,
+    '      status=$?',
+    '      touch "$WT_TEST_HOLD_CAP_HEADS_DIR/$cap_id.done"',
+    '      exit "$status"',
+    '      ;;',
+    '  esac',
+    'fi',
     // Fail after planning/branch creation but before git registers a checkout.
     'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_FAIL_ADD_TARGET" ] && [ -n "$WT_TEST_FAIL_ADD_TARGET" ]; then exit 1; fi',
+    // Simulate a concurrent sibling `git worktree add` mid-registration: an
+    // empty commondir file exists during the first attempt (real git aborts in
+    // get_worktrees() before touching our target), then vanishes before retry.
+    'if [ -n "$add_target" ] && [ "$add_target" = "$WT_TEST_COMMONDIR_RACE_TARGET" ] && [ -n "$WT_TEST_COMMONDIR_RACE_TARGET" ]; then',
+    '  if [ -n "$WT_TEST_ADD_ATTEMPT_LOG" ]; then printf "1\\n" >> "$WT_TEST_ADD_ATTEMPT_LOG"; fi',
+    '  if [ -n "$WT_TEST_ADD_ENV_LOG" ]; then printf "LC_ALL=%s LC_MESSAGES=%s LANGUAGE=%s LC_CTYPE=%s\\n" "${LC_ALL-}" "${LC_MESSAGES-}" "${LANGUAGE-}" "${LC_CTYPE-}" >> "$WT_TEST_ADD_ENV_LOG"; fi',
+    '  if [ ! -e "$WT_TEST_COMMONDIR_RACE_DONE" ]; then',
+    '    mkdir -p "$WT_TEST_COMMONDIR_RACE_METADATA"',
+    '    printf "%s/.git\\n" "$WT_TEST_COMMONDIR_RACE_METADATA" > "$WT_TEST_COMMONDIR_RACE_METADATA/gitdir"',
+    '    : > "$WT_TEST_COMMONDIR_RACE_METADATA/commondir"',
+    '  fi',
+    '  add_stderr="$WT_TEST_ADD_RESULT_LOG.$$.stderr"',
+    `  "${real}" "$@" 2> "$add_stderr"`,
+    '  status=$?',
+    '  if [ -n "$WT_TEST_ADD_RESULT_LOG" ]; then printf "%s\\n" "$status" >> "$WT_TEST_ADD_RESULT_LOG"; fi',
+    '  if [ -n "$WT_TEST_ADD_STDERR_LOG" ]; then cat "$add_stderr" >> "$WT_TEST_ADD_STDERR_LOG"; fi',
+    '  cat "$add_stderr" >&2',
+    '  rm -f "$add_stderr"',
+    '  if [ "$status" -ne 0 ] && [ "$WT_TEST_COMMONDIR_RACE_PERSIST" != "1" ] && [ ! -e "$WT_TEST_COMMONDIR_RACE_DONE" ]; then',
+    '    rm -f "$WT_TEST_COMMONDIR_RACE_METADATA/commondir" "$WT_TEST_COMMONDIR_RACE_METADATA/gitdir"',
+    '    rmdir "$WT_TEST_COMMONDIR_RACE_METADATA" 2>/dev/null || true',
+    '    touch "$WT_TEST_COMMONDIR_RACE_DONE"',
+    '  fi',
+    '  exit "$status"',
+    'fi',
+    'if [ "$1" = fetch ] && [ -n "$WT_TEST_FETCH_RESULT_LOG" ]; then',
+    '  fetch_stderr="$WT_TEST_FETCH_RESULT_LOG.$$.stderr"',
+    '  if [ -n "$WT_TEST_FETCH_ENV_LOG" ]; then printf "LC_ALL=%s LANGUAGE=%s\\n" "${LC_ALL-}" "${LANGUAGE-}" >> "$WT_TEST_FETCH_ENV_LOG"; fi',
+    `  "${real}" "$@" 2> "$fetch_stderr"`,
+    '  status=$?',
+    '  printf "%s\\n" "$status" >> "$WT_TEST_FETCH_RESULT_LOG"',
+    '  if [ -n "$WT_TEST_FETCH_STDERR_LOG" ]; then cat "$fetch_stderr" >> "$WT_TEST_FETCH_STDERR_LOG"; fi',
+    '  cat "$fetch_stderr" >&2',
+    '  rm -f "$fetch_stderr"',
+    '  if [ "$status" -ne 0 ] && [ -n "$WT_TEST_NULL_HEAD_FETCH_FAILED" ]; then touch "$WT_TEST_NULL_HEAD_FETCH_FAILED"; fi',
+    '  exit "$status"',
+    'fi',
+    // Delay the post-failure registry probe once the race is resolved (DONE is
+    // touched by the failed-add branch), so a deadline-bound probe can be tested.
+    // The arm marker gates the one-shot delay; the done marker is touched only
+    // after the sleep finishes, so a deadline-killed probe never creates it.
+    'if [ "$1" = worktree ] && [ "$2" = list ] && [ "$3" = --porcelain ] && [ -n "$WT_TEST_LIST_DELAY_SECS" ] && [ -e "$WT_TEST_COMMONDIR_RACE_DONE" ] && [ -n "$WT_TEST_LIST_DELAY_MARKER" ] && [ ! -e "$WT_TEST_LIST_DELAY_MARKER" ]; then',
+    '  touch "$WT_TEST_LIST_DELAY_MARKER"',
+    '  sleep "$WT_TEST_LIST_DELAY_SECS"',
+    '  if [ -n "$WT_TEST_LIST_DONE_MARKER" ]; then touch "$WT_TEST_LIST_DONE_MARKER"; fi',
+    'fi',
     `exec "${real}" "$@"`,
   ].join('\n') + '\n', { mode: 0o755 });
   vi.stubEnv('PATH', `${dir}:${process.env.PATH}`);
@@ -188,6 +423,333 @@ describe('createRepoWorktree concurrency', () => {
       }
     }
   });
+
+  it('recovers a strict fetch that observes an in-flight worktree add null HEAD', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance before HEAD race');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const headReady = join(tempRoot, 'head-null.ready');
+    const headGo = join(tempRoot, 'head-null.go');
+    const fetchFailureLog = join(tempRoot, 'head-race-fetch-failures.log');
+    const fetchLog = join(tempRoot, 'head-race-fetches.log');
+    const headTarget = join(tempRoot, 'repo-wt-head-race');
+    const headMetadata = join(repo, '.git', 'worktrees', 'repo-wt-head-race');
+    const initializingHead = join(headMetadata, 'HEAD');
+    useGitShim({
+      WT_TEST_NULL_HEAD_TARGET: headTarget,
+      WT_TEST_NULL_HEAD_METADATA: headMetadata,
+      WT_TEST_NULL_HEAD_READY: headReady,
+      WT_TEST_NULL_HEAD_GO: headGo,
+      WT_TEST_NULL_HEAD_MAX_ITERS: '60000',
+      WT_TEST_FETCH_FAILURE_LOG: fetchFailureLog,
+      WT_TEST_FETCH_LOG: fetchLog,
+    });
+
+    // The first creation is a real `git worktree add` stopped by the outer shim
+    // after it publishes the null placeholder HEAD and before the real add runs.
+    const readinessDeadline = performance.now() + HEAD_RACE_OUTER_MS - CLEANUP_MARGIN_MS;
+    const first = createRepoWorktree(repo, { slug: 'head-race' });
+    let second: ReturnType<typeof createRepoWorktree> | undefined;
+    try {
+      await waitForReadiness('head-race: first add null-HEAD ready marker', () => existsSync(headReady), readinessDeadline);
+      expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+      // Ignore the first creation's already-finished base fetch. The strict
+      // creation below must fetch once, hit the null HEAD, then fetch again
+      // only after that exact ref has become valid.
+      writeFileSync(fetchLog, '');
+      second = createRepoWorktree(repo, { slug: 'after-head-race', strictFetch: true });
+      void second.catch(() => {}); // observe the old implementation's deterministic rejection
+      await waitForReadiness('head-race: strict fetch failure log', () => existsSync(fetchFailureLog), readinessDeadline);
+      expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+    } catch (error) {
+      writeFileSync(headGo, 'release');
+      await Promise.allSettled(second ? [first, second] : [first]);
+      throw error;
+    }
+    writeFileSync(headGo, 'release');
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(firstResult.status).toBe('fulfilled');
+    expect(secondResult.status).toBe('fulfilled');
+    if (firstResult.status === 'fulfilled' && secondResult.status === 'fulfilled') {
+      expect(git(firstResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+      expect(git(secondResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+    }
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
+  }, HEAD_RACE_OUTER_MS);
+
+  it('recovers after the in-flight add fails without deadlocking its reservation cleanup', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance before failed HEAD race');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const headReady = join(tempRoot, 'failed-head-null.ready');
+    const headGo = join(tempRoot, 'failed-head-null.go');
+    const fetchFailureLog = join(tempRoot, 'failed-head-race-fetch-failures.log');
+    const fetchLog = join(tempRoot, 'failed-head-race-fetches.log');
+    const failedTarget = join(tempRoot, 'repo-wt-head-race-failure');
+    const failedMetadata = join(repo, '.git', 'worktrees', 'repo-wt-head-race-failure');
+    const initializingHead = join(failedMetadata, 'HEAD');
+    useGitShim({
+      WT_TEST_NULL_HEAD_TARGET: failedTarget,
+      WT_TEST_NULL_HEAD_METADATA: failedMetadata,
+      WT_TEST_NULL_HEAD_READY: headReady,
+      WT_TEST_NULL_HEAD_GO: headGo,
+      WT_TEST_NULL_HEAD_MAX_ITERS: '60000',
+      // After the null HEAD has been observed and the test releases the hold,
+      // fail the add (the old symbolic-ref exit 23 did the same inside git).
+      WT_TEST_NULL_HEAD_FAIL: '1',
+      WT_TEST_NULL_HEAD_FAIL_CODE: '23',
+      WT_TEST_FETCH_FAILURE_LOG: fetchFailureLog,
+      WT_TEST_FETCH_LOG: fetchLog,
+    });
+
+    const readinessDeadline = performance.now() + HEAD_RACE_OUTER_MS - CLEANUP_MARGIN_MS;
+    const first = createRepoWorktree(repo, { slug: 'head-race-failure' });
+    void first.catch(() => {});
+    let second: ReturnType<typeof createRepoWorktree> | undefined;
+    try {
+      await waitForReadiness('head-race-failure: first add null-HEAD ready marker', () => existsSync(headReady), readinessDeadline);
+      expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+      writeFileSync(fetchLog, '');
+      second = createRepoWorktree(repo, { slug: 'after-head-race-failure', strictFetch: true });
+      void second.catch(() => {});
+      await waitForReadiness('head-race-failure: strict fetch failure log', () => existsSync(fetchFailureLog), readinessDeadline);
+      expect(readFileSync(initializingHead, 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+    } catch (error) {
+      writeFileSync(headGo, 'release');
+      await Promise.allSettled(second ? [first, second] : [first]);
+      throw error;
+    }
+    // Releasing the hold makes the outer shim fail the add, so no worktree is
+    // registered. Its botmux reservation cleanup then needs the repository
+    // lock held by the recovering fetch; that fetch must observe the
+    // disappearance and proceed without deadlocking.
+    writeFileSync(headGo, 'release');
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(firstResult.status).toBe('rejected');
+    if (secondResult.status === 'rejected') throw secondResult.reason;
+    expect(secondResult.status).toBe('fulfilled');
+    if (secondResult.status === 'fulfilled') {
+      expect(git(secondResult.value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+    }
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
+    expect(git(repo, 'branch', '--list', 'wt/head-race-failure')).toBe('');
+    expect(readdirSync(join(repo, '.git')).filter(name => name.endsWith('.lock'))).toEqual([]);
+  }, HEAD_RACE_OUTER_MS);
+
+  it('recovers four distinct null worktree HEADs within one monotonic deadline', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    const ids = ['repo-wt-cap', 'repo-wt-cap-2', 'repo-wt-cap-3', 'repo-wt-cap-4'];
+    const branchFor = (index: number) => `wt/cap${index === 0 ? '' : `-${index + 1}`}`;
+    ids.forEach((_, index) => git(repo, 'branch', branchFor(index), 'HEAD'));
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance before four HEAD race');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const holdDir = join(tempRoot, 'cap-head-holds');
+    const badHeadLog = join(tempRoot, 'cap-bad-heads.log');
+    const fetchLog = join(tempRoot, 'cap-fetches.log');
+    mkdirSync(holdDir);
+    useGitShim({
+      WT_TEST_REPO: repo,
+      WT_TEST_HOLD_CAP_HEADS_DIR: holdDir,
+      WT_TEST_FETCH_BAD_HEAD_LOG: badHeadLog,
+      WT_TEST_FETCH_LOG: fetchLog,
+    });
+
+    // Four ordinary real Git adds are all outstanding with null per-worktree
+    // HEADs. They do not take botmux's repository lock, exactly like external
+    // Git clients sharing the repository with a strict botmux fetch.
+    const readinessDeadline = performance.now() + FOUR_HEAD_OUTER_MS - CLEANUP_MARGIN_MS;
+    const adds = ids.map((id, index) => new Promise<void>((resolve, reject) => {
+      const child = spawn('git', ['worktree', 'add', join(tempRoot, id), branchFor(index)], {
+        cwd: repo,
+        env: process.env,
+        stdio: ['ignore', 'ignore', 'pipe'],
+      });
+      let stderr = '';
+      child.stderr.on('data', chunk => { stderr += chunk.toString(); });
+      child.on('error', reject);
+      child.on('close', code => code === 0
+        ? resolve()
+        : reject(new Error(`held worktree add ${id} exited ${code}: ${stderr}`)));
+    }));
+    let creation: ReturnType<typeof createRepoWorktree> | undefined;
+    const failedIds = () => existsSync(badHeadLog)
+      ? readFileSync(badHeadLog, 'utf8').trim().split('\n').filter(Boolean)
+      : [];
+    try {
+      await waitForReadiness('four-head: all four cap adds published null HEAD', () =>
+        ids.filter(id => existsSync(join(holdDir, `${id}.ready`))).length === 4, readinessDeadline);
+      for (const id of ids) {
+        expect(readFileSync(join(repo, '.git', 'worktrees', id, 'HEAD'), 'utf8')).toBe(`${'0'.repeat(40)}\n`);
+      }
+
+      creation = createRepoWorktree(repo, { slug: 'four-head-recovery', strictFetch: true });
+      void creation.catch(() => {});
+      // The fetch shim releases exactly the ref Git just reported, in whatever
+      // order Git enumerates the four registrations. Do not round-trip each
+      // release through this test process: under a loaded Bun shard that made
+      // the injected null HEADs outlive the production deadline (5.2–5.4s CI
+      // failures), testing runner latency rather than bounded Git recovery.
+      const created = await creation;
+      expect(git(created.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+      for (const id of failedIds()) expect(ids).toContain(id);
+      expect(new Set(failedIds())).toEqual(new Set(ids));
+      expect(failedIds()).toHaveLength(4);
+      expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toHaveLength(5);
+      expect(readdirSync(join(repo, '.git')).filter(name => name.endsWith('.lock'))).toEqual([]);
+    } finally {
+      for (const id of ids) writeFileSync(join(holdDir, `${id}.go`), 'release');
+      await Promise.allSettled(adds);
+      if (creation) await Promise.allSettled([creation]);
+    }
+  }, FOUR_HEAD_OUTER_MS);
+
+  it('preserves a non-null bad worktree HEAD fetch error without retrying it', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance with corrupt worktree HEAD');
+    const brokenPath = join(tempRoot, 'broken-checkout');
+    const brokenAdmin = join(repo, '.git', 'worktrees', 'broken-checkout');
+    const badOid = '1'.repeat(40);
+    mkdirSync(brokenPath);
+    mkdirSync(brokenAdmin, { recursive: true });
+    writeFileSync(join(brokenPath, '.git'), `gitdir: ${brokenAdmin}\n`);
+    writeFileSync(join(brokenAdmin, 'gitdir'), `${join(brokenPath, '.git')}\n`);
+    writeFileSync(join(brokenAdmin, 'commondir'), '../..\n');
+    writeFileSync(join(brokenAdmin, 'HEAD'), `${badOid}\n`);
+    const fetchLog = join(tempRoot, 'corrupt-head-fetches.log');
+    useGitShim({ WT_TEST_FETCH_LOG: fetchLog });
+
+    const error = await createRepoWorktree(repo, { slug: 'must-not-recover', strictFetch: true }).catch(e => e);
+
+    expect(error).toBeInstanceOf(GitWorktreeCommandError);
+    if (error instanceof GitWorktreeCommandError) {
+      expect(error.args).toEqual(['fetch', 'origin', 'master']);
+      expect(error.stderr).toContain('fatal: bad object worktrees/broken-checkout/HEAD');
+    }
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master']);
+    expect(readFileSync(join(brokenAdmin, 'HEAD'), 'utf8')).toBe(`${badOid}\n`);
+  });
+
+  it('keeps a permanently null worktree HEAD bounded and preserves its fetch error', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance with stuck null HEAD');
+    const brokenPath = join(tempRoot, 'stuck-checkout');
+    const brokenAdmin = join(repo, '.git', 'worktrees', 'stuck-checkout');
+    const nullOid = '0'.repeat(40);
+    mkdirSync(brokenPath);
+    mkdirSync(brokenAdmin, { recursive: true });
+    writeFileSync(join(brokenPath, '.git'), `gitdir: ${brokenAdmin}\n`);
+    writeFileSync(join(brokenAdmin, 'gitdir'), `${join(brokenPath, '.git')}\n`);
+    writeFileSync(join(brokenAdmin, 'commondir'), '../..\n');
+    writeFileSync(join(brokenAdmin, 'locked'), 'initializing\n');
+    writeFileSync(join(brokenAdmin, 'HEAD'), `${nullOid}\n`);
+    const fetchLog = join(tempRoot, 'stuck-null-head-fetches.log');
+    useGitShim({ WT_TEST_FETCH_LOG: fetchLog });
+
+    const error = await createRepoWorktree(repo, { slug: 'must-stay-bounded', strictFetch: true }).catch(e => e);
+
+    expect(error).toBeInstanceOf(GitWorktreeCommandError);
+    if (error instanceof GitWorktreeCommandError) {
+      expect(error.args).toEqual(['fetch', 'origin', 'master']);
+      expect(error.stderr).toContain('fatal: bad object worktrees/stuck-checkout/HEAD');
+    }
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master']);
+    expect(readFileSync(join(brokenAdmin, 'HEAD'), 'utf8')).toBe(`${nullOid}\n`);
+  }, 15_000);
+
+  it('recovers when an initializing HEAD is replaced by a resolvable ref in place without removal', async () => {
+    // Pins the "null OID -> non-null, resolvable HEAD" recovery branch. The
+    // replacement must rewrite the SAME admin HEAD in place (git's symbolic-ref
+    // replacement) while the registration stays on disk. Releasing via delete-then
+    // re-add makes recovery often take the ENOENT branch instead, so a mutation
+    // that breaks only the resolvable-HEAD branch can survive nondeterministically.
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance before in-place HEAD transition');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const id = 'inplace-transition';
+    const transitionPath = join(tempRoot, id);
+    const transitionAdmin = join(repo, '.git', 'worktrees', id);
+    const nullOid = '0'.repeat(40);
+    mkdirSync(transitionPath, { recursive: true });
+    mkdirSync(transitionAdmin, { recursive: true });
+    writeFileSync(join(transitionPath, '.git'), `gitdir: ${transitionAdmin}\n`);
+    writeFileSync(join(transitionAdmin, 'gitdir'), `${join(transitionPath, '.git')}\n`);
+    writeFileSync(join(transitionAdmin, 'commondir'), '../..\n');
+    writeFileSync(join(transitionAdmin, 'HEAD'), `${nullOid}\n`);
+
+    const badHeadLog = join(tempRoot, 'transition-bad-heads.log');
+    const fetchLog = join(tempRoot, 'transition-fetches.log');
+    useGitShim({
+      WT_TEST_FETCH_BAD_HEAD_LOG: badHeadLog,
+      WT_TEST_FETCH_LOG: fetchLog,
+    });
+
+    const readinessDeadline = performance.now() + HEAD_RACE_OUTER_MS - CLEANUP_MARGIN_MS;
+    const creation = createRepoWorktree(repo, { slug: 'head-transition-recover', strictFetch: true });
+    // The first strict fetch has observed the null HEAD and failed. Rewrite the
+    // SAME HEAD in place to a ref that already resolves locally, mirroring git's
+    // symbolic-ref replacement; never unlink the admin entry or its target pointer.
+    await waitForReadiness('transition: null HEAD observed by fetch', () => existsSync(badHeadLog), readinessDeadline);
+    writeFileSync(join(transitionAdmin, 'HEAD'), 'ref: refs/heads/master\n');
+
+    const result = await creation;
+
+    expect(readFileSync(join(transitionAdmin, 'HEAD'), 'utf8')).toBe('ref: refs/heads/master\n');
+    expect(readFileSync(fetchLog, 'utf8').trim().split('\n')).toEqual(['master', 'master']);
+    expect(git(result.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+  }, HEAD_RACE_OUTER_MS);
+
+  it('retries a fetch that observes the transient null HEAD of a concurrent worktree add', async () => {
+    const { upstream, repo } = makeUpstreamAndClone();
+    git(upstream, 'commit', '--allow-empty', '-m', 'advance');
+    const upstreamHead = git(upstream, 'rev-parse', 'HEAD');
+    const firstTarget = join(tempRoot, 'repo-wt-null-head-first');
+    const nullHeadReady = join(tempRoot, 'null-head.ready');
+    const nullHeadFetchFailed = join(tempRoot, 'null-head-fetch.failed');
+    const fetchResultLog = join(tempRoot, 'fetch-results.log');
+    const fetchStderrLog = join(tempRoot, 'fetch-stderr.log');
+    const fetchEnvLog = join(tempRoot, 'fetch-env.log');
+    useGitShim({
+      WT_TEST_NULL_HEAD_TARGET: firstTarget,
+      WT_TEST_NULL_HEAD_METADATA: join(repo, '.git', 'worktrees', 'repo-wt-null-head-first'),
+      WT_TEST_NULL_HEAD_READY: nullHeadReady,
+      WT_TEST_NULL_HEAD_FETCH_FAILED: nullHeadFetchFailed,
+      WT_TEST_FETCH_RESULT_LOG: fetchResultLog,
+      WT_TEST_FETCH_STDERR_LOG: fetchStderrLog,
+      WT_TEST_FETCH_ENV_LOG: fetchEnvLog,
+      // Simulate a translated caller locale. The retry classification must not
+      // depend on the host having English git diagnostics.
+      LC_ALL: 'zh_CN.UTF-8',
+      LANGUAGE: 'zh_CN',
+    });
+
+    const first = createRepoWorktree(repo, { slug: 'null-head-first', strictFetch: true });
+    await vi.waitFor(() => expect(existsSync(nullHeadReady)).toBe(true), { timeout: 30_000, interval: 10 });
+    const second = createRepoWorktree(repo, { slug: 'null-head-second', strictFetch: true });
+    const [firstResult, secondResult] = await Promise.allSettled([first, second]);
+
+    expect(firstResult.status).toBe('fulfilled');
+    expect(secondResult.status).toBe('fulfilled');
+    expect(existsSync(nullHeadFetchFailed)).toBe(true);
+    expect(readFileSync(fetchStderrLog, 'utf8')).toContain('fatal: bad object worktrees/repo-wt-null-head-first/HEAD');
+    expect(readFileSync(fetchStderrLog, 'utf8')).toContain('did not send all necessary objects');
+    const fetchResults = readFileSync(fetchResultLog, 'utf8').trim().split('\n');
+    expect(fetchResults[0]).toBe('0');
+    expect(fetchResults.length).toBeGreaterThanOrEqual(3);
+    expect(fetchResults.at(-1)).toBe('0');
+    // Failure notification and HEAD cleanup belong to different shim processes;
+    // any number of bounded transient retries is valid under load.
+    expect(fetchResults.slice(1, -1).every(status => status === '1')).toBe(true);
+    // Every classified fetch must run in the forced C locale even though the
+    // caller requested zh_CN, so the English error signatures stay stable.
+    const fetchEnvs = readFileSync(fetchEnvLog, 'utf8').trim().split('\n');
+    expect(fetchEnvs.length).toBeGreaterThanOrEqual(fetchResults.length);
+    expect(fetchEnvs.every(line => line === 'LC_ALL=C LANGUAGE=C')).toBe(true);
+    for (const result of [firstResult, secondResult]) {
+      expect(git((result as PromiseFulfilledResult<{ path: string }>).value.path, 'rev-parse', 'HEAD')).toBe(upstreamHead);
+    }
+  }, 45_000);
 
   it('retains a registered failed checkout and gives its retry a fresh slot', async () => {
     const { repo } = makeUpstreamAndClone();
@@ -276,6 +838,147 @@ describe('createRepoWorktree concurrency', () => {
     expect(results.filter(r => r.status === 'rejected').map(r => String((r as PromiseRejectedResult).reason))).toEqual([]);
   }, 60_000);
 
+  it('retries worktree add when a concurrent sibling briefly leaves an empty commondir metadata file (#5853)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'repo-wt-commondir-race');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-race');
+    const raceDone = join(tempRoot, 'commondir-race.done');
+    const addResultLog = join(tempRoot, 'add-results.log');
+    const addStderrLog = join(tempRoot, 'add-stderr.log');
+    const addEnvLog = join(tempRoot, 'add-env.log');
+    useGitShim({
+      LC_ALL: 'zh_CN.UTF-8',
+      LANGUAGE: 'zh_CN:zh',
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_ADD_RESULT_LOG: addResultLog,
+      WT_TEST_ADD_STDERR_LOG: addStderrLog,
+      WT_TEST_ADD_ENV_LOG: addEnvLog,
+    });
+
+    const created = await createRepoWorktree(repo, { slug: 'commondir race' });
+    expect(created.branch).toBe('wt/commondir-race');
+    expect(created.path).toBe(target);
+    expect(registeredWorktrees(repo)).toContain(realpathSync(target));
+    expect(git(target, 'branch', '--show-current')).toBe('wt/commondir-race');
+
+    const results = readFileSync(addResultLog, 'utf8').trim().split('\n');
+    expect(results).toEqual(['128', '0']);
+    expect(readFileSync(addStderrLog, 'utf8')).toMatch(/fatal: failed to read .*worktrees\/repo-wt-sibling-race\/commondir:/);
+    const envs = readFileSync(addEnvLog, 'utf8').trim().split('\n');
+    expect(envs).toEqual([
+      'LC_ALL= LC_MESSAGES=C LANGUAGE=C LC_CTYPE=zh_CN.UTF-8',
+      'LC_ALL= LC_MESSAGES=C LANGUAGE=C LC_CTYPE=zh_CN.UTF-8',
+    ]);
+  }, 30_000);
+
+  it('fails after bounded retries when sibling worktree commondir corruption persists (#5853)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const target = join(tempRoot, 'repo-wt-commondir-broken');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-broken');
+    const raceDone = join(tempRoot, 'commondir-broken.done');
+    const addResultLog = join(tempRoot, 'broken-results.log');
+    const listCountLog = join(tempRoot, 'broken-list-count.log');
+    useGitShim({
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_COMMONDIR_RACE_PERSIST: '1',
+      WT_TEST_ADD_RESULT_LOG: addResultLog,
+      WT_TEST_LIST_COUNT: listCountLog,
+      WT_TEST_FAIL_LIST_CALL: '0',
+    });
+
+    await expect(createRepoWorktree(repo, { slug: 'commondir broken' })).rejects.toThrow(/commondir/);
+    const results = readFileSync(addResultLog, 'utf8').trim().split('\n');
+    expect(results).toEqual(['128']);
+    // Bounded retries on `worktree list --porcelain` ran during both the safety
+    // probe and failure cleanup without re-running `worktree add` on an unknown
+    // registry state.
+    expect(Number(readFileSync(listCountLog, 'utf8').trim())).toBeGreaterThanOrEqual(8);
+  }, 30_000);
+
+  it('preserves every non-message locale category inside the checkout hook when forcing C messages (#5878)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    const hookLog = join(tempRoot, 'hook-locale.log');
+    // A real post-checkout hook records the effective locale environment it
+    // inherits. LC_ALL is the caller's unified locale; forcing LC_MESSAGES=C
+    // must not revert COLLATE/NUMERIC/TIME/MONETARY to LANG.
+    writeFileSync(
+      join(repo, '.git', 'hooks', 'post-checkout'),
+      [
+        '#!/bin/sh',
+        '{',
+        '  echo "LC_ALL=${LC_ALL-<unset>}"',
+        '  echo "LC_CTYPE=${LC_CTYPE-<unset>}"',
+        '  echo "LC_COLLATE=${LC_COLLATE-<unset>}"',
+        '  echo "LC_NUMERIC=${LC_NUMERIC-<unset>}"',
+        '  echo "LC_TIME=${LC_TIME-<unset>}"',
+        '  echo "LC_MONETARY=${LC_MONETARY-<unset>}"',
+        '  echo "LC_MESSAGES=${LC_MESSAGES-<unset>}"',
+        `} > "${hookLog}"`,
+        'exit 0',
+        '',
+      ].join('\n'),
+      { mode: 0o755 },
+    );
+    vi.stubEnv('LC_ALL', 'zh_CN.UTF-8');
+    vi.stubEnv('LANG', 'C.UTF-8');
+
+    const created = await createRepoWorktree(repo, { slug: 'locale preserve' });
+    expect(created.branch).toBe('wt/locale-preserve');
+
+    const seen = Object.fromEntries(
+      readFileSync(hookLog, 'utf8').trim().split('\n').map(line => {
+        const eq = line.indexOf('=');
+        return [line.slice(0, eq), line.slice(eq + 1)];
+      }),
+    );
+    // LC_ALL is removed so LC_MESSAGES=C wins; each category it used to cover
+    // is materialized to its effective value instead of falling back to LANG.
+    expect(seen.LC_ALL).toBe('<unset>');
+    expect(seen.LC_MESSAGES).toBe('C');
+    for (const category of ['LC_CTYPE', 'LC_COLLATE', 'LC_NUMERIC', 'LC_TIME', 'LC_MONETARY']) {
+      expect(seen[category]).toBe('zh_CN.UTF-8');
+    }
+  }, 30_000);
+
+  it('cuts the registry probe to the remaining deadline and starts no add afterwards (#5878)', async () => {
+    const { repo } = makeUpstreamAndClone();
+    vi.stubEnv('BOTMUX_WORKTREE_CREATE_TIMEOUT_MS', '1000');
+    const target = join(tempRoot, 'repo-wt-deadline');
+    const raceMetadata = join(repo, '.git', 'worktrees', 'repo-wt-sibling-deadline');
+    const raceDone = join(tempRoot, 'deadline.done');
+    const addAttemptLog = join(tempRoot, 'deadline-add-attempts.log');
+    const listDelayMarker = join(tempRoot, 'list-delay.armed');
+    // Touched only after the shim's delayed sleep finishes. If the probe inherits
+    // the deadline it is killed mid-sleep, so this marker must never appear.
+    const listDoneMarker = join(tempRoot, 'list-delay.done');
+    useGitShim({
+      WT_TEST_COMMONDIR_RACE_TARGET: target,
+      WT_TEST_COMMONDIR_RACE_METADATA: raceMetadata,
+      WT_TEST_COMMONDIR_RACE_DONE: raceDone,
+      WT_TEST_ADD_ATTEMPT_LOG: addAttemptLog,
+      // Longer than the 1000ms creation budget; gated on DONE + a one-shot
+      // marker so only the post-failure probe is delayed.
+      WT_TEST_LIST_DELAY_SECS: '1.5',
+      WT_TEST_LIST_DELAY_MARKER: listDelayMarker,
+      WT_TEST_LIST_DONE_MARKER: listDoneMarker,
+    });
+
+    // The probe inherits the remaining deadline and is cut off before the
+    // delayed list returns; the original metadata error is rethrown and no
+    // second `worktree add` is launched past the deadline.
+    await expect(createRepoWorktree(repo, { slug: 'deadline' })).rejects.toThrow(/commondir/);
+    const attempts = readFileSync(addAttemptLog, 'utf8').trim().split('\n').filter(Boolean);
+    expect(attempts).toEqual(['1']);
+    // Pins deadline propagation into the probe itself: without it the delayed
+    // list would run to completion and create this marker (the post-probe
+    // deadline check alone would still suppress the second add).
+    expect(existsSync(listDoneMarker)).toBe(false);
+  }, 30_000);
+
   it('lets a burst of queued creations share one base fetch, while a later creation fetches again', async () => {
     const { repo } = makeUpstreamAndClone();
     const fetchLog = join(tempRoot, 'fetches.log');
@@ -294,24 +997,37 @@ describe('createRepoWorktree concurrency', () => {
       : 0);
 
     const first = createRepoWorktree(repo, { slug: 'burst' });
-    await vi.waitFor(() => expect(existsSync(holdReady)).toBe(true), { timeout: 5_000, interval: 10 });
-    const rest = Array.from({ length: 5 }, () => createRepoWorktree(repo, { slug: 'burst' }));
-    // Every creation records requestedAt immediately before its
-    // `rev-parse --git-common-dir` call. Wait for all six (the holder plus the
-    // five queued ones) before releasing the first fetch; a fixed delay cannot
-    // prove the queued requests reached that timestamp under load.
-    await vi.waitFor(() => expect(commonDirCalls()).toBeGreaterThanOrEqual(6), { timeout: 5_000, interval: 5 });
-    writeFileSync(holdGo, '');
-    await Promise.all([first, ...rest]);
-    // The first fetch started before any of the others asked, so the second
-    // lock holder fetches once; its start timestamp then postdates every
-    // remaining request's requestedAt, so they all skip it. Exactly two.
-    const burst = fetches().length;
-    expect(burst).toBe(2);
+    const rest: Array<ReturnType<typeof createRepoWorktree>> = [];
+    try {
+      await vi.waitFor(() => expect(existsSync(holdReady)).toBe(true), { timeout: 30_000, interval: 10 });
+      rest.push(...Array.from({ length: 5 }, () => createRepoWorktree(repo, { slug: 'burst' })));
+      // Every creation records requestedAt immediately before its
+      // `rev-parse --git-common-dir` call. Wait for all six (the holder plus the
+      // five queued ones) before releasing the first fetch; a fixed delay cannot
+      // prove the queued requests reached that timestamp under load.
+      await vi.waitFor(() => expect(commonDirCalls()).toBeGreaterThanOrEqual(6), { timeout: 30_000, interval: 5 });
+      // The stamp comparison is deliberately strict. Cross a millisecond
+      // boundary after the final request so the second fetch cannot share its
+      // timestamp and conservatively trigger another fetch.
+      const allRequestedAt = Date.now();
+      await vi.waitFor(() => expect(Date.now()).toBeGreaterThan(allRequestedAt), { timeout: 5_000, interval: 1 });
+      writeFileSync(holdGo, '');
+      await Promise.all([first, ...rest]);
+      // The first fetch started before any of the others asked, so the second
+      // lock holder fetches once; its start timestamp then postdates every
+      // remaining request's requestedAt, so they all skip it. Exactly two.
+      const burst = fetches().length;
+      expect(burst).toBe(2);
 
-    await createRepoWorktree(repo, { slug: 'later' });
-    expect(fetches()).toHaveLength(burst + 1);
-  });
+      await createRepoWorktree(repo, { slug: 'later' });
+      expect(fetches()).toHaveLength(burst + 1);
+    } finally {
+      // Never leave the real git process trapped in its barrier after a failed
+      // readiness wait or assertion.
+      if (!existsSync(holdGo)) writeFileSync(holdGo, '');
+      await Promise.allSettled([first, ...rest]);
+    }
+  }, 60_000);
 
   it('keeps a branch someone creates while botmux fetches it, even when the checkout then fails', async () => {
     const { repo } = makeUpstreamAndClone();

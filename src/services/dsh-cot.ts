@@ -103,7 +103,7 @@ export function normalizeDshCotMarker(
 ): CotEntry[] | undefined {
   // dsh-tui still uses cliId 'dsh'. Only the SDK runtime is trusted: RunnerControlWriter
   // escapes ESC bytes from model/tool output; the external Ink TUI uses an untrusted raw PTY.
-  if (cliId !== 'dsh' || dshRuntime === 'tui') return undefined;
+  if (cliId !== 'dsh-web' && (cliId !== 'dsh' || dshRuntime === 'tui')) return undefined;
   if (!isPlainObject(payload) || Object.keys(payload).some(key => key !== 'entries')) return undefined;
   if (!Array.isArray(payload.entries) || payload.entries.length === 0 || payload.entries.length > DSH_COT_LIMITS.maxEntries) return undefined;
   const entries: CotEntry[] = [];

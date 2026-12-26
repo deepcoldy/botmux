@@ -19,6 +19,7 @@ import {
 import type { FleetBotSpec, FleetGroupResolution } from './fleet-supervisor.js';
 import { pidAlive } from './fleet-supervisor.js';
 import { resolveEntrySpawn } from './self-spawn.js';
+import { inspectRuntimeFiles, type RuntimeFileHealth } from './runtime-file-health.js';
 import { readFleetState, readFleetStateSnapshot } from './fleet-state-store.js';
 import { resolveBotmuxDataDir } from './data-dir.js';
 import {
@@ -30,9 +31,10 @@ import {
   type FleetMemberCommandOp,
 } from './fleet-command-queue.js';
 import { resolveWecomFleetMembers } from './fleet-wecom-members.js';
-import { resolveDingtalkFleetMembers } from './fleet-dingtalk-members.js';
-import { DINGTALK_GATEWAY_KILL_TIMEOUT_MS } from '../im/dingtalk/config/gateway-budgets.js';
-import { isDingtalkFleetMemberName } from '../im/dingtalk/contract/fleet-member.js';
+import {
+  isLegacyDingtalkFleetMemberName,
+  LEGACY_DINGTALK_GATEWAY_KILL_TIMEOUT_MS,
+} from './legacy-dingtalk-fleet.js';
 import { WECOM_GATEWAY_KILL_TIMEOUT_MS } from '../im/wecom/config/gateway-budgets.js';
 import { isWecomFleetMemberName } from '../im/wecom/config/fleet-member-name.js';
 import { FLEET_DAEMON_EXIT_SLACK_MS, FLEET_SUCCESSOR_SETTLE_MS } from './shutdown-budgets.js';
@@ -45,9 +47,11 @@ import { scrubDetachedRestartEnvRefresh } from './restart-env-refresh.js';
 import type { RestartEnvFallback } from './restart-env-refresh.js';
 import { scrubCoreOnlyServiceEnv, stripDashboardH5Env, stripPeerForwardEnv, withoutCoreOnlyFrozenLoopback } from '../utils/child-env.js';
 import { scrubSessionTempEnv } from './session-temp.js';
+import { canFleetIdentityProvePidReuse } from '../utils/process-identity.js';
 import { findQuotaFallbackCycles } from '../services/quota-fallback.js';
 import { findRetiredCliBots } from '../adapters/cli/retired-cli.js';
 import {
+  builtinFleetEntryMatches,
   inspectFleetProcess,
   signalAttestedFleetProcess,
   type FleetProcessAttestation,
@@ -412,18 +416,7 @@ export interface ResolveFleetMembersOptions {
  * keeps the Feishu bots or the dashboard from starting.
  */
 export function resolveFleetMembers(options: ResolveFleetMembersOptions = {}): FleetBotSpec[] {
-  return [...resolveFleetBots(), resolveDashboardSpec(), ...(process.env.BOTMUX_TOPIC_SEARCH === '0' ? [] : [resolveTopicIndexSpec()]), ...resolveWecomMembersOrNone(options), ...resolveDingtalkMembersOrNone(options)];
-}
-
-function resolveDingtalkMembersOrNone(options: ResolveFleetMembersOptions): FleetBotSpec[] {
-  try {
-    const group = resolveDingtalkGroup(options.baseEnv ?? process.env);
-    for (const note of group.notes) options.log?.(`dingtalk: ${note}`);
-    return [...group.members];
-  } catch { options.log?.('dingtalk: configuration unavailable; connections not started'); return []; }
-}
-export function resolveDingtalkGroup(baseEnv: NodeJS.ProcessEnv): FleetGroupResolution & { notes: string[] } {
-  return resolveDingtalkFleetMembers({ distDir: fleetDistDir(), baseEnv });
+  return [...resolveFleetBots(), resolveDashboardSpec(), ...(process.env.BOTMUX_TOPIC_SEARCH === '0' ? [] : [resolveTopicIndexSpec()]), ...resolveWecomMembersOrNone(options)];
 }
 
 function resolveWecomMembersOrNone(options: ResolveFleetMembersOptions): FleetBotSpec[] {
@@ -588,10 +581,10 @@ export const WECOM_FLEET_EXIT_WAIT_MS =
 export function fleetStopWaitMs(requestedMs: number, state: FleetState | null): number {
   const liveGateway = (state?.procs ?? []).some(p =>
     isWecomFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
-  const dingtalk = (state?.procs ?? []).some(p =>
-    isDingtalkFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
+  const legacyDingtalk = (state?.procs ?? []).some(p =>
+    isLegacyDingtalkFleetMemberName(p.name) && p.status === 'online' && pidAlive(p.pid));
   return Math.max(requestedMs, liveGateway ? WECOM_FLEET_EXIT_WAIT_MS : 0,
-    dingtalk ? DINGTALK_GATEWAY_KILL_TIMEOUT_MS + FLEET_SUCCESSOR_SETTLE_MS + FLEET_DAEMON_EXIT_SLACK_MS : 0);
+    legacyDingtalk ? LEGACY_DINGTALK_GATEWAY_KILL_TIMEOUT_MS + FLEET_SUCCESSOR_SETTLE_MS + FLEET_DAEMON_EXIT_SLACK_MS : 0);
 }
 
 export interface StopFleetResult {
@@ -670,10 +663,27 @@ export interface FleetStatusRow {
   appId: string;
   pid: number;
   status: FleetProcState['status'];
+  /** Legacy kill-0 liveness used by text output and operational health checks. */
   alive: boolean;
+  /** Identity-attested liveness for `status --json`: exact=true, stale=false,
+   * unverifiable/missing required birth identity=null. Undefined unless the
+   * caller explicitly opts into member inspection. */
+  attestedAlive?: boolean | null;
   restarts: number;
   lastExitCode: number | null;
   startedAt: string | null;
+  entry?: FleetProcState['entry'];
+  external?: boolean;
+  configHash?: string;
+  processStart?: string;
+  pidNamespace?: string;
+}
+
+export interface FleetStatusProjectionOptions extends InspectFleetProcessOptions {
+  /** Inspect each active member's persisted generation and command line. This
+   * is deliberately opt-in: status --json pays for the stronger evidence while
+   * hot polling/health paths keep their existing single kill-0 projection. */
+  inspectMembers?: boolean;
 }
 
 export interface FleetStatus {
@@ -683,16 +693,65 @@ export interface FleetStatus {
   supervisorVerification: FleetProcessInspection['status'];
   supervisorStartedAt: string;
   rows: FleetStatusRow[];
+  runtimeFiles?: RuntimeFileHealth;
+}
+
+function hasRequiredMemberBirthIdentity(p: FleetProcState): boolean {
+  if (!p.processStart || !canFleetIdentityProvePidReuse(p.processStart)) return false;
+  // Linux can prove cross-namespace reuse only when the generation's namespace
+  // was persisted. Other platforms have no namespace token and use birth+argv.
+  return process.platform !== 'linux' || !!p.pidNamespace;
+}
+
+function inspectMemberAlive(
+  p: FleetProcState,
+  runtime: FleetProcessIdentityRuntime,
+  options?: FleetStatusProjectionOptions,
+): boolean | null {
+  if (p.status === 'stopped' || p.status === 'errored') return false;
+  const namedEntry = p.name === DASHBOARD_PROCESS_NAME
+    ? 'dashboard' as const
+    : p.name === 'topic-index'
+      ? 'topic-indexer' as const
+      : undefined;
+  const entry = p.entry ?? namedEntry ?? 'daemon';
+  // Older rows did not persist `entry` / `external`. Match the status-member
+  // classifier's compatibility rules instead of treating every such row as a
+  // daemon: built-ins use their role marker, arbitrary external commands rely
+  // on exact birth+namespace plus an observable user-space command line.
+  const external = p.external === true
+    || (typeof p.configHash === 'string' && p.configHash.length > 0)
+    || (!p.appId && !p.entry && !namedEntry);
+  const inspection = inspectFleetProcess(
+    p.pid,
+    p.processStart,
+    p.pidNamespace,
+    commandLine => external
+      ? commandLine.trim().length > 0
+      : builtinFleetEntryMatches(entry, commandLine),
+    runtime,
+    true,
+    options,
+  );
+  if (inspection.status === 'stale') return false;
+  if (inspection.status === 'exact' && hasRequiredMemberBirthIdentity(p)) return true;
+  // inspectFleetProcess intentionally supports a legacy command-only bridge.
+  // JSON status must be stricter: without the generation identity required on
+  // this platform, even a matching command cannot prove this is the same member.
+  return null;
 }
 
 /**
  * Project a raw FleetState into a status view, cross-checking each recorded pid
  * with a liveness probe so a stale 'online' row whose daemon actually died is
- * reported alive:false. Pure over (state, isAlive) — unit-testable without HOME.
+ * reported alive:false. The legacy `alive` behavior stays cheap and compatible;
+ * `inspectMembers` additionally computes identity-attested liveness for JSON.
  */
 export function projectFleetStatus(
   state: FleetState | null,
   isAlive: (pid: number) => boolean = pidAlive,
+  runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
+  options?: FleetStatusProjectionOptions,
 ): FleetStatus {
   const supervisorPid = state?.supervisorPid ?? 0;
   const supervisorAlive = isAlive(supervisorPid);
@@ -701,16 +760,27 @@ export function projectFleetStatus(
     supervisorAlive,
     supervisorVerification: supervisorAlive ? 'exact' : 'stale',
     supervisorStartedAt: state?.supervisorStartedAt ?? '',
-    rows: (state?.procs ?? []).map((p) => ({
-      name: p.name,
-      appId: p.appId,
-      pid: p.pid,
-      status: p.status,
-      alive: isAlive(p.pid),
-      restarts: p.restarts,
-      lastExitCode: p.lastExitCode,
-      startedAt: p.startedAt,
-    })),
+    rows: (state?.procs ?? []).map((p) => {
+      const attestedAlive = options?.inspectMembers
+        ? inspectMemberAlive(p, runtime, options)
+        : undefined;
+      return {
+        name: p.name,
+        appId: p.appId,
+        pid: p.pid,
+        status: p.status,
+        alive: isAlive(p.pid),
+        ...(attestedAlive !== undefined ? { attestedAlive } : {}),
+        restarts: p.restarts,
+        lastExitCode: p.lastExitCode,
+        startedAt: p.startedAt,
+        ...(p.entry !== undefined ? { entry: p.entry } : {}),
+        ...(p.external !== undefined ? { external: p.external } : {}),
+        ...(p.configHash !== undefined ? { configHash: p.configHash } : {}),
+        ...(p.processStart !== undefined ? { processStart: p.processStart } : {}),
+        ...(p.pidNamespace !== undefined ? { pidNamespace: p.pidNamespace } : {}),
+      };
+    }),
   };
 }
 
@@ -730,14 +800,15 @@ export function readFleetStatus(
 export function readFleetStatusSnapshot(
   statePath: string = fleetStatePath(),
   runtime: FleetProcessIdentityRuntime = fleetProcessIdentityRuntime,
-  options?: InspectFleetProcessOptions,
+  options?: FleetStatusProjectionOptions,
 ) {
   const { kind, state } = readFleetStateSnapshot(statePath);
-  const status = projectFleetStatus(state);
+  const status = projectFleetStatus(state, undefined, runtime, options);
   if (state && state.supervisorPid > 1) {
     const inspection = inspectSupervisorState(state, runtime, options);
     status.supervisorVerification = inspection.status;
     status.supervisorAlive = inspection.status === 'exact';
+    if (status.supervisorAlive && state.supervisorEntry) status.runtimeFiles = inspectRuntimeFiles(state.supervisorEntry);
   } else {
     status.supervisorVerification = 'stale';
     status.supervisorAlive = false;
@@ -827,7 +898,7 @@ export function waitFleetOnline(
  *  restart or roll back an update. Their state is reported separately
  *  (wecomFleetMemberNames). */
 export function fleetHealthMembers(): FleetBotSpec[] {
-  return resolveFleetMembers().filter((m) => m.entry !== 'topic-indexer' && m.group !== 'wecom' && m.group !== 'dingtalk');
+  return resolveFleetMembers().filter((m) => m.entry !== 'topic-indexer' && m.group !== 'wecom');
 }
 
 /** Names of the WeCom members the supervisor is expected to run (desired

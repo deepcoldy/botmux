@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import './core/plugins/aot-dotenv-bootstrap.js';
 import { mkdirSync, readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
@@ -17,6 +18,7 @@ import {
   pluginSupervisorDir, pluginSupervisorStatePath, pluginSupervisorResultPath,
   readPluginSupervisorDesired, readPluginSupervisorState, type PluginServiceSpec,
   PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE, PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+  PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME,
 } from './core/plugins/supervisor-store.js';
 
 installStdioEpipeGuard();
@@ -110,6 +112,7 @@ async function main(): Promise<void> {
       capabilities: [
         PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
         PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+        PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME,
       ], ...(error ? { error } : {}),
     }), { mode: 0o600, followTargetSymlink: false });
     acknowledge('');

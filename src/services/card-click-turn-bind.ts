@@ -5,6 +5,7 @@
  * getOwnerOpenId, and it never copies the session owner or creator into the
  * caller or the reply-target sender.
  */
+import { bindSessionWorkingDir } from '../core/session-working-dir.js';
 import { assistantMultiUserGroupsOff, assistantSoloGroupAdmission, resolveAssistantSpawn } from '../core/assistant-spawn.js';
 import { existsSync, statSync } from 'node:fs';
 import { join } from 'node:path';
@@ -391,9 +392,15 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
       try { deps.beginNewTurn(ds, args.prompt, turnId); } catch (err) {
         logger.warn(`[card-click-turn] beginNewTurn failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
       }
-      rememberLastCliInput(ds, args.prompt, input, turnId);
-      markSessionActivity(ds, Date.now(), { human: true });
-      sessionStore.updateSession(ds.session);
+      try {
+        rememberLastCliInput(ds, args.prompt, input, turnId);
+        markSessionActivity(ds, Date.now(), { human: true });
+        sessionStore.updateSession(ds.session);
+      } catch (err) {
+        // The worker already accepted this input. A bookkeeping failure must
+        // still acknowledge delivery so the card freezes without replaying it.
+        logger.warn(`[card-click-turn] post-delivery bookkeeping failed for ${turnId}: ${err instanceof Error ? err.message : String(err)}`);
+      }
       logger.info(`[card-click-turn] ${ds.session.sessionId.slice(0, 8)} turn ${turnId} sender=${senderOpenId}`);
       return { ok: true, turnId };
     } finally {
@@ -438,7 +445,7 @@ export function createCardClickTurnBinder(deps: CardClickTurnBinderDeps) {
     setWorkingDir: (session, dir) => {
       const ds = liveSession(session);
       ds.workingDir = dir;
-      ds.session.workingDir = dir;
+      bindSessionWorkingDir(ds.session, dir);
       sessionStore.updateSession(ds.session);
     },
     sessionBlockedShape: (session) => {

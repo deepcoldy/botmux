@@ -20,7 +20,8 @@
 // Must stay the first import: this file fakes node:fs, so refuse to run outside
 // the data-dir fence instead of touching live botmux data (see the helper).
 import './helpers/require-fenced-data-dir.js';
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { describe, it, expect, vi, beforeEach, afterAll } from 'vitest';
+import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 
@@ -72,6 +73,19 @@ vi.mock('node:fs', async (importOriginal) => {
       return value;
     }),
   };
+});
+
+afterAll(async () => {
+  // Shared fence teardown performs real fs cleanup after this file. Restore the
+  // builtin implementations so it never consumes our string-only directory rows.
+  const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
+  vi.mocked(existsSync).mockImplementation(actual.existsSync);
+  vi.mocked(mkdirSync).mockImplementation(actual.mkdirSync);
+  vi.mocked(readdirSync).mockImplementation(actual.readdirSync);
+  vi.mocked(readFileSync).mockImplementation(actual.readFileSync);
+  vi.mocked(renameSync).mockImplementation(actual.renameSync);
+  vi.mocked(unlinkSync).mockImplementation(actual.unlinkSync);
+  vi.mocked(writeFileSync).mockImplementation(actual.writeFileSync);
 });
 
 function tokenFor(extra: Record<string, unknown> = {}, ageMs = 3_600_000): string {

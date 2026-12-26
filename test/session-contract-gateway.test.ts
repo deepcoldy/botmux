@@ -572,7 +572,8 @@ describe('contract gateway and real worker boundaries', () => {
   it('emits install-change reclamation after the asynchronous primary suspend completes', async () => {
     const fixtureState = fixture();
     const daemon = fixtureState.ds;
-    daemon.worker = { killed: false, send: vi.fn(), kill: vi.fn() } as any;
+    const worker = { killed: false, send: vi.fn(), kill: vi.fn() };
+    daemon.worker = worker as any;
     daemon.initConfig = { backendType: 'tmux' } as any;
     daemon.session.queuedActivationTail = [{ turnId: 'om_replacement', ownerRuntime: 'new' } as any];
     fixtureState.store.apply(fixtureState.ref, { type: 'worker_online', worker: fixtureState.worker });
@@ -605,6 +606,7 @@ describe('contract gateway and real worker boundaries', () => {
     await new Promise(resolve => setTimeout(resolve, 0));
     expect(reclaimed).toHaveBeenCalledOnce();
     expect(reclaimed).toHaveBeenCalledWith(daemon);
+    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend', willReplace: true });
   });
 
   it('wires notifySessionClose into sliced suspend closures and fires it with the suspended reason', async () => {
@@ -1003,7 +1005,12 @@ describe('contract gateway and real worker boundaries', () => {
       const request = restart(ds, { source: 'slash', notify: vi.fn() });
       expect(request).toMatchObject({ joined: false }); expect(request.startFailure).toBeUndefined();
       expect(scope.destroyLivePaneBeforeRestart).toHaveBeenCalledWith(ds);
-      expect(scope.forkWorker).toHaveBeenCalledWith(ds, '', expect.objectContaining({ restartAttemptId: request.attemptId }));
+      expect(scope.forkWorker).toHaveBeenCalledWith(
+        ds,
+        '',
+        expect.objectContaining({ restartAttemptId: request.attemptId }),
+        expect.objectContaining({ onAdmission: expect.any(Function) }),
+      );
       expect(controller.operation()).toMatchObject({ operationId: request.attemptId, kind: 'restart', phase: 'applying' });
       expect(controller.allowsInput()).toBe(false);
     } finally { scope.restartCoordinator.reset(); }
@@ -2443,7 +2450,7 @@ describe('contract gateway and real worker boundaries', () => {
   it.each(['restart', 'interrupt_turn', 'suspend', 'close_commit', 'raw_input', 'term_action', 'inject_command', 'session_ready', 'turn_idle'])('requires a frozen RuntimeRef for %s', type => {
     const s = fixture(); expect(admitSessionCommand(type, { version: 2, operationId: 'op' }, s.runtime, 'op').allowed).toBe(false);
   });
-  it.each(['set_follow_up_reply', 'set_fold_background_updates', 'absorbed_reply_delivered'])('allows session-level receipt %s without a runtime command context', type => {
+  it.each(['set_follow_up_reply', 'set_fold_background_updates', 'absorbed_reply_delivered', 'persistent_backend_target_ack'])('allows session-level receipt %s without a runtime command context', type => {
     // These messages reconcile config/output state; they do not control an
     // executor and are sent directly over the producing worker's IPC channel.
     expect(admitSessionCommand(type, undefined)).toEqual({ allowed: true });

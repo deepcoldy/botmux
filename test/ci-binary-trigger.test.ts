@@ -193,8 +193,12 @@ describe('ci-binary-trigger path classification', () => {
     ['src/core/botmux-wrapper.ts', 'standalone-runtime-and-musl'],
     ['src/core/plugins/service-manager.ts', 'standalone-runtime-and-musl'],
     ['src/utils/pty.ts', 'native-loaders-and-embedded-assets'],
-    ['src/adapters/backend/pty-backend.ts', 'native-loaders-and-embedded-assets'],
-    ['src/cli/pty-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/adapters/backend/hc-backend.ts', 'native-loaders-and-embedded-assets'],
+    ['src/cli/terminal-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/cli/hc-smoke.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-prebuilt.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-prebuilt-manifest.ts', 'native-loaders-and-embedded-assets'],
+    ['src/setup/hc-embedded-asset.ts', 'native-loaders-and-embedded-assets'],
     ['src/cli/screenshot-smoke.ts', 'native-loaders-and-embedded-assets'],
     ['src/utils/screenshot-renderer.ts', 'native-loaders-and-embedded-assets'],
     ['src/utils/darwin-libproc.ts', 'native-loaders-and-embedded-assets'],
@@ -1074,6 +1078,10 @@ describe('ci.yml — binary jobs gate on build, docs-only fast-path, and paralle
     expect(targetedEmptyStep?.run).toContain('0 allowlist files affected');
     expect(targetedTests?.run).toContain('--files-from "$RUNNER_TEMP/vitest-target-files.txt"');
     expect(unitShard?.env?.BOTMUX_VITEST_ALLOWLIST_ONLY).toBe('1');
+    // A fully migrated [] allowlist is successful in full/master mode too;
+    // match the positive flag itself rather than accepting '=false'.
+    expect(unitShard?.run).toMatch(/--passWithNoTests(?:=true)?(?:\s|$)/);
+    expect(unitShard?.run).not.toContain('--passWithNoTests=false');
     expect(docTests?.run).toBeTruthy();
     for (const docTest of DOCS_CONSISTENCY_TESTS) {
       expect(docTests!.run).toContain(docTest);
@@ -1367,7 +1375,7 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
       'src/config/foo.ts',
       'src/utils/logger.ts',
       'src/core/worker-pool.ts',
-      'src/adapters/backend/pty-backend.ts',
+      'src/adapters/backend/hc-backend.ts',
       'src/adapters/backend/sandbox.ts',
       'src/index-daemon.ts',
       'src/standalone-entry.ts',
@@ -1676,8 +1684,14 @@ describe('vitest targeted fast-path classification and reverse dependency graph'
     );
     const graph = buildReverseDependencyGraph(ROOT);
     const dashRes = classifyVitestTestMode(['src/dashboard/web/bot-defaults-page.tsx'], { cwd: ROOT, graph });
-    expect(dashRes.vitestMode).toBe('targeted');
-    expect(dashRes.vitestTargetFiles.length).toBeGreaterThan(0);
+    if (allowlistSet.size === 0) {
+      expect(dashRes.vitestMode).toBe('targeted-empty');
+      expect(dashRes.vitestTargetFiles).toEqual([]);
+      expect(dashRes.bunPartitionTests.length).toBeGreaterThan(0);
+    } else {
+      expect(dashRes.vitestMode).toBe('targeted');
+      expect(dashRes.vitestTargetFiles.length).toBeGreaterThan(0);
+    }
     // Every Vitest target MUST be in test/vitest-only-allowlist.json; zero Bun-compatible tests duplicated.
     expect(dashRes.vitestTargetFiles.every((file) => allowlistSet.has(file))).toBe(true);
     // Every non-allowlist affected test and every core canary MUST land in bunPartitionTests.

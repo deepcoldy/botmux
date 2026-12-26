@@ -1,6 +1,7 @@
 // Real SettingsPage with deterministic, non-sensitive fixture data. Browser tests
 // provide all API responses; no host configuration is read or written.
 import React from 'react';
+import '../helpers/dashboard-i18n-register.js';
 import { createRoot } from 'react-dom/client';
 import { SettingsPage } from '../../src/dashboard/web/settings-page.js';
 
@@ -12,19 +13,38 @@ declare const __PERSONAL_OWNER_TEST_DEFAULTS__: Record<
 const fixtureParams = new URLSearchParams(window.location.search);
 const emptyScenario = fixtureParams.get('scenario') === 'empty';
 const legacyEmailScenario = fixtureParams.get('scenario') === 'legacy-email';
+const platformScenarioName = fixtureParams.get('scenario') ?? '';
+const platformScenario = [
+  'platform-ready', 'platform-follow-off', 'platform-unauthorized', 'platform-unsupported',
+  'platform-missing-identity', 'platform-probe-failed',
+].includes(platformScenarioName);
+const platformMissingIdentity = platformScenarioName === 'platform-missing-identity';
+const platformProbeFailed = platformScenarioName === 'platform-probe-failed';
+const platformReady = ![
+  'platform-unauthorized', 'platform-unsupported', 'platform-missing-identity', 'platform-probe-failed',
+].includes(platformScenarioName);
+const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
+const emptyPrefixesScenario = fixtureParams.get('prefixes') === 'empty';
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
   ? ownerScenarioParam
   : null;
 const avatarUrl = 'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 48 48%22%3E%3Crect width=%2248%22 height=%2248%22 rx=%2224%22 fill=%22%235b6cff%22/%3E%3Ccircle cx=%2224%22 cy=%2219%22 r=%228%22 fill=%22white%22/%3E%3Cpath d=%22M9 43c2-10 8-14 15-14s13 4 15 14%22 fill=%22white%22/%3E%3C/svg%3E';
-const defaultOwnerTarget = ownerScenario
-  ? __PERSONAL_OWNER_TEST_DEFAULTS__[ownerScenario]
-  : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
+const defaultOwnerTarget = platformMissingIdentity
+  ? null
+  : ownerScenario
+    ? __PERSONAL_OWNER_TEST_DEFAULTS__[ownerScenario]
+    : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
 const personalSubstitute = {
+  revision: 'original',
+  ownerCommandChats: platformScenario ? ['oc_demo_engineering'] : [],
   enabled: !emptyScenario,
+  transport: platformScenario ? 'platform' : 'plugin',
   targetBotAppId: emptyScenario ? null : 'cli_demo_target',
-  targets: legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
+  targets: platformMissingIdentity
+    ? [{ openId: 'ou_demo_owner', name: '示例机主' }]
+    : legacyEmailScenario ? [{ email: 'legacy@example.invalid', name: '旧配置示例' }] : [],
   enableGroup: true,
   enableDm: true,
   chatScope: 'all',
@@ -33,7 +53,7 @@ const personalSubstitute = {
   allowExternal: false,
   replyMode: 'quote',
   requireMention: true,
-  triggerPrefixes: ['/ai', '!ai'],
+  triggerPrefixes: emptyPrefixesScenario ? [] : ['/ai', '!ai'],
   groupRequirePrefix: true,
   dmRequirePrefix: true,
   keywords: ['请代答', '帮忙回复'],
@@ -58,21 +78,24 @@ const personalSubstitute = {
     botName: '示例 Bot',
     cliId: 'claude-code',
     online: true,
-    legacyReplyAsOwner: true,
+    legacyReplyAsOwner: platformScenario ? false : true,
     readOnlySupported: true,
+    ownerGroupFollow: { enabled: followEnabled },
     ...(defaultOwnerTarget ? { defaultOwnerTarget } : {}),
   }, {
     larkAppId: 'cli_demo_other',
     botName: '另一 Bot',
     cliId: 'claude-code',
     online: true,
-    legacyReplyAsOwner: true,
+    legacyReplyAsOwner: platformScenario ? false : true,
     readOnlySupported: true,
+    ownerGroupFollow: { enabled: followEnabled },
     defaultOwnerTarget: { openId: 'ou_demo_other_owner', name: '另一示例机主' },
   }],
-  legacyOwnerBotAppIds: ['cli_demo_target', 'cli_demo_other'],
+  legacyOwnerBotAppIds: platformScenario ? [] : ['cli_demo_target', 'cli_demo_other'],
 };
 
+(window as any).__personalSubstituteSettings = personalSubstitute;
 (window as any).__personalSubstituteSaves = [];
 (window as any).__personalSubstituteResolutions = [];
 (window as any).__personalSubstituteOwnerRefreshes = 0;
@@ -97,11 +120,35 @@ const pendingOwnerRefreshes: Array<{
 };
 window.fetch = async (input, init) => {
   const url = String(typeof input === 'string' ? input : input.url);
+  if (url.startsWith('/api/settings/personal-substitute/platform-status')) {
+    const unsupported = fixtureParams.get('scenario') === 'platform-unsupported';
+    return Response.json({
+      ok: true,
+      targetBotAppId: 'cli_demo_target',
+      ownerGroupFollow: { enabled: followEnabled },
+      ownerIdentityComplete: !platformMissingIdentity,
+      platform: {
+        bound: true,
+        endpointDeployed: true,
+        sendAsUserSupported: platformProbeFailed ? false : !unsupported,
+        larkUserScopesStatus: 'known',
+        userAuthorizedSendAsUser: platformReady,
+        ...(platformProbeFailed ? { reason: 'invalid_response' } : {}),
+        ...(unsupported || !platformReady ? { larkUserScopesError: 'scope_unavailable' } : {}),
+        readGroupAsUserSupported: false,
+        readP2pAsUserSupported: false,
+        platformCredentialsUrl: 'https://platform.example/credentials?scope=im%3Amessage.send_as_user',
+      },
+    });
+  }
   if (url.startsWith('/api/im-user-bridge/status')) {
     return Response.json({
       ok: true,
       available: true,
-      bridges: [{ ready: true, authenticated: true, capabilities: ['send', 'inbound', 'status'] }],
+      bridges: [{
+        pluginId: 'fixture_bridge', displayName: '示例桥接插件', ready: true, authenticated: true,
+        capabilities: ['send', 'inbound', 'status'], user: { name: '示例机主' },
+      }],
     });
   }
   if (url.endsWith('/substitute-targets/resolve') && init?.method === 'POST') {

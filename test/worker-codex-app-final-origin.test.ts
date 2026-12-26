@@ -3,7 +3,7 @@ import { AsyncResource } from 'node:async_hooks';
 import { generateKeyPairSync, randomBytes } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { SessionController } from '../src/core/session-controller.js';
 import { SessionContractStore } from '../src/services/session-contract-store.js';
 import { WorkerSessionEventScope } from '../src/services/session-event-scope.js';
@@ -12,14 +12,14 @@ import * as attestation from '../src/services/codex-app-process-attestation.js';
 import { TurnExecutionClock } from '../src/services/turn-execution-clock.js';
 import { TurnTerminalDeduper } from '../src/services/turn-terminal-deduper.js';
 import { CodexAppTurnDispatchQueue } from '../src/utils/codex-app-turn-dispatch.js';
-import { CodexAppTurnLiveness, CodexAppReadyAuthority, applyTrustedCodexAppStateMarker } from '../src/utils/codex-app-turn-liveness.js';
+import { CodexAppTurnLiveness, CodexAppReadyAuthority, applyTrustedCodexAppStateMarker, applyTrustedCodexAppActivityMarker } from '../src/utils/codex-app-turn-liveness.js';
 import { runnerFinalOutcome, appRunnerSilenceDisposition } from '../src/services/runner-final-outcome.js';
 import { isNativeGatewayCoreProcess } from '../src/core/runtime-mode.js';
 import { normalizeFinalUsage } from '../src/services/codex-app-runner-protocol.js';
 import { bridgePostText } from '../src/services/bridge-fallback-gate.js';
 import { committedCodexAppSequence } from '../src/utils/codex-app-dispatch-ledger.js';
 import { isCodexAppCliId } from '../src/adapters/cli/types.js';
-import { CodexAppControlSequenceFence, CodexAppControlFinalAssembler, CodexAppControlReplayWindow,
+import { CodexAppControlProofDeadline, CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS, CodexAppControlSequenceFence, CodexAppControlFinalAssembler, CodexAppControlReplayWindow,
   CodexAppControlRecordApplicationGate, parseCodexAppControlWireRecord, verifyCodexAppSignedControlMarker,
   encodeCodexAppSignedControlMarker, encodeCodexAppControlAck, codexAppSignedStateReadiness } from '../src/utils/codex-app-control.js';
 import { sameWorker } from '../src/services/session-contract.js';
@@ -65,7 +65,7 @@ function harness(reattached: boolean | 'native-recovery' = false, ordinary = fal
     codexAppTurnDispatchQueue: queue, codexAppCompletionAwaitingFinal: true, codexAppTurnLiveness: new CodexAppTurnLiveness(),
     isCodexAppCliId, runnerFinalOutcome, appRunnerSilenceDisposition, isNativeGatewayCoreProcess, normalizeFinalUsage, bridgePostText, randomBytes,
     codexAppGenerationCommits: [], codexAppRecoveredDispatches: [], turnExecutionClock: new TurnExecutionClock(),
-    codexAppPendingDaemonAcks: new Map(), CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS: 30_000,
+    codexAppPendingDaemonAcks: new Map(), managedOriginAppliedAcks: new Map(), CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS: 30_000,
     closeRequested: false, frozenTurnLinkRefMode: () => undefined, isWorkflowWorker: () => false,
     // This harness exercises signed control finals; JSONL bridge draining is
     // an independent listener awakened by the same observer assignment.
@@ -159,6 +159,16 @@ function harness(reattached: boolean | 'native-recovery' = false, ordinary = fal
     drainBindings: async () => { while (bindingTasks.length) await Promise.all(bindingTasks.splice(0)); } };
 }
 describe('signed Codex App final execution origin', () => {
+  it('settles a sentinel-only final without delivering a card', async () => {
+    vi.useFakeTimers();
+    const h = harness();
+    await h.final({ content: 'BOTMUX_NOTHING_TO_SEND' });
+    expect(h.wire.filter(m => m.type === 'final_output')).toMatchObject([
+      { content: '', suppressDelivery: true },
+    ]);
+    expect(h.queue.findByTurnId('turnA')).toBeUndefined();
+  });
+
   it('delivers and settles a submitted turn after the startup socket survives a semantic rebind', async () => {
     vi.useFakeTimers(); const h = harness();
     const result = h.final(); await vi.advanceTimersByTimeAsync(0);
@@ -479,6 +489,187 @@ describe('authenticated native proof recovery across a bare intermediate observa
     expect(final.executionStartedAtMs).toBe(4900);
     expect(final.codexAppSettlement.completedAtMs).toBe(139300);
     expect(final.codexAppSettlement.durationMs).toBeUndefined();
+  });
+
+  it.each([true, false])('continues pre-grant submitted through the exact authorized token ACK (ordinary=%s)', async ordinary => {
+    vi.useFakeTimers();
+    const h = harness('native-recovery', ordinary);
+    const { env } = h;
+    env.process.env = {};
+    env.lastInitConfig.managedOriginAckGeneration = 2;
+    Object.assign(env, {
+      currentBotmuxTurnId: 'turnA', currentBotmuxDispatchAttempt: h.execution.dispatchAttempt,
+      parseDaemonIpcPort: vi.fn(), writeCliPidMarker: vi.fn(),
+      activeTurnAuthority: { identity: () => ({}), speakers: () => [] },
+      activeAuthorityMatchesMarker: () => true,
+      applyTrustedCodexAppActivityMarker,
+      cleanupCodexAppControlBootstrap: vi.fn(), failCodexAppControlGeneration: vi.fn(),
+      codexAppReadyAuthority: new CodexAppReadyAuthority(), codexAppCompletionAwaitingFinal: false,
+      revokePromptReadiness: vi.fn(), idleDetector: { reset: vi.fn() },
+      CODEX_APP_MANAGED_ORIGIN_GRANT_TIMEOUT_MS: 1000,
+      CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS: 30000,
+    });
+    for (const name of ['waitForManagedOriginApplied', 'publishSandboxRelayCapability',
+      'confirmCodexAppSubmittedOrigin', 'takeCodexAppSubmittedTurn']) env[name] = loadWorkerFunction(name, env);
+    h.scope.run(h.startup, () => env.publishSandboxRelayCapability());
+    expect(env.managedOriginAppliedAcks.size).toBe(0);
+    const pregrant = env.sandboxRelayCapability;
+    let pregrantSubmittedSettled = false;
+    const pregrantSubmitted = env.handleTrustedCodexAppMarker('activity', {
+      phase: 'submitted', replyTurnId: 'turnA', atMs: Date.now(),
+    });
+    void pregrantSubmitted.then(() => { pregrantSubmittedSettled = true; });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(pregrantSubmittedSettled).toBe(false);
+    expect(env.failCodexAppControlGeneration).not.toHaveBeenCalled();
+    h.restoreNative(); await h.drainBindings();
+    const publications = h.wire.filter(m => m.type === 'managed_turn_origin');
+    expect(publications).toHaveLength(1);
+    expect(h.admissions.at(-1)?.kind).toBe('current');
+    const publication = publications[0];
+    expect(publication.sessionContract.scope.runtime).toEqual(h.startup.runtime);
+    expect(env.sandboxRelayCapability).not.toBe(pregrant);
+    expect(env.sandboxRelayCapability.token).not.toBe(pregrant.token);
+    await vi.advanceTimersByTimeAsync(1001);
+    expect(pregrantSubmittedSettled).toBe(false);
+    expect(env.failCodexAppControlGeneration).not.toHaveBeenCalled();
+    expect(env.managedOriginAppliedAcks.size).toBe(1);
+    await loadWorkerMessageHandler('managed_turn_origin_applied', env)({ ...publication, type: 'managed_turn_origin_applied', ok: true });
+    await expect(env.sandboxRelayCapability.applied).resolves.toBe(true);
+    await expect(pregrant.applied).resolves.toBe(true);
+    await expect(pregrantSubmitted).resolves.toBe(true);
+    expect(env.failCodexAppControlGeneration).not.toHaveBeenCalled();
+    expect(env.managedOriginAppliedAcks.size).toBe(0);
+    await expect(env.handleTrustedCodexAppMarker('activity', {
+      phase: 'submitted', replyTurnId: 'turnA', atMs: Date.now(),
+    })).resolves.toBe(true);
+    expect(env.failCodexAppControlGeneration).not.toHaveBeenCalled();
+    if (ordinary) {
+      const { operation } = h.controller.beginControl('cancel', undefined, h.execution);
+      h.controller.controlStarted(operation.operationId);
+      h.controller.controlResult(operation.operationId, 'confirmed');
+    } else {
+      h.controller.ds.session.codexAppDispatchLedger = [];
+    }
+    h.scope.run(h.startup, () => env.publishSandboxRelayCapability());
+    expect(h.admissions.at(-1)?.kind).toBe('reject');
+  });
+
+  it.each(['revoke', 'authorization timeout', 'binding refusal'])('settles a pre-grant submitted wait fail-closed on %s', async boundary => {
+    vi.useFakeTimers();
+    const h = harness('native-recovery');
+    const { env } = h;
+    env.process.env = {};
+    env.lastInitConfig.managedOriginAckGeneration = 2;
+    Object.assign(env, {
+      currentBotmuxTurnId: 'turnA', currentBotmuxDispatchAttempt: h.execution.dispatchAttempt,
+      parseDaemonIpcPort: vi.fn(), writeCliPidMarker: vi.fn(),
+      activeTurnAuthority: { identity: () => ({}), speakers: () => [] },
+      activeAuthorityMatchesMarker: () => true,
+      applyTrustedCodexAppActivityMarker,
+      cleanupCodexAppControlBootstrap: vi.fn(), failCodexAppControlGeneration: vi.fn(),
+      codexAppReadyAuthority: new CodexAppReadyAuthority(), codexAppCompletionAwaitingFinal: false,
+      revokePromptReadiness: vi.fn(), idleDetector: { reset: vi.fn() },
+      CODEX_APP_MANAGED_ORIGIN_GRANT_TIMEOUT_MS: 1000,
+      CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS: 30000,
+    });
+    for (const name of ['waitForManagedOriginApplied', 'publishSandboxRelayCapability',
+      'confirmCodexAppSubmittedOrigin', 'takeCodexAppSubmittedTurn', 'completeManagedTurnOriginRevocation',
+      'unlinkManagedOriginCapabilityFiles']) {
+      env[name] = loadWorkerFunction(name, env);
+    }
+    h.scope.run(h.startup, () => env.publishSandboxRelayCapability());
+    const pregrant = env.sandboxRelayCapability;
+    let submittedSettled = false;
+    const submitted = env.handleTrustedCodexAppMarker('activity', {
+      phase: 'submitted', replyTurnId: 'turnA', atMs: Date.now(),
+    });
+    void submitted.then(() => { submittedSettled = true; });
+    if (boundary === 'revoke') {
+      h.scope.run(h.startup, () => env.completeManagedTurnOriginRevocation(pregrant, 'turnA', 1));
+      await vi.advanceTimersByTimeAsync(0);
+    } else if (boundary === 'authorization timeout') {
+      await vi.advanceTimersByTimeAsync(1001);
+    } else {
+      const refused = loadWorkerMessageHandler('runtime_binding_refused', env);
+      await refused({ type: 'runtime_binding_refused', bindingId: 'stale-binding' });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(submittedSettled).toBe(false);
+      await refused({ type: 'runtime_binding_refused', bindingId: h.startup.bindingId });
+      await vi.advanceTimersByTimeAsync(0);
+      expect(pregrant.managedOriginGrant.bindingId).toBe(h.startup.bindingId);
+      expect(h.wire.filter(m => m.type === 'managed_turn_origin')).toHaveLength(0);
+    }
+    expect(submittedSettled).toBe(true);
+    await expect(submitted).resolves.toBe(false);
+    await expect(pregrant.applied).resolves.toBe(false);
+    expect(env.failCodexAppControlGeneration).toHaveBeenCalledWith(
+      'Codex App submission could not acquire the dispatch head identity',
+    );
+    expect(env.managedOriginAppliedAcks.size).toBe(0);
+    if (boundary === 'authorization timeout') {
+      const failures = env.failCodexAppControlGeneration.mock.calls.length;
+      h.restoreNative(); await h.drainBindings();
+      const late = h.wire.find(m => m.type === 'managed_turn_origin');
+      expect(late).toBeDefined();
+      await loadWorkerMessageHandler('managed_turn_origin_applied', env)({
+        ...late, type: 'managed_turn_origin_applied', ok: true,
+      });
+      await expect(pregrant.applied).resolves.toBe(false);
+      await expect(submitted).resolves.toBe(false);
+      expect(env.failCodexAppControlGeneration).toHaveBeenCalledTimes(failures);
+    }
+  });
+
+  it('keeps an early authenticated survivor ready across late bootstrap preparation', async () => {
+    vi.useFakeTimers();
+    const env = {
+      isCodexAppCliId, codexAppControlProven: false, codexAppSignedStateObserved: false,
+      codexAppControlPersistentGeneration: false, codexAppControlChannelId: 1,
+      stopCodexAppControlChannel: vi.fn(), codexAppReadyAuthority: new CodexAppReadyAuthority(),
+      codexAppPosixControlRoot: () => 'private', codexAppWindowsControlRoot: () => 'private',
+      ensureCodexAppPosixOwnerLease: vi.fn(), ensureCodexAppWindowsOwnerLease: vi.fn(),
+      ensureCodexAppControlDirectory: vi.fn(), cleanupStaleCodexAppControlBootstraps: vi.fn(),
+      join, dirname, tmpdir, botHomePath: () => 'private', codexAppControlLocatorPath: () => 'locator',
+      readPersistedCodexAppControlState: () => ({ status: 'active' }),
+      startCodexAppControlEndpoint: vi.fn(), installCodexAppControlEndpoint: vi.fn(),
+      codexAppProofDeadline: new CodexAppControlProofDeadline(), cleanupCodexAppControlBootstrap: vi.fn(),
+      failCodexAppControlGeneration: vi.fn(), createCodexAppControlBootstrap: vi.fn(),
+      codexAppControlDirectoryForSpawn: 'dir', codexAppControlLocatorPathValue: 'locator',
+    };
+    const prepare = loadWorkerFunction<any>('prepareFreshCodexAppControlBootstrap', env);
+    const finalize = loadWorkerFunction<any>('finalizeCodexAppControlGeneration', env);
+    const cfg = { cliId: 'codex-app' };
+    env.startCodexAppControlEndpoint.mockImplementation(() => {
+      // A connection can arrive as soon as the locator is published.
+      expect(env.codexAppControlPersistentGeneration).toBe(true);
+      env.codexAppControlProven = env.codexAppSignedStateObserved = true;
+      return {};
+    });
+    await loadWorkerFunction<any>('prepareCodexAppControlGeneration', env)(cfg, true, true);
+    prepare(cfg, true);
+    finalize(cfg, true, true);
+    await vi.advanceTimersByTimeAsync(CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS + 1);
+    expect(env.createCodexAppControlBootstrap).not.toHaveBeenCalled();
+    expect(env.failCodexAppControlGeneration).not.toHaveBeenCalled();
+    env.codexAppControlProven = false;
+    env.createCodexAppControlBootstrap.mockImplementation(() => { throw new Error('fresh candidate required'); });
+    expect(() => prepare(cfg, true)).toThrow('fresh candidate required');
+  });
+
+  it('observes the original execution once when authentication precedes PID publication', async () => {
+    vi.useFakeTimers(); const h = harness('native-recovery');
+    h.env.restoreCodexAppContractNativeSession = h.restoreNative;
+    h.startup.identity = undefined;
+    h.restoreNative();
+    expect(h.env.captureAttachedCodexAppProcessIdentity).not.toHaveBeenCalled();
+    await h.scope.run(h.startup, () => h.env.publishRuntimeContract(h.startup));
+    await h.drainBindings();
+    expect(h.startup.identity?.nativeSessionId).toBe('native-conversation');
+    const pending = h.final(); await vi.advanceTimersByTimeAsync(0); await pending;
+    expect(h.wire.filter(m => m.type === 'final_output')).toHaveLength(1);
+    expect(h.store.execution(h.ref, h.execution.executionId)?.phase).toBe('succeeded');
+    expect(h.store.executions(h.ref)).toHaveLength(1);
   });
 
   it('keeps the bare runtime selected and observes the historical attempt before the signed final', async () => {

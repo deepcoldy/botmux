@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { startIpcServer, setIpcAuthSecret, type IpcServerHandle } from '../src/core/dashboard-ipc-server.js';
 import * as workerPool from '../src/core/worker-pool.js';
+import * as attestation from '../src/core/current-actor-attestation.js';
 import * as bots from '../src/bot-registry.js';
 import * as identities from '../src/im/lark/identity-cache.js';
 import * as tokens from '../src/utils/user-token.js';
@@ -19,9 +20,13 @@ import { fakeLarkHelpScript } from './helpers/lark-tool-help.js';
 import { spawnTsEvalWithRepoImports, spawnTsScript } from './helpers/ts-runner.js';
 import { readAttestedProcessStartIdentity, readProcessStartIdentity } from '../src/utils/process-identity.js';
 import { publishTurnCliIdentity } from '../src/core/turn-cli-identity.js';
+import { forgetProvenIdentityContent, recallProvenIdentityContent, rememberProvenIdentityContent } from '../src/core/cli-identity.js';
+import { bumpCliAuthEpoch, readCliAuthEpoch } from '../src/services/cli-auth-epoch.js';
 import { currentGatewayCallerOpenId } from '../src/core/gateway-turn-caller.js';
 import { buildDocCommentTurnInput } from '../src/core/doc-comment-prompt.js';
 import { clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
+import { clearOwnerReadTurnDelegations, rememberOwnerReadTurnDelegation, type OwnerReadTurnIdentity } from '../src/core/owner-read-delegation.js';
+import { adminListFingerprint, writeBotAdminUnions } from '../src/services/bot-admin-unions-store.js';
 import { Client } from '@larksuiteoapi/node-sdk';
 import { createServer, type Server } from 'node:http';
 import { spawn, type ChildProcess } from 'node:child_process';
@@ -68,6 +73,9 @@ beforeEach(async () => {
     managedTurnOrigin: { turnId: 'om_turn', capability: 'cap', callerOpenId: 'ou_sender',
       preexistingProcessIdentities: [`${process.pid}:${readProcessStartIdentity(process.pid)}`] },
   };
+  // This fixture names the current process as its attested CLI root. Resolve
+  // that peer directly; the cross-process cases below restore the real scan.
+  useCurrentProcessPeerFixture();
   vi.spyOn(workerPool, 'findActiveBySessionId').mockImplementation(id => id === 'tool-session' ? session : undefined);
   vi.spyOn(bots, 'getBot').mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret' } } as any);
   botToken.mockReset().mockResolvedValue('bound-bot-token');
@@ -92,6 +100,16 @@ async function request(mode: string, accessKey = binding.accessKey) {
     body: JSON.stringify({ mode }),
   });
 }
+function useCurrentProcessPeerFixture() {
+  const procStart = readAttestedProcessStartIdentity(process.pid);
+  if (!procStart) throw new Error('current process start identity unavailable');
+  // Replace only the host-wide /proc socket-owner scan, which can exceed its
+  // 5s budget on a busy test host. The route still runs the real session,
+  // generation, turn lineage, delegation and post-await stability checks.
+  vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockResolvedValue({
+    ok: true, peer: { pid: process.pid, procStart },
+  });
+}
 function useRunAsTurn(allowedUsers: string[]) {
   const botConfig = {
     larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', ownerOpenId: 'ou_owner',
@@ -105,6 +123,76 @@ function useRunAsTurn(allowedUsers: string[]) {
   vi.spyOn(larkClient, 'resolveUnionIdFromOpenId').mockResolvedValue('on_sender');
   return botConfig;
 }
+describe('private scheduler tool identity', () => {
+  beforeEach(() => {
+    session.chatId = 'schedule-private:a1b2c3d4:run';
+    session.session.chatId = session.chatId;
+  });
+  it.each(['schedule-private', 'schedule-private:a1b2c3d4', 'schedule-private:a1b2c3d4:run'])(
+    'allows the bound bot and requesting user to use tools at %s', async chatId => {
+      session.chatId = chatId;
+      session.session.chatId = chatId;
+      const bot = await request('bot');
+      expect(bot.status).toBe(200);
+      expect(await bot.json()).toMatchObject({ appId: 'cli_bound', credential: 'bound-bot-token' });
+      const user = await request('user');
+      expect(user.status).toBe(200);
+      expect(await user.json()).toMatchObject({ appId: 'cli_bound', credential: 'bound-user-token' });
+    },
+  );
+  it('reads alert messages through the bound hosted bot', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } } } as any);
+    const forward = vi.fn().mockResolvedValue({ status: 200, data: Buffer.from('{"code":0,"data":{"items":[]}}'), headers: {} });
+    vi.mocked(bots.getBotClient).mockReturnValue({ httpInstance: { request: forward } } as any);
+    const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+      method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+      body: JSON.stringify({ mode: 'bot', botRequest: { method: 'GET',
+        path: '/open-apis/im/v1/messages?container_id_type=chat&container_id=oc_alerts', headers: {}, body: '' } }),
+    });
+    expect(response.status).toBe(200);
+    const result = await response.json();
+    expect(result).toMatchObject({ hosted: true, botResponse: { status: 200 } });
+    expect(JSON.parse(Buffer.from(result.botResponse.body, 'base64').toString())).toEqual({ code: 0, data: { items: [] } });
+    expect(forward).toHaveBeenCalledWith(expect.objectContaining({ method: 'GET',
+      url: 'https://open.feishu.cn/open-apis/im/v1/messages?container_id_type=chat&container_id=oc_alerts' }));
+    expect(botToken).not.toHaveBeenCalled();
+  });
+  it.each(['closed', 'disabled', 'apiOnly', 'unbound'])(
+    'refuses credentials when the private execution is %s', async change => {
+      if (change === 'closed') session.session.status = 'closed';
+      if (change === 'disabled') vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkToolBinding: false } } as any);
+      if (change === 'apiOnly') vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', apiOnly: true } } as any);
+      for (const mode of ['bot', 'user']) {
+        const response = await request(mode, change === 'unbound' ? '00'.repeat(32) : binding.accessKey);
+        expect(response.status).toBe(403);
+        expect(await response.json()).not.toHaveProperty('credential');
+      }
+      expect(botToken).not.toHaveBeenCalled();
+      expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+    },
+  );
+  it.each(['closed', 'disabled', 'apiOnly', 'virtual'])(
+    'withholds hosted results when the private execution becomes %s during the request', async change => {
+      const cfg: any = { larkAppId: 'cli_bound', larkTransport: { mode: 'hosted' } };
+      vi.mocked(bots.getBot).mockImplementation(() => ({ config: cfg }) as any);
+      const forward = vi.fn().mockImplementation(async () => {
+        if (change === 'closed') session.session.status = 'closed';
+        if (change === 'disabled') cfg.larkToolBinding = false;
+        if (change === 'apiOnly') cfg.apiOnly = true;
+        if (change === 'virtual') session.chatId = 'http_async_runner';
+        return { status: 200, data: Buffer.from('private-alert-result'), headers: {} };
+      });
+      vi.mocked(bots.getBotClient).mockReturnValue({ httpInstance: { request: forward } } as any);
+      const response = await fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+        method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+        body: JSON.stringify({ mode: 'bot', botRequest: { method: 'GET', path: '/open-apis/im/v1/chats', headers: {}, body: '' } }),
+      });
+      expect(forward).toHaveBeenCalledOnce();
+      expect(response.status).toBe(403);
+      expect(await response.text()).not.toContain('private-alert-result');
+    },
+  );
+});
 describe('session application identity route', () => {
   it('returns hosted transport instead of an SDK-local tenant token', async () => {
     vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkTransport: {
@@ -190,7 +278,10 @@ describe('session application identity route', () => {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
       body: JSON.stringify({ mode: 'user', machineCredential: true }),
     });
-    it('exports only the selected machine access token without resolving the trigger user', async () => {
+    it.each(['oc_chat', 'schedule-private:a1b2c3d4:run'])(
+      'exports only the selected machine access token without resolving the trigger user (%s)', async chatId => {
+      session.chatId = chatId;
+      session.session.chatId = chatId;
       const response = await machineRequest();
       expect(response.status).toBe(200);
       const body = await response.json();
@@ -275,6 +366,7 @@ describe('session application identity route', () => {
   });
 
   it.skipIf(process.platform !== 'linux')('accepts a signed original peer through the trusted loopback proxy and binds it to the live turn', async () => {
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
     const cliRoot: ChildProcess = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
       stdio: 'ignore',
     });
@@ -410,6 +502,7 @@ describe('session application identity route', () => {
     expect(tokens.resolveUserToken).not.toHaveBeenCalled();
   });
   it('rechecks the delegated user token and reports missing authorization to the source task', async () => {
+    useCurrentProcessPeerFixture();
     await delegate();
     vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
     const response = await request('user');
@@ -417,6 +510,7 @@ describe('session application identity route', () => {
     expect(response.status).toBe(403);
   });
   it('refuses BOTMUX_AS in a delegated run, on the identity route and on the authorization requests', async () => {
+    useCurrentProcessPeerFixture();
     await delegate();
     const post = (path: string, body: object) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/${path}`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey }, body: JSON.stringify(body),
@@ -430,6 +524,7 @@ describe('session application identity route', () => {
     }
   });
   it('authorizes the delegated human through the bound tool and retries with the target app token', async () => {
+    useCurrentProcessPeerFixture();
     session.session.rootMessageId = 'om_root';
     await delegate();
     // Keep late card polls from overwriting the next test's resolver.
@@ -455,7 +550,8 @@ describe('session application identity route', () => {
     expect(typeof grant.requestId).toBe('string');
     expect(grant.authUrl).toBeUndefined();
     expect(larkClient.replyMessage).toHaveBeenCalledWith('cli_bound', 'om_root',
-      expect.stringContaining('user_code=delegated'), 'interactive', true);
+      expect.stringContaining('user_code=delegated'), 'interactive', true,
+      undefined, undefined, { beforeWrite: expect.any(Function) });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledExactlyOnceWith(
       'cli_bound', 'bound-secret', 'feishu', ['im:chat:read'], 'ou_target_human', expect.any(Function), undefined,
     );
@@ -538,9 +634,14 @@ describe('session application identity route', () => {
     expect(await user.json()).toEqual({ ok: true, appId: 'cli_bound', mode: 'user', credentialType: 'user_access_token', credential: 'bound-user-token' });
     expect(tokens.resolveUserToken).toHaveBeenCalledWith('cli_bound', 'bound-secret', 'feishu', 'ou_sender', undefined, undefined);
   });
-  it.each(['linux', 'darwin'] as const)(
-    'serves an ownerless schedule child through its exact-turn tool actor only on %s', async platform => {
+  it.each([
+    ['linux', 'oc_chat'], ['darwin', 'oc_chat'],
+    ['linux', 'schedule-private:a1b2c3d4:run'], ['darwin', 'schedule-private:a1b2c3d4:run'],
+  ] as const)(
+    'serves an ownerless schedule child through its exact-turn tool actor on %s at %s', async (platform, chatId) => {
     vi.spyOn(process, 'platform', 'get').mockReturnValue(platform);
+    session.chatId = chatId;
+    session.session.chatId = chatId;
     const turnId = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
     session.managedTurnOrigin = {
       ...session.managedTurnOrigin,
@@ -913,6 +1014,7 @@ describe('session application identity route', () => {
     },
   );
   it.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('rejects a new tool child of an old shell after another user takes over', async () => {
+    vi.mocked(attestation.resolveLoopbackPeerProcesses).mockRestore();
     if (process.platform === 'darwin') {
       session.reportedIdentityModel = { model: 'proven', workerGeneration: session.workerGeneration };
       const rootBirth = readAttestedProcessStartIdentity(process.pid);
@@ -1054,7 +1156,41 @@ describe('session application identity route', () => {
     expect(await run(['docs', '+fetch', '--as=user'])).toMatchObject({ code: user.code, out: user.out });
     expect(await run(['docs', '+fetch', '--profile=cli_other'])).toMatchObject({ code: passthrough.code, out: passthrough.out });
   });
+  it.skipIf(process.platform !== 'linux')('shows transient non-reauthorization guidance through the real lark-tool runner on scan timeout', async () => {
+    vi.spyOn(attestation, 'resolveLoopbackPeerProcesses').mockImplementation(async input => {
+      input.onRefusal?.('scan_budget_exceeded');
+      return { ok: false, reason: 'peer_unresolved' };
+    });
+    const real = join(dir, 'real-lark');
+    writeFileSync(real, '#!/usr/bin/env node\n' + fakeLarkHelpScript());
+    chmodSync(real, 0o755);
+    binding.realBinary = real;
+    writeFileSync(larkToolBindingPath(dir, 'tool-session'), JSON.stringify(binding), { mode: 0o600 });
+    const child = spawnTsScript(join(process.cwd(), 'src/lark-tool-runner.ts'), [
+      '--binding', larkToolBindingPath(dir, 'tool-session'), '--', 'docs', '+fetch', '--as=user',
+    ], {
+      env: { ...process.env, BOTMUX_DAEMON_IPC_PORT: String(ipc!.port) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let out = '', err = '';
+    child.stdout!.on('data', chunk => { out += chunk; });
+    child.stderr!.on('data', chunk => { err += chunk; });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    expect(code, err).toBe(77);
+    expect(out).toBe('');
+    expect(err).toContain('current_execution_unverified [reason=peer_scan_timeout]');
+    expect(err.trim().split('\n')).toHaveLength(3);
+    expect(err).not.toMatch(/\/login|auth request|OAuth/i);
+    expect(err).not.toContain('No current requesting user');
+    expect(err).not.toContain('scan_budget_exceeded');
+    expect(tokens.resolveUserToken).not.toHaveBeenCalled();
+  });
+
   it('BOTMUX_AS picks one speaker of a multi-speaker turn; the default stays the turn principal after a merge', async () => {
+    useCurrentProcessPeerFixture();
     session.session.rootMessageId = 'om_root';
     session.managedTurnOrigin.speakers = [{ openId: 'ou_sender', turnId: 'om_a' }, { openId: 'ou_other', turnId: 'om_turn' }];
     vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret',
@@ -1091,6 +1227,7 @@ describe('session application identity route', () => {
     }
   });
   it('BOTMUX_AS is refused where lark-cli --as user runs natively, and the refusal after a named call keeps the prefix', async () => {
+    useCurrentProcessPeerFixture();
     const call = (as?: string) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
       method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
       body: JSON.stringify({ mode: 'user', ...(as ? { as } : {}) }),
@@ -1191,6 +1328,188 @@ describe('platform-issued user credentials in a bound session', () => {
     expect(await response.json()).toEqual({ ok: true, appId: 'cli_platform', mode: 'user', credentialType: 'user_access_token',
       credential: 'platform-user-token', issuer: 'platform' });
     expect(grants[0]).toMatchObject({ tool: 'lark-cli', unionId: 'on_sender', appId: 'cli_bound', sessionId: 'tool-session', turnId: 'om_turn' });
+  });
+  function setupMixedBotTurn() {
+    const bot = platformBot('platform');
+    bot.triggerUserAuth.tools.push('bytedcli');
+    vi.mocked(bots.getBot).mockReturnValue({ config: bot, resolvedAllowedUsers: ['ou_sender'] } as any);
+    session.session.larkAppId = session.larkAppId;
+    session.session.replyTargets.om_turn.participants = [{ openId: 'ou_sender', isBot: false }];
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_card');
+    vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => undefined);
+    vi.spyOn(workerPool, 'prepareFailedTurnRecoveryIdentity').mockResolvedValue(undefined);
+    const send = vi.spyOn(workerPool, 'sendWorkerInput').mockReturnValue(true);
+    return { bot, dm, send };
+  }
+
+  it('replaces a wide wait with the ByteCloud split from a second scoped auth request', async () => {
+    const required = 'im:message.group_msg:get_as_user';
+    const { dm } = setupMixedBotTurn();
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    platformRequest
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_wide', deduped: false })
+      .mockResolvedValueOnce({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: [required] })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_split', deduped: false });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: 'pending', expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const wide = await scopedAuthRequest(['search:docs:read']);
+      const split = await scopedAuthRequest([required]);
+      expect([wide.status, split.status]).toEqual([409, 409]);
+      expect(platformRequest.mock.calls.map(([arg]) => arg.tools)).toEqual([
+        ['lark-cli', 'bytedcli'], ['lark-cli', 'bytedcli'], ['bytedcli'],
+      ]);
+      expect(register.mock.results.map(result => result.value)).toEqual([true, true]);
+      expect(dm.mock.calls[1][2]).toContain(t('card.platform_authorization.pending_hint'));
+      expect(await split.json()).toMatchObject({
+        error: 'platform_scope_not_enabled', message: expect.stringContaining(t('provider_auth.platform_in_place')),
+      });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_split', 'cr_split']);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each(['group', 'p2p'])('keeps the wide wait and sends a non-promising second card (%s)', async chatType => {
+    session.chatType = chatType;
+    const { dm, send } = setupMixedBotTurn();
+    dm.mockResolvedValueOnce('om_wide').mockResolvedValueOnce('om_lark');
+    const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_card');
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }),
+    });
+    platformRequest.mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_wide', deduped: false })
+      .mockResolvedValueOnce({ ok: true, status: 'sent', requestId: 'cr_lark', deduped: false });
+    const register = vi.spyOn(platformAuthorizationContinuation, 'register');
+    let wideReady = false;
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: requestId === 'cr_wide' && !wideReady ? 'pending' : 'ready',
+      expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const wide = await scopedAuthRequest(['search:docs:read']);
+      const narrow = await request('user');
+      expect([wide.status, narrow.status]).toEqual([409, 403]);
+      expect(await wide.json()).toMatchObject({ message: expect.stringContaining(t('provider_auth.platform_in_place')) });
+      expect(await narrow.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_in_place_manual')) });
+      expect(platformRequest.mock.calls.map(([arg]) => arg.tools)).toEqual([['lark-cli', 'bytedcli'], ['lark-cli']]);
+      expect(register.mock.results.map(result => result.value)).toEqual([true, false]);
+      const cards = chatType === 'group' ? ephemeral.mock.calls.map(call => call[3]) : dm.mock.calls.map(call => call[2]);
+      expect(cards).toHaveLength(2);
+      const hints = cards.map(card => JSON.parse(card as string).elements.at(-1).text.content);
+      expect(hints[0]).toBe(t('card.platform_authorization.pending_hint'));
+      expect(hints[1]).toBe(t('card.platform_authorization.manual_hint'));
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_wide', 'cr_wide']);
+      expect(send).not.toHaveBeenCalled();
+      expect(platformAuthorizationContinuation.size()).toBe(1);
+
+      // 宽请求仍须两份 proven 证据。模拟两项身份都已恢复，再让平台返回 ready。
+      for (const tool of ['lark-cli', 'bytedcli'] as const) {
+        rememberProvenIdentityContent(dir, 'tool-session', 'om_turn', tool, "BOTMUX_IDENTITY_MODE='user'");
+      }
+      wideReady = true;
+      await vi.advanceTimersByTimeAsync(20_000);
+      expect(status.mock.calls.map(([id]) => id)).toEqual(['cr_wide', 'cr_wide', 'cr_wide']);
+      expect(send).toHaveBeenCalledOnce();
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+      if (chatType === 'group') {
+        expect(ephemeral).toHaveBeenCalledTimes(3);
+        expect(ephemeral.mock.calls[2][3]).toContain(t('card.platform_authorization.done_body'));
+      } else {
+        expect(larkClient.updateMessage).toHaveBeenCalledOnce();
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][1]).toBe('om_wide');
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][2]).toContain(t('card.platform_authorization.done_body'));
+      }
+    } finally {
+      vi.useRealTimers();
+      forgetProvenIdentityContent(dir, 'tool-session', 'om_turn');
+    }
+  });
+
+  it('stops an in-flight bound Lark request when only the union epoch changes', async () => {
+    const { dm, send } = setupMixedBotTurn();
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }),
+    });
+    const openEpoch = readCliAuthEpoch('ou_sender');
+    platformRequest.mockImplementationOnce(async () => {
+      bumpCliAuthEpoch('on_sender');
+      return { ok: true, status: 'sent', requestId: 'cr_revoked', deduped: false };
+    });
+    const status = vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => ({
+      ok: true, requestId, status: 'ready', expiresAt: Date.now() + 60_000,
+    }));
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const response = await request('user');
+      expect(response.status).toBe(403);
+      expect(readCliAuthEpoch('ou_sender')).toBe(openEpoch);
+      expect(platformRequest).toHaveBeenCalledOnce();
+      expect(dm).not.toHaveBeenCalled();
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_unavailable')) });
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(status).not.toHaveBeenCalled();
+      expect(larkClient.updateMessage).not.toHaveBeenCalled();
+      expect(send).not.toHaveBeenCalled();
+    } finally { vi.useRealTimers(); }
+  });
+
+  it.each([
+    'granted', 'reauthorized', 'not_authorized', 'revoked', 'person_revoked', 'binding_disabled',
+  ] as const)('requests and rechecks only bound Lark on a mixed bot (%s)', async result => {
+    const { bot, dm, send } = setupMixedBotTurn();
+    if (result === 'reauthorized') bumpCliAuthEpoch('on_sender');
+    let ready = false;
+    vi.spyOn(credentialRequestClient, 'getCredentialRequestStatus').mockImplementation(async requestId => {
+      ready = true;
+      return { ok: true, requestId, status: 'ready', expiresAt: Date.now() + 60_000 };
+    });
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => PLATFORM, resolveUnionId: async () => 'on_sender',
+      requestGrant: async req => {
+        grants.push(req);
+        if (!ready || result === 'not_authorized' || req.tool !== 'lark-cli') {
+          return { ok: false, reason: 'not_authorized', error: 'credential_not_found' };
+        }
+        if (result === 'revoked') bumpCliAuthEpoch('ou_sender');
+        if (result === 'person_revoked') bumpCliAuthEpoch('on_sender');
+        if (result === 'binding_disabled') {
+          vi.mocked(bots.getBot).mockReturnValue({ config: { ...bot, larkToolBinding: false },
+            resolvedAllowedUsers: ['ou_sender'] } as any);
+        }
+        return { ok: true, value: { tool: req.tool, unionId: req.unionId, expiresAt: Date.now() + 60_000,
+          variables: { LARKSUITE_CLI_APP_ID: 'cli_platform', LARKSUITE_CLI_USER_ACCESS_TOKEN: 'fixture' } } };
+      },
+    });
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      const response = await request('user');
+      expect(response.status).toBe(403);
+      expect(await response.json()).toMatchObject({ error: expect.stringContaining(t('provider_auth.platform_in_place')) });
+      expect(dm.mock.calls[0][2]).toContain(t('card.platform_authorization.pending_hint'));
+      expect(recallProvenIdentityContent(dir, 'tool-session', 'om_turn', 'lark-cli')).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(ready).toBe(true);
+      const resumed = result === 'granted' || result === 'reauthorized';
+      expect(send).toHaveBeenCalledTimes(resumed ? 1 : 0);
+      if (resumed) {
+        expect(vi.mocked(larkClient.updateMessage).mock.calls[0][2]).toContain(t('card.platform_authorization.done_body'));
+      }
+      expect(platformRequest.mock.calls[0][0].tools).toEqual(['lark-cli']);
+      expect(grants).toHaveLength(2);
+      expect(grants[1]).toMatchObject({ tool: 'lark-cli', unionId: 'on_sender', appId: 'cli_bound',
+        sessionId: 'tool-session', turnId: 'om_turn' });
+      expect(recallProvenIdentityContent(dir, 'tool-session', 'om_turn', 'lark-cli')).toBeUndefined();
+      expect(platformAuthorizationContinuation.size()).toBe(0);
+    } finally { vi.useRealTimers(); }
   });
   it('uses a selected steered speaker\'s own turn for the platform credential grant', async () => {
     session.managedTurnOrigin.speakers = [
@@ -1395,7 +1714,7 @@ describe('platform-issued user credentials in a bound session', () => {
     const expectedMessage = t(autoContinue ? 'provider_auth.platform_in_place' : 'provider_auth.platform_in_place_manual');
     expect(result.message ?? result.error).toContain(expectedMessage);
     expect(ephemeral.mock.calls[0][3]).toContain(t(autoContinue
-      ? 'card.platform_authorization.hint' : 'card.platform_authorization.manual_hint'));
+      ? 'card.platform_authorization.pending_hint' : 'card.platform_authorization.manual_hint'));
   });
   it('releases a pre-write cancelled legacy-platform delivery so a current retry can send it', async () => {
     __resetProviderAuthForTest();
@@ -1754,6 +2073,7 @@ describe('platform-issued user credentials in a bound session', () => {
       writeFileSync(binding.realBinary, '#!/usr/bin/env node\nif (process.argv[2] === "auth" && process.argv[3] === "status") { require("fs").appendFileSync(__filename + ".status", process.env.HOME + "\\n"); process.stdout.write(JSON.stringify({ userName: "机器\\u001b[0m用户" })); process.exit(0); }\n' + fakeLarkHelpScript() + 'process.stdout.write([process.env.HOME,process.env.LARKSUITE_CLI_CONFIG_DIR,process.env.LARKSUITE_CLI_USER_ACCESS_TOKEN,process.argv.slice(2).join(" ")].map(x=>x||"").join("|"));\n');
     };
     it.skipIf(process.platform !== 'linux')('bytecloud only: the CLI uses a machine token and isolated config, without trigger-user authorization', async () => {
+      useCurrentProcessPeerFixture();
       withBot({ enabled: true, capabilities: ['bytecloud'] });
       installHomeTool();
       const fixture = machineLarkFixture(dir);
@@ -1937,6 +2257,7 @@ describe('unattended lark-cli turn on a platform-bound host', () => {
     ['a failure', { ok: false, reason: 'failed', detail: 'http 503' }],
     ['an undeliverable card', { ok: true, status: 'undeliverable', detail: 'x' }],
   ])('a platform answering with %s is reported as the platform not sending its card, with the credentials page', async (_name, answer) => {
+    useCurrentProcessPeerFixture();
     platformRequest.mockResolvedValue(answer as any);
     bind(async () => ({ ok: false, reason: 'not_authorized', error: 'credential_not_found' }));
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
@@ -2316,5 +2637,790 @@ describe('lark-cli --as user in a turn nobody started uses the bot owner (larkUs
     expect(tokenCallsFor(OWNER)).toHaveLength(0);
     session.session.assistantOwnerOpenId = OWNER;
     expect(await (await request('user')).json()).toMatchObject({ credential: 'owner-token' });
+  });
+});
+
+describe('Owner read delegation for collaborating workers', () => {
+  const OWNER = 'ou_owner';
+  const MANAGED_OWNER = 'ou_managed_owner';
+  const OWNER_UNION = 'on_owner';
+  const MANAGED_APP = 'cli_managed';
+  const TURN = 'sa-init:T-30:1000';
+  let managedConfig: Record<string, unknown>;
+  let apiServer: Server | undefined;
+  let apiBase = '';
+  let apiRequests: Array<{ method?: string; url?: string; authorization?: string; body: string }> = [];
+
+  const identity = (overrides: Partial<OwnerReadTurnIdentity> = {}): OwnerReadTurnIdentity => ({
+    workerAppId: 'cli_bound', ownerOpenId: OWNER, ownerUnionId: OWNER_UNION,
+    routerAppId: 'cli_router', routerTurnId: 'om_router_turn', ticketId: 'T-30', turnId: TURN,
+    workerChatId: 'oc_chat', managedProfileAppId: MANAGED_APP, issuedAt: Date.now(), source: 'delegated', ...overrides,
+  });
+  const remember = (overrides: Partial<OwnerReadTurnIdentity> = {}) =>
+    rememberOwnerReadTurnDelegation(dir, 'tool-session', overrides.turnId ?? TURN, identity(overrides));
+  const setOrigin = (patch: Record<string, unknown> = {}) => {
+    const preexisting = session.managedTurnOrigin.preexistingProcessIdentities;
+    session.managedTurnOrigin = { turnId: TURN, identityTurnId: TURN, capability: 'cap',
+      trustedCaller: null, speakers: [], preexistingProcessIdentities: preexisting, ...patch };
+  };
+  let policyVersion = 0;
+  const writePolicy = (ownerReadDelegation: unknown) => {
+    const path = join(dir, `global-config-${++policyVersion}.json`);
+    writeFileSync(path, JSON.stringify({ ownerReadDelegation }));
+    vi.stubEnv('BOTMUX_GLOBAL_CONFIG_FILE', path);
+  };
+  const post = (body: Record<string, unknown>, signal?: AbortSignal) => fetch(`http://127.0.0.1:${ipc!.port}/api/sessions/tool-session/lark-tool-identity`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-botmux-lark-session': binding.accessKey },
+    body: JSON.stringify(body), ...(signal ? { signal } : {}),
+  });
+  const managedTokenCalls = () => vi.mocked(tokens.resolveUserToken).mock.calls.filter(call => call[0] === MANAGED_APP);
+  const auditLines = () => vi.mocked(logger.info).mock.calls.map(call => String(call[0]))
+    .filter(line => line.startsWith('[owner-read:audit]'));
+  const deferOwnerAuthorityAfterToken = (stage: 'union' | 'profile') => {
+    let tokenReturned = false;
+    let enterAuthority!: () => void;
+    let releaseAuthority!: () => void;
+    const entered = new Promise<void>(resolve => { enterAuthority = resolve; });
+    const authorityGate = new Promise<void>(resolve => { releaseAuthority = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockImplementation(async (app, _secret, _brand, person) => {
+      if (app !== MANAGED_APP || person !== MANAGED_OWNER) return null;
+      tokenReturned = true;
+      return 'managed-owner-token';
+    });
+    vi.mocked(larkClient.resolveUnionIdFromOpenId).mockImplementation(async (app, openId) => {
+      if (stage === 'union' && tokenReturned && app === 'cli_bound' && openId === OWNER) {
+        enterAuthority();
+        await authorityGate;
+      }
+      return openId === OWNER || openId === MANAGED_OWNER ? OWNER_UNION : null;
+    });
+    vi.mocked(larkClient.resolveTargetAppOpenIdWithConfig).mockImplementation(async () => {
+      if (stage === 'profile' && tokenReturned) {
+        enterAuthority();
+        await authorityGate;
+      }
+      return { status: 'resolved', openId: MANAGED_OWNER };
+    });
+    return { entered, release: () => releaseAuthority() };
+  };
+
+  beforeEach(async () => {
+    apiRequests = [];
+    apiServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(Buffer.from(chunk));
+      apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization,
+        body: Buffer.concat(chunks).toString() });
+      res.setHeader('content-type', 'application/json');
+      res.setHeader('x-tt-logid', 'managed-log');
+      res.end(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_owner_read' }] } }));
+    });
+    await new Promise<void>(resolve => apiServer!.listen(0, '127.0.0.1', resolve));
+    apiBase = `http://127.0.0.1:${(apiServer.address() as { port: number }).port}`;
+    managedConfig = { larkAppId: MANAGED_APP, larkAppSecret: 'managed-secret', brand: 'feishu',
+      allowedUsers: [OWNER_UNION], openApiBaseUrl: apiBase };
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([OWNER_UNION]),
+      admins: [OWNER_UNION], exact: true, owner: OWNER_UNION, updatedAt: Date.now() });
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', ownerOpenId: OWNER } } as any);
+    vi.spyOn(bots, 'getOwnerOpenId').mockImplementation(app => app === 'cli_bound' ? OWNER : undefined);
+    vi.spyOn(bots, 'ownerUnionIdVerdict').mockReturnValue('lookup');
+    vi.spyOn(bots, 'loadBotConfigsCached').mockReturnValue([managedConfig] as any);
+    vi.spyOn(larkClient, 'resolveUnionIdFromOpenId').mockImplementation(async (_app, openId) =>
+      openId === OWNER || openId === MANAGED_OWNER ? OWNER_UNION : null);
+    vi.spyOn(larkClient, 'resolveTargetAppOpenIdWithConfig').mockResolvedValue({ status: 'resolved', openId: MANAGED_OWNER } as any);
+    vi.mocked(tokens.resolveUserToken).mockImplementation(async (app, _secret, _brand, person) =>
+      app === MANAGED_APP && person === MANAGED_OWNER ? 'managed-owner-token' : null);
+    vi.spyOn(logger, 'info');
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    setOrigin();
+    remember();
+  });
+  afterEach(async () => {
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    vi.unstubAllEnvs();
+    if (apiServer?.listening) await new Promise<void>(resolve => apiServer!.close(() => resolve()));
+    apiServer = undefined;
+  });
+
+  it('grants a delegated read descriptor and proxies only the read without returning the Owner token', async () => {
+    const descriptor = await post({ mode: 'user', ownerReadOnly: true });
+    expect(descriptor.status).toBe(200);
+    const descriptorBody = await descriptor.json();
+    expect(descriptorBody).toMatchObject({ ok: true, mode: 'user', ownerReadDelegated: true,
+      appId: MANAGED_APP, brand: 'feishu', actingAs: 'owner' });
+    expect(descriptorBody.credential).toBeUndefined();
+    expect(JSON.stringify(descriptorBody)).not.toContain('managed-owner-token');
+
+    const proxied = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/messages?container_id=oc_x&container_id_type=chat',
+      headers: { accept: 'application/json' }, body: '' } });
+    expect(proxied.status).toBe(200);
+    const proxiedBody = await proxied.json();
+    expect(proxiedBody).toMatchObject({ ok: true, mode: 'user', ownerReadDelegated: true,
+      ownerReadResponse: { status: 200 } });
+    expect(JSON.stringify(proxiedBody)).not.toContain('managed-owner-token');
+    expect(Buffer.from(proxiedBody.ownerReadResponse.body, 'base64').toString()).toContain('om_owner_read');
+    expect(apiRequests).toEqual([{ method: 'GET',
+      url: '/open-apis/im/v1/messages?container_id=oc_x&container_id_type=chat',
+      authorization: 'Bearer managed-owner-token', body: '' }]);
+    expect(managedTokenCalls()).toEqual([[MANAGED_APP, 'managed-secret', 'feishu', MANAGED_OWNER,
+      undefined, apiBase, undefined]]);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-read') && line.includes('result=granted'))).toBe(true);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-read-proxy') && line.includes('result=granted'))).toBe(true);
+  });
+
+  it.each([
+    { checkpoint: 'stable', change: 'unchanged', expectedStatus: 200, upstreamCalls: 1 },
+    { checkpoint: 'token', change: 'virtual', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'upstream', change: 'virtual', expectedStatus: 409, upstreamCalls: 1 },
+    { checkpoint: 'authority', change: 'closed', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'profile', change: 'closed', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'token', change: 'headless', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'token', change: 'runtime-chat', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'token', change: 'stored-chat', expectedStatus: 409, upstreamCalls: 0 },
+    { checkpoint: 'token', change: 'application', expectedStatus: 409, upstreamCalls: 0 },
+  ] as const)('handles $change at the $checkpoint checkpoint', async (
+    { checkpoint, change, expectedStatus, upstreamCalls },
+  ) => {
+    vi.spyOn(process, 'platform', 'get').mockReturnValue('darwin');
+    session.chatId = 'schedule-private:a1b2c3d4:run';
+    session.session.chatId = session.chatId;
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    const scheduledTurn = 'schedule:a1b2c3d4:12345678-1234-1234-1234-123456789abc';
+    setOrigin({ turnId: scheduledTurn, identityTurnId: scheduledTurn, callerOpenId: OWNER,
+      trustedCaller: { requestLarkAppId: 'cli_bound', requestUserOpenId: OWNER,
+        senderType: 'user', source: 'schedule_creator', taskId: 'a1b2c3d4' },
+      speakers: [{ openId: OWNER, turnId: 'om_owner' }] });
+    const changeTarget = () => {
+      if (change === 'virtual') {
+        session.chatId = 'http_async_runner';
+        session.session.chatId = session.chatId;
+      }
+      if (change === 'headless') {
+        session.session.headless = { id: 'hl_11111111-1111-4111-8111-111111111111', source: 'cli' };
+      }
+      if (change === 'runtime-chat') session.chatId = 'oc_replacement';
+      if (change === 'stored-chat') session.session.chatId = 'oc_replacement';
+      if (change === 'application') session.larkAppId = 'cli_other';
+      if (change === 'closed') session.session.status = 'closed';
+    };
+    const authority = checkpoint === 'authority' || checkpoint === 'profile'
+      ? deferOwnerAuthorityAfterToken(checkpoint === 'authority' ? 'union' : 'profile') : undefined;
+    let releaseToken!: (value: string | null) => void;
+    if (checkpoint === 'token') {
+      const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+      vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    }
+    if (checkpoint === 'upstream') {
+      apiServer!.removeAllListeners('request');
+      apiServer!.on('request', (req, res) => {
+        apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: '' });
+        changeTarget();
+        res.setHeader('content-type', 'application/json');
+        res.end(JSON.stringify({ code: 0, data: { items: [{ message_id: 'om_owner_read' }] } }));
+      });
+    }
+
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    if (checkpoint === 'token') {
+      await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+      changeTarget();
+      releaseToken('managed-owner-token');
+    }
+    if (authority) {
+      await authority.entered;
+      changeTarget();
+      authority.release();
+    }
+    const response = await pending;
+    const body = await response.json();
+
+    if (change === 'virtual' || change === 'closed') {
+      const fresh = await post({ mode: 'user', ownerReadOnly: true });
+      expect(fresh.status).toBe(403);
+    }
+    expect(apiRequests).toHaveLength(upstreamCalls);
+    expect(response.status).toBe(expectedStatus);
+    if (expectedStatus === 200) {
+      expect(Buffer.from(body.ownerReadResponse.body, 'base64').toString()).toContain('om_owner_read');
+    } else {
+      expect(body.ownerReadResponse).toBeUndefined();
+      expect(JSON.stringify(body)).not.toContain('managed-owner-token');
+    }
+  });
+
+  it('allows a direct human Owner turn through the same read-only path', async () => {
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    setOrigin({ turnId: 'om_direct_owner', identityTurnId: 'om_direct_owner', callerOpenId: OWNER,
+      trustedCaller: { requestLarkAppId: 'cli_bound', requestUserOpenId: OWNER, senderType: 'user' },
+      speakers: [{ openId: OWNER, turnId: 'om_owner' }] });
+    const descriptor = await post({ mode: 'user', ownerReadOnly: true });
+    expect(descriptor.status).toBe(200);
+    expect(await descriptor.json()).toMatchObject({ ownerReadDelegated: true, appId: MANAGED_APP, actingAs: 'owner' });
+    const proxied = await post({ mode: 'user', ownerReadRequest: { method: 'POST',
+      path: '/open-apis/docs_ai/v1/documents/abc/fetch', headers: { 'content-type': 'application/json' },
+      body: Buffer.from('{"mode":"markdown"}').toString('base64') } });
+    expect(proxied.status).toBe(200);
+    expect(apiRequests[0]).toMatchObject({ method: 'POST', url: '/open-apis/docs_ai/v1/documents/abc/fetch',
+      authorization: 'Bearer managed-owner-token' });
+  });
+
+  it('requires a signed delegation for Super-Agent synthetic Owner provenance', async () => {
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    setOrigin({ callerOpenId: OWNER,
+      trustedCaller: { requestLarkAppId: 'cli_bound', requestUserOpenId: OWNER, senderType: 'user' },
+      speakers: [{ openId: OWNER, turnId: 'om_owner' }] });
+    const response = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_read_unavailable' });
+    expect(apiRequests).toEqual([]);
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:delegation_mismatch'))).toBe(true);
+  });
+
+  it.each([
+    { name: 'a different explicit union Owner', profile: { ownerUnionId: 'on_other',
+      allowedUsers: [OWNER_UNION, 'on_other'] } },
+    { name: 'conflicting explicit open and union Owners', profile: { ownerOpenId: MANAGED_OWNER, ownerUnionId: 'on_other',
+      allowedUsers: [OWNER_UNION, MANAGED_OWNER, 'on_other'] } },
+  ])('refuses $name despite requester allowlist membership', async ({ profile }) => {
+    Object.assign(managedConfig, profile);
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: 'owner_read_profile_owner_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('profile_owner_mismatch'))).toBe(true);
+  });
+
+  it('does not treat allowedUsers membership as Owner proof without an explicit or snapshot Owner', async () => {
+    managedConfig.allowedUsers = [OWNER_UNION, 'on_other'];
+    // The beforeEach snapshot is for [OWNER_UNION], so this edit invalidates it.
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: 'owner_read_profile_owner_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
+  it.each([
+    { shape: 'union', initial: { ownerUnionId: OWNER_UNION, allowedUsers: [OWNER_UNION] }, replacement: 'on_replacement_owner' },
+    { shape: 'open', initial: { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] }, replacement: 'ou_replacement_owner' },
+  ])('revokes an explicit $shape Owner removed from the resolved allowlist', async ({ initial, replacement }) => {
+    Object.assign(managedConfig, initial);
+    managedConfig.allowedUsers = [replacement];
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([replacement]),
+      admins: ['on_replacement_owner'], exact: true, owner: 'on_replacement_owner', updatedAt: Date.now() });
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ error: 'owner_read_profile_owner_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
+  it('resolves an ownerOpenId-only managed profile with the managed app itself', async () => {
+    Object.assign(managedConfig, { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] });
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ownerReadDelegated: true, appId: MANAGED_APP });
+    expect(larkClient.resolveUnionIdFromOpenId).toHaveBeenCalledWith(MANAGED_APP, MANAGED_OWNER);
+  });
+
+  it('gives a matching explicit Owner priority over a stale snapshot Owner', async () => {
+    Object.assign(managedConfig, { ownerUnionId: OWNER_UNION, allowedUsers: [OWNER_UNION, 'on_other'] });
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([OWNER_UNION, 'on_other']),
+      admins: [OWNER_UNION, 'on_other'], exact: true, owner: 'on_other', updatedAt: Date.now() });
+    const response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ownerReadDelegated: true, appId: MANAGED_APP });
+  });
+
+  it('explicitly refuses native-lark Owner reads without changing the policy-off native path', async () => {
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', ownerOpenId: OWNER,
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], capabilities: [] } } } as any);
+    let response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_read_native_unsupported' });
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:native_worker'))).toBe(true);
+
+    writePolicy({ enabled: false, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ native: true });
+  });
+
+  it('refuses a write request through the Owner read proxy before resolving the Owner token', async () => {
+    const response = await post({ mode: 'user', ownerReadRequest: { method: 'POST',
+      path: '/open-apis/im/v1/messages', headers: { 'content-type': 'application/json' },
+      body: Buffer.from('{"receive_id":"oc_chat"}').toString('base64') } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ ok: false,
+      error: expect.stringContaining('read-only') });
+    expect(apiRequests).toEqual([]);
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('denied:write_request'))).toBe(true);
+  });
+
+  it('does not delegate for a non-Owner direct turn, a non-allowlisted worker, or a mismatched delegation', async () => {
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    setOrigin({ callerOpenId: 'ou_sender',
+      trustedCaller: { requestLarkAppId: 'cli_bound', requestUserOpenId: 'ou_sender', senderType: 'user' },
+      speakers: [{ openId: 'ou_sender', turnId: 'om_sender' }] });
+    let response = await post({ mode: 'user', ownerReadOnly: true });
+    let text = await response.text();
+    expect(text).not.toContain('ownerReadDelegated');
+    expect(text).not.toContain('managed-owner-token');
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:other_speaker'))).toBe(true);
+
+    // The Owner's delegated turn still fails when the worker is outside the allowlist.
+    setOrigin();
+    remember();
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_other'], managedProfileAppId: MANAGED_APP });
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    text = await response.text();
+    expect(text).not.toContain('ownerReadDelegated');
+    expect(managedTokenCalls()).toEqual([]);
+
+    // A delegation bound to another chat, turn, or session is refused.
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    remember({ workerChatId: 'oc_other' });
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(await response.text()).not.toContain('ownerReadDelegated');
+    remember();
+    setOrigin({ turnId: 'sa-init:T-30:2000', identityTurnId: 'sa-init:T-30:2000' });
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(await response.text()).not.toContain('ownerReadDelegated');
+    setOrigin();
+    clearOwnerReadTurnDelegations(dir, 'tool-session');
+    rememberOwnerReadTurnDelegation(dir, 'other-session', TURN, identity());
+    response = await post({ mode: 'user', ownerReadOnly: true });
+    expect(await response.text()).not.toContain('ownerReadDelegated');
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
+  it('revalidates the live Worker Owner after a deferred token lookup before any upstream read', async () => {
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    vi.mocked(bots.getOwnerOpenId).mockReturnValue('ou_replacement_owner');
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([]);
+    expect(auditLines().some(line => line.includes('denied:request_changed'))).toBe(true);
+  });
+
+  it('revalidates the managed profile Owner after a deferred token lookup before any upstream read', async () => {
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    Object.assign(managedConfig, { ownerUnionId: 'on_replacement_owner', allowedUsers: [OWNER_UNION, 'on_replacement_owner'] });
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([]);
+  });
+
+  it.each([
+    { shape: 'union', initial: { ownerUnionId: OWNER_UNION, allowedUsers: [OWNER_UNION] }, replacement: 'on_replacement_owner' },
+    { shape: 'open', initial: { ownerOpenId: MANAGED_OWNER, allowedUsers: [MANAGED_OWNER] }, replacement: 'ou_replacement_owner' },
+  ])('rechecks explicit $shape Owner allowlist membership after a deferred token lookup', async ({ initial, replacement }) => {
+    Object.assign(managedConfig, initial);
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    managedConfig.allowedUsers = [replacement];
+    writeBotAdminUnions(dir, MANAGED_APP, { fingerprint: adminListFingerprint([replacement]),
+      admins: ['on_replacement_owner'], exact: true, owner: 'on_replacement_owner', updatedAt: Date.now() });
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.text()).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([]);
+  });
+
+  it('rechecks the live Worker union verdict after a deferred token lookup', async () => {
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    vi.mocked(bots.ownerUnionIdVerdict).mockReturnValue('mismatch');
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(apiRequests).toEqual([]);
+  });
+
+  it('rechecks managed credential configuration after a deferred token lookup', async () => {
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    managedConfig.larkAppSecret = 'rotated-managed-secret';
+    releaseToken('managed-owner-token');
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(apiRequests).toEqual([]);
+  });
+
+  it('propagates client cancellation to the in-flight managed upstream request', async () => {
+    apiServer!.removeAllListeners('request');
+    let upstreamClosed = false;
+    apiServer!.on('request', (req, res) => {
+      apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: '' });
+      res.once('close', () => { upstreamClosed = true; });
+      // Hold the upstream response until the caller disconnects.
+    });
+    const client = new AbortController();
+    try {
+      const pending = post({ mode: 'user', ownerReadRequest: { method: 'GET',
+        path: '/open-apis/im/v1/chats', headers: {}, body: '' } }, client.signal);
+      await vi.waitFor(() => expect(apiRequests).toHaveLength(1), { timeout: 5_000 });
+      client.abort();
+      await expect(pending).rejects.toThrow();
+      await vi.waitFor(() => expect(upstreamClosed).toBe(true), { timeout: 5_000 });
+      await vi.waitFor(() => expect(auditLines().some(line => line.includes('result=cancelled'))).toBe(true), { timeout: 5_000 });
+    } finally { apiServer!.closeAllConnections(); }
+  });
+
+  it('fails closed when policy is off, the Owner grant is unavailable, or the live turn changes mid-request', async () => {
+    writePolicy({ enabled: false, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    let response = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_read_unavailable' });
+    expect(apiRequests).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:owner_read_unavailable'))).toBe(true);
+
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    vi.mocked(tokens.resolveUserToken).mockResolvedValue(null);
+    response = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toMatchObject({ ok: false,
+      error: expect.stringContaining('Owner read authorization is unavailable') });
+    expect(apiRequests).toEqual([]);
+
+    vi.mocked(tokens.resolveUserToken).mockImplementation(async (app, _secret, _brand, person) =>
+      app === MANAGED_APP && person === MANAGED_OWNER ? 'managed-owner-token' : null);
+    apiServer!.removeAllListeners('request');
+    apiServer!.on('request', (_req, res) => {
+      session.session.status = 'closed';
+      res.setHeader('content-type', 'application/json');
+      res.end('{"code":0,"data":{"secret":"should-not-return"}}');
+    });
+    response = await post({ mode: 'user', ownerReadRequest: { method: 'GET',
+      path: '/open-apis/im/v1/chats', headers: {}, body: '' } });
+    expect(response.status).toBe(409);
+    const text = await response.text();
+    expect(text).toContain('The current requesting user changed');
+    expect(text).not.toContain('should-not-return');
+    expect(text).not.toContain('managed-owner-token');
+  });
+
+  it('grants a delegated document edit descriptor and proxies only targeted docx edits without returning the Owner token', async () => {
+    const DOC = 'doc_owner_edit_1';
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+
+    const descriptor = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(descriptor.status).toBe(200);
+    const descriptorBody = await descriptor.json();
+    expect(descriptorBody).toMatchObject({ ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+      documentId: DOC, operations: ['docs +update'], appId: MANAGED_APP, brand: 'feishu' });
+    expect(descriptorBody.credential).toBeUndefined();
+    expect(JSON.stringify(descriptorBody)).not.toContain('managed-owner-token');
+
+    const editBody = JSON.stringify({ command: 'block_replace', block_id: 'blk_1', content: '<p>x</p>' });
+    const editRequest = { method: 'PUT', path: `/open-apis/docs_ai/v1/documents/${DOC}`,
+      headers: { 'content-type': 'application/json' }, body: Buffer.from(editBody).toString('base64') };
+    const proxied = await post({ mode: 'user', ownerDocumentEditRequest: editRequest });
+    expect(proxied.status).toBe(200);
+    const proxiedBody = await proxied.json();
+    expect(proxiedBody).toMatchObject({ ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+      ownerDocumentEditResponse: { status: 200 } });
+    expect(JSON.stringify(proxiedBody)).not.toContain('managed-owner-token');
+    expect(apiRequests).toEqual([{ method: 'PUT', url: editRequest.path,
+      authorization: 'Bearer managed-owner-token', body: editBody }]);
+    expect(managedTokenCalls()).toEqual([[MANAGED_APP, 'managed-secret', 'feishu', MANAGED_OWNER,
+      undefined, apiBase, undefined]]);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit')
+      && line.includes(`document=${DOC}`) && line.includes('result=granted'))).toBe(true);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes(`document=${DOC}`) && line.includes('result=granted'))).toBe(true);
+  });
+
+  it('cancels a delegated edit before dispatch when the client disconnects during token lookup', async () => {
+    const DOC = 'doc_owner_edit_1';
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    let releaseToken!: (value: string | null) => void;
+    const tokenPending = new Promise<string | null>(resolve => { releaseToken = resolve; });
+    vi.mocked(tokens.resolveUserToken).mockReturnValue(tokenPending);
+    const client = new AbortController();
+    const pending = post({ mode: 'user', ownerDocumentEditRequest: { method: 'PUT',
+      path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ command: 'append', content: '<p>must-not-write</p>' })).toString('base64') } }, client.signal);
+    await vi.waitFor(() => expect(managedTokenCalls()).toHaveLength(1), { timeout: 5_000 });
+    client.abort();
+    await expect(pending).rejects.toThrow();
+    await vi.waitFor(() => expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=client_closed'))).toBe(true), { timeout: 5_000 });
+    releaseToken('managed-owner-token');
+    await vi.waitFor(() => expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=cancelled'))).toBe(true), { timeout: 5_000 });
+    expect(apiRequests).toEqual([]);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=granted'))).toBe(false);
+  });
+
+  it.each(['union', 'profile'] as const)(
+    'withholds a delegated edit when the session closes during the pre-dispatch %s recheck', async stage => {
+    const DOC = 'doc_owner_edit_1';
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    const authority = deferOwnerAuthorityAfterToken(stage);
+    const editBody = JSON.stringify({ command: 'append', block_id: 'blk_1', content: '<p>must-not-write</p>' });
+    const pending = post({ mode: 'user', ownerDocumentEditRequest: { method: 'PUT',
+      path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(editBody).toString('base64') } });
+    await authority.entered;
+    session.session.status = 'closed';
+    authority.release();
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'The current requesting user changed; retry the command' });
+    expect(apiRequests).toEqual([]);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=denied:request_changed'))).toBe(true);
+    expect(auditLines().some(line => line.includes('result=committed:postflight_revoked')
+      || line.includes('result=granted'))).toBe(false);
+  });
+
+  it('records an in-flight client disconnect as an ambiguous edit and closes the upstream request', async () => {
+    const DOC = 'doc_owner_edit_1';
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    apiServer!.removeAllListeners('request');
+    let upstreamClosed = false;
+    apiServer!.on('request', (req, res) => {
+      apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: 'dispatched' });
+      res.once('close', () => { upstreamClosed = true; });
+      // Hold the response until the caller disconnects after dispatch.
+    });
+    const client = new AbortController();
+    try {
+      const pending = post({ mode: 'user', ownerDocumentEditRequest: { method: 'PUT',
+        path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ command: 'append', content: '<p>unknown-after-dispatch</p>' })).toString('base64') } }, client.signal);
+      await vi.waitFor(() => expect(apiRequests).toHaveLength(1), { timeout: 5_000 });
+      client.abort();
+      await expect(pending).rejects.toThrow();
+      await vi.waitFor(() => expect(upstreamClosed).toBe(true), { timeout: 5_000 });
+      await vi.waitFor(() => expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+        && line.includes('result=upstream_ambiguous'))).toBe(true), { timeout: 5_000 });
+      expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+        && line.includes('result=cancelled'))).toBe(false);
+    } finally { apiServer!.closeAllConnections(); }
+  });
+
+  it('records a post-response disconnect during postflight as ambiguous instead of granted', async () => {
+    const DOC = 'doc_owner_edit_1';
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    let holdPostflight = false;
+    let postflightCalls = 0;
+    let releasePostflight!: () => void;
+    const postflightPending = new Promise<void>(resolve => { releasePostflight = resolve; });
+    vi.mocked(larkClient.resolveUnionIdFromOpenId).mockImplementation(async (_app, openId) => {
+      if (holdPostflight) {
+        postflightCalls += 1;
+        await postflightPending;
+      }
+      return openId === OWNER || openId === MANAGED_OWNER ? OWNER_UNION : null;
+    });
+    apiServer!.removeAllListeners('request');
+    apiServer!.on('request', (req, res) => {
+      apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: 'dispatched' });
+      holdPostflight = true;
+      res.setHeader('content-type', 'application/json');
+      res.end('{"code":0,"data":{"document":{"revision_id":9}}}');
+    });
+    const client = new AbortController();
+    try {
+      const pending = post({ mode: 'user', ownerDocumentEditRequest: { method: 'PUT',
+        path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ command: 'append', content: '<p>postflight-disconnect</p>' })).toString('base64') } }, client.signal);
+      await vi.waitFor(() => expect(postflightCalls).toBe(1), { timeout: 5_000 });
+      client.abort();
+      await expect(pending).rejects.toThrow();
+      await vi.waitFor(() => expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+        && line.includes('result=client_closed'))).toBe(true), { timeout: 5_000 });
+      releasePostflight();
+      await vi.waitFor(() => expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+        && line.includes('result=upstream_ambiguous'))).toBe(true), { timeout: 5_000 });
+      expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+        && line.includes('result=granted'))).toBe(false);
+      expect(apiRequests).toHaveLength(1);
+    } finally {
+      releasePostflight();
+      apiServer!.closeAllConnections();
+    }
+  });
+
+  it('returns a structured non-replayable outcome when response processing fails after dispatch', async () => {
+    const DOC = 'doc_owner_edit_1';
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    apiServer!.removeAllListeners('request');
+    apiServer!.on('request', (req, res) => {
+      apiRequests.push({ method: req.method, url: req.url, authorization: req.headers.authorization, body: 'dispatched' });
+      res.setHeader('content-type', 'application/json');
+      res.end(`{"code":0,"data":{"content":"${'x'.repeat(8 * 1024 * 1024)}"}}`);
+    });
+    const response = await post({ mode: 'user', ownerDocumentEditRequest: { method: 'PUT',
+      path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(JSON.stringify({ command: 'append', content: '<p>unknown-response</p>' })).toString('base64') } });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+      ownerDocumentEditResponse: { status: 409 } });
+    const envelope = JSON.parse(Buffer.from(body.ownerDocumentEditResponse.body, 'base64').toString('utf8'));
+    expect(envelope).toMatchObject({ code: -1, error: 'owner_document_edit_upstream_ambiguous',
+      data: { outcome: 'unknown', retry: 'verify_revision_first' } });
+    expect(apiRequests).toHaveLength(1);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=upstream_ambiguous'))).toBe(true);
+    expect(auditLines().some(line => line.includes('result=upstream_failed'))).toBe(false);
+  });
+
+  it('keeps the committed edit response when the live delegation changes and refuses a follow-up request', async () => {
+    const DOC = 'doc_owner_edit_1';
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    let upstreamCalls = 0;
+    apiServer!.removeAllListeners('request');
+    apiServer!.on('request', (_req, res) => {
+      upstreamCalls += 1;
+      // The write already reached upstream; revoke the live delegation before
+      // the post-flight check runs.
+      remember({ documentEdit: { documentId: 'doc_other', operations: ['docs +update'] } });
+      res.setHeader('content-type', 'application/json');
+      res.end('{"code":0,"data":{"document":{"revision_id":7}}}');
+    });
+    const editBody = JSON.stringify({ command: 'append', block_id: 'blk_1', content: '<p>x</p>' });
+    const editRequest = { method: 'PUT', path: `/open-apis/docs_ai/v1/documents/${DOC}`,
+      headers: { 'content-type': 'application/json' }, body: Buffer.from(editBody).toString('base64') };
+    const response = await post({ mode: 'user', ownerDocumentEditRequest: editRequest });
+    expect(response.status).toBe(200);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: true, mode: 'user', ownerDocumentEditDelegated: true,
+      ownerDocumentEditResponse: { status: 200 } });
+    expect(Buffer.from(body.ownerDocumentEditResponse.body, 'base64').toString()).toContain('revision_id');
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes(`document=${DOC}`) && line.includes('result=committed:postflight_revoked'))).toBe(true);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=granted'))).toBe(false);
+
+    // A follow-up request after revocation is refused before token/upstream.
+    const followUp = await post({ mode: 'user', ownerDocumentEditRequest: editRequest });
+    expect(followUp.status).toBe(403);
+    expect(upstreamCalls).toBe(1);
+    expect(auditLines().some(line => line.includes('denied:cross_document'))).toBe(true);
+  });
+
+  it('does not record committed for an HTTP 200 business error after post-flight revocation', async () => {
+    const DOC = 'doc_owner_edit_1';
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    apiServer!.removeAllListeners('request');
+    apiServer!.on('request', (_req, res) => {
+      remember({ documentEdit: { documentId: 'doc_other', operations: ['docs +update'] } });
+      res.setHeader('content-type', 'application/json');
+      res.end('{"code":1770001,"msg":"business error"}');
+    });
+    const editBody = JSON.stringify({ command: 'append', block_id: 'blk_1', content: '<p>x</p>' });
+    const response = await post({ mode: 'user', ownerDocumentEditRequest: { method: 'PUT',
+      path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+      body: Buffer.from(editBody).toString('base64') } });
+    expect(response.status).toBe(200);
+    expect(auditLines().some(line => line.includes('route=lark-tool-owner-document-edit-proxy')
+      && line.includes('result=revoked:postflight_not_committed'))).toBe(true);
+    expect(auditLines().some(line => line.includes('result=committed:postflight_revoked'))).toBe(false);
+  });
+
+  it('refuses default read-only, cross-document, non-document writes, expired and non-allowlisted document edits before token', async () => {
+    const DOC = 'doc_owner_edit_1';
+    remember();
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_bound'], managedProfileAppId: MANAGED_APP });
+
+    // Default read-only task (no document edit grant) stays read-only.
+    let response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_unavailable' });
+    expect(managedTokenCalls()).toEqual([]);
+
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    // Cross-document descriptor is refused before any token resolution.
+    response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: 'doc_other' });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_document_mismatch' });
+    expect(managedTokenCalls()).toEqual([]);
+
+    // Cross-document, non-document write, permission change and whole-document delete are refused.
+    for (const request of [
+      { method: 'PATCH', path: '/open-apis/docx/v1/documents/doc_other/blocks/blk_1', headers: {}, body: '' },
+      { method: 'POST', path: '/open-apis/im/v1/messages', headers: { 'content-type': 'application/json' },
+        body: Buffer.from('{"receive_id":"oc_chat"}').toString('base64') },
+      { method: 'DELETE', path: `/open-apis/drive/v1/permissions/${DOC}/members/ou_x`, headers: {}, body: '' },
+      { method: 'DELETE', path: `/open-apis/docx/v1/documents/${DOC}`, headers: {}, body: '' },
+      { method: 'PUT', path: `/open-apis/docs_ai/v1/documents/${DOC}`, headers: { 'content-type': 'application/json' },
+        body: Buffer.from(JSON.stringify({ command: 'overwrite', content: '<p>x</p>' })).toString('base64') },
+    ]) {
+      response = await post({ mode: 'user', ownerDocumentEditRequest: request });
+      expect(response.status, JSON.stringify(request)).toBe(403);
+      expect(await response.text()).not.toContain('managed-owner-token');
+    }
+    expect(apiRequests).toEqual([]);
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('denied:cross_document'))).toBe(true);
+    expect(auditLines().some(line => line.includes('denied:non_document_write'))).toBe(true);
+
+    // Expired delegation and non-allowlisted worker never receive a document edit descriptor.
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] },
+      issuedAt: Date.now() - 25 * 60 * 60_000 });
+    response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_unavailable' });
+
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    writePolicy({ enabled: true, allowedWorkerAppIds: ['cli_other'], managedProfileAppId: MANAGED_APP });
+    response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_unavailable' });
+    expect(managedTokenCalls()).toEqual([]);
+  });
+
+  it('explicitly refuses native-lark Owner document edits without changing the policy-off path', async () => {
+    const DOC = 'doc_owner_edit_1';
+    vi.mocked(bots.getBot).mockReturnValue({ config: { larkAppId: 'cli_bound', larkAppSecret: 'bound-secret', ownerOpenId: OWNER,
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], capabilities: [] } } } as any);
+    remember({ documentEdit: { documentId: DOC, operations: ['docs +update'] } });
+    const response = await post({ mode: 'user', ownerDocumentEditOnly: true, ownerDocumentEditDocumentId: DOC });
+    expect(response.status).toBe(403);
+    expect(await response.json()).toEqual({ ok: false, error: 'owner_document_edit_native_unsupported' });
+    expect(managedTokenCalls()).toEqual([]);
+    expect(auditLines().some(line => line.includes('refused:native_worker'))).toBe(true);
   });
 });

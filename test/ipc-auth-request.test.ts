@@ -13,6 +13,7 @@ import * as tokens from '../src/utils/user-token.js';
 import * as cliIdentity from '../src/core/cli-identity.js';
 import * as larkClient from '../src/im/lark/client.js';
 import * as escalation from '../src/core/auth-link-escalation.js';
+import { AuthLinkWriteCancelledError } from '../src/core/auth-link-delivery.js';
 import { config } from '../src/config.js';
 import { rememberLarkToolDelegation, clearLarkToolDelegations } from '../src/core/lark-tool-delegation.js';
 import * as meegoAuth from '../src/services/meego-auth.js';
@@ -106,6 +107,14 @@ function post(action = 'auth-request', overrides: Record<string, unknown> = {}, 
     method: 'POST', headers,
     body: JSON.stringify({ scopes: ['im:chat:read'], originCapability: CAP, originTurnId: 'om_turn', ...overrides }),
   });
+}
+
+function seedProviderRuntimeRoot(pid = process.pid): void {
+  const procStart = readAttestedProcessStartIdentity(pid)!;
+  session.localProcessAttestation = {
+    backendType: 'pty', credentialIsolated: false,
+    cliPid: pid, cliProcStart: procStart, workerGeneration: session.workerGeneration,
+  };
 }
 
 function promoteBotOwnerAuth(policy: TriggerUserAuthConfig): void {
@@ -502,6 +511,62 @@ describe('agent authorization in a group chat', () => {
     expect(poll).not.toHaveBeenCalled();
   });
 
+  it('an unattended authorization-code scope fallback polls and patches its private card without a group leak', async () => {
+    __resetUnattendedNoticesForTest();
+    session.managedTurnOrigin.identityTurnId = 'schedule:abc12345:11111111-1111-1111-1111-111111111111';
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret',
+      triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'auto' },
+    } } as any);
+    __setPlatformCredentialDepsForTest({
+      readBinding: () => ({ platformUrl: 'https://platform.example.test', machineToken: 'mt', machineId: 'm-1' }),
+      resolveUnionId: async () => 'on_sender',
+    });
+    const platformRequest = vi.spyOn(credentialRequestClient, 'requestCredentialAuthorization')
+      .mockResolvedValue({ ok: false, reason: 'scope_not_enabled', notEnabledScopes: ['im:chat:read'] });
+    vi.spyOn(tokens, 'checkUserTokenScopes').mockReturnValue({
+      state: 'needs_login', grantedScopes: [], missingScopes: ['im:chat:read'],
+    });
+    const state = 'c'.repeat(64);
+    vi.mocked(tokens.requestUserAuthorization).mockResolvedValue({
+      authUrl: `https://accounts.feishu.cn/open-apis/authen/v1/authorize?state=${state}`,
+      scopes: ['offline_access', 'im:chat:read'], expiresIn: 300, flow: 'authorization_code', state, poll,
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_unattended_oauth');
+    const update = vi.spyOn(larkClient, 'updateMessage').mockResolvedValue(undefined);
+    const publicReply = vi.spyOn(larkClient, 'replyMessage').mockResolvedValue('om_public');
+
+    const response = await post();
+    expect(response.status).toBe(409);
+    const body = await response.json();
+    expect(body).toMatchObject({ ok: false, status: 'refused', error: 'unattended_turn' });
+    expect(JSON.stringify(body)).not.toContain(state);
+    expect(platformRequest).toHaveBeenCalledTimes(1);
+    expect(tokens.requestUserAuthorization).toHaveBeenCalledWith(
+      'cli_test', 'test-secret', 'feishu', ['im:chat:read'], 'ou_sender', expect.any(Function), undefined,
+    );
+    expect(dm).toHaveBeenCalledTimes(1);
+    expect(dm.mock.calls[0]![3]).toBe('interactive');
+    expect(dm.mock.calls[0]![2]).toContain(state);
+    expect(publicReply).not.toHaveBeenCalled();
+    const beforeWrite = dm.mock.calls[0]?.[6]?.beforeWrite;
+    expect(beforeWrite).toBeTypeOf('function');
+    session.session.status = 'closed'; // a provider gate queued the write until after teardown
+    await expect(beforeWrite!()).rejects.toBeInstanceOf(AuthLinkWriteCancelledError);
+    session.session.status = 'active';
+    poll.mockResolvedValue({ status: 'ready', token: 'completed-unattended-grant' });
+
+    await vi.waitFor(() => expect(poll).toHaveBeenCalled(), { timeout: 3_000 });
+    await vi.waitFor(() => expect(update).toHaveBeenCalledWith(
+      'cli_test', 'om_unattended_oauth', expect.stringContaining('✅ 授权已完成'),
+    ), { timeout: 3_000 });
+    const terminalPatch = update.mock.calls.find(call => call[1] === 'om_unattended_oauth');
+    const terminalCard = JSON.parse(String(terminalPatch?.[2]));
+    expect(terminalCard.header.template).toBe('green');
+    expect(JSON.stringify(terminalCard)).toContain(t('unattended.auth_success', undefined, 'zh'));
+    expect(publicReply).not.toHaveBeenCalled();
+  });
+
   it('falls back to a requester-only group card and reuses its actual delivery receipt', async () => {
     const dm = vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(new Error('230013 user not in scope'));
     const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
@@ -622,6 +687,18 @@ describe('agent authorization in a group chat', () => {
     expect(retry.delivery).toBe('dm');
     expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(2);
   });
+
+  it('a card Feishu rejected is reported as the bot\'s problem to both the person and the agent', async () => {
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(new Error('Failed to create card content (code: 230099)'));
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockRejectedValue(new Error('topic group unsupported (code: 18053)'));
+    const body = await (await post()).json() as Record<string, unknown>;
+    expect(body).toMatchObject({
+      error: 'auth_link_private_delivery_failed', message: t('auth_link.request_content_rejected_agent', undefined, 'zh'),
+    });
+    const notices = vi.mocked(larkClient.replyMessage).mock.calls.map(call => String(call[2]));
+    expect(notices.join('')).toContain('230099');
+    expect(notices.join('')).not.toContain(AUTH_URL);
+  });
 });
 
 describe('agent authorization', () => {
@@ -701,6 +778,21 @@ describe('agent authorization', () => {
     expect(reused).toMatchObject({ ok: true, requestId: first.requestId, delivery: 'dm' });
     expect(reused).not.toHaveProperty('authUrl');
     expect(dm).toHaveBeenCalledTimes(1);
+  });
+
+  it('tells the agent when Feishu rejected the card sent to the promoted bot owner', async () => {
+    promoteBotOwnerAuth({
+      enabled: true, tools: ['lark-cli'], credentialSource: 'local', allowBotActorOwner: true,
+    });
+    vi.mocked(identities.getIdentity).mockReturnValue({
+      openId: 'ou_boundowner', type: 'user', source: 'contact_api', updatedAt: 0,
+    });
+    vi.spyOn(larkClient, 'sendUserMessage').mockRejectedValue(new Error('Failed to create card content (code: 230099)'));
+    vi.spyOn(larkClient, 'sendEphemeralCard').mockRejectedValue(new Error('topic group unsupported (code: 18053)'));
+    expect(await (await post()).json()).toMatchObject({
+      error: 'auth_link_private_delivery_failed',
+      message: t('auth_link.owner_fallback_content_rejected_agent', undefined, 'zh'),
+    });
   });
 
   it('refuses a delegated grant when target policy is withdrawn', async () => {
@@ -928,6 +1020,15 @@ describe('agent authorization', () => {
     expect(await response.json()).toEqual({ ok: true, status: 'pending' });
     expect(poll).toHaveBeenCalledOnce();
     expect(cliIdentity.refreshSessionIdentity).not.toHaveBeenCalled();
+  });
+
+  it('passes the provider-write fence to the inline authorization reply', async () => {
+    const response = await post();
+    expect(response.status).toBe(200);
+    const call = vi.mocked(larkClient.replyMessage).mock.calls[0]!;
+    expect(call[2]).toContain(AUTH_URL);
+    expect(call[3]).toBe('interactive');
+    expect(call[7]?.beforeWrite).toEqual(expect.any(Function));
   });
 
   it('falls back to a private card DM instead of failing authorization when inline reply fails', async () => {
@@ -1611,6 +1712,98 @@ describe.skipIf(process.platform !== 'linux')('agent authorization over a manage
     expect(tokens.requestUserAuthorization).not.toHaveBeenCalled();
   });
 
+  it('refuses a promoted owner delivery after the runtime rebinds during local authorization', async () => {
+    const policy = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    } as const;
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
+    }, resolvedBlockedUsers: [] } as any);
+    session.managedTurnOrigin = {
+      ...session.managedTurnOrigin,
+      callerOpenId: 'ou_sourcebot',
+      trustedCaller: {
+        requestUserOpenId: 'ou_sourcebot', requestUserUnionId: 'on_sourcebot',
+        requestLarkAppId: 'cli_test', senderType: 'bot',
+        botOwner: {
+          openId: 'ou_boundowner', unionId: 'on_boundowner',
+          email: 'bound@example.com', source: 'bot_config',
+        },
+      },
+    };
+    vi.spyOn(bytedcliAuth, 'pendingBytedcliChallenge').mockReturnValue(null);
+    let entered!: () => void;
+    let release!: (value: { state: 'needs-login' }) => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    vi.spyOn(bytedcliAuth, 'startBytedcliLogin').mockResolvedValue({
+      state: 'challenge', challenge: { authUrl: 'https://cloud.example/device?code=B1', completeToken: 'tok-b' },
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const replacement = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    unrelatedProcess = replacement;
+    await new Promise<void>(resolve => replacement.once('spawn', resolve));
+    const replacementStart = readAttestedProcessStartIdentity(replacement.pid!);
+
+    const pending = hostPost('auth-request', { scopes: undefined, provider: 'bytedcli' });
+    await reading;
+    // Only socket discovery is fixed by the route. The original peer's entry
+    // and this recheck both use the real /proc lineage implementation.
+    session.localProcessAttestation = {
+      ...session.localProcessAttestation,
+      cliPid: replacement.pid,
+      cliProcStart: replacementStart,
+    };
+    session.managedTurnOrigin = { ...session.managedTurnOrigin, capability: 'cb'.repeat(32) };
+    release({ state: 'needs-login' });
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+    expect(dm).not.toHaveBeenCalled();
+  });
+
+  it('refuses ordinary local adoption after the runtime rebinds during the mint', async () => {
+    const policy = { enabled: true, tools: ['bytedcli'], credentialSource: 'local' } as const;
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
+    }, resolvedBlockedUsers: [] } as any);
+    session.reportedIdentityModel.model = 'proven';
+    cliIdentity.writeSessionIdentity(config.session.dataDir, 'host-session', {
+      tool: 'bytedcli', mode: 'denied', turnId: 'om_host', openId: 'ou_host',
+      message: 'probe\n[reason=provider_unavailable]',
+    }, 'proven');
+    onTestFinished(() => cliIdentity.forgetProvenIdentityContent(config.session.dataDir, 'host-session'));
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'authorized' });
+    let entered!: () => void;
+    let release!: (value: { cloudJwt: string }) => void;
+    const minting = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'mintBytedcliJwts').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const replacement = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    unrelatedProcess = replacement;
+    await new Promise<void>(resolve => replacement.once('spawn', resolve));
+    const replacementStart = readAttestedProcessStartIdentity(replacement.pid!);
+    const pending = hostPost('auth-request', { scopes: undefined, provider: 'bytedcli' });
+    await minting;
+    session.localProcessAttestation = {
+      ...session.localProcessAttestation,
+      cliPid: replacement.pid,
+      cliProcStart: replacementStart,
+    };
+    session.managedTurnOrigin = { ...session.managedTurnOrigin, capability: 'cb'.repeat(32) };
+    release({ cloudJwt: 'stale-host-jwt' });
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+    expect(cliIdentity.recallProvenIdentityContent(config.session.dataDir, 'host-session', 'om_host', 'bytedcli'))
+      .not.toContain('stale-host-jwt');
+  });
+
   it('refreshes the current turn identity after the host device grant completes', async () => {
     const requestId = (await (await hostPost('auth-request')).json()).requestId;
     poll.mockResolvedValue({ status: 'ready', token: 'host-user-token' });
@@ -1638,6 +1831,9 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       triggerUserAuth: { enabled: true, tools: ['bytedcli'] },
     } } as any);
     vi.spyOn(meegoAuth, 'requestMeegoLogin').mockResolvedValue({ state: 'link', authUrl: MEEGO_URL });
+    // These IPC tests mock the login result without creating a real challenge;
+    // the proofless URL fence has dedicated real-state coverage elsewhere.
+    vi.spyOn(meegoAuth, 'meegoLoginUrlStillCurrent').mockReturnValue(true);
     // Nothing here may reach a real bytedcli: a Meego request also lists a
     // missing ByteCloud login, and listing it starts one. As on CI (no
     // bytedcli installed), there is no ByteCloud link unless a test gives one.
@@ -1719,6 +1915,76 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
     expect(dm).not.toHaveBeenCalled();
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+  });
+
+  it('keeps a promoted owner local ByteCloud request when only the origin capability rotates during its status lookup', async () => {
+    const policy: TriggerUserAuthConfig = {
+      enabled: true, tools: ['bytedcli'], credentialSource: 'local', allowBotActorOwner: true,
+    };
+    promoteBotOwnerAuth(policy);
+    seedProviderRuntimeRoot();
+    vi.spyOn(bytedcliAuth, 'pendingBytedcliChallenge').mockReturnValue(null);
+    let entered!: () => void;
+    let release!: (value: { state: 'needs-login' }) => void;
+    const reading = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    vi.mocked(bytedcliAuth.startBytedcliLogin).mockResolvedValue({
+      state: 'challenge', challenge: { authUrl: 'https://cloud.example/device?code=B1', completeToken: 'tok-b' },
+    });
+    const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
+    const pending = ask({ provider: 'bytedcli' });
+    await reading;
+    // The worker republishes the same turn with a new capability token.
+    session.managedTurnOrigin = { ...session.managedTurnOrigin!, capability: 'cb'.repeat(32) };
+    release({ state: 'needs-login' });
+    const response = await pending;
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'delivered', delivery: 'dm' });
+    expect(dm).toHaveBeenCalledOnce();
+    expect(dm.mock.calls[0][1]).toBe('ou_boundowner');
+  });
+
+  it('refuses ordinary origin-tuple local adoption after a runtime rebind', async () => {
+    const policy = { enabled: true, tools: ['bytedcli'], credentialSource: 'local' } as const;
+    vi.mocked(botRegistry.getBot).mockReturnValue({ config: {
+      larkAppId: 'cli_test', larkAppSecret: 'test-secret', triggerUserAuth: policy,
+    }, resolvedBlockedUsers: [] } as any);
+    seedProviderRuntimeRoot();
+    session.reportedIdentityModel.model = 'proven';
+    cliIdentity.writeSessionIdentity(config.session.dataDir, 'auth-session', {
+      tool: 'bytedcli', mode: 'denied', turnId: 'om_turn', openId: 'ou_sender',
+      message: 'probe\n[reason=provider_unavailable]',
+    }, 'proven');
+    onTestFinished(() => cliIdentity.forgetProvenIdentityContent(config.session.dataDir, 'auth-session'));
+    vi.spyOn(bytedcliAuth, 'describeBytedcliAuth').mockResolvedValue({ state: 'authorized' });
+    let entered!: () => void;
+    let release!: (value: { cloudJwt: string }) => void;
+    const minting = new Promise<void>(resolve => { entered = resolve; });
+    vi.spyOn(bytedcliAuth, 'mintBytedcliJwts').mockImplementationOnce(() => {
+      entered();
+      return new Promise(resolve => { release = resolve; });
+    });
+    const replacement = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+    onTestFinished(() => replacement.kill());
+    await new Promise<void>(resolve => replacement.once('spawn', resolve));
+    const replacementStart = readAttestedProcessStartIdentity(replacement.pid!);
+    const pending = ask({ provider: 'bytedcli' });
+    await minting;
+    session.localProcessAttestation = {
+      ...session.localProcessAttestation,
+      cliPid: replacement.pid,
+      cliProcStart: replacementStart,
+    };
+    session.managedTurnOrigin = { ...session.managedTurnOrigin, capability: 'cb'.repeat(32) };
+    release({ cloudJwt: 'stale-origin-jwt' });
+    const response = await pending;
+    expect(response.status).toBe(409);
+    expect(await response.json()).toMatchObject({ ok: false, error: 'auth_policy_changed' });
+    expect(cliIdentity.recallProvenIdentityContent(config.session.dataDir, 'auth-session', 'om_turn', 'bytedcli'))
+      .not.toContain('stale-origin-jwt');
   });
 
   it('group: DMs the link to this turn\'s sender; the agent and the group never see it', async () => {
@@ -2209,6 +2475,82 @@ describe('provider authorization asked for by the bytedcli wrapper', () => {
       expectNoDeviceLogin();
     });
 
+    it('keeps a renewed platform ByteCloud JWT when only the origin capability rotates during renewal', async () => {
+      const expired = await publishExpiringByteCloud();
+      seedProviderRuntimeRoot();
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      requestGrant.mockImplementationOnce(async () => {
+        // The worker republishes the same turn with a new capability token.
+        session.managedTurnOrigin = { ...session.managedTurnOrigin!, capability: 'cb'.repeat(32) };
+        return byteCloudGrant(fresh);
+      });
+
+      const response = await ask({ provider: 'bytedcli' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'ready' });
+      expect(currentByteCloud()).toContain(`BYTEDCLI_USER_CLOUD_JWT='${fresh}'`);
+      expect(currentByteCloud()).not.toContain(expired);
+      expect(platformRequest).not.toHaveBeenCalled();
+    });
+
+    it('does not keep a renewed platform JWT when the runtime rebinds during renewal', async () => {
+      await publishExpiringByteCloud();
+      seedProviderRuntimeRoot();
+      const replacement = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+      onTestFinished(() => replacement.kill());
+      await new Promise<void>(resolve => replacement.once('spawn', resolve));
+      const replacementStart = readAttestedProcessStartIdentity(replacement.pid!);
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      requestGrant.mockImplementationOnce(async () => {
+        session.localProcessAttestation = {
+          ...session.localProcessAttestation,
+          cliPid: replacement.pid,
+          cliProcStart: replacementStart,
+        };
+        session.managedTurnOrigin = { ...session.managedTurnOrigin!, capability: 'cb'.repeat(32) };
+        return byteCloudGrant(fresh);
+      });
+
+      const response = await ask({ provider: 'bytedcli' });
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'unavailable' });
+      expect(currentByteCloud()).not.toContain(fresh);
+      expect(platformRequest).not.toHaveBeenCalled();
+    });
+
+    it('does not keep a renewed platform JWT after the attested runtime root exits', async () => {
+      await publishExpiringByteCloud();
+      const runtime = spawn('/bin/sleep', ['30'], { stdio: 'ignore' });
+      onTestFinished(() => runtime.kill());
+      await new Promise<void>(resolve => runtime.once('spawn', resolve));
+      seedProviderRuntimeRoot(runtime.pid);
+      const fresh = cloudJwt(Date.now() + 3_600_000);
+      let started!: () => void;
+      const starting = new Promise<void>(resolve => { started = resolve; });
+      let finish!: () => void;
+      const held = new Promise<void>(resolve => { finish = resolve; });
+      requestGrant.mockImplementationOnce(async () => {
+        started();
+        await held;
+        return byteCloudGrant(fresh);
+      });
+      const pending = ask({ provider: 'bytedcli' });
+      await starting;
+      const exited = new Promise<void>(resolve => runtime.once('exit', resolve));
+      runtime.kill();
+      await exited;
+      // The cached PID:starttime is unchanged; only a live procfs recheck can
+      // distinguish this dead runtime from a benign same-runtime rotation.
+      session.managedTurnOrigin = { ...session.managedTurnOrigin!, capability: 'cb'.repeat(32) };
+      finish();
+
+      const response = await pending;
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({ ok: true, provider: 'bytedcli', status: 'unavailable' });
+      expect(currentByteCloud()).not.toContain(fresh);
+      expect(platformRequest).not.toHaveBeenCalled();
+    });
+
     it('uses the existing platform authorization flow when renewal reports authorization is required', async () => {
       await publishExpiringByteCloud();
       requestGrant.mockResolvedValue({ ok: false, reason: 'not_authorized', error: 'credential_reauth_required' });
@@ -2612,15 +2954,17 @@ esac
       expect(replies).toEqual([]);
     });
 
-    it('--unattended Meego: one private DM with every missing link, nothing in the group, no link back to the agent, deduped across providers', async () => {
+    it('--unattended Meego: private button cards carry every missing link, nothing in the group, no link back to the agent, deduped across providers', async () => {
       const dm = vi.spyOn(larkClient, 'sendUserMessage').mockResolvedValue('om_dm');
       const body = await (await ask({ unattended: true })).json() as Record<string, unknown>;
       expect(body).toMatchObject({ ok: true, status: 'delivered' });
       expect(JSON.stringify(body)).not.toContain(MEEGO_URL);
       expect(dm).toHaveBeenCalledTimes(1);
-      expect(dm.mock.calls[0].slice(0, 2)).toEqual(['cli_test', 'ou_sender']);
-      expect(dm.mock.calls[0][2]).toContain(MEEGO_URL);
-      expect(dm.mock.calls[0][2]).toContain('https://cloud.example/device?code=B1');
+      expect(dm.mock.calls.every(call => call[3] === 'interactive')).toBe(true);
+      const cards = dm.mock.calls.map(call => String(call[2]));
+      expect(cards.some(card => card.includes(MEEGO_URL))).toBe(true);
+      expect(cards.some(card => card.includes('https://cloud.example/device?code=B1'))).toBe(true);
+      expect(cards.every(card => JSON.parse(card).schema === '2.0')).toBe(true);
       expect(replies).toEqual([]);
       await ask({ unattended: true });
       await ask({ unattended: true, provider: 'bytedcli' });
@@ -2751,7 +3095,10 @@ esac
       const ephemeral = vi.spyOn(larkClient, 'sendEphemeralCard').mockResolvedValue('om_private');
       const body = await (await ask({ unattended: true })).json();
       expect(body).toMatchObject({ ok: true, status: 'delivered', message: '' });
-      expect(ephemeral).toHaveBeenCalledExactlyOnceWith('cli_test', 'oc_test', 'ou_sender', expect.stringContaining(MEEGO_URL));
+      expect(ephemeral).toHaveBeenCalledTimes(1);
+      expect(ephemeral.mock.calls.every(call => call.slice(0, 3).join(',') === 'cli_test,oc_test,ou_sender')).toBe(true);
+      expect(ephemeral.mock.calls.map(call => String(call[3])).join('\n')).toContain(MEEGO_URL);
+      expect(ephemeral.mock.calls.map(call => String(call[3])).join('\n')).toContain('https://cloud.example/device?code=B1');
     });
 
     it('--unattended: DM and card both fail: undelivered, and the agent is told the person cannot be reached privately', async () => {

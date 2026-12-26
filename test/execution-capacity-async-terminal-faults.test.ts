@@ -203,7 +203,7 @@ describe('independent exact async terminal adversarial controls', () => {
     const { b } = await armed(); const before = readFileSync(asyncFile(b), 'utf8');
     const { openDatabaseSyncOrThrow } = await import('../src/services/sqlite-compat.js');
     native = openDatabaseSyncOrThrow(join(store.sessionStoreSqliteDir(APP, dataDir), 'sessions.db'));
-    native.exec("CREATE TRIGGER adversarial_timeout_commit_fault BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'ADV_TIMEOUT_COMMIT_FAILURE'); END");
+    native.exec("CREATE TRIGGER adversarial_timeout_commit_fault BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT, 'ADV_TIMEOUT_COMMIT_FAILURE'); END");
     await vi.advanceTimersByTimeAsync(1000);
     expect(record(b).phase).toBe('waiting_for_capacity');
     expect(readFileSync(asyncFile(b), 'utf8')).toBe(before);
@@ -286,7 +286,7 @@ describe('independent exact async terminal adversarial controls', () => {
       const result = actualWrite(...args);
       if (args[0] === target) {
         writes++;
-        if (!armedFailure) { armedFailure = true; native!.exec("CREATE TRIGGER adversarial_ack_fault BEFORE UPDATE ON executing_session_capacity BEGIN SELECT RAISE(ABORT, 'ADV_OUTBOX_ACK_FAILURE'); END"); }
+        if (!armedFailure) { armedFailure = true; native!.exec("CREATE TRIGGER adversarial_ack_fault BEFORE UPDATE ON execution_capacity_records BEGIN SELECT RAISE(ABORT, 'ADV_OUTBOX_ACK_FAILURE'); END"); }
       }
       return result;
     });
@@ -303,13 +303,31 @@ describe('independent exact async terminal adversarial controls', () => {
     evidence('ADV-ASYNC-OUTBOX-ACK-FAIL', { writes, asyncRecord: asyncTriggers.lookup(b.session.sessionId, 'turn-2'), history: record(b).history });
   });
 
-  for (const stronger of ['completed', 'interrupted', 'worker-failed', 'foreign-owner'] as const) {
+  for (const stronger of ['completed', 'interrupted', 'worker-failed', 'foreign-owner', 'ownerless', 'foreign-owner-absent'] as const) {
     it(`ADV-ASYNC-OUTBOX-STRONGER-${stronger}: capacity rejection cannot overwrite existing exact authority`, async () => {
       const { b } = await armed();
       if (stronger === 'completed') asyncTriggers.recordCompletedStrict(b.session.sessionId, 'turn-2', 'authoritative completion', Date.now(), APP);
       else if (stronger === 'interrupted') asyncTriggers.recordInterruptedStrict(b.session.sessionId, 'turn-2', Date.now(), APP);
       else if (stronger === 'worker-failed') asyncTriggers.recordTerminalFailureStrict(b.session.sessionId, 'turn-2', Date.now(), APP, 'provider_authentication_failed');
-      else {
+      else if (stronger === 'ownerless') {
+        // Independent branch test for guard2 (missing owner on an existing pending trigger):
+        // removing guard2 would overwrite turn-2 as failed.
+        const ownerlessPath = asyncFile(b);
+        const ownerlessFile = JSON.parse(readFileSync(ownerlessPath, 'utf8')) as { ownerLarkAppId?: string };
+        delete ownerlessFile.ownerLarkAppId;
+        writeFileSync(ownerlessPath, JSON.stringify(ownerlessFile, null, 2));
+      } else if (stronger === 'foreign-owner-absent') {
+        // Independent branch test for guard1 (foreign owner when triggerId is absent):
+        // removing guard1 would silently return on `prev === undefined` and falsely ACK the capacity terminal.
+        const foreignPath = asyncFile(b);
+        const foreignFile = JSON.parse(readFileSync(foreignPath, 'utf8')) as {
+          ownerLarkAppId?: string;
+          results: Record<string, unknown>;
+        };
+        foreignFile.ownerLarkAppId = 'different-owner';
+        delete foreignFile.results['turn-2'];
+        writeFileSync(foreignPath, JSON.stringify(foreignFile, null, 2));
+      } else {
         // recordPending now rejects a mismatched owner instead of re-stamping
         // the file, so seed the foreign-owned authority directly to keep
         // covering the capacity writer's own owner-mismatch guard.
@@ -321,7 +339,12 @@ describe('independent exact async terminal adversarial controls', () => {
       const before = readFileSync(asyncFile(b), 'utf8');
       await vi.advanceTimersByTimeAsync(2000);
       expect(readFileSync(asyncFile(b), 'utf8')).toBe(before);
-      if (stronger === 'foreign-owner') { churnRejected(b); expect(capacity.executionCapacityTerminalForTurn(APP, b.session.sessionId, 'turn-2')).toBeDefined(); expect(readFileSync(asyncFile(b), 'utf8')).toBe(before); }
+      if (stronger === 'foreign-owner' || stronger === 'ownerless' || stronger === 'foreign-owner-absent') {
+        expect(record(b).history.find(r => r.turnId === 'turn-2')?.terminalAcknowledged).not.toBe(true);
+        churnRejected(b);
+        expect(capacity.executionCapacityTerminalForTurn(APP, b.session.sessionId, 'turn-2')).toBeDefined();
+        expect(readFileSync(asyncFile(b), 'utf8')).toBe(before);
+      }
       evidence(`ADV-ASYNC-OUTBOX-STRONGER-${stronger}`, { result: asyncTriggers.lookup(b.session.sessionId, 'turn-2'), capacity: record(b) });
     });
   }
@@ -332,13 +355,13 @@ describe('independent exact async terminal adversarial controls', () => {
     b.asyncTriggerResults!.set('turn-2', { status: 'completed', content: 'authoritative completed output', completedAt: Date.now() });
     await withPoll(async poll => {
       const before = await poll(b, 'turn-2'); expect(before.body.state).toBe('completed');
-      const readSpy = vi.spyOn(store, 'readExecutionCapacityState').mockImplementationOnce(() => { throw new Error('ADV_CAPACITY_LOOKUP_READ_FAILURE'); });
+      const readSpy = vi.spyOn(store, 'readExecutionCapacityRecord').mockImplementationOnce(() => { throw new Error('ADV_CAPACITY_LOOKUP_READ_FAILURE'); });
       const during = await poll(b, 'turn-2'); expect(readSpy).not.toHaveBeenCalled(); readSpy.mockRestore();
       const after = await poll(b, 'turn-2');
       expect(during.body.state).toBe('completed'); expect(after.body.state).toBe('completed');
       // A distinct durable pending turn still requires a successful capacity read.
       pending(b, 'turn-read-fault');
-      const pendingReadSpy = vi.spyOn(store, 'readExecutionCapacityState').mockImplementationOnce(() => { throw new Error('ADV_CAPACITY_LOOKUP_READ_FAILURE'); });
+      const pendingReadSpy = vi.spyOn(store, 'readExecutionCapacityRecord').mockImplementationOnce(() => { throw new Error('ADV_CAPACITY_LOOKUP_READ_FAILURE'); });
       const pendingDuring = await poll(b, 'turn-read-fault'); pendingReadSpy.mockRestore();
       const pendingAfter = await poll(b, 'turn-read-fault');
       expect(pendingDuring.status).toBe(500); expect(pendingAfter.body.state).toBe('running');

@@ -52,7 +52,7 @@ Frequently used buttons sit on the card's main row. The low-frequency buttons ma
 |--------|--------------|
 | 📖 Show Output / 📕 Hide Output | More Actions. Expand or collapse the terminal screenshot; when expanded the panel also has 📝 Export Text and 🔃 Refresh |
 | ⌨️ Terminal Keys ▾ / ▴ | Appears when output is shown; shows or hides the terminal keys at the bottom of the card (see [Interrupting or correcting a turn](#interrupting-or-correcting-a-turn) below) |
-| 🖥️ Open Web Terminal | **Read-only** terminal view |
+| 🖥️ Terminal (standalone cards such as the session card still show "🖥️ Open Web Terminal") | The **first** primary-row button on the streaming status card; **read-only** terminal view. The label is shortened to "Terminal" to fit narrow cards |
 | 🔑 Get Write Link | More Actions. Get a **writable** terminal link. Flat groups first try a "visible only to you" card; topics, private chats, or a failed send fall back to a DM |
 | 🗜️ Compact | Send `/compact` to the CLI to compress context (shown only when the CLI supports it) |
 | ⏲️ Idle auto-compact: on/off | More Actions. Compact automatically after the session sits idle, same as [`/idlecompact`](/en/slash-commands) |
@@ -278,12 +278,15 @@ The footer at the bottom of the final reply card can show the items below; toggl
 | `replyFooterConsole` | Platform console link; appears only when remote access is on, the host is bound to the central platform, and the brand signature is shown. Turning it off hides just this link | On |
 | `replyFooterModel` | Model name, reasoning effort, backend spec | On |
 | `replyFooterUsage` | Usage | On |
+| `replyFooterTokens` | Session-cumulative token usage and cache hit rate (independent of `usageDisplay`, without showing context occupancy) | Off |
+| `replyFooterTemplate` | Custom footer template (`{model}`, `{cost}`, `{tokensRaw}`, `{cacheHitPct}`, `{waiting}`, `{duration}`, `{extra}`, etc.; pair `{extra}` with `botmux send --footer-extra` for per-reply custom text; recipients always stay last) | Off |
 | `replyFooterRecipients` | Recipients and their @ notifications; when off the footer no longer @-mentions anyone, while explicit @ in the body is unaffected | On |
-| `replyFooterSession` | First 8 characters of the session ID, e.g. `sid: a1b2c3d4`. Omitted when no session ID is available | Off |
+| `replyFooterSession` | Session name. A named session shows only its name in its own chat/thread; an unnamed session shows the first 8 characters of its ID, replaced by that short ID when leaving the session. Omitted without a usable short ID | Off |
+| `replyFooterContextSharing` | Context sharing status in this group (also on the live status card) | On |
 | `replyFooterVoice` | Voice summary button | On |
 | `showReplyTiming` | Waiting and execution time | Off |
 
-When `replyFooterSession` is on, the short ID appears before the recipients. Side answers, progress updates and folded replies also respect the footer settings. A report delivered directly to the original thread uses that thread's session ID. Public reports and reports posted after a failed relay use the publishing session's ID.
+When `replyFooterSession` is on, the session name appears before the recipients; in the compact footer (`replyFooterCompact`) it comes first. The name is a manual title (`/rename`, `botmux session rename`, Dashboard), otherwise the title the CLI generated for the current native conversation; the default title taken from the first message does not count as a name. Names longer than 40 characters are truncated and Markdown symbols are shown as full-width characters. A named session shows only its name in its own chat/thread; an unnamed session shows its short ID instead. When the name equals the short ID it is shown once, and without a usable short ID the whole segment is omitted (the compact footer included). A reply delivered outside the session's own chat and thread replaces the session name with the short ID: `botmux send` with `--top-level`, `--into`, `--quote`, `--reply-to`, or `--chat-id` pointing at another chat or thread; a scheduled task sending its result to selected chats or users; a group role that replies privately to the asker. If no usable short ID exists, the whole segment is omitted. Note that features which copy a whole card into another chat, such as oncall handover and collaboration groups, keep the original footer, including the session name. Side answers, progress updates and folded replies also respect the footer settings. A report delivered directly to the original thread uses that thread's session ID (report cards carry no session name). Public reports and reports posted after a failed relay use the publishing session's ID.
 
 Listener prechecks have no session and omit the footer. Custom cards sent as non-final replies only add recipient mentions when needed. In unified mode (`replyCardMode: "unified"`), a failed or empty turn has no reply footer if it produces no final reply card.
 
@@ -391,6 +394,43 @@ botmux send --layout result --mention-back "Build passed and deployed to staging
 Choose `result`, `progress`, `risk` (needs confirmation), `blocked` or `handoff`. Without `--layout` it's an ordinary reply card. It does not apply to custom cards or voice messages.
 
 In the Dashboard under "Bot config → Reply Style" you can set whether the five writing recipes are injected for the agent, whether `--layout` may add headers, the theme (default / minimal / vivid), and each header's color and tag. Running sessions pick up the new settings after a restart.
+
+### Mermaid diagrams in final replies (Linux) {#reply-mermaid}
+
+Open **Dashboard → Bot Config → Message cards → Task Cards → Mermaid diagrams** for a Feishu bot. Use **Check dependencies** to render a built-in sample inside the local sandbox. Nothing is uploaded and the test doesn't use a conversation. The switch saves immediately. Edit the settings and select **Save limits**. The new settings apply to subsequent replies without restarting.
+
+![Mermaid controls with example settings](/img/reply-mermaid-settings-en.png)
+
+You can also set these fields in the target bot's `bots.json` entry and restart Botmux.
+
+The same keys are available through `/botconfig set`, for example `/botconfig set replyCardMermaidMaxDiagrams 8`.
+
+| Field | Default | Accepted values |
+| --- | --- | --- |
+| `replyCardMermaid` | `false` | `true` or `false` |
+| `replyCardMermaidMaxDiagrams` | 4 | 1–32 distinct diagrams per reply |
+| `replyCardMermaidTimeoutSeconds` | 10 | 1–60 seconds total, including uploads |
+| `replyCardMermaidCacheHours` | 168 | 0–720 hours. Set to 0 to bypass cache reads and writes |
+| `replyCardMermaidMaxWidth` | 360 | 278–580 px for Mermaid images in Feishu cards. Set to 0 for full width. If Feishu rejects the layout, BotMux retries once with the same images at full width. Click to preview. Width changes reuse cached images. The durable primary outbox stores a single layout and always uses full-width images |
+
+A top-level `mermaid` fence becomes an inline PNG at the same position in the final Feishu reply. This covers ordinary `botmux send --response-kind final` replies, automatic forwarding and assistant answers synced from the Codex App. The original conversation, quoted question, progress messages and ordinary code stay intact. Custom cards and sessions with file sandboxing or read isolation are excluded.
+
+Install a dedicated renderer under the account running Botmux. The host needs unprivileged Linux user namespaces, bubblewrap at `/usr/bin/bwrap`, Node at `/usr/bin/node` ≥ 22.13 (the renderer executes that exact path; another Node on PATH is not used), Chrome runtime libraries and fonts. This example uses Node 22. Running Botmux as root is supported: the renderer runs as an unprivileged uid inside the namespace while Chrome sandboxing stays enabled.
+
+```bash
+mkdir -p "$HOME/.local/share/mermaid-cli"
+cd "$HOME/.local/share/mermaid-cli"
+# Skip browser download during npm install, then explicitly install the
+# chrome-headless-shell that mmdc uses by default into the same cache dir
+PUPPETEER_SKIP_DOWNLOAD=true \
+  npm install --save-exact @mermaid-js/mermaid-cli@12.2.0 puppeteer@25.19.0
+PUPPETEER_CACHE_DIR="$PWD/browser" \
+  npx puppeteer browsers install chrome-headless-shell
+```
+
+After installing, use **Check dependencies** in the Dashboard's Mermaid diagrams section to render a sample without uploading anything.
+
+The renderer runs without external networking, with only the system runtime, fonts, Node and dedicated installation mounted. Chrome sandboxing stays enabled. Keep credentials and projects out of the renderer directory. If sandboxing is unavailable, the source stays visible. PNGs use a white background and 2× scale. The renderer accepts up to 16 KiB per diagram and skips the whole answer when it exceeds 128 KiB, with two concurrent renders per data directory; when both slots are busy, new diagrams keep their source immediately instead of queuing. Repeated diagrams count once. Extra diagrams, nested or unfinished fences, configuration directives and external references stay as code. A failed render or upload, or a timeout, leaves the affected source in place. The app-scoped `mermaid-images/` cache stores a digest, timestamps and a Feishu image key. Shorter lifetimes also apply to existing entries. Disabling the cache does not delete uploaded images. Dry runs skip rendering and uploads.
 
 ### Charts in messages (vega-lite)
 

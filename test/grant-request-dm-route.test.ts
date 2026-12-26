@@ -831,4 +831,29 @@ describe('maybeSendGrantRequestCard — grantRequestToOwnerDm on', () => {
     expect(replayGrantedMessage.mock.calls).toHaveLength(1);
     expect(throttleReason(APP, GROUP, REQUESTER)).toBeNull();
   });
+
+  it('ask 卡片无权限点击在 grantRequestToOwnerDm=true 且群内无管理员时转投 owner 私聊（dm_group + 群名）', async () => {
+    registerRestrictedBot();
+    vi.mocked(listChatMemberOpenIds).mockResolvedValue([REQUESTER]);
+    vi.mocked(getChatName).mockResolvedValue('值班群');
+
+    expect(requestGrantForAskClicker({
+      larkAppId: APP,
+      chatId: GROUP,
+      cardMessageId: 'om_ask_dm_route',
+      rootMessageId: 'om_ask_root',
+    }, REQUESTER)).toBe('sent');
+
+    await vi.waitFor(() => expect(sendUserMessage).toHaveBeenCalledTimes(1));
+    expect(replyMessage).not.toHaveBeenCalled();
+    const [, to, card, msgType] = vi.mocked(sendUserMessage).mock.calls[0] as any[];
+    expect([to, msgType]).toEqual([OWNER, 'interactive']);
+    expect(card).toContain('"delivery":"dm_group"');
+    expect(card).toContain('"chat_name":"值班群"');
+    expect(card).toContain('值班群');
+    const nonce = nonceOf(card);
+    await new Promise(resolve => setTimeout(resolve, 0));
+    _simulateRestartForTest();
+    expect(checkNonce(APP, GROUP, REQUESTER, nonce)).toBe(true);
+  });
 });

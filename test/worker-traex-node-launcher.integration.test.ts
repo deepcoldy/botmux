@@ -19,17 +19,18 @@ import {
   readFileSync, realpathSync, rmSync, writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { delimiter, join, resolve } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { readCmdline, readComm } from '../src/core/session-discovery.js';
 import { listProcessOpenFiles } from '../src/utils/process-open-files.js';
 import type { DaemonToWorker, WorkerToDaemon } from '../src/types.js';
 import { killProcessTree } from './helpers/process-tree.js';
 import { resolveNodeExecutable, spawnNodeTsScript } from './helpers/ts-runner.js';
+import { cleanupPrivateTmuxRoot } from './helpers/private-tmux-cleanup.js';
 
 const REPO = resolve(import.meta.dirname, '..');
-const WAIT_MS = 20_000;
-const TEST_MS = 70_000;
+const WAIT_MS = 45_000;
+const TEST_MS = 120_000;
 const POLLER_SETTLE_MS = 2_200;
 const PROMPT = 'only-this-fake-traex-node-launcher-turn';
 const REPLY = 'OWN NATIVE TRAE FINAL';
@@ -49,7 +50,7 @@ function readJson<T>(path: string): T | undefined {
 }
 
 /**
- * A PTY can outlive a worker which exited unexpectedly. The worker's live tree
+ * A persistent pane can outlive a worker which exited unexpectedly. The worker's live tree
  * is killed with the shared helper first; these exact, fixture-owned roots
  * cover already-reparented launcher/native/subagent processes too.
  *
@@ -72,14 +73,14 @@ async function killFixtureRoot(pid: number, fixtureRoot: string): Promise<void> 
 const suite = process.platform === 'linux' || process.platform === 'darwin'
   ? describe.sequential : describe.skip;
 
-suite('Worker + PTY: ordinary Node TRAE launcher ownership', () => {
+suite('Worker + tmux: ordinary Node TRAE launcher ownership', () => {
     let imageRoot: string;
     let nativeImage: string;
     let node: string;
 
     beforeAll(() => {
       const executable = resolveNodeExecutable();
-      if (!executable) throw new Error('This real-PTY regression requires Node on PATH (also under Bun).');
+      if (!executable) throw new Error('This real-tmux regression requires Node on PATH (also under Bun).');
       node = realpathSync(executable);
       // Canonicalise /var -> /private/var on macOS so lsof paths compare exactly.
       imageRoot = realpathSync(mkdtempSync(join(tmpdir(), 'bmx-traex-node-image-')));
@@ -93,7 +94,11 @@ suite('Worker + PTY: ordinary Node TRAE launcher ownership', () => {
     }, WAIT_MS);
 
     async function runScenario(mode: 'node-launcher' | 'direct-native'): Promise<void> {
-      const root = realpathSync(mkdtempSync(join(tmpdir(), `bmx-traex-${mode}-`)));
+      // Bun's runner nests tmpdir() below its own temporary HOME. Keep the
+      // tmux socket root at /tmp so the legacy probe socket stays below the
+      // platform's sockaddr_un path limit; the rest of the fixture can still
+      // use this same private root.
+      const root = realpathSync(mkdtempSync(join('/tmp', `bmx-traex-${mode}-`)));
       const home = join(root, 'home');
       const dataDir = join(home, '.botmux', 'data');
       const work = join(root, 'work');
@@ -123,6 +128,7 @@ suite('Worker + PTY: ordinary Node TRAE launcher ownership', () => {
       const logs: string[] = [];
       let worker: ChildProcess | undefined;
       let workerError: Error | undefined;
+      let env: NodeJS.ProcessEnv | undefined;
 
       const waitFor = async (what: string, predicate: () => boolean, timeoutMs = WAIT_MS) => {
         const deadline = Date.now() + timeoutMs;
@@ -150,7 +156,7 @@ suite('Worker + PTY: ordinary Node TRAE launcher ownership', () => {
         writeFileSync(history, '');
         // Fail closed if a future worker adds a service/backend capability
         // probe. These nonacting fixture commands cannot contact host servers.
-        for (const name of ['systemd-run', 'systemctl', 'busctl', 'tmux']) {
+        for (const name of ['systemd-run', 'systemctl', 'busctl']) {
           writeFileSync(join(bin, name), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
         }
 
@@ -254,7 +260,7 @@ if (subagent) {
       }) + '\\n');
       publish(cfg.receiptFile, { text, pid: process.pid, argv: process.argv.slice(2) });
       finish(text);
-      // The desired reply never appears in PTY bytes: only the owned JSONL
+      // The desired reply never appears in terminal bytes: only the owned JSONL
       // bridge, not screen scraping, can produce final_output.
       process.stdout.write(frame('fixture-model'));
     }
@@ -287,7 +293,7 @@ native.on('exit', (code, signal) => {
 
         // Allowlist, not {...process.env}: no real Lark/native credentials,
         // NODE_OPTIONS preloads, plugin bindings, or user-home pointers.
-        const env: NodeJS.ProcessEnv = {
+        env = {
           PATH: `${bin}${delimiter}${process.env.PATH ?? '/usr/bin:/bin'}`,
           HOME: home, USERPROFILE: home, TRAE_HOME: traeHome, TRAECLI_HOME: join(traeHome, 'cli'),
           SESSION_DATA_DIR: dataDir, BOTMUX_SESSION_ID: sessionId,
@@ -296,7 +302,10 @@ native.on('exit', (code, signal) => {
           XDG_CONFIG_HOME: join(home, '.config'), XDG_DATA_HOME: join(home, '.local', 'share'),
           XDG_STATE_HOME: join(home, '.local', 'state'), XDG_CACHE_HOME: join(home, '.cache'),
           XDG_RUNTIME_DIR: runtime, DBUS_SESSION_BUS_ADDRESS: `unix:path=${join(runtime, 'absent-bus')}`,
-          BOTMUX_FENCED_RUN: '1', BOTMUX_TIME_SCALE: '1', BACKEND_TYPE: 'pty',
+          BOTMUX_FENCED_RUN: '1', BOTMUX_TIME_SCALE: '1', BACKEND_TYPE: 'tmux',
+          BOTMUX_TMUX_SOCKET: `traex-node-${sessionId.slice(0, 8)}`,
+          ...(process.env.BOTMUX_TMUX_SERVER_LOG ? { BOTMUX_TMUX_SERVER_LOG: process.env.BOTMUX_TMUX_SERVER_LOG } : {}),
+          TMUX_TMPDIR: temp,
           TMPDIR: temp, TMP: temp, TEMP: temp, TERM: 'xterm-256color', LANG: 'en_US.UTF-8',
           CLI_EXTRA_ARGS: '', LARK_APP_ID: 'app_test', LARK_APP_SECRET: 'synthetic-fixture-only',
         };
@@ -311,7 +320,8 @@ native.on('exit', (code, signal) => {
           type: 'init', sessionId, chatId: 'oc_test', rootMessageId: 'om_test',
           workingDir: work, cliId: 'traex',
           cliPathOverride: mode === 'node-launcher' ? launcher : direct,
-          cliVersion: '0.213.1', backendType: 'pty', sandbox: 'off', readIsolation: false,
+          cliVersion: '0.213.1', backendType: 'tmux', launchShell: '/bin/sh',
+          sandbox: 'off', readIsolation: false,
           codexRpcInput: false, larkToolBinding: false, apiOnly: true,
           promptInjection: 'none', replyDelivery: 'transcript',
           prompt: PROMPT, turnId: TURN_ID,
@@ -324,7 +334,7 @@ native.on('exit', (code, signal) => {
         // A missing lsof/procfs capability is an explicit probe failure, never a
         // silent skip or a reason to accept history/cwd/global session fallback.
         await waitFor('OS enumeration of the native rollout fd (procfs/lsof)',
-          () => listProcessOpenFiles(nativePid)?.includes(rollout) === true, 5_000);
+          () => listProcessOpenFiles(nativePid)?.includes(rollout) === true, 15_000);
         const subagentPid = readJson<number>(subagentPidFile);
         if (mode === 'node-launcher') {
           const launcherPid = readJson<number>(launcherPidFile)!;
@@ -339,7 +349,7 @@ native.on('exit', (code, signal) => {
           expect(subagentPid).not.toBe(nativePid);
           expect(readComm(subagentPid!)).toBe('traex');
           await waitFor('the deeper subagent holding its separate rollout fd',
-            () => listProcessOpenFiles(subagentPid!)?.includes(subagentRollout) === true, 5_000);
+            () => listProcessOpenFiles(subagentPid!)?.includes(subagentRollout) === true, 15_000);
           // Cross two 500ms launcher-resolver ticks with the child already
           // present; a naive always-descend fix cannot win a startup race here.
           await sleep(1_100);
@@ -381,7 +391,14 @@ native.on('exit', (code, signal) => {
           const pid = readJson<number>(path);
           if (pid) await killFixtureRoot(pid, root);
         }
-        // Only after every fixture process/tree has been killed.
+        // Stop the private server only after every fixture process/tree has died;
+        // cleanupPrivateTmuxRoot also removes its TMUX_TMPDIR once death is proven.
+        if (env) {
+          const tmuxErrors = cleanupPrivateTmuxRoot(temp, env, ['default', 'botmux'], {
+            registryRoot: process.env.BOTMUX_TMUX_SERVER_LOG ? dirname(process.env.BOTMUX_TMUX_SERVER_LOG) : undefined,
+          });
+          if (tmuxErrors.length) throw new Error(tmuxErrors.join('\n'));
+        }
         rmSync(root, { recursive: true, force: true });
       }
     }

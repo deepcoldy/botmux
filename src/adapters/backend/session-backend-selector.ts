@@ -7,7 +7,6 @@ import { HcBackend } from './hc-backend.js';
 import { hcTerminalName, probeHcTerminal, type HcTarget } from './hc/cli-ops.js';
 import { hcCoreAbsent, hcCoreAddress, hcCorePaths, type HcCoreAddress } from './hc/core.js';
 import { HerdrBackend } from './herdr-backend.js';
-import { PtyBackend } from './pty-backend.js';
 import { MojoBackend } from './mojo-backend.js';
 import { isMojoFullyRemote } from './sandbox.js';
 import { mojoRemoteProofFailureReason } from './mojo-types.js';
@@ -151,32 +150,11 @@ export type BackendGateDecision =
   | { action: 'gate'; reason: string };
 
 /**
- * Hard gate (PTY 退役): a requested *persistent* backend (tmux/herdr/zellij/zmx)
- * that isn't functional on this host no longer silently degrades to raw PTY.
- * That silent fallback was the root of the "secretly running on PTY, then
- * hitting all of PTY's problems (no survival across daemon restart, etc.)"
- * bug class. Instead the worker refuses to spawn and posts an actionable card.
- *
- * PTY stays reachable ONLY as an explicit opt-in — `BACKEND_TYPE=pty` or a
- * per-bot `backendType: 'pty'` — which arrives here as `requested === 'pty'`
- * and is always allowed straight through.
- *
- * `hasExistingSession` lets an already-running persistent session reattach
- * regardless of a transient functional-probe failure (the known live session
- * is more authoritative than a separate capability check — see PR#249):
- * abandoning it would spawn a duplicate CLI and orphan the real conversation.
- * tmux/zellij capability probes use disposable sessions; ZMX checks its
- * version and full-list control plane; Herdr uses `herdr --version`.
- *
- * `existingSessionUnknown` is the third state of that existence check: the
- * probe itself got no answer (a timeout under host load), which a
- * `hasSession()`-style boolean reports as "no session". Gating on that turns a
- * false negative on the CHEAP check into a hard refusal for a session whose
- * pane is alive. So an indeterminate existence answer spawns rather than gates
- * — the reverse asymmetry from a kill-verification, where an unanswered probe
- * must NOT be read as success. Callers that deliberately gate on an
- * indeterminate result (ZMX ownership / protocol version, where adopting
- * someone else's session is the worse outcome) simply leave this unset.
+ * Hard gate for a requested backend that cannot run and has no live resource
+ * to reattach. tmux is handled one level above: after an authoritative failed
+ * tmux probe, the worker first tries the integrated hc fallback and freezes
+ * that effective backend/target before selection. Unknown existence probes
+ * still bias toward reattach so a flaky check can never create a duplicate CLI.
  */
 export function decideBackendGate(opts: {
   requested: BackendType;
@@ -184,7 +162,6 @@ export function decideBackendGate(opts: {
   hasExistingSession: boolean;
   existingSessionUnknown?: boolean;
 }): BackendGateDecision {
-  if (opts.requested === 'pty') return { action: 'spawn' };
   if (opts.hasExistingSession) return { action: 'spawn' };
   if (opts.existingSessionUnknown) return { action: 'spawn' };
   if (opts.available) return { action: 'spawn' };
@@ -194,13 +171,15 @@ export function decideBackendGate(opts: {
 /** Inputs {@link decideBackendGate} needs for tmux, plus the frozen tri-state
  *  existence decision the worker threads into {@link selectSessionBackend}. */
 export interface TmuxGateResolution {
-  /** Frozen existence decision. 'unknown' survives only when the tmux binary is
-   *  on PATH (i.e. the probe timed out under load, not "tmux is absent"). */
+  /** Frozen existence decision. 'unknown' also covers a missing client whose
+   *  old server cannot be ruled out; that case sets hcFallbackAllowed=false. */
   probe: SessionProbe;
   available: boolean;
   reason: string;
   hasExistingSession: boolean;
   existingSessionUnknown: boolean;
+  /** False when a missing client leaves a possible old server; never migrate then. */
+  hcFallbackAllowed?: boolean;
 }
 
 /**
@@ -217,7 +196,7 @@ export interface TmuxGateResolution {
  *   unknown → if the binary is NOT on PATH (`locate` is a fork-free stat, so it
  *             stays authoritative under load) the "unknown" is really ENOENT:
  *             treat as missing so the capability probe produces the actionable
- *             install card instead of a node-pty/tmux `execvp` crash. If the
+ *             install card instead of a Bun.Terminal/tmux `execvp` crash. If the
  *             binary IS on PATH, spawn instead of gate (existingSessionUnknown).
  *
  * Deliberately no "create and swallow `duplicate session`" fallback: a create
@@ -229,10 +208,25 @@ export interface TmuxGateResolution {
 export function resolveTmuxBackendGate(deps: {
   probeSession: () => SessionProbe;
   binaryOnPath: () => boolean;
+  /** No client exists in this case. True only when a process census proves no
+   *  old tmux server can survive; omission/failure keeps the decision closed. */
+  coldWithoutClient?: () => boolean;
   probeFunctional: () => { ok: true } | { ok: false; reason: string };
 }): TmuxGateResolution {
   let probe = deps.probeSession();
-  if (probe === 'unknown' && !deps.binaryOnPath()) probe = 'missing';
+  if (probe === 'unknown' && !deps.binaryOnPath()) {
+    if (deps.coldWithoutClient?.() !== true) {
+      return {
+        probe,
+        available: false,
+        reason: 'tmux 客户端不可用，且无法排除旧 tmux server/会话仍存活',
+        hasExistingSession: false,
+        existingSessionUnknown: false,
+        hcFallbackAllowed: false,
+      };
+    }
+    probe = 'missing';
+  }
   if (probe === 'exists') {
     return { probe, available: true, reason: '', hasExistingSession: true, existingSessionUnknown: false };
   }
@@ -364,6 +358,57 @@ export function resolveHcBackendGate(deps: {
   return frozen(target, sameAsRecorded ? 'missing' : deps.probe(target));
 }
 
+export type TmuxHcGateResolution =
+  | { action: 'tmux'; resolution: TmuxGateResolution }
+  | { action: 'hc'; resolution: HcGateResolution }
+  | { action: 'unavailable'; reason: string };
+
+/**
+ * Resolve tmux first, then prepare and resolve hc ONLY after an authoritative
+ * tmux failure. A live or indeterminate tmux pane never triggers hc creation.
+ * Both failures are retained so the final card diagnoses the real joint outage.
+ */
+export async function resolveTmuxWithHcFallback(deps: {
+  tmux: () => TmuxGateResolution;
+  prepareHc: () => Promise<{ ok: true } | { ok: false; reason: string }>;
+  /** hc may be present but still unable to carry this CLI's hidden OSC finals. */
+  hcCompatibility?: () => string | undefined;
+  hc: () => HcGateResolution;
+}): Promise<TmuxHcGateResolution> {
+  const tmux = deps.tmux();
+  if (tmux.available || tmux.hasExistingSession || tmux.existingSessionUnknown) {
+    return { action: 'tmux', resolution: tmux };
+  }
+  if (tmux.hcFallbackAllowed === false) {
+    return {
+      action: 'unavailable',
+      reason: `tmux：${tmux.reason}；hc：为避免在旧会话仍可能存活时创建重复 CLI，本次未执行回退`,
+    };
+  }
+  const incompatible = deps.hcCompatibility?.();
+  if (incompatible) {
+    return {
+      action: 'unavailable',
+      reason: `tmux：${tmux.reason || '不可用'}；hc：${incompatible}`,
+    };
+  }
+  const prepared = await deps.prepareHc();
+  if (!prepared.ok) {
+    return {
+      action: 'unavailable',
+      reason: `tmux：${tmux.reason || '不可用'}；hc 自动准备：${prepared.reason}`,
+    };
+  }
+  const hc = deps.hc();
+  if (hc.target && (hc.available || hc.hasExistingSession || hc.existingSessionUnknown)) {
+    return { action: 'hc', resolution: hc };
+  }
+  return {
+    action: 'unavailable',
+    reason: `tmux：${tmux.reason || '不可用'}；hc：${hc.reason || '不可用'}`,
+  };
+}
+
 /**
  * Reattach-vs-fresh from a frozen tri-state existence probe (tmux / zellij).
  * Only an authoritative 'missing' cold-spawns. 'unknown' is biased toward
@@ -399,33 +444,35 @@ export function reconcileBiasedReattachProbe(
 
 /** User-facing card shown when {@link decideBackendGate} gates a session. */
 export function backendGateUserMessage(backend: BackendType, reason: string): string {
-  // tmux is installed but the daemon's runtime (container seccomp/sandbox)
-  // blocks clone3/clone: install instructions cannot help, so the card must
-  // not show any — point at the sandbox policy and the PTY escape hatch.
+  if (backend === 'tmux' && reason.includes('；hc')) {
+    return [
+      '⚠️ 本机 tmux 与内置 hc（herdr-core）均不可用，无法启动会话。',
+      `原因：${reason}`,
+      classifyTmuxProbeFailure(reason) === 'env-denied'
+        ? 'tmux 已安装，但容器的 seccomp/沙箱策略禁止 clone3/clone；请放行该系统调用，或修复 hc 后重试。'
+        : '请修复 tmux，或允许 botmux 自动准备固定版本的 herdr-core 后重试。',
+      `hc 要求 herdr-core >= ${HC_MIN_VERSION.join('.')}；也可用 BOTMUX_HC_BIN 指定一个绝对路径。`,
+    ].join('\n');
+  }
   if (backend === 'tmux' && classifyTmuxProbeFailure(reason) === 'env-denied') {
     return [
-      '⚠️ 本机 tmux 不可用，无法启动会话。',
+      '⚠️ 本机 tmux 不可用，且无法自动兜底到 hc。',
       `原因：${reason}`,
-      'tmux 已经安装，问题出在 daemon 的运行环境：容器的 seccomp/沙箱策略禁止 clone3/clone 进程克隆，tmux server 无法启动。',
-      '处置：在容器/沙箱配置中放行 clone3（及 clone）系统调用后重试；'
-        + '或临时给该 bot 设置环境变量 BACKEND_TYPE=pty 用 PTY 后端兜底'
-        + '（PTY 会话不跨 daemon 重启存活，仅作应急）。',
+      '容器的 seccomp/沙箱策略禁止 clone3/clone 进程克隆。请放行该系统调用，或修复内置 hc（herdr-core）后重试。',
     ].join('\n');
   }
   const installHint =
     backend === 'tmux'
-      ? 'macOS: brew install tmux ｜ Debian/Ubuntu: sudo apt-get install -y tmux ｜ 其它发行版用对应包管理器安装 tmux'
+      ? '请修复 tmux；botmux 会在 tmux 不可用时自动准备内置 hc（herdr-core）兜底'
       : backend === 'zmx'
         ? '需要 zmx >= 0.7.0（send 不再抢占 client leadership）｜macOS: brew install neurosnap/tap/zmx ｜ Linux: 装官方 release binary ｜ mise: mise use -g github:neurosnap/zmx@latest'
       : backend === 'hc'
-        ? `需要 herdr-core >= ${HC_MIN_VERSION.join('.')}，支持 Linux 和 macOS ｜ 放到 botmux 数据目录的 bin/herdr-core，或用 BOTMUX_HC_BIN 指定绝对路径，或让 herdr-core / hc 出现在 PATH 上 ｜ botmux 不会自动安装或升级 hc ｜ 也可把该 bot 的 backendType 改回 tmux`
+        ? `需要 herdr-core >= ${HC_MIN_VERSION.join('.')}，支持 Linux 和 macOS ｜ botmux 会自动释放内嵌版本或下载固定版本到数据目录的 bin/herdr-core ｜ 也可用 BOTMUX_HC_BIN 指定绝对路径`
       : `请确认 ${backend} 已正确安装并可用`;
   return [
     `⚠️ 本机 ${backend} 不可用，无法启动会话。`,
     `原因：${reason}`,
     `请安装/修复后重试 —— ${installHint}`,
-    `（如确需在没有 ${backend} 的环境运行，可显式设置环境变量 BACKEND_TYPE=pty 用 PTY 后端兜底；` +
-      `但 PTY 会话不跨 daemon 重启存活，仅作应急。）`,
   ].join('\n');
 }
 
@@ -466,12 +513,11 @@ export function backendSandboxCompatibilityError(opts: {
   // runner cannot reach its authenticated control endpoint. Credential-only
   // bwrap keeps them visible and is not a file/read sandbox request here.
   if ((opts.platform ?? process.platform) === 'linux' && isCodexAppCliId(opts.cliId)
-    && (opts.backendType === 'pty' || opts.backendType === 'tmux' || opts.backendType === 'hc')) {
+    && (opts.backendType === 'tmux' || opts.backendType === 'hc')) {
     return 'codex_app_file_sandbox_unsupported';
   }
   if (
-    opts.backendType === 'pty'
-    || opts.backendType === 'tmux'
+    opts.backendType === 'tmux'
     || opts.backendType === 'hc'
     || opts.backendType === 'riff'
     || opts.backendType === 'remote-runner'
@@ -496,7 +542,7 @@ export function backendSandboxCompatibilityError(opts: {
       + 'Otherwise disable sandbox for this bot';
   }
   return `backend "${opts.backendType}" does not support file/read isolation; `
-    + 'use tmux/pty or disable sandbox for this bot';
+    + 'use tmux/hc or disable sandbox for this bot';
 }
 
 /** Actionable card shown before an incompatible backend/isolation launch fails. */
@@ -507,7 +553,7 @@ export function backendSandboxCompatibilityUserMessage(reason: string): string {
   return [
     '⚠️ 当前后端无法执行 botmux 的文件沙盒或读隔离，已拒绝启动以避免未隔离运行。',
     `原因：${reason}`,
-    '请将该 bot 的 backendType 改为 tmux / pty，或关闭 sandbox（含全局 BOTMUX_SANDBOX）及 legacy readIsolation 后重试。',
+    '请将该 bot 的 backendType 改为 tmux / hc，或关闭 sandbox（含全局 BOTMUX_SANDBOX）及 legacy readIsolation 后重试。',
   ].join('\n');
 }
 
@@ -641,15 +687,6 @@ export function selectSessionBackend(opts: {
       persistentSessionName: sessionName,
       persistentBackendTarget: { backendType: 'zellij', sessionName },
       isReattach: reattach,
-    };
-  }
-
-  if (opts.backendType === 'pty') {
-    return {
-      backend: new PtyBackend(),
-      isTmuxMode: false,
-      isPipeMode: false,
-      isZellijMode: false,
     };
   }
 
@@ -840,6 +877,10 @@ export function selectSessionBackend(opts: {
       persistentBackendTarget: target,
       isReattach: reattach,
     };
+  }
+
+  if (opts.backendType !== 'tmux') {
+    throw new Error(`不支持的会话后端：${JSON.stringify(opts.backendType)}`);
   }
 
   const sessionName = TmuxBackend.sessionName(opts.sessionId);

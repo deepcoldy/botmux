@@ -22,20 +22,8 @@ import { getBunLegDeferralReasons, isDeferredFromBunLeg, stripComments } from '.
 
 describe('bun leg selectors — files that must be deferred', () => {
   it.each([
-    // The feature is defined by SHAPE — a factory that receives the original module —
-    // not by what the parameter is called. All four syntactic forms must match.
-    ['parenthesised arrow, conventional name', "vi.mock('./x.js', async (importOriginal) => ({}));"],
-    ['parenthesised arrow, other name', "vi.mock('./x.js', async (orig) => ({}));"],
-    ['parenless arrow (escaped a parens-only pattern)', "vi.mock('./x.js', async importOriginal => ({}));"],
-    ['parenless arrow, other name', "vi.mock('./x.js', orig => ({}));"],
-    ['function expression', "vi.mock('./x.js', function (orig) { return {}; });"],
-    ['async function expression', "vi.mock('./x.js', async function (orig) { return {}; });"],
-    ['no async keyword', "vi.mock('./x.js', (importOriginal) => ({}));"],
-    // Module-registry / transform APIs, by name.
     ['vi.doMock', "vi.doMock('./x.js', () => ({}));"],
     ['vi.doUnmock', "vi.doUnmock('./x.js');"],
-    ['vi.resetModules', 'vi.resetModules();'],
-    ['vi.hoisted', 'const v = vi.hoisted(() => 1);'],
     // vitest's globalSetup→test channel, which bun:test does not export.
     ['a named import of inject from vitest', "import { it, inject } from 'vitest';"],
     ['inject from a vitest subpath', "import { inject } from 'vitest/suite';"],
@@ -48,8 +36,8 @@ describe('bun leg selectors — files that must be deferred', () => {
   });
 
   it('reports the concrete APIs that caused deferral', () => {
-    expect(getBunLegDeferralReasons("vi.doMock('./x.js'); vi.resetModules();"))
-      .toEqual(['vi.doMock', 'vi.resetModules']);
+    expect(getBunLegDeferralReasons("vi.doMock('./x.js'); vi.doUnmock('./x.js');"))
+      .toEqual(['vi.doMock', 'vi.doUnmock']);
     expect(getBunLegDeferralReasons("import { inject } from 'vitest';"))
       .toEqual(['inject from vitest']);
   });
@@ -61,6 +49,12 @@ describe('bun leg selectors — files that must stay runnable', () => {
     ['zero-argument factory', "vi.mock('./x.js', () => ({ a: 1 }));"],
     ['zero-argument async factory', "vi.mock('./x.js', async () => ({ a: 1 }));"],
     ['zero-argument function expression', "vi.mock('./x.js', function () { return {}; });"],
+    // Bun 1.5 implements these former Vitest-only module-registry shapes.
+    ['original-module factory parameter', "vi.mock('./x.js', async (importOriginal) => ({}));"],
+    ['other original-module parameter name', "vi.mock('./x.js', async orig => ({}));"],
+    ['importActual', 'const actual = await vi.importActual("./x.js");'],
+    ['vi.resetModules', 'vi.resetModules();'],
+    ['vi.hoisted', 'const v = vi.hoisted(() => 1);'],
     ['bare vi.mock with no factory', "vi.mock('./x.js');"],
     // Ordinary callbacks must not be mistaken for a mock factory.
     ['an unrelated callback after a vi.mock', "vi.mock('./x.js');\narr.map((item) => item + 1);"],
@@ -101,19 +95,19 @@ describe('bun leg selectors — files that must stay runnable', () => {
     // BEFORE the thing being detected.
     const source = [
       'const p = (id: string) => join(DIR, `token-${id}.json`);',
-      "vi.mock('node:fs', async (importOriginal) => ({}));",
+      "vi.doMock('node:fs', () => ({}));",
     ].join('\n');
     expect(isDeferredFromBunLeg(source)).toBe(true);
   });
 
   it('still sees code after a plain template literal', () => {
-    const source = ["const s = `no substitution`;", 'vi.resetModules();'].join('\n');
+    const source = ["const s = `no substitution`;", 'vi.doUnmock("./x.js");'].join('\n');
     expect(isDeferredFromBunLeg(source)).toBe(true);
   });
 
   it('ignores an unsupported API named only inside a comment', () => {
-    expect(isDeferredFromBunLeg('// this file once used vi.resetModules\nit("x", () => {});')).toBe(false);
-    expect(isDeferredFromBunLeg('/* vi.hoisted was removed */\nit("x", () => {});')).toBe(false);
+    expect(isDeferredFromBunLeg('// this file once used vi.doMock\nit("x", () => {});')).toBe(false);
+    expect(isDeferredFromBunLeg('/* vi.doUnmock was removed */\nit("x", () => {});')).toBe(false);
   });
 
   it('strips comments but leaves code intact', () => {
@@ -207,7 +201,9 @@ describe('no test file may use a vitest-only `expect.poll`', () => {
       visit(sf);
     }
     expect(offenders).toEqual([]);
-  });
+    // Parsing the entire suite is real filesystem and compiler work; allow for
+    // full-run I/O contention without weakening the whole-suite scan above.
+  }, 120_000);
 });
 
 describe('no test file may use a bare empty-array each row', () => {

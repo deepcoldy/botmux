@@ -34,7 +34,7 @@ import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn, spawnSync } from 'node:child_process';
 import { createServer as createHttpServer, type IncomingMessage, type ServerResponse } from 'node:http';
-import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
+import { accessForPath, canonicalizeUserAllowRules, compileToBwrap, isBunVirtualFsPath, mergeFsRules, relocateSymlinkedBaselineRules, type FsPolicy, type FsRule } from '../cli/fs-policy.js';
 import { bwrapExecutable, bwrapSupportsDisableUserns, bwrapSupportsRoBindFd, bwrapNamespaceDocUrl, classifyBwrapNamespaceFailure, type BwrapNamespaceFailure } from '../../core/system-bwrap.js';
 import { CA_BUNDLE_ENV_KEYS, PROXY_ENV_KEYS } from '../../utils/child-env.js';
 import { isStandaloneBinary, resolveEntrySpawn } from '../../core/self-spawn.js';
@@ -671,11 +671,13 @@ function distCliJs(): string {
  *
  * Also note the compiled form drops `node` entirely: re-introducing an
  * interpreter dependency would defeat the point of the self-contained binary, and
- * the sandbox policy does not expose a node.
+ * the sandbox policy does not expose a node. The executable is canonicalized for
+ * the same reason as the standalone installRoot: a symlinked launcher path is not
+ * recreated in the fresh root, while its real file is bound.
  */
 export function botmuxShimExecLine(): string {
   if (isStandaloneBinary()) {
-    return `#!/bin/sh\nexec ${JSON.stringify(process.execPath)} "$@"\n`;
+    return `#!/bin/sh\nexec ${JSON.stringify(canonical(process.execPath))} "$@"\n`;
   }
   // Pin the interpreter to this daemon's own `process.execPath` rather than a bare
   // `node`. In-sandbox PATH is `/run/sbxbin:<canonicalExecDirs>:<host PATH>`, and
@@ -1580,6 +1582,18 @@ export function prepareDirectSandbox(opts: {
   // either break the mask (bwrap bind fails) or leak host mountpoints with no
   // record to reclaim them.
   const createdMasks: MaskMountEntry[] = [];
+  // Bun's /$bunfs is a process-private virtual FS with no host target. A deny
+  // mask there cannot be pre-created on the host: createMaskMount would mkdir
+  // /$bunfs at the host root (EACCES for an unprivileged daemon, a stray
+  // host-root mountpoint for root), and under a read-write '/' ancestor bwrap
+  // would materialise the missing target on the host too. Refuse the spawn
+  // fail-closed before touching the host; buildFsPolicy already rejects such
+  // paths from user config, this guards hand-built/persisted policies.
+  if (compiled.maskMounts.some(m => isBunVirtualFsPath(m.path))) {
+    rollbackSandboxSetup(sessionRoot, []);
+    console.error('[sandbox] refusing to materialise a Bun virtual-FS deny mask on the host (/$bunfs) — aborting spawn (fail closed)');
+    return null;
+  }
   try {
     for (const m of compiled.maskMounts) {
       if (namespaceMasks.has(m.path)) continue;
@@ -1642,11 +1656,12 @@ export function prepareDirectSandbox(opts: {
   // like it worked and sent nothing — the exact failure class this whole change
   // exists to remove.
   //
-  // Skipping the overlay is safe: `execPaths` always contains
-  // `dirname(canonical(process.execPath))` (worker.ts), so the real binary is
-  // already reachable inside the sandbox, and an absolute-path call lands on it
-  // directly. The PATH-shaped `botmux` still goes through `/run/sbxbin`, and relay
-  // mode is driven by env (BOTMUX_SANDBOX_OUTBOX etc.), not by which file answers
+  // Skipping the overlay is safe: in source/npm mode `execPaths` contains
+  // `dirname(canonical(process.execPath))`; in standalone mode the policy's
+  // installRoot is the exact canonical executable file. Either way the real
+  // binary is already reachable inside the sandbox, and an absolute-path call
+  // lands on it directly. The PATH-shaped `botmux` still goes through
+  // `/run/sbxbin`, and relay mode is driven by env (BOTMUX_SANDBOX_OUTBOX etc.), not by which file answers
   // the call. The npm layout — where the launcher and the platform binary are
   // different files — still gets the overlay.
   let selfExec: string | undefined;
@@ -1996,6 +2011,7 @@ const RELAY_FLAGS_NOVAL = new Set([
   '--schedule-remove-self',
   '--follow-thread-at',
   '--no-follow-thread',
+  '--to-session',
 ]);
 const RELAY_FLAGS_VAL = new Set([
   '--mention',
@@ -2006,6 +2022,7 @@ const RELAY_FLAGS_VAL = new Set([
   '--as',
   '--layout',
   '--plugin-card-action',
+  '--footer-extra',
 ]);
 
 /** Read-only session tools a sandbox may ask the host to run for it. The
@@ -2204,10 +2221,10 @@ export function validateRelayRequest(
       }
       flags.push(f, v); i++; continue;
     }
-    if (opts.allowRouting && (f === '--top-level' || f === '--chat-id' || f === '--into')) {
+    if (opts.allowRouting && (f === '--top-level' || f === '--chat-id' || f === '--into' || f === '--reply-origin')) {
       if (sendRoutingSeen.has(f)) return { ok: false, error: `flag ${f} may only be specified once` };
       sendRoutingSeen.add(f);
-      if (f === '--top-level') { flags.push(f); continue; }
+      if (f === '--top-level' || f === '--reply-origin') { flags.push(f); continue; }
       const v = rawFlags[i + 1];
       if (f === '--chat-id' && (typeof v !== 'string' || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(v))) {
         return { ok: false, error: 'flag --chat-id must be an oc_ chat id' };

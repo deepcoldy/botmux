@@ -137,6 +137,9 @@ const UPSERT_REBIND_SQL = `
     created_at = excluded.created_at
 `;
 
+/** Cross-process SQLite write-lock wait budget under heavy fsync/CI load. */
+const SQLITE_BUSY_TIMEOUT_MS = 30_000;
+
 export class SqliteCardActionProvenanceStore implements CardActionProvenanceStore {
   private readonly stmts = new Map<string, StatementLike>();
   // Start the daily write-time prune throttle at construction; startup pruning
@@ -150,23 +153,64 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
     const path = dbPath ?? join(botmuxHome(), 'card-action-provenance.sqlite');
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
     const db = openDatabaseSyncOrThrow(path);
-    db.exec('PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;');
-    db.exec(`
-      CREATE TABLE IF NOT EXISTS card_action_provenance (
-        message_id TEXT PRIMARY KEY,
-        lark_app_id TEXT NOT NULL,
-        plugin_id TEXT NOT NULL,
-        source TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      ) WITHOUT ROWID;
-      CREATE INDEX IF NOT EXISTS idx_card_action_provenance_created
-        ON card_action_provenance(created_at);
-    `);
-    const store = new SqliteCardActionProvenanceStore(db);
-    try { store.prune(); } catch (err) {
-      logger.warn(`[card-provenance] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
+    try {
+      // Configure busy_timeout before any journal/schema probe so concurrent
+      // daemon/CLI opens wait cleanly instead of failing with SQLITE_BUSY.
+      db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS}; PRAGMA synchronous=FULL;`);
+      const modeRow = db.prepare('PRAGMA journal_mode').get() as { journal_mode?: unknown } | undefined;
+      if (String(modeRow?.journal_mode ?? '').toLowerCase() !== 'wal') {
+        db.exec('PRAGMA journal_mode=WAL;');
+      }
+      // Read-first schema check: once the table and index exist, skip DDL so
+      // opening an initialized store stays read-only and never contends on a
+      // sibling process's write transaction.
+      const existingObjects = db.prepare(`
+        SELECT type, name FROM sqlite_master
+        WHERE (type = 'table' AND name = 'card_action_provenance')
+           OR (type = 'index' AND name = 'idx_card_action_provenance_created')
+      `).all() as Array<{ type?: unknown; name?: unknown }>;
+      const hasTable = existingObjects.some(o => o.type === 'table' && o.name === 'card_action_provenance');
+      const hasIndex = existingObjects.some(o => o.type === 'index' && o.name === 'idx_card_action_provenance_created');
+      if (!hasTable || !hasIndex) {
+        db.exec(`
+          CREATE TABLE IF NOT EXISTS card_action_provenance (
+            message_id TEXT PRIMARY KEY,
+            lark_app_id TEXT NOT NULL,
+            plugin_id TEXT NOT NULL,
+            source TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+          ) WITHOUT ROWID;
+          CREATE INDEX IF NOT EXISTS idx_card_action_provenance_created
+            ON card_action_provenance(created_at);
+        `);
+      }
+    } catch (err) {
+      try { db.close(); } catch { /* ignore */ }
+      throw err;
     }
+    const store = new SqliteCardActionProvenanceStore(db);
+    store.pruneBestEffortOnOpen();
     return store;
+  }
+
+  /**
+   * Best-effort startup retention sweep with `busy_timeout=0` so expired rows
+   * under an active cross-process writer skip immediately instead of stalling
+   * `open()` for 30s; steady-state `busy_timeout` is restored in `finally`.
+   */
+  private pruneBestEffortOnOpen(): void {
+    try {
+      this.db.exec('PRAGMA busy_timeout=0;');
+      this.prune();
+    } catch (err) {
+      logger.warn(`[card-provenance] initial prune failed: ${(err as Error)?.message ?? String(err)}`);
+    } finally {
+      try {
+        this.db.exec(`PRAGMA busy_timeout=${SQLITE_BUSY_TIMEOUT_MS};`);
+      } catch (restoreErr) {
+        logger.warn(`[card-provenance] restore busy_timeout after initial prune failed: ${(restoreErr as Error)?.message ?? String(restoreErr)}`);
+      }
+    }
   }
 
   private stmt(key: string, sql: string): StatementLike {
@@ -230,6 +274,12 @@ export class SqliteCardActionProvenanceStore implements CardActionProvenanceStor
 
   prune(now: number = Date.now(), maxAgeMs: number = CARD_ACTION_PROVENANCE_TTL_MS): number {
     const cutoff = now - maxAgeMs;
+    // Read-first probe: skip DELETE (and its write lock) when no rows have
+    // expired, keeping startup/steady-state opens contention-free in WAL mode.
+    const expired = this.stmt('prune-probe', `
+      SELECT 1 FROM card_action_provenance WHERE created_at < ? LIMIT 1
+    `).get(cutoff);
+    if (!expired) return 0;
     const result = this.stmt('prune', `DELETE FROM card_action_provenance WHERE created_at < ?`).run(cutoff);
     return Number(result.changes ?? 0);
   }

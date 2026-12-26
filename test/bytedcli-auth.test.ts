@@ -17,6 +17,7 @@
  */
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { mkdtempSync, rmSync, existsSync, mkdirSync, writeFileSync } from 'node:fs';
+import { bytedcliSpawnArgs } from './helpers/bytedcli-spawn-args.js';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { EventEmitter } from 'node:events';
@@ -30,9 +31,12 @@ let replies: Array<{ code: number; stdout?: string; stderr?: string }> = [];
 
 vi.mock('node:child_process', () => ({
   spawn: vi.fn((_cmd: string, args: string[], opts: { env?: Record<string, string> }) => {
-    const status = args[0] === 'auth' && args[1] === 'status';
+    // Production launches a bundled supervisor entry before the real CLI; the
+    // mock keeps asserting the real invocation, not the supervisor prefix.
+    const actualArgs = bytedcliSpawnArgs(args);
+    const status = actualArgs[0] === 'auth' && actualArgs[1] === 'status';
     if (status) statusCalls.push({ home: opts?.env?.HOME, identity: opts?.env?.BYTECLOUD_AUTH_AS });
-    else calls.push({ args, home: opts?.env?.HOME });
+    else calls.push({ args: actualArgs, home: opts?.env?.HOME });
     const reply = status ? (statuses.get(opts?.env?.HOME ?? '') ?? { code: 0, stdout: envelope({ authenticated: false }) })
       : replies.shift() ?? { code: 0, stdout: '' };
     const child = new EventEmitter() as EventEmitter & {
@@ -178,6 +182,36 @@ describe('describeBytedcliAuth — status without credentials', () => {
       }),
     });
     expect(await mod.describeBytedcliAuth(ALICE)).toEqual({ state: 'authorized', expiresAt });
+  });
+
+  it('reports the login end so a routine access-token rollover is not "expiring soon"', async () => {
+    const mod = await fresh();
+    authorize(mod, ALICE);
+    const now = Date.parse('2030-01-01T00:00:00.000Z');
+    statuses.set(mod.bytedcliHomeFor(ALICE), {
+      code: 0,
+      stdout: envelope({
+        authenticated: true,
+        bytecloud_auth: {
+          authType: 'user',
+          expiresAt: '2030-01-01T00:05:00Z',
+          refreshTokenExpiresAt: '2030-01-31T08:00:00.080202+08:00',
+        },
+      }),
+    });
+    const bytedcli = await mod.describeBytedcliAuth(ALICE);
+    expect(bytedcli.refreshExpiresAt).toBe('2030-01-31T00:00:00.080Z');
+    const { projectToolCredentialHealth } = await import('../src/services/credential-health.js');
+    const health = (at: number) => projectToolCredentialHealth({
+      openId: ALICE, coverage: 'local-stores',
+      tools: {
+        bytedcli: { ...bytedcli, basis: 'provider-probe' },
+        'lark-cli': { state: 'unknown', basis: 'file-present' },
+        'user-token': { state: 'unknown', basis: 'expiry-check' },
+      },
+    }, at).tools.bytedcli.expiringSoon;
+    expect(health(now)).toBe(false);
+    expect(health(Date.parse('2030-01-30T23:55:00Z'))).toBe(true);
   });
 
   it('ignores an out-of-range expiry and still treats the login as authorized', async () => {

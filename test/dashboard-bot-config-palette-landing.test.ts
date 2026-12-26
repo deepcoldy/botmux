@@ -14,7 +14,6 @@ import { buildBotDefaultsSectionItems } from '../src/dashboard/web/command-palet
 import { searchPalette, type PaletteItem } from '../src/dashboard/web/command-palette-model.js';
 import {
   BOT_DEFAULTS_SECTIONS,
-  BOT_DEFAULTS_TABS,
   findBotDefaultsSection,
   type BotDefaultsSection,
   type BotDefaultsTab,
@@ -30,7 +29,7 @@ const cliState = { options: [{ id: 'codex', label: 'Codex' }, { id: 'claude-code
 
 /** 命令面板会单独列出配置项、且平台能力表对其收窄的区块：逐项校验落点。 */
 const ONCALL_AUTOMATION_SECTIONS = ['oncall-owner-group-follow', 'oncall-auto-start'];
-const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'feedback', 'oncall-feedback', 'oncall-self-improve', 'oncall-traces', ...ONCALL_AUTOMATION_SECTIONS]);
+const FIELD_CHECKED_SECTIONS = new Set(['card-behavior', 'slash-commands', 'sender-tag', 'role', 'feedback', 'oncall-feedback', 'oncall-self-improve', 'oncall-traces', 'advanced-traces', ...ONCALL_AUTOMATION_SECTIONS]);
 
 function textOf(node: ReactTestInstance | string): string {
   if (typeof node === 'string') return node;
@@ -115,7 +114,7 @@ async function renderCard(element: React.ReactElement, wecomConfig?: Record<stri
   for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
   // 飞书卡的页签面板首次切到时才挂载（之后保留）：逐个切一遍，让每个分类里的格子都渲染出来。
   if (element.type === BotDefaultsCard) {
-    for (const tab of BOT_DEFAULTS_TABS) {
+    for (const tab of botProfileTabs(botProfileCapabilities('lark'))) {
       await act(async () => { renderer!.update(React.cloneElement(element as React.ReactElement<any>, { activeTab: tab })); });
     }
     for (let i = 0; i < 6; i += 1) await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
@@ -249,6 +248,38 @@ describe.each(deployments)('$name deployment: ⌘K Bot config index and the conf
       ui.authed = previous;
       publishProviderRoster('lark', 1);
       publishProviderRoster('wecom', 0);
+    }
+  });
+
+  it.each(['zh', 'en'] as const)('finds the Mermaid settings by name and lands on the card (%s)', async locale => {
+    const previousAuthed = ui.authed;
+    const previousLocale = ui.locale;
+    ui.authed = true;
+    vi.stubGlobal('window', { localStorage: { getItem: () => null, setItem: () => {} } });
+    vi.stubGlobal('document', { documentElement: {}, addEventListener: () => {}, removeEventListener: () => {} });
+    ui.setLocale(locale);
+    deployment.publish();
+    try {
+      const rows = searchPalette({ items: buildBotDefaultsSectionItems(), query: 'Mermaid', scope: 'setting' })
+        .rows.filter(row => row.type === 'item').map(row => row.item);
+      if (deployment.provider === 'wecom') {
+        expect(rows).toEqual([]);
+        return;
+      }
+      expect(rows.length).toBeGreaterThan(0);
+      const cards = await deployment.cards();
+      for (const item of rows) {
+        const params = new URLSearchParams(item.primary.href!.split('?')[1]);
+        const section = findBotDefaultsSection(params.get('section'))!;
+        const field = params.get('field') ?? undefined;
+        const platform = landingPlatform(item, deployment);
+        const link = { tab: section.tab, section, field };
+        expect(cards[platform].some(root =>
+          resolveBotDefaultsTarget(link as any, documentOf(root), t, platform).missing === null), item.title).toBe(true);
+      }
+    } finally {
+      ui.setLocale(previousLocale);
+      ui.authed = previousAuthed;
     }
   });
 

@@ -18,13 +18,43 @@ import { normalizeTraceFollowup, parseTraceFollowup } from '../core/oncall-trace
 import { createHash } from 'node:crypto';
 import { traceCommandHelp, tracePromptDefaults, tracePromptOverrides, type TracePrompts } from '../utils/oncall-trace-prompts.js';
 import { readFileSync, statSync } from 'node:fs';
-import { findOncallChat, getBot, listOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
+import { findOncallChat, getBot, listOncallChats, normalizeAutoboundChats, normalizeOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
 import {
   applyTraceScopePatch, normalizeTraceGroupSettings, validateTraceScopePatchTypes, type TraceScope,
 } from '../utils/trace-group-regex.js';
 import { expandHomePath } from '../utils/working-dir.js';
+
+function syncBotConfigs(
+  fallback: ReturnType<typeof getBot>,
+  larkAppId: string,
+  apply: (config: ReturnType<typeof getBot>['config']) => void,
+): void {
+  let live: ReturnType<typeof getBot> | undefined;
+  try { live = getBot(larkAppId); } catch { /* unregistered during reload */ }
+  if (live) apply(live.config);
+  if (live !== fallback) apply(fallback.config);
+}
+
+function publishCommittedOncallLists(
+  fallback: ReturnType<typeof getBot>,
+  larkAppId: string,
+  committedChats: unknown,
+  committedTombstones: unknown,
+): void {
+  // Normalize through the same boundary as loadBotConfigs: the committed raw
+  // snapshot can contain hand-edited / legacy entries (null chats, missing
+  // workingDir, extra keys, non-string tombstones) that must not reach the
+  // typed BotConfig. A missing tombstone field is the authoritative empty list,
+  // so publish [] rather than skipping (which would leave stale memory).
+  const chats = normalizeOncallChats(committedChats);
+  const tombstones = normalizeAutoboundChats(committedTombstones);
+  syncBotConfigs(fallback, larkAppId, (cfg) => {
+    cfg.oncallChats = chats.map(c => ({ ...c }));
+    cfg.defaultOncallAutoboundChats = [...tombstones];
+  });
+}
 
 // ─── Manual binding ───────────────────────────────────────────────────────
 
@@ -47,6 +77,8 @@ export async function bindOncall(
   let bot;
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
   const next: OncallChat = { chatId, workingDir };
+  let committedChats: OncallChat[] = [];
+  let committedTombstones: string[] | undefined;
 
   const r = await rmwBotEntry<{ created: boolean }>(larkAppId, (entry) => {
     const cur: any[] = Array.isArray(entry.oncallChats) ? entry.oncallChats : [];
@@ -58,17 +90,18 @@ export async function bindOncall(
     if (Array.isArray(entry.defaultOncallAutoboundChats) && entry.defaultOncallAutoboundChats.includes(chatId)) {
       entry.defaultOncallAutoboundChats = entry.defaultOncallAutoboundChats.filter((c: string) => c !== chatId);
     }
+    committedChats = cur.map((c: OncallChat) => ({ ...c }));
+    committedTombstones = Array.isArray(entry.defaultOncallAutoboundChats)
+      ? [...entry.defaultOncallAutoboundChats] : undefined;
     return { write: true, result: { created } };
+  }, {
+    onCommitted: () => {
+      // Sync immediately after bots.json rename (before managed-dir release / lock unlock)
+      // so a post-commit release timeout never leaves in-memory oncallChats stale (#5831).
+      publishCommittedOncallLists(bot, larkAppId, committedChats, committedTombstones);
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
-
-  // Keep in-memory config in sync
-  const inMem = (bot.config.oncallChats ??= []);
-  const memIdx = inMem.findIndex(c => c.chatId === chatId);
-  if (memIdx >= 0) inMem[memIdx] = next; else inMem.push(next);
-  if (bot.config.defaultOncallAutoboundChats?.includes(chatId)) {
-    bot.config.defaultOncallAutoboundChats = bot.config.defaultOncallAutoboundChats.filter(c => c !== chatId);
-  }
 
   logger.info(`[oncall:${larkAppId}] bind chat=${chatId} dir=${workingDir}`);
   return { ok: true, entry: next, created: r.result.created };
@@ -95,6 +128,8 @@ export async function unbindOncall(
   try { bot = getBot(larkAppId); } catch { return { ok: false, reason: 'bot_not_registered' }; }
 
   return runWithOncallTraceSettingsCoordinators(larkAppId, async () => {
+    let committedChats: OncallChat[] = [];
+    let committedTombstones: string[] = [];
     const r = await rmwBotEntry<{ wasBound: boolean }>(larkAppId, (entry) => {
       const cur: OncallChat[] = Array.isArray(entry.oncallChats) ? entry.oncallChats : [];
       const wasBound = cur.some(c => c?.chatId === chatId);
@@ -105,15 +140,17 @@ export async function unbindOncall(
       if (!tomb.includes(chatId)) tomb.push(chatId);
       entry.defaultOncallAutoboundChats = tomb;
 
+      committedChats = entry.oncallChats.map((c: OncallChat) => ({ ...c }));
+      committedTombstones = [...tomb];
       return { write: true, result: { wasBound } };
+    }, {
+      onCommitted: () => {
+        // Publish committed unbind + tombstone immediately after rename so a
+        // post-commit managed-directory release lock timeout cannot skip memory sync (#5831).
+        publishCommittedOncallLists(bot, larkAppId, committedChats, committedTombstones);
+      },
     });
     if (!r.ok) return { ok: false, reason: r.reason };
-
-    if (bot.config.oncallChats) {
-      bot.config.oncallChats = bot.config.oncallChats.filter(c => c.chatId !== chatId);
-    }
-    const inMemTomb = (bot.config.defaultOncallAutoboundChats ??= []);
-    if (!inMemTomb.includes(chatId)) inMemTomb.push(chatId);
 
     logger.info(`[oncall:${larkAppId}] unbind chat=${chatId} wasBound=${r.result.wasBound} (tombstoned)`);
     return { ok: true, wasBound: r.result.wasBound };
@@ -253,6 +290,11 @@ export async function updateBotDefaultOncall(
  * `autoWorktree` only applies to 'default' mode (每个新会话自动建 worktree)：写入其中，
  * 其余模式一律清掉（该开关脱离 defaultWorkingDir 无意义，避免残留脏态）。
  *
+ * `topicStartConfirm` is a mode-independent bot preference managed by the same
+ * dashboard form (only shown under 'off'): omitted keeps the stored value, an
+ * explicit boolean writes the same sparse `topicStartConfirm` key as the
+ * card-prefs / bot-config routes (true persists, false deletes).
+ *
  * Caller validates `workingDir` (dir existence) first; it is ignored for 'off'.
  */
 export async function setWorkingDirMode(
@@ -266,8 +308,9 @@ export async function setWorkingDirMode(
   autoWorktreeFailClosed?: boolean,
   traceScope?: TraceScope,
   traceIncludePrivate?: boolean,
+  topicStartConfirm?: boolean,
 ): Promise<
-  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean; defaultWorkingDirAutoWorktreeFailClosed: boolean }
+  | { ok: true; defaultOncall: BotDefaultOncall; defaultWorkingDir: string | null; defaultWorkingDirAutoWorktree: boolean; defaultWorkingDirAutoWorktreeNotify: boolean; defaultWorkingDirAutoWorktreeFailClosed: boolean; topicStartConfirm: boolean }
   | { ok: false; reason: string }
 > {
   let bot;
@@ -278,6 +321,9 @@ export async function setWorkingDirMode(
   }
   if (autoWorktreeFailClosed !== undefined && typeof autoWorktreeFailClosed !== 'boolean') {
     return { ok: false, reason: 'invalid_auto_worktree_fail_closed' };
+  }
+  if (topicStartConfirm !== undefined && typeof topicStartConfirm !== 'boolean') {
+    return { ok: false, reason: 'invalid_topic_start_confirm' };
   }
   const typeError = validateTraceScopePatchTypes({ traceScope, traceIncludePrivate });
   if (typeError) return { ok: false, reason: typeError };
@@ -291,6 +337,7 @@ export async function setWorkingDirMode(
   let nextAutoWorktreeFailClosed = false;
   let removedAutoboundChats: string[] = [];
   let rejectReason: string | undefined;
+  let nextTopicStartConfirm: boolean | undefined;
 
   return runWithOncallTraceSettingsCoordinators(larkAppId, async () => {
     const r = await rmwBotEntry<{
@@ -363,6 +410,11 @@ export async function setWorkingDirMode(
       if (autoWorktreeFailClosed === true) entry.defaultWorkingDirAutoWorktreeFailClosed = true;
       else if (autoWorktreeFailClosed === false) delete entry.defaultWorkingDirAutoWorktreeFailClosed;
       nextAutoWorktreeFailClosed = entry.defaultWorkingDirAutoWorktreeFailClosed === true;
+      // Omitted keeps the stored value (agent-profile sync / older clients).
+      // Explicit false deletes the sparse key, matching card-prefs/bot-config.
+      if (topicStartConfirm === true) entry.topicStartConfirm = true;
+      else if (topicStartConfirm === false) delete entry.topicStartConfirm;
+      nextTopicStartConfirm = entry.topicStartConfirm === true;
       return { write: true, result: { nextOncall, nextWorkingDir, nextAutoWorktreeNotify, nextAutoWorktreeFailClosed, removedAutoboundChats } };
     }, {
       onCommitted: () => {
@@ -371,6 +423,11 @@ export async function setWorkingDirMode(
         bot.config.defaultWorkingDirAutoWorktree = nextAutoWorktree || undefined;
         bot.config.defaultWorkingDirAutoWorktreeNotify = nextAutoWorktreeNotify ? undefined : false;
         bot.config.defaultWorkingDirAutoWorktreeFailClosed = nextAutoWorktreeFailClosed || undefined;
+        // Publish in commit order through the current registry object; an
+        // omitted field must leave the existing in-memory value untouched.
+        if (topicStartConfirm !== undefined) {
+          getBot(larkAppId).config.topicStartConfirm = nextTopicStartConfirm || undefined;
+        }
         if (removedAutoboundChats.length > 0 && bot.config.oncallChats) {
           bot.config.oncallChats = bot.config.oncallChats.filter(
             c => !removedAutoboundChats.includes(c.chatId),
@@ -388,7 +445,7 @@ export async function setWorkingDirMode(
         ? `, released autobound chats=[${removedAutoboundChats.join(', ')}]`
         : ''),
     );
-    return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify, defaultWorkingDirAutoWorktreeFailClosed: r.result.nextAutoWorktreeFailClosed };
+    return { ok: true, defaultOncall: nextOncall!, defaultWorkingDir: nextWorkingDir, defaultWorkingDirAutoWorktree: nextAutoWorktree, defaultWorkingDirAutoWorktreeNotify: r.result.nextAutoWorktreeNotify, defaultWorkingDirAutoWorktreeFailClosed: r.result.nextAutoWorktreeFailClosed, topicStartConfirm: nextTopicStartConfirm === true };
   });
 }
 
@@ -423,6 +480,9 @@ export async function autoBindOncallFromDefault(
     | { kind: 'bound'; created: boolean }
     | { kind: 'skipped'; reason: 'tombstoned' | 'already_bound' };
 
+  let committedChats: OncallChat[] = [];
+  let committedTombstones: string[] = [];
+
   const r = await rmwBotEntry<Result>(larkAppId, (entry) => {
     // Authoritative re-check #1: tombstone wins. If a concurrent unbind or
     // earlier autoBind wrote one, the user has effectively opted out — never
@@ -446,20 +506,20 @@ export async function autoBindOncallFromDefault(
     entry.oncallChats = cur;
     tomb.push(chatId);
     entry.defaultOncallAutoboundChats = tomb;
+    committedChats = cur.map((c: OncallChat) => ({ ...c }));
+    committedTombstones = [...tomb];
     return { write: true, result: { kind: 'bound', created: true } };
+  }, {
+    onCommitted: () => {
+      // Publish committed auto-bind + tombstone immediately after rename (#5831).
+      publishCommittedOncallLists(bot, larkAppId, committedChats, committedTombstones);
+    },
   });
   if (!r.ok) return { ok: false, reason: r.reason };
 
   if (r.result.kind === 'skipped') {
     return { ok: true, skipped: r.result.reason };
   }
-
-  // Sync in-memory
-  const inMem = (bot.config.oncallChats ??= []);
-  const memIdx = inMem.findIndex(c => c.chatId === chatId);
-  if (memIdx >= 0) inMem[memIdx] = next; else inMem.push(next);
-  const inMemAutobound = (bot.config.defaultOncallAutoboundChats ??= []);
-  if (!inMemAutobound.includes(chatId)) inMemAutobound.push(chatId);
 
   logger.info(`[oncall:${larkAppId}] auto-bind (default) chat=${chatId} dir=${workingDir}`);
   return { ok: true, entry: next, created: r.result.created };

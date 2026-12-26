@@ -38,6 +38,31 @@ describe('Aggregator cache merge', () => {
     expect(a.getSessions()[0].status).toBe('idle');
   });
 
+  it('drops a stale chatDisplayName only when a patch changes chatId', () => {
+    const row = {
+      sessionId: 'relay-p2p-1',
+      larkAppId: 'appA',
+      status: 'idle',
+      chatId: 'oc_old',
+      chatType: 'p2p',
+      chatDisplayName: 'Old Peer',
+    };
+    const applyPatch = (patch: Record<string, unknown>) => {
+      const a = new Aggregator();
+      a.hydrateSessions('appA', [row]);
+      a.applyEvent('appA', {
+        type: 'session.update',
+        body: { sessionId: row.sessionId, patch },
+      });
+      return a.getSession(row.sessionId);
+    };
+
+    expect(applyPatch({ chatId: 'oc_new', chatType: 'p2p' })?.chatDisplayName).toBeUndefined();
+    expect(applyPatch({ chatId: 'oc_new', chatDisplayName: 'New Peer' })?.chatDisplayName).toBe('New Peer');
+    expect(applyPatch({ status: 'working' })?.chatDisplayName).toBe('Old Peer');
+    expect(applyPatch({ chatId: 'oc_old', status: 'working' })?.chatDisplayName).toBe('Old Peer');
+  });
+
   it('marks closed on session.exited (keeps row for closed-session view)', () => {
     const a = new Aggregator();
     a.applyEvent('appA', {
@@ -293,6 +318,109 @@ describe('primary dashboard Session refresh', () => {
     await expect(reconcileAllDaemonSessions(daemons, agg, 50, async () => { throw new Error('ECONNREFUSED'); }))
       .resolves.toBeUndefined();
     await expect(reconcileAllDaemonSessions([], agg, 50)).resolves.toBeUndefined();
+  });
+
+  // #6270: the REST snapshot is fetched while the SSE stream keeps feeding the
+  // aggregator, so a late response must not roll back a row that a newer
+  // `session.update` already moved on (relay commit changed chatId / name).
+  it('does not roll back a row that a newer SSE event updated while the snapshot was in flight (#6270)', async () => {
+    const agg = new Aggregator();
+    agg.hydrateSessions('appA', [{
+      sessionId: 's1',
+      status: 'idle',
+      chatId: 'oc_old',
+      chatDisplayName: 'Old',
+      rootMessageId: 'om_old',
+    } as any]);
+    let release: (snapshot: { sessions: any[] }) => void = () => {};
+    const refresh = reconcileDaemonSessions(
+      daemon,
+      agg,
+      new AbortController().signal,
+      () => new Promise<{ sessions: any[] }>(resolve => { release = resolve; }),
+    );
+
+    // SSE lands while the snapshot request is still pending.
+    agg.applyEvent('appA', {
+      type: 'session.update',
+      body: { sessionId: 's1', patch: { chatId: 'oc_new', chatDisplayName: 'New', rootMessageId: 'om_new' } },
+    } as any);
+    expect(agg.getSession('s1')).toMatchObject({ chatId: 'oc_new', chatDisplayName: 'New' });
+
+    release({ sessions: [{ sessionId: 's1', status: 'idle', chatId: 'oc_old', chatDisplayName: 'Old', rootMessageId: 'om_old' }] });
+    const rows = await refresh;
+
+    expect(agg.getSession('s1')).toMatchObject({ chatId: 'oc_new', chatDisplayName: 'New', rootMessageId: 'om_new' });
+    // The board response is built from the aggregator, so the row the browser
+    // installs carries the fresh route rather than the snapshot's old one.
+    expect(agg.getSessions()).toEqual([expect.objectContaining({ chatId: 'oc_new' })]);
+    expect(rows).toEqual([expect.objectContaining({ sessionId: 's1' })]);
+  });
+
+  it('still hydrates untouched and brand-new rows from the same late snapshot (#6270)', async () => {
+    const agg = new Aggregator();
+    agg.hydrateSessions('appA', [
+      { sessionId: 'untouched', status: 'working', chatId: 'oc_keep' } as any,
+      { sessionId: 'raced', status: 'idle', chatId: 'oc_old' } as any,
+    ]);
+    let release: (snapshot: { sessions: any[] }) => void = () => {};
+    const refresh = reconcileDaemonSessions(
+      daemon,
+      agg,
+      new AbortController().signal,
+      () => new Promise<{ sessions: any[] }>(resolve => { release = resolve; }),
+    );
+    agg.applyEvent('appA', {
+      type: 'session.update',
+      body: { sessionId: 'raced', patch: { chatId: 'oc_new' } },
+    } as any);
+    agg.applyEvent('appA', {
+      type: 'session.update',
+      body: { sessionId: 'raced', patch: { chatDisplayName: 'New' } },
+    } as any);
+
+    release({
+      sessions: [
+        { sessionId: 'untouched', status: 'closed', chatId: 'oc_keep' },
+        { sessionId: 'raced', status: 'idle', chatId: 'oc_old', chatDisplayName: 'Old' },
+        { sessionId: 'discovered', status: 'idle', chatId: 'oc_fresh' },
+      ],
+    });
+    const rows = await refresh;
+
+    expect(agg.getSession('untouched')).toMatchObject({ status: 'closed' });
+    expect(agg.getSession('raced')).toMatchObject({ chatId: 'oc_new', chatDisplayName: 'New' });
+    expect(agg.getSession('discovered')).toMatchObject({ sessionId: 'discovered', chatId: 'oc_fresh' });
+    expect(rows?.map((row: any) => row.sessionId).sort()).toEqual(['discovered', 'raced', 'untouched']);
+  });
+
+  it.each([
+    { label: 'the earlier old response lands first', order: [0, 1] },
+    { label: 'the earlier old response lands last', order: [1, 0] },
+  ])('keeps the later-started snapshot authoritative when $label (#6270)', async ({ order }) => {
+    const agg = new Aggregator();
+    agg.hydrateSessions('appA', [{ sessionId: 's1', status: 'idle', chatId: 'oc_base' } as any]);
+    const releases: Array<(snapshot: { sessions: any[] }) => void> = [];
+    const fetcher = () => new Promise<{ sessions: any[] }>(resolve => { releases.push(resolve); });
+    const requests = [
+      reconcileDaemonSessions(daemon, agg, new AbortController().signal, fetcher),
+      reconcileDaemonSessions(daemon, agg, new AbortController().signal, fetcher),
+    ];
+    expect(releases).toHaveLength(2);
+
+    for (const index of order) {
+      const chatId = index === 0 ? 'oc_old' : 'oc_new';
+      releases[index]({
+        sessions: [{ sessionId: 's1', status: 'idle', chatId, chatDisplayName: chatId, rootMessageId: `om_${chatId}` }],
+      });
+      await requests[index];
+    }
+
+    expect(agg.getSession('s1')).toMatchObject({
+      chatId: 'oc_new',
+      chatDisplayName: 'oc_new',
+      rootMessageId: 'om_oc_new',
+    });
   });
 });
 

@@ -102,6 +102,7 @@ import {
   registerSessionBridgeSendMarkerCleanupFence,
   reactivateClosedSession,
   updateSession,
+  setCodexAppFollowUpMode,
   updateSessionTag,
   updateSessionPid,
   persistActiveRemoteLineageExact,
@@ -209,6 +210,33 @@ describe('shared new topic persistence', () => {
     expect(getSessionFresh(copy.sessionId)?.entryAgentHit).toBeUndefined();
     expect(copy.entryAgentHit).toBeUndefined();
     expect(listSessions().filter(row => row.entryAgentHit)).toHaveLength(1);
+  });
+
+  it('preserves inherited chat names only within the same chat and persists cross-chat tombstones', () => {
+    init('chat-name-inheritance');
+    const source = createSession('oc_old', 'om_old', 'source', 'p2p', 'chat', { source: 'ordinary-feishu' });
+    source.chatDisplayName = 'Old Peer';
+    updateSession(source);
+
+    const sameChat = createSession('oc_old', 'om_same_fork', 'same', 'p2p', 'thread', {
+      source: 'fork', inherit: source,
+    });
+    expect(sameChat.chatDisplayName).toBe('Old Peer');
+    expect(getSessionFresh(sameChat.sessionId)?.chatDisplayName).toBe('Old Peer');
+
+    const crossChat = createSession('oc_new', 'om_cross_fork', 'cross', 'p2p', 'chat', {
+      source: 'fork', inherit: source,
+    });
+    expect(crossChat.chatDisplayName).toBe('');
+    expect(getSessionFresh(crossChat.sessionId)?.chatDisplayName).toBe('');
+
+    source.chatDisplayName = '';
+    updateSession(source);
+    const sameChatTombstone = createSession('oc_old', 'om_tombstone_fork', 'tombstone', 'p2p', 'thread', {
+      source: 'fork', inherit: source,
+    });
+    expect(sameChatTombstone.chatDisplayName).toBe('');
+    expect(getSessionFresh(sameChatTombstone.sessionId)?.chatDisplayName).toBe('');
   });
 
   it('attributes a webhook-created row to its connector and preserves the template opening model', async () => {
@@ -487,6 +515,40 @@ describe('native Codex model preference persistence', () => {
     updateSession(session);
     init('test-app');
     expect(getSession(session.sessionId)?.codexModelSelection?.override).toBe('B');
+  });
+});
+
+describe('Codex App follow-up preference persistence', () => {
+  it('keeps the committed choice across a delayed stale metadata write and reload', () => {
+    vi.useFakeTimers();
+    try {
+      init('appA');
+      const session = createSession('chat1', 'om_root', 'Old title', 'group', 'thread');
+      const stale = getSessionFresh(session.sessionId)!;
+      setTimeout(() => {
+        stale.title = 'Delayed title';
+        updateSession(stale);
+      }, 2000);
+      expect(setCodexAppFollowUpMode(session, 'queue', 0)).toBe('saved');
+      vi.advanceTimersByTime(2000);
+      init('appA');
+      expect(getOwnedSession(session.sessionId)).toMatchObject({
+        title: 'Delayed title',
+        codexAppFollowUpMode: { mode: 'queue', revision: 1 },
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it('accepts the last successful click again without rewriting and rejects it after a reversal', () => {
+    init('appA');
+    const session = createSession('chat1', 'om_root', 'Title', 'group', 'thread');
+    expect(setCodexAppFollowUpMode(session, 'queue', 0)).toBe('saved');
+    expect(setCodexAppFollowUpMode(session, 'queue', 0)).toBe('unchanged');
+    expect(setCodexAppFollowUpMode(session, 'steer', 1)).toBe('saved');
+    expect(setCodexAppFollowUpMode(session, 'queue', 0)).toBe('stale');
+    expect(getSessionFresh(session.sessionId)?.codexAppFollowUpMode).toEqual({ mode: 'steer', revision: 2 });
   });
 });
 
@@ -4614,7 +4676,8 @@ describe('loadAllSessionsSnapshot()', () => {
     seedFile('sessions-appGone.json', { g1: row('g1') });
     seedStore('appA', { a1: row('a1') });
 
-    expect(loadAllSessionsSnapshot({ dataDir: tempDir }).unmigratedAppIds).toEqual(['appB', 'appGone']);
+    const unmigrated = loadAllSessionsSnapshot({ dataDir: tempDir }).unmigratedAppIds;
+    expect([...unmigrated].sort()).toEqual(['appB', 'appGone']);
     expect(loadAllSessionsSnapshot({ dataDir: tempDir, knownAppIds: new Set(['appA', 'appB']) }).unmigratedAppIds)
       .toEqual(['appB']);
     // The bot this process runs under is always known, even if not configured.

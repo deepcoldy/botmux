@@ -59,6 +59,7 @@ import {
   listSessionsStrict,
   readSessionsByRoots,
   findActiveSessionIdByCliSessionId,
+  findActiveSessionIdsByCliSessionId,
   SessionStoreUnavailableError,
   SessionStoreSqliteUnavailableError,
   SessionStoreUnmigratedError,
@@ -895,6 +896,7 @@ describe('findActiveSessionIdByCliSessionId (doubao sbox reverse lookup)', () =>
       s2: row('s2', { cliId: 'doubao', cliSessionId: '38450000000000002' }),
     });
     expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBe('s1');
+    expect(findActiveSessionIdsByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toEqual(['s1']);
     expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000002', dataDir: tempDir })).toBe('s2');
   });
 
@@ -913,6 +915,9 @@ describe('findActiveSessionIdByCliSessionId (doubao sbox reverse lookup)', () =>
       s2: row('s2', { cliId: 'doubao', cliSessionId: '38450000000000001' }),
     });
     expect(findActiveSessionIdByCliSessionId({ cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir })).toBeUndefined();
+    expect(findActiveSessionIdsByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    }).sort()).toEqual(['s1', 's2']);
   });
 
   it('rejects an incomplete active inventory instead of silently dropping a malformed peer', () => {
@@ -946,6 +951,9 @@ describe('findActiveSessionIdByCliSessionId (doubao sbox reverse lookup)', () =>
     expect(findActiveSessionIdByCliSessionId({
       cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
     })).toBeUndefined();
+    expect(findActiveSessionIdsByCliSessionId({
+      cliId: 'doubao', cliSessionId: '38450000000000001', dataDir: tempDir,
+    })).toEqual(['s1', 's1']);
   });
 
   it('ignores closed rows and unknown or empty ids', () => {

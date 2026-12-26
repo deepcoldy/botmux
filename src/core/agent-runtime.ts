@@ -31,7 +31,7 @@ type Launch = {
   adoptMode: boolean;
   existingAppServerEndpoint?: string;
   remote: boolean;
-  backendType: 'pty' | 'tmux';
+  backendType: 'tmux' | 'hc';
 };
 type Command = { bin: string; args: string[]; cwd: string; env: Record<string, string> };
 /** The validated launch plus the fingerprint of the module actually executed

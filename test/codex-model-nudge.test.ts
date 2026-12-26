@@ -86,6 +86,12 @@ describe('Codex-family low-quota model-switch protection', () => {
 
   it.each(ALL_CLI_IDS.filter(id => id !== 'codex' && id !== 'traex' && id !== 'coco'))(
     'does not alter %s launch arguments when protection is toggled', (id) => {
+      // dsh-web builds its Gateway transport args from daemon env; provide the
+      // same minimal configuration its availability probe requires.
+      if (id === 'dsh-web') {
+        vi.stubEnv('BOTMUX_DSH_WEB_URL', 'https://dsh.example/');
+        vi.stubEnv('BOTMUX_DSH_WEB_TOKEN_FILE', join(fixtureDir, 'dsh-token'));
+      }
       const adapter = createCliAdapterSync(id, `/usr/bin/${id}`);
       const args = adapter.buildArgs({
         sessionId: 'other-cli', resume: false,

@@ -167,10 +167,10 @@ describe('ByteCLI hosted platform credentials through production lease assembly'
     upsertPlatformBinding({ platformUrl: OTHER, machineId: 'machine-other', machineToken: 'other-token' });
     const procStart = readProcessStartIdentity(process.pid)!;
     const ds: any = {
-      session: { sessionId: SESSION, status: 'active', backendType: 'pty' },
+      session: { sessionId: SESSION, status: 'active', backendType: 'tmux' },
       larkAppId: APP, chatId: 'oc_hosted', workerGeneration: 3,
       worker: { pid: process.pid, killed: false },
-      localProcessAttestation: { backendType: 'pty', workerGeneration: 3, cliPid: process.pid, cliProcStart: procStart },
+      localProcessAttestation: { backendType: 'tmux', workerGeneration: 3, cliPid: process.pid, cliProcStart: procStart },
       managedTurnOrigin: { capability: 'ca'.repeat(32), turnId: 'arrival-other', identityTurnId: TURN,
         dispatchAttempt: 1, trustedCaller: { senderType: 'user', requestUserOpenId: 'ou_person', requestUserUnionId: 'on_person' },
         callerOpenId: 'ou_person', preexistingProcessIdentities: [`${process.pid}:${procStart}`] },

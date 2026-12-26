@@ -1,6 +1,6 @@
 /** Opt-in Antigravity ACP adapter; native terminal sessions keep their existing adapter. */
-import { detectModelsViaExec } from './model-catalog-json.js';
-import { parseAntigravityModels } from './antigravity-models.js';
+import { capabilitySlugs } from './model-catalog-json.js';
+import { detectAntigravityModelCapabilities } from './antigravity-models.js';
 import { resolveCommandEntry } from './registry.js';
 import { runnerArgv0 } from '../../core/self-spawn.js';
 import { resolveRunnerPath } from './runner-path.js';
@@ -15,6 +15,8 @@ import type { CliAdapter } from './types.js';
 export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
   let nativeBin: string | undefined;
   const executable = (): string => (nativeBin ??= resolveCommandEntry(pathOverride ?? 'agy'));
+  const detectModelCapabilities: NonNullable<CliAdapter['detectModelCapabilities']> = options =>
+    detectAntigravityModelCapabilities(executable(), options?.env);
   return {
     id: 'antigravity',
     mcpGateway: {
@@ -39,10 +41,16 @@ export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
       if (workingDir) args.push('--cwd', workingDir);
       if (resume && resumeSessionId) args.push('--native-session-id', resumeSessionId);
       if (model?.trim()) args.push('--model', model.trim());
-      // Wire-level guard mirrors the terminal adapter: -thinking ids and
-      // parenthesized-tier labels reject standalone --effort even if a stale
-      // snapshot still carries a level.
-      if (reasoningEffort && !antigravityModelDisallowsEffortFlag(model)) args.push('--effort', reasoningEffort);
+      // Wire-level guard mirrors the terminal adapter: -thinking ids,
+      // parenthesized/hyphenated tier labels and orchestrator ids reject
+      // standalone --effort even if a stale snapshot still carries a level; and
+      // only the verified low/medium/high set is forwarded so a legacy
+      // xhigh/max/ultra cannot reach the runner's thought_level validation.
+      if (reasoningEffort
+          && (reasoningEffort === 'low' || reasoningEffort === 'medium' || reasoningEffort === 'high')
+          && !antigravityModelDisallowsEffortFlag(model)) {
+        args.push('--effort', reasoningEffort);
+      }
       return args;
     },
     resumeRequiresCliSessionId: true,
@@ -80,11 +88,9 @@ export function createAntigravityAcpAdapter(pathOverride?: string): CliAdapter {
     hookInstall: { configPath: '~/.gemini/config/hooks.json', format: 'antigravity-hooks' },
     altScreen: false,
     modelChoices: CLI_MODEL_CHOICES.antigravity,
-    /** Discover account-visible models without starting a conversation. */
+    detectModelCapabilities,
     async detectModels(options) {
-      return detectModelsViaExec(executable(), ['models'], parseAntigravityModels, {
-        ...(options?.env ?? process.env), AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
-      });
+      return capabilitySlugs(await detectModelCapabilities(options));
     },
   };
 }

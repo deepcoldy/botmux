@@ -1,7 +1,7 @@
 /**
  * Opt-in real Doubao CLI smoke; never starts a daemon or edits a bot config.
  * Requires an installed, logged-in `doubao` (2.31+). Drives the real adapter
- * through the real PtyBackend / TmuxPipeBackend and the real IdleDetector.
+ * through the real BunTerminalBackend / TmuxPipeBackend and the real IdleDetector.
  * Run: BOTMUX_DOUBAO_E2E=1 vitest run --project e2e test/doubao-input.e2e.ts
  */
 import { randomUUID } from 'node:crypto';
@@ -10,7 +10,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { createDoubaoAdapter, doubaoSessionRoots, DOUBAO_BUSY_FOOTER } from '../src/adapters/cli/doubao.js';
-import { PtyBackend } from '../src/adapters/backend/pty-backend.js';
+import { BunTerminalBackend } from './helpers/bun-terminal-backend.js';
 import { TmuxPipeBackend } from '../src/adapters/backend/tmux-pipe-backend.js';
 import { TerminalRenderer } from '../src/utils/terminal-renderer.js';
 import { IdleDetector } from '../src/utils/idle-detector.js';
@@ -55,7 +55,7 @@ async function launch(opts: { tmux?: boolean; resumeId?: string } = {}) {
   const renderer = new TerminalRenderer(150, 44);
   const backend: SessionBackend = opts.tmux
     ? new TmuxPipeBackend(`doubao-${randomUUID().slice(0, 8)}`, { createSession: true, ownsSession: true, socketName: 'doubao-native-e2e' })
-    : new PtyBackend();
+    : new BunTerminalBackend();
   cleanup.push(() => renderer.dispose());
   cleanup.push(() => backend.kill());
   const idle = new IdleDetector(adapter, () => renderer.rawSnapshot());

@@ -364,27 +364,34 @@ export function scanJsonlBackwardFd(fd: number, opts: JsonlBackwardScanOptions):
   const floor = Math.max(0, opts.floor ?? 0);
   const chunkBytes = opts.chunkBytes ?? JSONL_SCAN_CHUNK_BYTES;
   let end = opts.endOffset;
-  let carry: Buffer = Buffer.alloc(0);
+  // Pieces of the line whose start is not read yet, last piece first. They are
+  // joined once the start turns up: one image can be a line of many megabytes,
+  // and re-copying it for every chunk would cost quadratic time.
+  let pieces: Buffer[] = [];
+  const completeLine = (head: Buffer): Buffer => {
+    const line = pieces.length > 0 ? Buffer.concat([head, ...pieces.reverse()]) : head;
+    pieces = [];
+    return line;
+  };
   while (end > floor) {
     const start = Math.max(floor, end - chunkBytes);
     const chunk = Buffer.alloc(end - start);
     readSync(fd, chunk, 0, chunk.length, start);
-    const block = carry.length > 0 ? Buffer.concat([chunk, carry]) : chunk;
-    let lineEnd = block.length;
-    let carryEnd = lineEnd;
-    for (let i = lineEnd - 1; i >= 0; i--) {
-      if (block[i] !== 0x0a) continue;
-      if (lineEnd > i + 1 && opts.onLine(block.subarray(i + 1, lineEnd), start + i + 1) === true) return true;
-      lineEnd = i;
-      carryEnd = i;
+    let lineEnd = chunk.length;
+    while (lineEnd > 0) {
+      const newline = chunk.lastIndexOf(0x0a, lineEnd - 1);
+      if (newline < 0) break;
+      const line = completeLine(chunk.subarray(newline + 1, lineEnd));
+      if (line.length > 0 && opts.onLine(line, start + newline + 1) === true) return true;
+      lineEnd = newline;
     }
-    carry = start === floor && floor > 0 && opts.dropPartialAtFloor
-      ? Buffer.alloc(0)
-      : block.subarray(0, carryEnd);
+    if (lineEnd > 0) pieces.push(chunk.subarray(0, lineEnd));
     end = start;
   }
+  if (floor > 0 && opts.dropPartialAtFloor) return false;
   // Whatever precedes the first '\n' of the range starts at `floor`.
-  return carry.length > 0 && opts.onLine(carry, floor) === true;
+  const first = completeLine(Buffer.alloc(0));
+  return first.length > 0 && opts.onLine(first, floor) === true;
 }
 
 /**

@@ -40,7 +40,7 @@ export type { TranscriptDeliveryCapabilityOpts } from './zero-prompt-support.js'
 export function openCodeTranscriptEnvironmentForBot(
   bot: SessionEnvBotInput,
 ): ReturnType<typeof openCodeTranscriptEnvironment> {
-  const resolved = resolveSessionEnv({ bot, backendType: bot.backendType ?? 'pty' });
+  const resolved = resolveSessionEnv({ bot, backendType: bot.backendType ?? 'tmux' });
   return openCodeTranscriptEnvironment(process.env, {
     env: resolved.env,
     envUnset: resolved.envUnset,
@@ -85,7 +85,7 @@ export function effectiveReplyDelivery(
   let transportEnv: Record<string, string> | undefined;
   try {
     const cfg = getBot(larkAppId).config;
-    const sessionEnv = opts?.sessionEnv ?? resolveSessionEnv({ bot: cfg, backendType: cfg.backendType ?? 'pty' });
+    const sessionEnv = opts?.sessionEnv ?? resolveSessionEnv({ bot: cfg, backendType: cfg.backendType ?? 'tmux' });
     transportEnv = sessionEnv.env;
     openCodeEnv = openCodeTranscriptEnvironment(process.env, sessionEnv);
     configured = resolveReplyDelivery(larkAppId);

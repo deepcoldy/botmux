@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { controlCsrfHeaders } from '../control-csrf.js';
+import { useDashboardLocale, useT } from '../react-hooks.js';
+import { t } from '../ui.js';
 import {
   formatFileSize,
   userBridgeFeatureEnabled,
@@ -43,7 +45,6 @@ import {
   useAssistantDraft,
   type AssistantHistory,
 } from './AssistantComposer.js';
-import './UserBridgeComposer.css';
 
 export type {
   UserBridgeAttachment,
@@ -101,13 +102,13 @@ export interface UserBridgeComposerProps {
   /** Enables the in-shell private assistant mode when the session supports it. */
   assistantHistory?: AssistantHistory;
   assistantEnabled?: boolean;
+  preferAssistant?: boolean;
   assistantOwnerActions?: boolean;
 }
 
 const DEFAULT_REFRESH_DELAYS_MS: readonly number[] = [1_200, 3_500, 7_000];
 const OPTIMISTIC_RETENTION_MS = 30_000;
 const MAX_COMPOSER_TEXT_LENGTH = 8_000;
-const UNKNOWN_DELIVERY_ERROR_TEXT = '发送结果未知，消息可能已送达，请先刷新历史确认';
 
 export function appendOptimisticHistoryMessage(
   messages: readonly any[],
@@ -169,10 +170,10 @@ export function makeInlineId(): string {
   return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20, 32)].join('-');
 }
 
-function targetScopeLabel(ctx: UserBridgeSessionContext | undefined): string {
-  if (ctx?.chatType === 'p2p' || ctx?.chatMode === 'p2p') return '当前私聊';
-  if (ctx?.scope === 'chat') return '当前群';
-  return '当前话题';
+function targetScopeLabel(ctx: UserBridgeSessionContext | undefined, tr: typeof t = t): string {
+  if (ctx?.chatType === 'p2p' || ctx?.chatMode === 'p2p') return tr('bridge.scope.p2p');
+  if (ctx?.scope === 'chat') return tr('bridge.scope.chat');
+  return tr('bridge.scope.thread');
 }
 
 function shouldShowMentionToggle(ctx: UserBridgeSessionContext | undefined): boolean {
@@ -231,32 +232,36 @@ async function fileBase64(file: File): Promise<string> {
   return btoa(binary);
 }
 
-const FALLBACK_EMOJIS: EmojiPanelItem[] = [
-  { key: 'fallback-smile', label: '微笑', glyph: '😊' },
-  { key: 'fallback-laugh', label: '大笑', glyph: '😄' },
-  { key: 'fallback-joy', label: '笑哭', glyph: '😂' },
-  { key: 'fallback-wink', label: '眨眼', glyph: '😉' },
-  { key: 'fallback-thinking', label: '思考', glyph: '🤔' },
-  { key: 'fallback-thumbsup', label: '点赞', glyph: '👍' },
-  { key: 'fallback-clap', label: '鼓掌', glyph: '👏' },
-  { key: 'fallback-heart', label: '爱心', glyph: '❤️' },
-  { key: 'fallback-party', label: '庆祝', glyph: '🎉' },
-  { key: 'fallback-fire', label: '火', glyph: '🔥' },
-  { key: 'fallback-rocket', label: '火箭', glyph: '🚀' },
-  { key: 'fallback-eyes', label: '在看', glyph: '👀' },
-  { key: 'fallback-cry', label: '哭', glyph: '😢' },
-  { key: 'fallback-sob', label: '大哭', glyph: '😭' },
-  { key: 'fallback-surprised', label: '惊讶', glyph: '😮' },
-  { key: 'fallback-angry', label: '生气', glyph: '😠' },
-  { key: 'fallback-thanks', label: '感谢', glyph: '🙏' },
-  { key: 'fallback-muscle', label: '加油', glyph: '💪' },
-  { key: 'fallback-coffee', label: '咖啡', glyph: '☕' },
-  { key: 'fallback-rose', label: '玫瑰', glyph: '🌹' },
-  { key: 'fallback-check', label: '完成', glyph: '✅' },
-  { key: 'fallback-cross', label: '错误', glyph: '❌' },
-  { key: 'fallback-star', label: '星星', glyph: '⭐' },
-  { key: 'fallback-hundred', label: '满分', glyph: '💯' },
+const FALLBACK_EMOJI_DEFS: ReadonlyArray<{ key: string; labelKey: string; glyph: string }> = [
+  { key: 'fallback-smile', labelKey: 'bridge.fallbackEmoji.smile', glyph: '😊' },
+  { key: 'fallback-laugh', labelKey: 'bridge.fallbackEmoji.laugh', glyph: '😄' },
+  { key: 'fallback-joy', labelKey: 'bridge.fallbackEmoji.joy', glyph: '😂' },
+  { key: 'fallback-wink', labelKey: 'bridge.fallbackEmoji.wink', glyph: '😉' },
+  { key: 'fallback-thinking', labelKey: 'bridge.fallbackEmoji.thinking', glyph: '🤔' },
+  { key: 'fallback-thumbsup', labelKey: 'bridge.fallbackEmoji.thumbsup', glyph: '👍' },
+  { key: 'fallback-clap', labelKey: 'bridge.fallbackEmoji.clap', glyph: '👏' },
+  { key: 'fallback-heart', labelKey: 'bridge.fallbackEmoji.heart', glyph: '❤️' },
+  { key: 'fallback-party', labelKey: 'bridge.fallbackEmoji.party', glyph: '🎉' },
+  { key: 'fallback-fire', labelKey: 'bridge.fallbackEmoji.fire', glyph: '🔥' },
+  { key: 'fallback-rocket', labelKey: 'bridge.fallbackEmoji.rocket', glyph: '🚀' },
+  { key: 'fallback-eyes', labelKey: 'bridge.fallbackEmoji.eyes', glyph: '👀' },
+  { key: 'fallback-cry', labelKey: 'bridge.fallbackEmoji.cry', glyph: '😢' },
+  { key: 'fallback-sob', labelKey: 'bridge.fallbackEmoji.sob', glyph: '😭' },
+  { key: 'fallback-surprised', labelKey: 'bridge.fallbackEmoji.surprised', glyph: '😮' },
+  { key: 'fallback-angry', labelKey: 'bridge.fallbackEmoji.angry', glyph: '😠' },
+  { key: 'fallback-thanks', labelKey: 'bridge.fallbackEmoji.thanks', glyph: '🙏' },
+  { key: 'fallback-muscle', labelKey: 'bridge.fallbackEmoji.muscle', glyph: '💪' },
+  { key: 'fallback-coffee', labelKey: 'bridge.fallbackEmoji.coffee', glyph: '☕' },
+  { key: 'fallback-rose', labelKey: 'bridge.fallbackEmoji.rose', glyph: '🌹' },
+  { key: 'fallback-check', labelKey: 'bridge.fallbackEmoji.check', glyph: '✅' },
+  { key: 'fallback-cross', labelKey: 'bridge.fallbackEmoji.cross', glyph: '❌' },
+  { key: 'fallback-star', labelKey: 'bridge.fallbackEmoji.star', glyph: '⭐' },
+  { key: 'fallback-hundred', labelKey: 'bridge.fallbackEmoji.hundred', glyph: '💯' },
 ];
+
+function localizedFallbackEmojis(tr: typeof t = t): EmojiPanelItem[] {
+  return FALLBACK_EMOJI_DEFS.map(item => ({ key: item.key, label: tr(item.labelKey), glyph: item.glyph }));
+}
 
 type ActivePanel = 'mention' | 'emoji' | 'link' | null;
 type ComposerMode = 'bridge' | 'assistant';
@@ -275,6 +280,9 @@ function emptyDocument(text: string, legacyEmojis: UserBridgeEmoji[] = []): Comp
 }
 
 export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.Element | null {
+  const tr = useT();
+  const dashboardLocale = useDashboardLocale();
+  const fallbackEmojis = useMemo(() => localizedFallbackEmojis(tr), [dashboardLocale, tr]);
   const platform = props.platform ?? 'lark';
   const refreshDelays = props.refreshDelaysMs ?? DEFAULT_REFRESH_DELAYS_MS;
   const assistantEnabled = Boolean(props.assistantEnabled && props.assistantHistory);
@@ -289,7 +297,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const [attachments, setAttachments] = useState<PendingBridgeAttachment[]>([]);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
   const [dropActive, setDropActive] = useState(false);
-  const [mode, setMode] = useState<ComposerMode>('bridge');
+  const [mode, setMode] = useState<ComposerMode>(props.preferAssistant && assistantEnabled ? 'assistant' : 'bridge');
   const [activePanel, setActivePanel] = useState<ActivePanel>(null);
   const [formatOpen, setFormatOpen] = useState(false);
   const [expanded, setExpanded] = useState(false);
@@ -304,11 +312,12 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   const [mentionActiveIndex, setMentionActiveIndex] = useState(0);
 
   const [emojiQuery, setEmojiQuery] = useState('');
-  const [emojiItems, setEmojiItems] = useState<EmojiPanelItem[]>(FALLBACK_EMOJIS);
+  const [nativeEmojiItems, setNativeEmojiItems] = useState<EmojiPanelItem[] | null>(null);
   const [emojiGroups, setEmojiGroups] = useState<UserBridgeEmojiGroup[]>([]);
   const [activeEmojiGroup, setActiveEmojiGroup] = useState('all');
   const [emojiLoading, setEmojiLoading] = useState(false);
   const [nativeEmojiLoaded, setNativeEmojiLoaded] = useState(false);
+  const emojiItems = nativeEmojiItems ?? fallbackEmojis;
 
   // Shared private-assistant draft so the fallback composer shown while the
   // bridge status loads and the shell's embedded editor are the same state.
@@ -394,12 +403,12 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setExpanded(false);
     setFormatOpen(false);
     setActivePanel(null);
-    setMode('bridge');
+    setMode(props.preferAssistant ? 'assistant' : 'bridge');
     setMentionQuery('');
     setMembers([]);
     setEmojiQuery('');
     setNativeEmojiLoaded(false);
-    setEmojiItems(FALLBACK_EMOJIS);
+    setNativeEmojiItems(null);
     setEmojiGroups([]);
     setEmojiLoading(false);
     clearAttachments();
@@ -457,7 +466,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       controller.abort();
       clearRefreshTimers();
     };
-  }, [props.open, props.sessionId, platform, clearRefreshTimers, clearAttachments]);
+  }, [props.open, props.sessionId, props.preferAssistant, platform, clearRefreshTimers, clearAttachments]);
 
   const readyBridges = useMemo(
     () => (status?.bridges ?? []).filter(bridge => (
@@ -503,7 +512,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     setAttachmentError(null);
     setActivePanel(null);
     setNativeEmojiLoaded(false);
-    setEmojiItems(FALLBACK_EMOJIS);
+    setNativeEmojiItems(null);
     setEmojiGroups([]);
     setEmojiLoading(false);
     setLegacyEmojis([]);
@@ -584,13 +593,13 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     if (files.length === 0 || sendingRef.current) return;
     const current = attachmentsRef.current;
     if (current.length + files.length > limits.maxAttachments) {
-      setAttachmentError(`一次最多发送 ${limits.maxAttachments} 个附件`);
+      setAttachmentError(tr('bridge.error.maxAttachments', { max: limits.maxAttachments }));
       return;
     }
     const totalBytes = current.reduce((sum, attachment) => sum + attachment.size, 0)
       + files.reduce((sum, file) => sum + file.size, 0);
     if (totalBytes > MAX_TOTAL_ATTACHMENT_BYTES) {
-      setAttachmentError('附件总大小不能超过 25 MiB，请减少或压缩后重试');
+      setAttachmentError(tr('bridge.error.maxTotalSize'));
       return;
     }
     const classifyKind = (file: File): 'image' | 'file' => {
@@ -601,21 +610,23 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     for (const file of files) {
       const isImageMime = file.type.toLowerCase().startsWith('image/');
       if (expectedKind === 'image' && !isImageMime) {
-        setAttachmentError(`“${file.name}”不是图片文件`);
+        setAttachmentError(tr('bridge.error.notImage', { name: file.name }));
         return;
       }
       const kind = classifyKind(file);
       if (kind === 'image' && !canImage) {
-        setAttachmentError('当前桥接不支持发送图片');
+        setAttachmentError(tr('bridge.error.imageUnsupported'));
         return;
       }
       if (kind === 'file' && !canFile) {
-        setAttachmentError('当前桥接不支持发送文件');
+        setAttachmentError(tr('bridge.error.fileUnsupported'));
         return;
       }
       const maxBytes = kind === 'image' ? limits.maxImageBytes : limits.maxFileBytes;
       if (file.size > maxBytes) {
-        setAttachmentError(`${kind === 'image' ? '图片' : '文件'}“${file.name}”过大，最大支持 ${formatFileSize(maxBytes)}`);
+        setAttachmentError(kind === 'image'
+          ? tr('bridge.error.imageTooLarge', { name: file.name, max: formatFileSize(maxBytes) })
+          : tr('bridge.error.fileTooLarge', { name: file.name, max: formatFileSize(maxBytes) }));
         return;
       }
     }
@@ -631,7 +642,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         id: `uba_${Date.now().toString(36)}_${attachmentSeqRef.current}`,
         file,
         kind,
-        name: file.name || (kind === 'image' ? '图片' : '文件'),
+        name: file.name || (kind === 'image' ? tr('bridge.attachment.image') : tr('bridge.attachment.file')),
         mimeType: file.type || 'application/octet-stream',
         size: file.size,
         previewUrl,
@@ -650,7 +661,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     }
     if (richEditorRef.current) richEditorRef.current.focus();
     else composerRef.current?.focus();
-  }, [canFile, canImage, canInlineImages, limits.maxAttachments, limits.maxFileBytes, limits.maxImageBytes, syncRichEditor]);
+  }, [canFile, canImage, canInlineImages, limits.maxAttachments, limits.maxFileBytes, limits.maxImageBytes, syncRichEditor, tr]);
 
   const removeAttachment = useCallback((id: string): void => {
     const current = attachmentsRef.current;
@@ -692,7 +703,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       const body = await response.json().catch(() => ({})) as Record<string, any>;
       if (!isCurrent()) return null;
       if (!response.ok || body.ok !== true || !Array.isArray(body.members)) {
-        throw new Error(typeof body.message === 'string' ? body.message : '成员列表加载失败');
+        throw new Error(typeof body.message === 'string' ? body.message : tr('bridge.mention.loadFailed'));
       }
       setMembers(body.members as UserBridgeMember[]);
       setSupportsMentionAll(body.supportsMentionAll === true);
@@ -702,7 +713,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       if (!isCurrent()) return null;
       setMembers([]);
       setSupportsMentionAll(false);
-      setMembersError(error instanceof Error ? error.message : '成员列表加载失败');
+      setMembersError(error instanceof Error ? error.message : tr('bridge.mention.loadFailed'));
       return [];
     } finally {
       if (isCurrent()) {
@@ -710,7 +721,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         memberRequestAbortRef.current = null;
       }
     }
-  }, [canMention, props.sessionId, selectedBridge]);
+  }, [canMention, props.sessionId, selectedBridge, tr]);
 
   const scheduleMemberQuery = useCallback((query: string) => {
     if (memberQueryTimerRef.current) clearTimeout(memberQueryTimerRef.current);
@@ -750,9 +761,9 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
   }, [canMention]);
 
   const mentionEntries = useMemo<UserBridgeMember[]>(() => [
-    ...(supportsMentionAll ? [{ id: 'all', name: '所有人', kind: 'user' as const, isAll: true }] : []),
+    ...(supportsMentionAll ? [{ id: 'all', name: tr('bridge.mention.allName'), kind: 'user' as const, isAll: true }] : []),
     ...members,
-  ], [members, supportsMentionAll]);
+  ], [dashboardLocale, members, supportsMentionAll, tr]);
 
   const selectMention = useCallback((member: UserBridgeMember) => {
     if (richEditorRef.current) {
@@ -798,7 +809,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       if (!isCurrent()) return;
       if (!response.ok || body.ok !== true || !Array.isArray(body.emojis)) throw new Error('emoji_load_failed');
       const loaded = body.emojis as UserBridgeEmojiDescriptor[];
-      setEmojiItems(loaded.length > 0 ? loaded : FALLBACK_EMOJIS);
+      setNativeEmojiItems(loaded.length > 0 ? loaded : null);
       const groups = Array.isArray(body.groups) ? body.groups as UserBridgeEmojiGroup[] : [];
       setEmojiGroups(groups);
       setActiveEmojiGroup(groups[0]?.id ?? 'all');
@@ -806,7 +817,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     } catch (error) {
       if (!isCurrent()) return;
       if ((error as { name?: string } | null)?.name === 'AbortError') return;
-      setEmojiItems(FALLBACK_EMOJIS);
+      setNativeEmojiItems(null);
       setEmojiGroups([]);
       setActiveEmojiGroup('all');
       setNativeEmojiLoaded(false);
@@ -827,7 +838,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       // Degraded/fallback catalog: clear any loading flag left by a stale
       // native catalog request whose generation was invalidated on bridge switch.
       setEmojiLoading(false);
-      setEmojiItems(FALLBACK_EMOJIS);
+      setNativeEmojiItems(null);
       setEmojiGroups([]);
       setActiveEmojiGroup('all');
     }
@@ -882,7 +893,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     const outgoingAttachments = attachmentsRef.current;
     if (!trimmed && outgoingAttachments.length === 0) return;
     if (Array.from(trimmed).length > MAX_COMPOSER_TEXT_LENGTH) {
-      setErrorText(`消息内容超过最大长度限制（${MAX_COMPOSER_TEXT_LENGTH} 字符）`);
+      setErrorText(tr('bridge.error.maxLength', { max: MAX_COMPOSER_TEXT_LENGTH }));
       return;
     }
 
@@ -960,7 +971,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
           ...(attachment.inlineId && encodedInlineIds.has(attachment.inlineId) ? { inlineId: attachment.inlineId } : {}),
         })));
       } catch {
-        if (sendEpochRef.current === epoch) setAttachmentError('读取附件失败，请重新选择');
+        if (sendEpochRef.current === epoch) setAttachmentError(tr('bridge.error.readAttachmentFailed'));
         return;
       }
       if (sendEpochRef.current !== epoch) return;
@@ -988,7 +999,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       if (sendEpochRef.current !== epoch) return;
       if (!response.ok || body?.ok !== true) {
         if (isTimeoutOutcome(response.status, body)) {
-          setErrorText(UNKNOWN_DELIVERY_ERROR_TEXT);
+          setErrorText(tr('bridge.error.unknownDelivery'));
           void onRefreshRef.current?.();
           return;
         }
@@ -998,7 +1009,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
             ? body.code.trim()
             : typeof body?.error === 'string' && body.error.trim()
               ? body.error.trim()
-              : `发送失败（HTTP ${response.status}）`;
+              : tr('bridge.error.sendFailedHttp', { status: response.status });
         setErrorText(message);
         return;
       }
@@ -1015,10 +1026,11 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       const sentAt = typeof body.sentAt === 'number' && Number.isFinite(body.sentAt)
         ? body.sentAt
         : Date.now();
+      const imageTag = `[${tr('bridge.attachment.image')}]`;
       const attachmentSummary = outgoingAttachments
-        .map(attachment => `[${attachment.kind === 'image' ? '图片' : '文件'}] ${attachment.name}`)
+        .map(attachment => `[${attachment.kind === 'image' ? tr('bridge.attachment.image') : tr('bridge.attachment.file')}] ${attachment.name}`)
         .join('\n');
-      const readableText = trimmed.replace(/￼[A-Za-z0-9_-]{8,64}￼/g, '[图片]');
+      const readableText = trimmed.replace(/￼[A-Za-z0-9_-]{8,64}￼/g, imageTag);
       const outgoingContent = [readableText, attachmentSummary].filter(Boolean).join('\n');
       const displayContent = effectiveMention && !hasCurrentBotPill
         ? `@${sessionContext?.botName || 'Bot'} ${outgoingContent}`
@@ -1043,7 +1055,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       scheduleBoundedRefresh(epoch);
     } catch {
       if (sendEpochRef.current === epoch) {
-        setErrorText(UNKNOWN_DELIVERY_ERROR_TEXT);
+        setErrorText(tr('bridge.error.unknownDelivery'));
         void onRefreshRef.current?.();
       }
     } finally {
@@ -1070,6 +1082,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     sessionContext?.requireMention,
     showMentionToggle,
     title,
+    tr,
   ]);
 
   const handleEscape = useCallback((event: {
@@ -1169,14 +1182,14 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
       {assistantFallback}
       <div className="user-bridge-notice" data-testid="user-bridge-notice">
         <span className="user-bridge-notice-text">
-          用户身份桥接插件（{pluginLabel}）尚未完成配置或登录，暂无法以真人身份发送消息
+          {tr('bridge.notice.unconfigured', { plugin: pluginLabel })}
         </span>
         <a
           className="user-bridge-config-link"
           href={configHref}
           onClick={() => props.onNavigatePlugin?.()}
         >
-          前往插件配置
+          {tr('bridge.notice.configurePlugin')}
         </a>
       </div>
     </>;
@@ -1184,8 +1197,10 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
 
   const activeBridge = selectedBridge!;
   const identityName = activeBridge.user?.name || activeBridge.displayName || activeBridge.pluginId;
-  const scopeLabel = targetScopeLabel(sessionContext);
-  const placeholder = `${sessionContext?.scope === 'thread' ? '回复' : '发送给'} ${scopeLabel} · 以 ${identityName}`;
+  const scopeLabel = targetScopeLabel(sessionContext, tr);
+  const placeholder = sessionContext?.scope === 'thread'
+    ? tr('bridge.placeholder.reply', { scope: scopeLabel, identity: identityName })
+    : tr('bridge.placeholder.send', { scope: scopeLabel, identity: identityName });
   const privateView = props.assistantHistory?.view;
   const showPrivateStatus = Boolean(
     assistantEnabled
@@ -1195,7 +1210,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
     && ((privateView.active.queued ?? 0) > 0 || privateView.busy || privateView.active.question),
   );
   const modeSwitch = assistantEnabled ? (
-    <div className="ub-mode-switch" role="tablist" aria-label="输入模式">
+    <div className="ub-mode-switch" role="tablist" aria-label={tr('bridge.mode.aria')}>
       <button
         type="button"
         role="tab"
@@ -1203,7 +1218,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         className={mode === 'bridge' ? 'is-active' : ''}
         data-testid="mode-bridge"
         onClick={() => { setMode('bridge'); setActivePanel(null); }}
-      ><ComposerIcon name="chat" size={14} />发到飞书</button>
+      ><ComposerIcon name="chat" size={14} />{tr('bridge.mode.feishu')}</button>
       <button
         type="button"
         role="tab"
@@ -1211,7 +1226,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         className={mode === 'assistant' ? 'is-active' : ''}
         data-testid="mode-assistant"
         onClick={() => { setMode('assistant'); setActivePanel(null); }}
-      ><ComposerIcon name="assistant" size={14} />私下补充 AI</button>
+      ><ComposerIcon name="assistant" size={14} />{tr('bridge.mode.assistant')}</button>
     </div>
   ) : null;
   const hasOutgoingContent = Boolean(text.trim() || attachments.length > 0);
@@ -1261,18 +1276,20 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
         <div className="ub-mode-panel" data-testid="bridge-mode-panel" hidden={mode === 'assistant' && assistantEnabled}>
             {showPrivateStatus && props.assistantHistory ? (
               <div className="ub-private-status" data-testid="private-queue-strip">
-                <span>{privateView?.busy ? '助手正在回复' : '助手正在处理'} · {privateView?.active?.queued ?? 0} 条待引导</span>
+                <span>{privateView?.busy
+                  ? tr('bridge.privateStatus.replying', { count: privateView?.active?.queued ?? 0 })
+                  : tr('bridge.privateStatus.processing', { count: privateView?.active?.queued ?? 0 })}</span>
                 <AssistantQueueStrip history={props.assistantHistory} compact />
               </div>
             ) : null}
             {props.replyTo ? (
               <div className="user-bridge-reply" data-testid="user-bridge-reply">
-                <span className="user-bridge-reply-label">回复 {props.replyTo.senderName}：</span>
+                <span className="user-bridge-reply-label">{tr('bridge.reply.prefix', { sender: props.replyTo.senderName })}</span>
                 <span className="user-bridge-reply-summary">{props.replyTo.summary}</span>
                 <button
                   type="button"
                   className="user-bridge-reply-clear"
-                  aria-label="取消引用回复"
+                  aria-label={tr('bridge.reply.clearAria')}
                   disabled={sending}
                   onClick={() => props.onReplyTargetChange?.(null)}
                 >×</button>
@@ -1284,8 +1301,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
               <input
                 className="ub-post-title"
                 data-testid="post-title-input"
-                aria-label="添加标题"
-                placeholder="添加标题…"
+                aria-label={tr('bridge.postTitle.aria')}
+                placeholder={tr('bridge.postTitle.placeholder')}
                 maxLength={256}
                 value={title}
                 disabled={sending}
@@ -1294,7 +1311,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
             ) : null}
             {formatOpen && canRichText ? <FormatToolbar onAction={applyFormat} /> : null}
             {attachments.length > 0 ? (
-              <div className="user-bridge-attachments" role="group" aria-label="待发送附件">
+              <div className="user-bridge-attachments" role="group" aria-label={tr('bridge.attachment.listAria')}>
                 {attachments.map(attachment => (
                   <div className="user-bridge-attachment" key={attachment.id} data-testid="user-bridge-attachment">
                     {attachment.kind === 'image' ? (
@@ -1319,7 +1336,7 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                     <button
                       type="button"
                       className="user-bridge-attachment-remove"
-                      aria-label={`移除附件 ${attachment.name}`}
+                      aria-label={tr('bridge.attachment.removeAria', { name: attachment.name })}
                       disabled={sending}
                       onClick={() => removeAttachment(attachment.id)}
                     >×</button>
@@ -1436,13 +1453,13 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                 onKeyDown={handleEditorKeyDown}
               />
             )}
-            <div className="ub-toolbar" role="toolbar" aria-label="消息工具栏">
+            <div className="ub-toolbar" role="toolbar" aria-label={tr('bridge.toolbar.aria')}>
               <div className="ub-toolbar-left">
                 {mode === 'bridge' ? modeSwitch : null}
                 {readyBridges.length > 1 ? (
                   <select
                     className="user-bridge-select"
-                    aria-label="选择用户身份桥接插件"
+                    aria-label={tr('bridge.toolbar.selectPluginAria')}
                     data-testid="user-bridge-select"
                     value={activeBridge.pluginId}
                     disabled={sending}
@@ -1488,8 +1505,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                   <button
                     type="button"
                     className={`ub-tool-button ub-aa-button${formatOpen ? ' is-active' : ''}`}
-                    aria-label="富文本格式"
-                    title="富文本格式"
+                    aria-label={tr('bridge.format.toolbarAria')}
+                    title={tr('bridge.format.toolbarAria')}
                     data-testid="toggle-format"
                     aria-expanded={formatOpen}
                     disabled={sending}
@@ -1500,8 +1517,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                 <button
                   type="button"
                   className={`ub-tool-button${activePanel === 'emoji' ? ' is-active' : ''}`}
-                  aria-label="表情"
-                  title="表情"
+                  aria-label={tr('bridge.emoji.panelAria')}
+                  title={tr('bridge.emoji.panelAria')}
                   data-testid="toggle-emoji"
                   disabled={sending}
                   onMouseDown={event => event.preventDefault()}
@@ -1511,8 +1528,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                   <button
                     type="button"
                     className={`ub-tool-button${activePanel === 'mention' ? ' is-active' : ''}`}
-                    aria-label="提及成员"
-                    title="提及成员"
+                    aria-label={tr('bridge.toolbar.mention')}
+                    title={tr('bridge.toolbar.mention')}
                     data-testid="toggle-mention"
                     disabled={sending}
                     onMouseDown={event => event.preventDefault()}
@@ -1523,20 +1540,20 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                   ><ComposerIcon name="at" /></button>
                 ) : null}
                 {canImage ? (
-                  <button type="button" className="ub-tool-button" aria-label="选择图片" title="图片" disabled={sending} onMouseDown={event => event.preventDefault()} onClick={() => imagePickerRef.current?.click()}>
+                  <button type="button" className="ub-tool-button" aria-label={tr('bridge.toolbar.pickImage')} title={tr('bridge.attachment.image')} disabled={sending} onMouseDown={event => event.preventDefault()} onClick={() => imagePickerRef.current?.click()}>
                     <ComposerIcon name="image" />
                   </button>
                 ) : null}
                 {canFile ? (
-                  <button type="button" className="ub-tool-button" aria-label="选择文件" title="文件" disabled={sending} onMouseDown={event => event.preventDefault()} onClick={() => filePickerRef.current?.click()}>
+                  <button type="button" className="ub-tool-button" aria-label={tr('bridge.toolbar.pickFile')} title={tr('bridge.attachment.file')} disabled={sending} onMouseDown={event => event.preventDefault()} onClick={() => filePickerRef.current?.click()}>
                     <ComposerIcon name="attachment" />
                   </button>
                 ) : null}
                 <button
                   type="button"
                   className={`ub-tool-button${expanded ? ' is-active' : ''}`}
-                  aria-label={expanded ? '收起编辑区' : '展开编辑区'}
-                  title={expanded ? '收起编辑区 · Esc' : (canPostTitle ? '展开 Post 编辑' : '展开编辑区')}
+                  aria-label={expanded ? tr('bridge.toolbar.collapseAria') : tr('bridge.toolbar.expandAria')}
+                  title={expanded ? tr('bridge.toolbar.collapseTitle') : (canPostTitle ? tr('bridge.toolbar.expandPostTitle') : tr('bridge.toolbar.expandAria'))}
                   data-testid="toggle-expanded"
                   aria-expanded={expanded}
                   disabled={sending}
@@ -1554,8 +1571,8 @@ export function UserBridgeComposer(props: UserBridgeComposerProps): React.JSX.El
                   type="button"
                   className="ub-send-button"
                   data-testid="user-bridge-send"
-                  aria-label={sending ? '发送中' : '发送'}
-                  title={expanded ? '发送 · Cmd/Ctrl+Enter' : '发送 · Enter'}
+                  aria-label={sending ? tr('bridge.toolbar.sending') : tr('bridge.toolbar.send')}
+                  title={expanded ? tr('bridge.toolbar.sendExpandedTitle') : tr('bridge.toolbar.sendTitle')}
                   disabled={sending || !hasOutgoingContent}
                   onClick={() => void handleSend()}
                 >

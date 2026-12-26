@@ -676,6 +676,33 @@ export function SettingsPage() {
     };
   }, [clearTimers, loadSettings]);
 
+  // Refresh only this editor. Ignore a GET superseded by another read or a save.
+  useEffect(() => {
+    if (!settings || savingKey || typeof document === 'undefined') return;
+    let pending: AbortController | undefined;
+    const refresh = async () => {
+      if (document.hidden) return;
+      pending?.abort();
+      const request = pending = new AbortController();
+      try {
+        const response = await fetch('/api/settings', { signal: request.signal, cache: 'no-store' });
+        if (!response.ok) return;
+        const raw = (await response.json()).settings?.personalSubstitute;
+        if (!raw?.revision || request.signal.aborted) return;
+        const fresh = parsePersonalSubstituteSettings(raw);
+        setSettings(current => current === settings && fresh.revision !== current.personalSubstitute.revision
+          ? { ...current, personalSubstitute: fresh } : current);
+      } catch { /* offline or superseded: the next focus retries */ }
+    };
+    window.addEventListener('focus', refresh);
+    document.addEventListener('visibilitychange', refresh);
+    return () => {
+      pending?.abort();
+      window.removeEventListener('focus', refresh);
+      document.removeEventListener('visibilitychange', refresh);
+    };
+  }, [settings, savingKey]);
+
   // A cold settings response deliberately does not wait for lark-cli. Keep
   // following pending state through the full delay + chained-probe budget, then
   // back off without stopping. A final read after pending=false closes the race
@@ -750,7 +777,7 @@ export function SettingsPage() {
     if (!settings) return;
     const before = settings;
     const revision = store.sessionTitleModeRevision;
-    setSettings(optimistic(settings));
+    if (key !== 'personalSubstitute') setSettings(optimistic(settings));
     setSavingKey(key);
     setSettingsMsg({ text: tr('settings.saving') });
     try {
@@ -1777,16 +1804,7 @@ export function SettingsBody(props: {
             onSave={config => props.onSave(
               'personalSubstitute',
               { personalSubstitute: config },
-              current => ({
-                ...current,
-                personalSubstitute: parsePersonalSubstituteSettings({
-                  ...config,
-                  targetBotAppId: config.targetBotAppId ?? null,
-                  botOptions: current.personalSubstitute.botOptions,
-                  defaultOwnerTarget: current.personalSubstitute.defaultOwnerTarget,
-                  legacyOwnerBotAppIds: current.personalSubstitute.legacyOwnerBotAppIds,
-                }),
-              }),
+              current => current,
             )}
             onMigrationComplete={props.onPersonalSubstituteMigrationComplete}
           />

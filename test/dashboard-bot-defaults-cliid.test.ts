@@ -52,7 +52,7 @@ function stubAgentAuxiliaryReads(): void {
 }
 
 describe('bot defaults task tabs', () => {
-  it('renders seven in-page config categories plus a separate Oncall workbench entry', () => {
+  it('renders six in-page config categories plus a separate Oncall workbench entry', () => {
     const onChange = vi.fn();
     let renderer!: TestRenderer.ReactTestRenderer;
     act(() => {
@@ -64,9 +64,9 @@ describe('bot defaults task tabs', () => {
 
     const tablist = renderer.root.findByProps({ role: 'tablist' });
     const tabs = tablist.findAllByProps({ role: 'tab' });
-    expect(tabs).toHaveLength(7);
+    expect(tabs).toHaveLength(6);
     expect(tabs.map(tab => tab.props.id)).toEqual([
-      'bd-tab-overview', 'bd-tab-common', 'bd-tab-memory', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
+      'bd-tab-overview', 'bd-tab-common', 'bd-tab-sessions', 'bd-tab-security', 'bd-tab-cards', 'bd-tab-advanced',
     ]);
     expect(tabs[0]!.props['aria-selected']).toBe(true);
     expect(tabs[1]!.props.tabIndex).toBe(-1);
@@ -79,7 +79,7 @@ describe('bot defaults task tabs', () => {
     act(() => oncallEntry.props.onClick());
     expect(onChange).toHaveBeenCalledWith('oncall');
 
-    act(() => tabs[4]!.props.onClick());
+    act(() => tabs[3]!.props.onClick());
     expect(onChange).toHaveBeenLastCalledWith('security');
   });
 

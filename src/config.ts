@@ -2,6 +2,7 @@ import { networkInterfaces } from 'node:os';
 import type { BackendType } from './adapters/backend/types.js';
 import { normalizeHerdrBackendConfig } from './adapters/backend/types.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
+import { normalizeBackendType } from './core/backend-type.js';
 import { resolveWorkerHttpHost } from './utils/worker-http.js';
 import {
   globalVcMeetingAgentListenerBotAppId,
@@ -63,16 +64,9 @@ export function getDashboardExternalHost(): string {
 }
 
 /**
- * Default session backend: always tmux (PTY 退役).
- *
- * PTY is no longer an automatic fallback. It used to be picked here whenever
- * the tmux functional probe failed, which meant hosts with a broken/missing
- * tmux silently ran on PTY — and then hit PTY's whole problem set (no survival
- * across daemon restart, scrollback-relay quirks, …) without the user ever
- * knowing they'd been downgraded. Now the default is tmux unconditionally; if
- * tmux isn't functional the worker hard-gates the session with an actionable
- * card (see decideBackendGate). PTY remains reachable only via an explicit
- * BACKEND_TYPE=pty (or per-bot backendType:'pty') opt-in.
+ * Default session backend: tmux. Startup and the worker automatically prepare
+ * hc and fall back to it when tmux is unavailable; historical BACKEND_TYPE=pty
+ * is normalized to hc at this configuration boundary.
  */
 function detectDefaultBackend(): Exclude<BackendType, 'herdr'> {
   return 'tmux';
@@ -271,10 +265,17 @@ export const config = {
      *  BOTMUX_REQUIRE_MENTION_DECISION=false to disable (kill-switch if the
      *  gate misfires in production). */
     requireMentionDecision: (process.env.BOTMUX_REQUIRE_MENTION_DECISION ?? 'true').toLowerCase() !== 'false',
+    /** Cross-thread / cross-chat route hard-gate: on a followed-thread turn
+     *  carrying `crossChatOrigin`, require an explicit destination choice
+     *  (--reply-origin / --to-session / --into / --chat-id / --top-level)
+     *  instead of silently defaulting back to the origin session topic.
+     *  Set BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false to disable. */
+    requireCrossThreadRouteDecision:
+      (process.env.BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION ?? 'true').toLowerCase() !== 'false',
   },
   daemon: {
     cliId: (process.env.CLI_ID ?? 'claude-code') as import('./adapters/cli/types.js').CliId,
-    backendType: (process.env.BACKEND_TYPE ?? detectDefaultBackend()) as BackendType,
+    backendType: normalizeBackendType(process.env.BACKEND_TYPE) ?? detectDefaultBackend(),
     /** Auto-recovery throttle: on restart every surviving persistent-backend
      *  session is eagerly re-forked to re-attach its pane. With dozens of
      *  sessions per daemon (and many daemons on one box) firing them all at

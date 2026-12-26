@@ -81,13 +81,13 @@ describe('remote-backend pairing invariant', () => {
   it('keeps riff pairing behaviour unchanged after the generalization', () => {
     expect(reconcileRiffBackendType('riff', 'pty', 'pty')).toBe('riff');
     expect(reconcileRiffBackendType('claude-code', 'riff', 'tmux')).toBe('tmux');
-    // A defaultType itself misconfigured to a remote backend falls back to pty.
-    expect(reconcileRiffBackendType('claude-code', 'riff', 'riff')).toBe('pty');
+    // A defaultType itself misconfigured to a remote backend falls back to tmux.
+    expect(reconcileRiffBackendType('claude-code', 'riff', 'riff')).toBe('tmux');
   });
 
   it('sends a local CLI on the mojo backend back to the daemon default', () => {
     expect(reconcileRiffBackendType('claude-code', 'mojo', 'tmux')).toBe('tmux');
-    expect(reconcileRiffBackendType('claude-code', 'mojo', 'mojo')).toBe('pty');
+    expect(reconcileRiffBackendType('claude-code', 'mojo', 'mojo')).toBe('tmux');
   });
 
   it('leaves local CLI/backend combinations untouched', () => {
@@ -174,6 +174,14 @@ describe('mojo backend bypasses local-only machinery', () => {
     // the value to `mojo.jwt` or the daemon's own env (neither is a proof input).
     expect(mojoUnprovableEnvKeys({ jwtEnv: 'MY_JWT', env: { MY_JWT: 'tok' } })).toEqual(['MY_JWT']);
     expect(isMojoFullyRemote({ cloud: true, jwtEnv: 'MY_JWT', env: { MY_JWT: 'tok' } })).toBe(false);
+  });
+
+  it('strips the retired TMates profile from both effective env layers', () => {
+    const effective = buildEffectiveMojoConfig(
+      { env: { TMATES_BOT_PROFILE: '/retired/backend.json', BACKEND_KEEP: 'backend' } },
+      { env: { TMATES_BOT_PROFILE: '/retired/per-bot.json', PER_BOT_KEEP: 'per-bot' } },
+    );
+    expect(effective.env).toEqual({ BACKEND_KEEP: 'backend', PER_BOT_KEEP: 'per-bot' });
   });
 
   it('a custom jwtEnv kept in the daemon env stays provable and still resolves', () => {
@@ -414,8 +422,8 @@ describe('every turn-starting IPC carries the mojo credential snapshot', () => {
    */
   const EXEMPT: Record<string, { reason: string; proof: string }> = {
     'src/workflows/v3/ephemeral-pool.ts': {
-      reason: 'v3 ephemeral pool only runs local tmux/PTY workers (never riff/mojo) and has no DaemonSession',
-      proof: "return daemonBackend === 'tmux' ? 'tmux' : 'pty';",
+      reason: 'v3 ephemeral pool only runs local tmux/hc workers (never riff/mojo) and has no DaemonSession',
+      proof: "return daemonBackend === 'tmux' ? 'tmux' : 'hc';",
     },
   };
 

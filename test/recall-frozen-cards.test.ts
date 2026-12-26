@@ -21,6 +21,8 @@ import type { DaemonSession, FrozenCard } from '../src/core/types.js';
 import { activeSessionKey, sessionAnchorId, sessionKey } from '../src/core/types.js';
 import { setTerminalProxyPort } from '../src/core/terminal-url.js';
 import { config } from '../src/config.js';
+import { GROUP_CONTEXT_SETTINGS_FILE_ENV, setGroupContextSettings } from '../src/services/group-context-settings-store.js';
+import { t } from '../src/i18n/index.js';
 
 // ─── Mocks ─────────────────────────────────────────────────────────────────
 
@@ -88,6 +90,7 @@ vi.mock('../src/bot-registry.js', () => ({ normalizeCostDisplay: () => 'off', re
   })),
   getAllBots: vi.fn(() => []),
   getBotBrand: vi.fn(() => 'feishu'),
+  resolveBrandLabel: vi.fn(() => ''),
   // Streaming-card usage gate reads this; 'streaming' lets the snapshot flow
   // (the reader then finds no transcript → empty snapshot, asserted below).
   resolveUsageDisplay: vi.fn(() => 'streaming'),
@@ -237,6 +240,7 @@ let replyCardTestDir: string;
 beforeEach(() => {
   replyCardTestDir = mkdtempSync(join(tmpdir(), 'recall-reply-cards-'));
   config.session.dataDir = replyCardTestDir;
+  vi.stubEnv(GROUP_CONTEXT_SETTINGS_FILE_ENV, join(replyCardTestDir, 'group-context-settings.json'));
   deleteMessageMock.mockClear();
   updateMessageMock.mockReset();
   updateMessageMock.mockResolvedValue(undefined);
@@ -529,7 +533,8 @@ describe('restoreUsageLimitRuntimeState', () => {
     expect(ds.usageLimit.retryReady).toBe(true);
     expect(persistStreamCardStateMock).toHaveBeenCalledWith(ds);
     expect(buildStreamingCard).toHaveBeenCalledWith(
-      SESSION_ID,
+      // 首参为 { sessionId, historyUrl } 包装；本夹具开关关，historyUrl 为 undefined。
+      expect.objectContaining({ sessionId: SESSION_ID }),
       'om_root',
       '',
       't',
@@ -548,7 +553,8 @@ describe('restoreUsageLimitRuntimeState', () => {
       // 17th arg: streaming-card usage snapshot (no transcript in this test →
       // empty; turnTokens is always present, null when no turn delta is known).
       // A supported Claude session also carries the idle auto-compact toggle state.
-      { context: null, tokens: null, turnTokens: null, idleAutoCompact: { enabled: false, minutes: 55 } },
+      // Group sessions also carry this bot's context sharing status (never enabled here).
+      { context: null, tokens: null, turnTokens: null, idleAutoCompact: { enabled: false, minutes: 55 }, contextSharing: 'off' },
       // 18th arg: no configured runtime display name for this Claude fixture.
       undefined,
       // 19th arg: Codex Fast tier badge — undefined for this non-Codex fixture.
@@ -1838,6 +1844,43 @@ describe('usageRefreshShouldRun (arm/clear predicate)', () => {
       expect(sessionReply).toHaveBeenCalledTimes(1);
     } finally {
       vi.useRealTimers();
+      worker.removeAllListeners();
+    }
+  });
+
+  it.each([
+    { cliId: 'codex', backgroundProgress: false },
+    { cliId: 'antigravity', backgroundProgress: true },
+  ] as const)('keeps $cliId progress body-only while final answers retain context sharing', async ({ cliId, backgroundProgress }) => {
+    const { ds, worker, config, sessionReply } = liveCommentary(cliId);
+    try {
+      config.taskProgressInCard = false;
+      sessionReply.mockResolvedValue('om_sent');
+      await setGroupContextSettings(APP_ID, ds.chatId, { enabled: true, allowHistoryLookup: true }, replyCardTestDir);
+      const event = {
+        type: 'absorbed_reply', turnId: ds.currentTurnId, source: 'text',
+        antigravityProgress: cliId === 'antigravity',
+      };
+      worker.emit('message', { ...event, progress: true, backgroundProgress,
+        answer: 'Progress body', replyUuid: 'progress-body-only' });
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(1));
+      await flush();
+      // Antigravity final answers use the adopted folded-input route; its
+      // non-adopted route admits only ordinary progress messages.
+      if (cliId === 'antigravity') ds.adoptedFrom = { cliId: 'antigravity' } as any;
+      worker.emit('message', { ...event, turnId: 'om_final_answer', progress: false, backgroundProgress: false,
+        answer: 'Final answer', replyUuid: 'final-with-sharing' });
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
+      await flush();
+
+      const progressCard = JSON.parse(sessionReply.mock.calls[0]![1]);
+      const finalCard = JSON.parse(sessionReply.mock.calls[1]![1]);
+      const sharing = t('card.context_sharing.on', undefined, 'zh');
+      expect(progressCard.body.elements).toHaveLength(1);
+      expect(progressCard.body.elements[0]).toMatchObject({ tag: 'markdown', content: 'Progress body' });
+      expect(JSON.stringify(progressCard)).not.toContain(sharing);
+      expect(JSON.stringify(finalCard)).toContain(sharing);
+    } finally {
       worker.removeAllListeners();
     }
   });

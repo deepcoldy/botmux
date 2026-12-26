@@ -25,8 +25,15 @@ if (directCoreOnly) {
   // statusline 每条 assistant 消息都会被 Claude 调一次：跳过 cli.js 整张模块图的求值，
   // 只跑叶子模块（与 Node/Bun 源码态的 statusline-entry.js 同一实现）。
   await (await import('./services/statusline-command.js')).runStatusline();
-} else if (process.argv[2] === 'hook' && process.argv[3] === 'antigravity' && process.argv[4] === 'board-sync') {
-  await (await import('./services/steward-board-sync-command.js')).runStewardBoardSyncCommand();
+} else if (
+  process.argv[2] === 'hook'
+  && (
+    process.argv[3] === 'board-sync'
+    || (process.argv[4] === 'board-sync' && typeof process.argv[3] === 'string' && process.argv[3].length > 0)
+  )
+) {
+  const cliId = process.argv[3] === 'board-sync' ? undefined : process.argv[3];
+  await (await import('./services/steward-board-sync-command.js')).runStewardBoardSyncCommand(cliId);
 } else if (process.argv[2] === 'session-ready' && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1') {
   // SessionStart hooks block the composer. Riff host-tool routing stays in
   // the full dispatcher; local and daemon-bound hooks only need this command.
@@ -40,6 +47,16 @@ if (directCoreOnly) {
   // Each Claude tmux pane keeps this relay for its lifetime. Enter it just as
   // the Node launcher does, without retaining the command dispatch graph.
   await import('./program-status-relay.js');
+} else if (process.argv[2] === '__plugin-supervisor-swap') {
+  // The old updater's install probe cannot wait for slow plugin shutdown. This
+  // detached leaf owns the complete handoff without loading the full CLI graph.
+  await import('./index-plugin-supervisor-swap.js');
+} else if (process.argv[2] === '__external-service') {
+  const { runAotExternalServiceEntry } = await import('./core/plugins/external-service-entry.js');
+  await runAotExternalServiceEntry(process.argv.slice(3));
+} else if (process.argv[2] === '__tmux-pipe-relay') {
+  // AOT has no Bun CLI for `-e`; keep this tiny streaming entry out of cli.js.
+  process.stdin.pipe(process.stdout);
 } else if (process.argv[2] === 'user-prompt-hook' && process.env.BOTMUX_RIFF_HOST_TOOLS !== '1') {
   // Claude waits for the context claim on each prompt. Riff keeps its host
   // dispatch in the full CLI, and this local hook owns its stdout flush.

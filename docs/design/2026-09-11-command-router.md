@@ -138,7 +138,7 @@ type SessionPhase =
   | 'pendingRepo'       // 等选仓/建 worktree，worker 未起（ds.pendingRepo；持久化镜像 Session.pendingRepoSetup）
   | 'worktreeCreating'  // ds.worktreeCreating || ds.pendingRepoCommitInFlight（会话内 /repo wt 在无 pendingRepo 时也会置位）
   | 'queued'            // 停起态（Session.queued，worker:null，等 dashboard「开始」或群里第一条消息激活）
-  | 'dormant'           // 会话在、worker 不在（restore 后等 refork / 开场 fork 尚未发生）：今天透传被"worker 不在线"分支拒，正文触发 refork
+  | 'dormant'           // 会话在、worker 不在（restore 后等 refork / 开场 fork 尚未发生）：正文触发 refork；可冷启动透传在可恢复会话上唤醒后字面投递，其它透传拒绝
   | 'spawning'          // worker 已起、CLI 提示符未就绪（ds.worker && !ds.cliReady）
   | 'ready'             // 提示符就绪、首轮未发（ds.cliReady && session.initialUserTurnPending）
   | 'running'           // 正常运行
@@ -234,6 +234,7 @@ Codex App 仅放行已有会话的 `/compact`，由认证控制通道调用原�
 
 | 变化 | 今天 | 之后 | 理由 | PR |
 |---|---|---|---|---|
+| `/connections` | 未注册，按 `unknown_slash` 转发 | 两条入口均识别为 `sessionless` daemon 命令（`help.connections`）。仅限当前 Bot 所有者在私聊中查询跨聊天、跨话题的全部接入和共享连接，含休眠连接。检测到启用中的定时任务时标记相应话题 | 只读查询。primary 模式下拒绝查询。未恢复的记录仅供查看，已恢复的连接仍在原聊天或话题使用 `/detach` | 连接查询 |
 | `/resume [id]` | 未注册，整条当未知命令转发给 CLI | 无会话（相位 `none`，或现有会话只是命令空壳 `sessionIsCommandScratch`；`closed` 臂是防御性的，两条入口关闭即删注册项、当前不可达）时由 schema 的 `claimWithoutSessionOnly` 认领为 sessionless daemon 命令（`permission: 'talk'`，有对话权限即可）：恢复本锚点最近关闭的会话，或把别处的已关闭会话复制（cold fork）到这里；有会话时与今天逐字一致（自定义透传照常透传，否则未知命令转发）。不进全局 daemon 集合 | 会话群关闭后改为默认开新会话，需要一个不翻聊天记录的恢复入口；有会话时保留 CLI 原生 `/resume` | session-group 新会话 |
 | `/queue <消息>` | 未注册，作为普通模型输入，可引导当前轮 | existingOnly、多行 daemon 命令；Codex App 活会话冻结为 serial FIFO，新轮次执行；其它 CLI / 无活 worker 明确拒绝 | 不改变普通消息引导；不创建会话；仍走命令授权；附件暂不支持 |  #1880（接纳前刷新按人身份；等待期间单槽可被新消息覆盖） |
 | `/modelpin <model> [effort]` / `/modelpin --follow-bot` | 未注册，整条作为未知命令转发 | existingOnly daemon 命令；设置/清除显式话题模型固定，按 canOperate 授权；不建会话；原生 `/model` 透传保留 | 提供可见、可解除的持久模型选择，避免继承默认值被误冻结 | topic-model-pin |
@@ -367,7 +368,7 @@ PR-1 独立有价值；PR-2 若延期，PR-1 不受影响；PR-3 依赖 PR-2 的
 落地形状：
 
 - **`src/core/command-schema.ts`**（leaf，零 import）：36 条命令 / 39 个 token 的表——名字、别名、会话政策、前置特判（两条入口各自的位置如实记录）、多行豁免、参数形状与子命令（如实记录今天各 case 的解析方式，PR-2 不改参数语义）、help 键。今天的五个裸集合（`DAEMON_COMMANDS` / `SESSIONLESS_*` / `EXISTING_SESSION_ONLY_*` / `MULTILINE_COMMANDS` / `FORCE_TOPIC_COMMANDS`）从表推导，名字不变，`passthrough-commands.ts` / `command-handler.ts` / `command-trigger.ts` 改为再导出，所有消费方无感。
-- **`src/core/session-phase.ts`**：`deriveSessionPhase(ds)`，九个相位（§5 的八个加 `dormant`：会话在、worker 不在、非等选仓——restore 后等 refork / 开场 fork 尚未发生；今天透传在这里被"worker 不在线"分支拒，正文触发 refork）。`ds.cliReady` / `ds.cliReadyGeneration` 由 worker 的 `prompt_ready` 置位，spawn / restart（含 dashboard 两条直发 restart IPC 的路由）/ `claude_exit` / worker 退役清零，**不由 `ready` 清零**；代际单调递增。已知边界：worker 自发的 in-worker CLI 重启对 daemon 不可见，该窗口内 `cliReady` 可能为 stale true，消费方只能当提示。
+- **`src/core/session-phase.ts`**：`deriveSessionPhase(ds)`，九个相位（§5 的八个加 `dormant`：会话在、worker 不在、非等选仓——restore 后等 refork / 开场 fork 尚未发生；正文触发 refork，2026-12-23 起可冷启动透传在可恢复会话上也走这条准入链并字面投递，其它透传仍拒绝）。`ds.cliReady` / `ds.cliReadyGeneration` 由 worker 的 `prompt_ready` 置位，spawn / restart（含 dashboard 两条直发 restart IPC 的路由）/ `claude_exit` / worker 退役清零，**不由 `ready` 清零**；代际单调递增。已知边界：worker 自发的 in-worker CLI 重启对 daemon 不可见，该窗口内 `cliReady` 可能为 stale true，消费方只能当提示。
 - **`src/core/command-router.ts`**：`parseSlashCommandInvocation`（从 command-handler 搬来，逐字）+ `isSessionlessCommandInvocation`（从 daemon 搬来）+ `classifySlash`（纯函数：bot 门 → parse → 前置特判 → 透传闸 → DAEMON_COMMANDS → unknown）。决策类型与 oracle 同形。
 - **daemon 两条入口**：`parseSlashCommandInvocation` + 逐个 `if (cmd === …)` + 三个集合判定 → 一次 `classifySlash`，之后只按 `decision.kind / handler / delivery / sessionPolicy` 执行；执行代码（授权闸、预建会话、`startInitialPassthroughSession`、`deliverPassthroughToExistingSession`、`/fast` 后端门、排队激活闸）一行没动。thread 入口把 `existingDs` 与冻结的 `passthroughCliId` 提到分类之前求值。
 - **验证**：`test/legacy-oracle/slash-route-oracle.ts` 冻结今天两条入口的判定（零 src import）；`test/command-schema.test.ts` 钉 schema 推导集合 == oracle 字面量集合、help 键双语齐全、switch 的 case 与表互相覆盖；`test/command-router-oracle-diff.test.ts` 对 23 符号 × 长度 ≤ 3 × 两种分隔符（49,749 串）× 9 个入口/相位组合 × 3 种透传配置 × 2 种发送方 ≈ 269 万次求值断言逐字相等（Bun 下 1.2s），INTENTIONAL 名单为空；22 个路由层测试文件不改语义直接通过（唯一改动是 `dashboard-attention-signals` 源码顺序守卫的标记从 `parseSlashCommandInvocation` 换成 `classifySlash(`）。

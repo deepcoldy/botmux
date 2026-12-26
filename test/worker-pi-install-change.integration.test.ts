@@ -86,7 +86,7 @@ function startWorker(root: string, bin: string, sessionId: string) {
     cliId: 'pi',
     cliPathOverride: bin,
     cliSessionId: 'deadbeef-1234-4678-9abc-def0123456aa',
-    backendType: 'pty',
+    backendType: 'tmux',
     prompt: '',
     larkAppId: 'app_test',
     larkAppSecret: 'secret',

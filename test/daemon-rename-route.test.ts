@@ -101,6 +101,7 @@ const mocks = vi.hoisted(() => {
     discoverRolloutSessions: vi.fn(() => [] as any[]),
     discoverAntigravitySessions: vi.fn(() => [] as any[]),
     scanMultipleProjects: vi.fn(() => [] as any[]),
+    topicStartModelAvailable: true,
     getAvailableBots: vi.fn(async () => [] as any[]),
     downloadResources: vi.fn(async () => ({ attachments: [], needLogin: false })),
     runAutoWorktreeCommit: vi.fn(async (deps: any) => {
@@ -116,7 +117,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => {
   return { Client: FakeClient };
 });
 
-vi.mock('node-pty', () => ({
+vi.mock('../src/utils/pty.js', () => ({
   spawn: vi.fn(() => ({
     onData: vi.fn(),
     onExit: vi.fn(),
@@ -223,6 +224,15 @@ vi.mock('../src/im/lark/card-handler.js', async () => {
   return { ...actual, runAutoWorktreeCommit: mocks.runAutoWorktreeCommit };
 });
 
+vi.mock('../src/im/lark/topic-start-card.js', async importOriginal => {
+  const actual = await importOriginal<typeof import('../src/im/lark/topic-start-card.js')>();
+  return {
+    ...actual,
+    topicStartCanChooseModel: (...args: Parameters<typeof actual.topicStartCanChooseModel>) =>
+      mocks.topicStartModelAvailable && actual.topicStartCanChooseModel(...args),
+  };
+});
+
 vi.mock('../src/im/lark/identity-cache.js', async () => {
   const actual = await vi.importActual<any>('../src/im/lark/identity-cache.js');
   return { ...actual, resolveSender: (...args: any[]) => mocks.resolveSender(...args) };
@@ -237,6 +247,7 @@ import { __testOnly_resetBotRegistry, getBot, loadBotConfigs, registerBot } from
 import { invalidateGlobalConfigCache } from '../src/global-config.js';
 import { localeForBot, t } from '../src/i18n/index.js';
 import { sessionAnchorId, sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import { __testOnly_setCascadeTiming } from '../src/core/cli-idle-wait.js';
 import { recordBotUnionId } from '../src/services/bot-union-ids-store.js';
 import {
@@ -1098,7 +1109,7 @@ describe('/rename production routing — must not pre-create a session (review P
     mocks.getChatMode.mockResolvedValue('group');
     mocks.getChatNameAndMode.mockResolvedValue({ name: null, mode: 'group' });
     mocks.sessions.clear();
-    mocks.forkWorker.mockImplementation((ds: any, _input?: any, _resume?: any, opts?: any) => {
+    mocks.forkWorker.mockReset().mockImplementation((ds: any, _input?: any, _resume?: any, opts?: any) => {
       ds.worker = { killed: false, send: vi.fn() };
       opts?.onAdmission?.('accepted');
       return true;
@@ -1119,6 +1130,7 @@ describe('/rename production routing — must not pre-create a session (review P
       return { ok: true as const, outcome: 'closed' as const, alreadyClosed: true, known: false };
     });
     mocks.scanMultipleProjects.mockReturnValue([]);
+    mocks.topicStartModelAvailable = true;
     mocks.discoverAdoptableSessions.mockReturnValue([]);
     mocks.discoverAdoptableZellijSessions.mockReturnValue([]);
     mocks.discoverClaudeFamilySessions.mockReturnValue([]);
@@ -2323,9 +2335,16 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
   });
 
+  function readTopicStartControl(card: any, name: string): any {
+    const form = card.body?.elements?.find((element: any) => element.tag === 'form' && element.name === 'topic_start');
+    const control = form?.elements?.find((element: any) => element.name === name);
+    expect(control, `startup form control ${name}`).toBeDefined();
+    return control;
+  }
+
   it('offers recent workspaces from the same human and group when a real topic opens', async () => {
     const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
-      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true, topicStartConfirm: true });
     bot.resolvedAllowedUsers = [OWNER];
     const order = ['other', 'first', 'second', 'foreign', 'third', 'fourth', 'other-bot', 'new', 'other-assistant'];
     mocks.scanMultipleProjects.mockReturnValue(order.map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
@@ -2353,16 +2372,18 @@ describe('/rename production routing — must not pre-create a session (review P
     const root = 'om_recent_picker';
     await handleNewTopic(makeEventData(root, '/t'), makeCtx(root, root));
     const card = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
-    const switches = card.elements.flatMap((e: any) => e.actions ?? []).filter((e: any) => e.value?.key === 'repo_switch');
-    expect(switches).toHaveLength(2);
-    expect(switches[0].options.map((o: any) => o.value)).toEqual(['/tmp/first', '/tmp/second', '/tmp/third']);
-    expect(switches[0].value.root_id).toBe(root);
-    expect(switches[1].options.map((o: any) => o.value)).toEqual(order.map(n => '/tmp/' + n));
+    const repoSelect = readTopicStartControl(card, 'topic_start_repo');
+    const values = repoSelect.options.map((option: any) => option.value as string)
+      .filter((value: string) => value !== '__default__');
+    expect(values.slice(0, 3)).toEqual(['/tmp/first', '/tmp/second', '/tmp/third']);
+    expect(values.slice(3)).toEqual(order.filter(name => !['first', 'second', 'third'].includes(name)).map(name => '/tmp/' + name));
+    expect(values).toHaveLength(order.length);
+    expect(readTopicStartControl(card, 'topic_start_submit').value.root_id).toBe(root);
   });
 
   it('still sends the full workspace picker when recent history cannot be read', async () => {
     const bot = registerBot({ larkAppId: APP, larkAppSecret: 'test', cliId: 'codex',
-      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true });
+      allowedUsers: [OWNER], workingDirs: ['/tmp'], disableStreamingCard: true, topicStartConfirm: true });
     bot.resolvedAllowedUsers = [OWNER];
     mocks.scanMultipleProjects.mockReturnValue(['one', 'two'].map(name => ({ name, path: '/tmp/' + name, type: 'repo', branch: 'main' })));
     const store = await import('../src/services/session-store.js');
@@ -2371,8 +2392,11 @@ describe('/rename production routing — must not pre-create a session (review P
       const root = 'om_recent_unavailable';
       await handleNewTopic(makeEventData(root, '/t'), makeCtx(root, root));
       const card = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
-      const switches = card.elements.flatMap((e: any) => e.actions ?? []).filter((e: any) => e.value?.key === 'repo_switch');
-      expect(switches.map((s: any) => s.options.map((o: any) => o.value))).toEqual([['/tmp/one', '/tmp/two']]);
+      const repoSelect = readTopicStartControl(card, 'topic_start_repo');
+      const values = repoSelect.options.map((option: any) => option.value as string)
+        .filter((value: string) => value !== '__default__');
+      expect(values).toEqual(['/tmp/one', '/tmp/two']);
+      expect(readTopicStartControl(card, 'topic_start_submit').value.root_id).toBe(root);
     } finally { history.mockRestore(); }
   });
 
@@ -2384,6 +2408,7 @@ describe('/rename production routing — must not pre-create a session (review P
       allowedUsers: [OWNER],
       workingDirs: ['/tmp'],
       disableStreamingCard: true,
+      topicStartConfirm: true,
     });
     bot.resolvedAllowedUsers = [OWNER];
     mocks.scanMultipleProjects.mockReturnValue([{
@@ -2411,17 +2436,22 @@ describe('/rename production routing — must not pre-create a session (review P
       'interactive',
       true,
     ]);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
     const picker = JSON.parse(String(mocks.replyMessage.mock.calls[0]?.[2]));
-    expect(JSON.stringify(picker)).toContain('"key":"repo_switch"');
-    expect(JSON.stringify(picker)).toContain('"root_id":"om_bare_force_topic_picker"');
-    expect(JSON.stringify(picker)).toContain('"value":"/tmp"');
+    const repoSelect = readTopicStartControl(picker, 'topic_start_repo');
+    expect(repoSelect.options.map((option: any) => option.value)).toContain('/tmp');
+    expect(readTopicStartControl(picker, 'topic_start_submit').value).toMatchObject({
+      action: 'topic_start_submit',
+      root_id: 'om_bare_force_topic_picker',
+      session_id: ds?.session.sessionId,
+    });
   });
 
-  it('no pinned cwd + no projects + bare `/t` waits without creating an empty Session', async () => {
+  it('bare `/t` waits without creating a session when neither repositories nor model selection are available', async () => {
     const bot = registerBot({
       larkAppId: APP,
       larkAppSecret: 's',
-      cliId: 'codex',
+      cliId: 'dsh-tui',
       allowedUsers: [OWNER],
       workingDirs: ['/tmp'],
       disableStreamingCard: true,
@@ -2752,6 +2782,108 @@ describe('/rename production routing — must not pre-create a session (review P
     expect(mocks.sendEphemeralCard).not.toHaveBeenCalled();
   });
 
+  it('command precreate keeps a selected runtime lane when no active session exists', async () => {
+    mkdirSync(mocks.dataDir, { recursive: true });
+    const topicRoot = 'om_personal_lane_precreate_topic';
+    const messageId = 'om_personal_lane_precreate_command';
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(topicRoot, 'unrestricted');
+    const event = makeEventData(messageId, '/status', topicRoot);
+    event.message.thread_id = 'omt_personal_lane_precreate';
+
+    await handleThreadReply(event, {
+      ...makeCtx(topicRoot, messageId),
+      runtimeRoutingAnchor,
+      personalSubstituteSessionLane: 'unrestricted',
+      replyRootId: topicRoot,
+    });
+
+    const created = activeSessions.get(sessionKey(runtimeRoutingAnchor, APP));
+    expect(created).toBeDefined();
+    expect(created?.session.personalSubstituteSessionLane).toBe('unrestricted');
+    expect(activeSessions.has(sessionKey(topicRoot, APP))).toBe(false);
+    expect(created?.runtimeRoutingAnchor).toBe(runtimeRoutingAnchor);
+    const statusReply = mocks.replyMessage.mock.calls.find(call =>
+      typeof call[2] === 'string' && call[2].includes('Session:'))!;
+    expect(statusReply).toBeDefined();
+    expect(statusReply.slice(0, 2)).toEqual([APP, topicRoot]);
+    expect(statusReply[2]).toContain(`Session: ${created!.session.sessionId}`);
+    expect(statusReply[2]).not.toContain('personal-substitute:');
+  });
+
+  it('personal-substitute `/status` selects the lane session but replies at the visible topic', async () => {
+    const topicRoot = 'om_personal_lane_status_topic';
+    const messageId = 'om_personal_lane_status_command';
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(topicRoot, 'unrestricted');
+    const lane = seedThreadSession(topicRoot, 'owner lane');
+    activeSessions.delete(sessionKey(topicRoot, APP));
+    lane.session.sessionId = 'sess-owner-lane';
+    lane.session.personalSubstituteSessionLane = 'unrestricted';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    activeSessions.set(sessionKey(runtimeRoutingAnchor, APP), lane);
+    const legacy = seedThreadSession(topicRoot, 'legacy visible session');
+    legacy.session.sessionId = 'sess-legacy-visible';
+    const event = makeEventData(messageId, '/status', topicRoot);
+    event.message.thread_id = 'omt_personal_lane_status';
+
+    await handleThreadReply(event, {
+      ...makeCtx(topicRoot, messageId),
+      runtimeRoutingAnchor,
+      replyRootId: topicRoot,
+    });
+
+    const statusReply = mocks.replyMessage.mock.calls.find(call =>
+      typeof call[2] === 'string' && call[2].includes('Session:'))!;
+    expect(statusReply.slice(0, 5)).toEqual([
+      APP,
+      topicRoot,
+      expect.stringContaining('Session: sess-owner-lane'),
+      'text',
+      true,
+    ]);
+    expect(statusReply[2]).not.toContain('sess-legacy-visible');
+    expect(statusReply[2]).not.toContain('personal-substitute:');
+  });
+
+  it('personal-substitute `/close` closes only the selected lane and keeps its reply visible', async () => {
+    const topicRoot = 'om_personal_lane_close_topic';
+    const messageId = 'om_personal_lane_close_command';
+    const runtimeRoutingAnchor = personalSubstituteSessionRoutingAnchor(topicRoot, 'read-only');
+    const lane = seedThreadSession(topicRoot, 'read only lane');
+    activeSessions.delete(sessionKey(topicRoot, APP));
+    lane.session.sessionId = 'sess-read-only-lane';
+    lane.session.personalSubstituteSessionLane = 'read-only';
+    lane.runtimeRoutingAnchor = runtimeRoutingAnchor;
+    activeSessions.set(sessionKey(runtimeRoutingAnchor, APP), lane);
+    const legacy = seedThreadSession(topicRoot, 'legacy visible session');
+    legacy.session.sessionId = 'sess-legacy-close-survivor';
+    const event = makeEventData(messageId, '/close', topicRoot);
+    event.message.thread_id = 'omt_personal_lane_close';
+
+    await handleThreadReply(event, {
+      ...makeCtx(topicRoot, messageId),
+      runtimeRoutingAnchor,
+      replyRootId: topicRoot,
+    });
+
+    expect(mocks.closeWorkerPoolSession).toHaveBeenCalledWith(
+      'sess-read-only-lane',
+      expect.objectContaining({ explicitClose: true, onArchiveError: expect.any(Function) }),
+    );
+    expect(mocks.closeWorkerPoolSession).not.toHaveBeenCalledWith(
+      'sess-legacy-close-survivor',
+      expect.anything(),
+    );
+    expect(activeSessions.has(sessionKey(runtimeRoutingAnchor, APP))).toBe(false);
+    expect(activeSessions.get(sessionKey(topicRoot, APP))).toBe(legacy);
+    expect(mocks.replyMessage.mock.calls[0]?.slice(0, 5)).toEqual([
+      APP,
+      topicRoot,
+      expect.any(String),
+      'interactive',
+      true,
+    ]);
+  });
+
   it('thread-scope `/close` keeps its existing in-thread confirmation route', async () => {
     const topicRoot = 'om_thread_scope_close_topic';
     const messageId = 'om_thread_scope_close_command';
@@ -2867,6 +2999,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('card-off no-project fallback + `/t /goal ...` seeds the thread before the initial raw fork', async () => {
+    mocks.topicStartModelAvailable = false;
     const bot = registerBot({
       larkAppId: APP,
       larkAppSecret: 's',
@@ -3413,6 +3546,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('new topic: passes the accepted Lark message id into the first worker', async () => {
+    getBot(APP).config.defaultWorkingDir = '/tmp';
     process.env.BOTMUX_WORKFLOW_ENABLED = 'true';
     try {
       await handleNewTopic(
@@ -3792,6 +3926,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('keeps the no-project text fallback gated until its queued activation ACK', async () => {
+    mocks.topicStartModelAvailable = false;
     const anchor = 'om_no_project_text_cutpoint';
     const openingToken = 'token-no-project-text';
     const send = vi.fn();
@@ -3854,6 +3989,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('keeps the no-project raw fallback gated through raw text-to-Enter ACK', async () => {
+    mocks.topicStartModelAvailable = false;
     const anchor = 'om_no_project_raw_cutpoint';
     const openingToken = 'token-no-project-raw';
     const rawOpening = '/goal OPENING_RAW_N';
@@ -3920,6 +4056,7 @@ describe('/rename production routing — must not pre-create a session (review P
   });
 
   it('wakes a startup-circuited raw activation on new input without releasing its ACK gate', async () => {
+    mocks.topicStartModelAvailable = false;
     const anchor = 'om_raw_circuit_recovery';
     const raw = '/goal OPENING_RAW_N';
     const token = 'raw-circuit-token';
@@ -5424,6 +5561,28 @@ describe('document comment canonical ownership and single-flight delivery', () =
     removeDocSubscription(config.session.dataDir, APP, sub.fileToken);
   });
 
+  it('pins the doc-watch bound directory on a dead-worker refork so default-follow cannot override it', async () => {
+    // A session that had been following the bot default carries source
+    // 'bot-default'. The /watch-comment --dir binding is an explicit choice;
+    // the prewarm write must reclassify it as pinned instead of leaving the
+    // stale source that makes the next cold fork re-resolve the default.
+    const fileToken = `doc-prewarm-pin-${Date.now()}`;
+    const sub = { ...docSub(fileToken), workingDir: '/data00/projects/doc-repo' };
+    const ds = seedThreadSession(sub.sessionAnchor, 'prewarm pin');
+    const defaultDir = `/opt/botmux/versions/${'a'.repeat(40)}/bots/assistant`;
+    ds.workingDir = defaultDir;
+    ds.session.workingDir = defaultDir;
+    ds.session.workingDirSource = 'bot-default';
+    mocks.forkWorker.mockClear();
+
+    await expect(prewarmDocCommentSession(ds, sub)).resolves.toBeUndefined();
+
+    expect(ds.session.workingDir).toBe('/data00/projects/doc-repo');
+    expect(ds.session.workingDirSource).toBe('pinned');
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    removeDocSubscription(config.session.dataDir, APP, fileToken);
+  });
+
   it('hands concurrent replies on one new comment thread to a single auto-created session', async () => {
     const fileToken = `doc-same-thread-${Date.now()}`;
     const sub = docNativeSub(fileToken);
@@ -5550,6 +5709,51 @@ describe('document comment canonical ownership and single-flight delivery', () =
     expect(activeSessions.has(sessionKey(`doc:${fileToken}:comment-rebound`, APP))).toBe(false);
     removeDocSubscription(config.session.dataDir, APP, fileToken);
   });
+
+  it.each([true, null] as const)(
+    'rechecks routing after bot edit-auth resolves %s even when the subscription rebinds mid-await',
+    async authResult => {
+      const fileToken = `doc-auth-rebind-${String(authResult)}-${Date.now()}`;
+      const sub = docSub(fileToken);
+      const oldDs = seedThreadSession(sub.sessionAnchor, 'auth rebind old');
+      const oldSend = vi.fn();
+      oldDs.worker = { killed: false, send: oldSend } as any;
+      bindSubToSession(sub, oldDs);
+
+      const docCommentMod = await import('../src/im/lark/doc-comment.js');
+      let resolveAuth!: (value: boolean | null) => void;
+      const authGate = new Promise<boolean | null>(resolve => { resolveAuth = resolve; });
+      const authSpy = vi.spyOn(docCommentMod, 'canBotEditDoc').mockReturnValue(authGate);
+
+      const suffix = `authrebind-${String(authResult)}`;
+      const turnId = `reply-${suffix}`;
+      const delivery = handleDocComment({ ...docCtx(sub, suffix), authorOpenId: OWNER, mentionsSelf: true });
+      try {
+        await vi.waitFor(() => expect(authSpy).toHaveBeenCalled());
+
+        // Rebind the subscription to a fresh session while the auth probe is in flight.
+        const newDs = seedThreadSession(`om_auth_rebound_${fileToken}`, 'auth rebind new');
+        const newSend = vi.fn();
+        newDs.worker = { killed: false, send: newSend } as any;
+        bindSubToSession(sub, newDs);
+
+        resolveAuth(authResult);
+
+        await expect(delivery).resolves.toBe(true);
+        // The stale session must not have persisted this turn's CLI input before the
+        // rebound route was detected (the routing/subscription re-check must run
+        // unconditionally after the auth await, not only on authoritative false).
+        expect(oldDs.session.lastCliInputTurnId).not.toBe(turnId);
+        expect(oldDs.session.lastUserPrompt).toBeUndefined();
+        expect(oldSend).not.toHaveBeenCalled();
+        // The retried turn is delivered on the new session.
+        await vi.waitFor(() => expect(newSend).toHaveBeenCalled());
+      } finally {
+        authSpy.mockRestore();
+        removeDocSubscription(config.session.dataDir, APP, fileToken);
+      }
+    },
+  );
 
   it('keeps a live-worker comment accepted when post-send projection fails', async () => {
     const fileToken = `doc-live-projection-${Date.now()}`;

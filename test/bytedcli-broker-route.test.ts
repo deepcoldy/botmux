@@ -177,8 +177,20 @@ it('hard deadline during post-result recheck retains the settled upstream',async
   }finally{releaseRecheck();}
 },15000);
 it('session retirement aborts a request waiting inside the executor',async()=>{
-  const f=fixture({wait:true});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
-  const pending=post(body);await f.entered;await ipc.retireBytedcliSession('s-broker');await pending;expect(f.aborted()).toBe(true);
+  // This case owns cancellation through retirement; do not let the fixture's
+  // 1s deadline (used by the deadline cases above) win before the executor starts.
+  // A signed relay peer also keeps the host's process/socket scan latency out of
+  // this lifecycle assertion while preserving the real HTTP and broker path.
+  const f=fixture({wait:true,relay:true,deadlineMs:60_000});ipc=await startIpcServer({port:0,host:'127.0.0.1',authRequired:true,bytedcliBroker:f.broker});
+  const token=createProtectedLoopbackProxyAttestation('ab'.repeat(32),{sessionId:'s-broker',serviceId:'bytedcli-exec',workerGeneration:1,turnId:'turn-A',peer:{pid:321,procStart:'123456'},method:'POST',path:'/api/bytedcli-exec',headers:{'content-type':'application/json'},body:Buffer.from(JSON.stringify(body))});
+  const pending=post(body,{[PROTECTED_LOOPBACK_ATTESTATION_HEADER]:token});
+  const executorEntered=await Promise.race([f.entered.then(()=>true),pending.then(()=>false)]);
+  if(!executorEntered){
+    const response=await pending;throw new Error(`executor was not entered: HTTP ${response.status} ${await response.text()}`);
+  }
+  await ipc.retireBytedcliSession('s-broker');
+  const response=await pending;expect(response.status).toBe(403);
+  expect(await response.json()).toMatchObject({outcome:'rejected',errorCode:'cancelled'});expect(f.aborted()).toBe(true);
 });
 
 it('production route refuses an active strict worker with no actual containment record',async()=>{

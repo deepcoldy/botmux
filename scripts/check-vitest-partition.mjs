@@ -45,12 +45,11 @@ export const TRIGGER_SCRIPT_REL = 'scripts/ci-binary-trigger.mjs';
 export const CHECKER_REL = 'scripts/check-vitest-partition.mjs';
 
 /**
- * Hard ratchet for the Vitest-only partition. Reducing the list is always
- * allowed; growing past the post-Wave-1 snapshot fails the required build gate.
- * An intentional future exception must lower migration debt first or explicitly
- * change this reviewed boundary together with its justification.
+ * Hard zero ratchet for the completed Vitest-only migration. Any new deferred
+ * file fails the required build; add a Bun-compatible dependency seam instead
+ * of reopening the Vitest-only partition.
  */
-export const VITEST_ONLY_ALLOWLIST_MAX_FILES = 401;
+export const VITEST_ONLY_ALLOWLIST_MAX_FILES = 0;
 
 /**
  * @param {readonly string[]} allowlist

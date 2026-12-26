@@ -5,6 +5,7 @@ export type SubstituteTargetResolution = {
   ok?: boolean;
   appId?: string;
   openId?: string;
+  unionId?: string;
   name?: string;
   avatarUrl?: string;
   reason?: 'cross_app_open_id' | 'not_visible' | 'resolve_failed' | 'unresolvable';

@@ -10,6 +10,7 @@ import {
 } from 'react';
 import {
   formatWorkbenchRelativeTime,
+  localizePreviewSecurityNotice,
   workbenchExternalTerminalHref,
   workbenchPreviewHref,
   workbenchSessionTitle,
@@ -38,6 +39,8 @@ import {
   type TerminalWriteAction,
 } from './agent-workbench-terminal-control.js';
 import type { WorkbenchCapabilities } from './agent-workbench-capabilities.js';
+import { controlCsrfHeaders } from './control-csrf.js';
+import { openSessionWebLink } from './sessions.js';
 // 触屏鉴权契约只有一份实现，终端面板和会话坞共用（P1-17）。
 import { useTerminalViewLink, useTouchEnvironment } from './agent-workbench-touch.js';
 import {
@@ -49,6 +52,8 @@ import {
   WorkbenchTermStyleSegment,
   useWorkbenchAppearance,
 } from './agent-workbench-appearance-menu.js';
+import { useDashboardLocale, useT } from './react-hooks.js';
+import { t } from './ui.js';
 
 interface PaneCommonProps {
   session: WorkbenchSessionRow;
@@ -269,18 +274,18 @@ function browserHref(): string | undefined {
   }
 }
 
-function apiErrorText(error: unknown): string {
+function apiErrorText(error: unknown, tr: typeof t = t): string {
   if (error instanceof WorkbenchApiError) {
-    const known: Record<string, string> = {
-      authentication_required: '需要登录认证',
-      session_not_active: '会话已不再活跃',
-      daemon_offline: '所属 daemon 已离线',
-      terminal_unavailable: '终端不可用',
-      control_busy: '另一个浏览器正在控制该终端',
-      preview_not_registered: '未注册网页预览',
-      control_request_timeout: '控制权请求超时',
-    };
-    return known[error.code] ?? error.code.replaceAll('_', ' ');
+    switch (error.code) {
+      case 'authentication_required': return tr('workbench.apiError.authRequired');
+      case 'session_not_active': return tr('workbench.apiError.sessionNotActive');
+      case 'daemon_offline': return tr('workbench.apiError.daemonOffline');
+      case 'terminal_unavailable': return tr('workbench.apiError.terminalUnavailable');
+      case 'control_busy': return tr('workbench.apiError.controlBusy');
+      case 'preview_not_registered': return tr('workbench.apiError.previewNotRegistered');
+      case 'control_request_timeout': return tr('workbench.apiError.controlRequestTimeout');
+      default: return error.code.replaceAll('_', ' ');
+    }
   }
   return error instanceof Error ? error.message : String(error);
 }
@@ -344,6 +349,7 @@ export type { TerminalPaneControlMode };
  * 离开它；对读屏用户来说，这一屏也确实是此刻该被读出来的东西。
  */
 function TerminalControlUnknown(props: { onRetry(): void }): React.JSX.Element {
+  const tr = useT();
   const ref = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     try { ref.current?.focus?.(); } catch { /* 没有 DOM 的宿主（SSR / 组件测试） */ }
@@ -356,14 +362,14 @@ function TerminalControlUnknown(props: { onRetry(): void }): React.JSX.Element {
       role="status"
     >
       <span aria-hidden="true">◇</span>
-      <strong>控制权状态未知</strong>
-      <p>没有拿到确认，这块终端可能仍然可写。已断开终端画面挡住输入，正在重新确认。</p>
-      <button type="button" onClick={props.onRetry}>立即重试</button>
+      <strong>{tr('workbench.terminal.controlUnknownTitle')}</strong>
+      <p>{tr('workbench.terminal.controlUnknownDesc')}</p>
+      <button type="button" onClick={props.onRetry}>{tr('workbench.terminal.retryNow')}</button>
     </div>
   );
 }
 
-export function TerminalPane(props: PaneCommonProps & {
+type TerminalPaneProps = PaneCommonProps & {
   location: WorkbenchTerminalLocation | null;
   /** 这块面板是按哪个意图挂起来的，**两态**：
    *    false     行内「终端」的只读打开 → 还攥着租约就还回去；
@@ -385,7 +391,31 @@ export function TerminalPane(props: PaneCommonProps & {
   /** 同上，注入「这块 iframe 自报能不能写」的读数源（生产走
    *  `readTerminalFrameWrite`，读终端页同源的 `wsHasWrite`）。 */
   readFrameWrite?: (frame: HTMLIFrameElement | null) => TerminalFrameWrite;
-}): React.JSX.Element {
+};
+
+export function TerminalPane(props: TerminalPaneProps): React.JSX.Element {
+  const tr = useT();
+  if (props.session.nativeSessionWeb && props.session.status !== 'closed') {
+    const canOpen = props.authenticated && props.capabilities.canControl;
+    return (
+      <section className="wb-pane wb-terminal-pane" aria-label={tr('workbench.terminal.paneAria')}>
+        <div className="wb-pane-empty">
+          {canOpen ? (
+            <button type="button" onClick={event => void openSessionWebLink(() => fetch(
+              `/api/sessions/${encodeURIComponent(props.session.sessionId)}/control/takeover?target=native`,
+              { method: 'POST', headers: controlCsrfHeaders() },
+            ), event.currentTarget)}>{tr('workbench.terminal.takeover')}</button>
+          ) : <p>{tr('workbench.terminal.nativeNoPermission')}</p>}
+        </div>
+      </section>
+    );
+  }
+  return <PtyTerminalPane {...props} />;
+}
+
+function PtyTerminalPane(props: TerminalPaneProps): React.JSX.Element {
+  const tr = useT();
+  const dashboardLocale = useDashboardLocale();
   // 控制权的唯一状态机。散着的 useState 版本让观察轮询和写操作共用一个
   // generation，15 秒一发的轮询会把在途写的回执丢掉；失败又一律乐观压成只读。
   const [model, dispatch] = useReducer(terminalControlReducer, undefined, initialTerminalControlModel);
@@ -732,9 +762,9 @@ export function TerminalPane(props: PaneCommonProps & {
   // 徽标只说有依据的话。首屏 GET 还在飞时说「只读」是最容易被信以为真的一句假话：
   // 同一个登录留下的写租约会让这块 iframe 真的可以打字（详见状态机文件里 loading
   // 那条注释），所以 loading 有自己的说法，不借用只读。
-  const status = controlled ? '可输入'
-    : paneMode === 'unknown' ? '未知'
-      : paneMode === 'loading' ? '检查中' : '只读';
+  const status = controlled ? tr('workbench.terminal.status.writable')
+    : paneMode === 'unknown' ? tr('workbench.terminal.status.unknown')
+      : paneMode === 'loading' ? tr('workbench.terminal.status.checking') : tr('workbench.terminal.status.readonly');
   const chipClass = controlled ? 'is-controlled'
     : paneMode === 'unknown' ? 'is-unknown'
       : paneMode === 'loading' ? 'is-checking' : 'is-readonly';
@@ -770,8 +800,9 @@ export function TerminalPane(props: PaneCommonProps & {
   useEffect(() => {
     onControlModeChange?.({ sessionId, mode: paneMode, fixed, toggleOnly, busy });
   }, [busy, fixed, onControlModeChange, paneMode, sessionId, toggleOnly]);
+  const timeLocale = dashboardLocale === 'en' ? 'en' : 'zh-CN';
   const expires = controlled && control?.expiresAt
-    ? formatWorkbenchRelativeTime(control.expiresAt, props.now, 'zh-CN')
+    ? formatWorkbenchRelativeTime(control.expiresAt, props.now, timeLocale)
     : null;
 
   return (
@@ -780,29 +811,29 @@ export function TerminalPane(props: PaneCommonProps & {
       // 外壳那圈安全边距的底色 = 这一刻真正渲染出来的 xterm 底色（同一个
       // workbenchTermTheme 也在往 iframe 里推），经典渲染下才不会露出一圈更黑的边。
       style={workbenchTermCanvasStyle(appearance.termStyle, skin) as CSSProperties}
-      aria-label="终端面板"
+      aria-label={tr('workbench.terminal.paneAria')}
     >
       <header className="wb-pane-titlebar">
         <div className="wb-pane-identity">
           <span className="wb-pane-glyph" aria-hidden="true">›_</span>
-          <strong>终端</strong>
+          <strong>{tr('workbench.terminal.title')}</strong>
           <span className={`wb-mode-chip ${chipClass}`}>
             <span aria-hidden="true">{chipGlyph}</span>{status}
           </span>
-          {expires ? <span className="wb-lease-time">{`${expires}到期`}</span> : null}
+          {expires ? <span className="wb-lease-time">{tr('workbench.terminal.leaseExpires', { time: expires })}</span> : null}
         </div>
         {/* 「阅读｜经典」就近可切；与右边那组终端操作隔开、不共板——它们不是同一组操作。 */}
         <WorkbenchTermStyleSegment termStyle={appearance.termStyle} />
         <div className="wb-pane-actions">
-          {frameUrl ? <a href={frameUrl} target="_blank" rel="noopener noreferrer">新标签页打开</a> : null}
+          {frameUrl ? <a href={frameUrl} target="_blank" rel="noopener noreferrer">{tr('workbench.pane.openInNewTab')}</a> : null}
           {/* 触屏不给接管按钮：那边挂的是 viewToken 通道，没有租约可接管/可释放，
               摆出来只会让人反复点。canControl=false（平台 teammate/guest 等）同样不给：
               那个入口点了只会 403（P1-4，服务端投影的最小能力集）。
               busy 期间禁用：写在途时再点一次只会再发一条 POST，第一条的租约没人管。 */}
           {canSwitchMode ? (
             controlled
-              ? <button type="button" disabled={busy} onClick={() => void mutate('release')}>释放输入</button>
-              : <button type="button" disabled={busy} onClick={() => void mutate('takeover')}>接管输入</button>
+              ? <button type="button" disabled={busy} onClick={() => void mutate('release')}>{tr('workbench.terminal.release')}</button>
+              : <button type="button" disabled={busy} onClick={() => void mutate('takeover')}>{tr('workbench.terminal.takeover')}</button>
           ) : null}
         </div>
       </header>
@@ -811,31 +842,33 @@ export function TerminalPane(props: PaneCommonProps & {
             会被前置代理补成可写（#960），一口咬定「手机端只读」会与用户实际能打字
             的事实相矛盾；读不出来时才退回保守说法，并说清依据在终端页自己身上。 */}
         {touch ? (controlled
-          ? '当前身份在手机端也可直接输入。'
+          ? tr('workbench.terminal.feedback.touchWritable')
           : paneMode === 'unknown'
-            ? '只读链接查看中，能否输入以终端页内的提示为准。'
-            : '只读查看中。手机端为只读视图，需要输入请在电脑上操作。')
-          : model.phase === 'loading' ? '正在检查终端权限…'
-            : model.phase === 'taking-over' ? '正在接管输入…'
-              : model.phase === 'releasing' ? '正在释放输入…'
+            ? tr('workbench.terminal.feedback.touchUnknown')
+            : tr('workbench.terminal.feedback.touchReadonly'))
+          : model.phase === 'loading' ? tr('workbench.terminal.feedback.checking')
+            : model.phase === 'taking-over' ? tr('workbench.terminal.feedback.takingOver')
+              : model.phase === 'releasing' ? tr('workbench.terminal.feedback.releasing')
                 // 失败要连着「现在怎么办」一起说：只报错不说状态，用户会以为界面
                 // 上写的只读就是真的（P1-3）。
-                : model.error ? `${model.error.text}${model.phase === 'unknown' ? '；控制权状态未知，正在重新确认…' : ''}`
-                  : model.phase === 'unknown' ? '控制权状态未知，正在重新确认…'
-                    : control?.fixed ? '平台所有者身份已登录，可直接输入。'
-                      : controlled ? '已接管，可键盘输入。'
+                : model.error ? (model.phase === 'unknown'
+                  ? tr('workbench.terminal.feedback.errorUnknown', { error: model.error.text })
+                  : model.error.text)
+                  : model.phase === 'unknown' ? tr('workbench.terminal.feedback.unknown')
+                    : control?.fixed ? tr('workbench.terminal.feedback.fixedOwner')
+                      : controlled ? tr('workbench.terminal.feedback.controlled')
                         // 没有接管能力的身份别劝人去点一个根本没渲染的按钮。
-                        : props.authenticated && props.capabilities.canControl ? '只读查看中，点「接管输入」可操作。'
-                          : props.authenticated ? '只读查看中，当前身份不可接管输入。'
-                            : '只读查看。登录 Dashboard 后可接管。'}
+                        : props.authenticated && props.capabilities.canControl ? tr('workbench.terminal.feedback.readonlyCanTakeover')
+                          : props.authenticated ? tr('workbench.terminal.feedback.readonlyNoPermission')
+                            : tr('workbench.terminal.feedback.readonlyUnauth')}
       </div>
       <div className="wb-pane-frame-shell">
         {externalTerminalUrl ? (
           <div className="wb-pane-empty">
             <span aria-hidden="true">↗</span>
-            <strong>外部 Riff 终端</strong>
-            <p>该后端不在工作台面板内展示。</p>
-            <a href={externalTerminalUrl} target="_blank" rel="noopener noreferrer">打开外部终端</a>
+            <strong>{tr('workbench.terminal.externalTitle')}</strong>
+            <p>{tr('workbench.terminal.externalDesc')}</p>
+            <a href={externalTerminalUrl} target="_blank" rel="noopener noreferrer">{tr('workbench.terminal.openExternal')}</a>
           </div>
         ) : frameUrl ? (
           <>
@@ -850,7 +883,7 @@ export function TerminalPane(props: PaneCommonProps & {
                 ref={frameRef}
                 className="wb-pane-frame"
                 src={frameUrl}
-                title={`终端 — ${workbenchSessionTitle(props.session)}`}
+                title={tr('workbench.terminal.iframeTitle', { title: workbenchSessionTitle(props.session) })}
                 allow="clipboard-read; clipboard-write"
                 referrerPolicy="no-referrer"
                 onLoad={onFrameLoad}
@@ -863,10 +896,10 @@ export function TerminalPane(props: PaneCommonProps & {
             {frameWatch.blocked && !frameWithheld ? (
               <div className="wb-pane-empty wb-ws-blocked" role="status">
                 <span aria-hidden="true">⚠</span>
-                <strong>终端实时连接未建立</strong>
-                <p>当前浏览器环境限制了非加密的实时连接（iOS 内常见）。可尝试用系统浏览器打开，或在电脑上查看。</p>
-                <a href={frameUrl} target="_blank" rel="noopener">在浏览器中打开</a>
-                <p>飞书内可通过右上角 ⋯ 菜单选择「在浏览器打开」。</p>
+                <strong>{tr('workbench.terminal.wsBlockedTitle')}</strong>
+                <p>{tr('workbench.terminal.wsBlockedDesc')}</p>
+                <a href={frameUrl} target="_blank" rel="noopener">{tr('workbench.terminal.openInBrowser')}</a>
+                <p>{tr('workbench.terminal.wsBlockedFeishuTip')}</p>
               </div>
             ) : null}
             {/* 控制权状态未知、而这块 iframe 可能仍然可写（回执丢了、首屏读不到）：
@@ -877,16 +910,16 @@ export function TerminalPane(props: PaneCommonProps & {
             {!masked && withheldWhileChecking ? (
               <div className="wb-pane-empty wb-control-checking" role="status">
                 <span aria-hidden="true">⋯</span>
-                <strong>正在确认终端控制权</strong>
-                <p>确认之前先不接入终端画面，避免在不知道能不能写的情况下把输入打进去。</p>
+                <strong>{tr('workbench.terminal.checkingTitle')}</strong>
+                <p>{tr('workbench.terminal.checkingDesc')}</p>
               </div>
             ) : null}
           </>
         ) : (touch || !props.authenticated) && !externalTerminalUrl && viewLinkPhase === 'suspended' ? (
           <div className="wb-pane-empty" role="status">
             <span aria-hidden="true">›_</span>
-            <strong>会话已挂起</strong>
-            <p>发送会话消息可唤醒终端。恢复后将自动连接。</p>
+            <strong>{tr('workbench.terminal.suspended')}</strong>
+            <p>{tr('workbench.terminal.suspendedDesc')}</p>
           </div>
         ) : (touch || !props.authenticated) && !externalTerminalUrl && terminalUrl ? (
           // A terminal exists, we just have no credential for it yet. Say so
@@ -895,21 +928,21 @@ export function TerminalPane(props: PaneCommonProps & {
           viewLinkPhase === 'failed' ? (
             <div className="wb-pane-empty" role="status">
               <span aria-hidden="true">⚠</span>
-              <strong>只读链接获取失败</strong>
-              <p>登录态可能已过期，或该会话的终端服务未注册。稍后会自动重试。</p>
-              <button type="button" onClick={retryViewLink}>重试</button>
+              <strong>{tr('workbench.terminal.viewLinkFailedTitle')}</strong>
+              <p>{tr('workbench.terminal.viewLinkFailedDesc')}</p>
+              <button type="button" onClick={retryViewLink}>{tr('workbench.terminal.retry')}</button>
             </div>
           ) : (
             <div className="wb-pane-empty" role="status">
               <span aria-hidden="true">›_</span>
-              <strong>正在获取只读终端链接…</strong>
+              <strong>{tr('workbench.terminal.viewLinkLoading')}</strong>
             </div>
           )
         ) : (
           <div className="wb-pane-empty" role="status">
             <span aria-hidden="true">□</span>
-            <strong>终端不可用</strong>
-            <p>{props.session.status === 'closed' ? '会话已关闭。' : '该会话尚未提供终端入口。'}</p>
+            <strong>{tr('workbench.terminal.unavailableTitle')}</strong>
+            <p>{props.session.status === 'closed' ? tr('workbench.terminal.closedDesc') : tr('workbench.terminal.noEntryDesc')}</p>
           </div>
         )}
       </div>
@@ -919,15 +952,21 @@ export function TerminalPane(props: PaneCommonProps & {
 
 const CLOSED_PREVIEW: PreviewInteractionState = {
   mode: 'preview',
-  label: '预览',
-  securityNotice: '交互遮罩用于防误触，不是应用级安全边界。',
+  label: 'PREVIEW',
+  securityNotice: '',
 };
 
+type WebPaneFeedback =
+  | { kind: 'locked' | 'idleLocked' | 'relocked' | 'interactive' }
+  | { kind: 'safeLocked'; error: string };
+
 export function WebPane(props: PaneCommonProps): React.JSX.Element {
+  const tr = useT();
+  const dashboardLocale = useDashboardLocale();
   const previewPath = workbenchPreviewHref(props.session);
   const [interaction, setInteraction] = useState<PreviewInteractionState>(CLOSED_PREVIEW);
   const [phase, setPhase] = useState<'loading' | 'ready' | 'busy' | 'error'>('loading');
-  const [feedback, setFeedback] = useState('预览模式已锁定。');
+  const [feedbackState, setFeedbackState] = useState<WebPaneFeedback>({ kind: 'locked' });
   const [frameGeneration, setFrameGeneration] = useState(0);
   const previousMode = useRef<'preview' | 'interactive'>('preview');
   const lastActivityAt = useRef(0);
@@ -939,11 +978,11 @@ export function WebPane(props: PaneCommonProps): React.JSX.Element {
     setInteraction(next);
     setPhase('ready');
     if (was === 'interactive' && next.mode === 'preview') {
-      setFeedback(source === 'poll' ? '长时间无操作，已重新锁定。' : '已重新锁定。');
+      setFeedbackState({ kind: source === 'poll' ? 'idleLocked' : 'relocked' });
     } else if (next.mode === 'interactive') {
-      setFeedback('已开启交互，持续操作自动续期（15 分钟）。');
+      setFeedbackState({ kind: 'interactive' });
     } else {
-      setFeedback('预览模式已锁定。');
+      setFeedbackState({ kind: 'locked' });
     }
   }, []);
 
@@ -962,7 +1001,7 @@ export function WebPane(props: PaneCommonProps): React.JSX.Element {
       if (signal?.aborted || generation !== requestGeneration.current) return;
       previousMode.current = 'preview';
       setInteraction(CLOSED_PREVIEW);
-      setFeedback(`已安全锁定：${apiErrorText(cause)}`);
+      setFeedbackState({ kind: 'safeLocked', error: apiErrorText(cause) });
       setPhase('error');
     }
   }, [applyState, previewPath, props.api, props.session.sessionId]);
@@ -1011,7 +1050,7 @@ export function WebPane(props: PaneCommonProps): React.JSX.Element {
       if (generation !== requestGeneration.current) return;
       previousMode.current = 'preview';
       setInteraction(CLOSED_PREVIEW);
-      setFeedback(`已安全锁定：${apiErrorText(cause)}`);
+      setFeedbackState({ kind: 'safeLocked', error: apiErrorText(cause) });
       setPhase('error');
     }
   };
@@ -1024,36 +1063,49 @@ export function WebPane(props: PaneCommonProps): React.JSX.Element {
     void mutate('activity');
   };
 
+  const timeLocale = dashboardLocale === 'en' ? 'en' : 'zh-CN';
   const remaining = interaction.mode === 'interactive' && interaction.idleExpiresAt
-    ? formatWorkbenchRelativeTime(interaction.idleExpiresAt, props.now, 'zh-CN')
+    ? formatWorkbenchRelativeTime(interaction.idleExpiresAt, props.now, timeLocale)
     : null;
-  const statusLabel = interaction.mode === 'interactive' ? '可交互' : '预览';
+  const statusLabel = interaction.mode === 'interactive'
+    ? tr('workbench.web.status.interactive')
+    : tr('workbench.web.status.preview');
+  const feedback = feedbackState.kind === 'safeLocked'
+    ? tr('workbench.web.feedback.safeLocked', { error: feedbackState.error })
+    : feedbackState.kind === 'idleLocked'
+      ? tr('workbench.web.feedback.idleLocked')
+      : feedbackState.kind === 'relocked'
+        ? tr('workbench.web.feedback.relocked')
+        : feedbackState.kind === 'interactive'
+          ? tr('workbench.web.feedback.interactive')
+          : tr('workbench.web.feedback.locked');
+  const securityNotice = localizePreviewSecurityNotice(interaction.securityNotice, tr);
 
   return (
-    <section className="wb-pane wb-web-pane" aria-label="网页预览面板" onPointerDown={noteActivity} onKeyDown={noteActivity}>
+    <section className="wb-pane wb-web-pane" aria-label={tr('workbench.web.paneAria')} onPointerDown={noteActivity} onKeyDown={noteActivity}>
       <header className="wb-pane-titlebar">
         <div className="wb-pane-identity">
           <span className="wb-pane-glyph" aria-hidden="true">◎</span>
-          <strong>网页</strong>
+          <strong>{tr('workbench.web.title')}</strong>
           <span className={`wb-mode-chip ${interaction.mode === 'interactive' ? 'is-interactive' : 'is-preview'}`}>
             <span aria-hidden="true">{interaction.mode === 'interactive' ? '◆' : '◉'}</span>{statusLabel}
           </span>
-          {remaining ? <span className="wb-lease-time">{`${remaining}重新锁定`}</span> : null}
+          {remaining ? <span className="wb-lease-time">{tr('workbench.web.relockIn', { time: remaining })}</span> : null}
         </div>
         <div className="wb-pane-actions">
-          {previewPath ? <a href={previewPath} target="_blank" rel="noopener noreferrer">新标签页打开</a> : null}
+          {previewPath ? <a href={previewPath} target="_blank" rel="noopener noreferrer">{tr('workbench.pane.openInNewTab')}</a> : null}
           {/* canInteract=false（平台 teammate/guest 等）不渲染解锁入口：那个 POST
               只会 403（P1-4）。只读身份仍可看预览，遮罩保持锁定态。 */}
           {previewPath && props.authenticated && props.capabilities.canInteract ? (
             interaction.mode === 'interactive'
-              ? <button type="button" disabled={phase === 'busy'} onClick={() => void mutate('lock')}>立即锁定</button>
-              : <button type="button" disabled={phase === 'busy'} onClick={() => void mutate('unlock')}>开启交互</button>
+              ? <button type="button" disabled={phase === 'busy'} onClick={() => void mutate('lock')}>{tr('workbench.web.lockNow')}</button>
+              : <button type="button" disabled={phase === 'busy'} onClick={() => void mutate('unlock')}>{tr('workbench.web.unlock')}</button>
           ) : null}
         </div>
       </header>
       <div className="wb-pane-feedback" role="status" aria-live="polite">
         <strong>{statusLabel}:</strong> {feedback}{' '}
-        <span title={interaction.securityNotice}>{interaction.securityNotice}</span>
+        <span title={securityNotice}>{securityNotice}</span>
       </div>
       <div className="wb-pane-frame-shell">
         {previewPath ? (
@@ -1062,15 +1114,15 @@ export function WebPane(props: PaneCommonProps): React.JSX.Element {
             className="wb-pane-frame"
             src={previewPath}
             data-interaction-generation={frameGeneration}
-            title={`网页预览 — ${workbenchSessionTitle(props.session)} — ${statusLabel}`}
+            title={tr('workbench.web.iframeTitle', { title: workbenchSessionTitle(props.session), status: statusLabel })}
             allow="clipboard-read; clipboard-write"
             referrerPolicy="no-referrer"
           />
         ) : (
           <div className="wb-pane-empty" role="status">
             <span aria-hidden="true">◎</span>
-            <strong>未注册网页预览</strong>
-            <p>在该会话内运行 <code>botmux preview &lt;端口&gt;</code> 注册预览。</p>
+            <strong>{tr('workbench.web.emptyTitle')}</strong>
+            <p>{tr('workbench.web.emptyDescPrefix')}<code>{tr('workbench.web.emptyDescCmd')}</code>{tr('workbench.web.emptyDescSuffix')}</p>
           </div>
         )}
       </div>
@@ -1079,16 +1131,17 @@ export function WebPane(props: PaneCommonProps): React.JSX.Element {
 }
 
 export function WorkbenchInfo(props: { session: WorkbenchSessionRow }): React.JSX.Element {
+  const tr = useT();
   const session = props.session;
   const entries = [
-    ['会话 ID', session.sessionId],
-    ['状态', session.status],
-    ['机器人', session.botName || session.larkAppId || '—'],
-    ['CLI', session.cliId || 'unknown'],
-    ['仓库', session.repoName || session.workingDir || '—'],
-    ['分支', session.gitBranch || '—'],
-    ['群聊', session.chatDisplayName || session.chatId || '—'],
-    ['范围', session.scope || 'thread'],
+    [tr('workbench.info.sessionId'), session.sessionId],
+    [tr('workbench.info.status'), session.status],
+    [tr('workbench.info.bot'), session.botName || session.larkAppId || '—'],
+    [tr('workbench.info.cli'), session.cliId || 'unknown'],
+    [tr('workbench.info.repo'), session.repoName || session.workingDir || '—'],
+    [tr('workbench.info.branch'), session.gitBranch || '—'],
+    [tr('workbench.info.chat'), session.chatDisplayName || session.chatId || '—'],
+    [tr('workbench.info.scope'), session.scope || 'thread'],
   ];
   return (
     <div className="wb-info-content">

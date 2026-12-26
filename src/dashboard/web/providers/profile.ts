@@ -24,7 +24,6 @@ export function botProfileTabs(caps: BotProfileCapabilities): BotProfileTab[] {
   return [
     ...(caps.provider === 'lark' ? ['overview' as const] : []),
     ...(caps.agent || caps.workingDirectory || caps.role ? ['common' as const] : []),
-    ...(caps.provider === 'lark' ? ['memory' as const] : []),
     ...(caps.provider === 'lark' && caps.workingDirectory ? ['oncall' as const] : []),
     ...(caps.sessions ? ['sessions' as const] : []),
     ...(caps.security ? ['security' as const] : []),
@@ -42,7 +41,6 @@ export function botProfileSectionSupported(
   if (section.provider) return section.provider === caps.provider && caps.platformSections;
   if (section.id === 'agent') return caps.agent;
   if (section.id === 'working-dir') return caps.workingDirectory;
-  if (section.tab === 'memory') return caps.provider === 'lark';
   if (section.tab === 'oncall') return caps.provider === 'lark' && caps.workingDirectory;
   if (section.id === 'role') return caps.role;
   if (section.id === 'backend') return caps.backend;
@@ -84,6 +82,7 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   cotShowThinking: ['botDefaults.cotShowThinking'],
   replyCardShowTools: ['botDefaults.replyCardShowTools'],
   replyCardNativeCot: ['botDefaults.cotEnabled'],
+  replyCardMermaid: ['botDefaults.replyCardMermaid', 'botDefaults.replyCardMermaidTitle', 'botDefaults.mermaidCount', 'botDefaults.mermaidSeconds', 'botDefaults.mermaidHours', 'botDefaults.mermaidWidth'],
   pinStreamingCard: ['botDefaults.pinStreamingCard'],
   replyFooterEnabled: ['botDefaults.replyFooterEnabled'],
   replyFooterBrand: ['botDefaults.replyFooterBrand'],
@@ -91,8 +90,11 @@ export const CARD_BEHAVIOR_FIELD_LABEL_KEYS: Readonly<Record<CardBehaviorField, 
   replyFooterModel: ['botDefaults.replyFooterModel'],
   replyFooterEffortSource: ['botDefaults.replyFooterEffortSource'],
   replyFooterUsage: ['botDefaults.replyFooterUsage'],
+  replyFooterTokens: ['botDefaults.replyFooterTokens'],
+  replyFooterTemplate: ['botDefaults.replyFooterTemplate'],
   replyFooterRecipients: ['botDefaults.replyFooterRecipients'],
   replyFooterSession: ['botDefaults.replyFooterSession'],
+  replyFooterContextSharing: ['botDefaults.replyFooterContextSharing'],
   replyFooterVoice: ['botDefaults.replyFooterVoice'],
   replyFooterCompact: ['botDefaults.replyFooterCompact'],
   showReplyTiming: ['botDefaults.footerTiming'],
@@ -191,7 +193,7 @@ export function botProfileSectionProps(caps: BotProfileCapabilities) {
       supportedButtons: caps.cardButtons,
     },
     backend: {
-      supportedValues: caps.backendExtended ? undefined : ['pty', 'tmux'] as const,
+      supportedValues: caps.backendExtended ? undefined : ['tmux', 'hc'] as const,
     },
   };
 }

@@ -13,12 +13,15 @@ import {
 } from '../src/core/plugins/service-manager.js';
 import { loadPluginServiceDefinition } from '../src/core/plugins/runtime.js';
 import { resolvePluginServiceRuntime, PLUGIN_SERVICE_RUNTIME_PLACEHOLDER_COMMAND } from '../src/core/plugins/service-runtime.js';
+import { prepareStandalonePluginSupervisorSwap } from '../src/core/plugins/standalone-update-handoff.js';
 import { changePluginService, pluginSupervisorAlive, readPluginProcesses } from '../src/core/plugins/supervisor-client.js';
 import {
   readPluginSupervisorDesired, readPluginSupervisorResult,
   pluginSupervisorDesiredPath, pluginSupervisorStatePath, pluginSupervisorResultPath,
   pluginSupervisorDir, PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+  pluginSupervisorSwapJournalPath,
   PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+  PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME,
 } from '../src/core/plugins/supervisor-store.js';
 import { readFleetState } from '../src/core/fleet-state-store.js';
 import {
@@ -238,7 +241,7 @@ describe('plugin services on the built-in supervisor', () => {
   async function startLegacyAckHost(
     capabilities?: string[],
     stopError = false,
-    options: { emptyOwnerLock?: boolean; tornAck?: boolean } = {},
+    options: { emptyOwnerLock?: boolean; tornAck?: boolean; ackCapabilities?: string[] } = {},
   ) {
     mkdirSync(pluginSupervisorDir(), { recursive: true });
     const child = spawn(process.execPath, ['-e', `
@@ -251,6 +254,7 @@ describe('plugin services on the built-in supervisor', () => {
           const current = JSON.parse(fs.readFileSync(${JSON.stringify(pluginSupervisorResultPath())}, 'utf8'));
           const ack = { revision: desired.revision, pid: process.pid,
             ...(${JSON.stringify(options.tornAck)} ? {} : { processStart: current.processStart }),
+            ...(${JSON.stringify(options.ackCapabilities)} ? { capabilities: ${JSON.stringify(options.ackCapabilities)} } : {}),
             ...(${JSON.stringify(stopError)} && desired.services[desired.target]?.running === false
               ? { error: 'synthetic_stop_failed' } : {}) };
           const tmp = ${JSON.stringify(pluginSupervisorResultPath())} + '.tmp';
@@ -310,6 +314,7 @@ describe('plugin services on the built-in supervisor', () => {
     await startPluginServices(['isolated-env', 'legacy-env']);
     expect(readPluginSupervisorResult()?.capabilities).toContain(PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE);
     expect(readPluginSupervisorResult()?.capabilities).toContain(PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION);
+    expect(readPluginSupervisorResult()?.capabilities).toContain(PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME);
     await ready('isolated-env'); await ready('legacy-env');
     let previous = check();
     const legacy = JSON.parse(readFileSync(join(home, 'legacy-env.ready'), 'utf8'));
@@ -443,6 +448,10 @@ describe('plugin services on the built-in supervisor', () => {
     const host = await startLegacyAckHost();
     try {
       await changePluginService('legacy-protocol', 'start', resolvePluginServiceSpec(record, definition));
+      const compatible = readPluginSupervisorDesired().services['legacy-protocol'].spec;
+      expect(compatible.external.runtime).toBeUndefined();
+      expect(compatible.external.jsRuntime?.resolveOnSpawn).toBe('javascript');
+      expect(compatible.external.command).toBe(process.execPath);
       const before = readFileSync(pluginSupervisorDesiredPath(), 'utf8');
       const system = resolvePluginServiceSpec(record, {
         ...definition,
@@ -778,13 +787,16 @@ describe('plugin services on the built-in supervisor', () => {
   }, 30_000);
 
   it('rejects a legacy ACK and rolls back the admitted system service', async () => {
-    const { record } = fixture('downgraded-ack');
+    const { record } = fixture('downgraded-ack', { extensionlessRuntime: 'bun' });
     const definition = (await loadPluginServiceDefinition(record))!;
     const system = resolvePluginServiceSpec(record, {
       ...definition,
       pm2: { ...definition.pm2, envInheritance: 'system' },
     });
-    const host = await startLegacyAckHost([PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE]);
+    const host = await startLegacyAckHost([
+      PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+      PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+    ], false, { ackCapabilities: [PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE] });
     try {
       const error = await changePluginService('downgraded-ack', 'start', system).then(
         () => undefined,
@@ -829,13 +841,16 @@ describe('plugin services on the built-in supervisor', () => {
   }, 30_000);
 
   it('reports both capability and compensation errors when the rollback stop fails', async () => {
-    const { record } = fixture('rollback-failure');
+    const { record } = fixture('rollback-failure', { extensionlessRuntime: 'bun' });
     const definition = (await loadPluginServiceDefinition(record))!;
     const system = resolvePluginServiceSpec(record, {
       ...definition,
       pm2: { ...definition.pm2, envInheritance: 'system' },
     });
-    const host = await startLegacyAckHost([PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE], true);
+    const host = await startLegacyAckHost([
+      PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+      PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+    ], true, { ackCapabilities: [PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE] });
     try {
       const error = await changePluginService('rollback-failure', 'start', system).then(
         () => undefined,
@@ -890,6 +905,11 @@ describe('plugin services on the built-in supervisor', () => {
     const { record } = fixture('template');
     const spec = resolvePluginServiceSpec(record, (await loadPluginServiceDefinition(record))!);
     spec.name = 'botmux-plugin-unregistered';
+    // Exercise the real OS exec failure, not a module-load failure after the
+    // runtime has already spawned. Legacy records have no runtime metadata, so
+    // their explicit command remains the exec target.
+    spec.external.runtime = undefined;
+    delete spec.external.jsRuntime;
     spec.external.command = join(home, 'missing-executable');
     await expect(changePluginService('unregistered', 'start', spec)).rejects.toThrow();
     const owner = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
@@ -1131,6 +1151,8 @@ describe('plugin services on the built-in supervisor', () => {
   it('reports exec failure and removes its pending restart before allowing uninstall', async () => {
     const { record } = fixture('missing');
     const spec = resolvePluginServiceSpec(record, (await loadPluginServiceDefinition(record))!);
+    spec.external.runtime = undefined;
+    delete spec.external.jsRuntime;
     spec.external.command = join(home, 'no-such-executable');
     await expect(changePluginService('missing', 'start', spec)).rejects.toThrow();
     expect(() => assertPluginServiceStopped('missing', 'uninstall')).toThrow('plugin_service_running');
@@ -1288,5 +1310,118 @@ describe('plugin services on the built-in supervisor', () => {
     } finally {
       rmSync(workerHome, { recursive: true, force: true });
     }
+  }, 30_000);
+
+  it('keeps an updater activation journal owned until rollback or success settles it', async () => {
+    fixture('activation-race');
+    await startSuccessfully(['activation-race']);
+    await ready('activation-race');
+    const resume = await prepareStandalonePluginSupervisorSwap({ activation: true });
+    const journalBefore = readFileSync(pluginSupervisorSwapJournalPath(), 'utf8');
+    const desiredBefore = readPluginSupervisorDesired();
+    const resultBefore = readPluginSupervisorResult();
+
+    await expect(startPluginServices(['activation-race'])).rejects.toThrow('plugin_supervisor_update_active');
+    for (const operation of ['stop', 'remove'] as const) {
+      await expect(changePluginService('activation-race', operation)).rejects.toThrow('plugin_supervisor_update_active');
+    }
+    await expect(changePluginService('', 'stop-all')).rejects.toThrow('plugin_supervisor_update_active');
+    expect(readFileSync(pluginSupervisorSwapJournalPath(), 'utf8')).toBe(journalBefore);
+    expect(readPluginSupervisorDesired()).toEqual(desiredBefore);
+    expect(readPluginSupervisorResult()).toEqual(resultBefore);
+
+    // The original updater must still be able to settle a rollback after the
+    // rejected concurrent start; consuming/clearing its journal would make this
+    // resume a no-op and strand the activation target.
+    await resume();
+    await ready('activation-race');
+    expect(readPluginSupervisorDesired().services['activation-race'].running).toBe(true);
+    expect(existsSync(pluginSupervisorSwapJournalPath())).toBe(false);
+  }, 30_000);
+
+  it('converges a legacy online host and normalizes historical JavaScript desired state on ordinary start', async () => {
+    fixture('legacy-upgrade');
+    await startSuccessfully(['legacy-upgrade']);
+    await ready('legacy-upgrade');
+    const ownerBefore = readFleetState(pluginSupervisorStatePath())!.supervisorPid;
+    const childBefore = readyPid('legacy-upgrade')!;
+
+    // Reconstruct the exact two-generation on-disk boundary: v3.84.0 persisted
+    // JavaScript in external.runtime, while the v3.83.1 host ACK advertises only
+    // env + shebang runtime resolution. state.json retains its legacy shape.
+    const historical = readPluginSupervisorDesired();
+    const item = historical.services['legacy-upgrade'];
+    const javascript = item.spec.external.jsRuntime!;
+    expect(javascript.resolveOnSpawn).toBe('javascript');
+    item.spec.external.runtime = javascript;
+    delete item.spec.external.jsRuntime;
+    writeFileSync(pluginSupervisorDesiredPath(), JSON.stringify(historical));
+    writeFileSync(pluginSupervisorResultPath(), JSON.stringify({
+      ...readPluginSupervisorResult(),
+      capabilities: [
+        PLUGIN_SUPERVISOR_EXTERNAL_ENV_INHERITANCE,
+        PLUGIN_SUPERVISOR_EXTERNAL_RUNTIME_RESOLUTION,
+      ],
+    }));
+
+    await startSuccessfully(['legacy-upgrade']);
+    await ready('legacy-upgrade');
+    expect(readyPid('legacy-upgrade')).not.toBe(childBefore);
+    expect(pidAlive(ownerBefore) && !isLinuxZombie(ownerBefore)).toBe(false);
+    expect(readPluginSupervisorResult()?.pid).not.toBe(ownerBefore);
+    expect(readPluginSupervisorResult()?.capabilities).toContain(PLUGIN_SUPERVISOR_EXTERNAL_JAVASCRIPT_RUNTIME);
+    const desired = readPluginSupervisorDesired().services['legacy-upgrade'];
+    expect(desired.running).toBe(true);
+    expect(desired.spec.external.runtime).toBeUndefined();
+    expect(desired.spec.external.jsRuntime).toEqual(javascript);
+    expect(existsSync(pluginSupervisorSwapJournalPath())).toBe(false);
+  }, 45_000);
+
+  it('fences a pending swap resume when stop-all observes only stopped members', async () => {
+    fixture('operator-stop');
+    await startSuccessfully(['operator-stop']);
+    await ready('operator-stop');
+    const originalPid = readyPid('operator-stop');
+    const resume = await prepareStandalonePluginSupervisorSwap();
+    const stopped = readPluginSupervisorDesired();
+    expect(stopped.services['operator-stop'].running).toBe(false);
+
+    const reports = await stopPluginServices(undefined, { shutdownSupervisor: true });
+    expect(reports.filter(report => report.action === 'failed')).toEqual([]);
+    const fenced = readPluginSupervisorDesired();
+    expect(fenced.revision).not.toBe(stopped.revision);
+    expect(fenced.services['operator-stop'].intentRevision).not.toBe(stopped.services['operator-stop'].intentRevision);
+
+    await resume();
+    await delay(500);
+    expect(readPluginSupervisorDesired().services['operator-stop'].running).toBe(false);
+    expect(proc('operator-stop')?.pid).toBeUndefined();
+    expect(readyPid('operator-stop')).toBe(originalPid);
+    expect(existsSync(pluginSupervisorSwapJournalPath())).toBe(false);
+  }, 30_000);
+
+  it('resumes an untouched member without restarting the member an operator started', async () => {
+    fixture('alpha');
+    const { record: betaRecord } = fixture('beta');
+    await startSuccessfully(['alpha', 'beta']);
+    await ready('alpha');
+    await ready('beta');
+    const alphaBefore = readyPid('alpha');
+    const betaBefore = readyPid('beta');
+    const resume = await prepareStandalonePluginSupervisorSwap();
+
+    const betaDefinition = (await loadPluginServiceDefinition(betaRecord))!;
+    await changePluginService('beta', 'start', resolvePluginServiceSpec(betaRecord, betaDefinition));
+    await until(() => readyPid('beta') !== betaBefore && readyPid('beta') === proc('beta')?.pid, 'operator beta restarted');
+    const betaOperatorPid = readyPid('beta');
+    await resume();
+    await until(() => readyPid('alpha') !== alphaBefore && readyPid('alpha') === proc('alpha')?.pid, 'alpha resumed');
+    await delay(500);
+
+    expect(readPluginSupervisorDesired().services.alpha.running).toBe(true);
+    expect(readPluginSupervisorDesired().services.beta.running).toBe(true);
+    expect(readyPid('alpha')).not.toBe(alphaBefore);
+    expect(readyPid('beta')).toBe(betaOperatorPid);
+    expect(existsSync(pluginSupervisorSwapJournalPath())).toBe(false);
   }, 30_000);
 });

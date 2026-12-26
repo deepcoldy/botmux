@@ -29,11 +29,13 @@ import { detectTtadkModels, ttadkToolForWrapper, type TtadkDetectedCatalog } fro
 import { atomcodeConfigIdentity } from './atomcode-models.js';
 import { codexConfigIdentity } from './codex-service-tier-catalog.js';
 import { grokConfigIdentity } from './grok-paths.js';
+import { traeConfigPath } from './traex-paths.js';
 import { claudeConfigIdentity, readClaudeProbeSnapshot, CLAUDE_STATIC_FALLBACK_MARKER } from '../adapters/cli/claude-model-catalog.js';
 import { QODER_STATIC_FALLBACK_MARKER } from './qoder-model-catalog.js';
 import { qoderConfigDir } from './qoder-models.js';
 import { createHash } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { homedir } from 'node:os';
 import { join } from 'node:path';
 import {
   catalogReasoningEffortsForModel,
@@ -188,6 +190,27 @@ function qoderConfigIdentity(env: NodeJS.ProcessEnv): string {
   }
 }
 
+function traexConfigIdentity(env: NodeJS.ProcessEnv): string {
+  const path = traeConfigPath(env);
+  try {
+    const stat = statSync(path, { bigint: true });
+    return `${path}:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+  } catch {
+    return `${path}:absent`;
+  }
+}
+
+function linboConfigIdentity(env: NodeJS.ProcessEnv): string {
+  const home = env.HOME?.trim() || homedir();
+  const authPath = join(home, '.linbo', 'auth.json');
+  try {
+    const stat = statSync(authPath, { bigint: true });
+    return `${authPath}:${stat.dev}:${stat.ino}:${stat.mtimeNs}:${stat.ctimeNs}:${stat.size}`;
+  } catch {
+    return `${authPath}:absent`;
+  }
+}
+
 async function runtimeCacheIdentity(
   executable: string | undefined,
   resolveExecutable: (command: string) => string | Promise<string>,
@@ -242,7 +265,11 @@ async function detectModelCatalogWith(
         Object.keys(probeEnv).sort().map(key => [key, probeEnv[key]]),
       )).digest('hex')
       : '';
-    const executable = gatewayIdentity ? undefined : opts?.runtimeExecutable ?? rawCliExecutable(opt.cliId);
+    const linboEnvBin = opt.cliId === 'linbo' && !opts?.runtimeExecutable
+      ? (probeEnv ?? process.env).LINBO_BIN?.trim() || undefined
+      : undefined;
+    const effectiveRuntimeExecutable = opts?.runtimeExecutable ?? linboEnvBin;
+    const executable = gatewayIdentity ? undefined : effectiveRuntimeExecutable ?? rawCliExecutable(opt.cliId);
     const isolated = opts?.isolatedProbeEnv === true;
     // Discovery preflight 必须先于任何配置文件读取：调用方判定该选择不可探测
     // （如 read-isolation/oncall/credential-source 重定向的 Claude 数据根、未知
@@ -257,22 +284,26 @@ async function detectModelCatalogWith(
     const claudeSnapshot = !ttadkTool && opt.cliId === 'claude-code'
       ? readClaudeProbeSnapshot(probeEnv, opts?.probeConfigDir)
       : null;
-    // 配置文件身份：Codex/atomcode/qodercli/grok 在探测前一刻计算（并在写缓存前复核旋转）；
+    // 配置文件身份：TraeX/Codex/atomcode/qodercli/grok 在探测前一刻计算（并在写缓存前复核旋转）；
     // Claude 用 operation 前同源快照身份（快照注入 adapter，探测期间不变）。
     const readConfigIdentity = (): string => (
       ttadkTool ? '' : isCodexReasoningCliId(opt.cliId)
         ? codexConfigIdentity(probeEnv ?? process.env)
-        : opt.cliId === 'atomcode'
-          ? atomcodeConfigIdentity(probeEnv ?? process.env)
-          : opt.cliId === 'grok'
-            ? grokConfigIdentity(probeEnv)
-            : opt.cliId === 'qodercli'
-              ? qoderConfigIdentity(probeEnv ?? process.env)
-              : claudeSnapshot
-                ? claudeSnapshot.identity
-                : opt.cliId === 'claude-code'
-                  ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
-                  : ''
+        : opt.cliId === 'traex'
+          ? traexConfigIdentity(probeEnv ?? process.env)
+          : opt.cliId === 'atomcode'
+            ? atomcodeConfigIdentity(probeEnv ?? process.env)
+            : opt.cliId === 'grok'
+              ? grokConfigIdentity(probeEnv)
+              : opt.cliId === 'qodercli'
+                ? qoderConfigIdentity(probeEnv ?? process.env)
+                : opt.cliId === 'linbo'
+                  ? linboConfigIdentity(probeEnv ?? process.env)
+                  : claudeSnapshot
+                    ? claudeSnapshot.identity
+                    : opt.cliId === 'claude-code'
+                      ? claudeConfigIdentity(probeEnv, opts?.probeConfigDir)
+                      : ''
     );
     const configIdentity = opt.cliId === 'dsh' ? opts?.dshProfile?.trim() || 'botmux' : readConfigIdentity();
     // 与 detectClaudeModels 的 replace 短路条件逐字对齐：显式 bot/overlay
@@ -293,7 +324,7 @@ async function detectModelCatalogWith(
         if (!gatewayIdentity && opts?.supportsModelDiscovery?.(opt.cliId) === false) return null;
         const adapter = gatewayIdentity || opts?.capabilitiesDetector
           ? undefined
-          : await factory(opt.cliId, opts?.runtimeExecutable);
+          : await factory(opt.cliId, effectiveRuntimeExecutable);
         // Keep the adapter-level check for callers without a static preflight.
         if (!gatewayIdentity
           && !opts?.capabilitiesDetector
@@ -560,6 +591,13 @@ export async function buildModelChoicesResponse(
           if (!catalogReasoningEffortsForModel(entry.slug, live?.modelCapabilities)) return null;
           const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities);
           return enforced.length > 0 ? [entry.slug, [...enforced]] as const : null;
+        }
+        if (selectedCliId === 'linbo') {
+          // Linbo `chat models --json` explicitly declares supported levels per
+          // model, including `[]` for local models that do not support effort.
+          if (!Array.isArray(entry.reasoningEfforts)) return null;
+          const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug, live?.modelCapabilities);
+          return [entry.slug, [...enforced]] as const;
         }
         const detected = (entry.reasoningEfforts ?? []).filter(isCodexReasoningEffort);
         const enforced = reasoningEffortsForCliModel(selectedCliId, entry.slug);

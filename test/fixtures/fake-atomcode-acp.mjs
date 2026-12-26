@@ -127,6 +127,10 @@ for await (const line of createInterface({ input: process.stdin })) {
         agentInfo: { name: 'atomcode', title: 'AtomCode', version: '5.2.9' },
         agentCapabilities: {
           loadSession: true,
+          // Current OnlyLoops advertises the custom system-prompt channel; the
+          // OSC 7501 timing suite drives that runner with this fixture. AtomCode
+          // ignores the unknown _meta field.
+          _meta: { appendSystemPrompt: true },
           sessionCapabilities: scenario === 'load' ? { close: {} } : { resume: {}, close: {} },
         },
       },

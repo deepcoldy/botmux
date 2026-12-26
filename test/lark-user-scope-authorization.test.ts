@@ -225,7 +225,8 @@ describe('auth-request handler — user scope authorization', () => {
     expect(typeof body.requestId).toBe('string');
     expect(body.authUrl).toBeUndefined();
     expect(larkClient.replyMessage).toHaveBeenCalledWith('cli_test', 'om_root',
-      expect.stringContaining('https://open.feishu.cn/authorize?x'), 'interactive', true);
+      expect.stringContaining('https://open.feishu.cn/authorize?x'), 'interactive', true,
+      undefined, undefined, { beforeWrite: expect.any(Function) });
     expect(tokens.requestUserAuthorization).toHaveBeenCalledTimes(1);
     const call = vi.mocked(tokens.requestUserAuthorization).mock.calls[0];
     expect(call[3]).toEqual(scopes);

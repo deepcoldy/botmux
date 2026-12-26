@@ -28,7 +28,7 @@ const policy: DispatchLaunchPolicyV1 = {
   allowedReasoningEfforts: [],
 };
 const identity: DispatchLaunchIdentityV1 = {
-  cliId: 'codex', cliRuntimeDigest: SHA, executable: 'codex', backendType: 'pty',
+  cliId: 'codex', cliRuntimeDigest: SHA, executable: 'codex', backendType: 'tmux',
   codexRpcInput: false, existingAppServer: false, botConfigDigest: SHA,
   policyDigest: dispatchLaunchPolicyDigest(policy),
 };

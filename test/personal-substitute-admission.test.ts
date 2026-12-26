@@ -5,12 +5,14 @@ import ts from 'typescript';
 import {
   composeEffectiveSubstituteMode,
   evaluatePersonalSubstituteGate,
+  isPersonalSubstituteOwnerSender,
   personalSubstituteTargetIsCurrent,
   personalSubstituteTrustAdmission,
   type EffectiveSubstituteMode,
 } from '../src/core/personal-substitute-runtime.js';
 import type { SubstituteTrigger } from '../src/types.js';
 import type { PersonalSubstituteGlobalConfig } from '../src/core/personal-substitute-config.js';
+import { personalSubstituteSessionLaneForReadOnly } from '../src/core/personal-substitute-session-lane.js';
 
 // 源码函数执行探针：daemon 尚无独立准入模块；AST 只用于提取并执行真实函数，
 // 断言的是准入结果和 trigger 变异，不是实现文本。
@@ -58,14 +60,16 @@ async function admit(
   const scope: Record<string, unknown> = {
     resolveEffectiveSubstituteMode: () => typeof current === 'function' ? current() : current,
     personalSubstituteTargetIsCurrent,
+    isPersonalSubstituteOwnerSender,
     evaluatePersonalSubstituteGate: gate,
     isPersonalSubstituteOwnerMessage: () => false,
     isPersonalSubstituteChatPaused: () => options.paused?.() ?? false,
     isSubstituteEnabledForChat: () => true,
     personalSubstituteOwnerSpokeAt: () => undefined,
-    supportsTranscriptReplyDeliveryForBot: () => true,
+    supportsSubstituteDelivery: () => true,
     resolveSubstituteChatTrust: options.trust ?? (async () => ({ external: false })),
     personalSubstituteTrustAdmission,
+    personalSubstituteSessionLaneForReadOnly,
     substituteReadOnlySupportReason: () => undefined,
     resolveBotCodexRpcInput: () => false,
     config: { codexRpcInputDefault: false },
@@ -86,7 +90,9 @@ function legacyTrigger(): SubstituteTrigger {
   return { target: { openId: 'ou_owner_a' }, disclosure: 'prefix' };
 }
 
-function personalTrigger(): SubstituteTrigger {
+function personalTrigger(
+  sender: import('../src/types.js').PersonalSubstituteTurnEvidence['sender'] = { openId: 'ou_sender', senderType: 'user' },
+): SubstituteTrigger {
   return {
     target: { openId: 'ou_owner_a' },
     disclosure: 'prefix',
@@ -96,7 +102,7 @@ function personalTrigger(): SubstituteTrigger {
       chatType: 'group',
       targetMentioned: true,
       messageId: 'om_source',
-      sender: { openId: 'ou_sender', senderType: 'user' },
+      sender,
       gateText: '/ai answer',
       keywordText: '/ai answer',
     },
@@ -192,6 +198,51 @@ describe('personal substitute admission source freeze', () => {
     expect(result.trigger).toMatchObject({ replyAsOwner: true, ownerPolicy: { personal: true } });
   });
 
+  it('exempts only the authenticated internal owner on the Bot WS admission path', async () => {
+    for (const readOnlyTools of [true, false]) {
+      const owner = await admit(
+        personalTrigger({ openId: 'ou_owner_a', senderType: 'user' }),
+        mode(true, { readOnlyTools }),
+      );
+      expect(owner.rejection).toBeUndefined();
+      expect(owner.trigger.readOnly).toBeUndefined();
+
+      const colleague = await admit(personalTrigger({ openId: 'ou_colleague', senderType: 'user' }), mode(true, { readOnlyTools }));
+      expect(colleague.rejection).toBeUndefined();
+      expect(colleague.trigger.readOnly).toEqual(readOnlyTools
+        ? { external: false }
+        : undefined);
+    }
+  });
+
+  it('keeps external owner turns read-only and never trusts display-name evidence', async () => {
+    const externalOwner = await admit(
+      personalTrigger({ openId: 'ou_owner_a', senderType: 'user' }),
+      mode(true, { allowExternal: true }),
+      { trust: async () => ({ external: true, trust: 'external' }) },
+    );
+    expect(externalOwner.rejection).toBeUndefined();
+    expect(externalOwner.trigger.readOnly).toEqual({ external: true, trust: 'external' });
+
+    const forged = await admit(personalTrigger({ name: 'Owner', senderType: 'user' }), mode(true, { readOnlyTools: true }));
+    expect(forged.rejection).toBeUndefined();
+    expect(forged.trigger.readOnly).toEqual({ external: false });
+  });
+
+  it('refuses to reuse a stale routing lane after policy or trust changes', async () => {
+    const colleague = personalTrigger({ openId: 'ou_colleague', senderType: 'user' });
+    colleague.sessionLane = 'unrestricted';
+    const changedPolicy = await admit(colleague, mode(true, { readOnlyTools: true }));
+    expect(changedPolicy.rejection).toBe('personal_policy_changed');
+    expect(changedPolicy.trigger.readOnly).toBeUndefined();
+
+    const owner = personalTrigger({ openId: 'ou_owner_a', senderType: 'user' });
+    owner.sessionLane = 'read-only';
+    const changedTrust = await admit(owner, mode(true, { readOnlyTools: true }));
+    expect(changedTrust.rejection).toBe('personal_policy_changed');
+    expect(changedTrust.trigger.readOnly).toBeUndefined();
+  });
+
   it('uses bridge trust without a Bot chat lookup and freezes provider/open aliases', async () => {
     const trigger = personalTrigger();
     trigger.personalEvidence!.bridge = {
@@ -235,5 +286,49 @@ describe('personal substitute admission source freeze', () => {
       const result = await admit(trigger, mode(true, testCase.patch), { chatId: '70001' });
       expect(result.rejection).toBe(testCase.expected);
     }
+  });
+
+  it('freezes the default plugin transport and authenticated owner identity', async () => {
+    const result = await admit(personalTrigger(), mode(true));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true, transport: 'plugin', personalOwner: { openId: 'ou_owner_a' },
+    });
+  });
+
+  it('rejects a transport flip that arrives while trust lookup is waiting', async () => {
+    let current = mode(true);
+    const deferred = deferredTrust();
+    const trigger = personalTrigger();
+    trigger.ownerPolicy = { personal: true, transport: 'plugin' };
+    const pending = admit(trigger, () => current, { trust: deferred.trust });
+    await vi.waitFor(() => expect(deferred.trust).toHaveBeenCalledOnce());
+    current = mode(true, { transport: 'platform' });
+    deferred.resolve({ external: false, trust: 'internal' });
+    const result = await pending;
+    expect(result.rejection).toBe('personal_transport_changed');
+    expect(result.trigger.ownerPolicy).toEqual({ personal: true, transport: 'plugin' });
+  });
+
+  it('keeps a stable platform turn on the platform channel', async () => {
+    const trigger = personalTrigger();
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    const result = await admit(trigger, mode(true, { transport: 'platform' }));
+    expect(result.rejection).toBeUndefined();
+    expect(result.trigger.ownerPolicy).toMatchObject({
+      personal: true, transport: 'platform', personalOwner: { openId: 'ou_owner_a' },
+    });
+  });
+
+  it('rejects an App-target platform turn before it can execute without an owner identity', async () => {
+    const trigger = personalTrigger();
+    trigger.target = { appId: 'cli_peer' };
+    trigger.ownerPolicy = { personal: true, transport: 'platform' };
+    const result = await admit(trigger, mode(true, {
+      transport: 'platform', targets: [{ appId: 'cli_peer' }, { openId: 'ou_owner_a' }],
+    }));
+    expect(result.rejection).toBe('personal_owner_identity_required');
+    expect(result.gate).not.toHaveBeenCalled();
+    expect(result.trigger.replyAsOwner).not.toBe(true);
   });
 });

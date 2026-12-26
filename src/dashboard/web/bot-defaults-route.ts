@@ -55,7 +55,7 @@ export function withBotDefaultsQuery(hash: string, patch: BotDefaultsQueryPatch)
   return `${path}${query ? `?${query}` : ''}`;
 }
 
-/** 不带 tab 的 Bot 配置页 hash：`#/bot-defaults?bot=<appId>`（企微 / 钉钉带 provider）。 */
+/** 不带 tab 的 Bot 配置页 hash：`#/bot-defaults?bot=<appId>`（企微带 provider）。 */
 export function botDefaultsConfigHash(input: { bot?: string | null; provider?: string | null } = {}): string {
   const params = new URLSearchParams();
   if (input.provider) params.set('provider', input.provider);
@@ -110,9 +110,10 @@ export function currentEntryIsOncallOwn(): boolean {
   return (history.state as Record<string, unknown>)[ONCALL_OWN_ENTRY_STATE_KEY] === true;
 }
 
-/** 归一化分类：未知 / 空值回落到 common，保证写进 URL 的 tab 一定是登记表里的分类。 */
+/** 归一化分类：旧 memory 分类迁入高级；未知 / 空值回落到 common。 */
 export function canonicalTab(tab: BotDefaultsTab | string | null | undefined): BotDefaultsTab {
-  return parseBotDefaultsTab(tab) ?? 'common';
+  const parsed = parseBotDefaultsTab(tab);
+  return parsed === 'memory' ? 'advanced' : parsed ?? 'common';
 }
 
 export function botDefaultsRouteTab(query: BotDefaultsHashQuery): BotDefaultsTab {
@@ -134,6 +135,8 @@ export function botDefaultsQuerySyncsInPlace(hash: string): boolean {
   const queryIndex = hash.indexOf('?');
   if (queryIndex < 0) return true;
   const params = new URLSearchParams(hash.slice(queryIndex + 1));
+  // 旧 memory 分类需要整页重挂一次，让 deep-link 消费逻辑展开并定位到高级里的长期记忆。
+  if (params.get('tab') === 'memory') return false;
   return !params.has('section') && !params.has('field') && !params.has('open');
 }
 

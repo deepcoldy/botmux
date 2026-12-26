@@ -55,13 +55,23 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
       return [(cachedCodexBin ??= resolveCommandEntry(rawCodexBin))];
     },
 
-    buildArgs({ sessionId, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
+    buildArgs({ sessionId, substituteReadOnly, resume, resumeSessionId, forkSession, quietResume, workingDir, botName, groupJoinPrompt, groupJoinTitleBootstrap, botOpenId, larkAppId, locale, model, codexAppResumePin, codexAppResumePinGateDrop, reasoningEffort, allowCodexReasoningCatalog, serviceTier, codexBrowser, disableCliBypass }) {
       const args = [
         runnerArgv0('codex-app-runner', resolveRunnerPath('codex-app-runner.js', { testOverrideEnv: 'BOTMUX_TEST_CODEX_APP_RUNNER_PATH' })),
         '--session-id', sessionId,
         // The runner hands this entry straight to spawn().
         '--codex-bin', (cachedCodexBin ??= resolveCommandEntry(rawCodexBin)),
       ];
+      if (substituteReadOnly) {
+        if (forkSession) throw new Error('Cannot fork an isolated Codex App substitute');
+        // Ephemeral threads cannot be resumed, including after a daemon restart.
+        args.push('--isolated-substitute');
+        pushOpt(args, '--cwd', workingDir);
+        pushOpt(args, '--model', model);
+        pushOpt(args, '--reasoning-effort', reasoningEffort);
+        pushOpt(args, '--service-tier', serviceTier);
+        return args;
+      }
       if (resume && resumeSessionId) args.push('--thread-id', resumeSessionId);
       if (forkSession) {
         if (!resume || !resumeSessionId) throw new Error('Missing Codex App fork source');
@@ -130,7 +140,13 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         content,
         undefined,
         context?.turnId,
-        context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken } : context?.codexAppSteerable,
+        context?.upgradeSteerToken
+          ? {
+              upgradeSteerToken: context.upgradeSteerToken,
+              ...(context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey } : {}),
+            }
+          : context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey }
+          : context?.codexAppReceiveSteer ? { receiveOnly: true } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
     },
@@ -145,7 +161,13 @@ export function createCodexAppAdapter(pathOverride?: string): CliAdapter {
         content,
         codexAppInput,
         context?.turnId,
-        context?.upgradeSteerToken ? { upgradeSteerToken: context.upgradeSteerToken } : context?.codexAppSteerable,
+        context?.upgradeSteerToken
+          ? {
+              upgradeSteerToken: context.upgradeSteerToken,
+              ...(context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey } : {}),
+            }
+          : context?.codexAppSubstituteKey ? { substituteKey: context.codexAppSubstituteKey }
+          : context?.codexAppReceiveSteer ? { receiveOnly: true } : context?.codexAppSteerable,
         context?.trustedCaller,
       );
     },

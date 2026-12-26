@@ -1,4 +1,4 @@
-import * as pty from 'node-pty';
+import * as pty from '../src/utils/pty.js';
 import xtermHeadless from '@xterm/headless';
 import { Unicode11Addon } from '@xterm/addon-unicode11';
 import { createServer } from 'node:http';
@@ -12,8 +12,8 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { afterEach, describe, expect, it, onTestFinished } from 'vitest';
-import { isBunRuntime, nodeTsRunnerPrefix } from './helpers/ts-runner.js';
+import { afterEach, describe, expect, it } from 'vitest';
+import { isBunRuntime, tsRunnerPrefix } from './helpers/ts-runner.js';
 import { seedPersistedSessionRows } from './helpers/session-store-disk.js';
 
 const { Terminal } = xtermHeadless;
@@ -93,6 +93,7 @@ function makeFixture(
   dormantTmux = false,
   wakeDaemonPort?: number,
   pendingSnapshot = false,
+  coldDormant = false,
 ): { root: string; dataDir: string } {
   const root = mkdtempSync(join(tmpdir(), 'botmux-picker-responsive-'));
   tempDirs.push(root);
@@ -190,6 +191,16 @@ function makeFixture(
       chmodSync(secretPath, 0o600);
     }
   }
+  if (coldDormant) {
+    // PR #6105: the 7-char `dormant` status must survive the fixed 7-col
+    // status column instead of being rendered as `dorman…`.
+    const selectedId = `48000000-1111-2222-3333-444444444444`;
+    const selected = sessions[selectedId] as Record<string, unknown>;
+    selected.backendType = 'tmux';
+    delete selected.pid;
+    selected.suspendedColdResume = true;
+    selected.workingDir = join(root, 'gone-dir');
+  }
   // The picker (`botmux list`) enumerates per-bot SQLite stores.
   seedPersistedSessionRows(dataDir, 'picker-app', sessions);
   return { root, dataDir };
@@ -205,6 +216,7 @@ async function spawnPicker(
   wakeDaemonPort?: number,
   startupDelayMs?: number,
   pendingSnapshot = false,
+  coldDormant = false,
 ): Promise<AttachedPicker> {
   const fixture = makeFixture(
     multiBot,
@@ -213,6 +225,7 @@ async function spawnPicker(
     dormantTmux,
     wakeDaemonPort,
     pendingSnapshot,
+    coldDormant,
   );
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
@@ -227,9 +240,8 @@ async function spawnPicker(
     'BOTMUX_DAEMON_IPC_PORT',
   ]) delete env[key];
 
-  // Drive the picker with Node+tsx even under `bun test`. bun-as-PTY-child
-  // produced a blank TUI (0 `botmux sessions` renders in 5s on CI Linux).
-  const { command, prefixArgs } = nodeTsRunnerPrefix();
+  // Bun.Terminal owns both the PTY and the CLI child on the Bun test leg.
+  const { command, prefixArgs } = tsRunnerPrefix();
   const launch = [command, ...prefixArgs, CLI_PATH, 'list'];
   const [file, ...args] = startupDelayMs === undefined
     ? launch
@@ -283,11 +295,6 @@ function attachPicker(
     recheck();
   });
   child.onExit(event => { exit = event; recheck(); });
-  // onTestFinished, not onTestFailed: bun:test exports only the former, and a
-  // named import it lacks fails the whole file at load, before runIf skips it.
-  onTestFinished(({ task }) => {
-    if (task.result?.state === 'fail') console.error(`picker output (${label}): ${JSON.stringify(raw.slice(-2000))}`);
-  });
 
   const waitUntil = (done: () => boolean, what: string) => new Promise<void>((resolve, reject) => {
     const check = () => {
@@ -296,7 +303,7 @@ function attachPicker(
         resolve();
       } else if (exit) {
         pending.delete(check);
-        reject(new Error(`picker exited (code ${exit.exitCode}, signal ${exit.signal ?? 0}) before ${what}: ${JSON.stringify(raw.slice(-800))}`));
+        reject(new Error(`picker (${label}) exited (code ${exit.exitCode}, signal ${exit.signal ?? 0}) before ${what}: ${JSON.stringify(raw.slice(-800))}`));
       }
     };
     pending.add(check);
@@ -341,10 +348,9 @@ async function closePicker(child: pty.IPty, terminal: InstanceType<typeof Termin
   if (idx >= 0) children.splice(idx, 1);
 }
 
-// bun's in-process node-pty delivers no onData (measured: Node+tsx child,
-// vitest green, bun test raw=""). The picker still runs under the Node/vitest
-// leg on both macOS and Linux CI.
-describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', () => {
+// Bun.Terminal is the production local-terminal transport; this suite runs on
+// the Bun leg on both macOS and Linux CI.
+describe.runIf(isBunRuntime())('session picker real terminal responsiveness', () => {
   it('rebuilds horizontal layout when a wide terminal shrinks', async () => {
     const picker = await spawnPicker(180, false);
     const beforeResize = picker.renderCount();
@@ -374,6 +380,17 @@ describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', (
     const screen = inspectScreen(picker.terminal);
     expect(screen.lines[0]).toContain('botmux sessions  (1/48)');
     expect(screen.lines.some(line => line.includes('❯') && line.includes('48000000'))).toBe(true);
+    expect(screen.wrappedRows).toEqual([]);
+    await closePicker(picker.child, picker.terminal);
+  });
+
+  it('does not clip the 7-char dormant status in the wide status column (#6105)', async () => {
+    const picker = await spawnPicker(132, false, undefined, false, undefined, undefined, undefined, undefined, false, true);
+    const screen = inspectScreen(picker.terminal);
+    const row = screen.lines.find(line => line.includes('48000000'));
+    expect(row, screen.lines.join('\n')).toBeTruthy();
+    expect(row).toContain('dormant');
+    expect(row).not.toContain('dorman…');
     expect(screen.wrappedRows).toEqual([]);
     await closePicker(picker.child, picker.terminal);
   });
@@ -551,7 +568,7 @@ describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', (
       }, 10);
       setInterval(() => {}, 1000);
     `;
-    const picker = attachPicker(pty.spawn(nodeTsRunnerPrefix().command, ['-e', script], {
+    const picker = attachPicker(pty.spawn(tsRunnerPrefix().command, ['-e', script], {
       cols: 80, rows: 24, name: 'xterm-256color',
     }), 80, false, 'split-frame stand-in');
     let painted = false;
@@ -568,7 +585,7 @@ describe.runIf(!isBunRuntime())('session picker real terminal responsiveness', (
   });
 
   it('fails at once with the output when the picker exits before painting', async () => {
-    const picker = attachPicker(pty.spawn(nodeTsRunnerPrefix().command, [
+    const picker = attachPicker(pty.spawn(tsRunnerPrefix().command, [
       '-e', `process.stdout.write('boom: picker cannot start\\n'); process.exit(3);`,
     ], { cols: 80, rows: 24, name: 'xterm-256color' }), 80, false, 'crashing stand-in');
     await expect(picker.waitForRender(1)).rejects.toThrow(/exited \(code 3[\s\S]*boom: picker cannot start/);

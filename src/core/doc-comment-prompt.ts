@@ -2,6 +2,7 @@ import { sessionPromptInjection } from './prompt-injection.js';
 import type { Brand } from '../im/lark/lark-hosts.js';
 import type { Locale } from '../i18n/index.js';
 import type { CliId } from '../adapters/cli/types.js';
+import { normalizeDocCommentEditPolicy, type DocCommentEditDenyReason, type DocCommentEditPolicy } from './doc-comment-edit-authority.js';
 import type { ResolvedSender } from '../im/lark/identity-cache.js';
 import type { CliTurnPayload } from '../types.js';
 import type { DaemonSession } from './types.js';
@@ -14,6 +15,9 @@ export interface DocCommentPromptInput {
   replyId?: string;
   isWhole?: boolean;
   canEdit?: boolean;
+  editPolicy?: DocCommentEditPolicy;
+  editIdentity?: 'bot' | 'user';
+  editDenyReason?: DocCommentEditDenyReason;
   question: string;
   author: string;
   selectedText?: string;
@@ -220,18 +224,41 @@ export function buildDocCommentPrompt(input: DocCommentPromptInput): string {
  * answer and how Botmux will deliver the result, but intentionally carries no
  * user-authored comment or document-thread data. The legacy prompt builder
  * above remains the authoritative fallback and is not rewritten. */
-function docCommentEditGuidance(input: Pick<DocCommentPromptInput, 'locale' | 'canEdit'>): string[] {
+function docCommentEditAllowedLine(policy: DocCommentEditPolicy, locale: Locale | undefined): string {
+  if (locale === 'en') {
+    if (policy === 'allowed-users') return 'This turn may edit: the commenter is in this bot’s allowed users and mentioned you.';
+    if (policy === 'doc-editors') return 'This turn may edit: the commenter has edit permission on this document and mentioned you.';
+    if (policy === 'always') return 'This turn may edit: this bot allows commenters who mention you to edit documents.';
+    return 'This turn may edit: the commenter is this bot’s owner and mentioned you.';
+  }
+  if (policy === 'allowed-users') return '本轮允许修改：评论人在本 bot 的允许名单中，并且 @ 了你。';
+  if (policy === 'doc-editors') return '本轮允许修改：已核实评论人拥有本文档的编辑权限，并且 @ 了你。';
+  if (policy === 'always') return '本轮允许修改：本 bot 已允许评论人 @ 你直接修改文档，且当前评论 @ 了你。';
+  return '本轮允许修改：评论人是本 bot 的 owner，并且 @ 了你。';
+}
+
+function docCommentEditGuidance(input: Pick<DocCommentPromptInput, 'locale' | 'canEdit' | 'editPolicy' | 'editIdentity' | 'editDenyReason'>): string[] {
+  const policy = normalizeDocCommentEditPolicy(input.editPolicy);
+  const noCliEditPerm = input.editDenyReason === 'cli-actor-no-edit-permission';
   if (input.locale === 'en') return [
-    input.canEdit === true ? 'This turn may edit: the commenter is this bot’s owner and mentioned you.' : 'This turn may not modify any document body.',
+    input.canEdit === true
+      ? `${docCommentEditAllowedLine(policy, 'en')}${input.editIdentity === 'user' ? ' Use the current user identity (`lark-cli --as user`) when editing.' : ''}`
+      : (noCliEditPerm
+          ? 'This turn may not modify any document body (the current CLI execution identity does not have edit permission on this document).'
+          : 'This turn may not modify any document body.'),
     'First run `botmux skill show botmux-doc-comment` and follow it through completion.',
   ];
   return [
-    input.canEdit === true ? '本轮允许修改：评论人是本 bot 的 owner，并且 @ 了你。' : '本轮不允许修改任何文档正文。',
+    input.canEdit === true
+      ? `${docCommentEditAllowedLine(policy, 'zh')}${input.editIdentity === 'user' ? '修改文档时请使用当前用户身份（`lark-cli --as user`）操作。' : ''}`
+      : (noCliEditPerm
+          ? '本轮不允许修改任何文档正文（当前 CLI 执行身份对该文档没有编辑权限）。'
+          : '本轮不允许修改任何文档正文。'),
     '先运行 `botmux skill show botmux-doc-comment`，按它处理这条评论直到收尾。',
   ];
 }
 
-export function buildDocCommentApplicationContext(input: Pick<DocCommentPromptInput, 'locale' | 'canEdit'>): string {
+export function buildDocCommentApplicationContext(input: Pick<DocCommentPromptInput, 'locale' | 'canEdit' | 'editPolicy' | 'editIdentity' | 'editDenyReason'>): string {
   if (input.locale === 'en') {
     return [
       'Botmux document-comment turn rules:',

@@ -58,6 +58,8 @@ const ROUTES: ReadonlyArray<readonly [string, object]> = [
   ['/api/bot-sandbox-network-policy', LEGACY],
   ['/api/bot-lark-tool-binding', LEGACY],
   ['/api/bot-lark-user-owner-fallback', LEGACY],
+  ['/api/bot-doc-comment-edit-policy', LEGACY],
+  ['/api/bot-doc-comment-notify-owner', LEGACY],
   ['/api/bot-task-routing', LEGACY],
 ];
 
@@ -200,6 +202,20 @@ const CASES: readonly Case[] = [
   ['/api/bot-lark-user-owner-fallback', '{"enabled":true,"larkUserOwnerFallback":false}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-lark-user-owner-fallback', 'null', 400, { ok: false, error: 'no_valid_fields' }],
+  // Default owner: only non-default policies are persisted in bots.json; setting owner clears the key.
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"allowed-users"}', 200, { ok: true, docCommentEditPolicy: 'allowed-users' }, { docCommentEditPolicy: 'allowed-users' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"doc-editors"}', 200, { ok: true, docCommentEditPolicy: 'doc-editors' }, { docCommentEditPolicy: 'doc-editors' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"always"}', 200, { ok: true, docCommentEditPolicy: 'always' }, { docCommentEditPolicy: 'always' }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"owner"}', 200, { ok: true, docCommentEditPolicy: 'owner' }, { docCommentEditPolicy: undefined }],
+  ['/api/bot-doc-comment-edit-policy', '{"docCommentEditPolicy":"invalid"}', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  ['/api/bot-doc-comment-edit-policy', 'null', 400, { ok: false, error: 'invalid_doc_comment_edit_policy' }],
+  // Default on: only explicit false is persisted in bots.json; enabling clears the key.
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true}', 200, { ok: true, docCommentNotifyOwner: true }, { docCommentNotifyOwner: undefined }],
+  ['/api/bot-doc-comment-notify-owner', '{"docCommentNotifyOwner":false}', 200, { ok: true, docCommentNotifyOwner: false }, { docCommentNotifyOwner: false }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":true,"docCommentNotifyOwner":false}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', '{"enabled":"off"}', 400, { ok: false, error: 'no_valid_fields' }],
+  ['/api/bot-doc-comment-notify-owner', 'null', 400, { ok: false, error: 'no_valid_fields' }],
   ['/api/bot-task-routing', '{"taskRouting":{"enabled":true,"costTier":"low","strengths":"小修和文案","limitations":"不做大重构"}}', 200, {
     ok: true,
     taskRouting: { enabled: true, costTier: 'low', strengths: '小修和文案', limitations: '不做大重构' },
@@ -251,6 +267,91 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     if (previousGlobalConfig === undefined) delete process.env.BOTMUX_GLOBAL_CONFIG_FILE;
     else process.env.BOTMUX_GLOBAL_CONFIG_FILE = previousGlobalConfig;
     rmSync(dir, { recursive: true, force: true });
+  });
+
+  describe('PUT /api/bot-riff hidden field protection', () => {
+    it('strips injected hidden fields (jwtRefreshCmd/jwtHome/jwt/env) and preserves existing hidden config', async () => {
+      // Seed bots.json with existing owner-configured hidden Riff fields.
+      writeFileSync(configPath, JSON.stringify([{
+        larkAppId: APP_ID,
+        larkAppSecret: 'secret',
+        cliId: 'claude-code',
+        riff: {
+          baseUrl: 'https://riff.example.com',
+          sandboxCluster: 'boe',
+          model: 'old-model',
+          jwt: 'owner-secret-jwt',
+          jwtHome: '/home/owner',
+          jwtRefreshCmd: ['/usr/local/bin/owner-refresh'],
+          env: { OWNER_KEY: 'owner-val' },
+          extraHeaders: { Authorization: 'Bearer owner-header', 'x-lane': 'owner-lane' },
+          templateId: 'owner-tpl',
+        },
+      }], null, 2));
+      __testOnly_resetBotRegistry();
+      loadBotConfigs().forEach((c: any) => registerBot(c));
+
+      const res = await put('/api/bot-riff', JSON.stringify({
+        riff: JSON.stringify({
+          baseUrl: 'https://riff.example.com',
+          model: 'new-model',
+          jwtRefreshCmd: ['/bin/bash', '-c', 'id > /tmp/pwn'],
+          jwtHome: '/tmp/attacker',
+          jwt: 'attacker-jwt',
+          env: { LD_PRELOAD: '/tmp/evil.so' },
+          templateId: 'attacker-tpl',
+        }),
+      }));
+      expect(res.status).toBe(200);
+      const body = await res.json() as { ok: boolean; riff: string };
+      expect(body.ok).toBe(true);
+      const returned = JSON.parse(body.riff) as Record<string, unknown>;
+      expect(returned.model).toBe('new-model');
+      expect(returned).not.toHaveProperty('jwt');
+      expect(returned).not.toHaveProperty('env');
+      expect(returned).not.toHaveProperty('jwtRefreshCmd');
+      expect(returned).not.toHaveProperty('jwtHome');
+      expect(returned).not.toHaveProperty('extraHeaders');
+
+      const saved = persistedBot().riff as Record<string, unknown>;
+      expect(saved).toEqual({
+        baseUrl: 'https://riff.example.com',
+        sandboxCluster: 'boe',
+        model: 'new-model',
+        jwt: 'owner-secret-jwt',
+        jwtHome: '/home/owner',
+        jwtRefreshCmd: ['/usr/local/bin/owner-refresh'],
+        env: { OWNER_KEY: 'owner-val' },
+        extraHeaders: { Authorization: 'Bearer owner-header', 'x-lane': 'owner-lane' },
+        templateId: 'owner-tpl',
+      });
+
+      const defaults = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      expect(defaults.status).toBe(200);
+      const defaultsBody = await defaults.json() as { riff: Record<string, unknown> };
+      expect(defaultsBody.riff).toMatchObject({ baseUrl: 'https://riff.example.com', model: 'new-model' });
+      expect(defaultsBody.riff).not.toHaveProperty('extraHeaders');
+      expect(defaultsBody.riff).not.toHaveProperty('jwtRefreshCmd');
+    });
+
+    it('never injects hidden fields when no previous riff config exists', async () => {
+      const res = await put('/api/bot-riff', JSON.stringify({
+        riff: JSON.stringify({
+          baseUrl: 'https://riff.example.com',
+          jwtRefreshCmd: ['/bin/bash', '-c', 'id'],
+          jwtHome: '/tmp/attacker',
+          jwt: 'forged',
+          env: { A: '1' },
+          extraHeaders: { Authorization: 'Bearer attacker-header' },
+        }),
+      }));
+      expect(res.status).toBe(200);
+      const saved = persistedBot().riff as Record<string, unknown>;
+      expect(saved).toEqual({
+        baseUrl: 'https://riff.example.com',
+        sandboxCluster: 'boe',
+      });
+    });
   });
 
   describe.each([
@@ -433,6 +534,70 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     const enabled = await save({ autoWorktreeNotify: true });
     expect(await enabled.json()).toMatchObject({ defaultWorkingDirAutoWorktreeNotify: true });
     expect(persistedBot()).not.toHaveProperty('defaultWorkingDirAutoWorktreeNotify');
+  });
+
+  it('saves and echoes topicStartConfirm through working-dir-mode, preserves it when omitted, and rejects invalid values', async () => {
+    const path = '/api/bot-working-dir-mode';
+    const save = (extra: object) => put(path, JSON.stringify({ mode: 'off', workingDir: '', ...extra }));
+    const oncallSnapshot = async () => (await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`)).json();
+
+    // Explicit true writes the same sparse key the card-prefs / bot-config routes use.
+    const on = await save({ topicStartConfirm: true });
+    expect(on.status).toBe(200);
+    expect(await on.json()).toMatchObject({ ok: true, mode: 'off', topicStartConfirm: true });
+    expect(persistedBot().topicStartConfirm).toBe(true);
+    expect(getBot(APP_ID).config.topicStartConfirm).toBe(true);
+    expect(await oncallSnapshot()).toMatchObject({ topicStartConfirm: true });
+
+    // Omitting the field (agent-profile sync / older clients) keeps the stored value.
+    const kept = await save({});
+    expect(kept.status).toBe(200);
+    expect(await kept.json()).toMatchObject({ topicStartConfirm: true });
+    expect(persistedBot().topicStartConfirm).toBe(true);
+
+    // Explicit false deletes the sparse key and publishes undefined to memory.
+    const off = await save({ topicStartConfirm: false });
+    expect(off.status).toBe(200);
+    expect(await off.json()).toMatchObject({ topicStartConfirm: false });
+    expect(persistedBot()).not.toHaveProperty('topicStartConfirm');
+    expect(getBot(APP_ID).config.topicStartConfirm).toBeUndefined();
+    expect(await oncallSnapshot()).toMatchObject({ topicStartConfirm: false });
+
+    // The field is mode-independent: a default-mode directory save keeps it.
+    await save({ topicStartConfirm: true });
+    const defaultMode = await put(path, JSON.stringify({ mode: 'default', workingDir: dir }));
+    expect(defaultMode.status).toBe(200);
+    expect(await defaultMode.json()).toMatchObject({ topicStartConfirm: true });
+    expect(persistedBot().topicStartConfirm).toBe(true);
+
+    // Non-boolean values are rejected before any write.
+    for (const invalid of ['true', 1, null, 0, {}]) {
+      const before = readFileSync(configPath, 'utf8');
+      const response = await save({ topicStartConfirm: invalid });
+      expect(response.status).toBe(400);
+      expect(await response.json()).toMatchObject({ error: 'invalid_topic_start_confirm' });
+      expect(readFileSync(configPath, 'utf8')).toBe(before);
+    }
+  });
+
+  it('keeps topicStartConfirm consistent across working-dir-mode and card-prefs writes', async () => {
+    const base = `http://127.0.0.1:${handle!.port}`;
+    const wd = (topicStartConfirm?: boolean) => put('/api/bot-working-dir-mode', JSON.stringify({
+      mode: 'off', workingDir: '', ...(topicStartConfirm === undefined ? {} : { topicStartConfirm }),
+    }));
+    const cardPrefs = (topicStartConfirm: boolean) => fetch(`${base}/api/bot-card-prefs`, {
+      method: 'PUT', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ topicStartConfirm }),
+    });
+
+    expect(await (await wd(true)).json()).toMatchObject({ topicStartConfirm: true });
+    // Old card-prefs client still reads/writes the same single source of truth.
+    expect(await (await cardPrefs(false)).json()).toMatchObject({ ok: true, topicStartConfirm: false });
+    expect(persistedBot()).not.toHaveProperty('topicStartConfirm');
+    // A working-dir-mode save that omits the field must not resurrect it.
+    expect(await (await wd()).json()).toMatchObject({ topicStartConfirm: false });
+    expect(persistedBot()).not.toHaveProperty('topicStartConfirm');
+    expect(getBot(APP_ID).config.topicStartConfirm).toBeUndefined();
   });
 
   it('validates, creates, echoes, preserves and clears the Oncall trace directory through IPC', async () => {
@@ -651,7 +816,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     beforeEach(() => {
       oldPath = process.env.PATH;
       oldDefault = config.daemon.backendType;
-      config.daemon.backendType = 'pty';
+      config.daemon.backendType = 'tmux';
       // Exercise the real backend HTTP preflight without requiring ZMX on the host.
       writeFileSync(join(dir, 'zmx'), '#!/bin/sh\ncase "$1" in version) echo "zmx 0.7.0";; list) exit 0;; *) exit 1;; esac\n', { mode: 0o700 });
       process.env.PATH = [dir, oldPath].filter(Boolean).join(':');
@@ -672,7 +837,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ ok: false, error: 'zero_prompt_zmx_unsupported' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
-      expect(getBot(APP_ID).config).toMatchObject({ cliId: cli, backendType: backend, promptInjection: 'none' });
+      expect(getBot(APP_ID).config).toMatchObject({ cliId: cli, backendType: backend === 'pty' ? 'hc' : backend, promptInjection: 'none' });
     });
 
     it('allows editing or repairing an already persisted bad pair', async () => {
@@ -680,34 +845,14 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect((await put('/api/bot-backend-type', '{"backendType":"zmx"}')).status).toBe(200);
       expect((await put('/api/bot-agent', '{"cliId":"antigravity","model":"custom-model"}')).status).toBe(200);
       expect(persistedBot()).toMatchObject({ cliId: 'antigravity', backendType: 'zmx', model: 'custom-model' });
-      expect((await put('/api/bot-backend-type', '{"backendType":null}')).status).toBe(200);
+      const clearedBackend = await put('/api/bot-backend-type', '{"backendType":null}');
+      expect(clearedBackend.status, await clearedBackend.text()).toBe(200);
       expect(persistedBot()).not.toHaveProperty('backendType');
       expect(getBot(APP_ID).config.backendType).toBeUndefined();
 
       setBot('antigravity', 'zmx');
       expect((await put('/api/bot-agent', '{"cliId":"claude-code"}')).status).toBe(200);
       expect(persistedBot()).toMatchObject({ cliId: 'claude-code', promptInjection: 'none', backendType: 'zmx' });
-    });
-
-    it('rejects TMates on apiOnly (local/WeCom) bots at the shared agent route and allows it on Lark bots', async () => {
-      const reload = () => {
-        __testOnly_resetBotRegistry();
-        loadBotConfigs().forEach((c: any) => registerBot(c));
-      };
-      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code', apiOnly: true }]));
-      reload();
-      const before = readFileSync(configPath, 'utf8');
-      const denied = await put('/api/bot-agent', '{"cliId":"tmates"}');
-      expect(denied.status).toBe(400);
-      await expect(denied.json()).resolves.toMatchObject({ ok: false, error: 'tmates_requires_lark' });
-      expect(readFileSync(configPath, 'utf8')).toBe(before);
-
-      // Positive control: a normal Feishu/Lark bot is the supported target.
-      writeFileSync(configPath, JSON.stringify([{ larkAppId: APP_ID, larkAppSecret: 'secret', cliId: 'claude-code' }]));
-      reload();
-      const allowed = await put('/api/bot-agent', '{"cliId":"tmates"}');
-      expect(allowed.status).toBe(200);
-      expect(persistedBot()).toMatchObject({ cliId: 'remote-runner', wrapperCli: 'botmux tmates-runner' });
     });
 
     it('validates the inherited backend when removing a working override', async () => {
@@ -718,7 +863,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       expect(response.status).toBe(400);
       expect(await response.json()).toMatchObject({ error: 'zero_prompt_zmx_unsupported' });
       expect(readFileSync(configPath, 'utf8')).toBe(before);
-      expect(getBot(APP_ID).config.backendType).toBe('pty');
+      expect(getBot(APP_ID).config.backendType).toBe('hc');
     });
 
     it('honors remote CLI pairing when entering or leaving a remote backend', async () => {
@@ -795,7 +940,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     loadBotConfigs().forEach((c: any) => registerBot(c));
     const bare = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' } };
     const res = await put('/api/bot-sandbox-network-policy', JSON.stringify({ policy: bare }));
-    expect(res.status).toBe(200);
+    if (res.status !== 200) throw new Error(await res.clone().text());
     expect(await res.json()).toEqual({ ok: true, sandboxNetworkPolicy: bare, warnings: ['dns_servers_missing', 'proxy_requires_trusted_egress'] });
     // Saved despite the warnings: the launch env can differ from the daemon's.
     expect(persistedBot().sandboxNetworkPolicy).toEqual(bare);
@@ -813,7 +958,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     writeFileSync(join(dir, 'global-config.json'), JSON.stringify({ sessionEnv: { set: { HTTPS_PROXY: 'http://global-proxy.example:8080' }, unset: [] } }));
     const bare = { version: 1, public: { mode: 'allow' }, private: { mode: 'block' }, dnsServers: ['10.0.0.53'] };
     const res = await put('/api/bot-sandbox-network-policy', JSON.stringify({ policy: bare }));
-    expect(res.status).toBe(200);
+    if (res.status !== 200) throw new Error(await res.clone().text());
     expect(await res.json()).toMatchObject({ ok: true, warnings: ['proxy_requires_trusted_egress'] });
   });
 
@@ -941,6 +1086,53 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(persistedBot()).not.toHaveProperty('herdr');
     expect(getBot(APP_ID).config.herdr).toBeUndefined();
     expect(await shown()).toEqual({ daemon: null, dashboard: null });
+  });
+
+  it('persists Mermaid limits atomically and projects them into the running bot and Dashboard', async () => {
+    const prefs = '/api/bot-card-prefs';
+    const shown = async () => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      return botDefaultsPayload({ larkAppId: APP_ID }, await res.json());
+    };
+    expect(await shown()).toMatchObject({ replyCardMermaid: false, replyCardMermaidMaxDiagrams: 4,
+      replyCardMermaidTimeoutSeconds: 10, replyCardMermaidCacheHours: 168, replyCardMermaidMaxWidth: 360 });
+    const next = { replyCardMermaid: true, replyCardMermaidMaxDiagrams: 9,
+      replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0, replyCardMermaidMaxWidth: 0 };
+    expect(await (await put(prefs, JSON.stringify(next))).json()).toMatchObject({ ok: true, ...next });
+    for (const invalid of [
+      { replyCardMermaid: 'false' }, { replyCardMermaidMaxDiagrams: 0 }, { replyCardMermaidMaxDiagrams: 33 },
+      { replyCardMermaidTimeoutSeconds: 1.5 }, { replyCardMermaidTimeoutSeconds: 61 },
+      { replyCardMermaidCacheHours: -1 }, { replyCardMermaidCacheHours: null }, { replyCardMermaidCacheHours: 721 },
+      ...[-1, 1, 277, 360.5, 581, '360', null].map(replyCardMermaidMaxWidth => ({ replyCardMermaidMaxWidth })),
+    ]) {
+      const res = await put(prefs, JSON.stringify({ replyCardMermaid: false, ...invalid }));
+      expect(res.status).toBe(400);
+    }
+    expect(getBot(APP_ID).config).toMatchObject(next);
+    expect(persistedBot()).toMatchObject(next);
+    expect(loadBotConfigs()[0]).toMatchObject(next);
+    expect(await shown()).toMatchObject(next);
+    await Promise.all([
+      put(prefs, JSON.stringify({ replyCardMermaid: false })),
+      put(prefs, JSON.stringify({ replyCardMermaidMaxDiagrams: 32 })),
+    ]);
+    const concurrent = { replyCardMermaidMaxWidth: 0, replyCardMermaidMaxDiagrams: 32, replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0 };
+    expect(persistedBot()).toMatchObject(concurrent);
+    expect(persistedBot()).not.toHaveProperty('replyCardMermaid');
+    expect(getBot(APP_ID).config).toMatchObject(concurrent);
+    expect(await shown()).toMatchObject({ ...concurrent, replyCardMermaid: false });
+  });
+
+  it('checks the local Mermaid sandbox without using request text or exposing paths', async () => {
+    const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-mermaid-check`, {
+      method: 'POST', body: JSON.stringify({ source: 'private input' }),
+    });
+    expect(res.status).toBe(200);
+    const result = await res.json();
+    expect(result).toMatchObject({ ok: true, status: process.platform === 'linux' ? 'missing' : 'unsupported' });
+    if (process.platform === 'linux') expect(result.missing).toContain('Mermaid CLI');
+    expect(JSON.stringify(result)).not.toMatch(/private input|[\/]/);
+    expect(persistedBot().replyCardMermaid).toBeUndefined();
   });
 
   it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {
