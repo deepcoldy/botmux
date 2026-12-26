@@ -883,6 +883,7 @@ async function applyConfigFieldInternal(
   let committedQoderPermissionMode: QoderPermissionMode | undefined;
   let committedDisableCliBypass = false;
   let qoderMemoryPublish = false;
+  let committedTopicStartConfirm: boolean | undefined;
   const r = await rmwBotEntry<string | null>(larkAppId, (entry) => {
     clearedRemoteOptions = {};
     clearedIncompatibleEffort = false;
@@ -895,6 +896,7 @@ async function applyConfigFieldInternal(
     committedQoderPermissionMode = undefined;
     committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = false;
+    committedTopicStartConfirm = undefined;
     // Snapshot for the pane-argv budget check on env / envUnset below (the
     // callback mutates `entry` in place before the generic write branch).
     const prevEnvLayer = spec.configKey === 'env' || spec.configKey === 'envUnset'
@@ -1311,6 +1313,9 @@ async function applyConfigFieldInternal(
     committedQoderPermissionMode = normalizeQoderPermissionMode(entry.qoderPermissionMode);
     committedDisableCliBypass = entry.disableCliBypass === true;
     qoderMemoryPublish = true;
+    if (spec.configKey === 'topicStartConfirm') {
+      committedTopicStartConfirm = entry.topicStartConfirm === true ? true : undefined;
+    }
     return { write: true, result: null };
   }, {
     onCommitted: () => {
@@ -1357,6 +1362,11 @@ async function applyConfigFieldInternal(
         currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
         currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
       }
+      if (spec.configKey === 'topicStartConfirm') {
+        // Publish the committed value in lock/commit order so a delayed older
+        // write cannot resurrect a value a newer write already changed.
+        getBot(larkAppId).config.topicStartConfirm = committedTopicStartConfirm;
+      }
       if (spec.configKey === 'autoApprovePermissionRequests') {
         // A losing card/Desktop rollback may only precede this explicit write,
         // never overwrite it. Advance the shared epoch before releasing the lock.
@@ -1375,6 +1385,9 @@ async function applyConfigFieldInternal(
     // Complete selection and dependent cleanup were published onCommitted to
     // the current registry object; never repeat them on a captured stale bot.
   } else if (spec.configKey === 'env' || spec.configKey === 'envUnset') {
+    // Published to the current registry object in onCommitted, in commit order.
+    // A delayed older call must not assign its captured value after unlocking.
+  } else if (spec.configKey === 'topicStartConfirm') {
     // Published to the current registry object in onCommitted, in commit order.
     // A delayed older call must not assign its captured value after unlocking.
   } else if (effective === null && spec.configKey !== 'qoderPermissionMode'

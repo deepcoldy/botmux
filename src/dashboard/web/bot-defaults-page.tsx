@@ -9470,11 +9470,14 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   // 同一块里有两排按钮，状态提示跟着最后操作的那一排显示。
   const [statusKey, setStatusKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  // 组件实例在 Bot 间复用：在途保存的迟到回调（回滚/状态/busy）只能作用于发起
-  // 请求时的 Bot；切到别的 Bot 后旧请求失败不得把新 Bot 的开关回滚成旧值。
+  // 组件实例在 Bot 间复用，且同一 Bot 可能有新旧两次保存：在途保存的迟到回调
+  // （回滚/状态/busy）只能作用于发起时的 Bot 与最新保存代际，避免 A→B→A 后
+  // 第一次旧请求的失败回滚覆盖第二次成功保存后的当前值。
   const botIdRef = useRef(bot.larkAppId);
   botIdRef.current = bot.larkAppId;
+  const requestGenerationRef = useRef(0);
   useEffect(() => {
+    requestGenerationRef.current += 1;
     setBusy(null);
     setStatus(null);
     setStatusKey(null);
@@ -9510,16 +9513,18 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     const requestBotId = bot.larkAppId;
-    const belongsToCurrentBot = () => botIdRef.current === requestBotId;
+    const generation = ++requestGenerationRef.current;
+    const isCurrentRequest = () => botIdRef.current === requestBotId
+      && requestGenerationRef.current === generation;
     setStatusKey(key);
     await saveBotField({
       request: () => putCardPref(patch),
       strict: false,
-      setStatus: next => { if (belongsToCurrentBot()) setStatus(next); },
-      setBusy: on => { if (belongsToCurrentBot()) setBusy(on ? key : null); },
+      setStatus: next => { if (isCurrentRequest()) setStatus(next); },
+      setBusy: on => { if (isCurrentRequest()) setBusy(on ? key : null); },
       saved: tr('botDefaults.cardPrefSaved'),
       errorText: res => res.body?.error === 'invalid_auto_start_excluded_chats' ? tr('botDefaults.autoStartExcludedChatsInvalid') : responseErrorText(res),
-      rollback: () => { if (belongsToCurrentBot()) rollback?.(); },
+      rollback: () => { if (isCurrentRequest()) rollback?.(); },
     });
   }
 

@@ -488,6 +488,7 @@ async function updateBotCardPrefsInternal(
 
   let committedReactionEmojis: Record<ReactionEmojiKey, string | null> | undefined;
   let committedClosedCardPrivacy: Pick<BotCardPrefs, 'hideClosedCardWorkingDir' | 'hideClosedCardResumeCommand'> | undefined;
+  let committedTopicStartConfirm: boolean | undefined;
   const r = await rmwBotEntry<BotCardPrefs>(larkAppId, (entry) => {
     if (entry.replyCardMode === 'final-only') {
       entry.replyCardMode = 'unified';
@@ -590,6 +591,9 @@ async function updateBotCardPrefsInternal(
     applyStr(entry, 'groupJoinStatusCardBody', patch.groupJoinStatusCardBody);
     apply(entry, 'autoStartOnNewTopic', patch.autoStartOnNewTopic);
     apply(entry, 'topicStartConfirm', patch.topicStartConfirm);
+    // Capture the exact committed value for ordered memory publication in
+    // onCommitted; a delayed older write must not resurrect an older value.
+    committedTopicStartConfirm = entry.topicStartConfirm === true ? true : undefined;
     apply(entry, 'chatManagerEnabled', patch.chatManagerEnabled);
     apply(entry, 'chatManagerSharedTopic', patch.chatManagerSharedTopic);
     if (patch.autoStartExcludedChats !== undefined) {
@@ -701,6 +705,7 @@ async function updateBotCardPrefsInternal(
     // post-write bookkeeping fails. Publish only here, never after unlocking.
     currentBot.config.hideClosedCardWorkingDir = committedClosedCardPrivacy!.hideClosedCardWorkingDir || undefined;
     currentBot.config.hideClosedCardResumeCommand = committedClosedCardPrivacy!.hideClosedCardResumeCommand || undefined;
+    currentBot.config.topicStartConfirm = committedTopicStartConfirm;
   } }).catch(error => {
     if (error instanceof BrowserBridgeDisabledError) return { ok: false as const, reason: 'codex_browser_not_enabled' };
     throw error;
@@ -873,9 +878,9 @@ async function updateBotCardPrefsInternal(
   if (patch.autoStartOnNewTopic !== undefined) {
     bot.config.autoStartOnNewTopic = patch.autoStartOnNewTopic || undefined;
   }
-  if (patch.topicStartConfirm !== undefined) {
-    bot.config.topicStartConfirm = patch.topicStartConfirm || undefined;
-  }
+  // topicStartConfirm is published in onCommitted while holding the lock, in
+  // commit order; assigning here after unlock could let an older delayed call
+  // overwrite a newer committed value.
   if (patch.chatManagerEnabled !== undefined) {
     bot.config.chatManagerEnabled = patch.chatManagerEnabled || undefined;
   }

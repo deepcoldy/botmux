@@ -720,6 +720,56 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(toggle().props.checked).toBe(true);
   });
 
+  it('does not let an older failed save roll back a newer save after A→B→A switching', async () => {
+    const deferred: Array<{ resolve: (value: unknown) => void }> = [];
+    const putCardPref = vi.fn((patch: { topicStartConfirm?: boolean }) => {
+      if (patch.topicStartConfirm === true) {
+        return new Promise(resolve => {
+          deferred.push({ resolve });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
+    });
+    const element = (appId: string, enabled?: boolean) => createElement(AutoStartControls, {
+      bot: { larkAppId: appId, topicStartConfirm: enabled },
+      putCardPref,
+      flat: true,
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(element('app_a', false)); });
+    activeRenderers.push(renderer);
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
+
+    // First A save stays pending.
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    expect(deferred).toHaveLength(1);
+
+    // Switch A → B → A; the bot-switch effect invalidates the old generation
+    // and clears busy so A can save again.
+    act(() => renderer.update(element('app_b', true)));
+    act(() => renderer.update(element('app_a', false)));
+    expect(toggle().props.disabled).toBe(false);
+
+    // Second A save succeeds.
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    expect(deferred).toHaveLength(2);
+    await act(async () => {
+      deferred[1]!.resolve({ ok: true, status: 200, body: { ok: true, topicStartConfirm: true } });
+    });
+    act(() => renderer.update(element('app_a', true)));
+    expect(toggle().props.checked).toBe(true);
+
+    // First (older) request fails late; it must not roll back the newer value.
+    await act(async () => {
+      deferred[0]!.resolve({ ok: false, status: 500, body: { error: 'write failed' } });
+    });
+    expect(toggle().props.checked).toBe(true);
+  });
+
   it('patchCardPrefsFromBody keeps a newer topicStartConfirm when an unrelated response arrives late', () => {
     const bot = { larkAppId: 'app_late_topic', topicStartConfirm: true } as BotDefaultsRow;
     const unrelatedLateBody = { topicStartConfirm: false, autoStartOnNewTopic: true };

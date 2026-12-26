@@ -2,7 +2,7 @@
  * Bot-level topicStartConfirm switch: default off, sparse persistence, hot
  * in-memory updates, and identical Dashboard / `/botconfig` semantics.
  */
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, promises as fsp } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
@@ -129,5 +129,73 @@ describe('topicStartConfirm bot configuration', () => {
     expect((await botConfigStore.applyConfigField('app_default', spec, false)).ok).toBe(true);
     expect('topicStartConfirm' in readConfig()).toBe(false);
     expect(registry.getBot('app_default').config.topicStartConfirm).toBeUndefined();
+  });
+
+  // Hold an older write's post-lock continuation until a newer write commits
+  // and fully completes. The memory value must be published in lock/commit
+  // order, not by the delayed older continuation after unlocking.
+  async function withHeldOldLock<T>(runOld: () => Promise<T>): Promise<{ oldWrite: Promise<T>; release: () => void }> {
+    const realUnlink = fsp.unlink.bind(fsp);
+    let release: () => void = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    let gateArmed = false;
+    const spy = vi.spyOn(fsp, 'unlink').mockImplementation((async (path: any, ...rest: any[]) => {
+      const target = String(path);
+      if (!gateArmed && target.endsWith('.lock')) {
+        gateArmed = true;
+        await realUnlink(path, ...rest); // real release so the new write can acquire
+        await held;                    // pause the old request's continuation
+        return undefined;
+      }
+      return realUnlink(path, ...rest);
+    }) as typeof fsp.unlink);
+    const oldWrite = runOld();
+    await vi.waitFor(() => expect(gateArmed).toBe(true));
+    return { oldWrite, release: () => { spy.mockRestore(); release(); } };
+  }
+
+  it('Dashboard path: delayed old on-write must not resurrect memory after a newer off commit', async () => {
+    writeConfig();
+    await freshModules();
+    load();
+
+    const held = await withHeldOldLock(() => store.updateBotCardPrefs('app_default', { topicStartConfirm: true }));
+    try {
+      const newer = await store.updateBotCardPrefs('app_default', { topicStartConfirm: false });
+      expect(newer.ok).toBe(true);
+      expect(readConfig().topicStartConfirm).toBeUndefined();
+      expect(registry.getBot('app_default').config.topicStartConfirm).toBeUndefined();
+
+      held.release();
+      await held.oldWrite;
+
+      expect(readConfig().topicStartConfirm).toBeUndefined();
+      expect(registry.getBot('app_default').config.topicStartConfirm).toBeUndefined();
+    } finally {
+      held.release();
+    }
+  });
+
+  it('/botconfig path: delayed old on-write must not resurrect memory after a newer off commit', async () => {
+    writeConfig();
+    await freshModules();
+    load();
+    const spec = botConfigStore.findConfigField('topicStartConfirm')!;
+
+    const held = await withHeldOldLock(() => botConfigStore.applyConfigField('app_default', spec, true));
+    try {
+      const newer = await botConfigStore.applyConfigField('app_default', spec, false);
+      expect(newer.ok).toBe(true);
+      expect(readConfig().topicStartConfirm).toBeUndefined();
+      expect(registry.getBot('app_default').config.topicStartConfirm).toBeUndefined();
+
+      held.release();
+      await held.oldWrite;
+
+      expect(readConfig().topicStartConfirm).toBeUndefined();
+      expect(registry.getBot('app_default').config.topicStartConfirm).toBeUndefined();
+    } finally {
+      held.release();
+    }
   });
 });
