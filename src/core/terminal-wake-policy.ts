@@ -11,7 +11,8 @@
  * Authenticate first, then decide from the result:
  *   • authenticated — a write link, or a Dashboard / platform login (including a
  *     platform visitor signed in through SSO who is only allowed to watch):
- *     wake exactly as before;
+ *     page loads may wake any session, but a WebSocket reconnect must leave
+ *     a deliberately suspended session parked;
  *   • read-link — a bare read-only capability (a card link, or the platform's
  *     anonymous read-only visitor): wake an ordinary worker-less session as
  *     before (e.g. one restored after a daemon restart), but never a session
@@ -49,12 +50,13 @@ export type TerminalWakeCredential = 'authenticated' | 'read-link' | 'view-grant
 export type TerminalWakeDecision = 'wake' | 'suspended' | 'deny';
 
 export interface TerminalWakeRequest {
+  isUpgrade: boolean;
   capability: { viewToken?: string; token?: string };
   /** Request headers keyed by lower-cased name. */
   headers: Record<string, string | string[] | undefined>;
 }
 
-export interface TerminalWakeCredentialInput extends TerminalWakeRequest {
+export interface TerminalWakeCredentialInput extends Pick<TerminalWakeRequest, 'capability' | 'headers'> {
   secret: string;
   sessionId: string;
   session: { terminalCardEpoch?: string } | undefined;
@@ -130,8 +132,12 @@ export function terminalSessionSuspended(ds: {
   return !!ds && ds.session.suspendedColdResume === true && (!ds.worker || ds.worker.killed === true);
 }
 
-export function decideTerminalWake(credential: TerminalWakeCredential, suspended: boolean): TerminalWakeDecision {
-  if (credential === 'authenticated') return 'wake';
+export function decideTerminalWake(
+  credential: TerminalWakeCredential,
+  suspended: boolean,
+  isUpgrade: boolean,
+): TerminalWakeDecision {
+  if (credential === 'authenticated') return suspended && isUpgrade ? 'suspended' : 'wake';
   if (credential === 'read-link') return suspended ? 'suspended' : 'wake';
   if (credential === 'view-grant') return suspended ? 'suspended' : 'deny';
   return 'deny';

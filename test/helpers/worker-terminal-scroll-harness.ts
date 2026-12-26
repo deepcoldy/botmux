@@ -103,7 +103,7 @@ export async function startReadOnlyScrollWorker(cliId: TestCliId = 'opencode'): 
   mkdirSync(dataDir, { recursive: true });
 
   const botmuxDir = join(root, '.botmux');
-  mkdirSync(botmuxDir, { recursive: true });
+  mkdirSync(botmuxDir, { recursive: true, mode: 0o700 });
   writeFileSync(join(botmuxDir, '.dashboard-secret'), 'integration-host-dashboard-secret', { mode: 0o600 });
 
   const fakeCli = join(root, `fake-${cliId}`);

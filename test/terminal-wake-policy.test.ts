@@ -11,6 +11,7 @@ import {
   TERMINAL_WAKE_PROOF_TTL_MS,
   verifyTerminalWakeProof,
 } from '../src/core/terminal-control-grant.js';
+import { withBotTurnAdmission, withBotTurnMutation } from '../src/core/bot-turn-mutation-gate.js';
 import { startTerminalProxy, type TerminalProxyHandle } from '../src/core/terminal-proxy.js';
 import {
   classifyTerminalWakeCredential,
@@ -197,15 +198,23 @@ describe('terminalSessionSuspended / decideTerminalWake', () => {
     expect(terminalSessionSuspended(undefined)).toBe(false);
   });
 
+  it('preserves restart recovery but never resumes a parked session for an upgrade', () => {
+    expect(decideTerminalWake('authenticated', true, true)).toBe('suspended');
+    expect(decideTerminalWake('authenticated', false, true)).toBe('wake');
+    expect(decideTerminalWake('read-link', false, true)).toBe('wake');
+    expect(decideTerminalWake('view-grant', false, true)).toBe('deny');
+    expect(decideTerminalWake('none', true, true)).toBe('deny');
+  });
+
   it('wakes for authenticated requests, spares suspended sessions from read links, never wakes for nothing', () => {
-    expect(decideTerminalWake('authenticated', true)).toBe('wake');
-    expect(decideTerminalWake('authenticated', false)).toBe('wake');
-    expect(decideTerminalWake('read-link', true)).toBe('suspended');
-    expect(decideTerminalWake('read-link', false)).toBe('wake');
-    expect(decideTerminalWake('view-grant', true)).toBe('suspended');
-    expect(decideTerminalWake('view-grant', false)).toBe('deny');
-    expect(decideTerminalWake('none', true)).toBe('deny');
-    expect(decideTerminalWake('none', false)).toBe('deny');
+    expect(decideTerminalWake('authenticated', true, false)).toBe('wake');
+    expect(decideTerminalWake('authenticated', false, false)).toBe('wake');
+    expect(decideTerminalWake('read-link', true, false)).toBe('suspended');
+    expect(decideTerminalWake('read-link', false, false)).toBe('wake');
+    expect(decideTerminalWake('view-grant', true, false)).toBe('suspended');
+    expect(decideTerminalWake('view-grant', false, false)).toBe('deny');
+    expect(decideTerminalWake('none', true, false)).toBe('deny');
+    expect(decideTerminalWake('none', false, false)).toBe('deny');
   });
 });
 
@@ -230,14 +239,16 @@ function listen(server: Server): Promise<number> {
   });
 }
 
-function rawUpgrade(port: number, path: string): Promise<string> {
+function rawUpgrade(port: number, path: string, cookie?: string): Promise<string> {
   return new Promise((resolve, reject) => {
     const socket = connect(port, '127.0.0.1', () => {
       socket.write(
         `GET ${path} HTTP/1.1\r\nHost: 127.0.0.1\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n`
+        + (cookie ? `Cookie: ${cookie}\r\n` : '')
         + 'Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n',
       );
     });
+    socket.setTimeout(3000, () => socket.destroy(new Error('terminal upgrade did not finish')));
     let raw = '';
     socket.on('data', chunk => { raw += chunk.toString(); });
     socket.on('close', () => resolve(raw));
@@ -246,7 +257,7 @@ function rawUpgrade(port: number, path: string): Promise<string> {
 }
 
 async function suspendedSessionProxy() {
-  const worker = createServer((_req, res) => res.end('worker'));
+  const worker = createServer((_req, res) => res.writeHead(200, { connection: 'close' }).end('worker'));
   const workerPort = await listen(worker);
   const session = { session: { terminalCardEpoch: EPOCH, suspendedColdResume: true }, worker: null };
   let wakes = 0;
@@ -265,7 +276,7 @@ async function suspendedSessionProxy() {
       session: session.session,
       live: undefined,
       getDashboardToken: () => DASHBOARD_TOKEN,
-    }), terminalSessionSuspended(session)),
+    }), terminalSessionSuspended(session), request.isUpgrade),
   });
   proxies.push(proxy);
   return { proxy, wakes: () => wakes };
@@ -273,6 +284,32 @@ async function suspendedSessionProxy() {
 
 describe('#2004: a suspended session behind the terminal proxy', () => {
   const cardLink = `/s/${SID}/?viewToken=${encodeURIComponent(deriveTerminalCardViewToken(SECRET, SID, EPOCH))}`;
+
+  it('leaves a session parked when a bot mutation suspends it while the upgrade is queued', async () => {
+    let suspended = false;
+    let wakes = 0;
+    let arrived!: () => void;
+    const arrival = new Promise<void>(resolve => { arrived = resolve; });
+    const mutation = withBotTurnMutation(SID, async () => {
+      await arrival;
+      suspended = true;
+    });
+    try {
+      const proxy = await startTerminalProxy({
+        port: 0, host: '127.0.0.1',
+        resolvePort: () => { arrived(); return undefined; },
+        withWakeAdmission: (_sessionId, wake) => withBotTurnAdmission(SID, wake),
+        authorizeWake: (_sessionId, request) => decideTerminalWake('authenticated', suspended, request.isUpgrade),
+        ensureWorkerPort: async () => { wakes++; return undefined; },
+      });
+      proxies.push(proxy);
+      expect(await rawUpgrade(proxy.port, cardLink)).toMatch(/^HTTP\/1\.1 503 /);
+      expect(wakes).toBe(0);
+    } finally {
+      arrived();
+      await mutation;
+    }
+  });
 
   it('answers a read-only reconnect with the suspended page and does not wake', async () => {
     const { proxy, wakes } = await suspendedSessionProxy();
@@ -293,16 +330,22 @@ describe('#2004: a suspended session behind the terminal proxy', () => {
     expect(wakes()).toBe(0);
   });
 
-  it('wakes for a write link', async () => {
+  it.each([
+    { credential: 'a Dashboard cookie on a card link', path: cardLink, cookie: `botmux_dashboard_token=${DASHBOARD_TOKEN}` },
+    { credential: 'a write link', path: `/s/${SID}/?token=${deriveTerminalWriteToken(SECRET, SID)}`, cookie: '' },
+  ])('keeps a parked session asleep on upgrade with $credential and wakes on page load', async ({ path, cookie }) => {
     const { proxy, wakes } = await suspendedSessionProxy();
-    const res = await fetch(`http://127.0.0.1:${proxy.port}/s/${SID}/?token=${deriveTerminalWriteToken(SECRET, SID)}`);
+    const handshake = await rawUpgrade(proxy.port, path, cookie);
+    expect(wakes()).toBe(0);
+    expect(handshake).toMatch(/^HTTP\/1\.1 503 /);
+    const res = await fetch(`http://127.0.0.1:${proxy.port}${path}`, { headers: cookie ? { cookie } : {} });
     expect(await res.text()).toBe('worker');
     expect(wakes()).toBe(1);
   });
 
   it('wakes when a signed-in viewer opens the same card link through the Dashboard front door', async () => {
     const { proxy, wakes } = await suspendedSessionProxy();
-    const openThroughFrontDoor = async (actor: TerminalDashboardActor) => {
+    const startFrontDoor = async (actor: TerminalDashboardActor) => {
       const front = createTerminalFrontProxy({
         resolvePort: () => proxy.port,
         resolveActor: () => actor,
@@ -312,29 +355,36 @@ describe('#2004: a suspended session behind the terminal proxy', () => {
       const frontServer = createServer((req, res) => {
         if (!front.handleHttp(req, res, new URL(req.url ?? '/', 'http://front'))) res.writeHead(404).end();
       });
-      const frontPort = await listen(frontServer);
-      return fetch(`http://127.0.0.1:${frontPort}${cardLink}`);
+      frontServer.on('upgrade', (req, socket, head) => {
+        if (!front.handleUpgrade(req, socket, head)) socket.destroy();
+      });
+      return listen(frontServer);
     };
 
     // 平台免登录只读访客：能看，但不算鉴权 → 挂起页，不唤醒。
-    const anonymous = await openThroughFrontDoor({
+    const anonymousPort = await startFrontDoor({
       userId: 'platform:scope:guest',
       authSessionId: 'scope:guest',
       expiresAt: Number.MAX_SAFE_INTEGER,
       terminalCapability: 'readonly',
       anonymous: true,
     });
+    const anonymous = await fetch(`http://127.0.0.1:${anonymousPort}${cardLink}`);
     expect(anonymous.status).toBe(503);
     expect(await anonymous.text()).toContain('会话已挂起');
     expect(wakes()).toBe(0);
 
     // SSO 登录过的只读访客：照常唤醒（worker 仍按 viewToken 只给只读）。
-    const signedIn = await openThroughFrontDoor({
+    const signedInPort = await startFrontDoor({
       userId: 'platform:scope:on_viewer:guest',
       authSessionId: 'scope:on_viewer:guest',
       expiresAt: Number.MAX_SAFE_INTEGER,
       terminalCapability: 'readonly',
     });
+    const handshake = await rawUpgrade(signedInPort, cardLink);
+    expect(wakes()).toBe(0);
+    expect(handshake).toMatch(/^HTTP\/1\.1 503 /);
+    const signedIn = await fetch(`http://127.0.0.1:${signedInPort}${cardLink}`);
     expect(await signedIn.text()).toBe('worker');
     expect(wakes()).toBe(1);
   });

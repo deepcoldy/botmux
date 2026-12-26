@@ -41,6 +41,8 @@ export interface TerminalProxyOptions {
    * session. Returns undefined when there's nothing to wake. Slow path only.
    */
   ensureWorkerPort?: (sessionId: string) => Promise<number | undefined>;
+  /** Run the cold-path decision and fork together after any queued bot mutation. */
+  withWakeAdmission?: <T>(sessionId: string, wake: () => Promise<T>) => Promise<T>;
   /** Describe why a worker port is unavailable so the browser receives a
    * useful terminal state instead of an undifferentiated 502 body. */
   resolveSessionState?: (sessionId: string) =>
@@ -179,14 +181,16 @@ export function startTerminalProxy(opts: TerminalProxyOptions): Promise<Terminal
   ): Promise<number | 'suspended' | undefined> => {
     const live = opts.resolvePort(sessionId);
     if (live) return live;
-    if (!opts.ensureWorkerPort) return undefined;
-    let decision: TerminalWakeDecision = 'wake';
-    if (opts.authorizeWake) {
-      try { decision = opts.authorizeWake(sessionId, request()); } catch { decision = 'deny'; }
-    }
-    if (decision === 'suspended') return 'suspended';
-    if (decision !== 'wake') return undefined;
-    try { return await opts.ensureWorkerPort(sessionId); } catch { return undefined; }
+    const ensureWorkerPort = opts.ensureWorkerPort;
+    if (!ensureWorkerPort) return undefined;
+    const wake = async (): Promise<number | 'suspended' | undefined> => {
+      const decision = opts.authorizeWake ? opts.authorizeWake(sessionId, request()) : 'wake';
+      if (decision === 'suspended') return 'suspended';
+      if (decision !== 'wake') return undefined;
+      return ensureWorkerPort(sessionId);
+    };
+    try { return await (opts.withWakeAdmission ? opts.withWakeAdmission(sessionId, wake) : wake()); }
+    catch { return undefined; }
   };
 
   // Guard against a client that opens a connection and never sends a complete
@@ -249,11 +253,9 @@ export function startTerminalProxy(opts: TerminalProxyOptions): Promise<Terminal
       const capability = requestCapability(parsed.rest);
       resolvePortMaybeWake(
         parsed.sessionId,
-        () => ({ capability, headers: requestHeaders(headerLines) }),
+        () => ({ capability, headers: requestHeaders(headerLines), isUpgrade }),
       ).then((port) => {
         if (port === 'suspended') {
-          // A read-only link never wakes a suspended session; say so instead of
-          // a bare 503 the reconnecting page would just retry into.
           const locale = opts.resolveStatusPageLocale?.(parsed.sessionId);
           writeStatusPage(client, 503, 'Service Unavailable', 'suspended', locale);
           return;

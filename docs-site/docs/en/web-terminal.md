@@ -53,6 +53,8 @@ The Lark topic, the Web Terminal, and the host's tmux all show the **same** CLI 
 
 ## If you see a status page
 
+If the session goes to sleep while a terminal tab is open, the tab disconnects and the session stays asleep. To wake it, refresh the page while signed in to the Dashboard, reopen a valid write link, or send a message in the topic.
+
 | Message | Meaning | What to do |
 |------|------|------|
 | Terminal is starting | The session is restoring its terminal | Wait and refresh, or reopen from the latest card |
