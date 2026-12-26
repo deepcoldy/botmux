@@ -229,6 +229,21 @@ describe('dispatch completion switch wiring', () => {
     expect(legacy).toContain('botmux report "子项目完成 + 产出位置/摘要" --legacy-dispatch');
     expect(legacy).not.toContain('--dispatch-root');
   });
+
+  it('marks the legacy --bot footer with the unified dispatch completion marker', () => {
+    // The codex-app runner's report exception keys on 「派单完成约定」; a legacy
+    // footer without it is still treated as an old forced-manual-send hint.
+    const legacy = appendLegacyDispatchReportProtocol('跨机器任务');
+    expect(legacy).toContain('派单完成约定');
+    expect(legacy).toContain('--legacy-dispatch');
+    const brief = buildDispatchCompletionBrief({
+      brief: '跨机器任务', dispatchRootId: 'om_seed_exact',
+      exactReportRootEnabled: false, sameTopicSendEnabled: true,
+    });
+    expect(brief).toContain('派单完成约定');
+    expect(brief).toContain('botmux send --no-mention');
+    expect(brief).toContain('— 原话题留档 —');
+  });
 });
 
 describe('buildRepoPrimeText', () => {

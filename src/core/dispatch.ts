@@ -92,7 +92,7 @@ const DISPATCH_ROOT_ID_RE = /^om_[A-Za-z0-9_-]{1,128}$/;
 export function appendLegacyDispatchReportProtocol(brief: string): string {
   return brief.trimEnd()
     + '\n\n— 完成回报 —\n'
-    + '干完后在本话题运行 `botmux report "子项目完成 + 产出位置/摘要" --legacy-dispatch` '
+    + '「派单完成约定」干完后在本话题运行 `botmux report "子项目完成 + 产出位置/摘要" --legacy-dispatch` '
     + '把结果回报给主编排会话；不要在本话题 @ 主bot（那会另起一个没有上下文的新会话）。';
 }
 
