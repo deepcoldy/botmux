@@ -2826,6 +2826,14 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
    */
   p2pMode?: 'thread' | 'chat' | 'group';
   /**
+   * Opt-in (default off): in p2pMode='chat' with a local Pi PTY session, the
+   * current DM owner may send an exact `/new` while the session is idle to
+   * rotate Pi onto a blank native conversation while keeping this BotMux
+   * session, its history index and authorization. Other CLIs, groups and the
+   * default configuration keep their existing passthrough behavior.
+   */
+  piDmReset?: boolean;
+  /**
    * Settings for p2pMode='group' session groups. All fields optional; see
    * SessionGroupConfig for defaults. Ignored under other p2pModes.
    */

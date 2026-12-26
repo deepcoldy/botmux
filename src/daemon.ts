@@ -772,6 +772,8 @@ import {
   sessionSupportsIdleAutoCompact,
   streamingStatusCardSuppressed,
   sessionAcceptsDirectCommand,
+  isSessionRestartInFlight,
+  isSessionEffortChangeInFlight,
   scheduleActiveRuntimePatch,
   postTurnStartingCard,
   reconcileBotStreamingCardPins,
@@ -1047,6 +1049,7 @@ import { commandSpec } from './core/command-schema.js';
 import { groupCommandStartsTaskForRouting, isGroupCommandText, type GroupRoutingBotDefaults } from './services/group-creation-options.js';
 import { groupTaskSenderIsBot } from './core/group-task-start.js';
 import { deriveSessionPhase } from './core/session-phase.js';
+import { evaluatePiDmReset, isPiDmResetEnabled, PI_DM_RESET_COMMAND } from './core/pi-dm-reset.js';
 import { noteObservedCliVersion } from './core/cli-version-history.js';
 import { cascadeTiming, waitForCliIdle, waitForCommandSettled } from './core/cli-idle-wait.js';
 import { parseTopicHeader, isTopicHeader, isTopicHeaderError, topicHeaderDeclaresSpec } from './core/topic-header.js';
@@ -31387,6 +31390,9 @@ function deliverPassthroughToExistingSession(
     senderOpenId?: string;
     senderIsBot: boolean;
     substitute: boolean;
+    /** Internal controlled command already validated its own admission and may
+     *  bypass generic passthrough deny/argument guards. */
+    bypassPassthroughGuards?: true;
     /** Frozen owner-identity choice for this exact inbound turn. */
     substituteReplyAsOwner?: boolean;
     substituteOwnerPolicy?: import('./types.js').SubstituteOwnerTurnPolicy;
@@ -31409,9 +31415,10 @@ function deliverPassthroughToExistingSession(
 ): boolean {
   const turnId = turn.turnId ?? turn.messageId;
   const passthroughBotCfg = getBot(larkAppId).config;
-  const blockedDeliveryReply =
-    blockedPassthroughCommandReply(cmd, passthroughBotCfg, ds)
-    ?? passthroughRequiresArgsReply(cmd, commandContent, passthroughBotCfg, ds);
+  const blockedDeliveryReply = turn.bypassPassthroughGuards
+    ? undefined
+    : (blockedPassthroughCommandReply(cmd, passthroughBotCfg, ds)
+      ?? passthroughRequiresArgsReply(cmd, commandContent, passthroughBotCfg, ds));
   if (blockedDeliveryReply) {
     void sessionReply(anchor, blockedDeliveryReply, 'text', larkAppId, turnId)
       .catch(error => logger.warn(`[${tag(ds)}] Blocked passthrough notice failed: ${String(error)}`));
@@ -39365,6 +39372,187 @@ export interface ThreadSlashContext {
   botSteerRequested?: boolean;
 }
 
+type PiDmResetOutcome =
+  | { ok: true; cliSessionId: string }
+  | { ok: false; reason: 'timeout' | 'persistence_failed' | 'delivery_failed' };
+
+interface PiDmResetPending {
+  token: symbol;
+  previousSessionId?: string;
+  timer: ReturnType<typeof setTimeout>;
+  resolve: (outcome: PiDmResetOutcome) => void;
+}
+
+const piDmResetPending = new WeakMap<DaemonSession, PiDmResetPending>();
+const piDmResetInFlight = new WeakSet<DaemonSession>();
+const PI_DM_RESET_PERSIST_TIMEOUT_MS = 8_000;
+
+function piDmResetPendingMatches(ds: DaemonSession, pending: PiDmResetPending, cliSessionId: string): boolean {
+  if (!pending.previousSessionId) return true;
+  return cliSessionId.toLowerCase() !== pending.previousSessionId.toLowerCase();
+}
+
+function settlePiDmResetFromPersistence(
+  ds: DaemonSession,
+  cliSessionId: string,
+  error?: unknown,
+): void {
+  const pending = piDmResetPending.get(ds);
+  if (!pending || !piDmResetPendingMatches(ds, pending, cliSessionId)) return;
+  piDmResetPending.delete(ds);
+  clearTimeout(pending.timer);
+  pending.resolve(error !== undefined
+    ? { ok: false, reason: 'persistence_failed' }
+    : { ok: true, cliSessionId });
+}
+
+export const __testOnly_settlePiDmResetFromPersistence = settlePiDmResetFromPersistence;
+
+function watchPiDmResetPersistence(
+  ds: DaemonSession,
+  previousSessionId: string | undefined,
+): { promise: Promise<PiDmResetOutcome>; cancel: (outcome?: PiDmResetOutcome) => void } {
+  const token = Symbol('pi-dm-reset');
+  let resolvePromise!: (outcome: PiDmResetOutcome) => void;
+  const promise = new Promise<PiDmResetOutcome>((resolve) => { resolvePromise = resolve; });
+  const timer = setTimeout(() => {
+    const pending = piDmResetPending.get(ds);
+    if (pending?.token !== token) return;
+    piDmResetPending.delete(ds);
+    resolvePromise({ ok: false, reason: 'timeout' });
+  }, PI_DM_RESET_PERSIST_TIMEOUT_MS);
+  timer.unref?.();
+  piDmResetPending.set(ds, {
+    token,
+    previousSessionId,
+    timer,
+    resolve: resolvePromise,
+  });
+  const cancel = (outcome: PiDmResetOutcome = { ok: false, reason: 'delivery_failed' }) => {
+    const pending = piDmResetPending.get(ds);
+    if (pending?.token !== token) return;
+    piDmResetPending.delete(ds);
+    clearTimeout(timer);
+    resolvePromise(outcome);
+  };
+  return { promise, cancel };
+}
+
+function isLocalPiDmResetBackend(ds: DaemonSession): boolean {
+  const backendType = ds.initConfig?.backendType ?? ds.session.backendType;
+  return !!ds.worker && !ds.worker.killed
+    && !isRemoteBackendSession(ds)
+    && backendType !== 'remote-runner' && backendType !== 'riff' && backendType !== 'mojo'
+    && !ds.adoptedFrom && !ds.session.adoptedFrom && !ds.initConfig?.adoptMode
+    && !ds.session.principalLane && !ds.session.headless && !ds.session.assistantOwnerOpenId;
+}
+
+function piDmResetSessionIdle(ds: DaemonSession): boolean {
+  return ds.session.status === 'active'
+    && !!ds.worker && !ds.worker.killed
+    && ds.cliReady === true && ds.workerReady === true
+    && ds.lastScreenStatus === 'idle'
+    && !ds.pendingRepo && !ds.worktreeCreating && !ds.pendingRepoCommitInFlight
+    && !ds.activeInteractiveTurn && !ds.rawInputFence
+    && !hasQueuedActivationAdmissionGate(ds)
+    && !hasPendingOrdinaryImInput(ds)
+    && !hasPendingSessionTurns(ds.session.sessionId)
+    && !isSessionTransferring(ds)
+    && !isSessionRestartInFlight(ds)
+    && !isSessionEffortChangeInFlight(ds)
+    && !hasProtectedSessionMutationOwnership(ds)
+    && sessionAcceptsDirectCommand(ds);
+}
+
+/** Controlled flat-DM Pi `/new`: reuse Pi's native session rotation, keep the
+ *  BotMux session/history, and only report success after the new native id is
+ *  durably persisted. */
+async function maybeHandlePiDmResetSlash(slash: ThreadSlashContext): Promise<boolean> {
+  const {
+    ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent,
+    routingChatId, chatType, chatId, senderOpenId, senderUnionId,
+    isBotSenderType, isForeignBotSender, substituteTrigger,
+  } = slash;
+  const botCfg = getBot(larkAppId).config;
+  if (!isPiDmResetEnabled(botCfg)) return false;
+  const existingDs = activeSessions.get(sessionKey(ctx.runtimeRoutingAnchor ?? anchor, larkAppId));
+  if (!existingDs) return false;
+  const effectiveCliId = existingDs.session.cliLaunchSnapshot?.cliId
+    ?? existingDs.session.cliId
+    ?? botCfg.cliId;
+  const decision = evaluatePiDmReset({
+    enabled: true,
+    commandText: cmdContent,
+    chatType: chatType ?? existingDs.chatType,
+    scope: scope ?? existingDs.scope,
+    p2pMode: botCfg.p2pMode,
+    cliId: effectiveCliId,
+    localInteractiveBackend: isLocalPiDmResetBackend(existingDs),
+    isBotSender: isBotSenderType || isForeignBotSender
+      || parsed.senderType === 'app' || parsed.senderType === 'bot',
+    senderOpenId,
+    ownerOpenId: existingDs.session.ownerOpenId,
+    hasAttachments: resources.length > 0 || (parsed.attachments?.length ?? 0) > 0,
+    phase: deriveSessionPhase(existingDs),
+    idle: piDmResetSessionIdle(existingDs),
+    queued: existingDs.session.queued === true,
+    inflight: piDmResetInFlight.has(existingDs),
+    hasPendingTurns: hasPendingSessionTurns(existingDs.session.sessionId),
+  });
+  if (decision.kind === 'not_applicable') return false;
+  const deps = commandDepsForInvocation({
+    scope,
+    chatId: chatId ?? routingChatId ?? existingDs.chatId,
+    anchor,
+    messageId: parsed.messageId,
+    replyRootId,
+    runtimeRoutingAnchor: ctx.runtimeRoutingAnchor,
+    senderIsBot: isBotSenderType || isForeignBotSender,
+  });
+  const reply = (text: string) => deps.sessionReply(anchor, text, 'text', larkAppId)
+    .catch(error => logger.warn(`[${anchor.substring(0, 12)}] Pi DM reset reply failed: ${String(error)}`));
+  if (decision.kind === 'reject') {
+    const key = decision.reason === 'unauthorized' ? 'cmd.pi.reset_unauthorized'
+      : decision.reason === 'usage' ? 'cmd.pi.reset_usage'
+        : decision.reason === 'inflight' ? 'cmd.pi.reset_inflight'
+          : 'cmd.pi.reset_busy';
+    await reply(tr(key, undefined, localeForBot(larkAppId)));
+    return true;
+  }
+  piDmResetInFlight.add(existingDs);
+  const watch = watchPiDmResetPersistence(existingDs, existingDs.session.cliSessionId);
+  let delivered = false;
+  try {
+    delivered = deliverPassthroughToExistingSession(
+      existingDs,
+      PI_DM_RESET_COMMAND,
+      PI_DM_RESET_COMMAND,
+      anchor,
+      larkAppId,
+      {
+        messageId: parsed.messageId,
+        sourceChatId: data?.message?.chat_id,
+        replyRootId,
+        senderOpenId,
+        senderIsBot: false,
+        substitute: !!substituteTrigger,
+        substituteReplyAsOwner: substituteTrigger?.replyAsOwner === true,
+        substituteOwnerPolicy: substituteTrigger?.ownerPolicy,
+        inThread: !!parsed.threadId,
+        bypassPassthroughGuards: true,
+        onDelivered: () => markIngressAdmitted(ctx),
+      },
+    );
+    if (!delivered) watch.cancel();
+    const outcome = await watch.promise;
+    await reply(tr(outcome.ok ? 'cmd.pi.reset_done' : 'cmd.pi.reset_failed', undefined, localeForBot(larkAppId)));
+  } finally {
+    watch.cancel();
+    piDmResetInFlight.delete(existingDs);
+  }
+  return true;
+}
+
 function pendingTopicRepoRecoveryByOwner(
   ds: DaemonSession | undefined,
   senderOpenId: string | undefined,
@@ -39419,6 +39607,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
   // fresh opening with an entry snapshot it must match the launch env contract
   // (bot env set skipped), so resolve it the same way the spawn will.
   const passthroughTransport = resolveOpeningSessionTransport(botCfg, cliLaunchSnapshot, existingDs);
+  if (await maybeHandlePiDmResetSlash(slash)) return true;
   // 分类交给纯函数路由器（core/command-router.ts）：相位按 existingDs 推导，透传集按
   // 冻结的会话 CLI 求值（R2）。thread 入口今天与新话题入口的差异（/card /cot 无前置特判、
   // /term 在透传闸之后）由 schema 的 special.thread 如实保留。
@@ -42569,6 +42758,12 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onMemoryAdmissionBlocked: (ds, decision) =>
       memoryAdmissionOwnerAlerts.report(ds.larkAppId, ds.session.sessionId, decision),
     onProtectedResultDeliverySettled,
+    onCliSessionIdPersisted: (ds, context) => {
+      settlePiDmResetFromPersistence(ds, context.cliSessionId);
+    },
+    onCliSessionIdPersistenceFailed: (ds, context) => {
+      settlePiDmResetFromPersistence(ds, context.cliSessionId, context.error);
+    },
     sessionReply,
     onZeroPromptFinal: reportZeroPromptFinal,
     getSessionWorkingDir,
