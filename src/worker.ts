@@ -236,6 +236,7 @@ import {
 } from './core/xterm-vendor-assets.js';
 import { handleXtermVendorHttp } from './core/xterm-vendor-serve.js';
 import { WEB_TERMINAL_APPEARANCE } from './core/web-terminal-appearance.js';
+import { closeSuspendedTerminal, WEB_TERMINAL_RECONNECT_SOURCE } from './core/web-terminal-suspend.js';
 import { WEB_TERMINAL_BOOT_ERROR_HANDLER_SOURCE } from './core/web-terminal-boot-error.js';
 import { terminalBufferTextSource } from './core/web-terminal-text.js';
 import {
@@ -53220,6 +53221,7 @@ async function spawnCliBody(
   // lastInitConfig for the whole generation and must not stay 'transcript'
   // while the new spawn prompts for `botmux send`.
   if (cfg.replyDelivery === 'transcript'
+      && !(isCodexAppCliId(cfg.cliId) && cfg.substituteReadOnly)
       && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
         sandbox: sandboxMode,
         env: cfg.env,
@@ -55196,7 +55198,7 @@ async function spawnCliBody(
   activeClaudeStateJsonPath = cliAdapter.claudeDataDir
     ? (willRedirectCliData && claudeDataDir ? join(claudeDataDir, '.claude.json') : cliAdapter.claudeStateJsonPath)
     : undefined;
-  const perBotInjectEnv = cfg.substituteReadOnly
+  const perBotInjectEnv = cfg.substituteReadOnly && cfg.cliId === 'claude-code'
     ? readSubstituteClaudeProviderEnv({
         settingsPath: join(claudeProfileSettingsDir, 'settings.json'),
         botEnv: botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy),
@@ -64228,6 +64230,7 @@ var wsHasWrite=null;
 // 规则：只在**本连接的第一帧**上尝试，且要求整帧精确匹配。PTY 里跑的进程打出一模
 // 一样的字节也翻不动权限——它永远不可能是第一帧。
 var _wbDecodeWriteFrame=${decodeTerminalWriteFrameSource};
+var _wbReconnect=${WEB_TERMINAL_RECONNECT_SOURCE};
 // 复制面板的取字、快捷指令的默认列表 / 校验 / 按键记法，同样是一份源码两处跑：
 // 见 core/web-terminal-text.ts 与 core/web-terminal-quick-commands.ts。
 var _wbBufferText=${terminalBufferTextSource};
@@ -64974,7 +64977,7 @@ if(typeof ResizeObserver!=='undefined'){
     if(m){try{_clipBuf=new TextDecoder().decode(Uint8Array.from(atob(m[1]),function(c){return c.charCodeAt(0)}));if(_clipBuf)_wbCopyFromTerminal(_clipBuf)}catch(ex){}}
     term.write(data,_settleInitialBottom);
   };
-  ws.onclose=function(){
+  ws.onclose=function(ev){
     ws_=null;el.textContent='disconnected';el.className='err';_wbHideBytes();
     // 关闭当下就把这条连接的写权限退回未知：先复位首帧标志（重连后要等新首帧才恢复
     // 结论），再 _wbSetWsWrite(null) —— 它同时收起输入（term.onData/toolbar/_fwdScroll
@@ -64982,7 +64985,7 @@ if(typeof ResizeObserver!=='undefined'){
     // 到 2 秒后重连的空窗里，页面仍以上一条连接的旧判定放行输入、父页也还显示旧的可写。
     _wbFirstFrame=true;_wbSetWsWrite(null);
     _wbQuickAbort();
-    setTimeout(connect,2000);
+    _wbReconnect(ev.code,connect);
   };
   ws.onerror=function(){ws.close()};
 })();
@@ -72228,6 +72231,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       log('Suspend requested');
+      // Notify viewers before backend teardown can close their terminal sockets.
+      const terminalClosed = wss && closeSuspendedTerminal(wss, msg.willReplace === true);
+      wss = null;
       // suspendWorker sends this only AFTER its exact backing kill + missing
       // proof. An observation worker must not require that retired CLI to be
       // live again, or acquire fresh destructive authority over a successor.
@@ -72280,6 +72286,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (sandboxStopWatcher) { try { sandboxStopWatcher(); } catch { /* */ } sandboxStopWatcher = null; }
       sandboxCleanup = null;           // drop the ref WITHOUT calling it (keep the tree)
       sandboxTeardownDone = true;      // make the process.on('exit') hook a no-op
+      await terminalClosed;
       cleanup();
       process.exit(0);
     }

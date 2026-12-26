@@ -29,6 +29,7 @@ import { readGlobalConfig } from '../global-config.js';
 import { resolveBotToBotSerialInput } from '../core/bot-to-bot-serial-input.js';
 import { resolveBotLoopBreaker } from '../core/bot-loop-breaker-config.js';
 import { resolveBotCodexRpcInput } from '../services/codex-rpc-input-policy.js';
+import { mermaidSettings } from '../services/reply-mermaid-settings.js';
 import { replyCardRecapDefaultOn, resolveReplyCardRecap } from '../services/reply-card-recap-policy.js';
 import { normalizeBotTaskRoutingConfig } from '../core/task-routing/model.js';
 import { normalizeSuperAgentConfig } from '../core/superagent/model.js';
@@ -358,6 +359,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     usageSupported: j?.usageSupported === true,
     usageQuotaSupported: typeof j?.usageQuotaSupported === 'boolean' ? j.usageQuotaSupported : undefined,
     disableStreamingCard: j?.disableStreamingCard === true || j?.replyCardMode === 'final-only',
+    ...(typeof j?.replyCardMermaid === 'boolean' ? mermaidSettings(j) : {}),
     replyCardMode: j?.replyCardMode === 'unified' || j?.replyCardMode === 'final-only' ? 'unified' : 'legacy',
     hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(j?.hiddenStreamingCardButtons) ?? [],
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(j ?? {}),
@@ -428,6 +430,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     groupJoinCommandEnabled: j?.groupJoinCommandEnabled === true,
     groupJoinCommand: typeof j?.groupJoinCommand === 'string' ? j.groupJoinCommand : '',
     autoStartOnNewTopic: j?.autoStartOnNewTopic === true,
+    topicStartConfirm: j?.topicStartConfirm === true,
     chatManagerEnabled: j?.chatManagerEnabled === true,
     chatManagerSharedTopic: j?.chatManagerSharedTopic === true,
     autoStartExcludedChats: Array.isArray(j?.autoStartExcludedChats) ? j.autoStartExcludedChats : [],
@@ -579,6 +582,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
+  topicStartConfirm: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
   hideClosedCardWorkingDir: boolean | undefined;
@@ -642,6 +646,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // 在 Dashboard 离线行/读回里被显示成关闭（复审 R2 阻断）。
     suppressResumeSuccessNotice: typeof rawEntry?.suppressResumeSuccessNotice === 'boolean'
       ? rawEntry.suppressResumeSuccessNotice : undefined,
+    // Offline rows must retain this opt-in just like the live card-prefs projection.
+    topicStartConfirm: typeof rawEntry?.topicStartConfirm === 'boolean'
+      ? rawEntry.topicStartConfirm : undefined,
     receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
     doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
     hideClosedCardWorkingDir: typeof rawEntry?.hideClosedCardWorkingDir === 'boolean'

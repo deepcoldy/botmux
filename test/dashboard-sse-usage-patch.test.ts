@@ -407,6 +407,43 @@ describe('Frontend SSE session.update merge & Aggregator clearing semantics', ()
     expect(unrelated.feishuChatLink).toBe('https://example.invalid/old-chat');
   });
 
+  it('drops a stale p2p chatDisplayName when a relay patch moves to another chat', () => {
+    const row = {
+      sessionId: 'relay-p2p-1',
+      status: 'working',
+      chatId: 'oc_p2p_old',
+      chatType: 'p2p',
+      chatDisplayName: 'Old Peer',
+    };
+
+    // The relay `session.update` patch only carries the route identity, so the
+    // old peer name must not survive the merge.
+    const relayed = mergeSessionUpdatePatch(row, {
+      chatId: 'oc_p2p_new',
+      rootMessageId: 'om_new',
+      scope: 'chat',
+      chatType: 'p2p',
+    });
+    expect(relayed.chatId).toBe('oc_p2p_new');
+    expect('chatDisplayName' in relayed).toBe(false);
+
+    // An explicit value from the patch wins.
+    const renamed = mergeSessionUpdatePatch(row, {
+      chatId: 'oc_p2p_new',
+      chatDisplayName: 'New Peer',
+    });
+    expect(renamed.chatDisplayName).toBe('New Peer');
+
+    // Same chat (e.g. a rename or a usage tick) keeps the cached name.
+    const sameChat = mergeSessionUpdatePatch(row, { lastMessageAt: 4_000 });
+    expect(sameChat.chatDisplayName).toBe('Old Peer');
+    const sameChatExplicit = mergeSessionUpdatePatch(row, {
+      chatId: 'oc_p2p_old',
+      status: 'idle',
+    });
+    expect(sameChatExplicit.chatDisplayName).toBe('Old Peer');
+  });
+
   it('merges live contextUsage/credits patches onto Store and updates SessionsTableBase & SessionDetailsDrawer', () => {
     const clientStore = new Store();
     const baseRow = {

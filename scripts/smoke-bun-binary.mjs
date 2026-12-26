@@ -101,6 +101,7 @@ const childEnv = {
 
 let supervisor;
 let pluginSupervisorPid;
+let cleaned = false;
 
 /**
  * Reap the supervisor AND the members it spawned.
@@ -145,6 +146,7 @@ const sleepSync = (ms) => {
 };
 
 const cleanup = () => {
+  cleaned = true;
   const members = memberPids();
   try {
     const state = JSON.parse(readFileSync(join(home, '.botmux', 'plugin-supervisor', 'state.json'), 'utf8'));
@@ -177,6 +179,12 @@ const cleanup = () => {
   }
   try { rmSync(home, { recursive: true, force: true }); } catch { /* best-effort */ }
 };
+// Interrupted (Ctrl-C, a caller's timeout) or thrown out of a step: neither path
+// reaches the cleanup() calls below, and the supervisor would outlive this script.
+process.on('exit', () => { if (!cleaned) cleanup(); });
+for (const [signal, code] of [['SIGINT', 130], ['SIGTERM', 143], ['SIGHUP', 129]]) {
+  process.on(signal, () => process.exit(code));
+}
 const fail = (step, detail) => {
   console.error(`smoke: FAIL [${step}] ${detail}`);
   cleanup();

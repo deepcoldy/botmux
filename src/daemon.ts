@@ -665,7 +665,8 @@ import {
 } from './core/types.js';
 import { assertMessageTopicAvailable, assertSendTopicsAvailable, TopicSendError } from './cli/topic-send-guard.js';
 import { getMessageDetail as getTopicMessageDetail } from './im/lark/client.js';
-import { computeSoloSessionForBot, effectiveReplyDelivery, supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
+import { computeSoloSessionForBot, effectiveReplyDelivery } from './core/reply-delivery.js';
+import { supportsSubstituteDelivery } from './core/personal-substitute-target-policy.js';
 import {
   bindPrincipalLaneAdmissionKeys,
   principalLanePendingAdmissionKey,
@@ -688,8 +689,7 @@ import { setTerminalProxyPort, getTerminalProxyPort, setTerminalExternalPort } f
 import { startTerminalProxy, type TerminalProxyHandle } from './core/terminal-proxy.js';
 import { authorizeTerminalStatusPage } from './core/terminal-write-auth.js';
 import {
-  classifyTerminalWakeCredential,
-  decideTerminalWake,
+  authorizeTerminalWake,
   terminalSessionSuspended,
 } from './core/terminal-wake-policy.js';
 import { isCodexAppCliId, type CliId } from './adapters/cli/types.js';
@@ -5480,7 +5480,7 @@ async function prepareSubstituteModeAdmission(
       if (!decision.ok) return `personal_gate_${decision.reason}`;
     }
     if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
-      && !supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox })) {
+      && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true)) {
       return 'owner_reply_transcript_unsupported';
     }
     return undefined;
@@ -5523,6 +5523,7 @@ async function prepareSubstituteModeAdmission(
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
+      ...(trigger.ownerPolicy?.ownerCommand ? { ownerCommand: true as const } : {}),
       transport: mode.personalSubstitute.transport ?? 'plugin' as const,
       personalOwner: {
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
@@ -31030,6 +31031,8 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
 }
 
 function shouldConfirmTopicWithoutRepositories(ds: DaemonSession): boolean {
+  // Read the persisted marker rather than the current bot toggle: sessions staged
+  // before an upgrade or opt-out must remain reopenable and completable.
   return ds.session.pendingRepoSetup?.requiresConfirmation === true
     && !!ds.session.ownerOpenId && !ds.session.modelPin && topicStartCanChooseModel(ds);
 }
@@ -31771,7 +31774,7 @@ async function startInitialPassthroughSession(args: {
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && botCfg.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...lifecycleWorktree,
       turnId: messageId,
@@ -33448,6 +33451,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 斜杠命令执行段已搬到 executeNewTopicSlash（输入全部显式）；true = 已处理。
   if (!forceTopic) cliLaunchSnapshot = openingSnapshot(cmdContent);
   const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
+  // 本次入场只解析一次开关：bare /t 前置判定与 durable staging 必须用同一个值，
+  // 否则入场 await 期间开关被改写会出现「过了确认闸、staging 却不留确认标记」，
+  // 最终在无仓库分支空启 CLI。
+  const topicStartConfirmEnabled = botCfg.topicStartConfirm === true;
   if (substituteTrigger) {
     const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
@@ -33613,7 +33620,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // text; `content` may instead be the generated workflow prompt on legacy
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
-  const lookupPolicy = groupContextReadPolicy(chatId);
+  const lookupPolicy = groupContextReadPolicy(larkAppId, chatId);
   const codexAppQuoteContext = lookupPolicy === 'strict' || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId), lookupPolicy === 'on-demand');
@@ -33784,7 +33791,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const bareTopicWithoutRepositories = prefetchedRepoProjects?.length === 0 && !topicHeaderIdleStart;
   if (bareTopicWithoutRepositories && forceTopic) {
-    const canConfirm = scope === 'thread' && !!ownerOpenIdForSession;
+    const canConfirm = topicStartConfirmEnabled && scope === 'thread' && !!ownerOpenIdForSession;
     if (canConfirm && (explicit || selfBotForHeader.config.feishuMentionAgent)) {
       cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
     }
@@ -34030,7 +34037,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && topicStartConfirmEnabled ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...(forceTopicMode === 'worktree' ? { force: true } : {}),
       ...(sharedWorktree ? { ...sharedWorktree, reuseExisting: true } : {}),
@@ -36347,7 +36354,7 @@ async function handleThreadReplyAdmittedInner(
   const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
     && (!parsed.parentId
       || parsed.parentId === ctx.forwardSeedData.message?.message_id);
-  const lookupPolicy = groupContextReadPolicy(ctx.chatId);
+  const lookupPolicy = groupContextReadPolicy(larkAppId, ctx.chatId);
   const quoteHint = zeroInjection || suppressForwardSeedQuoteHint
     || !quoteHintLookupAllowed(lookupPolicy, !!crossChatOrigin) ? '' : buildQuoteHint(
     parsed,
@@ -38093,7 +38100,7 @@ async function handleThreadReplyAdmittedInner(
     if (newDs.pendingRepo) {
       stageClaimedPendingRepoSetup(activeSessions, newDs, {
         mode: autoWt ? 'auto_worktree' : 'picker',
-        ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+        ...(scope === 'thread' && !autoWt && botCfg.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
         ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
         turnId: parsed.messageId,
       });
@@ -43775,30 +43782,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       },
       // Quiet-restart leaves sessions registered but worker-less until messaged.
       // Wake the worker on terminal access so links open without a manual ping.
+      withWakeAdmission: (sessionId, wake) => {
+        const owner = findActiveBySessionId(sessionId);
+        return owner ? withBotTurnAdmission(owner.larkAppId, wake) : wake();
+      },
       ensureWorkerPort: async (sessionId) => {
-        let owner: DaemonSession | undefined;
-        for (const ds of activeSessions.values()) {
-          if (ds.session.sessionId === sessionId) {
-            owner = ds;
-            break;
-          }
-        }
-        if (!owner) return undefined;
-        return withBotTurnAdmission(owner.larkAppId, () => {
-          // The gate may have held this request behind a mutation/close. Resolve
-          // the canonical record again before a lazy fork; never wake a stale ds
-          // captured before the wait.
-          for (const current of activeSessions.values()) {
-            if (current.session.sessionId === sessionId) {
-              return ensureTerminalWorkerPort(current);
-            }
-          }
-          return undefined;
-        });
+        const current = findActiveBySessionId(sessionId);
+        return current && ensureTerminalWorkerPort(current);
       },
       resolveSessionState: (sessionId) => {
         for (const ds of activeSessions.values()) {
           if (ds.session.sessionId !== sessionId) continue;
+          if (ds.session.status === 'closed') return 'closed';
           return sessionSupportsWebTerminal(ds) ? 'starting' : 'unavailable';
         }
         const stored = sessionStore.getOwnedSession(sessionId);
@@ -43828,26 +43823,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           capability,
         });
       },
-      // #2004: authenticate before the lazy wake above. A suspended session is
-      // only woken for a write link or a Dashboard / platform login; a bare
-      // read-only link gets the suspended page, an invalid one no wake at all.
       authorizeWake: (sessionId, request) => {
-        let live: DaemonSession | undefined;
-        for (const ds of activeSessions.values()) {
-          if (ds.session.sessionId === sessionId) {
-            live = ds;
-            break;
-          }
-        }
-        const credential = classifyTerminalWakeCredential({
+        const live = findActiveBySessionId(sessionId);
+        return authorizeTerminalWake({
           ...request,
           secret: terminalCapabilitySecret,
           sessionId,
           session: live?.session ?? sessionStore.getOwnedSession(sessionId),
           live,
           getDashboardToken: () => loadPersistedToken(join(homedir(), '.botmux', '.dashboard-token')),
-        });
-        return decideTerminalWake(credential, terminalSessionSuspended(live));
+        }, terminalSessionSuspended(live));
       },
     });
     // Only mark the proxy live after a successful bind — buildTerminalUrl then
@@ -44132,14 +44117,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       });
       // Reconcile the optional im.message.recalled_v1 subscription only for an
       // app that is actually a member of an enabled group. Membership is the
-      // authoritative, app-scoped signal: the settings registry is group-wide
-      // and readable by every managed app, but the event subscription is a
+      // authoritative, app-scoped signal: a legacy group-wide entry applies to
+      // every app without its own setting, but the event subscription is a
       // per-app platform write. It also recovers legacy sessionless enablement.
       // Fire-and-forget so membership queries never block boot; an inconclusive
       // membership check falls back to this app's bound session evidence.
       void resolveRecallReconcile({
         appId: cfg.larkAppId,
-        enabledChatIds: listEnabledGroupContextChatIds(),
+        enabledChatIds: listEnabledGroupContextChatIds(cfg.larkAppId),
         sessions: sessionStore.listSessions(),
         isChatEnabled: chatId => getGroupContextSettings(cfg.larkAppId, chatId).enabled,
         isMember: chatId => botInChat(cfg.larkAppId, chatId),
