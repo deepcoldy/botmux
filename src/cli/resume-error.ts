@@ -1,4 +1,33 @@
 import { legacyTMatesResidualClause } from '../core/legacy-tmates.js';
+import type { ClosedSessionNonResumableError } from '../core/session-resume-eligibility.js';
+
+/** Concise explanation for a closed session that the daemon will always refuse to resume. */
+export function closedSessionNonResumableSummary(error: ClosedSessionNonResumableError): string {
+  switch (error) {
+    case 'adopt_unsupported':
+      return 'adopt 接管会话不支持恢复';
+    case 'workspace_retired':
+      return '工作区已回收，无法恢复';
+    case 'deferred_unmaterialized':
+      return '静默定时轮次未发布话题，仅保留审计记录，无法恢复';
+    case 'legacy_tmates_retirement':
+      return '旧版 TMates 集成已移除，无法恢复';
+  }
+}
+
+/** Compact label for narrow table columns (e.g. `target` in `botmux list --closed`). */
+export function closedSessionNonResumableShortTag(error: ClosedSessionNonResumableError): string {
+  switch (error) {
+    case 'adopt_unsupported':
+      return 'adopt 接管';
+    case 'workspace_retired':
+      return '工作区已回收';
+    case 'deferred_unmaterialized':
+      return '静默定时记录';
+    case 'legacy_tmates_retirement':
+      return 'TMates 已移除';
+  }
+}
 
 /** Render a failed `botmux resume` daemon response without importing the CLI entrypoint. */
 export function resumeFailureMessage(errCode: unknown, body?: { activeSessionId?: unknown }): string {
