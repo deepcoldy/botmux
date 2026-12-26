@@ -17,6 +17,7 @@ import { dirname, join } from 'node:path';
 import { openDatabaseSyncOrThrow, type DatabaseSyncLike, type StatementLike } from './sqlite-compat.js';
 import type { Locale } from '../i18n/types.js';
 import { DRAFT_ASK_KEY_RE, decisionAskKey, draftAskKey, isCurrentDraftAskKey } from '../core/decision-board/ask-key.js';
+import { boardDraftContentFingerprint, boardSubtreeFingerprint } from '../core/decision-board/fingerprint.js';
 import { BOARD_EXPLAINER_EXT, boardFileKind } from '../core/decision-board/files.js';
 import {
   BOARD_LIMITS,
@@ -87,6 +88,8 @@ export interface CloseItemOptions {
   reason?: string;
   /** 同事务关闭全部未结束子孙；缺省只关本项。 */
   closeChildren?: boolean;
+  /** Card-confirmed subtree fingerprint; checked again inside the write transaction. */
+  expectedTree?: string;
 }
 
 /** 管家写入的字段补丁。undefined = 不动；null = 清空（仅可选字段）。 */
@@ -195,7 +198,7 @@ export interface SubmitInput {
   authorName?: string;
   nonce: string;
   /** 只提交这些项；每项带 Dashboard 看到的草稿更新时间，草稿在别的标签页被改过就拒绝。 */
-  items: Array<{ seq: number; draftUpdatedAt: number }>;
+  items: Array<{ seq: number; draftUpdatedAt: number; /** Card additionally pins content, not just the millisecond timestamp. */ contentHash?: string }>;
 }
 
 /** 管家会话里一项的拍板卡片：同轮原地更新，跨轮重入待拍板时沉底重发。 */
@@ -1457,6 +1460,9 @@ export class DecisionBoardStore {
     if (options.closeChildren !== undefined && typeof options.closeChildren !== 'boolean') {
       throw new BoardError('invalid_close_children', 'closeChildren 必须是布尔值');
     }
+    if (options.expectedTree !== undefined && (typeof options.expectedTree !== 'string' || !/^[a-f0-9]{64}$/.test(options.expectedTree))) {
+      throw new BoardError('invalid_close_tree', '级联关闭目标指纹无效');
+    }
     const reason = options.reason?.trim() || undefined;
     checkLen('关闭原因', reason, 200);
     return this.tx(() => {
@@ -1468,7 +1474,12 @@ export class DecisionBoardStore {
       if (!Number.isSafeInteger(baseRev) || baseRev !== item.rev) {
         throw new BoardError('item_changed', '事项刚改过，请刷新后再确认关闭');
       }
-      const targets = new Set<number>(options.closeChildren ? this.subtreeSeqs(appId, seq) : [seq]);
+      const targetSeqs = options.closeChildren ? this.subtreeSeqs(appId, seq) : [seq];
+      if (options.closeChildren && options.expectedTree !== undefined
+        && boardSubtreeFingerprint(targetSeqs) !== options.expectedTree) {
+        throw new BoardError('item_changed', '子任务范围刚变化，请按最新卡片重新确认级联关闭');
+      }
+      const targets = new Set<number>(targetSeqs);
       const closedSeqs: number[] = [];
       const parentHints = new Set<number>();
       for (const target of targets) {
@@ -2119,6 +2130,9 @@ export class DecisionBoardStore {
         const draft = this.getDraft(appId, it.seq, input.author);
         if (!draft) throw new BoardError('draft_missing', `#${it.seq} 的草稿已经不在了，刷新后再提交`);
         if (draft.updatedAt !== it.draftUpdatedAt) throw new BoardError('draft_changed', `#${it.seq} 的草稿在别处改过，刷新后再提交`);
+        if (it.contentHash !== undefined && boardDraftContentFingerprint(draft) !== it.contentHash) {
+          throw new BoardError('draft_changed', `#${it.seq} 的草稿内容在确认后改过，刷新后再提交`);
+        }
         const item = this.getItem(appId, it.seq);
         if (!item) throw new BoardError('item_not_found', `没有 #${it.seq}`);
         if (isEndedState(item.state)) throw new BoardError('item_ended', `#${it.seq} 已结束，不能再提交决定，刷新后去掉这一项再提交`);
@@ -2322,6 +2336,12 @@ export class DecisionBoardStore {
   getBatch(appId: string, id: number): BoardBatch | undefined {
     const r = this.stmt('SELECT * FROM board_batches WHERE app_id = ? AND id = ?').get(appId, id) as BatchRow | undefined;
     return r ? rowToBatch(r) : undefined;
+  }
+
+  /** Lark action retries carry the original nonce even after their drafts were consumed. */
+  batchByNonce(appId: string, nonce: string): BoardBatch | undefined {
+    const r = this.stmt('SELECT id FROM board_batches WHERE app_id = ? AND nonce = ?').get(appId, nonce) as { id: number } | undefined;
+    return r ? this.getBatch(appId, r.id) : undefined;
   }
 
   listBatches(appId: string, limit = 20): BoardBatch[] {

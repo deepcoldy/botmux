@@ -28,6 +28,7 @@ import {
   type BoardDecision,
   type BoardItem,
   type BoardLink,
+  type BoardState,
   type StewardConfig,
 } from './model.js';
 import { decisionAskKey } from './ask-key.js';
@@ -43,6 +44,23 @@ import {
   type ResolvedOriginThread,
 } from './origin-thread.js';
 import { effectiveParents } from './overview.js';
+import {
+  buildInteractiveTaskBoardCard,
+  decodeTaskBoardUi,
+  encodeTaskBoardUi,
+  TASK_BOARD_QUERY_FIELD,
+  TASK_BOARD_QUERY_MAX_CHARS,
+  TASK_BOARD_TEXT_FIELD,
+  TASK_BOARD_TEXT_MAX_CHARS,
+  TASK_BOARD_VIEWS,
+  taskBoardFormString,
+  type InteractiveTaskBoardDetail,
+  type InteractiveTaskBoardEntry,
+  type RenderedBoardLink,
+  type TaskBoardUiState,
+  type TaskBoardView,
+} from './interactive-card.js';
+import { boardSubtreeFingerprint } from './fingerprint.js';
 import { BOARD_CARD_COLUMNS, BOARD_CARD_TIP_MAX_LENGTH, TASK_BOARD_STATES, resolveBoardCardConfig, type BoardCardConfig, type ResolvedBoardCardConfig } from './task-board-config.js';
 
 export { decisionAskKey };
@@ -2419,6 +2437,9 @@ export interface TaskBoardCardDeps extends DecisionCardDeps {
   timeZone?(): string | undefined;
   threadPosition?(threadId: string): number | undefined;
   refreshThreadPositions?(threadIds: readonly string[]): ThreadPositionRefresh | undefined;
+  /** Same URL/chat-name rendering as Dashboard; optional keeps isolated legacy test deps small. */
+  renderLinks?(links: BoardLink[], primaryChat?: string): Array<BoardLink & { url?: string; text: string; primary?: true }>;
+  fileUrl?(fileId: string): string | undefined;
 }
 
 /** seq=0 is reserved for the single task board card. */
@@ -2428,12 +2449,218 @@ export class TaskBoardCard {
   /** stop() 之后不再安排新的重试（关停 / 测试收尾）；已排队的显式同步仍可执行。 */
   private stopped = false;
   private generation = 0;
+  /** Per-message, memory-only view state. LRU + TTL bound long-lived daemon memory. */
+  private readonly views = new Map<string, { at: number; state: TaskBoardUiState }>();
+  private freshView?: TaskBoardUiState;
+  private postingFresh = false;
 
   constructor(private readonly deps: TaskBoardCardDeps) {}
 
-  render(retired?: TaskBoardCardInput['retired']): { card: Record<string, unknown>; hash: string } {
+  private newView(): TaskBoardUiState {
+    const sort = resolveBoardCardConfig(this.deps.steward()?.boardCard).sort;
+    return {
+      view: 'all', page: 1, query: '', sort: sort.startsWith('created') ? 'createdDesc' : 'updatedDesc',
+      revision: 0,
+      showSearch: false, showCloseForm: false, showHistory: false, editText: '',
+      itemNonce: randomUUID(), batchNonce: randomUUID(),
+    };
+  }
+
+  private viewFor(messageId: string): TaskBoardUiState {
+    const now = Date.now();
+    for (const [key, value] of this.views) {
+      if (now - value.at > 6 * 60 * 60_000) this.views.delete(key);
+    }
+    while (this.views.size >= 64 && !this.views.has(messageId)) {
+      const oldest = this.views.keys().next().value as string | undefined;
+      if (oldest === undefined) break;
+      this.views.delete(oldest);
+    }
+    const found = this.views.get(messageId);
+    if (found) {
+      found.at = now;
+      this.views.delete(messageId);
+      this.views.set(messageId, found);
+      return found.state;
+    }
+    const state = this.newView();
+    this.views.set(messageId, { at: now, state });
+    return state;
+  }
+
+  /** Restore a callback's UI snapshot on another live replica without letting an older snapshot overwrite newer edits. */
+  adoptCallbackState(messageId: string, value: Record<string, unknown>, allowConflict = false): 'current' | 'adopted' | 'stale' | 'conflict' | 'invalid' {
+    if (value.ui === undefined) return 'current'; // legacy task_done/group callbacks have no UI context
+    const incoming = decodeTaskBoardUi(value.ui);
+    if (!incoming) return 'invalid';
+    const existing = this.views.get(messageId)?.state;
+    if (existing && incoming.revision < existing.revision) return 'stale';
+    if (existing && incoming.revision === existing.revision) {
+      // Nonces are action identity, not view identity: independently rendered but otherwise identical
+      // replicas adopt the clicked action's nonces instead of reporting a false divergence.
+      const semantic = (state: TaskBoardUiState) => encodeTaskBoardUi({ ...state, itemNonce: '', batchNonce: '' });
+      if (semantic(existing) === semantic(incoming)) {
+        if (existing.itemNonce === incoming.itemNonce && existing.batchNonce === incoming.batchNonce) return 'current';
+      } else if (!allowConflict) return 'conflict';
+    }
+    if (existing) this.views.delete(messageId);
+    this.views.set(messageId, { at: Date.now(), state: incoming });
+    return 'adopted';
+  }
+
+  applyNavigation(messageId: string, value: Record<string, unknown>, formValue: unknown): boolean {
+    const state = this.viewFor(messageId);
+    const applied = this.applyNavigationAt(state, value, formValue);
+    if (applied && value.kind !== 'refresh') state.revision += 1;
+    return applied;
+  }
+
+  private applyNavigationAt(state: TaskBoardUiState, value: Record<string, unknown>, formValue: unknown): boolean {
+    const kind = value.kind;
+    const seq = typeof value.seq === 'number' && Number.isSafeInteger(value.seq) && value.seq > 0 ? value.seq : undefined;
+    if (kind === 'refresh') return true;
+    if (kind === 'view' && typeof value.view === 'string' && (TASK_BOARD_VIEWS as readonly string[]).includes(value.view)) {
+      Object.assign(state, this.newView(), { view: value.view as TaskBoardView, query: state.query, showSearch: state.showSearch, sort: state.sort, revision: state.revision });
+      return true;
+    }
+    if (kind === 'page' && typeof value.page === 'number' && Number.isSafeInteger(value.page) && value.page > 0 && value.page <= 1_000_000) {
+      state.page = value.page;
+      return true;
+    }
+    if (kind === 'sort' && (value.sort === 'updatedDesc' || value.sort === 'createdDesc')) {
+      state.sort = value.sort;
+      state.page = 1;
+      return true;
+    }
+    if (kind === 'search_toggle') { state.showSearch = !state.showSearch; return true; }
+    if (kind === 'search') {
+      state.query = taskBoardFormString(formValue, TASK_BOARD_QUERY_FIELD, TASK_BOARD_QUERY_MAX_CHARS).trim();
+      state.page = 1;
+      return true;
+    }
+    if (kind === 'search_clear') { state.query = ''; state.page = 1; return true; }
+    if (kind === 'detail' && seq !== undefined) {
+      Object.assign(state, this.newView(), {
+        selectedSeq: seq, view: state.view, page: state.page, query: state.query,
+        showSearch: state.showSearch, sort: state.sort, revision: state.revision,
+      });
+      return true;
+    }
+    if (kind === 'back') {
+      Object.assign(state, { selectedSeq: undefined, selectedChoice: undefined, editText: '', showCloseForm: false, showHistory: false, itemNonce: randomUUID() });
+      return true;
+    }
+    if (kind === 'history_toggle' && seq !== undefined && state.selectedSeq === seq) { state.showHistory = !state.showHistory; return true; }
+    if (kind === 'close_toggle' && seq !== undefined && state.selectedSeq === seq) { state.showCloseForm = !state.showCloseForm; return true; }
+    if (kind === 'choose' && seq !== undefined && state.selectedSeq === seq
+      && typeof value.choice === 'string' && /^[A-Za-z0-9]{1,8}$/.test(value.choice)) {
+      state.selectedChoice = value.choice;
+      state.editText = taskBoardFormString(formValue, TASK_BOARD_TEXT_FIELD, TASK_BOARD_TEXT_MAX_CHARS);
+      return true;
+    }
+    return false;
+  }
+
+  itemNonceMatches(messageId: string, nonce: string): boolean {
+    return this.viewFor(messageId).itemNonce === nonce;
+  }
+
+  /** Keep the just-saved form visible without changing the action nonce or invalidating a same-click retry. */
+  noteDraftSaved(messageId: string, nonce: string, editText: string, selectedChoice?: string): void {
+    const state = this.viewFor(messageId);
+    if (state.itemNonce !== nonce) return;
+    state.editText = editText;
+    state.selectedChoice = selectedChoice;
+  }
+
+  noteItemSubmitted(messageId: string, nonce: string): boolean {
+    const state = this.viewFor(messageId);
+    if (state.itemNonce !== nonce) return false;
+    Object.assign(state, { itemNonce: randomUUID(), selectedChoice: undefined, editText: '', showCloseForm: false });
+    state.revision += 1;
+    return true;
+  }
+
+  noteBatchSubmitted(messageId: string, nonce: string): boolean {
+    const state = this.viewFor(messageId);
+    if (state.batchNonce !== nonce) return false;
+    state.batchNonce = randomUUID();
+    state.revision += 1;
+    return true;
+  }
+
+  noteClosed(messageId: string): void {
+    const state = this.viewFor(messageId);
+    state.showCloseForm = false;
+    state.revision += 1;
+  }
+
+  private interactiveEntry(summary: ReturnType<DecisionBoardStore['listItems']>[number]): InteractiveTaskBoardEntry {
+    const { links, ...item } = summary;
+    const url = this.deps.links(item.seq).url;
+    return {
+      item,
+      links: this.deps.renderLinks?.(links, item.primaryChat) ?? links,
+      ...(url ? { itemUrl: url } : {}),
+    };
+  }
+
+  private renderInteractive(messageId: string): { card: Record<string, unknown>; hash: string } {
     const app = this.deps.appId();
     const store = this.deps.store();
+    const state = this.postingFresh ? (this.freshView ??= this.newView()) : this.viewFor(messageId);
+    const all = store.listItems(app, 'all', { author: 'owner' });
+    const items = (state.query ? store.listItems(app, 'all', { author: 'owner', query: state.query }) : all)
+      .map(summary => this.interactiveEntry(summary));
+    const counts = Object.fromEntries(['decide', 'accept', 'active', 'waiting', 'done', 'closed']
+      .map(key => [key, all.filter(item => item.state === key).length])) as Record<BoardState, number>;
+    let detail: InteractiveTaskBoardDetail | undefined;
+    if (state.selectedSeq !== undefined) {
+      const found = store.detail(app, state.selectedSeq, 'owner');
+      if (!found) {
+        Object.assign(state, { selectedSeq: undefined, selectedChoice: undefined, editText: '', showCloseForm: false, showHistory: false });
+        state.revision += 1;
+      } else {
+        const links: RenderedBoardLink[] = [...(this.deps.renderLinks?.(found.links, found.item.primaryChat) ?? found.links)];
+        for (const file of found.files) {
+          const url = this.deps.fileUrl?.(file.id);
+          if (url) links.push({ kind: 'doc', ref: url, label: `📎 ${file.name}`, text: `📎 ${file.name}`, url });
+        }
+        const target = this.deps.links(found.item.seq);
+        const subtree = store.subtreeSeqs(app, found.item.seq);
+        const openDescendants = subtree.slice(1).filter(seq => {
+          const child = store.getItem(app, seq);
+          return !!child && child.state !== 'done' && child.state !== 'closed';
+        }).length;
+        detail = {
+          ...found,
+          links,
+          ...(target.url ? { itemUrl: target.url } : {}),
+          ...(target.appLink ? { appLink: target.appLink } : {}),
+          openDescendants,
+          closeTree: boardSubtreeFingerprint(subtree),
+        };
+      }
+    }
+    const card = buildInteractiveTaskBoardCard({
+      appId: app, locale: this.deps.locale(), now: Date.now(), timeZone: this.deps.timeZone?.(), items, counts,
+      summaryUrl: this.deps.summaryUrl(), brand: this.deps.brand(), boardCard: this.deps.steward()?.boardCard,
+      stewardChatId: this.deps.steward()?.chatId, drafts: store.listDrafts(app, 'owner'), batches: store.listBatches(app, 10),
+      ...(detail ? { detail } : {}), ui: state,
+    });
+    return { card, hash: decisionCardHash(card) };
+  }
+
+  render(retired?: TaskBoardCardInput['retired'], messageId?: string): { card: Record<string, unknown>; hash: string } {
+    const app = this.deps.appId();
+    const store = this.deps.store();
+    const currentMessageId = messageId ?? store.getCard?.(app, 0)?.messageId ?? '';
+    const boardCard = this.deps.steward()?.boardCard;
+    // Any explicit legacy config (compact/table/grouping/topic positioning) keeps its established renderer.
+    const legacyConfigured = !!boardCard && Object.keys(boardCard).length > 0;
+    if (!retired && !legacyConfigured) {
+      return this.renderInteractive(currentMessageId);
+    }
     let items: TaskBoardCardInput['items'] = [];
     if (!retired) {
       const all = store.listItems(app, 'all');
@@ -2470,10 +2697,22 @@ export class TaskBoardCard {
     return { card, hash: decisionCardHash(card) };
   }
 
-  noteRendered(messageId: string, hash: string): void {
+  noteRendered(messageId: string, hash: string): string | undefined {
     const store = this.deps.store();
-    const rec = store.getCard(this.deps.appId(), 0);
-    if (rec?.messageId === messageId) store.putCard(this.deps.appId(), { ...rec, hash });
+    const app = this.deps.appId();
+    const rec = store.getCard(app, 0);
+    if (rec?.messageId !== messageId) return undefined;
+    const renderToken = randomUUID();
+    store.putCard(app, { ...rec, hash, renderToken });
+    return renderToken;
+  }
+
+  confirmRendered(messageId: string, renderToken: string): void {
+    const store = this.deps.store();
+    const app = this.deps.appId();
+    const rec = store.getCard(app, 0);
+    if (rec?.messageId !== messageId || rec.renderToken !== renderToken) return;
+    store.putCard(app, { ...rec, renderToken: undefined });
   }
 
   isCurrentCard(messageId: string): boolean {
@@ -2579,7 +2818,7 @@ export class TaskBoardCard {
       return;
     }
     const rendered = planned ?? this.render();
-    if (rendered.hash === rec.hash && mode !== 'bottom') return;
+    if (rendered.hash === rec.hash && mode !== 'bottom' && !rec.renderToken) return;
     try {
       await this.patch(rec, rendered, mode === 'bottom');
     } catch (error) {
@@ -2589,15 +2828,24 @@ export class TaskBoardCard {
   }
 
   private async patch(rec: BoardCardRecord, rendered: { card: Record<string, unknown>; hash: string }, force = false): Promise<void> {
-    if (!force && rec.hash === rendered.hash) return;
+    if (!force && rec.hash === rendered.hash && !rec.renderToken) return;
     await this.deps.updateCard(rec.messageId, JSON.stringify(rendered.card));
-    this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash });
+    this.deps.store().putCard(this.deps.appId(), { ...rec, hash: rendered.hash, renderToken: undefined });
   }
 
   private async post(chatId: string, previous?: BoardCardRecord, planned?: ReturnType<TaskBoardCard['render']>): Promise<void> {
     const store = this.deps.store();
     const app = this.deps.appId();
-    const rendered = planned ?? this.render();
+    // A reposted bottom card starts from the default list; refresh/PATCH never comes through here.
+    const fresh = previous?.messageId ? this.newView() : undefined;
+    if (fresh) { this.postingFresh = true; this.freshView = fresh; planned = undefined; }
+    let rendered: ReturnType<TaskBoardCard['render']>;
+    try {
+      rendered = planned ?? this.render();
+    } finally {
+      this.postingFresh = false;
+      this.freshView = undefined;
+    }
     let slot = previous;
     if (!slot || (!slot.messageId && slot.chatId !== chatId)) {
       store.putCard(app, { seq: 0, chatId, messageId: '', hash: '' });
@@ -2608,6 +2856,12 @@ export class TaskBoardCard {
       : `${app}:task-board:${chatId}:${slot.createdAt}`).digest('hex').slice(0, 40);
     const messageId = await this.deps.sendCard(chatId, JSON.stringify(rendered.card), uuid);
     store.putCard(app, { seq: 0, chatId, messageId, hash: rendered.hash });
+    if (slot.messageId) this.views.delete(slot.messageId);
+    if (fresh) this.views.set(messageId, { at: Date.now(), state: fresh });
+    else {
+      const pending = this.views.get('');
+      if (pending) { this.views.delete(''); this.views.set(messageId, pending); }
+    }
     if (slot.messageId && slot.messageId !== messageId) {
       try { await this.deps.updateCard(slot.messageId, JSON.stringify(this.render('collapsed').card)); }
       catch (error) { this.deps.log('warn', `[decision-board] cannot collapse old task board card: ${error instanceof Error ? error.message : String(error)}`); }

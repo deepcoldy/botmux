@@ -18580,6 +18580,31 @@ describe('card.action.trigger — ack-safe slow handlers', () => {
     expect(handlers.handleCardAction).toHaveBeenCalledTimes(2);
   });
 
+  it('does not collapse different task-board rows or searches without an event_id', async () => {
+    const releases: Array<() => void> = [];
+    handlers.handleCardAction.mockImplementation(() => new Promise(resolve => {
+      releases.push(() => resolve({ toast: { type: 'success', content: 'ok' } }));
+    }));
+    const event = (seq: number, query?: string) => ({
+      action: {
+        value: { action: 'board_card_task_board_interact', card: 'task_board', kind: query === undefined ? 'detail' : 'search', seq },
+        ...(query === undefined ? {} : { form_value: { board_task_query: query } }),
+      },
+      operator: { open_id: USER_OPEN_ID },
+      context: { open_message_id: 'om_task_board_dedupe' },
+    });
+
+    const pending = [
+      capturedHandlers['card.action.trigger'](event(1)),
+      capturedHandlers['card.action.trigger'](event(2)),
+      capturedHandlers['card.action.trigger'](event(1, 'first')),
+      capturedHandlers['card.action.trigger'](event(1, 'second')),
+    ];
+    expect(handlers.handleCardAction).toHaveBeenCalledTimes(4);
+    releases.forEach(release => release());
+    await Promise.all(pending);
+  });
+
   // codex slice-1 blocker #2: dash_sessions_page only differs by `page`. If
   // `cardActionKey` doesn't include `page`, a rapid prev→next sequence in
   // the in-flight window would hash to the same key and the second click

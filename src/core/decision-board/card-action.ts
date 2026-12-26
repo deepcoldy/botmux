@@ -40,7 +40,14 @@ export async function handleDecisionCardAction(data: CardActionData, larkAppId: 
   if (res.card) out.card = { type: 'raw', data: res.card };
   const seq = typeof value.seq === 'string' && /^\d{1,9}$/.test(value.seq) ? Number(value.seq) : NaN;
   const cards = service.cards;
-  if (res.card && res.renderToken && value.card !== 'task_board' && cards && messageId && Number.isSafeInteger(seq)) {
+  if (res.card && res.renderToken && value.card === 'task_board' && service.taskBoardCard && messageId) {
+    const board = service.taskBoardCard;
+    const renderToken = res.renderToken;
+    out.afterCardPatch = async (applied: boolean) => {
+      if (applied) board.confirmRendered(messageId, renderToken);
+      else await board.refresh();
+    };
+  } else if (res.card && res.renderToken && cards && messageId && Number.isSafeInteger(seq)) {
     const renderToken = res.renderToken;
     // event-dispatcher 只在真实延迟 PATCH 成功后传 true；失败先走普通同步，renderToken 会让重试 / 重启对账继续 PATCH。
     out.afterCardPatch = async (applied: boolean) => {

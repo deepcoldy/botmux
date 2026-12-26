@@ -515,7 +515,7 @@ describe('task board synchronization', () => {
     const events = service.store().detail(APP, 1)!.events;
     expect(events).toHaveLength(before + 1);
     expect(events[0]).toMatchObject({ actor: 'owner', text: '在看板卡片上标记完成' });
-    expect(cardText(result.card)).toContain('没有未完成');
+    expect(cardText(result.card)).toContain('暂无事项');
     expect(deliver).not.toHaveBeenCalled();
     expect(service.store().listBatches(APP)).toHaveLength(0);
     click(1, 'om_1'); click(999, 'om_1');
@@ -529,16 +529,19 @@ describe('task board synchronization', () => {
     expect(result.toast?.type).toBe('success');
     await service.cardsIdle();
   });
-  it('clicking an old card still finishes the item, collapses that card and refreshes the current card', async () => {
+  it('clicking an old card never finishes the item; it collapses that card and refreshes the current card', async () => {
     add(); await service.taskBoardCard!.refresh();
     const first = service.store().getCard(APP, 0)!;
+    const before = service.store().detail(APP, 1)!.events.length;
     await service.taskBoardCard!.bottom({ lastMessageAt: first.createdAt + 1 });
     const result = click(1, 'om_1');
-    expect(service.store().getItem(APP, 1)?.state).toBe('done');
+    expect(service.store().getItem(APP, 1)?.state).toBe('active');
+    expect(service.store().detail(APP, 1)!.events).toHaveLength(before);
+    expect(result.toast?.content).toContain('最新卡片');
     expect(cardText(result.card)).toContain('见下方');
     await service.cardsIdle();
-    expect(updated.at(-1)?.id).toBe('om_2');
-    expect(cardText(updated.at(-1)!.card)).toContain('没有未完成');
+    expect(updated.at(-1)?.id).toBe('om_1'); // only the old card was collapsed; no ledger change means no latest-card PATCH
+    expect(cardText(service.taskBoardCard!.render(undefined, 'om_2').card)).toContain('任务');
   });
   it('with no resolvable owner it never posts or replaces the card, and posts once the owner is back', async () => {
     add();
