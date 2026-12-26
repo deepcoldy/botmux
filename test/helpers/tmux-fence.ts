@@ -557,7 +557,10 @@ export function teardownTmuxFence(fence: TmuxFence): void {
   // not-running probes instead of failing a fully-passing file (issue #6134).
   const reaped = reapRegisteredTestProcesses(fence.root, { tmux: realTmux ?? null, env: process.env });
   for (const ref of reaped.tmuxFailed) {
-    console.warn(`[test cleanup] tmux server pid ${ref.pid} is still alive for ${ref.socket}`);
+    console.warn(`[test cleanup] tmux server pid ${ref.pid} identity=${ref.identity} socket=${ref.socket} is still alive`);
+  }
+  if (reaped.tmuxFailed.length > 0) {
+    console.warn(`[test cleanup] unresolved tmux failures: ${JSON.stringify(reaped.tmuxFailed)}`);
   }
   // A closing rejection means the late writer never started a server; record
   // it for diagnostics but do not fail the file or keep the root for it.

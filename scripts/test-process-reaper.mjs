@@ -13,8 +13,19 @@
  */
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
+import * as nodeFs from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
+
+// Capture the REAL fs functions at module evaluation (the tmux fence preload
+// imports this module before any test file runs). Bun's vi.mock('node:fs') can
+// replace the module afterwards with a recursive mock (e.g. a skipped-under-Bun
+// test that still registers a mock factory), and live named bindings would then
+// recurse into that mock during global teardown. Destructured references taken
+// now stay immune. Same defense as test/helpers/tmux-fence.ts.
+const {
+  appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync,
+  readlinkSync, realpathSync, rmSync, statSync,
+} = nodeFs;
 
 export const TMUX_SERVER_LOG_BASENAME = 'tmux-servers.tsv';
 export const SANDBOX_SCRIPT_LOG_BASENAME = 'sandbox-scripts.log';
@@ -367,7 +378,7 @@ function ensureClosingMarker(markerPath) {
     mkdirSync(markerPath);
     return { ok: true };
   } catch (error) {
-    if (error?.code !== 'EEXIST') return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}` };
+    if (error?.code !== 'EEXIST') return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}:${error?.message ?? String(error)}` };
     let isDir = false;
     try { isDir = statSync(markerPath).isDirectory(); } catch { /* dangling/unreadable */ }
     if (isDir) return { ok: true };
@@ -376,7 +387,7 @@ function ensureClosingMarker(markerPath) {
       mkdirSync(markerPath);
       return { ok: true };
     } catch (retryError) {
-      return { ok: false, reason: `closing-error:${retryError?.code ?? 'UNKNOWN'}` };
+      return { ok: false, reason: `closing-error:${retryError?.code ?? 'UNKNOWN'}:${retryError?.message ?? String(retryError)}` };
     }
   }
 }
@@ -430,7 +441,7 @@ function acquireRegistryWriterLock(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
       mkdirSync(lock);
       return { ok: true, lock };
     } catch (error) {
-      if (error?.code !== 'EEXIST') return { ok: false, reason: `lock-error:${error?.code ?? 'UNKNOWN'}`, lock };
+      if (error?.code !== 'EEXIST') return { ok: false, reason: `lock-error:${error?.code ?? 'UNKNOWN'}:${error?.message ?? String(error)}`, lock };
       if (Date.now() >= deadline) return { ok: false, reason: 'writer_lock_timeout', lock };
       sleep(25);
     }
