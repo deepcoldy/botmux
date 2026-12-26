@@ -441,6 +441,10 @@ export interface AntigravityTranscriptState {
   /** 最近一次已确认的后台完成/显式放弃记录。保留原生记录身份，使屏幕等待不依赖 ticker
    *  恰好采样到 RUNNING；同一次 drain 内启动并完成的任务也能解除旧屏幕证据。 */
   backgroundWorkSettledUuid?: string;
+  /** Logical boundary for delayed background records appended after a server stop. */
+  lastServerRestartStep?: number;
+  /** Launch steps for currently tracked subagents and daemons; ordinary commands use taskRuns. */
+  backgroundLaunchSteps?: Record<string, number>;
   provisionalFinal?: CodexBridgeEvent;
   sourceTurnId?: string;
   /** Logical step of the current explicit USER_INPUT. A physically late planner
@@ -519,6 +523,10 @@ export interface AntigravityTranscriptState {
      *  stepless timer correlation never attaches to a real command or `Cron:`. */
     timerTaskKind?: AntigravityTimerTaskKind;
   }[];
+  /** Named ordinary commands left running when USER_INPUT replaced their turn.
+   *  This bounded provenance never blocks the new turn. A server stop needs the
+   *  launch step to isolate old callbacks without releasing newer commands. */
+  foldedCommandRuns?: { taskId: string; runningStep?: number; timerTaskKind?: 'other' }[];
   /** DONE slots observed before their adjacent RUNNING record. A later RUNNING
    *  consumes the exact `runningStep + 1` entry and applies the same sibling
    *  batch check as a normally ordered result. */
@@ -545,8 +553,8 @@ export interface AntigravityTranscriptState {
    *  finish the work; send_message does not re-arm this wait because it does
    *  not promise a reply. An array keeps carried worker state serializable. */
   pendingSubagentIds?: string[];
-  /** IDs of ordinary background tasks/subagents forcibly released by the
-   *  summary-DB idle reconciliation. They are excluded from the pending
+  /** IDs of commands stopped by a server restart or tasks/subagents forcibly
+   *  released by the summary-DB idle reconciliation. They are excluded from the pending
    *  predicate and their late still-running/terminal callbacks are isolated in
    *  SYSTEM_MESSAGE routing so they cannot be mis-paired onto a newer task.
    *  Carried across explicit USER_INPUT as well (deduped) so a stale callback
@@ -746,6 +754,7 @@ function cloneState(state: AntigravityTranscriptState | undefined): AntigravityT
   return {
     ...(state?.backgroundWorkSettledUuid ? { backgroundWorkSettledUuid: state.backgroundWorkSettledUuid } : {}),
     ...(candidate ? { provisionalFinal: { ...candidate } } : {}),
+    ...restartBoundaryState(state),
     ...pendingState(state),
     ...daemonHintState(state),
     ...transcriptCursorState(state),
@@ -811,6 +820,33 @@ function transcriptCursorState(state: AntigravityTranscriptState | undefined): A
 /** Keep a bounded tail of released orphan IDs so stale notifications from old
  *  tasks stay isolatable across flushes/turns without unbounded state growth. */
 const MAX_RELEASED_ORPHAN_IDS = 256;
+const MAX_FOLDED_COMMAND_RUNS = 256;
+
+function foldedCommandState(
+  state: AntigravityTranscriptState | undefined,
+): Pick<AntigravityTranscriptState, 'foldedCommandRuns'> {
+  return state?.foldedCommandRuns?.length ? { foldedCommandRuns: state.foldedCommandRuns } : {};
+}
+
+function foldOutstandingCommands(state: AntigravityTranscriptState): Pick<AntigravityTranscriptState, 'foldedCommandRuns'> {
+  const pending = new Set([...(state.pendingTaskIds ?? []), ...unresolvedRecoveredTaskIds(state)]);
+  if (!pending.size) return foldedCommandState(state);
+  const folded = new Map(state.foldedCommandRuns?.map(run => [run.taskId, run]));
+  const runs = new Map(state.taskRuns?.map(run => [run.taskId, run]));
+  for (const taskId of pending) {
+    const run = runs.get(taskId);
+    if (run?.timerCondition || run?.timerTaskKind === 'timer' || run?.timerTaskKind === 'cron') continue;
+    folded.set(taskId, { taskId, runningStep: run?.runningStep, timerTaskKind: run?.timerTaskKind });
+  }
+  return folded.size ? { foldedCommandRuns: [...folded.values()].slice(-MAX_FOLDED_COMMAND_RUNS) } : {};
+}
+
+function removeFoldedCommand(state: AntigravityTranscriptState, taskId: string): AntigravityTranscriptState {
+  if (!state.foldedCommandRuns?.some(run => run.taskId === taskId)) return state;
+  const { foldedCommandRuns, ...rest } = state;
+  const remaining = foldedCommandRuns.filter(run => run.taskId !== taskId);
+  return remaining.length ? { ...rest, foldedCommandRuns: remaining } : rest;
+}
 
 function boundedReleasedOrphanIds(ids: readonly string[] | undefined): string[] | undefined {
   if (!ids?.length) return undefined;
@@ -820,8 +856,13 @@ function boundedReleasedOrphanIds(ids: readonly string[] | undefined): string[] 
     : unique;
 }
 
-function releasedOrphanState(state: AntigravityTranscriptState | undefined): Pick<AntigravityTranscriptState, 'releasedOrphanTaskIds'> {
-  const ids = boundedReleasedOrphanIds(state?.releasedOrphanTaskIds);
+function releasedOrphanState(
+  state: AntigravityTranscriptState | undefined,
+  stoppedCommands?: Iterable<string>,
+): Pick<AntigravityTranscriptState, 'releasedOrphanTaskIds'> {
+  const ids = boundedReleasedOrphanIds(stoppedCommands
+    ? [...(state?.releasedOrphanTaskIds ?? []), ...stoppedCommands]
+    : state?.releasedOrphanTaskIds);
   return ids?.length ? { releasedOrphanTaskIds: ids } : {};
 }
 
@@ -837,8 +878,10 @@ export function clearAntigravityTranscriptTurnState(
   const keepSharedBlock = opts?.clearSharedTurnBlock !== true;
   return {
     ...ignoredDaemonTaskState(state),
+    ...restartBoundaryState(state, state?.activeDaemonTaskIds ?? []),
     ...transcriptCursorState(state),
     ...releasedOrphanState(state),
+    ...foldedCommandState(state),
     ...(keepSharedBlock && state?.sharedTurnAttributionBlocked ? { sharedTurnAttributionBlocked: true } : {}),
     ...(keepSharedBlock && state?.sharedBlockedSourceTurnId ? { sharedBlockedSourceTurnId: state.sharedBlockedSourceTurnId } : {}),
     ...(keepSharedBlock && state?.sharedTurnAttributionBlocked && typeof state.sharedBlockedSettledAtMs === 'number'
@@ -1257,6 +1300,7 @@ function latchErrorState(
       : step;
   return {
     ...turn,
+    ...foldedCommandState(state),
     ...subagentState(state.pendingSubagentIds),
     ...ignoredDaemonTaskState(state),
     endedWithError: true,
@@ -1597,8 +1641,12 @@ function cloneTimerLaunchHint(hint: AntigravityTimerLaunchHint): AntigravityTime
 }
 
 function commandState(state: AntigravityTranscriptState | undefined): AntigravityTranscriptState {
-  const pendingTaskIds = state?.pendingTaskIds?.length ? [...state.pendingTaskIds] : undefined;
-  const hasAnonymous = !!state?.hasPendingAnonymousTask;
+  // Older carried states can supply the run journal without its ID projection.
+  // Preserve the named waits so the missing array cannot turn them anonymous.
+  const unprojectedRuns = state?.hasPendingTask && !state.pendingTaskIds?.length ? state.taskRuns : undefined;
+  const pendingTaskIds = state?.pendingTaskIds?.length ? [...state.pendingTaskIds]
+    : unprojectedRuns?.flatMap(run => run.taskId && !run.recovered ? [run.taskId] : []);
+  const hasAnonymous = !!state?.hasPendingAnonymousTask || unprojectedRuns?.some(run => !run.taskId && !run.recovered) === true;
   const hasPending = !!state?.hasPendingTask || !!pendingTaskIds?.length || hasAnonymous;
   const batches = state?.toolCallBatches?.length
     ? state.toolCallBatches.map(batch => ({ ...batch }))
@@ -1622,6 +1670,7 @@ function commandState(state: AntigravityTranscriptState | undefined): Antigravit
     : undefined;
   const orphanGenericSteps = state?.observedOrphanGenericSteps?.filter(s => !batchForRunningStep(batches, s));
   return {
+    ...foldedCommandState(state),
     ...(hasPending ? {
       hasPendingTask: true,
       ...(pendingTaskIds?.length ? { pendingTaskIds } : {}),
@@ -1664,6 +1713,7 @@ function replaceCommandState(
     hasPendingTaskResult: _result,
     pendingTaskResultIds: _resultIds,
     taskRuns: _runs,
+    foldedCommandRuns: _foldedRuns,
     toolCallBatches: _batches,
     unmatchedDoneSteps: _unmatchedDoneSteps,
     pendingTimerHints: _timerHints,
@@ -2406,7 +2456,6 @@ function retirePreemptedOneShotScheduleTimers(
   state: AntigravityTranscriptState,
   wakingSender: string | undefined,
   messageStep: number | undefined,
-  retiredScheduledIds: Set<string> | undefined,
   events: CodexBridgeEvent[],
   location: Pick<CodexBridgeEvent, 'uuid' | 'rolloutPath' | 'rolloutOffset'>,
   timestampMs: number,
@@ -2424,7 +2473,6 @@ function retirePreemptedOneShotScheduleTimers(
   let next = state;
   for (const taskId of preemptedIds) {
     next = removeActiveDaemonTaskId(next, taskId);
-    retiredScheduledIds?.add(taskId);
     events.push({
       ...location,
       uuid: `${location.uuid}:scheduled-retired:${taskId}`,
@@ -2451,46 +2499,48 @@ function reconcileLateOneShotScheduleLaunches(
   eventTurn: { sourceTurnId?: string },
 ): AntigravityTranscriptState {
   const stepHints = daemonHints?.stepHints?.filter(hint => hint.isOneShotSchedule === true);
-  if (!stepHints?.length || !state.taskRuns?.length) return state;
+  if (!stepHints?.length) return state;
   let next = state;
-  for (const hint of stepHints) {
+  for (const { stepIndex, timerCondition } of stepHints) {
     const run = next.taskRuns?.find(candidate =>
       candidate.taskId !== undefined
-      && candidate.runningStep === hint.stepIndex
+      && candidate.runningStep === stepIndex
       && candidate.timerTaskKind !== 'cron'
       && candidate.timerTaskKind !== 'other');
-    if (!run?.taskId) continue;
-    const taskId = run.taskId;
-    next = removePendingTaskId(next, taskId);
-    const alreadyPreempted = run.runningStep !== undefined
-      && !!hint.timerCondition
+    // A restored Timer: RUNNING is already active by the time its planner
+    // supplies the condition. Match its launch slot just like a pending run.
+    const taskId = run?.taskId ?? next.oneShotScheduleTaskIds?.find(id => next.backgroundLaunchSteps?.[id] === stepIndex);
+    if (!taskId) continue;
+    if (run) next = removePendingTaskId(next, taskId);
+    const alreadyPreempted = timerCondition
       && next.pendingWakeupSignals?.some(sig =>
-        isTimerPreemptedByMessage(taskId, run.runningStep, hint.timerCondition!, sig.sender, sig.step)) === true;
-    const alreadySelfFired = run.runningStep !== undefined
-      && next.pendingWakeupSignals?.some(sig => sig.sender === taskId && sig.step > run.runningStep!) === true;
+        isTimerPreemptedByMessage(taskId, stepIndex, timerCondition, sig.sender, sig.step));
+    const alreadySelfFired = next.pendingWakeupSignals?.some(sig => sig.sender === taskId && sig.step > stepIndex);
     const ignored = [...new Set([...(next.ignoredDaemonTaskIds ?? []), taskId])];
     if (alreadyPreempted || alreadySelfFired) {
+      if (!run) {
+        next = removeActiveDaemonTaskId(next, taskId);
+        events.push({
+          ...location, uuid: `${location.uuid}:scheduled-retired:${taskId}`, timestampMs,
+          kind: 'scheduled_task_retired', text: '', scheduledTaskId: taskId,
+        });
+      }
       next = { ...next, ignoredDaemonTaskIds: ignored };
       continue;
     }
-    events.push({
-      ...location,
-      uuid: `${location.uuid}:scheduled-created:${taskId}`,
-      timestampMs,
-      kind: 'scheduled_task_created',
-      text: '',
-      scheduledTaskId: taskId,
-      ...(run.runningStep !== undefined ? { logicalStep: run.runningStep } : {}),
-      ...eventTurn,
-    });
-    const nextTimers = (next.oneShotScheduleTimers ?? []).filter(entry => entry.taskId !== taskId);
-    if (hint.timerCondition) {
-      nextTimers.push({
-        taskId,
-        ...(run.runningStep !== undefined ? { runningStep: run.runningStep } : {}),
-        timerCondition: cloneTimerCondition(hint.timerCondition),
+    if (run || next.observedOrphanGenericSteps?.includes(stepIndex)) {
+      events.push({
+        ...location, uuid: `${location.uuid}:scheduled-created:${taskId}`, timestampMs,
+        kind: 'scheduled_task_created', text: '', scheduledTaskId: taskId, logicalStep: stepIndex, ...eventTurn,
       });
     }
+    const nextTimers = (next.oneShotScheduleTimers ?? []).filter(entry => entry.taskId !== taskId);
+    if (timerCondition) {
+      nextTimers.push({ taskId, runningStep: stepIndex, timerCondition });
+    }
+    next = { ...next, oneShotScheduleTimers: nextTimers.length ? nextTimers.map(cloneOneShotScheduleTimer) : undefined };
+    // A restored timer's owner may have finished before the planner arrived.
+    if (!run) continue;
     next = {
       ...next,
       ignoredDaemonTaskIds: ignored,
@@ -2498,7 +2548,6 @@ function reconcileLateOneShotScheduleLaunches(
       currentTurnDaemonTaskIds: [...new Set([...(next.currentTurnDaemonTaskIds ?? []), taskId])],
       scheduleDaemonTaskIds: [...new Set([...(next.scheduleDaemonTaskIds ?? []), taskId])],
       oneShotScheduleTaskIds: [...new Set([...(next.oneShotScheduleTaskIds ?? []), taskId])],
-      ...(nextTimers.length ? { oneShotScheduleTimers: nextTimers.map(cloneOneShotScheduleTimer) } : {}),
     };
   }
   return next;
@@ -2708,17 +2757,114 @@ function createdSubagentIds(content: string): string[] {
 }
 
 /** Only the notification header supplies provenance; a report body may quote
- *  other agents' sender= strings. */
-export function parseAntigravitySystemMessage(content: string): { header: string; sender?: string } {
-  const header = systemMessagePayload(content).match(/^\[Message\] ([^\n]*)/)?.[1] ?? '';
+ *  other agents' sender= strings or even another complete envelope. */
+export function parseAntigravitySystemMessage(content: string) {
+  const { message, nativeEnvelope } = systemMessagePayload(content);
+  const header = message.match(/^\[Message\] ([^\r\n]*)/)?.[1] ?? '';
   const sender = systemMessageHeaderMeta(header).match(/(?:^|\s)sender=([A-Za-z0-9._/-]+)(?:\s|$)/)?.[1];
-  return { header, sender };
+  const body = header.match(/(?:^|\s)content=(.*)/)?.[1];
+  return {
+    header, sender,
+    payload: body ?? (header || message),
+    serverRestart: isServerRestartStopNotice(nativeEnvelope, sender, body),
+  };
 }
 
-/** Strip only agy's system envelope, so legacy unheaded task results can be
- *  matched at the start of the payload rather than anywhere in a reminder. */
-function systemMessagePayload(content: string): string {
-  return content.match(/(?:^|\n)<SYSTEM_MESSAGE>\r?\n([\s\S]*?)(?:\r?\n<\/SYSTEM_MESSAGE>|$)/)?.[1] ?? content;
+/** This notice stops native background work while the foreground request may still need an answer. */
+function isServerRestartStopNotice(nativeEnvelope: boolean, sender: string | undefined, payload: string | undefined): boolean {
+  return nativeEnvelope && sender === 'system' && payload !== undefined
+    && /^\[Notice\] All your subagents and background tasks have been stopped due to server restart\.(?:\s|$)/.test(payload);
+}
+
+/** A late stop can straddle newer work already folded from this transcript.
+ *  Only turn-local waits can borrow the current owner's step. */
+function stopWorkAtServerRestart(
+  state: AntigravityTranscriptState,
+  step: number | undefined,
+  scheduledIds: readonly string[],
+): { retiredSchedules: Set<string>; state: AntigravityTranscriptState } {
+  const newerOwner = step !== undefined && state.currentUserInputStep !== undefined && state.currentUserInputStep > step;
+  const launchedAfterStop = (at: number | undefined) => step !== undefined && at !== undefined && at > step;
+  const survives = (at: number | undefined) => at === undefined ? newerOwner : launchedAfterStop(at);
+  const runSteps = new Map(state.taskRuns?.map(run => [run.taskId, run.runningStep]));
+  const timerSteps = new Map(state.oneShotScheduleTimers?.map(timer => [timer.taskId, timer.runningStep]));
+  const currentTurnDaemons = new Set(state.currentTurnDaemonTaskIds);
+  const daemonSurvives = (id: string) => {
+    const launch = state.backgroundLaunchSteps?.[id] ?? timerSteps.get(id);
+    return launch === undefined ? newerOwner && currentTurnDaemons.has(id) : survives(launch);
+  };
+  const retiredSchedules = new Set(scheduledIds.filter(id => !daemonSurvives(id)));
+  // A retired anchor can share an ID with a newer ordinary command. Its
+  // durable retirement must not revoke that command's callback authority.
+  const commandRuns = [...(state.taskRuns ?? []), ...(state.foldedCommandRuns ?? [])];
+  const newerCommands = new Set(commandRuns.filter(run => launchedAfterStop(run.runningStep)).map(run => run.taskId));
+  const stoppedDaemons = [...retiredSchedules,
+    ...(state.activeDaemonTaskIds ?? []).filter(id => !daemonSurvives(id)),
+  ].filter(id => !newerCommands.has(id));
+  const ignored = new Set([...(state.ignoredDaemonTaskIds ?? []), ...retiredSchedules]
+    .filter(id => !newerCommands.has(id)));
+  const stoppedCommands = [...(state.pendingTaskIds ?? []), ...commandRuns.map(run => run.taskId)]
+    .filter((id): id is string => id !== undefined && !newerCommands.has(id));
+  const pendingIds = state.pendingTaskIds?.filter(id => launchedAfterStop(runSteps.get(id)));
+  const legacyAnonymous = state.hasPendingTask && !state.pendingTaskIds?.length && (!runSteps.size || runSteps.has(undefined));
+  const anonymous = (state.hasPendingAnonymousTask || legacyAnonymous)
+    && survives(runSteps.get(undefined) ?? state.pendingTaskRunningStep);
+
+  return {
+    retiredSchedules,
+    state: {
+      ...commandState({
+        hasPendingTask: !!pendingIds?.length || anonymous,
+        hasPendingAnonymousTask: anonymous,
+        pendingTaskIds: pendingIds,
+        pendingTaskRunningStep: anonymous ? state.pendingTaskRunningStep : undefined,
+        hasPendingTaskResult: anonymous && state.hasPendingTaskResult,
+        pendingTaskResultIds: state.pendingTaskResultIds,
+        taskRuns: state.taskRuns?.filter(run => run.taskId ? launchedAfterStop(run.runningStep)
+          : survives(run.runningStep ?? state.pendingTaskRunningStep)),
+        foldedCommandRuns: state.foldedCommandRuns?.filter(run => launchedAfterStop(run.runningStep)),
+        pendingTimerHints: state.pendingTimerHints?.filter(hint => survives(hint.stepIndex)),
+        pendingWakeupSignals: state.pendingWakeupSignals?.filter(signal => survives(signal.step)),
+        unmatchedDoneSteps: state.unmatchedDoneSteps?.filter(survives),
+        observedOrphanGenericSteps: state.observedOrphanGenericSteps?.filter(survives),
+        toolCallBatches: state.toolCallBatches?.filter(batch => survives(batch.startStep)),
+      }),
+      ...subagentState(state.pendingSubagentIds?.filter(id => survives(state.backgroundLaunchSteps?.[id]))),
+      ...ignoredDaemonTaskState({
+        ignoredDaemonTaskIds: [...ignored],
+        activeDaemonTaskIds: state.activeDaemonTaskIds?.filter(daemonSurvives),
+        scheduleDaemonTaskIds: state.scheduleDaemonTaskIds?.filter(daemonSurvives),
+        oneShotScheduleTaskIds: state.oneShotScheduleTaskIds?.filter(daemonSurvives),
+        oneShotScheduleTimers: state.oneShotScheduleTimers,
+        pendingDaemonKills: state.pendingDaemonKills?.filter(kill => survives(kill.stepIndex)),
+      }),
+      ...turnDaemonState({ currentTurnDaemonTaskIds: state.currentTurnDaemonTaskIds?.filter(daemonSurvives) }),
+      ...(state.pendingDaemonHints?.stepHints?.some(hint => survives(hint.stepIndex))
+        || (newerOwner && !state.pendingDaemonHints?.stepHints?.length) ? daemonHintState(state) : {}),
+      ...releasedOrphanState(state, [...stoppedCommands, ...stoppedDaemons]),
+      ...(step !== undefined ? { lastServerRestartStep: step } : {}),
+      // A stop neither answers the user nor invalidates a clean held answer.
+      ...(state.hasOpenTurn ? { hasOpenTurn: true } : {}),
+      ...(state.provisionalFinal && !state.endedWithError
+        && (!hasAntigravityPendingTasks(state) || survives(state.provisionalFinal.logicalStep))
+        ? { provisionalFinal: state.provisionalFinal } : {}),
+    },
+  };
+}
+
+const NATIVE_SYSTEM_PREAMBLE_RE = /^The following is a <SYSTEM_MESSAGE> not actually sent by the user\.(?:\s+It is provided by the system as important information to pay attention to\.)?$/;
+
+function systemMessagePayload(content: string): { message: string; nativeEnvelope: boolean } {
+  const text = content.trim();
+  if (text.startsWith('[Message] ')) return { message: text, nativeEnvelope: true };
+
+  const envelope = /(?:^|\n)[ \t]*<SYSTEM_MESSAGE>[ \t]*\r?\n([\s\S]*?)(?:\r?\n[ \t]*<\/SYSTEM_MESSAGE>|$)/.exec(text);
+  if (!envelope) return { message: text, nativeEnvelope: false };
+
+  // Legacy records may have other text before the envelope. Their task results
+  // are still readable, but a quoted envelope cannot authorize a global stop.
+  const preamble = text.slice(0, envelope.index).trim();
+  return { message: envelope[1]!.trim(), nativeEnvelope: !preamble || NATIVE_SYSTEM_PREAMBLE_RE.test(preamble) };
 }
 
 /** Compact transcripts JSON-encode each args field separately; full logs and
@@ -2776,6 +2922,7 @@ function abandonCommandWaits(
     // Completion notifications retain their legacy recovery semantics, but an
     // explicit kill for another/unknown task must not erase that wait.
     const normalizedTaskId = taskId.trim();
+    state = removeFoldedCommand(state, normalizedTaskId);
     const isActiveDaemon = state.activeDaemonTaskIds?.includes(normalizedTaskId) === true;
     const isScheduleDaemon = state.scheduleDaemonTaskIds?.includes(normalizedTaskId) === true
       || knownScheduledTaskIds?.has(normalizedTaskId) === true;
@@ -2866,6 +3013,88 @@ function isExplicitBackgroundKillRecord(state: AntigravityTranscriptState, obj: 
     && !hasAntigravityPendingTasks(abandonBackgroundWaits(state, obj.tool_calls));
 }
 
+function restartBoundaryState(
+  state: AntigravityTranscriptState | undefined,
+  activeIds?: readonly string[],
+): Pick<AntigravityTranscriptState, 'backgroundLaunchSteps' | 'lastServerRestartStep'> {
+  const steps = state?.backgroundLaunchSteps;
+  const retained = steps && activeIds ? Object.fromEntries(activeIds
+    .filter(id => Object.hasOwn(steps, id)).map(id => [id, steps[id]!])) : steps;
+  return {
+    ...(retained && Object.keys(retained).length ? { backgroundLaunchSteps: { ...retained } } : {}),
+    ...(state?.lastServerRestartStep !== undefined ? { lastServerRestartStep: state.lastServerRestartStep } : {}),
+  };
+}
+
+function isPreRestartBackgroundRecord(state: AntigravityTranscriptState, obj: any): boolean {
+  const step = recordStepIndex(obj);
+  return step !== undefined && state.lastServerRestartStep !== undefined && step <= state.lastServerRestartStep
+    && (obj.type === 'GENERIC' || obj.type === 'SYSTEM_MESSAGE'
+      || (obj.type === 'PLANNER_RESPONSE' && obj.tool_calls?.length > 0));
+}
+
+interface ScheduledTaskScan {
+  /** Restored anchors used to recognize wakes, updated as records are folded. */
+  known: Set<string>;
+  /** Anchors observed at this position in the transcript. */
+  active: Set<string>;
+  /** Only an incremental window can have unobserved, older anchors. A stored
+   *  anchor may also belong to a launch later in that same recovery window. */
+  restoredStops?: Map<string, { event: CodexBridgeEvent; step?: number; recreated?: boolean }>;
+}
+
+/** The creating planner can predate a recovery window. An indexed native
+ *  schedule launch and its stored anchor together prove the schedule exists.
+ *  Observing that launch does not assign it a new reply anchor. */
+function observeRestoredScheduleLaunch(
+  record: any, state: AntigravityTranscriptState, schedules: ScheduledTaskScan | undefined,
+): ClassifiedDaemonBackground | undefined {
+  if (!schedules?.restoredStops) return undefined;
+  const step = recordStepIndex(record);
+  const id = backgroundTaskId(record);
+  if (!id || step === undefined || batchForRunningStep(state.toolCallBatches, step)
+    || !BACKGROUND_TASK_PHRASE_RE.test(backgroundTaskHeaderLine(record))) return undefined;
+  const kind = classifyTimerTaskKind(record);
+  if (kind !== 'cron' && kind !== 'timer') return undefined;
+  const stopped = schedules.restoredStops.get(id);
+  const laterLaunch = stopped && !stopped.recreated && stopped.step !== undefined && step > stopped.step;
+  if (!schedules.known.has(id) && !laterLaunch) return undefined;
+  if (laterLaunch) stopped.recreated = true;
+  schedules.active.add(id);
+  schedules.known.add(id);
+  return kind === 'timer'
+    ? { kind: 'one-shot-schedule', timerCondition: state.oneShotScheduleTimers?.find(timer => timer.taskId === id)?.timerCondition }
+    : { kind: 'schedule' };
+}
+
+function withActiveLaunchSteps(
+  previous: AntigravityTranscriptState,
+  next: AntigravityTranscriptState,
+  record: any,
+  events: CodexBridgeEvent[],
+  eventsBefore: number,
+): AntigravityTranscriptState {
+  const active = new Set([...(next.pendingSubagentIds ?? []), ...(next.activeDaemonTaskIds ?? [])]);
+  const steps = new Map(Object.entries(previous.backgroundLaunchSteps ?? {}).filter(([id]) => active.has(id)));
+  const step = recordStepIndex(record);
+  if (active.size && step !== undefined && record?.type === 'GENERIC') {
+    const launched = isBackgroundTaskRunningRecord(record) ? [backgroundTaskId(record)]
+      : record.status === 'DONE' && typeof record.content === 'string' ? createdSubagentIds(record.content) : [];
+    for (const id of launched) {
+      if (id && active.has(id) && !next.pendingTaskIds?.includes(id)) steps.set(id, step);
+    }
+  }
+  // A late planner can identify an earlier RUNNING as a scheduled timer.
+  // Its creation event already carries the launch step for that correlation.
+  for (let i = eventsBefore; i < events.length; i++) {
+    const ev = events[i]!;
+    if (ev.kind === 'scheduled_task_created' && ev.scheduledTaskId && ev.logicalStep !== undefined
+      && active.has(ev.scheduledTaskId)) steps.set(ev.scheduledTaskId, ev.logicalStep);
+  }
+  const { backgroundLaunchSteps: _old, ...rest } = next;
+  return steps.size ? { ...rest, backgroundLaunchSteps: Object.fromEntries(steps) } : rest;
+}
+
 /** Fold one parsed record into the drain: push confirmed events, hold/cancel
  *  the provisional terminal, track outstanding background tasks. Returns the
  *  updated state. */
@@ -2878,13 +3107,18 @@ function foldRecord(
   state: AntigravityTranscriptState,
   adoptMode: boolean,
   eventGeneration?: number,
-  knownScheduledTaskIds?: ReadonlySet<string>,
-  retiredScheduledIds?: Set<string>,
+  schedules?: ScheduledTaskScan,
   sharedServerMode = false,
   sharedTurnOverlapSinceMs?: number,
 ): AntigravityTranscriptState {
+  if (isPreRestartBackgroundRecord(state, obj)) {
+    const id = isBackgroundTaskRunningRecord(obj) ? backgroundTaskId(obj) : undefined;
+    return id && !state.pendingTaskIds?.includes(id) && !state.activeDaemonTaskIds?.includes(id)
+      && !state.foldedCommandRuns?.some(run => run.taskId === id)
+      ? { ...state, ...releasedOrphanState(state, [id]) } : state;
+  }
   const eventsBefore = events.length;
-  const next = foldRecordInner(
+  let next = foldRecordInner(
     path,
     lineStart,
     obj,
@@ -2893,11 +3127,34 @@ function foldRecord(
     state,
     adoptMode,
     eventGeneration,
-    knownScheduledTaskIds,
-    retiredScheduledIds,
+    schedules,
     sharedServerMode,
     sharedTurnOverlapSinceMs,
   );
+  if (next !== state && (state.backgroundLaunchSteps || next.pendingSubagentIds?.length || next.activeDaemonTaskIds?.length)) {
+    next = withActiveLaunchSteps(state, next, obj, events, eventsBefore);
+  }
+  if (state.lastServerRestartStep !== undefined && next.lastServerRestartStep === undefined) {
+    next = { ...next, lastServerRestartStep: state.lastServerRestartStep };
+  }
+  if (schedules) {
+    for (let i = eventsBefore; i < events.length; i++) {
+      const event = events[i]!;
+      if (!event.scheduledTaskId) continue;
+      if (event.kind === 'scheduled_task_created' || event.kind === 'scheduled_turn_start') {
+        schedules.active.add(event.scheduledTaskId);
+        schedules.known.add(event.scheduledTaskId);
+        const stopped = schedules.restoredStops?.get(event.scheduledTaskId);
+        if (stopped && event.kind === 'scheduled_task_created'
+          && (event.logicalStep === undefined || stopped.step === undefined || event.logicalStep > stopped.step)) {
+          stopped.recreated = true;
+        }
+      } else if (event.kind === 'scheduled_task_retired') {
+        schedules.active.delete(event.scheduledTaskId);
+        schedules.known.delete(event.scheduledTaskId);
+      }
+    }
+  }
   if (!sharedServerMode || next.sharedTurnAttributionBlocked) return next;
   const type = obj?.type;
   if (type === 'USER_INPUT') {
@@ -2939,20 +3196,28 @@ function foldRecordInner(
   state: AntigravityTranscriptState,
   adoptMode: boolean,
   eventGeneration?: number,
-  knownScheduledTaskIds?: ReadonlySet<string>,
-  /** Drain-local tombstones for scheduled tasks whose confirmed retirement was
-   *  folded earlier in THIS drain. `knownScheduledTaskIds` is a fixed snapshot
-   *  taken before the drain, so without this a kill confirmed mid-drain would
-   *  still be recognized as alive by a later wake in the same batch. */
-  retiredScheduledIds?: Set<string>,
+  schedules?: ScheduledTaskScan,
   sharedServerMode = false,
   sharedTurnOverlapSinceMs?: number,
 ): AntigravityTranscriptState {
+  const knownScheduledTaskIds = schedules?.known;
   const trackNativeTurn = adoptMode || sharedServerMode;
   const historicalCutoff = sharedServerMode ? sharedTurnOverlapSinceMs : undefined;
   const type = obj?.type;
   const step = recordStepIndex(obj);
   const location = antigravityRecordLocation(path, lineStart, eventGeneration);
+  if ((state.releasedOrphanTaskIds?.length || state.foldedCommandRuns?.length) && isBackgroundTaskRunningRecord(obj)) {
+    const taskId = backgroundTaskId(obj);
+    if (taskId) state = removeFoldedCommand(state, taskId);
+    if (taskId && state.releasedOrphanTaskIds?.includes(taskId)) {
+      // A fresh launch gives a reused command ID authority again.
+      state = {
+        ...state, releasedOrphanTaskIds: state.releasedOrphanTaskIds.filter(id => id !== taskId),
+        ...(state.ignoredDaemonTaskIds?.includes(taskId)
+          ? { ignoredDaemonTaskIds: state.ignoredDaemonTaskIds.filter(id => id !== taskId) } : {}),
+      };
+    }
+  }
   const eventTurn = state.sourceTurnId ? { sourceTurnId: state.sourceTurnId } : {};
   const turn = {
     ...eventTurn,
@@ -3093,7 +3358,7 @@ function foldRecordInner(
           ...carriedReleasedIds,
         };
       }
-      return { ...nextState, ...carriedDaemonIds, ...carriedReleasedIds };
+      return { ...nextState, ...carriedDaemonIds, ...carriedReleasedIds, ...foldOutstandingCommands(state) };
     }
     // Empty/non-text explicit input (cancel marker, scheduled turn start, etc.)
     // still resets ordinary turn state; carry bounded released provenance too so
@@ -3111,7 +3376,7 @@ function foldRecordInner(
     return {
       ...(remainBlocked
         ? { ...pendingState(state), ...daemonHintState(state) }
-        : { ...carriedDaemonIds }),
+        : { ...carriedDaemonIds, ...foldOutstandingCommands(state) }),
       ...carriedReleasedIds,
       ...(remainBlocked ? { sharedTurnAttributionBlocked: true } : {}),
       ...(remainBlocked
@@ -3120,6 +3385,9 @@ function foldRecordInner(
       ...(remainBlocked ? { sharedBlockedLastActivityMs: nextEmptyBlockedLastActivityMs } : {}),
     };
   }
+
+  const message = type === 'SYSTEM_MESSAGE'
+    ? parseAntigravitySystemMessage(typeof obj.content === 'string' ? obj.content : '') : undefined;
 
   if (sharedServerMode && state.sharedTurnAttributionBlocked) {
     // A failed planner response or standalone ERROR_MESSAGE/ERROR from one
@@ -3161,11 +3429,13 @@ function foldRecordInner(
       innerState,
       adoptMode,
       eventGeneration,
-      knownScheduledTaskIds,
-      retiredScheduledIds,
+      schedules,
       false,
       undefined,
     );
+    // A server restart retires schedules for every owner, even while reply
+    // attribution is blocked. These retirements carry no user-facing answer.
+    if (message?.serverRestart) events.push(...discardedEvents.filter(ev => ev.kind === 'scheduled_task_retired'));
     // An unrelated turn's foreground tool call during an overlap must not
     // heuristically clear an anonymous legacy command wait; require an explicit
     // completion SYSTEM_MESSAGE or explicit background kill.
@@ -3193,6 +3463,7 @@ function foldRecordInner(
       && !hasAntigravityPendingTasks(nextPendingState);
     return {
       ...nextPendingState,
+      ...(tracked.lastServerRestartStep !== undefined ? { lastServerRestartStep: tracked.lastServerRestartStep } : {}),
       ...daemonHintState(tracked),
       ...releasedOrphanState(tracked),
       sharedTurnAttributionBlocked: true,
@@ -3239,7 +3510,6 @@ function foldRecordInner(
       const retiredScheduledTaskIds: string[] = [];
       state = abandonBackgroundWaits(state, obj.tool_calls, step, knownScheduledTaskIds, retiredScheduledTaskIds);
       for (const retiredId of retiredScheduledTaskIds) {
-        retiredScheduledIds?.add(retiredId);
         events.push({
           ...location,
           uuid: `${location.uuid}:scheduled-retired:${retiredId}`,
@@ -3358,6 +3628,7 @@ function foldRecordInner(
       ...turn,
       provisionalFinal: {
         ...location, timestampMs, kind: 'assistant_final', text: finalText, ...eventTurn,
+        ...(step !== undefined ? { logicalStep: step } : {}),
         ...(model && !model.endsWith('-worker-agy') ? { replyModel: model } : {}),
       },
       ...pendingState(state),
@@ -3370,7 +3641,8 @@ function foldRecordInner(
   // outstanding-task state must survive it; the completion SYSTEM_MESSAGE is
   // the actual wake-up that clears it.
   if (isBackgroundTaskRunningRecord(obj)) {
-    const classifiedDaemon = classifyDaemonBackgroundRecord(obj, state.pendingDaemonHints);
+    const plannedDaemon = classifyDaemonBackgroundRecord(obj, state.pendingDaemonHints);
+    const classifiedDaemon = plannedDaemon ?? observeRestoredScheduleLaunch(obj, state, schedules);
     if (classifiedDaemon) {
       // Standing daemon processes (`IsDaemon: true`, e.g. dev servers or
       // recurring crons meant to outlive the turn) and sleeping one-shot
@@ -3396,7 +3668,7 @@ function foldRecordInner(
         && step !== undefined
         && state.pendingWakeupSignals?.some(sig => sig.sender === daemonTaskId && sig.step > step) === true;
       const alreadySettledOneShot = alreadyPreemptedOneShot || alreadySelfFiredOneShot;
-      if (isScheduleTask && daemonTaskId && !alreadySettledOneShot) {
+      if (plannedDaemon && isScheduleTask && daemonTaskId && !alreadySettledOneShot) {
         events.push({
           ...location,
           uuid: `${location.uuid}:scheduled-created:${daemonTaskId}`,
@@ -3580,7 +3852,6 @@ function foldRecordInner(
             || knownScheduledTaskIds?.has(matchedKill.taskId) === true;
           withCommandResult = removeActiveDaemonTaskId(withCommandResult, matchedKill.taskId);
           if (wasSchedule) {
-            retiredScheduledIds?.add(matchedKill.taskId);
             events.push({
               ...location,
               uuid: `${location.uuid}:scheduled-retired:${matchedKill.taskId}`,
@@ -3635,20 +3906,16 @@ function foldRecordInner(
     };
   }
 
-  if (type === 'SYSTEM_MESSAGE') {
-    const content = typeof obj.content === 'string' ? obj.content : '';
-    const { header, sender } = parseAntigravitySystemMessage(content);
+  if (message) {
+    const { header, sender, payload, serverRestart } = message;
     // Sender provenance is sufficient for command/timer wakeups: schedule
     // delivers arbitrary user-defined prompts, not a fixed completion phrase.
     // Exclude NotificationTimeoutSeconds progress reminders ("Background
     // command is still running after Xs: ..."), which share the same task
     // sender while the command is still running.
     const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
-    const payload = header
-      ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
-      : systemMessagePayload(content);
     const taskRun = taskSender && sender !== undefined
-      ? state.taskRuns?.find(run => run.taskId === sender)
+      ? state.taskRuns?.find(run => run.taskId === sender) ?? state.foldedCommandRuns?.find(run => run.taskId === sender)
       : undefined;
     const taskStillRunning = taskSender && isProvenCommandStillRunningNotice(taskRun, payload);
     const taskCompletion = taskSender && !taskStillRunning;
@@ -3666,53 +3933,55 @@ function foldRecordInner(
       return state;
     }
     const terminalTaskId = taskCompletion ? sender : legacyTaskId;
+    const beforeCompletion = state;
+    if (terminalTaskId) state = removeFoldedCommand(state, terminalTaskId);
+    const completedFoldedCommand = state !== beforeCompletion;
     const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
     const completionMatchesKnownRun = !!terminalTaskId
       && state.taskRuns?.some(run => run.taskId === terminalTaskId) === true;
-    // Pure system notices do not wake the planner with a result and may land
-    // after its real final. Preserve both pending work and the held candidate,
-    // except explicit user cancellation notices which terminate pending waits.
-    if (!header && !legacyTaskResult) {
-      const trimmedPayload = payload.trim();
-      if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
-        const oneShotIdsToRetire = new Set<string>([
-          ...(state.oneShotScheduleTaskIds ?? []),
-          ...(state.oneShotScheduleTimers?.map(timer => timer.taskId) ?? []),
-        ]);
-        for (const retiredId of oneShotIdsToRetire) {
-          retiredScheduledIds?.add(retiredId);
-          events.push({
-            ...location,
-            uuid: `${location.uuid}:scheduled-retired:${retiredId}`,
-            timestampMs,
-            kind: 'scheduled_task_retired',
-            text: '',
-            scheduledTaskId: retiredId,
-          });
-        }
-        return {
-          ...eventTurn,
-          ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
-          ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
-          // Explicit cancellation is a reset/new-turn boundary too: released
-          // orphan provenance must survive it so a stale late notification for
-          // the forcibly released task cannot clear a newer anonymous wait.
-          ...releasedOrphanState(state),
-          ...errorLatchState(state),
+    const trimmedPayload = payload.trim();
+    if (serverRestart || (!header && SYSTEM_CANCEL_RE.test(trimmedPayload))) {
+      const oneShots = [
+        ...(state.oneShotScheduleTaskIds ?? []),
+        ...(state.oneShotScheduleTimers?.map(timer => timer.taskId) ?? []),
+      ];
+      const observed = new Set([...oneShots, ...(state.scheduleDaemonTaskIds ?? []), ...(schedules?.active ?? [])]);
+      const reset = serverRestart
+        ? stopWorkAtServerRestart(state, step, [...observed, ...(schedules?.restoredStops ? schedules.known : [])])
+        : {
+          retiredSchedules: new Set(oneShots),
+          state: {
+            ...(state.ignoredDaemonTaskIds?.length ? { ignoredDaemonTaskIds: [...state.ignoredDaemonTaskIds] } : {}),
+            ...releasedOrphanState(state),
+          },
         };
+      for (const id of reset.retiredSchedules) {
+        const event: CodexBridgeEvent = {
+          ...location, uuid: `${location.uuid}:scheduled-retired:${id}`, timestampMs,
+          kind: 'scheduled_task_retired', text: '', scheduledTaskId: id,
+        };
+        events.push(event);
+        if (serverRestart && !observed.has(id)) schedules?.restoredStops?.set(id, { event, step });
       }
+      return {
+        ...eventTurn,
+        ...(state.currentUserInputStep !== undefined ? { currentUserInputStep: state.currentUserInputStep } : {}),
+        ...errorLatchState(state),
+        ...reset.state,
+      };
+    }
+    if (!header && !legacyTaskResult) {
       const pendingCommands = commandWaitCount(state);
       if (!/^Reminder:/i.test(trimmedPayload)
         && pendingCommands === 1
         && !state.pendingSubagentIds?.length
         && SYSTEM_SINGLE_TASK_CANCEL_RE.test(trimmedPayload)) {
-        return { ...turn, ...ignoredDaemonTaskState(state), ...errorLatchState(state) };
+        return { ...turn, ...foldedCommandState(state), ...ignoredDaemonTaskState(state), ...errorLatchState(state) };
       }
       return state;
     }
     const isKnownScheduledDaemon = (id: string | undefined): boolean =>
       !!id
-      && retiredScheduledIds?.has(id) !== true
       && (state.scheduleDaemonTaskIds?.includes(id) === true || knownScheduledTaskIds?.has(id) === true);
     const ids = state.pendingSubagentIds?.filter(id => id !== sender);
     const ignoredDaemonCompletion = (taskSender && sender !== undefined
@@ -3749,7 +4018,6 @@ function foldRecordInner(
         || (taskSender && !taskStillRunning && !isScheduleDaemon && payloadResultMatch?.[1] === daemonId)
       );
       if (provenTerminalExit && isScheduleDaemon && daemonId) {
-        retiredScheduledIds?.add(daemonId);
         events.push({
           ...location,
           uuid: `${location.uuid}:scheduled-retired:${daemonId}`,
@@ -3794,7 +4062,6 @@ function foldRecordInner(
             ? removeActiveDaemonTaskId(state, daemonId)
             : state;
           if (isOneShotSchedule) {
-            retiredScheduledIds?.add(daemonId);
             events.push({
               ...location,
               uuid: `${location.uuid}:scheduled-retired:${daemonId}`,
@@ -3805,7 +4072,7 @@ function foldRecordInner(
             });
           }
           nextWakeState = retirePreemptedOneShotScheduleTimers(
-            nextWakeState, wakingSender, step, retiredScheduledIds, events, location, timestampMs,
+            nextWakeState, wakingSender, step, events, location, timestampMs,
           );
           // A wake from a restored anchor is current liveness evidence for a
           // standing cron. A one-shot timer retires immediately on its single
@@ -3824,12 +4091,12 @@ function foldRecordInner(
             // A scheduled turn start opens a new owner; keep released-orphan
             // identities so a stale callback from the prior turn is isolated.
             ...releasedOrphanState(state),
+            ...foldedCommandState(state),
           };
         }
       }
       const oneShotFiredWithoutNewTurn = !provenTerminalExit && isOneShotSchedule && !!daemonId && !taskStillRunning;
       if (oneShotFiredWithoutNewTurn && daemonId) {
-        retiredScheduledIds?.add(daemonId);
         events.push({
           ...location,
           uuid: `${location.uuid}:scheduled-retired:${daemonId}`,
@@ -3843,7 +4110,7 @@ function foldRecordInner(
         ? removeActiveDaemonTaskId(state, daemonId)
         : state;
       daemonState = retirePreemptedOneShotScheduleTimers(
-        daemonState, wakingSender, step, retiredScheduledIds, events, location, timestampMs,
+        daemonState, wakingSender, step, events, location, timestampMs,
       );
       const preempted = settlePreemptedTimers(daemonState, wakingSender, step);
       if (preempted.settledCount === 0) {
@@ -3879,12 +4146,12 @@ function foldRecordInner(
         assistantMessage: state.provisionalFinal.text, antigravityBackgroundProgress: true,
       });
     }
-    let nextState = taskCompletion || legacyTaskResult
+    let nextState = !completedFoldedCommand && (taskCompletion || legacyTaskResult)
       ? removePendingTaskId(state, terminalTaskId)
       : state;
     nextState = settlePreemptedTimers(nextState, wakingSender, step).state;
     nextState = retirePreemptedOneShotScheduleTimers(
-      nextState, wakingSender, step, retiredScheduledIds, events, location, timestampMs,
+      nextState, wakingSender, step, events, location, timestampMs,
     );
     nextState = recordPendingWakeupSignal(nextState, wakingSender, step);
     return {
@@ -3977,7 +4244,7 @@ export function reconcileAntigravityDaemonHistory(
 ): { events: CodexBridgeEvent[]; state: AntigravityTranscriptState } {
   const before = statSync(path);
   const events: CodexBridgeEvent[] = [];
-  const retiredScheduledIds = new Set<string>();
+  const schedules: ScheduledTaskScan = { known: new Set(knownScheduledTaskIds), active: new Set() };
   let state: AntigravityTranscriptState = {};
   let scanError: unknown;
   const scanned = scanJsonlFromOffset(path, 0, {
@@ -3989,7 +4256,7 @@ export function reconcileAntigravityDaemonHistory(
       try { obj = JSON.parse(line); } catch { return; }
       state = foldRecord(
         path, lineStart, obj, recordTimestampMs(obj), events, state,
-        false, undefined, knownScheduledTaskIds, retiredScheduledIds,
+        false, undefined, schedules,
       );
     },
     onError: error => { scanError = error; },
@@ -4049,9 +4316,12 @@ export function drainAntigravityTranscript(
   const events: CodexBridgeEvent[] = [];
   let state = preamble.state;
   const replayed = createAntigravityReplayFilter(incomingState);
-  // Tasks retired by a confirmed kill/exit earlier in THIS drain stay retired
-  // for the rest of the batch even though `knownScheduledTaskIds` is fixed.
-  const retiredScheduledIds = new Set<string>();
+  const schedules: ScheduledTaskScan = {
+    known: new Set(options.knownScheduledTaskIds),
+    active: new Set(),
+    ...((fromOffset > 0 || preamble.reanchored) && options.knownScheduledTaskIds?.size
+      ? { restoredStops: new Map() } : {}),
+  };
   const fold = (obj: any, lineStart: number, rawLine: string) => {
     if (preamble.reanchored && replayed(rawLine, obj)) return;
     const wasPending = hasAntigravityPendingTasks(state);
@@ -4061,8 +4331,8 @@ export function drainAntigravityTranscript(
     const prevEventsLen = events.length;
     const folded = foldRecord(
       path, lineStart, obj, recordTimestampMs(obj), events, state,
-      options.adoptMode === true, preamble.eventGeneration, options.knownScheduledTaskIds,
-      retiredScheduledIds, options.sharedServerMode === true, options.sharedTurnOverlapSinceMs,
+      options.adoptMode === true, preamble.eventGeneration, schedules,
+      options.sharedServerMode === true, options.sharedTurnOverlapSinceMs,
     );
     const next = { ...folded, ...cursor };
     const explicitUser = obj?.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT');
@@ -4118,8 +4388,13 @@ export function drainAntigravityTranscript(
   state = transcriptTail
     ? { ...state, transcriptTail }
     : { ...state, transcriptCursorComplete: false };
+  // Retire old callbacks during the fold, but publish retirement of an
+  // unobserved anchor only once this window has resolved its actual launch.
+  const superseded = new Set(Array.from(schedules.restoredStops?.values() ?? [])
+    .filter(stop => stop.recreated).map(stop => stop.event));
   return {
-    events, readKind: 'read', newOffset, pendingTail, state,
+    events: superseded.size ? events.filter(event => !superseded.has(event)) : events,
+    readKind: 'read', newOffset, pendingTail, state,
     ...(preamble.reanchored ? { reanchored: true } : {}),
   };
 }
@@ -4196,7 +4471,7 @@ export function drainAntigravityTranscriptForRestartScan(
     timerTaskKind?: AntigravityTimerTaskKind;
   }
   const openCrossTurnTasks = new Map<string, CrossTurnTaskEntry>();
-  const openCrossTurnSubagents = new Map<string, number>();
+  const openCrossTurnSubagents = new Map<string, { atMs: number; step?: number }>();
   let crossTurnTimerHints: AntigravityTimerLaunchHint[] = [];
   let crossTurnWakeupSignals: AntigravityWakeupSignal[] = [];
   const observedGenericSteps = new Set<number>();
@@ -4214,9 +4489,15 @@ export function drainAntigravityTranscriptForRestartScan(
     const foldTs = hasExplicitTs ? explicitTs : Math.min(beforeMs - 1, Date.now());
     const prevState = state;
     const prevEventsLen = events.length;
+    let serverRestart = false;
     const type = obj?.type;
     const recordStep = recordStepIndex(obj);
 
+    if (isPreRestartBackgroundRecord(state, obj)) {
+      const id = isBackgroundTaskRunningRecord(obj) ? backgroundTaskId(obj) : undefined;
+      if (id && !openCrossTurnTasks.has(id)) state = { ...state, ...releasedOrphanState(state, [id]) };
+      return;
+    }
     if (type === 'GENERIC' && recordStep !== undefined) {
       observedGenericSteps.add(recordStep);
     }
@@ -4259,7 +4540,7 @@ export function drainAntigravityTranscriptForRestartScan(
       crossTurnTimerHints = pruneTimerHintForStep(crossTurnTimerHints, recordStep) ?? [];
       if (obj.status === 'DONE') {
         const content = typeof obj.content === 'string' ? obj.content : '';
-        for (const sid of createdSubagentIds(content)) openCrossTurnSubagents.set(sid, foldTs);
+        for (const sid of createdSubagentIds(content)) openCrossTurnSubagents.set(sid, { atMs: foldTs, step: recordStep });
       }
     } else if (type === 'PLANNER_RESPONSE' && obj.status !== 'ERROR' && obj.status !== 'FAILED' && Array.isArray(obj.tool_calls) && obj.tool_calls.length > 0) {
       for (const call of obj.tool_calls) {
@@ -4322,26 +4603,40 @@ export function drainAntigravityTranscriptForRestartScan(
       crossTurnTimerHints = retainedStepHints;
     } else if (type === 'SYSTEM_MESSAGE') {
       const content = typeof obj.content === 'string' ? obj.content : '';
-      const { header, sender } = parseAntigravitySystemMessage(content);
+      const message = parseAntigravitySystemMessage(content);
+      const { header, sender, payload } = message;
+      serverRestart = message.serverRestart;
       const taskSender = sender !== undefined && TASK_NOTIFICATION_ID_RE.test(sender);
-      const payload = header
-        ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
-        : systemMessagePayload(content);
       const taskRun = taskSender && sender !== undefined ? openCrossTurnTasks.get(sender) : undefined;
       const taskCompletion = taskSender && !isProvenCommandStillRunningNotice(taskRun, payload);
       const legacyMatch = !sender ? payload.match(LEGACY_TASK_RESULT_RE) : null;
       const legacyTaskId = legacyMatch?.[1];
+      if (isReleasedOrphanTaskId(state, sender) || isReleasedOrphanTaskId(state, legacyTaskId)) return;
       const terminalTaskId = taskCompletion ? sender : legacyTaskId;
       const wakingSender = extractWakingMessageSender(header, sender, legacyTaskId);
-      if (!header && !legacyMatch) {
-        const trimmedPayload = payload.trim();
-        if (!/^Reminder:/i.test(trimmedPayload) && SYSTEM_CANCEL_RE.test(trimmedPayload)) {
-          openCrossTurnTasks.clear();
-          openCrossTurnSubagents.clear();
-          crossTurnTimerHints = [];
-          crossTurnWakeupSignals = [];
-        } else if (!/^Reminder:/i.test(trimmedPayload)
-          && SYSTEM_SINGLE_TASK_CANCEL_RE.test(trimmedPayload)
+      if (serverRestart || (!header && SYSTEM_CANCEL_RE.test(payload.trim()))) {
+        const survives = (at: number | undefined) => serverRestart && recordStep !== undefined
+          && at !== undefined && at > recordStep;
+        const stoppedTasks: string[] = [];
+        for (const [id, task] of openCrossTurnTasks) {
+          if (!survives(task.runningStep)) {
+            stoppedTasks.push(id);
+            openCrossTurnTasks.delete(id);
+          }
+        }
+        for (const [id, child] of openCrossTurnSubagents) {
+          if (!survives(child.step)) openCrossTurnSubagents.delete(id);
+        }
+        crossTurnTimerHints = crossTurnTimerHints.filter(hint => survives(hint.stepIndex));
+        crossTurnWakeupSignals = crossTurnWakeupSignals.filter(signal => survives(signal.step));
+        if (serverRestart) {
+          state = { ...state, ...releasedOrphanState(state, stoppedTasks) };
+          for (const observed of observedGenericSteps) {
+            if (!survives(observed)) observedGenericSteps.delete(observed);
+          }
+        }
+      } else if (!header && !legacyMatch) {
+        if (SYSTEM_SINGLE_TASK_CANCEL_RE.test(payload.trim())
           && openCrossTurnTasks.size === 1
           && openCrossTurnSubagents.size === 0
           && !hasAntigravityPendingTasks(state)) {
@@ -4392,7 +4687,7 @@ export function drainAntigravityTranscriptForRestartScan(
       || type === 'GENERIC'
       || type === 'ERROR_MESSAGE'
       || type === 'ERROR'
-      || (type === 'SYSTEM_MESSAGE' && state !== prevState)
+      || (type === 'SYSTEM_MESSAGE' && !serverRestart && state !== prevState)
     ) {
       sawUnclosedActivitySinceLastClose = true;
     }
@@ -4422,7 +4717,7 @@ export function drainAntigravityTranscriptForRestartScan(
 
   const hasOpenCrossTurnWork = [
     ...[...openCrossTurnTasks.values()].map(entry => entry.atMs),
-    ...openCrossTurnSubagents.values(),
+    ...[...openCrossTurnSubagents.values()].map(entry => entry.atMs),
   ].some(atMs => beforeMs - atMs <= RESTART_CROSS_TURN_TASK_MAX_AGE_MS);
   const hasOldProcessPendingTail = pendingTail.length > 0 && !sawPostRestartRecord;
   let flushedTrailingFinal: { uuid: string; offset: number } | undefined;
@@ -4479,11 +4774,8 @@ function isExplicitUserInput(rec: any): boolean {
 function isTaskResultRecord(rec: any): boolean {
   if (rec?.type !== 'SYSTEM_MESSAGE' || typeof rec.content !== 'string') return false;
   const content = rec.content;
-  const { header, sender } = parseAntigravitySystemMessage(content);
+  const { sender, payload } = parseAntigravitySystemMessage(content);
   if (sender !== undefined && /\/task-[A-Za-z0-9._-]+$/.test(sender)) return true;
-  const payload = header
-    ? (header.match(/(?:^|\s)content=(.*)/)?.[1] ?? header)
-    : systemMessagePayload(content);
   return LEGACY_TASK_RESULT_RE.test(payload);
 }
 

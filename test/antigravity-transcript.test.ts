@@ -18,6 +18,7 @@ import {
   hasAntigravityTranscriptPendingTasks,
   mapAntigravityCompactOffsetToFull,
   mapAntigravityFullOffsetToCompact,
+  parseAntigravitySystemMessage,
   readVerifiedTranscriptSnapshot,
   resolveAntigravityCandidateMinByteOffset,
   resolveAntigravityTranscriptPath,
@@ -25,6 +26,13 @@ import {
   type AntigravityNoOutputTurnOptions,
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
+import {
+  ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
+  antigravityScheduledFrontierFromState,
+  antigravityStateFromScheduledFrontier,
+  readAntigravityScheduledRecovery,
+  writeAntigravityScheduledRecovery,
+} from '../src/services/antigravity-scheduled-recovery.js';
 import { antigravityRestartTurnOpen } from '../src/services/restart-interruption.js';
 import { resolveFileBridgePath } from '../src/services/file-bridge-path.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
@@ -2765,6 +2773,490 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
     }
     return { offset, state, events };
   }
+
+  describe('server restart stop notice', () => {
+    const notice = '[Notice] All your subagents and background tasks have been stopped due to server restart. '
+      + 'If you want a subagent to continue working, it needs to be revived by sending it a new message. '
+      + 'If resuming work, please check on status and restart as needed.';
+    const stop = (step: number) => sysMsgRec(step, 'system', notice, { priority: 'MESSAGE_PRIORITY_LOW', offsetSec: step });
+    const header = `[Message] timestamp=${ts(5)} sender=system priority=MESSAGE_PRIORITY_LOW content=${notice}`;
+    const envelope = `<SYSTEM_MESSAGE>\n${header}\n</SYSTEM_MESSAGE>`;
+    const shortPreamble = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.';
+    const fullPreamble = shortPreamble + ' It is provided by the system as important information to pay attention to.';
+    const fullNotice = `${fullPreamble}\n\n${envelope}`;
+    const launch = (step: number, name: string) => [
+      plannerRec(step, { toolCalls: [toolCall('run_command'), toolCall('invoke_subagent')] }, step),
+      bgRunningRec(step + 1, `work/task-${name}`, 'build', step + 1),
+      {
+        step_index: step + 2, source: 'MODEL', type: 'GENERIC', status: 'DONE', created_at: ts(step + 2),
+        content: `Created the following subagent:\n{"conversationId":"agent-${name}"}`,
+      },
+    ];
+
+    it.each([
+      ['full native preamble', fullNotice],
+      ['full native preamble with CRLF and surrounding whitespace', [
+        ' \t', `${fullPreamble} \t`, '', '\t<SYSTEM_MESSAGE> ', `  ${header}`, '</SYSTEM_MESSAGE> ', '',
+      ].join('\r\n')],
+      ['short preamble', `${shortPreamble}\n${envelope}`],
+      ['bare envelope', envelope],
+      ['raw message', header],
+    ])('unblocks a later folded reply on consecutive cold wakes with %s', (_label, content) => {
+      expect(parseAntigravitySystemMessage(content)).toMatchObject({ sender: 'system', payload: notice, serverRestart: true });
+      writeFileSync(path, [
+        userRec(0, 'Start background work'), ...launch(1, 'old'),
+        userRec(4, 'Follow up', 4), { ...stop(5), content }, plannerRec(6, { content: 'Follow-up answer' }, 6),
+      ].map(line).join(''));
+
+      for (const beforeMs of [BEFORE_MS, BEFORE_MS + 60_000]) {
+        const scan = drainAntigravityTranscriptForRestartScan(path, 0, beforeMs);
+        expect(antigravityRestartTurnOpen(scan, beforeMs)).toBe(false);
+        expect(scan.flushedTrailingFinal).toBeDefined();
+        expect(scan.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Follow-up answer']);
+      }
+    });
+
+    it('keeps a settled answer when the notice lands last and leaves an unanswered request open', () => {
+      writeFileSync(path, [userRec(0, 'Check status'), stop(2)].map(line).join(''));
+      const unanswered = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(unanswered, BEFORE_MS)).toBe(true);
+      writeFileSync(path, [
+        userRec(0, 'Check status'), plannerRec(1, { content: 'All clear' }, 1), stop(2),
+      ].map(line).join(''));
+      const answered = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(answered, BEFORE_MS)).toBe(false);
+      const live = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+      expect(live.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['All clear']);
+    });
+
+    it('releases current waits across drains and tracks work launched after the notice', () => {
+      const before = drainIncrementally(path, [
+        userRec(0, 'Start background work'), ...launch(1, 'old'), plannerRec(4, { content: 'Still waiting' }, 4),
+      ]);
+      expect(before.state.pendingTaskIds).toEqual(['work/task-old']);
+      expect(before.state.pendingSubagentIds).toEqual(['agent-old']);
+      appendFileSync(path, line(stop(5)));
+      const stopped = drainAntigravityTranscript(path, before.offset, before.state, { flushTrailingFinal: true });
+      expect(hasAntigravityPendingTasks(stopped.state)).toBe(false);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(false);
+      expect(stopped.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+
+      appendFileSync(path, launch(6, 'new').map(line).join(''));
+      const resumed = drainAntigravityTranscript(path, stopped.newOffset, stopped.state);
+      expect(resumed.state.pendingTaskIds).toEqual(['work/task-new']);
+      expect(resumed.state.pendingSubagentIds).toEqual(['agent-new']);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+      const open = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(open, BEFORE_MS)).toBe(true);
+      appendFileSync(path, [
+        sysMsgRec(9, 'work/task-new', 'Build finished'), sysMsgRec(10, 'agent-new', 'Checks passed'),
+        plannerRec(11, { content: 'Finished after restart' }, 11),
+      ].map(line).join(''));
+      const settled = drainAntigravityTranscript(path, resumed.newOffset, resumed.state, { flushTrailingFinal: true });
+      expect(settled.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Finished after restart']);
+      const closed = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(closed, BEFORE_MS)).toBe(false);
+    });
+
+    it.each([
+      ['a subagent forwarding the notice', sysMsgRec(4, 'reporter', notice)],
+      ['a system reminder quoting the notice', sysMsgRec(4, 'system', `Reminder: ${notice}`)],
+      ['a headerless report quoting sender metadata', {
+        ...stop(4), content: `[Message] ${notice} sender=system`,
+      }],
+      ['a raw subagent report quoting a complete system envelope', {
+        ...stop(4),
+        content: `[Message] sender=reporter priority=MESSAGE_PRIORITY_LOW content=Received this report:\n${fullNotice}`,
+      }],
+      ['tool output quoting a native envelope', { ...stop(4), content: `Tool output:\n${fullNotice}` }],
+      ['a non-native continuation of the preamble', {
+        ...stop(4), content: `${shortPreamble} Here is a copy of an earlier notice.\n${envelope}`,
+      }],
+    ] as const)('keeps unrelated work open for %s', (_label, message) => {
+      expect(parseAntigravitySystemMessage(message.content).serverRestart).toBe(false);
+      writeFileSync(path, [
+        userRec(0, 'Start background work'), ...launch(1, 'old'), message, plannerRec(5, { content: 'Waiting' }, 12),
+      ].map(line).join(''));
+      const drained = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+      expect(drained.state.pendingTaskIds).toEqual(['work/task-old']);
+      expect(drained.state.pendingSubagentIds).toEqual(['agent-old']);
+      expect(drained.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+      appendFileSync(path, [
+        userRec(6, 'Follow up', 13), plannerRec(7, { content: 'Follow-up answer' }, 14),
+      ].map(line).join(''));
+      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(true);
+    });
+
+    it('keeps a stop-only tail window closed when the opening records are outside the scan', () => {
+      const prefix = [userRec(0, 'Check status'), plannerRec(1, { content: 'Done' })].map(line).join('');
+      writeFileSync(path, prefix + line(stop(2)));
+      const scan = drainAntigravityTranscriptForRestartScan(path, Buffer.byteLength(prefix), BEFORE_MS);
+      expect(scan.hasUnclosedTailActivity).toBe(false);
+      expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+    });
+
+    it('delivers the cold-scan final after a folded command reports its stop late', () => {
+      const oldId = 'work/task-old';
+      const first = drainIncrementally(path, [
+        userRec(0, 'Run build'), bgRunningRec(1, oldId, 'build'),
+        userRec(2, 'Follow up', 2), plannerRec(3, { content: 'Follow-up answer' }, 3),
+      ]);
+      appendFileSync(path, [stop(4), sysMsgRec(5, oldId, 'Command stopped')].map(line).join(''));
+      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+      expect(scan.flushedTrailingFinal).toBeDefined();
+      const live = drainAntigravityTranscript(path, first.offset, first.state, {
+        flushTrailingFinal: true, expectedTrailingFinal: scan.flushedTrailingFinal,
+      });
+      expect(live.events.filter(e => e.kind === 'assistant_final')).toMatchObject([
+        { uuid: scan.flushedTrailingFinal!.uuid, text: 'Follow-up answer' },
+      ]);
+      expect(live.events.some(e => e.kind === 'cot' && e.assistantMessage === 'Follow-up answer')).toBe(false);
+    });
+
+    it.each(['progress', 'completion', 'kill'])('settles only outstanding folded commands after %s', action => {
+      const taskId = 'work/task-old';
+      const update = action === 'kill'
+        ? plannerRec(3, { toolCalls: [{ name: 'manage_task', args: { Action: 'kill', TaskId: taskId } }] }, 3)
+        : sysMsgRec(3, taskId, action === 'progress' ? 'Background command is still running after 30s: build' : 'Command done');
+      const records = [userRec(0, 'Build'), bgRunningRec(1, taskId, 'build'), userRec(2, 'Follow up', 2), update,
+        plannerRec(4, { content: 'Follow-up answer' }, 4)];
+      const next = drainIncrementally(path, records, { flushAtEnd: true });
+      expect(next.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Follow-up answer']);
+      appendFileSync(path, line(stop(5)));
+      const stopped = drainAntigravityTranscript(path, next.offset, next.state);
+      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      for (const state of [stopped.state, scan.state]) {
+        expect(state.releasedOrphanTaskIds?.includes(taskId) ?? false).toBe(action === 'progress');
+      }
+    });
+
+    it('keeps a new any-condition timer armed when a stopped folded command reports late', () => {
+      const oldId = 'work/task-old';
+      const timerId = 'work/task-timer';
+      const before = drainIncrementally(path, [
+        userRec(0, 'Run build'), bgRunningRec(1, oldId, 'build'),
+        userRec(2, 'Set a timer', 2), stop(3),
+        plannerRec(4, { toolCalls: [scheduleCall({ DurationSeconds: 30, TimerCondition: 'any', Prompt: 'Check' })] }, 4),
+        bgRunningRec(5, timerId, 'Timer: 30s, Prompt: Check', 5),
+        plannerRec(6, { content: 'Timer armed' }, 6),
+      ]);
+      appendFileSync(path, line(sysMsgRec(7, oldId, 'Command stopped')));
+      const late = drainAntigravityTranscript(path, before.offset, before.state);
+      expect(late.state.oneShotScheduleTaskIds).toEqual([timerId]);
+      expect(late.events.some(e => e.kind === 'scheduled_task_retired')).toBe(false);
+
+      appendFileSync(path, line(sysMsgRec(8, timerId, 'Check')));
+      const tick = drainAntigravityTranscript(path, late.newOffset, late.state);
+      expect(tick.events.filter(e => e.kind === 'scheduled_turn_start')).toMatchObject([{ scheduledTaskId: timerId }]);
+      expect(tick.events.filter(e => e.kind === 'scheduled_task_retired')).toMatchObject([{ scheduledTaskId: timerId }]);
+    });
+
+    it('accepts the new completion when a stopped command ID is reused', () => {
+      const id = 'work/task-1';
+      const fresh = drainIncrementally(path, [
+        userRec(0, 'Run build'), bgRunningRec(1, id, 'build'), stop(2), userRec(3, 'Retry', 3),
+        bgRunningRec(4, id, 'retry', 4), plannerRec(5, { content: 'Retry in progress' }, 5),
+      ]);
+      expect(fresh.state.pendingTaskIds).toEqual([id]);
+      appendFileSync(path, [
+        sysMsgRec(6, id, 'Retry completed'), plannerRec(7, { content: 'Retry succeeded' }, 7),
+      ].map(line).join(''));
+      const done = drainAntigravityTranscript(path, fresh.offset, fresh.state, { flushTrailingFinal: true });
+      expect(hasAntigravityPendingTasks(done.state)).toBe(false);
+      expect(done.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Retry succeeded']);
+      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+      expect(scan.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Retry succeeded']);
+    });
+
+    it('uses the newer owner only for unindexed waits identified as turn-local', () => {
+      writeFileSync(path, line(stop(8)));
+      const command = 'work/task-build';
+      const daemon = 'work/task-watch';
+      const legacy: AntigravityTranscriptState = {
+        currentUserInputStep: 10, hasOpenTurn: true,
+        hasPendingTask: true, taskRuns: [{ taskId: command }],
+        activeDaemonTaskIds: [daemon], currentTurnDaemonTaskIds: [daemon], pendingSubagentIds: ['agent-new'],
+      };
+      const { state } = drainAntigravityTranscript(path, 0, legacy);
+      expect(state.releasedOrphanTaskIds).toContain(command);
+      expect(state.hasPendingTask).toBeUndefined();
+      expect(state.pendingSubagentIds).toEqual(['agent-new']);
+      expect(state.activeDaemonTaskIds).toEqual([daemon]);
+      const anonymous = drainAntigravityTranscript(path, 0, {
+        currentUserInputStep: 10, hasOpenTurn: true, hasPendingTask: true, hasPendingAnonymousTask: true,
+      });
+      expect(anonymous.state.hasPendingAnonymousTask).toBe(true);
+    });
+
+    it.each(['before', 'after'])('protects a new anonymous wait when the follow-up input arrives %s the stop', order => {
+      const oldId = 'work/task-old';
+      const fresh = {
+        step_index: 5, source: 'MODEL', type: 'GENERIC', status: 'RUNNING', created_at: ts(5),
+        content: 'Tool is running as a background task',
+      };
+      const before = drainIncrementally(path, [
+        userRec(0, 'Run first command'), bgRunningRec(1, oldId, 'build'),
+        ...(order === 'before'
+          ? [userRec(2, 'Run next command', 2), stop(3)]
+          : [stop(2), userRec(3, 'Run next command', 3)]),
+        fresh,
+      ]);
+      appendFileSync(path, [
+        sysMsgRec(6, oldId, 'Command stopped'), plannerRec(7, { content: 'Waiting for new command' }, 7),
+      ].map(line).join(''));
+      const late = drainAntigravityTranscript(path, before.offset, before.state, { flushTrailingFinal: true });
+      expect(hasAntigravityPendingTasks(late.state)).toBe(true);
+      expect(late.events.some(e => e.kind === 'assistant_final')).toBe(false);
+      expect(hasAntigravityTranscriptPendingTasks(path)).toBe(true);
+      expect(antigravityRestartTurnOpen(drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS), BEFORE_MS)).toBe(true);
+
+      appendFileSync(path, [
+        sysMsgRec(8, 'work/task-new', 'Command finished'), plannerRec(9, { content: 'New command done' }, 9),
+      ].map(line).join(''));
+      const done = drainAntigravityTranscript(path, late.newOffset, late.state, { flushTrailingFinal: true });
+      expect(done.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['New command done']);
+    });
+
+    it.each(['notice arrives first', 'notice arrives last'])('uses launch steps when %s', order => {
+      const old = launch(1, 'old');
+      const newer = launch(7, 'new');
+      const earlyNotice = order === 'notice arrives first';
+      const before = drainIncrementally(path, [
+        userRec(0, 'Run checks'), ...(earlyNotice ? [stop(5)] : [...old, ...newer]),
+      ]);
+      appendFileSync(path, (earlyNotice ? [...old, ...newer] : [stop(5)]).map(line).join(''));
+      const observed = drainAntigravityTranscript(path, before.offset, before.state);
+      expect(observed.state.pendingTaskIds).toEqual(['work/task-new']);
+      expect(observed.state.pendingSubagentIds).toEqual(['agent-new']);
+
+      appendFileSync(path, [
+        sysMsgRec(10, 'work/task-new', 'Command done'), sysMsgRec(11, 'agent-new', 'Agent done'),
+        plannerRec(12, { content: 'Checks finished' }, 12),
+      ].map(line).join(''));
+      const done = drainAntigravityTranscript(path, observed.newOffset, observed.state, { flushTrailingFinal: true });
+      expect(done.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Checks finished']);
+      const scan = drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
+    });
+
+    describe('restored schedule anchors', () => {
+      const cronId = 'work/task-cron';
+      const anchor = 'saved-reply-target';
+      const createCron = (step: number) => [
+        plannerRec(step, { toolCalls: [
+          scheduleCall({ CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: 'Check status' }),
+        ] }, step),
+        bgRunningRec(step + 1, cronId, 'Cron: */5 * * * *, Prompt: Check status', step + 1),
+      ];
+      function restoredQueue(taskId = cronId) {
+        const queue = new CodexBridgeQueue();
+        queue.restoreScheduledTaskAnchors(new Map([[taskId, anchor]]));
+        return queue;
+      }
+
+      describe('restored one-shot timer', () => {
+        const timerId = 'work/task-timer';
+        const planner = plannerRec(7, { toolCalls: [
+          scheduleCall({ DurationSeconds: 30, Prompt: 'Check', TimerCondition: 'any' }),
+        ] }, 7);
+        const running = bgRunningRec(8, timerId, 'Timer: 30s, Prompt: Check', 8);
+        const agentWake = sysMsgRec(9, 'agent-1', 'Checks finished', { offsetSec: 9 });
+        const tick = sysMsgRec(10, timerId, 'Check', { offsetSec: 10 });
+
+        function replay(window: object[], beforeOffset: object[] = []) {
+          const prefix = [userRec(0, 'Schedule a check'), ...beforeOffset].map(line).join('');
+          writeFileSync(path, prefix + window.map(line).join(''));
+          const queue = restoredQueue(timerId);
+          const { events, state, newOffset } = drainAntigravityTranscript(path, Buffer.byteLength(prefix), {}, {
+            knownScheduledTaskIds: queue.scheduledTaskIds(),
+          });
+          queue.absorb(events);
+          return { events: events.filter(e => e.scheduledTaskId === timerId), state, queue, newOffset };
+        }
+
+        it.each([
+          { label: 'the planner arrives after RUNNING', beforeOffset: [], window: [running, planner, tick] },
+          { label: 'the planner precedes the recovery offset', beforeOffset: [planner], window: [running, tick] },
+        ])('fires once and retires its anchor when $label', ({ beforeOffset, window }) => {
+          const { events, state, queue } = replay(window, beforeOffset);
+          expect(events.filter(e => e.kind !== 'scheduled_task_created').map(e => e.kind))
+            .toEqual(['scheduled_turn_start', 'scheduled_task_retired']);
+          expect(state.activeDaemonTaskIds).toBeUndefined();
+          expect(queue.scheduledTaskIds().has(timerId)).toBe(false);
+        });
+
+        it.each([
+          { label: 'after', window: [running, planner, agentWake] },
+          { label: 'before', window: [running, agentWake, planner] },
+        ])('retires on a qualifying wake written $label the late planner', ({ window }) => {
+          const { events, state, queue } = replay(window);
+          expect(events.filter(e => e.kind !== 'scheduled_task_created').map(e => e.kind)).toEqual(['scheduled_task_retired']);
+          expect(state.activeDaemonTaskIds).toBeUndefined();
+          expect(queue.scheduledTaskIds().has(timerId)).toBe(false);
+        });
+
+        it('applies a late condition after quiet flush without reopening ownership of the timer', () => {
+          const before = replay([running, plannerRec(9, { content: 'Timer armed' }, 9)]);
+          const quiet = drainAntigravityTranscript(path, before.newOffset, before.state, { flushTrailingFinal: true });
+          expect(quiet.events.map(e => e.kind)).toEqual(['assistant_final']);
+          appendFileSync(path, line(planner));
+          const late = drainAntigravityTranscript(path, quiet.newOffset, quiet.state);
+          expect(late.state.currentTurnDaemonTaskIds ?? []).not.toContain(timerId);
+          expect(late.events.filter(e => e.kind === 'scheduled_task_created')).toEqual([]);
+          appendFileSync(path, line(agentWake));
+          const preempted = drainAntigravityTranscript(path, late.newOffset, late.state);
+          expect(preempted.events.filter(e => e.kind === 'scheduled_task_retired')).toMatchObject([{ scheduledTaskId: timerId }]);
+        });
+
+        it('creates the post-restart timer at its launch step and retires it on its own wake', () => {
+          const { events, state, queue } = replay([stop(5), running, planner, tick]);
+          expect(events.map(e => e.kind)).toEqual(['scheduled_task_created', 'scheduled_turn_start', 'scheduled_task_retired']);
+          expect(events[0]?.logicalStep).toBe(8);
+          expect(state.activeDaemonTaskIds).toBeUndefined();
+          expect(queue.scheduledTaskIds().has(timerId)).toBe(false);
+        });
+      });
+
+      it('preserves the reply anchor of a cron created after the stop during offset replay', () => {
+        const prefix = line(userRec(0, 'Original request'));
+        writeFileSync(path, prefix + [
+          stop(5), sysMsgRec(9, cronId, 'Late tick'), userRec(6, 'Schedule checks', 6), ...createCron(7),
+        ].map(line).join(''));
+        const queue = restoredQueue();
+        const replay = drainAntigravityTranscript(path, Buffer.byteLength(prefix), {}, {
+          knownScheduledTaskIds: queue.scheduledTaskIds(),
+        });
+        queue.absorb(replay.events);
+        expect(queue.scheduledTaskAnchor(cronId)).toBe(anchor);
+        expect(replay.events.filter(e => e.scheduledTaskId === cronId).map(e => e.kind)).toEqual(['scheduled_task_created']);
+      });
+
+      it.each(['before', 'after'])('keeps a restored cron whose launch step follows a stop written %s its RUNNING', order => {
+        const prefix = line(userRec(0, 'Schedule checks'));
+        const running = bgRunningRec(8, cronId, 'Cron: */5 * * * *, Prompt: Check status', 8);
+        const window = order === 'before' ? [stop(5), running] : [running, stop(5)];
+        writeFileSync(path, prefix + window.map(line).join(''));
+        const queue = restoredQueue();
+        const replay = drainAntigravityTranscript(path, Buffer.byteLength(prefix), {}, {
+          knownScheduledTaskIds: queue.scheduledTaskIds(),
+        });
+        queue.absorb(replay.events);
+        expect(queue.scheduledTaskAnchor(cronId)).toBe(anchor);
+        expect(replay.events.filter(e => e.kind === 'scheduled_task_retired')).toEqual([]);
+        appendFileSync(path, line(stop(10)));
+        const later = drainAntigravityTranscript(path, replay.newOffset, replay.state, {
+          knownScheduledTaskIds: queue.scheduledTaskIds(),
+        });
+        queue.absorb(later.events);
+        expect(queue.scheduledTaskIds().has(cronId)).toBe(false);
+      });
+
+      it.each(['before', 'after'])('retires the old anchor when an ordinary command reuses its ID %s the stop is read', order => {
+        const prefix = line(userRec(0, 'Run checks'));
+        const running = bgRunningRec(8, cronId, 'build', 8);
+        writeFileSync(path, prefix + (order === 'before' ? [running, stop(5)] : [stop(5), running]).map(line).join(''));
+        const queue = restoredQueue();
+        const replay = drainAntigravityTranscript(path, Buffer.byteLength(prefix), {}, {
+          knownScheduledTaskIds: queue.scheduledTaskIds(),
+        });
+        queue.absorb(replay.events);
+        expect(queue.scheduledTaskIds().has(cronId)).toBe(false);
+        expect(replay.state.pendingTaskIds).toEqual([cronId]);
+        appendFileSync(path, [sysMsgRec(9, cronId, 'Build finished'), plannerRec(10, { content: 'Build passed' })].map(line).join(''));
+        const finished = drainAntigravityTranscript(path, replay.newOffset, replay.state, { flushTrailingFinal: true });
+        expect(finished.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Build passed']);
+      });
+
+      it('retires a preexisting anchor when a truncated transcript re-anchors over consumed history', () => {
+        const user = userRec(0, 'Original request');
+        const checkpoint = { step_index: 1, type: 'CHECKPOINT', status: 'DONE', content: 'x'.repeat(2000) };
+        const first = drainIncrementally(path, [user, checkpoint]);
+        writeFileSync(path, [user, { ...checkpoint, content: 'short' }, stop(10)].map(line).join(''));
+        const queue = restoredQueue();
+        const replay = drainAntigravityTranscript(path, first.offset, first.state, {
+          knownScheduledTaskIds: queue.scheduledTaskIds(),
+        });
+        expect(replay.reanchored).toBe(true);
+        expect(replay.events.some(e => e.kind === 'user')).toBe(false);
+        expect(replay.events.filter(e => e.kind === 'scheduled_task_retired').map(e => e.scheduledTaskId)).toEqual([cronId]);
+        queue.absorb(replay.events);
+        expect(queue.scheduledTaskIds().has(cronId)).toBe(false);
+      });
+
+      it.each(['persisted frontier', 'anchor only'])('retires the older cron after a newer user input (%s)', source => {
+        const before = drainIncrementally(path, [
+          userRec(0, 'Schedule checks'), ...createCron(1), plannerRec(3, { content: 'Scheduled' }, 3),
+        ], { flushAtEnd: true });
+        const queue = restoredQueue();
+        let state: AntigravityTranscriptState = {};
+        if (source === 'persisted frontier') {
+          const sidecar = join(dir, 'scheduled-recovery.json');
+          writeAntigravityScheduledRecovery(sidecar, { openFires: [], frontier: {
+            turnId: ANTIGRAVITY_SCHEDULED_FRONTIER_TURN_ID,
+            scheduledFrontier: antigravityScheduledFrontierFromState(before.state),
+            markTimeMs: Date.parse(ts(3)), jsonlPath: path, offsetAtMark: before.offset,
+            antigravityCursor: {
+              transcriptPath: path, transcriptFileIdentity: before.state.transcriptFileIdentity!,
+              transcriptCursorComplete: true, transcriptTail: before.state.transcriptTail,
+            },
+          } });
+          const frontier = readAntigravityScheduledRecovery(sidecar).frontier!;
+          state = { ...frontier.antigravityCursor, ...antigravityStateFromScheduledFrontier(frontier.scheduledFrontier) };
+          expect(state.scheduleDaemonTaskIds).toEqual([cronId]);
+        }
+        appendFileSync(path, [
+          userRec(10, 'Follow up', 10), stop(8), plannerRec(11, { content: 'Follow-up answer' }, 11),
+          sysMsgRec(12, cronId, 'Check status', { offsetSec: 12 }),
+        ].map(line).join(''));
+        const replay = drainAntigravityTranscript(path, before.offset, state, {
+          knownScheduledTaskIds: source === 'anchor only' ? queue.scheduledTaskIds() : undefined,
+        });
+        expect(replay.events.filter(e => e.kind === 'scheduled_task_retired').map(e => e.scheduledTaskId)).toEqual([cronId]);
+        expect(replay.state.activeDaemonTaskIds).toBeUndefined();
+        expect(replay.events.some(e => e.kind === 'scheduled_turn_start')).toBe(false);
+        queue.absorb(replay.events);
+        expect(queue.scheduledTaskIds().has(cronId)).toBe(false);
+      });
+    });
+
+    it('retires one-shot, recurring and restored schedule anchors before late wakeups', () => {
+      const timer = 'work/task-timer';
+      const cron = 'work/task-cron';
+      const restored = 'work/task-restored';
+      const before = drainIncrementally(path, [
+        userRec(0, 'Start schedules'),
+        plannerRec(1, { toolCalls: [
+          scheduleCall({ DurationSeconds: 30, Prompt: 'Check timer' }),
+          scheduleCall({ CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: 'Check cron' }),
+        ] }),
+        bgRunningRec(2, timer, 'Timer: 30s, Prompt: Check timer'),
+        bgRunningRec(3, cron, 'Cron: */5 * * * *, Prompt: Check cron'),
+        plannerRec(4, { content: 'Scheduled' }, 4),
+      ], { flushAtEnd: true });
+      const queue = new CodexBridgeQueue();
+      queue.ingest(before.events);
+      queue.restoreScheduledTaskAnchors(new Map([[restored, undefined]]));
+      expect(queue.scheduledTaskIds()).toEqual(new Set([timer, cron, restored]));
+
+      const nextTimer = 'work/task-next-timer';
+      appendFileSync(path, [
+        stop(5),
+        plannerRec(6, { toolCalls: [scheduleCall({ DurationSeconds: 30, TimerCondition: 'any', Prompt: 'Next' })] }, 6),
+        bgRunningRec(7, nextTimer, 'Timer: 30s, Prompt: Next', 7),
+        sysMsgRec(8, cron, 'Check cron'), sysMsgRec(9, restored, 'Late tick'),
+      ].map(line).join(''));
+      const stopped = drainAntigravityTranscript(path, before.offset, before.state, {
+        knownScheduledTaskIds: queue.scheduledTaskIds(),
+      });
+      queue.ingest(stopped.events);
+      expect(queue.scheduledTaskIds()).toEqual(new Set([nextTimer]));
+      expect(stopped.state.activeDaemonTaskIds).toEqual([nextTimer]);
+      expect(stopped.events.filter(e => e.kind === 'scheduled_turn_start')).toEqual([]);
+    });
+  });
 
   it.each([
     { encoding: 'full', compactEncoded: false, finalReply: '任务全部完成，这是最终结论。' },
