@@ -53,7 +53,7 @@ const { allowsPersonalIdentityForTurn, isPersonActorTurnId, isRunAsTurnId, isUna
 const { parseScheduledTurnId } = await import('../src/core/scheduled-turn-provenance.js');
 const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation } = await import('../src/core/bot-actor-owner-actor.js');
 const { getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
-const { noteSessionPrincipal: recordSessionPrincipal } = await import('../src/core/session-principal-write.js');
+const { noteSessionPrincipal: recordSessionPrincipal, startSessionPrincipal } = await import('../src/core/session-principal-write.js');
 const sessionStore = await import('../src/services/session-store.js');
 
 const OWNER = 'ou_old_owner';
@@ -222,7 +222,7 @@ function world(opts: {
     getLarkToolDelegation,
     // These direct-mode slices carry no hosted event source.
     bindHostedTurnSource: () => {},
-    noteSessionPrincipal: opts.realPrincipal ? recordSessionPrincipal : () => {},
+    noteSessionPrincipal: opts.realPrincipal ? recordSessionPrincipal : () => {}, startSessionPrincipal,
     sessionPrincipalOpenId: () => opts.preparingRecovery?.principalOpenId,
   };
   const { restoreTurnCliIdentity, prepareTurnCliIdentity } = new Function('deps',
@@ -231,6 +231,7 @@ function world(opts: {
     ds,
     botConfig,
     restore: () => restoreTurnCliIdentity(ds, TURN),
+    restoreTurn: (turnId: string) => restoreTurnCliIdentity(ds, turnId),
     prepare: () => prepareTurnCliIdentity(ds, TURN),
     prepareTurn: (turnId: string) => prepareTurnCliIdentity(ds, turnId),
     material: () => recallProvenIdentityContent(dataDir, SESSION, TURN, 'lark-cli'),
@@ -1034,5 +1035,28 @@ describe('botActorOwnerBindings promotion inside refreshTurnCliIdentity', () => 
     } finally {
       getBotSpy.mockRestore();
     }
+  });
+
+  it('ends on the person of the next message when the worker names it before the owner turn still running', async () => {
+    const BOB = 'ou_bob';
+    resolveLarkCliHomeForTurn.mockImplementation(async openId => `/home/${openId}`);
+    const save = vi.spyOn(sessionStore, 'updateSession').mockImplementation(() => {});
+    try {
+      // After a daemon restart: Bob's message opens the worker, whose CLI still runs the owner's turn.
+      const w = world({ realPrincipal: true });
+      const ownerTurn = w.ds.managedTurnOrigin;
+      const bobTurn = { turnId: 'om_b', identityTurnId: 'om_b', callerOpenId: BOB };
+      w.ds.managedTurnOrigin = undefined;
+      w.ds.session.replyTargets.om_b = { senderOpenId: BOB, participants: [{ openId: BOB, isBot: false }] };
+      await w.prepareTurn('om_b');
+      w.ds.currentTurnId = 'om_b';
+      const seen: unknown[] = [];
+      for (const origin of [bobTurn, ownerTurn, bobTurn]) {
+        w.ds.managedTurnOrigin = origin;
+        await w.restoreTurn(origin.turnId);
+        seen.push(w.ds.session.identityPrincipalOpenId);
+      }
+      expect(seen).toEqual([BOB, OWNER, BOB]);
+    } finally { save.mockRestore(); }
   });
 });

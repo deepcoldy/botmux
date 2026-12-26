@@ -1126,7 +1126,7 @@ import {
 } from './core/owner-read-delegation.js';
 import { releaseActiveIdentityTurn } from './core/active-identity-turns.js';
 import { noteInboundSenderUnionId, noteSenderUnionId } from './core/platform-credential-source.js';
-import { noteSessionPrincipal, sessionPrincipalOpenId } from './core/session-principal.js';
+import { noteSessionPrincipal, sessionPrincipalOpenId, startSessionPrincipal } from './core/session-principal.js';
 import { hostedTurnProvenance, rememberHostedTurnSource } from './core/hosted-turn-provenance.js';
 import { hostedIngressTurnSourceRef } from './im/lark/transport/hosted-connection.js';
 import { registerHostedSchedule, revokeHostedSchedule } from './platform/hosted-schedule-client.js';
@@ -6144,6 +6144,7 @@ const ownerActorIdentityRestores = new WeakMap<DaemonSession, Map<string, { key:
  *  Owner and runAs turns are prepared on every live origin, not only the
  *  session's first: nothing publishes them before dispatch. */
 async function restoreTurnCliIdentity(ds: DaemonSession, turnId: string): Promise<void> {
+  startSessionPrincipal(ds, turnId);
   // daemon 重启后原生定时轮也需重建控制人证明，但不发布个人凭据。
   if (parseScheduledTurnId(turnId) && configuredCliExecutionMode(getBot(ds.larkAppId).config) === 'native') {
     await prepareScheduledTurnCliIdentity(ds, turnId, true);
@@ -6242,7 +6243,7 @@ async function prepareScheduledTurnCliIdentity(ds: DaemonSession, turnId: string
       if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
       const origin = ds.managedTurnOrigin;
       return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
-    });
+    }, turnId);
     noteScheduledIdentityRestored(ds, task, turnId, identity);
   }
   const outcomes = await publishTurnCliIdentity({
@@ -6750,12 +6751,14 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string): Promis
       // stillCurrent prevents an older completion from replacing a newer turn.
       noteSessionPrincipal(ds, delegatedIdentity ? delegatedIdentity.denialReason ? undefined : delegatedIdentity.targetOpenId : turnSenderOpenId, () => {
         if (ds.workerGeneration !== principalWorkerGeneration) return false;
+        const origin = ds.managedTurnOrigin;
+        if (origin?.turnId === turnId || origin?.identityTurnId === turnId) return true;
+        // currentTurnId still names the turn before when a message is prepared; it is recorded once the worker reports it.
         if (ds.currentTurnId && ds.currentTurnId !== turnId) return false;
         if (ds.activeInteractiveTurn && ds.activeInteractiveTurn.turnId !== turnId) return false;
-        const origin = ds.managedTurnOrigin;
         // A notification turn without a caller does not erase the latest human principal.
-        return !origin?.callerOpenId || origin.turnId === turnId || origin.identityTurnId === turnId;
-      });
+        return !origin?.callerOpenId;
+      }, turnId);
     },
   });
   // Post-publication fence rechecks, baseline ownership and durable-principal
