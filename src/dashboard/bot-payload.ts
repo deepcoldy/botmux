@@ -428,6 +428,7 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
     groupJoinCommandEnabled: j?.groupJoinCommandEnabled === true,
     groupJoinCommand: typeof j?.groupJoinCommand === 'string' ? j.groupJoinCommand : '',
     autoStartOnNewTopic: j?.autoStartOnNewTopic === true,
+    topicStartConfirm: j?.topicStartConfirm === true,
     chatManagerEnabled: j?.chatManagerEnabled === true,
     chatManagerSharedTopic: j?.chatManagerSharedTopic === true,
     autoStartExcludedChats: Array.isArray(j?.autoStartExcludedChats) ? j.autoStartExcludedChats : [],
@@ -579,6 +580,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   cotShowThinking: boolean | undefined;
   foldBackgroundUpdates: boolean | undefined;
   suppressResumeSuccessNotice: boolean | undefined;
+  topicStartConfirm: boolean | undefined;
   receivedReactionEmoji: string | null;
   doneReactionEmoji: string | null;
   hideClosedCardWorkingDir: boolean | undefined;
@@ -642,6 +644,9 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // 在 Dashboard 离线行/读回里被显示成关闭（复审 R2 阻断）。
     suppressResumeSuccessNotice: typeof rawEntry?.suppressResumeSuccessNotice === 'boolean'
       ? rawEntry.suppressResumeSuccessNotice : undefined,
+    // Offline rows must retain this opt-in just like the live card-prefs projection.
+    topicStartConfirm: typeof rawEntry?.topicStartConfirm === 'boolean'
+      ? rawEntry.topicStartConfirm : undefined,
     receivedReactionEmoji: readReactionEmoji(rawEntry?.receivedReactionEmoji),
     doneReactionEmoji: readReactionEmoji(rawEntry?.doneReactionEmoji),
     hideClosedCardWorkingDir: typeof rawEntry?.hideClosedCardWorkingDir === 'boolean'

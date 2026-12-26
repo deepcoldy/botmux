@@ -3076,6 +3076,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * persists so all of this bot's future sessions default to it. Default false.
    */
   worktreeMultiPicker?: boolean;
+  /**
+   * Opt into the combined new-topic startup form for confirming a working
+   * directory/worktree and launch model. Default OFF preserves direct starts
+   * when no repositories are found and the legacy repo-select card otherwise.
+   * Already-persisted confirmation sessions remain completable when this is off.
+   */
+  topicStartConfirm?: boolean;
   /** Optional attribution card. Explicit enabled=true is required; command
    * paths are managed by bots.json/Dashboard, never by group config commands. */
   sessionTag?: SessionTagConfig;
@@ -6367,6 +6374,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       messageListeners: legacyMessageListeners,
       commandTriggers,
       worktreeMultiPicker: entry.worktreeMultiPicker === true || undefined,
+      topicStartConfirm: entry.topicStartConfirm === true || undefined,
       sessionTag: normalizeSessionTagConfig(entry.sessionTag, entry.larkAppId),
       // Per-bot regular-group default mode. Default is 'chat-topic' (顶层平铺
       // 连续会话；群内原生话题各自独立会话), so only the NON-default modes

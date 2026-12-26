@@ -1534,6 +1534,7 @@ export const messages: Record<string, string> = {
   'config.label.foldBackgroundUpdates': 'Fold background waiting updates',
   'config.label.autoStartOnGroupJoin': 'Auto-start on join',
   'config.label.autoStartOnNewTopic': 'Auto-start on new topic',
+  'config.label.topicStartConfirm': 'Confirm new-topic startup',
   'config.label.defaultWorkingDirAutoWorktreeNotify': 'Auto-worktree progress notices',
   'config.label.chatManagerEnabled': 'Group manager (default responder)',
   'config.label.disableCliBypass': 'Disable bypass · safer',

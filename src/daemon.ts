@@ -31030,6 +31030,8 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
 }
 
 function shouldConfirmTopicWithoutRepositories(ds: DaemonSession): boolean {
+  // Read the persisted marker rather than the current bot toggle: sessions staged
+  // before an upgrade or opt-out must remain reopenable and completable.
   return ds.session.pendingRepoSetup?.requiresConfirmation === true
     && !!ds.session.ownerOpenId && !ds.session.modelPin && topicStartCanChooseModel(ds);
 }
@@ -31771,7 +31773,7 @@ async function startInitialPassthroughSession(args: {
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && getBot(larkAppId).config.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...lifecycleWorktree,
       turnId: messageId,
@@ -33784,7 +33786,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const bareTopicWithoutRepositories = prefetchedRepoProjects?.length === 0 && !topicHeaderIdleStart;
   if (bareTopicWithoutRepositories && forceTopic) {
-    const canConfirm = scope === 'thread' && !!ownerOpenIdForSession;
+    const canConfirm = botCfg.topicStartConfirm === true && scope === 'thread' && !!ownerOpenIdForSession;
     if (canConfirm && (explicit || selfBotForHeader.config.feishuMentionAgent)) {
       cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
     }
@@ -34030,7 +34032,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && getBot(larkAppId).config.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...(forceTopicMode === 'worktree' ? { force: true } : {}),
       ...(sharedWorktree ? { ...sharedWorktree, reuseExisting: true } : {}),
@@ -38093,7 +38095,7 @@ async function handleThreadReplyAdmittedInner(
     if (newDs.pendingRepo) {
       stageClaimedPendingRepoSetup(activeSessions, newDs, {
         mode: autoWt ? 'auto_worktree' : 'picker',
-        ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+        ...(scope === 'thread' && !autoWt && getBot(larkAppId).config.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
         ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
         turnId: parsed.messageId,
       });

@@ -632,6 +632,35 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(putCardPref).toHaveBeenLastCalledWith({ groupJoinCommandEnabled: true });
   });
 
+  it('AutoStartControls saves the topic startup confirmation toggle and follows bot switches', async () => {
+    const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
+    const element = (appId: string, enabled?: boolean) => createElement(AutoStartControls, {
+      bot: { larkAppId: appId, topicStartConfirm: enabled }, putCardPref,
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(element('app_a')); });
+    activeRenderers.push(renderer);
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
+    expect(toggle().props.checked).toBe(false);
+
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    expect(putCardPref).toHaveBeenLastCalledWith({ topicStartConfirm: true });
+    expect(toggle().props.checked).toBe(true);
+
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: false }, target: { checked: false } });
+    });
+    expect(putCardPref).toHaveBeenLastCalledWith({ topicStartConfirm: false });
+    expect(toggle().props.checked).toBe(false);
+
+    act(() => renderer.update(element('app_b', true)));
+    expect(toggle().props.checked).toBe(true);
+    act(() => renderer.update(element('app_b')));
+    expect(toggle().props.checked).toBe(false);
+  });
+
   it('AutoStartControls saves and clears the status-card text separately from the kickoff message', async () => {
     const putCardPref = vi.fn(async () => ({ ok: true, status: 200, body: { ok: true } }));
     const defaultBody = 'Default: @{botName}';

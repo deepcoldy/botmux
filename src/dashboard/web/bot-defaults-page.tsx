@@ -1039,6 +1039,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     groupJoinCommandEnabled: body.groupJoinCommandEnabled,
     groupJoinCommand: body.groupJoinCommand,
     autoStartOnNewTopic: body.autoStartOnNewTopic,
+    topicStartConfirm: body.topicStartConfirm,
     chatManagerEnabled: body.chatManagerEnabled,
     chatManagerSharedTopic: body.chatManagerSharedTopic,
     autoStartExcludedChats: body.autoStartExcludedChats,
@@ -9455,6 +9456,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const [joinStatusCard, setJoinStatusCard] = useState(bot.groupJoinStatusCard === true);
   const [joinStatusCardBody, setJoinStatusCardBody] = useState(bot.groupJoinStatusCardBody ?? '');
   const [onTopic, setOnTopic] = useState(bot.autoStartOnNewTopic === true);
+  const [topicStartConfirm, setTopicStartConfirm] = useState(bot.topicStartConfirm === true);
   const [showExcluded, setShowExcluded] = useState(false);
   const [excluded, setExcluded] = useState((bot.autoStartExcludedChats ?? []).join('\n'));
   const [prompt, setPrompt] = useState(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
@@ -9473,6 +9475,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     setJoinStatusCard(bot.groupJoinStatusCard === true);
     setJoinStatusCardBody(bot.groupJoinStatusCardBody ?? '');
     setOnTopic(bot.autoStartOnNewTopic === true);
+    setTopicStartConfirm(bot.topicStartConfirm === true);
     setExcluded((bot.autoStartExcludedChats ?? []).join('\n'));
     setPrompt(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
     setSeed(bot.autoStartOnGroupJoinSeed || bot.autoStartOnGroupJoinSeedDefault || '');
@@ -9488,6 +9491,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.autoStartOnGroupJoinSeed,
     bot.autoStartOnGroupJoinSeedDefault,
     bot.autoStartOnNewTopic,
+    bot.topicStartConfirm,
     bot.autoStartExcludedChats,
     bot.groupJoinCommandEnabled,
     bot.groupJoinCommand,
@@ -9599,6 +9603,17 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
       onChange={checked => {
         setOnTopic(checked);
         void savePatch({ autoStartOnNewTopic: checked }, 'topic');
+      }}
+    />
+    <ToggleRow
+      checked={topicStartConfirm}
+      disabled={busy === 'topicStartConfirm'}
+      dataAction="toggle-topic-start-confirm"
+      title={tr('botDefaults.topicStartConfirm')}
+      help={tr('botDefaults.topicStartConfirmHelp')}
+      onChange={checked => {
+        setTopicStartConfirm(checked);
+        void savePatch({ topicStartConfirm: checked }, 'topicStartConfirm');
       }}
     />
   </>;
