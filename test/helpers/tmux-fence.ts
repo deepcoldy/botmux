@@ -4,7 +4,6 @@ import { delimiter, join } from 'node:path';
 import {
   reapRegisteredTestProcesses,
   SANDBOX_SCRIPT_LOG_BASENAME,
-  TMUX_CLOSING_DIRNAME,
   TMUX_SERVER_LOG_BASENAME,
   TMUX_WRITER_LOCK_BASENAME,
   tmuxClosingStateDir,
@@ -178,7 +177,6 @@ set -f
 REAL=${shellSingleQuote(realTmux)}
 DENY_LOG=${shellSingleQuote(denyLog)}
 SERVER_LOG=${shellSingleQuote(serverLog)}
-CLOSING_DIRNAME=${shellSingleQuote(TMUX_CLOSING_DIRNAME)}
 WRITER_LOCK_BASENAME=${shellSingleQuote(TMUX_WRITER_LOCK_BASENAME)}
 CLOSING_STATE_DIR=${shellSingleQuote(tmuxClosingStateDir(process.env))}
 HOST_DIRS=${shellSingleQuote(hostDirs.join('\n'))}
@@ -311,7 +309,7 @@ start_monitored_client() {
   registry_closing="$CLOSING_STATE_DIR/$registry_key.closing"
   registry_reject="$CLOSING_STATE_DIR/$registry_key.rejected"
   socket_key=$(printf '%s' "$socket" | tr -c 'A-Za-z0-9' '_')
-  socket_closing="$registry_dir/$CLOSING_DIRNAME/s-$socket_key"
+  socket_closing="$CLOSING_STATE_DIR/s-$registry_key-$socket_key.closing"
   socket_reject="$socket_closing.rejected"
   reject_late_writer() {
     reject_log=$1

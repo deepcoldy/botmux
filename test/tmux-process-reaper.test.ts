@@ -741,6 +741,35 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     killPrivateTmuxServer(realTmux!, socket, { env });
   });
 
+  it('external socket tombstone works when registry lives inside the deleted tmux root', () => {
+    // Kimi review 6511222888: test-timing keeps tmux-servers.tsv inside the
+    // tmuxRoot that cleanup deletes. The external socket marker must survive
+    // that deletion and reject a writer whose lock parent is gone.
+    const rootDir = root('/tmp/bmx-reaper-same-root-close-');
+    const socket = join(rootDir, 'tmux-0', 'default');
+    const serverLog = join(rootDir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(serverLog, '');
+    const binDir = root('/tmp/bmx-reaper-same-root-bin-');
+    const shim = join(binDir, 'tmux');
+    writeFileSync(
+      shim,
+      tmuxFenceShimScript(realTmux!, [], join(binDir, 'denied.log'), serverLog),
+      { mode: 0o755 },
+    );
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog, TMUX: undefined, TMUX_PANE: undefined };
+
+    expect(beginSocketClosing(rootDir, socket).ok).toBe(true);
+    rmSync(rootDir, { recursive: true, force: true });
+
+    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'sleep 30'], {
+      encoding: 'utf8', env, timeout: 15_000,
+    });
+    expect(run.status, run.stderr).not.toBe(0);
+    expect(String(run.stderr)).toContain('refusing a late tmux start');
+    const drained = drainSocketWriters(rootDir, socket);
+    expect(drained.rejections.length).toBeGreaterThan(0);
+  });
+
   it('registry closing covers nested bmxt-* registries and survives root deletion', () => {
     // Kimi review 6511091440: nested writers use their own SERVER_LOG; the
     // tombstone must be written for every nested registry and stay outside the

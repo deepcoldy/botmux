@@ -308,7 +308,6 @@ function registrySignature(root) {
  * the cleanup fails closed instead of deleting the root. The shim and this
  * module derive identical paths from the SERVER_LOG the shim was given.
  */
-export const TMUX_CLOSING_DIRNAME = 'closing';
 export const TMUX_WRITER_LOCK_BASENAME = `${TMUX_SERVER_LOG_BASENAME}.writer-lock`;
 const WRITER_LOCK_TIMEOUT_MS = 10_000;
 
@@ -356,13 +355,23 @@ function externalClosingMarkerPath(env, registryDir) {
 function externalRejectLogPath(env, registryDir) {
   return join(tmuxClosingStateDir(env), `${tmuxRegistryClosingKey(registryDir)}.rejected`);
 }
-/** Socket paths are short (~sockaddr limit) and ASCII; sanitize to one filename. */
-function socketClosingMarkerPath(root, socket) {
-  const key = String(socket).replace(/[^A-Za-z0-9]/g, '_');
-  return join(root, TMUX_CLOSING_DIRNAME, `s-${key}`);
+function sanitizeKey(value) {
+  return String(value).replace(/[^A-Za-z0-9]/g, '_');
 }
-function socketRejectLogPath(root, socket) {
-  return `${socketClosingMarkerPath(root, socket)}.rejected`;
+/**
+ * Per-socket final-close tombstone is also external: when the registry log
+ * lives inside the tmux root that cleanup deletes (the common integration
+ * layout), an in-root marker would disappear with the tree. The key includes
+ * the registry dir so equal socket paths in different roots stay distinct.
+ */
+function socketClosingMarkerPath(env, registryDir, socket) {
+  return join(
+    tmuxClosingStateDir(env),
+    `s-${sanitizeKey(registryDir)}-${sanitizeKey(socket)}.closing`,
+  );
+}
+function socketRejectLogPath(env, registryDir, socket) {
+  return `${socketClosingMarkerPath(env, registryDir, socket)}.rejected`;
 }
 
 function acquireRegistryWriterLock(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
@@ -412,13 +421,12 @@ export function beginRegistryClosing(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS, e
   return failures.length === 0 ? { ok: true } : { ok: false, reason: failures.join(';') };
 }
 
-/** Atomically set a durable per-socket closing marker while holding the mutex. */
-export function beginSocketClosing(root, socket, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
+/** Atomically set an external durable per-socket closing marker under mutex. */
+export function beginSocketClosing(root, socket, timeoutMs = WRITER_LOCK_TIMEOUT_MS, env = process.env) {
   const acquired = acquireRegistryWriterLock(root, timeoutMs);
   if (!acquired.ok) return acquired;
   try {
-    mkdirSync(join(root, TMUX_CLOSING_DIRNAME), { recursive: true });
-    mkdirSync(socketClosingMarkerPath(root, socket));
+    mkdirSync(socketClosingMarkerPath(env, root, socket));
   } catch (error) {
     releaseRegistryWriterLock(acquired.lock);
     if (error?.code !== 'EEXIST') return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}`, lock: acquired.lock };
@@ -439,10 +447,10 @@ export function readRegistryRejections(root, env = process.env) {
   return lines;
 }
 
-/** Read per-socket rejection evidence. */
-export function readSocketRejections(root, socket) {
+/** Read external per-socket rejection evidence. */
+export function readSocketRejections(root, socket, env = process.env) {
   try {
-    return readFileSync(socketRejectLogPath(root, socket), 'utf8')
+    return readFileSync(socketRejectLogPath(env, root, socket), 'utf8')
       .split('\n').map(line => line.trim()).filter(Boolean);
   } catch { return []; }
 }
@@ -465,10 +473,10 @@ export function drainRegistryWriters(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS, e
 }
 
 /** Drain the writer critical section and read one socket's rejection evidence. */
-export function drainSocketWriters(root, socket, timeoutMs = WRITER_LOCK_TIMEOUT_MS) {
+export function drainSocketWriters(root, socket, timeoutMs = WRITER_LOCK_TIMEOUT_MS, env = process.env) {
   const acquired = acquireRegistryWriterLock(root, timeoutMs);
   if (!acquired.ok) return { ok: false, reason: acquired.reason, rejections: [] };
-  const rejections = readSocketRejections(root, socket);
+  const rejections = readSocketRejections(root, socket, env);
   releaseRegistryWriterLock(acquired.lock);
   return { ok: true, rejections };
 }
@@ -876,7 +884,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   // later deletion of the socket root.
   let closingHandle = null;
   if (options.close === true) {
-    closingHandle = beginSocketClosing(registryRoot, socket, options.writerLockTimeoutMs);
+    closingHandle = beginSocketClosing(registryRoot, socket, options.writerLockTimeoutMs, env);
     if (!closingHandle.ok) {
       return {
         ok: false,
@@ -1011,7 +1019,7 @@ export function killPrivateTmuxServerSettled(tmux, socket, options = {}) {
   // fails closed and the caller preserves the root. Stop/reap calls reuse the
   // socket and therefore leave no close marker to drain.
   if (options.close === true) {
-    const drained = drainSocketWriters(registryRoot, socket, options.writerLockTimeoutMs);
+    const drained = drainSocketWriters(registryRoot, socket, options.writerLockTimeoutMs, env);
     if (!drained.ok) {
       tmuxFailed.push({ pid: 0, identity: `closing_${drained.reason}`, socket });
     } else {

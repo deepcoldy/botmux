@@ -129,7 +129,6 @@ export declare function classifyPresentInodes(
   mappedInodes: Set<string>,
   unknownHolderSockets: Set<string>,
 ): void;
-export declare const TMUX_CLOSING_DIRNAME: string;
 export declare const TMUX_WRITER_LOCK_BASENAME: string;
 export declare function tmuxClosingStateDir(env?: NodeJS.ProcessEnv): string;
 export declare function tmuxRegistryClosingKey(registryDir: string): string;
@@ -142,9 +141,14 @@ export declare function beginSocketClosing(
   root: string,
   socket: string,
   timeoutMs?: number,
+  env?: NodeJS.ProcessEnv,
 ): { ok: boolean; reason?: string; lock?: string };
 export declare function readRegistryRejections(root: string, env?: NodeJS.ProcessEnv): string[];
-export declare function readSocketRejections(root: string, socket: string): string[];
+export declare function readSocketRejections(
+  root: string,
+  socket: string,
+  env?: NodeJS.ProcessEnv,
+): string[];
 export declare function drainRegistryWriters(
   root: string,
   timeoutMs?: number,
@@ -154,6 +158,7 @@ export declare function drainSocketWriters(
   root: string,
   socket: string,
   timeoutMs?: number,
+  env?: NodeJS.ProcessEnv,
 ): { ok: boolean; reason?: string; rejections: string[] };
 export declare function absenceEligibleSockets(
   intentSockets: Iterable<string>,
