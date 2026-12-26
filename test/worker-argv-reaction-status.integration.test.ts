@@ -1047,6 +1047,10 @@ setInterval(() => {}, 1_000);
     expect(messages.some(message => message.type === 'prompt_ready'), JSON.stringify(messages)).toBe(false);
     // Raw worker output alone is insufficient: the old cold start emitted a
     // working frame whose execution had never been bound, so the host refused it.
+    // Wait for the IPC message to be delivered and ingested: the publisher log
+    // can appear before the ordered message handler has pushed the admission
+    // under load (CI #6134 run 51565285767 attempt 1 bun 1/12, got []).
+    await waitForMessage(child, messages, 'turn_execution_started', logs);
     expect(admissions.filter(value => value.type === 'turn_execution_started').map(value => value.kind)).toEqual(['current']);
     expect(admissions, JSON.stringify(admissions)).toContainEqual({ type: 'screen_update', status: 'working', kind: 'current' });
     expect(store.execution(controller.ref, execution.executionId)).toMatchObject({ phase: 'submitting' });

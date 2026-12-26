@@ -35,6 +35,7 @@ const immutableFacts = new Set(['turn_terminal', 'final_output', 'final_output_o
 // revalidates session/worker/generation and restart eligibility.
 const workerEvents = new Set(['worker_ipc_ready', 'ready', 'worker_error', 'error', 'transfer_detached', 'runtime_binding', 'runtime_binding_started', 'runtime_binding_aborted', 'turn_input_received', 'turn_input_committed', 'turn_input_rejected', 'turn_input_superseded', 'turn_interrupt_result', 'internal_parent_park_result', 'restart_result', 'session_ready_ack', 'persistent_backend_target', 'persistent_backend_target_ack', 'session_identity_decision', 'codex_app_btw_result', 'cli_input_backlog', 'worker_queue_state', 'protected_mcp_call_hold', 'terminal_viewer_presence', 'failed_turn_rewind', 'type_ahead_queued', 'type_ahead_delivered', 'type_ahead_turn_dropped', 'type_ahead_queue_snapshot', 'queued_activation_submitted', 'cli_frozen', 'antigravity_eligibility_recovery', 'antigravity_eligibility_recovery_cancel']);
 workerEvents.add('steer_progress');
+workerEvents.add('turn_native_anchor');
 
 /** A trusted channel supplies producer identity. An event cannot self-upgrade
  * to the current execution instance merely because its IPC worker survived. */
@@ -44,7 +45,7 @@ export class SessionEventGateway {
     readonly session: ContractSessionRef,
     private readonly admitContinuedPromptReady = false,
   ) {}
-  admit(type: string, context: SessionEventContext | undefined, channel: WorkerRef, recoveredOrigin?: SessionEventContext, workerScopedNotice = false): SessionEventAdmission {
+  admit(type: string, context: SessionEventContext | undefined, channel: WorkerRef, recoveredOrigin?: SessionEventContext, workerScopedNotice = false, preparedOrigin = false): SessionEventAdmission {
     if (!context || context.version !== 2) return { kind: 'reject', reason: 'session_event_context_missing' };
     if (context.session.appId !== this.session.appId || context.session.sessionId !== this.session.sessionId || !sameWorker(context.producer, channel)) return { kind: 'reject', reason: 'session_event_channel_mismatch' };
     if (!Number.isSafeInteger(context.sequence) || context.sequence < 1 || context.eventId !== `${channel.workerId}:${context.sequence}`) return { kind: 'reject', reason: 'invalid_session_event_sequence' };
@@ -106,7 +107,15 @@ export class SessionEventGateway {
       // leaves the worker alive with backend=null and no daemon restart owner.
       // Keep validating the execution reference above; never grant it runtime
       // ownership merely because its process died.
-      if (type !== 'claude_exit' && !sameRuntime(execution.runtime, runtime) && !sameContinuedExecutionRuntime
+      // The publication belongs to the active producer, not the retired
+      // runtime. An observer grant alone cannot authorize a replacement CLI.
+      const restoredOrigin = preparedOrigin && (type === 'managed_turn_origin' || type === 'managed_turn_origin_revoked')
+        && sameRuntime(state.activeRuntime, runtime) && !!execution.runtime
+        && this.store.authorizedExecutionObserver(this.session, execution.runtime, channel, execution.ref)
+        && (type === 'managed_turn_origin_revoked'
+          || this.store.latestCancel(this.session, execution.ref.executionId)?.phase !== 'confirmed')
+        && !!this.store.executionObserverSource(this.session, channel, execution.ref);
+      if (type !== 'claude_exit' && !restoredOrigin && !sameRuntime(execution.runtime, runtime) && !sameContinuedExecutionRuntime
         && !(!execution.runtime && (recovery || workerEvents.has(type) || unboundCurrent))) {
         return { kind: 'reject', reason: 'execution_scope_unproven' };
       }

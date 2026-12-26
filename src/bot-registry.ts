@@ -2770,6 +2770,13 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   settledReplyCardProcessDelayMs?: number;
   /** Delay for cards that recall withdraws (no answer stays on the card). Default 10000 (10 s). */
   settledReplyCardRecallDelayMs?: number;
+  /**
+   * Unified reply cards: once a turn has run this long since its question, send the
+   * answer as its own message instead of editing it into the card already on screen,
+   * because Feishu does not notify for card edits. The card then stays behind as a
+   * short receipt with the collapsed activity. 0 always does; unset (default) never.
+   */
+  replyCardFinalAsNewMessageAfterMs?: number;
   /** Native CoT alongside unified reply cards. Default off; independent of card activity. */
   replyCardNativeCot?: boolean;
   /** chat_id list: chats where the CoT (thinking process) message is suppressed
@@ -3147,6 +3154,7 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
   substituteIntentPlugin?: string;
   /** Keep regular-group substitute conversations scoped to the source topic. */
   substituteTopicSessions?: boolean;
+  codexAppSubstituteSteer?: boolean;
   /**
    * 飞书文档评论监听（/watch-comment；/subscribe-lark-doc 也复用）新绑定的默认触发范围：
    *   • 'mention-only'（或 undefined）— 仅评论里 @bot 才触发（默认，防噪声）
@@ -3263,6 +3271,7 @@ export function __testOnly_resetBotRegistry(): void {
   usageDisplayCache = null;
   showUsageQuotaCache = null;
   costDisplayCache = null;
+  pricingOverridesCache = null;
   replyStyleCache = null;
 }
 
@@ -4159,6 +4168,23 @@ let brandLabelCache: { mtimeMs: number; map: Map<string, string | undefined> } |
 let usageDisplayCache: { mtimeMs: number; map: Map<string, UsageDisplayMode> } | null = null;
 let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
 let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
+interface PricingDiskEntry {
+  appId: string | undefined;
+  /** Mirrors the rows `loadBotConfigs` actually starts: not disabled, not a
+   *  retired CLI, and free of managed-activation lifecycle markers. */
+  runnable: boolean;
+  pricing: PricingOverrides | undefined;
+}
+
+let pricingOverridesCache: {
+  path: string;
+  mtimeMs: number;
+  ctimeMs: number;
+  size: number;
+  /** Index-aligned with the raw bots.json array (disabled slots keep position). */
+  entries: PricingDiskEntry[];
+  byAppId: Map<string, number[]>;
+} | null = null;
 let replyStyleCache: { mtimeMs: number; map: Map<string, ReplyStyleConfig | undefined> } | null = null;
 
 /** Default ON: only an explicit `false` hides the 5h / 7d quota segments. */
@@ -4405,17 +4431,124 @@ export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
 }
 
 /**
+ * Whether a raw bots.json row is one a normal daemon/worker process can run.
+ * Mirrors the skip set in {@link loadBotConfigs}: disabled slots, retired CLIs
+ * and rows still inside managed activation (pending/deactivating/starting/
+ * committed) never own a session, so without BOTMUX_BOT_INDEX they must not
+ * count as a candidate for an appId. The indexed path still selects the exact
+ * slot (a managed-activation daemon boots that slot under matching env).
+ */
+function isRunnablePricingEntry(entry: Record<string, unknown>): boolean {
+  if (isBotEntryDisabled(entry)) return false;
+  if (retiredCli(entry.cliId)) return false;
+  if (
+    entry.activationPending === true
+    || entry.activationDeactivating !== undefined
+    || entry.activationStarting !== undefined
+    || entry.activationCommitted !== undefined
+  ) {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Choose the bots.json row this process runs as. Duplicate hosted/direct rows
+ * can share one larkAppId, and disabled/pending rows keep their raw array slot,
+ * so a last-row-wins Map may return another slot's pricing. The supervisor pins
+ * the exact slot via BOTMUX_BOT_INDEX (still present in the worker control
+ * process, stripped from CLI panes). Without that index, trust disk only when
+ * exactly one runnable row matches; multiple runnable duplicates are ambiguous
+ * and the caller should use the worker-transported own-bot env snapshot instead.
+ */
+function selectPricingDiskEntry(
+  cache: NonNullable<typeof pricingOverridesCache>,
+  larkAppId: string,
+): { status: 'found'; pricing: PricingOverrides | undefined }
+  | { status: 'ambiguous' } {
+  const indexRaw = process.env.BOTMUX_BOT_INDEX;
+  if (indexRaw !== undefined && /^\d+$/.test(indexRaw)) {
+    const indexed = cache.entries[Number(indexRaw)];
+    if (indexed && indexed.appId === larkAppId) {
+      return { status: 'found', pricing: indexed.pricing };
+    }
+  }
+  const indices = cache.byAppId.get(larkAppId) ?? [];
+  const runnable = indices
+    .map((i) => cache.entries[i])
+    .filter((entry): entry is PricingDiskEntry => entry !== undefined && entry.runnable);
+  if (runnable.length === 1) return { status: 'found', pricing: runnable[0]!.pricing };
+  if (runnable.length > 1) return { status: 'ambiguous' };
+  // No runnable row (missing, or only disabled/pending/retired slots): the
+  // disk is not authoritative for a running process; use the own-bot env.
+  return { status: 'ambiguous' };
+}
+
+/**
  * Raw per-bot `pricing` overrides (custom `usdCny` / model prices) for transport
  * into sandboxed / offline `botmux send` processes that cannot read bots.json.
+ * Live registry first, mtime-cached disk bots.json second (so worker processes
+ * and host CLIs that never populate `bots` still read configured overrides),
+ * own-bot `BOTMUX_CARD_PRICING` env fallback for sandboxed / remote sessions
+ * where bots.json is unreadable or the row is ambiguous (duplicate appId).
  * Returns undefined when the bot or its pricing block is unavailable; callers
  * must then fall back to the built-in table + default rate (display only).
  */
 export function resolveBotPricingOverrides(larkAppId: string): PricingOverrides | undefined {
-  try {
-    return getBot(larkAppId)?.config?.pricing;
-  } catch {
-    return undefined;
+  const inMem = bots.get(larkAppId);
+  if (inMem) return inMem.config.pricing;
+  const path = loadedConfigPath ?? botsConfigDiskPath();
+  if (path) {
+    try {
+      const stat = statSync(path);
+      if (
+        !pricingOverridesCache
+        || pricingOverridesCache.path !== path
+        || pricingOverridesCache.mtimeMs !== stat.mtimeMs
+        || pricingOverridesCache.ctimeMs !== stat.ctimeMs
+        || pricingOverridesCache.size !== stat.size
+      ) {
+        const raw = JSON.parse(readFileSync(path, 'utf-8'));
+        const entries: PricingDiskEntry[] = Array.isArray(raw)
+          ? raw.map((value: unknown): PricingDiskEntry => {
+              if (!value || typeof value !== 'object' || Array.isArray(value)) {
+                return { appId: undefined, runnable: false, pricing: undefined };
+              }
+              const entry = value as Record<string, unknown>;
+              return {
+                appId: typeof entry.larkAppId === 'string' ? entry.larkAppId : undefined,
+                runnable: isRunnablePricingEntry(entry),
+                pricing: normalizePricingOverrides(entry.pricing),
+              };
+            })
+          : [];
+        const byAppId = new Map<string, number[]>();
+        entries.forEach((entry, index) => {
+          if (entry.appId === undefined) return;
+          const indices = byAppId.get(entry.appId);
+          if (indices) indices.push(index);
+          else byAppId.set(entry.appId, [index]);
+        });
+        pricingOverridesCache = {
+          path,
+          mtimeMs: stat.mtimeMs,
+          ctimeMs: stat.ctimeMs,
+          size: stat.size,
+          entries,
+          byAppId,
+        };
+      }
+      const selection = selectPricingDiskEntry(pricingOverridesCache, larkAppId);
+      if (selection.status === 'found') return selection.pricing;
+      // Ambiguous (multiple runnable rows without an index, or no runnable
+      // row): do not guess a slot; fall through to the own-bot env snapshot.
+    } catch { /* isolated send: disk is intentionally unreadable */ }
   }
+  if (process.env.BOTMUX_LARK_APP_ID === larkAppId
+    && 'BOTMUX_CARD_PRICING' in process.env) {
+    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
+  }
+  return undefined;
 }
 
 /** Parse the `BOTMUX_CARD_PRICING` JSON snapshot transported to child processes. */
@@ -5585,7 +5718,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       cliId: entryCliId,
       model,
       backendType: normalizeBackendType(entry.backendType),
-      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       codexRpcInput: entry.codexRpcInput === true,
     });
     if (normalizedQuotaFallbackChain.error) {
@@ -5897,7 +6032,9 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       readIsolation: entry.readIsolation === true,
       readDenyExtraPaths: normalizeStringList(entry.readDenyExtraPaths),
       backendType: normalizeBackendType(entry.backendType),
-      ...(isLegacyPtyBackend(entry.backendType) ? { backendTypeMigratedFrom: 'pty' as const } : {}),
+      ...(isLegacyPtyBackend(entry.backendType) || entry.backendTypeMigratedFrom === 'pty'
+        ? { backendTypeMigratedFrom: 'pty' as const }
+        : {}),
       hcHerdrTabs: entry.hcHerdrTabs === true ? true : undefined,
       riff: entry.riff && typeof entry.riff === 'object' ? entry.riff : undefined,
       herdr: normalizeHerdrBackendConfig(entry.herdr),
@@ -6047,6 +6184,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),
       settledReplyCardProcessDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardProcessDelayMs),
       settledReplyCardRecallDelayMs: normalizeSettledReplyCardProcessDelayMs(entry.settledReplyCardRecallDelayMs),
+      replyCardFinalAsNewMessageAfterMs: normalizeSettledReplyCardProcessDelayMs(entry.replyCardFinalAsNewMessageAfterMs),
       replyCardNativeCot: entry.replyCardNativeCot === true ? true : undefined,
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons),
       streamingCardFoldedLayout: entry.streamingCardFoldedLayout === false ? false : undefined,
@@ -6256,6 +6394,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       substituteMode,
       substituteIntentPlugin: isValidPluginId(entry.substituteIntentPlugin) ? entry.substituteIntentPlugin : undefined,
       substituteTopicSessions: entry.substituteTopicSessions === true ? true : undefined,
+      codexAppSubstituteSteer: entry.codexAppSubstituteSteer === true,
       // 文档订阅默认触发范围。只 'all' 有意义；'mention-only'（默认）归一化为
       // undefined 让 bots.json 保持干净。
       docSubscribeDefaultMode: entry.docSubscribeDefaultMode === 'all' ? 'all' : undefined,

@@ -4,14 +4,20 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { BindCommandDependencies } from '../src/platform/bind.js';
 import {
   clearPlatformBinding,
+  ensurePendingPlatformMachineId,
+  PLATFORM_BINDING_MAX_BYTES,
   PLATFORM_BINDING_PATH,
   PLATFORM_BINDING_REVISION_PATH,
+  PLATFORM_PENDING_MACHINE_ID_PATH,
   readPlatformBinding,
+  readPlatformBindingRevision,
   readPlatformBindings,
+  setPlatformTeams,
+  setPrimaryPlatformBinding,
   upsertPlatformBinding,
 } from '../src/platform/binding.js';
 import { cmdBind, cmdUnbind } from '../src/platform/bind.js';
-import { writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
+import { readSecureHostFileSync, writeSecureHostFileSync } from '../src/platform/secure-host-file.js';
 
 const h = {
   post: vi.fn(),
@@ -31,6 +37,13 @@ function seed(platformUrl: string, machineId: string, token = `token-${machineId
   upsertPlatformBinding({ platformUrl, machineId, machineToken: token, name: `machine-${machineId}`, teams: [] });
 }
 
+function pendingMachineId(platformUrl = A): string | null {
+  const raw = readSecureHostFileSync(PLATFORM_PENDING_MACHINE_ID_PATH, PLATFORM_BINDING_MAX_BYTES);
+  if (raw === null) return null;
+  const parsed = JSON.parse(raw) as { entries?: Record<string, string> };
+  return parsed.entries?.[new URL(platformUrl).origin] ?? null;
+}
+
 function created(overrides: Record<string, unknown> = {}): { status: number; json: unknown } {
   return {
     status: 200,
@@ -46,8 +59,8 @@ function created(overrides: Record<string, unknown> = {}): { status: number; jso
   };
 }
 
-function approved(token = 'approved-token'): { status: number; json: unknown } {
-  return { status: 200, json: { status: 'approved', machineId: MACHINE_A, machineToken: token } };
+function approved(token = 'approved-token', machineId = MACHINE_A): { status: number; json: unknown } {
+  return { status: 200, json: { status: 'approved', machineId, machineToken: token } };
 }
 
 function deps(overrides: BindCommandDependencies = {}): BindCommandDependencies {
@@ -285,6 +298,675 @@ describe('botmux bind <platform-url>', () => {
     expect(h.primary).toBe(A);
   });
 
+  it('atomically rotates a retired ID once on create and replaces the old binding and automatic callback', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    const mergeGlobalConfig = vi.fn();
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-new' }))
+      .mockResolvedValueOnce(approved('new-token', MACHINE_B));
+
+    await cmdBind([A, '--no-open'], deps({
+      newMachineId: () => MACHINE_B,
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+
+    expect(process.exitCode).toBe(0);
+    expect(h.post).toHaveBeenCalledTimes(3);
+    expect(h.post.mock.calls.map(call => (call[1] as { machineId?: string }).machineId)).toEqual([
+      MACHINE_A, MACHINE_B, MACHINE_B,
+    ]);
+    expect(h.bindings).toHaveLength(1);
+    expect(h.bindings[0]).toMatchObject({
+      platformUrl: A,
+      machineId: MACHINE_B,
+      requestMachineId: MACHINE_B,
+      machineToken: 'new-token',
+    });
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({
+      oauthRedirectBase: `https://m-${MACHINE_B}.platform.example.com`,
+      oauthRedirectBaseSource: 'platform_auto',
+    });
+    expect(vi.mocked(console.log).mock.calls.map(call => String(call[0])).join('\n'))
+      .toContain('已自动分配新机器 ID 重新发起绑定');
+  });
+
+  it('fails closed after a second machine_retired instead of rotating in a loop', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    h.post.mockResolvedValue({ status: 409, json: { error: 'machine_retired' } });
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(1);
+    expect(h.post).toHaveBeenCalledTimes(2);
+    expect(h.post.mock.calls.map(call => (call[1] as { machineId?: string }).machineId)).toEqual([
+      MACHINE_A, MACHINE_B,
+    ]);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_A, machineToken: 'old-token' });
+    const errors = vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n');
+    expect(errors).toContain('已停止自动重试');
+    expect(errors).toContain('--fresh');
+  });
+
+  it('forces a new machine ID with --fresh instead of reusing the committed ID', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    const newMachineId = vi.fn(() => MACHINE_B);
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved('fresh-token', MACHINE_B));
+
+    await cmdBind([A, '--fresh', '--no-open'], deps({ newMachineId }));
+
+    expect(process.exitCode).toBe(0);
+    expect(newMachineId).toHaveBeenCalledExactlyOnceWith();
+    expect(h.post.mock.calls[0][1]).toEqual({ machineId: MACHINE_B, hostname: `machine-${MACHINE_A}` });
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'fresh-token' });
+  });
+
+  it('also rotates once when machine_retired is returned by the poll terminal state', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    h.post
+      .mockResolvedValueOnce(created())
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-new' }))
+      .mockResolvedValueOnce(approved('new-token', MACHINE_B));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(0);
+    expect(h.post.mock.calls.map(call => call[0])).toEqual([
+      `${A}/api/bind-sessions`,
+      `${A}/api/bind-sessions/session-1/poll`,
+      `${A}/api/bind-sessions`,
+      `${A}/api/bind-sessions/session-new/poll`,
+    ]);
+    expect(h.post.mock.calls.map(call => (call[1] as { machineId?: string }).machineId)).toEqual([
+      MACHINE_A, MACHINE_A, MACHINE_B, MACHINE_B,
+    ]);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'new-token' });
+  });
+
+  it('resumes an already-rotated pending ID on the next ordinary bind after the retry create fails', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce({ status: 500, json: { error: 'backend_restarting' } });
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(1);
+    expect(pendingMachineId()).toBe(MACHINE_B);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_A, machineToken: 'old-token' });
+
+    h.post.mockReset();
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-resumed' }))
+      .mockResolvedValueOnce(approved('resumed-token', MACHINE_B));
+    const unnecessaryGeneration = vi.fn(() => 'must-not-replace-resumed-id');
+    process.exitCode = 0;
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: unnecessaryGeneration }));
+
+    expect(process.exitCode).toBe(0);
+    expect(unnecessaryGeneration).not.toHaveBeenCalled();
+    expect(h.post.mock.calls.map(call => (call[1] as { machineId?: string }).machineId)).toEqual([
+      MACHINE_A, MACHINE_B, MACHINE_B,
+    ]);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'resumed-token' });
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it('replaces a stale committed request alias instead of adopting it as the rotated pending generation', async () => {
+    const committedId = 'server-assigned-old';
+    const staleAlias = 'request-alias-old';
+    const freshId = 'genuinely-new-id';
+    upsertPlatformBinding({
+      platformUrl: A,
+      machineId: committedId,
+      requestMachineId: staleAlias,
+      machineToken: 'old-token',
+      name: 'test-machine',
+    });
+    // The binding committed, but its request-side pending cleanup did not.
+    ensurePendingPlatformMachineId(A, () => staleAlias);
+    const newMachineId = vi.fn(() => freshId);
+    const requestIds: string[] = [];
+    h.post.mockImplementation(async (url: string, body: unknown) => {
+      const machineId = (body as { machineId?: string }).machineId!;
+      if (url === `${A}/api/bind-sessions`) {
+        requestIds.push(machineId);
+        if (machineId === committedId || machineId === staleAlias) {
+          return { status: 409, json: { error: 'machine_retired' } };
+        }
+        return created({ sessionId: 'session-after-stale-alias' });
+      }
+      return approved('fresh-token', machineId);
+    });
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId }));
+
+    expect(process.exitCode).toBe(0);
+    expect(newMachineId).toHaveBeenCalledExactlyOnceWith();
+    expect(requestIds).toEqual([committedId, freshId]);
+    expect(h.bindings[0]).toMatchObject({
+      machineId: freshId,
+      requestMachineId: freshId,
+      machineToken: 'fresh-token',
+    });
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it('persists a second retired adopted ID so the next command can advance', async () => {
+    const freshId = 'third-generation-id';
+    const ids = [MACHINE_B, freshId];
+    const newMachineId = vi.fn(() => ids.shift()!);
+    const requestIds: string[] = [];
+    seed(A, MACHINE_A, 'old-token');
+    h.post.mockImplementation(async (url: string, body: unknown) => {
+      const machineId = (body as { machineId?: string }).machineId!;
+      if (url === `${A}/api/bind-sessions`) {
+        requestIds.push(machineId);
+        if (machineId === MACHINE_A || machineId === MACHINE_B) {
+          return { status: 409, json: { error: 'machine_retired' } };
+        }
+        return created({ sessionId: 'session-third-generation' });
+      }
+      return approved('third-generation-token', machineId);
+    });
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId }));
+    expect(process.exitCode).toBe(1);
+    expect(pendingMachineId()).toBe(MACHINE_B);
+
+    process.exitCode = 0;
+    await cmdBind([A, '--no-open'], deps({ newMachineId }));
+
+    expect(process.exitCode).toBe(0);
+    expect(newMachineId).toHaveBeenCalledTimes(2);
+    expect(requestIds).toEqual([MACHINE_A, MACHINE_B, MACHINE_A, freshId]);
+    expect(h.bindings[0]).toMatchObject({ machineId: freshId, machineToken: 'third-generation-token' });
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it('allows one automatic rotation after an explicitly fresh ID is also retired', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    const ids = [MACHINE_B, 'fresh-active-0002'];
+    const newMachineId = vi.fn(() => ids.shift()!);
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-fresh-retry' }))
+      .mockResolvedValueOnce(approved('fresh-retry-token', 'fresh-active-0002'));
+
+    await cmdBind([A, '--fresh', '--no-open'], deps({ newMachineId }));
+
+    expect(process.exitCode).toBe(0);
+    expect(newMachineId).toHaveBeenCalledTimes(2);
+    expect(h.post).toHaveBeenCalledTimes(3);
+    expect(h.post.mock.calls.map(call => (call[1] as { machineId?: string }).machineId)).toEqual([
+      MACHINE_B, 'fresh-active-0002', 'fresh-active-0002',
+    ]);
+    expect(h.bindings[0]).toMatchObject({ machineId: 'fresh-active-0002', machineToken: 'fresh-retry-token' });
+  });
+
+  it('uses a server-assigned approved ID after rotation while retaining the request ID for cleanup', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    const mergeGlobalConfig = vi.fn();
+    h.post
+      .mockResolvedValueOnce(created())
+      .mockResolvedValueOnce(approved('server-id-token', 'server-assigned-new'));
+
+    await cmdBind([A, '--fresh', '--no-open'], deps({
+      newMachineId: () => MACHINE_B,
+      readGlobalConfig: () => ({
+        remoteAccess: true,
+        oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+        oauthRedirectBaseSource: 'platform_auto',
+      }),
+      mergeGlobalConfig,
+    }));
+
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({
+      machineId: 'server-assigned-new',
+      requestMachineId: MACHINE_B,
+      machineToken: 'server-id-token',
+    });
+    expect(pendingMachineId()).toBeNull();
+    expect(mergeGlobalConfig).toHaveBeenCalledExactlyOnceWith({
+      oauthRedirectBase: 'https://m-server-assigned-new.platform.example.com',
+      oauthRedirectBaseSource: 'platform_auto',
+    });
+  });
+
+  it('does not let an older completion overwrite a newer generation automatic OAuth callback', async () => {
+    const olderId = 'machine-older-completion';
+    const newerId = 'machine-newer-completion';
+    seed(A, MACHINE_A, 'old-token');
+    let config = {
+      remoteAccess: true,
+      oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+      oauthRedirectBaseSource: 'platform_auto' as const,
+    };
+    let interleaved = false;
+    const mergeGlobalConfig = vi.fn((patch: {
+      remoteAccess?: boolean;
+      oauthRedirectBase?: string;
+      oauthRedirectBaseSource?: 'platform_auto';
+    }) => { config = { ...config, ...patch }; });
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved('older-token', olderId));
+
+    await cmdBind([A, '--fresh', '--no-open'], deps({
+      newMachineId: () => olderId,
+      readGlobalConfig: () => {
+        if (!interleaved) {
+          interleaved = true;
+          // The older bind has committed, then a newer generation commits and
+          // writes its callback before the older post-commit phase resumes.
+          upsertPlatformBinding({
+            platformUrl: A,
+            machineId: newerId,
+            requestMachineId: newerId,
+            machineToken: 'newer-token',
+            name: 'test-machine',
+          });
+          config = {
+            ...config,
+            oauthRedirectBase: `https://m-${newerId}.platform.example.com`,
+          };
+        }
+        return config;
+      },
+      mergeGlobalConfig,
+    }));
+
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({ machineId: newerId, machineToken: 'newer-token' });
+    expect(config.oauthRedirectBase).toBe(`https://m-${newerId}.platform.example.com`);
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('honors the latest explicit config inside the config update lock', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    const mergeGlobalConfig = vi.fn();
+    const updateGlobalConfig = vi.fn((update: (current: {
+      remoteAccess: false;
+      oauthRedirectBase: null;
+    }) => {
+      remoteAccess?: boolean;
+      oauthRedirectBase?: string;
+      oauthRedirectBaseSource?: 'platform_auto';
+    }) => {
+      const patch = update({ remoteAccess: false, oauthRedirectBase: null });
+      if (Object.keys(patch).length > 0) mergeGlobalConfig(patch);
+    });
+
+    await cmdBind([A, '--no-open'], deps({
+      readGlobalConfig: () => ({}),
+      mergeGlobalConfig,
+      updateGlobalConfig,
+    }));
+
+    expect(process.exitCode).toBe(0);
+    expect(updateGlobalConfig).toHaveBeenCalledTimes(1);
+    expect(mergeGlobalConfig).not.toHaveBeenCalled();
+  });
+
+  it('replaces a stale request alias with the rotated generation instead of preserving the retired one', async () => {
+    // A real prior URL bind persists requestMachineId equal to its request ID.
+    // The seed() helper omits it, so seed the realistic shape explicitly.
+    upsertPlatformBinding({
+      platformUrl: A,
+      machineId: MACHINE_A,
+      machineToken: 'old-token',
+      name: `machine-${MACHINE_A}`,
+      teams: [],
+      requestMachineId: MACHINE_A,
+    });
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-rotated' }))
+      .mockResolvedValueOnce(approved('rotated-token', MACHINE_B));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({
+      machineId: MACHINE_B,
+      requestMachineId: MACHINE_B,
+      machineToken: 'rotated-token',
+    });
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it('fails closed when a first-bind rotation echoes the retired pending request ID', async () => {
+    const ids = [MACHINE_A, MACHINE_B];
+    const newMachineId = vi.fn(() => ids.shift()!);
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-pending-only' }))
+      .mockResolvedValueOnce(approved('stale-pending-token', MACHINE_A));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId }));
+
+    expect(process.exitCode).toBe(1);
+    expect(newMachineId).toHaveBeenCalledTimes(2);
+    expect(h.post.mock.calls.map(call => (call[1] as { machineId?: string }).machineId)).toEqual([
+      MACHINE_A, MACHINE_B, MACHINE_B,
+    ]);
+    expect(h.bindings).toEqual([]);
+    expect(pendingMachineId()).toBe(MACHINE_B);
+    expect(vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n'))
+      .toContain('仍返回已停用的旧机器 ID');
+  });
+
+  it('remembers a retired request ID across a resumed rotated pending bind', async () => {
+    const ids = [MACHINE_A, MACHINE_B];
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce({ status: 500, json: { error: 'backend_restarting' } });
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => ids.shift()! }));
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings).toEqual([]);
+    expect(pendingMachineId()).toBe(MACHINE_B);
+
+    h.post.mockReset();
+    h.post.mockResolvedValueOnce(created({ sessionId: 'session-resumed' }))
+      .mockResolvedValueOnce(approved('stale-resumed-token', MACHINE_A));
+    process.exitCode = 0;
+    const unnecessaryGeneration = vi.fn(() => 'must-not-generate');
+    await cmdBind([A, '--no-open'], deps({ newMachineId: unnecessaryGeneration }));
+
+    expect(process.exitCode).toBe(1);
+    expect(unnecessaryGeneration).not.toHaveBeenCalled();
+    expect(h.bindings).toEqual([]);
+    expect(pendingMachineId()).toBe(MACHINE_B);
+  });
+
+  it('fails closed when a rotated approval echoes the persisted request alias', async () => {
+    upsertPlatformBinding({
+      platformUrl: A,
+      machineId: 'server-assigned-old',
+      requestMachineId: 'request-alias-old',
+      machineToken: 'old-token',
+      name: 'test-machine',
+    });
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-alias-echo' }))
+      .mockResolvedValueOnce(approved('stale-alias-token', 'request-alias-old'));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings[0]).toMatchObject({ machineId: 'server-assigned-old', machineToken: 'old-token' });
+    expect(pendingMachineId()).toBe(MACHINE_B);
+  });
+
+  it('canonicalizes an approved machine ID before comparing it with retired identities', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-whitespace-echo' }))
+      .mockResolvedValueOnce(approved('stale-whitespace-token', ` ${MACHINE_A} `));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_A, machineToken: 'old-token' });
+    expect(pendingMachineId()).toBe(MACHINE_B);
+  });
+
+  it('fails closed when a rotated approval echoes the retired committed machine ID', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-new' }))
+      .mockResolvedValueOnce(approved('late-echo-token', MACHINE_A));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_A, machineToken: 'old-token' });
+    // The rotated pending generation must survive the rejected approval for resume.
+    expect(pendingMachineId()).toBe(MACHINE_B);
+    const errors = vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n');
+    expect(errors).toContain('仍返回已停用的旧机器 ID');
+    expect(errors).toContain('--fresh');
+  });
+
+  it('recovers when a previous rotation advanced the revision tombstone but died before replacing pending', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    // Simulate the write-ahead half-step relative to the CURRENT generation:
+    // the tombstone must lead platform.json while pending still carries the
+    // retired request ID (or is absent).
+    const tombstoneRevision = readPlatformBindingRevision() + 1;
+    writeSecureHostFileSync(PLATFORM_BINDING_REVISION_PATH, `${tombstoneRevision}\n`);
+    expect(readPlatformBindingRevision()).toBe(tombstoneRevision);
+    writeSecureHostFileSync(
+      PLATFORM_PENDING_MACHINE_ID_PATH,
+      JSON.stringify({ version: 1, entries: { [new URL(A).origin]: MACHINE_A } }, null, 2) + '\n',
+      PLATFORM_BINDING_MAX_BYTES,
+    );
+    h.post
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-recovered' }))
+      .mockResolvedValueOnce(approved('recovered-token', MACHINE_B));
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(0);
+    expect(h.post.mock.calls.map(call => (call[1] as { machineId?: string }).machineId)).toEqual([
+      MACHINE_A, MACHINE_B, MACHINE_B,
+    ]);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'recovered-token' });
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it('rejects a late legacy credential approval after a fresh URL generation commits', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    let config = {
+      remoteAccess: true,
+      oauthRedirectBase: `https://m-${MACHINE_A}.platform.example.com`,
+      oauthRedirectBaseSource: 'platform_auto' as const,
+    };
+    const mergeGlobalConfig = vi.fn((patch: {
+      remoteAccess?: boolean;
+      oauthRedirectBase?: string;
+      oauthRedirectBaseSource?: 'platform_auto';
+    }) => { config = { ...config, ...patch }; });
+    const sharedDeps = deps({
+      newMachineId: () => MACHINE_B,
+      readGlobalConfig: () => config,
+      mergeGlobalConfig,
+    });
+    let releaseLegacy: ((value: { status: number; json: unknown }) => void) | undefined;
+    h.post.mockImplementationOnce(() => new Promise(resolve => { releaseLegacy = resolve; }));
+    const blob = Buffer.from(JSON.stringify({ u: A, t: 'one-time-code' })).toString('base64url');
+    const legacyBind = cmdBind([blob], sharedDeps);
+    for (let i = 0; i < 20 && !releaseLegacy; i++) await Promise.resolve();
+    expect(releaseLegacy).toBeDefined();
+
+    h.post.mockReset();
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved('fresh-token', MACHINE_B));
+    await cmdBind([A, '--fresh', '--no-open'], sharedDeps);
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'fresh-token' });
+    expect(config.oauthRedirectBase).toBe(`https://m-${MACHINE_B}.platform.example.com`);
+
+    process.exitCode = 0;
+    releaseLegacy!({
+      status: 200,
+      json: { machineId: MACHINE_A, machineToken: 'late-legacy-token' },
+    });
+    await legacyBind;
+
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'fresh-token' });
+    expect(config.oauthRedirectBase).toBe(`https://m-${MACHINE_B}.platform.example.com`);
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it('commits a legacy approval after a metadata-only team update', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    let releaseLegacy: ((value: { status: number; json: unknown }) => void) | undefined;
+    h.post.mockImplementationOnce(() => new Promise(resolve => { releaseLegacy = resolve; }));
+    const blob = Buffer.from(JSON.stringify({ u: A, t: 'one-time-code' })).toString('base64url');
+    const legacyBind = cmdBind([blob], deps());
+    for (let i = 0; i < 20 && !releaseLegacy; i++) await Promise.resolve();
+    expect(releaseLegacy).toBeDefined();
+
+    setPlatformTeams([{ teamId: 'team-1', teamName: 'Team One' }], A);
+    releaseLegacy!({
+      status: 200,
+      json: { machineId: MACHINE_A, machineToken: 'new-token' },
+    });
+    await legacyBind;
+
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({
+      machineId: MACHINE_A,
+      machineToken: 'new-token',
+      teams: [{ teamId: 'team-1', teamName: 'Team One' }],
+    });
+  });
+
+  it('commits a legacy approval after a primary-only platform switch', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    seed(B, MACHINE_B, 'token-b');
+    let releaseLegacy: ((value: { status: number; json: unknown }) => void) | undefined;
+    h.post.mockImplementationOnce(() => new Promise(resolve => { releaseLegacy = resolve; }));
+    const blob = Buffer.from(JSON.stringify({ u: A, t: 'one-time-code' })).toString('base64url');
+    const legacyBind = cmdBind([blob], deps());
+    for (let i = 0; i < 20 && !releaseLegacy; i++) await Promise.resolve();
+    expect(releaseLegacy).toBeDefined();
+
+    setPrimaryPlatformBinding(B);
+    releaseLegacy!({ status: 200, json: { machineId: MACHINE_A, machineToken: 'new-token' } });
+    await legacyBind;
+
+    expect(process.exitCode).toBe(0);
+    expect(h.primary).toBe(B);
+    expect(h.bindings.find(binding => binding.platformUrl === A)).toMatchObject({
+      machineId: MACHINE_A,
+      machineToken: 'new-token',
+    });
+  });
+
+  it('rejects a legacy approval while a fresh generation is still polling', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    let releaseLegacy: ((value: { status: number; json: unknown }) => void) | undefined;
+    h.post.mockImplementationOnce(() => new Promise(resolve => { releaseLegacy = resolve; }));
+    const blob = Buffer.from(JSON.stringify({ u: A, t: 'one-time-code' })).toString('base64url');
+    const legacyBind = cmdBind([blob], deps());
+    for (let i = 0; i < 20 && !releaseLegacy; i++) await Promise.resolve();
+    expect(releaseLegacy).toBeDefined();
+
+    let releaseFresh: ((value: ReturnType<typeof approved>) => void) | undefined;
+    h.post.mockReset();
+    h.post.mockResolvedValueOnce(created({ sessionId: 'fresh-inflight' }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseFresh = resolve; }));
+    const freshBind = cmdBind([A, '--fresh', '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+    for (let i = 0; i < 20 && !releaseFresh; i++) await Promise.resolve();
+    expect(releaseFresh).toBeDefined();
+    expect(pendingMachineId()).toBe(MACHINE_B);
+
+    releaseLegacy!({ status: 200, json: { machineId: MACHINE_A, machineToken: 'late-legacy-token' } });
+    await legacyBind;
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_A, machineToken: 'old-token' });
+    expect(pendingMachineId()).toBe(MACHINE_B);
+
+    process.exitCode = 0;
+    releaseFresh!(approved('fresh-token', MACHINE_B));
+    await freshBind;
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'fresh-token' });
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it('rejects a pre-rotation approval without letting it commit or clear the new pending generation', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    let releaseOld: ((value: ReturnType<typeof approved>) => void) | undefined;
+    let releaseNew: ((value: ReturnType<typeof approved>) => void) | undefined;
+    h.post
+      .mockResolvedValueOnce(created({ sessionId: 'session-old' }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseOld = resolve; }))
+      .mockResolvedValueOnce({ status: 409, json: { error: 'machine_retired' } })
+      .mockResolvedValueOnce(created({ sessionId: 'session-new' }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseNew = resolve; }));
+
+    const oldBind = cmdBind([A, '--no-open'], deps());
+    for (let i = 0; i < 20 && !releaseOld; i++) await Promise.resolve();
+    expect(releaseOld).toBeDefined();
+    const newBind = cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+    for (let i = 0; i < 20 && !releaseNew; i++) await Promise.resolve();
+    expect(releaseNew).toBeDefined();
+
+    releaseOld!(approved('late-old-token', MACHINE_A));
+    await oldBind;
+    const oldExitCode = process.exitCode;
+    const bindingAfterOld = h.bindings[0];
+    const pendingAfterOld = pendingMachineId();
+    process.exitCode = 0;
+    releaseNew!(approved('new-token', MACHINE_B));
+    await newBind;
+
+    expect(oldExitCode).toBe(1);
+    expect(bindingAfterOld).toMatchObject({ machineId: MACHINE_A, machineToken: 'old-token' });
+    expect(pendingAfterOld).toBe(MACHINE_B);
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'new-token' });
+    expect(pendingMachineId()).toBeNull();
+  });
+
+  it.each([
+    {
+      status: 401,
+      detail: '401 <h1>Token expired</h1><p>Run <code>botmux dashboard</code> to get a fresh URL.</p>',
+    },
+    {
+      status: 403,
+      detail: '403 <html><body>forbidden</body></html>',
+    },
+  ])('omits HTML and recommends restart after a committed bind receives dashboard HTTP $status', async ({ status, detail }) => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    h.poke.mockResolvedValue({ ok: false, reason: 'http-error', detail });
+
+    await cmdBind([A, '--no-open'], deps());
+
+    expect(process.exitCode).toBe(1);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_A, machineToken: 'approved-token' });
+    const errors = vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n');
+    expect(errors).toContain('本地绑定已写入');
+    expect(errors).toContain(`HTTP ${status}`);
+    expect(errors).toContain('botmux restart 立即生效');
+    expect(errors).not.toContain('<h1>');
+    expect(errors).not.toContain('<html>');
+    expect(errors).not.toContain('Run <code>');
+    expect(errors).not.toContain('30 秒');
+  });
+
+  it('preserves a sanitized dashboard protocol error without a second sanitization pass', async () => {
+    h.post.mockResolvedValueOnce(created()).mockResolvedValueOnce(approved());
+    h.poke.mockResolvedValue({
+      ok: false,
+      reason: 'http-error',
+      detail: '500 {"error":"backend_restarting","secret":"must-not-print"}',
+    });
+
+    await cmdBind([A, '--no-open'], deps());
+
+    expect(process.exitCode).toBe(1);
+    const errors = vi.mocked(console.error).mock.calls.map(call => String(call[0])).join('\n');
+    expect(errors).toContain('HTTP 500 backend_restarting');
+    expect(errors).not.toContain('非 JSON 响应体已省略');
+    expect(errors).not.toContain('must-not-print');
+  });
+
   it.each([
     ['denied', { status: 200, json: { status: 'denied' } }, /拒绝/],
     ['expired', { status: 200, json: { status: 'expired' } }, /过期/],
@@ -331,6 +1013,23 @@ describe('botmux bind <platform-url>', () => {
     expect(h.open).toHaveBeenCalledWith(`${A}/verify?session=session-1`);
     expect(process.exitCode).toBe(0);
     expect(h.bindings).toHaveLength(1);
+  });
+
+  it('does not persist a retired-ID rotation when create completes after SIGINT', async () => {
+    seed(A, MACHINE_A, 'old-token');
+    const revisionBefore = readPlatformBindingRevision();
+    h.post.mockImplementationOnce(async () => {
+      process.emit('SIGINT');
+      return { status: 409, json: { error: 'machine_retired' } };
+    });
+
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+
+    expect(process.exitCode).toBe(130);
+    expect(readPlatformBindingRevision()).toBe(revisionBefore);
+    expect(pendingMachineId()).toBeNull();
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_A, machineToken: 'old-token' });
+    expect(h.post).toHaveBeenCalledTimes(1);
   });
 
   it('cancels on SIGINT without writing and exits non-zero', async () => {
@@ -456,6 +1155,34 @@ describe('botmux bind <platform-url>', () => {
     expect(mergeGlobalConfig).not.toHaveBeenCalled();
   });
 
+  it('does not downgrade the durable revision when repairing malformed binding JSON', async () => {
+    writeSecureHostFileSync(PLATFORM_BINDING_REVISION_PATH, '0\n');
+    seed(A, MACHINE_A, 'old-token');
+    let releaseOld: ((value: ReturnType<typeof approved>) => void) | undefined;
+    h.post.mockResolvedValueOnce(created({ sessionId: 'session-before-corruption' }))
+      .mockImplementationOnce(() => new Promise(resolve => { releaseOld = resolve; }));
+    const oldBind = cmdBind([A, '--no-open'], deps());
+    for (let i = 0; i < 20 && !releaseOld; i++) await Promise.resolve();
+    expect(releaseOld).toBeDefined();
+
+    writeSecureHostFileSync(PLATFORM_BINDING_REVISION_PATH, '7\n');
+    writeSecureHostFileSync(PLATFORM_BINDING_PATH, '{');
+    h.post.mockReset();
+    h.post.mockResolvedValueOnce(created({ sessionId: 'session-repair' }))
+      .mockResolvedValueOnce(approved('repair-token', MACHINE_B));
+    await cmdBind([A, '--no-open'], deps({ newMachineId: () => MACHINE_B }));
+    expect(process.exitCode).toBe(0);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'repair-token' });
+
+    process.exitCode = 0;
+    releaseOld!(approved('late-old-token', MACHINE_A));
+    await oldBind;
+
+    expect(process.exitCode).toBe(1);
+    expect(readPlatformBindingRevision()).toBeGreaterThan(7);
+    expect(h.bindings[0]).toMatchObject({ machineId: MACHINE_B, machineToken: 'repair-token' });
+  });
+
   it('v1 zero-generation bindings cannot be resurrected after the file is deleted', async () => {
     rmSync(PLATFORM_BINDING_REVISION_PATH, { force: true });
     writeSecureHostFileSync(PLATFORM_BINDING_PATH, JSON.stringify({
@@ -503,6 +1230,8 @@ describe('legacy blob and multi-platform subcommands', () => {
     await cmdBind([blob], deps({ newMachineId: () => MACHINE_B }));
 
     expect(h.bindings.map(item => item.platformUrl)).toEqual([A, B]);
+    expect(h.post.mock.calls[0]?.[0]).toBe(`${B}/api/bind`);
+    expect(h.post.mock.calls[0]?.[1]).toEqual({ code: 'one-time-code', machineId: MACHINE_B });
     expect(h.bindings[0]?.machineToken).toBe(`token-${MACHINE_A}`);
     expect(h.bindings[1]).toMatchObject({ machineId: MACHINE_B, machineToken: 'token-b-new' });
     expect(h.primary).toBe(A);

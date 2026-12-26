@@ -97,14 +97,16 @@ function effortPicker() {
   return renderer!.root.findByProps({ dataInput: 'agentReasoningEffort' });
 }
 
-async function save(): Promise<void> {
+async function save(expectedStatus = 200): Promise<void> {
   const completed = new Promise<{ status: number; body: unknown }>((resolve, reject) => {
     finishSave = resolve;
     failSave = reject;
   });
   await act(async () => {
     renderer!.root.findByProps({ 'data-action': 'save-agent' }).props.onClick();
-    expect(await completed).toMatchObject({ status: 200, body: { ok: true } });
+    const result = await completed;
+    expect(result.status).toBe(expectedStatus);
+    if (expectedStatus === 200) expect(result.body).toMatchObject({ ok: true });
   });
 }
 
@@ -156,6 +158,100 @@ describe('Dashboard reasoning effort save and reload', () => {
     expect(getBot(appId).config.reasoningEffort).toBe('high');
     await renderStored();
     expect(effortPicker().props.value).toBe('high');
+  });
+
+  it('preserves an untouched Linbo local effort through real saves and restores it on cloud models', async () => {
+    const local = 'local:qwen4_35b_a3b';
+    const cloud = 'ap/doubao-seed-2.1-lite';
+    await setup('linbo', local, 'high');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBe('high');
+    expect(effortPicker().props.value).toBe('');
+    expect(effortPicker().props.disabled).toBe(true);
+
+    const explicitSamePair = await originalFetch(`http://127.0.0.1:${server!.port}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'linbo', model: local, reasoningEffort: 'high' }),
+    });
+    expect(explicitSamePair.status).toBe(400);
+    expect(stored().reasoningEffort).toBe('high');
+
+    await save();
+    expect(stored()).toMatchObject({ cliId: 'linbo', model: local, reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
+
+    act(() => renderer!.root.findByProps({ dataInput: 'agentModel' }).props.onChange(cloud));
+    expect(effortPicker().props.value).toBe('high');
+    await save();
+    expect(stored()).toMatchObject({ model: cloud, reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
+
+    act(() => renderer!.root.findByProps({ dataInput: 'agentModel' }).props.onChange(local));
+    expect(effortPicker().props.value).toBe('');
+    await save();
+    expect(stored()).toMatchObject({ model: local, reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
+
+    act(() => renderer!.root.findByProps({ dataInput: 'agentModel' }).props.onChange(cloud));
+    act(() => effortPicker().props.onChange(''));
+    await save();
+    expect(stored()).not.toHaveProperty('reasoningEffort');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+  });
+
+  it('rejects an explicit cloud effort edit after switching local without clearing the stored pair', async () => {
+    const local = 'local:qwen4_35b_a3b';
+    const cloud = 'ap/doubao-seed-2.1-lite';
+    await setup('linbo', cloud, 'high');
+    act(() => effortPicker().props.onChange('max'));
+    act(() => renderer!.root.findByProps({ dataInput: 'agentModel' }).props.onChange(local));
+    expect(effortPicker().props.value).toBe('');
+
+    await save(400);
+    expect(stored()).toMatchObject({ cliId: 'linbo', model: cloud, reasoningEffort: 'high' });
+    expect(getBot(appId).config).toMatchObject({ model: cloud, reasoningEffort: 'high' });
+
+    act(() => renderer!.root.findByProps({ dataInput: 'agentModel' }).props.onChange(cloud));
+    expect(effortPicker().props.value).toBe('max');
+    await save();
+    expect(stored()).toMatchObject({ model: cloud, reasoningEffort: 'max' });
+  });
+
+  it('purges an illegal inherited Linbo level on an untouched save and rejects an explicit local effort', async () => {
+    const local = 'local:qwen4_35b_a3b';
+    await setup('linbo', local, 'ultra');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBeUndefined();
+    expect(effortPicker().props.value).toBe('');
+    await save();
+    expect(stored()).not.toHaveProperty('reasoningEffort');
+
+    const response = await originalFetch(`http://127.0.0.1:${server!.port}/api/bot-agent`, {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ cliId: 'linbo', model: local, reasoningEffort: 'high' }),
+    });
+    expect(response.status).toBe(400);
+    expect(await response.json()).toMatchObject({ error: 'reasoning_effort_not_supported_by_model' });
+    expect(stored()).not.toHaveProperty('reasoningEffort');
+  });
+
+  it('keeps an inherited Linbo effort across /config local and cloud model writes', async () => {
+    const local = 'local:qwen4_35b_a3b';
+    const cloud = 'ap/doubao-seed-2.1-lite';
+    await setup('linbo', cloud, 'high');
+    expect(await applyConfigField(appId, findConfigField('idleSuspendMinutes')!, 30)).toMatchObject({ ok: true });
+    expect(stored()).toMatchObject({ model: cloud, reasoningEffort: 'high', idleSuspendMinutes: 30 });
+
+    expect(await applyConfigField(appId, findConfigField('model')!, local)).toMatchObject({ ok: true });
+    expect(stored()).toMatchObject({ model: local, reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
+    expect(loadBotConfigs()[0]!.reasoningEffort).toBe('high');
+
+    expect(await applyConfigField(appId, findConfigField('reasoningEffort')!, 'high'))
+      .toMatchObject({ ok: false, reason: 'reasoning_effort_not_supported_by_model' });
+    expect(await applyConfigField(appId, findConfigField('model')!, cloud)).toMatchObject({ ok: true });
+    expect(stored()).toMatchObject({ model: cloud, reasoningEffort: 'high' });
+    expect(getBot(appId).config.reasoningEffort).toBe('high');
   });
 
   it('offers the five verified MiniMax levels and persists both selection and explicit clearing', async () => {

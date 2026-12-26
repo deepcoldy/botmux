@@ -35,6 +35,7 @@ import {
   graphNodes,
   isTerminalRunStatus,
 } from './v3-model.js';
+import { useT } from './react-hooks.js';
 
 export type WorkflowSidebarPayload = WorkflowSidebarAdminPayload | WorkflowSidebarMemberPayload;
 
@@ -230,14 +231,15 @@ function formatClock(ts: number): string {
 }
 
 function LandingRow(props: { landing: WorkflowSidebarLanding | undefined }): React.JSX.Element | null {
+  const tr = useT();
   const landing = props.landing;
   if (!landing) return null;
   return (
     <p className="v3r-exec-row wfs-landing">
-      <span>落点</span>
-      {landing.placement === 'main' ? '主话题' : '节点话题'}
-      {landing.handoffAt !== undefined ? ` · ${formatClock(landing.handoffAt)} 交接` : ''}
-      {landing.url ? <> · <a href={landing.url} target="_blank" rel="noopener noreferrer">打开</a></> : null}
+      <span>{tr('workflowSidebar.landingLabel')}</span>
+      {landing.placement === 'main' ? tr('workflowSidebar.landingMain') : tr('workflowSidebar.landingTopic')}
+      {landing.handoffAt !== undefined ? tr('workflowSidebar.landingHandoff', { time: formatClock(landing.handoffAt) }) : ''}
+      {landing.url ? <> · <a href={landing.url} target="_blank" rel="noopener noreferrer">{tr('workflowSidebar.open')}</a></> : null}
     </p>
   );
 }
@@ -246,6 +248,7 @@ function NodeDetail(props: {
   model: SidebarModel;
   node: RunNodeView;
 }): React.JSX.Element {
+  const tr = useT();
   const { model, node } = props;
   const status = V3_DISPLAY_STATUS[node.status];
   return (
@@ -261,7 +264,7 @@ function NodeDetail(props: {
       <NodeExecution node={node} generatedAt={model.view.generatedAt} />
       <LandingRow landing={model.landings.get(node.id)} />
       {node.depends.length ? (
-        <p className="v3r-deps"><span>依赖</span>{node.depends.map((dep) => <span key={dep} className="v3r-dep">{dep}</span>)}</p>
+        <p className="v3r-deps"><span>{tr('workflowSidebar.depends')}</span>{node.depends.map((dep) => <span key={dep} className="v3r-dep">{dep}</span>)}</p>
       ) : null}
       {model.audience === 'admin' && node.errorClass ? <NodeErrorLine node={node} /> : null}
       {model.audience === 'admin' ? <TerminalSlot runId={model.view.runId} node={node} /> : null}
@@ -269,34 +272,36 @@ function NodeDetail(props: {
   );
 }
 
-const RUN_STATUS_LABEL: Record<RunView['runStatus'], string> = {
-  running: '运行中',
-  cancelling: '取消中',
-  cancelled: '已取消',
-  succeeded: '已完成',
-  failed: '失败',
-  blocked: '受阻',
+const RUN_STATUS_KEY: Record<RunView['runStatus'], string> = {
+  running: 'workflowSidebar.status.running',
+  cancelling: 'workflowSidebar.status.cancelling',
+  cancelled: 'workflowSidebar.status.cancelled',
+  succeeded: 'workflowSidebar.status.succeeded',
+  failed: 'workflowSidebar.status.failed',
+  blocked: 'workflowSidebar.status.blocked',
 };
 
 function DeniedPanel(props: { status: number; loginUrl?: string }): React.JSX.Element {
+  const tr = useT();
   const text = props.status === 401
-    ? '需要先确认你的飞书身份。'
+    ? tr('workflowSidebar.denied.authRequired')
     : props.status === 404
-      ? '找不到这个工作流运行。'
-      : '你没有查看这个工作流的权限：只有本群当前成员和 Dashboard 管理员能看。';
+      ? tr('workflowSidebar.denied.notFound')
+      : tr('workflowSidebar.denied.forbidden');
   return (
     <div className="wfs-denied" role="alert">
       <p>{text}</p>
-      {props.status === 401 && props.loginUrl ? <a className="auth-login-link primary" href={props.loginUrl}>登录</a> : null}
+      {props.status === 401 && props.loginUrl ? <a className="auth-login-link primary" href={props.loginUrl}>{tr('workflowSidebar.denied.login')}</a> : null}
     </div>
   );
 }
 
 export function WorkflowSidebarPage(props: { target: WorkflowSidebarTarget; fetcher?: WorkflowSidebarFetch }): React.JSX.Element {
+  const tr = useT();
   const state = useSidebarPoll(props.target, props.fetcher);
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const toggle = useCallback((id: string) => setSelectedId((current) => (current === id ? null : id)), []);
-  if (state.kind === 'loading') return <section className="wfs-page"><p className="muted">加载中…</p></section>;
+  if (state.kind === 'loading') return <section className="wfs-page"><p className="muted">{tr('workflowSidebar.loading')}</p></section>;
   if (state.kind === 'denied') return <section className="wfs-page"><DeniedPanel status={state.status} loginUrl={state.loginUrl} /></section>;
   const { model } = state;
   const selected = selectedId ? model.view.nodes.find((node) => node.id === selectedId) ?? null : null;
@@ -306,17 +311,17 @@ export function WorkflowSidebarPage(props: { target: WorkflowSidebarTarget; fetc
       <header className="wfs-head">
         <h1 title={model.title}>{model.title}</h1>
         <div className="wfs-sub">
-          <span className={`v3r-pill rs-${model.view.runStatus}`}>{RUN_STATUS_LABEL[model.view.runStatus]}</span>
-          <span>{visible.filter((node) => node.status === 'done').length} / {visible.length} 节点完成</span>
-          {model.mainBotName ? <span>主 Bot：{model.mainBotName}</span> : null}
-          {model.chatUrl ? <a href={model.chatUrl} target="_blank" rel="noopener noreferrer">打开群</a> : null}
+          <span className={`v3r-pill rs-${model.view.runStatus}`}>{tr(RUN_STATUS_KEY[model.view.runStatus])}</span>
+          <span>{tr('workflowSidebar.nodesDone', { done: visible.filter((node) => node.status === 'done').length, total: visible.length })}</span>
+          {model.mainBotName ? <span>{tr('workflowSidebar.mainBot', { name: model.mainBotName })}</span> : null}
+          {model.chatUrl ? <a href={model.chatUrl} target="_blank" rel="noopener noreferrer">{tr('workflowSidebar.openGroup')}</a> : null}
         </div>
       </header>
       <div className="v3r-graph-card wfs-graph-card">
         <VerticalDag view={model.view} selectedId={selectedId} onSelect={toggle} />
         <V3Legend />
       </div>
-      {selected ? <NodeDetail model={model} node={selected} /> : <p className="muted wfs-hint">点一个节点看详情</p>}
+      {selected ? <NodeDetail model={model} node={selected} /> : <p className="muted wfs-hint">{tr('workflowSidebar.tapHint')}</p>}
       {model.view.revision ? (
         <div className="wfs-revisions"><RevisionHistory revision={model.view.revision} /></div>
       ) : null}

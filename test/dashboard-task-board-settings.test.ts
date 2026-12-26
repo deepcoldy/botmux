@@ -37,12 +37,12 @@ afterEach(async () => {
   vi.unstubAllGlobals();
 });
 
-async function mount(steward: StewardConfig, active = false) {
+async function mount(steward: StewardConfig, active = false, cliId?: string) {
   const patchBot = vi.fn((_appId: string, patch: { steward: StewardConfig }) => {
     steward = patch.steward;
     renderer!.update(element());
   });
-  const element = () => React.createElement(StewardSection, { bot: { larkAppId: 'cli_settings', steward }, patchBot, active });
+  const element = () => React.createElement(StewardSection, { bot: { larkAppId: 'cli_settings', cliId, steward }, patchBot, active });
   await act(async () => { renderer = TestRenderer.create(element()); });
   return { patchBot, saved: () => steward, setActive: (next: boolean) => { active = next; renderer!.update(element()); } };
 }
@@ -63,12 +63,71 @@ const save = () => act(async () => saveButton().props.onClick());
 describe('Dashboard task board card settings', () => {
   it('round trips explicit card settings and leaves absent settings absent on unrelated edits', () => {
     const cfg: StewardConfig = { enabled: true, boardCard: {
-      layout: 'table', columns: ['done', 'task'], collapsedStates: [], sort: 'createdAsc', threadJumpMode: 'top',
+      layout: 'table', groupBy: 'originThread', columns: ['done', 'task'], collapsedStates: [], sort: 'createdAsc', threadJumpMode: 'top',
       showStats: false, showAll: false, headerTip: ' <header> ', footerTip: 'footer\nnext',
     } };
     expect(stewardPayload(stewardFormFrom(cfg))).toEqual(cfg);
     expect(stewardPayload({ ...stewardFormFrom(cfg), taskHints: true })).toEqual({ ...cfg, taskHints: true });
     expect(stewardPayload({ ...stewardFormFrom({ enabled: true }), taskHints: true })).toEqual({ enabled: true, taskHints: true });
+  });
+
+  it('supports configuring, saving, summarizing and resetting boardCard.groupBy with compact and table layouts', async () => {
+    const tr = createDashboardTranslator('zh');
+    const h = await mount({ enabled: true, taskBoardCard: true });
+    await open();
+    expect(dropdown('boardCardGroupBy').props.value).toBe('state');
+    expect(dropdown('boardCardGroupBy').props.options.map((o: { value: string }) => o.value))
+      .toEqual(['state', 'stateAndOriginThread', 'originThread']);
+    expect(saveButton().props.disabled).toBe(true);
+
+    await choose('boardCardGroupBy', 'stateAndOriginThread');
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread' } },
+    });
+    expect(h.saved().boardCard).toEqual({ groupBy: 'stateAndOriginThread' });
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
+      .toContain(tr('botDefaults.boardCardGroupBy.stateAndOriginThread'));
+
+    await choose('boardCardGroupBy', 'originThread');
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'originThread' } },
+    });
+    expect(h.saved().boardCard).toEqual({ groupBy: 'originThread' });
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
+      .toContain(tr('botDefaults.boardCardGroupBy.originThread'));
+
+    await choose('boardCardLayout', 'table');
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'originThread', layout: 'table' } },
+    });
+    const summaryText = renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children;
+    expect(summaryText).toContain(tr('botDefaults.boardCardLayout.table'));
+    expect(summaryText).toContain(tr('botDefaults.boardCardGroupBy.originThread'));
+
+    await click('reset-board-card');
+    expect(h.saved().boardCard).toBeUndefined();
+    expect(dropdown('boardCardGroupBy').props.value).toBe('state');
+    expect(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children)
+      .toBe(tr('botDefaults.boardCardDefault'));
+  });
+
+  it('keeps legacy collapseSubtasks config when editing other settings without exposing its removed toggle', async () => {
+    const h = await mount({ enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread', collapseSubtasks: true } });
+    await open();
+
+    expect(renderer!.root.findAllByProps({ 'data-action': 'toggle-board-card-collapse-subtasks' })).toHaveLength(0);
+    expect(dropdown('boardCardGroupBy').props.value).toBe('stateAndOriginThread');
+    expect(String(renderer!.root.findByProps({ 'data-steward-card-summary': true }).props.children).split(' · ')).toHaveLength(3);
+    await choose('boardCardLayout', 'table');
+    await save();
+    expect(puts.at(-1)!.body).toEqual({
+      steward: { enabled: true, taskBoardCard: true, boardCard: { groupBy: 'stateAndOriginThread', collapseSubtasks: true, layout: 'table' } },
+    });
+    expect(h.saved().boardCard).toEqual({ groupBy: 'stateAndOriginThread', collapseSubtasks: true, layout: 'table' });
+    expect(dropdown('boardCardLayout').props.value).toBe('table');
   });
 
   it.each([undefined, null, {}])('omits empty card settings (%j) from forms and unrelated requests', boardCard => {
@@ -250,5 +309,21 @@ describe('Dashboard task board card settings', () => {
     expect(h.patchBot).not.toHaveBeenCalled();
     expect(dropdown('boardCardLayout').props.value).toBe('table');
     expect(input('boardCard-headerTip').props.value).toBe('draft');
+  });
+
+  it('shows boardSyncHook toggle cleanly for supported CLIs and renders an unsupported note for unsupported CLIs', async () => {
+    for (const cliId of ['antigravity', 'claude-code', 'seed', 'relay', 'codex', 'codex-app', 'cursor', 'grok']) {
+      await mount({ enabled: true }, false, cliId);
+      expect(action('toggle-steward-board-sync-hook').props.disabled).toBe(false);
+      expect(renderer!.root.findAllByProps({ 'data-board-sync-unsupported': true })).toHaveLength(0);
+      await act(async () => renderer!.unmount());
+      renderer = undefined;
+    }
+
+    await mount({ enabled: true }, false, 'opencode');
+    expect(action('toggle-steward-board-sync-hook').props.disabled).toBe(false);
+    const notes = renderer!.root.findAllByProps({ 'data-board-sync-unsupported': true });
+    expect(notes).toHaveLength(1);
+    expect(String(notes[0]!.props.children)).toContain('OpenCode');
   });
 });

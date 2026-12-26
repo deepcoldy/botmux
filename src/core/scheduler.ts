@@ -37,6 +37,7 @@ import type {
   ScheduleMessageTriggerAttachment,
 } from '../types.js';
 import { parseChineseCronStep } from './schedule-cron-step.js';
+import { parseEnglishSchedule } from './schedule-english-nl.js';
 import { parseScheduleRunAsClaim } from './schedule-run-as.js';
 import { assertScheduleTaskGeneration, scheduleTaskAuthorizationFingerprint } from './schedule-task-generation.js';
 import {
@@ -598,12 +599,17 @@ function authorityAppId(appId?: string): string | undefined {
   return appId ?? ownerAppId ?? (typeof getScope === 'function' ? getScope() ?? undefined : undefined);
 }
 
-function runtimeTasks(): ScheduledTask[] {
+function runtimeTasks(strict = false): ScheduledTask[] {
+  if (strict) assertScheduleAuthorityAvailable();
   if (authorityUnavailable) return [];
-  if (!authorityStore) return scheduleStore.listTasks();
   const appId = authorityAppId();
-  if (!appId || !authorityStore.isInitialized(appId)) return scheduleStore.listTasks();
-  return authorityStore.listTasks(appId);
+  if (authorityStore && appId && authorityStore.isInitialized(appId)) return authorityStore.listTasks(appId);
+  return strict ? scheduleStore.listTasksStrict() : scheduleStore.listTasks();
+}
+
+/** For displays that must distinguish an unavailable inventory from zero tasks. */
+export function getRuntimeTasksStrict(): ScheduledTask[] {
+  return runtimeTasks(true);
 }
 
 /** Every task of this daemon's bot as the daemon executes it (authority rows
@@ -2215,6 +2221,22 @@ export function parseSchedule(input: string): ParsedSchedule {
     return { kind: 'once', runAt, display: `once in ${s}` };
   }
 
+  // English NL: "every day at 9:00", "daily at 09:30", "weekdays at 9:00",
+  // "every monday at 9:00", "every hour", "in 30 minutes", "tomorrow at 9:00"
+  const en = parseEnglishSchedule(s);
+  if (en && !en.rest) {
+    if (en.kind === 'cron') {
+      const parsed = validatedCronPS(en.expr, en.display);
+      if (parsed) return parsed;
+    } else if (en.kind === 'once_offset') {
+      const runAt = new Date(Date.now() + en.ms).toISOString();
+      return { kind: 'once', runAt, display: `once ${en.display}` };
+    } else if (en.kind === 'once_tomorrow') {
+      const d = zonedTomorrowAt(scheduleTimeZone(), en.hour, en.minute);
+      return { kind: 'once', runAt: d.toISOString(), display: en.display };
+    }
+  }
+
   throw new Error(`invalid schedule '${input}'. Use '30m' / 'every 2h' / '0 9 * * *' / '2026-05-01T10:00' / 每日17:50`);
 }
 
@@ -2239,16 +2261,34 @@ interface ParseNLResult {
  * handler where user types e.g. "/schedule 每日17:50 帮我看看AI新闻".
  */
 export function parseNaturalSchedule(input: string): ParseNLResult | null {
-  const zh = parseChineseSchedule(input.trim());
-  if (!zh) return null;
+  const trimmed = input.trim();
+  const zh = parseChineseSchedule(trimmed);
+  let parsed: ParsedSchedule | null = zh?.parsed ?? null;
+  let rest = zh?.rest ?? '';
+
+  if (!parsed) {
+    const en = parseEnglishSchedule(trimmed);
+    if (!en || !en.rest) return null;
+    if (en.kind === 'cron') {
+      parsed = validatedCronPS(en.expr, en.display);
+    } else if (en.kind === 'once_offset') {
+      const runAt = new Date(Date.now() + en.ms).toISOString();
+      parsed = { kind: 'once', runAt, display: `once ${en.display}` };
+    } else if (en.kind === 'once_tomorrow') {
+      const d = zonedTomorrowAt(scheduleTimeZone(), en.hour, en.minute);
+      parsed = { kind: 'once', runAt: d.toISOString(), display: en.display };
+    }
+    if (!parsed) return null;
+    rest = en.rest;
+  }
 
   // Clean prompt: remove leading connectors and quotes
-  let prompt = zh.rest.replace(/^[给帮]我\s*/, '').trim();
+  let prompt = rest.replace(/^[给帮]我\s*/, '').trim();
   prompt = prompt.replace(/^["'"「](.+?)["'"」]$/, '$1').trim();
   if (!prompt) return null;
 
   const name = prompt.length > 20 ? prompt.substring(0, 20) + '...' : prompt;
-  return { parsed: zh.parsed, prompt, name };
+  return { parsed, prompt, name };
 }
 
 function extractExecutionPositionModifier(prompt: string): {

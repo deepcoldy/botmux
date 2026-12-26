@@ -30,6 +30,7 @@ import {
   type IdleCleanupHours,
 } from '../session-cleanup.js';
 import { mountReactPage, type PageDisposer } from './react-mount.js';
+import { formatDashboardActionError } from './dashboard-action-error.js';
 import { DocCommentFailures } from './doc-comment-failures.js';
 import { useStoreSelector, useT } from './react-hooks.js';
 import { copyText } from './clipboard.js';
@@ -99,7 +100,7 @@ import { selectHistoryPreloadCandidates, SESSION_HISTORY_IDLE_PRELOAD_LIMIT } fr
 import type { HistoryReaction, HistoryState } from './session-history/types.js';
 export { useSessionHistoryState } from './session-history/useSessionHistoryState.js';
 import { CreateActionButton, DropdownMenu, IconTip, LoadingState } from './dashboard-components.js';
-import { LoadFailureNotice, type LoadFailure } from './load-failure.js';
+import { LoadFailureNotice, loadFailureText, readActionJson, workbenchScopeDenialText, type LoadFailure } from './load-failure.js';
 import {
   filterMentionBots,
   findMentionTrigger,
@@ -544,6 +545,56 @@ function CopyButton(props: { value: string }): React.JSX.Element {
       {copied ? t('sessions.copied') : t('sessions.copy')}
     </button>
   );
+}
+
+export type SessionLocateResult =
+  | { ok: true }
+  | { ok: false; failure: 'network' }
+  | {
+    ok: false;
+    failure: 'http';
+    status: number;
+    body: unknown;
+    /** 401 + x-botmux-auth-scope: workbench 时的窄身份引导文案；普通 Dashboard 401 为 undefined。 */
+    workbenchDenial?: string;
+  };
+
+/**
+ * POST /locate 并分类结果。响应体下载断流（HTTP 头已到、body 中断）归为
+ * network，避免调用方用 `.json().catch(() => ({}))` 把它误报成 HTTP 200。
+ * workbench 窄身份 401 单独保留文案：全局 fetch 守卫对该 scope 返回 ignore，
+ * 不会弹登录浮层，调用方的 toast 是唯一反馈来源。
+ */
+export async function requestSessionLocate(
+  sessionId: string,
+  headers: Record<string, string>,
+): Promise<SessionLocateResult> {
+  const r = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/locate`, { method: 'POST', headers });
+  const workbenchDenial = workbenchScopeDenialText(r);
+  // 401 的分类只依赖状态码与响应头；即使响应体下载断流（json() reject），也不能
+  // 提前归为 network：workbench 窄身份会丢失管理登录指引，普通 Dashboard 401 还会
+  // 与全局登录浮层重复提示。
+  if (r.status === 401) {
+    const read = await readActionJson(r);
+    return {
+      ok: false,
+      failure: 'http',
+      status: 401,
+      body: read.kind === 'json' ? read.body : undefined,
+      workbenchDenial,
+    };
+  }
+  const read = await readActionJson(r);
+  if (read.kind === 'network') return { ok: false, failure: 'network' };
+  const body = read.body as any;
+  if (r.ok && body?.ok) return { ok: true };
+  return {
+    ok: false,
+    failure: 'http',
+    status: r.status,
+    body,
+    workbenchDenial,
+  };
 }
 
 function LocateButton(props: { row: any; locateSession: (row: any) => Promise<boolean>; className?: string }): React.JSX.Element {
@@ -2163,9 +2214,9 @@ export function CreateSessionDialog(props: {
         } else {
           props.onSuccess(body);
         }
-      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${body?.error ?? r.status}`), { kind: 'error' });
+      } else if (r.status !== 401) toast(feedback(`${t('sessions.create.failed')}: ${formatDashboardActionError(t, body, r.status)}`), { kind: 'error' });
     } catch (e) {
-      toast(feedback(`${t('sessions.create.failed')}: ${e}`), { kind: 'error' });
+      toast(feedback(`${t('sessions.create.failed')}: ${formatDashboardActionError(t, e)}`), { kind: 'error' });
     } finally {
       if (opening.current === submittedOpening) setSubmitting(false);
     }
@@ -2761,14 +2812,14 @@ export function SessionsPage(): React.JSX.Element {
         row.kanbanColumnAt = prev.columnAt;
         row.kanbanPosition = prev.position;
         refresh();
-        if (r.status !== 401) toast(`${t('sessions.kanban.moveFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.kanban.moveFail')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
       }
     } catch (e) {
       row.kanbanColumn = prev.column;
       row.kanbanColumnAt = prev.columnAt;
       row.kanbanPosition = prev.position;
       refresh();
-      toast(`${t('sessions.kanban.moveFail')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.kanban.moveFail')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
     }
   }, [refresh]);
 
@@ -2808,13 +2859,13 @@ export function SessionsPage(): React.JSX.Element {
         row.title = prevTitle;
         row.titleSource = prevSource;
         refresh();
-        if (r.status !== 401) toast(`${t('sessions.kanban.renameFail')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.kanban.renameFail')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
       }
     } catch (e) {
       row.title = prevTitle;
       row.titleSource = prevSource;
       refresh();
-      toast(`${t('sessions.kanban.renameFail')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.kanban.renameFail')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
     }
   }, [refresh]);
 
@@ -2824,20 +2875,31 @@ export function SessionsPage(): React.JSX.Element {
     // do NOT imperatively mutate the button here — the board's locate button renders
     // its icon via dangerouslySetInnerHTML and a textContent write permanently wipes it.
     try {
-      const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/locate`, { method: 'POST', headers: controlCsrfHeaders() });
-      const body = await r.json();
-      if (body.ok) return true;
-      toast(`Locate failed: ${body.error ?? r.status}`, { kind: 'error' });
+      const result = await requestSessionLocate(row.sessionId, controlCsrfHeaders());
+      if (result.ok) return true;
+      if (result.failure === 'network') {
+        toast(`${t('sessions.locateFailed')}: ${loadFailureText({ kind: 'network' })}`, { kind: 'error' });
+        return false;
+      }
+      if (result.status === 401) {
+        // 普通 Dashboard 401 由全局 fetch 守卫弹登录浮层，这里不重复提示；
+        // Workbench 窄身份 401 被全局守卫 ignore，必须在此给出换管理登录的指引。
+        if (result.workbenchDenial) {
+          toast(`${t('sessions.locateFailed')}: ${result.workbenchDenial}`, { kind: 'error' });
+        }
+        return false;
+      }
+      toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, result.body, result.status)}`, { kind: 'error' });
       return false;
     } catch (e) {
-      toast(`Locate error: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.locateFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     }
   }, []);
 
   const closeSession = useCallback(async (row: any, closeBtn?: HTMLButtonElement): Promise<boolean> => {
     if (!sessionSupports(row, 'close')) return false;
-    if (!await confirm({ title: '关闭会话', message: t('sessions.closeConfirm'), danger: true })) return false;
+    if (!await confirm({ title: t('sessions.close'), message: t('sessions.closeConfirm'), danger: true })) return false;
     if (closeBtn) closeBtn.disabled = true;
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/close`, { method: 'POST', ...providerMutationOptions(row) });
@@ -2846,7 +2908,7 @@ export function SessionsPage(): React.JSX.Element {
         if (body?.error === 'close_admission_busy' && typeof body.message === 'string') {
           toast(body.message, { kind: 'warning' });
         } else if (r.status !== 401) {
-          toast(`Close failed: ${body?.error ?? r.status}`, { kind: 'error' });
+          toast(`${t('sessions.closeFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
         }
         return false;
       }
@@ -2861,11 +2923,10 @@ export function SessionsPage(): React.JSX.Element {
       // moment the operator can be told.
       const residual = parseCloseResidual(body);
       if (residual) {
+        const detail = describeCloseResidual(residual);
         toast(closeResidualIsLocal(residual)
-          ? `⚠️ Closed locally, but a credentialed host subtree could NOT be proven terminated: `
-            + `${describeCloseResidual(residual)}. The remote session WAS cancelled — inspect the local host process.`
-          : `⚠️ Closed locally, but the remote session was NOT cancelled: `
-            + `${describeCloseResidual(residual)} — manual cleanup required.`, { kind: 'warning' });
+          ? t('sessions.closeResidualLocal', { detail })
+          : t('sessions.closeResidualRemote', { detail }), { kind: 'warning' });
       }
       setSelected(prev => {
         const next = new Set(prev);
@@ -2875,7 +2936,7 @@ export function SessionsPage(): React.JSX.Element {
       refresh();
       return true;
     } catch (e) {
-      toast(`Close error: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.closeFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (closeBtn) closeBtn.disabled = false;
@@ -2899,7 +2960,7 @@ export function SessionsPage(): React.JSX.Element {
       if (!r.ok || body?.ok === false) {
         row.locked = prev;
         refresh();
-        if (r.status !== 401) toast(`${t('sessions.lockFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.lockFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
         return false;
       }
       row.locked = !!body.locked;
@@ -2908,7 +2969,7 @@ export function SessionsPage(): React.JSX.Element {
     } catch (e) {
       row.locked = prev;
       refresh();
-      toast(`${t('sessions.lockFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.lockFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (btn) btn.disabled = false;
@@ -2918,7 +2979,7 @@ export function SessionsPage(): React.JSX.Element {
   const restartSession = useCallback(async (row: any, restartBtn?: HTMLButtonElement): Promise<boolean> => {
     if (!sessionSupports(row, 'restart')) return false;
     if (restartCooldownIds.current.has(row.sessionId)) return false;
-    if (!await confirm({ title: '重启会话', message: restartConfirmMessage(row), danger: true })) return false;
+    if (!await confirm({ title: t('sessions.restartConfirmTitle'), message: restartConfirmMessage(row), danger: true })) return false;
     if (restartBtn) restartBtn.disabled = true;
     try {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/restart`, { method: 'POST', ...providerMutationOptions(row) });
@@ -2931,7 +2992,7 @@ export function SessionsPage(): React.JSX.Element {
       window.setTimeout(() => restartCooldownIds.current.delete(row.sessionId), 5000);
       return true;
     } catch (e) {
-      toast(`${t('sessions.restartFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.restartFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (restartBtn) restartBtn.disabled = false;
@@ -2950,7 +3011,7 @@ export function SessionsPage(): React.JSX.Element {
       }
       return true;
     } catch (e) {
-      toast(`${t('sessions.resumeFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.resumeFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (button) button.disabled = false;
@@ -2964,12 +3025,12 @@ export function SessionsPage(): React.JSX.Element {
       const r = await fetch(`/api/sessions/${encodeURIComponent(row.sessionId)}/start`, { method: 'POST', ...providerMutationOptions(row) });
       const body = await r.json().catch(() => ({}));
       if (!r.ok || body.ok === false) {
-        if (r.status !== 401) toast(`${t('sessions.create.startFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.create.startFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
         return false;
       }
       return true;
     } catch (e) {
-      toast(`${t('sessions.create.startFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.create.startFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       return false;
     } finally {
       if (button) button.disabled = false;
@@ -3042,7 +3103,7 @@ export function SessionsPage(): React.JSX.Element {
     const targets = selectedRows.filter(row => sessionSupports(row, 'close'));
     const ids = targets.map(row => row.sessionId);
     if (ids.length === 0) return;
-    if (!await confirm({ title: '关闭会话', message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
+    if (!await confirm({ title: t('sessions.close'), message: t('sessions.closeBulkConfirm', { count: ids.length }), danger: true })) return;
     setBulkCloseProgress({ done: 0, total: ids.length });
     let done = 0;
     const confirmed = new Set<string>();
@@ -3113,8 +3174,11 @@ export function SessionsPage(): React.JSX.Element {
       // entirely silent and the operator believes everything is gone. Kind-neutral
       // (a batch can mix a surviving remote session and a local host subtree); each
       // label already states which.
-      toast(`⚠️ ${residualIds.length}/${ids.length} closed locally but left a residual `
-        + `requiring manual cleanup: ${residualIds.join(', ')}`, { kind: 'warning' });
+      toast(t('sessions.closeBulkResidual', {
+        count: residualIds.length,
+        total: ids.length,
+        detail: residualIds.join(', '),
+      }), { kind: 'warning' });
     }
   }, [refresh, selectedRows]);
 
@@ -3185,7 +3249,7 @@ export function SessionsPage(): React.JSX.Element {
       });
       const body = await r.json().catch(() => ({}));
       if (!r.ok) {
-        if (r.status !== 401) toast(`${t('sessions.idleCleanupFailed')}: ${body?.error ?? r.status}`, { kind: 'error' });
+        if (r.status !== 401) toast(`${t('sessions.idleCleanupFailed')}: ${formatDashboardActionError(t, body, r.status)}`, { kind: 'error' });
         setIdleCleanupStatus('');
         return;
       }
@@ -3212,12 +3276,14 @@ export function SessionsPage(): React.JSX.Element {
         // while some rows left a residual (a remote session still running, or a
         // local host subtree not proven terminated) needing manual cleanup.
         // Kind-neutral: a batch can mix both, and each label already says which.
-        toast(`⚠️ ${idleResiduals.length} session(s) closed locally but left a residual `
-          + `requiring manual cleanup: ${idleResiduals.join(', ')}`, { kind: 'warning' });
+        toast(t('sessions.idleCleanupResidual', {
+          count: idleResiduals.length,
+          detail: idleResiduals.join(', '),
+        }), { kind: 'warning' });
       }
       refresh();
     } catch (e) {
-      toast(`${t('sessions.idleCleanupFailed')}: ${e}`, { kind: 'error' });
+      toast(`${t('sessions.idleCleanupFailed')}: ${formatDashboardActionError(t, e)}`, { kind: 'error' });
       setIdleCleanupStatus('');
     } finally {
       setIdleCleanupBusy(false);

@@ -52,6 +52,7 @@ import {
   openPendingMulti,
   clearPending,
   claimThrottleNotice,
+  MAX_HELD_GRANT_MESSAGES,
   _resetForTest as _resetGrantPending,
   _simulateRestartForTest,
 } from '../src/im/lark/grant-pending.js';
@@ -279,14 +280,89 @@ describe('maybeSendGrantRequestCard — bot sender while the request is throttle
     expect((claim.heldMessages ?? []).map(m => m.message.message_id)).toEqual(['om_b2', 'om_b3']);
   });
 
-  it('a human sender is unchanged: one notice, nothing held', async () => {
+  it('a human sender follow-up while pending is held in arrival order and replayed on approval (no misleading drop notice)', async () => {
     registerRestrictedBot();
+    const humanEvent = (id: string) => ({
+      message: { message_id: id, chat_id: GROUP, chat_type: 'group', content: `{"text":"follow-up ${id}"}` },
+      sender: { sender_id: { open_id: REQUESTER }, sender_type: 'user' },
+    });
+
+    // Case 1: in-group self-request card (shownToRequester: true) — follow-up messages
+    // must be held instead of silently dropped while waiting for owner approval.
+    const firstOutcome = await maybeSendGrantRequestCard(APP, groupMsg('om_h1'), GROUP, REQUESTER, humanEvent('om_h1'), asHuman);
+    expect(firstOutcome).toBe('card_sent');
+    const secondOutcome = await maybeSendGrantRequestCard(APP, groupMsg('om_h2'), GROUP, REQUESTER, humanEvent('om_h2'), asHuman);
+    const dupOutcome = await maybeSendGrantRequestCard(APP, groupMsg('om_h2'), GROUP, REQUESTER, humanEvent('om_h2'), asHuman);
+    const thirdOutcome = await maybeSendGrantRequestCard(APP, groupMsg('om_h3'), GROUP, REQUESTER, humanEvent('om_h3'), asHuman);
+    expect(secondOutcome).toBe('held');
+    expect(dupOutcome).toBe('held');
+    expect(thirdOutcome).toBe('held');
+    expect(replies().map(c => [c[1], c[3]])).toEqual([['om_h1', 'interactive']]);
+
+    // Survives a daemon restart and replays trigger + follow-ups in arrival order.
+    const nonce = String(replies()[0]![2]).match(/nonce[^0-9a-z]{1,12}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/)?.[1];
+    _simulateRestartForTest();
+    const claim = claimPendingGrant(APP, GROUP, [REQUESTER], nonce ?? '');
+    expect(claim.ok).toBe(true);
+    if (!claim.ok) return;
+    expect(claim.messageData?.message?.message_id).toBe('om_h1');
+    expect((claim.heldMessages ?? []).map(m => m.message.message_id)).toEqual(['om_h2', 'om_h3']);
+  });
+
+  it('an edited held message re-entering the gate is replaced in place and stays silent (no throttle notice)', async () => {
+    registerRestrictedBot();
+    const eventWith = (id: string, text: string) => ({
+      message: { message_id: id, chat_id: GROUP, chat_type: 'group', content: `{"text":"${text}"}` },
+      sender: { sender_id: { open_id: REQUESTER }, sender_type: 'user' },
+    });
+
+    const first = await maybeSendGrantRequestCard(APP, groupMsg('om_e1'), GROUP, REQUESTER, eventWith('om_e1', 'before edit'), asHuman);
+    expect(first).toBe('card_sent');
+    // 编辑后的同一消息经 updated_v1 回读重入：判定为 updated 并按 held 收口，不发提示。
+    const edited = await maybeSendGrantRequestCard(APP, groupMsg('om_e1'), GROUP, REQUESTER, eventWith('om_e1', 'after edit'), asHuman);
+    expect(edited).toBe('held');
+    expect(replies()).toHaveLength(1);
+
+    const nonce = String(replies()[0]![2]).match(/nonce[^0-9a-z]{1,12}([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/)?.[1];
+    const claim = claimPendingGrant(APP, GROUP, [REQUESTER], nonce ?? '');
+    expect(claim.ok).toBe(true);
+    if (claim.ok) expect(claim.messageData.message.content).toContain('after edit');
+  });
+
+  it('human follow-up on an owner /grant card or DM-forwarded request is held; falls back to notice only when full or denied', async () => {
+    registerRestrictedBot();
+    const humanEvent = (id: string) => ({
+      message: { message_id: id, chat_id: GROUP, chat_type: 'group', content: `{"text":"msg ${id}"}` },
+      sender: { sender_id: { open_id: REQUESTER }, sender_type: 'user' },
+    });
     const nonce = openPendingMulti(APP, GROUP, [REQUESTER], 3, undefined, 60_000);
     markPendingDelivered(APP, GROUP, [REQUESTER], nonce);
-    await maybeSendGrantRequestCard(APP, groupMsg('om_h2'), GROUP, REQUESTER, botEvent('om_h2'), asHuman);
-    expect(replies().map(c => [c[1], c[2]])).toEqual([['om_h2', pendingText()]]);
+
+    // Up to MAX_HELD_GRANT_MESSAGES follow-ups are held without sending the misleading "won't process" notice.
+    for (let i = 0; i < MAX_HELD_GRANT_MESSAGES; i++) {
+      const outcome = await maybeSendGrantRequestCard(APP, groupMsg(`om_hf_${i}`), GROUP, REQUESTER, humanEvent(`om_hf_${i}`), asHuman);
+      expect(outcome).toBe('held');
+    }
+    expect(replies()).toHaveLength(0);
+
+    // Once the hold queue is full, fall back to the one-time throttle notice for humans.
+    const overflow = await maybeSendGrantRequestCard(APP, groupMsg('om_hf_over1'), GROUP, REQUESTER, humanEvent('om_hf_over1'), asHuman);
+    expect(overflow).toBe('throttle_notice_sent');
+    expect(replies().map(c => [c[1], c[2]])).toEqual([['om_hf_over1', pendingText()]]);
+    const overflow2 = await maybeSendGrantRequestCard(APP, groupMsg('om_hf_over2'), GROUP, REQUESTER, humanEvent('om_hf_over2'), asHuman);
+    expect(overflow2).toBe('throttled_silent');
+
+    // Held messages are still intact until claimed or denied.
     const claim = claimPendingGrant(APP, GROUP, [REQUESTER], nonce);
-    expect(claim.ok && claim.heldMessages).toBeUndefined();
+    expect(claim.ok).toBe(true);
+    if (!claim.ok) return;
+    expect(claim.heldMessages).toHaveLength(MAX_HELD_GRANT_MESSAGES);
+
+    // After denial, follow-ups with messageData are NOT held and get the one-time denied notice.
+    markDenied(APP, GROUP, REQUESTER);
+    const deniedOutcome = await maybeSendGrantRequestCard(APP, groupMsg('om_hd_1'), GROUP, REQUESTER, humanEvent('om_hd_1'), asHuman);
+    expect(deniedOutcome).toBe('throttle_notice_sent');
+    expect(replies().at(-1)?.slice(0, 3)).toEqual([APP, 'om_hd_1', deniedText()]);
   });
 
   it('a bot message that cannot be held (request just denied) is logged instead of vanishing', async () => {

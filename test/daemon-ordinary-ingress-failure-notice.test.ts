@@ -28,7 +28,7 @@ import { putDocSubscription, type DocSubscription } from '../src/services/doc-su
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 
 const mocks = vi.hoisted(() => {
-  const dataDir = `${process.env.TMPDIR ?? '/tmp'}/botmux-ingress-notice-${process.pid}`;
+  const dataDir = `${process.env.TMPDIR ?? '/tmp'}/botmux-ingress-notice-${crypto.randomUUID()}`;
   process.env.SESSION_DATA_DIR = dataDir;
   process.env.BOTS_CONFIG = `${dataDir}/bots.json`;
   delete process.env.BOTMUX_SESSION_ID;
@@ -207,6 +207,8 @@ import { mkdirSync, readFileSync } from 'node:fs';
 import { EventEmitter } from 'node:events';
 
 import { getBot, registerBot } from '../src/bot-registry.js';
+import { handleCardAction } from '../src/im/lark/card-handler.js';
+import { truncateUtf8Bytes } from '../src/im/lark/session-model-picker.js';
 import { sessionKey } from '../src/core/types.js';
 import {
   __testOnly_activeSessions as activeSessions,
@@ -241,6 +243,7 @@ import {
 import { noteReforkTurnStarted } from '../src/core/refork-turn-start.js';
 import { XpiSharedCwdQueueFullError } from '../src/core/xpi-shared-cwd-admission.js';
 import { MissingWorkingDirError } from '../src/core/working-dir-recovery.js';
+import { ExistingAppServerAdoptRequiredError } from '../src/core/existing-app-server.js';
 import {
   findPendingAskByAnchor,
   setCardDispatcher,
@@ -1188,6 +1191,30 @@ describe('ordinary ingress terminal failure → actionable notice', () => {
     expect(ctx.ingressAdmission.admitted).toBe(false);
     expect(repliedText()).toContain(tr('daemon.xpi_shared_cwd_queue_full', undefined, localeForBot(APP)));
   });
+
+  it.each([
+    ['codex', 'Codex App'],
+    ['antigravity', 'Antigravity'],
+  ] as const)(
+    'replies with /adopt guidance instead of the generic resend notice for %s adopt-only bots',
+    async (target, label) => {
+      const anchor = `om_thread_adopt_${target}`;
+      const ctx = makeCtx(anchor, `om_msg_adopt_${target}`);
+      ctx.ingressAdmission = { admitted: false };
+      const error = new ExistingAppServerAdoptRequiredError(
+        target,
+        `this BotMux bot attaches only to an existing ${label} conversation; use /adopt first`,
+      );
+
+      await expect(notifyOrdinaryIngressFailure(ctx, error)).rejects.toBe(error);
+
+      expect(ctx.ingressAdmission.admitted).toBe(false);
+      expect(repliedText()).toContain(
+        tr('daemon.existing_app_server_adopt_required', { target: label }, localeForBot(APP)),
+      );
+      expect(repliedText()).not.toContain(expectedNotice());
+    },
+  );
 
   it('terminalises historical XPI records without notifying when the switch is off', async () => {
     const previousXpi = process.env.BOTMUX_XPI_ENABLED;
@@ -3352,15 +3379,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     expect(ds.session.pendingRepoSetup?.turnId).toBe('om_msg_pr2');
   });
 
-  // A failing repo card used to escape this handler and land here as an
-  // "admitted, do not resend" notice. That was the least-bad reading of a wedge:
-  // the turn was durably staged behind a picker that did not exist, so every
-  // follow-up hit 「请先在上方卡片中选择仓库」 and a restart re-published the same
-  // card. The publish sites now degrade instead — no picker means fork with the
-  // default cwd — so the turn actually runs. The invariant this case was written
-  // for still holds and is what it now pins: a failed card never advises a
-  // resend and never duplicates the queue item.
-  it('new topic staged + queued durably: a failing repo card degrades to a working session instead of wedging', async () => {
+  it('a failing startup form keeps the opening staged without forking or asking for a resend', async () => {
     const anchor = 'om_msg_nt_admitted';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3378,15 +3397,135 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await handleNewTopic(makeEventData(anchor, 'start a durable task'), makeCtx(anchor, anchor));
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({ requiresConfirmation: true, turnId: anchor });
     expect(ds?.repoCardMessageId).toBeUndefined();
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
     expect(repliedText()).not.toContain(chooseRepoNotice());
     expect(readFileSync(`${mocks.dataDir}/queues/${anchor}.jsonl`, 'utf-8').split('\n').filter(Boolean)).toHaveLength(1);
+
+    mocks.replyMessage.mockResolvedValue('om_reopened_startup');
+    const repoMessageId = 'om_reopen_form';
+    await handleThreadReply(makeEventData(repoMessageId, '/repo', anchor), makeCtx(anchor, repoMessageId));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+    expect(ds.pendingRepo).toBe(true);
+    const restartMessageId = 'om_restart_unconfirmed';
+    await handleThreadReply(makeEventData(restartMessageId, '/restart', anchor), makeCtx(anchor, restartMessageId));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+  });
+
+  it('lets only the talk-only topic owner reopen a failed startup form with /repo', async () => {
+    const bot = getBot(APP);
+    bot.config.allowedUsers = ['ou_admin'];
+    bot.resolvedAllowedUsers = ['ou_admin'];
+    bot.config.p2pOpen = true;
+    const anchor = 'om_talk_only_startup';
+    mocks.scanMultipleProjects.mockReturnValue([
+      { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
+    ] as any);
+    mocks.replyMessage.mockImplementation(async (...args: any[]) => {
+      if (args[3] === 'interactive') throw new Error('lark card send failure');
+      return 'om_reply';
+    });
+    mocks.sendMessage.mockImplementation(async (...args: any[]) => {
+      if (args[3] === 'interactive') throw new Error('lark card send failure');
+      return 'om_top';
+    });
+    await handleNewTopic(makeEventData(anchor, 'start as talk only'), { ...makeCtx(anchor, anchor), chatType: 'p2p' as const });
+    const ds: any = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup?.requiresConfirmation).toBe(true);
+    expect(ds?.repoCardMessageId).toBeUndefined();
+
+    mocks.replyMessage.mockResolvedValue('om_reopened_startup');
+    await handleThreadReply(makeEventData('om_talk_only_reopen', '/repo', anchor), { ...makeCtx(anchor, 'om_talk_only_reopen'), chatType: 'p2p' as const });
+    expect(repliedText()).not.toContain(tr('daemon.cmd_allowed_users_only', { cmd: '/repo' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+
+    const other = makeEventData('om_talk_only_other', '/repo', anchor);
+    other.sender.sender_id.open_id = 'ou_other_talk_only';
+    await handleThreadReply(other, { ...makeCtx(anchor, 'om_talk_only_other'), chatType: 'p2p' as const });
+    expect(mocks.replyMessage.mock.calls.at(-1)?.[2]).toBe(tr('daemon.cmd_allowed_users_only', { cmd: '/repo' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+
+    await handleThreadReply(makeEventData('om_talk_only_restart', '/restart', anchor), { ...makeCtx(anchor, 'om_talk_only_restart'), chatType: 'p2p' as const });
+    expect(mocks.replyMessage.mock.calls.at(-1)?.[2]).toBe(tr('daemon.cmd_allowed_users_only', { cmd: '/restart' }, localeForBot(APP)));
+    expect(ds.repoCardMessageId).toBe('om_reopened_startup');
+  });
+
+  it.each([
+    ['ordinary message', 'start in the empty workspace', false],
+    ['bare /t', '/t', false],
+    ['initial passthrough command', '/goal ship the fix', false],
+    ['first reply', 'open from a reply', true],
+  ] as const)('offers model confirmation for an empty workspace from %s', async (kind, content, reply) => {
+    const bot = getBot(APP);
+    bot.config.workingDir = mocks.dataDir;
+    bot.config.customModels = ['choose-me'];
+    bot.config.customModelsOnly = true;
+    const anchor = 'om_empty_workspace';
+    const messageId = reply ? 'om_empty_workspace_reply' : anchor;
+    const event = makeEventData(messageId, content, reply ? anchor : undefined);
+    const ctx = makeCtx(anchor, messageId);
+    await (reply ? handleThreadReply(event, ctx) : handleNewTopic(event, ctx));
+
+    const ds = activeSessions.get(sessionKey(anchor, APP));
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({ requiresConfirmation: true, turnId: messageId });
+    if (kind === 'initial passthrough command') expect(ds?.session.pendingRepoSetup?.rawInput).toBe(content);
+    expect(ds?.repoCardMessageId).toBeTruthy();
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
+
+    const calls: unknown[][] = [...mocks.replyMessage.mock.calls, ...mocks.sendMessage.mock.calls];
+    const card = calls.find(call => call[3] === 'interactive');
+    expect(card).toBeDefined();
+    const elements = JSON.parse(String(card?.[2])).body.elements[0].elements;
+    expect(elements).toContainEqual(expect.objectContaining({
+      tag: 'div', text: { tag: 'plain_text', content: expect.stringContaining(truncateUtf8Bytes(mocks.dataDir, 100)) },
+    }));
+    expect(elements).toContainEqual(expect.objectContaining({ name: 'topic_start_model', tag: 'select_static' }));
+    const names = elements.map((element: { name?: string }) => element.name);
+    expect(names).not.toContain('topic_start_repo');
+    expect(names).not.toContain('topic_start_worktree_repos');
+
+    const submit = elements.find((element: { name?: string }) => element.name === 'topic_start_submit');
+    expect(submit?.action_type).toBe('form_submit');
+    const cardEvent = {
+      operator: { open_id: OWNER },
+      action: { value: submit.value, form_value: { topic_start_model: 'choose-me' } },
+      context: { open_message_id: ds?.repoCardMessageId },
+    };
+    mocks.forkWorker.mockImplementationOnce(runtime => {
+      expect(runtime.session.modelPin?.model).toBe('choose-me');
+      expect(mocks.getSession(runtime.session.sessionId)?.modelPin?.model).toBe('choose-me');
+    });
+    const deps = { activeSessions, sessionReply: async () => 'om_confirmed', lastRepoScan: new Map() };
+    await handleCardAction(cardEvent, deps, APP);
+    await handleCardAction(cardEvent, deps, APP);
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds?.pendingRepo).toBe(false);
+  });
+
+  it.each(['fixed workspace', 'unsupported CLI', 'explicit model'] as const)('starts directly with %s', async (kind) => {
+    const bot = getBot(APP);
+    bot.config.workingDir = mocks.dataDir;
+    if (kind === 'fixed workspace') bot.config.defaultWorkingDir = mocks.dataDir;
+    if (kind === 'unsupported CLI') bot.config.cliId = 'dsh-tui';
+    const anchor = 'om_empty_workspace_direct';
+    const content = kind === 'explicit model' ? '/t /model sonnet run the task' : 'run the task';
+    await handleNewTopic(makeEventData(anchor, content), makeCtx(anchor, anchor));
+
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(activeSessions.get(sessionKey(anchor, APP))?.repoCardMessageId).toBeUndefined();
+    if (kind === 'explicit model') {
+      expect(activeSessions.get(sessionKey(anchor, APP))?.session.modelPin?.model).toBe('sonnet');
+    }
   });
 
   it('keeps the real new-topic handler pending until marginal admission reaches a terminal decision', async () => {
+    getBot(APP).config.defaultWorkingDir = mocks.dataDir;
     const anchor = 'om_primary_marginal_handler';
     const ctx = makeCtx(anchor, anchor);
     const queuePostAdmissionOutput = vi.fn();
@@ -3424,10 +3563,7 @@ describe('durable admission then failing status reply → no resend advice (PR #
     }));
   });
 
-  // 同一降级的另外两个发卡点。三处的 fallback 各自不同（raw passthrough 走
-  // forkReservedInitialRawSession，auto-create 走 noteTurnReceived +
-  // forkReservedInitialSession），所以分别钉住，避免只在一处补了兜底。
-  it('initial raw passthrough: a failing repo card runs the command on the default cwd', async () => {
+  it('initial raw passthrough: a failing startup form retains the command for confirmation', async () => {
     const anchor = 'om_msg_raw_passthrough';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3445,15 +3581,16 @@ describe('durable admission then failing status reply → no resend advice (PR #
     await handleNewTopic(makeEventData(anchor, '/goal ship the fix'), makeCtx(anchor, anchor));
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
     expect(ds?.repoCardMessageId).toBeUndefined();
-    // The raw command survives the degradation — it is what gets executed.
-    expect(ds?.pendingRawInput).toBe('/goal ship the fix');
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({
+      requiresConfirmation: true, rawInput: '/goal ship the fix',
+    });
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
   });
 
-  it('thread auto-create: a failing repo card forks the new session on the default cwd', async () => {
+  it('thread auto-create: a failing startup form keeps the first reply pending', async () => {
     const anchor = 'om_autocreate_root';
     mocks.scanMultipleProjects.mockReturnValue([
       { name: 'demo', path: '/tmp/botmux-demo', type: 'repo', branch: 'main' },
@@ -3474,9 +3611,12 @@ describe('durable admission then failing status reply → no resend advice (PR #
     );
 
     const ds: any = activeSessions.get(sessionKey(anchor, APP));
-    expect(ds?.pendingRepo).toBe(false);
+    expect(ds?.pendingRepo).toBe(true);
+    expect(ds?.session.pendingRepoSetup).toMatchObject({
+      requiresConfirmation: true, turnId: 'om_autocreate_msg',
+    });
     expect(ds?.repoCardMessageId).toBeUndefined();
-    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    expect(mocks.forkWorker).not.toHaveBeenCalled();
     expect(repliedText()).not.toContain(resendNotice());
     expect(repliedText()).not.toContain(chooseRepoNotice());
   });

@@ -12,7 +12,12 @@ import { describe, expect, it, vi } from 'vitest';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
 import { createQueuedActivationReceiptObserver } from '../src/services/queued-activation-receipts.js';
 import { isAuthoritativeStructuredTranscriptTurn } from '../src/services/submit-confirmation.js';
+import { BridgeTurnQueue, type BridgePendingTurn, type BridgeTurnStartEvidence } from '../src/services/bridge-turn-queue.js';
+import type { TranscriptEvent } from '../src/services/claude-transcript.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { beginDelivery, deliveryRows, observeDelivery } from '../src/core/message-delivery.js';
+import type { DaemonSession } from '../src/core/types.js';
+import type { WorkerToDaemon } from '../src/types.js';
 import {
   readSessionTurns,
   recordSessionTurnInput,
@@ -177,6 +182,87 @@ describe('Claude transcript native input consumption receipt', () => {
       expect(h.acknowledgeNativeInputConsumed, args[0].turnId).not.toHaveBeenCalled();
     }
   });
+});
+
+it('projects a human fold into a running Monitor wake as accepted without changing reply absorption', () => {
+  const ds = {
+    session: { cliId: 'claude-code', sessionId: 's', workerGeneration: 1 },
+    chatId: 'oc_chat', chatType: 'p2p', lastScreenStatus: 'working', workerGeneration: 1,
+    streamCardReplyTargetKey: 'plain:oc_chat',
+    captureIdentity: { workerGeneration: 1, revision: 1, turnId: 'om_t1' },
+  } as DaemonSession;
+  const receipts: Array<Extract<WorkerToDaemon, { type: 'native_input_consumed' }>> = [];
+  const scope: Record<string, unknown> = {
+    cliAdapter: { claudeDataDir: '/home/u/.claude' },
+    lastInitConfig: { cliSessionId: 'configured-session', adoptMode: false },
+    basename,
+    queuedTypeAheadTurns: [], writeCliPidMarker: vi.fn(), scheduleConsumedQueuedTurnAdvance: vi.fn(),
+    markReplyInputConsumed: vi.fn(), inflightInputs: { onTurnStarted: vi.fn() }, lastWrittenCliInput: undefined,
+    send: (message: WorkerToDaemon) => {
+      if (message.type !== 'native_input_consumed') return;
+      receipts.push(message);
+      observeDelivery(ds, message);
+    },
+  };
+  scope.acknowledgeNativeInputConsumed = loadWorkerFunction<(id: string, proof: string) => void>(
+    'acknowledgeNativeInputConsumed', scope,
+  );
+  const notify = loadWorkerFunction<(turn: BridgePendingTurn, evidence: BridgeTurnStartEvidence) => void>(
+    'notifyNativeTranscriptConsumedLarkTurn', scope,
+  );
+  const queue = new BridgeTurnQueue(undefined, undefined, notify);
+  const sourceJsonlPath = '/home/u/.claude/projects/p/0f3c1d2e-aaaa-bbbb-cccc-1234567890ab.jsonl';
+  const base = 1_700_000_000_000;
+  const timestamp = (offset: number) => new Date(base + offset).toISOString();
+  const user = (uuid: string, offset: number, content: string): TranscriptEvent => ({
+    type: 'user', uuid, timestamp: timestamp(offset), isSidechain: false, promptSource: 'user',
+    message: { role: 'user', content },
+  } as TranscriptEvent);
+  const text = (uuid: string, offset: number, value: string, stopReason = 'end_turn'): TranscriptEvent => ({
+    type: 'assistant', uuid, timestamp: timestamp(offset), isSidechain: false,
+    message: { role: 'assistant', stop_reason: stopReason, content: [{ type: 'text', text: value }] },
+  } as TranscriptEvent);
+  const duration = (uuid: string, offset: number): TranscriptEvent => ({
+    type: 'system', subtype: 'turn_duration', uuid, timestamp: timestamp(offset),
+  } as TranscriptEvent);
+
+  queue.mark('om_t1', '盯 CI', base, '盯 CI', 1);
+  queue.ingest([
+    user('u1', 100, '盯 CI'),
+    {
+      type: 'user', uuid: 'ack-m1', timestamp: timestamp(200), isSidechain: false,
+      message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-m1', content: 'Monitor started' }] },
+      toolUseResult: { taskId: 'm1', timeoutMs: 1_800_000, persistent: false },
+    } as TranscriptEvent,
+    text('a1', 300, '开始盯'), duration('d1', 400),
+  ], sourceJsonlPath);
+  queue.drainEmittable({ explicitTerminalOnly: true });
+
+  beginDelivery(ds, {
+    type: 'message', turnId: 'om_t2', content: '帮我看下 package.json', dispatchAttempt: 1,
+  }, 'plain:oc_chat', '帮我看下 package.json');
+  queue.mark('om_t2', '帮我看下 package.json', base + 5_050, '帮我看下 package.json', 1);
+  queue.ingest([
+    {
+      type: 'user', uuid: 'n1', timestamp: timestamp(5_000), isSidechain: false,
+      promptSource: 'system', turnOrigin: 'task_notification',
+      message: { role: 'user', content: '<task-notification>\n<task-id>m1</task-id>\n<result>tick</result>\n</task-notification>' },
+    } as TranscriptEvent,
+    text('a-w1', 5_100, '检查中', 'tool_use'),
+    {
+      type: 'attachment', uuid: 'att-t2', timestamp: timestamp(5_200), renderedRole: 'system',
+      attachment: { type: 'queued_command', commandMode: 'prompt', prompt: '帮我看下 package.json' },
+    } as unknown as TranscriptEvent,
+    text('a-t2', 5_300, 'package.json 名称是 botmux'), duration('d-end', 5_400),
+  ], sourceJsonlPath);
+
+  const humanTurn = queue.peek().find(turn => turn.turnId === 'om_t2');
+  const receipt = receipts.find(item => item.turnId === 'om_t2');
+  expect(humanTurn?.started).toBe(true);
+  expect(humanTurn?.absorbedIntoTurnId).toBeUndefined();
+  expect(receipt?.proofKind).toBe('claude_transcript_user_record');
+  expect(receipt?.absorbedIntoTurnId).toBeUndefined();
+  expect(deliveryRows(ds)?.[0]?.state).toBe('acceptedInTurn');
 });
 
 describe('consumed input updates addressing without advancing execution', () => {

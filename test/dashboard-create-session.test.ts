@@ -617,6 +617,32 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     expect(forkWorkerMock).not.toHaveBeenCalled();
   });
 
+  it('replaces a topic startup card after restart even if the scan is now empty', async () => {
+    const rootId = 'om_topic_start';
+    const pending: Session = {
+      sessionId: 'pending-topic-start', chatId: CHAT, rootMessageId: rootId,
+      scope: 'thread', larkAppId: APP, title: 'pick a repo and model',
+      status: 'active', createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      queued: true, queuedPrompt: 'OPENING_N',
+      pendingRepoSetup: {
+        mode: 'picker', prompt: 'OPENING_N', requiresConfirmation: true, repoCardMessageId: 'om_before_restart',
+      },
+    };
+    store.set(pending.sessionId, pending);
+    replyMessageMock.mockResolvedValueOnce('om_after_restart');
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+
+    const restored = active.get(sessionKey(rootId, APP))!;
+    expect(restored.pendingRepo).toBe(true);
+    expect(restored.pendingPrompt).toBe('OPENING_N');
+    expect(restored.repoCardMessageId).toBe('om_after_restart');
+    expect(restored.session.pendingRepoSetup?.repoCardMessageId).toBe('om_after_restart');
+    expect(replyMessageMock).toHaveBeenCalledWith(APP, rootId, expect.any(String), 'interactive', true);
+    expect(deleteMessageMock).toHaveBeenCalledWith(APP, 'om_before_restart');
+    expect(forkWorkerMock).not.toHaveBeenCalled();
+  });
+
   it('restored picker with no selectable project records the opening\'s explicit @ on the forked turn', async () => {
     const pending: Session = {
       sessionId: 'pending-picker-at',

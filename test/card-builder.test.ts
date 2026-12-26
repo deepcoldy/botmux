@@ -166,6 +166,22 @@ describe('buildAdoptSelectCard (V2 picker)', () => {
     expect(card.config).toEqual({ update_multi: true, width_mode: 'fill' });
   });
 
+  it('pins every picker callback to the exact source session when supplied', () => {
+    const session = {
+      source: 'herdr' as const,
+      herdrSessionName: 'collie', herdrPaneId: 'w3:p1', cliId: 'pi' as const,
+      cwd: '/Users/test/botmux', paneCols: 200, paneRows: 50,
+    };
+    const card = parse(buildAdoptSelectCard(
+      [session], 'om_root', 'en', [], { selectedKey: adoptLiveKey(session) },
+      'ou_me', 20, 'claude-code', undefined, 'sess-lane',
+    ));
+    const values = walkNodes(card.body.elements)
+      .flatMap(node => (node.behaviors ?? []).map((behavior: any) => behavior.value));
+    expect(values.length).toBeGreaterThan(0);
+    expect(values.every(value => value.source_session_id === 'sess-lane')).toBe(true);
+  });
+
   it('renders a live session as a card showing CLI / source / path / target, not a dropdown option', () => {
     const card = parse(buildAdoptSelectCard([{
       source: 'herdr',

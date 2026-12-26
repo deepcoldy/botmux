@@ -443,6 +443,41 @@ describe('lark-cli --as user outside the live turn', () => {
     expect(response.body).toMatchObject({ ok: true, mode: 'user', appId: 'cli_platform', credential: 'uat-on_alice' });
   });
 
+  it.each([
+    { change: 'unchanged', expectedStatus: 200 },
+    { change: 'binding-disabled', expectedStatus: 403 },
+    { change: 'headless-added', expectedStatus: 403 },
+    { change: 'stored-chat', expectedStatus: 403 },
+  ] as const)('handles $change during a private session-principal grant', async ({ change, expectedStatus }) => {
+    ds.chatId = 'schedule-private:abcdef12:run';
+    ds.session.chatId = ds.chatId;
+    ds.managedTurnOrigin = undefined;
+    ds.session.identityPrincipalOpenId = ALICE;
+    let releaseGrant!: () => void;
+    const grantGate = new Promise<void>(resolve => { releaseGrant = resolve; });
+    const immediateGrant = platformGrants;
+    platformGrants = async req => { await grantGate; return immediateGrant(req); };
+
+    const pending = larkUser();
+    await vi.waitFor(() => expect(grants).toHaveLength(1));
+    if (change === 'binding-disabled') botConfig.larkToolBinding = false;
+    if (change === 'headless-added') {
+      ds.session.headless = { id: 'hl_11111111-1111-4111-8111-111111111111', source: 'cli' };
+    }
+    if (change === 'stored-chat') ds.session.chatId = 'oc_transferred';
+    releaseGrant();
+    const response = await pending;
+
+    expect(response.status).toBe(expectedStatus);
+    expect(grants).toHaveLength(1);
+    if (expectedStatus === 200) {
+      expect(response.body).toMatchObject({ ok: true, credential: 'uat-on_alice' });
+    } else {
+      expect(response.body.credential).toBeUndefined();
+      expect(JSON.stringify(response.body)).not.toContain('uat-on_alice');
+    }
+  });
+
   it('refuses a caller that cannot be traced to the session unless the bot opted into sessionKeyProof', async () => {
     ds.session.identityPrincipalOpenId = ALICE;
     vi.mocked(attestation.resolveLoopbackPeerProcesses).mockResolvedValue({ ok: false, reason: 'peer_unresolved' });

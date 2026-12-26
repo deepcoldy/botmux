@@ -53,7 +53,7 @@ import { preparedOwner } from './codex-app-reboot-recovery.js';
 import { restorePreparedCodexAppWorker, forkWorker, sendWorkerInput, promoteQueuedActivationTail, settleOfflineReconciledQueuedActivation, forkAdoptWorker, adoptSandboxBlocked, killStalePids, sweepDeadPidMarkers, getCurrentCliVersion, restoreUsageLimitRuntimeState, scheduleUsageLimitPersistenceRetry, setActiveSessionSafe, setActiveSessionIfActive, findQuarantinedRoutingConflict, isDisposableCommandScratch, isRelayableRealSession, closeSession, closeSessionForBackgroundCleanup, findActiveBySessionId, identityStorageModelForDaemonSession, getActiveSessionsRegistry, withActiveSessionKeyLock, isSessionTransferring, deferUntilSessionTransferSettled, ensureOrdinaryTurnRecoveryAttached, ensureReadonlyTaskContinuationAttached, markReadonlyTaskContinuationInterruptedByRestart, recordTurnExplicitMention, resumeTurnNotices, codexAppCleanInputAcceptedForSession } from './worker-pool.js';
 import { hasCleanlyDrainedQueuedActivationTail } from './queued-activation-drain.js';
 import { createCliAdapterSync, resolveEffectiveCliId, isDshOfficialRunnerCliId } from '../adapters/cli/registry.js';
-import { codexPromptHookConfigEnabled, codexInvisiblePromptHookVersionSupported } from '../adapters/cli/codex.js';
+import { codexRunsPromptHooks } from '../adapters/cli/codex.js';
 import { hasRecoverableActivationHead } from './deferred-schedule-settlement.js';
 import { isCodexAppCliId, type CliAdapter } from '../adapters/cli/types.js';
 import { readPersistedExecutionContract } from './session-controller.js';
@@ -140,6 +140,7 @@ import {
   sessionKey,
   sessionAnchorId,
   storedSessionAnchorId,
+  storedRuntimeSessionAnchorId,
 } from './types.js';
 import type { DaemonSession, GroupJoinContext } from './types.js';
 import { attentionSendSupported, attentionSendSupportedForTurn } from './attention-send-capability.js';
@@ -163,7 +164,7 @@ import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
 import { currentNextStepTurnId, nextStepReplyStartedAt } from './reply-card-turn-ownership.js';
-import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName } from './attachment-path.js';
+import { attachmentsRoot, getAttachmentsDir, getHostAttachmentsDir, hostAttachmentsRoot, safeAttachmentFileName, STRICT_ATTACHMENTS_ROOT_ENV } from './attachment-path.js';
 import { resolveRegularGroupMode } from '../services/chat-reply-mode-store.js';
 import { beginReplyTargetTurn, pickTurnReplyTarget } from './reply-target.js';
 import { readDeferredTopicBinding, removeDeferredTopicBinding } from './deferred-topic-binding.js';
@@ -176,13 +177,15 @@ import { chatAppLink, threadAppLink, normalizeBrand } from '../im/lark/lark-host
 import { initialLinkRefSources } from './link-ref-turn.js';
 import { runtimePluginActive } from './runtime-plugin-setting.js';
 import type { LinkRefMode, LinkRefSourceType } from '../services/link-ref-types.js';
+import { keepSessionRules, refreshKeptFormatting, sessionRulesIn } from '../services/codex-session-rules.js';
 import { removePromptContextForTurn, writePromptContext } from '../services/prompt-context-store.js';
 import { fitRelatedTopicsHintToBudget, relatedTopicsHintForSession } from '../services/related-topics-hint.js';
+import { hookEnvelopeFits } from './hook-envelope-budget.js';
 import { listRelatedTopicsByTag } from '../services/topic-search/query.js';
 import { normalizeTopicTagPath } from '../services/topic-search/index-store.js';
 import { readTopicSessions } from '../services/topic-search/sources.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from '../services/claude-transcript.js';
-import { hasInstalledPromptHookCached } from '../adapters/hook-installer.js';
+import { hasInstalledPromptHookCached, hasInstalledSessionRulesHookCached } from '../adapters/hook-installer.js';
 import { restoreCodexCleanupArchive } from '../services/codex-cleanup-archive.js';
 import { isSharedAdoptPersistedSession, isSharedAdoptSession } from './shared-adopt.js';
 import { readGroupCollaborationMode } from '../services/group-collaboration-mode-store.js';
@@ -225,6 +228,13 @@ async function resumeRestoredPendingRepoSetup(
   const setup = ds.session.pendingRepoSetup;
   if (!setup || ds.session.queuedActivationPending || !ds.pendingRepo) return;
   const anchor = sessionAnchorId(ds);
+  if (setup.requiresConfirmation) {
+    const { publishTopicStartCard } = await import('../im/lark/topic-start-card.js');
+    const { replyMessage } = await import('../im/lark/client.js');
+    await publishTopicStartCard(ds, activeSessions, (root, content, msgType = 'text') =>
+      replyMessage(ds.larkAppId, root, content, msgType, true));
+    return;
+  }
   const notify = async (content: string): Promise<unknown> => {
     const { sendMessage, replyMessage } = await import('../im/lark/client.js');
     return ds.scope === 'thread'
@@ -807,7 +817,9 @@ export async function downloadResources(
       // attachment. They can see what they just posted, and the download is
       // attributed to them rather than to whoever happens to be logged in.
       await downloadMessageResource(larkAppId, resMessageId, res.key, res.type, savePath, senderOpenId,
-        { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(), ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
+        { withinRoot: storage === 'host' ? hostAttachmentsRoot() : attachmentsRoot(),
+          ...(process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' ? { realRootAnchor: config.session.dataDir } : {}),
+          ...(res.fallbackMessageIds ? { fallbackMessageIds: res.fallbackMessageIds } : {}) });
       const attachment: LarkAttachment = { type: res.type, path: savePath, name: res.name, resourceKey: res.key };
       // Sniffing is best-effort: a successfully downloaded attachment must remain available.
       try {
@@ -819,6 +831,11 @@ export async function downloadResources(
     } catch (err: any) {
       // Per-failure log stays at info to aid retries.
       logger.info(`Failed to download ${res.type} ${res.key}: ${err.message}`);
+      // A strict substitute root is a security boundary, not an optional
+      // best-effort bucket: containment/symlink/provider failures must reach the
+      // structured MCP error path instead of looking like "no attachments".
+      // Missing user authorization retains the existing needLogin DTO below.
+      if (process.env[STRICT_ATTACHMENTS_ROOT_ENV] === '1' && !(err instanceof UserTokenMissingError)) throw err;
       // Only prompt /login when the token is genuinely missing or rejected
       // (UserTokenMissingError). A plain download failure — cross-tenant /
       // card-image / withdrawn resource that 4xx/5xx's even WITH a valid token
@@ -1980,10 +1997,47 @@ export type NewTopicBlockKey = 'routing' | 'skill' | 'identity' | 'credentials' 
   | 'relatedTopics' | 'userMessage' | 'sender' | 'substitute' | 'senderNote' | 'attachments'
   | 'mentions' | 'availableBots';
 
-/** Shared by the live sidecar path and its side-effect-free Dashboard preview. */
-export const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
+const NEW_TOPIC_ENVELOPE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
   'responseStyle', 'whiteboard', 'steward', 'sender', 'mentions', 'availableBots', 'relatedTopics',
 ]);
+
+/** Fixed declarations an inline-prompt CLI (Codex) reads once per conversation.
+ *  Claude-family CLIs get the same text through their system prompt, so these
+ *  blocks never exist for them. `credentials` is deliberately absent: a hook
+ *  that fails to run drops its envelope without an error, and that block is the
+ *  only statement of the credential boundary. */
+const SESSION_RULE_KEYS: ReadonlySet<NewTopicBlockKey> = new Set<NewTopicBlockKey>([
+  'routing', 'skill', 'identity', 'formatting', 'sessionId',
+]);
+const NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES: ReadonlySet<NewTopicBlockKey> = new Set([
+  ...SESSION_RULE_KEYS, ...NEW_TOPIC_ENVELOPE_KEYS,
+]);
+
+/** Which opening blocks leave the composer, and the envelope that carries them.
+ *  Shared by the live sidecar path and its side-effect-free Dashboard preview.
+ *  The fixed declarations go along only when the CLI can get them back after a
+ *  compaction (`rulesRestorable`), the whole envelope still fits, and something
+ *  is left to submit. They lead the envelope, `<session_id>` last — the shape
+ *  sessionRulesIn() reads back; customized text that breaks it stays visible. */
+export function newTopicHookEnvelope(
+  blocks: Array<{ key: NewTopicBlockKey; text: string }>,
+  cliId: string | undefined,
+  rulesRestorable: () => boolean,
+): { keys: ReadonlySet<NewTopicBlockKey>; envelope: string } {
+  const rules = blocks.filter(block => SESSION_RULE_KEYS.has(block.key));
+  if (rules.length > 0 && rulesRestorable()
+    && blocks.some(block => !NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES.has(block.key) && block.text.trim())) {
+    const ordered = [...rules.filter(block => block.key !== 'sessionId'), ...rules.filter(block => block.key === 'sessionId')];
+    const envelope = buildHookEnvelope(
+      [...ordered, ...blocks.filter(block => !SESSION_RULE_KEYS.has(block.key))], NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES, cliId,
+    );
+    const readsBack = sessionRulesIn(envelope) === ordered.map(block => block.text).join('\n\n');
+    if (readsBack && hookEnvelopeFits(envelope, cliId)) {
+      return { keys: NEW_TOPIC_ENVELOPE_KEYS_WITH_RULES, envelope };
+    }
+  }
+  return { keys: NEW_TOPIC_ENVELOPE_KEYS, envelope: buildHookEnvelope(blocks, NEW_TOPIC_ENVELOPE_KEYS, cliId) };
+}
 
 function buildCompactTraexRoutingHints(
   locale: Locale | undefined,
@@ -2328,17 +2382,11 @@ export function buildNewTopicBlocks(
     // (codex/opencode/…) would run with NO constraint at all — and since that is
     // this release's only protection, a missing block there is a silent hole.
     //
-    // Deliberately NOT added to ENVELOPE_KEYS. Today that choice is inert:
-    // hook mode requires `supportsInvisiblePromptHook`, which only claude-code
-    // has, and claude-code has `injectsSessionContext` — so this whole branch is
-    // skipped for it and a `credentials` block is never produced in hook mode
-    // (verified: claude-code's opening prompt carries no <botmux_credentials>;
-    // it gets the block via --append-system-prompt instead).
-    //
-    // Kept out of the envelope anyway, because the day another CLI becomes
-    // hook-capable this is the difference between the agent seeing the boundary
-    // and not. An envelope the CLI cannot read drops the block silently —
-    // nothing errors when a constraint is merely absent.
+    // Deliberately in neither envelope key set, so it stays in the visible text
+    // of a hook-mode Codex opening (claude-code never reaches this branch: it
+    // gets the block via --append-system-prompt). An envelope the CLI cannot
+    // read drops the block silently — nothing errors when a constraint is
+    // merely absent.
     const credentialBoundary = opts?.preview
       ? buildManagedLarkToolPromptBlocks(
         opts.preview.triggerUserAuth,
@@ -2504,9 +2552,8 @@ export function buildNewTopicCliInput(
   const mergedOpeningText = followUps && followUps.length > 0
     ? [userMessage, ...followUps].join('\n\n')
     : userMessage;
-  if (hookTurnId
-    && !startsWithCliComposerPrefix(mergedOpeningText)
-    && resolveEnvelopeInjectionMode({
+  const hookConfigPath = hookTurnId && !startsWithCliComposerPrefix(mergedOpeningText)
+    ? envelopeHookConfigPath({
       cliId,
       cliPathOverride,
       sessionBackendType: opts?.sessionBackendType,
@@ -2516,17 +2563,21 @@ export function buildNewTopicCliInput(
       opening: true,
       freshColdOpening: opts?.freshColdOpening,
       stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
-    }) === 'hook') {
+    }) : undefined;
+  if (hookTurnId && hookConfigPath) {
     const blocks = buildNewTopicBlocks(
       userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
       availableBots, followUps, botIdentity, locale, sender, opts, true,
     );
+    const { keys: envelopeKeys, envelope: hookEnvelope } = newTopicHookEnvelope(
+      blocks, cliId, () => hasInstalledSessionRulesHookCached(hookConfigPath),
+    );
     const ptyText = blocks
-      .filter((b) => !NEW_TOPIC_ENVELOPE_KEYS.has(b.key))
+      .filter((b) => !envelopeKeys.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = buildHookEnvelope(blocks, NEW_TOPIC_ENVELOPE_KEYS);
-    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelope.length <= HOOK_ENVELOPE_MAX_CHARS) {
+    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelopeFits(hookEnvelope, cliId)
+      && keepSessionRules(sessionId, sessionRulesIn(hookEnvelope), config.session.dataDir)) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
         : 'written';
@@ -2545,12 +2596,14 @@ export function buildNewTopicCliInput(
         );
       }
       // A duplicate outstanding prompt or a failed sidecar write must never
-      // send stripped text: remove only this turn's stale file and fall through
-      // to the complete inline prompt below.
-      removePromptContextForTurn(sessionId, hookTurnId);
+      // send stripped text: fall through to the complete inline prompt below.
     }
-    // 首字节 `!`/`/`、同指纹并发轮或超限（>8k）→ 回退 inline，保留 `<user_message>` 外壳。
+    // 首字节 `!`/`/`、同指纹并发轮或超限 → 回退 inline，保留 `<user_message>` 外壳。
   }
+  // 完整 inline 已含全部上下文；同一轮先前构建留下的 sidecar 和先前隐藏首轮存下的
+  // 声明都会叠加注入一份旧的。
+  if (hookTurnId) removePromptContextForTurn(sessionId, hookTurnId);
+  keepSessionRules(sessionId, undefined, config.session.dataDir);
   const content = buildNewTopicPrompt(
     userMessage, sessionId, cliId, cliPathOverride, attachments, mentions,
     availableBots, followUps, botIdentity, locale, sender, opts,
@@ -2934,7 +2987,7 @@ function buildFollowUpBlocksResult(
     //
     // No-transport 续轮（apiOnly bot / HTTP 虚拟会话）：换成不含 send/@/哨兵的极简
     // 提示（reminder_no_transport）。★ 这个判定必须落在 KEY 选择这一步、而非 inline
-    // 组装处：buildFollowUpCliInput 的 hook 模式（resolveEnvelopeInjectionMode==='hook'）
+    // 组装处：buildFollowUpCliInput 的 hook 模式（envelopeHookConfigPath 有值）
     // 同样调本函数、但把 reminder 走 per-turn sidecar；只在 inline 分支 gate 会让 hook
     // 模式的续轮 reminder 从 sidecar 漏出去。哨兵语义只在本轮内容的
     // <botmux_http_response_mode> 出现一次（迁移不删，#808 async settle 依赖它）。
@@ -3116,21 +3169,20 @@ function buildServiceUserPrompt(
   ].join('\n');
 }
 
-/**
- * UserPromptSubmit hook 注入的单条 additionalContext 大小上限（#794）。
- * Claude Code 对超过 10k 字符的 additionalContext 会落文件传路径（模型需额外
- * 工具调用读取，行为分叉）；8k 留余量。超限的轮次回退 inline 模式。
- */
-const HOOK_ENVELOPE_MAX_CHARS = 8000;
-
-export function buildHookEnvelope<K extends string>(blocks: Array<{ key: K; text: string }>, keys: ReadonlySet<K>): string {
+/** 拼出 hook 信封；只有可选的 relatedTopics 会为该 CLI 的上限让位，其余块原样保留
+ *  （拼完仍超限由调用方按 hookEnvelopeFits 回退 inline）。 */
+export function buildHookEnvelope<K extends string>(
+  blocks: Array<{ key: K; text: string }>,
+  keys: ReadonlySet<K>,
+  cliId: string | undefined,
+): string {
   const selected = blocks.filter(block => keys.has(block.key));
   const core = selected.filter(block => block.key !== 'relatedTopics').map(block => block.text).join('\n\n');
   const related = selected.find(block => block.key === 'relatedTopics')?.text;
   if (!related) return core;
-  const available = HOOK_ENVELOPE_MAX_CHARS - core.length - (core ? 2 : 0);
-  const fitted = fitRelatedTopicsHintToBudget(related, available);
-  return fitted ? [core, fitted].filter(Boolean).join('\n\n') : core;
+  const withCore = (hint: string): string => [core, hint].filter(Boolean).join('\n\n');
+  const fitted = fitRelatedTopicsHintToBudget(related, hint => hookEnvelopeFits(withCore(hint), cliId));
+  return fitted ? withCore(fitted) : core;
 }
 
 /** Backends known to run the CLI on this host, where botmux's UserPromptSubmit
@@ -3150,7 +3202,7 @@ const PROMPT_HOOK_LOCAL_BACKENDS = new Set(['tmux', 'herdr', 'zellij', 'zmx', 'h
  *  6. preflight：botmux 的 `UserPromptSubmit` hook 已装进 **CLI 实际读取的** settings
  *     （全局、`cliConfigDir`、per-bot `<BOT_HOME>/claude/settings.json` 或助理模式
  *     `<BOT_HOME>/users/<owner>/claude/settings.json`）；
- *  7. （在调用点）存在权威 `turnId` 且 envelope ≤ 8k。
+ *  7. （在调用点）存在权威 `turnId` 且 envelope 未超该 CLI 的上限（hook-envelope-budget.ts）。
  */
 /** Whether `text` begins with Claude Code's composer Bash-mode (`!`) or native
  *  slash-command (`/`) prefix once Claude-stripped invisible characters and
@@ -3406,23 +3458,32 @@ function codexRpcStructuredInputEnabled(cfg: EnvelopeInjectionCfg): boolean {
   return codexRpcEligible(probe);
 }
 
-function resolveEnvelopeInjectionMode(cfg?: EnvelopeInjectionCfg): 'hook' | 'inline' {
-  if (!cfg?.cliId || cfg.isAdoptMode === true || codexRpcStructuredInputEnabled(cfg)) return 'inline';
+function codexPlanRunsPromptHooks(plan: PromptHookLaunchPlan, hooksPath: string): boolean {
+  const { disableCliBypass, codexProfile } = plan.launchConfig;
+  return codexRunsPromptHooks(
+    hooksPath, { cliVersion: plan.cliVersion, disableCliBypass, codexProfile }, config.bypassCodexHookTrust !== false,
+  );
+}
+
+/** The settings file whose installed hook carries this turn's envelope, or
+ *  undefined when the turn must be sent inline. */
+function envelopeHookConfigPath(cfg?: EnvelopeInjectionCfg): string | undefined {
+  if (!cfg?.cliId || cfg.isAdoptMode === true || codexRpcStructuredInputEnabled(cfg)) return undefined;
   const zeroInjection = zeroPromptInjectionForBot(cfg.larkAppId, cfg.cliId, cfg.promptInjection);
-  if (zeroInjection && !cfg.stewardOnly) return 'inline';
+  if (zeroInjection && !cfg.stewardOnly) return undefined;
   // 远端后端（riff 等）没有本地 Claude hook 进程，sidecar 写了没人读，
   // 必须用会话冻结（或 opening 计划）的 backendType。
   // 只有确知在本地跑 CLI 的后端才允许 hook 模式（白名单）。未来新增远端后端
   // 时默认 inline，不会静默丢 reminder（review hardening：黑名单会漏）。
   // fail-closed（review B3）：sessionBackendType 缺失（null/undefined）时强制 inline。
-  if (!cfg.sessionBackendType || !PROMPT_HOOK_LOCAL_BACKENDS.has(cfg.sessionBackendType)) return 'inline';
-  if (!cfg.larkAppId) return 'inline';
+  if (!cfg.sessionBackendType || !PROMPT_HOOK_LOCAL_BACKENDS.has(cfg.sessionBackendType)) return undefined;
+  if (!cfg.larkAppId) return undefined;
   let botConfig: BotConfig;
   try {
     botConfig = getBot(cfg.larkAppId).config;
-  } catch { return 'inline'; }
+  } catch { return undefined; }
   const plan = resolvePromptHookLaunchPlan(cfg, botConfig);
-  if (!plan) return 'inline';
+  if (!plan) return undefined;
   let adapter: CliAdapter;
   try {
     adapter = createCliAdapterSync(
@@ -3430,25 +3491,12 @@ function resolveEnvelopeInjectionMode(cfg?: EnvelopeInjectionCfg): 'hook' | 'inl
       cfg.cliPathOverride,
       plan.cliConfigDir ? { configDir: plan.cliConfigDir } : undefined,
     );
-  } catch { return 'inline'; }
-  if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return 'inline';
+  } catch { return undefined; }
+  if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return undefined;
   const effectivePath = effectivePromptHookConfigPath(adapter, plan, cfg.larkAppId, cfg.sessionBackendType);
-  if (!effectivePath) return 'inline';
-  if (adapter.id === 'codex') {
-    if (plan.cliVersion !== undefined && !codexInvisiblePromptHookVersionSupported(plan.cliVersion)) return 'inline';
-    // A botmux-owned plain TUI has no human available for Codex's "Press t to
-    // trust" review. Without the process-level bypass, stripped input could
-    // wedge behind that page; restricted/retained-review launches stay inline.
-    if (plan.launchConfig.disableCliBypass === true || config.bypassCodexHookTrust === false) return 'inline';
-    // Config and hook preflight MUST come from the same effective CODEX_HOME,
-    // including oncall BOT_HOME redirects and the frozen launch profile.
-    if (!codexPromptHookConfigEnabled(
-      join(dirname(effectivePath), 'config.toml'),
-      plan.launchConfig.codexProfile,
-    )) return 'inline';
-  }
-  if (!hasInstalledPromptHookCached(effectivePath)) return 'inline';
-  return 'hook';
+  if (!effectivePath) return undefined;
+  if (adapter.id === 'codex' && !codexPlanRunsPromptHooks(plan, effectivePath)) return undefined;
+  return hasInstalledPromptHookCached(effectivePath) ? effectivePath : undefined;
 }
 
 /**
@@ -3553,12 +3601,7 @@ export function promptHookRunsInCli(target: PromptHookTarget): boolean {
   if (!adapter.supportsInvisiblePromptHook || !adapter.hookInstall?.userPromptSubmitCommand) return false;
   const effectivePath = effectivePromptHookConfigPath(adapter, plan, target.larkAppId, target.sessionBackendType);
   if (!effectivePath) return false;
-  if (adapter.id === 'codex'
-    && ((plan.cliVersion !== undefined && !codexInvisiblePromptHookVersionSupported(plan.cliVersion))
-      || plan.launchConfig.disableCliBypass === true || config.bypassCodexHookTrust === false
-      || !codexPromptHookConfigEnabled(
-        join(dirname(effectivePath), 'config.toml'), plan.launchConfig.codexProfile,
-      ))) return false;
+  if (adapter.id === 'codex' && !codexPlanRunsPromptHooks(plan, effectivePath)) return false;
   return hasInstalledPromptHookCached(effectivePath);
 }
 
@@ -3690,11 +3733,11 @@ function buildFollowUpCliInputUnmarked(
   const codexRpcStructured = codexRpcStructuredInputEnabled({ ...opts, sessionId });
   if (hookTurnId
     && !startsWithCliComposerPrefix(content)
-    && resolveEnvelopeInjectionMode({
+    && envelopeHookConfigPath({
       ...opts,
       sessionId,
       stewardOnly: !!renderStewardContextBlock(opts?.larkAppId, opts?.chatId),
-    }) === 'hook') {
+    })) {
     const blocks = buildFollowUpBlocks(content, sessionId, opts, true);
     // messageLocation 是宿主元数据，与 sender 同类：hook 模式下进 envelope，
     // 输入框与 transcript 仍只有用户正文。
@@ -3702,8 +3745,8 @@ function buildFollowUpCliInputUnmarked(
       .filter((b) => !FOLLOW_UP_ENVELOPE_KEYS.has(b.key))
       .map((b) => b.text)
       .join('\n\n');
-    const hookEnvelope = buildHookEnvelope(blocks, FOLLOW_UP_ENVELOPE_KEYS);
-    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelope.length <= HOOK_ENVELOPE_MAX_CHARS) {
+    const hookEnvelope = buildHookEnvelope(blocks, FOLLOW_UP_ENVELOPE_KEYS, opts.cliId);
+    if (!startsWithCliComposerPrefix(ptyText) && hookEnvelopeFits(hookEnvelope, opts.cliId)) {
       const writeResult = hookEnvelope
         ? writePromptContext(sessionId, hookTurnId, ptyText, hookEnvelope, { rejectDuplicate: true })
         : 'written';
@@ -3719,10 +3762,11 @@ function buildFollowUpCliInputUnmarked(
           opts,
         );
       }
-      removePromptContextForTurn(sessionId, hookTurnId);
     }
     // 首字节 `!`/`/`、同指纹并发轮、写盘失败或超限（>8k）→ 回退完整 inline。
   }
+  // 同 buildNewTopicCliInput：不让本轮先前构建的 sidecar 叠加到完整 inline 上。
+  if (hookTurnId) removePromptContextForTurn(sessionId, hookTurnId);
   const legacyResult = buildFollowUpContentResult(content, sessionId, opts);
   const legacyContent = legacyResult.content;
   if ((opts?.cliId !== 'codex-app' && !codexRpcStructured) || opts.isAdoptMode) {
@@ -4332,7 +4376,18 @@ export function prepareFollowUpReforkInput(
     ...(!hasSessionMarker ? [sessionMarker] : []),
     ...(formatting && !hasFullFormatting && !hasHeaderFormatting ? [formatting] : []),
   ];
-  content = insertReforkDeclarations(content, declarations);
+  const roleClose = content.startsWith('<role') ? content.indexOf('</role>\n\n') : -1;
+  const headerAt = roleClose < 0 ? 0 : roleClose + '</role>\n\n'.length;
+  if (declarations.length > 0 && content.startsWith(sessionMarker, headerAt)) {
+    // Prepared before, with no formatting or (a bare turn) that of the time right
+    // behind the marker. In front of it, the two would read as the whole declarations.
+    const end = headerAt + sessionMarker.length;
+    const old = /^\n\n<botmux_formatting>[\s\S]*?<\/botmux_formatting>/.exec(content.slice(end));
+    content = `${content.slice(0, end)}\n\n${formatting}${content.slice(end + (old?.[0].length ?? 0))}`;
+  } else {
+    content = insertReforkDeclarations(content, declarations);
+  }
+  if (formatting) refreshKeptFormatting(ds.session.sessionId, formatting, config.session.dataDir);
   // A non-bare live payload may carry the one-line hideLocalAddresses reminder
   // in its structured header. Cold-fork replaces that header block with the
   // complete declaration, never a same-shaped block inside the user body.
@@ -4902,6 +4957,11 @@ async function restoreActiveSessionsBeforeCapacityReady(
         continue;
       }
       restoredRuntimeRoutingAnchor = hydrated.runtimeRoutingAnchor;
+    } else if (session.personalSubstituteSessionLane) {
+      // Personal-substitute lanes need no external hydration: their durable
+      // privilege lane and visible session anchor fully determine the same
+      // virtual registry key that authenticated admission selected.
+      restoredRuntimeRoutingAnchor = storedRuntimeSessionAnchorId(session);
     }
     // New worker generation ⇒ no registered preview port. Runs before every
     // branch below (adopt / queued / ordinary / close / quarantine — including
@@ -6268,7 +6328,7 @@ export async function takeOverDurableActiveRemoteSession(
   if (unsupported) return { ok: false, error: 'unsupported_session', detail: unsupported };
   const expectedAppId = canonical.larkAppId!;
   const expectedSessionId = canonical.sessionId;
-  const expectedAnchor = storedSessionAnchorId(canonical);
+  const expectedAnchor = storedRuntimeSessionAnchorId(canonical);
   const key = sessionKey(expectedAnchor, expectedAppId);
 
   return withActiveSessionKeyLock(activeSessions, key, async () => {
@@ -6306,7 +6366,7 @@ export async function takeOverDurableActiveRemoteSession(
       && (!session.larkAppId || session.larkAppId === expectedAppId)
       && (session.scope === 'chat' ? 'chat' : 'thread')
         === (canonical.scope === 'chat' ? 'chat' : 'thread')
-      && storedSessionAnchorId(session) === expectedAnchor,
+      && storedRuntimeSessionAnchorId(session) === expectedAnchor,
     );
     if (localConflict) {
       return {
@@ -6337,7 +6397,7 @@ export async function takeOverDurableActiveRemoteSession(
     const persisted = sessionStore.getOwnedSession(expectedSessionId);
     if (!persisted || persisted.status !== 'active'
         || persisted.larkAppId !== expectedAppId
-        || storedSessionAnchorId(persisted) !== expectedAnchor) {
+        || storedRuntimeSessionAnchorId(persisted) !== expectedAnchor) {
       return {
         ok: false,
         error: 'materialization_failed',
@@ -6379,6 +6439,7 @@ export async function takeOverDurableActiveRemoteSession(
       lastCodexAppInput: persisted.lastCodexAppInput,
       replyThreadAliases: persisted.replyThreadAliases,
       currentReplyTarget: persisted.currentReplyTarget,
+      ...(persisted.personalSubstituteSessionLane ? { runtimeRoutingAnchor: expectedAnchor } : {}),
       suppressRecoveryCard: true,
     };
     messageQueue.ensureQueue(expectedAnchor);
@@ -6488,7 +6549,7 @@ export async function resumeSession(
 
   const scope: 'thread' | 'chat' = session.scope === 'chat' ? 'chat' : 'thread';
   const larkAppId = session.larkAppId ?? getAllBots()[0]?.config.larkAppId ?? '';
-  const anchor = storedSessionAnchorId(session);
+  const anchor = storedRuntimeSessionAnchorId(session);
   const key = sessionKey(anchor, larkAppId);
 
   return withActiveSessionKeyLock(activeSessions, key, async () => {
@@ -6576,7 +6637,7 @@ export async function resumeSession(
     // otherwise a disk-only legacy anchor can be ghosted by the resumed row.
     && (!s.larkAppId || s.larkAppId === larkAppId)
     && (s.scope === 'chat' ? 'chat' : 'thread') === scope
-    && storedSessionAnchorId(s) === anchor,
+    && storedRuntimeSessionAnchorId(s) === anchor,
   );
   const realConflict = conflicts.find(s =>
     hasProtectedSessionMutationOwnership(s)
@@ -6680,6 +6741,7 @@ export async function resumeSession(
     lastCodexAppInput: session.lastCodexAppInput,
     replyThreadAliases: session.replyThreadAliases,
     currentReplyTarget: session.currentReplyTarget,
+    ...(session.personalSubstituteSessionLane ? { runtimeRoutingAnchor: anchor } : {}),
     // A Remote Runner resume is only provisionally active until its rebuilt
     // provider generation publishes a durable remoteSessionId. Do not let the
     // worker's ready/screen events overwrite the still-canonical closed card;

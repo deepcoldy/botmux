@@ -5,6 +5,7 @@ export interface UsagePageFilters {
   cliId?: string;
   provider?: string;
   model: string;
+  caller?: string;
 }
 export type UsagePreset = 'today' | '7d' | '30d' | 'week' | 'month';
 
@@ -41,5 +42,6 @@ export function usageAnalyticsQuery(filters: UsagePageFilters, timeZone = Intl.D
   if (filters.cliId) result.set('cliId', filters.cliId);
   if (filters.provider) result.set('provider', filters.provider);
   if (filters.model) result.set('model', filters.model);
+  if (filters.caller) result.set('caller', filters.caller);
   return result;
 }

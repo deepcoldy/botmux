@@ -28,11 +28,11 @@
  * 里，路径中途被换成链接也走不出去；没有 /proc 时（macOS）每删一个前核对路径仍是钉住的那个
  * 目录——核对与删除之间仍有一个极短的窗口，要换掉这个目录得先能写它的上级目录。
  */
-import { createHash } from 'node:crypto';
+import { createHash, randomBytes } from 'node:crypto';
 import { constants, mkdirSync } from 'node:fs';
-import { lstat, open, readdir, readFile, rmdir, stat, unlink } from 'node:fs/promises';
+import { lstat, open, readdir, readFile, rename, rmdir, stat, unlink } from 'node:fs/promises';
 import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
-import { atomicWriteFileSync, isAtomicWriteTempName } from '../utils/atomic-write.js';
+import { atomicWriteFileAtSync, atomicWriteFileSync, isAtomicWriteTempName } from '../utils/atomic-write.js';
 
 export type RewindBackupKind = 'full' | 'removed';
 
@@ -111,6 +111,7 @@ export interface RewindBackupPruneOptions {
 interface PinnedDir {
   /** Path every lookup goes through: the opened directory itself where /proc allows. */
   base: string;
+  pinnedFd?: number;
   /** The path still names the opened directory (always true through /proc). */
   stillThere(): Promise<boolean>;
   mtimeMs: number;
@@ -137,6 +138,7 @@ async function withPinnedDir<T>(
     const pinnedByFd = !opts.withoutProc && same(await stat(viaFd).catch(() => undefined));
     return await use({
       base: pinnedByFd ? viaFd : path,
+      ...(pinnedByFd ? { pinnedFd: handle.fd } : {}),
       stillThere: async () => pinnedByFd || same(await lstat(path).catch(() => undefined)),
       mtimeMs: pinned.mtimeMs,
     });
@@ -281,7 +283,14 @@ export function registerRewindBackup(backupPath: string, dataDir: string | undef
 function registerPlace(dataDir: string, dir: string): void {
   const places = join(dataDir, REWIND_BACKUP_PLACES_DIRNAME);
   mkdirSync(places, { recursive: true, mode: 0o700 });
-  atomicWriteFileSync(join(places, placeName(dir)), dir, { mode: 0o600, followTargetSymlink: false });
+  writePlace(places, dir);
+}
+
+function writePlace(places: string, dir: string, pinnedFd?: number): void {
+  const name = placeName(dir);
+  const options = { mode: 0o600, followTargetSymlink: false };
+  if (pinnedFd !== undefined) atomicWriteFileAtSync(pinnedFd, name, dir, options);
+  else atomicWriteFileSync(join(places, name), dir, options);
 }
 
 /** 数据目录下每个会话的备份目录。清空了、且 7 天没有变化的会话目录删掉（rmdir，不递归）。 */
@@ -328,24 +337,30 @@ async function sweepPlaces(dataDir: string, opts: RewindBackupPruneOptions): Pro
         if (age !== undefined && age >= policy.minAgeMs) await unlink(join(places.base, name)).catch(() => {});
         continue;
       }
-      if (!/^[0-9a-f]{64}$/.test(name)) continue;
+      const match = /^([0-9a-f]{64})(?:\.([0-9a-f]{16})\.pending)?$/.exec(name);
+      if (!match) continue;
       const marker = join(places.base, name);
       try {
         if ((await markerAge(marker)) === undefined) continue;
         const dir = await readFile(marker, 'utf8');
-        if (!isAbsolute(dir) || placeName(dir) !== name) continue;
+        if (!isAbsolute(dir) || placeName(dir) !== match[1]) continue;
         const pruned = await pruneDir(dir, dir, { ...opts, keep: undefined });
         if (pruned) removed.push(...pruned.removed);
         const gone = !pruned && !(await lstatIfPresent(dir))?.isDirectory();
         const empty = pruned?.left === 0 && ((await markerAge(marker)) ?? 0) >= policy.minAgeMs;
-        if (!(gone || empty) || !(await places.stillThere())) continue;
-        try {
-          await unlink(marker);
-        } catch {
-          continue;
+        if ((!match[2] && !gone && !empty) || !(await places.stillThere())) continue;
+        let pending = marker;
+        if (!match[2]) {
+          // Keep a recoverable record until the recheck and any re-registration
+          // succeed. A concurrent cut can publish a new marker at the original path.
+          pending = `${marker}.${randomBytes(8).toString('hex')}.pending`;
+          await rename(marker, pending);
+          await opts.afterUnregister?.();
         }
-        await opts.afterUnregister?.();
-        if (await mayHoldBackups(dir, opts)) registerPlace(dataDir, dir);
+        const keep = await mayHoldBackups(dir, opts);
+        if (!(await places.stillThere())) continue;
+        if (keep) writePlace(places.base, dir, places.pinnedFd);
+        await unlink(pending);
       } catch {
         /* 一处读不了，不耽误其余的 */
       }

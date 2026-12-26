@@ -33,15 +33,24 @@ import {
 } from './groups-api.js';
 import { StreamingCardPinToggle } from './streaming-card-pin-toggle.js';
 import { MemberAccessSection } from './member-access-section.js';
+import {
+  buildGroupLabelMap,
+  formatDisambiguatedGroupLabel,
+  resolveGroupLabelParts,
+  type GroupLabelParts,
+} from './group-disambiguation.js';
+import { renderGroupLabel } from './group-label.js';
 import { botAvatarHtml, botOrbStyle, chatAvatarUrlFor } from './ui.js';
 import { copyText } from './clipboard.js';
 import { toast } from './toast.js';
 import { confirm } from './confirm-modal.js';
+import { formatDashboardActionError } from './dashboard-action-error.js';
 import { FeedGroupPicker } from './feed-group-picker.js';
 import { FeedGroupAuthOverlay, FeedGroupAuthPrompt, useFeedGroups } from './feed-groups.js';
 import {
   dashboardAuthDenialText,
   loadFailureText,
+  readActionJson,
   readJsonBody,
   workbenchScopeDenialText,
 } from './load-failure.js';
@@ -296,12 +305,13 @@ function GroupMemberChips(props: {
 export const GroupListRow = memo(function GroupListRow(props: {
   chat: GroupChat;
   bots: GroupBot[];
+  labelParts?: GroupLabelParts;
   tr: Translator;
   onAddBots(chat: GroupChat): void;
   onClone(chat: GroupChat): void;
   onManage(chat: GroupChat, botId?: string): void;
 }) {
-  const { chat, tr } = props;
+  const { chat, tr, labelParts } = props;
   const inCount = inChatMembers(chat).length;
   // Grey out "添加 bot" when every roster bot is already in this chat — there is
   // nothing to add, so opening the dialog would only show an empty picker. Derived
@@ -324,8 +334,13 @@ export const GroupListRow = memo(function GroupListRow(props: {
       <ChatAvatar chat={chat} />
       <OverviewListMain>
         <div className="groups-row-head">
-          <button type="button" className="groups-row-title" onClick={() => props.onManage(chat)}>
-            {chat.name ?? chat.chatId}
+          <button
+            type="button"
+            className="groups-row-title"
+            title={labelParts?.disambiguator ? labelParts.tooltip : undefined}
+            onClick={() => props.onManage(chat)}
+          >
+            {labelParts ? renderGroupLabel(labelParts) : (chat.name ?? chat.chatId)}
           </button>
           {chat.collaborationMode === 'project' ? (
             <span className="groups-row-tag groups-row-project-tag">{tr('groups.projectModeBadge')}</span>
@@ -361,11 +376,12 @@ export const GroupListRow = memo(function GroupListRow(props: {
  */
 export const SessionGroupRow = memo(function SessionGroupRow(props: {
   chat: GroupChat;
+  labelParts?: GroupLabelParts;
   now: number;
   tr: Translator;
   onManage(chat: GroupChat, botId?: string): void;
 }) {
-  const { chat, tr } = props;
+  const { chat, tr, labelParts } = props;
   const meta = chat.sessionGroupMeta;
   const members = inChatMembers(chat);
   const onRowClick = (event: MouseEvent<HTMLLIElement>) => {
@@ -378,8 +394,13 @@ export const SessionGroupRow = memo(function SessionGroupRow(props: {
       <ChatAvatar chat={chat} />
       <OverviewListMain>
         <div className="groups-row-head">
-          <button type="button" className="groups-row-title" onClick={() => props.onManage(chat)}>
-            {chat.name ?? chat.chatId}
+          <button
+            type="button"
+            className="groups-row-title"
+            title={labelParts?.disambiguator ? labelParts.tooltip : undefined}
+            onClick={() => props.onManage(chat)}
+          >
+            {labelParts ? renderGroupLabel(labelParts) : (chat.name ?? chat.chatId)}
           </button>
           {meta?.sessionStatus ? (
             <span className={`groups-session-state groups-session-state-${meta.sessionStatus}`} data-session-state={meta.sessionStatus}>
@@ -497,8 +518,8 @@ export function CreateDialog(props: {
         // workbench scope 由响应头权威标识，断流也保留工作台指引；其余按网络失败。
         const workbenchText = workbenchScopeDenialText(r);
         setError(workbenchText
-          ? { title: '创建失败', reason: workbenchText }
-          : { title: '网络错误', reason: loadFailureText({ kind: 'network' }) });
+          ? { title: tr('groups.createFailedTitle'), reason: workbenchText }
+          : { title: tr('groups.networkErrorTitle'), reason: loadFailureText({ kind: 'network' }) });
         setSubmitting(false);
         return;
       }
@@ -517,11 +538,14 @@ export function CreateDialog(props: {
         }
         setSuccess({ ...respBody, roleCopy });
       } else {
-        setError({ title: '创建失败', reason: dashboardAuthDenialText(r, parsed) ?? respBody.error ?? `HTTP ${r.status}` });
+        setError({
+          title: tr('groups.createFailedTitle'),
+          reason: dashboardAuthDenialText(r, parsed) ?? formatDashboardActionError(tr, respBody, r.status),
+        });
         setSubmitting(false);
       }
     } catch (err) {
-      setError({ title: '网络错误', reason: err });
+      setError({ title: tr('groups.networkErrorTitle'), reason: formatDashboardActionError(tr, err) });
       setSubmitting(false);
     }
   }
@@ -720,6 +744,7 @@ function CreateInviteNote(props: { resp: any }) {
 
 export function AddBotsDialog(props: {
   chat: GroupChat;
+  displayName?: string;
   bots: GroupBot[];
   tr: Translator;
   onClose(): void;
@@ -787,10 +812,10 @@ export function AddBotsDialog(props: {
         }
         setSummary({ result });
       } else {
-        setError({ title: '响应异常', reason: JSON.stringify(respBody) });
+        setError({ title: tr('groups.addBotsFailedTitle'), reason: formatDashboardActionError(tr, respBody, r.status) });
       }
     } catch (err) {
-      setError({ title: '网络错误', reason: err });
+      setError({ title: tr('groups.networkErrorTitle'), reason: formatDashboardActionError(tr, err) });
     } finally {
       setSubmitting(false);
     }
@@ -798,7 +823,7 @@ export function AddBotsDialog(props: {
 
   return (
     <article className="g-add-bots-dialog">
-      <header><h3>{tr('groups.addBots')} · {chat.name ?? chat.chatId}</h3></header>
+      <header><h3>{tr('groups.addBots')} · {props.displayName ?? chat.name ?? chat.chatId}</h3></header>
       <p>{tr('groups.createHelp')}</p>
       <form id="g-addform" onSubmit={ev => void submit(ev)}>
         <BotCheckboxes
@@ -1659,6 +1684,7 @@ function BotSettingsPane(props: {
 
 export function ManageDialog(props: {
   chat: GroupChat;
+  displayName?: string;
   available?: boolean;
   initialBotId?: string;
   tr: Translator;
@@ -1666,6 +1692,7 @@ export function ManageDialog(props: {
   onReloadGroups(options?: { force?: boolean; strictStaleFailure?: boolean }): Promise<GroupsSnapshot>;
 }) {
   const { chat, tr } = props;
+  const displayName = props.displayName ?? chat.name ?? chat.chatId;
   const available = props.available !== false;
   const inChat = inChatMembers(chat);
   const ownerAppId = typeof chat.ownerId === 'string' ? chat.ownerId : '';
@@ -1727,11 +1754,15 @@ export function ManageDialog(props: {
   async function leaveSelected(): Promise<void> {
     if (!isAlive() || leavePending.current) return;
     const selected = [...leaveSelection];
-    if (selected.length === 0) { toast('至少选一个机器人', { kind: 'warning' }); return; }
+    if (selected.length === 0) { toast(tr('groups.leavePickBot'), { kind: 'warning' }); return; }
     leavePending.current = true;
     setLeaving(true);
     try {
-      const accepted = await confirm({ title: '退出群聊', message: `确定让 ${selected.length} 个机器人退出群聊？该 bot 在此群的会话会一并关闭。`, danger: true });
+      const accepted = await confirm({
+        title: tr('groups.leaveConfirmTitle'),
+        message: tr('groups.leaveConfirmMessage', { count: selected.length }),
+        danger: true,
+      });
       if (!accepted || !isAlive()) return;
       const checked = selected.filter(appId => inChatIdsRef.current.has(appId));
       if (checked.length === 0) return;
@@ -1741,10 +1772,15 @@ export function ManageDialog(props: {
         body: JSON.stringify({ larkAppIds: checked }),
       });
       if (!isMounted()) return;
-      const respBody = await r.json();
+      const read = await readActionJson(r);
+      if (read.kind === 'network') {
+        toast(tr('groups.leaveUnconfirmed', { reason: loadFailureText({ kind: 'network' }) }), { kind: 'error' });
+        return;
+      }
+      const respBody: any = read.body;
       if (!isMounted()) return;
       if (!r.ok || !Array.isArray(respBody?.result)) {
-        toast(`退出群聊未获确认：${respBody?.error ?? `HTTP ${r.status}`}`, { kind: 'error' });
+        toast(tr('groups.leaveUnconfirmed', { reason: formatDashboardActionError(tr, respBody, r.status) }), { kind: 'error' });
         return;
       }
       const confirmed = new Set<string>();
@@ -1752,13 +1788,13 @@ export function ManageDialog(props: {
       const lines = checked.map(appId => {
         const matches = respBody.result.filter((row: any) => row?.larkAppId === appId);
         const x = matches.length === 1 ? matches[0] : undefined;
-        if (!x || typeof x.ok !== 'boolean') return `${appId}: 未获确认`;
-        if (!x.ok) return `${appId}: 失败 (${x.error ?? 'unknown'})`;
+        if (!x || typeof x.ok !== 'boolean') return tr('groups.leaveBotUnconfirmed', { bot: appId });
+        if (!x.ok) return tr('groups.leaveBotFailed', { bot: appId, reason: formatDashboardActionError(tr, x.error) });
         confirmed.add(appId);
         if (x.closedSessions != null && (!Array.isArray(x.closedSessions)
           || x.closedSessions.some((row: any) => typeof row?.ok !== 'boolean'))) {
           cleanupWarning = true;
-          return `${appId}: OK（关联会话的关闭结果未获确认）`;
+          return tr('groups.leaveBotSessionsUnconfirmed', { bot: appId });
         }
         const closed = (x.closedSessions ?? []) as any[];
         const failed = closed.filter(c => !c.ok).length;
@@ -1768,11 +1804,14 @@ export function ManageDialog(props: {
         const residuals = closed.filter(c => c.ok && c.residual)
           .map(c => describeCloseResidual(c.residual));
         if (failed || residuals.length) cleanupWarning = true;
+        const failedPart = failed ? tr('groups.leaveClosedFailedPart', { failed }) : '';
+        const residualPart = residuals.length
+          ? tr('groups.leaveClosedResidualPart', { count: residuals.length, detail: residuals.join(', ') })
+          : '';
         const note = closed.length === 0
           ? ''
-          : `（关闭 ${ok} 个会话${failed ? `，${failed} 个失败` : ''}`
-            + `${residuals.length ? `，${residuals.length} 个有残留需人工清理：${residuals.join(', ')}` : ''}）`;
-        return `${x.larkAppId}: OK${note}`;
+          : tr('groups.leaveClosedNote', { ok, failedPart, residualPart });
+        return tr('groups.leaveBotOk', { bot: x.larkAppId, note });
       }).join('\n');
       const complete = confirmed.size === checked.length;
       toast(lines, { kind: complete && !cleanupWarning ? 'success' : confirmed.size ? 'warning' : 'error' });
@@ -1786,11 +1825,11 @@ export function ManageDialog(props: {
       try {
         await props.onReloadGroups({ force: true });
       } catch {
-        if (isMounted()) toast('群列表刷新失败，请手动刷新。', { kind: 'warning' });
+        if (isMounted()) toast(tr('groups.reloadFailed'), { kind: 'warning' });
       }
       if (isMounted() && complete) props.onClose();
     } catch (err) {
-      if (isMounted()) toast('退出群聊未获确认：' + err, { kind: 'error' });
+      if (isMounted()) toast(tr('groups.leaveUnconfirmed', { reason: formatDashboardActionError(tr, err) }), { kind: 'error' });
     } finally {
       leavePending.current = false;
       if (isMounted()) setLeaving(false);
@@ -1799,7 +1838,11 @@ export function ManageDialog(props: {
 
   async function disband(): Promise<void> {
     if (!isAlive() || inChat.length === 0) return;
-    const confirmed = await confirm({ title: '解散群聊', message: `确定解散群聊「${chat.name ?? chat.chatId}」？此操作不可恢复，本群所有机器人会话也会一并关闭。`, danger: true });
+    const confirmed = await confirm({
+      title: tr('groups.disband'),
+      message: tr('groups.disbandConfirmMessage', { name: displayName }),
+      danger: true,
+    });
     if (!isAlive() || !confirmed) return;
     const ordered = [...inChat].sort((a, b) =>
       (b.larkAppId === ownerAppId ? 1 : 0) - (a.larkAppId === ownerAppId ? 1 : 0),
@@ -1814,32 +1857,40 @@ export function ManageDialog(props: {
           body: JSON.stringify({ larkAppId: member.larkAppId }),
         });
         if (!isMounted()) return;
-        const respBody = await r.json();
+        const read = await readActionJson(r);
+        if (read.kind === 'network') {
+          errs.push(`${member.botName ?? member.larkAppId}: ${loadFailureText({ kind: 'network' })}`);
+          continue;
+        }
+        const respBody: any = read.body;
         if (!isMounted()) return;
-        if (respBody.ok) {
+        if (respBody?.ok) {
           const closed = (respBody.closedSessions ?? []) as any[];
           const failed = closed.filter(c => !c.ok).length;
           const ok = closed.length - failed;
           const residuals = closed.filter(c => c.ok && c.residual)
             .map(c => describeCloseResidual(c.residual));
+          const failedPart = failed ? tr('groups.disbandClosedFailedPart', { failed }) : '';
+          const residualPart = residuals.length
+            ? tr('groups.disbandClosedResidualPart', { count: residuals.length, detail: residuals.join(', ') })
+            : '';
           const closedNote = closed.length === 0
             ? ''
-            : `\n关闭了 ${ok} 个会话${failed ? `，${failed} 个会话关闭失败` : ''}`
-              + `${residuals.length ? `\n⚠️ ${residuals.length} 个有残留需人工清理：${residuals.join(', ')}` : ''}。`;
-          toast(`已解散（由 ${member.botName ?? member.larkAppId} 执行）${closedNote}`, { kind: 'success' });
+            : tr('groups.disbandClosedNote', { ok, failedPart, residualPart });
+          toast(tr('groups.disbandSuccess', { bot: member.botName ?? member.larkAppId, note: closedNote }), { kind: 'success' });
           await props.onReloadGroups({ force: true });
           if (!isMounted()) return;
           props.onClose();
           return;
         }
-        errs.push(`${member.botName ?? member.larkAppId}: ${respBody.error ?? r.status}`);
+        errs.push(`${member.botName ?? member.larkAppId}: ${formatDashboardActionError(tr, respBody, r.status)}`);
       } catch (err) {
         if (!isAlive()) return;
-        errs.push(`${member.botName ?? member.larkAppId}: ${err}`);
+        errs.push(`${member.botName ?? member.larkAppId}: ${formatDashboardActionError(tr, err)}`);
       }
     }
     if (!isAlive()) return;
-    toast(`所有在群机器人均无法解散：\n${errs.join('\n')}\n\n建议改用「退出群聊」。`, { kind: 'error' });
+    toast(tr('groups.disbandAllFailed', { errors: errs.join('\n') }), { kind: 'error' });
   }
 
   // 所有标签页常驻挂载、只切 hidden：切标签不丢未保存的输入，也不重复发起各行的首屏请求。
@@ -1848,7 +1899,7 @@ export function ManageDialog(props: {
       <header className="g-manage-head">
         <ChatAvatar chat={chat} />
         <div className="g-manage-title">
-          <h3>{chat.name ?? chat.chatId}</h3>
+          <h3>{displayName}</h3>
           <div className="g-manage-facts">
             {chat.collaborationMode === 'project' ? (
               <span className="groups-row-tag groups-row-project-tag">{tr('groups.projectModeBadge')}</span>
@@ -2012,6 +2063,7 @@ export function ManageDialog(props: {
 function DialogHost(props: {
   dialog: DialogState | null;
   snapshot: GroupsSnapshot;
+  groupLabelMap: ReadonlyMap<string, GroupLabelParts>;
   tr: Translator;
   onClose(): void;
   onCreated(resp: any, selectedIds: string[], name: string): void;
@@ -2053,6 +2105,7 @@ function DialogHost(props: {
     content = (
       <AddBotsDialog
         chat={props.dialog.chat}
+        displayName={formatDisambiguatedGroupLabel(props.groupLabelMap, props.dialog.chat.chatId, props.dialog.chat.name)}
         bots={props.snapshot.bots}
         tr={props.tr}
         onClose={props.onClose}
@@ -2067,6 +2120,7 @@ function DialogHost(props: {
       <ManageDialog
         key={capturedChat.chatId}
         chat={chat}
+        displayName={formatDisambiguatedGroupLabel(props.groupLabelMap, chat.chatId, chat.name)}
         available={!!currentChat}
         initialBotId={props.dialog.botId}
         tr={props.tr}
@@ -2253,6 +2307,8 @@ function GroupsPage() {
   // 会话群（p2pMode=group 自动创建，session-groups-store 分型标记）与常驻群
   // 分两个视图：会话群由 bot 自动创建/命名/管理，数量随会话增长，混排会淹没
   // 真正需要人工管理的常驻群。两个视图共用同一个限高滚动列表 + 分页。
+  // 全量群列表上构建同名消歧映射：即使搜索或按 bot 筛选后只剩其中一个同名群，仍保持消歧显示。
+  const groupLabelMap = useMemo(() => buildGroupLabelMap(snapshot.chats), [snapshot.chats]);
   const standardChats = useMemo(() => snapshot.chats.filter(c => !c.sessionGroup), [snapshot.chats]);
   const sessionChats = useMemo(() => snapshot.chats.filter(c => c.sessionGroup), [snapshot.chats]);
   const rows = useMemo(() => {
@@ -2361,19 +2417,23 @@ function GroupsPage() {
   }
 
   const unreadBots = snapshot.bots.filter(bot => snapshot.unavailableBotIds?.includes(bot.larkAppId));
-  const renderRow = (chat: GroupChat) => (view === 'session' ? (
-    <SessionGroupRow chat={chat} now={now} tr={tr} key={chat.chatId} onManage={openManageDialog} />
-  ) : (
-    <GroupListRow
-      chat={chat}
-      bots={snapshot.bots}
-      tr={tr}
-      key={chat.chatId}
-      onAddBots={openAddBotsDialog}
-      onClone={openCloneDialog}
-      onManage={openManageDialog}
-    />
-  ));
+  const renderRow = (chat: GroupChat) => {
+    const labelParts = resolveGroupLabelParts(groupLabelMap, chat.chatId, chat.name);
+    return view === 'session' ? (
+      <SessionGroupRow chat={chat} labelParts={labelParts} now={now} tr={tr} key={chat.chatId} onManage={openManageDialog} />
+    ) : (
+      <GroupListRow
+        chat={chat}
+        bots={snapshot.bots}
+        labelParts={labelParts}
+        tr={tr}
+        key={chat.chatId}
+        onAddBots={openAddBotsDialog}
+        onClone={openCloneDialog}
+        onManage={openManageDialog}
+      />
+    );
+  };
   const sessionSortOptions: Array<{ value: SessionGroupSort; label: string }> = [
     { value: 'active', label: tr('groups.sessionSortActive') },
     { value: 'created', label: tr('groups.sessionSortCreated') },
@@ -2501,6 +2561,7 @@ function GroupsPage() {
       <DialogHost
         dialog={dialog}
         snapshot={snapshot}
+        groupLabelMap={groupLabelMap}
         tr={tr}
         onClose={() => setDialog(null)}
         onCreated={handleCreated}

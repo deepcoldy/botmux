@@ -15,6 +15,7 @@ import {
   isValidConnectorLifecycleGroupNameTemplate,
 } from '../../services/connector-lifecycle-group-name.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
+import { buildGroupLabelMap, formatDisambiguatedGroupLabel } from './group-disambiguation.js';
 import type { EntryAgent } from '../../core/entry-agent.js';
 import { EntryAgentField, entryAgentKey } from './entry-agent-field.js';
 import { EntryAgentStats } from './entry-agent-stats.js';
@@ -377,10 +378,11 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   // dispatch, so this is presentation, not the boundary.
   const trustPayloadAllowed = form.kind === 'turn' && (form.verify === 'token' || form.verify === 'hmac-sha256');
 
-  const groupName = useCallback((chatId: string): string => {
-    const g = groups.find(x => x.chatId === chatId);
-    return g?.name || chatId;
-  }, [groups]);
+  const groupLabelMap = useMemo(() => buildGroupLabelMap(groups), [groups]);
+  const groupName = useCallback(
+    (chatId: string): string => formatDisambiguatedGroupLabel(groupLabelMap, chatId),
+    [groupLabelMap],
+  );
 
   const normalizeFormForLoadedData = useCallback((nextBots: BotOpt[], nextGroups: GroupOpt[]) => {
     setForm(cur => {
@@ -691,7 +693,7 @@ export function ConnectorsPage(props: { tab: ConnectorsTab }) {
   }
 
   async function deleteConnector(connector: Connector): Promise<void> {
-    if (!await confirm({ title: '删除连接器', message: tr('connectors.delConfirm'), danger: true })) return;
+    if (!await confirm({ title: tr('connectors.deleteTitle'), message: tr('connectors.delConfirm'), danger: true })) return;
     setEditMsg({ id: connector.id, text: tr('connectors.deleting') });
     const r = await jsend('DELETE', `/api/connectors/${encodeURIComponent(connector.id)}`);
     if (!mountedRef.current) return;

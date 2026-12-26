@@ -64,7 +64,7 @@ describe('auth request arguments', () => {
 
   it('maps provider outcomes to the exit codes the wrapper reads', () => {
     expect(providerAuthExitCode(true, 'ready')).toBe(0);
-    for (const status of ['delivered', 'pending', 'undeliverable']) expect(providerAuthExitCode(true, status)).toBe(3);
+    for (const status of ['delivered', 'pending', 'undeliverable', 'not_saved']) expect(providerAuthExitCode(true, status)).toBe(3);
     expect(providerAuthExitCode(true, 'unavailable')).toBe(4);
     for (const status of ['undelivered', 'platform_undelivered']) expect(providerAuthExitCode(true, status)).toBe(5);
     expect(providerAuthExitCode(false, 'refused')).toBe(3);

@@ -19,6 +19,7 @@ import { DEFAULT_SESSION_OWNER_REMINDER } from '../../core/session-owner-reminde
 import { SESSION_TAG_DEFAULT_TIMEOUT_MS } from '../../services/session-tag-contract.js';
 import { buildQoderModelChoiceLabels } from '../../services/qoder-model-catalog.js';
 import { disambiguateModelLabels } from '../../utils/model-labels.js';
+import { linboHybridCloudModel } from '../../linbo-protocol.js';
 import {
   allowedQoderPermissionModes,
   type QoderPermissionMode,
@@ -201,7 +202,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.stewardEnabled', 'botDefaults.stewardChat', 'botDefaults.stewardDispatchChat', 'botDefaults.stewardWorker',
       'botDefaults.stewardDecisionCards', 'botDefaults.stewardTaskBoardCard',
-      'botDefaults.boardCardSettings', 'botDefaults.boardCardLayout', 'botDefaults.boardCardColumns', 'botDefaults.boardCardCollapsed', 'botDefaults.boardCardSort',
+      'botDefaults.boardCardSettings', 'botDefaults.boardCardLayout', 'botDefaults.boardCardGroupBy', 'botDefaults.boardCardColumns', 'botDefaults.boardCardCollapsed', 'botDefaults.boardCardSort',
       'botDefaults.boardCardThreadJump', 'botDefaults.boardCardStats', 'botDefaults.boardCardAll',
       'botDefaults.boardCard.headerTip', 'botDefaults.boardCard.footerTip',
       'botDefaults.stewardAutoJoin', 'botDefaults.stewardAutoJoinSolo', 'botDefaults.stewardCloseHints',
@@ -249,7 +250,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
       'botDefaults.substituteExcludedChats', 'botDefaults.substituteReplyMode', 'botDefaults.substituteDisclosure',
       'botDefaults.substituteControlCard', 'botDefaults.substituteTopicGroups', 'botDefaults.substituteTopicActive',
       'botDefaults.substituteKeywords', 'botDefaults.substituteIgnoreMutual', 'botDefaults.substituteIgnoredSenders',
-      'botDefaults.substituteTopicSessions', 'botDefaults.substituteIntentPlugin',
+      'botDefaults.substituteTopicSessions', 'botDefaults.codexAppSubstituteSteer', 'botDefaults.substituteIntentPlugin',
       'botDefaults.substituteReplyAsOwner', 'botDefaults.substituteReadOnlyTools', 'botDefaults.substituteOwnerSendSignature',
     ],
   },
@@ -965,6 +966,7 @@ export type BotDefaultsRow = {
   substituteIntentPlugin?: string | null;
   /** 普通群替身问题是否按消息开独立话题会话；缺省/false = 共享群会话。 */
   substituteTopicSessions?: boolean;
+  codexAppSubstituteSteer?: boolean;
   feedback?: FeedbackPolicyLayer | null;
   oncallGroup?: import('../../services/oncall-group-policy.js').OncallGroupPolicy | null;
   /** 管家（决策看板）配置；null / 缺省 = 未开启。 */
@@ -1301,6 +1303,17 @@ export function liveCodexReasoningEfforts(
   const lower = name.toLowerCase();
   const key = Object.keys(byModel).find(slug => slug.trim().toLowerCase() === lower);
   return key === undefined ? undefined : byModel[key];
+}
+
+/** Live Linbo effort lookup that also resolves the cloud leg of custom `hybrid:<local>:<cloud>` specs. */
+export function liveLinboReasoningEfforts(
+  byModel: Readonly<Record<string, readonly string[]>> | undefined,
+  model: string,
+): readonly string[] | undefined {
+  const direct = liveCodexReasoningEfforts(byModel, model);
+  if (direct !== undefined) return direct;
+  const cloud = linboHybridCloudModel(model);
+  return cloud ? liveCodexReasoningEfforts(byModel, cloud) : undefined;
 }
 
 export async function fetchDetectedModels(

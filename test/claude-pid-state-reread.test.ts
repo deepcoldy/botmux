@@ -8,7 +8,7 @@
  * in CI).
  */
 import { randomUUID } from 'node:crypto';
-import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
@@ -18,6 +18,7 @@ import {
   resolveJsonlFromPid,
   resolveJsonlFromPidState,
   setClaudePidStateRereadSleepForTests,
+  syncClaudeResumeTargetToCwd,
 } from '../src/adapters/cli/claude-code.js';
 
 let root: string;
@@ -164,10 +165,54 @@ describe.skipIf(process.platform !== 'linux')('resolveJsonlFromPid after an in-s
   });
 
   it('prefers the current-cwd transcript when Claude actually writes it', () => {
-    transcript();
+    const originalPath = transcript();
     const currentPath = publishMovedState();
     mkdirSync(dirname(currentPath), { recursive: true });
     writeFileSync(currentPath, 'current transcript');
+    const oldAt = new Date(Date.now() - 60_000);
+    utimesSync(originalPath, oldAt, oldAt);
+    expect(resolveJsonlFromPid(pid, cwd, dataDir)).toEqual({ path: currentPath, cliSessionId: after });
+  });
+
+  it('keeps the synced, actively growing resume bucket when pid cwd restores an old worktree', () => {
+    const frozenPath = publishMovedState();
+    mkdirSync(dirname(frozenPath), { recursive: true });
+    writeFileSync(frozenPath, JSON.stringify({
+      type: 'worktree-state',
+      worktreeSession: { originalCwd: cwd, worktreePath: join(root, 'moved-work') },
+    }) + '\n');
+    const frozenAt = new Date(Date.now() - 60_000);
+    utimesSync(frozenPath, frozenAt, frozenAt);
+
+    const { targetPath } = syncClaudeResumeTargetToCwd(after, cwd, dataDir);
+    appendFileSync(targetPath, '{"type":"user","message":{"role":"user","content":"new turn"}}\n');
+
+    expect(resolveJsonlFromPid(pid, cwd, dataDir)).toEqual({ path: targetPath, cliSessionId: after });
+    expect(readFileSync(targetPath, 'utf8')).toContain('new turn');
+  });
+
+  it('breaks an exact size/mtime tie toward expected cwd, except for an adopted pane', () => {
+    const frozenPath = publishMovedState();
+    mkdirSync(dirname(frozenPath), { recursive: true });
+    writeFileSync(frozenPath, 'shared resume history\n');
+    const { targetPath } = syncClaudeResumeTargetToCwd(after, cwd, dataDir);
+    const sameAt = new Date(Date.now() - 1_000);
+    utimesSync(frozenPath, sameAt, sameAt);
+    utimesSync(targetPath, sameAt, sameAt);
+
+    expect(resolveJsonlFromPid(pid, cwd, dataDir)).toEqual({ path: targetPath, cliSessionId: after });
+    expect(resolveJsonlFromPid(pid, cwd, dataDir, { preferPidCwdOnTie: true }))
+      .toEqual({ path: frozenPath, cliSessionId: after });
+  });
+
+  it('follows the pid-cwd copy when it is genuinely newer and larger', () => {
+    const originalPath = transcript();
+    const currentPath = publishMovedState();
+    mkdirSync(dirname(currentPath), { recursive: true });
+    writeFileSync(currentPath, `${readFileSync(originalPath, 'utf8')}{"type":"assistant","text":"active elsewhere"}\n`);
+    const oldAt = new Date(Date.now() - 60_000);
+    utimesSync(originalPath, oldAt, oldAt);
+
     expect(resolveJsonlFromPid(pid, cwd, dataDir)).toEqual({ path: currentPath, cliSessionId: after });
   });
 

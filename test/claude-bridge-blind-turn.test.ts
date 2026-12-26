@@ -15,6 +15,7 @@ import {
   UNREAD_TURN_RELOCATE_RETRIES,
   UNREAD_TURN_RELOCATE_RETRY_MS,
 } from '../src/services/claude-bridge-blind-turn.js';
+import { evaluatePidResolverPullback } from '../src/services/bridge-rotation-policy.js';
 import { finalBridgeSendMarkerCoversOwnThread, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
 
 const OLD = '/claude/projects/-w/6b50f4a4-3392-43df-837b-02261f498b43.jsonl';
@@ -861,13 +862,14 @@ describe('worker：relocateUnreadClaudeTranscript 区分「记录正被改写」
   const FD_SID = '76cd870a-7bd4-46e7-b191-34290ff42dc2';
   /** An adopted pane (no launch-layer descent) whose pid-state record answers
    *  `pidState`, holding open the session files `open` names. */
-  function relocate(pidState: unknown, open: string[]) {
+  function relocate(pidState: unknown, open: string[], currentPath = OLD) {
     const switched: string[] = [];
     const scope: Record<string, unknown> = {
       lastInitConfig: { cliId: 'claude-code', adoptMode: true },
       bridgeCliPid: 4242, bridgeCliCwd: '/w', bridgeDataDir: '/claude',
-      bridgeJsonlPath: OLD, bridgePathConfirmedAtMs: 1_000, bridgeStalePidStateSessionId: undefined,
+      bridgeJsonlPath: currentPath, bridgePathConfirmedAtMs: 1_000, bridgeStalePidStateSessionId: undefined,
       PENDING_MARK_SKEW_MS: 5_000,
+      evaluatePidResolverPullback,
       log: () => {},
       resolveJsonlFromPidState: () => pidState,
       bridgeRememberSessionIdForPath: () => {},
@@ -875,7 +877,7 @@ describe('worker：relocateUnreadClaudeTranscript 区分「记录正被改写」
       bridgeMarkStalePidStateForAcceptedSid: () => {},
       findOpenClaudeSessionIds: () => open,
       claudeJsonlPathForSession: (sid: string) => `/claude/projects/-w/${sid}.jsonl`,
-      statSafe: () => ({ mtimeMs: 50_000 }),
+      statSafe: (path: string) => ({ mtimeMs: path === currentPath && currentPath !== OLD ? 40_000 : 50_000, size: 1 }),
       newestPath: (paths: string[]) => paths[0],
       sessionIdFromJsonlPath: (path: string) => path.slice(path.lastIndexOf('/') + 1, -'.jsonl'.length),
     };
@@ -893,6 +895,12 @@ describe('worker：relocateUnreadClaudeTranscript 区分「记录正被改写」
 
   it('没有记录、也没有打开文件：none', () => {
     expect(relocate(null, [])).toEqual({ located: 'none', switched: [] });
+  });
+
+  it('没有记录时，同 sessionId 的打开文件仍能按 expected cwd 找回活跃桶', () => {
+    const sid = OLD.slice(OLD.lastIndexOf('/') + 1, -'.jsonl'.length);
+    const frozen = `/claude/projects/-old/${sid}.jsonl`;
+    expect(relocate(null, [sid], frozen)).toEqual({ located: 'moved', switched: [OLD] });
   });
 
   it('记录指向别的 transcript：切过去', () => {

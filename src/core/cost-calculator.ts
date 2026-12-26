@@ -23,6 +23,7 @@ import { estimateCostUsd, type ResolvedModelPricing, type TokenUsagePricingInput
 import {
   isMeaningfulQueuedCommand,
   isMeaningfulUserEvent,
+  SYNTHETIC_MODEL_PLACEHOLDER,
   type TranscriptEvent,
 } from '../services/claude-transcript.js';
 import { __resetCodexCompactionCountForTest, readCodexCompactionCount, readCodexCompactionObservation } from '../services/codex-compaction-count.js';
@@ -31,6 +32,7 @@ import { readAntigravityTokenUsage } from '../services/antigravity-usage.js';
 import { antigravitySessionStateDir } from '../services/antigravity-acp-state.js';
 import { persistedScratchMappings, scratchViewPath } from '../services/scratch-host-view.js';
 import { piCodingAgentDir } from '../services/pi-transcript.js';
+import { readDshUsage } from '../services/dsh-usage.js';
 import { readZcodeUsage } from '../services/zcode-usage.js';
 import { readZcodeSessionMarker, zcodeSessionDbPath } from '../services/zcode-session.js';
 import { readMinimaxUsageWithObservation } from '../services/minimax-usage.js';
@@ -64,8 +66,26 @@ export interface SessionTokenUsage extends SessionCost, SessionTokenUsageSnapsho
    * cannot be reconstructed. Card cost estimation must fail closed. */
   modelAttributionIncomplete?: boolean;
   nativeCheckpoint?: string;
-  /** Internal byte provenance for bounded ledger recovery; never serialized. */
+  /** Internal byte provenance for bounded ledger recovery. Dedicated
+   *  pre-ownership recovery anchors persist it in the usage journal. */
   nativeOffset?: number;
+  /** File identity paired with nativeOffset for durable recovery anchors. */
+  nativeDev?: number;
+  nativeIno?: number;
+  /** Durable complete-line scan coordinates, distinct from the last token
+   *  checkpoint above. After a partial commit they are only a seek hint. */
+  recoveryAnchor?: true;
+  recoveryScanOffset?: number;
+  recoveryScanLineOffset?: number;
+  recoveryScanCheckpoint?: string;
+  recoveryScanDev?: number;
+  recoveryScanIno?: number;
+  recoveryTokenAt?: number | null;
+  recoveryPreviousAt?: number | null;
+  recoveryReplaying?: true;
+  /** Partial progress inside a single non-token notice. The preceding
+   *  complete line remains the durable recovery checkpoint. */
+  recoveryNotice?: { offset: number; size: number; mtimeMs: number; ctimeMs: number };
   /** Offset of the model line active for this snapshot; never serialized. */
   nativeModelOffset?: number;
   /** True when the model dimension is degraded because the bounded Codex/TraeX
@@ -321,6 +341,10 @@ interface TokenUsageAggregate {
   /** Codex cumulative snapshots cannot reconstruct mixed-model history. */
   codexUsageModel: string;
   modelAttributionIncomplete: boolean;
+  /** True when a positive Codex token_count was folded before any model line
+   *  in the scanned window (used on oversized tail reads to trigger a single
+   *  back-scan widen for an earlier model line). */
+  sawCodexUsageBeforeModel: boolean;
   /** Timestamp of the latest positive token usage (null ⇒ use transcript mtime). */
   latestUsageAtMs: number | null;
   turns: number;
@@ -350,6 +374,13 @@ interface TokenUsageAggregate {
   latestCodexUsageSource: UsageSourceRecord | null;
   latestContextUsageSource: UsageSourceRecord | null;
   modelSource: UsageSourceRecord | null;
+  /** Model line active when `codexUsageModel` was recorded, so tracked replay
+   *  never starts at a token_count line after its governing model line. */
+  codexUsageModelSource: UsageSourceRecord | null;
+  /** Model line active when `latestContextUsage` was recorded, plus whether a
+   *  model was already active at that line (even if too large to track). */
+  latestContextHadModel: boolean;
+  latestContextModelSource: UsageSourceRecord | null;
   /** Prompt-side (input + cache) and output tokens accumulated for the CURRENT
    *  user turn — reset when a new user message is seen (Claude). Lets the card
    *  show a small "this turn" delta alongside the large cumulative total. */
@@ -389,6 +420,7 @@ function usageKindForCli(cliId: SessionTokenUsageQuery['cliId']): UsageKind {
     case 'claude-code':
     case 'seed':
     case 'relay':
+    case 'genius':
       return 'claude';
     case 'codex':
     // TRAE rollouts are byte-identical to Codex (see traex-transcript.ts):
@@ -421,6 +453,7 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     modelTotals: new Map(),
     codexUsageModel: '',
     modelAttributionIncomplete: false,
+    sawCodexUsageBeforeModel: false,
     latestUsageAtMs: null,
     turns: 0,
     latestCodexUsage: null,
@@ -436,6 +469,9 @@ function newTokenUsageAggregate(): TokenUsageAggregate {
     latestCodexUsageSource: null,
     latestContextUsageSource: null,
     modelSource: null,
+    codexUsageModelSource: null,
+    latestContextHadModel: false,
+    latestContextModelSource: null,
     turnInputTokens: 0,
     turnOutputTokens: 0,
     reasoningEffort: '',
@@ -504,8 +540,10 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
   const hasPositiveUsage = inputTokens > 0 || outputTokens > 0 || cacheReadTokens > 0 || cacheCreateTokens > 0;
   if (hasPositiveUsage) {
     agg.latestUsageAtMs = entryTimestampMs(entry);
-    const entryModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    const rawModel = typeof msg.model === 'string' ? msg.model.trim() : '';
+    const entryModel = rawModel && rawModel !== SYNTHETIC_MODEL_PLACEHOLDER ? rawModel : '';
     if (entryModel) {
+      if (!agg.model) agg.model = entryModel;
       const previous = agg.modelTotals.get(entryModel);
       agg.modelTotals.set(entryModel, {
         model: entryModel,
@@ -533,7 +571,6 @@ function foldClaudeLine(agg: TokenUsageAggregate, seenMessageIds: Set<string>, e
     agg.latestContextAtMs = entryTimestampMs(entry);
     agg.lastContextUsageOrdinal = agg.lineOrdinal;
   }
-  if (!agg.model && typeof msg.model === 'string') agg.model = msg.model;
   agg.turns++;
 }
 
@@ -551,6 +588,9 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
     agg.latestContextUsage = contextUsage;
     agg.latestContextAtMs = entryTimestampMs(entry);
     agg.latestContextUsageSource = sourceForTrackedMetric();
+    const activeModel = agg.model.trim();
+    agg.latestContextHadModel = !!activeModel;
+    agg.latestContextModelSource = activeModel ? agg.modelSource : null;
   }
 
   const codexUsage = extractCodexTokenCountUsage(entry);
@@ -565,12 +605,18 @@ function foldCodexLine(agg: TokenUsageAggregate, entry: any, getSource: UsageSou
         || codexUsage.cacheReadTokens > 0 || codexUsage.cacheCreateTokens > 0;
     if (hasPositiveDelta) {
       const activeModel = agg.model.trim();
-      if (!activeModel || (agg.codexUsageModel && agg.codexUsageModel !== activeModel)) {
+      if (!activeModel) {
+        agg.sawCodexUsageBeforeModel = true;
+        agg.modelAttributionIncomplete = true;
+      } else if (agg.codexUsageModel && agg.codexUsageModel !== activeModel) {
         // A cumulative snapshot plus its latest model cannot re-price earlier
         // history. Keep token reporting, but suppress card cost estimation.
         agg.modelAttributionIncomplete = true;
       }
-      if (activeModel) agg.codexUsageModel = activeModel;
+      if (activeModel) {
+        agg.codexUsageModel = activeModel;
+        agg.codexUsageModelSource = agg.modelSource;
+      }
       agg.latestUsageAtMs = entryTimestampMs(entry);
     }
     agg.latestCodexUsage = codexUsage;
@@ -960,7 +1006,7 @@ function finalizeTokenUsage(aggregate: TokenUsageAggregate): SessionTokenUsage |
 
 function setInternalUsageField(
   usage: SessionTokenUsage,
-  key: 'nativeOffset' | 'nativeModelOffset' | 'modelRecoveryIncomplete',
+  key: 'nativeOffset' | 'nativeDev' | 'nativeIno' | 'nativeModelOffset' | 'modelRecoveryIncomplete',
   value: number | boolean,
 ): void {
   Object.defineProperty(usage, key, { value, enumerable: false, configurable: true });
@@ -1000,6 +1046,19 @@ interface UsageFileCacheEntry {
    *  next read must retry the bounded widen instead of serving this degraded
    *  entry as a complete parse; cleared once a read completes the recovery. */
   modelRecoveryIncomplete?: boolean;
+  /** Mixed-model attribution was confirmed by a complete/enough scan and must
+   *  survive a later EIO recovery degradation. Unlike the preventive
+   *  `modelRecoveryIncomplete` flag, a successful widen must not clear it. */
+  confirmedAttributionIncomplete?: boolean;
+  /** Finalize-derived mismatch (codexUsageModel !== current model) carried
+   *  across a bounded window that cannot re-derive it; preserved through EIO
+   *  degradation separately from the preventive tail flag. */
+  derivedAttributionIncomplete?: boolean;
+  /** Earliest governing source offset for the carried attribution state. A
+   *  later window starting at/before it covers the evidence and may trust the
+   *  fresh scan; preserved across EIO degradation (whose tail aggregate loses
+   *  the older source offsets). */
+  attributionHistoryEarliestOffset?: number | null;
 }
 
 const usageFileCache = new Map<string, UsageFileCacheEntry>();
@@ -1100,9 +1159,15 @@ function aggregateHasCodexUsage(agg: TokenUsageAggregate): boolean {
   return !!agg.latestCodexUsage || !!agg.latestContextUsage;
 }
 
-/** Cumulative usage, context, and model can sit on different lines. */
+/** Cumulative usage, context, and model can sit on different lines. A
+ *  positive token_count that landed ahead of the first model line in a tail
+ *  slice also needs the bounded widen to check for an earlier model line. */
 function aggregateHasAllCodexMetrics(agg: TokenUsageAggregate): boolean {
-  return !!agg.latestCodexUsage && !!agg.latestContextUsage && !!agg.model;
+  return !!agg.latestCodexUsage
+    && !!agg.latestContextUsage
+    && agg.latestContextHadModel
+    && !!agg.model
+    && !agg.sawCodexUsageBeforeModel;
 }
 
 interface UsageReadResult {
@@ -1142,10 +1207,18 @@ function earliestCodexReplaySourceOffset(
   if (previous.latestContextUsage) {
     if (!previous.latestContextUsageSource) return null;
     offsets.push(previous.latestContextUsageSource.offset);
+    if (previous.latestContextHadModel) {
+      if (!previous.latestContextModelSource) return null;
+      offsets.push(previous.latestContextModelSource.offset);
+    }
   }
   if (previous.model) {
     if (!previous.modelSource) return null;
     offsets.push(previous.modelSource.offset);
+  }
+  if (previous.codexUsageModel) {
+    if (!previous.codexUsageModelSource) return null;
+    offsets.push(previous.codexUsageModelSource.offset);
   }
   return offsets.length > 0 ? Math.min(...offsets) : null;
 }
@@ -1215,9 +1288,40 @@ function readCodexTokenAggregateCached(
     && cached.canReadIncrementally
     && cached.offset > 0
     && fdStat.size >= cached.offset;
+  // Attribution continuity is about the file generation (same inode and no
+  // shrink below the recorded frontier), NOT about replay-cursor usability.
+  // A residual tail entry has canReadIncrementally=false, but an append after
+  // it is still the same generation and must keep its attribution history.
+  // A same-inode truncate/rewrite shrinks below cached.offset and is a new
+  // generation, so its history is reset.
+  // offset must be a meaningful positive frontier: a degenerate offset 0
+  // (e.g. a source-less pending preview) must not make every later rewrite
+  // look continuous via `size >= 0`. Positive residual offsets still count.
+  const historyContinuous = sameOpenFileAsCache
+    && typeof cached?.offset === 'number'
+    && cached.offset > 0
+    && fdStat.size >= cached.offset;
+  const carriedConfirmedAttributionIncomplete = historyContinuous
+    && cached?.confirmedAttributionIncomplete === true;
+  const carriedDerivedAttributionIncomplete = historyContinuous && (
+    cached?.derivedAttributionIncomplete === true
+    || (cached?.derivedAttributionIncomplete === undefined
+      && cached?.result?.modelAttributionIncomplete === true)
+  );
+  // Tracked replay windows include the source lines needed to rederive the
+  // finalize-only mismatch (`codexUsageModel !== model`), so only the raw
+  // latch is carried across there. Oversized inheritance is decided after the
+  // scan using window coverage of the earliest governing source offset.
+  const priorAggregateAttributionIncomplete = historyContinuous && !modelRecoveryPending
+    && previousAgg?.modelAttributionIncomplete === true;
   const oversized = fdStat.size > MAX_USAGE_TRANSCRIPT_BYTES;
   const candidateReplayBaseOffset = canConsiderReplay
     ? earliestCodexReplaySourceOffset(previousAgg)
+    : null;
+  const carriedHistoryEarliestOffset = historyContinuous
+    ? (typeof cached?.attributionHistoryEarliestOffset === 'number'
+      ? cached.attributionHistoryEarliestOffset
+      : candidateReplayBaseOffset)
     : null;
   const candidateReplaySpan = candidateReplayBaseOffset === null
     ? Number.POSITIVE_INFINITY
@@ -1229,6 +1333,9 @@ function readCodexTokenAggregateCached(
     : null;
   const replaySpan = replayBaseOffset === null ? Number.POSITIVE_INFINITY : fdStat.size - replayBaseOffset;
   const reuseTrackedReplay = replayBaseOffset !== null && replaySpan <= CODEX_USAGE_REPLAY_BYTES;
+  // The branch actually executed: a pending model recovery forces the
+  // oversized bounded path even when a tracked-replay candidate exists.
+  const usedTrackedReplay = reuseTrackedReplay && !modelRecoveryPending;
 
   // Scan one [from, size) window into a fresh aggregate. Codex token_count is a
   // cumulative snapshot (latest wins), so a wider window that re-includes older
@@ -1270,11 +1377,18 @@ function readCodexTokenAggregateCached(
       return null;
     }
     let windowPreview = windowState;
-    const windowTail = windowScanned.pendingTail.trim();
+    // Keep the raw pending tail: trimming changes the exact text that the
+    // full-line scan hashes for its source checkpoint, which must stay stable
+    // once the record is terminated. JSON.parse tolerates surrounding spaces.
+    const windowTailRaw = windowScanned.pendingTail;
+    const windowTail = windowTailRaw.trim();
     const residualTailPending = dropResidual && !droppedResidual;
     if (windowTail && !residualTailPending) {
       windowPreview = cloneAggregate(windowState);
-      foldUsageText('codex', windowPreview, new Set(windowSeen), windowTail);
+      // Fold the pending tail with its real line start so an actual model/usage
+      // record gets a source record; a non-metric fragment creates no source and
+      // must never impersonate the attribution origin offset.
+      foldUsageJsonLine('codex', windowPreview, new Set(windowSeen), windowTailRaw, windowScanned.newOffset);
     }
     return {
       state: windowState,
@@ -1292,6 +1406,18 @@ function readCodexTokenAggregateCached(
   // Set when the tail is kept after a failed model back-scan: the cached entry
   // must carry modelRecoveryIncomplete so the next read retries the widen.
   let cacheModelRecoveryIncomplete = false;
+  // Raw/derived evidence produced by the current scan before inherited flags
+  // are forced onto it; prevents an inherited derived flag from being promoted
+  // into the durable confirmed bit. Captured from previewAgg because a valid
+  // unterminated last record is folded into the preview but not durable state.
+  let freshPreviewRaw = false;
+  let freshPreviewDerived = false;
+  const captureFreshEvidence = (agg: TokenUsageAggregate) => {
+    freshPreviewRaw = agg.modelAttributionIncomplete === true;
+    freshPreviewDerived = !!agg.codexUsageModel
+      && !!agg.model
+      && agg.codexUsageModel !== agg.model;
+  };
 
   if (reuseTrackedReplay && !modelRecoveryPending) {
     baseOffset = replayBaseOffset;
@@ -1302,10 +1428,12 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
-    if (previousAgg?.modelAttributionIncomplete === true) {
+    captureFreshEvidence(previewAgg);
+    if (priorAggregateAttributionIncomplete) {
       // The tracked window intentionally starts near the latest source lines;
       // it cannot rederive older mixed-model history. Preserve a prior positive
-      // determination across verified append-only replays.
+      // determination across verified append-only replays. Finalize-derived
+      // mismatches are rederived by the source offsets, so they are not latched.
       state.modelAttributionIncomplete = true;
       previewAgg.modelAttributionIncomplete = true;
     }
@@ -1318,6 +1446,7 @@ function readCodexTokenAggregateCached(
       return null;
     }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+    captureFreshEvidence(previewAgg);
   } else {
     // Oversized cold/bounded read. Fast path: scan the last tail window. Widen
     // ONCE to the back-scan budget and re-scan that whole window when the fast
@@ -1367,7 +1496,97 @@ function readCodexTokenAggregateCached(
         }
       }
     }
+    // The tail and the single bounded widen still cannot see mixed-model
+    // history older than the back-scan window. A fresh window aggregate must
+    // not clear a determination already confirmed by the warm cache; while
+    // the transcript stays oversized, cost remains withheld until a full
+    // rebuild is possible (the small-file path). The confirmed bit survives
+    // a pending-recovery read even when result inheritance is gated off.
+    // A finalize-derived mismatch is only inherited when the window starts
+    // after the earliest governing source line: if the window covers it, the
+    // fresh scan can rederive the attribution (e.g. model switched back). The
+    // persisted earliest offset survives an EIO degradation whose tail loses
+    // the older source offsets.
+    captureFreshEvidence(win.previewAgg);
+    const windowCoversHistory = carriedHistoryEarliestOffset !== null
+      && baseOffset <= carriedHistoryEarliestOffset;
+    const inheritDerivedAttribution = carriedDerivedAttributionIncomplete
+      && !windowCoversHistory;
+    if (carriedConfirmedAttributionIncomplete
+      || priorAggregateAttributionIncomplete
+      || inheritDerivedAttribution) {
+      win.state.modelAttributionIncomplete = true;
+      win.previewAgg.modelAttributionIncomplete = true;
+    }
     ({ state, seenMessageIds, completeBytes, previewAgg, pendingTailIsInitialResidualLine } = win);
+  }
+
+  // Persist the unresolved attribution state for the next read. Full scans are
+  // authoritative and reset it; a degraded widen preserves it verbatim; a
+  // bounded window that covers the earliest governing source line rederives
+  // it; otherwise carry the prior bits and their earliest offset forward.
+  const isFullScan = !oversized && !usedTrackedReplay;
+  const isDegradedRecovery = cacheModelRecoveryIncomplete;
+  const windowCoversHistory = carriedHistoryEarliestOffset !== null
+    && baseOffset <= carriedHistoryEarliestOffset;
+  // Earliest source offset proven by this scan. Pending-tail model/usage
+  // records were folded with their real line start and thus contribute a
+  // source; non-metric fragments contribute none. Null when no attribution
+  // source exists — never synthesize the window start (a full scan starts at 0
+  // and persisting 0 would make every later window look non-covering forever).
+  const freshEarliestSourceOffset = earliestCodexReplaySourceOffset(previewAgg);
+  const carryingUnresolved = carriedConfirmedAttributionIncomplete
+    || carriedDerivedAttributionIncomplete;
+  let nextConfirmedAttributionIncomplete: boolean;
+  let nextDerivedAttributionIncomplete: boolean;
+  if (isDegradedRecovery) {
+    // A failed widen keeps a preventive model-less tail. Never promote its
+    // raw/derived flags; preserve the carried history verbatim (empty when the
+    // file generation was already invalidated).
+    nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete;
+    nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete;
+  } else if (!historyContinuous) {
+    // Same-inode truncate/rewrite shrank below the recorded frontier: this is
+    // a new generation, so only the fresh scan counts. A residual cursor
+    // (canReadIncrementally=false) does NOT reach this branch.
+    nextConfirmedAttributionIncomplete = freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+  } else if (isFullScan) {
+    // Offset-0 scan is authoritative over the whole file.
+    nextConfirmedAttributionIncomplete = freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+  } else if (usedTrackedReplay) {
+    // Tracked replay rederives finalize state (derived not latched), but the
+    // raw confirmed latch survives for a later oversized/EIO window.
+    nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+  } else if (windowCoversHistory) {
+    // The bounded window contains every governing source line: fresh
+    // evidence is authoritative and any old offset is dropped when clean.
+    nextConfirmedAttributionIncomplete = freshPreviewRaw;
+    nextDerivedAttributionIncomplete = freshPreviewDerived;
+  } else {
+    nextConfirmedAttributionIncomplete = carriedConfirmedAttributionIncomplete || freshPreviewRaw;
+    nextDerivedAttributionIncomplete = carriedDerivedAttributionIncomplete || freshPreviewDerived;
+  }
+  // Persist an earliest offset only while attribution is unresolved. A clean
+  // read must clear it (no stale offset for a later fresh derived mismatch).
+  // Prefer the oldest carried offset when old history is still being carried;
+  // otherwise associate newly produced evidence with this scan's exact source.
+  let nextHistoryEarliestOffset: number | null = null;
+  if (nextConfirmedAttributionIncomplete || nextDerivedAttributionIncomplete) {
+    const offsets: number[] = [];
+    if (carryingUnresolved && typeof carriedHistoryEarliestOffset === 'number') {
+      offsets.push(carriedHistoryEarliestOffset);
+    }
+    if (typeof freshEarliestSourceOffset === 'number') {
+      offsets.push(freshEarliestSourceOffset);
+    }
+    if (offsets.length === 0 && carryingUnresolved
+      && typeof candidateReplayBaseOffset === 'number') {
+      offsets.push(candidateReplayBaseOffset);
+    }
+    if (offsets.length > 0) nextHistoryEarliestOffset = Math.min(...offsets);
   }
 
   const nextOffset = pendingTailIsInitialResidualLine ? baseOffset : baseOffset + completeBytes;
@@ -1431,6 +1650,9 @@ function readCodexTokenAggregateCached(
       result,
       parsedAtMs: now,
       canReadIncrementally: false,
+      confirmedAttributionIncomplete: nextConfirmedAttributionIncomplete,
+      derivedAttributionIncomplete: nextDerivedAttributionIncomplete,
+      attributionHistoryEarliestOffset: nextHistoryEarliestOffset,
     });
     closeSync(fd);
     return { agg: previewAgg, result };
@@ -1447,6 +1669,9 @@ function readCodexTokenAggregateCached(
     parsedAtMs: now,
     canReadIncrementally,
     modelRecoveryIncomplete: cacheModelRecoveryIncomplete,
+    confirmedAttributionIncomplete: nextConfirmedAttributionIncomplete,
+    derivedAttributionIncomplete: nextDerivedAttributionIncomplete,
+    attributionHistoryEarliestOffset: nextHistoryEarliestOffset,
   });
   closeSync(fd);
   return { agg: previewAgg, result };
@@ -1689,6 +1914,27 @@ function resolveUsageEnv(larkAppId?: string): NodeJS.ProcessEnv {
 }
 
 function readSessionUsage(q: SessionTokenUsageQuery): UsageReadResult | null {
+  if (q.cliId === 'dsh') {
+    // Only the headless `dsh` runner persists its native `session-*` id via the
+    // thread marker. The `dsh-tui` PTY variant does not record its native id
+    // yet, so it has no exact session key and is intentionally not claimed here.
+    const usage = readDshUsage(q.cliSessionId, q.cwd, resolveUsageEnv(q.larkAppId));
+    if (!usage) return null;
+    const agg = newTokenUsageAggregate();
+    agg.inputTokens = usage.inputTokens;
+    agg.outputTokens = usage.outputTokens;
+    agg.cacheReadTokens = usage.cacheReadTokens;
+    agg.cacheCreateTokens = usage.cacheCreateTokens;
+    agg.turns = usage.turns;
+    // Same "this turn" convention as Claude/Kimi: new prompt-side tokens
+    // (input + cache creation), excluding cache reads that only re-read context.
+    agg.turnInputTokens = usage.latest.inputTokens + usage.latest.cacheCreateTokens;
+    agg.turnOutputTokens = usage.latest.outputTokens;
+    // The transcript does not reliably attribute all steps to execution models.
+    agg.modelAttributionIncomplete = true;
+    agg.latestContextUsage = usage.context ?? null;
+    return { agg, result: finalizeTokenUsage(agg) };
+  }
   if (q.cliId === 'zcode') {
     // ZCode keeps no transcript botmux can parse; its own `model_usage` ledger
     // is the source of truth. The native id is persisted on the session after
@@ -1904,33 +2150,263 @@ function findCodexCheckpointOffset(path: string, checkpoint: string): number | n
   }
 }
 
+/** Check the entire token line, including metadata larger than the normal
+ *  source-record cache limit. Never materialize the intervening history. */
+function codexTokenCheckpointAt(path: string, st: Stats, offset: number): string | null {
+  const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  const unchanged = (s: Stats) => s.isFile() && s.dev === st.dev && s.ino === st.ino && s.size === st.size
+    && s.mtimeMs === st.mtimeMs && s.ctimeMs === st.ctimeMs;
+  try {
+    if (!unchanged(fstatSync(fd))) return null;
+    const hash = createHash('sha256');
+    const buf = Buffer.alloc(CODEX_USAGE_SOURCE_RECORD_MAX_BYTES);
+    const end = Math.min(st.size, offset + MAX_USAGE_TRANSCRIPT_BYTES);
+    while (offset < end) {
+      const read = readSync(fd, buf, 0, Math.min(buf.length, end - offset), offset);
+      if (!read) return null;
+      const nl = buf.subarray(0, read).indexOf(0x0a);
+      hash.update(buf.subarray(0, nl < 0 ? read : nl));
+      if (nl >= 0) return unchanged(fstatSync(fd)) && unchanged(statSync(path)) ? hash.digest('hex') : null;
+      offset += read;
+    }
+    return null;
+  } finally { closeSync(fd); }
+}
+
+function isCodexNoticePrefix(tail: string): boolean {
+  const source = tail.slice(0, 512);
+  let index = 0;
+  let topType = '';
+  let payloadType = '';
+
+  function skipWhitespace(): void {
+    while (index < source.length && /\s/.test(source[index])) index += 1;
+  }
+
+  function readString(): string | null {
+    if (source[index] !== '"') return null;
+    index += 1;
+    let value = '';
+    while (index < source.length) {
+      const ch = source[index++];
+      if (ch === '"') return value;
+      if (ch !== '\\') {
+        value += ch;
+        continue;
+      }
+      if (index >= source.length) return null;
+      const escaped = source[index++];
+      if (escaped === 'u') {
+        const hex = source.slice(index, index + 4);
+        if (!/^[0-9a-fA-F]{4}$/.test(hex)) return null;
+        value += String.fromCharCode(parseInt(hex, 16));
+        index += 4;
+        continue;
+      }
+      const escapes: Record<string, string> = {
+        '"': '"', '\\': '\\', '/': '/', b: '\b', f: '\f', n: '\n', r: '\r', t: '\t',
+      };
+      if (!(escaped in escapes)) return null;
+      value += escapes[escaped];
+    }
+    return null;
+  }
+
+  function skipValue(): boolean {
+    skipWhitespace();
+    const ch = source[index];
+    if (ch === '"') return readString() !== null;
+    if (ch === '{') return readObject('nested');
+    if (ch === '[') return readArray();
+    const literal = /^(?:true|false|null|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?)/.exec(source.slice(index));
+    if (!literal) return false;
+    index += literal[0].length;
+    return true;
+  }
+
+  function readArray(): boolean {
+    skipWhitespace();
+    if (source[index++] !== '[') return false;
+    skipWhitespace();
+    if (source[index] === ']') { index += 1; return true; }
+    while (index < source.length) {
+      if (!skipValue()) return false;
+      skipWhitespace();
+      const ch = source[index++];
+      if (ch === ']') return true;
+      if (ch !== ',') return false;
+      skipWhitespace();
+    }
+    return false;
+  }
+
+  function readObject(path: 'top' | 'payload' | 'nested'): boolean {
+    skipWhitespace();
+    if (source[index++] !== '{') return false;
+    skipWhitespace();
+    if (source[index] === '}') { index += 1; return true; }
+    while (index < source.length) {
+      const key = readString();
+      if (key === null) return false;
+      skipWhitespace();
+      if (source[index++] !== ':') return false;
+      skipWhitespace();
+      if (path === 'top' && key === 'payload' && source[index] === '{') {
+        if (!readObject('payload')) return false;
+        if (topType === 'event_msg' && payloadType === 'notice') return true;
+      } else if (path !== 'nested' && key === 'type') {
+        const value = readString();
+        if (value === null) return false;
+        if (path === 'top') {
+          topType = value;
+          if (value === 'notice') return true;
+          if (value !== 'event_msg') return false;
+          if (payloadType === 'notice') return true;
+        } else {
+          payloadType = value;
+          if (topType === 'event_msg' && value === 'notice') return true;
+        }
+      } else if (!skipValue()) return false;
+      skipWhitespace();
+      const ch = source[index++];
+      if (ch === '}') return true;
+      if (ch !== ',') return false;
+      skipWhitespace();
+    }
+    return false;
+  }
+
+  skipWhitespace();
+  return readObject('top') && (topType === 'notice' || (topType === 'event_msg' && payloadType === 'notice'));
+}
+
+type UsageRecoveryPoints = Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> & {
+  /** Furthest validated complete-line boundary in a capped, entirely
+   *  pre-ownership scan. Non-enumerable so the API remains a point array. */
+  preOwnershipFrontier?: {
+    dev: number; ino: number; offset: number; lineOffset: number;
+    checkpoint: string; model: string;
+    at: Date | null; previousAt: number | null; usage: SessionTokenUsage;
+    replaying?: true;
+    notice?: SessionTokenUsage['recoveryNotice'];
+  };
+};
+
 /** Recover only a complete, monotone interval anchored by an exact native checkpoint. */
 export function getSessionUsageRecovery(
   q: SessionTokenUsageQuery, previous: SessionTokenUsage, current: SessionTokenUsage,
-): Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> | null {
+  ownedSince?: number,
+): UsageRecoveryPoints | null {
   if (q.cliId !== 'codex' && q.cliId !== 'traex') return null;
+  const fromOwnedThread = q.cliId === 'codex' && ownedSince !== undefined;
+  const fromOwnedThreadStart = fromOwnedThread && !previous.nativeCheckpoint;
   const fields = ['inputTokens', 'outputTokens', 'cacheReadTokens', 'cacheCreateTokens'] as const;
   const equal = (a: SessionTokenUsage, b: SessionTokenUsage) => fields.every(k => a[k] === b[k]);
+  let rebuildPrefix = false;
   const recover = (paths: string[], resume?: {
     dev?: number; ino?: number; offset: number; line?: string; model: string;
+    scanOffset?: number; scanLineOffset?: number; scanCheckpoint?: string;
+    scanDev?: number; scanIno?: number;
+    recoveryTokenAt?: number | null; recoveryPreviousAt?: number | null;
   }) => {
     const aggregate = newTokenUsageAggregate();
-    const recovered: Array<{ at: Date; usage: SessionTokenUsage; reset?: true }> = [];
-    let last = previous;
-    let anchored = false;
-    let previousAt: number | null = null;
+    const recovered: UsageRecoveryPoints = [];
+    let last: SessionTokenUsage = rebuildPrefix ? {
+      inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, cacheCreateTokens: 0,
+      in: 0, out: 0, turns: 0, model: '',
+    } : previous;
+    // A newly owned thread has no physical zero token_count checkpoint.
+    // Its first delta must be read from the beginning, never from a stale cursor.
+    let anchored = fromOwnedThreadStart || rebuildPrefix;
+    let previousAt: number | null = resume?.recoveryPreviousAt ?? null;
     let checkpoint: typeof cursor;
+    let checkpointAt: number | null = resume?.recoveryTokenAt ?? null;
     let invalid = false;
     let remainingScanBytes = MAX_USAGE_TRANSCRIPT_BYTES;
     const seenCheckpoints = new Set<string>();
     let extraWindowAvailable = true;
-    for (const path of paths) {
+    let scanResume = resume?.scanOffset !== undefined ? resume : undefined;
+    // Several segments may end in byte-identical notices. Prefer the saved
+    // file when it still exists; only fall back to a replacement if it is gone.
+    const segmentFor = (dev?: number, ino?: number) => ino === undefined ? -1 : paths.findIndex(path => {
       const st = statSync(path);
+      return st.dev === dev && st.ino === ino;
+    });
+    const savedSegment = segmentFor(scanResume?.scanDev, scanResume?.scanIno);
+    let replaying = !!scanResume && previous.recoveryReplaying === true;
+    if (scanResume && fromOwnedThread && previous.nativeCheckpoint) seenCheckpoints.add(previous.nativeCheckpoint);
+    const canCommit = () => anchored && !replaying && recovered.length > 0 && fields.every(k => last[k] <= current[k])
+      && (ownedSince === undefined || recovered[recovered.length - 1].at.getTime() >= ownedSince);
+    for (const [segment, path] of paths.entries()) {
+      if (scanResume && savedSegment >= 0 && segment !== savedSegment) continue;
+      const st = statSync(path);
+      let durableFromOffset: number | undefined;
+      let durableModel: string | undefined;
+      let insideNotice = false;
+      let scannedFrontier: {
+        offset: number; lineOffset: number; checkpoint: string; model: string;
+      } | undefined;
+      if (scanResume) {
+        const candidate = scanResume;
+        if (candidate.scanLineOffset === undefined || candidate.scanCheckpoint === undefined
+          || candidate.scanOffset === undefined || candidate.scanLineOffset < 0 || candidate.scanOffset <= candidate.scanLineOffset
+          || candidate.scanOffset > st.size) continue;
+        let verified = false;
+        let lineCount = 0;
+        const verification = scanJsonlFromOffset(path, candidate.scanLineOffset, {
+          endOffset: candidate.scanOffset, expectedStat: st,
+          onLine(line, offset) {
+            lineCount += 1;
+            verified = lineCount === 1 && offset === candidate.scanLineOffset
+              && checkpointHash(line) === candidate.scanCheckpoint;
+          },
+        });
+        // A replacement inode is safe only when the persisted complete line is
+        // byte-identical at the same coordinates. Otherwise try another segment.
+        if (!verification || verification.newOffset !== candidate.scanOffset || !verified || lineCount !== 1) continue;
+        // A long run of identical notices may hide an in-place edit of the
+        // token count that supplied the baseline. Verify that line separately.
+        if (fromOwnedThread && previous.nativeCheckpoint && previous.nativeOffset !== undefined
+          && previous.nativeCheckpoint !== candidate.scanCheckpoint) {
+          const sameSegment = previous.nativeDev === candidate.scanDev && previous.nativeIno === candidate.scanIno;
+          const tokenSegment = sameSegment ? segment : segmentFor(previous.nativeDev, previous.nativeIno);
+          if (tokenSegment < 0 || tokenSegment > segment) return null;
+          const tokenPath = paths[tokenSegment];
+          const tokenStat = sameSegment ? st : statSync(tokenPath);
+          const token = codexTokenCheckpointAt(tokenPath, tokenStat, previous.nativeOffset);
+          if (!token) return null;
+          if (token !== previous.nativeCheckpoint) {
+            // Only rebuild a prefix on the original file. A changed replacement
+            // must not silently supersede an existing recovery anchor.
+            rebuildPrefix = tokenStat.dev === previous.nativeDev && tokenStat.ino === previous.nativeIno;
+            return null;
+          }
+        }
+        durableFromOffset = candidate.scanOffset;
+        durableModel = candidate.model;
+        const notice = previous.recoveryNotice;
+        scannedFrontier = {
+          offset: candidate.scanOffset, lineOffset: candidate.scanLineOffset,
+          checkpoint: candidate.scanCheckpoint, model: candidate.model,
+        };
+        if (notice && Number.isSafeInteger(notice.offset)
+          && notice.offset > candidate.scanOffset && notice.offset < st.size
+          && st.dev === candidate.scanDev && st.ino === candidate.scanIno
+          && st.size === notice.size && st.mtimeMs === notice.mtimeMs && st.ctimeMs === notice.ctimeMs) {
+          insideNotice = true;
+          durableFromOffset = notice.offset;
+        }
+        scanResume = undefined;
+        resume = undefined;
+        // Once a billable checkpoint exists it must be rediscovered exactly.
+        anchored = fromOwnedThread;
+        if (durableFromOffset === st.size && segment + 1 < paths.length) continue;
+      }
       if (resume?.dev !== undefined && (st.dev !== resume.dev || st.ino !== resume.ino)) return null;
       if (resume && !anchored && resume.line === undefined && resume.offset > st.size) continue;
-      let fromOffset = anchored ? 0 : resume?.offset ?? 0;
+      let fromOffset = durableFromOffset ?? (anchored ? 0 : resume?.offset ?? 0);
       // Model context belongs to this segment. A prior segment cannot supply it.
-      aggregate.model = anchored ? '' : resume?.model ?? '';
+      aggregate.model = durableModel ?? (anchored ? '' : resume?.model ?? '');
       if (!anchored && resume && resume.line === undefined && !resume.model) {
         const historicalModel = current.nativeModelOffset !== undefined && current.nativeModelOffset <= resume.offset
           ? current.model
@@ -1938,29 +2414,37 @@ export function getSessionUsageRecovery(
         if (historicalModel === null) return null;
         aggregate.model = historicalModel;
       }
-      let dropResidual = false;
+      let dropResidual = insideNotice;
+      let residualDropped = false;
       while (true) {
         const scanEndOffset = Math.min(st.size, fromOffset + remainingScanBytes);
-        if (scanEndOffset <= fromOffset) {
-          return anchored && recovered.length > 0 && fields.every(k => last[k] <= current[k])
-            ? { recovered, checkpoint }
-            : null;
-        }
+        if (scanEndOffset <= fromOffset) return canCommit() ? { recovered, checkpoint } : null;
         const capped = scanEndOffset < st.size;
         const scannedBytes = scanEndOffset - fromOffset;
         remainingScanBytes -= scannedBytes;
         let skipSegment = false;
         const priorSegmentEnd = anchored ? previousAt : null;
-        const scan = scanJsonlFromOffset(path, fromOffset, { endOffset: scanEndOffset, onLine(line, offset) {
+        const scan = scanJsonlFromOffset(path, fromOffset, {
+          endOffset: scanEndOffset, expectedStat: fromOwnedThread ? st : undefined, onLine(line, offset) {
           if (dropResidual) {
             dropResidual = false;
+            residualDropped = !insideNotice;
+            insideNotice = false;
             return;
           }
-          if (invalid || !line.trim()) return;
+          if (invalid) return;
+          if (!line.trim()) {
+            scannedFrontier = {
+              offset: offset + Buffer.byteLength(line) + 1, lineOffset: offset,
+              checkpoint: checkpointHash(line), model: aggregate.model,
+            };
+            return;
+          }
+          const lineCheckpoint = checkpointHash(line);
           if (resume && offset === resume.offset) {
             const matches = resume.line !== undefined
               ? line === resume.line
-              : !!previous.nativeCheckpoint && checkpointHash(line) === previous.nativeCheckpoint;
+              : !!previous.nativeCheckpoint && lineCheckpoint === previous.nativeCheckpoint;
             if (!matches) {
               if (resume.line === undefined && !anchored) skipSegment = true;
               else invalid = true;
@@ -1970,10 +2454,16 @@ export function getSessionUsageRecovery(
           let entry: any;
           try { entry = JSON.parse(line); } catch { invalid = anchored; return; }
           foldCodexLine(aggregate, entry, () => null);
+          scannedFrontier = {
+            offset: offset + Buffer.byteLength(line) + 1, lineOffset: offset,
+            checkpoint: lineCheckpoint, model: aggregate.model,
+          };
           const usage = extractCodexTokenCountUsage(entry);
           if (!usage) return;
-          usage.nativeCheckpoint = checkpointHash(line);
+          usage.nativeCheckpoint = lineCheckpoint;
           setInternalUsageField(usage, 'nativeOffset', offset);
+          setInternalUsageField(usage, 'nativeDev', st.dev);
+          setInternalUsageField(usage, 'nativeIno', st.ino);
           usage.model = firstNonEmptyString(entry.payload.context?.model, aggregate.model) ?? '';
           const ms = entryTimestampMs(entry);
           if (!anchored) {
@@ -1983,12 +2473,23 @@ export function getSessionUsageRecovery(
             if (anchored) previousAt = ms;
             return;
           }
+          // Replayed counts can straddle a reset before the saved prefix.
+          // A higher old total needs the exact post-reset checkpoint again.
+          if (previous.recoveryAnchor && last === previous && ms !== null && previousAt !== null && ms < previousAt) {
+            if (fields.some(k => usage[k] > last[k])) replaying = true;
+            return;
+          }
+          if (replaying) {
+            if (usage.nativeCheckpoint !== last.nativeCheckpoint) { invalid = true; return; }
+            replaying = false;
+          }
           if (seenCheckpoints.has(usage.nativeCheckpoint)) {
             // A continuation may replay history across counter resets. Native row
             // identity, not cumulative totals, distinguishes replay from new usage.
             // Keep the cursor with the newest physical copy of the current point.
             if (equal(usage, last) && usage.nativeCheckpoint === last.nativeCheckpoint) {
               checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+              checkpointAt = ms;
             }
             return;
           }
@@ -1998,19 +2499,21 @@ export function getSessionUsageRecovery(
           if (equal(usage, last)) {
             last = usage;
             checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+            checkpointAt = ms;
             return;
           }
           if (ms === null || (previousAt !== null && ms < previousAt)) {
             invalid = true; return;
           }
           const reset = fields.some(k => usage[k] < last[k]);
-          if (reset && !previous.nativeCheckpoint) {
+          if (reset && !previous.nativeCheckpoint && !fromOwnedThreadStart) {
             // Legacy totals alone cannot disambiguate the same checkpoint across resets.
             invalid = true;
             return;
           }
           recovered.push({ at: new Date(ms), usage, ...(reset ? { reset: true as const } : {}) });
           checkpoint = { dev: st.dev, ino: st.ino, offset, line, model: aggregate.model };
+          checkpointAt = ms;
           last = usage;
           previousAt = ms;
         } });
@@ -2021,29 +2524,64 @@ export function getSessionUsageRecovery(
           break;
         }
         if (!scan || invalid) return null;
-        if (capped) {
+        const atBoundary = fromOwnedThread && !capped && remainingScanBytes === 0 && segment + 1 < paths.length;
+        if (capped || atBoundary) {
           // Commit only a proven prefix; its checkpoint advances baseline and
           // cursor together. If no checkpoint fits, allow ONE additional
           // bounded window rather than stranding the baseline forever.
-          if (anchored && recovered.length > 0 && fields.every(k => last[k] <= current[k])) {
-            return { recovered, checkpoint };
-          }
+          // A prefix entirely before adoption cannot advance the ledger.
+          if (canCommit()) return { recovered, checkpoint };
+          const startsNotice = isCodexNoticePrefix(scan.pendingTail);
           if (extraWindowAvailable) {
             extraWindowAvailable = false;
-            // Resume at the durable newline frontier when one exists. If the
-            // whole first window was one record, advance by its byte cap and
-            // drop only that residual leading fragment on the next pass.
-            dropResidual = scan.newOffset === fromOffset;
-            const nextFromOffset = scan.newOffset > fromOffset ? scan.newOffset : scanEndOffset;
+            if (atBoundary) {
+              remainingScanBytes = MAX_USAGE_TRANSCRIPT_BYTES;
+              break;
+            }
+            // An earlier segment may have used nearly the entire budget.
+            // Re-read a split first row from its start, even at byte zero.
+            dropResidual = scan.newOffset === fromOffset && (!fromOwnedThread || startsNotice || insideNotice);
+            if (dropResidual && startsNotice) insideNotice = true;
+            const nextFromOffset = dropResidual ? scanEndOffset : scan.newOffset;
             remainingScanBytes = scanEndOffset + MAX_USAGE_TRANSCRIPT_BYTES - nextFromOffset;
             fromOffset = nextFromOffset;
             continue;
+          }
+          // A notice larger than both windows may have no newline at all
+          // after the checkpoint. Never skip a partial token or model row.
+          const notice = capped && (insideNotice || startsNotice)
+            ? { offset: scanEndOffset, size: st.size, mtimeMs: st.mtimeMs, ctimeMs: st.ctimeMs } : undefined;
+          if (ownedSince !== undefined && anchored && scannedFrontier && !residualDropped
+            && (insideNotice || scannedFrontier.offset === scan.newOffset)
+            && (checkpointAt === null || checkpointAt < ownedSince)
+            && (previousAt === null || previousAt < ownedSince)
+            && (notice || recovered.length > 0 || previous.recoveryScanOffset === undefined
+              || st.dev !== previous.recoveryScanDev || st.ino !== previous.recoveryScanIno
+              || scannedFrontier.offset > previous.recoveryScanOffset)) {
+            // A later pre-ownership reset can make last larger than current.
+            // Only billable points require the snapshot ceiling in canCommit.
+            // The ownedSince gate above still prevents an early first-window
+            // return. After the second window persist a byte frontier even when
+            // no token_count appeared, retaining token and time state separately.
+            Object.defineProperty(recovered, 'preOwnershipFrontier', {
+              value: {
+                dev: st.dev, ino: st.ino,
+                offset: scannedFrontier.offset, lineOffset: scannedFrontier.lineOffset,
+                checkpoint: scannedFrontier.checkpoint, model: scannedFrontier.model,
+                at: checkpointAt === null ? null : new Date(checkpointAt),
+                previousAt, usage: last,
+                ...(replaying ? { replaying: true as const } : {}),
+                notice,
+              },
+            });
+            return { recovered, checkpoint };
           }
           return null;
         }
         break;
       }
     }
+    if (scanResume || replaying) return null;
     if (!anchored || !equal(last, current)
       || (current.nativeCheckpoint && last.nativeCheckpoint !== current.nativeCheckpoint)) return null;
     return { recovered, checkpoint };
@@ -2068,6 +2606,8 @@ export function getSessionUsageRecovery(
     ? (previous.models.length === 1 ? previous.models[0].model : '')
     : previous.model;
   const offsetResume = previousOffset !== undefined ? {
+    dev: previous.nativeDev,
+    ino: previous.nativeIno,
     offset: previousOffset,
     model: baselineModel || (
       current.nativeModelOffset !== undefined && current.nativeModelOffset <= previousOffset
@@ -2075,10 +2615,32 @@ export function getSessionUsageRecovery(
         : ''
     ),
   } : undefined;
+  const scanHint = (fromOwnedThread ? previous.recoveryAnchor : previous.nativeCheckpoint)
+    && previous.recoveryScanOffset !== undefined && previous.recoveryScanLineOffset !== undefined
+    && previous.recoveryScanCheckpoint ? {
+      offset: previous.nativeOffset ?? previous.recoveryScanLineOffset,
+      model: baselineModel,
+      scanOffset: previous.recoveryScanOffset,
+      scanLineOffset: previous.recoveryScanLineOffset,
+      scanCheckpoint: previous.recoveryScanCheckpoint,
+      scanDev: previous.recoveryScanDev,
+      scanIno: previous.recoveryScanIno,
+      recoveryTokenAt: previous.recoveryTokenAt ?? null,
+      recoveryPreviousAt: previous.recoveryPreviousAt ?? null,
+    } : undefined;
   try {
-    const result = (cursor && recover([path], cursor))
-      || (offsetResume && recover(resolveSessionTranscriptPaths(q), offsetResume))
-      || recover(resolveSessionTranscriptPaths(q));
+    let result = fromOwnedThread && scanHint
+      ? recover(resolveSessionTranscriptPaths(q), scanHint)
+      : (!fromOwnedThread && cursor && recover([path], cursor))
+        || (offsetResume && recover(resolveSessionTranscriptPaths(q), offsetResume))
+        || (scanHint && recover(resolveSessionTranscriptPaths(q), scanHint))
+        || recover(resolveSessionTranscriptPaths(q));
+    if (rebuildPrefix) {
+      result = recover(resolveSessionTranscriptPaths(q));
+      // A changed original token row is superseded only by a pass that starts
+      // from zero, never by the old baseline. The ledger still has to apply
+      // ownedSince to every recovered point before it can bill any of them.
+    }
     if (!result) return null;
     if (result.checkpoint) {
       if (usageRecoveryCursor.size >= USAGE_FILE_CACHE_MAX_ENTRIES && !usageRecoveryCursor.has(path)) {
@@ -2302,7 +2864,7 @@ export function getSessionCompactionObservation(q: SessionTokenUsageQuery): Sess
       ? readCodexCompactionObservation(transcript.path, { maxColdScanBytes: MAX_USAGE_TRANSCRIPT_BYTES, fresh: true })
       : null;
   }
-  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay') {
+  if (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay' || q.cliId === 'genius') {
     const read = readSessionUsage({ ...q, verifyContent: true });
     return read?.compactionCountUnavailable
       ? null
@@ -2390,9 +2952,9 @@ function usageSnapshotFromRead(q: SessionTokenUsageQuery, read: UsageReadResult 
     tokens: read?.result ?? null,
     turnTokens,
     // Compact-order signal is only folded for the Claude transcript dialect
-    // (claude-code / seed / relay); omit it for other CLIs so their snapshot
+    // (claude-code / seed / relay / genius); omit it for other CLIs so their snapshot
     // shape stays exactly as before.
-    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay')
+    ...(agg && (q.cliId === 'claude-code' || q.cliId === 'seed' || q.cliId === 'relay' || q.cliId === 'genius')
       ? { contextCompactResetPending: agg.lastCompactBoundaryOrdinal > agg.lastContextUsageOrdinal }
       : {}),
     // Grok exposes a stable user-facing primaryModelId in signals.json.

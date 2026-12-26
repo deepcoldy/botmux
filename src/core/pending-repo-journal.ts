@@ -9,7 +9,7 @@ export function stagePendingRepoSetup(
   ds: DaemonSession,
   args: Pick<PendingRepoSetup, 'mode'> & Partial<Pick<
     PendingRepoSetup,
-    'baseDir' | 'turnId' | 'force' | 'worktreePath' | 'branch' | 'reuseExisting' | 'targetSubdir' | 'linkRefMode'
+    'baseDir' | 'turnId' | 'force' | 'worktreePath' | 'branch' | 'reuseExisting' | 'targetSubdir' | 'linkRefMode' | 'requiresConfirmation'
   >>,
 ): void {
   const effectiveLinkRefMode = args.linkRefMode
@@ -36,6 +36,11 @@ export function stagePendingRepoSetup(
   };
   const setup: PendingRepoSetup = {
     mode: args.mode,
+    ...(args.mode === 'picker' && (args.requiresConfirmation || prior.pendingRepoSetup?.requiresConfirmation) ? {
+      requiresConfirmation: true,
+      repoCardMessageId: prior.pendingRepoSetup?.repoCardMessageId,
+      preparedWorktree: prior.pendingRepoSetup?.preparedWorktree,
+    } : {}),
     linkRefMode: effectiveLinkRefMode,
     prompt: ds.pendingPrompt ?? '',
     ...(ds.pendingRawInput ? { rawInput: ds.pendingRawInput } : {}),
@@ -63,6 +68,9 @@ export function stagePendingRepoSetup(
       : {}),
     ...(ds.pendingSubstituteTrigger
       ? { substituteTrigger: structuredClone(ds.pendingSubstituteTrigger) }
+      : {}),
+    ...(ds.pendingCodexAppSubstituteKey
+      ? { codexAppSubstituteKey: ds.pendingCodexAppSubstituteKey }
       : {}),
     ...(ds.pendingSender ? { sender: { ...ds.pendingSender } } : {}),
   };
@@ -111,6 +119,14 @@ export function restoreQueuedActivationRawInput(ds: DaemonSession): void {
   ds.pendingRawTurnId = ds.session.queuedActivationRawTurnId ?? ds.session.queuedActivationTurnId;
 }
 
+function restoredEmptyBareCodexOpening(setup: PendingRepoSetup): boolean {
+  return setup.mode === 'picker' && setup.requiresConfirmation === true
+    && setup.codexAppText === '' && !setup.prompt.trim() && !setup.rawInput
+    && !setup.acceptedInput && (setup.attachments?.length ?? 0) === 0
+    && !setup.codexAppApplicationContext && !setup.codexAppMessageContext
+    && !setup.substituteTrigger;
+}
+
 export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   const setup = ds.session.pendingRepoSetup;
   if (!setup || ds.session.queuedActivationPending) return false;
@@ -119,7 +135,7 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   ds.pendingPromptEnqueuedAt = undefined;
   ds.pendingRawInput = setup.rawInput;
   ds.pendingRawInputEnqueuedAt = undefined;
-  ds.pendingCodexAppText = setup.codexAppText;
+  ds.pendingCodexAppText = restoredEmptyBareCodexOpening(setup) ? undefined : setup.codexAppText;
   ds.pendingAcceptedInput = setup.acceptedInput ? structuredClone(setup.acceptedInput) : undefined;
   if (ds.pendingAcceptedInput) ds.pendingTrustedCaller = ds.pendingAcceptedInput.trustedCaller;
   ds.pendingCodexAppApplicationContext = setup.codexAppApplicationContext;
@@ -130,6 +146,7 @@ export function restorePendingRepoRuntime(ds: DaemonSession): boolean {
   ds.pendingSubstituteTrigger = setup.substituteTrigger
     ? structuredClone(setup.substituteTrigger)
     : undefined;
+  ds.pendingCodexAppSubstituteKey = setup.codexAppSubstituteKey;
   ds.pendingSender = setup.sender ? { ...setup.sender } : undefined;
   ds.pendingLinkRefMode = setup.linkRefMode;
   ds.repoCardMessageId = setup.repoCardMessageId;
