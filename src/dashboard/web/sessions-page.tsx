@@ -987,9 +987,33 @@ export function SessionsTableBase(props: {
 }): React.JSX.Element {
   useT();
   const selectAllRef = useRef<HTMLInputElement | null>(null);
+  const columnsMenuRef = useRef<HTMLDetailsElement | null>(null);
   useLayoutEffect(() => {
     if (selectAllRef.current) selectAllRef.current.indeterminate = props.selectAllIndeterminate;
   }, [props.selectAllIndeterminate]);
+
+  useEffect(() => {
+    if (props.hidden) {
+      if (columnsMenuRef.current) columnsMenuRef.current.open = false;
+      return;
+    }
+    const onPointerDown = (event: PointerEvent) => {
+      const menu = columnsMenuRef.current;
+      if (menu?.open && event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      const menu = columnsMenuRef.current;
+      if (event.key !== 'Escape' || !menu?.open) return;
+      menu.open = false;
+      menu.querySelector('summary')?.focus();
+    };
+    document.addEventListener('pointerdown', onPointerDown, true);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown, true);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [props.hidden]);
 
   const allColumns: Array<{ id: string; label: string }> = [
     { id: 'botName', label: t('sessions.bot') },
@@ -1112,7 +1136,7 @@ export function SessionsTableBase(props: {
             <SortHeader key={col.id} sort={col.id} label={col.label} sortKey={props.sortKey} sortDir={props.sortDir} onSort={props.onSort} />
           ))}
           <th className="session-table-columns-th">
-            <details className="session-table-columns-menu">
+            <details ref={columnsMenuRef} className="session-table-columns-menu">
               <summary title={t('sessions.columns')}>
                 <span className="session-table-columns-icon" aria-hidden="true">
                   <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M2 4h12M2 8h12M2 12h12"/></svg>

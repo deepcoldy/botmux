@@ -151,6 +151,62 @@ describe('sessions page full-height layout in Chromium', () => {
     }
   }
 
+  for (const [width, theme] of [[1440, 'dark'], [1024, 'light']] as const) {
+    it(`dismisses the table columns menu outside while preserving inner edits (${width}px, ${theme})`, async () => {
+      const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), width, theme);
+      try {
+        const menu = page.locator('.session-table-columns-menu');
+        const trigger = menu.locator('summary');
+        const dropdown = menu.getByRole('menu');
+        const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+        await trigger.click();
+        await dropdown.waitFor({ state: 'visible' });
+        const checkboxes = dropdown.locator('input[type="checkbox"]');
+        for (const [index, column] of ['botName', 'cliId'].entries()) {
+          await checkboxes.nth(index).uncheck();
+          await expect.poll(() => page.locator(`th[data-sort="${column}"]`).count()).toBe(0);
+          expect(await isOpen()).toBe(true);
+          expect(await checkboxes.nth(index).isChecked()).toBe(false);
+        }
+        await dropdown.locator('button').click();
+        await expect.poll(() => page.locator('th[data-sort="botName"], th[data-sort="cliId"]').count()).toBe(2);
+        expect(await isOpen()).toBe(true);
+        if (process.env.BOTMUX_TEST_SCREENSHOT_DIR) {
+          await trigger.scrollIntoViewIfNeeded();
+          await page.screenshot({ path: join(process.env.BOTMUX_TEST_SCREENSHOT_DIR, `session-columns-open-${width}.png`), animations: 'disabled' });
+        }
+
+        const stage = page.locator('.sessions-view-stage');
+        const box = (await stage.boundingBox())!;
+        await stage.click({ position: { x: 12, y: box.height - 12 } });
+        await expect.poll(isOpen).toBe(false);
+        await dropdown.waitFor({ state: 'hidden' });
+        if (process.env.BOTMUX_TEST_SCREENSHOT_DIR) {
+          await page.screenshot({ path: join(process.env.BOTMUX_TEST_SCREENSHOT_DIR, `session-columns-closed-${width}.png`), animations: 'disabled' });
+        }
+
+        await trigger.click();
+        await dropdown.waitFor({ state: 'visible' });
+        await trigger.click();
+        await expect.poll(isOpen).toBe(false);
+        await trigger.click();
+        await dropdown.waitFor({ state: 'visible' });
+        await checkboxes.first().focus();
+        await page.keyboard.press('Escape');
+        await expect.poll(isOpen).toBe(false);
+        expect(await trigger.evaluate(element => element === document.activeElement)).toBe(true);
+
+        await trigger.click();
+        await dropdown.waitFor({ state: 'visible' });
+        await page.locator('.sessions-view-toggle button').first().click();
+        await expect.poll(() => menu.count()).toBe(0);
+        await page.locator('.sessions-view-toggle button').last().click();
+        await menu.waitFor({ state: 'visible' });
+        expect(await isOpen()).toBe(false);
+      } finally { await context.close(); }
+    });
+  }
+
   for (const view of ['kanban', 'table'] as const) {
     it(`${view} combines independent scope and task choices, with linked chips and zero-result recovery`, async () => {
       const sample = [
