@@ -42,7 +42,6 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
-import { hasVerifiedAskContinuationReplyCardAdmission } from '../../src/core/turn-reply-card.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isProviderRecoveryCli } from '../../src/services/provider-recovery-policy.js';
 import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-terminal-capability.js';
@@ -203,9 +202,13 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'replyFooterPresentation') return replyFooterPresentation;
   if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
-  // PR #6271: the verified-Ask final gate is an imported turn-reply-card binding
-  // and a module-local worker-pool predicate; source slicing erases both.
-  if (key === 'hasVerifiedAskContinuationReplyCardAdmission') return hasVerifiedAskContinuationReplyCardAdmission;
+  // PR #6271: source slicing erases the imported admission predicate and the
+  // module-local final gate. Harness fixtures model ordinary final delivery;
+  // the real verified-Ask path is covered against the actual worker-pool module.
+  // Do NOT statically import the predicate here: turn-reply-card's module graph
+  // evaluates narrow vi.mock'd modules (e.g. user-token DOC_COMMENT_OAUTH_SCOPES)
+  // and breaks unrelated bun harness files.
+  if (key === 'hasVerifiedAskContinuationReplyCardAdmission') return () => false;
   if (key === 'shouldDeliverVerifiedAskContinuationUnifiedFinal') {
     return scope[key] ??= loadWorkerPoolFunction(key, scope);
   }
