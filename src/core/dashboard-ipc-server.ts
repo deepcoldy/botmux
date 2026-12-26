@@ -5171,8 +5171,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     const exactOriginIsLive = (): boolean => {
       const current = attemptDs.managedTurnOrigin;
       if (current !== attemptOwner) return false;
-      if (!attemptOwnerSnapshot) return current === undefined;
-      return current?.turnId === attemptOwnerSnapshot.turnId
+      if (!current || !attemptOwnerSnapshot) return current === undefined && attemptOwnerSnapshot === undefined;
+      return current.turnId === attemptOwnerSnapshot.turnId
         && current.capability === attemptOwnerSnapshot.capability
         && current.dispatchAttempt === attemptOwnerSnapshot.dispatchAttempt
         && current.policyCapability === attemptOwnerSnapshot.policyCapability;
