@@ -725,7 +725,11 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
   it('aborts in-flight pre-header dial and mid-upload mutations immediately on auth revocation and target swap', async () => {
     // 1. Mid-dial session revocation (before upstream sends headers) -> 403 authentication_revoked
     let sessionLive = true;
-    let releaseUpstream!: () => void;
+    let releaseUpstream: (() => void) | undefined;
+    let resolveUpstreamEntered!: () => void;
+    const upstreamEntered = new Promise<void>(resolve => {
+      resolveUpstreamEntered = resolve;
+    });
     const { frontPort } = await startFixture({
       liveSession: () => sessionLive,
       upstreamHandler: (_req, _body, res) => {
@@ -733,6 +737,7 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
           res.writeHead(200, { 'content-type': 'application/json' });
           res.end('{"secret":"should-not-leak"}');
         };
+        resolveUpstreamEntered();
       },
     });
     const reqPromise = sendHttp(frontPort, {
@@ -740,9 +745,19 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
       path: '/api/plugins/demo/service/secret',
       headers: { 'sec-fetch-site': 'same-origin' },
     });
-    await new Promise(r => setTimeout(r, 40));
+    let enterTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        upstreamEntered,
+        new Promise<never>((_, reject) => {
+          enterTimer = setTimeout(() => reject(new Error('timed out waiting for upstream handler')), 5000);
+        }),
+      ]);
+    } finally {
+      if (enterTimer) clearTimeout(enterTimer);
+    }
     sessionLive = false;
-    releaseUpstream();
+    releaseUpstream!();
     const res = await reqPromise;
     expect(res.status).toBe(403);
     expect(res.headers[PLUGIN_SERVICE_PROXY_HEADER]).toBeUndefined();
