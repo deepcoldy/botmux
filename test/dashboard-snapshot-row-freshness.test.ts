@@ -70,6 +70,32 @@ describe('reconcile snapshot row freshness arbitration (#6270)', () => {
     expect(store.sessions.get('s1')?.chatId).toBe('oc_live');
   });
 
+  it('does not let an older snapshot resurrect a row a newer snapshot removed', () => {
+    const store = new Store();
+    store.replaceSessionsSnapshot([row('s1', { chatId: 'oc_base' })]);
+    const oldSeq = store.sessionObservationSnapshot();
+    const newSeq = store.sessionObservationSnapshot();
+
+    // The later-started response omits s1 (closed or removed by the server).
+    store.replaceSessionsSnapshot([], undefined, newSeq);
+    expect(store.sessions.has('s1')).toBe(false);
+
+    // The older in-flight response still carrying s1 must not bring it back.
+    store.replaceSessionsSnapshot([row('s1', { chatId: 'oc_old' })], undefined, oldSeq);
+    expect(store.sessions.has('s1')).toBe(false);
+  });
+
+  it('keeps a live-advanced row even when the delayed snapshot omits it', () => {
+    const store = new Store();
+    store.replaceSessionsSnapshot([row('s1', { chatId: 'oc_base' })]);
+    const requestSeq = store.sessionObservationSnapshot();
+
+    store.applySse('session.update', { sessionId: 's1', patch: { chatId: 'oc_live' } });
+    store.replaceSessionsSnapshot([], undefined, requestSeq);
+
+    expect(store.sessions.get('s1')).toMatchObject({ chatId: 'oc_live' });
+  });
+
   it('still installs rows the snapshot owns: untouched and newly discovered ones', () => {
     const store = new Store();
     store.replaceSessionsSnapshot([
