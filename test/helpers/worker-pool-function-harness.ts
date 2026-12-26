@@ -42,6 +42,7 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
+import { hasVerifiedAskContinuationReplyCardAdmission } from '../../src/core/turn-reply-card.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isProviderRecoveryCli } from '../../src/services/provider-recovery-policy.js';
 import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-terminal-capability.js';
@@ -202,6 +203,12 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'replyFooterPresentation') return replyFooterPresentation;
   if (key === 'resolveNamedSessionTitle') return resolveNamedSessionTitle;
   if (key === 'privateReplyEnabled') return privateReplyEnabled;
+  // PR #6271: the verified-Ask final gate is an imported turn-reply-card binding
+  // and a module-local worker-pool predicate; source slicing erases both.
+  if (key === 'hasVerifiedAskContinuationReplyCardAdmission') return hasVerifiedAskContinuationReplyCardAdmission;
+  if (key === 'shouldDeliverVerifiedAskContinuationUnifiedFinal') {
+    return scope[key] ??= loadWorkerPoolFunction(key, scope);
+  }
   if (key === 'fallbackTurnId') return fallbackTurnId;
   if (key === 'footerSessionNameForTurn') return scope[key] ??= loadWorkerPoolFunction(key, scope);
   if (key === 'footerTurnLeavesChat' || key === 'footerContextSharingForTurn' || key === 'sessionContextSharing') {
