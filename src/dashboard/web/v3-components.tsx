@@ -163,13 +163,13 @@ function V3ListPage(): React.JSX.Element {
             <a key={run.runId} className="v3r-run-card" href={`#/workflows/${encodeURIComponent(run.runId)}`}>
               <span className="v3r-run-main">
                 <code className="v3r-runid">{run.runId}</code>
-                <small>节点 {run.nodeCount}</small>
+                <small>{tr('workflow.v3m.nodeCount', { n: run.nodeCount })}</small>
               </span>
               <span className={`v3r-pill rs-${run.runStatus}`}>{run.runStatus}</span>
             </a>
           )) : (
             <div className="empty v3r-empty">
-              暂无工作流运行（用 <code>/workflow new</code> 发起一个）
+              {tr('workflow.v3m.noRuns.before')}<code>/workflow new</code>{tr('workflow.v3m.noRuns.after')}
             </div>
           )}
         </div>
@@ -249,7 +249,7 @@ function V3DetailPage(props: { runId: string }): React.JSX.Element {
 
   const cancelRun = useCallback(async () => {
     if (!view || terminal || cancelling) return;
-    if (!await confirm({ title: '取消运行', message: tr('workflow.v3.cancelConfirm', { runId: props.runId }), danger: true })) return;
+    if (!await confirm({ title: tr('workflow.v3m.cancelTitle'), message: tr('workflow.v3.cancelConfirm', { runId: props.runId }), danger: true })) return;
     setCancelBusy(true);
     setCancelNotice(null);
     try {
@@ -307,9 +307,9 @@ function V3DetailPage(props: { runId: string }): React.JSX.Element {
       <div className="v3r-wrap">
         <section className="overview-block v3r-graph-section">
           <SectionHeader
-            title="运行拓扑"
+            title={tr('workflow.v3m.topology')}
             hint={view
-              ? `${view.nodes.filter((node) => node.pendingChange !== 'add').length} 个节点${view.revision ? ` · 第 ${view.revision.current} 版` : ''}`
+              ? `${tr('workflow.v3m.nodes', { n: view.nodes.filter((node) => node.pendingChange !== 'add').length })}${view.revision ? ` · ${tr('workflow.v3m.version', { n: view.revision.current })}` : ''}`
               : statusText}
           />
           <div className="v3r-graph-card">
@@ -320,14 +320,14 @@ function V3DetailPage(props: { runId: string }): React.JSX.Element {
         </section>
         <section className="overview-block v3r-node-section">
           <SectionHeader
-            title="节点详情"
+            title={tr('workflow.v3m.nodeDetail')}
             hint={selectedNode ? (
               <span className={`v3r-pill v3r-node-status-pill st-${selectedNode.status} ds-${V3_DISPLAY_STATUS[selectedNode.status]}`}>
                 <i className="dot" />
                 {V3_DISPLAY_LABEL[V3_DISPLAY_STATUS[selectedNode.status]]}
-                {V3_DISPLAY_STATUS[selectedNode.status] === 'needsHuman' ? `（${V3_NODE_LABEL[selectedNode.status]}）` : ''}
+                {V3_DISPLAY_STATUS[selectedNode.status] === 'needsHuman' ? `${tr('workflow.v3m.paren', { text: V3_NODE_LABEL[selectedNode.status] })}` : ''}
               </span>
-            ) : '选择一个节点'}
+            ) : tr('workflow.v3m.pickNode')}
           />
           <NodePanel
             runId={props.runId}
@@ -370,12 +370,13 @@ export function V3CancelButton(props: {
 }
 
 export function V3Legend(): React.JSX.Element {
+  const tr = useT();
   return (
     <div className="v3r-legend">
       {V3_DISPLAY_LEGEND.map((status) => (
         <span key={status} className={`lg ds-${status}`}>{V3_DISPLAY_LABEL[status]}</span>
       ))}
-      <span className="lg lg-loop">⟳ 循环容器</span>
+      <span className="lg lg-loop">⟳ {tr('workflow.v3m.loopContainer')}</span>
     </div>
   );
 }
@@ -470,6 +471,7 @@ export function DagNode(props: {
   /** Set: the box is a focusable button with this accessible name. */
   ariaLabel?: string;
 }): React.JSX.Element {
+  useT(); // re-render on locale change: status / bot lines resolve labels at call time
   const { box, selected } = props;
   const node = box.node;
   if (node.isLoop) {
@@ -531,6 +533,7 @@ function LoopGraphNode(props: {
   statusLine?: string;
   ariaLabel?: string;
 }): React.JSX.Element {
+  const tr = useT();
   const { box, selected } = props;
   const node = box.node;
   const ls = node.loopState;
@@ -539,7 +542,7 @@ function LoopGraphNode(props: {
   const elapsed = props.generatedAt !== undefined ? nodeElapsedMs(node, props.generatedAt) : undefined;
   const statusLine = props.statusLine ?? [
     label,
-    ls ? `第${ls.iteration}${budget !== undefined ? `/${budget}` : ''}轮` : 'loop',
+    ls ? tr('workflow.v3m.loopRound', { n: `${ls.iteration}${budget !== undefined ? `/${budget}` : ''}` }) : 'loop',
     ...(elapsed !== undefined ? [formatV3Duration(elapsed)] : []),
   ].join(' · ');
   const maxIterations = ls?.maxIterations;
@@ -603,6 +606,7 @@ function NodePanel(props: {
   instancePinned: boolean;
   onInstanceSelect: (nodeId: string) => void;
 }): React.JSX.Element {
+  const tr = useT();
   const node = props.node;
   const instances = useMemo(
     () => node?.isLoop ? loopInstances(props.view, node.id) : [],
@@ -616,7 +620,7 @@ function NodePanel(props: {
   if (!node) {
     return (
       <div id="v3-node-panel" className="v3r-panel">
-        <p className="muted">点一个节点看详情与终端</p>
+        <p className="muted">{tr('workflow.v3m.pickNodeHint')}</p>
       </div>
     );
   }
@@ -625,7 +629,7 @@ function NodePanel(props: {
     <div id="v3-node-panel" className="v3r-panel">
       <div id="v3-node-meta">
         {nodeRevisionBadge(node) ? (
-          <p className="v3r-rev-note">流程修改：{nodeRevisionBadge(node)}</p>
+          <p className="v3r-rev-note">{tr('workflow.v3m.revNote')}{nodeRevisionBadge(node)}</p>
         ) : null}
         {node.goal ? <p className="v3r-goal">{node.goal}</p> : null}
         <NodeExecution node={node} generatedAt={props.view?.generatedAt} />
@@ -633,20 +637,20 @@ function NodePanel(props: {
           // §5.5: no stable link to a single message — say when and what to
           // look for in the main topic.
           <p className="v3r-exec-row">
-            <span>落点</span>主话题
-            {node.handoff?.at !== undefined ? ` · ${formatClock(node.handoff.at)} 交接` : '（还没交接）'}
-            {node.handoff?.queued ? ' · 排队中：等执行 Bot 在主话题里的当前一轮结束' : ''}
-            {node.handoff?.title ? ` · 在主话题里找「${node.handoff.title}」` : ''}
+            <span>{tr('workflow.v3m.landing')}</span>{tr('workflow.v3m.mainTopic')}
+            {node.handoff?.at !== undefined ? ` · ${tr('workflow.v3m.handoffAt', { time: formatClock(node.handoff.at) })}` : tr('workflow.v3m.notHandedOff')}
+            {node.handoff?.queued ? ` · ${tr('workflow.v3m.queuedDetail')}` : ''}
+            {node.handoff?.title ? ` · ${tr('workflow.v3m.findInTopic', { title: node.handoff.title })}` : ''}
           </p>
         ) : null}
         {node.checkpoint ? <p className="v3r-checkpoint">{V3_CHECKPOINT_LABEL[node.checkpoint]}</p> : null}
         {node.waitingOnCheckpoint?.length ? (
-          <p className="v3r-checkpoint">等检查点 {node.waitingOnCheckpoint.join('、')} 由主 Bot 看完结果后再开始</p>
+          <p className="v3r-checkpoint">{tr('workflow.v3m.waitCheckpoint', { ids: node.waitingOnCheckpoint.join(tr('workflow.v3m.listSep')) })}</p>
         ) : null}
         <NodeInterventions node={node} />
         {node.depends.length ? (
           <p className="v3r-deps">
-            <span>依赖</span>
+            <span>{tr('workflow.v3m.depends')}</span>
             {node.depends.map((dep) => <span key={dep} className="v3r-dep">{dep}</span>)}
           </p>
         ) : null}
@@ -674,23 +678,24 @@ function NodePanel(props: {
 /** Revision history (design §13.7): time, who, summary, confirmed or not.
  *  Also the workflow sidebar's version panel (§11.3). */
 export function RevisionHistory(props: { revision: NonNullable<RunView['revision']> }): React.JSX.Element {
+  const tr = useT();
   const { revision } = props;
   return (
     <div className="v3r-revisions">
       <p className="v3r-revisions-title">
-        流程版本：第 {revision.current} 版
-        {revision.pending ? <span className="v3r-rev-pending"> · 第 {revision.pending.revision} 版待发起人确认</span> : null}
-        {revision.integrityError ? <span className="v3r-rev-error"> · 修改记录校验失败</span> : null}
+        {tr('workflow.v3m.flowVersion', { n: revision.current })}
+        {revision.pending ? <span className="v3r-rev-pending"> · {tr('workflow.v3m.versionPending', { n: revision.pending.revision })}</span> : null}
+        {revision.integrityError ? <span className="v3r-rev-error"> · {tr('workflow.v3m.integrityError')}</span> : null}
       </p>
       <ol className="v3r-revisions-list">
         {revision.history.map((entry) => (
           <li key={entry.revision} className={`v3r-rev-entry rev-${entry.state}`}>
-            <span className="v3r-rev-num">第 {entry.revision} 版</span>
+            <span className="v3r-rev-num">{tr('workflow.v3m.version', { n: entry.revision })}</span>
             <span className="v3r-rev-time">{formatClock(entry.at)}</span>
             <span className="v3r-rev-by">{V3_REVISION_ROLE_LABEL[entry.by]}</span>
             <span className="v3r-rev-summary">{entry.summary}</span>
             <span className="v3r-rev-state">
-              {V3_REVISION_STATE_LABEL[entry.state]}{entry.confirmed ? ' · 已确认' : ''}
+              {V3_REVISION_STATE_LABEL[entry.state]}{entry.confirmed ? ` · ${tr('workflow.v3m.confirmed')}` : ''}
             </span>
           </li>
         ))}
@@ -707,6 +712,7 @@ function formatClock(ts: number): string {
 
 /** Who runs the node, how long it took / has been waiting, and every attempt. */
 export function NodeExecution(props: { node: RunNodeView; generatedAt: number | undefined }): React.JSX.Element | null {
+  const tr = useT();
   const { node, generatedAt } = props;
   const botLine = nodeBotLine(node);
   const elapsed = generatedAt !== undefined ? nodeElapsedMs(node, generatedAt) : undefined;
@@ -715,17 +721,17 @@ export function NodeExecution(props: { node: RunNodeView; generatedAt: number | 
   return (
     <div className="v3r-exec">
       {botLine ? (
-        <p className="v3r-exec-row"><span>执行</span>{botLine}{node.bot?.model ? ` · ${node.bot.model}` : ''}</p>
+        <p className="v3r-exec-row"><span>{tr('workflow.v3m.exec')}</span>{botLine}{node.bot?.model ? ` · ${node.bot.model}` : ''}</p>
       ) : null}
 
       {elapsed !== undefined ? (
         <p className="v3r-exec-row">
-          <span>耗时</span>{formatV3Duration(elapsed)}{node.status === 'running' ? '（进行中）' : ''}
+          <span>{tr('workflow.v3m.elapsed')}</span>{formatV3Duration(elapsed)}{node.status === 'running' ? tr('workflow.v3m.paren', { text: tr('workflow.v3m.display.running') }) : ''}
         </p>
       ) : null}
       {waiting !== undefined ? (
         <p className="v3r-exec-row">
-          <span>等人</span>已等 {formatV3Duration(waiting)}（{node.status === 'gateWaiting' ? '等审批' : '受阻，等人处理'}）
+          <span>{tr('workflow.v3m.waitHuman')}</span>{tr('workflow.v3m.waitedFor', { duration: formatV3Duration(waiting), reason: node.status === 'gateWaiting' ? tr('workflow.v3m.waitApproval') : tr('workflow.v3m.waitBlocked') })}
         </p>
       ) : null}
       {node.attempts.length > 1 || node.attempts.some((attempt) => attempt.outcome && attempt.outcome !== 'succeeded') ? (
@@ -734,11 +740,11 @@ export function NodeExecution(props: { node: RunNodeView; generatedAt: number | 
             const end = attempt.endedAt ?? (attempt.outcome === undefined ? generatedAt : undefined);
             return (
               <li key={attempt.attemptId}>
-                <span className="n">第 {index + 1} 次</span>
+                <span className="n">{tr('workflow.v3m.attemptN', { n: index + 1 })}</span>
                 <span className="t">{formatClock(attempt.startedAt)}</span>
                 {end !== undefined ? <span className="d">{formatV3Duration(end - attempt.startedAt)}</span> : null}
                 <span className={`o${attempt.outcome ? ` o-${attempt.outcome}` : ' o-running'}`}>
-                  {attempt.outcome ? V3_ATTEMPT_OUTCOME_LABEL[attempt.outcome] ?? attempt.outcome : '进行中'}
+                  {attempt.outcome ? V3_ATTEMPT_OUTCOME_LABEL[attempt.outcome] ?? attempt.outcome : tr('workflow.v3m.display.running')}
                   {attempt.errorCode ? ` (${attempt.errorCode})` : ''}
                 </span>
               </li>
@@ -753,18 +759,19 @@ export function NodeExecution(props: { node: RunNodeView; generatedAt: number | 
 /** Every automatic handling by the main bot and every hand-over to a
  *  person, with the reason as given (design §13.6). */
 export function NodeInterventions(props: { node: RunNodeView }): React.JSX.Element | null {
+  const tr = useT();
   const items = props.node.interventions ?? [];
   if (items.length === 0) return null;
   return (
     <div className="v3r-interventions">
-      <p className="v3r-interventions-title">自动处理与交给人</p>
+      <p className="v3r-interventions-title">{tr('workflow.v3m.interventions')}</p>
       <ol className="v3r-interventions-list">
         {items.map((item, index) => (
           <li key={`${item.at}-${index}`} className={`v3r-intervention kind-${item.kind}`}>
             <span className="t">{formatClock(item.at)}</span>
             <span className="k">{V3_INTERVENTION_LABEL[item.kind]}</span>
             {item.kind === 'handedToHuman' && item.by !== 'mainBot' ? (
-              <span className="b">（{V3_INTERVENTION_ROLE_LABEL[item.by]}）</span>
+              <span className="b">{tr('workflow.v3m.paren', { text: V3_INTERVENTION_ROLE_LABEL[item.by] })}</span>
             ) : null}
             {item.reason ? <span className="r">{item.reason}</span> : null}
           </li>
@@ -775,25 +782,27 @@ export function NodeInterventions(props: { node: RunNodeView }): React.JSX.Eleme
 }
 
 export function NodeErrorLine(props: { node: RunNodeView }): React.JSX.Element {
+  const tr = useT();
   const node = props.node;
   return (
     <p className="v3r-err">
-      原因：{node.errorClass}{node.errorCode ? ` (${node.errorCode})` : ''}
+      {tr('workflow.v3m.reason')}{node.errorClass}{node.errorCode ? ` (${node.errorCode})` : ''}
       {node.status === 'blocked' && !node.isLoop ? (
-        <> — 飞书卡片或 <code>botmux workflow retry</code> 可重试</>
+        <> — {tr('workflow.v3m.retry.before')}<code>botmux workflow retry</code>{tr('workflow.v3m.retry.after')}</>
       ) : null}
     </p>
   );
 }
 
 function InstanceStrip(props: { node: RunNodeView; auto: boolean }): React.JSX.Element {
+  const tr = useT();
   const loop = props.node.loop!;
   return (
     <div className="v3r-inst-strip">
-      <span className="lbl">实例终端</span>
+      <span className="lbl">{tr('workflow.v3m.instanceTerminal')}</span>
       <span className="v3r-nodeid sm">{props.node.id}</span>
       <span className={`v3r-pill st-${props.node.status}`}><i className="dot" />{V3_NODE_LABEL[props.node.status]}</span>
-      <span className="muted">第 {loop.iteration} 轮 · {loop.bodyNodeId}{props.auto ? ' · 自动跟随' : ''}</span>
+      <span className="muted">{tr('workflow.v3m.round', { n: loop.iteration })} · {loop.bodyNodeId}{props.auto ? ` · ${tr('workflow.v3m.autoFollow')}` : ''}</span>
     </div>
   );
 }
@@ -805,8 +814,9 @@ function LoopTimeline(props: {
   activeInstanceId: string | null;
   onInstanceSelect: (nodeId: string) => void;
 }): React.JSX.Element {
+  const tr = useT();
   const ls = props.node.loopState;
-  if (!ls) return <p className="muted">loop 未开始</p>;
+  if (!ls) return <p className="muted">{tr('workflow.v3m.loopNotStarted')}</p>;
 
   const budget = loopBudget(props.node);
   const verdictOf = new Map(ls.decisions.map((decision) => [decision.iteration, decision.decision]));
@@ -815,9 +825,9 @@ function LoopTimeline(props: {
   return (
     <div className="v3r-loop-sec">
       <div className="v3r-loop-meter">
-        <span className="num">第 <b>{ls.iteration}</b>{budget !== undefined ? <> / <b>{budget}</b></> : null} 轮</span>
-        {ls.granted > 0 ? <span className="v3r-granted-tag">含人工追加 +{ls.granted}</span> : null}
-        {ls.lastDecision === 'exit' ? <span className="v3r-verdict vd-exit">✓ 已收敛</span> : null}
+        <span className="num">{tr('workflow.v3m.round.before')}<b>{ls.iteration}</b>{budget !== undefined ? <> / <b>{budget}</b></> : null}{tr('workflow.v3m.round.after')}</span>
+        {ls.granted > 0 ? <span className="v3r-granted-tag">{tr('workflow.v3m.grantedExtra', { n: ls.granted })}</span> : null}
+        {ls.lastDecision === 'exit' ? <span className="v3r-verdict vd-exit">✓ {tr('workflow.v3m.converged')}</span> : null}
       </div>
       <div className="v3r-rounds">
         {rounds.map((round) => {
@@ -828,11 +838,11 @@ function LoopTimeline(props: {
             <div key={round.iteration} className={`v3r-round${isCurrent ? ' cur' : ''}${verdict ? ` vd-${verdict}` : ''}`}>
               <div className="v3r-round-head">
                 <span className="rn">R{round.iteration}</span>
-                {granted ? <span className="v3r-granted-tag">➕ 追加轮</span> : null}
+                {granted ? <span className="v3r-granted-tag">➕ {tr('workflow.v3m.extraRound')}</span> : null}
                 {verdict ? (
                   <span className={`v3r-verdict vd-${verdict}`}>{V3_DECISION_LABEL[verdict]}</span>
                 ) : isCurrent && props.node.status === 'running' ? (
-                  <span className="v3r-verdict vd-live">▶ 进行中</span>
+                  <span className="v3r-verdict vd-live">▶ {tr('workflow.v3m.display.running')}</span>
                 ) : null}
               </div>
               <RoundMiniDag
@@ -847,7 +857,7 @@ function LoopTimeline(props: {
       </div>
       {props.node.status === 'blocked' ? (
         <div className="v3r-cta">
-          ⚠ 轮数耗尽，等人追加 — 飞书卡片点「➕ 追加 1 轮」，或 <code>botmux workflow grant {props.runId}</code>
+          ⚠ {tr('workflow.v3m.exhausted.before')}<code>botmux workflow grant {props.runId}</code>
         </div>
       ) : null}
     </div>
@@ -911,6 +921,7 @@ function RoundMiniDag(props: {
 }
 
 export function TerminalSlot(props: { runId: string; node: RunNodeView | null }): React.JSX.Element {
+  useT(); // re-render on locale change so the locale-bearing signature rebuilds the panel HTML
   const ref = useRef<HTMLDivElement | null>(null);
   const renderedSignatureRef = useRef<string | null>(null);
   const signature = props.node ? `${props.runId}|${props.node.id}|${nodeTerminalSignature(props.node)}` : null;
