@@ -4,7 +4,7 @@ import {
   finalReplyPostRequestBytes,
   FINAL_REPLY_POST_MAX_REQUEST_BYTES,
 } from '../src/im/lark/final-reply-post.js';
-import { normalizeFinalReplyFormat, finalReplyPostEnabled } from '../src/bot-registry.js';
+import { normalizeFinalReplyFormat, finalReplyPostEnabled, parseBotConfigsFromText } from '../src/bot-registry.js';
 
 function rows(content: string): any[][] {
   return JSON.parse(content).zh_cn.content;
@@ -70,20 +70,49 @@ describe('final reply post payload', () => {
     expect(finalReplyPostRequestBytes(built.content, 'oc_chat', 'bp_123')).toBeLessThan(FINAL_REPLY_POST_MAX_REQUEST_BYTES);
   });
 
+  it('adds blank lines around adjacent tables and leaves code fences alone', () => {
+    const built = buildFinalReplyPostPayload({
+      markdown: [
+        '前文',
+        '| A | B |',
+        '| --- | --- |',
+        '| 1 | 2 |',
+        '后文',
+        '',
+        '```text',
+        '| not | a table |',
+        '```',
+      ].join('\n'),
+      chatType: 'p2p',
+    })!;
+    const text = rows(built.content)[0]![0]!.text as string;
+    expect(text).toContain('前文\n\n| A | B |\n| --- | --- |\n| 1 | 2 |\n\n后文');
+    expect(text).toContain('```text\n| not | a table |\n```');
+  });
+
   it('returns undefined for empty markdown', () => {
     expect(buildFinalReplyPostPayload({ markdown: '   ' })).toBeUndefined();
   });
 });
 
 describe('finalReplyFormat bot configuration', () => {
-  it('defaults to card and accepts explicit post aliases', () => {
+  it('defaults to card and accepts only the explicit post value', () => {
     expect(normalizeFinalReplyFormat(undefined)).toBeUndefined();
     expect(normalizeFinalReplyFormat('card')).toBe('card');
     expect(normalizeFinalReplyFormat('post')).toBe('post');
-    expect(normalizeFinalReplyFormat('rich-text')).toBe('post');
+    expect(normalizeFinalReplyFormat('rich-text')).toBeUndefined();
     expect(finalReplyPostEnabled({})).toBe(false);
     expect(finalReplyPostEnabled({ finalReplyFormat: 'card' })).toBe(false);
     expect(finalReplyPostEnabled({ finalReplyFormat: 'post' })).toBe(true);
-    expect(finalReplyPostEnabled({ finalReplyAsPost: true })).toBe(true);
+    expect(finalReplyPostEnabled({ finalReplyAsPost: true })).toBe(false);
+  });
+
+  it('parses the canonical bots.json field into the live config', () => {
+    const [config] = parseBotConfigsFromText(JSON.stringify([{
+      larkAppId: 'cli_final_reply', larkAppSecret: 'synthetic-secret', cliId: 'claude-code',
+      finalReplyFormat: 'post',
+    }]));
+    expect(config.finalReplyFormat).toBe('post');
+    expect(finalReplyPostEnabled(config)).toBe(true);
   });
 });

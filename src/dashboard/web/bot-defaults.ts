@@ -867,6 +867,7 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   usageSupported?: boolean;
   disableStreamingCard?: boolean;
   replyCardMode?: 'legacy' | 'unified';
+  finalReplyFormat?: 'card' | 'post';
   hiddenStreamingCardButtons?: StreamingCardButtonId[];
   streamingCardFoldedLayout?: boolean;
   claudeEffortApplyNow?: boolean;

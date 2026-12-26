@@ -195,6 +195,38 @@ describe('worker final-output topic transport', () => {
     } finally { vi.useRealTimers(); }
   });
 
+  it('sends an eligible ordinary final as a rich-text post when configured', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: 'legacy', finalReplyFormat: 'post' });
+    const result = await final(undefined, () => true, '**answer** [docs](https://example.com)');
+    expect(result).toEqual({ owned: true, messageId: 'om_sent' });
+    expect(mocks.reply).toHaveBeenCalledOnce();
+    const request = mocks.reply.mock.calls[0]![0] as { data: { msg_type: string; content: string } };
+    expect(request.data.msg_type).toBe('post');
+    const post = JSON.parse(request.data.content) as { zh_cn: { content: Array<Array<{ tag: string; text?: string }>> } };
+    expect(post.zh_cn.content).toHaveLength(1);
+    expect(post.zh_cn.content[0]![0]).toMatchObject({ tag: 'md' });
+    expect(post.zh_cn.content[0]![0]!.text).toContain('**answer**');
+  });
+
+  it.each(['unified', 'failed'] as const)('keeps the existing carrier for %s turns despite post opt-in', async kind => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: kind === 'unified' ? 'unified' : 'legacy',
+      finalReplyFormat: 'post' });
+    if (kind === 'failed') {
+      const result = await new Promise<{ owned: boolean; messageId?: string }>(resolve => deliverFinalOutput(ds, {
+        type: 'final_output', turnId: 'om_turn_old', content: 'failure', lastUuid: 'output-failed',
+        turnFailed: true, turnFailureCode: 'worker_turn_failed',
+      }, 'fixture', 0, (owned, messageId) => resolve({ owned, messageId }), () => true));
+      expect(result.owned).toBe(true);
+    } else {
+      const result = await final(undefined, () => true, 'answer');
+      expect(result).toEqual({ owned: true, messageId: 'om_sent' });
+    }
+    const request = mocks.reply.mock.calls.at(-1)?.[0] as { data?: { msg_type?: string } } | undefined;
+    expect(request?.data?.msg_type).toBe('interactive');
+  });
+
   it.each(['send', 'reply'] as const)('durable automatic %s reuses a protected receipt at provider boundary', async method => {
     const store = new ProtectedResultStore(config.session.dataDir);
     const context = { appId: APP, pluginId: 'reference-reporter', sessionId: ds.session.sessionId,

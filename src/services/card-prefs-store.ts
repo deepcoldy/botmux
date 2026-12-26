@@ -55,11 +55,13 @@ import {
   normalizeUsageDisplay,
   normalizeCostDisplay,
   normalizeCotEnabled,
+  normalizeFinalReplyFormat,
   DEFAULT_USAGE_DISPLAY,
   DEFAULT_COST_DISPLAY,
   type ChatReplyMode,
   type UsageDisplayMode,
   type CostDisplayMode,
+  type FinalReplyFormat,
 } from '../bot-registry.js';
 import { logger } from '../utils/logger.js';
 import { dashboardEventBus } from '../core/dashboard-events.js';
@@ -96,6 +98,7 @@ export interface BotCardPrefs extends ReplyFooterPreferences, MermaidSettings {
   costDisplay: CostDisplayMode;
   disableStreamingCard: boolean;
   replyCardMode: ReplyCardMode;
+  finalReplyFormat: FinalReplyFormat;
   hiddenStreamingCardButtons: StreamingCardButtonId[];
   /** Default true; only false is persisted to restore the classic live-card layout. */
   streamingCardFoldedLayout: boolean;
@@ -241,6 +244,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       disableStreamingCard: c.disableStreamingCard === true,
       ...mermaidSettings(c),
       replyCardMode: normalizeReplyCardMode(c.replyCardMode),
+      finalReplyFormat: normalizeFinalReplyFormat(c.finalReplyFormat) ?? 'card',
       hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(c.hiddenStreamingCardButtons) ?? [],
       streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(c),
       claudeEffortApplyNow: c.claudeEffortApplyNow === true,
@@ -314,6 +318,7 @@ export function getBotCardPrefs(larkAppId: string): BotCardPrefs {
       disableStreamingCard: false,
       ...mermaidSettings(),
       replyCardMode: 'legacy',
+      finalReplyFormat: 'card',
       hiddenStreamingCardButtons: [],
       streamingCardFoldedLayout: true,
       claudeEffortApplyNow: false,
@@ -416,6 +421,10 @@ async function updateBotCardPrefsInternal(
   patch = { ...patch };
   const diagrams = mermaidPatch(patch);
   if (!diagrams) return { ok: false, reason: 'invalid_mermaid_settings' };
+  if (patch.finalReplyFormat !== undefined
+    && normalizeFinalReplyFormat(patch.finalReplyFormat) === undefined) {
+    return { ok: false, reason: 'invalid_final_reply_format' };
+  }
   if (patch.groupJoinStatusCardBody !== undefined) patch.groupJoinStatusCardBody = patch.groupJoinStatusCardBody.trim();
   for (const key of REACTION_EMOJI_KEYS) {
     if (patch[key] === undefined) continue;
@@ -515,6 +524,10 @@ async function updateBotCardPrefsInternal(
     if (patch.replyCardMode !== undefined) {
       if (patch.replyCardMode === 'legacy') delete entry.replyCardMode;
       else entry.replyCardMode = patch.replyCardMode;
+    }
+    if (patch.finalReplyFormat !== undefined) {
+      if (normalizeFinalReplyFormat(patch.finalReplyFormat) === 'post') entry.finalReplyFormat = 'post';
+      else delete entry.finalReplyFormat;
     }
     applyHiddenButtons(entry, patch.hiddenStreamingCardButtons);
     applyDefaultTrue(entry, 'streamingCardFoldedLayout', patch.streamingCardFoldedLayout);
@@ -636,6 +649,7 @@ async function updateBotCardPrefsInternal(
         disableStreamingCard: entry.disableStreamingCard === true,
         ...committedMermaid,
         replyCardMode: normalizeReplyCardMode(entry.replyCardMode),
+        finalReplyFormat: normalizeFinalReplyFormat(entry.finalReplyFormat) ?? 'card',
         hiddenStreamingCardButtons: normalizeHiddenStreamingCardButtons(entry.hiddenStreamingCardButtons) ?? [],
         streamingCardFoldedLayout: entry.streamingCardFoldedLayout !== false,
         claudeEffortApplyNow: entry.claudeEffortApplyNow === true,
@@ -755,6 +769,9 @@ async function updateBotCardPrefsInternal(
   }
   if (patch.replyCardMode !== undefined) {
     bot.config.replyCardMode = patch.replyCardMode === 'legacy' ? undefined : patch.replyCardMode;
+  }
+  if (patch.finalReplyFormat !== undefined) {
+    bot.config.finalReplyFormat = normalizeFinalReplyFormat(patch.finalReplyFormat) === 'post' ? 'post' : undefined;
   }
   if (patch.hiddenStreamingCardButtons !== undefined) {
     bot.config.hiddenStreamingCardButtons = normalizeHiddenStreamingCardButtons(patch.hiddenStreamingCardButtons);

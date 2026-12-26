@@ -2714,13 +2714,11 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   /** Ordinary Claude Code/Codex replies. Absent preserves legacy delivery. */
   replyCardMode?: import('./services/turn-reply-card.js').ReplyCardMode;
   /**
-   * Message format for ordinary non-streaming final IM replies. Absent keeps
-   * the existing interactive reply card. Explicit `post` sends a Lark
-   * rich-text post using a `md` node (no card footer or action buttons).
+   * Message format for ordinary non-streaming final Lark replies. Absent keeps
+   * the existing interactive reply card. `post` sends a rich-text post using a
+   * `md` node and no card footer or action buttons.
    */
   finalReplyFormat?: FinalReplyFormat;
-  /** Compatibility boolean alias for `finalReplyFormat: 'post'`. */
-  finalReplyAsPost?: boolean;
   /** Main controls omitted from live streaming cards. Missing means show all. */
   hiddenStreamingCardButtons?: StreamingCardButtonId[];
   /** Fold low-frequency live-card controls. Default on; false restores the classic layout. */
@@ -4222,26 +4220,16 @@ export function normalizeCostDisplay(entry?: { costDisplay?: unknown }): CostDis
  *  and the disk-fallback resolver so they cannot drift. */
 export type FinalReplyFormat = 'card' | 'post';
 
-/** Normalize per-Bot ordinary final-reply message format values. */
+/** Normalize the per-Bot ordinary final-reply message format. */
 export function normalizeFinalReplyFormat(value: unknown): FinalReplyFormat | undefined {
-  if (typeof value !== 'string') return undefined;
-  const normalized = value.trim().toLowerCase().replace(/[-_\s]+/g, '');
-  if (['post', 'richtext', 'markdown', 'md'].includes(normalized)) return 'post';
-  if (['card', 'interactive', 'text', 'plain'].includes(normalized)) return 'card';
+  if (value === 'post' || value === 'card') return value;
   return undefined;
 }
 
 /** Resolve whether this bot explicitly opted into ordinary final replies as post rich text. */
 export function finalReplyPostEnabled(rawConfig: unknown): boolean {
   if (!rawConfig || typeof rawConfig !== 'object') return false;
-  const entry = rawConfig as Record<string, unknown>;
-  for (const key of ['finalReplyFormat', 'replyFormat', 'finalReplyMessageFormat', 'finalAnswerFormat', 'ordinaryFinalReplyFormat', 'replyMessageFormat', 'finalReplyType']) {
-    if (normalizeFinalReplyFormat(entry[key]) === 'post') return true;
-  }
-  for (const key of ['finalReplyAsPost', 'replyAsPost', 'postFinalReply', 'usePostFinalReply', 'richTextFinalReply', 'sendFinalReplyAsPost']) {
-    if (entry[key] === true) return true;
-  }
-  return false;
+  return normalizeFinalReplyFormat((rawConfig as Record<string, unknown>).finalReplyFormat) === 'post';
 }
 
 export function normalizeUsageDisplay(entry: {
@@ -6221,8 +6209,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
       // Retired final-only preference must not opt into an extra terminal card.
       disableStreamingCard: entry.disableStreamingCard === true || entry.replyCardMode === 'final-only' || undefined,
       replyCardMode: entry.replyCardMode === 'unified' || entry.replyCardMode === 'final-only' ? 'unified' : undefined,
-      finalReplyFormat: finalReplyPostEnabled(entry) ? 'post' : undefined,
-      finalReplyAsPost: finalReplyPostEnabled(entry) ? true : undefined,
+      finalReplyFormat: normalizeFinalReplyFormat(entry.finalReplyFormat) === 'post' ? 'post' : undefined,
       thinkingCardToolResult: entry.thinkingCardToolResult === false ? false : undefined,
       replyCardShowTools: entry.replyCardShowTools === false ? false : undefined,
       settledReplyCardProcess: normalizeSettledReplyCardProcess(entry.settledReplyCardProcess),

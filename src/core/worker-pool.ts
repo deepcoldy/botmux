@@ -49805,7 +49805,8 @@ function deliverFinalOutput(
         && !durableBridgeFinalOutputHandler
         && !imageFallback.omitImages
         && !/!\[[^\]]*\]\(/.test(renderedAssistantText)
-        && !/!\[[^\]]*\]\(/.test(safeAssistantText);
+        && !/!\[[^\]]*\]\(/.test(safeAssistantText)
+        && !/mermaid/i.test(renderedAssistantText);
       if (postFinalReplyEligible && !sendReplyFile) {
         const postMentions = ds.chatType === 'p2p' ? [] : [
           failureDispatcherOpenId,
@@ -49842,6 +49843,11 @@ function deliverFinalOutput(
               msg.replyTurnId ?? msg.turnId,
               postOptions,
             );
+            if (!isStillOwned()) {
+              confirmLinkRefDraft();
+              onComplete?.(true, postMessageId);
+              return;
+            }
             ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
             if (!managedReceiver) {
               recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, postMessageId);

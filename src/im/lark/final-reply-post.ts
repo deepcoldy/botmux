@@ -8,6 +8,54 @@ import { protectCardMarkdownUrls } from './card-markdown-urls.js';
 export const FINAL_REPLY_POST_MAX_REQUEST_BYTES = 30_000;
 
 const TRUSTED_OPEN_ID_RE = /^ou_[A-Za-z0-9_-]{8,128}$/;
+const FENCE_RE = /^\s*(?:`{3,}|~{3,})/;
+const TABLE_DELIMITER_RE = /^\s*\|?\s*:?-{1,}:?\s*(?:\|\s*:?-{1,}:?\s*)+\|?\s*$/;
+
+function isTableHeader(line: string, nextLine: string | undefined): boolean {
+  return Boolean(nextLine && TABLE_DELIMITER_RE.test(nextLine) && line.includes('|') && line.trim());
+}
+
+function isTableRow(line: string): boolean {
+  return line.includes('|') && line.trim().length > 0;
+}
+
+/** Lark's `md` element requires blank lines around block-level tables. */
+function ensureTableBlockSpacing(markdown: string): string {
+  const lines = markdown.split('\n');
+  const output: string[] = [];
+  let inFence = false;
+  let inTable = false;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    if (FENCE_RE.test(line)) {
+      inFence = !inFence;
+      inTable = false;
+      output.push(line);
+      continue;
+    }
+    if (inFence) {
+      output.push(line);
+      continue;
+    }
+    if (!line.trim()) {
+      inTable = false;
+      output.push(line);
+      continue;
+    }
+    if (inTable && !isTableRow(line)) {
+      output.push('');
+      inTable = false;
+    }
+    if (!inTable && isTableHeader(line, lines[i + 1])) {
+      const previous = output[output.length - 1];
+      if (previous !== undefined && previous.trim()) output.push('');
+      inTable = true;
+    }
+    output.push(line);
+  }
+  return output.join('\n');
+}
 
 export interface FinalReplyPostInput {
   markdown: string;
@@ -47,8 +95,10 @@ export function buildFinalReplyPostPayload(input: FinalReplyPostInput): FinalRep
   if (input.restoredNotice?.trim()) {
     markdown = `${input.restoredNotice.trim()}\n\n${markdown}`;
   }
-  markdown = protectCardMarkdownUrls(
-    repairCardStrongPunctuation(repairReplyMarkdown(neutralizeLarkAtTags(markdown))),
+  markdown = ensureTableBlockSpacing(
+    protectCardMarkdownUrls(
+      repairCardStrongPunctuation(repairReplyMarkdown(neutralizeLarkAtTags(markdown))),
+    ),
   );
 
   const rows: PostNode[][] = [];
