@@ -1651,6 +1651,7 @@ import { learnFromMentions, getIdentity, resolveSender, resolveVerifiedUserIdent
 import { normalizeActorEmail } from './cli/current-actor.js';
 import { normalizeBrand, larkHosts } from './im/lark/lark-runtime-hosts.js';
 import { buildDocCommentTurnInput, buildDocWatchWarmupTurnInput } from './core/doc-comment-prompt.js';
+import { resolveDocCommentReactionConfigForApp } from './core/doc-comment-reaction.js';
 import { decideDocCommentEdit, normalizeDocCommentEditPolicy } from './core/doc-comment-edit-authority.js';
 import { advanceDocCommentCursor, docCommentRepliesAfterCursor, latestDocCommentPollCursor } from './core/doc-comment-poller.js';
 import { renderBufferedSenderBlock } from './core/session-manager.js';
@@ -40508,7 +40509,7 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
         );
       } catch (reactionErr) {
         logger.debug(
-          `[doc-comment] failed to remove Typing after aborted delivery ` +
+          `[doc-comment] failed to remove ${reactionType} after aborted delivery ` +
           `file=${sub.fileToken.slice(0, 12)} turn=${turnId.slice(0, 12)}: ` +
           `${reactionErr instanceof Error ? reactionErr.message : String(reactionErr)}`,
         );
@@ -40576,15 +40577,27 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
 
       sub = currentDocSubscriptionForDelivery(larkAppId, sub);
 
-      // 给用户的回复加 "Typing" reaction，让评论者知道 bot 正在处理。
+      // 若开启 silentTurnReactions，不发起添加并显式记录 reactionType = ''。
+      // 已发起的添加即使响应超时/结果未知也可能已落地，因此保留实际表情类型，
+      // 完成、中止和关闭时按身份幂等清理，避免误判为未添加而残留。
       if (userReplyId) {
-        const reaction = await addCommentReactionChecked(larkAppId,
-          { fileToken: sub.fileToken, fileType: sub.fileType },
-          commentId, userReplyId, 'Typing');
-        if (reaction.ok) {
-          reactionId = reaction.reactionId;
-          reactionType = 'Typing';
-          reactionIdentity = reaction.identity;
+        const { silent: silentDocReactions, receivedEmoji } = resolveDocCommentReactionConfigForApp(
+          larkAppId,
+          { forceSilent: isSilentMessageListenerSession(ds.session) },
+        );
+        if (silentDocReactions) {
+          reactionType = '';
+        } else {
+          reactionType = receivedEmoji;
+          const reaction = await addCommentReactionChecked(larkAppId,
+            { fileToken: sub.fileToken, fileType: sub.fileType },
+            commentId, userReplyId, receivedEmoji);
+          if (reaction.ok) {
+            reactionId = reaction.reactionId;
+            // 若 tenant 尝试结果未知且 user 回退成功，tenant 表情也可能已落地；
+            // 留空身份让清理同时尝试 tenant/user，避免只删 user 而残留 tenant。
+            reactionIdentity = reaction.identityUncertain ? undefined : reaction.identity;
+          }
         }
       }
       ensureCurrentRoutingGeneration(generation, 'comment:reaction');
