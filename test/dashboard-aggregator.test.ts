@@ -294,6 +294,80 @@ describe('primary dashboard Session refresh', () => {
       .resolves.toBeUndefined();
     await expect(reconcileAllDaemonSessions([], agg, 50)).resolves.toBeUndefined();
   });
+
+  // #6270: the REST snapshot is fetched while the SSE stream keeps feeding the
+  // aggregator, so a late response must not roll back a row that a newer
+  // `session.update` already moved on (relay commit changed chatId / name).
+  it('does not roll back a row that a newer SSE event updated while the snapshot was in flight (#6270)', async () => {
+    const agg = new Aggregator();
+    agg.hydrateSessions('appA', [{
+      sessionId: 's1',
+      status: 'idle',
+      chatId: 'oc_old',
+      chatDisplayName: 'Old',
+      rootMessageId: 'om_old',
+    } as any]);
+    let release: (snapshot: { sessions: any[] }) => void = () => {};
+    const refresh = reconcileDaemonSessions(
+      daemon,
+      agg,
+      new AbortController().signal,
+      () => new Promise<{ sessions: any[] }>(resolve => { release = resolve; }),
+    );
+
+    // SSE lands while the snapshot request is still pending.
+    agg.applyEvent('appA', {
+      type: 'session.update',
+      body: { sessionId: 's1', patch: { chatId: 'oc_new', chatDisplayName: 'New', rootMessageId: 'om_new' } },
+    } as any);
+    expect(agg.getSession('s1')).toMatchObject({ chatId: 'oc_new', chatDisplayName: 'New' });
+
+    release({ sessions: [{ sessionId: 's1', status: 'idle', chatId: 'oc_old', chatDisplayName: 'Old', rootMessageId: 'om_old' }] });
+    const rows = await refresh;
+
+    expect(agg.getSession('s1')).toMatchObject({ chatId: 'oc_new', chatDisplayName: 'New', rootMessageId: 'om_new' });
+    // The board response is built from the aggregator, so the row the browser
+    // installs carries the fresh route rather than the snapshot's old one.
+    expect(agg.getSessions()).toEqual([expect.objectContaining({ chatId: 'oc_new' })]);
+    expect(rows).toEqual([expect.objectContaining({ sessionId: 's1' })]);
+  });
+
+  it('still hydrates untouched and brand-new rows from the same late snapshot (#6270)', async () => {
+    const agg = new Aggregator();
+    agg.hydrateSessions('appA', [
+      { sessionId: 'untouched', status: 'working', chatId: 'oc_keep' } as any,
+      { sessionId: 'raced', status: 'idle', chatId: 'oc_old' } as any,
+    ]);
+    let release: (snapshot: { sessions: any[] }) => void = () => {};
+    const refresh = reconcileDaemonSessions(
+      daemon,
+      agg,
+      new AbortController().signal,
+      () => new Promise<{ sessions: any[] }>(resolve => { release = resolve; }),
+    );
+    agg.applyEvent('appA', {
+      type: 'session.update',
+      body: { sessionId: 'raced', patch: { chatId: 'oc_new' } },
+    } as any);
+    agg.applyEvent('appA', {
+      type: 'session.update',
+      body: { sessionId: 'raced', patch: { chatDisplayName: 'New' } },
+    } as any);
+
+    release({
+      sessions: [
+        { sessionId: 'untouched', status: 'closed', chatId: 'oc_keep' },
+        { sessionId: 'raced', status: 'idle', chatId: 'oc_old', chatDisplayName: 'Old' },
+        { sessionId: 'discovered', status: 'idle', chatId: 'oc_fresh' },
+      ],
+    });
+    const rows = await refresh;
+
+    expect(agg.getSession('untouched')).toMatchObject({ status: 'closed' });
+    expect(agg.getSession('raced')).toMatchObject({ chatId: 'oc_new', chatDisplayName: 'New' });
+    expect(agg.getSession('discovered')).toMatchObject({ sessionId: 'discovered', chatId: 'oc_fresh' });
+    expect(rows?.map((row: any) => row.sessionId).sort()).toEqual(['discovered', 'raced', 'untouched']);
+  });
 });
 
 describe('subscribeDaemon barrier & reconnect', () => {

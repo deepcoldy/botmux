@@ -178,6 +178,12 @@ export class Store {
    *  request-scoped `snapshotStale` flag, so an older concurrent response
    *  resolving late cannot overwrite a newer observation for the same row. */
   private rowFreshnessSeq = new Map<string, number>();
+  /** Monotonic per-row write sequence (#6270). Every row the store writes from
+   *  a live observation — an SSE frame or a private-provider read — bumps its
+   *  entry, so a snapshot request can tell which of its rows were superseded
+   *  while it was in flight. */
+  private rowObservationSeq = 0;
+  private rowObservations = new Map<string, number>();
   private contentRequest = 0;
   private contentRequests = new Map<string, number>();
   private contentSearch = new Map<string, ContentSearchSnapshot>();
@@ -250,13 +256,35 @@ export class Store {
       for (const fn of this.scheduleRunLogListeners) fn();
     }
   }
-  /** Commit the critical session list without waiting for optional schedules. */
-  replaceSessionsSnapshot(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[]; sessionTitleMode?: unknown }) {
+  /** Per-row observation sequence taken BEFORE a slow snapshot read starts.
+   *  Pass it to {@link replaceSessionsSnapshot} so a row that a live event
+   *  advanced while the request was in flight keeps its newer state (#6270). */
+  sessionObservationSnapshot(): Map<string, number> {
+    return new Map(this.rowObservations);
+  }
+
+  private noteRowObservation(sessionId: string): void {
+    this.rowObservations.set(sessionId, ++this.rowObservationSeq);
+  }
+
+  /** Commit the critical session list without waiting for optional schedules.
+   *
+   *  `observedAt` arms per-row freshness arbitration against the read that
+   *  produced `rows`: a row whose observation sequence moved on since the
+   *  request started (an SSE `session.update` — a new `chatId`, a renamed
+   *  chat — or a provider read applied meanwhile) keeps the cached row instead
+   *  of being rolled back to the snapshot's older copy. Omit it for an
+   *  authoritative response that must install every row verbatim. */
+  replaceSessionsSnapshot(
+    rows: Session[],
+    history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[]; sessionTitleMode?: unknown },
+    observedAt?: ReadonlyMap<string, number>,
+  ) {
     if (isSessionTitleMode(history?.sessionTitleMode)) {
       this.sessionTitleMode = history.sessionTitleMode;
       this.titleModeRevision++;
     }
-    this.replaceSessionRows(rows, history);
+    this.replaceSessionRows(rows, history, observedAt);
     this.bootstrapped = true;
     this.emit();
   }
@@ -289,7 +317,7 @@ export class Store {
     this.previewObservations.set(sessionId, ++this.previewObservationSeq);
   }
 
-  private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }) {
+  private replaceSessionRows(rows: Session[], history?: { closedCursor?: string | null; closedTotal?: number; wecomSessionIds?: string[] }, observedAt?: ReadonlyMap<string, number>) {
     this.sessionGeneration += 1;
     if (Array.isArray(history?.wecomSessionIds)) { this.providerSessionIds = new Set(history.wecomSessionIds); this.providerAvailabilityGeneration++; }
     this.closedCursor = history?.closedCursor ?? null;
@@ -302,16 +330,37 @@ export class Store {
     const keptClosed = history?.closedCursor === undefined
       ? []
       : [...this.sessions.values()].filter(row => row.status === 'closed' && (!isWecomSource(row) || !Array.isArray(history?.wecomSessionIds) || history.wecomSessionIds.includes(row.sessionId)));
+    // A row a live event advanced after this request started (#6270) is newer
+    // than the snapshot's copy of it, so that copy is dropped and the cached
+    // row carried over instead. Collected before the map is cleared.
+    const superseded = new Set<string>();
+    const live = new Map<string, Session>();
+    if (observedAt) {
+      for (const row of rows) {
+        if ((observedAt.get(row.sessionId) ?? 0) === (this.rowObservations.get(row.sessionId) ?? 0)) continue;
+        const current = this.sessions.get(row.sessionId);
+        if (!current) continue;
+        superseded.add(row.sessionId);
+        live.set(row.sessionId, current);
+      }
+    }
     this.sessions.clear();
     // Snapshot replacement is generation-arbitrated and installs authoritative
     // rows; freshness ordering bookkeeping for the old map no longer applies.
     this.rowFreshnessSeq.clear();
     this.previewHydrated.clear();
     this.previewObservations.clear();
-    for (const row of rows) this.sessions.set(row.sessionId, row);
+    for (const row of rows) {
+      if (!superseded.has(row.sessionId)) this.sessions.set(row.sessionId, row);
+    }
+    for (const row of live.values()) this.sessions.set(row.sessionId, row);
     for (const row of keptClosed) {
       if (!this.sessions.has(row.sessionId)) this.sessions.set(row.sessionId, row);
     }
+    // The installed rows start a fresh observation generation: a snapshot that
+    // started before this one must not roll them back either.
+    this.rowObservations.clear();
+    for (const row of this.sessions.values()) this.noteRowObservation(row.sessionId);
   }
   /**
    * Load older closed history until at least one new row lands (or history ends).
@@ -538,11 +587,13 @@ export class Store {
     }
     if (type === 'session.spawned') {
       this.sessions.set(body.session.sessionId, body.session);
+      this.noteRowObservation(String(body.session.sessionId));
       this.notePreviewObservation(String(body.session.sessionId));
     } else if (type === 'session.update') {
       const cur = this.sessions.get(body.sessionId);
       if (cur) {
         this.sessions.set(body.sessionId, mergeSessionUpdatePatch(cur, body.patch));
+        this.noteRowObservation(String(body.sessionId));
         if (body.patch && typeof body.patch === 'object'
           && Object.keys(body.patch).some(key => SESSION_PREVIEW_OBSERVATION_FIELDS.has(key))) {
           this.notePreviewObservation(String(body.sessionId));
@@ -559,6 +610,7 @@ export class Store {
           qoderModeBypassBlocked: null,
           qoderAvailableCommands: null,
         }));
+        this.noteRowObservation(String(body.sessionId));
       }
     } else if (type === 'schedule.created') {
       this.noteScheduleObservation(body.schedule.id);
@@ -630,7 +682,10 @@ export class Store {
       }
     }
     for (const row of rows) {
-      if (isWecomSource(row) && (!available || available.has(row.sessionId))) this.sessions.set(row.sessionId, row);
+      if (isWecomSource(row) && (!available || available.has(row.sessionId))) {
+        this.sessions.set(row.sessionId, row);
+        this.noteRowObservation(row.sessionId);
+      }
     }
     this.emit();
   }
@@ -800,12 +855,17 @@ export async function bootstrap(options: DashboardBootstrapOptions = {}, targetS
           // 会话快照是**必需**资源：它失败仍然让 bootstrap reject，EventSource
           // 保持打开、下一次 open 重试（见文件末尾注释与对应测试）。排程是**可选**
           // 资源：拿不到只是这一块降级，绝不能反过来吃掉会话快照。
+          // Row-level freshness arbitration (#6270): the board snapshot is
+          // fetched while the SSE stream is live, so capture the per-row
+          // observation sequence now and let a row that a newer event advanced
+          // during the request keep its state instead of rolling back.
+          const observedAt = targetStore.sessionObservationSnapshot();
           const sessions = fetch('/api/sessions?view=board', { headers: { accept: SESSIONS_PACKED_ACCEPT } });
           const schedules = canReadSchedules() ? fetchSchedulesSnapshot() : Promise.resolve(null);
           const response = await sessions;
           if (!response.ok) throw new Error('session_snapshot_unavailable');
           const s = unpackSessionPageResponse<Record<string, any>>(await response.json());
-          targetStore.replaceSessionsSnapshot(s.sessions ?? [], s);
+          targetStore.replaceSessionsSnapshot(s.sessions ?? [], s, observedAt);
           options.onSessionSnapshot?.(s, 'board');
           sessionsReady = true;
           // Session events must remain live even while an optional schedule

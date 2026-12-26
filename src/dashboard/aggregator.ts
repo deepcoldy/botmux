@@ -49,6 +49,23 @@ export class Aggregator {
   private sessions = new Map<string, Row>();
   private schedules = new Map<string, Sched>();
   private listeners = new Set<(e: DashboardEvent & { larkAppId: string }) => void>();
+  /** Monotonic per-row observation sequence (#6270). Every write to a session
+   *  row — an SSE event or a snapshot hydrate — bumps that row's entry, so a
+   *  snapshot read that started at a known point can tell which of its rows
+   *  received newer state while the request was in flight. */
+  private rowObservationSeq = 0;
+  private rowObservations = new Map<string, number>();
+
+  private noteRowObservation(sessionId: string): void {
+    this.rowObservations.set(sessionId, ++this.rowObservationSeq);
+  }
+
+  /** Snapshot of the per-row observation sequence, taken BEFORE a slow read
+   *  starts. Pass it back to {@link hydrateSessions} to arbitrate the response
+   *  per row instead of rolling newer observations back. */
+  sessionObservationSnapshot(): Map<string, number> {
+    return new Map(this.rowObservations);
+  }
 
   applyEvent(larkAppId: string, ev: DashboardEvent): void {
     let emitted = ev;
@@ -57,6 +74,7 @@ export class Aggregator {
         const r = ev.body.session as Row;
         const next = mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId);
         this.sessions.set(r.sessionId, next);
+        this.noteRowObservation(r.sessionId);
         emitted = { ...ev, body: { session: next } };
         break;
       }
@@ -73,6 +91,7 @@ export class Aggregator {
             patch.workspace = null;
           }
           this.sessions.set(ev.body.sessionId, mergeSessionPatch(cur, patch));
+          this.noteRowObservation(ev.body.sessionId);
           emitted = { ...ev, body: { ...ev.body, patch } };
         }
         break;
@@ -88,6 +107,7 @@ export class Aggregator {
             qoderModeBypassBlocked: null,
             qoderAvailableCommands: null,
           }));
+          this.noteRowObservation(ev.body.sessionId);
         }
         break;
       }
@@ -116,11 +136,33 @@ export class Aggregator {
     }
   }
 
-  /** Bulk-load on dashboard start before SSE catches up. Idempotent. */
-  hydrateSessions(larkAppId: string, rows: Row[]): void {
+  /** Bulk-load on dashboard start before SSE catches up. Idempotent.
+   *
+   *  `observedAt` is the per-row observation snapshot taken BEFORE the read
+   *  that produced `rows` started (see {@link sessionObservationSnapshot}). A
+   *  row whose cached observation sequence moved on since then received newer
+   *  state — an SSE event applied while the REST snapshot was in flight — so
+   *  the snapshot's copy of it is stale and is skipped instead of rolling those
+   *  fields back (#6270). Rows the snapshot discovers for the first time, and
+   *  rows nobody touched meanwhile, apply as before.
+   *
+   *  Returns the rows that are authoritative after the call: every accepted
+   *  snapshot row, plus the live cached row for each skipped one. */
+  hydrateSessions(larkAppId: string, rows: Row[], observedAt?: ReadonlyMap<string, number>): Row[] {
+    const authoritative: Row[] = [];
     for (const r of rows) {
-      this.sessions.set(r.sessionId, mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId));
+      const current = this.sessions.get(r.sessionId);
+      if (observedAt && current
+        && (this.rowObservations.get(r.sessionId) ?? 0) !== (observedAt.get(r.sessionId) ?? 0)) {
+        authoritative.push(current);
+        continue;
+      }
+      const next = mergeSpawnedRow(current, r, larkAppId);
+      this.sessions.set(r.sessionId, next);
+      this.noteRowObservation(r.sessionId);
+      authoritative.push(next);
     }
+    return authoritative;
   }
   /**
    * Per-daemon reconcile for schedules. Upserts `rows` and REMOVES schedules
