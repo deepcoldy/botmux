@@ -48,6 +48,7 @@ import { dirname, join, resolve } from 'node:path';
 import {
   ensureGatewayEntry,
   hasRegisteredPluginMcpServers,
+  inspectGatewayEntry,
   syncEffectiveHomeGatewayEntry,
   syncGatewayEntry,
 } from '../src/core/plugins/mcp/gateway-installer.js';
@@ -80,13 +81,16 @@ function writeRegistry(path: string, withMcp: boolean): void {
 }
 
 describe('plugin MCP Gateway registry reconciliation interleavings', () => {
-  it('serializes a stale-empty cleanup against another worker enabling MCP', async () => {
+  it.each([
+    'codex-toml', 'claude-json', 'antigravity-json', 'qoder-json', 'onlyloops-json',
+    ...(process.platform === 'linux' ? ['atomcode-json' as const] : []),
+  ] as const)('serializes a stale-empty cleanup against another worker enabling MCP (%s)', async format => {
     const root = mkdtempSync(join(tmpdir(), 'botmux-gateway-registry-race-'));
     const registryPath = pluginRegistryPath();
-    const configPath = join(root, 'codex', 'config.toml');
+    const configPath = join(root, format, format === 'codex-toml' ? 'config.toml' : 'mcp.json');
     const startedPath = join(root, 'worker-b-started');
     const donePath = join(root, 'worker-b-done');
-    const adapter = { id: 'codex', mcpGateway: { format: 'codex-toml' as const, configPath } };
+    const adapter = { id: format, mcpGateway: { format, configPath } };
     const entry = { command: '/bin/botmux', args: ['mcp', 'serve'], maxToolTimeoutMs: 600_000 };
     let child: ChildProcess | undefined;
     let logs = '';
@@ -126,13 +130,17 @@ describe('plugin MCP Gateway registry reconciliation interleavings', () => {
         workerBFinishedDuringA = waitForFile(donePath, 3_000);
       };
 
-      const reportA = syncGatewayEntry(adapter, { entry });
+      const reportA = syncGatewayEntry(adapter, { entry, lockConfig: true });
       expect(workerBFinishedDuringA, logs).toBe(false);
       expect(reportA.state).toBe('removed');
       expect(waitForFile(donePath, 10_000), logs).toBe(true);
       expect(JSON.parse(readFileSync(donePath, 'utf8')).state).toBe('installed');
       expect(hasRegisteredPluginMcpServers()).toBe(true);
-      expect(readFileSync(configPath, 'utf8')).toContain('[mcp_servers.botmux]');
+      expect(inspectGatewayEntry(adapter).state).toBe('configured');
+      const installed = readFileSync(configPath, 'utf8');
+      // A late inactive session must not override B's registration either.
+      expect(syncGatewayEntry(adapter, { required: false }).state).toBe('configured');
+      expect(readFileSync(configPath, 'utf8')).toBe(installed);
     } finally {
       registryReadControl.target = '';
       registryReadControl.staleText = undefined;

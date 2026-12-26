@@ -342,8 +342,7 @@ function isOwnedCodexBotmuxTable(tomlText: string): boolean {
 
 function removeCodexEntry(path: string): boolean {
   if (!existsSync(path)) return false;
-  // Gather legacy plugin metadata before reading config.toml so we never hold a
-  // stale TOML snapshot across a potentially contended registry lock.
+  // Read the non-migrating snapshot without re-entering the registry lock.
   const legacyNames = legacyMaterializedCodexNames();
   for (let attempt = 0; attempt < 3; attempt++) {
     if (!existsSync(path)) return false;
@@ -1159,6 +1158,8 @@ export function removeGatewayEntry(
  * update it only when at least one installed plugin declares an MCP server (or
  * `opts.required` is explicitly true); otherwise remove any stale Botmux-owned
  * entry so CLIs do not spawn idle `botmux mcp serve` relay processes.
+ * A session with required=false may clean up, but cannot force a removal
+ * over another worker's registered MCP contribution.
  */
 export function syncGatewayEntry(
   adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
@@ -1166,20 +1167,24 @@ export function syncGatewayEntry(
 ): GatewayEntryReport {
   if (!adapter.mcpGateway) return { cliId: adapter.id, state: 'adapter-required' };
   if (adapter.mcpGateway.delivery === 'session-flag') return { cliId: adapter.id, state: 'configured' };
+  const spec = adapter.mcpGateway;
   let enteredCriticalSection = false;
   try {
     return withPluginRegistryLockSync(() => {
       enteredCriticalSection = true;
-      if (!opts?.lockConfig) return syncGatewayEntryWithRegistryLock(adapter, opts);
-      const path = configPath(adapter.mcpGateway!);
+      if (opts?.required === false && hasRegisteredPluginMcpServers()) return inspectGatewayEntry(adapter);
+      // The JSON writers other than Antigravity own their locking protocol.
+      // Wrapping them in the same file lock would deadlock on re-entry.
+      if (!opts?.lockConfig || (spec.format !== 'codex-toml' && spec.format !== 'antigravity-json')) {
+        return syncGatewayEntryWithRegistryLock(adapter, opts);
+      }
+      const path = configPath(spec);
       const required = opts?.required ?? hasRegisteredPluginMcpServers();
       if (!required && !existsSync(path)) {
         return { cliId: adapter.id, state: 'absent', configPath: path };
       }
       mkdirSync(dirname(path), { recursive: true });
-      // Lock order is always registry -> CLI config. The caller must not wrap
-      // this branch in the same config lock; formats with internal config locks
-      // leave lockConfig unset and acquire them inside ensure/remove below.
+      // Always lock registry -> CLI config.
       return withFileLockSync(path, () => syncGatewayEntryWithRegistryLock(adapter, { ...opts, required }));
     });
   } catch (err) {
@@ -1434,8 +1439,7 @@ export function ensureEffectiveHomeGatewayEntry(
 }
 
 /** Reconcile the relocated config, including removal after the last MCP plugin
- * is uninstalled. The callback runs only under the relocated config lock;
- * `syncGatewayEntry` deliberately uses lock-free registry reads. */
+ * is uninstalled. Let syncGatewayEntry take the registry lock first. */
 export function syncEffectiveHomeGatewayEntry(
   adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
   effectiveHome: string | undefined,

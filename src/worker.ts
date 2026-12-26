@@ -4886,6 +4886,7 @@ async function prepareCliPluginGenerationAndGateway(
     adapter.mcpGateway
     && adapter.mcpGateway.format !== 'atomcode-json'
     && adapter.mcpGateway.format !== 'qoder-json'
+    && adapter.mcpGateway.format !== 'onlyloops-json'
     && !isolatedRpcHome
     && (!cfg.cliInstanceBinding || cfg.cliInstanceBinding.source === 'legacy'),
   );
@@ -4897,7 +4898,7 @@ async function prepareCliPluginGenerationAndGateway(
   if (adapter.mcpGateway && (manifest?.entries.length || cfg.substituteReadOnly)) {
     // Reconcile the shared-home gateway entry when a session starts or restarts
     // after the first MCP plugin was enabled without a daemon restart.
-    // AtomCode/Qoder reconcile against their effective launch env in spawnCli.
+    // AtomCode, Qoder and OnlyLoops pin their effective config in buildArgs.
     if (safeSharedHomeEntry) {
       const report = ensureGatewayEntry(adapter, safeSharedHomeEntry);
       if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
@@ -59252,7 +59253,7 @@ async function spawnCliBody(
       // relocated stale entry instead of only handling positive installs.
       if (!willReattachPersistent || agyTransport === 'acp') {
         const report = syncEffectiveHomeGatewayEntry(cliAdapter, effectiveChildEnv.HOME, {
-          required: antigravityGatewayRequired || undefined,
+          required: antigravityGatewayRequired || !!cfg.substituteReadOnly || undefined,
         });
         if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
@@ -59280,7 +59281,7 @@ async function spawnCliBody(
         }
       }
     }
-    const runtimeGatewayRequired = (mcpRuntimeManifest?.entries.length ?? 0) > 0;
+    const runtimeGatewayRequired = (mcpRuntimeManifest?.entries.length ?? 0) > 0 || !!cfg.substituteReadOnly;
     if (
       (cfg.cliId === 'atomcode' || cfg.cliId === 'qodercli')
       && !cfg.adoptMode
@@ -59314,6 +59315,13 @@ async function spawnCliBody(
         });
         if (report?.warning) log(`[mcp-gateway] WARN ${report.warning}`);
       }
+    }
+    if (cfg.cliId === 'onlyloops' && !cfg.adoptMode && !scratchRequested && !isRemoteBackendType(effectiveBackendType)) {
+      // buildArgs has pinned the same file it passed to the runner, including an explicit --mcp-config.
+      const report = syncGatewayEntry(cliAdapter, {
+        required: runtimeGatewayRequired, entry: resolveSharedHomeGatewayEntry(),
+      });
+      if (report.warning) log(`[mcp-gateway] WARN ${report.warning}`);
     }
     spawnWithCodexModelLaunch({
       dataDir: config.session.dataDir, sessionId: cfg.sessionId, launch: nativeModelLaunch,
