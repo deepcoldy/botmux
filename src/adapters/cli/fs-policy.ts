@@ -1494,6 +1494,9 @@ export function buildFsPolicy(ctx: FsPolicyContext): FsPolicy {
     // These frozen wrappers carry routing hints only. Grant individual files:
     // a legacy identity directory may still contain private user env files.
     push(['bytedcli','codebase','bitscli','bits-cli'].map(command => `${identity}/${command}`), 'readOnly', 'internal');
+    // Host-materialized macOS Meego file-store stand-in. Never expose the whole
+    // identity directory; this exact non-secret executable is the only addition.
+    push([`${identity}/.botmux-no-keychain/security`], 'readOnly', 'internal');
   }
   // Own per-bot lark-cli config (agent-facing lark-cli identity). Withheld from
   // a no-transport turn — it IS this bot's Feishu credential surface.

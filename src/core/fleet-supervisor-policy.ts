@@ -58,6 +58,10 @@ export interface FleetProcState {
   startedAt: string | null;
   /** Opt-in start-bot command that caused this exact fresh incarnation. */
   startCommandId?: string;
+  /** Optional managed entry kind preserved from fleet-state when explicitly stamped. */
+  entry?: 'daemon' | 'dashboard' | 'topic-indexer';
+  /** True when this fleet row is an external member (e.g. plugin service). */
+  external?: boolean;
   /**
    * For an EXTERNAL member (a plugin service): a hash of the configuration this
    * process was actually started from. Absent for bot daemons and the dashboard,
@@ -75,6 +79,8 @@ export interface FleetProcState {
   /** Durable birth identity for reclaiming this exact process generation after
    * supervisor death without ever signaling a recycled or cross-namespace PID. */
   processStart?: string;
+  /** Linux PID namespace inode for the same generation; absent on other platforms. */
+  pidNamespace?: string;
 }
 
 export interface FleetState {

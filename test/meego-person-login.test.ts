@@ -255,6 +255,29 @@ describe('one Meego login per person across bots', () => {
     expect(m.sharedLoginConsented(APP_B, ALICE_B)).toBe(false);
   });
 
+  it('moves independent failure and retry state even when no challenge remains', async () => {
+    m.recordPerson(APP_A, ALICE_A, ALICE);
+    const home = m.ensureMeegoStore(ALICE_A);
+    expect((await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B)).state).toBe('link');
+    m.stopAllMeegoPollers();
+    const legacyHome = join(root(), ALICE_B, 'epoch-0');
+    const now = Date.now();
+    // Terminal state can outlive the challenge it retired. All three auxiliary
+    // records must follow the union-id adoption, not just the challenge JSON.
+    rmSync(join(legacyHome, '.botmux-meego-challenge-dcar'), { force: true });
+    writeFileSync(join(legacyHome, '.botmux-meego-interrupted-dcar'), JSON.stringify({ token: 'legacy-token', at: now, generation: 2 }));
+    writeFileSync(join(legacyHome, '.botmux-meego-not-saved-dcar'), JSON.stringify({ token: 'legacy-token', at: now, generation: 2 }));
+    writeFileSync(join(legacyHome, '.botmux-meego-retry-generation-dcar'), JSON.stringify({ generation: 2 }));
+
+    m.recordPerson(APP_B, ALICE_B, ALICE);
+    expect(m.meegoHomeFor(ALICE_B)).toBe(home);
+    expect(readFileSync(join(home, '.botmux-meego-interrupted-dcar'), 'utf8')).toContain('legacy-token');
+    expect(readFileSync(join(home, '.botmux-meego-not-saved-dcar'), 'utf8')).toContain('legacy-token');
+    expect(readFileSync(join(home, '.botmux-meego-retry-generation-dcar'), 'utf8')).toContain('2');
+    expect(existsSync(join(root(), ALICE_B))).toBe(false);
+    expect((await m.requestMeegoLogin(ALICE_B, 'dcar', APP_B)).state).toBe('not_saved');
+  });
+
   it('replays a failed challenge migration without losing the legacy login consent', async () => {
     m.recordPerson(APP_A, ALICE_A, ALICE);
     const home = m.ensureMeegoStore(ALICE_A);

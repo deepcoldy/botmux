@@ -316,6 +316,47 @@ console.log('daemon pid=' + process.pid);
     } finally { signals.mockRestore(); await sup.stopAll(); }
   });
 
+  it('does not signal a same-birth member whose recorded PID namespace differs', async () => {
+    const root = tmp(); const statePath = join(root, 'fleet.json');
+    const unrelated = await spawnReadyOrphan(['-e', `console.log('daemon pid=' + process.pid); setInterval(() => {}, 1000);`, '__daemon']);
+    const realKill = process.kill;
+    const signals: Array<[number, NodeJS.Signals | number | undefined]> = [];
+    const killSpy = vi.spyOn(process, 'kill').mockImplementation((pid, signal) => {
+      if (signal === 0 || signal === undefined) return realKill(pid, signal);
+      signals.push([pid, signal]);
+      return true;
+    });
+    const logs: string[] = [];
+    const sup = new FleetSupervisor({
+      statePath, distDir: '', daemonEnv: {}, cwd: root, killTimeoutMs: 50, log: m => logs.push(m),
+      processIdentityRuntime: {
+        ...fleetProcessIdentityRuntime,
+        readPidNamespace: () => 'pid:[current-namespace]',
+      },
+    });
+    try {
+      mutateFleetState(statePath, () => ({
+        supervisorPid: 0, supervisorStartedAt: 'prior',
+        procs: [{
+          name: 'botmux-main', appId: 'cli_main', entry: 'daemon', pid: unrelated.pid!, generation: 1,
+          status: 'online', restarts: 0, lastExitCode: null, startedAt: 'T',
+          processStart: readFleetDurableProcessIdentity(unrelated.pid!),
+          pidNamespace: 'pid:[recorded-other-namespace]',
+        }],
+      }));
+      // Same PID and birth identity, but a different recorded namespace. The
+      // retirement must reject it as stale rather than signalling the process.
+      sup.start([]);
+      expect(await waitFor(() => logs.some(m => m.includes('cannot prove removed'))), logs.join('\n')).toBe(true);
+      expect(signals.filter(([pid]) => pid === unrelated.pid)).toEqual([]);
+      expect(pidAlive(unrelated.pid!)).toBe(true);
+    } finally {
+      killSpy.mockRestore();
+      await sup.stopAll();
+      killLater(unrelated.pid!);
+    }
+  });
+
   it('keeps a legacy macOS lstart row fail-closed across timezone rendering changes', async () => {
     const root = tmp(); const statePath = join(root, 'fleet.json');
     const unrelated = await spawnReadyOrphan(['-e', `console.log('daemon pid=' + process.pid); setInterval(() => {}, 1000);`]);
@@ -1240,7 +1281,10 @@ setInterval(() => {}, 1000);
       });
       expect(reclaimed).toBe(true);
       expect(await waitFor(() => !pidAlive(orphan.pid!))).toBe(true);
-      killLater(readFleetState(statePath)?.procs[0]?.pid);
+      const reclaimedRow = readFleetState(statePath)!.procs[0];
+      expect(reclaimedRow.processStart).toBe(readFleetDurableProcessIdentity(reclaimedRow.pid));
+      expect(reclaimedRow.pidNamespace).toBe(fleetProcessIdentityRuntime.readPidNamespace(reclaimedRow.pid));
+      killLater(reclaimedRow.pid);
     } finally {
       await sup.stopAll();
     }

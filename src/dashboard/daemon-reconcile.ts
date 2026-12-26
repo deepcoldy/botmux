@@ -35,6 +35,15 @@ const defaultFetchSnapshot: SnapshotFetcher = async (port, signal) => {
  * Fetch every row before mutating the aggregator, and discard the result if
  * the caller's generation/request was aborted while the snapshot was in
  * flight. A failed refresh never replaces the last known-good projection.
+ *
+ * Row-level freshness arbitration (#6270): unlike the subscribeDaemon barrier
+ * this read runs while SSE frames are being applied, so the request-level
+ * `signal` is not enough. The aggregator allocates a sequence BEFORE the fetch;
+ * a row advanced beyond it by an SSE event or a later-started snapshot keeps
+ * its newer state. Accepted rows commit at the request-start sequence, so two
+ * overlapping REST responses cannot invert their request order either. The
+ * returned rows stay the snapshot rows (callers only derive coverage and
+ * presentation from them); the aggregator is what serves the board.
  */
 export async function reconcileDaemonSessions(
   d: DaemonInfo,
@@ -42,6 +51,7 @@ export async function reconcileDaemonSessions(
   signal: AbortSignal,
   fetchSessions: SessionSnapshotFetcher = defaultFetchSessions,
 ): Promise<any[] | undefined> {
+  const requestSeq = agg.sessionObservationSnapshot();
   try {
     const snapshot = await fetchSessions(
       d.ipcPort,
@@ -51,7 +61,7 @@ export async function reconcileDaemonSessions(
     const rows = snapshot.sessions.map((row: any) => (
       d.botAvatarUrl ? { ...row, botAvatarUrl: d.botAvatarUrl } : row
     ));
-    agg.hydrateSessions(d.larkAppId, rows);
+    agg.hydrateSessions(d.larkAppId, rows, requestSeq);
     return rows;
   } catch (e: any) {
     if (signal.aborted) return undefined;
@@ -97,6 +107,10 @@ export async function reconcileAllDaemonSessions(
  * mutate sequence below has no await in between, so no abort can interleave.
  *
  * Best-effort: on failure the live SSE stream remains the source of truth.
+ *
+ * The same row-level arbitration as reconcileDaemonSessions applies: no frame
+ * of THIS subscription is applied during the barrier, while concurrent
+ * primary-mode reconciles are ordered by their request-start sequences.
  */
 export async function reconcileDaemonSnapshot(
   d: DaemonInfo,
@@ -104,6 +118,7 @@ export async function reconcileDaemonSnapshot(
   signal: AbortSignal,
   fetchSnapshot: SnapshotFetcher = defaultFetchSnapshot,
 ): Promise<DaemonSnapshot | undefined> {
+  const requestSeq = agg.sessionObservationSnapshot();
   try {
     const snapshot = await fetchSnapshot(
       d.ipcPort,
@@ -113,7 +128,7 @@ export async function reconcileDaemonSnapshot(
     const rows = snapshot.sessions.map((row: any) => (
       d.botAvatarUrl ? { ...row, botAvatarUrl: d.botAvatarUrl } : row
     ));
-    agg.hydrateSessions(d.larkAppId, rows);
+    agg.hydrateSessions(d.larkAppId, rows, requestSeq);
     agg.hydrateSchedules(d.larkAppId, snapshot.schedules);
     return snapshot;
   } catch (e: any) {

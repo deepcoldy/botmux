@@ -65,12 +65,24 @@ export async function requestDurableSessionControl(input: {
   let initial = canonicalKey
     ? await input.store.readSession(canonicalKey)
     : undefined;
+  let explicitKeyIdentityChanged = false;
   // Residual shadow rows at an anchor key pre-date primary admission and count
   // as "no canonical primary Session" (matching #3028); malformed primary
-  // envelopes still throw inside canonicalPrimarySession().
-  if (initial && !canonicalPrimarySession(initial)) {
-    initial = undefined;
-    canonicalKey = undefined;
+  // envelopes still throw inside canonicalPrimarySession(). A visible anchor
+  // can also belong to a legacy sibling while the exact sessionId lives in a
+  // personal-substitute lane, so a primary identity mismatch must fall through
+  // to the same bounded id lookup instead of rejecting the wrong key.
+  if (initial) {
+    const initialSession = canonicalPrimarySession(initial);
+    if (!initialSession) {
+      initial = undefined;
+      canonicalKey = undefined;
+    } else if (initialSession.sessionId !== input.request.sessionId
+        || initialSession.larkAppId !== input.request.larkAppId) {
+      explicitKeyIdentityChanged = true;
+      initial = undefined;
+      canonicalKey = undefined;
+    }
   }
   if (!initial) {
     for await (const records of listDurableSessionPages(input.store, {
@@ -97,7 +109,10 @@ export async function requestDurableSessionControl(input: {
     }
   }
   if (!initial || !canonicalPrimarySession(initial)) {
-    return { ok: false, error: 'durable_session_not_found' };
+    return {
+      ok: false,
+      error: explicitKeyIdentityChanged ? 'durable_session_identity_changed' : 'durable_session_not_found',
+    };
   }
   canonicalKey ??= initial.sessionKey;
   const canonical = parseDurablePrimarySessionRecord(initial);
