@@ -864,6 +864,10 @@ async function offerDaemonResourceDownloadAuthorization(input: {
   chatId: string;
   privateChat: boolean;
   anchor: string;
+  /** Triggering message/topic anchors forwarded to the admin availability notice. */
+  messageId?: string;
+  rootMessageId?: string;
+  threadId?: string;
   /** Live human listener runs reach resource preparation before their session
    * exists, so the routing context must supply silence independently. */
   silentMessageListener: boolean;
@@ -878,6 +882,9 @@ async function offerDaemonResourceDownloadAuthorization(input: {
       chatId: input.chatId,
       privateChat: input.privateChat,
       kind: input.kind,
+      ...(input.messageId ? { messageId: input.messageId } : {}),
+      ...(input.rootMessageId ? { rootMessageId: input.rootMessageId } : {}),
+      ...(input.threadId ? { threadId: input.threadId } : {}),
       replyText: text => sessionReply(input.anchor, text, 'text', input.appId),
       replyCard: (card, beforeWrite) => sessionReply(
         input.anchor, card, 'interactive', input.appId, undefined, { beforeWrite },
@@ -901,6 +908,7 @@ async function tryDispatchSuperAgentInbound(
     messageId: string;
     rootId?: string;
     parentId?: string;
+    threadId?: string;
     text: string;
     senderOpenId?: string;
     resources?: MessageResource[];
@@ -937,6 +945,9 @@ async function tryDispatchSuperAgentInbound(
               chatId: input.chatId,
               privateChat: input.chatType === 'p2p',
               anchor: ctx.runtimeRoutingAnchor ?? ctx.anchor,
+              messageId: input.messageId,
+              ...(input.rootId ? { rootMessageId: input.rootId } : {}),
+              ...(input.threadId ? { threadId: input.threadId } : {}),
               silentMessageListener: ctx.messageListener?.replyMode === 'none',
               kind: 'attachment',
               isCurrent: () => crossChatFollowUpIsCurrent(ctx),
@@ -33111,6 +33122,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     chatId,
     privateChat: chatType === 'p2p',
     anchor,
+    messageId,
+    rootMessageId: data?.message?.root_id || undefined,
+    threadId: data?.message?.thread_id || undefined,
     silentMessageListener: messageListener?.replyMode === 'none',
     kind: 'audio',
     isCurrent: () => crossChatFollowUpIsCurrent(ctx),
@@ -33589,6 +33603,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       messageId,
       rootId: parsed.rootId,
       parentId: parsed.parentId,
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       text: content,
       senderOpenId,
       resources,
@@ -33626,6 +33641,9 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
       chatId,
       privateChat: chatType === 'p2p',
       anchor,
+      messageId: parsed.messageId || messageId,
+      ...(parsed.rootId ? { rootMessageId: parsed.rootId } : {}),
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       silentMessageListener: messageListener?.replyMode === 'none',
       kind: 'attachment',
       isCurrent: () => crossChatFollowUpIsCurrent(ctx),
@@ -36110,6 +36128,9 @@ async function handleThreadReplyAdmittedInner(
     chatId: ctxChatId,
     privateChat: ctxChatType === 'p2p',
     anchor,
+    messageId: ctx.messageId,
+    rootMessageId: data?.message?.root_id || undefined,
+    threadId: data?.message?.thread_id || undefined,
     silentMessageListener: ctx.messageListener?.replyMode === 'none',
     kind: 'audio',
     isCurrent: threadInboundAuthorizationCurrent,
@@ -37137,6 +37158,7 @@ async function handleThreadReplyAdmittedInner(
       messageId: parsed.messageId,
       rootId: parsed.rootId,
       parentId: parsed.parentId,
+      ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
       text: parsed.content,
       senderOpenId: quotaSenderOpenId,
       resources,
@@ -37397,6 +37419,9 @@ async function handleThreadReplyAdmittedInner(
         chatId: ctxChatId ?? data?.message?.chat_id ?? '',
         privateChat: (ctxChatType ?? data?.message?.chat_type) === 'p2p',
         anchor,
+        messageId: parsed.messageId,
+        ...(parsed.rootId ? { rootMessageId: parsed.rootId } : {}),
+        ...(parsed.threadId ? { threadId: parsed.threadId } : {}),
         silentMessageListener: ctx.messageListener?.replyMode === 'none',
         kind: 'attachment',
         isCurrent: threadInboundAuthorizationCurrent,
