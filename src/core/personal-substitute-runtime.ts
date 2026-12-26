@@ -346,10 +346,12 @@ export function evaluatePersonalSubstituteGate(
   const alwaysOnGroup = input.chatType === 'group' && matchesChat(config.alwaysOnChats);
   if (hours?.enabled && !ownerCommand && !alwaysOnGroup) {
     // Use the gate clock for both initial admission and queued work, independent of host TZ.
-    const local = new Date(input.now + 8 * 60 * 60 * 1000).toISOString().slice(11, 16);
+    const beijing = new Date(input.now + 8 * 60 * 60 * 1000);
+    const weekend = hours.weekendAllDay && [0, 6].includes(beijing.getUTCDay());
+    const local = beijing.toISOString().slice(11, 16);
     const active = [hours, ...(hours.additional ?? [])].some(({ start, end }) =>
       start > end ? local >= start || local < end : local >= start && local < end);
-    if (!active) return denied('outside_active_hours');
+    if (!weekend && !active) return denied('outside_active_hours');
   }
   // An explicit empty list disables prefix matching; a missing field keeps the
   // legacy defaults. group/dmRequirePrefix are preferences that only apply

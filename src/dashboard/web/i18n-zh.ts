@@ -3081,6 +3081,7 @@ export const zh = {
   'settings.personalSubstituteDutyGroup': '值班、在场暂停与命令',
   'settings.personalSubstituteDutyGroupHelp': '值班模式只在有效期内涵盖指定的免前缀放宽；手动暂停与在场暂停仍可覆盖它。',
   'settings.personalHours': '每日自动代答时段（北京时间）',
+  'settings.personalWeekendAllDay': '周六、周日全天代答（北京时间）',
   'settings.personalHoursAdd': '添加时段',
   'settings.personalHoursRemove': '删除时段',
   'settings.personalHoursStart': '开始',
