@@ -20,10 +20,8 @@ import type { CliAdapter, McpGatewayInstallSpec } from '../../../adapters/cli/ty
 import { atomicWriteFileAtSync, atomicWriteFileSync } from '../../../utils/atomic-write.js';
 import { withFileLockSync } from '../../../utils/file-lock.js';
 import { expandHomePath } from '../../../utils/working-dir.js';
-import { readPluginRegistry } from '../../../services/plugin-registry-store.js';
+import { readPluginRegistrySnapshot, readPluginRegistryStrictSnapshot, withPluginRegistryLockSync } from '../../../services/plugin-registry-store.js';
 import { resolveBotmuxWrapperBinDir } from '../../botmux-wrapper.js';
-import { assertValidPluginId } from '../ids.js';
-import { pluginRegistryPath } from '../paths.js';
 import {
   QODER_DEFAULT_DIR_NAME,
   canonicalizeParentPreservingLeaf,
@@ -272,7 +270,7 @@ function stripCodexNamedMcpSections(text: string, names: ReadonlySet<string>): s
 function legacyMaterializedCodexNames(): Set<string> {
   const names = new Set<string>();
   try {
-    for (const pluginId of Object.keys(readPluginRegistry().plugins)) {
+    for (const pluginId of Object.keys(readPluginRegistrySnapshot().plugins)) {
       for (const entry of readMaterializedPlugin(pluginId)?.mcp ?? []) {
         if (entry.cliId === 'codex') names.add(entry.name);
       }
@@ -1093,39 +1091,23 @@ function configPath(spec: McpGatewayInstallSpec): string {
  * read error (e.g. `EACCES`), corrupt JSON, or unrecognized plugin record
  * fails open (`true`) so a needed gateway is never stripped.
  */
-export function hasRegisteredPluginMcpServers(): boolean {
-  let text: string;
+function registeredPluginMcpServersState(): 'present' | 'absent' | 'unknown' {
   try {
-    text = readFileSync(pluginRegistryPath(), 'utf-8');
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException)?.code === 'ENOENT') return false;
-    return true;
-  }
-  try {
-    const parsed = JSON.parse(text) as { schemaVersion?: unknown; plugins?: unknown };
-    if (
-      !parsed
-      || typeof parsed !== 'object'
-      || Array.isArray(parsed)
-      || parsed.schemaVersion !== 1
-      || !parsed.plugins
-      || typeof parsed.plugins !== 'object'
-      || Array.isArray(parsed.plugins)
-    ) {
-      return true;
+    const registry = readPluginRegistryStrictSnapshot();
+    for (const record of Object.values(registry.plugins)) {
+      const contributions = record.contributions as { mcp?: unknown } | undefined;
+      if (contributions?.mcp !== undefined) return 'present';
     }
-    for (const [id, raw] of Object.entries(parsed.plugins as Record<string, unknown>)) {
-      if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return true;
-      const rec = raw as Record<string, unknown>;
-      if (rec.id !== id || !rec.packageName || !rec.version || !rec.manifest) return true;
-      try { assertValidPluginId(id); } catch { return true; }
-      const contributions = rec.contributions as { mcp?: unknown } | undefined;
-      if (contributions?.mcp !== undefined) return true;
-    }
-    return false;
+    return 'absent';
   } catch {
-    return true;
+    return 'unknown';
   }
+}
+
+export function hasRegisteredPluginMcpServers(): boolean {
+  // UNKNOWN and PRESENT both preserve/install the gateway; only a complete,
+  // readable registry with zero MCP contributions authorizes removal.
+  return registeredPluginMcpServersState() !== 'absent';
 }
 
 export function removeGatewayEntry(
@@ -1180,12 +1162,63 @@ export function removeGatewayEntry(
  */
 export function syncGatewayEntry(
   adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
-  opts?: { entry?: GatewayEntry; required?: boolean },
+  opts?: { entry?: GatewayEntry; required?: boolean; lockConfig?: boolean },
 ): GatewayEntryReport {
   if (!adapter.mcpGateway) return { cliId: adapter.id, state: 'adapter-required' };
   if (adapter.mcpGateway.delivery === 'session-flag') return { cliId: adapter.id, state: 'configured' };
-  const shouldInstall = opts?.required ?? hasRegisteredPluginMcpServers();
-  return shouldInstall
+  let enteredCriticalSection = false;
+  try {
+    return withPluginRegistryLockSync(() => {
+      enteredCriticalSection = true;
+      if (!opts?.lockConfig) return syncGatewayEntryWithRegistryLock(adapter, opts);
+      const path = configPath(adapter.mcpGateway!);
+      const required = opts?.required ?? hasRegisteredPluginMcpServers();
+      if (!required && !existsSync(path)) {
+        return { cliId: adapter.id, state: 'absent', configPath: path };
+      }
+      mkdirSync(dirname(path), { recursive: true });
+      // Lock order is always registry -> CLI config. The caller must not wrap
+      // this branch in the same config lock; formats with internal config locks
+      // leave lockConfig unset and acquire them inside ensure/remove below.
+      return withFileLockSync(path, () => syncGatewayEntryWithRegistryLock(adapter, { ...opts, required }));
+    });
+  } catch (err) {
+    const warning = err instanceof Error ? err.message : String(err);
+    if (enteredCriticalSection || opts?.required === false) {
+      return {
+        cliId: adapter.id,
+        state: 'adapter-required',
+        configPath: configPath(adapter.mcpGateway),
+        warning,
+      };
+    }
+    if (opts?.required !== true && registeredPluginMcpServersState() === 'absent') {
+      // The registry is known-empty, but its lock could not be acquired. Keep
+      // the current config untouched and retry later rather than resurrecting
+      // the gateway (or creating a previously absent CLI config tree).
+      return {
+        cliId: adapter.id,
+        state: 'adapter-required',
+        configPath: configPath(adapter.mcpGateway),
+        warning,
+      };
+    }
+    // PRESENT or genuinely UNKNOWN registry contents preserve the old fail-open
+    // behavior. Explicit required:false above never turns into an installation.
+    return ensureGatewayEntry(adapter, opts?.entry);
+  }
+}
+
+function syncGatewayEntryWithRegistryLock(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  opts?: { entry?: GatewayEntry; required?: boolean },
+): GatewayEntryReport {
+  if (opts?.required !== undefined) {
+    return opts.required
+      ? ensureGatewayEntry(adapter, opts.entry)
+      : removeGatewayEntry(adapter);
+  }
+  return hasRegisteredPluginMcpServers()
     ? ensureGatewayEntry(adapter, opts?.entry)
     : removeGatewayEntry(adapter);
 }
@@ -1351,16 +1384,11 @@ export function ensureAntigravityGatewayForAcpTurn(
     ?? ensureGatewayEntry(adapter, desiredEntry);
 }
 
-/**
- * When a bot overrides `HOME` via per-bot env, CLIs whose global MCP config
- * lives under `$HOME` (`antigravity-json`) read `<effectiveHome>/...` instead
- * of the daemon's own `homedir()`. Ensure that relocated config before spawn;
- * return `undefined` when no relocation applies.
- */
-export function ensureEffectiveHomeGatewayEntry(
+function withEffectiveHomeGatewayEntry(
   adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
   effectiveHome: string | undefined,
-  entry: GatewayEntry = defaultGatewayEntry(),
+  reconcile: (target: Pick<CliAdapter, 'id' | 'mcpGateway'>) => GatewayEntryReport,
+  lock = true,
 ): GatewayEntryReport | undefined {
   const spec = adapter.mcpGateway;
   if (
@@ -1375,11 +1403,11 @@ export function ensureEffectiveHomeGatewayEntry(
   if (canonicalOrResolved(effectiveHome) === canonicalOrResolved(homedir())) return undefined;
   const relocatedPath = join(effectiveHome, spec.configPath.slice(1));
   try {
-    mkdirSync(dirname(relocatedPath), { recursive: true });
-    return withFileLockSync(relocatedPath, () => ensureGatewayEntry(
-      { id: adapter.id, mcpGateway: { ...spec, configPath: relocatedPath } },
-      entry,
-    ));
+    if (lock) mkdirSync(dirname(relocatedPath), { recursive: true });
+    const target = { id: adapter.id, mcpGateway: { ...spec, configPath: relocatedPath } };
+    return lock
+      ? withFileLockSync(relocatedPath, () => reconcile(target))
+      : reconcile(target);
   } catch (err) {
     return {
       cliId: adapter.id,
@@ -1388,6 +1416,33 @@ export function ensureEffectiveHomeGatewayEntry(
       warning: err instanceof Error ? err.message : String(err),
     };
   }
+}
+
+/**
+ * When a bot overrides `HOME` via per-bot env, CLIs whose global MCP config
+ * lives under `$HOME` (`antigravity-json`) read `<effectiveHome>/...` instead
+ * of the daemon's own `homedir()`. Ensure that relocated config before spawn;
+ * return `undefined` when no relocation applies.
+ */
+export function ensureEffectiveHomeGatewayEntry(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  effectiveHome: string | undefined,
+  entry: GatewayEntry = defaultGatewayEntry(),
+): GatewayEntryReport | undefined {
+  return withEffectiveHomeGatewayEntry(adapter, effectiveHome,
+    target => ensureGatewayEntry(target, entry));
+}
+
+/** Reconcile the relocated config, including removal after the last MCP plugin
+ * is uninstalled. The callback runs only under the relocated config lock;
+ * `syncGatewayEntry` deliberately uses lock-free registry reads. */
+export function syncEffectiveHomeGatewayEntry(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  effectiveHome: string | undefined,
+  opts?: { entry?: GatewayEntry; required?: boolean },
+): GatewayEntryReport | undefined {
+  return withEffectiveHomeGatewayEntry(adapter, effectiveHome,
+    target => syncGatewayEntry(target, { ...opts, lockConfig: true }), false);
 }
 
 function resolveAtomcodeGatewayConfigPath(env: NodeJS.ProcessEnv): string | undefined {
@@ -1425,6 +1480,21 @@ export function ensureAtomcodeGatewayForEnv(
   return ensureGatewayEntry(
     { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
     desiredEntry,
+  );
+}
+
+export function syncAtomcodeGatewayForEnv(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  opts?: { entry?: GatewayEntry; required?: boolean },
+): GatewayEntryReport | undefined {
+  const spec = adapter.mcpGateway;
+  if (!spec || spec.format !== 'atomcode-json') return undefined;
+  const targetPath = resolveAtomcodeGatewayConfigPath(env);
+  if (!targetPath) return undefined;
+  return syncGatewayEntry(
+    { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
+    { entry: opts?.entry ?? frozenAcpGatewayEntry(env), required: opts?.required },
   );
 }
 
@@ -1496,6 +1566,21 @@ export function ensureQoderGatewayForEnv(
   return ensureGatewayEntry(
     { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
     desiredEntry,
+  );
+}
+
+export function syncQoderGatewayForEnv(
+  adapter: Pick<CliAdapter, 'id' | 'mcpGateway'>,
+  env: NodeJS.ProcessEnv,
+  opts?: { entry?: GatewayEntry; required?: boolean },
+): GatewayEntryReport | undefined {
+  const spec = adapter.mcpGateway;
+  if (!spec || spec.format !== 'qoder-json') return undefined;
+  const targetPath = resolveQoderGatewayConfigPathForEnv(env);
+  if (!targetPath) return undefined;
+  return syncGatewayEntry(
+    { id: adapter.id, mcpGateway: { ...spec, configPath: targetPath } },
+    { entry: opts?.entry ?? frozenAcpGatewayEntry(env), required: opts?.required },
   );
 }
 

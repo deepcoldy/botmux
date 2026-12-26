@@ -25,6 +25,7 @@ import {
   removeGatewayEntry,
   resolveSharedHomeGatewayEntry,
   shouldEnsureAntigravityGatewayOnSpawn,
+  syncEffectiveHomeGatewayEntry,
   syncGatewayEntry,
 } from '../src/core/plugins/mcp/gateway-installer.js';
 import {
@@ -525,6 +526,34 @@ describe('plugin MCP Gateway installer', () => {
     expect(relocatedReport?.configPath).toBe(relocatedConfig);
     expect(JSON.parse(readFileSync(relocatedConfig, 'utf8')).mcpServers.botmux.command).toBe(process.env.BOTMUX_BIN_PATH);
     expect(ensureEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('unchanged');
+  });
+
+  it('syncs a relocated Antigravity HOME in both directions after the last MCP plugin changes', () => {
+    const terminal = createAntigravityAdapter('/bin/agy');
+    const perBotHome = join(home, 'bots', 'bot-a-home');
+    const relocatedConfig = join(perBotHome, '.gemini', 'config', 'mcp_config.json');
+    expect(syncEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('absent');
+    expect(existsSync(relocatedConfig)).toBe(false);
+    expect(existsSync(dirname(relocatedConfig))).toBe(false);
+
+    expect(ensureEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('installed');
+    expect(syncEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('removed');
+    expect(JSON.parse(readFileSync(relocatedConfig, 'utf8')).mcpServers.botmux).toBeUndefined();
+
+    const registryPath = join(home, '.botmux', 'plugins-registry.json');
+    mkdirSync(dirname(registryPath), { recursive: true });
+    writeFileSync(registryPath, JSON.stringify({
+      schemaVersion: 1,
+      plugins: {
+        demo: {
+          id: 'demo', packageName: '@botmux-ai/plugin-demo', version: '0.1.0',
+          manifest: { schemaVersion: 1, id: 'demo' },
+          contributions: { mcp: { name: 'demo', transport: 'stdio', privateRef: 'private/mcp.json' } },
+        },
+      },
+    }));
+    expect(syncEffectiveHomeGatewayEntry(terminal, perBotHome)?.state).toBe('installed');
+    expect(JSON.parse(readFileSync(relocatedConfig, 'utf8')).mcpServers.botmux.command).toBe(process.env.BOTMUX_BIN_PATH);
   });
 
   it('uses the literal absolute HOME including trailing whitespace for relocated config', () => {
