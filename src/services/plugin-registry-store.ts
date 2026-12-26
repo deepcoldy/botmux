@@ -19,6 +19,13 @@ function registryLockTarget(): string {
   return pluginRegistryPath();
 }
 
+/** Serialize registry mutations with consumers whose decision and side effect
+ * must observe one registry generation. Callers may nest CLI config locks after
+ * acquiring this lock, never the reverse. */
+export function withPluginRegistryLockSync<T>(fn: () => T): T {
+  return withFileLockSync(registryLockTarget(), fn, { maxWaitMs: 30_000 });
+}
+
 function parsePluginRegistryText(text: string): PluginRegistryFile {
   try {
     const parsed = JSON.parse(text);

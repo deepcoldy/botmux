@@ -1788,7 +1788,7 @@ import { anchorUsageForDaemonSession, recordOwnershipForDaemonSession, recordUsa
 import { isClaudeFamilyCliId, isCodexAppCliId, isCodexFamilyCliId, type CliId } from '../adapters/cli/types.js';
 import { isStructuredBridgeAdoptCli, isStructuredBridgeLifecycleBlockingCli } from '../services/structured-bridge-clis.js';
 import { hasTurnTerminalCapability, hasStructuredBridgeTurnTerminal } from '../services/turn-terminal-capability.js';
-import { ensureGatewayEntry, removeOwnedClaudeGateway } from './plugins/mcp/gateway-installer.js';
+import { removeOwnedClaudeGateway, syncGatewayEntry } from './plugins/mcp/gateway-installer.js';
 import { readPeerCrossRef } from '../services/peer-cross-ref-store.js';
 import { readBotsInfoJson } from '../services/bots-info-cache.js';
 import { applyInlineMentions } from '../im/lark/inline-mentions.js';
@@ -12794,7 +12794,7 @@ export function ensureCliEnv(cliId: CliId, cliPathOverride?: string, opts?: CliA
   if (adapter.mcpGateway?.delivery === 'session-flag' && adapter.mcpGateway.configPath !== defaultStatePath) {
     cleanupClaudeGatewayOnce(adapter.mcpGateway.configPath);
   }
-  const report = ensureGatewayEntry(adapter);
+  const report = syncGatewayEntry(adapter);
   if (report.warning) logger.warn(`[mcp-gateway] ${cliId}: ${report.warning}`);
 }
 
