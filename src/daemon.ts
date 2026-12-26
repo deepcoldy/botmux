@@ -434,6 +434,13 @@ import {
   canStopCancelQuotaFallbackSwitch,
   cancelQuotaFallbackChainSwitch,
 } from './core/quota-fallback-switch-cancel.js';
+import {
+  clearPendingOpeningStopOnReplacement,
+  hasPendingQueuedActivationTail,
+  canMarkPendingOpeningStopBeforeAdmission,
+  markPendingOpeningStopBeforeAdmission,
+  transferPendingOpeningStopReceipt,
+} from './core/pending-opening-stop.js';
 import { handleCodexCapacityRetry, settleCodexCapacityFallback } from './core/codex-capacity-fallback.js';
 import { isSilentScheduledTurn } from './core/silent-schedule-turns.js';
 import { isMessageListenerTaskAnchor, isSilentMessageListenerSession, messageListenerSendBlocked } from './core/message-listener-silence.js';
@@ -10405,6 +10412,10 @@ function clearPendingRepoStateForNotifierAdopt(ds: DaemonSession): void {
   ds.pendingRepo = false;
   ds.pendingRepoCommitInFlight = false;
   ds.worktreeCreating = false;
+  // Preserve pre-admission stop receipts targeting the retired pre-start
+  // opening so waking /stop or stop_turn handlers settle as stale/no-op
+  // instead of falling through to interrupt the newly adopted live worker.
+  transferPendingOpeningStopReceipt(ds);
   ds.repoCardMessageId = undefined;
   ds.pendingPrompt = undefined;
   ds.pendingPromptEnqueuedAt = undefined;
@@ -32382,7 +32393,12 @@ function noteInboundStopBeforeAdmission(
   const anchor = ctx.runtimeRoutingAnchor ?? ctx.anchor;
   const ds = activeSessions.get(sessionKey(anchor, ctx.larkAppId));
   const activeSwitch = ds?.quotaFallbackChainSwitch;
-  if (!ds || !activeSwitch || activeSwitch.committed || activeSwitch.cancelled) return false;
+  const hasActiveSwitch = !!ds && !!activeSwitch && !activeSwitch.committed && !activeSwitch.cancelled;
+  const hasPendingPreStart = !!ds
+    && ds.pendingRepo === true
+    && (ds.worktreeCreating === true || ds.pendingRepoCommitInFlight === true)
+    && (!ds.worker || ds.worker.killed);
+  if (!ds || (!hasActiveSwitch && !hasPendingPreStart)) return false;
   try {
     const parsed = (replay ?? prepared)?.parsed ?? parseEventMessage(data, createImgNumberer()).parsed;
     const cmdContent = stripLeadingMentions(parsed.content.trim(), parsed.mentions);
@@ -32392,13 +32408,16 @@ function noteInboundStopBeforeAdmission(
     const effectiveCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
     const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
       || effectiveCliId === 'remote-runner';
-    if (!canStopCancelQuotaFallbackSwitch(ds, {
+    const stopEligibility = {
       effectiveCliId,
       isRemoteRunner,
       isRemoteCli: isRemoteCliId(effectiveCliId),
       isRemoteBackend: isRemoteBackendSession(ds),
       isSessionTransferring: isSessionTransferring(ds),
-    })) {
+    };
+    const canCancelSwitch = hasActiveSwitch && canStopCancelQuotaFallbackSwitch(ds, stopEligibility);
+    const canCancelPreStart = hasPendingPreStart && canMarkPendingOpeningStopBeforeAdmission(ds, stopEligibility);
+    if (!canCancelSwitch && !canCancelPreStart) {
       return false;
     }
 
@@ -32466,6 +32485,12 @@ function noteInboundStopBeforeAdmission(
       queuePositionImpl: () => 0,
     });
     if (collabGate.kind !== 'open' && collabGate.kind !== 'not-collab') return false;
+    if (canCancelPreStart) {
+      return markPendingOpeningStopBeforeAdmission(ds, {
+        ...stopEligibility,
+        cancelledByMessageId: parsed.messageId ?? ctx.messageId,
+      });
+    }
     return cancelQuotaFallbackChainSwitch(ds, {
       worker: ds.worker!,
       cancelledByMessageId: parsed.messageId ?? ctx.messageId,
@@ -37663,11 +37688,16 @@ async function handleThreadReplyAdmittedInner(
     if (ds.pendingRepo) {
       const hasOpening = (ds.pendingPrompt?.trim().length ?? 0) > 0
         || (ds.pendingAttachments?.length ?? 0) > 0
-        || !!ds.pendingRawInput;
-      ds.session.queued = true;
+        || !!ds.pendingRawInput
+        || ds.session.queuedActivationPending === true
+        || hasPendingQueuedActivationTail(ds.session);
+      if (!ds.session.queuedActivationPending) ds.session.queued = true;
       if (!hasOpening) {
-        // A bare /repo placeholder has no N yet. This inbound becomes the
-        // durable opening instead of an impossible successor to an empty ACK.
+        // A bare /repo placeholder (or a worktree-preparing session whose opening
+        // was cancelled with no queued tail) has no N yet. This inbound becomes
+        // the durable opening instead of an impossible successor to an empty ACK.
+        const existingSetup = ds.session.pendingRepoSetup ?? ds.pendingOpeningStop?.setupMeta;
+        clearPendingOpeningStopOnReplacement(ds);
         ds.pendingPrompt = promptContent;
         ds.pendingPromptEnqueuedAt = Date.now();
         ds.pendingTurnId = parsed.messageId;
@@ -37689,15 +37719,16 @@ async function handleThreadReplyAdmittedInner(
         ds.pendingCodexAppSteerable = steerPolicy.codexAppSteerable;
         ds.pendingCodexAppReceiveSteer = steerPolicy.codexAppReceiveSteer;
         ds.pendingCodexAppSubstituteKey = steerPolicy.codexAppSubstituteKey;
-        const existingSetup = ds.session.pendingRepoSetup;
         stagePendingRepoSetup(ds, {
           mode: existingSetup?.mode ?? 'picker',
+          ...(existingSetup?.requiresConfirmation ? { requiresConfirmation: true as const } : {}),
           ...(existingSetup?.baseDir ? { baseDir: existingSetup.baseDir } : {}),
           ...(existingSetup?.force !== undefined ? { force: existingSetup.force } : {}),
           ...(existingSetup?.worktreePath ? { worktreePath: existingSetup.worktreePath } : {}),
           ...(existingSetup?.branch ? { branch: existingSetup.branch } : {}),
           ...(existingSetup?.reuseExisting !== undefined ? { reuseExisting: existingSetup.reuseExisting } : {}),
           ...(existingSetup?.targetSubdir ? { targetSubdir: existingSetup.targetSubdir } : {}),
+          ...(existingSetup?.linkRefMode ? { linkRefMode: existingSetup.linkRefMode } : {}),
           turnId: parsed.messageId,
         });
       } else {
@@ -37732,9 +37763,11 @@ async function handleThreadReplyAdmittedInner(
         linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
         ...(traexRpcContext ? { traexRpcContext } : {}),
         });
-        ds.session.queuedPrompt ??= ds.pendingPrompt;
-        ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
-        ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+        if (!ds.session.queuedActivationPending) {
+          ds.session.queuedPrompt ??= ds.pendingPrompt;
+          ds.session.queuedCodexAppText ??= ds.pendingCodexAppText;
+          ds.session.queuedCodexAppMessageContext ??= ds.pendingCodexAppMessageContext;
+        }
         // R5-B1-1: freeze steer authorization onto the pending-repo follower tail.
         Object.assign(exactFollowUp, steerPolicy);
         if (turnTrustedCaller) exactFollowUp.trustedCaller = turnTrustedCaller;
@@ -37745,6 +37778,19 @@ async function handleThreadReplyAdmittedInner(
           cliInput: exactFollowUp,
           turnId: parsed.messageId,
           explicitMention: messageMentionsBot({ mentions: parsed.mentions, content: parsed.rawPostContent }, larkAppId, getBot(larkAppId).botOpenId),
+          openingSource: {
+            ...(attachments.length > 0 ? { attachments } : {}),
+            ...(parsed.mentions?.length ? { mentions: parsed.mentions } : {}),
+            ...(followUpSender ? { sender: followUpSender } : {}),
+            ...(substituteTrigger ? { substituteTrigger } : {}),
+            ...(ctx.acceptedInput ? { acceptedInput: ctx.acceptedInput } : {}),
+            ...(parsed.content !== undefined ? { codexAppText: parsed.content } : {}),
+            ...(codexAppApplicationContext ? { codexAppApplicationContext } : {}),
+            ...(codexAppMessageContext ? { codexAppMessageContext } : {}),
+            linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
+            ...(ds.soloSession !== undefined ? { solo: ds.soloSession } : {}),
+            ...(traexRpcContext ? { traexRpcContextEnabled: true } : {}),
+          },
         });
         if (!admitted) {
           markIngressAdmitted(ctx);
