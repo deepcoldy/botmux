@@ -139,8 +139,8 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
   },
   {
     id: 'working-dir', tab: 'common', titleKey: 'botDefaults.sectionWorkingDir',
-    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.autoWorktreeFailClosed', 'botDefaults.workingDirField'],
-    aliasKeys: ['botDefaults.autoWorktreeFailClosedHelp'],
+    fieldKeys: ['botDefaults.groupWorkingDir', 'botDefaults.autoWorktree', 'botDefaults.autoWorktreeNotify', 'botDefaults.autoWorktreeFailClosed', 'botDefaults.topicStartConfirm', 'botDefaults.workingDirField'],
+    aliasKeys: ['botDefaults.autoWorktreeFailClosedHelp', 'botDefaults.topicStartConfirmHelp'],
   },
   {
     id: 'oncall-owner-group-follow', tab: 'oncall', titleKey: 'botDefaults.oncallV2FollowSection',
@@ -167,7 +167,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.autoStartJoin', 'botDefaults.groupJoinStatusCard', 'botDefaults.groupJoinStatusCardBody',
       'botDefaults.autoStartJoinPrompt',
-      'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.topicStartConfirm', 'botDefaults.autoInviteOwnerOnGroupAdd',
+      'botDefaults.autoStartJoinSeed', 'botDefaults.autoStartTopic', 'botDefaults.autoInviteOwnerOnGroupAdd',
       'botDefaults.groupJoinCommand', 'botDefaults.groupJoinCommandField', 'botDefaults.autoStartExcludedChats',
       'botDefaults.autoStartJoinPromptSave', 'botDefaults.autoStartJoinSeedSave',
       'botDefaults.groupJoinCommandSave',
@@ -1117,10 +1117,11 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['working-dir', text(bot.defaultWorkingDir) || text(bot.workingDir) || bot.defaultOncall?.enabled
       || text(bot.defaultOncall?.workingDir)
       || bot.defaultWorkingDirAutoWorktree || bot.defaultWorkingDirAutoWorktreeNotify === false
-      || bot.defaultWorkingDirAutoWorktreeFailClosed === true],
+      || bot.defaultWorkingDirAutoWorktreeFailClosed === true
+      || bot.topicStartConfirm === true],
     [legacyAutomation ? 'working-dir' : 'oncall-owner-group-follow', follow?.enabled || follow?.includeRules?.length || follow?.excludeRules?.length || follow?.excludeChatIds?.length
       || follow?.maxOncallChatMembers != null || (follow?.pollIntervalSeconds != null && follow.pollIntervalSeconds !== 60)],
-    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.groupJoinStatusCard || bot.autoStartOnNewTopic || bot.topicStartConfirm || bot.autoStartExcludedChats?.length
+    [legacyAutomation ? 'working-dir' : 'oncall-auto-start', bot.autoInviteOwnerOnGroupAdd === false || bot.autoStartOnGroupJoin || bot.groupJoinStatusCard || bot.autoStartOnNewTopic || bot.autoStartExcludedChats?.length
       || text(bot.groupJoinStatusCardBody) || text(bot.autoStartOnGroupJoinPrompt) || text(bot.autoStartOnGroupJoinSeed)
       || bot.groupJoinCommandEnabled || text(bot.groupJoinCommand)],
     ['role', text(bot.teamRole)],

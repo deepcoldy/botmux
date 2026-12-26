@@ -15,6 +15,7 @@ import {
   SessionGroupTagRow,
   SharedBotSandboxAdvice,
   TaskRoutingSection,
+  WorkingDirModeFields,
 } from '../src/dashboard/web/bot-defaults-page.js';
 import { fetchCliOptions, fmtSince, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { createDashboardTranslator, type DashboardLocale } from '../src/dashboard/web/i18n.js';
@@ -152,6 +153,145 @@ describe('WorkingDirSection automatic worktree notices', () => {
     const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
     expect(status.props.status?.ok).not.toBe(true);
     expect(status.props.status?.text).toBeTruthy();
+  });
+});
+
+describe('WorkingDirSection launch-model confirmation sub-switch', () => {
+  beforeEach(() => { ui.setLocale('zh'); });
+
+  async function renderSection(
+    bot: Record<string, unknown>,
+    request: any,
+    patchBot: ReturnType<typeof vi.fn>,
+    capabilities: any = undefined,
+  ) {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request },
+        createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+          bot, patchBot, putCardPref: vi.fn(), ...(capabilities === undefined ? {} : { capabilities }),
+        })));
+    });
+    activeRenderers.push(renderer);
+    return renderer;
+  }
+
+  const echoingRequest = () => vi.fn(async (_method: string, _url: string, body: any) => ({
+    ok: true, status: 200,
+    body: {
+      ok: true, mode: body.mode, defaultWorkingDir: body.workingDir || null,
+      defaultWorkingDirAutoWorktree: body.autoWorktree === true,
+      defaultWorkingDirAutoWorktreeNotify: body.autoWorktreeNotify,
+      defaultWorkingDirAutoWorktreeFailClosed: body.autoWorktreeFailClosed,
+      topicStartConfirm: body.topicStartConfirm,
+    },
+  }));
+
+  it('shows the sub-switch only under manual repository picking (off mode) and follows mode changes', async () => {
+    const renderer = await renderSection({ larkAppId: 'app_topic_off', topicStartConfirm: true }, echoingRequest(), vi.fn());
+    const row = () => renderer.root.findByProps({ 'data-wd-topic-confirm-row': true });
+    const checkbox = () => renderer.root.findByProps({ 'data-input': 'topicStartConfirm' });
+    expect(checkbox().props.checked).toBe(true);
+    expect(row().props.hidden).toBe(false);
+    expect(JSON.stringify(renderer.toJSON())).toContain('同时选择启动模型');
+
+    await act(async () => renderer.root.findByProps({ 'data-value': 'default' }).props.onClick());
+    expect(row().props.hidden).toBe(true);
+    await act(async () => renderer.root.findByProps({ 'data-value': 'oncall' }).props.onClick());
+    expect(row().props.hidden).toBe(true);
+    await act(async () => renderer.root.findByProps({ 'data-value': 'off' }).props.onClick());
+    expect(row().props.hidden).toBe(false);
+  });
+
+  it('is absent for platforms whose capability table disables auto-start (WeCom)', async () => {
+    const renderer = await renderSection(
+      { larkAppId: 'app_topic_wecom', topicStartConfirm: true },
+      echoingRequest(), vi.fn(), { autoStart: false },
+    );
+    expect(renderer.root.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(0);
+  });
+
+  it('saves the preference with the working-dir form and patches the row from the echo', async () => {
+    const request = echoingRequest();
+    const patchBot = vi.fn();
+    const renderer = await renderSection({ larkAppId: 'app_topic_save', topicStartConfirm: false }, request, patchBot);
+    const save = () => renderer.root.findByProps({ 'data-action': 'save-working-dir' });
+    expect(save().props['data-state']).toBe('clean');
+
+    await act(async () => renderer.root.findByProps({ 'data-input': 'topicStartConfirm' })
+      .props.onChange({ currentTarget: { checked: true } }));
+    expect(save().props['data-state']).toBeUndefined();
+    await act(async () => save().props.onClick());
+
+    expect(request).toHaveBeenCalledWith(
+      'PUT', '/api/bots/app_topic_save/working-dir-mode',
+      expect.objectContaining({ mode: 'off', topicStartConfirm: true }),
+    );
+    expect(patchBot).toHaveBeenCalledWith('app_topic_save', expect.objectContaining({ topicStartConfirm: true }));
+  });
+
+  it('fails closed without patchBot when an older daemon omits the topicStartConfirm echo', async () => {
+    const request = vi.fn(async () => ({
+      ok: true, status: 200,
+      body: { ok: true, mode: 'off', defaultWorkingDir: null },
+    }));
+    const patchBot = vi.fn();
+    const renderer = await renderSection({ larkAppId: 'app_topic_old', topicStartConfirm: false }, request, patchBot);
+
+    await act(async () => renderer.root.findByProps({ 'data-input': 'topicStartConfirm' })
+      .props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+
+    expect(patchBot).not.toHaveBeenCalled();
+    const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
+    expect(status.props.status?.ok).not.toBe(true);
+    expect(String(status.props.status?.text)).toContain('启动模型');
+  });
+
+  it('omits topicStartConfirm from an unchanged save so concurrent external changes are preserved', async () => {
+    const request = vi.fn(async () => ({
+      ok: true, status: 200,
+      body: { ok: true, mode: 'off', defaultWorkingDir: null },
+    }));
+    const patchBot = vi.fn();
+    const renderer = await renderSection({ larkAppId: 'app_topic_same', topicStartConfirm: false }, request, patchBot);
+
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    const [, , body] = request.mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(body).not.toHaveProperty('topicStartConfirm');
+    // No echo needed when the field was not submitted; the row must not be
+    // rewritten with a stale local value.
+    const patch = patchBot.mock.calls[0]![1] as Record<string, unknown>;
+    expect(patch).not.toHaveProperty('topicStartConfirm');
+  });
+
+  it('does not send topicStartConfirm from the shared form on autoStart-disabled platforms (WeCom)', async () => {
+    const request = echoingRequest();
+    const patchBot = vi.fn();
+    const renderer = await renderSection(
+      { larkAppId: 'app_topic_wecom_save', topicStartConfirm: true },
+      request, patchBot, { autoStart: false },
+    );
+    expect(renderer.root.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(0);
+
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    const [, , body] = request.mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(body).not.toHaveProperty('topicStartConfirm');
+    const patch = patchBot.mock.calls[0]![1] as Record<string, unknown>;
+    expect(patch).not.toHaveProperty('topicStartConfirm');
+  });
+
+  it('does not render the switch in the shared mode fields when the Agent workspace profile does not pass it', () => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(WorkingDirModeFields, {
+        mode: 'off', workingDir: '', autoWorktree: false, autoWorktreeNotify: true,
+        onChange: () => {},
+      }));
+    });
+    activeRenderers.push(renderer);
+    expect(renderer.root.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-wd-topic-confirm-row': true })).toHaveLength(0);
   });
 });
 

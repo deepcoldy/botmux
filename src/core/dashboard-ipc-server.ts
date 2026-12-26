@@ -21732,7 +21732,7 @@ ipcRoute('POST', '/api/bot-config/reload', requireBoundBot(async (_req, res) => 
 ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) => {
   const body = await readJsonBodyOrBadJson<{
     mode?: unknown; workingDir?: unknown; autoWorktree?: unknown; autoWorktreeNotify?: unknown;
-    autoWorktreeFailClosed?: unknown;
+    autoWorktreeFailClosed?: unknown; topicStartConfirm?: unknown;
     traceDir?: unknown; createTraceDir?: unknown; traceBytedcli?: unknown;
     traceScope?: unknown; traceIncludePrivate?: unknown;
   }>(req, res);
@@ -21750,6 +21750,9 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
   }
   if (body.autoWorktreeFailClosed !== undefined && typeof body.autoWorktreeFailClosed !== 'boolean') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_auto_worktree_fail_closed' });
+  }
+  if (body.topicStartConfirm !== undefined && typeof body.topicStartConfirm !== 'boolean') {
+    return jsonRes(res, 400, { ok: false, error: 'invalid_topic_start_confirm' });
   }
   if (body.traceDir !== undefined && typeof body.traceDir !== 'string') {
     return jsonRes(res, 400, { ok: false, error: 'invalid_trace_dir' });
@@ -21788,6 +21791,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     r = await oncallStore.setWorkingDirMode(
       cachedLarkAppId, mode, workingDir, autoWorktree, body.autoWorktreeNotify, traceDir, body.traceBytedcli,
       body.autoWorktreeFailClosed, body.traceScope as TraceScope | undefined, body.traceIncludePrivate,
+      body.topicStartConfirm as boolean | undefined,
     );
   } catch (err) {
     if (err instanceof BotMemoryError) {
@@ -21802,6 +21806,7 @@ ipcRoute('PUT', '/api/bot-working-dir-mode', requireBoundBot(async (req, res) =>
     defaultWorkingDirAutoWorktree: r.defaultWorkingDirAutoWorktree,
     defaultWorkingDirAutoWorktreeNotify: r.defaultWorkingDirAutoWorktreeNotify,
     defaultWorkingDirAutoWorktreeFailClosed: r.defaultWorkingDirAutoWorktreeFailClosed,
+    topicStartConfirm: r.topicStartConfirm,
     defaultOncall: r.defaultOncall,
     traceBytedcli: r.defaultOncall.traceBytedcli === true,
     resolvedPath: resolvedPath || undefined,

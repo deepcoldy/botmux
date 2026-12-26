@@ -9055,6 +9055,9 @@ export function WorkingDirSection(props: {
   const [autoWorktree, setAutoWorktree] = useState(bot.defaultWorkingDirAutoWorktree === true);
   const [autoWorktreeNotify, setAutoWorktreeNotify] = useState(bot.defaultWorkingDirAutoWorktreeNotify !== false);
   const [autoWorktreeFailClosed, setAutoWorktreeFailClosed] = useState(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
+  // Lark 能力表 autoStart 开启；企微等平台不渲染该 Bot 级开关（与旧 AutoStartControls 门控一致）。
+  const manageTopicStartConfirm = props.capabilities?.autoStart !== false;
+  const [topicStartConfirm, setTopicStartConfirm] = useState(bot.topicStartConfirm === true);
   const [status, setStatus] = useState<StatusMessage>(null);
   const [busy, setBusy] = useState(false);
 
@@ -9065,6 +9068,7 @@ export function WorkingDirSection(props: {
     setAutoWorktree(bot.defaultWorkingDirAutoWorktree === true);
     setAutoWorktreeNotify(bot.defaultWorkingDirAutoWorktreeNotify !== false);
     setAutoWorktreeFailClosed(bot.defaultWorkingDirAutoWorktreeFailClosed === true);
+    setTopicStartConfirm(bot.topicStartConfirm === true);
   }, [
     bot.defaultOncall?.enabled,
     bot.defaultOncall?.workingDir,
@@ -9072,6 +9076,7 @@ export function WorkingDirSection(props: {
     bot.defaultWorkingDirAutoWorktree,
     bot.defaultWorkingDirAutoWorktreeNotify,
     bot.defaultWorkingDirAutoWorktreeFailClosed,
+    bot.topicStartConfirm,
   ]);
   useEffect(() => {
     setOncallTraceDir(bot.defaultOncall?.traceDir ?? '');
@@ -9086,6 +9091,11 @@ export function WorkingDirSection(props: {
       return;
     }
     const nextAutoWorktree = mode === 'default' && autoWorktree;
+    // Omit the field when the draft matches the confirmed row: an unrelated
+    // directory save must not overwrite a value changed concurrently through
+    // /botconfig or another client. The backend treats omission as "keep".
+    const topicStartConfirmChanged = manageTopicStartConfirm
+      && topicStartConfirm !== (bot.topicStartConfirm === true);
     await saveBotField({
       request: () => sendJson('PUT', `/api/bots/${encodeURIComponent(providerBotKey(bot))}/working-dir-mode`, {
         mode,
@@ -9093,6 +9103,7 @@ export function WorkingDirSection(props: {
         autoWorktree: nextAutoWorktree,
         autoWorktreeNotify,
         autoWorktreeFailClosed,
+        ...(topicStartConfirmChanged ? { topicStartConfirm } : {}),
         ...(mode === 'oncall' && !props.onOpenOncall ? { traceDir: oncallTraceDir.trim(), createTraceDir: true, traceBytedcli: oncallTraceBytedcli } : {}),
       }),
       setStatus,
@@ -9115,6 +9126,15 @@ export function WorkingDirSection(props: {
           && confirmedFailClosed !== autoWorktreeFailClosed) {
           throw new Error(tr('botDefaults.autoWorktreeFailClosedUnconfirmed'));
         }
+        const confirmedTopicStartConfirm = typeof body.topicStartConfirm === 'boolean'
+          ? body.topicStartConfirm : undefined;
+        // The confirm-model switch rides this endpoint from the off-mode card.
+        // Older daemons ignore the field; a changed preference must not report
+        // success without an echo (same fail-closed receipt as the worktree flags).
+        if (topicStartConfirmChanged
+          && confirmedTopicStartConfirm !== topicStartConfirm) {
+          throw new Error(tr('botDefaults.topicStartConfirmUnconfirmed'));
+        }
         if (mode === 'oncall' && oncallTraceBytedcli !== (bot.defaultOncall?.traceBytedcli === true)
           && body.traceBytedcli !== oncallTraceBytedcli) {
           throw new Error(tr('botDefaults.oncallTraceBytedcliUnconfirmed'));
@@ -9125,6 +9145,9 @@ export function WorkingDirSection(props: {
           defaultWorkingDirAutoWorktree: body.defaultWorkingDirAutoWorktree === true,
           defaultWorkingDirAutoWorktreeNotify: confirmedNotify ?? autoWorktreeNotify,
           defaultWorkingDirAutoWorktreeFailClosed: confirmedFailClosed ?? (bot.defaultWorkingDirAutoWorktreeFailClosed === true),
+          ...(topicStartConfirmChanged && confirmedTopicStartConfirm !== undefined
+            ? { topicStartConfirm: confirmedTopicStartConfirm }
+            : {}),
         });
       },
     });
@@ -9132,6 +9155,7 @@ export function WorkingDirSection(props: {
 
   const workingDirDirty = mode !== initial.mode
     || workingDir.trim() !== initial.workingDir.trim()
+    || (manageTopicStartConfirm && topicStartConfirm !== (bot.topicStartConfirm === true))
     || (mode === 'default' && (
       autoWorktree !== (bot.defaultWorkingDirAutoWorktree === true)
       || (autoWorktree && (
@@ -9158,6 +9182,7 @@ export function WorkingDirSection(props: {
         autoWorktree={autoWorktree}
         autoWorktreeNotify={autoWorktreeNotify}
         autoWorktreeFailClosed={autoWorktreeFailClosed}
+        topicStartConfirm={manageTopicStartConfirm ? topicStartConfirm : undefined}
         disabled={busy}
         onChange={patch => {
           if (patch.mode !== undefined) setMode(patch.mode);
@@ -9167,6 +9192,7 @@ export function WorkingDirSection(props: {
           if (patch.autoWorktree !== undefined) setAutoWorktree(patch.autoWorktree);
           if (patch.autoWorktreeNotify !== undefined) setAutoWorktreeNotify(patch.autoWorktreeNotify);
           if (patch.autoWorktreeFailClosed !== undefined) setAutoWorktreeFailClosed(patch.autoWorktreeFailClosed);
+          if (patch.topicStartConfirm !== undefined) setTopicStartConfirm(patch.topicStartConfirm);
         }}
       >
         <div className="bd-mode-group-side"><StatusSpan status={status} attr={{ 'data-status': '' }} /></div>
@@ -9205,8 +9231,13 @@ export function WorkingDirModeFields(props: {
   autoWorktree: boolean;
   autoWorktreeNotify?: boolean;
   autoWorktreeFailClosed?: boolean;
+  /**
+   * Bot-only「同时选择启动模型」子开关。仅传入（Bot 配置页）且 mode === 'off'
+   * 时渲染；Agent 工作区模板不传，故不露出该 Bot 级选项。
+   */
+  topicStartConfirm?: boolean;
   disabled?: boolean;
-  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean; autoWorktreeFailClosed?: boolean }): void;
+  onChange(patch: { mode?: WorkingDirMode; workingDir?: string; oncallTraceDir?: string; oncallTraceBytedcli?: boolean; autoWorktree?: boolean; autoWorktreeNotify?: boolean; autoWorktreeFailClosed?: boolean; topicStartConfirm?: boolean }): void;
   /** 模式组标题行右侧的附加内容（如保存状态）。 */
   children?: ReactNode;
 }) {
@@ -9298,6 +9329,14 @@ export function WorkingDirModeFields(props: {
         <span className="toggle-tx">
           <strong><FieldTitle help={tr('botDefaults.autoWorktreeFailClosedHelp')}>{tr('botDefaults.autoWorktreeFailClosed')}</FieldTitle></strong>
           <small>{tr('botDefaults.autoWorktreeFailClosedHelp')}</small>
+        </span>
+      </label>:null}
+      {props.topicStartConfirm !== undefined?<label className="toggle-row" data-wd-topic-confirm-row hidden={mode !== 'off'}>
+        <input type="checkbox" data-input="topicStartConfirm" checked={props.topicStartConfirm === true} disabled={disabled} onChange={event => props.onChange({ topicStartConfirm: event.currentTarget.checked })} />
+        <span className="switch" aria-hidden="true" />
+        <span className="toggle-tx">
+          <strong><FieldTitle help={tr('botDefaults.topicStartConfirmHelp')}>{tr('botDefaults.topicStartConfirm')}</FieldTitle></strong>
+          <small>{tr('botDefaults.topicStartConfirmHelp')}</small>
         </span>
       </label>:null}
     </>
@@ -9568,7 +9607,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const [joinStatusCard, setJoinStatusCard] = useState(bot.groupJoinStatusCard === true);
   const [joinStatusCardBody, setJoinStatusCardBody] = useState(bot.groupJoinStatusCardBody ?? '');
   const [onTopic, setOnTopic] = useState(bot.autoStartOnNewTopic === true);
-  const [topicStartConfirm, setTopicStartConfirm] = useState(bot.topicStartConfirm === true);
   const [showExcluded, setShowExcluded] = useState(false);
   const [excluded, setExcluded] = useState((bot.autoStartExcludedChats ?? []).join('\n'));
   const [prompt, setPrompt] = useState(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
@@ -9589,15 +9627,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const botSessionRef = useRef(0);
   const requestSequenceRef = useRef(0);
   const fieldGenerationRef = useRef<Record<string, number>>({});
-  const topicConfirmedRef = useRef(bot.topicStartConfirm === true);
-  // Rollback reads the latest confirmed value rather than the preceding
-  // optimistic value. Updating this separately from the broad prop-sync effect
-  // also keeps unrelated saves from overwriting this field's pending value.
-  useLayoutEffect(() => {
-    const confirmed = bot.topicStartConfirm === true;
-    topicConfirmedRef.current = confirmed;
-    setTopicStartConfirm(confirmed);
-  }, [bot.larkAppId, bot.topicStartConfirm]);
   useEffect(() => {
     botSessionRef.current += 1;
     setBusy(null);
@@ -9626,7 +9655,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     bot.autoStartOnGroupJoinSeed,
     bot.autoStartOnGroupJoinSeedDefault,
     bot.autoStartOnNewTopic,
-    bot.topicStartConfirm,
     bot.autoStartExcludedChats,
     bot.groupJoinCommandEnabled,
     bot.groupJoinCommand,
@@ -9751,17 +9779,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
         void savePatch({ autoStartOnNewTopic: checked }, 'topic');
       }}
     />
-    <ToggleRow
-      checked={topicStartConfirm}
-      disabled={busy === 'topicStartConfirm'}
-      dataAction="toggle-topic-start-confirm"
-      title={tr('botDefaults.topicStartConfirm')}
-      help={tr('botDefaults.topicStartConfirmHelp')}
-      onChange={checked => {
-        setTopicStartConfirm(checked);
-        void savePatch({ topicStartConfirm: checked }, 'topicStartConfirm', () => setTopicStartConfirm(topicConfirmedRef.current));
-      }}
-    />
   </>;
   const promptActions = <>
     <div className="actions">
@@ -9820,7 +9837,7 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   if (props.flat) return <div className="bd-subsection">
     <h3 className="bd-section-title" data-oc-section="reply">{tr('botDefaults.oncallV2AutoStartSection')}</h3>
     {inviteAndJoin}{newTopic}
-    {['inviteOwner', 'join', 'joinStatusCard', 'topic', 'topicStartConfirm'].includes(statusKey ?? '') && <StatusSpan status={status} />}
+    {['inviteOwner', 'join', 'joinStatusCard', 'topic'].includes(statusKey ?? '') && <StatusSpan status={status} />}
     <h3 className="bd-section-title" data-oc-section="greeting">{tr('oncallBoard.greeting')}</h3>
     {greeting}{promptActions}
     <h3 className="bd-section-title" data-oc-section="command">{tr('oncallBoard.command')}</h3>
