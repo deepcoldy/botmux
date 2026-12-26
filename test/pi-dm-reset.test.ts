@@ -1,4 +1,5 @@
 import { EventEmitter } from 'node:events';
+import { readFileSync } from 'node:fs';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { __testOnly_resetBotRegistry, getBot, registerBot } from '../src/bot-registry.js';
 import {
@@ -782,5 +783,19 @@ describe('cli_session_id persistence observer bridge', () => {
       turnId: 'om_bridge_failure',
     });
     expect((failed.mock.calls[0]![1] as { error: unknown }).error).toBe(error);
+  });
+});
+
+describe('Pi reset production observer wiring', () => {
+  // 源码结构护栏(K3)：observer 工厂与 worker-pool 的 cli_session_id 分支都有行为测试，
+  // 但 startDaemon 必须经 initWorkerPoolWithPiDmResetObservers 把它们挂进生产回调。
+  // 把该调用换回普通 initWorkerPool 时行为测试仍全绿（reset 只会走到 8s 超时），
+  // 属于「消息丢失/假失败」高危接线，故钉住 call-site 不变量。
+  it('startDaemon registers the persistence observers through the Pi wrapper', () => {
+    const source = readFileSync(new URL('../src/daemon.ts', import.meta.url), 'utf8');
+    const startDaemon = source.indexOf('export async function startDaemon');
+    const wrapperCall = source.indexOf('initWorkerPoolWithPiDmResetObservers({', startDaemon);
+    expect(startDaemon).toBeGreaterThan(-1);
+    expect(wrapperCall, 'startDaemon must call initWorkerPoolWithPiDmResetObservers').toBeGreaterThan(startDaemon);
   });
 });
