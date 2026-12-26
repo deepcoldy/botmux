@@ -467,6 +467,7 @@ import {
 } from '../services/oncall-trace-runtime.js';
 import { deliverProtectedResult, ProtectedResultDeliveryError } from '../services/protected-result-delivery.js';
 import { replyWithImageFallback, replyWithMermaidWidthFallback } from '../im/lark/card-image-fallback.js';
+import { buildFinalReplyPostPayload, finalReplyPostRequestBytes, FINAL_REPLY_POST_MAX_REQUEST_BYTES } from '../im/lark/final-reply-post.js';
 import { resolveReplyImages, type ReplyImageState } from '../im/lark/reply-images.js';
 import { renderReplyMermaid } from '../im/lark/reply-mermaid.js';
 import { normalizeDoubaoReplyImages } from '../services/doubao-rich-media.js';
@@ -564,7 +565,7 @@ import { isLegacyPtyBackend } from './backend-type.js';
 import { withBotTurnMutation } from './bot-turn-mutation-gate.js';
 import { recordQuarantinedLauncherEnvKeys } from './mojo-launcher-env-quarantine.js';
 import { freezeMojoIdentityForSession } from './mojo-session-identity.js';
-import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
+import { getBot, getAllBots, getBotBrand, getOwnerOpenId, loadBotConfigs, loadBotConfigsCached, resolveBrandLabel, getLoadedConfigPath, getLoadedConfigProvenance, resolveUsageDisplay, resolveShowUsageQuota, resolveCostDisplay, finalReplyPostEnabled, DEFAULT_COST_DISPLAY, type CostDisplayMode } from '../bot-registry.js';
 import { assistantInitFields, resolveNextForkLaunchFacts } from './assistant-mode.js';
 import { isIsolatedResumeImportTargetUnavailable } from './resume-import-preflight.js';
 import { CLAUDE_ADVISOR_BUTTON_DEFAULT_MODEL, normalizeClaudeAdvisorButtonModel, resolveHiddenStreamingCardButtons, resolveStreamingCardCommandButtons, resolveStreamingCardFoldedLayout, streamingCardCommandDigest } from '../im/lark/streaming-card-buttons.js';
@@ -49286,7 +49287,7 @@ function deliverFinalOutput(
     const providerUuid = opts?.uuid ?? outputControl?.publicationUuid ?? bridgeFinalOutputUuid(ds, msg);
     const prefix = `${msgType ?? 'interactive'}:${providerUuid}`;
     if (outputControl?.record.sink.kind === 'im' && !outputControl.rejectedReason
-      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text'
+      && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text' || msgType === 'post'
         // An answer sent apart from a unified card may already have a frozen
         // diagram even if the bot settings changed before this attempt.
         || (standaloneCard && (fullWidthMermaidCard(content) !== content || outputControl.readTransport?.(`${prefix}:images`))))) {
@@ -49297,7 +49298,7 @@ function deliverFinalOutput(
         else if (outputControl.readTransport?.(`${prefix}:mermaid-full-width`)) imageFallback.mermaidFullWidth = true;
       }
       const variant = imageFallback.omitImages ? 'omit-images' : imageFallback.mermaidFullWidth ? 'mermaid-full-width' : 'images';
-      const transportKey = msgType === 'text' ? prefix : `${prefix}:${variant}`;
+      const transportKey = msgType === 'text' || msgType === 'post' ? prefix : `${prefix}:${variant}`;
       const transport = outputControl.freezeTransport(transportKey,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
@@ -49783,6 +49784,101 @@ function deliverFinalOutput(
         && !resolveReplyFooterPolicy(renderSnapshot.footerPreferences).recipients;
       const finalMarkdown = requesterInBody
         ? `<at id=${cardRecipientOpenId}></at> ${deliveredAssistantText}` : deliveredAssistantText;
+      // Opt-in ordinary final replies can use a Lark post rich-text message
+      // instead of a final interactive card. Keep failures, images, scheduled
+      // turns, meeting receivers, substitute owners, unified cards and other
+      // special delivery paths on their existing carriers.
+      const postReplyConfig = getBot(ds.larkAppId).config;
+      const postFinalReplyEligible = finalReplyPostEnabled(postReplyConfig)
+        && !managedReceiver && !scheduledOutput && !remoteReply && !imOrigin && !listenerOutputOwner
+        && !msg.turnFailed && !msg.emptyCompletedNotice
+        && (!msg.kind || msg.kind === 'bridge')
+        && isHumanInboundTurnId(replyTurnId)
+        && !zeroPromptReply
+        && !isSubstituteTurn(ds, msg.turnId)
+        && substituteOwnerDeliveryDecision(ds, msg.replyTurnId ?? msg.turnId) === 'not_requested'
+        && replyCardModeFor(ds, msg.turnId) === 'legacy'
+        && !feedback
+        && postReplyConfig.replyCardActions !== true
+        && postReplyConfig.oncallGroup === undefined
+        && !ds.session.workflowNode
+        && !durableBridgeFinalOutputHandler
+        && !imageFallback.omitImages
+        && !/!\[[^\]]*\]\(/.test(renderedAssistantText)
+        && !/!\[[^\]]*\]\(/.test(safeAssistantText);
+      if (postFinalReplyEligible && !sendReplyFile) {
+        const postMentions = ds.chatType === 'p2p' ? [] : [
+          failureDispatcherOpenId,
+          adminFallbackOpenId,
+          runnerBotRecipientOpenId,
+          ...(zeroPromptAddressed?.resolvedMentionOpenIds ?? []),
+          cardRecipientOpenId,
+        ];
+        const postBuilt = buildFinalReplyPostPayload({
+          markdown: automaticAssistantText,
+          chatType: ds.chatType,
+          trustedMentionOpenIds: postMentions,
+          ...(msg.restoredTurn && !managedReceiver
+            ? { restoredNotice: restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId)) }
+            : {}),
+        });
+        if (postBuilt) {
+          const postUuid = msg.codexAppSettlement
+            ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50)
+            : bridgeFinalOutputUuid(ds, msg);
+          if (Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES
+            || finalReplyPostRequestBytes(postBuilt.content, ds.chatId, postUuid) > FINAL_REPLY_POST_MAX_REQUEST_BYTES) {
+            // Long answers keep the existing reply.md attachment delivery.
+            sendReplyFile = true;
+          } else {
+            assertFinalStillNeeded();
+            const postOptions = {
+              uuid: postUuid,
+              ...(frozenReplyTarget && !managedReceiver ? { replyTarget: frozenReplyTarget } : {}),
+            };
+            const postMessageId = await scopedReply(
+              postBuilt.content,
+              'post',
+              msg.replyTurnId ?? msg.turnId,
+              postOptions,
+            );
+            ds.lastBridgeEmittedUuid = finalOutputDedupeKey(ds, msg);
+            if (!managedReceiver) {
+              recordSubstituteRouteReply(config.session.dataDir, ds.larkAppId, ds.chatId, ds.session.sessionId, msg.turnId, postMessageId);
+              recordTurnTerminalCarrier(ds, msg.turnId, {
+                messageId: postMessageId,
+                kind: 'non_patchable',
+                responseKind: 'final',
+              });
+              if (outputControl?.record.sink.kind !== 'im' || !outputControl.record.sink.answerRequired) {
+                noteFinalOutputReceipt(ds, msg.turnId, {
+                  turnFailed: msg.turnFailed,
+                  emptyCompletedNotice: msg.emptyCompletedNotice,
+                  text: safeAssistantText,
+                });
+              }
+            }
+            if (msg.turnId.startsWith('mlrp_turn_')) {
+              markMessageListenerRunPreviewReplied(msg.turnId, {
+                sessionId: ds.session.sessionId,
+                replyMessageId: postMessageId,
+              });
+            }
+            markTurnReplyDelivered(ds, msg, effectiveCliId);
+            logger.info(`[${t}] Bridge final_output forwarded as post (turn ${msg.turnId.substring(0, 8)}, ${msg.content.length} chars, attempt ${attempt + 1})`);
+            if (postMessageId && !managedReceiver) {
+              await persistFinalOutputDelivery(ds, msg, safeAssistantText, effectiveCliId, postMessageId,
+                undefined, undefined, undefined, postReplyConfig.feedbackWebhooks?.destinations, t);
+            }
+            observeTurnResultDelivery(resultBinding,
+              { status: 'available', format: 'markdown', content: safeAssistantText, source: 'transcript' },
+              resultReceipt('delivered', [{ kind: 'primary', messageId: postMessageId }]));
+            confirmLinkRefDraft();
+            onComplete?.(true, postMessageId);
+            return;
+          }
+        }
+      }
       const localTurnTitle = msg.kind === 'local-turn-headless'
         ? tr('card.local_turn_resumed', undefined, localeForBot(ds.larkAppId))
         : ds.session.sharedServer?.transport === 'agy-connect'
