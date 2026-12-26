@@ -23,6 +23,8 @@ import {
   SESSIONLESS_DAEMON_COMMANDS,
   commandCliIdMatches,
   commandSpec,
+  commandSpecForCli,
+  type CommandSpec,
   isBuiltinSlashCommandName,
 } from '../src/core/command-schema.js';
 import { PASSTHROUGH_COMMANDS } from '../src/core/passthrough-commands.js';
@@ -39,6 +41,11 @@ const repoRoot = join(dirname(fileURLToPath(import.meta.url)), '..');
 const sorted = (s: ReadonlySet<string>) => [...s].sort();
 const INTENTIONAL_NEW_COMMANDS = new Set(['/connections', '/context-sharing', '/queue', '/dash', '/logout', '/rewind', '/idlecompact', '/models', '/modelpin', '/tag']);
 const withoutIntentional = (s: ReadonlySet<string>) => new Set([...s].filter(c => !INTENTIONAL_NEW_COMMANDS.has(c)));
+const cliScopesOverlap = (left: CommandSpec['cliId'], right: CommandSpec['cliId']): boolean => {
+  if (left === undefined || right === undefined) return true;
+  const rightScopes = new Set(typeof right === 'string' ? [right] : right);
+  return (typeof left === 'string' ? [left] : left).some(cli => rightScopes.has(cli));
+};
 
 describe('command schema ↔ 冻结的 legacy 集合', () => {
   it('DAEMON_COMMANDS 逐字相等', () => {
@@ -65,11 +72,25 @@ describe('command schema ↔ 冻结的 legacy 集合', () => {
     for (const c of PASSTHROUGH_COMMANDS) expect(DAEMON_COMMANDS.has(c), `${c} 同时在透传集与 daemon 集`).toBe(false);
     for (const c of FORCE_TOPIC_COMMANDS) expect(DAEMON_COMMANDS.has(c), c).toBe(false);
   });
-  it('主名与别名互不重复、全小写、以 / 开头', () => {
+  it('主名与别名仅在 CLI 作用域互斥时允许重名，且全部小写、以 / 开头', () => {
+    const owners = new Map<string, CommandSpec[]>();
     const all = COMMANDS.flatMap(s => [s.name, ...(s.aliases ?? [])]);
-    expect(new Set(all).size).toBe(all.length);
+    for (const spec of COMMANDS) {
+      for (const name of [spec.name, ...(spec.aliases ?? [])]) {
+        for (const prior of owners.get(name) ?? []) {
+          expect(cliScopesOverlap(prior.cliId, spec.cliId), `${name} 的 CLI 作用域重叠`).toBe(false);
+        }
+        owners.set(name, [...(owners.get(name) ?? []), spec]);
+      }
+    }
     for (const n of all) expect(n).toMatch(/^\/[a-z][a-z0-9-]*$/);
     expect(commandSpec('/G')?.name).toBe('/group');
+  });
+  it('selects disjoint /new variants without giving Pi the OnlyLoops /clear alias', () => {
+    expect(commandSpecForCli('/new', 'onlyloops')).toMatchObject({ cliId: 'onlyloops', aliases: ['/clear'] });
+    expect(commandSpecForCli('/new', 'pi')).toMatchObject({ cliId: 'pi', routingOptIn: 'piDmReset' });
+    expect(commandSpecForCli('/clear', 'pi')).toBe(commandSpec('/clear'));
+    expect(commandSpecForCli('/new', 'claude-code')).toBe(commandSpec('/new'));
   });
   it('/effort 为 Codex CLI/App、AtomCode 与 Qoder 注册，不遮蔽其它 CLI 的透传', () => {
     // qodercli 的 /effort 走 updateQoderEffort 的 ACP 热切控制帧（PR #4358 评审补登记）；

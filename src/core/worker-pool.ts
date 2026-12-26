@@ -2577,6 +2577,16 @@ export interface WorkerPoolCallbacks {
     ds: DaemonSession,
     context: { workerGeneration: number | undefined; attemptId?: string },
   ) => void;
+  /** The exact native CLI session id was persisted onto the durable row. */
+  onCliSessionIdPersisted?: (
+    ds: DaemonSession,
+    context: { cliSessionId: string; previousCliSessionId?: string; workerGeneration: number; turnId?: string },
+  ) => void;
+  /** Persisting a native CLI session id failed and the old binding was kept. */
+  onCliSessionIdPersistenceFailed?: (
+    ds: DaemonSession,
+    context: { cliSessionId: string; previousCliSessionId?: string; workerGeneration: number; turnId?: string; error: unknown },
+  ) => void;
   /** A routing transfer is detaching the old worker (`detachWorkerForTransfer`
    *  marks transfer retirement, so its exit bypasses `onWorkerExit` and a
    *  persistent detach needs no `claude_exit`). Token is the detached worker's
@@ -39146,7 +39156,26 @@ function setupWorkerHandlers(
               if (ds.initConfig) ds.initConfig.adoptMode = managedImportNativeHandoff.initAdoptMode;
             }
             if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
+            try {
+              cb?.onCliSessionIdPersistenceFailed?.(ds, {
+                cliSessionId: msg.cliSessionId,
+                previousCliSessionId: previousNativeId,
+                workerGeneration,
+                turnId: msg.turnId,
+                error,
+              });
+            } catch { /* observer failure must not hide the persistence error */ }
             throw error;
+          }
+          try {
+            cb?.onCliSessionIdPersisted?.(ds, {
+              cliSessionId: msg.cliSessionId,
+              previousCliSessionId: previousNativeId,
+              workerGeneration,
+              turnId: msg.turnId,
+            });
+          } catch (error) {
+            logger.warn(`[${t}] cli_session_id persisted observer failed: ${error instanceof Error ? error.message : String(error)}`);
           }
           // Hide the previous episode's automatic/CLI-canonical title before the
           // asynchronous read for the new conversation completes.

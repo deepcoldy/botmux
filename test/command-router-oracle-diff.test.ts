@@ -246,6 +246,13 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
   (input, legacy, next) => input.cliId === 'onlyloops'
     && next.kind === 'daemon' && next.cmd === '/effort'
     && next.sessionPolicy === 'existing_only',
+  // #6259: only the caller-enabled Pi flat-DM surface claims /new. The frozen
+  // oracle remains the default for every input without that explicit opt-in.
+  (input, legacy, next) => input.cliId === 'pi'
+    && input.context === 'thread' && input.piDmResetEnabled === true
+    && (legacy.kind === 'passthrough' || legacy.kind === 'forward')
+    && next.kind === 'daemon' && next.cmd === '/new'
+    && next.sessionPolicy === 'existing_only',
 ];
 describe('classifySlash ↔ legacySlashRoute 穷举差分', () => {
   it('小字母表 × 长度 ≤ 3 × 入口 × 相位 × 透传配置 × 发送方：决策逐字相等', () => {
@@ -448,6 +455,38 @@ describe('qodercli /effort extra-level multiline payload header gating', () => {
       content: '/effort ultra\ncheck',
       sessionPolicy: 'existing_only',
     });
+  });
+});
+
+
+describe('Pi DM controlled reset routing (#6259)', () => {
+  const texts = ['/new', '/NEW', '/new extra', '/new\n/compact'];
+  const eligible = (text: string): SlashRouteInput => ({
+    text, context: 'thread', phase: 'running', cliId: 'pi', piDmResetEnabled: true,
+    passthrough: BUILTIN, coldStartPassthrough: new Set(), senderIsBot: false, acceptSlashFromBots: true,
+  });
+
+  it.each(texts)('claims %s only on the explicitly enabled existing-session surface', text => {
+    const input = eligible(text);
+    const legacy = normalizeLegacy(legacySlashRoute({ ...input, phase: 'running' }));
+    const next = normalizeNext(classifySlash(input));
+    expect(next).toEqual({ kind: 'daemon', cmd: '/new', content: text.trim(), sessionPolicy: 'existing_only' });
+    expect(INTENTIONAL.some(rule => rule(input, legacy, next))).toBe(true);
+  });
+
+  it.each(texts)('keeps the frozen oracle for %s when the opt-in or existing-session surface is absent', text => {
+    const inputs: SlashRouteInput[] = [
+      { ...eligible(text), piDmResetEnabled: undefined },
+      { ...eligible(text), piDmResetEnabled: false },
+      { ...eligible(text), context: 'new-topic', phase: 'none' },
+      { ...eligible(text), phase: 'none' },
+    ];
+    for (const input of inputs) {
+      const legacy = normalizeLegacy(legacySlashRoute({ ...input, phase: toOraclePhase(input.phase)! }));
+      const next = normalizeNext(classifySlash(input));
+      if (INTENTIONAL.some(rule => rule(input, legacy, next))) continue;
+      expect(next).toEqual(legacy);
+    }
   });
 });
 
