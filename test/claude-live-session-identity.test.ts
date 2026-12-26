@@ -10,7 +10,7 @@
  * The live process here is the test process itself: its pid, its start time
  * from /proc (or `ps` on macOS), and the files it holds open.
  */
-import { execFileSync } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -96,6 +96,54 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     expect(readClaudeLiveSessionId(gone, dataDir)).toBeUndefined();
   });
 
+  it.skipIf(process.platform !== 'linux')('rejects a real zombie process with a matching birth time', async () => {
+    const parent = spawn('sh', ['-c', 'sleep 0 & echo $!; exec sleep 30'], {
+      stdio: ['ignore', 'pipe', 'ignore'],
+    });
+    const parentExited = new Promise<void>(resolve => parent.once('exit', () => resolve()));
+    let zombiePid = 0;
+    try {
+      const output = await new Promise<string>((resolve, reject) => {
+        let text = '';
+        parent.stdout!.on('data', chunk => {
+          text += chunk;
+          if (text.trim()) resolve(text.trim());
+        });
+        parent.once('error', reject);
+      });
+      zombiePid = Number(output);
+      expect(zombiePid).toBeGreaterThan(0);
+
+      const deadline = Date.now() + 5_000;
+      for (;;) {
+        try {
+          const stat = readFileSync(`/proc/${zombiePid}/stat`, 'utf8');
+          if (stat.slice(stat.lastIndexOf(')') + 2).trimStart().startsWith('Z ')) break;
+        } catch {
+          // The child may exit between the pid report and the first stat read.
+        }
+        if (Date.now() >= deadline) throw new Error('child did not become a zombie');
+        await new Promise(resolve => setTimeout(resolve, 20));
+      }
+
+      const procStart = readProcessStartIdentity(zombiePid);
+      expect(procStart).toMatch(/^\d+$/);
+      const path = claudePidStatePath(zombiePid, dataDir);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, JSON.stringify({
+        pid: zombiePid,
+        sessionId: sid,
+        cwd: root,
+        kind: 'interactive',
+        procStart,
+      }));
+      expect(readClaudeLiveSessionId(zombiePid, dataDir)).toBeUndefined();
+    } finally {
+      parent.kill('SIGKILL');
+      await parentExited;
+    }
+  });
+
   it('is unknown when the process holds another conversation open (a record that kept its spawn-time id)', () => {
     writeRecord({});
     holdTasksLock(randomUUID());
@@ -125,10 +173,10 @@ describe('readClaudeLiveSessionId platform provider corroboration', () => {
     })).toBeUndefined();
   });
 
-  it('fails closed when the macOS open-file probe is unavailable', () => {
+  it.each(['linux', 'darwin'] as const)('fails closed when the %s open-file probe is unavailable', platform => {
     writeRecord({ procStart: 'start-token' });
     expect(readClaudeLiveSessionId(pid, dataDir, {
-      platform: 'darwin',
+      platform,
       processState: () => 'live',
       readStartToken: () => 'start-token',
       listOpenFilePaths: () => undefined,

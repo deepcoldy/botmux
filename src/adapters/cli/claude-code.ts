@@ -918,12 +918,9 @@ function readClaudeProcessState(pid: number, platform: NodeJS.Platform): ClaudeL
 /** All filesystem paths the process currently holds open, or undefined when
  *  the open-file probe is unavailable (callers verifying identity fail closed). */
 function readClaudeOpenFilePaths(pid: number, platform: NodeJS.Platform): string[] | undefined {
-  if (platform === 'linux') return readLinuxProcOpenFilePaths(pid);
-  if (platform === 'darwin') {
-    const probe = probeProcessOpenFiles(pid);
-    return probe.status === 'ok' ? probe.targets : undefined;
-  }
-  return undefined;
+  if (platform !== 'linux' && platform !== 'darwin') return undefined;
+  const probe = probeProcessOpenFiles(pid);
+  return probe.status === 'ok' ? probe.targets : undefined;
 }
 
 /** Live process start token rendered in the same format Claude records in
