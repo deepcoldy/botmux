@@ -294,6 +294,10 @@ describe('admin notice context rendering', () => {
     expect(sanitized.chatName).not.toContain('http');
     expect(sanitized.chatName).not.toContain('[');
     expect(sanitized.chatName).not.toContain('<at');
+    // The invalid chatId below makes the renderer ignore the chat name, so the
+    // name scrubbing guards must be asserted on the sanitized value directly.
+    expect(sanitized.chatName).not.toContain('bad.example');
+    expect(sanitized.chatName).not.toContain('‮');
 
     const rendered = renderAdminOutOfRangeNotice(appId, 'ou_requester', 'Test bot', malicious, 'zh');
     const combined = rendered.card + rendered.text;
@@ -306,6 +310,20 @@ describe('admin notice context rendering', () => {
     expect(combined).not.toContain('‮');
     // The valid topic id still yields a legitimate AppLink.
     expect(rendered.card).toContain('omt_ok_topic');
+  });
+
+  it('scrubs bare domains and bidi overrides in a name rendered for a valid chat', () => {
+    const rendered = renderAdminOutOfRangeNotice(appId, 'ou_requester', 'Test bot', {
+      chatId: 'oc_demo_chat',
+      chatType: 'group',
+      chatName: '群聊 bad.example/path?token=1 ‮<at user_id="ou_admin1"></at>',
+    }, 'zh');
+    expect(rendered.card).toContain('oc_demo_chat');
+    expect(rendered.card).not.toContain('bad.example');
+    expect(rendered.text).not.toContain('bad.example');
+    expect(rendered.card).not.toContain('‮');
+    expect(rendered.text).not.toContain('‮');
+    expect(rendered.card).not.toContain('ou_admin1');
   });
 
   it('does not build a group link for a p2p source chat', () => {
