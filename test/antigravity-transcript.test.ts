@@ -34,6 +34,8 @@ import {
   writeAntigravityScheduledRecovery,
 } from '../src/services/antigravity-scheduled-recovery.js';
 import { antigravityRestartTurnOpen } from '../src/services/restart-interruption.js';
+import { antigravityCursorFromState, readBridgeTurnJournal, writeBridgeTurnJournal } from '../src/services/bridge-turn-journal.js';
+import { readScheduledTaskAnchors, upsertScheduledTaskAnchor } from '../src/services/bridge-scheduled-anchors.js';
 import { resolveFileBridgePath } from '../src/services/file-bridge-path.js';
 import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
 import { resolveSessionTranscriptPath, __resetTranscriptResolverCacheForTest } from '../src/services/transcript-resolver.js';
@@ -2896,6 +2898,53 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
       expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(false);
     });
 
+    it.each(['live', 'cold'])('keeps a senderless cancellation ambiguous between a folded and an anonymous command (%s)', mode => {
+      const id = 'work/task-build';
+      writeFileSync(path, [
+        userRec(0, 'Start build'), bgRunningRec(1, id, 'build'), userRec(2, 'Check again'),
+        { ...bgRunningRec(3, '', ''), content: 'Tool is running as a background task' },
+        { ...sysMsgRec(4, 'system', ''), content: 'Task was cancelled' },
+        plannerRec(5, { content: 'Checking the new command' }),
+      ].map(line).join(''));
+      const drain = () => mode === 'live' ? drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true })
+        : drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS);
+      const pending = drain();
+      expect(pending.state.hasPendingAnonymousTask).toBe(true);
+      expect(pending.events.filter(e => e.kind === 'assistant_final')).toEqual([]);
+      appendFileSync(path, [
+        sysMsgRec(6, id, 'Build finished'), { ...sysMsgRec(7, 'system', ''), content: 'Task was cancelled' },
+        plannerRec(8, { content: 'Commands settled' }),
+      ].map(line).join(''));
+      expect(drain().events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Commands settled']);
+    });
+
+    it('releases the sole folded command before a later anonymous command is cancelled', () => {
+      writeFileSync(path, [
+        userRec(0, 'Start build'), bgRunningRec(1, 'work/task-build', 'build'), userRec(2, 'Check again'),
+        { ...sysMsgRec(3, 'system', ''), content: 'Task was cancelled' },
+        { ...bgRunningRec(4, '', ''), content: 'Tool is running as a background task' },
+        { ...sysMsgRec(5, 'system', ''), content: 'Task was cancelled' }, plannerRec(6, { content: 'Done' }),
+      ].map(line).join(''));
+      for (const result of [drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true }),
+        drainAntigravityTranscriptForRestartScan(path, 0, BEFORE_MS)]) {
+        expect(result.state.foldedCommandRuns).toBeUndefined();
+        expect(result.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Done']);
+      }
+    });
+
+    it('keeps a senderless cancellation ambiguous across the cold scan cursor', () => {
+      const marked = drainIncrementally(path, [
+        userRec(0, 'Build first'), bgRunningRec(1, 'work/task-first', 'build'), userRec(2, 'Build next'),
+      ]);
+      appendFileSync(path, [
+        bgRunningRec(3, 'work/task-next', 'build'), userRec(4, 'Check again'),
+        { ...sysMsgRec(5, 'system', ''), content: 'Task was cancelled' }, plannerRec(6, { content: 'Checking both' }),
+      ].map(line).join(''));
+      const scan = drainAntigravityTranscriptForRestartScan(path, marked.offset, BEFORE_MS, marked.state);
+      expect(antigravityRestartTurnOpen(scan, BEFORE_MS)).toBe(true);
+      expect(scan.flushedTrailingFinal).toBeUndefined();
+    });
+
     it('delivers the cold-scan final after a folded command reports its stop late', () => {
       const oldId = 'work/task-old';
       const first = drainIncrementally(path, [
@@ -3102,6 +3151,47 @@ describe('Antigravity preempted one-shot schedule timer settlement', () => {
         queue.restoreScheduledTaskAnchors(new Map([[taskId, anchor]]));
         return queue;
       }
+
+      it.each(['same drain', 'read flush', 'idle flush'])('retains ordinary cursor launch steps through an explicit input (%s)', window => {
+        const oldId = 'work/task-old';
+        const newId = 'work/task-new';
+        const before = drainIncrementally(path, [
+          userRec(205, 'Schedule checks'), plannerRec(206, { toolCalls: [oldId, newId].map(id =>
+            scheduleCall({ CronExpression: '*/5 * * * *', IsDaemon: true, Prompt: id })) }),
+          bgRunningRec(207, oldId, 'Cron: */5 * * * *, Prompt: ' + oldId),
+          bgRunningRec(208, newId, 'Cron: */5 * * * *, Prompt: ' + newId),
+        ]);
+        const journal = join(dir, 'ordinary.json');
+        writeBridgeTurnJournal(journal, [{ turnId: 'follow-up', jsonlPath: path, markTimeMs: BEFORE_MS,
+          offsetAtMark: before.offset, antigravityCursor: antigravityCursorFromState(before.state) }]);
+        const queue = new CodexBridgeQueue();
+        const anchors = join(dir, 'anchors.json');
+        upsertScheduledTaskAnchor(anchors, oldId, 'old-origin');
+        upsertScheduledTaskAnchor(anchors, newId, 'new-origin');
+        queue.restoreScheduledTaskAnchors(readScheduledTaskAnchors(anchors));
+        const options = { knownScheduledTaskIds: queue.scheduledTaskIds() };
+        const mark = readBridgeTurnJournal(journal)[0]!;
+        let state: AntigravityTranscriptState = mark.antigravityCursor!;
+        expect(state.backgroundLaunchSteps).toEqual({ [oldId]: 207, [newId]: 208 });
+        expect(state.activeDaemonTaskIds).toBeUndefined();
+        let offset = mark.offsetAtMark;
+        appendFileSync(path, line(userRec(245, 'Follow up')));
+        if (window !== 'same drain') {
+          appendFileSync(path, line(plannerRec(246, { content: 'Checks scheduled' })));
+          const reply = drainAntigravityTranscript(path, offset, state, { ...options, flushTrailingFinal: window === 'read flush' });
+          const quiet = window === 'read flush' ? reply
+            : drainAntigravityTranscript(path, reply.newOffset, reply.state, { ...options, flushTrailingFinal: true });
+          expect(quiet.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Checks scheduled']);
+          state = quiet.state;
+          offset = quiet.newOffset;
+        }
+        appendFileSync(path, line(stop(207)));
+        const replay = drainAntigravityTranscript(path, offset, state, options);
+        expect(replay.events.filter(e => e.kind === 'scheduled_task_retired').map(e => e.scheduledTaskId)).toEqual([oldId]);
+        queue.absorb(replay.events);
+        expect(queue.scheduledTaskAnchor(newId)).toBe('new-origin');
+        expect(replay.state.backgroundLaunchSteps).toEqual({ [newId]: 208 });
+      });
 
       describe('restored one-shot timer', () => {
         const timerId = 'work/task-timer';

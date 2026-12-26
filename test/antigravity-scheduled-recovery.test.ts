@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest';
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import {
@@ -23,7 +23,7 @@ import {
   type AntigravityTranscriptState,
 } from '../src/services/antigravity-transcript.js';
 import { loadWorkerFunction } from './helpers/worker-function-harness.js';
-import { CodexBridgeQueue } from '../src/services/codex-bridge-queue.js';
+import { CodexBridgeQueue, codexBridgeEventRolloutOffset } from '../src/services/codex-bridge-queue.js';
 import type { CodexBridgeEvent } from '../src/services/codex-transcript.js';
 import {
   deleteScheduledTaskAnchor,
@@ -88,7 +88,85 @@ function checkpointQuietFrontier(
   })();
 }
 
+function reconcileQuietBaseline(rolloutPath: string, baseline: number) {
+  const queue = new CodexBridgeQueue();
+  const scope = {
+    structuredBridgeIs: (id: string) => id === 'antigravity', lastInitConfig: { adoptMode: false },
+    codexBridgeQueue: queue, codexBridgeOffset: baseline,
+    structuredBridgeDriverState: undefined as AntigravityTranscriptState | undefined,
+    reconcileAntigravityDaemonHistory, codexBridgeEventRolloutOffset, log: () => {},
+  };
+  loadWorkerFunction('reconcileAntigravityDaemonStateAfterAttach', scope)(rolloutPath);
+  return { state: scope.structuredBridgeDriverState, queue };
+}
+
 describe('Antigravity scheduled recovery sidecar', () => {
+  it.each(['folded', 'stopped'] as const)('keeps a new anonymous wait after quiet EOF attach with a %s command', disposition => {
+    const { rolloutPath } = fixture();
+    const oldId = 'work/task-build';
+    const run = (step: number, id?: string) => ({
+      step_index: step, type: 'GENERIC', status: 'RUNNING',
+      content: 'Tool is running as a background task' + (id ? ` with task id: ${id}\nTask Description: Build` : ''),
+    });
+    const prefix = [
+      { step_index: 0, type: 'USER_INPUT', content: 'Build' }, run(1, oldId),
+      { step_index: 2, type: 'USER_INPUT', content: 'Follow up' },
+      ...(disposition === 'stopped' ? [{ step_index: 4, type: 'SYSTEM_MESSAGE',
+        content: '[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.' }] : []),
+      { step_index: 5, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Follow-up answer' },
+    ];
+    mkdirSync(dirname(rolloutPath), { recursive: true });
+    writeFileSync(rolloutPath, prefix.map(record => JSON.stringify(record)).join('\n') + '\n');
+    const quiet = drainAntigravityTranscript(rolloutPath, 0, {}, { flushTrailingFinal: true });
+    expect(quiet.events.filter(event => event.kind === 'assistant_final').map(event => event.text)).toEqual(['Follow-up answer']);
+
+    // These rows can land between the worker's EOF baseline and its history scan.
+    const tail = [
+      { step_index: 6, type: 'USER_INPUT', content: 'Run another command' }, run(7),
+      { step_index: 8, type: 'SYSTEM_MESSAGE', content: `[Message] sender=${oldId} content=Command finished` },
+      ...(disposition === 'stopped' ? [run(3, 'work/task-late')] : []),
+      { step_index: 9, type: 'PLANNER_RESPONSE', status: 'DONE', content: 'Waiting for the new command' },
+    ];
+    appendFileSync(rolloutPath, tail.map(record => JSON.stringify(record)).join('\n') + '\n');
+    const { state: restored, queue } = reconcileQuietBaseline(rolloutPath, quiet.newOffset);
+    expect(queue.peek()).toHaveLength(0);
+    expect(queue.scheduledTaskIds().size).toBe(0);
+    expect(restored?.provisionalFinal).toBeUndefined();
+    for (const state of [quiet.state, restored]) {
+      const next = drainAntigravityTranscript(rolloutPath, quiet.newOffset, state, { flushTrailingFinal: true });
+      expect(next.state.hasPendingAnonymousTask).toBe(true);
+      expect(next.state.pendingTaskIds).toBeUndefined();
+      expect(next.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+    }
+  });
+
+  it('recognizes a replacement between quiet EOF attach and the first live drain', () => {
+    const { rolloutPath } = fixture();
+    const prefix = [
+      { step_index: 50, type: 'USER_INPUT', content: 'Previous request' },
+      { step_index: 51, type: 'SYSTEM_MESSAGE',
+        content: '[Message] sender=system content=[Notice] All your subagents and background tasks have been stopped due to server restart.' },
+      { step_index: 52, type: 'PLANNER_RESPONSE', content: 'Previous answer' },
+      { step_index: 53, type: 'CHECKPOINT', content: 'previous state'.repeat(30) },
+    ].map(record => JSON.stringify(record)).join('\n') + '\n';
+    mkdirSync(dirname(rolloutPath), { recursive: true });
+    writeFileSync(rolloutPath, prefix);
+    const baseline = Buffer.byteLength(prefix);
+    const restored = reconcileQuietBaseline(rolloutPath, baseline);
+    const replacement = rolloutPath + '.replacement';
+    writeFileSync(replacement, [
+      { step_index: 52, type: 'PLANNER_RESPONSE', content: 'Previous answer' },
+      { step_index: 0, type: 'USER_INPUT', content: 'New request' },
+      { step_index: 1, type: 'GENERIC', status: 'RUNNING', content: 'Tool is running as a background task' },
+      { step_index: 2, type: 'PLANNER_RESPONSE', content: 'Waiting for the new command' },
+    ].map(record => JSON.stringify(record)).join('\n') + '\n');
+    renameSync(replacement, rolloutPath);
+    const next = drainAntigravityTranscript(rolloutPath, baseline, restored.state, { flushTrailingFinal: true });
+    expect(next.reanchored).toBe(true);
+    expect(next.state.hasPendingAnonymousTask).toBe(true);
+    expect(next.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
   it('restores the restart cursor from a quiet scheduled frontier before a late stop arrives', () => {
     const { path, rolloutPath } = fixture();
     const cron = 'work/task-cron';

@@ -20991,12 +20991,18 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
     // later record (a kill confirmation, a RUNNING, a wake) is folded exactly
     // once, on top of the state as it stood at the baseline.
     const reconciled = reconcileAntigravityDaemonHistory(
-      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline },
+      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline, captureCursor: !structuredBridgeDriverState },
     );
     const scanned = reconciled.state;
+    if (!structuredBridgeDriverState) {
+      // EOF attach has no journal mark. Keep the same cross-turn evidence as
+      // a live quiet flush, without replaying the previous turn's reply.
+      const quiet = clearAntigravityTranscriptTurnState(scanned);
+      if (Object.keys(quiet).length) structuredBridgeDriverState = { ...quiet, ...reconciled.baselineCursor };
+    }
     // A kill awaiting its GENERIC DONE, or a daemon launch whose RUNNING has
     // not landed, straddles the baseline: carry them so the live drain can
-    // settle them. Without either and without a live daemon, nothing to restore.
+    // settle them. Only daemon reconciliation needs to absorb historical events.
     if (!anchored && !scanned.activeDaemonTaskIds?.length && !scanned.pendingDaemonKills?.length
       && !scanned.pendingDaemonHints) return;
     const historical = reconciled.events.filter(event => {

@@ -990,6 +990,105 @@ describe('Antigravity cold-resume restart interruption scan & journal recovery',
     expect(scope.log).not.toHaveBeenCalledWith(expect.stringContaining('turnOpen=true'));
   });
 
+  describe('subagent restart callbacks', () => {
+    const child = 'agent-old';
+    const at = '2026-12-01T17:00:00Z';
+    const user = userRecord(0, at, HOST_TURN_ID, 'Start a child');
+    const create = (step: number, id = child) => genericDoneRecord(step, at,
+      `Created the following subagent:\n{"conversationId":"${id}"}`);
+    const stop = (step: number) => bgDoneSystemRecord(step, at, 'system',
+      '[Notice] All your subagents and background tasks have been stopped due to server restart.');
+    const report = stepless(bgDoneSystemRecord(0, at, child, 'Child finished'));
+    const scan = () => drainAntigravityTranscriptForRestartScan(fullPath, 0, RESUME_BEFORE_MS);
+
+    it.each(['live', 'cold'])('flushes the held answer after a stepless stopped-child report in %s replay', mode => {
+      writePaired([user, create(1), stop(2), plannerRecord(3, at, 'Answer after stop')]);
+      const held = drainAntigravityTranscript(fullPath, 0);
+      expect(held.state.provisionalFinal?.text).toBe('Answer after stop');
+      appendPaired([report]);
+      const result = mode === 'live'
+        ? drainAntigravityTranscript(fullPath, held.newOffset, held.state, { flushTrailingFinal: true })
+        : scan();
+      expect(result.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Answer after stop']);
+    });
+
+    it.each(['live', 'cold'])('flushes a %s answer after a stepless report from a child folded before the stop', mode => {
+      writePaired([user, create(1), userRecord(2, at, FOLDED_TURN_ID, 'Follow up'), stop(3),
+        plannerRecord(4, at, 'Follow-up answer'), report]);
+      const result = mode === 'live' ? drainAntigravityTranscript(fullPath, 0, {}, { flushTrailingFinal: true }) : scan();
+      expect(result.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Follow-up answer']);
+      if ('hasUnclosedTailActivity' in result) expect(antigravityRestartTurnOpen(result, RESUME_BEFORE_MS)).toBe(false);
+    });
+
+    it('keeps a folded child through an anonymous command cancellation', () => {
+      writePaired([user, create(1), userRecord(2, at, FOLDED_TURN_ID, 'Follow up'),
+        { ...bgDoneSystemRecord(3, at, child), content: 'Task was cancelled' },
+        stop(4), plannerRecord(5, at, 'Follow-up answer'), report]);
+      const result = drainAntigravityTranscript(fullPath, 0, {}, { flushTrailingFinal: true });
+      expect(result.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Follow-up answer']);
+    });
+
+    it('keeps the owner floor for a stepless folded child when a stop arrives out of order', () => {
+      writePaired([userRecord(5, at, HOST_TURN_ID, 'Start a child'), stepless(create(6)),
+        userRecord(8, at, FOLDED_TURN_ID, 'Follow up'), stop(4), plannerRecord(9, at, 'Waiting for new information'), report]);
+      const live = drainAntigravityTranscript(fullPath, 0, {}, { flushTrailingFinal: true });
+      for (const result of [live, scan()]) {
+        expect(result.state.releasedOrphanTaskIds ?? []).not.toContain(child);
+        expect(result.events).toContainEqual(expect.objectContaining({ kind: 'cot', assistantMessage: 'Waiting for new information' }));
+      }
+    });
+
+    it('isolates a child still open in cold history after its folded cursor entry was evicted', () => {
+      const siblings = Array.from({ length: 256 }, (_, i) => `child-${i}`);
+      writePaired([user, create(1), ...siblings.map((id, i) => create(i + 2, id)),
+        userRecord(258, at, FOLDED_TURN_ID, 'Follow up'),
+        { ...plannerRecord(259, at, ''), tool_calls: [{ name: 'manage_subagents', args: { Action: 'kill', ConversationIds: siblings } }] },
+        stop(260), plannerRecord(261, at, 'Follow-up answer'), report]);
+      expect(scan().events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Follow-up answer']);
+    });
+
+    it.each(['report', 'kill', 'kill_all'])('settles a folded child on its normal %s before a later restart', action => {
+      writePaired([user, create(1), userRecord(2, at, FOLDED_TURN_ID, 'Follow up')]);
+      const detached = drainAntigravityTranscript(fullPath, 0);
+      expect(detached.state.pendingSubagentIds).toBeUndefined();
+      const settlement = action === 'report' ? report : {
+        ...plannerRecord(3, at, ''), tool_calls: [{ name: 'manage_subagents', args: { Action: action, ConversationIds: [child] } }],
+      };
+      appendPaired([settlement, stop(4), plannerRecord(5, at, 'Waiting for new information'), report]);
+      const result = drainAntigravityTranscript(fullPath, detached.newOffset, detached.state, { flushTrailingFinal: true });
+      expect(result.state.releasedOrphanTaskIds ?? []).not.toContain(child);
+      expect(result.events).toContainEqual(expect.objectContaining({
+        kind: 'cot', assistantMessage: 'Waiting for new information',
+      }));
+    });
+
+    it.each(['live', 'cold'])('isolates a stopped child whose creation record lands late in %s replay', mode => {
+      writePaired([user, stop(2), plannerRecord(3, at, 'Answer after stop')]);
+      const held = drainAntigravityTranscript(fullPath, 0);
+      appendPaired([create(1), report]);
+      const result = mode === 'live'
+        ? drainAntigravityTranscript(fullPath, held.newOffset, held.state, { flushTrailingFinal: true })
+        : scan();
+      expect(result.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Answer after stop']);
+    });
+
+    it.each(['indexed', 'stepless'])('accepts a reused child ID and keeps its newer %s launch across a late stop', mode => {
+      writePaired([user, create(1), stop(2), userRecord(5, at, FOLDED_TURN_ID, 'Restart the child'),
+        mode === 'indexed' ? create(6) : stepless(create(6)), stop(4), create(3), plannerRecord(7, at, 'Waiting for child')]);
+      const live = drainAntigravityTranscript(fullPath, 0, {}, { flushTrailingFinal: true });
+      for (const result of [live, scan()]) {
+        expect(result.state.pendingSubagentIds).toEqual([child]);
+        expect(result.events.some(e => e.kind === 'assistant_final')).toBe(false);
+      }
+      appendPaired([report, plannerRecord(8, at, 'Child finished work')]);
+      const done = drainAntigravityTranscript(fullPath, live.newOffset, live.state, { flushTrailingFinal: true });
+      for (const result of [done, scan()]) {
+        expect(result.state.pendingSubagentIds).toBeUndefined();
+        expect(result.events.filter(e => e.kind === 'assistant_final').map(e => e.text)).toEqual(['Child finished work']);
+      }
+    });
+  });
+
   describe('baseline-existing cold resume with a journaled trailing final', () => {
     const now = Date.now();
     const tHost = now - 60_000;

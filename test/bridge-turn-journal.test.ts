@@ -162,6 +162,8 @@ describe('bridge turn journal file ops', () => {
       const foldedCommandRuns = [
         { taskId: 'work/task-early', runningStep: 0, timerTaskKind: 'other' as const, description: 'temporary detail' },
         { taskId: 'work/task_later.2' },
+        { taskId: 'agent-folded', kind: 'subagent' as const, runningStep: 2 },
+        { taskId: 'agent-stepless', kind: 'subagent' as const, ownerStep: 0 },
       ];
       const backgroundLaunchSteps = { 'agent-1': 0, 'work/task-cron': 8 };
       writeBridgeTurnJournal(path, [
@@ -170,7 +172,11 @@ describe('bridge turn journal file ops', () => {
       ]);
       expect(readBridgeTurnJournal(path).map(item => item.antigravityCursor)).toEqual([cursor, {
         ...cursor, lastServerRestartStep: 0, backgroundLaunchSteps,
-        foldedCommandRuns: [{ taskId: 'work/task-early', runningStep: 0, timerTaskKind: 'other' }, { taskId: 'work/task_later.2' }],
+        foldedCommandRuns: [
+          { taskId: 'work/task-early', runningStep: 0, timerTaskKind: 'other' },
+          { taskId: 'work/task_later.2' }, { taskId: 'agent-folded', kind: 'subagent', runningStep: 2 },
+          { taskId: 'agent-stepless', kind: 'subagent', ownerStep: 0 },
+        ],
       }]);
     });
 
@@ -184,6 +190,12 @@ describe('bridge turn journal file ops', () => {
         { foldedCommandRuns: [{ taskId: 'task-1', runningStep: -1 }] },
         { foldedCommandRuns: [{ taskId: 'task-1', runningStep: Number.MAX_SAFE_INTEGER + 1 }] },
         { foldedCommandRuns: [{ taskId: 'task-1', timerTaskKind: 'timer' }] },
+        { foldedCommandRuns: [{ taskId: 'agent-child', kind: 'timer' }] },
+        { foldedCommandRuns: [{ taskId: 'agent-child', kind: 'subagent', timerTaskKind: 'other' }] },
+        { foldedCommandRuns: [{ taskId: 'work/task-child', kind: 'subagent' }] },
+        { foldedCommandRuns: [{ taskId: 'agent-child', kind: 'subagent', runningStep: 2, ownerStep: 1 }] },
+        { foldedCommandRuns: [{ taskId: 'agent-child', kind: 'subagent', ownerStep: -1 }] },
+        { foldedCommandRuns: [{ taskId: 'work/task-child', ownerStep: 1 }] },
         { foldedCommandRuns: [{ taskId: 'task-1', runningStep: 1 }, { taskId: 'task-1', runningStep: 2 }] },
         { foldedCommandRuns: tooMany.map(([taskId]) => ({ taskId })) },
         { backgroundLaunchSteps: [] }, { backgroundLaunchSteps: { 'task?': 1 } },

@@ -258,14 +258,20 @@ function isReleasedId(id: unknown): id is string {
 }
 
 function isFoldedCommandRun(run: unknown): run is FoldedCommandRun {
-  return isJsonObject(run) && isNativeBackgroundId(run.taskId)
-    && (run.runningStep === undefined || isCursorStep(run.runningStep))
-    && (run.timerTaskKind === undefined || run.timerTaskKind === 'other');
+  if (!isJsonObject(run) || !isNativeBackgroundId(run.taskId)
+    || (run.runningStep !== undefined && !isCursorStep(run.runningStep))) return false;
+  if (run.kind === 'subagent') {
+    return !run.taskId.includes('/') && run.timerTaskKind === undefined
+      && (run.ownerStep === undefined || (run.runningStep === undefined && isCursorStep(run.ownerStep)));
+  }
+  return run.kind === undefined && run.ownerStep === undefined && (run.timerTaskKind === undefined || run.timerTaskKind === 'other');
 }
 
 function copyFoldedCommandRun(run: FoldedCommandRun): FoldedCommandRun {
   return {
     taskId: run.taskId,
+    ...(run.kind ? { kind: run.kind } : {}),
+    ...(run.ownerStep !== undefined ? { ownerStep: run.ownerStep } : {}),
     ...(run.runningStep !== undefined ? { runningStep: run.runningStep } : {}),
     ...(run.timerTaskKind !== undefined ? { timerTaskKind: run.timerTaskKind } : {}),
   };
