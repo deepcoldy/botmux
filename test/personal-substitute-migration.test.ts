@@ -46,6 +46,13 @@ function harness(bots: any[]) {
 }
 
 describe('personal substitute one-click migration', () => {
+  it('rejects a stale migration before global write or legacy cleanup', async () => {
+    const h = harness([bot('cli_a', true)]);
+    await expect(migratePersonalSubstitute({ targetBotAppId: 'cli_a', revision: 'stale' }, h.deps))
+      .rejects.toThrow('personalSubstitute_config_changed');
+    expect(h.calls).toEqual([]);
+  });
+
   it('commits the unique global target before cleaning every legacy Bot', async () => {
     const bots = [bot('cli_a', true), bot('cli_b', true), bot('cli_c', false)];
     const h = harness(bots);

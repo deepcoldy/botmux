@@ -2011,6 +2011,7 @@ const RELAY_FLAGS_NOVAL = new Set([
   '--schedule-remove-self',
   '--follow-thread-at',
   '--no-follow-thread',
+  '--to-session',
 ]);
 const RELAY_FLAGS_VAL = new Set([
   '--mention',
@@ -2220,10 +2221,10 @@ export function validateRelayRequest(
       }
       flags.push(f, v); i++; continue;
     }
-    if (opts.allowRouting && (f === '--top-level' || f === '--chat-id' || f === '--into')) {
+    if (opts.allowRouting && (f === '--top-level' || f === '--chat-id' || f === '--into' || f === '--reply-origin')) {
       if (sendRoutingSeen.has(f)) return { ok: false, error: `flag ${f} may only be specified once` };
       sendRoutingSeen.add(f);
-      if (f === '--top-level') { flags.push(f); continue; }
+      if (f === '--top-level' || f === '--reply-origin') { flags.push(f); continue; }
       const v = rawFlags[i + 1];
       if (f === '--chat-id' && (typeof v !== 'string' || !/^oc_[A-Za-z0-9_-]{1,128}$/.test(v))) {
         return { ok: false, error: 'flag --chat-id must be an oc_ chat id' };

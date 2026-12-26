@@ -12,6 +12,8 @@ const MAX_REPLY_IMAGES = 8;
 
 export interface ReplyImageState {
   omitImages: boolean;
+  mermaidFullWidth?: boolean;
+  hadUncertainCardAttempt?: boolean;
   uploads?: Map<string, Promise<string | undefined>>;
   uploadCount?: number;
 }

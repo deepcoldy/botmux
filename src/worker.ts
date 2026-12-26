@@ -20,6 +20,8 @@ import { bytedcliLoopbackServices, managedSessionLoopbackServices } from './core
 import { assertBytedcliLaunchSupported, createBytedcliContainmentReport } from './core/bytedcli-linux-containment.js';
 import { approvedReadOnlyTools, assertHostRestrictedMcpRuntime, isCurrentReadOnlyMcpExecution } from './core/plugins/mcp/read-only-policy.js';
 import { substituteReadOnlyMcpTools, substituteReadOnlySupportReason } from './core/substitute-mode-policy.js';
+import { executeSubstituteSessionReadTool } from './core/substitute-session-read.js';
+import { substituteReadOnlyAttachmentsRoot } from './core/substitute-read-only-files.js';
 import { assertSubstituteReadOnlyExecutionPolicy, resolveSubstituteReadOnlyLaunchPolicy } from './core/substitute-read-only-runtime.js';
 import { resolveDetachedSubstituteChatTrust as resolveSubstituteChatTrust } from './services/substitute-chat-trust.js';
 import { readPluginRegistry } from './services/plugin-registry-store.js';
@@ -234,6 +236,7 @@ import {
 } from './core/xterm-vendor-assets.js';
 import { handleXtermVendorHttp } from './core/xterm-vendor-serve.js';
 import { WEB_TERMINAL_APPEARANCE } from './core/web-terminal-appearance.js';
+import { closeSuspendedTerminal, WEB_TERMINAL_RECONNECT_SOURCE } from './core/web-terminal-suspend.js';
 import { WEB_TERMINAL_BOOT_ERROR_HANDLER_SOURCE } from './core/web-terminal-boot-error.js';
 import { terminalBufferTextSource } from './core/web-terminal-text.js';
 import {
@@ -469,6 +472,7 @@ import {
 import { TurnExecutionClock } from './services/turn-execution-clock.js';
 import { InputDeliveryEvidenceTracker, inputDeliveryObservedSessionIdAtSpawn } from './services/input-delivery-evidence.js';
 import {
+  antigravityCursorFromState,
   appendBridgeTurnJournalEntry,
   BRIDGE_TURN_MARK_MAX_FUTURE_SKEW_MS,
   BridgeRestoreGate,
@@ -736,6 +740,7 @@ import { filterHermesEventsForBotmuxSession } from './services/hermes-session-fi
 import { currentOpenCodeOffset, drainOpenCodeSession } from './services/opencode-transcript.js';
 import { findOpenCodeOpeningSession, latestOpenCodeSessionForBotmuxSession } from './adapters/cli/opencode.js';
 import { currentOpenCode2Offset, drainOpenCode2Session, openCode2TranscriptSource, type OpenCode2TranscriptSource } from './services/opencode2-transcript.js';
+import { startOpenCode2SharedService, usesOpenCode2Service } from './core/opencode2-service-start.js';
 import { currentMtrSessionOffset, drainMtrSession, findLatestMtrSessionByDirectory, findMtrSessionById, type MtrTranscriptSource } from './services/mtr-transcript.js';
 import type { OmpTranscriptState } from './services/omp-transcript.js';
 import {
@@ -819,6 +824,7 @@ import {
   drainAntigravityTranscript,
   drainAntigravityTranscriptForRestartScan,
   findCompletedAntigravityTurnIdsPaired,
+  foldOutstandingCommands,
   readAntigravitySideAnswer,
   reconcileAntigravityDaemonHistory,
   resolveAntigravityCandidateMinByteOffset,
@@ -864,7 +870,7 @@ import type {
 } from './types.js';
 import { CODEX_APP_BTW_WORKER_TIMEOUT_MS, validCodexAppSideQuestion, type CodexAppSideQuestionResult } from './services/codex-app-side-question.js';
 import { classifyToolActivity, supportsTaskSummary } from './services/task-progress-activity.js';
-import { normalizeCodexAppCotMarker } from './services/codex-app-cot.js';
+import { normalizeCodexAppCotMarker, boundedPublicCommentary } from './services/codex-app-cot.js';
 import { CompactCodexProgress, cotToolExitCode } from './services/codex-app-progress.js';
 import { normalizeDshCotMarker } from './services/dsh-cot.js';
 import { dshTestReadyFlushBarrierContent } from './services/dsh-test-barrier.js';
@@ -969,7 +975,7 @@ import {
   transcriptTurnFailedWithoutOutput,
 } from './core/failed-turn-rewind.js';
 import { pruneRewindBackupsBeside, registerRewindBackup, rewindBackupDirForSession } from './core/rewind-backup-retention.js';
-import { isCodexAppCliId, isCodexFamilyCliId, type StructuredBridgeDrainResult, type StructuredBridgeSpec } from './adapters/cli/types.js';
+import { isClaudeFamilyCliId, isCodexAppCliId, isCodexFamilyCliId, type StructuredBridgeDrainResult, type StructuredBridgeSpec } from './adapters/cli/types.js';
 import type { CliAdapter, CliLaunchNotice, CliLaunchResolution, PtyHandle, SessionRenameSurface, SubmitGuard, SubmitRecheckResult, CliId } from './adapters/cli/types.js';
 import { decideSessionRenameSettlement, sessionRenameWriteFailureAction, shouldRecoverUnconfirmedSessionRename } from './core/session-rename-settlement.js';
 import { codexRestrictedGateOptionPresent, codexRestrictedGateReadyToConfirm, detectCliStartupBlocker, screenMayShowCredential, startupBlockerKey, type CliStartupBlocker } from './core/cli-startup-blocker.js';
@@ -3338,6 +3344,13 @@ async function publishRuntimeContract(binding: RuntimeEventBinding, nativeSessio
     ...(typeof deploymentNote !== 'undefined' && deploymentNote.generation === cliSpawnGeneration
       && pendingMessages[0] === deploymentNote.input ? { deploymentContinuationTurnId: deploymentNote.input.turnId } : {}),
     ...(continuesBindingId ? { continuesBindingId } : {}), ...(binding.operationId ? { operationId: binding.operationId } : {}) });
+  // A surviving runner can authenticate before backend.spawn returns a PID.
+  // Retry at the other edge of that race, after the bare binding is on the
+  // wire. The attested publication supplies nativeSessionId and cannot recurse.
+  if (!nativeSessionId && !identity.nativeSessionId && identity.proof === 'process_start'
+      && isCodexAppCliId(lastInitConfig?.cliId) && codexAppControlProven) {
+    restoreCodexAppContractNativeSession();
+  }
 }
 function refreshActiveRuntimeContract(): void {
   const scope = workerSessionEventScope;
@@ -3419,14 +3432,32 @@ let sandboxTreeOutlivesWorker = false;
  *  exit then leaves its PID marker, the record of the turn it is executing, for
  *  the successor worker that reattaches it (bindCliPidMarker). */
 let cliOutlivesWorker = false;
-let sandboxRelayCapability: {
+type ManagedOriginGrant = {
+  turnId: string;
+  dispatchAttempt?: number;
+  /** The suppressed runtime binding whose authorization this grant awaits. */
+  bindingId: string;
+  /** The only token whose daemon ACK may settle this deferred publication. */
+  capability: string;
+  promise: Promise<boolean>;
+  resolve: (ok: boolean) => void;
+  /** Separate from the post-publication daemon ACK timeout. */
+  timer?: NodeJS.Timeout;
+  /** No ACK timeout runs until the authorized publication actually starts. */
+  published: boolean;
+  settled: boolean;
+};
+type SandboxRelayCapability = {
   token: string;
   turnId?: string;
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
   /** Present when this Codex App daemon negotiates exact origin application ACKs. */
   applied?: Promise<boolean>;
-} | null = null;
+  /** Shared only across suppressed/authorized publications of one exact execution. */
+  managedOriginGrant?: ManagedOriginGrant;
+};
+let sandboxRelayCapability: SandboxRelayCapability | null = null;
 let sandboxPolicyCapability: string | null = null;
 let readIsolationOriginCapabilityFile: string | null = null;
 let readIsolationOriginChannelId: string | null = null;
@@ -4847,9 +4878,9 @@ async function prepareCliPluginGenerationAndGateway(
       log(`[protected-egress] guard unavailable; continuing deny-only: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
-  if (adapter.mcpGateway && manifest?.entries.length) {
+  if (adapter.mcpGateway && (manifest?.entries.length || cfg.substituteReadOnly)) {
     await startAndRecordSessionMcpGatewayHost(cfg.sessionId);
-    log(`[mcp-gateway] trusted host listening for ${manifest.entries.length} plugin server(s)`);
+    log(`[mcp-gateway] trusted host listening for ${manifest?.entries.length ?? 0} plugin server(s)${cfg.substituteReadOnly ? ' with substitute session reads' : ''}`);
   } else {
     clearMcpGatewayLaunchRecord(config.session.dataDir, cfg.sessionId);
   }
@@ -4939,6 +4970,37 @@ async function startAndRecordSessionMcpGatewayHost(sessionId: string): Promise<v
         } catch { return false; }
       },
     } } : {}),
+    ...(strictInit?.substituteReadOnly ? {
+      substituteSessionRead: {
+        authorize: (identity: GatewayTrustedTurnIdentity): boolean => {
+          const cfg = lastInitConfig;
+          return !!cfg?.substituteReadOnly && cfg.sessionId === sessionId
+            && isCurrentReadOnlyMcpExecution(identity, workerSessionEventScope);
+        },
+        handle: async ({ tool, arguments: args, identity, assertCurrent }) => {
+          const cfg = lastInitConfig;
+          if (!cfg?.substituteReadOnly || cfg.sessionId !== sessionId || !identity.turnId) {
+            throw new Error('substitute session read context is unavailable');
+          }
+          return executeSubstituteSessionReadTool({
+            tool,
+            arguments: args,
+            context: {
+              sessionId,
+              chatId: cfg.chatId,
+              larkAppId: cfg.larkAppId,
+              dataDir: config.session.dataDir,
+            },
+            deps: {
+              assertCurrent,
+              runSessionTool: (request, attachmentTransfer) => runCurrentWorkerSessionTool(
+                request, identity.turnId!, attachmentTransfer,
+              ),
+            },
+          });
+        },
+      },
+    } : {}),
     trustedResultDelivery: deliverPluginResultThroughHost,
     observeScheduledHandoffUnknown: identity => observeScheduledProtectedHandoffUnknown(identity),
     protectedCallLifetime: beginProtectedMcpCallLifetime,
@@ -13111,6 +13173,65 @@ const protectedMcpTurnLifetime = new ProtectedMcpTurnLifetime({
   onStop: event => log(`[mcp-delivery] call settled turn=${event.turnId.slice(0, 16)} attempt=${event.dispatchAttempt ?? '-'} reason=${event.reason}`),
 });
 
+function settleManagedOriginGrant(grant: ManagedOriginGrant | undefined, ok: boolean): void {
+  if (!grant || grant.settled || (ok && !grant.published)) return;
+  if (grant.timer) clearTimeout(grant.timer);
+  grant.timer = undefined;
+  grant.settled = true;
+  grant.resolve(ok);
+}
+
+function attachManagedOriginGrant(capability: SandboxRelayCapability, grant: ManagedOriginGrant): void {
+  grant.capability = capability.token;
+  capability.managedOriginGrant = grant;
+  capability.applied = grant.promise;
+}
+
+function continuedManagedOriginGrant(
+  previous: SandboxRelayCapability | null,
+  capability: SandboxRelayCapability,
+): ManagedOriginGrant | undefined {
+  const grant = previous?.managedOriginGrant;
+  if (!previous || !grant || grant.published || grant.settled
+      || previous.applied !== grant.promise || previous.token !== grant.capability
+      || previous.turnId !== grant.turnId || previous.dispatchAttempt !== grant.dispatchAttempt
+      || !capability.turnId || capability.turnId !== grant.turnId
+      || capability.dispatchAttempt !== grant.dispatchAttempt
+      || !isCodexAppCliId(lastInitConfig?.cliId)
+      || typeof codexAppRecoveredDispatches === 'undefined'
+      || !codexAppRecoveredDispatches.some(entry => entry.state === 'prepared'
+        && entry.turnId === grant.turnId && entry.dispatchAttempt === grant.dispatchAttempt)) return undefined;
+  return grant;
+}
+
+function deferManagedOriginGrant(capability: SandboxRelayCapability, bindingId: string): void {
+  if (!capability.turnId || capability.managedOriginGrant) return;
+  let resolve!: (ok: boolean) => void;
+  const promise = new Promise<boolean>(done => { resolve = done; });
+  const grant: ManagedOriginGrant = {
+    turnId: capability.turnId,
+    ...(capability.dispatchAttempt !== undefined ? { dispatchAttempt: capability.dispatchAttempt } : {}),
+    bindingId, capability: capability.token,
+    promise, resolve, published: false, settled: false,
+  };
+  attachManagedOriginGrant(capability, grant);
+  grant.timer = setTimeout(() => {
+    log(`Timed out waiting for managed origin authorization ${grant.turnId.slice(0, 12)}`);
+    settleManagedOriginGrant(grant, false);
+  }, CODEX_APP_MANAGED_ORIGIN_GRANT_TIMEOUT_MS);
+  grant.timer.unref?.();
+}
+
+function refuseManagedOriginGrantForBinding(bindingId: string): void {
+  const capability = sandboxRelayCapability;
+  const grant = capability?.managedOriginGrant;
+  if (!capability || !grant || grant.bindingId !== bindingId
+      || capability.token !== grant.capability
+      || capability.turnId !== grant.turnId
+      || capability.dispatchAttempt !== grant.dispatchAttempt) return;
+  settleManagedOriginGrant(grant, false);
+}
+
 function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGranted?: true } = {}): boolean {
   const daemonIpcPort = parseDaemonIpcPort(process.env.BOTMUX_DAEMON_IPC_PORT);
   const policyCapability = sandboxPolicyCapability ?? randomBytes(32).toString('hex');
@@ -13211,6 +13332,12 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
     return false;
   }
 
+  const previousCapability = sandboxRelayCapability;
+  const continuedGrant = continuedManagedOriginGrant(previousCapability, capability);
+  if (previousCapability?.managedOriginGrant !== continuedGrant) {
+    settleManagedOriginGrant(previousCapability?.managedOriginGrant, false);
+  }
+  if (continuedGrant) attachManagedOriginGrant(capability, continuedGrant);
   sandboxRelayCapability = capability;
   sandboxPolicyCapability = policyCapability;
   writeCliPidMarker();
@@ -13221,6 +13348,26 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
       const execution = capability.turnId
         ? scope?.executionForTurn(capability.turnId, capability.dispatchAttempt)
         : undefined;
+      // A recovered execution belongs to the previous worker. Keep the
+      // local capability for runtime_contract_assigned to republish, but
+      // do not open an ACK timeout before the host grants this exact attempt.
+      // A submitted marker may already be waiting on this publication. Carry
+      // its deferred across same-execution token rotations; only the exact
+      // authorized publication's ACK may settle it successfully.
+      if (capability.turnId && scope && binding && isCodexAppCliId(lastInitConfig?.cliId)
+          && typeof codexAppRecoveredDispatches !== 'undefined'
+          && codexAppRecoveredDispatches.some(entry => entry.state === 'prepared'
+            && entry.turnId === capability.turnId && entry.dispatchAttempt === capability.dispatchAttempt)
+          && (!binding.runtime || !execution || !scope.run(binding, () =>
+            scope.provesExecutionEvent(capability.turnId!, capability.dispatchAttempt)))) {
+        const ackGeneration = lastInitConfig?.managedOriginAckGeneration;
+        if (ackGeneration !== undefined && Number.isSafeInteger(ackGeneration) && ackGeneration > 0) {
+          deferManagedOriginGrant(capability, binding.bindingId);
+        }
+        if (capability.managedOriginGrant) capability.managedOriginGrant.bindingId = binding.bindingId;
+        publishedOriginContractScope = undefined;
+        return true;
+      }
       const explicitOrigin = binding?.runtime
         ? { bindingId: binding.bindingId, runtime: binding.runtime, ...(execution ? { execution } : {}) }
         : undefined;
@@ -13259,7 +13406,14 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
       pendingManagedTurnOriginScope = explicitOrigin;
       try {
         if (requestId && ackGeneration !== undefined) {
-          capability.applied = waitForManagedOriginApplied(requestId, {
+          const grant = capability.managedOriginGrant;
+          if (grant) {
+            if (grant.timer) clearTimeout(grant.timer);
+            grant.timer = undefined;
+            grant.published = true;
+            if (binding) grant.bindingId = binding.bindingId;
+          }
+          const published = waitForManagedOriginApplied(requestId, {
             sessionId,
             workerGeneration: ackGeneration,
             ...(capability.turnId ? { turnId: capability.turnId } : {}),
@@ -13268,8 +13422,27 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
               : {}),
             capability: capability.token,
           }, publish);
+          if (grant) {
+            capability.applied = grant.promise;
+            void published.then(ok => {
+              const current = sandboxRelayCapability;
+              settleManagedOriginGrant(grant, ok && current === capability
+                && current.managedOriginGrant === grant
+                && current.turnId === grant.turnId
+                && current.dispatchAttempt === grant.dispatchAttempt
+                && current.token === grant.capability);
+            });
+          } else {
+            capability.applied = published;
+          }
         } else {
-          publish();
+          try {
+            publish();
+          } finally {
+            // A negotiated deferred must never turn into an implicit success
+            // on a legacy/fire-and-forget publication.
+            settleManagedOriginGrant(capability.managedOriginGrant, false);
+          }
         }
       } finally {
         pendingManagedTurnOriginScope = undefined;
@@ -13277,6 +13450,12 @@ function publishSandboxRelayCapability(opts: { failClosed?: boolean; contractGra
     } else {
       publishedOriginContractScope = undefined;
     }
+  }
+  // If a continued deferred reached neither the suppressed return above nor an
+  // actual publication (for example, the scope lost its binding), fail it rather
+  // than leaving a submitted marker pending forever.
+  if (capability.managedOriginGrant && !capability.managedOriginGrant.published) {
+    settleManagedOriginGrant(capability.managedOriginGrant, false);
   }
   return true;
 }
@@ -13323,6 +13502,7 @@ function completeManagedTurnOriginRevocation(
   // can otherwise win the small window between terminal publication and
   // revocation by submitting through the still-live host relay.
   const savedScope = publishedOriginContractScope;
+  settleManagedOriginGrant(revoked?.managedOriginGrant, false);
   sandboxRelayCapability = null;
   publishedOriginContractScope = undefined;
   const revokedPolicyCapability = opts.revokePolicy ? sandboxPolicyCapability : null;
@@ -15220,6 +15400,7 @@ function stopCodexAppControlChannel(
     pending.resolve(false);
   }
   codexAppPendingDaemonAcks.clear();
+  settleManagedOriginGrant(sandboxRelayCapability?.managedOriginGrant, false);
   for (const pending of managedOriginAppliedAcks.values()) {
     clearTimeout(pending.timer);
     pending.resolve(false);
@@ -16067,6 +16248,7 @@ async function prepareCodexAppControlGeneration(
   // when the existence probe predicted fresh. The backend may race between
   // probe and spawn; the socket proof, not that prediction, selects old reuse
   // versus the fresh candidate.
+  codexAppControlPersistentGeneration = persistentGeneration;
   if (persistentGeneration) codexAppControlStateValue = readPersistedCodexAppControlState(cfg);
   const started = await startCodexAppControlEndpoint(cfg, channelId);
   if (codexAppControlStopping || channelId !== codexAppControlChannelId) {
@@ -16082,6 +16264,10 @@ function prepareFreshCodexAppControlBootstrap(
   persistentGeneration: boolean,
 ): void {
   if (!isCodexAppCliId(cfg.cliId)) return;
+  // The locator is already visible during async launch preparation. Never
+  // demote a proven survivor to pending or arm a second startup deadline.
+  // A persisted active record alone does not authenticate a live connection.
+  if (persistentGeneration && codexAppControlProven && codexAppControlStateValue?.status === 'active') return;
   if (!codexAppControlDirectoryForSpawn || !codexAppControlLocatorPathValue) {
     throw new Error('Codex App control channel was not prepared');
   }
@@ -19209,6 +19395,7 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
   // leave this signal; terminal spinners and process heartbeats never count.
   if (lastInitConfig?.cliId === 'traex'
     || isCodexAppCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'antigravity'
+    || isClaudeFamilyCliId(lastInitConfig?.cliId)
     || (lastInitConfig?.cliId === 'doubao' && cliAdapter?.runnerFramedInput === true)
     || lastInitConfig?.cliId === 'codex'
     || (lastInitConfig?.cliId === 'onlyloops' && lastInitConfig.noProgressNotify?.cliEnabled === true)) {
@@ -19241,7 +19428,8 @@ function observeCotEntries(entries: readonly CotEntry[], turn: { turnId: string;
     flushThinkingUpdate(true);
     thinkingTurnKey = key;
     thinkingTurn = { turnId: turn.turnId, dispatchAttempt: turn.dispatchAttempt };
-    if ((isCodexFamilyCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'traex') && lastInitConfig.codexAppProgress !== 'detailed'
+    if ((isCodexFamilyCliId(lastInitConfig?.cliId) || lastInitConfig?.cliId === 'traex'
+        || isClaudeFamilyCliId(lastInitConfig?.cliId)) && lastInitConfig.codexAppProgress !== 'detailed'
         && sessionLarkTransportEnabled({ chatId: lastInitConfig.chatId, apiOnly: lastInitConfig.apiOnly })) {
       thinkingTurn.compact = new CompactCodexProgress(THINKING_ACCUMULATED_CAP, cotEntryChars, lastInitConfig.cliId);
     }
@@ -19500,7 +19688,38 @@ function observeThinkingAttribution(ev: TranscriptEvent, turn: BridgePendingTurn
   const entries = typeof claudeCotNarrationBuffer !== 'undefined'
     ? claudeCotNarrationBuffer.push(turnKey, rawEntries)
     : rawEntries;
-  if (entries.length > 0) observeCotEntries(entries, target);
+  if (entries.length > 0) {
+    if (isClaudeFamilyCliId(lastInitConfig?.cliId)) {
+      const transcriptPath = turn.sourceJsonlPath ?? bridgeJsonlPath;
+      const memoryToolIds = new Set<string>();
+      if (transcriptPath && Array.isArray(ev.message?.content)) {
+        for (const block of ev.message.content) {
+          if (block && typeof block === 'object' && block.type === 'tool_use'
+            && typeof block.id === 'string'
+            && isClaudeMemoryToolUse(block, transcriptPath)) {
+            memoryToolIds.add(block.id);
+          }
+        }
+      }
+      entries.forEach((entry, index) => {
+        if (entry.kind !== 'text') return;
+        // A memory write after the closing answer is housekeeping, not proof
+        // that the preceding text was interim narration. Keep it out of the
+        // public progress channel so it is not duplicated from the final reply.
+        const nextNonText = entries.slice(index + 1).find(candidate => candidate.kind !== 'text');
+        if (nextNonText?.kind === 'tool_call' && memoryToolIds.has(nextNonText.id)) return;
+        const text = boundedPublicCommentary(entry.text);
+        if (!text) return;
+        send({
+          type: 'codex_commentary',
+          turnId: target.turnId,
+          ...(target.dispatchAttempt === undefined ? {} : { dispatchAttempt: target.dispatchAttempt }),
+          text,
+        });
+      });
+    }
+    observeCotEntries(entries, target);
+  }
 }
 
 /** Per folded turn: the live trigger's state (takeAbsorbedReplyCandidates). */
@@ -20608,25 +20827,10 @@ function checkpointStructuredBridgeRecovery(strict = false): void {
   const path = structuredBridgeJournalPath();
   if (!path || !codexBridgeRolloutPath || !structuredBridgeRecoveryAttempted) return;
   const driverState = structuredBridgeDriverState as AntigravityTranscriptState | undefined;
-  const antigravityCursor = structuredBridgeIs('antigravity')
-    && driverState?.transcriptPath && driverState.transcriptFileIdentity
-    ? {
-      transcriptPath: driverState.transcriptPath,
-      transcriptFileIdentity: driverState.transcriptFileIdentity,
-      ...(driverState.transcriptMaxStepIndex !== undefined
-        ? { transcriptMaxStepIndex: driverState.transcriptMaxStepIndex } : {}),
-      ...(driverState.transcriptConsumedSteps
-        ? { transcriptConsumedSteps: driverState.transcriptConsumedSteps } : {}),
-      ...(driverState.transcriptConsumedRecordIds
-        ? { transcriptConsumedRecordIds: driverState.transcriptConsumedRecordIds } : {}),
-      ...(driverState.transcriptTail ? { transcriptTail: driverState.transcriptTail } : {}),
-      ...(driverState.transcriptCursorComplete !== undefined
-        ? { transcriptCursorComplete: driverState.transcriptCursorComplete } : {}),
-      ...(driverState.transcriptGeneration !== undefined
-        ? { transcriptGeneration: driverState.transcriptGeneration } : {}),
-      ...(driverState.releasedOrphanTaskIds?.length
-        ? { releasedOrphanTaskIds: [...driverState.releasedOrphanTaskIds] } : {}),
-    }
+  // The mark can sit between an earlier RUNNING and the next USER_INPUT.
+  // Keep that command's identity so replay can recognize its callbacks.
+  const antigravityCursor = structuredBridgeIs('antigravity') && driverState
+    ? antigravityCursorFromState({ ...driverState, ...foldOutstandingCommands(driverState) })
     : undefined;
   try {
     checkpointCodexAdoptTurns(
@@ -20751,22 +20955,8 @@ function checkpointAntigravityScheduledRecovery(): void {
     // launch/kill, or a held final. The next quiet settled tick will retry.
     if (!state || state.hasOpenTurn || state.provisionalFinal || state.pendingDaemonKills?.length
       || state.pendingDaemonHints || hasAntigravityPendingTasks(state)) return;
-    const cursor = state.transcriptPath && state.transcriptFileIdentity
-      && state.transcriptCursorComplete === true
-      && state.transcriptTail?.endOffset === codexBridgeOffset
-      ? {
-          transcriptPath: state.transcriptPath,
-          transcriptFileIdentity: state.transcriptFileIdentity,
-          ...(state.transcriptMaxStepIndex !== undefined ? { transcriptMaxStepIndex: state.transcriptMaxStepIndex } : {}),
-          ...(state.transcriptConsumedSteps ? { transcriptConsumedSteps: state.transcriptConsumedSteps } : {}),
-          ...(state.transcriptConsumedRecordIds ? { transcriptConsumedRecordIds: state.transcriptConsumedRecordIds } : {}),
-          transcriptTail: state.transcriptTail,
-          transcriptCursorComplete: true as const,
-          ...(state.transcriptGeneration !== undefined ? { transcriptGeneration: state.transcriptGeneration } : {}),
-          ...(state.releasedOrphanTaskIds?.length
-            ? { releasedOrphanTaskIds: [...state.releasedOrphanTaskIds] } : {}),
-        }
-      : undefined;
+    if (state.transcriptCursorComplete !== true || state.transcriptTail?.endOffset !== codexBridgeOffset) return;
+    const cursor = antigravityCursorFromState(state);
     if (!cursor || !isSameAntigravityConversation(cursor.transcriptPath, codexBridgeRolloutPath)) return;
     scheduledRecoveryMissingFrontierLogged = false;
     const frontier: AntigravityScheduledFrontierEntry = {
@@ -20802,12 +20992,18 @@ function reconcileAntigravityDaemonStateAfterAttach(rolloutPath: string): void {
     // later record (a kill confirmation, a RUNNING, a wake) is folded exactly
     // once, on top of the state as it stood at the baseline.
     const reconciled = reconcileAntigravityDaemonHistory(
-      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline },
+      rolloutPath, codexBridgeQueue.scheduledTaskIds(), { endOffset: baseline, captureCursor: !structuredBridgeDriverState },
     );
     const scanned = reconciled.state;
+    if (!structuredBridgeDriverState) {
+      // EOF attach has no journal mark. Keep the same cross-turn evidence as
+      // a live quiet flush, without replaying the previous turn's reply.
+      const quiet = clearAntigravityTranscriptTurnState(scanned);
+      if (Object.keys(quiet).length) structuredBridgeDriverState = { ...quiet, ...reconciled.baselineCursor };
+    }
     // A kill awaiting its GENERIC DONE, or a daemon launch whose RUNNING has
     // not landed, straddles the baseline: carry them so the live drain can
-    // settle them. Without either and without a live daemon, nothing to restore.
+    // settle them. Only daemon reconciliation needs to absorb historical events.
     if (!anchored && !scanned.activeDaemonTaskIds?.length && !scanned.pendingDaemonKills?.length
       && !scanned.pendingDaemonHints) return;
     const historical = reconciled.events.filter(event => {
@@ -21393,14 +21589,16 @@ async function deliverRemoteRunnerOutboundMessage(
   return result;
 }
 
-async function deliverRemoteRunnerSessionTool(
-  operation: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolOperation,
+async function runCurrentWorkerSessionTool(
+  request: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolRequest,
+  turnId: string,
   attachmentTransfer?: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'],
+  controllerOpenId?: string,
 ): Promise<import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolResult> {
   const authority = activeTurnAuthority.identity();
   if (!sessionId || !lastInitConfig
-    || operation.turnId !== currentBotmuxTurnId
-    || authority.turnId !== operation.turnId
+    || turnId !== currentBotmuxTurnId
+    || authority.turnId !== turnId
     || (authority.dispatchAttempt !== undefined
       && authority.dispatchAttempt !== currentBotmuxDispatchAttempt)) {
     return {
@@ -21409,7 +21607,7 @@ async function deliverRemoteRunnerSessionTool(
       message: 'The session tool no longer belongs to the worker\'s active turn.',
     };
   }
-  if (operation.controllerOpenId && authority.caller?.senderType !== 'bot') {
+  if (controllerOpenId && authority.caller?.senderType !== 'bot') {
     return {
       outcome: 'rejected',
       code: 'session_tool_controller_forbidden',
@@ -21437,17 +21635,28 @@ async function deliverRemoteRunnerSessionTool(
   if (pinnedConfig) env.BOTS_CONFIG = pinnedConfig;
   else delete env.BOTS_CONFIG;
 
-  return runRemoteRunnerSessionTool(operation.request, {
+  return runRemoteRunnerSessionTool(request, {
     sessionId,
-    turnId: operation.turnId,
+    turnId,
     chatId: lastInitConfig.chatId,
-    ...(operation.controllerOpenId ? { controllerOpenId: operation.controllerOpenId } : {}),
+    ...(controllerOpenId ? { controllerOpenId } : {}),
     ...(currentBotmuxDispatchAttempt !== undefined
       ? { dispatchAttempt: currentBotmuxDispatchAttempt }
       : {}),
     ...(attachmentTransfer ? { attachmentTransfer } : {}),
+    ...(request.tool === 'history' && lastInitConfig.substituteReadOnly ? { excludeDashboardHistory: true } : {}),
+    ...(request.tool === 'quoted' && lastInitConfig.substituteReadOnly
+      ? { attachmentsRoot: substituteReadOnlyAttachmentsRoot(config.session.dataDir, sessionId) }
+      : {}),
     env,
   });
+}
+
+async function deliverRemoteRunnerSessionTool(
+  operation: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolOperation,
+  attachmentTransfer?: import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolHostCapabilities['attachmentTransfer'],
+): Promise<import('./adapters/backend/remote-runner-protocol.js').RemoteRunnerSessionToolResult> {
+  return runCurrentWorkerSessionTool(operation.request, operation.turnId, attachmentTransfer, operation.controllerOpenId);
 }
 
 function submitActivityEvidenceSince(
@@ -26903,8 +27112,9 @@ function structuredBridgeIngestPath(
       // files alone cannot see turns retired without a record (Esc interrupt)
       // or pre-attach history the queue no longer owns. Measured BEFORE this
       // drain so the boundary describes prior turns, not the events being
-      // ingested now. Other drivers ignore the field.
-      openTurns: structuredBridgeIs('doubao')
+      // ingested now. Cursor uses it to drop the late error footer of a turn
+      // the queue already retired. Other drivers ignore the field.
+      openTurns: structuredBridgeIs('doubao') || structuredBridgeIs('cursor')
         ? codexBridgeQueue.peek().filter(turn => turn.started && turn.finalText === undefined).length
         : undefined,
       ownsNativeInput: structuredBridgeIs('doubao') && lastInitConfig?.adoptMode !== true
@@ -27936,24 +28146,7 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
       && completeCursorCandidates && cursorGenerations.size === 1
       && cursorIdentities.size === 1 && cursorVariants.size === 1
       ? {
-        transcriptPath: earliestCursor.transcriptPath,
-        transcriptFileIdentity: earliestCursor.transcriptFileIdentity,
-        ...(earliestCursor.transcriptMaxStepIndex !== undefined
-          ? { transcriptMaxStepIndex: earliestCursor.transcriptMaxStepIndex } : {}),
-        ...(earliestCursor.transcriptConsumedSteps
-          ? { transcriptConsumedSteps: earliestCursor.transcriptConsumedSteps } : {}),
-        ...(earliestCursor.transcriptConsumedRecordIds
-          ? { transcriptConsumedRecordIds: earliestCursor.transcriptConsumedRecordIds } : {}),
-        ...(earliestCursor.transcriptTail ? { transcriptTail: earliestCursor.transcriptTail } : {}),
-        ...(earliestCursor.transcriptCursorComplete !== undefined
-          ? { transcriptCursorComplete: earliestCursor.transcriptCursorComplete } : {}),
-        ...(earliestCursor.transcriptGeneration !== undefined
-          ? { transcriptGeneration: earliestCursor.transcriptGeneration } : {}),
-        // Released-orphan provenance is identity evidence, not replay state:
-        // restore it so a late stale task notification stays isolated after a
-        // worker restart while the CLI itself is still alive.
-        ...(earliestCursor.releasedOrphanTaskIds?.length
-          ? { releasedOrphanTaskIds: [...earliestCursor.releasedOrphanTaskIds] } : {}),
+        ...earliestCursor,
         // Only the scheduled frontier carries reconciled daemon liveness. The
         // ordinary cursor remains byte/replay evidence, never liveness proof.
         ...antigravityStateFromScheduledFrontier(scheduledFrontierEntry?.scheduledFrontier ?? {}),
@@ -27998,10 +28191,17 @@ function codexBridgeAttach(rolloutPath: string, mode: 'baseline-existing' | 'bas
           // fabricate a false turnOpen=true. Warm reattaches keep the candidate
           // provisional in driver state.
           let verifiedColdResumeFinal: { uuid: string; offset: number } | undefined;
+          const cursorHasRestartEvidence = persistedAntigravityCursor?.lastServerRestartStep !== undefined
+            || !!persistedAntigravityCursor?.foldedCommandRuns?.length
+            || !!persistedAntigravityCursor?.backgroundLaunchSteps;
           if (restorable.length > 0 && structuredBridgeIs('antigravity')
             && restartInterruptionScanEligible
             && !pendingRestartInterruption
             && preRestartBeforeMs !== undefined
+            // A later mark can contain stops or launches beyond this scan's cutoff.
+            && (recoveryPlan.fromOffset === 0 || !cursorHasRestartEvidence || recoveryEntries.some(entry =>
+              entry.antigravityCursor && frontierCursors.includes(entry.antigravityCursor)
+              && Math.max(entry.markTimeMs, entry.passedBySuccessor?.replayFloorMs ?? 0) < preRestartBeforeMs))
             && typeof drainAntigravityTranscriptForRestartScan === 'function'
             && typeof antigravityRestartTurnOpen === 'function') {
             const scan = drainAntigravityTranscriptForRestartScan(
@@ -38555,6 +38755,11 @@ function decodeCodexAppPayload(payload: string): any | undefined {
 }
 
 const CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS = 30_000;
+// Authorization can require the surviving process identity and its host
+// checkpoint. Give that phase the startup budget, then hand the same deferred
+// to the shorter exact-publication ACK timeout once it actually goes on wire.
+const CODEX_APP_MANAGED_ORIGIN_GRANT_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TEST_CODEX_APP_MANAGED_ORIGIN_GRANT_TIMEOUT_MS')
+  ?? CODEX_APP_CONTROL_STARTUP_TIMEOUT_MS;
 const CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS = parseTestMsEnv('BOTMUX_TEST_CODEX_APP_MANAGED_ORIGIN_ACK_TIMEOUT_MS')
   ?? CODEX_APP_DAEMON_PERSIST_TIMEOUT_MS;
 
@@ -38723,22 +38928,30 @@ function restoreCodexAppAttestedTurn(
 async function confirmCodexAppSubmittedOrigin(head: { turnId: string; dispatchAttempt?: number }): Promise<boolean> {
   const capability = sandboxRelayCapability;
   const ackGeneration = lastInitConfig?.managedOriginAckGeneration;
-  const exact = () => codexAppTurnDispatchQueue.head() === head
+  const grant = capability?.managedOriginGrant;
+  const exact = (candidate: SandboxRelayCapability | null) => codexAppTurnDispatchQueue.head() === head
     && currentBotmuxTurnId === head.turnId
     && currentBotmuxDispatchAttempt === head.dispatchAttempt
     && activeAuthorityMatchesMarker(head)
-    && sandboxRelayCapability === capability
-    && capability?.turnId === head.turnId
-    && capability.dispatchAttempt === head.dispatchAttempt;
-  if (!exact() || !capability) return false;
+    && !!candidate && sandboxRelayCapability === candidate
+    && candidate.turnId === head.turnId
+    && candidate.dispatchAttempt === head.dispatchAttempt;
+  if (!capability || !exact(capability)) return false;
   // Absence means an old daemon: preserve the previous handshake instead of
   // waiting forever. A negotiated publication without a promise is malformed
   // or failed before IPC and must not acquire an implicit compatibility pass.
   if (ackGeneration === undefined) return true;
-  if (!capability.applied || !await capability.applied) return false;
-  // The daemon ACK and this await may cross an operator action or a worker
-  // replacement. Only the exact same still-current publication may proceed.
-  return lastInitConfig?.managedOriginAckGeneration === ackGeneration && exact();
+  const applied = capability.applied;
+  if (!applied || !await applied) return false;
+  // The daemon ACK and this await may cross an operator action, token rotation
+  // or a worker replacement. A recovered deferred may continue onto its exact
+  // authorized token; every other publication must remain the same object.
+  const current = sandboxRelayCapability;
+  const continued = grant
+    ? current?.managedOriginGrant === grant && current.applied === applied
+      && current.token === grant.capability
+    : current === capability;
+  return lastInitConfig?.managedOriginAckGeneration === ackGeneration && continued && exact(current);
 }
 
 // A signed submission is a runner dequeue, not proof of native acceptance.
@@ -38861,6 +39074,14 @@ async function handleTrustedCodexAppMarker(
       ...(typeof payload.reasoningEffort === 'string' ? { reasoningEffort: payload.reasoningEffort } : {}),
       ...(mode !== undefined ? { mode } : {}),
     });
+    return true;
+  }
+  if (kind === 'runtime' && lastInitConfig?.cliId === 'linbo' && cliAdapter?.runnerFramedInput) {
+    if ((payload.threadId !== undefined
+      && (typeof payload.threadId !== 'string'
+        || (lastInitConfig.cliSessionId && payload.threadId !== lastInitConfig.cliSessionId)))
+      || typeof payload.model !== 'string' || !payload.model.trim() || payload.model.length > 256) return false;
+    publishActiveRuntime({ model: payload.model.trim() });
     return true;
   }
   if ((kind === 'effort_result' || kind === 'config_result') && lastInitConfig?.cliId === 'atomcode') {
@@ -53000,6 +53221,7 @@ async function spawnCliBody(
   // lastInitConfig for the whole generation and must not stay 'transcript'
   // while the new spawn prompts for `botmux send`.
   if (cfg.replyDelivery === 'transcript'
+      && !(isCodexAppCliId(cfg.cliId) && cfg.substituteReadOnly)
       && !supportsTranscriptReplyDeliveryForBot(cfg.cliId, {
         sandbox: sandboxMode,
         env: cfg.env,
@@ -54976,7 +55198,7 @@ async function spawnCliBody(
   activeClaudeStateJsonPath = cliAdapter.claudeDataDir
     ? (willRedirectCliData && claudeDataDir ? join(claudeDataDir, '.claude.json') : cliAdapter.claudeStateJsonPath)
     : undefined;
-  const perBotInjectEnv = cfg.substituteReadOnly
+  const perBotInjectEnv = cfg.substituteReadOnly && cfg.cliId === 'claude-code'
     ? readSubstituteClaudeProviderEnv({
         settingsPath: join(claudeProfileSettingsDir, 'settings.json'),
         botEnv: botInjectedEnv(harnessEnv, cfg.envPolicy, cfg.protectedMcpPolicy),
@@ -55399,6 +55621,7 @@ async function spawnCliBody(
     ...(antigravityStateDir ? { antigravityStateDir } : {}),
     ...(antigravityReattachCliVersion ? { reattachCliVersion: antigravityReattachCliVersion } : {}),
     workingDir: buildArgsWorkingDir,
+    resumeInWorkingDir: cfg.resumeInWorkingDir && !willReattachPersistent,
     resumeSessionId: effectiveCliSessionId,
     onResumeTarget: target => { nativeResumeTarget = target; },
     quietResume: codexAutoUpgrade?.stage === 'restoring',
@@ -58694,6 +58917,15 @@ async function spawnCliBody(
       if (runtime) runtime.env[CODEX_APP_CONTROL_BOOTSTRAP_ENV] = codexAppControlBootstrapPathForSpawn;
     }
     if (!cfg.adoptMode && !willReattachPersistent && !isRemoteBackendType(effectiveBackendType)) {
+      // The shared service belongs outside the pane's KillMode=control-group
+      // scope. Never pre-launch a sandboxed client on the host.
+      if (process.platform === 'linux' && cfg.cliId === 'opencode2' && !sandboxRequested
+        && !cfg.wrapperCli?.trim() && !runtime && !cfg.existingAppServerEndpoint && !cfg.sharedServer
+        && usesOpenCode2Service(cfg.cliVersion, args)) {
+        await startOpenCode2SharedService({
+          cliPath: cliAdapter.resolvedBin, env: process.env, paneEnv: { ...childEnv, ...perBotInjectEnv },
+        });
+      }
       // Wrap the command executed INSIDE the pane, not `tmux new-session`.
       // The shared tmux server keeps its own cgroup while the owned CLI and all
       // of its command descendants enter this per-session scope.
@@ -63998,6 +64230,7 @@ var wsHasWrite=null;
 // 规则：只在**本连接的第一帧**上尝试，且要求整帧精确匹配。PTY 里跑的进程打出一模
 // 一样的字节也翻不动权限——它永远不可能是第一帧。
 var _wbDecodeWriteFrame=${decodeTerminalWriteFrameSource};
+var _wbReconnect=${WEB_TERMINAL_RECONNECT_SOURCE};
 // 复制面板的取字、快捷指令的默认列表 / 校验 / 按键记法，同样是一份源码两处跑：
 // 见 core/web-terminal-text.ts 与 core/web-terminal-quick-commands.ts。
 var _wbBufferText=${terminalBufferTextSource};
@@ -64744,7 +64977,7 @@ if(typeof ResizeObserver!=='undefined'){
     if(m){try{_clipBuf=new TextDecoder().decode(Uint8Array.from(atob(m[1]),function(c){return c.charCodeAt(0)}));if(_clipBuf)_wbCopyFromTerminal(_clipBuf)}catch(ex){}}
     term.write(data,_settleInitialBottom);
   };
-  ws.onclose=function(){
+  ws.onclose=function(ev){
     ws_=null;el.textContent='disconnected';el.className='err';_wbHideBytes();
     // 关闭当下就把这条连接的写权限退回未知：先复位首帧标志（重连后要等新首帧才恢复
     // 结论），再 _wbSetWsWrite(null) —— 它同时收起输入（term.onData/toolbar/_fwdScroll
@@ -64752,7 +64985,7 @@ if(typeof ResizeObserver!=='undefined'){
     // 到 2 秒后重连的空窗里，页面仍以上一条连接的旧判定放行输入、父页也还显示旧的可写。
     _wbFirstFrame=true;_wbSetWsWrite(null);
     _wbQuickAbort();
-    setTimeout(connect,2000);
+    _wbReconnect(ev.code,connect);
   };
   ws.onerror=function(){ws.close()};
 })();
@@ -69603,6 +69836,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     }
 
     case 'runtime_binding_aborted_ack': {
+      refuseManagedOriginGrantForBinding(msg.bindingId);
       workerSessionEventScope?.confirmAbortedStart(msg.bindingId);
       break;
     }
@@ -69611,6 +69845,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       break;
     }
     case 'runtime_binding_refused': {
+      refuseManagedOriginGrantForBinding(msg.bindingId);
       workerSessionEventScope?.refuseBinding(msg.bindingId);
       break;
     }
@@ -69628,6 +69863,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
     case 'runtime_contract_assigned': {
       const scope = workerSessionEventScope;
       if (scope && !scope.bindingSharesCurrentProcess(msg.bindingId)) break;
+      if (msg.mayExecute === false) refuseManagedOriginGrantForBinding(msg.bindingId);
       scope?.assign(msg.bindingId, msg.runtime);
       const assignedBinding = scope?.bindingById(msg.bindingId) ?? scope?.currentBinding();
       const authorizationWasPending = assignedBinding?.authorizationPending === true;
@@ -71995,6 +72231,9 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
         break;
       }
       log('Suspend requested');
+      // Notify viewers before backend teardown can close their terminal sockets.
+      const terminalClosed = wss && closeSuspendedTerminal(wss, msg.willReplace === true);
+      wss = null;
       // suspendWorker sends this only AFTER its exact backing kill + missing
       // proof. An observation worker must not require that retired CLI to be
       // live again, or acquire fresh destructive authority over a successor.
@@ -72047,6 +72286,7 @@ async function handleContractDaemonMessage(raw: unknown, handle?: unknown): Prom
       if (sandboxStopWatcher) { try { sandboxStopWatcher(); } catch { /* */ } sandboxStopWatcher = null; }
       sandboxCleanup = null;           // drop the ref WITHOUT calling it (keep the tree)
       sandboxTeardownDone = true;      // make the process.on('exit') hook a no-op
+      await terminalClosed;
       cleanup();
       process.exit(0);
     }
@@ -72428,6 +72668,7 @@ function teardownSandboxBestEffort(): void {
   }
   sandboxCleanup = null;
   unlinkManagedOriginCapabilityFiles(sandboxRelayCapability);
+  settleManagedOriginGrant(sandboxRelayCapability?.managedOriginGrant, false);
   sandboxRelayCapability = null;
   sandboxPolicyCapability = null;
   if (seatbeltProfilePath) { try { unlinkSync(seatbeltProfilePath); } catch { /* */ } seatbeltProfilePath = null; }

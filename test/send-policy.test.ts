@@ -4,6 +4,8 @@ import {
   shouldSuppressImplicitReplyTarget,
   shouldDropAfterTheFactTopicQuote,
   validateMentionDecision,
+  validateCrossThreadRouteDecision,
+  validateCrossThreadAnchorLanded,
   classifyMentionIdentifiers,
   outsidersForMembership,
   mentionBackAmbiguity,
@@ -630,5 +632,134 @@ describe('core --diff policy', () => {
       expect(diffUsageError({ ...defaults, [option]: true })).toEqual(expect.any(String));
     }
     expect(diffUsageError({ ...defaults, requested: false, mediaRequested: true })).toBeNull();
+  });
+});
+
+describe('validateCrossThreadRouteDecision', () => {
+  const sameChatOrigin = {
+    sourceChatId: 'oc_group_a',
+    followedChatId: 'oc_group_a',
+    followedRootMessageId: 'om_followed_topic',
+  };
+  const crossChatOrigin = {
+    sourceChatId: 'oc_group_a',
+    followedChatId: 'oc_group_b',
+    followedRootMessageId: 'om_followed_b',
+  };
+  const base = {
+    enabled: true,
+    sessionChatId: 'oc_group_a',
+    sessionRootMessageId: 'om_origin_root',
+    sessionScope: 'thread' as const,
+    replyOrigin: false,
+    toSession: false,
+    sendTopLevel: false,
+  };
+
+  it('blocks bare send on same-chat followed-thread turn with actionable choices', () => {
+    const res = validateCrossThreadRouteDecision({ ...base, crossChatOrigin: sameChatOrigin });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error).toContain('om_followed_topic');
+      expect(res.error).toContain('--reply-origin');
+      expect(res.error).toContain('--into om_followed_topic');
+      expect(res.error).toContain('--to-session');
+      expect(res.error).toContain('BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false');
+    }
+  });
+
+  it('blocks bare send on cross-chat followed-thread turn with chat + topic guidance', () => {
+    const res = validateCrossThreadRouteDecision({ ...base, crossChatOrigin });
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error).toContain('oc_group_b');
+      expect(res.error).toContain('om_followed_b');
+      expect(res.error).toContain('--chat-id oc_group_b --into om_followed_b');
+      expect(res.error).toContain('--reply-origin');
+      expect(res.error).toContain('--to-session');
+    }
+  });
+
+  it('expands --reply-origin to same-chat --into only and cross-chat --chat-id + --into', () => {
+    expect(validateCrossThreadRouteDecision({
+      ...base, crossChatOrigin: sameChatOrigin, replyOrigin: true,
+    })).toEqual({
+      ok: true,
+      resolvedRoute: { sendInto: 'om_followed_topic' },
+    });
+    expect(validateCrossThreadRouteDecision({
+      ...base, crossChatOrigin, replyOrigin: true,
+    })).toEqual({
+      ok: true,
+      resolvedRoute: { overrideChatId: 'oc_group_b', sendInto: 'om_followed_b' },
+    });
+  });
+
+  it('allows explicit --to-session, --into, --chat-id, --top-level, or --reply-to', () => {
+    for (const override of [
+      { toSession: true },
+      { sendInto: 'om_followed_topic' },
+      { overrideChatId: 'oc_group_b' },
+      { sendTopLevel: true },
+      { explicitReplyTo: 'om_msg' },
+    ]) {
+      expect(validateCrossThreadRouteDecision({
+        ...base, crossChatOrigin, ...override,
+      })).toEqual({ ok: true });
+    }
+  });
+
+  it('counts --quote as a decision only in chat scope and when the send path honors quote', () => {
+    // Thread-scope sessions never apply resolveQuoteTarget: the quote is dropped
+    // and the send stays on the session topic, so it must not bypass the gate.
+    expect(validateCrossThreadRouteDecision({
+      ...base, crossChatOrigin, explicitQuote: 'om_msg',
+    })).toMatchObject({ ok: false });
+    expect(validateCrossThreadRouteDecision({
+      ...base, sessionScope: 'chat', crossChatOrigin, explicitQuote: 'om_msg',
+    })).toEqual({ ok: true });
+    // Voice bubbles bypass the quote path even in chat scope.
+    expect(validateCrossThreadRouteDecision({
+      ...base, sessionScope: 'chat', crossChatOrigin, explicitQuote: 'om_msg', quoteRouteSupported: false,
+    })).toMatchObject({ ok: false });
+    // Another explicit route still decides even when quote is unsupported.
+    expect(validateCrossThreadRouteDecision({
+      ...base, sessionScope: 'chat', crossChatOrigin, explicitQuote: 'om_msg', quoteRouteSupported: false, sendInto: 'om_x',
+    })).toEqual({ ok: true });
+  });
+
+  it('late anchor check rejects a --quote that was resolved away (not effective)', () => {
+    expect(validateCrossThreadAnchorLanded({
+      enabled: true, exempt: false, crossChatOrigin,
+      sessionScope: 'chat', sessionRootMessageId: 'oc_test',
+      explicitSessionChoice: false, quoteUsed: true, quoteEffective: false,
+    })).toMatchObject({ ok: false });
+    expect(validateCrossThreadAnchorLanded({
+      enabled: true, exempt: false, crossChatOrigin,
+      sessionScope: 'chat', explicitSessionChoice: false, quoteUsed: true, quoteEffective: true,
+    })).toEqual({ ok: true });
+    expect(validateCrossThreadAnchorLanded({
+      enabled: true, exempt: false, crossChatOrigin,
+      explicitSessionChoice: true, quoteUsed: true, quoteEffective: false,
+    })).toEqual({ ok: true });
+    expect(validateCrossThreadAnchorLanded({
+      enabled: true, exempt: false, crossChatOrigin,
+      explicitSessionChoice: false, quoteUsed: false, quoteEffective: false,
+    })).toEqual({ ok: true });
+  });
+
+  it('rejects --reply-origin on normal turns and exempt sends, and rejects conflicting flags even when gate is off', () => {
+    expect(validateCrossThreadRouteDecision({ ...base, replyOrigin: true }).ok).toBe(false);
+    expect(validateCrossThreadRouteDecision({ ...base, crossChatOrigin, replyOrigin: true, exempt: true }).ok).toBe(false);
+    expect(validateCrossThreadRouteDecision({ ...base, enabled: false, crossChatOrigin, replyOrigin: true, toSession: true }).ok).toBe(false);
+    expect(validateCrossThreadRouteDecision({ ...base, enabled: false, crossChatOrigin, replyOrigin: true, sendInto: 'om_x' }).ok).toBe(false);
+    expect(validateCrossThreadRouteDecision({ ...base, enabled: false, crossChatOrigin, toSession: true, sendTopLevel: true }).ok).toBe(false);
+  });
+
+  it('allows normal turns, exempt turns, --to-session no-op on normal turns, and kill-switch bypass', () => {
+    expect(validateCrossThreadRouteDecision({ ...base })).toEqual({ ok: true });
+    expect(validateCrossThreadRouteDecision({ ...base, toSession: true })).toEqual({ ok: true });
+    expect(validateCrossThreadRouteDecision({ ...base, crossChatOrigin, exempt: true })).toEqual({ ok: true });
+    expect(validateCrossThreadRouteDecision({ ...base, crossChatOrigin, enabled: false })).toEqual({ ok: true });
   });
 });

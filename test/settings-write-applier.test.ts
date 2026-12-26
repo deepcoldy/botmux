@@ -29,6 +29,7 @@ import {
 import { config } from '../src/config.js';
 import { validateGlobalTaskRoutingConfig } from '../src/core/task-routing/model.js';
 import { normalizeOpenApiBaseUrl } from '../src/im/lark/open-api-base-url.js';
+import { personalSubstituteRevision } from '../src/core/personal-substitute-revision.js';
 import {
   applySettingsWrite,
   resolveGroupCreationSettings,
@@ -1706,6 +1707,21 @@ describe('applySettingsWrite — hostOverloadAlert', () => {
 });
 
 describe('applySettingsWrite — personalSubstitute', () => {
+  it('requires an explicit switch to remove the daily restriction and keeps it on unrelated edits', async () => {
+    const activeHours = { enabled: true, start: '21:00', end: '10:00' };
+    const original = { enabled: false, activeHours };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    for (const bad of [null, { start: '20:00' }]) {
+      expect((await applySettingsWrite({ personalSubstitute: { activeHours: bad } }, deps)).ok).toBe(false);
+    }
+    expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+    expect((await applySettingsWrite({ personalSubstitute: { enableDm: false } }, deps)).ok).toBe(true);
+    expect(deps.updateGlobalConfigBlock).toHaveReturnedWith({ ...original, enableDm: false });
+    const disabled = { ...activeHours, enabled: false };
+    expect((await applySettingsWrite({ personalSubstitute: { activeHours: disabled } }, deps)).ok).toBe(true);
+    expect(deps.updateGlobalConfigBlock).toHaveReturnedWith({ ...original, activeHours: disabled });
+  });
+
   it('validates and persists the full machine-wide policy', async () => {
     const deps = makeDeps();
     const personalSubstitute = {
@@ -1713,6 +1729,7 @@ describe('applySettingsWrite — personalSubstitute', () => {
       targetBotAppId: 'cli_target',
       targets: [{ openId: 'ou_owner' }],
       enableGroup: true,
+      alwaysOnChats: ['oc_example'],
       enableDm: false,
       requireMention: true,
       triggerPrefixes: ['/ai', '!ai'],
@@ -1727,6 +1744,24 @@ describe('applySettingsWrite — personalSubstitute', () => {
     expect(composedLockedBlock(deps, 'personalSubstitute')).toEqual(personalSubstitute);
   });
 
+  it('checks the editor revision again under the write lock and never persists it', async () => {
+    const original = { enabled: false, ownerCommandChats: ['oc_group'] };
+    const revision = personalSubstituteRevision(original);
+    const patch = { personalSubstitute: { revision, ownerCommandEnabled: false } };
+    const deps = makeDeps({ readGlobalConfig: () => ({ personalSubstitute: original }) });
+    expect((await applySettingsWrite(patch, deps)).ok).toBe(true);
+    expect(deps.updateGlobalConfigBlock).toHaveReturnedWith({ ...original, ownerCommandEnabled: false });
+    let reads = 0;
+    const racing = makeDeps({ readGlobalConfig: () => ({
+      personalSubstitute: ++reads === 1 ? original : { ...original, ownerSendSignature: 'new' },
+    }) });
+    expect(await applySettingsWrite(patch, racing)).toEqual({ ok: false, error: 'personalSubstitute_config_changed' });
+    expect(racing.updateGlobalConfigBlock).not.toHaveReturned();
+    expect(await applySettingsWrite({ personalSubstitute: {
+      ownerSendSignature: 'old', triggerPrefixes: ['/ai'], dutyMode: { enabled: false },
+    } }, racing)).toEqual({ ok: false, error: 'personalSubstitute_config_changed' });
+  });
+
   it('rejects prefix/command conflicts and invalid prompt controls without writing', async () => {
     const deps = makeDeps();
     expect(await applySettingsWrite({
@@ -1736,6 +1771,45 @@ describe('applySettingsWrite — personalSubstitute', () => {
       personalSubstitute: { enabled: false, customPrompt: 'bad\u0000prompt' },
     }, deps)).toEqual({ ok: false, error: 'invalid_personalSubstitute_customPrompt' });
     expect(deps.updateGlobalConfigBlock).not.toHaveBeenCalled();
+  });
+
+  it('persists an explicit empty trigger prefix list while keeping prefix switch preferences', async () => {
+    const existing = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      triggerPrefixes: ['/ai', '!ai'],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ personalSubstitute: existing })) });
+    const result = await applySettingsWrite({
+      personalSubstitute: { triggerPrefixes: [] },
+    }, deps);
+    expect(result.ok).toBe(true);
+    expect(composedLockedBlock(deps, 'personalSubstitute')).toMatchObject({
+      ...existing,
+      triggerPrefixes: [],
+      groupRequirePrefix: true,
+      dmRequirePrefix: true,
+    });
+  });
+
+  it('does not backfill triggerPrefixes when a legacy block omits the field', async () => {
+    const existing = {
+      enabled: true,
+      targetBotAppId: 'cli_target',
+      targets: [{ openId: 'ou_owner' }],
+      groupRequirePrefix: true,
+    };
+    const deps = makeDeps({ readGlobalConfig: vi.fn(() => ({ personalSubstitute: existing })) });
+    const result = await applySettingsWrite({
+      personalSubstitute: { customPrompt: 'Updated' },
+    }, deps);
+    expect(result.ok).toBe(true);
+    const block = composedLockedBlock(deps, 'personalSubstitute');
+    expect(block).toMatchObject({ ...existing, customPrompt: 'Updated' });
+    expect(block).not.toHaveProperty('triggerPrefixes');
   });
 
   it('merges a partial duty edit with the persisted target and rules', async () => {

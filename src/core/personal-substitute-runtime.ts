@@ -2,9 +2,11 @@ import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarge
 import { readGlobalConfig } from '../global-config.js';
 import { logger } from '../utils/logger.js';
 import { normalizeOwnerSendSignature } from './owner-send-signature.js';
+import { matchesPersonalSignature } from './personal-substitute-signature.js';
 import {
   DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
-  DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES,
+  DEFAULT_OWNER_COMMAND_PREFIXES,
+  effectivePersonalSubstituteTriggerPrefixes,
   type PersonalSubstituteGlobalConfig,
 } from './personal-substitute-config.js';
 
@@ -155,7 +157,8 @@ export function isSignedPersonalSubstituteMessage(
   const signature = normalizeOwnerSendSignature(
     mode?.personalSubstitute?.ownerSendSignature ?? DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE,
   );
-  return hasOwnerSendSignatureSuffix(text, signature);
+  return hasOwnerSendSignatureSuffix(text, signature)
+    || matchesPersonalSignature(text, signature);
 }
 
 export interface PersonalSubstitutePrefixMatch {
@@ -170,7 +173,7 @@ export function matchPersonalSubstitutePrefix(
   configuredPrefixes?: string[],
 ): PersonalSubstitutePrefixMatch | undefined {
   const text = rawText.trimStart();
-  const prefixes = configuredPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+  const prefixes = effectivePersonalSubstituteTriggerPrefixes({ triggerPrefixes: configuredPrefixes });
   for (const prefix of [...prefixes].sort((a, b) => b.length - a.length)) {
     if (!text.toLowerCase().startsWith(prefix.toLowerCase())) continue;
     const rest = text.slice(prefix.length);
@@ -178,6 +181,22 @@ export function matchPersonalSubstitutePrefix(
     return { prefix, text: rest.trimStart() };
   }
   return undefined;
+}
+
+/** Group policy with the @mention requirement explicitly disabled and an
+ * explicitly empty prefix list: every supported message is a mentionless
+ * personal-substitute candidate. A missing triggerPrefixes field keeps the
+ * legacy defaults and therefore never enters this mode. Admission is still
+ * decided by {@link evaluatePersonalSubstituteGate}; callers must hard-silence
+ * a rejected candidate instead of letting it fall through to ordinary Bot
+ * routing (parity with an explicit prefix candidate). */
+export function isUnprefixedMentionlessCandidate(
+  config: Pick<PersonalSubstituteGlobalConfig, 'requireMention' | 'enableGroup' | 'triggerPrefixes'>,
+): boolean {
+  return config.requireMention === false
+    && config.enableGroup !== false
+    && Array.isArray(config.triggerPrefixes)
+    && config.triggerPrefixes.length === 0;
 }
 
 export function isPersonalSubstituteDutyActive(
@@ -188,13 +207,19 @@ export function isPersonalSubstituteDutyActive(
 }
 
 /** External evidence is deliberately independent of the optional internal
- * read-only preset: allowing external chats never unlocks cross-session reads. */
+ * read-only preset: allowing external chats never unlocks cross-session reads.
+ * Only authenticated owner identity can exempt an internal turn; callers must
+ * pass ownerSender:false when that evidence is unavailable. */
 export function personalSubstituteTrustAdmission(
   config: PersonalSubstituteGlobalConfig,
   trust: { external: boolean },
+  options: { ownerSender: boolean },
 ): { allow: false } | { allow: true; readOnly: boolean } {
   if (config.allowExternal !== true && trust.external) return { allow: false };
-  return { allow: true, readOnly: config.readOnlyTools !== false || trust.external };
+  return {
+    allow: true,
+    readOnly: trust.external || (!options.ownerSender && config.readOnlyTools !== false),
+  };
 }
 
 export type PersonalSubstituteGateReason =
@@ -206,6 +231,7 @@ export type PersonalSubstituteGateReason =
   | 'sender_ignored'
   | 'signed_owner_message'
   | 'mention_required'
+  | 'outside_active_hours'
   | 'prefix_required'
   | 'keyword_miss'
   | 'manual_pause'
@@ -256,6 +282,32 @@ function denied(
   return { ok: false, reason, explicitPrefix, dutyActive };
 }
 
+// Accept one or two full/half-width bangs. Reject longer runs even when spaced.
+const OWNER_COMMAND_PREFIX = /^[!！](?:\s*[!！])?(?!\s*[!！])/u;
+
+function acceptsOwnerPrefix(text: string, prefixes?: string[]): boolean {
+  const bang = text.trimStart().match(OWNER_COMMAND_PREFIX)?.[0].replace(/\s/g, '');
+  if (!bang) return false;
+  const allowed: readonly string[] = prefixes ?? DEFAULT_OWNER_COMMAND_PREFIXES;
+  // Mixed-width double bangs remain aliases when both variants are enabled.
+  return allowed.includes(bang) || (bang.length === 2 && allowed.includes('!!') && allowed.includes('！！'));
+}
+
+/** Only the sole platform owner can address their own read-only substitute
+ * with a leading bang. Recheck the app-scoped sender and chat at admission. */
+export function matchesOwnerCommand(
+  mode: EffectiveSubstituteMode | undefined, chatId: string, senderType: string | undefined,
+  openId: string | undefined, text: string,
+): boolean {
+  const config = mode?.personalSubstitute;
+  return !!mode && config?.transport === 'platform' && config.readOnlyTools !== false
+    && config.ownerCommandEnabled !== false
+    && config.ownerCommandChats?.includes(chatId) === true
+    && senderType === 'user' && !!openId && mode.targets.length === 1
+    && mode.targets[0].openId === openId && !mode.targets[0].appId
+    && acceptsOwnerPrefix(text, config.ownerCommandPrefixes);
+}
+
 /** Single runtime rule table shared by initial admission and the post-async
  * revalidation. Manual pause and the blocklist precede every relaxation. */
 export function evaluatePersonalSubstituteGate(
@@ -288,19 +340,40 @@ export function evaluatePersonalSubstituteGate(
   const ownerSender = isPersonalSubstituteOwnerSender(mode, sender);
   if (ownerSender && config.ignoreMentionsBetweenTargets === true) return denied('sender_ignored');
 
-  const prefix = matchPersonalSubstitutePrefix(input.text, config.triggerPrefixes);
+  const ownerCommand = input.chatType === 'group' && !input.targetMentioned
+    && matchesOwnerCommand(mode, input.chatId, sender.senderType, sender.openId, input.text);
+  const hours = config.activeHours;
+  const alwaysOnGroup = input.chatType === 'group' && matchesChat(config.alwaysOnChats);
+  if (hours?.enabled && !ownerCommand && !alwaysOnGroup) {
+    // Use the gate clock for both initial admission and queued work, independent of host TZ.
+    const local = new Date(input.now + 8 * 60 * 60 * 1000).toISOString().slice(11, 16);
+    const active = [hours, ...(hours.additional ?? [])].some(({ start, end }) =>
+      start > end ? local >= start || local < end : local >= start && local < end);
+    if (!active) return denied('outside_active_hours');
+  }
+  // An explicit empty list disables prefix matching; a missing field keeps the
+  // legacy defaults. group/dmRequirePrefix are preferences that only apply
+  // while at least one trigger prefix is configured.
+  const effectivePrefixes = effectivePersonalSubstituteTriggerPrefixes(config);
+  const configuredPrefix = matchPersonalSubstitutePrefix(input.text, effectivePrefixes);
+  const prefix = ownerCommand
+    ? configuredPrefix ?? { text: input.text.trimStart().replace(OWNER_COMMAND_PREFIX, '').trim() }
+    : configuredPrefix;
   const explicitPrefix = !!prefix;
   const dutyActive = isPersonalSubstituteDutyActive(config.dutyMode, input.now);
-  if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned) {
+  if (ownerSender && effectivePrefixes.length === 0 && !ownerCommand) {
+    return denied('sender_ignored', false, dutyActive);
+  }
+  if (input.chatType === 'group' && config.requireMention !== false && !input.targetMentioned && !ownerCommand) {
     return denied('mention_required', explicitPrefix, dutyActive);
   }
   const trusted = !!senderOpenId && config.trustedSenderOpenIds?.includes(senderOpenId);
   const dutyPrefixBypass = input.chatType === 'group'
     ? dutyActive && config.dutyMode?.allowMentionWithoutPrefix === true && input.targetMentioned
     : dutyActive && config.dutyMode?.allowDmWithoutPrefix === true;
-  const prefixRequired = input.chatType === 'group'
+  const prefixRequired = effectivePrefixes.length > 0 && (input.chatType === 'group'
     ? config.groupRequirePrefix !== false
-    : config.dmRequirePrefix !== false;
+    : config.dmRequirePrefix !== false);
   if (prefixRequired && !prefix && !trusted && !dutyPrefixBypass) {
     return denied('prefix_required', false, dutyActive);
   }
@@ -312,7 +385,7 @@ export function evaluatePersonalSubstituteGate(
     && input.now - input.ownerSpokeAt < pauseMinutes * 60_000;
   const explicitPresenceBypass = config.explicitPrefixBypassesPresencePause !== false
     && explicitPrefix && (input.chatType === 'p2p' || input.targetMentioned);
-  if (presencePaused && !explicitPresenceBypass) {
+  if (presencePaused && !ownerCommand && !explicitPresenceBypass) {
     return denied('owner_presence_pause', explicitPrefix, dutyActive);
   }
 

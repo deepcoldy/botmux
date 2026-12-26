@@ -6,8 +6,18 @@ import { normalizeSubstituteMode } from '../services/substitute-mode-normalize.j
 export const PERSONAL_SUBSTITUTE_PROMPT_MAX = 4_000;
 export const PERSONAL_SUBSTITUTE_PREFIX_MAX = 32;
 export const PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES = 1_440;
+export const DEFAULT_OWNER_COMMAND_PREFIXES = ['!', '！', '!!', '！！'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES = ['/ai', '!ai'] as const;
 export const DEFAULT_PERSONAL_SUBSTITUTE_OWNER_SEND_SIGNATURE = '本条消息由AI回答';
+
+/** Effective trigger tokens for storage projection and runtime admission.
+ * An explicit empty list is a supported "no prefix" policy and must survive
+ * every read; only a missing field falls back to the legacy defaults. */
+export function effectivePersonalSubstituteTriggerPrefixes(
+  config: Pick<PersonalSubstituteGlobalConfig, 'triggerPrefixes'> | undefined,
+): string[] {
+  return config?.triggerPrefixes ?? [...DEFAULT_PERSONAL_SUBSTITUTE_TRIGGER_PREFIXES];
+}
 
 export interface PersonalSubstituteDutyMode {
   enabled: boolean;
@@ -27,6 +37,28 @@ export function personalSubstituteTransport(
   return config?.transport ?? 'plugin';
 }
 
+export interface PersonalSubstituteHours {
+  enabled: boolean;
+  /** Daily wall clock times in Beijing (UTC+8), end exclusive. */
+  start: string;
+  end: string;
+  additional?: Array<{ start: string; end: string }>;
+}
+
+export function validPersonalSubstituteHours(value: unknown): value is PersonalSubstituteHours {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const { enabled, additional } = value as Partial<PersonalSubstituteHours>;
+  const clock = /^(?:[01]\d|2[0-3]):[0-5]\d$/;
+  const valid = (range: unknown) => {
+    if (!range || typeof range !== 'object' || Array.isArray(range)) return false;
+    const { start, end } = range as Partial<PersonalSubstituteHours>;
+    return typeof start === 'string' && clock.test(start)
+      && typeof end === 'string' && clock.test(end) && start !== end;
+  };
+  return typeof enabled === 'boolean' && valid(value)
+    && (additional === undefined || (Array.isArray(additional) && additional.every(valid)));
+}
+
 export interface PersonalSubstituteGlobalConfig {
   enabled: boolean;
   /** Owner-message transport. Missing is the legacy plugin bridge. */
@@ -36,6 +68,11 @@ export interface PersonalSubstituteGlobalConfig {
   enableDm?: boolean;
   chatScope?: 'all' | 'allowlist' | 'blocklist';
   chats?: string[];
+  /** Exempts groups only from the daily time window, never from scope or mention checks. */
+  alwaysOnChats?: string[];
+  ownerCommandChats?: string[];
+  ownerCommandEnabled?: boolean;
+  ownerCommandPrefixes?: string[];
   excludedChats?: string[];
   allowExternal?: boolean;
   targets?: SubstituteTarget[];
@@ -51,6 +88,7 @@ export interface PersonalSubstituteGlobalConfig {
   trustedSenderOpenIds?: string[];
   ignoredSenderOpenIds?: string[];
   ignoreMentionsBetweenTargets?: boolean;
+  activeHours?: PersonalSubstituteHours;
   dutyMode?: PersonalSubstituteDutyMode;
   ownerPresencePauseMinutes?: number;
   explicitPrefixBypassesPresencePause?: boolean;
@@ -62,12 +100,12 @@ export interface PersonalSubstituteGlobalConfig {
 }
 
 export const PERSONAL_SUBSTITUTE_CONFIG_KEYS = [
-  'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats',
-  'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
+  'enabled', 'transport', 'targetBotAppId', 'enableGroup', 'enableDm', 'chatScope', 'chats', 'alwaysOnChats',
+  'ownerCommandChats', 'ownerCommandEnabled', 'ownerCommandPrefixes', 'excludedChats', 'allowExternal', 'targets', 'replyMode', 'topicGroups',
   'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
   'triggerPrefixes', 'groupRequirePrefix', 'dmRequirePrefix', 'keywords',
   'trustedSenderOpenIds', 'ignoredSenderOpenIds', 'ignoreMentionsBetweenTargets',
-  'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
+  'activeHours', 'dutyMode', 'ownerPresencePauseMinutes', 'explicitPrefixBypassesPresencePause',
   'pauseCommand', 'resumeCommand', 'customPrompt', 'ownerSendSignature', 'readOnlyTools',
 ] as const;
 
@@ -155,7 +193,7 @@ export function normalizePersonalSubstituteConfig(
     'enableGroup', 'enableDm', 'allowExternal', 'topicGroups',
     'topicActiveSessionTrigger', 'disableControlCard', 'requireMention',
     'groupRequirePrefix', 'dmRequirePrefix', 'ignoreMentionsBetweenTargets',
-    'explicitPrefixBypassesPresencePause', 'readOnlyTools',
+    'explicitPrefixBypassesPresencePause', 'readOnlyTools', 'ownerCommandEnabled',
   ] as const) {
     read(key, typeof input[key] === 'boolean' ? input[key] as boolean : undefined, value => { out[key] = value; });
   }
@@ -163,13 +201,17 @@ export function normalizePersonalSubstituteConfig(
     ? input.chatScope : undefined, value => { out.chatScope = value; });
   read<'thread' | 'quote'>('replyMode', input.replyMode === 'thread' || input.replyMode === 'quote' ? input.replyMode : undefined,
     value => { out.replyMode = value; });
-  for (const key of ['chats', 'excludedChats', 'keywords'] as const) {
+  for (const key of ['chats', 'alwaysOnChats', 'ownerCommandChats', 'excludedChats', 'keywords'] as const) {
     read(key, normalizeStringList(input[key], key === 'keywords' ? { caseInsensitiveDedupe: true } : {}),
       value => { out[key] = value; });
   }
   for (const key of ['trustedSenderOpenIds', 'ignoredSenderOpenIds'] as const) {
     read(key, normalizeStringList(input[key], { openIds: true }), value => { out[key] = value; });
   }
+  read('ownerCommandPrefixes', normalizeStringList(input.ownerCommandPrefixes), value => {
+    if (value.some(prefix => !/^[!！]{1,2}$/u.test(prefix))) fail('invalid_personalSubstitute_ownerCommandPrefixes');
+    out.ownerCommandPrefixes = value;
+  });
   read('targets', normalizeTargets(input.targets), value => { out.targets = value; });
   read('triggerPrefixes', normalizeStringList(input.triggerPrefixes, { maxItemLength: PERSONAL_SUBSTITUTE_PREFIX_MAX }),
     value => {
@@ -183,6 +225,11 @@ export function normalizePersonalSubstituteConfig(
     && input.ownerPresencePauseMinutes <= PERSONAL_SUBSTITUTE_OWNER_PRESENCE_MAX_MINUTES
     ? input.ownerPresencePauseMinutes : undefined, value => { out.ownerPresencePauseMinutes = value; });
 
+  read('activeHours', validPersonalSubstituteHours(input.activeHours) ? input.activeHours : undefined,
+    ({ enabled, start, end, additional }) => {
+      out.activeHours = { enabled, start, end,
+        ...(additional?.length ? { additional: additional.map(({ start, end }) => ({ start, end })) } : {}) };
+    });
   read('dutyMode', input.dutyMode && typeof input.dutyMode === 'object' && !Array.isArray(input.dutyMode)
     ? input.dutyMode as Record<string, unknown> : undefined, value => {
       if (typeof value.enabled !== 'boolean') { fail('invalid_personalSubstitute_dutyMode'); return; }
@@ -251,14 +298,23 @@ export function validatePersonalSubstituteCommandConflicts(config: PersonalSubst
   if (config.pauseCommand && config.pauseCommand === config.resumeCommand) {
     throw new Error('personalSubstitute_pause_resume_conflict');
   }
-  const groupNeedsPrefix = config.enableGroup !== false && config.groupRequirePrefix !== false;
-  const dmNeedsPrefix = config.enableDm !== false && config.dmRequirePrefix !== false;
-  if ((groupNeedsPrefix || dmNeedsPrefix) && prefixes.length === 0) {
-    throw new Error('personalSubstitute_prefix_required');
+  // An explicit empty prefix list is a supported "no trigger prefix" policy:
+  // group mention / chat scope / pause gates still protect admission. The
+  // group/dmRequirePrefix preferences stay stored so re-adding prefixes makes
+  // them effective again without a second save in the advanced dialog.
+}
+
+const PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR = /[\s,，]+/u;
+
+/** Validate the raw Dashboard text before canonicalization can discard an
+ * invalid non-empty token and turn it into the explicit empty-list policy. */
+export function validatePersonalSubstitutePrefixText(text: string): void {
+  for (const token of text.split(PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR)) {
+    if (token && !normalizeToken(token)) throw new Error('personalSubstitute_trigger_conflict');
   }
 }
 
 /** Dashboard convenience: comma/whitespace separated text → canonical tokens. */
 export function parsePersonalSubstitutePrefixText(text: string): string[] {
-  return [...new Set(text.split(/[\s,，]+/u).map(normalizeToken).filter((value): value is string => !!value))];
+  return [...new Set(text.split(PERSONAL_SUBSTITUTE_PREFIX_SEPARATOR).map(normalizeToken).filter((value): value is string => !!value))];
 }

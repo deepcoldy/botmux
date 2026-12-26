@@ -318,6 +318,12 @@ describe('correlated async answer adversarial production probes', () => {
       baselineAntigravityFooterTasksForActiveTurn: () => {},
     };
     scope.turnAuthorityIdentity = productionFunction('src/worker.ts', 'turnAuthorityIdentity', scope);
+    // publishSandboxRelayCapability shares the managed-origin grant lifecycle
+    // helpers; extract them with the same controlled scope.
+    for (const name of ['settleManagedOriginGrant', 'attachManagedOriginGrant',
+      'continuedManagedOriginGrant', 'deferManagedOriginGrant']) {
+      scope[name] = productionFunction('src/worker.ts', name, scope);
+    }
     const mark = productionFunction('src/worker.ts', 'markActiveTurnStarted', scope);
     const publish = productionFunction('src/worker.ts', 'publishSandboxRelayCapability', scope);
     try {

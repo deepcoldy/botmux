@@ -93,6 +93,7 @@ function makeFixture(
   dormantTmux = false,
   wakeDaemonPort?: number,
   pendingSnapshot = false,
+  coldDormant = false,
 ): { root: string; dataDir: string } {
   const root = mkdtempSync(join(tmpdir(), 'botmux-picker-responsive-'));
   tempDirs.push(root);
@@ -190,6 +191,16 @@ function makeFixture(
       chmodSync(secretPath, 0o600);
     }
   }
+  if (coldDormant) {
+    // PR #6105: the 7-char `dormant` status must survive the fixed 7-col
+    // status column instead of being rendered as `dorman…`.
+    const selectedId = `48000000-1111-2222-3333-444444444444`;
+    const selected = sessions[selectedId] as Record<string, unknown>;
+    selected.backendType = 'tmux';
+    delete selected.pid;
+    selected.suspendedColdResume = true;
+    selected.workingDir = join(root, 'gone-dir');
+  }
   // The picker (`botmux list`) enumerates per-bot SQLite stores.
   seedPersistedSessionRows(dataDir, 'picker-app', sessions);
   return { root, dataDir };
@@ -205,6 +216,7 @@ async function spawnPicker(
   wakeDaemonPort?: number,
   startupDelayMs?: number,
   pendingSnapshot = false,
+  coldDormant = false,
 ): Promise<AttachedPicker> {
   const fixture = makeFixture(
     multiBot,
@@ -213,6 +225,7 @@ async function spawnPicker(
     dormantTmux,
     wakeDaemonPort,
     pendingSnapshot,
+    coldDormant,
   );
   const env: Record<string, string> = {
     ...(process.env as Record<string, string>),
@@ -367,6 +380,17 @@ describe.runIf(isBunRuntime())('session picker real terminal responsiveness', ()
     const screen = inspectScreen(picker.terminal);
     expect(screen.lines[0]).toContain('botmux sessions  (1/48)');
     expect(screen.lines.some(line => line.includes('❯') && line.includes('48000000'))).toBe(true);
+    expect(screen.wrappedRows).toEqual([]);
+    await closePicker(picker.child, picker.terminal);
+  });
+
+  it('does not clip the 7-char dormant status in the wide status column (#6105)', async () => {
+    const picker = await spawnPicker(132, false, undefined, false, undefined, undefined, undefined, undefined, false, true);
+    const screen = inspectScreen(picker.terminal);
+    const row = screen.lines.find(line => line.includes('48000000'));
+    expect(row, screen.lines.join('\n')).toBeTruthy();
+    expect(row).toContain('dormant');
+    expect(row).not.toContain('dorman…');
     expect(screen.wrappedRows).toEqual([]);
     await closePicker(picker.child, picker.terminal);
   });

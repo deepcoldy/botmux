@@ -239,13 +239,13 @@ export function parseDebugModelsJson(stdout: string): string[] {
  * 整包目录可达数百 KB，故 maxBuffer 给到 16MB、默认 8s 超时兜底；冷启动需要现场拉取目录的 CLI
  * （如 omp 首次 `models --json` 实测约 12s）可显式放宽 timeoutMs。
  */
-export async function detectModelsViaExec(
+export async function detectModelsViaExec<T>(
   bin: string,
   args: readonly string[],
-  parse: (stdout: string) => string[],
+  parse: (stdout: string) => readonly T[],
   env?: NodeJS.ProcessEnv,
   timeoutMs = 8000,
-): Promise<readonly string[] | null> {
+): Promise<readonly T[] | null> {
   try {
     // lazy promisify：顶层 promisify(execFile) 会在部分 mock child_process
     // 的测试 import 阶段炸（mock 无 execFile 导出）；推迟到调用时，fail-soft

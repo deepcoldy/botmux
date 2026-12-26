@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { CompactCodexProgress } from '../src/services/codex-app-progress.js';
 import { CodexBridgeQueue, CodexMidTurnReplyCollector, STRUCTURED_SUBMIT_VERIFICATION_GRACE_MS, type CodexPendingTurn } from '../src/services/codex-bridge-queue.js';
 import { shouldSuppressStructuredFallback, structuredFallbackKind, type BridgeSendMarker } from '../src/services/bridge-fallback-gate.js';
-import { codexRolloutFailureCode, CODEX_AUTH_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE, CODEX_TASK_FAILED_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexTaskFailureCode, drainCodexRollout, codexSessionIdFromRolloutPath, findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, codexHistorySidIsOwned, isCodexRateLimitEvent, isExactCodexOutputLimitError, splitCodexEventsByCutoff, extractLastCodexTurn, scanCodexThreadSettings, readLatestCodexRuntime, codexCotEntriesFromResponseItem, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
+import { codexRolloutFailureCode, CODEX_AUTH_ERROR_CODE, CODEX_CONNECTION_ERROR_CODE, CODEX_INVALID_REQUEST_ERROR_CODE, CODEX_MODEL_UNAVAILABLE_ERROR_CODE, CODEX_PAYLOAD_TOO_LARGE_ERROR_CODE, CODEX_RATE_LIMIT_ERROR_CODE, CODEX_TASK_FAILED_ERROR_CODE, CODEX_UPSTREAM_ERROR_CODE, codexTaskFailureCode, drainCodexRollout, codexSessionIdFromRolloutPath, findCodexRolloutBySessionId, findCodexSessionIdByBotmuxSessionId, codexHistorySidIsOwned, isCodexRateLimitEvent, isExactCodexOutputLimitError, splitCodexEventsByCutoff, extractLastCodexTurn, scanCodexThreadSettings, readLatestCodexRuntime, readCodexTurnFinal, codexCotEntriesFromResponseItem, type CodexBridgeEvent } from '../src/services/codex-transcript.js';
 
 import { codexEventsWithStableIds } from '../src/services/codex-rollout-replay.js';
 
@@ -2842,5 +2842,56 @@ describe('a Lark input that never reached Codex does not take the next input\'s 
     expect(held).toMatchObject({ started: false });
     expect(held?.passedBySuccessor).toBeUndefined();
     expect(q.peek().find(turn => turn.turnId === 'later')?.started).toBe(false);
+  });
+});
+
+describe('readCodexTurnFinal', () => {
+  let tmp: string;
+  let file: string;
+  beforeEach(() => {
+    tmp = mkdtempSync(join(tmpdir(), 'codex-turn-final-'));
+    file = join(tmp, 'rollout.jsonl');
+  });
+  afterEach(() => rmSync(tmp, { recursive: true, force: true }));
+
+  const terminal = (turnId: string, lastAgentMessage: unknown, extra: Record<string, unknown> = {}) =>
+    ev({ type: 'event_msg', payload: { type: 'task_complete', turn_id: turnId, last_agent_message: lastAgentMessage, ...extra } });
+
+  it('returns the matching terminal text for the newest record of the turn', () => {
+    writeFileSync(file, [
+      terminal('turn-1', 'first'),
+      terminal('turn-2', 'second'),
+      terminal('turn-1', 'updated'),
+    ].join(''));
+    expect(readCodexTurnFinal(file, 'turn-1')).toBe('updated');
+    expect(readCodexTurnFinal(file, 'turn-2')).toBe('second');
+  });
+
+  it('does not match a prefix turn id', () => {
+    writeFileSync(file, terminal('turn-10', 'ten'));
+    expect(readCodexTurnFinal(file, 'turn-1')).toBeUndefined();
+  });
+
+  it('normalizes null or missing last_agent_message to an empty string', () => {
+    writeFileSync(file, terminal('turn-1', null));
+    expect(readCodexTurnFinal(file, 'turn-1')).toBe('');
+    writeFileSync(file, ev({ type: 'event_msg', payload: { type: 'task_complete', turn_id: 'turn-1' } }));
+    expect(readCodexTurnFinal(file, 'turn-1')).toBe('');
+  });
+
+  it('returns undefined for a failed terminal even when text exists', () => {
+    writeFileSync(file, terminal('turn-1', 'should-not-use', { error: { message: 'boom' } }));
+    expect(readCodexTurnFinal(file, 'turn-1')).toBeUndefined();
+  });
+
+  it('ignores a truncated final line without a trailing newline', () => {
+    writeFileSync(file, terminal('turn-1', 'complete') + terminal('turn-1', 'partial').slice(0, -1));
+    expect(readCodexTurnFinal(file, 'turn-1')).toBe('complete');
+  });
+
+  it('tolerates corrupt lines and missing files', () => {
+    writeFileSync(file, 'not json\n' + terminal('turn-1', 'ok'));
+    expect(readCodexTurnFinal(file, 'turn-1')).toBe('ok');
+    expect(readCodexTurnFinal(join(tmp, 'absent.jsonl'), 'turn-1')).toBeUndefined();
   });
 });

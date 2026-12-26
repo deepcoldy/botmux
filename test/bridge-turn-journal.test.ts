@@ -24,6 +24,7 @@ import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSyn
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import {
+  antigravityCursorFromState,
   appendBridgeTurnJournalEntry,
   acknowledgeBridgeTurnNotice,
   stageBridgeTurnNotice,
@@ -152,6 +153,79 @@ describe('bridge turn journal file ops', () => {
       expect(recovered[0]?.turnId).toBe('turn-1');
       expect(recovered[0]?.doubaoExport).toBeUndefined();
     }
+  });
+
+  describe('Antigravity restart cursor', () => {
+    const cursor = { transcriptPath: 'transcript.jsonl', transcriptFileIdentity: 'file-1' };
+
+    it('round-trips the restart boundary, command provenance and launch steps alongside legacy cursors', () => {
+      const foldedCommandRuns = [
+        { taskId: 'work/task-early', runningStep: 0, timerTaskKind: 'other' as const, description: 'temporary detail' },
+        { taskId: 'work/task_later.2' },
+        { taskId: 'agent-folded', kind: 'subagent' as const, runningStep: 2 },
+        { taskId: 'agent-stepless', kind: 'subagent' as const, ownerStep: 0 },
+      ];
+      const backgroundLaunchSteps = { 'agent-1': 0, 'work/task-cron': 8 };
+      writeBridgeTurnJournal(path, [
+        entry({ turnId: 'legacy', antigravityCursor: cursor }),
+        entry({ turnId: 'new', antigravityCursor: { ...cursor, lastServerRestartStep: 0, foldedCommandRuns, backgroundLaunchSteps } }),
+      ]);
+      expect(readBridgeTurnJournal(path).map(item => item.antigravityCursor)).toEqual([cursor, {
+        ...cursor, lastServerRestartStep: 0, backgroundLaunchSteps,
+        foldedCommandRuns: [
+          { taskId: 'work/task-early', runningStep: 0, timerTaskKind: 'other' },
+          { taskId: 'work/task_later.2' }, { taskId: 'agent-folded', kind: 'subagent', runningStep: 2 },
+          { taskId: 'agent-stepless', kind: 'subagent', ownerStep: 0 },
+        ],
+      }]);
+    });
+
+    it('rejects malformed or oversized provenance as a cursor without losing the pending turn', () => {
+      const tooMany = Array.from({ length: 257 }, (_, i) => [`task-${i}`, i] as const);
+      const invalid = [
+        { lastServerRestartStep: -1 }, { lastServerRestartStep: 1.5 }, { lastServerRestartStep: '2' },
+        { foldedCommandRuns: {} }, { foldedCommandRuns: [null] },
+        { foldedCommandRuns: [{ taskId: '' }] }, { foldedCommandRuns: [{ taskId: 'task with space' }] },
+        { foldedCommandRuns: [{ taskId: 't'.repeat(513) }] },
+        { foldedCommandRuns: [{ taskId: 'task-1', runningStep: -1 }] },
+        { foldedCommandRuns: [{ taskId: 'task-1', runningStep: Number.MAX_SAFE_INTEGER + 1 }] },
+        { foldedCommandRuns: [{ taskId: 'task-1', timerTaskKind: 'timer' }] },
+        { foldedCommandRuns: [{ taskId: 'agent-child', kind: 'timer' }] },
+        { foldedCommandRuns: [{ taskId: 'agent-child', kind: 'subagent', timerTaskKind: 'other' }] },
+        { foldedCommandRuns: [{ taskId: 'work/task-child', kind: 'subagent' }] },
+        { foldedCommandRuns: [{ taskId: 'agent-child', kind: 'subagent', runningStep: 2, ownerStep: 1 }] },
+        { foldedCommandRuns: [{ taskId: 'agent-child', kind: 'subagent', ownerStep: -1 }] },
+        { foldedCommandRuns: [{ taskId: 'work/task-child', ownerStep: 1 }] },
+        { foldedCommandRuns: [{ taskId: 'task-1', runningStep: 1 }, { taskId: 'task-1', runningStep: 2 }] },
+        { foldedCommandRuns: tooMany.map(([taskId]) => ({ taskId })) },
+        { backgroundLaunchSteps: [] }, { backgroundLaunchSteps: { 'task?': 1 } },
+        { backgroundLaunchSteps: { ['__proto__']: 1 } }, { backgroundLaunchSteps: { 'task-1': 2.5 } },
+        { backgroundLaunchSteps: Object.fromEntries(tooMany) },
+      ];
+      mkdirSync(join(dir, 'turn-marks'), { recursive: true });
+      const marks = invalid.map((_, i) => entry({ turnId: `turn-${i}` }));
+      writeFileSync(path, JSON.stringify({ version: 1, pending: marks.map((mark, i) => ({
+        ...mark, antigravityCursor: { ...cursor, ...invalid[i] },
+      })) }));
+      expect(readBridgeTurnJournal(path)).toEqual(marks);
+    });
+
+    it('captures bounded active launch steps and folded runs without invalidating the byte cursor', () => {
+      const launches = Array.from({ length: 257 }, (_, i) => [`work/task-${i}`, i] as const);
+      const state = {
+        ...cursor, lastServerRestartStep: 0,
+        foldedCommandRuns: [...launches.map(([taskId, runningStep]) => ({ taskId, runningStep })), { taskId: 'bad id' }],
+        activeDaemonTaskIds: [...launches.map(([id]) => id), 'bad id'],
+        pendingSubagentIds: ['agent-1'],
+        backgroundLaunchSteps: { ...Object.fromEntries([...launches].reverse()), 'agent-1': 300, 'bad id': 400, inactive: 500 },
+      };
+      writeBridgeTurnJournal(path, [entry({ antigravityCursor: antigravityCursorFromState(state) })]);
+      expect(readBridgeTurnJournal(path)[0]?.antigravityCursor).toEqual({
+        ...cursor, lastServerRestartStep: 0,
+        foldedCommandRuns: launches.slice(1).map(([taskId, runningStep]) => ({ taskId, runningStep })),
+        backgroundLaunchSteps: { ...Object.fromEntries(launches.slice(2)), 'agent-1': 300 },
+      });
+    });
   });
 
   it('re-marking the same turnId+attempt replaces the old entry', () => {

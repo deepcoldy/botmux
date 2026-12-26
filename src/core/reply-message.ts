@@ -165,14 +165,16 @@ export function renderCrossChatReplyHint(cross: NonNullable<InboundMessageLocati
   if (cross.followedChatId === cross.sourceChatId) {
     return `<cross_chat_reply_hint chat_id="${followedChatId}" root_message_id="${rootId}" default_reply_chat_id="${sourceChatId}">`
       + `本条消息来自同群（${followedChatId}）的另一话题（${rootId}），是对本会话此前追踪发送消息的回复。`
-      + `直接执行 \`botmux send\` 默认仍发送到原会话话题；`
-      + `回复这条消息可用 \`botmux send --into ${rootId} --mention-back\`，会 @ 本轮发消息的人。只发进度且无需提醒时，改用 \`--no-mention\`。`
+      + `本轮发送须显式指定目标（裸执行 \`botmux send\` 会被拦截）：`
+      + `回复这条消息可用 \`botmux send --reply-origin\`（等价于 \`botmux send --into ${rootId} --mention-back\`），会 @ 本轮发消息的人；只发进度且无需提醒时，加 \`--no-mention\`。`
+      + `若要发回原会话话题，请显式加 \`--to-session\`。`
       + `</cross_chat_reply_hint>`;
   }
   return `<cross_chat_reply_hint chat_id="${followedChatId}" root_message_id="${rootId}" default_reply_chat_id="${sourceChatId}">`
     + `本条消息来自跨群（${followedChatId}）的话题（${rootId}），是对本会话此前跨群发送消息的回复。`
-    + `直接执行 \`botmux send\` 默认仍发送到主会话群（${sourceChatId}）；`
-    + `回复这条消息可用 \`botmux send --chat-id ${followedChatId} --into ${rootId} --mention-back\`，会 @ 本轮发消息的人。只发进度且无需提醒时，改用 \`--no-mention\`。`
+    + `本轮发送须显式指定目标（裸执行 \`botmux send\` 会被拦截）：`
+    + `回复这条消息可用 \`botmux send --reply-origin\`（等价于 \`botmux send --chat-id ${followedChatId} --into ${rootId} --mention-back\`），会 @ 本轮发消息的人；只发进度且无需提醒时，加 \`--no-mention\`。`
+    + `若要发回主会话群（${sourceChatId}），请显式加 \`--to-session\`。`
     + `</cross_chat_reply_hint>`;
 }
 

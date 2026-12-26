@@ -1,0 +1,187 @@
+/** Cross-daemon completion of one Meego challenge: a late save failure must not
+ * disappear when another process has already retired/replaced the challenge. */
+import type { ChildProcess } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { spawnTsEvalWithRepoImports } from './helpers/ts-runner.js';
+import { meegoHomeFor } from '../src/services/bytedcli-home.js';
+
+const OPEN_ID = 'ou_cross_daemon_regression';
+
+function script(path: string, lines: string[]): void {
+  writeFileSync(path, ['#!/bin/sh', ...lines, ''].join('\n'));
+  chmodSync(path, 0o755);
+}
+
+describe('Meego not-saved evidence across daemons', () => {
+  let dir = '';
+  let savedPath: string | undefined;
+  const children = new Set<ChildProcess>();
+
+  afterEach(() => {
+    for (const child of children) child.kill('SIGKILL');
+    children.clear();
+    process.env.PATH = savedPath;
+    delete process.env.STUB_DIR;
+    delete process.env.PROBE_OPEN_ID;
+    if (dir) rmSync(dir, { recursive: true, force: true });
+    rmSync(meegoHomeFor(OPEN_ID), { recursive: true, force: true });
+  });
+
+  async function requestInNewDaemon(retryNotSaved = false): Promise<{ state: string; authUrl?: string }> {
+    const source = `
+      const auth = await import('./src/services/meego-auth.js');
+      const result = await auth.requestMeegoLogin(process.env.PROBE_OPEN_ID, undefined, undefined,
+        { retryNotSaved: process.env.PROBE_RETRY === '1' });
+      auth.stopAllMeegoPollers();
+      process.stdout.write(JSON.stringify(result));
+    `;
+    const child = spawnTsEvalWithRepoImports(source, {
+      env: { ...process.env, PROBE_RETRY: retryNotSaved ? '1' : '' }, stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    children.add(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout!.on('data', chunk => { stdout += String(chunk); });
+    child.stderr!.on('data', chunk => { stderr += String(chunk); });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    children.delete(child);
+    if (code !== 0) throw new Error(`daemon worker exited ${code}: ${stderr}\n${stdout}`);
+    return JSON.parse(stdout.trim().split('\n').at(-1)!);
+  }
+
+  beforeEach(() => {
+    dir = mkdtempSync(join(tmpdir(), 'botmux-meego-cross-daemon-'));
+    savedPath = process.env.PATH;
+    const bin = join(dir, 'bin');
+    mkdirSync(bin);
+    script(join(bin, 'bytedcli'), [
+      'case "$3 $4" in',
+      '  "status ") printf \'%s\\n\' \'{"status":"success","data":{"official_meegle_cli_authenticated":false}}\' ;;',
+      '  "login --begin")',
+      '    if [ -f "$STUB_DIR/begins" ]; then n=$(($(wc -c < "$STUB_DIR/begins") + 1)); else n=1; fi',
+      '    printf x >> "$STUB_DIR/begins"',
+      '    printf \'{"status":"success","data":{"verification_uri_complete":"https://meego.example/device?code=%s","complete_token":"token-%s"}}\\n\' "$n" "$n" ;;',
+      '  "login --complete")',
+      '    if [ -f "$STUB_DIR/race" ]; then',
+      '      if mkdir "$STUB_DIR/first-complete" 2>/dev/null; then',
+      '        first_result=$(cat "$STUB_DIR/first-result")',
+      '        case "$first_result" in',
+      '          success) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"success"}}\' ;;',
+      '          expired) printf \'%s\\n\' \'{"status":"success","data":{"login_status":"expired"}}\' ;;',
+      '        esac',
+      '      else',
+      '        sleep 1',
+      '        late_result=$(cat "$STUB_DIR/late-result")',
+      '        case "$late_result" in',
+      '          timeout) printf \'%s\\n\' \'{"status":"error","error":{"code":"MEEGO_LOGIN_TIMEOUT"}}\' ;;',
+      '          unreadable) printf \'%s\\n\' \'{"status":"error","error":{"code":"MEEGLE_AUTH_LOGIN_FAILED","message":"Official meegle device-code login did not persist a usable profile session."}}\' ;;',
+      '        esac',
+      '      fi',
+      '    else',
+      '      printf \'%s\\n\' \'{"status":"error","error":{"code":"MEEGO_LOGIN_TIMEOUT"}}\'',
+      '    fi ;;',
+      'esac',
+    ]);
+    process.env.STUB_DIR = dir;
+    process.env.PROBE_OPEN_ID = OPEN_ID;
+    process.env.PATH = `${bin}:${savedPath}`;
+  });
+
+  async function watchDaemon(): Promise<{ initial: { state: string }; events: string[] }> {
+    const source = `
+      const auth = await import('./src/services/meego-auth.js');
+      const events = [];
+      auth.onMeegoLoginNotSaved(() => events.push('not_saved'));
+      const initial = await auth.requestMeegoLogin(process.env.PROBE_OPEN_ID);
+      await new Promise(resolve => setTimeout(resolve, 6500));
+      auth.stopAllMeegoPollers();
+      process.stdout.write(JSON.stringify({ initial, events }));
+    `;
+    const child = spawnTsEvalWithRepoImports(source, { env: process.env, stdio: ['ignore', 'pipe', 'pipe'] });
+    children.add(child);
+    let stdout = '';
+    let stderr = '';
+    child.stdout!.on('data', chunk => { stdout += String(chunk); });
+    child.stderr!.on('data', chunk => { stderr += String(chunk); });
+    const code = await new Promise<number | null>((resolve, reject) => {
+      child.once('error', reject);
+      child.once('close', resolve);
+    });
+    children.delete(child);
+    if (code !== 0) throw new Error(`watcher exited ${code}: ${stderr}\n${stdout}`);
+    return JSON.parse(stdout.trim().split('\n').at(-1)!);
+  }
+
+  it('retains a late explicit save failure after another daemon replaced the challenge', { timeout: 30_000 }, async () => {
+    expect((await requestInNewDaemon()).state).toBe('link');
+    writeFileSync(join(dir, 'first-result'), 'expired');
+    writeFileSync(join(dir, 'late-result'), 'unreadable');
+    writeFileSync(join(dir, 'race'), '1');
+    const concurrent = await Promise.all([requestInNewDaemon(), requestInNewDaemon()]);
+    rmSync(join(dir, 'race'));
+    const next = await requestInNewDaemon();
+
+    expect(concurrent.map(result => result.state)).toContain('not_saved');
+    expect(next.state).toBe('not_saved');
+    expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(2);
+    const home = meegoHomeFor(OPEN_ID);
+    expect(existsSync(join(home, '.botmux-meego-not-saved'))).toBe(true);
+    expect(readFileSync(join(home, '.botmux-meego-not-saved'), 'utf8')).toContain('token-1');
+  });
+
+  it('does not let a late pending answer clear another daemon\'s terminal result', { timeout: 30_000 }, async () => {
+    expect((await requestInNewDaemon()).state).toBe('link');
+    writeFileSync(join(dir, 'first-result'), 'success');
+    writeFileSync(join(dir, 'late-result'), 'timeout');
+    writeFileSync(join(dir, 'race'), '1');
+    const results = await Promise.all([requestInNewDaemon(), requestInNewDaemon()]);
+    rmSync(join(dir, 'race'));
+    expect(results.map(result => result.state)).toEqual(['not_saved', 'not_saved']);
+    expect((await requestInNewDaemon()).state).toBe('not_saved');
+    expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(1);
+    expect(existsSync(join(meegoHomeFor(OPEN_ID), '.botmux-meego-not-saved'))).toBe(true);
+  });
+
+  it('does not let an older token\'s late failure suppress an explicit retry generation', { timeout: 30_000 }, async () => {
+    expect((await requestInNewDaemon()).state).toBe('link');
+    writeFileSync(join(dir, 'first-result'), 'success');
+    writeFileSync(join(dir, 'late-result'), 'unreadable');
+    writeFileSync(join(dir, 'race'), '1');
+    const racing = [requestInNewDaemon(), requestInNewDaemon()];
+    // The immediate success-missing response establishes the old terminal. The
+    // other, older poll is still sleeping when the human starts a new generation.
+    await Promise.race(racing);
+    const fresh = await requestInNewDaemon(true);
+    await Promise.all(racing);
+    rmSync(join(dir, 'race'));
+    const next = await requestInNewDaemon();
+    expect(fresh.state).toBe('link');
+    expect(next.state).toBe('link');
+    expect(next.authUrl).toBe(fresh.authUrl);
+    expect(next.authUrl).toContain('code=2');
+    expect(readFileSync(join(dir, 'begins'), 'utf8')).toHaveLength(2);
+  });
+
+  it('reconciles a sibling daemon\'s terminal after the local challenge disappears', { timeout: 30_000 }, async () => {
+    writeFileSync(join(dir, 'first-result'), 'success');
+    writeFileSync(join(dir, 'late-result'), 'timeout');
+    writeFileSync(join(dir, 'race'), '1');
+    const watching = watchDaemon();
+    for (let i = 0; i < 400 && !existsSync(join(dir, 'begins')); i++) {
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    expect(existsSync(join(dir, 'begins'))).toBe(true);
+    // This daemon completes and removes the challenge before the watcher's next
+    // scheduled poll; only its own process receives its direct event.
+    expect((await requestInNewDaemon()).state).toBe('not_saved');
+    const watched = await watching;
+    expect(watched.initial.state).toBe('link');
+    expect(watched.events).toEqual(['not_saved']);
+  });
+});

@@ -353,6 +353,20 @@ describe('buildBotmuxEnvAssignments()', () => {
       .not.toContain('BOTMUX_NOT_A_REAL_KNOB=x');
   });
 
+  it('forwards the cross-thread route gate kill-switch into panes', () => {
+    // The advertised rollback BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false
+    // is read by the in-pane `botmux send` CLI. tmux/zellij only receive
+    // allowlisted keys via the per-pane assignment, so the switch must travel
+    // this channel (same shape as the dispatch card switch).
+    const off = buildBotmuxEnvAssignments({
+      BOTMUX: '1',
+      BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION: 'false',
+    });
+    expect(off).toContain('BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false');
+    expect(buildBotmuxEnvAssignments({ BOTMUX: '1' })
+      .some(a => a.startsWith('BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION='))).toBe(false);
+  });
+
   it('re-publishes the fenced-run marker so a tmux-family pane cannot derive the host user bus (issue #3174)', () => {
     // tmuxEnv() strips EVERY BOTMUX* key from the tmux client/server env and the
     // marker is not in BOTMUX_INJECTED_ENV_KEYS, so the pane can only recover it

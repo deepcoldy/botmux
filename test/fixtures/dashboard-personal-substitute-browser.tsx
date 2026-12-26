@@ -25,6 +25,7 @@ const platformReady = ![
 ].includes(platformScenarioName);
 const followEnabled = fixtureParams.get('scenario') === 'platform-ready';
 const controlledRefresh = fixtureParams.get('controlRefresh') === '1';
+const emptyPrefixesScenario = fixtureParams.get('prefixes') === 'empty';
 const ownerScenarioParam = fixtureParams.get('ownerScenario');
 const ownerScenario = ownerScenarioParam === 'revoked' || ownerScenarioParam === 'conflict'
   ? ownerScenarioParam
@@ -36,6 +37,8 @@ const defaultOwnerTarget = platformMissingIdentity
     ? __PERSONAL_OWNER_TEST_DEFAULTS__[ownerScenario]
     : { openId: 'ou_demo_owner', unionId: 'on_demo_owner', name: '示例机主', avatarUrl };
 const personalSubstitute = {
+  revision: 'original',
+  ownerCommandChats: platformScenario ? ['oc_demo_engineering'] : [],
   enabled: !emptyScenario,
   transport: platformScenario ? 'platform' : 'plugin',
   targetBotAppId: emptyScenario ? null : 'cli_demo_target',
@@ -50,7 +53,7 @@ const personalSubstitute = {
   allowExternal: false,
   replyMode: 'quote',
   requireMention: true,
-  triggerPrefixes: ['/ai', '!ai'],
+  triggerPrefixes: emptyPrefixesScenario ? [] : ['/ai', '!ai'],
   groupRequirePrefix: true,
   dmRequirePrefix: true,
   keywords: ['请代答', '帮忙回复'],
@@ -92,6 +95,7 @@ const personalSubstitute = {
   legacyOwnerBotAppIds: platformScenario ? [] : ['cli_demo_target', 'cli_demo_other'],
 };
 
+(window as any).__personalSubstituteSettings = personalSubstitute;
 (window as any).__personalSubstituteSaves = [];
 (window as any).__personalSubstituteResolutions = [];
 (window as any).__personalSubstituteOwnerRefreshes = 0;

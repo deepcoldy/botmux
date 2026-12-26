@@ -1,4 +1,6 @@
 import { claudePromptSuggestion } from '../../utils/claude-prompt-suggestion.js';
+import { darwinReadProcessLstart } from '../../utils/darwin-libproc.js';
+import { FLEET_LSTART_UTC_V1_PREFIX, readFleetDurableProcessIdentity } from '../../utils/process-identity.js';
 import { stripBotmuxEnvelopeBlocks, unwrapBotmuxTaskTags } from '../../utils/prompt-display-strip.js';
 import { randomBytes } from 'node:crypto';
 import {
@@ -48,6 +50,7 @@ import { discoverClaudeFamilySessions } from '../../services/resumable-session-d
 import { builtinPluginDirForSession } from '../../skills/workflow-node-plugin-dir.js';
 import { builtinSkillsOffered } from '../../skills/injection-mode.js';
 import { ensureLeadOnlyPluginDir } from '../../skills/lead-only-guard.js';
+import { withSubstituteReadOnlyGuard } from '../../skills/substitute-read-only-guard.js';
 import { ensureClaudeWakeMod } from '../../skills/claude-wake-mod.js';
 import { CLAUDE_NATIVE_WAKE_MARKER, supportsClaudeNativeWakeMod } from '../../services/claude-native-wake.js';
 import { resolveClaudeAdvisorLaunch } from '../../services/claude-advisor-session.js';
@@ -864,6 +867,17 @@ export function findOpenClaudeTranscriptPaths(pid: number, dataDir: string = DEF
   return probeOpenClaudeSessionFiles(pid, dataDir).transcriptPaths;
 }
 
+/** Whether the record's start time is the live process's. Claude records
+ *  /proc's starttime on Linux and `ps` lstart in UTC on macOS. */
+function pidStateStartMatches(pid: number, recorded: string): boolean {
+  if (process.platform !== 'darwin') return readProcStarttime(pid) === recorded;
+  let live: string | undefined;
+  // Polled every second until the session is bound: spawn `ps` only as a fallback.
+  try { live = darwinReadProcessLstart(pid, 'UTC0', { allowNodeBridge: false }); } catch { /* fall back */ }
+  live ??= readFleetDurableProcessIdentity(pid)?.slice(FLEET_LSTART_UTC_V1_PREFIX.length);
+  return live?.replace(/\s+/g, ' ') === recorded.replace(/\s+/g, ' ');
+}
+
 /** The conversation a live Claude process itself declares, for its runtime
  *  identity: its own pid-state record (the source a write's session id comes
  *  from), held to the stricter standard an identity needs. The record must name
@@ -871,14 +885,14 @@ export function findOpenClaudeTranscriptPaths(pid: number, dataDir: string = DEF
  *  pid's leftover never counts; a platform where that cannot be checked gets
  *  nothing. Any session file the process holds open must be that same
  *  conversation: a pre-2.1.305 record keeps its spawn-time id across `/clear`,
- *  and an answer that disagrees with what the process has open is no answer. */
+ *  and an answer that disagrees with what the process has open is no answer.
+ *  That last check needs /proc, so on macOS such a pre-2.1.305 record passes. */
 export function readClaudeLiveSessionId(pid: number, dataDir: string = DEFAULT_CLAUDE_DATA_DIR): string | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
   const parsed: any = readClaudePidState(claudePidStatePath(pid, dataDir));
   if (!parsed || typeof parsed !== 'object' || parsed.pid !== pid) return undefined;
   if (typeof parsed.sessionId !== 'string' || !SESSION_UUID_RE.test(parsed.sessionId)) return undefined;
-  const live = readProcStarttime(pid);
-  if (typeof parsed.procStart !== 'string' || live === null || parsed.procStart !== live) return undefined;
+  if (typeof parsed.procStart !== 'string' || !pidStateStartMatches(pid, parsed.procStart)) return undefined;
   const open = findOpenClaudeSessionIds(pid, dataDir);
   if (open.some(sid => sid !== parsed.sessionId)) return undefined;
   return parsed.sessionId;
@@ -1420,10 +1434,10 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
         // Audited Botmux hooks live only in this process-level JSON; provider env
         // is merged into the child environment by the worker instead of argv.
         args.push('--setting-sources', '');
-        inlineSettings.hooks = buildAuditedClaudeHooks(
+        inlineSettings.hooks = withSubstituteReadOnlyGuard(buildAuditedClaudeHooks(
           hookCommandFor(variant.id), sessionReadyHookCommand(), userPromptHookCommand(),
           claudeStopFailureHookCommand(), claudeCompactionHookCommand(),
-        );
+        ));
       }
       if (!disableCliBypass) {
         inlineSettings.skipDangerousModePermissionPrompt = true;
@@ -1527,16 +1541,23 @@ export function createClaudeFamilyAdapter(variant: ClaudeFamilyVariant, rawBin: 
       // Not in a native gateway's core: its built-ins drive the Feishu transport
       // that core lacks, and this dir is shared with the Feishu fleet
       // (builtinSkillsOffered). The bot's own skills below are unaffected.
-      if (builtinSkillsOffered()) args.push('--plugin-dir', builtinPluginDirForSession(CLAUDE_PLUGIN_DIR));
+      if (builtinSkillsOffered() && substituteReadOnly !== true) args.push('--plugin-dir', builtinPluginDirForSession(CLAUDE_PLUGIN_DIR));
       if (skillPluginDir) args.push('--plugin-dir', skillPluginDir);
       // replyDelivery=transcript：系统提示改口为「最终回复由 botmux 自动转发」。v3 workflow
       // 子会话（GOAL_ENV.V3_MARKER）的收口靠 botmux send，强制保持 send 措辞。
       const effectiveReplyDelivery = process.env[GOAL_ENV.V3_MARKER] === '1' ? 'send' : replyDelivery;
       const systemPrompt = buildBotmuxSystemPromptText({ locale, botName, botOpenId, larkAppId, noTransport, attentionSendSupported, triggerUserAuth, larkToolAppId, replyDelivery: effectiveReplyDelivery, solo, leadOnly: leadOnlyActive, cliId: 'claude-code' });
+      const substitutePrompt = substituteReadOnly === true ? [
+        'AI 分身只读会话补充规则（覆盖上方任何通用 shell / botmux CLI 指引）：',
+        '- 读取当前群或话题的真实飞书消息时，使用 MCP 工具 mcp__botmux__botmux_history；定向读取被引用消息、合并转发或附件时使用 mcp__botmux__botmux_quoted；识别群成员与 @ 提及时使用 mcp__botmux__botmux_chat_info。不要传 sessionId/chatId，宿主已锁定当前会话。',
+        '- 不要执行 Bash 或任何形式的 botmux history / botmux quoted shell 命令。不要用 Read/Grep/Glob/NotebookRead 读取 ~/.botmux、会话数据库、队列文件或其他 bot 的本地状态；那些文件不是当前群消息来源。',
+        '- 需要附件时把 botmux_quoted 的 download 设为 true，只读取结果返回的本会话受控路径。缺用户授权或工具不可用时如实说明限制，不要改用本地文件或其他传输方式绕过。',
+        'English: use only the three botmux MCP read tools for current-chat context; never fall back to Bash or ~/.botmux local state.',
+      ].join('\n') : '';
       // Keep the latest Wiki at the tail so the stable Botmux system prefix
       // remains cacheable across cold resume and Wiki edits. Native Skill
       // revocation sits between the stable prefix and that latest Wiki block.
-      args.push('--append-system-prompt', [systemPrompt, skillSystemPrompt, wikiSystemPrompt].filter(Boolean).join('\n\n'));
+      args.push('--append-system-prompt', [systemPrompt, substitutePrompt, skillSystemPrompt, wikiSystemPrompt].filter(Boolean).join('\n\n'));
       return args;
     },
 

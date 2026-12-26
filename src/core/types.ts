@@ -1,4 +1,5 @@
 import type { TurnSpeaker } from './turn-speakers.js';
+import { personalSubstituteSessionRoutingAnchor } from './personal-substitute-session-lane.js';
 import type { TypeAheadDeliveryReceipt } from './session-wait-state.js';
 import type { ChildProcess } from 'node:child_process';
 import type {
@@ -270,10 +271,11 @@ export interface DaemonSession {
   larkAppId: string;
   chatId: string;
   /**
-   * Daemon-internal routing identity for one validated principal lane.
+   * Daemon-internal routing identity for a validated principal lane or a
+   * privilege-separated personal-substitute lane.
    *
-   * This is deliberately in-memory and is populated only after the durable
-   * principal-lane binding has passed the authority/materialization checks.
+   * Principal-lane values are populated only after durable authority checks;
+   * personal values follow the authenticated admission's frozen launch policy.
    * It may be a virtual value, so it must never be handed to a Lark send API.
    * `sessionAnchorId()` remains the visible delivery anchor; registry/lock/
    * worker-liveness ownership uses `runtimeSessionAnchorId()` instead.
@@ -455,6 +457,10 @@ export interface DaemonSession {
    * (core/session-turn-queue.ts), not a field here. */
   queuedActivationTailReleaseRetryTimer?: ReturnType<typeof setTimeout>;
   repoCardMessageId?: string;    // message_id of the repo selection card — for withdrawal
+  /** Visible repository choices on the current confirmation card, in order.
+   * Numeric `/repo N` uses these in confirmation mode. Updated only after
+   * the replacement card becomes authoritative; in-memory only. */
+  topicStartRepoChoices?: Array<import('../services/project-scanner.js').ProjectInfo>;
   /**
    * Repo-select card message ids already consumed by a successful pending→worker
    * transition (or an explicit mid-session card switch). Stale clicks on these
@@ -477,6 +483,13 @@ export interface DaemonSession {
     rebuild?: { repo: string; branch: string };
   };
   worktreeCreating?: boolean;    // a worktree-open is in flight — dedups repeated card clicks / `/repo wt`
+  /** In-memory cancellation state for a pending pre-worker opening request
+   *  stopped during `worktreeCreating` / `pendingRepoCommitInFlight`. */
+  pendingOpeningStop?: import('./pending-opening-stop.js').PendingOpeningStopState;
+  /** Per-stop pre-admission receipts preserved across clearing `pendingOpeningStop`
+   *  when the commit settles or takeover clears pendingRepo before blocked stop
+   *  handlers acquire admission. */
+  pendingOpeningStopReceipt?: import('./pending-opening-stop.js').PendingOpeningStopReceipt[];
   pendingPrompt?: string;        // original user message to send after repo is selected
   /** First admission time of the pending opening/coalesced follow-up batch.
    *  In-memory only; restored legacy buffers without a stamp report null oldest. */
@@ -1911,6 +1924,20 @@ export function storedSessionAnchorId(
     ?? (session.scope === 'chat' ? session.chatId : session.rootMessageId);
 }
 
+/** Resolve a persisted personal-substitute session's internal routing identity
+ * without constructing a DaemonSession. Principal lanes deliberately keep the
+ * legacy stored anchor here: their virtual runtime authority must be hydrated
+ * and validated before it can be installed on DaemonSession.
+ * This function never returns a visible Lark destination for a personal lane. */
+export function storedRuntimeSessionAnchorId(
+  session: Pick<Session, 'scope' | 'chatId' | 'rootMessageId' | 'deferredScheduleRun' | 'personalSubstituteSessionLane'>,
+): string {
+  const visibleAnchor = storedSessionAnchorId(session);
+  return session.personalSubstituteSessionLane
+    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, session.personalSubstituteSessionLane)
+    : visibleAnchor;
+}
+
 /** Principal-lane-only routing identity. Do not use this as a Lark send target:
  * the value may be virtual and has no corresponding message/chat in Lark. */
 export function principalLaneRoutingAnchorId(
@@ -1921,12 +1948,16 @@ export function principalLaneRoutingAnchorId(
 
 /** Resolve the daemon's live ownership anchor. Principal-lane sessions receive
  * an explicit virtual anchor only after their durable authority is validated;
- * every legacy/non-lane session falls back byte-for-byte to sessionAnchorId().
+ * personal-substitute lanes derive theirs from the persisted privilege marker.
+ * Every other session falls back byte-for-byte to sessionAnchorId().
  * Never use this return value as a Lark reply/send target. */
 export function runtimeSessionAnchorId(
   ds: Pick<DaemonSession, 'runtimeRoutingAnchor' | 'session' | 'scope' | 'chatId'>,
 ): string {
-  return ds.runtimeRoutingAnchor ?? sessionAnchorId(ds);
+  const visibleAnchor = sessionAnchorId(ds);
+  return ds.runtimeRoutingAnchor ?? (ds.session.personalSubstituteSessionLane
+    ? personalSubstituteSessionRoutingAnchor(visibleAnchor, ds.session.personalSubstituteSessionLane)
+    : visibleAnchor);
 }
 
 /** Storage key for the daemon-owned activeSessions map. A validated principal

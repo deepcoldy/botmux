@@ -144,4 +144,25 @@ describe('durable Inbox retry notice', () => {
     await facade.stop();
     await store.close();
   });
+
+  it('finds canonical admission evidence in a personal-substitute lane', async () => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-canonical-lane-evidence-'));
+    tempDirs.push(directory);
+    const store = new SqliteDurableCoordinationStore(join(directory, 'coordination.db'));
+    const facade = createDurableSessionFacade({ store, ownerId: 'canonical-lane-evidence' });
+    const message = claim();
+    await admitDurableLarkSession({
+      facade,
+      message,
+      session: {
+        sessionId: 'session-owner-lane', chatId: 'oc_demo', chatType: 'group', rootMessageId: 'om_demo',
+        scope: 'thread', title: 'owner lane', status: 'active', createdAt: '2026-10-01T00:00:00.000Z',
+        larkAppId: 'cli_demo', personalSubstituteSessionLane: 'unrestricted',
+      },
+    });
+
+    await expect(durableInboxCanonicalInputCommitEvidence(message, store)).resolves.toBe('present');
+    await facade.stop();
+    await store.close();
+  });
 });

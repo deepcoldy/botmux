@@ -479,6 +479,10 @@ describe('runtime service', () => {
       'https://m-test.botmux.example.test/?t=platform-token',
       '本地直连(平台异常时可用): http://10.92.89.226:7891/?t=local-token',
     ].join('\n'));
+    expect(result.dashboardUrls).toEqual({
+      url: 'https://m-test.botmux.example.test/?t=platform-token',
+      localUrl: 'http://10.92.89.226:7891/?t=local-token',
+    });
   });
 
   it('adopts a controllable CLI runtime during legacy takeover without stopping it', async () => {
