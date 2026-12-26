@@ -378,9 +378,9 @@ describe('Codex progress before the shared cap', () => {
     });
     w.observeCotEntries([
       ...extractCotEntries(assistant([
-        { type: 'tool_use', id: 'build-ok', name: 'Bash', input: { command: 'bun run build -- private' } },
+        { type: 'tool_use', id: 'build-ok', name: 'Bash', input: { command: 'bun run build -- private ' + 'x'.repeat(700) } },
         { type: 'tool_use', id: 'test-fail', name: 'Bash', input: { command: 'npm test -- private' } },
-        { type: 'tool_use', id: 'edit-ok', name: 'Edit', input: { file_path: '/private/path/main.ts', old_string: 'private', new_string: 'private' } },
+        { type: 'tool_use', id: 'edit-ok', name: 'Edit', input: { file_path: '/private/path/main.ts', old_string: 'private', new_string: 'private' + 'x'.repeat(800) } },
         { type: 'tool_use', id: 'read-ok', name: 'Read', input: { file_path: '/private/read.ts' } },
       ])),
       ...extractCotEntries(toolResult('build-ok', 'Error: misleading stdout text')),

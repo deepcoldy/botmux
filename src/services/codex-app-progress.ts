@@ -27,22 +27,24 @@ function milestone(call: ToolCall, cliId: ProgressCli): ToolCall | undefined {
     || ((cliId === 'traex' || claude) && ['Write', 'Edit', 'MultiEdit'].includes(call.name));
   const bash = ((cliId === 'traex' || claude) && call.name === 'Bash') || (cliId === 'traex' && call.name === 'exec');
   if (!edit && call.name !== 'shell' && !(cli && call.name === 'exec_command') && !bash) return;
-  // The runner bounds JSON arguments by bytes. Never fall back to displaying
-  // the raw command or path if a truncated payload no longer parses.
+  // Transcript parsers extract `subject` before truncating args to 600 chars.
+  // Use it as the fallback so long file contents or commands still retain the
+  // file name / build stage after JSON parsing fails.
   let args: { command?: unknown; cmd?: unknown; path?: unknown; file_path?: unknown } | undefined;
-  try { args = JSON.parse(call.args); } catch { /* retain a generic edit */ }
+  try { args = JSON.parse(call.args); } catch { /* retain the extracted subject */ }
   let subject: string | undefined;
   if (edit) {
     const file = args?.path ?? args?.file_path;
     const path = typeof file === 'string' ? file
-      : cli ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(call.args)?.[1] ?? '' : '';
+      : call.subject || (cli ? /^\*\*\* (?:Add|Update|Delete) File: (.+)$/m.exec(call.args)?.[1] ?? '' : '');
     // fileChangeArgs puts the count before the paths, even if the tail was cut.
     const count = /^\{"path":"(\d{1,10}) files: /.exec(call.args)?.[1];
     subject = count ? t('cot.compact.files', { count })
       : truncateUtf16WellFormed(path.split(/[\\/]/).pop()!.replace(/\s+/g, ' ').trim(), 100);
   } else {
     const command = args?.command ?? args?.cmd;
-    const script = Array.isArray(command) ? command.join(' ') : command;
+    const script = Array.isArray(command) ? command.join(' ')
+      : typeof command === 'string' ? command : call.subject;
     subject = typeof script === 'string' ? commandStage(script) : undefined;
     if (!subject) return;
   }
