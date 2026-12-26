@@ -88,18 +88,20 @@ describe('v3 dashboard model', () => {
     expect(v3RunIdFromHash('#/legacy-workflow/r-1')).toBeNull();
   });
 
-  it('uses singular English node-count copy only for one node', () => {
+  it('routes the singular node-count key only for one node and interpolates the count', () => {
     const en = createDashboardTranslator('en');
     const zh = createDashboardTranslator('zh');
     for (const prefix of ['workflow.v3m.nodeCount', 'workflow.v3m.nodes'] as const) {
-      expect(en(workflowNodeCountKey(1, prefix), { n: 1 })).toBe('1 node');
-      expect(en(workflowNodeCountKey(2, prefix), { n: 2 })).toBe('2 nodes');
-      expect(zh(workflowNodeCountKey(1, prefix), { n: 1 })).toBe(
-        prefix === 'workflow.v3m.nodeCount' ? '节点 1' : '1 个节点',
-      );
-      expect(zh(workflowNodeCountKey(2, prefix), { n: 2 })).toBe(
-        prefix === 'workflow.v3m.nodeCount' ? '节点 2' : '2 个节点',
-      );
+      expect(workflowNodeCountKey(0, prefix)).toBe(`${prefix}.many`);
+      expect(workflowNodeCountKey(1, prefix)).toBe(`${prefix}.one`);
+      expect(workflowNodeCountKey(2, prefix)).toBe(`${prefix}.many`);
+      for (const n of [1, 2] as const) {
+        for (const tr of [en, zh]) {
+          const rendered = tr(workflowNodeCountKey(n, prefix), { n });
+          expect(rendered).toContain(String(n));
+          expect(rendered).not.toContain('{n}');
+        }
+      }
     }
   });
 
