@@ -861,6 +861,62 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     rmSync(marker, { recursive: true, force: true });
   });
 
+  it('releases the writer lock when hash fails while held, allowing an immediate retry', () => {
+    // Kimi review 6511624010: the held-lock error exit must run the EXIT
+    // trap (ownership-gated rmdir); otherwise every later start/reap times out.
+    const dir = root('/tmp/bmx-reaper-lock-cleanup-');
+    const log = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(log, '');
+    const shim = join(dir, 'tmux');
+    writeFileSync(
+      shim,
+      tmuxFenceShimScript(realTmux!, [], join(dir, 'denied.log'), log),
+      { mode: 0o755 },
+    );
+    const realSha = spawnSync('sh', ['-c', 'command -v sha256sum'], { encoding: 'utf8' }).stdout.trim();
+    if (!realSha) return;
+    const fakeBin = join(dir, 'fakebin');
+    mkdirSync(fakeBin, { recursive: true });
+    const countFile = join(dir, 'hash-count');
+    writeFileSync(countFile, '0');
+    writeFileSync(join(fakeBin, 'sha256sum'), `#!/bin/sh
+f=${JSON.stringify(countFile)}
+n=0; [ -f "$f" ] && n=$(cat "$f")
+n=$((n+1)); echo "$n" > "$f"
+if [ "$n" -ge 3 ]; then echo "injected hash failure" >&2; exit 1; fi
+exec ${JSON.stringify(realSha)}
+`, { mode: 0o755 });
+    const socket = join(dir, 'tmux-0', 'default');
+    mkdirSync(dirname(socket), { recursive: true });
+    const brokenEnv = {
+      ...process.env,
+      PATH: `${fakeBin}:${process.env.PATH}`,
+      BOTMUX_TMUX_SERVER_LOG: log,
+      TMUX: undefined, TMUX_PANE: undefined,
+    };
+    const failed = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'g', 'sleep 30'], {
+      encoding: 'utf8', env: brokenEnv, timeout: 15_000,
+    });
+    expect(failed.status, failed.stderr).not.toBe(0);
+    expect(existsSync(join(dir, `${TMUX_SERVER_LOG_BASENAME}.writer-lock`))).toBe(false);
+
+    // Immediate second start with the real hash tool must acquire the lock.
+    const healthyEnv = {
+      ...process.env,
+      BOTMUX_TMUX_SERVER_LOG: log,
+      TMUX: undefined, TMUX_PANE: undefined,
+    };
+    const retried = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'g2', 'sleep 30'], {
+      encoding: 'utf8', env: healthyEnv, timeout: 15_000,
+    });
+    expect(retried.status, retried.stderr).toBe(0);
+    const query = spawnSync(realTmux!, ['-S', socket, 'display-message', '-p', '#{pid}'], {
+      encoding: 'utf8', env: healthyEnv, timeout: 3_000,
+    });
+    expect(query.status).toBe(0);
+    killPrivateTmuxServer(realTmux!, socket, { env: healthyEnv });
+  });
+
   it('registry closing covers nested bmxt-* registries and survives root deletion', () => {
     // Kimi review 6511091440: nested writers use their own SERVER_LOG; the
     // tombstone must be written for every nested registry and stay outside the

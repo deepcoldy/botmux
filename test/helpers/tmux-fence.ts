@@ -380,6 +380,17 @@ start_monitored_client() {
     done
     return 1
   }
+  # Ownership-gated EXIT cleanup: every error path while the lock is held
+  # (hash failure, closing rejection) must release it; otherwise a stale lock
+  # blocks all later starts/reaps. exec replaces the shell after the normal
+  # release, so the trap does not fire there.
+  lock_held=0
+  cleanup_writer_lock() {
+    if [ "$lock_held" = 1 ]; then
+      rmdir "$writer_lock" 2>/dev/null || true
+    fi
+  }
+  trap cleanup_writer_lock EXIT
   lock_waited=0
   while ! mkdir "$writer_lock" 2>/dev/null; do
     if resolve_registry_closing; then
@@ -390,17 +401,17 @@ start_monitored_client() {
     lock_waited=$((lock_waited + 1))
     [ "$lock_waited" -ge 200 ] && reject_late_writer "$registry_reject" lock-timeout
   done
+  lock_held=1
   if resolve_registry_closing; then
-    rmdir "$writer_lock" 2>/dev/null || true
     reject_late_writer "$registry_reject" registry-closing
   fi
   if [ -d "$socket_closing" ]; then
-    rmdir "$writer_lock" 2>/dev/null || true
     reject_late_writer "$socket_reject" socket-closing
   fi
   client_start=$(client_start_token "$$" 2>/dev/null) || client_start=''
   record_server_intent "$intent_token"
   rmdir "$writer_lock" 2>/dev/null || true
+  lock_held=0
   monitor_client "$$" "$client_start" "$intent_token" &
   exec "$REAL" "$@"
 }
