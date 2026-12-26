@@ -88,6 +88,7 @@ import { sessionCliPathOverride } from './cli-selection-snapshot.js';
 import { entryCreationKey } from './thread-delivery-key.js';
 import type { NativeGatewayScheduleRegistration } from './native-gateway-contract.js';
 import { headlessChatId, isHeadlessId, newHeadlessId, saveHeadlessSession, updateHeadlessSession } from '../services/headless-session-store.js';
+import { resolveHeadlessTurnOrigin, writeHeadlessOrigin } from './headless-origin.js';
 
 export interface TriggerSessionDeps {
   larkAppId: string;
@@ -111,6 +112,11 @@ export interface TriggerSessionDeps {
    *  candidate after the durable lease lookup so filesystem/config changes
    *  cannot change an exact retry's requestHash or replay verdict. */
   webhookWorkingDir?: WebhookWorkingDirAuthority;
+  /** Supplied by the host IPC route only: the PID of the process that opened
+   *  the trigger socket, resolved daemon-side from the socket itself. The
+   *  headless origin is derived from this process's ancestry, never from a
+   *  caller-supplied session id. */
+  callerPid?: number;
   /** Admission of a request's `runAs` person for a chat. Supplied by the trusted
    *  host IPC route only; a request carrying `runAs` is refused without it. */
   resolveRunAs?: (chatId: string, runAs: string) => Promise<RunAsResolution>;
@@ -1524,8 +1530,19 @@ async function dispatchSessionTurn(
     const headless = target.session.headless;
     if (!headless) return;
     const nowIso = new Date().toISOString();
+    // Provenance for this dispatch only. A headless session can be dispatched
+    // by different people over its life, so the origin follows EVERY trigger
+    // instead of being frozen at create time. The daemon resolves it from the
+    // calling process's own ancestry (never from a CLI-supplied session id)
+    // and records nothing when it cannot be resolved.
+    const origin = resolveHeadlessTurnOrigin({
+      callerPid: deps.callerPid,
+      larkAppId: deps.larkAppId,
+      childSessionId: target.session.sessionId,
+    });
     headless.latestTriggerId = triggerId;
     headless.lastRunAt = nowIso;
+    writeHeadlessOrigin(headless, origin);
     try {
       sessionStore.updateSession(target.session);
     } catch (error) {
@@ -1535,6 +1552,7 @@ async function dispatchSessionTurn(
       updateHeadlessSession(headless.id, record => {
         record.latestTriggerId = triggerId;
         record.lastRunAt = nowIso;
+        writeHeadlessOrigin(record, origin);
       });
     } catch (error) {
       logger.warn(`[headless] sidecar metadata update failed for ${headless.id}: ${error instanceof Error ? error.message : String(error)}`);
@@ -2884,12 +2902,20 @@ async function dispatchSessionTurn(
     session.scope = scope;
     if (shouldOpenOwnTopic && topicMessage === null) session.externalTriggerTopicless = true;
     if (requestedHeadlessId) {
+      const origin = resolveHeadlessTurnOrigin({
+        callerPid: deps.callerPid,
+        larkAppId,
+        childSessionId: session.sessionId,
+      });
       session.headless = {
         id: requestedHeadlessId,
         createdAt: nowIso,
         source: 'cli',
         latestTriggerId: triggerId,
         lastRunAt: nowIso,
+        ...(origin ? { originSessionId: origin.sessionId } : {}),
+        ...(origin?.turnId ? { originTurnId: origin.turnId } : {}),
+        ...(origin?.openId ? { originOpenId: origin.openId } : {}),
       };
     }
     session.lastMessageAt = nowIso;
@@ -2910,6 +2936,11 @@ async function dispatchSessionTurn(
     }
     sessionStore.updateSession(session);
     if (requestedHeadlessId) {
+      const origin = resolveHeadlessTurnOrigin({
+        callerPid: deps.callerPid,
+        larkAppId,
+        childSessionId: session.sessionId,
+      });
       saveHeadlessSession({
         schemaVersion: 1,
         id: requestedHeadlessId,
@@ -2923,6 +2954,9 @@ async function dispatchSessionTurn(
         updatedAt: nowIso,
         latestTriggerId: triggerId,
         lastRunAt: nowIso,
+        ...(origin ? { originSessionId: origin.sessionId } : {}),
+        ...(origin?.turnId ? { originTurnId: origin.turnId } : {}),
+        ...(origin?.openId ? { originOpenId: origin.openId } : {}),
       });
     }
     messageQueue.ensureQueue(anchor);

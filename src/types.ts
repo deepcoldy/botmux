@@ -806,6 +806,13 @@ export interface Session {
     source: 'cli';
     latestTriggerId?: string;
     lastRunAt?: string;
+    /** Provenance of the latest dispatch into this headless session: the
+     *  session it was dispatched from, that turn and the person behind it.
+     *  Daemon-resolved from the calling process, audit-only — never part of
+     *  any authorization decision, and absent when it cannot be resolved. */
+    originSessionId?: string;
+    originTurnId?: string;
+    originOpenId?: string;
     lastPublishedAt?: string;
     lastPublishedMessageId?: string;
     boundAt?: string;

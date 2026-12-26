@@ -14845,8 +14845,22 @@ async function handleTriggerIpc(req: IncomingMessage, res: ServerResponse, endpo
     // mutation holds the bot gate. Bound admission by the signed POST time
     // (seconds, rounded down), even if socket close has not been observed yet.
     const gateway = request.source.type === 'schedule' ? nativeGatewayResponseProofs.get(res) : undefined;
+    // The headless origin is audit-only: resolve the calling process from the
+    // socket itself (never from the request body) so a dispatch can be traced
+    // back to the session, turn and person that started it. Best-effort — a
+    // peer that cannot be resolved simply records no origin.
+    let callerPid: number | undefined;
+    if (valid.request.source.type === 'headless') {
+      const peer = await resolveLoopbackPeerProcesses({
+        remoteAddress: req.socket.remoteAddress,
+        remotePort: req.socket.remotePort,
+        localPort: req.socket.localPort,
+      });
+      if (peer.ok) callerPid = peer.peer.pid;
+    }
     const result = await triggerSessionTurn(request, {
       larkAppId: cachedLarkAppId, activeSessions,
+      callerPid,
       nativeScheduleAdmissionOpen: gateway ? () => !req.aborted && !res.destroyed
         && Date.now() < Number(gateway.ts) * 1000 + NATIVE_GATEWAY_CORE_REQUEST_TIMEOUT_MS : undefined,
       triggerEnv,
