@@ -9470,6 +9470,15 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   // 同一块里有两排按钮，状态提示跟着最后操作的那一排显示。
   const [statusKey, setStatusKey] = useState<string | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
+  // 组件实例在 Bot 间复用：在途保存的迟到回调（回滚/状态/busy）只能作用于发起
+  // 请求时的 Bot；切到别的 Bot 后旧请求失败不得把新 Bot 的开关回滚成旧值。
+  const botIdRef = useRef(bot.larkAppId);
+  botIdRef.current = bot.larkAppId;
+  useEffect(() => {
+    setBusy(null);
+    setStatus(null);
+    setStatusKey(null);
+  }, [bot.larkAppId]);
 
   useEffect(() => {
     setInviteOwner(bot.autoInviteOwnerOnGroupAdd !== false);
@@ -9500,15 +9509,17 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   ]);
 
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
+    const requestBotId = bot.larkAppId;
+    const belongsToCurrentBot = () => botIdRef.current === requestBotId;
     setStatusKey(key);
     await saveBotField({
       request: () => putCardPref(patch),
       strict: false,
-      setStatus,
-      setBusy: on => setBusy(on ? key : null),
+      setStatus: next => { if (belongsToCurrentBot()) setStatus(next); },
+      setBusy: on => { if (belongsToCurrentBot()) setBusy(on ? key : null); },
       saved: tr('botDefaults.cardPrefSaved'),
       errorText: res => res.body?.error === 'invalid_auto_start_excluded_chats' ? tr('botDefaults.autoStartExcludedChatsInvalid') : responseErrorText(res),
-      rollback,
+      rollback: () => { if (belongsToCurrentBot()) rollback?.(); },
     });
   }
 

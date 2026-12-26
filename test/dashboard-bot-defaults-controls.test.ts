@@ -687,6 +687,39 @@ describe('AgentManagedLock, StartupCommandsSection drift, BotMultiSelect, & Auto
     expect(statuses.some(node => String(node.props.children).includes('write failed'))).toBe(true);
   });
 
+  it('does not roll back a different bot when the previous bot save fails after switching', async () => {
+    let rejectA: ((value: unknown) => void) | undefined;
+    const putCardPref = vi.fn((patch: { topicStartConfirm?: boolean }) => {
+      if (patch.topicStartConfirm === true) {
+        return new Promise(resolve => {
+          rejectA = () => resolve({ ok: false, status: 500, body: { error: 'write failed' } });
+        });
+      }
+      return Promise.resolve({ ok: true, status: 200, body: { ok: true } });
+    });
+    const element = (appId: string, enabled?: boolean) => createElement(AutoStartControls, {
+      bot: { larkAppId: appId, topicStartConfirm: enabled },
+      putCardPref,
+      flat: true,
+    });
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => { renderer = TestRenderer.create(element('app_a', false)); });
+    activeRenderers.push(renderer);
+    const toggle = () => renderer.root.findByProps({ 'data-action': 'toggle-topic-start-confirm' });
+
+    await act(async () => {
+      toggle().props.onChange({ currentTarget: { checked: true }, target: { checked: true } });
+    });
+    // A's PUT is still pending; switch to bot B which is already on.
+    act(() => renderer.update(element('app_b', true)));
+    expect(toggle().props.checked).toBe(true);
+
+    await act(async () => { rejectA?.(); });
+
+    // A's late failure must not overwrite B's loaded value.
+    expect(toggle().props.checked).toBe(true);
+  });
+
   it('patchCardPrefsFromBody keeps a newer topicStartConfirm when an unrelated response arrives late', () => {
     const bot = { larkAppId: 'app_late_topic', topicStartConfirm: true } as BotDefaultsRow;
     const unrelatedLateBody = { topicStartConfirm: false, autoStartOnNewTopic: true };
