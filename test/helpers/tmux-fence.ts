@@ -321,15 +321,34 @@ start_monitored_client() {
     echo "botmux test tmux fence: cleanup closed socket $socket; refusing a late tmux start" >&2
     exit 1
   }
+  # A nested registry created after the parent sweep inherits the parent's
+  # external tombstone: walk every ancestor dir and use its closing key. The
+  # first match is the nearest closed registry boundary.
+  resolve_registry_closing() {
+    d="$registry_dir"
+    while [ -n "$d" ]; do
+      k=$(printf '%s' "$d" | tr -c 'A-Za-z0-9' '_')
+      if [ -e "$CLOSING_STATE_DIR/$k.closing" ]; then
+        registry_closing="$CLOSING_STATE_DIR/$k.closing"
+        registry_reject="$CLOSING_STATE_DIR/$k.rejected"
+        return 0
+      fi
+      [ "$d" = "/" ] && break
+      d=$(dirname "$d")
+    done
+    return 1
+  }
   lock_waited=0
   while ! mkdir "$writer_lock" 2>/dev/null; do
-    [ -e "$registry_closing" ] && reject_late_writer "$registry_reject" registry-closing
+    if resolve_registry_closing; then
+      reject_late_writer "$registry_reject" registry-closing
+    fi
     [ -e "$socket_closing" ] && reject_late_writer "$socket_reject" socket-closing
     sleep 0.05
     lock_waited=$((lock_waited + 1))
     [ "$lock_waited" -ge 200 ] && reject_late_writer "$registry_reject" lock-timeout
   done
-  if [ -e "$registry_closing" ]; then
+  if resolve_registry_closing; then
     rmdir "$writer_lock" 2>/dev/null || true
     reject_late_writer "$registry_reject" registry-closing
   fi

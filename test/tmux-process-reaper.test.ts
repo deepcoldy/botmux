@@ -788,6 +788,40 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(afterDelete.status, afterDelete.stderr).not.toBe(0);
   });
 
+  it('nested registry created after parent close inherits the ancestor tombstone', () => {
+    // Kimi review 6511170872: the sweep's empty snapshot can finish before a
+    // new bmxt-* child registry is created. Its shim must still see the
+    // parent root's external tombstone via an ancestor walk.
+    const rootDir = root('/tmp/bmx-reaper-late-nested-root-');
+    const topLog = join(rootDir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(topLog, '');
+    expect(beginRegistryClosing(rootDir).ok).toBe(true);
+
+    const nestedDir = join(rootDir, 'bmxt-late-child');
+    mkdirSync(nestedDir, { recursive: true });
+    const nestedLog = join(nestedDir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(nestedLog, '');
+    const binDir = root('/tmp/bmx-reaper-late-nested-bin-');
+    const shim = join(binDir, 'tmux');
+    const socket = join(nestedDir, 'tmux-0', 'late');
+    writeFileSync(
+      shim,
+      tmuxFenceShimScript(realTmux!, [], join(binDir, 'denied.log'), nestedLog),
+      { mode: 0o755 },
+    );
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: nestedLog, TMUX: undefined, TMUX_PANE: undefined };
+
+    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'sleep 30'], {
+      encoding: 'utf8', env, timeout: 15_000,
+    });
+    expect(run.status, run.stderr).not.toBe(0);
+    expect(String(run.stderr)).toContain('refusing a late tmux start');
+
+    // Evidence is attributed to the matched ancestor (root) key and drained.
+    const drained = drainRegistryWriters(rootDir);
+    expect(drained.rejections.length).toBeGreaterThan(0);
+  });
+
   it('corroborates inspection_unknown in the root sweep before keeping the fence', () => {
     // The in-child tmux fence teardown and the Bun runner call
     // reapRegisteredTestProcesses(root), which previously returned the
