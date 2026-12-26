@@ -41,7 +41,13 @@ afterEach(async () => {
   rmSync(tmpRoot, { recursive: true, force: true });
 });
 
-async function claim(sessionId: string, prompt: string, hookPrompt = prompt, nativeWakeTaskIds?: string[]): Promise<Response> {
+async function claim(
+  sessionId: string,
+  prompt: string,
+  hookPrompt = prompt,
+  nativeWakeTaskIds?: string[],
+  nativeWakeRequestId?: string,
+): Promise<Response> {
   if (!handle) {
     setIpcAuthSecret(HOST_SECRET);
     handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
@@ -56,8 +62,44 @@ async function claim(sessionId: string, prompt: string, hookPrompt = prompt, nat
       path,
       headers: { 'content-type': 'application/json' },
     }),
-    body: JSON.stringify({ fingerprint: fingerprintPromptText(hookPrompt), prefix: prefixOf(hookPrompt), nativeWakeTaskIds }),
+    body: JSON.stringify({
+      fingerprint: fingerprintPromptText(hookPrompt), prefix: prefixOf(hookPrompt),
+      nativeWakeTaskIds, ...(nativeWakeRequestId ? { nativeWakeRequestId } : {}),
+    }),
   });
+}
+
+const NATIVE_WAKE_PROMPT = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+
+/** A live worker that acknowledges each background wake after `ackDelayMs`
+ * (never, when it returns undefined, so the caller can end it itself). */
+function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => number | undefined): {
+  ds: import('../src/core/types.js').DaemonSession;
+  worker: EventEmitter;
+  sent: Array<{ nativeWake?: { requestId: string } }>;
+} {
+  const worker = new EventEmitter();
+  const sent: Array<{ nativeWake?: { requestId: string } }> = [];
+  const ds = {
+    session: { sessionId, status: 'active', cliId: 'claude-code' },
+    managedTurnOrigin: { turnId: 'om_current', capability: 'a'.repeat(64) },
+    workerGeneration: 1,
+    worker: Object.assign(worker, {
+      connected: true,
+      killed: false,
+      send(message: { nativeWake?: { requestId: string } }) {
+        sent.push(message);
+        const delay = ackDelayMs(sent.length - 1);
+        const ack = () => worker.emit('message', {
+          type: 'prompt_submitted_processed', requestId: message.nativeWake?.requestId, disposition: 'ordinary',
+        });
+        if (delay === undefined) return;
+        setTimeout(ack, delay);
+      },
+    }),
+  };
+  vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as import('../src/core/types.js').DaemonSession);
+  return { ds: ds as unknown as import('../src/core/types.js').DaemonSession, worker, sent };
 }
 
 it.each(['revoked', 'stale'] as const)('returns a native wake only after the correct daemon disposition (%s)', async (disposition) => {
@@ -138,6 +180,49 @@ it('rejects a native wake when its worker is unavailable', async () => {
   const res = await claim('native-wake-no-worker', prompt, prompt, ['fixture-task']);
   expect(res.status).toBe(503);
   expect(await res.json()).toMatchObject({ error: 'native_wake_worker_unavailable' });
+});
+
+// A worker that is merely slow used to be indistinguishable from a dead one:
+// the daemon answered `native_wake_worker_unavailable` and the hook blocked the
+// background completion notice, which then had no way to be delivered again.
+it('answers a slow worker with a retryable unconfirmed code and resolves the retry from the same attempt', async () => {
+  const { sent } = nativeWakeWorker('native-wake-slow', () => 900);
+  const wakeId = 'f'.repeat(32);
+
+  const first = await claim('native-wake-slow', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
+  expect(first.status).toBe(503);
+  expect(await first.json()).toMatchObject({ error: 'native_wake_worker_unconfirmed' });
+
+  // The retry is the same wake: the worker sees one submit, not two.
+  const retry = await claim('native-wake-slow', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toEqual({ ok: true });
+  expect(sent).toHaveLength(1);
+  expect(sent[0]?.nativeWake?.requestId).toBe(wakeId);
+});
+
+it('queues a second background wake for the same worker behind the first instead of dropping it', async () => {
+  const { sent } = nativeWakeWorker('native-wake-queue', index => (index === 0 ? 400 : 30));
+
+  const [first, second] = await Promise.all([
+    claim('native-wake-queue', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'a'.repeat(32)),
+    claim('native-wake-queue', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'b'.repeat(32)),
+  ]);
+  expect(first.status).toBe(200);
+  expect(second.status).toBe(200);
+  expect(sent.map(message => message.nativeWake?.requestId)).toEqual(['a'.repeat(32), 'b'.repeat(32)]);
+});
+
+it('still reports a dead worker as unavailable rather than as unconfirmed', async () => {
+  const { worker, sent } = nativeWakeWorker('native-wake-exit', () => undefined);
+  const wakeId = 'c'.repeat(32);
+  const pending = claim('native-wake-exit', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
+  await new Promise<void>(resolve => setTimeout(resolve, 50));
+  worker.emit('exit', 1);
+  const res = await pending;
+  expect(res.status).toBe(503);
+  expect(await res.json()).toMatchObject({ error: 'native_wake_worker_unavailable' });
+  expect(sent).toHaveLength(1);
 });
 
 it('rejects an invalid native task list without consuming the matching IM context', async () => {

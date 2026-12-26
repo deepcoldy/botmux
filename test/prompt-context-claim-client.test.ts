@@ -94,6 +94,39 @@ describe('prompt context claim client retry', () => {
     expect(managedReq).toHaveBeenCalledTimes(1);
   });
 
+  it('retries only the listed "not settled yet" 503 codes and gives up on every other one', async () => {
+    let now = 0;
+    let attempts = 0;
+    // A live worker that acknowledges late: the daemon answers unconfirmed
+    // until the same wake attempt settles, which this retry joins.
+    const envelope = await claimPromptContextEnvelopeWithRetry(async () => {
+      attempts++;
+      return attempts < 3
+        ? new Response(JSON.stringify({ ok: false, error: 'native_wake_worker_unconfirmed' }), { status: 503 })
+        : new Response(JSON.stringify({ ok: true }), { status: 200 });
+    }, {
+      retryForMs: 500,
+      retryIntervalMs: 10,
+      retryErrorCodes: ['native_wake_worker_unconfirmed'],
+      now: () => now,
+      sleep: async ms => { now += ms; },
+    });
+    expect(envelope).toBeUndefined();
+    expect(attempts).toBe(3);
+
+    // A refused wake is never retried: the worker is gone, so asking again
+    // could only repeat a refusal.
+    const unavailable = vi.fn(async () => new Response(
+      JSON.stringify({ ok: false, error: 'native_wake_worker_unavailable' }), { status: 503 }));
+    await expect(claimPromptContextEnvelopeWithRetry(unavailable, {
+      retryForMs: 500,
+      retryErrorCodes: ['native_wake_worker_unconfirmed'],
+      now: () => now,
+      sleep: async ms => { now += ms; },
+    })).resolves.toBeUndefined();
+    expect(unavailable).toHaveBeenCalledTimes(1);
+  });
+
   it('says that the submission was reported from the moment a 404 says so, and not before', async () => {
     const answers = [
       { status: 404, body: { error: 'not_found' } },

@@ -15,6 +15,12 @@ export interface PromptContextClaimRetryOptions {
   retryForMs?: number;
   retryIntervalMs?: number;
   retryOriginUnproven?: boolean;
+  /** Daemon refusal codes that mean "not settled yet, ask again" rather than
+   * "refused". Only codes that authorize nothing and consume nothing (a
+   * background wake its live worker has not acknowledged yet) may be listed:
+   * the caller repeats the same request and the daemon answers it from the
+   * single attempt it already made. */
+  retryErrorCodes?: readonly string[];
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -91,6 +97,14 @@ export function claimPromptContextEnvelopeWithLiveOrigin(input: {
   );
 }
 
+async function responseErrorCode(res: Response): Promise<unknown> {
+  try {
+    return (JSON.parse(await res.text()) as { error?: unknown } | null)?.error;
+  } catch {
+    return undefined;
+  }
+}
+
 export async function claimPromptContextEnvelopeWithRetry(
   request: (submissionReported: boolean) => Promise<Response>,
   options: PromptContextClaimRetryOptions = {},
@@ -102,6 +116,7 @@ export async function claimPromptContextEnvelopeWithRetry(
   const retryForMs = Math.max(0, options.retryForMs ?? DEFAULT_RETRY_FOR_MS);
   const retryIntervalMs = Math.max(1, options.retryIntervalMs ?? DEFAULT_RETRY_INTERVAL_MS);
   const retryOriginUnproven = options.retryOriginUnproven === true;
+  const retryErrorCodes = new Set(options.retryErrorCodes ?? []);
   const deadline = now() + retryForMs;
   let submissionReported = false;
 
@@ -111,14 +126,13 @@ export async function claimPromptContextEnvelopeWithRetry(
       const data = await res.json() as { envelope?: unknown };
       return typeof data?.envelope === 'string' ? data.envelope : undefined;
     }
-    if (res.status === 403 && retryOriginUnproven) {
-      let errorCode: unknown;
-      try {
-        const parsed = JSON.parse(await res.text()) as { error?: unknown };
-        errorCode = parsed?.error;
-      } catch {
-        errorCode = undefined;
-      }
+    if (res.status === 503 && retryErrorCodes.size > 0) {
+      // A wake the daemon has not settled with its worker yet: nothing was
+      // granted and nothing was consumed, so asking again is safe.
+      const errorCode = await responseErrorCode(res);
+      if (typeof errorCode !== 'string' || !retryErrorCodes.has(errorCode)) return undefined;
+    } else if (res.status === 403 && retryOriginUnproven) {
+      const errorCode = await responseErrorCode(res);
       if (errorCode !== 'origin_unproven') return undefined;
     } else if (res.status === 404) {
       // Read the small JSON error body to the end before reusing the loopback connection.
