@@ -187,6 +187,58 @@ REGISTRY_DIR=${shellSingleQuote(registryDirForLog(serverLog))}
 WRITER_LOCK_BASENAME=${shellSingleQuote(TMUX_WRITER_LOCK_BASENAME)}
 CLOSING_STATE_DIR=${shellSingleQuote(tmuxClosingStateDir())}
 HOST_DIRS=${shellSingleQuote(hostDirs.join('\n'))}
+# Capture BOTH self and parent before any utility runs. dash/execv callers keep
+# the original mask in self. A bash child can clear some bits at startup while
+# its waiting parent retains the complete mask, so bash uses that exact parent
+# snapshot rather than combining two processes' potentially different masks.
+self_sigblk=''
+parent_sigblk=''
+if [ -r /proc/self/status ]; then
+  while read -r key value; do
+    case "$key" in SigBlk:*) self_sigblk=$value; break ;; esac
+  done < /proc/self/status
+fi
+if [ -r "/proc/$PPID/status" ]; then
+  while read -r key value; do
+    case "$key" in SigBlk:*) parent_sigblk=$value; break ;; esac
+  done < "/proc/$PPID/status"
+fi
+caller_sigblk=$self_sigblk
+runtime_shell=''
+if [ -r /proc/$$/exe ]; then
+  runtime_shell=$(readlink /proc/$$/exe 2>/dev/null)
+fi
+if [ -z "$runtime_shell" ] && [ "$self_sigblk" != "$parent_sigblk" ]; then
+  echo 'botmux test tmux fence: cannot identify runtime shell for mask recovery' >&2
+  exit 1
+fi
+if [ "\${runtime_shell##*/}" = bash ] && [ -n "$parent_sigblk" ]; then
+  caller_sigblk=$parent_sigblk
+fi
+if [ -e /proc/self/status ] && [ -z "$self_sigblk" ] && [ -z "$parent_sigblk" ]; then
+  echo 'botmux test tmux fence: cannot read caller signal mask' >&2
+  exit 1
+fi
+exec_real() {
+  [ -n "$caller_sigblk" ] || exec "$REAL" "$@"
+  current_sigblk=''
+  if [ -r /proc/self/status ]; then
+    while read -r key value; do
+      case "$key" in SigBlk:*) current_sigblk=$value; break ;; esac
+    done < /proc/self/status
+  fi
+  [ "$current_sigblk" != "$caller_sigblk" ] || exec "$REAL" "$@"
+  # exec the interpreter so REAL keeps the monitored PID and its own exit
+  # status/signal after the interpreter restores the exact selected mask.
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo 'botmux test tmux fence: python3 is required to restore the caller signal mask' >&2
+    exit 1
+  fi
+  exec python3 -c 'import os, signal, sys
+mask = int(sys.argv[1], 16)
+signal.pthread_sigmask(signal.SIG_SETMASK, {n for n in range(1, 65) if mask & (1 << (n - 1))})
+os.execv(sys.argv[2], sys.argv[2:])' "$caller_sigblk" "$REAL" "$@"
+}
 # Per-namespace fixtures must not register namespace-local pids in the host
 # reaper's log. Honour the override ONLY with the explicit namespace marker;
 # an ambient custom path in a same-namespace process keeps the legacy behavior.
@@ -213,7 +265,7 @@ for a in "$@"; do
     c=\${rest%"\${rest#?}"}
     rest=\${rest#?}
     case "$c" in
-      V) exec "$REAL" "$@" ;;
+      V) exec_real "$@" ;;
       c|f|L|S|T)
         if [ -n "$rest" ]; then
           case "$c" in L) label=$rest ;; S) socket=$rest ;; esac
@@ -246,7 +298,7 @@ if [ -z "$socket" ]; then
 fi
 register_server() {
   [ -n "$SERVER_LOG" ] || return 1
-  pid=$("$REAL" -S "$socket" display-message -p '#{pid}' 2>/dev/null)
+  pid=$(exec_real -S "$socket" display-message -p '#{pid}' 2>/dev/null)
   case "$pid" in ''|*[!0-9]*) return 1 ;; esac
   started=$(LC_ALL=C ps -p "$pid" -o lstart= 2>/dev/null | awk '{$1=$1;print}')
   comm=$(LC_ALL=C ps -p "$pid" -o comm= 2>/dev/null | awk '{$1=$1;print}')
@@ -272,6 +324,10 @@ client_start_token() {
   shift 19
   printf '%s' "$1"
 }
+# dash/bash can clear the shell's blocked SIGCHLD while waiting for a
+# foreground external utility. Keep every utility in a subshell (or command
+# substitution) so the shell that finally execs REAL retains the caller's mask.
+# Never add foreground rm/mkdir/rmdir/sleep calls to this generated script.
 monitor_client() {
   client_pid=$1
   client_start=$2
@@ -293,7 +349,7 @@ monitor_client() {
     else
       kill -0 "$client_pid" 2>/dev/null || break
     fi
-    sleep 0.05
+    (sleep 0.05)
   done
   # Never mkdir here: teardown may already have removed an otherwise-settled
   # root. Failure to append leaves the intent unterminated and thus fail-closed.
@@ -302,9 +358,9 @@ monitor_client() {
 start_monitored_client() {
   # Explicit PID-namespace fixtures suppress every registry write, including
   # the completion record the monitor would append.
-  [ "\${BOTMUX_TMUX_FENCE_NAMESPACE_PID:-}" = 1 ] && exec "$REAL" "$@"
+  [ "\${BOTMUX_TMUX_FENCE_NAMESPACE_PID:-}" = 1 ] && exec_real "$@"
   intent_file=$(mktemp "\${TMPDIR:-/tmp}/bmxt-intent.XXXXXX") || exit 1
-  rm -f "$intent_file"
+  (rm -f "$intent_file")
   intent_token=\${intent_file##*/}
   # Closing protocol shared with the reaper/cleanup. One registry-wide mutex
   # serializes the marker check and pending append with cleanup. A registry
@@ -350,7 +406,7 @@ start_monitored_client() {
   reject_late_writer() {
     reject_log=$1
     reason=\${2:-closing}
-    mkdir -p "$(dirname "$reject_log")" 2>/dev/null || true
+    (mkdir -p "$(dirname "$reject_log")" 2>/dev/null) || true
     printf 'rejected\t%s\t%s\t%s\n' "$socket" "$$" "$reason" >> "$reject_log" 2>/dev/null || true
     echo "botmux test tmux fence: cleanup closed socket $socket; refusing a late tmux start" >&2
     exit 1
@@ -387,17 +443,17 @@ start_monitored_client() {
   lock_held=0
   cleanup_writer_lock() {
     if [ "$lock_held" = 1 ]; then
-      rmdir "$writer_lock" 2>/dev/null || true
+      (rmdir "$writer_lock" 2>/dev/null) || true
     fi
   }
   trap cleanup_writer_lock EXIT
   lock_waited=0
-  while ! mkdir "$writer_lock" 2>/dev/null; do
+  while ! (mkdir "$writer_lock" 2>/dev/null); do
     if resolve_registry_closing; then
       reject_late_writer "$registry_reject" registry-closing
     fi
     [ -d "$socket_closing" ] && reject_late_writer "$socket_reject" socket-closing
-    sleep 0.05
+    (sleep 0.05)
     lock_waited=$((lock_waited + 1))
     [ "$lock_waited" -ge 200 ] && reject_late_writer "$registry_reject" lock-timeout
   done
@@ -410,10 +466,10 @@ start_monitored_client() {
   fi
   client_start=$(client_start_token "$$" 2>/dev/null) || client_start=''
   record_server_intent "$intent_token"
-  rmdir "$writer_lock" 2>/dev/null || true
+  (rmdir "$writer_lock" 2>/dev/null) || true
   lock_held=0
   monitor_client "$$" "$client_start" "$intent_token" &
-  exec "$REAL" "$@"
+  exec_real "$@"
 }
 # tmux accepts unambiguous unique abbreviations (new-s, new-se, start-s, ...).
 # Prefix-match the start commands so a closing gate cannot be bypassed by an
@@ -448,9 +504,9 @@ if is_start_command "$command"; then
 elif [ "$command" = kill-server ]; then
   # Capture the pid BEFORE a failing cleanup can delete the socket directory.
   register_server
-  exec "$REAL" "$@"
+  exec_real "$@"
 fi
-exec "$REAL" "$@"
+exec_real "$@"
 `;
 }
 

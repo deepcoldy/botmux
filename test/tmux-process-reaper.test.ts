@@ -2,6 +2,7 @@ import { spawn, spawnSync } from 'node:child_process';
 import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { once } from 'node:events';
+import { constants as osConstants } from 'node:os';
 import { afterAll, describe, expect, it, vi } from 'vitest';
 import {
   absenceEligibleSockets,
@@ -863,6 +864,115 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     });
     expect(run.status, run.stderr).not.toBe(0);
     rmSync(marker, { recursive: true, force: true });
+  });
+
+  it('preserves the caller SIGCHLD mask through start and kill-server exec paths', () => {
+    // dash/bash can clear a shell's blocked SIGCHLD while waiting for a
+    // foreground external utility. The generated shim must not leak that
+    // process-wide side effect into the real executable it finally execs.
+    const dir = root('/tmp/bmx-reaper-sigmask-');
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(serverLog, '');
+    const real = join(dir, 'real-executable');
+    writeFileSync(real, `#!/bin/sh
+while IFS= read -r line; do
+  case "$line" in
+    SigBlk:*) printf '%s\\nPid:%s\\n' "$line" "$$" > "$SIGMASK_MARKER"; break ;;
+  esac
+done < /proc/self/status
+exit "\${REAL_EXIT_CODE:-0}"
+`, { mode: 0o755 });
+    const blocker = join(dir, 'blocked-caller.py');
+    writeFileSync(blocker, `import os
+import signal
+import subprocess
+import sys
+
+blocked = {signal.SIGCHLD}
+if os.environ.get('SIGMASK_EXTRA') == '1':
+    blocked.add(signal.SIGUSR1)
+if os.environ.get('SIGMASK_PARENT_DIVERGE') == '1':
+    signal.pthread_sigmask(signal.SIG_SETMASK, {signal.SIGUSR1})
+    child = os.fork()
+    if child == 0:
+        signal.pthread_sigmask(signal.SIG_SETMASK, {signal.SIGCHLD})
+        os.execv(sys.argv[1], sys.argv[1:])
+    _, child_status = os.waitpid(child, 0)
+    sys.exit(os.waitstatus_to_exitcode(child_status))
+signal.pthread_sigmask(signal.SIG_BLOCK, blocked)
+if os.environ.get('SIGMASK_CALL_MODE') == 'execv':
+    os.execv(sys.argv[1], sys.argv[1:])
+completed = subprocess.run(sys.argv[1:], env=os.environ)
+sys.exit(completed.returncode)
+`);
+    const pythonReady = spawnSync('python3', ['-c', 'import signal; signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})']);
+    expect(pythonReady.status, pythonReady.stderr).toBe(0);
+
+    const runCase = (
+      shell: string,
+      command: 'new-session' | 'kill-server',
+      callMode: 'spawn' | 'execv',
+      options: { label?: string; extraSignal?: boolean; divergentParent?: boolean; exitCode?: number } = {},
+    ) => {
+      const shellName = shell === '/bin/bash' ? 'bash' : 'sh';
+      const label = options.label ?? 'plain';
+      const shim = join(dir, `tmux-${shellName}-${command}-${callMode}-${label}`);
+      writeFileSync(shim, tmuxFenceShimScript(real, [], join(dir, 'denied.log'), serverLog)
+        .replace('#!/bin/sh', `#!${shell}`), { mode: 0o755 });
+      const marker = join(dir, `sigblk-${shellName}-${command}-${callMode}-${label}`);
+      const socket = join(dir, 'socket');
+      const exitCode = options.exitCode ?? 0;
+      const run = spawnSync('python3', [blocker, shim, '-S', socket, command], {
+        encoding: 'utf8',
+        timeout: 15_000,
+        env: {
+          ...process.env,
+          SIGMASK_MARKER: marker,
+          SIGMASK_CALL_MODE: callMode,
+          REAL_EXIT_CODE: String(exitCode),
+          ...(options.extraSignal ? { SIGMASK_EXTRA: '1' } : {}),
+          ...(options.divergentParent ? { SIGMASK_PARENT_DIVERGE: '1', BASH_VERSION: '5.2-inherited' } : {}),
+          TMUX: undefined,
+          TMUX_PANE: undefined,
+        },
+      });
+      expect(run.status, `${shell} ${command} ${callMode} ${label}: ${run.stderr}`).toBe(exitCode);
+      const observed = readFileSync(marker, 'utf8').trim();
+      const match = /^SigBlk:\s*([0-9a-f]+)\nPid:(\d+)$/.exec(observed);
+      expect(match, `${shell} ${command} ${callMode} ${label}: ${observed}`).not.toBeNull();
+      let expectedMask = 1n << BigInt(osConstants.signals.SIGCHLD - 1);
+      if (options.extraSignal) expectedMask |= 1n << BigInt(osConstants.signals.SIGUSR1 - 1);
+      expect(BigInt(`0x${match![1]}`), `${shell} ${callMode} ${label} mask`).toBe(expectedMask);
+      const realPid = Number(match![2]);
+
+      if (command === 'new-session') {
+        const pending = readFileSync(serverLog, 'utf8').split('\n')
+          .filter(line => line.startsWith(`pending\t${socket}\t`)).at(-1);
+        expect(pending, `${shell} ${callMode} ${label} pending record`).toBeDefined();
+        const fields = pending!.split('\t');
+        const rawPid = fields[2]!;
+        const token = fields[3]!;
+        expect(rawPid, `${shell} ${callMode} ${label} must exec REAL in the monitored PID`).toBe(String(realPid));
+        const done = `done\t${socket}\t${rawPid}\t${token}`;
+        const deadline = Date.now() + 5_000;
+        while (!readFileSync(serverLog, 'utf8').includes(done) && Date.now() < deadline) {
+          Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 25);
+        }
+        expect(readFileSync(serverLog, 'utf8')).toContain(done);
+      }
+    };
+
+    for (const shell of ['/bin/sh', '/bin/bash']) {
+      expect(existsSync(shell), `${shell} is required for this signal-mask regression`).toBe(true);
+      for (const command of ['new-session', 'kill-server'] as const) {
+        for (const callMode of shell === '/bin/sh' ? ['spawn', 'execv'] as const : ['spawn'] as const) {
+          runCase(shell, command, callMode);
+        }
+      }
+    }
+    runCase('/bin/bash', 'new-session', 'spawn', { label: 'mixed-mask', extraSignal: true });
+    runCase('/bin/sh', 'new-session', 'execv', { label: 'divergent-parent', divergentParent: true });
+    runCase('/bin/bash', 'kill-server', 'spawn', { label: 'exit-42', exitCode: 42 });
   });
 
   it('releases the writer lock when hash fails while held, allowing an immediate retry', () => {
