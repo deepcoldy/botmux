@@ -113,6 +113,95 @@ describe('real CLI send into a running reply card', () => {
     } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
   });
 
+  it('replays a zero-width original when Mermaid width is enabled on retry', async () => {
+    if (process.platform !== 'linux') return;
+    const root = mkdtempSync(join(tmpdir(), 'standalone-mermaid-zero-width-'));
+    const dataDir = join(root, 'data');
+    const content = '~~~mermaid\ngraph LR\nA --> B\n~~~';
+    const ledger = new TurnSendLedger(dataDir);
+    const configure = (replyCardMermaidMaxWidth: number) => writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+      larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'legacy',
+      replyCardMermaid: true, replyCardMermaidMaxWidth,
+    }]));
+    const run = async (fault?: string) => runCaptureCli(['send', '--no-mention', '--response-kind', 'final', content], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+        BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+        ...(fault ? { BOTMUX_TEST_DIAGRAM_FAULT: fault } : {}) },
+      timeout: 30_000,
+    });
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      configure(0);
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const { renderReplyMermaid } = await import('../src/im/lark/reply-mermaid.js');
+      await renderReplyMermaid(content, {
+        appId: key.larkAppId, dataDir, owns: () => true,
+        render: async () => Buffer.from('89504e470d0a1a0a', 'hex'), upload: async () => 'img_v3_diagram',
+      });
+      const first = await run('lose-first');
+      expect(first.status).not.toBe(0);
+      const firstPosts = String(first.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)).body);
+      expect(firstPosts.length).toBeGreaterThan(0);
+      for (const post of firstPosts) expect(post).toEqual(firstPosts[0]);
+      expect(firstPosts[0].content).not.toContain('bm_mermaid_');
+      configure(360);
+      const second = await run('reject');
+      expect(second.status, String(second.stderr)).toBe(0);
+      const secondPosts = String(second.stdout).split('\n').filter(line => line.startsWith('CAPTURE_REPLY='))
+        .map(line => JSON.parse(line.slice('CAPTURE_REPLY='.length)).body);
+      expect(secondPosts).toEqual([firstPosts[0]]);
+    } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
+  it('fails closed when a retry disables Mermaid without a frozen original', async () => {
+    if (process.platform !== 'linux') return;
+    const root = mkdtempSync(join(tmpdir(), 'standalone-mermaid-disabled-retry-'));
+    const dataDir = join(root, 'data');
+    const content = '~~~mermaid\ngraph LR\nA --> B\n~~~';
+    const ledger = new TurnSendLedger(dataDir);
+    const configure = (enabled: boolean) => writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+      larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'legacy',
+      replyCardMermaid: enabled, replyCardMermaidMaxWidth: 0,
+    }]));
+    const run = async (fault?: string) => runCaptureCli(['send', '--no-mention', '--response-kind', 'final', content], {
+      cwd: fileURLToPath(new URL('..', import.meta.url)),
+      env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+        BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId,
+        ...(fault ? { BOTMUX_TEST_DIAGRAM_FAULT: fault } : {}) },
+      timeout: 30_000,
+    });
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      configure(true);
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const { renderReplyMermaid } = await import('../src/im/lark/reply-mermaid.js');
+      await renderReplyMermaid(content, {
+        appId: key.larkAppId, dataDir, owns: () => true,
+        render: async () => Buffer.from('89504e470d0a1a0a', 'hex'), upload: async () => 'img_v3_diagram',
+      });
+      const first = await run('lose-first');
+      expect(first.status).not.toBe(0);
+      // Simulate an older in-flight publication that predates original freezing.
+      const legacy = ledger.read(key)!;
+      delete legacy.publication!.standaloneCard;
+      writeFileSync(ledger.recordPath(key), JSON.stringify(legacy));
+      configure(false);
+      const second = await run('reject');
+      expect(second.status).not.toBe(0);
+      expect(String(second.stdout)).not.toContain('CAPTURE_REPLY=');
+    } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([true, false])('keeps the original final text and renders only opted-in Mermaid cards (enabled=%s)', async enabled => {
     if (process.platform !== 'linux') return;
     const root = mkdtempSync(join(tmpdir(), 'reply-mermaid-'));

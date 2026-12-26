@@ -304,7 +304,7 @@ import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './service
 import { groupContextReadState } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
-import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord, type TurnSendDispatchContext } from './services/turn-send-ledger.js';
+import { TurnSendLedger, FinalPublicationUnknownError, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord, type TurnSendDispatchContext } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequestIdentityInput } from './core/turn-request-identity.js';
 import {
@@ -18400,12 +18400,13 @@ async function cmdSend(
     }
   };
   const mermaidWidths = new Map<string, number>();
+  let mermaidReply = false;
   const dispatchStandalone = (body: string, type: string, revalidated: boolean, uuid?: string, context?: TurnSendDispatchContext) => {
     const frozen = effectiveResponseKind === 'final' ? context?.standaloneCard : undefined;
-    if (!frozen && (!mermaidWidths.size || type !== 'interactive' || durableCoordinationPrimary)) {
-      return dispatchPrimaryUnlocked(body, type, revalidated, uuid);
-    }
-    if (durableCoordinationPrimary || type !== 'interactive') throw new Error('Incompatible pending standalone card');
+    const mermaidCandidate = mermaidReply || mermaidWidths.size > 0 || (!customCard && /mermaid/i.test(body));
+    const checkpoint = (content: string) => {
+      if (uuid && context) context.checkpointCard({ content, uuid });
+    };
     const send = async (content: string) => {
       // Recheck after the provider gate, including every client-side retry.
       checkStandaloneWindow = context?.checkRetryWindow;
@@ -18414,10 +18415,20 @@ async function cmdSend(
         return await dispatchPrimaryUnlocked(content, type, revalidated, frozen?.uuid ?? uuid);
       } finally { checkStandaloneWindow = undefined; }
     };
+    if (!frozen && context?.reusedPublication && mermaidCandidate) {
+      // A previous Mermaid send has no frozen original. Never mint a new layout
+      // under the same provider UUID after settings or cache contents change.
+      throw new FinalPublicationUnknownError();
+    }
+    if (!frozen && (!mermaidWidths.size || type !== 'interactive' || durableCoordinationPrimary)) {
+      if (mermaidCandidate && type === 'interactive' && !durableCoordinationPrimary) {
+        if (!context?.reusedPublication) checkpoint(body);
+        return send(body);
+      }
+      return dispatchPrimaryUnlocked(body, type, revalidated, uuid);
+    }
+    if (durableCoordinationPrimary || type !== 'interactive') throw new Error('Incompatible pending standalone card');
     if (frozen) return send(frozen.content);
-    const checkpoint = (content: string) => {
-      if (uuid && context) context.checkpointCard({ content, uuid });
-    };
     if (!context?.reusedPublication) checkpoint(body);
     return replyWithMermaidWidthFallback(body, send,
       { omitImages: false, hadUncertainCardAttempt: context?.reusedPublication }, checkpoint);
@@ -19026,17 +19037,20 @@ async function cmdSend(
         && getBot(appId).config.replyCardMermaid === true
         // Avoid re-render/upload on recovery. The locked dispatch below is authoritative.
         && !(turnSendKey && turnSendLedger.read(turnSendKey)?.publication?.standaloneCard)
-          ? await renderReplyMermaid(text, {
-              // The durable outbox can replay only one immutable payload. Pick
-              // a full-width Markdown image before enqueueing, including on cache hits.
-              mermaidWidths: durableCoordinationPrimary ? undefined : mermaidWidths,
-              settings: getBot(appId).config,
-              appId, dataDir: resolveDataDir(), owns: () => true,
-              upload: async (png, signal) => {
-                await revalidateIsolatedOriginBeforeEffect();
-                return uploadImage(appId, png, { sensitive: true, signal });
-              },
-            })
+          ? await (async () => {
+              mermaidReply = true;
+              return renderReplyMermaid(text, {
+                // The durable outbox can replay only one immutable payload. Pick
+                // a full-width Markdown image before enqueueing, including on cache hits.
+                mermaidWidths: durableCoordinationPrimary ? undefined : mermaidWidths,
+                settings: getBot(appId).config,
+                appId, dataDir: resolveDataDir(), owns: () => true,
+                upload: async (png, signal) => {
+                  await revalidateIsolatedOriginBeforeEffect();
+                  return uploadImage(appId, png, { sensitive: true, signal });
+                },
+              });
+            })()
           : text);
       // Inline `@Name` → `<at id=…>` at the exact spot it's written (CJK-name
       // aware, see applyInlineMentions); any --mention not inlined here is
