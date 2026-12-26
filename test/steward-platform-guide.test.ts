@@ -14,11 +14,18 @@ function pushingSection(guide: string, locale: Locale): string {
   return guide.slice(start, end);
 }
 
-function entrySection(guide: string, locale: Locale, heading: string): string {
-  const start = guide.indexOf(heading);
-  const end = guide.indexOf(locale === 'zh' ? '## 要 owner 拍板' : '## Asking the owner to decide', start);
+function entrySection(guide: string, locale: Locale): string {
+  const decisionHeading = locale === 'zh' ? '## 要 owner 拍板' : '## Asking the owner to decide';
+  const end = guide.indexOf(decisionHeading);
+  const start = guide.lastIndexOf('\n## ', end - 2);
   if (start < 0 || end < 0) throw new Error('entry-flow section missing');
-  return guide.slice(start, end);
+  return guide.slice(start + 1, end);
+}
+
+function ruleLine(section: string, marker: string): string {
+  const line = section.split('\n').find(value => value.includes(marker));
+  if (!line) throw new Error(`rule line missing: ${marker}`);
+  return line;
 }
 
 function stewardConfig(ownerSendSignature?: string) {
@@ -95,10 +102,13 @@ describe('Steward guide platform capability', () => {
     expect(section).toContain('botmux steward session-messages');
     expect(section).toContain('--all-machines');
     expect(section).toContain(bridgeTool);
-    expect(section).toContain('attachments_unsupported');
-    expect(section).toContain('attachments');
-    expect(section).toContain('image');
-    expect(section).toContain('file');
+    const nativeLine = ruleLine(section, command);
+    expect(nativeLine).toContain('attachments_unsupported');
+
+    const bridgeLine = ruleLine(section, bridgeTool);
+    expect(bridgeLine).toContain('attachments');
+    expect(bridgeLine).toContain('image');
+    expect(bridgeLine).toContain('file');
 
     const commandAt = section.indexOf(command);
     const limitationAt = section.indexOf('attachments_unsupported');
@@ -171,7 +181,7 @@ describe('Steward guide platform capability', () => {
     }
   });
 
-  it.each(['zh', 'en'] as const)('uses a clear entry-flow heading for both available lanes (%s)', locale => {
+  it.each(['zh', 'en'] as const)('keeps both lanes and attachment routing in the entry-flow section (%s)', locale => {
     const guide = composeStewardGuide(
       {
         ...stewardConfig('-- signed'),
@@ -182,15 +192,15 @@ describe('Steward guide platform capability', () => {
       'ou_owner',
       { ownerSendMcpPluginIds: ['open-lark'], ownerSendPlatformSupported: true },
     );
-    const heading = locale === 'zh'
-      ? '## 中心化平台管家能力与用户桥消息'
-      : '## Central-platform steward tools and user-bridge messages';
-    const section = entrySection(guide, locale, heading);
+    const section = entrySection(guide, locale);
     expect(section).toContain('botmux steward send-as-owner --chat-id');
     expect(section).toContain('botmux steward sessions');
-    expect(section).toContain('open_lark_send_message');
-    expect(section).toContain('attachments_unsupported');
-    expect(section).toContain('attachments');
+    const nativeLine = ruleLine(section, 'botmux steward send-as-owner --chat-id');
+    expect(nativeLine).toContain('attachments_unsupported');
+    const bridgeLine = ruleLine(section, 'open_lark_send_message');
+    expect(bridgeLine).toContain('attachments');
+    expect(bridgeLine).toContain('image');
+    expect(bridgeLine).toContain('file');
     expect(section).toContain('ownerSendSignature');
     expect(guide).not.toContain(locale === 'zh' ? '## 推进\n' : '## Pushing work forward\n');
   });
