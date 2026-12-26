@@ -5993,7 +5993,7 @@ export const zh = {
   'botDefaults.autoStartExcludedChatsHelp': '每行一个 oc_ 群 ID：跳过入群和新话题自动开工，仍响应手动 @。清空后保存可取消排除。',
   'botDefaults.autoStartTopic': '话题群新话题自动开工',
   'botDefaults.topicStartConfirm': '新话题启动确认表单',
-  'botDefaults.topicStartConfirmHelp': '默认关闭：无 Git 仓库时直接启动，有仓库或目录缺失时显示传统选仓卡（含可用的「直接开启会话」）。开启后，新话题改用「启动话题会话」表单，在同一张卡里确认目录／worktree 与启动模型。关闭开关不会影响已暂存的确认会话。',
+  'botDefaults.topicStartConfirmHelp': '默认关闭：无 Git 仓库时直接启动；有仓库时显示传统选仓卡（含「直接开启会话」），默认目录缺失时显示目录选择卡。开启后，新话题改用「启动话题会话」表单，在同一张卡里确认目录／worktree 与启动模型。关闭开关不会影响已暂存的确认会话。',
   'botDefaults.autoStartTopicHelp': '话题群中新建话题时，自动接入并处理首条消息，无需 @。仅影响话题群。也覆盖「其他机器人开的新话题」。',
   'botDefaults.chatManagerTitle': '群负责人（默认接待者）',
   'botDefaults.chatManagerHelp': '开启后，本机器人可被设为普通群负责人：群里有对话权限的人发顶层未 @ 消息时自动接话（只点名其他成员时让路）。默认关闭；设置/取消在群里 @ 本机器人并通过会话内「群负责人」工具完成。关闭后不再免 @ 接话、也不能设置，但不自动改群名或群描述，已保存的负责人记录保留。',
