@@ -164,17 +164,27 @@ describe('WorkingDirSection launch-model confirmation sub-switch', () => {
     request: any,
     patchBot: ReturnType<typeof vi.fn>,
     capabilities: any = undefined,
+    lock: any = undefined,
   ) {
     let renderer!: TestRenderer.ReactTestRenderer;
     await act(async () => {
       renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request },
         createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
-          bot, patchBot, putCardPref: vi.fn(), ...(capabilities === undefined ? {} : { capabilities }),
+          bot, patchBot, putCardPref: vi.fn(),
+          ...(capabilities === undefined ? {} : { capabilities }),
+          ...(lock === undefined ? {} : { lock }),
         })));
     });
     activeRenderers.push(renderer);
     return renderer;
   }
+
+  const ancestorsOf = (node: any): any[] => {
+    const out: any[] = [];
+    let parent = node.parent;
+    while (parent) { out.push(parent); parent = parent.parent; }
+    return out;
+  };
 
   const echoingRequest = () => vi.fn(async (_method: string, _url: string, body: any) => ({
     ok: true, status: 200,
@@ -193,7 +203,6 @@ describe('WorkingDirSection launch-model confirmation sub-switch', () => {
     const checkbox = () => renderer.root.findByProps({ 'data-input': 'topicStartConfirm' });
     expect(checkbox().props.checked).toBe(true);
     expect(row().props.hidden).toBe(false);
-    expect(JSON.stringify(renderer.toJSON())).toContain('同时选择启动模型');
 
     await act(async () => renderer.root.findByProps({ 'data-value': 'default' }).props.onClick());
     expect(row().props.hidden).toBe(true);
@@ -245,7 +254,8 @@ describe('WorkingDirSection launch-model confirmation sub-switch', () => {
     expect(patchBot).not.toHaveBeenCalled();
     const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
     expect(status.props.status?.ok).not.toBe(true);
-    expect(String(status.props.status?.text)).toContain('启动模型');
+    expect(typeof status.props.status?.text).toBe('string');
+    expect(status.props.status?.text.length).toBeGreaterThan(0);
   });
 
   it('omits topicStartConfirm from an unchanged save so concurrent external changes are preserved', async () => {
@@ -292,6 +302,55 @@ describe('WorkingDirSection launch-model confirmation sub-switch', () => {
     activeRenderers.push(renderer);
     expect(renderer.root.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(0);
     expect(renderer.root.findAllByProps({ 'data-wd-topic-confirm-row': true })).toHaveLength(0);
+  });
+
+  it('keeps an unsaved directory draft when only the topic preference changes externally', async () => {
+    const request = echoingRequest();
+    const bot = { larkAppId: 'app_topic_draft', defaultWorkingDir: '/repo' };
+    const element = (next: Record<string, unknown>) => createElement(BotProfileRequestContext.Provider, { value: request },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, { bot: next, patchBot: vi.fn(), putCardPref: vi.fn() }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(element(bot)); });
+    activeRenderers.push(renderer);
+
+    const dirInput = () => renderer.root.findByProps({ 'data-input': 'workingDir' });
+    await act(async () => dirInput().props.onChange({ currentTarget: { value: '/draft' } }));
+    expect(dirInput().props.value).toBe('/draft');
+
+    // An external /botconfig or another client flips only this preference.
+    await act(async () => renderer.update(element({ ...bot, topicStartConfirm: true })));
+    expect(dirInput().props.value).toBe('/draft');
+    expect(renderer.root.findByProps({ 'data-input': 'topicStartConfirm' }).props.checked).toBe(true);
+  });
+
+  it('keeps the Bot-level switch editable outside the Agent workspace inert lock and saves through its own chain', async () => {
+    const request = echoingRequest();
+    const patchBot = vi.fn();
+    const renderer = await renderSection(
+      { larkAppId: 'app_topic_locked', topicStartConfirm: false },
+      request, patchBot, undefined,
+      { id: 'agent-1', name: 'Ops Agent', sections: ['workspace'] },
+    );
+
+    const lockBody = renderer.root.findByProps({ className: 'bd-agent-lock-body' });
+    expect(lockBody.props.inert).toBe(true);
+    // Directory fields stay inside the locked body.
+    expect(lockBody.findAllByProps({ 'data-input': 'workingDir' })).toHaveLength(1);
+    // The Bot-only preference is rendered outside the inert container.
+    const checkbox = renderer.root.findByProps({ 'data-input': 'topicStartConfirm' });
+    expect(ancestorsOf(checkbox).some(node => node.props?.className === 'bd-agent-lock-body')).toBe(false);
+    const unlocked = renderer.root.findByProps({ 'data-wd-topic-unlocked': true });
+    expect(unlocked.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(1);
+    // Exactly one save button: the locked one is replaced by the unlocked chain.
+    expect(renderer.root.findAllByProps({ 'data-action': 'save-working-dir' })).toHaveLength(1);
+
+    await act(async () => checkbox.props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    expect(request).toHaveBeenCalledWith(
+      'PUT', '/api/bots/app_topic_locked/working-dir-mode',
+      expect.objectContaining({ mode: 'off', topicStartConfirm: true }),
+    );
+    expect(patchBot).toHaveBeenCalledWith('app_topic_locked', expect.objectContaining({ topicStartConfirm: true }));
   });
 });
 

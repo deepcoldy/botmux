@@ -555,6 +555,18 @@ export function isOncallAutomationField(key: string | null | undefined): boolean
 export const ONCALL_AUTOMATION_FALLBACK_SECTION_ID = 'working-dir';
 
 /**
+ * 字段从旧区块移到新宿主区块后的显式旧深链迁移（书签 / 旧卡片）：
+ * `section=<旧区块>&field=<已迁移字段>` 直接改投新区块，避免落到已不含该字段的区块且无法高亮。
+ * `field` 用于把 help 别名键归一到可高亮的规范字段键（解析器只登记 fieldKeys）。
+ */
+export const LEGACY_FIELD_SECTION_REDIRECTS: Readonly<Record<string, Readonly<Record<string, { section: string; field?: string }>>>> = {
+  'oncall-auto-start': {
+    'botDefaults.topicStartConfirm': { section: 'working-dir' },
+    'botDefaults.topicStartConfirmHelp': { section: 'working-dir', field: 'botDefaults.topicStartConfirm' },
+  },
+};
+
+/**
  * `#/bot-defaults?bot=<appId>&tab=<分类>&section=<区块>&field=<配置项>` 深链；都不给就是 Bot 配置页本身。
  * 给了区块就不必再给分类，页面按区块所在的分类切过去。
  */

@@ -13236,6 +13236,8 @@ button.contrast:hover { background: var(--danger-soft); border-color: var(--dang
 .bot-defaults-page [data-wd-worktree-notify-row][hidden] { display: none; }
 .bot-defaults-page [data-wd-worktree-notify-row] small { -webkit-line-clamp: unset; }
 .bot-defaults-page [data-wd-topic-confirm-row] small { -webkit-line-clamp: unset; }
+/* Agent workspace 锁定期，Bot 级模型选择开关与保存链路放在 inert 锁外。 */
+.bot-defaults-page .bd-wd-topic-unlocked { margin-top: 12px; padding-top: 12px; border-top: 1px solid var(--border-soft); }
 .streaming-card-pin-toggle {
   display: grid;
   gap: 6px;
