@@ -745,6 +745,9 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
       path: '/api/plugins/demo/service/secret',
       headers: { 'sec-fetch-site': 'same-origin' },
     });
+    // The barrier timeout can fail the test before reqPromise is awaited; keep
+    // its late socket teardown rejection from becoming an unhandled error.
+    reqPromise.catch(() => {});
     let enterTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
@@ -765,8 +768,13 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
 
     // 2. Active revocation during streaming upload tears down before upload completes
     let upstreamSawEnd = false;
+    let resolveUpstreamChunk!: () => void;
+    const upstreamChunk = new Promise<void>(resolve => {
+      resolveUpstreamChunk = resolve;
+    });
     const { frontPort: upFront, csrfToken, connections } = await startFixture({
       rawUpstreamHandler: (req, res) => {
+        req.once('data', () => resolveUpstreamChunk());
         req.on('end', () => {
           upstreamSawEnd = true;
           res.writeHead(200);
@@ -776,7 +784,7 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
       },
     });
 
-    await new Promise<void>((resolve) => {
+    const uploadDone = new Promise<void>((resolve) => {
       const req = httpRequest({
         host: '127.0.0.1',
         port: upFront,
@@ -796,10 +804,21 @@ describe('Dashboard authenticated plugin service proxy (/api/plugins/:id/service
       });
       req.on('error', () => resolve());
       req.write('{"step":1}');
-      setTimeout(() => {
-        expect(connections.closeAuthSession(ADMIN_IDENTITY.authSessionId)).toBe(1);
-      }, 40);
     });
+
+    let chunkTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        upstreamChunk,
+        new Promise<never>((_, reject) => {
+          chunkTimer = setTimeout(() => reject(new Error('timed out waiting for upstream upload chunk')), 5000);
+        }),
+      ]);
+    } finally {
+      if (chunkTimer) clearTimeout(chunkTimer);
+    }
+    expect(connections.closeAuthSession(ADMIN_IDENTITY.authSessionId)).toBe(1);
+    await uploadDone;
     expect(upstreamSawEnd).toBe(false);
   });
 
