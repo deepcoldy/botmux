@@ -4950,6 +4950,8 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.mermaidCount': 'Diagrams per reply',
   'botDefaults.mermaidSeconds': 'Render timeout (seconds)',
   'botDefaults.mermaidHours': 'Cache lifetime (hours)',
+  'botDefaults.mermaidWidth': 'Max image width (px)',
+  'botDefaults.mermaidFullWidth': '0 uses full width',
   'botDefaults.mermaidDistinct': 'Count duplicates once',
   'botDefaults.mermaidTotal': 'Total including uploads',
   'botDefaults.mermaidZero': '0 disables caching',

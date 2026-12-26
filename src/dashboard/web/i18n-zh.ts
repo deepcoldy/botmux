@@ -4955,6 +4955,8 @@ export const zh = {
   'botDefaults.mermaidCount': '每次答复图表上限',
   'botDefaults.mermaidSeconds': '渲染超时（秒）',
   'botDefaults.mermaidHours': '缓存有效期（小时）',
+  'botDefaults.mermaidWidth': '图片最大展示宽度（px）',
+  'botDefaults.mermaidFullWidth': '0 为全宽',
   'botDefaults.mermaidDistinct': '重复图只计一次',
   'botDefaults.mermaidTotal': '整条答复，含上传',
   'botDefaults.mermaidZero': '0 关闭缓存',

@@ -12979,6 +12979,7 @@ import {
   type LocalHomeLinkMode,
 } from './im/lark/md-card.js';
 import { renderReplyMermaid } from './im/lark/reply-mermaid.js';
+import { replyWithMermaidWidthFallback } from './im/lark/card-image-fallback.js';
 import { repairReplyMarkdown } from './services/reply-markdown.js';
 import {
   buildReplyLayoutHeader,
@@ -18396,6 +18397,14 @@ async function cmdSend(
       console.error(`ℹ️ 消息已发出，但没能把本轮发起人的身份交给被 @ 的 Bot（${error}）；它这一轮按没有发起人处理。`);
     }
   };
+  const mermaidWidths = new Map<string, number>();
+  const dispatchStandalone = (body: string, type: string, revalidated: boolean, uuid?: string) => {
+    const send = (content: string) => dispatchPrimaryUnlocked(content, type, revalidated, uuid);
+    // Unified cards do their own downgrade under the reply-store lock.
+    return mermaidWidths.size && type === 'interactive' && !durableCoordinationPrimary
+      ? replyWithMermaidWidthFallback(body, send)
+      : send(body);
+  };
   const dispatchPrimary = async (
     primaryContent: string,
     msgType: string,
@@ -18420,7 +18429,7 @@ async function cmdSend(
             });
             return upsertPreviewCard(path, preview.actions, callbacks.create, callbacks.patch, callbacks.options);
           }
-          return dispatchPrimaryUnlocked(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid);
+          return dispatchStandalone(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid);
         },
         primarySentAtMs,
         () => primaryMarkerMetadata(markerContent, terminalCarrier),
@@ -18999,6 +19008,7 @@ async function cmdSend(
         && !sendTopLevel && targetChatId.startsWith('oc_') && /mermaid/i.test(text)
         && getBot(appId).config.replyCardMermaid === true
           ? await renderReplyMermaid(text, {
+              mermaidWidths,
               settings: getBot(appId).config,
               appId, dataDir: resolveDataDir(), owns: () => true,
               upload: async (png, signal) => {
@@ -19056,7 +19066,7 @@ async function cmdSend(
       const elements = customReplyCard
         ? [...customReplyCard.body.elements]
         : (md || imageKeys.length > 0)
-        ? buildImageCardElements(md, imageKeys, process.cwd(), localHomeLinkMode, imageMode, renderDiagnostics)
+        ? buildImageCardElements(md, imageKeys, process.cwd(), localHomeLinkMode, imageMode, renderDiagnostics, mermaidWidths)
         : [];
 
 
@@ -19350,7 +19360,7 @@ async function cmdSend(
               feedbackBaseCard = undefined;
               return released.attachmentMessageId;
             }
-            return dispatchPrimaryUnlocked(standaloneCard, 'interactive', undefined,
+            return dispatchStandalone(standaloneCard, 'interactive', false,
               completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : providerUuid);
           }
           // An existing card is PATCHed where it already lives. Never invent

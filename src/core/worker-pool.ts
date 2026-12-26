@@ -440,6 +440,7 @@ import { findUniqueClaudeSessionByCwd } from './session-discovery.js';
 import {
   buildBtwReplyCard,
   buildCanonicalFinalReplyCard,
+  fullWidthMermaidCard,
   buildContextualReplyCard,
   type CardUsageSnapshot,
   type LocalHomeLinkMode,
@@ -49037,9 +49038,16 @@ function deliverFinalOutput(
       return Promise.reject(new Error('Final output ownership changed or session closed'));
     }
     if (handoff && !handoff.auxiliary) {
-      const transport = handoff.store.freezeTransport(handoff.record.intentId, handoff.record.claim!, {
+      let transport = handoff.store.freezeTransport(handoff.record.intentId, handoff.record.claim!, {
         content, msgType: msgType ?? 'interactive', providerUuid: opts?.uuid ?? bridgeFinalOutputUuid(ds, msg),
       });
+      if (imageFallback.mermaidFullWidth && transport.msgType === 'interactive') {
+        const widened = fullWidthMermaidCard(transport.content);
+        if (widened !== transport.content) {
+          transport = handoff.store.replaceRejectedTransport(handoff.record.intentId, handoff.record.claim!,
+            { ...transport, content: widened });
+        }
+      }
       const ledger = new TurnSendLedger(config.session.dataDir);
       return ledger.execute({ larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId: msg.turnId, dispatchAttempt: msg.dispatchAttempt }, 'final',
         JSON.stringify([handoff.record.target, transport.msgType, transport.content]),
@@ -49075,9 +49083,15 @@ function deliverFinalOutput(
     if (outputControl?.record.sink.kind === 'im' && !outputControl.rejectedReason
       && (replyCardModeFor(ds, msg.turnId) === 'legacy' || msgType === 'text')) {
       const providerUuid = opts?.uuid ?? outputControl.publicationUuid ?? bridgeFinalOutputUuid(ds, msg);
-      const transportKey = msgType === 'text'
-        ? `text:${providerUuid}`
-        : `${msgType ?? 'interactive'}:${providerUuid}:${imageFallback.omitImages ? 'omit-images' : 'images'}`;
+      const prefix = `${msgType ?? 'interactive'}:${providerUuid}`;
+      // Keep the frozen full-width variant across retries and daemon restarts.
+      // Reusing the initial transport key would replay the rejected layout.
+      if ((msgType ?? 'interactive') === 'interactive') {
+        if (outputControl.readTransport?.(`${prefix}:omit-images`)) imageFallback.omitImages = true;
+        else if (outputControl.readTransport?.(`${prefix}:mermaid-full-width`)) imageFallback.mermaidFullWidth = true;
+      }
+      const variant = imageFallback.omitImages ? 'omit-images' : imageFallback.mermaidFullWidth ? 'mermaid-full-width' : 'images';
+      const transportKey = msgType === 'text' ? prefix : `${prefix}:${variant}`;
       const transport = outputControl.freezeTransport(transportKey,
         { content, msgType: msgType ?? 'interactive', providerUuid });
       frozen = transport;
@@ -49315,6 +49329,7 @@ function deliverFinalOutput(
       const canSendReplyFile = (effectiveCliId === 'minimax' || effectiveCliId === 'atomcode' || effectiveCliId === 'qodercli') && !managedReceiver && !imOrigin
         && !msg.turnFailed && (!msg.kind || msg.kind === 'bridge');
       sendReplyFile = canSendReplyFile && Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES;
+      const mermaidWidths = new Map<string, number>();
       let renderedAssistantText = sendReplyFile ? 'reply.md' : await prepareLocalReplyImages(ds, safeAssistantText, imageFallback, isStillOwned);
       // Only the assistant body goes through this step. Local App turns keep
       // their quoted prompt, and history/receipts keep safeAssistantText.
@@ -49327,6 +49342,7 @@ function deliverFinalOutput(
         const displayText = sanitizeLocalAddressText(renderedAssistantText,
           localAddressContextForBot(ds.larkAppId, ds.workingDir ?? ds.session.workingDir));
         renderedAssistantText = await renderReplyMermaid(displayText, {
+          mermaidWidths,
           get settings() { return getBot(ds.larkAppId).config; },
           appId: ds.larkAppId, dataDir: config.session.dataDir,
           owns: () => isStillOwned() && ds.session.status !== 'closed' && !replyCardSandboxBlocked(ds)
@@ -49601,6 +49617,7 @@ function deliverFinalOutput(
       let cardJson = msg.kind === 'local-turn' || msg.kind === 'local-turn-headless'
         ? buildContextualReplyCard({
             title: localTurnTitle,
+            mermaidWidths,
             userText: msg.kind === 'local-turn' ? safeUserText ?? '' : undefined,
             assistantText: repairReplyMarkdown(renderedAssistantText),
             assistantLabel: storedSessionCliDisplayName(ds),
@@ -49616,6 +49633,7 @@ function deliverFinalOutput(
           })
         : buildCanonicalFinalReplyCard({
             effortMenu,
+            mermaidWidths,
             markdown: repairReplyMarkdown(msg.restoredTurn && !managedReceiver
               ? `${restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId))}\n\n${finalMarkdown}`
               : finalMarkdown),

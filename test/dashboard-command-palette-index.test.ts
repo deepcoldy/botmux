@@ -344,6 +344,7 @@ const NOT_CONFIG_LABELS: ReadonlyMap<string, string> = new Map([
   ['botDefaults.mermaidDistinct', 'Mermaid 图表上限输入下方的计数说明，不是独立配置项；输入行标签 botDefaults.mermaidCount 已登记'],
   ['botDefaults.mermaidTotal', 'Mermaid 超时输入下方的范围说明，不是独立配置项；输入行标签 botDefaults.mermaidSeconds 已登记'],
   ['botDefaults.mermaidZero', 'Mermaid 缓存输入下方的取值说明，不是独立配置项；输入行标签 botDefaults.mermaidHours 已登记'],
+  ['botDefaults.mermaidFullWidth', 'Mermaid 图片宽度下方的全宽说明，输入行标签 botDefaults.mermaidWidth 已登记'],
 ]);
 
 const BOT_CONFIG_KEY_NAMESPACES = ['botDefaults.', 'sessionEnv.', 'quietPreset.', 'promptCache.', 'providerRecovery.', 'executionConcurrency.', 'roles.', 'blocked.'];

@@ -112,6 +112,19 @@ export function MermaidSettingsGroup({ bot, blocked, disabled, putCardPref }: {
           }} />
         <small>{mermaidLimits.replyCardMermaidCacheHours.min}–{mermaidLimits.replyCardMermaidCacheHours.max} · {tr('botDefaults.mermaidZero')}</small>
       </label>
+      <label>
+        <span>{tr('botDefaults.mermaidWidth')}</span>
+        <input type="number" min={0}
+          max={mermaidLimits.replyCardMermaidMaxWidth.max} step={1} required
+          data-input="replyCardMermaidMaxWidth"
+          disabled={saving || disabled} aria-invalid={invalid.has('replyCardMermaidMaxWidth')}
+          value={draft.replyCardMermaidMaxWidth ?? saved.replyCardMermaidMaxWidth}
+          onChange={event => {
+            setDraft({ ...draft, replyCardMermaidMaxWidth: event.currentTarget.value });
+            setStatus(null);
+          }} />
+        <small>{mermaidLimits.replyCardMermaidMaxWidth.min}–{mermaidLimits.replyCardMermaidMaxWidth.max} · {tr('botDefaults.mermaidFullWidth')}</small>
+      </label>
     </div>
     <div className="bd-mermaid-actions">
       <button type="button" className="primary" data-action="save-mermaid"

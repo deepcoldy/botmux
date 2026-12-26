@@ -94,6 +94,13 @@ describe('message card examples in Bot Defaults', () => {
       await expect.poll(() => toggle.isChecked()).toBe(true);
       await check.click();
       await group.locator('[data-result=ready]').waitFor();
+      const width = group.locator('[data-input="replyCardMermaidMaxWidth"]');
+      expect(await width.inputValue()).toBe('360');
+      for (const invalid of ['277', '581', '320.5']) {
+        await width.fill(invalid);
+        expect(await save.isDisabled()).toBe(true);
+      }
+      await width.fill('0');
       await count.fill('33');
       expect(await save.isDisabled()).toBe(true);
       await count.fill('8');
@@ -101,7 +108,7 @@ describe('message card examples in Bot Defaults', () => {
       await group.locator('[data-input="replyCardMermaidCacheHours"]').fill('0');
       await save.click();
       await expect.poll(() => writes).toEqual([{ replyCardMermaid: true }, {
-        replyCardMermaidMaxDiagrams: 8, replyCardMermaidTimeoutSeconds: 20, replyCardMermaidCacheHours: 0,
+        replyCardMermaidMaxDiagrams: 8, replyCardMermaidTimeoutSeconds: 20, replyCardMermaidCacheHours: 0, replyCardMermaidMaxWidth: 0,
       }]);
       await expect.poll(() => count.isEnabled()).toBe(true);
       expect(await count.inputValue()).toBe('8');
@@ -111,14 +118,22 @@ describe('message card examples in Bot Defaults', () => {
         mkdirSync(process.env.BOTMUX_TEST_ARTIFACT_DIR, { recursive: true });
         await group.screenshot({ path: join(process.env.BOTMUX_TEST_ARTIFACT_DIR, name + '-' + locale + '.png') });
       };
+      expect(await width.inputValue()).toBe('0');
       await capture('mermaid');
       await count.fill('12');
       await selectBot(page, 'cli_other');
       await expect.poll(() => count.inputValue()).toBe('4');
+      expect(await width.inputValue()).toBe('360');
       expect(await toggle.isChecked()).toBe(false);
       expect(await group.locator('[data-result]').count()).toBe(0);
       await selectBot(page, 'cli_demo');
       await expect.poll(() => count.inputValue()).toBe('8');
+      expect(await width.inputValue()).toBe('0');
+      await width.fill('420');
+      await save.click();
+      await expect.poll(() => writes[2]).toEqual({ replyCardMermaidMaxWidth: 420 });
+      await expect.poll(() => width.isEnabled()).toBe(true);
+      expect(await width.inputValue()).toBe('420');
       expect(await toggle.isChecked()).toBe(true);
       await check.click();
       await group.locator('[data-result=ready]').waitFor();

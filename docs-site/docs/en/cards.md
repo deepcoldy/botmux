@@ -396,7 +396,7 @@ In the Dashboard under "Bot config → Reply Style" you can set whether the five
 
 ### Mermaid diagrams in final replies (Linux) {#reply-mermaid}
 
-Open **Dashboard → Bot Config → Message cards → Task Cards → Mermaid diagrams** for a Feishu bot. Use **Check dependencies** to render a built-in sample inside the local sandbox. Nothing is uploaded and the test doesn't use a conversation. The switch saves immediately. Change the three integer fields and select **Save limits**. The new settings apply to subsequent replies without restarting.
+Open **Dashboard → Bot Config → Message cards → Task Cards → Mermaid diagrams** for a Feishu bot. Use **Check dependencies** to render a built-in sample inside the local sandbox. Nothing is uploaded and the test doesn't use a conversation. The switch saves immediately. Edit the settings and select **Save limits**. The new settings apply to subsequent replies without restarting.
 
 ![Mermaid controls with example settings](/img/reply-mermaid-settings-en.png)
 
@@ -410,6 +410,7 @@ The same keys are available through `/botconfig set`, for example `/botconfig se
 | `replyCardMermaidMaxDiagrams` | 4 | 1–32 distinct diagrams per reply |
 | `replyCardMermaidTimeoutSeconds` | 10 | 1–60 seconds total, including uploads |
 | `replyCardMermaidCacheHours` | 168 | 0–720 hours. Set to 0 to bypass cache reads and writes |
+| `replyCardMermaidMaxWidth` | 360 | 278–580 px for Mermaid images in Feishu cards. Set to 0 for full width. If Feishu rejects the layout, BotMux retries once with the same images at full width. Click to preview. Width changes reuse cached images |
 
 A top-level `mermaid` fence becomes an inline PNG at the same position in the final Feishu reply. This covers ordinary `botmux send --response-kind final` replies, automatic forwarding and assistant answers synced from the Codex App. The original conversation, quoted question, progress messages and ordinary code stay intact. Custom cards and sessions with file sandboxing or read isolation are excluded.
 

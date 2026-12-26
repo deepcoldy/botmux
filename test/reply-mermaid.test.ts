@@ -3,7 +3,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { renderReplyMermaid } from '../src/im/lark/reply-mermaid.js';
-import { buildCanonicalFinalReplyCard, buildContextualReplyCard } from '../src/im/lark/md-card.js';
+import { buildCanonicalFinalReplyCard, buildContextualReplyCard, buildImageCardElements, omitReplyCardImages } from '../src/im/lark/md-card.js';
 
 const diagram = '~~~mermaid\nflowchart LR\nA --> B\n~~~';
 const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aX1sAAAAASUVORK5CYII=', 'base64');
@@ -17,6 +17,54 @@ function fixture() {
 describe.skipIf(process.platform !== 'linux')('Mermaid in a final Lark reply', () => {
   beforeEach(() => { dataDir = mkdtempSync(join(tmpdir(), 'mermaid-test-')); });
   afterEach(() => { rmSync(dataDir, { recursive: true, force: true }); vi.restoreAllMocks(); });
+
+  it('sizes only generated diagrams, reusing the PNG for new widths and the original layout for zero', async () => {
+    const io = fixture();
+    for (const width of [undefined, 278, 580, 0]) {
+      const mermaidWidths = new Map<string, number>();
+      const markdown = await renderReplyMermaid(['before', diagram, 'after', '![Mermaid](img_v3_other)',
+        '![](img_v3_example)', diagram].join('\n\n'), {
+        ...io, mermaidWidths, settings: { replyCardMermaidMaxWidth: width },
+      });
+      const card = buildCanonicalFinalReplyCard({ markdown, mermaidWidths });
+      const elements = JSON.parse(card).body.elements;
+      const images = elements.filter((e: any) => e.tag === 'column_set');
+      expect(card).not.toContain('custom_width');
+      if (width === 0) {
+        expect(card).toBe(buildCanonicalFinalReplyCard({ markdown }));
+        expect(images).toHaveLength(0);
+        expect(markdown.match(/!\[\]\(img_v3_example\)/g)).toHaveLength(3);
+        continue;
+      }
+      expect(images).toHaveLength(2);
+      for (const image of images) {
+        expect(image).toMatchObject({ flex_mode: 'none', horizontal_align: 'center',
+          columns: [{ tag: 'column', width: `${width ?? 360}px`,
+            elements: [{ tag: 'markdown', content: '![](img_v3_example)' }] }] });
+      }
+      expect(elements[0].content).toContain('before');
+      expect(elements[1]).toEqual(images[0]);
+      expect(elements[2].content).toContain('after');
+      expect(elements[2].content).toContain('![Mermaid](img_v3_other)');
+      expect(elements[2].content).toContain('![](img_v3_example)');
+      expect(new Set(images.map((e: any) => e.element_id)).size).toBe(2);
+      expect(omitReplyCardImages(card)).not.toContain('![](img_v3_example)');
+    }
+    expect(io.render).toHaveBeenCalledTimes(1);
+    expect(io.upload).toHaveBeenCalledTimes(1);
+  });
+
+  it('retains a recipient prefix, mixed image layout, and literal fenced examples', async () => {
+    const mermaidWidths = new Map<string, number>();
+    const image = await renderReplyMermaid(diagram, { ...fixture(), mermaidWidths });
+    const body = ['<at id=ou_demo></at> ' + image, '![photo](img:0)', '~~~md\n' + image + '\n~~~'].join('\n\n');
+    const parts = buildImageCardElements(body, ['img_v3_photo'], undefined, undefined, 'medium', undefined, mermaidWidths);
+    expect(parts[0].content).toContain('<at id=ou_demo></at>');
+    expect(parts[1].columns[0]).toMatchObject({ width: '360px', elements: [{ content: '![](img_v3_example)' }] });
+    expect(parts[2].columns[0].elements[0]).toMatchObject({ img_key: 'img_v3_photo' });
+    expect(parts[2].columns[0].elements[0]).not.toHaveProperty('custom_width');
+    expect(parts[3].content).toContain(image);
+  });
 
   it('preserves order, deduplicates, and leaves the user quote alone', async () => {
     const io = fixture();

@@ -23,6 +23,8 @@ interface MermaidOptions {
   owns: () => boolean;
   render?: (source: string, signal: AbortSignal) => Promise<Buffer>;
   settings?: MermaidInput;
+  /** Per-delivery layout metadata. Never encode widths in the cache or the original reply. */
+  mermaidWidths?: Map<string, number>;
   timeoutMs?: number;
 }
 
@@ -186,9 +188,14 @@ export async function renderReplyMermaid(markdown: string, opts: MermaidOptions)
       new Promise<void>(resolve => signal.addEventListener('abort', () => resolve(), { once: true })),
     ]);
     if (!opts.owns()) return markdown;
+    const width = mermaidSettings(opts.settings).replyCardMermaidMaxWidth;
     for (const { start, end, source } of ranges.reverse()) {
       const key = results.get(source);
-      if (key) lines.splice(start, end - start, '![](' + key + ')' + (lines[end - 1]!.endsWith('\n') ? '\n' : ''));
+      if (!key) continue;
+      const sized = width > 0 && opts.mermaidWidths;
+      if (sized) sized.set(key, width);
+      const image = sized ? `![Mermaid](${key})` : `![](${key})`;
+      lines.splice(start, end - start, image + (lines[end - 1]!.endsWith('\n') ? '\n' : ''));
     }
     return lines.join('');
   } catch {

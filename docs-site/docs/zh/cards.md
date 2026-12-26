@@ -396,7 +396,7 @@ Dashboard「Bot 配置 → 回复风格」可以调整：是否给 agent 注入�
 
 ### 在最终答复中显示 Mermaid 图（Linux） {#reply-mermaid}
 
-在 Dashboard 的 **Bot 配置 → 消息卡片 → 任务卡片 → Mermaid 图表** 中，点「检测依赖」会在本机沙箱里试绘内置示例，不读取对话、不上传图片。开关即时保存。修改三个整数后点「保存参数」，下一次生成答复时生效，无需重启。
+在 Dashboard 的 **Bot 配置 → 消息卡片 → 任务卡片 → Mermaid 图表** 中，点「检测依赖」会在本机沙箱里试绘内置示例，不读取对话、不上传图片。开关即时保存。修改参数后点「保存参数」，下一次生成答复时生效，无需重启。
 
 ![Mermaid 配置示例](/img/reply-mermaid-settings-zh.png)
 
@@ -410,6 +410,7 @@ Dashboard「Bot 配置 → 回复风格」可以调整：是否给 agent 注入�
 | `replyCardMermaidMaxDiagrams` | 4 | 1–32，每条答复中不同图表的数量上限 |
 | `replyCardMermaidTimeoutSeconds` | 10 | 1–60 秒，整条答复共用，含上传 |
 | `replyCardMermaidCacheHours` | 168 | 0–720 小时，0 跳过缓存读写 |
+| `replyCardMermaidMaxWidth` | 360 | 278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。飞书明确拒绝限宽卡片时，自动用原图重试一次全宽卡片。点击图片可预览，调整宽度不影响缓存 |
 
 启用后，飞书最终答复里的顶层 `mermaid` 代码块会在原位置显示为可预览的 PNG。适用于普通话题的 `botmux send --response-kind final`、自动转发的答复和 Codex App 共享对话中的助手正文。保留会话原文、引用的提问、进度消息和普通代码块。自定义卡、文件沙盒与只读隔离会话不启用此转换。
 

@@ -978,7 +978,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(markdown).toContain('**请选择：**');
   });
 
-  it.each(['bridge', 'local-turn', 'local-turn-headless'] as const)('renders only the assistant diagram in %s finals', async kind => {
+  it.each(['bridge', 'local-turn', 'local-turn-headless'] as const)('retries rejected %s diagrams at full width before plain text', async kind => {
     if (process.platform !== 'linux') return;
     const { renderReplyMermaid } = await import('../src/im/lark/reply-mermaid.js');
     const content = '~~~mermaid\ngraph LR\nA["/home/demo/private"] --> B\n~~~';
@@ -995,13 +995,41 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const sessionReply = vi.fn(async (_anchor: string, _card: string) => 'om_reply');
     initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    sessionReply.mockRejectedValueOnce({ response: { status: 400, data: { code: 230099,
+      msg: 'Failed to create card content, ext=ErrCode: 10002; ErrPath: ROOT -> body -> elements -> [5](tag: img); ErrMsg: img mode is not supported;' } } });
     const msg = { ...finalOutputMsg(), kind, content, userText: content };
-    deliver(ds, msg, 'tag', 0);
-    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledOnce());
-    const card = sessionReply.mock.calls[0][1];
-    expect(card).toContain('img_v3_diagram');
+    const transports = new Map<string, unknown>();
+    const control = {
+      record: { sink: { kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_root' } } } },
+      owns: () => true,
+      freezeTransport: (key: string, proposed: unknown) => {
+        if (!transports.has(key)) transports.set(key, proposed);
+        return transports.get(key);
+      },
+      readTransport: (key: string) => transports.get(key),
+    };
+    const attempt = () => deliver(ds, msg, 'tag', 0, undefined, undefined, undefined, undefined,
+      undefined, undefined, undefined, kind === 'bridge' ? control as any : undefined);
+    attempt();
+    await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
+    const [[firstTarget, first], [secondTarget, card]] = sessionReply.mock.calls;
+    expect(firstTarget).toBe(secondTarget);
+    expect(first).not.toContain('custom_width');
+    expect(JSON.parse(first).body.elements).toContainEqual(expect.objectContaining({
+      tag: 'column_set', columns: [expect.objectContaining({
+        width: '360px', elements: [{ tag: 'markdown', content: '![](img_v3_diagram)' }],
+      })],
+    }));
+    expect(card).not.toContain('bm_mermaid_');
+    expect(JSON.parse(card).body.elements).toContainEqual({ tag: 'markdown', content: '![](img_v3_diagram)' });
     expect(card).not.toContain('/home/demo/private');
     expect(card.includes('graph LR')).toBe(kind === 'local-turn');
+    if (kind === 'bridge') {
+      expect([...transports.keys()]).toEqual([expect.stringMatching(/:images$/), expect.stringMatching(/:mermaid-full-width$/)]);
+      attempt(); // Recover with fresh in-memory state and only the frozen transports.
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(3));
+      expect(sessionReply.mock.calls[2][1]).toBe(card);
+    }
     expect(msg.content).toBe(content);
     expect(uploadImageMock).not.toHaveBeenCalled();
   });

@@ -28,6 +28,63 @@ function imageSources(card: string): string[] {
   return sources;
 }
 
+describe('Mermaid layout fallback', () => {
+  const makeCard = () => buildCanonicalFinalReplyCard({
+    markdown: '**Title**\n\n![Mermaid](img_v3_one)\n\nMiddle\n\n![Mermaid](img_v3_two)\n\n![Normal](img_v3_other)',
+    mermaidWidths: new Map([['img_v3_one', 360], ['img_v3_two', 360]]),
+  });
+  const rejected = () => new Error('ErrCode: 10002; img mode is not supported (code: 230099)');
+
+  it('unwraps both diagrams once and keeps the original image keys, order and Markdown', async () => {
+    const card = makeCard();
+    const sent: string[] = [];
+    const state = { omitImages: false };
+    const send = async (body: string) => { sent.push(body); if (sent.length === 1) throw rejected(); return 'ok'; };
+    await replyWithImageFallback(card, 'interactive', send, state);
+    expect(sent).toHaveLength(2);
+    expect(imageSources(sent[1])).toEqual(['img_v3_one', 'img_v3_two', 'img_v3_other']);
+    expect(sent[1]).not.toContain('360px');
+    expect(sent[1]).toContain('**Title**');
+    expect(sent[1]).toContain('![Normal](img_v3_other)');
+    expect(sent[1].indexOf('Middle')).toBeGreaterThan(sent[1].indexOf('img_v3_one'));
+    expect(sent[1].indexOf('Middle')).toBeLessThan(sent[1].indexOf('img_v3_two'));
+    await replyWithImageFallback(card, 'interactive', send, state);
+    expect(sent[2]).toBe(sent[1]);
+  });
+
+  it('recovers a previous-build card and handles invalid keys separately', async () => {
+    const card = JSON.stringify({ schema: '2.0', body: { elements: [
+      { tag: 'img', img_key: 'img_v3_demo', alt: { tag: 'plain_text', content: 'Mermaid' },
+        scale_type: 'fit_horizontal', custom_width: 360, preview: true },
+    ] } });
+    const sent: string[] = [];
+    await replyWithImageFallback(card, 'interactive', async body => {
+      sent.push(body);
+      if (sent.length === 1) throw rejected();
+      if (sent.length === 2) throw new Error('ErrCode: 200570; card contains invalid image keys (code: 230099)');
+      return 'ok';
+    });
+    expect(sent).toHaveLength(3);
+    expect(sent[1]).toContain('![](img_v3_demo)');
+    expect(imageSources(sent[2])).toEqual([]);
+  });
+
+  it('never changes an ambiguous request, an ordinary card or a full-width retry twice', async () => {
+    const card = makeCard();
+    const ordinary = buildCanonicalFinalReplyCard({ markdown: '![Mermaid](img_v3_other)' });
+    for (const [message, error, uncertain, attempts] of [
+      [card, new Error('timeout'), false, 1], [card, rejected(), true, 1], [ordinary, rejected(), false, 1],
+      [card, { response: { status: 502, data: { code: 230099 } } }, false, 1],
+      [card, rejected(), false, 2],
+    ] as const) {
+      let calls = 0;
+      await expect(replyWithImageFallback(message, 'interactive', async () => { calls++; throw error; },
+        { omitImages: false, hadUncertainCardAttempt: uncertain })).rejects.toBe(error);
+      expect(calls).toBe(attempts);
+    }
+  });
+});
+
 describe('reply cards with unsupported images', () => {
   it('keeps the final answer readable when a Codex reply includes a local screenshot', () => {
     const card = buildCanonicalFinalReplyCard({

@@ -50,7 +50,7 @@ describe('real CLI send into a running reply card', () => {
       writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify({ sessionId: key.sessionId, turnId: key.turnId }));
       writeFileSync(join(root, 'bots.json'), JSON.stringify([{
         larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'unified',
-        ...(enabled ? { replyCardMermaid: true, replyCardMermaidMaxDiagrams: 1 } : {}),
+        ...(enabled ? { replyCardMermaid: true, replyCardMermaidMaxDiagrams: 1, replyCardMermaidMaxWidth: 420 } : {}),
       }]));
       seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
         ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
@@ -79,6 +79,11 @@ describe('real CLI send into a running reply card', () => {
           expect(record.finalText).toBe(content);
           expect(record.finalCard?.includes('img_v3_diagram')).toBe(enabled);
           expect(record.finalCard).toContain('A --> C');
+          if (enabled) expect(JSON.parse(record.finalCard!).body.elements).toContainEqual(expect.objectContaining({
+            tag: 'column_set', flex_mode: 'none', columns: [expect.objectContaining({
+              width: '420px', elements: [{ tag: 'markdown', content: '![](img_v3_diagram)' }],
+            })],
+          }));
         }
       }
     } finally { rmSync(root, { recursive: true, force: true }); }

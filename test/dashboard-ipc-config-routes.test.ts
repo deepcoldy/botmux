@@ -1031,14 +1031,15 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       return botDefaultsPayload({ larkAppId: APP_ID }, await res.json());
     };
     expect(await shown()).toMatchObject({ replyCardMermaid: false, replyCardMermaidMaxDiagrams: 4,
-      replyCardMermaidTimeoutSeconds: 10, replyCardMermaidCacheHours: 168 });
+      replyCardMermaidTimeoutSeconds: 10, replyCardMermaidCacheHours: 168, replyCardMermaidMaxWidth: 360 });
     const next = { replyCardMermaid: true, replyCardMermaidMaxDiagrams: 9,
-      replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0 };
+      replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0, replyCardMermaidMaxWidth: 0 };
     expect(await (await put(prefs, JSON.stringify(next))).json()).toMatchObject({ ok: true, ...next });
     for (const invalid of [
       { replyCardMermaid: 'false' }, { replyCardMermaidMaxDiagrams: 0 }, { replyCardMermaidMaxDiagrams: 33 },
       { replyCardMermaidTimeoutSeconds: 1.5 }, { replyCardMermaidTimeoutSeconds: 61 },
       { replyCardMermaidCacheHours: -1 }, { replyCardMermaidCacheHours: null }, { replyCardMermaidCacheHours: 721 },
+      ...[-1, 1, 277, 360.5, 581, '360', null].map(replyCardMermaidMaxWidth => ({ replyCardMermaidMaxWidth })),
     ]) {
       const res = await put(prefs, JSON.stringify({ replyCardMermaid: false, ...invalid }));
       expect(res.status).toBe(400);
@@ -1051,7 +1052,7 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
       put(prefs, JSON.stringify({ replyCardMermaid: false })),
       put(prefs, JSON.stringify({ replyCardMermaidMaxDiagrams: 32 })),
     ]);
-    const concurrent = { replyCardMermaidMaxDiagrams: 32, replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0 };
+    const concurrent = { replyCardMermaidMaxWidth: 0, replyCardMermaidMaxDiagrams: 32, replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0 };
     expect(persistedBot()).toMatchObject(concurrent);
     expect(persistedBot()).not.toHaveProperty('replyCardMermaid');
     expect(getBot(APP_ID).config).toMatchObject(concurrent);

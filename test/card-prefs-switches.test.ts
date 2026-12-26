@@ -313,6 +313,9 @@ describe('replyCardMermaid preference', () => {
     ['replyCardMermaidMaxDiagrams', 12, 33],
     ['replyCardMermaidTimeoutSeconds', 22, 0],
     ['replyCardMermaidCacheHours', 0, -1],
+    ['replyCardMermaidMaxWidth', 0, 1],
+    ['replyCardMermaidMaxWidth', 278, 277],
+    ['replyCardMermaidMaxWidth', 580, 581],
   ] as const)('validates and saves %s through /botconfig', async (key, value, invalid) => {
     fixture();
     const field = findConfigField(key)!;

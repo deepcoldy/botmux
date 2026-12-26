@@ -41,7 +41,7 @@ import type { BackendType } from '../adapters/backend/types.js';
 import { resolveSandboxMode } from '../adapters/cli/sandbox-mode.js';
 import { isSessionGroup } from './session-groups-store.js';
 import type { BotConfig } from '../bot-registry.js';
-import { mermaidLimits } from './reply-mermaid-settings.js';
+import { mermaidLimits, validMermaidLimit } from './reply-mermaid-settings.js';
 import { getBot, getOwnerOpenId, loadBotConfigsCached, readBotSkillPolicy, refreshBotOpenApiTransport } from '../bot-registry.js';
 import { MAX_TURN_INACTIVITY_TIMEOUT_MS } from './turn-inactivity-watchdog.js';
 import { syncStewardBoardSyncHooks } from '../adapters/hook-installer.js';
@@ -243,6 +243,7 @@ export const CONFIG_FIELDS: readonly ConfigFieldSpec[] = [
   { key: 'replyCardMermaidMaxDiagrams', configKey: 'replyCardMermaidMaxDiagrams', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidMaxDiagrams, hint: '每条飞书最终答复中可转换的不同 Mermaid 图数量（1–32，默认 4）' },
   { key: 'replyCardMermaidTimeoutSeconds', configKey: 'replyCardMermaidTimeoutSeconds', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidTimeoutSeconds, hint: '每条答复渲染与上传的总时间（1–60 秒，默认 10）' },
   { key: 'replyCardMermaidCacheHours', configKey: 'replyCardMermaidCacheHours', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidCacheHours, hint: 'Mermaid 图片键缓存时长（0–720 小时，默认 168，0 关闭缓存）' },
+  { key: 'replyCardMermaidMaxWidth', configKey: 'replyCardMermaidMaxWidth', kind: 'number', effect: 'immediate', clearable: true, ...mermaidLimits.replyCardMermaidMaxWidth, hint: '飞书 Mermaid 图片最大展示宽度（278–580 px，默认 360，0 为全宽）' },
   { key: 'replyCardMermaid', configKey: 'replyCardMermaid', kind: 'boolean', effect: 'immediate', clearable: false, hint: '飞书最终答复中的 Mermaid 图 on|off（默认 off）：需在 Linux 上按文档安装隔离的 Mermaid CLI 渲染环境；未安装或沙箱不可用时保留源码' },
   { key: 'replyCardShowTools', configKey: 'replyCardShowTools', kind: 'boolean', effect: 'immediate', clearable: false, defaultOn: true, hint: '动态单卡是否显示工具调用 on|off（默认 on）：仅 replyCardMode=unified 时生效，legacy 模式无效（切换模式保留该值）；off 时卡片隐藏工具节点、命令、结果与工具次数，思考摘要和公开进度仍显示；不影响原生思考气泡，/cot show 也不会显示被隐藏的工具' },
   { key: 'silentTurnReactions', configKey: 'silentTurnReactions', kind: 'boolean', effect: 'immediate', clearable: false, hint: '关闭无卡片模式下的 GoGoGo/DONE reaction 和 Codex App 追加指令确认回执 on|off' },
@@ -1854,6 +1855,10 @@ export function coerceConfigValue(spec: ConfigFieldSpec, raw: unknown): CoerceRe
   }
   if (spec.kind === 'number') {
     const n = typeof raw === 'number' ? raw : Number(String(raw ?? '').trim());
+    if (spec.configKey === 'replyCardMermaidMaxWidth') {
+      return String(raw ?? '').trim() && validMermaidLimit('replyCardMermaidMaxWidth', n)
+        ? { ok: true, value: n } : { ok: false, reason: 'invalid_number' };
+    }
     return isConfigNumberInRange(spec, n) ? { ok: true, value: n } : { ok: false, reason: 'invalid_number' };
   }
   if (spec.configKey === 'openApiBaseUrl') {
