@@ -1,4 +1,6 @@
 import { claudePromptSuggestion } from '../../utils/claude-prompt-suggestion.js';
+import { darwinReadProcessLstart } from '../../utils/darwin-libproc.js';
+import { FLEET_LSTART_UTC_V1_PREFIX, readFleetDurableProcessIdentity } from '../../utils/process-identity.js';
 import { stripBotmuxEnvelopeBlocks, unwrapBotmuxTaskTags } from '../../utils/prompt-display-strip.js';
 import { randomBytes } from 'node:crypto';
 import {
@@ -865,6 +867,17 @@ export function findOpenClaudeTranscriptPaths(pid: number, dataDir: string = DEF
   return probeOpenClaudeSessionFiles(pid, dataDir).transcriptPaths;
 }
 
+/** Whether the record's start time is the live process's. Claude records
+ *  /proc's starttime on Linux and `ps` lstart in UTC on macOS. */
+function pidStateStartMatches(pid: number, recorded: string): boolean {
+  if (process.platform !== 'darwin') return readProcStarttime(pid) === recorded;
+  let live: string | undefined;
+  // Polled every second until the session is bound: spawn `ps` only as a fallback.
+  try { live = darwinReadProcessLstart(pid, 'UTC0', { allowNodeBridge: false }); } catch { /* fall back */ }
+  live ??= readFleetDurableProcessIdentity(pid)?.slice(FLEET_LSTART_UTC_V1_PREFIX.length);
+  return live?.replace(/\s+/g, ' ') === recorded.replace(/\s+/g, ' ');
+}
+
 /** The conversation a live Claude process itself declares, for its runtime
  *  identity: its own pid-state record (the source a write's session id comes
  *  from), held to the stricter standard an identity needs. The record must name
@@ -872,14 +885,14 @@ export function findOpenClaudeTranscriptPaths(pid: number, dataDir: string = DEF
  *  pid's leftover never counts; a platform where that cannot be checked gets
  *  nothing. Any session file the process holds open must be that same
  *  conversation: a pre-2.1.305 record keeps its spawn-time id across `/clear`,
- *  and an answer that disagrees with what the process has open is no answer. */
+ *  and an answer that disagrees with what the process has open is no answer.
+ *  That last check needs /proc, so on macOS such a pre-2.1.305 record passes. */
 export function readClaudeLiveSessionId(pid: number, dataDir: string = DEFAULT_CLAUDE_DATA_DIR): string | undefined {
   if (!Number.isInteger(pid) || pid <= 0) return undefined;
   const parsed: any = readClaudePidState(claudePidStatePath(pid, dataDir));
   if (!parsed || typeof parsed !== 'object' || parsed.pid !== pid) return undefined;
   if (typeof parsed.sessionId !== 'string' || !SESSION_UUID_RE.test(parsed.sessionId)) return undefined;
-  const live = readProcStarttime(pid);
-  if (typeof parsed.procStart !== 'string' || live === null || parsed.procStart !== live) return undefined;
+  if (typeof parsed.procStart !== 'string' || !pidStateStartMatches(pid, parsed.procStart)) return undefined;
   const open = findOpenClaudeSessionIds(pid, dataDir);
   if (open.some(sid => sid !== parsed.sessionId)) return undefined;
   return parsed.sessionId;

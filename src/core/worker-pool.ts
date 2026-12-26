@@ -1840,8 +1840,8 @@ import {
   type TurnTerminalCarrier,
 } from './types.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from './session-mutation-guard.js';
-import { retryCancelledActivationPersistence } from './deferred-schedule-settlement.js';
-import { retainQueuedActivationRawInput } from './pending-repo-journal.js';
+import { hasRecoverableActivationHead, retryCancelledActivationPersistence } from './deferred-schedule-settlement.js';
+import { recordCancelledPreparationTurn, persistedCancelledCardTurnId, retainQueuedActivationRawInput } from './pending-repo-journal.js';
 import { failedTurnRewindInFlight, mergeFailedTurnInput, planFailedTurnRewind, turnAnswersInChat } from './failed-turn-rewind.js';
 import { startupExitHint } from './cli-startup-failure.js';
 import { decideAutoRestart, type RestartCounter } from './restart-policy.js';
@@ -18874,6 +18874,26 @@ function hasInstallChangeSuspendGuard(ds: DaemonSession, reason: string): boolea
     : hasProtectedSessionMutationOwnership(ds);
 }
 
+export function replacementStartReadiness(
+  ds: DaemonSession,
+  promotedJournalRecovery = false,
+  includeCancelledTail = true,
+): { hasParked: boolean; hasPromotedJournal: boolean } {
+  if (ds.initialStartClaimToken !== undefined) return { hasParked: false, hasPromotedJournal: false };
+  const hasParked = (ds.session.queuedActivationTail ?? []).some(entry =>
+    entry.ownerRuntime === 'new'
+    && (includeCancelledTail || !ds.session.cancelledActivationTurnIds?.includes(entry.turnId)));
+  const hasPromotedJournal = promotedJournalRecovery
+    && ds.session.queuedActivationPending === true
+    && ds.session.queuedActivationInput !== undefined
+    && !ds.activationCancellationPending
+    && hasRecoverableActivationHead(ds.session);
+  // Worker-exit promotion sets initialStartPending without a claim token. It is
+  // the journal we are explicitly recovering, not a competing start.
+  if (ds.initialStartPending && !hasPromotedJournal) return { hasParked: false, hasPromotedJournal: false };
+  return { hasParked, hasPromotedJournal };
+}
+
 export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stillOwned?: (operationId?: string) => boolean,
   expectedOperationId?: string, observeNewPrimarySuspend?: (confirmation: Promise<boolean>) => void): boolean {
   const continuingController = primarySuspendApplying.has(ds) || expectedOperationId ? controllerForSession(ds) : undefined;
@@ -18986,8 +19006,18 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   // no longer report a result. Same as killWorker / retireWorkerProcessOnly.
   restartCoordinator.cancelSession(ds.session.sessionId);
   ds.antigravityRotation = clearInFlightAntigravityRotation(ds.antigravityRotation);
+  // Install reclaim may hand off only an uncancelled tail already owned by the
+  // replacement runtime. A promoted journal still belongs to the old generation
+  // and is rejected by the guard above; its post-reclaim recovery is not part
+  // of this IPC decision.
+  const replacement = reason === CLI_INSTALL_CHANGED_SUSPEND && callbacks?.onInstallChangeReclaimed
+    && ds.session.status === 'active'
+    ? replacementStartReadiness(ds, false, false)
+    : undefined;
+  const willReplace = reason === 'prompt_injection_update'
+    || Boolean(replacement?.hasParked);
   try {
-    w.send({ type: 'suspend' } as DaemonToWorker);
+    w.send({ type: 'suspend', ...(willReplace ? { willReplace: true } : {}) } satisfies DaemonToWorker);
   } catch {
     try { w.kill('SIGTERM'); } catch { /* already gone */ }
   }
@@ -26050,6 +26080,7 @@ export type QueuedActivationJournalSnapshot = Pick<
   | 'queuedCodexAppText'
   | 'queuedCodexAppMessageContext'
   | 'pendingRepoSetup'
+  | 'cancelledPreparationTurnIds'
 >;
 
 function snapshotQueuedActivationJournal(session: Session): QueuedActivationJournalSnapshot {
@@ -26068,6 +26099,9 @@ function snapshotQueuedActivationJournal(session: Session): QueuedActivationJour
     pendingRepoSetup: session.pendingRepoSetup
       ? structuredClone(session.pendingRepoSetup)
       : undefined,
+    cancelledPreparationTurnIds: session.cancelledPreparationTurnIds
+      ? [...session.cancelledPreparationTurnIds]
+      : undefined,
   };
 }
 
@@ -26079,6 +26113,7 @@ function restoreQueuedActivationJournal(
 }
 
 function clearQueuedActivationJournal(session: Session): void {
+  recordCancelledPreparationTurn(session, persistedCancelledCardTurnId(session));
   session.queuedActivationPending = undefined;
   session.queuedActivationToken = undefined;
   session.queuedActivationInput = undefined;
@@ -28332,6 +28367,40 @@ function pruneCancelledQueuedActivationTail(ds: DaemonSession): void {
   }
 }
 
+function orderedQueuedActivationTail(ds: DaemonSession) {
+  const cancelledTurnIds = new Set(ds.session.cancelledActivationTurnIds ?? []);
+  return [...(ds.session.queuedActivationTail ?? [])]
+    .filter(entry => !cancelledTurnIds.has(entry.turnId))
+    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+}
+
+function nextQueuedActivationTailHead(ds: DaemonSession) {
+  return orderedQueuedActivationTail(ds)[0];
+}
+
+function canAdmitQueuedActivationTailHead(
+  ds: DaemonSession,
+  head: NonNullable<DaemonSession['session']['queuedActivationTail']>[number],
+): boolean {
+  // A reclaim queued for this generation means the entry was handed to the
+  // replacement runtime. Never prepare or promote it onto the CLI being retired.
+  if (head.ownerRuntime === 'new' && installReclaimPendingForCurrentGeneration(ds)) return false;
+  // owner 可能在 tail 落盘后、ACK promotion 前改变。必须在任何身份准备或
+  // journal 移动之前拒绝，不能让旧 principal 的材料发布到新主人的会话。
+  return assistantLiveInputAdmission(ds, head.turnId, { context: 'queued activation promotion' });
+}
+
+/** Identity-preparation preflight for the exact head that
+ * promoteQueuedActivationTail will re-check before its atomic write. */
+export function canPrepareQueuedActivationTailTurn(ds: DaemonSession, turnId: string): boolean {
+  if (ds.session.status !== 'active') return false;
+  if (!retryCancelledActivationPersistence(ds)) return false;
+  if (ds.session.queuedActivationPending) return false;
+  const head = nextQueuedActivationTailHead(ds);
+  if (!head || head.turnId !== turnId) return false;
+  return canAdmitQueuedActivationTailHead(ds, head);
+}
+
 /** Promote the oldest durable activation successor into a fresh tokened
  * journal and (for Codex App) its single accepted-ledger owner in one store
  * update, then hand it to the current worker. The tail is never shifted merely
@@ -28349,25 +28418,18 @@ export function promoteQueuedActivationTail(
   }
   if (opts.send !== false
     && (!ds.worker || ds.worker.killed)) return false;
-  const ordered = [...(ds.session.queuedActivationTail ?? [])]
-    .filter(entry => !cancelledTurnIds.has(entry.turnId))
-    .sort((a, b) => a.order - b.order || a.id.localeCompare(b.id));
+  const ordered = orderedQueuedActivationTail(ds);
   const head = ordered[0];
   if (!head) {
     pruneCancelledQueuedActivationTail(ds);
     return false;
   }
-  // A reclaim queued for this generation means the entry was handed to the
-  // replacement runtime. Never promote it onto the CLI being retired: the old
-  // process would otherwise accept work that must run on the new binary.
-  if (head.ownerRuntime === 'new' && installReclaimPendingForCurrentGeneration(ds)) return false;
-  // owner 可能在 tail 落盘后、ACK promotion 前改变。必须在移动 journal 之前拒绝，
-  // 否则旧会话会把新主人的输入推进成自己的下一个持久化回合。
-  if (!assistantLiveInputAdmission(ds, head.turnId, { context: 'queued activation promotion' })) return false;
+  if (!canAdmitQueuedActivationTailHead(ds, head)) return false;
 
   const priorJournal = snapshotQueuedActivationJournal(ds.session);
   const priorTail = ds.session.queuedActivationTail?.map(entry => ({
     ...entry,
+    ...(entry.openingSource ? { openingSource: structuredClone(entry.openingSource) } : {}),
     cliInput: {
       ...entry.cliInput,
       ...(entry.cliInput.codexAppInput
@@ -28753,6 +28815,7 @@ export function admitQueuedActivationTail(
     id: fifoReservation.id,
     order: fifoReservation.order,
     ...entry,
+    ...(entry.openingSource ? { openingSource: structuredClone(entry.openingSource) } : {}),
     enqueuedAt: typeof entry.enqueuedAt === 'number' && Number.isFinite(entry.enqueuedAt) && entry.enqueuedAt >= 0
       ? entry.enqueuedAt
       : Date.now(),

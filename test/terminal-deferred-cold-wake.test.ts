@@ -12,6 +12,7 @@ import { loadBotConfigs, registerBot, __testOnly_resetBotRegistry } from '../src
 import * as sessionStore from '../src/services/session-store.js';
 import { config } from '../src/config.js';
 import {
+  __testOnly_resetOrdinaryImDeliveries,
   __testOnly_setSuspendBackingVerifier,
   __testOnly_setWorkerSpawner,
   forkWorker,
@@ -172,6 +173,7 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  __testOnly_resetOrdinaryImDeliveries();
   resetDeviceIsolationActivationForTest();
   __testOnly_setWorkerSpawner();
   __testOnly_setSuspendBackingVerifier();

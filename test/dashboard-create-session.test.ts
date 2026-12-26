@@ -812,6 +812,57 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     });
   });
 
+  it('restores the durable setup owner when a crash interrupts cancelled-tail promotion', async () => {
+    const { settleCancelledPendingOpeningInCommit } = await import('../src/core/pending-opening-stop.js');
+    const session: Session = {
+      sessionId: 'pending-stop-crash-window', chatId: CHAT, rootMessageId: CHAT,
+      scope: 'chat', larkAppId: APP, title: 'stopped opening', status: 'active',
+      createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      cliId: 'claude-code', workingDir: '/tmp', queued: true,
+      pendingRepoSetup: { mode: 'auto_worktree', prompt: '', baseDir: '/tmp' },
+      cancelledActivationTurnIds: ['om_cancelled_opening'],
+      queuedActivationTail: [{
+        id: 'tail-after-crash', order: 1, turnId: 'om_tail_after_crash',
+        userPrompt: 'TAIL_MUST_RECOVER', cliInput: { content: 'TAIL_MUST_RECOVER' },
+      }],
+    };
+    let durable = structuredClone(session);
+    store.set(session.sessionId, structuredClone(session));
+    vi.mocked(sessionStore.updateSession).mockImplementation((next: Session) => {
+      durable = structuredClone(next);
+      store.set(next.sessionId, structuredClone(next));
+    });
+    const ds = {
+      session, larkAppId: APP, chatId: CHAT, scope: 'chat', workingDir: '/tmp',
+      worker: null, pendingRepo: true, worktreeCreating: true,
+      pendingOpeningStop: { turnId: 'om_cancelled_opening', committed: true },
+    } as unknown as DaemonSession;
+
+    await expect(settleCancelledPendingOpeningInCommit(ds, {
+      expectedTurnId: 'om_cancelled_opening',
+      pinWorkingDir: () => { ds.workingDir = '/worktrees/finished'; ds.session.workingDir = '/worktrees/finished'; },
+      ensureSessionWhiteboard: () => {},
+      canPrepareTurn: () => true,
+      isStillCurrent: () => true,
+      isCodexApp: false,
+      promoteQueuedActivationTail: () => { throw new Error('SIMULATED_PROCESS_CRASH'); },
+      forkWorker: () => true,
+      markInitialUserTurnPending: () => {},
+      publishAttentionPatch: () => {},
+    })).rejects.toThrow('SIMULATED_PROCESS_CRASH');
+
+    store.clear();
+    store.set(durable.sessionId, structuredClone(durable));
+    runAutoWorktreeCommitMock.mockClear();
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+
+    expect(runAutoWorktreeCommitMock).toHaveBeenCalledWith(expect.objectContaining({
+      baseDir: '/tmp', prompt: '',
+    }));
+    expect(active.get(sessionKey(CHAT, APP))?.pendingRepo).toBe(true);
+  });
+
   it('isolates a historical same-anchor protected loser so one collision cannot abort daemon restart', async () => {
     const incumbent: Session = {
       sessionId: 'canonical-pending-owner',
@@ -960,12 +1011,37 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
     expect(registered?.initialStartClaimToken).toBeUndefined();
   });
 
+  it('migrates a legacy nested card key during terminal Codex App activation cleanup', async () => {
+    const terminal: Session = {
+      sessionId: 'terminal-cleanup-card-migration', chatId: CHAT, rootMessageId: CHAT, scope: 'chat', larkAppId: APP,
+      title: 'terminal card migration', status: 'active', createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
+      cliId: 'codex-app', queuedActivationPending: true, queuedActivationToken: 'terminal-token',
+      queuedActivationInput: { content: 'SETTLED_N' }, queuedActivationTurnId: 'terminal-turn',
+      pendingRepoSetup: {
+        mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: 'om_legacy_terminal_card',
+      },
+      cancelledActivationTurnIds: ['om_legacy_terminal_card'],
+    };
+    store.set(terminal.sessionId, terminal);
+
+    const active = new Map<string, DaemonSession>();
+    await restoreActiveSessions(active);
+
+    expect(terminal.queuedActivationPending).toBeUndefined();
+    expect(terminal.pendingRepoSetup).toBeUndefined();
+    expect(terminal.cancelledPreparationTurnIds).toEqual(['om_legacy_terminal_card']);
+  });
+
   it('rolls back a failed terminal-empty cleanup and continues restoring later rows', async () => {
     const failed: Session = {
       sessionId: 'failed-terminal-cleanup', chatId: CHAT, rootMessageId: CHAT, scope: 'chat', larkAppId: APP,
       title: 'terminal', status: 'active', createdAt: new Date('2026-01-01T00:00:00Z').toISOString(),
       cliId: 'codex-app', queuedActivationPending: true, queuedActivationToken: 'terminal-token',
       queuedActivationInput: { content: 'SETTLED_N' }, queuedActivationTurnId: 'terminal-turn',
+      pendingRepoSetup: {
+        mode: 'picker', linkRefMode: 'disabled', prompt: '', cancelledCardTurnId: 'om_legacy_terminal_card',
+      },
+      cancelledActivationTurnIds: ['om_legacy_terminal_card'],
     };
     const healthy: Session = {
       sessionId: 'healthy-after-terminal', chatId: 'oc_healthy_3', rootMessageId: 'oc_healthy_3', scope: 'chat', larkAppId: APP,
@@ -987,7 +1063,9 @@ describe('spawnDashboardSession — backlog (待办池) parks without starting t
       queuedActivationPending: true,
       queuedActivationToken: 'terminal-token',
       queuedActivationInput: { content: 'SETTLED_N' },
+      pendingRepoSetup: { cancelledCardTurnId: 'om_legacy_terminal_card' },
     });
+    expect(failed.cancelledPreparationTurnIds).toBeUndefined();
     expect(active.get(sessionKey('oc_healthy_3', APP))?.session.sessionId).toBe(healthy.sessionId);
   });
 });

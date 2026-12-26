@@ -15,6 +15,7 @@ import {
   SessionGroupTagRow,
   SharedBotSandboxAdvice,
   TaskRoutingSection,
+  WorkingDirModeFields,
 } from '../src/dashboard/web/bot-defaults-page.js';
 import { fetchCliOptions, fmtSince, type BotDefaultsRow } from '../src/dashboard/web/bot-defaults.js';
 import { createDashboardTranslator, type DashboardLocale } from '../src/dashboard/web/i18n.js';
@@ -152,6 +153,211 @@ describe('WorkingDirSection automatic worktree notices', () => {
     const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
     expect(status.props.status?.ok).not.toBe(true);
     expect(status.props.status?.text).toBeTruthy();
+  });
+});
+
+describe('WorkingDirSection launch-model confirmation sub-switch', () => {
+  beforeEach(() => { ui.setLocale('zh'); });
+
+  async function renderSection(
+    bot: Record<string, unknown>,
+    request: any,
+    patchBot: ReturnType<typeof vi.fn>,
+    capabilities: any = undefined,
+    lock: any = undefined,
+    putCardPref: ReturnType<typeof vi.fn> = vi.fn(),
+  ) {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => {
+      renderer = TestRenderer.create(createElement(BotProfileRequestContext.Provider, { value: request },
+        createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, {
+          bot, patchBot, putCardPref,
+          ...(capabilities === undefined ? {} : { capabilities }),
+          ...(lock === undefined ? {} : { lock }),
+        })));
+    });
+    activeRenderers.push(renderer);
+    return renderer;
+  }
+
+  const ancestorsOf = (node: any): any[] => {
+    const out: any[] = [];
+    let parent = node.parent;
+    while (parent) { out.push(parent); parent = parent.parent; }
+    return out;
+  };
+
+  const echoingRequest = () => vi.fn(async (_method: string, _url: string, body: any) => ({
+    ok: true, status: 200,
+    body: {
+      ok: true, mode: body.mode, defaultWorkingDir: body.workingDir || null,
+      defaultWorkingDirAutoWorktree: body.autoWorktree === true,
+      defaultWorkingDirAutoWorktreeNotify: body.autoWorktreeNotify,
+      defaultWorkingDirAutoWorktreeFailClosed: body.autoWorktreeFailClosed,
+      topicStartConfirm: body.topicStartConfirm,
+    },
+  }));
+
+  it('shows the sub-switch only under manual repository picking (off mode) and follows mode changes', async () => {
+    const renderer = await renderSection({ larkAppId: 'app_topic_off', topicStartConfirm: true }, echoingRequest(), vi.fn());
+    const row = () => renderer.root.findByProps({ 'data-wd-topic-confirm-row': true });
+    const checkbox = () => renderer.root.findByProps({ 'data-input': 'topicStartConfirm' });
+    expect(checkbox().props.checked).toBe(true);
+    expect(row().props.hidden).toBe(false);
+
+    await act(async () => renderer.root.findByProps({ 'data-value': 'default' }).props.onClick());
+    expect(row().props.hidden).toBe(true);
+    await act(async () => renderer.root.findByProps({ 'data-value': 'oncall' }).props.onClick());
+    expect(row().props.hidden).toBe(true);
+    await act(async () => renderer.root.findByProps({ 'data-value': 'off' }).props.onClick());
+    expect(row().props.hidden).toBe(false);
+  });
+
+  it('is absent for platforms whose capability table disables auto-start (WeCom)', async () => {
+    const renderer = await renderSection(
+      { larkAppId: 'app_topic_wecom', topicStartConfirm: true },
+      echoingRequest(), vi.fn(), { autoStart: false },
+    );
+    expect(renderer.root.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(0);
+  });
+
+  it('saves the preference with the working-dir form and patches the row from the echo', async () => {
+    const request = echoingRequest();
+    const patchBot = vi.fn();
+    const renderer = await renderSection({ larkAppId: 'app_topic_save', topicStartConfirm: false }, request, patchBot);
+    const save = () => renderer.root.findByProps({ 'data-action': 'save-working-dir' });
+    expect(save().props['data-state']).toBe('clean');
+
+    await act(async () => renderer.root.findByProps({ 'data-input': 'topicStartConfirm' })
+      .props.onChange({ currentTarget: { checked: true } }));
+    expect(save().props['data-state']).toBeUndefined();
+    await act(async () => save().props.onClick());
+
+    expect(request).toHaveBeenCalledWith(
+      'PUT', '/api/bots/app_topic_save/working-dir-mode',
+      expect.objectContaining({ mode: 'off', topicStartConfirm: true }),
+    );
+    expect(patchBot).toHaveBeenCalledWith('app_topic_save', expect.objectContaining({ topicStartConfirm: true }));
+  });
+
+  it('fails closed without patchBot when an older daemon omits the topicStartConfirm echo', async () => {
+    const request = vi.fn(async () => ({
+      ok: true, status: 200,
+      body: { ok: true, mode: 'off', defaultWorkingDir: null },
+    }));
+    const patchBot = vi.fn();
+    const renderer = await renderSection({ larkAppId: 'app_topic_old', topicStartConfirm: false }, request, patchBot);
+
+    await act(async () => renderer.root.findByProps({ 'data-input': 'topicStartConfirm' })
+      .props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+
+    expect(patchBot).not.toHaveBeenCalled();
+    const status = renderer.root.findAll(node => node.props.attr?.['data-status'] !== undefined)[0];
+    expect(status.props.status?.ok).not.toBe(true);
+    expect(typeof status.props.status?.text).toBe('string');
+    expect(status.props.status?.text.length).toBeGreaterThan(0);
+  });
+
+  it('omits topicStartConfirm from an unchanged save so concurrent external changes are preserved', async () => {
+    const request = vi.fn(async () => ({
+      ok: true, status: 200,
+      body: { ok: true, mode: 'off', defaultWorkingDir: null },
+    }));
+    const patchBot = vi.fn();
+    const renderer = await renderSection({ larkAppId: 'app_topic_same', topicStartConfirm: false }, request, patchBot);
+
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    const [, , body] = request.mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(body).not.toHaveProperty('topicStartConfirm');
+    // No echo needed when the field was not submitted; the row must not be
+    // rewritten with a stale local value.
+    const patch = patchBot.mock.calls[0]![1] as Record<string, unknown>;
+    expect(patch).not.toHaveProperty('topicStartConfirm');
+  });
+
+  it('does not send topicStartConfirm from the shared form on autoStart-disabled platforms (WeCom)', async () => {
+    const request = echoingRequest();
+    const patchBot = vi.fn();
+    const renderer = await renderSection(
+      { larkAppId: 'app_topic_wecom_save', topicStartConfirm: true },
+      request, patchBot, { autoStart: false },
+    );
+    expect(renderer.root.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(0);
+
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+    const [, , body] = request.mock.calls[0] as [string, string, Record<string, unknown>];
+    expect(body).not.toHaveProperty('topicStartConfirm');
+    const patch = patchBot.mock.calls[0]![1] as Record<string, unknown>;
+    expect(patch).not.toHaveProperty('topicStartConfirm');
+  });
+
+  it('does not render the switch in the shared mode fields when the Agent workspace profile does not pass it', () => {
+    let renderer!: TestRenderer.ReactTestRenderer;
+    act(() => {
+      renderer = TestRenderer.create(createElement(WorkingDirModeFields, {
+        mode: 'off', workingDir: '', autoWorktree: false, autoWorktreeNotify: true,
+        onChange: () => {},
+      }));
+    });
+    activeRenderers.push(renderer);
+    expect(renderer.root.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(0);
+    expect(renderer.root.findAllByProps({ 'data-wd-topic-confirm-row': true })).toHaveLength(0);
+  });
+
+  it('keeps an unsaved directory draft when only the topic preference changes externally', async () => {
+    const request = echoingRequest();
+    const bot = { larkAppId: 'app_topic_draft', defaultWorkingDir: '/repo' };
+    const element = (next: Record<string, unknown>) => createElement(BotProfileRequestContext.Provider, { value: request },
+      createElement(BOT_PROFILE_SHARED_PARTS.WorkingDirSection, { bot: next, patchBot: vi.fn(), putCardPref: vi.fn() }));
+    let renderer!: TestRenderer.ReactTestRenderer;
+    await act(async () => { renderer = TestRenderer.create(element(bot)); });
+    activeRenderers.push(renderer);
+
+    const dirInput = () => renderer.root.findByProps({ 'data-input': 'workingDir' });
+    await act(async () => dirInput().props.onChange({ currentTarget: { value: '/draft' } }));
+    expect(dirInput().props.value).toBe('/draft');
+
+    // An external /botconfig or another client flips only this preference.
+    await act(async () => renderer.update(element({ ...bot, topicStartConfirm: true })));
+    expect(dirInput().props.value).toBe('/draft');
+    expect(renderer.root.findByProps({ 'data-input': 'topicStartConfirm' }).props.checked).toBe(true);
+  });
+
+  it('keeps the Bot-level switch editable outside the Agent workspace inert lock and saves via card-prefs without the directory snapshot', async () => {
+    // 服务端 Agent 已托管 /managed，但本页行仍是旧 off 快照（inert 锁内不可改）。
+    const request = echoingRequest();
+    const patchBot = vi.fn();
+    const putCardPref = vi.fn(async () => ({
+      ok: true, status: 200, body: { ok: true, topicStartConfirm: true },
+    }));
+    const renderer = await renderSection(
+      { larkAppId: 'app_topic_locked', topicStartConfirm: false },
+      request, patchBot, undefined,
+      { id: 'agent-1', name: 'Ops Agent', sections: ['workspace'] },
+      putCardPref,
+    );
+
+    const lockBody = renderer.root.findByProps({ className: 'bd-agent-lock-body' });
+    expect(lockBody.props.inert).toBe(true);
+    // Directory fields stay inside the locked body.
+    expect(lockBody.findAllByProps({ 'data-input': 'workingDir' })).toHaveLength(1);
+    // The Bot-only preference is rendered outside the inert container.
+    const checkbox = renderer.root.findByProps({ 'data-input': 'topicStartConfirm' });
+    expect(ancestorsOf(checkbox).some(node => node.props?.className === 'bd-agent-lock-body')).toBe(false);
+    const unlocked = renderer.root.findByProps({ 'data-wd-topic-unlocked': true });
+    expect(unlocked.findAllByProps({ 'data-input': 'topicStartConfirm' })).toHaveLength(1);
+    // Exactly one save button: the locked one is replaced by the unlocked chain.
+    expect(renderer.root.findAllByProps({ 'data-action': 'save-working-dir' })).toHaveLength(1);
+
+    await act(async () => checkbox.props.onChange({ currentTarget: { checked: true } }));
+    await act(async () => renderer.root.findByProps({ 'data-action': 'save-working-dir' }).props.onClick());
+
+    // Must NOT replay the stale mode/directory snapshot (would delete the managed dir).
+    expect(request).not.toHaveBeenCalled();
+    // Sparse single-field card-prefs write touches only the Bot preference.
+    expect(putCardPref).toHaveBeenCalledTimes(1);
+    expect(putCardPref).toHaveBeenCalledWith({ topicStartConfirm: true });
   });
 });
 
