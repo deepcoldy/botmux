@@ -1,5 +1,5 @@
 import { spawn, spawnSync } from 'node:child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { once } from 'node:events';
 import { afterAll, describe, expect, it, vi } from 'vitest';
@@ -804,6 +804,29 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     const dashRun = runStart(dashSocket, 'new-session');
     expect(dashRun.status, dashRun.stderr).not.toBe(0);
     killPrivateTmuxServer(realTmux!, dashSocket, { env });
+  });
+
+  it('closing identity converges across a symlinked registry path', () => {
+    // Kimi review 6511415906: reaper keyed the link path while the shim used
+    // realpath; both must resolve to the same canonical registry identity.
+    const real = root('/tmp/bmx-reaper-symlink-real-');
+    const link = `/tmp/bmx-reaper-symlink-link-${process.pid}-${Date.now()}`;
+    try { symlinkSync(real, link, 'dir'); } catch { return; }
+    const sockRoot = root('/tmp/bmx-reaper-symlink-root-');
+    const socket = join(sockRoot, 'tmux-0', 'default');
+    const log = join(link, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(log, '');
+    const shim = join(real, 'tmux');
+    writeFileSync(shim, tmuxFenceShimScript(realTmux!, [], join(real, 'd.log'), log), { mode: 0o755 });
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: log, TMUX: undefined, TMUX_PANE: undefined };
+
+    expect(beginSocketClosing(link, socket).ok).toBe(true);
+    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'g', 'sleep 30'], {
+      encoding: 'utf8', env, timeout: 15_000,
+    });
+    expect(run.status, run.stderr).not.toBe(0);
+    expect(String(run.stderr)).toContain('refusing a late tmux start');
+    rmSync(link, { force: true });
   });
 
   it('registry closing covers nested bmxt-* registries and survives root deletion', () => {

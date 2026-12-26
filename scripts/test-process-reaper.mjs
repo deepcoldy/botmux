@@ -389,7 +389,7 @@ function sanitizeKey(registryDir, socket) {
 function socketClosingMarkerPath(env, registryDir, socket) {
   return join(
     tmuxClosingStateDir(env),
-    `s-${sanitizeKey(registryDir, socket)}.closing`,
+    `s-${sanitizeKey(canonicalRegistryDir(registryDir), socket)}.closing`,
   );
 }
 function socketRejectLogPath(env, registryDir, socket) {

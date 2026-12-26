@@ -313,18 +313,32 @@ start_monitored_client() {
   registry_dir="$REGISTRY_DIR"
   writer_lock="$registry_dir/$WRITER_LOCK_BASENAME"
   # SHA-256 hex identical to Node's createHash; bounded filenames and
-  # collision-free across ASCII/non-ASCII (unlike byte replacement).
+  # collision-free across ASCII/non-ASCII. Fail closed (non-zero, no output) if
+  # neither tool produces a valid 64-char lowercase hex digest, so a broken
+  # hash tool can never degrade into an empty key and bypass the marker.
   hash_stdin() {
+    h=""
     if command -v sha256sum >/dev/null 2>&1; then
-      sha256sum | cut -d' ' -f1
-    else
-      shasum -a 256 | cut -d' ' -f1
+      h=$(sha256sum | cut -d' ' -f1)
+    elif command -v shasum >/dev/null 2>&1; then
+      h=$(shasum -a 256 | cut -d' ' -f1)
     fi
+    case "$h" in
+      ''|*[!0-9a-f]*) return 1 ;;
+    esac
+    [ "\${#h}" -eq 64 ] || return 1
+    printf '%s' "$h"
   }
-  registry_key=$(printf '%s' "$registry_dir" | hash_stdin)
+  hash_or_exit() {
+    "$@" || {
+      echo "botmux test tmux fence: cannot compute closing key; refusing tmux start" >&2
+      exit 1
+    }
+  }
+  registry_key=$(printf '%s' "$registry_dir" | hash_or_exit hash_stdin)
   registry_closing="$CLOSING_STATE_DIR/$registry_key.closing"
   registry_reject="$CLOSING_STATE_DIR/$registry_key.rejected"
-  socket_key=$(printf '%s\\0%s' "$registry_dir" "$socket" | hash_stdin)
+  socket_key=$(printf '%s\\0%s' "$registry_dir" "$socket" | hash_or_exit hash_stdin)
   socket_closing="$CLOSING_STATE_DIR/s-$socket_key.closing"
   socket_reject="$socket_closing.rejected"
   reject_late_writer() {
@@ -341,7 +355,7 @@ start_monitored_client() {
   resolve_registry_closing() {
     d="$registry_dir"
     while [ -n "$d" ]; do
-      k=$(printf '%s' "$d" | hash_stdin)
+      k=$(printf '%s' "$d" | hash_stdin) || exit 1
       if [ -e "$CLOSING_STATE_DIR/$k.closing" ]; then
         registry_closing="$CLOSING_STATE_DIR/$k.closing"
         registry_reject="$CLOSING_STATE_DIR/$k.rejected"
