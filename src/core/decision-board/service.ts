@@ -520,11 +520,13 @@ export class DecisionBoardService {
     return this.renderGuide(this.deps.ownerSendPlatform?.cached() === true);
   }
 
-  /** The CLI and HTTP guide prefer a fresh platform capability verdict. Existing
+  /** The CLI and HTTP guide prefer a fresh platform capability verdict, even when a user bridge is enabled. Existing
    * synchronous settings previews keep using the cached value. */
   async freshGuide(): Promise<{ effective: string; preset: string }> {
     let supported = this.deps.ownerSendPlatform?.cached() === true;
-    if ((this.deps.ownerSendMcpPluginIds?.() ?? []).length === 0 && this.deps.ownerSendPlatform) {
+    // Native send-as-owner and user-bridge lanes can coexist. Refresh even with
+    // a bridge so the guide can prefer the native lane and keep the bridge as fallback.
+    if (this.deps.ownerSendPlatform) {
       try { supported = await this.deps.ownerSendPlatform.refresh(); }
       catch { supported = false; }
     }

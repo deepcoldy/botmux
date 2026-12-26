@@ -2,7 +2,7 @@ import { readFileSync, lstatSync, realpathSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
-import { parseBytedcliCommandRegistry, bytedcliRegistryCatalog } from './bytedcli-command-registry.js';
+import { parseBytedcliCommandRegistry } from './bytedcli-command-registry.js';
 import { BytedcliRegistryStore, compareBytedcliRegistries } from './bytedcli-registry-store.js';
 import { createLegacyBytedcliRegistry, legacyCustomFingerprint, registryCustomPolicy } from './bytedcli-registry-migration.js';
 import { parseBytedcliOperationPolicy } from './bytedcli-operation-policy-config.js';
@@ -86,9 +86,4 @@ export function rollbackBytedcliRegistryControl(revision:unknown,expectedRevisio
     if(digest([...legacyPolicies(store,snapshot.registry)])!==digest([...current]))throw new Error('config_changed');
   },snapshot.activationRevision);
   return readBytedcliRegistryControl(store);
-}
-export function bytedcliRegistryMigrationSummary(store=defaultBytedcliRegistryStore()) {
-  const snapshot=readBytedcliRegistryControl(store);
-  return {revision:snapshot.revision,migration:snapshot.migration,commands:bytedcliRegistryCatalog(snapshot.registry).length,
-    customCommands:snapshot.registry.custom?.length??0};
 }

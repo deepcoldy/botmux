@@ -16,8 +16,6 @@ export interface UsageProviderConfig {
   models?: Record<string, string>;
 }
 
-export type UsageProviderInput = string | UsageProviderConfig;
-
 const MAX_PROVIDER_NAME_LEN = 128;
 const MAX_PATTERN_LEN = 256;
 const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;

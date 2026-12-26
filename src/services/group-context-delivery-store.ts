@@ -673,21 +673,6 @@ export function writePreparedGroupContext(input: PreparedGroupContext, dataDir: 
   })!;
 }
 
-/** Whether any bundle (any epoch) was prepared for this turn; a cheap gate so
- * dispatch paths without shared background do no further work. */
-export function hasPreparedGroupContext(appId: string, chatId: string, turnId: string, dataDir: string = config.session.dataDir): boolean {
-  try {
-    validateIdentity(appId, chatId, turnId);
-    return withStore(dataDir, { appId, chatId }, false, db => {
-      const row = db.prepare('SELECT 1 AS present FROM prepared_contexts WHERE app_id = ? AND chat_id = ? AND turn_id = ? LIMIT 1')
-        .get(appId, chatId, turnId) as { present: number } | undefined;
-      return !!row;
-    }) ?? false;
-  } catch {
-    return false;
-  }
-}
-
 export function readPreparedGroupContext(appId: string, chatId: string, turnId: string, dataDir: string = config.session.dataDir, expectedEpoch?: string): PreparedGroupContext | undefined {
   try {
     validateIdentity(appId, chatId, turnId);

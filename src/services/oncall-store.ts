@@ -17,7 +17,7 @@
 import { normalizeTraceFollowup, parseTraceFollowup } from '../core/oncall-trace-followup.js';
 import { createHash } from 'node:crypto';
 import { traceCommandHelp, tracePromptDefaults, tracePromptOverrides, type TracePrompts } from '../utils/oncall-trace-prompts.js';
-import { readFileSync, statSync } from 'node:fs';
+import { statSync } from 'node:fs';
 import { findOncallChat, getBot, listOncallChats, normalizeAutoboundChats, normalizeOncallChats, type BotDefaultOncall, type OncallChat } from '../bot-registry.js';
 import { rmwBotEntry } from './config-store.js';
 import { logger } from '../utils/logger.js';
@@ -556,11 +556,6 @@ export async function ensureDefaultOncallBound(
   const r = await autoBindOncallFromDefault(larkAppId, chatId, def.workingDir);
   if (!r.ok || r.skipped) return undefined;
   return r.entry;
-}
-
-// Test helper — read raw bots.json synchronously. Not for production use.
-export function _readRawConfigSyncForTesting(path: string): any[] {
-  return JSON.parse(readFileSync(path, 'utf-8'));
 }
 
 export type OncallTraceSettingsCoordinator = <T>(

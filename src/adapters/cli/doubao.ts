@@ -107,10 +107,6 @@ export function doubaoSubmitLastLine(content: string): string | undefined {
 /** Last non-empty line of a submitted prompt — the fingerprint looked up in the
  *  native per-turn log. Bounded so a huge envelope stays a cheap substring test. */
 export const DOUBAO_FINGERPRINT_MAX_CHARS = 200;
-export function doubaoSubmitFingerprint(content: string): string | undefined {
-  const last = doubaoSubmitLastLine(content);
-  return last ? last.slice(-DOUBAO_FINGERPRINT_MAX_CHARS) : undefined;
-}
 
 /** Ownership is a standalone envelope line, before per-turn context or user
  *  payload. Inline examples of the tag in routing instructions are not owners. */

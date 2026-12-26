@@ -40,7 +40,6 @@ export const remediationOutcomes = [
   'abstained',
   'failed',
 ] as const;
-export type RemediationOutcome = typeof remediationOutcomes[number];
 
 /** What bugfix-bot did (or why a human is needed). Absent on legacy incidents. */
 export const bugfixRemediation = z.object({
