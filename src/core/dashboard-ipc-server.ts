@@ -1,3 +1,8 @@
+import {
+  NATIVE_WAKE_ATTEMPT_WINDOW_MS,
+  NATIVE_WAKE_CLAIM_RETRY_MS,
+  NATIVE_WAKE_SYNC_WAIT_MS,
+} from '../services/claude-native-wake.js';
 import { INTERNAL_TASK_BLOCK_ROUTE, handleInternalTaskBlock, type InternalTaskBlockCommand } from '../services/internal-task-blocked-runtime.js';
 import { normalizeScheduleResultDelivery, resolveScheduleResultDelivery, isSchedulePrivateDelivery, SCHEDULE_PRIVATE_CHAT_ID, type ScheduleResultDelivery } from './schedule-result-targets.js';
 import { validateInternalTaskBlockRequest } from '../services/internal-task-blocked-store.js';
@@ -4785,47 +4790,191 @@ ipcRoute('POST', '/api/sessions/:sessionId/turns/:triggerId/interrupt', async (_
   });
 });
 
-const pendingNativeWakeSubmits = new WeakSet<NonNullable<DaemonSession['worker']>>();
 type NativeWakeSubmitDisposition = Extract<WorkerToDaemon, { type: 'prompt_submitted_processed' }>['disposition'];
 
-/** Wait for the exact worker to finish the usual submit path (or own the wake)
- * before telling the synchronous native hook it can continue. */
-function forwardNativeWakeSubmit(
-  worker: NonNullable<DaemonSession['worker']>,
+/** How long a settled attempt is kept so a late retry of the same wake is
+ * answered from it rather than re-sent to the worker. */
+const NATIVE_WAKE_ATTEMPT_KEEP_MS = 30_000;
+
+type NativeWakeSubmitOutcome =
+  | { state: 'settled'; disposition: NativeWakeSubmitDisposition }
+  /** The worker is alive but has not acknowledged yet. Not evidence against the
+   * wake: the hook asks again inside its own bounded budget. */
+  | { state: 'unconfirmed' }
+  /** The attempt closed without an ACK, or its hook deadline expired. Unlike
+   * an in-flight `unconfirmed`, asking again cannot change this outcome. */
+  | { state: 'expired' }
+  /** The worker is gone, so this wake can never be acknowledged. */
+  | { state: 'unavailable' };
+
+interface NativeWakeAttemptIdentity {
+  /** The exact daemon/session/worker authority that produced the ACK. A retry
+   * must never reinterpret the attempt through a successor's snapshot. */
+  session: DaemonSession;
+  worker: NonNullable<DaemonSession['worker']>;
+  generation: DaemonSession['workerGeneration'];
+  owner: DaemonSession['managedTurnOrigin'];
+  /** Reference identity catches ABA replacement; the value snapshot also
+   * catches accidental in-place mutation of the original authority fields. */
+  ownerSnapshot: DaemonSession['managedTurnOrigin'];
+  /** Canonical hook payload. `at` is deliberately excluded because each HTTP
+   * retry gets a fresh receive timestamp. */
+  fingerprint: string;
+  prefix?: string;
+  taskIds: string[];
+  /** Effective absolute claim deadline. Missing on the wire means a legacy hook,
+   * whose work expires after its one synchronous response window. */
+  deadlineAt: number;
+  clientDeadlineAt?: number;
+}
+
+interface NativeWakeAttempt extends NativeWakeAttemptIdentity {
+  startedAt: number;
+  settled: Promise<NativeWakeSubmitOutcome>;
+  outcome?: NativeWakeSubmitOutcome;
+}
+
+/** Session + hook-generated wake id → the single worker submit of that wake. */
+const nativeWakeAttempts = new Map<string, NativeWakeAttempt>();
+/** Per worker: the wake still waiting for its acknowledgement, in send order. */
+const nativeWakeWorkerTails = new WeakMap<NonNullable<DaemonSession['worker']>, Promise<void>>();
+
+function pruneNativeWakeAttempts(now: number): void {
+  for (const [key, attempt] of nativeWakeAttempts) {
+    if (now - attempt.startedAt >= NATIVE_WAKE_ATTEMPT_KEEP_MS) nativeWakeAttempts.delete(key);
+  }
+}
+
+function sameNativeWakePayload(
+  attempt: NativeWakeAttempt,
+  input: Pick<NativeWakeAttemptIdentity, 'fingerprint' | 'prefix' | 'taskIds' | 'clientDeadlineAt'>,
+): boolean {
+  return attempt.fingerprint === input.fingerprint && attempt.prefix === input.prefix
+    && attempt.clientDeadlineAt === input.clientDeadlineAt
+    && attempt.taskIds.length === input.taskIds.length
+    && attempt.taskIds.every((taskId, index) => taskId === input.taskIds[index]);
+}
+
+function isCurrentNativeWakeWorker(attempt: NativeWakeAttempt): boolean {
+  const ds = attempt.session;
+  const worker = attempt.worker;
+  return findActiveBySessionId(ds.session.sessionId) === ds && ds.worker === worker
+    && ds.workerGeneration === attempt.generation && ds.session.status === 'active'
+    && !worker.killed && worker.connected === true;
+}
+
+/** Send one background wake to its original worker exactly once and wait for
+ * the exact acknowledgement. The hook repeats one request id and payload while
+ * it retries, so a retry joins this attempt instead of asking the worker to
+ * process the same notification twice; a different wake queues behind this one.
+ * A queued run whose hook deadline expired resolves without touching the worker. */
+function startNativeWakeAttempt(
+  identity: NativeWakeAttemptIdentity,
   message: Extract<DaemonToWorker, { type: 'prompt_submitted' }> & { nativeWake: { requestId: string } },
-): Promise<NativeWakeSubmitDisposition | undefined> {
-  if (pendingNativeWakeSubmits.has(worker)) return Promise.resolve(undefined);
-  pendingNativeWakeSubmits.add(worker);
-  return new Promise(resolve => {
-    let done = false;
-    const finish = (disposition?: NativeWakeSubmitDisposition): void => {
-      if (done) return;
-      done = true;
-      clearTimeout(timeout);
-      worker.off('message', onMessage);
-      worker.off('disconnect', onExit);
-      worker.off('exit', onExit);
-      pendingNativeWakeSubmits.delete(worker);
-      resolve(disposition);
-    };
-    const onMessage = (value: unknown): void => {
-      const ack = value as { type?: unknown; requestId?: unknown; disposition?: unknown } | null;
-      if (ack?.type === 'prompt_submitted_processed' && ack.requestId === message.nativeWake.requestId
-        && (ack.disposition === 'retained' || ack.disposition === 'revoked'
-          || ack.disposition === 'ordinary' || ack.disposition === 'stale')) {
-        finish(ack.disposition);
-      }
-    };
-    const onExit = (): void => finish();
-    const timeout = setTimeout(onExit, 700);
-    timeout.unref?.();
-    worker.on('message', onMessage);
-    worker.once('disconnect', onExit);
-    worker.once('exit', onExit);
-    try {
-      worker.send(message, error => { if (error) onExit(); });
-    } catch { onExit(); }
-  });
+): NativeWakeAttempt {
+  const attempt: NativeWakeAttempt = {
+    ...identity,
+    startedAt: Date.now(),
+    settled: Promise.resolve<NativeWakeSubmitOutcome>({ state: 'unconfirmed' }),
+  };
+  const worker = identity.worker;
+  const run = (): Promise<NativeWakeSubmitOutcome> => {
+    const remainingMs = attempt.deadlineAt - Date.now();
+    if (remainingMs <= 0) {
+      const outcome: NativeWakeSubmitOutcome = { state: 'expired' };
+      attempt.outcome = outcome;
+      return Promise.resolve(outcome);
+    }
+    if (!isCurrentNativeWakeWorker(attempt)) {
+      const outcome: NativeWakeSubmitOutcome = { state: 'unavailable' };
+      attempt.outcome = outcome;
+      return Promise.resolve(outcome);
+    }
+    return new Promise<NativeWakeSubmitOutcome>(resolve => {
+      let done = false;
+      let window: ReturnType<typeof setTimeout> | undefined;
+      const finish = (outcome: NativeWakeSubmitOutcome): void => {
+        if (done) return;
+        done = true;
+        if (window) clearTimeout(window);
+        worker.off('message', onMessage);
+        worker.off('disconnect', onExit);
+        worker.off('exit', onExit);
+        attempt.outcome = outcome;
+        resolve(outcome);
+      };
+      const onMessage = (value: unknown): void => {
+        const ack = value as { type?: unknown; requestId?: unknown; disposition?: unknown } | null;
+        if (ack?.type === 'prompt_submitted_processed' && ack.requestId === message.nativeWake.requestId
+          && (ack.disposition === 'retained' || ack.disposition === 'revoked'
+            || ack.disposition === 'ordinary' || ack.disposition === 'stale')) {
+          finish({ state: 'settled', disposition: ack.disposition });
+        }
+      };
+      const onExit = (): void => finish({ state: 'unavailable' });
+      // The ACK window opens at actual send and is capped by this hook's
+      // absolute deadline. Re-arm if the platform timer wakes a little early;
+      // either window ending is a terminal attempt outcome, not a retryable one.
+      const windowEndsAt = Date.now() + Math.min(NATIVE_WAKE_ATTEMPT_WINDOW_MS, remainingMs);
+      const onWindow = (): void => {
+        if (done) return;
+        const remaining = windowEndsAt - Date.now();
+        if (remaining > 0) {
+          window = setTimeout(onWindow, remaining);
+          window.unref?.();
+          return;
+        }
+        finish({ state: 'expired' });
+      };
+      window = setTimeout(onWindow, Math.min(NATIVE_WAKE_ATTEMPT_WINDOW_MS, remainingMs));
+      window.unref?.();
+      worker.on('message', onMessage);
+      worker.once('disconnect', onExit);
+      worker.once('exit', onExit);
+      try {
+        worker.send(message, error => { if (error) onExit(); });
+      } catch { onExit(); }
+    });
+  };
+  const previous = nativeWakeWorkerTails.get(worker) ?? Promise.resolve();
+  const settled = previous.then(run, run);
+  nativeWakeWorkerTails.set(worker, settled.then(() => undefined, () => undefined));
+  attempt.settled = settled;
+  return attempt;
+}
+
+/** Wait at most `waitMs` for one wake attempt to settle. */
+async function awaitNativeWakeOutcome(attempt: NativeWakeAttempt, waitMs: number): Promise<NativeWakeSubmitOutcome> {
+  if (attempt.outcome) return attempt.outcome;
+  if (Date.now() >= attempt.deadlineAt) return { state: 'expired' };
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const waitUntil = Date.now() + waitMs;
+  const tick = (): void => {
+    const now = Date.now();
+    if (now >= attempt.deadlineAt) {
+      resolve({ state: 'expired' });
+      return;
+    }
+    if (now >= waitUntil) {
+      resolve({ state: 'unconfirmed' });
+      return;
+    }
+    timer = setTimeout(tick, Math.min(waitUntil - now, attempt.deadlineAt - now));
+    timer.unref?.();
+  };
+  let resolve!: (outcome: NativeWakeSubmitOutcome) => void;
+  try {
+    return await Promise.race([
+      attempt.settled,
+      new Promise<NativeWakeSubmitOutcome>(res => {
+        resolve = res;
+        timer = setTimeout(tick, waitMs);
+        timer.unref?.();
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
 }
 
 function nativeWakeTaskIds(input: unknown): string[] | undefined {
@@ -4898,12 +5047,16 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     prefix?: unknown;
     keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
+    nativeWakeRequestId?: unknown;
+    nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
   } & Record<string, unknown>>(req).catch(() => ({}) as {
     fingerprint?: unknown;
     prefix?: unknown;
     keyCandidates?: unknown;
     nativeWakeTaskIds?: unknown;
+    nativeWakeRequestId?: unknown;
+    nativeWakeDeadlineAt?: unknown;
     submissionReported?: unknown;
   } & Record<string, unknown>);
   const ds = findActiveBySessionId(params.sessionId);
@@ -4926,36 +5079,111 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
   // fall through to the ordinary claim/pop path and consume an IM envelope.
   const nativeWakeRequested = Object.prototype.hasOwnProperty.call(body, 'nativeWakeTaskIds');
   const wakeTasks = nativeWakeRequested ? nativeWakeTaskIds(body.nativeWakeTaskIds) : undefined;
+  const hasNativeWakeDeadlineAt = Object.prototype.hasOwnProperty.call(body, 'nativeWakeDeadlineAt');
+  const clientDeadlineAt = typeof body.nativeWakeDeadlineAt === 'number'
+    && Number.isSafeInteger(body.nativeWakeDeadlineAt)
+    && body.nativeWakeDeadlineAt <= at + NATIVE_WAKE_CLAIM_RETRY_MS
+    ? body.nativeWakeDeadlineAt : undefined;
+  // Nobody watches a background wake, so a refusal left no trace anywhere but
+  // the hook's own stderr. Record the error code with the session it refused.
+  const blockedNativeWake = (error: string): void => {
+    logger.warn(`[native-wake] refused background wake for session ${params.sessionId}: ${error}`);
+    return jsonRes(res, 503, { ok: false, error });
+  };
   if (nativeWakeRequested && (!wakeTasks
+    || (hasNativeWakeDeadlineAt && clientDeadlineAt === undefined)
     || !prefix?.startsWith('<task-notification>') || ds?.session.cliId !== 'claude-code')) {
-    return jsonRes(res, 503, { ok: false, error: 'native_wake_invalid_request' });
+    return blockedNativeWake('native_wake_invalid_request');
   }
   if (wakeTasks) {
-    if (!w || w.killed || w.connected === false || ds?.session.status !== 'active') {
-      return jsonRes(res, 503, { ok: false, error: 'native_wake_worker_unavailable' });
+    if (!ds || !w || w.killed || w.connected === false || ds.session.status !== 'active') {
+      return blockedNativeWake('native_wake_worker_unavailable');
     }
     const generation = ds.workerGeneration;
     const owner = ds.managedTurnOrigin;
-    const disposition = await forwardNativeWakeSubmit(w, {
-      type: 'prompt_submitted', at, fingerprint, ...(prefix ? { prefix } : {}),
-      nativeWake: {
-        requestId: randomBytes(16).toString('hex'), taskIds: wakeTasks,
-        ...(owner?.turnId ? { turnId: owner.turnId } : {}),
-        ...(owner?.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
-      },
-    });
-    const currentWorker = (): boolean => findActiveBySessionId(params.sessionId) === ds && ds.worker === w
-      && ds.workerGeneration === generation && ds.session.status === 'active' && !w.killed && w.connected === true;
-    if (!disposition || !currentWorker()) {
-      return jsonRes(res, 503, { ok: false, error: 'native_wake_worker_unavailable' });
+    // The hook repeats one id for every retry of the same wake, so a retry
+    // joins the attempt already on the wire instead of re-sending it. An older
+    // hook that sends no id gets one per request, as before. A present but
+    // malformed id must not be silently replaced: retries would then mint new
+    // ids and send the same wake more than once.
+    let wakeRequestId: string;
+    if (Object.prototype.hasOwnProperty.call(body, 'nativeWakeRequestId')) {
+      if (typeof body.nativeWakeRequestId !== 'string'
+        || !/^[a-f0-9]{32}$/.test(body.nativeWakeRequestId)) {
+        return blockedNativeWake('native_wake_invalid_request');
+      }
+      wakeRequestId = body.nativeWakeRequestId;
+    } else {
+      wakeRequestId = randomBytes(16).toString('hex');
     }
-    const oldOriginIsLive = (): boolean => !!owner?.turnId
-      && ds.managedTurnOrigin?.turnId === owner.turnId
-      && ds.managedTurnOrigin?.capability === owner.capability;
-    if (disposition === 'stale' || (disposition === 'retained' && !oldOriginIsLive())) {
-      return jsonRes(res, 503, { ok: false, error: 'native_wake_owner_changed' });
+    const attemptKey = `${params.sessionId}:${wakeRequestId}`;
+    pruneNativeWakeAttempts(Date.now());
+    const payloadIdentity = {
+      fingerprint,
+      ...(prefix ? { prefix } : {}),
+      taskIds: wakeTasks,
+      ...(clientDeadlineAt !== undefined ? { clientDeadlineAt } : {}),
+    };
+    let attempt = nativeWakeAttempts.get(attemptKey);
+    if (attempt && !sameNativeWakePayload(attempt, payloadIdentity)) {
+      return blockedNativeWake('native_wake_request_conflict');
     }
-    if (disposition === 'revoked' && owner?.turnId) {
+    if (!attempt) {
+      attempt = startNativeWakeAttempt({
+        session: ds,
+        worker: w,
+        generation,
+        owner,
+        ownerSnapshot: owner ? { ...owner } : undefined,
+        ...payloadIdentity,
+        // A legacy hook has no retry after its first 503. All of its work
+        // expires after that response window instead of running after exit 2.
+        deadlineAt: clientDeadlineAt ?? at + NATIVE_WAKE_SYNC_WAIT_MS,
+      }, {
+        type: 'prompt_submitted', at, fingerprint, ...(prefix ? { prefix } : {}),
+        nativeWake: {
+          requestId: wakeRequestId, taskIds: wakeTasks,
+          ...(owner?.turnId ? { turnId: owner.turnId } : {}),
+          ...(owner?.dispatchAttempt !== undefined ? { dispatchAttempt: owner.dispatchAttempt } : {}),
+        },
+      });
+      nativeWakeAttempts.set(attemptKey, attempt);
+    }
+    const outcome = await awaitNativeWakeOutcome(
+      attempt, Math.max(0, Math.min(NATIVE_WAKE_SYNC_WAIT_MS, attempt.deadlineAt - Date.now())));
+    const attemptDs = attempt.session;
+    const currentWorker = (): boolean => isCurrentNativeWakeWorker(attempt);
+    if (outcome.state === 'unconfirmed') {
+      // The original worker may still acknowledge: the hook retries this same
+      // wake id and payload. A successor worker never inherits that privilege.
+      if (!currentWorker()) return blockedNativeWake('native_wake_worker_unavailable');
+      return blockedNativeWake('native_wake_worker_unconfirmed');
+    }
+    if (outcome.state === 'expired') {
+      return blockedNativeWake('native_wake_attempt_expired');
+    }
+    if (outcome.state !== 'settled' || !currentWorker()) {
+      return blockedNativeWake('native_wake_worker_unavailable');
+    }
+    const disposition = outcome.disposition;
+    const attemptOwner = attempt.owner;
+    const attemptOwnerSnapshot = attempt.ownerSnapshot;
+    const exactOriginIsLive = (): boolean => {
+      const current = attemptDs.managedTurnOrigin;
+      if (current !== attemptOwner) return false;
+      if (!current || !attemptOwnerSnapshot) return current === undefined && attemptOwnerSnapshot === undefined;
+      return current.turnId === attemptOwnerSnapshot.turnId
+        && current.capability === attemptOwnerSnapshot.capability
+        && current.dispatchAttempt === attemptOwnerSnapshot.dispatchAttempt
+        && current.policyCapability === attemptOwnerSnapshot.policyCapability;
+    };
+    const oldOriginIsLive = (): boolean => !!attemptOwner?.turnId && exactOriginIsLive();
+    if (disposition === 'stale'
+      || (disposition === 'retained' && !oldOriginIsLive())
+      || (disposition === 'ordinary' && !exactOriginIsLive())) {
+      return blockedNativeWake('native_wake_owner_changed');
+    }
+    if (disposition === 'revoked' && attemptOwner?.turnId) {
       // Worker release precedes its ACK. The daemon's revoke event can still
       // be awaiting session-contract persistence, so do not let this hook
       // return while the exact former bearer remains live in the daemon.
@@ -4964,12 +5192,12 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
         await new Promise<void>(resolve => setTimeout(resolve, 10));
       }
       if (!currentWorker() || oldOriginIsLive()) {
-        return jsonRes(res, 503, { ok: false, error: 'native_wake_revocation_unconfirmed' });
+        return blockedNativeWake('native_wake_revocation_unconfirmed');
       }
       // A successor (or a rotated turn-bearing capability) is not proof that
       // the old wake became callerless. Releasing it could run A under B's turn.
-      if (ds.managedTurnOrigin && !isPolicyOnlyRevocationResidue(ds.managedTurnOrigin, owner)) {
-        return jsonRes(res, 503, { ok: false, error: 'native_wake_owner_changed' });
+      if (attemptDs.managedTurnOrigin && !isPolicyOnlyRevocationResidue(attemptDs.managedTurnOrigin, attemptOwnerSnapshot)) {
+        return blockedNativeWake('native_wake_owner_changed');
       }
     }
     // The wake cannot claim an IM envelope, even when its text matches a

@@ -18,6 +18,7 @@ import {
   verifyCodexAppControlAuth,
 } from '../src/utils/codex-app-control.js';
 import { DISPATCH_TURN_PROTOCOL_MARKER, renderDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
+import { appendLegacyDispatchReportProtocol } from '../src/core/dispatch.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { readPidFile } from './helpers/pid-file.js';
 import { seedFeishuEmphasisOverride } from './helpers/prompt-override-store.js';
@@ -172,10 +173,11 @@ function unscopedReportBans(text: string): string[] {
 
 /** Sentences banning botmux send with no exception (as in native-gateway-prompt.test.ts). */
 function unconditionalSendBans(text: string): string[] {
-  return text.split(/\n|(?<=[.;。；])/)
-    .filter(s => /botmux send/.test(s))
-    .filter(s => /\b(do not|don't|never)\b|不要|禁止|不得/i.test(s))
-    .filter(s => !/\b(other|unless|except|only)\b|其它|其他|除非|只有/i.test(s));
+  const sentences = text.split(/\n|(?<=[.;。；])/).map(s => s.trim()).filter(Boolean);
+  return sentences.filter((s, i) => /botmux send\b/.test(s)
+    && (/\b(do not|don't|never)\b|不要|禁止|不得/i.test(s))
+    && !(/\b(other|unless|except|only)\b|其它|其他|除非|只有/i.test(s))
+    && !`${s} ${sentences[i + 1] ?? ''}`.includes(DISPATCH_TURN_PROTOCOL_MARKER));
 }
 
 describe('codex-app runner instructions in a native gateway core', () => {
@@ -244,6 +246,77 @@ describe('codex-app runner instructions in a native gateway core', () => {
       expect(instructions).toContain(`「${DISPATCH_TURN_PROTOCOL_MARKER}」`);
       expect(instructions).toContain('botmux report --dispatch-root');
       expect(unscopedReportBans(instructions)).toEqual([]);
+    }
+  });
+
+  it('carves out the legacy --bot footer and the same-topic archive send from the auto-reply ban', async () => {
+    // Legacy --bot footers carry no hidden marker and their visible text is a
+    // cross-version strip contract (see dispatch.ts), so the report exception
+    // must recognize the 「— 完成回报 —」 heading and name the
+    // --legacy-dispatch form; the archive is a `botmux send --no-mention` the
+    // send rule must not suppress.
+    const legacy = appendLegacyDispatchReportProtocol('跨机器任务');
+    expect(legacy).toContain('--legacy-dispatch');
+    expect(legacy).toContain('— 完成回报 —');
+    expect(legacy).not.toContain(DISPATCH_TURN_PROTOCOL_MARKER);
+    for (const locale of ['zh', 'en'] as const) {
+      const instructions = await developerInstructions(adapterArgv('bare-core', locale));
+      expect(instructions).toContain('--legacy-dispatch');
+      expect(instructions).toContain('botmux send --no-mention');
+      expect(unscopedReportBans(instructions)).toEqual([]);
+      // The send rule must not be a bare "only for …" list that omits the
+      // archive: the archive sentence itself names the --no-mention form.
+      const sendSentences = instructions.split(/\n|(?<=[.;。；])/)
+        .filter(s => /botmux send\b/.test(s) && /--no-mention/.test(s));
+      expect(sendSentences.length).toBeGreaterThan(0);
+    }
+  });
+
+  it('scopes the no-botmux-report rule to the visible completion footer (#6283)', async () => {
+    // Legacy `--bot` dispatches and older CLIs' exact-root inline fallback
+    // carry the report protocol as a visible 「— 完成回报 —」 footer with no
+    // hidden marker, so the exception must recognize the heading and name
+    // both report forms, or the ban wins and the report never returns.
+    for (const locale of ['zh', 'en'] as const) {
+      const instructions = await developerInstructions(adapterArgv('bare-core', locale));
+      const reportParagraph = instructions.split(/\n{2,}/)
+        .find(p => p.includes('— 完成回报 —') && p.includes('botmux report'));
+      expect(reportParagraph).toBeTruthy();
+      expect(reportParagraph).toContain('--legacy-dispatch');
+      expect(reportParagraph).toContain('--dispatch-root');
+      expect(unscopedReportBans(instructions)).toEqual([]);
+    }
+  });
+
+  it('carves out the same-topic archive send from the botmux send rule (#6283)', async () => {
+    // When dispatchCompletionEnabled is on, the kickoff appends a
+    // 「— 原话题留档 —」 section requiring `botmux send --no-mention`; the
+    // send rule must not suppress it as a non-explicit push.
+    for (const locale of ['zh', 'en'] as const) {
+      const instructions = await developerInstructions(adapterArgv('bare-core', locale));
+      expect(instructions).toContain('— 原话题留档 —');
+      expect(instructions).toContain('botmux send --no-mention');
+      // The exception must sit in the same instruction paragraph as the
+      // archive heading, so the model reads it as the carve-out for the
+      // general send ban rather than as an unrelated note. Paragraphs are
+      // separated by blank lines; sentence punctuation (；。 ;) inside the
+      // paragraph must not split the association.
+      const paragraphs = instructions.split(/\n{2,}/);
+      expect(paragraphs.some(p => p.includes('botmux send --no-mention') && p.includes('— 原话题留档 —'))).toBe(true);
+      // The command clause must positively permit the archive send (not just
+      // co-locate the command with the heading): the clause carries an
+      // affirmative modal and no negation governing that command.
+      const segments = instructions.split(/\n|(?<=[.;。；])/).map(s => s.trim()).filter(Boolean);
+      const commandSegment = segments.find(s => s.includes('botmux send --no-mention'));
+      expect(commandSegment).toBeTruthy();
+      if (locale === 'zh') {
+        expect(commandSegment).toMatch(/还须运行|需要运行|应当运行|须运行/);
+        expect(commandSegment).not.toMatch(/不要运行|禁止运行|不得运行|切勿运行/);
+      } else {
+        expect(commandSegment).toMatch(/also run|must run|should run/i);
+        expect(commandSegment).not.toMatch(/do not run|don't run|never run/i);
+      }
+      expect(unconditionalSendBans(instructions)).toEqual([]);
     }
   });
 

@@ -405,10 +405,20 @@ function appDeveloperInstructions(args: Args): string {
       '普通飞书轮次的最终回答会自动发回原会话。只写给提问者看的答复，不要附带内部操作总结。常规回复不要调用 `botmux send` 或 `botmux report`，忽略旧提示中强制手动发信的要求。',
       // #6276: the dispatch completion convention rides as hidden turn context;
       // without this exception the ban above wins and the result never returns.
-      '本轮消息带有「派单完成约定」时，派单回报不属于常规回复：仍须按约定运行 `botmux report --dispatch-root …`，自动转发的最终回答不会送达派单方会话。',
+      // #6283: legacy `--bot` dispatches and older CLIs' exact-root inline
+      // fallback carry the protocol as a visible 「— 完成回报 —」 footer with no
+      // hidden marker, so the exception must also recognize that heading and
+      // name both report forms. The footer text itself stays byte-stable for
+      // cross-version zero-injection stripping (see dispatch.ts).
+      '本轮消息带有「派单完成约定」，或带有 botmux 生成的「— 完成回报 —」可见页脚（旧式 `--bot` 派单、旧版 CLI 的 exact-root 内联回退都算）时，派单回报不属于常规回复：仍须按其中的命令运行 `botmux report --dispatch-root …` 或 `botmux report … --legacy-dispatch`，自动转发的最终回答不会送达派单方会话。',
       `若已确认本轮完整答复送达且无需补充，或本轮明确无需回复，最终只输出 ${BRIDGE_NOTHING_TO_SEND_SENTINEL}。只发过进度时仍须给出最终答复。`,
       '后台会话历史的私聊轮次只在值班窗口显示，值班人员可自行点击发布。请在最终回答里提出疑问，不调用任何飞书发信或问答卡片工具。',
       '只有在用户明确要求中途主动推送、发送附件，或需要通过 @ 触发其他机器人接力时，才可以使用 `botmux send`。',
+      // #6283: the dispatch completion convention's same-topic archive is a
+      // `botmux send --no-mention` the rule above must not suppress. The
+      // archive section can ride hidden (marker) or as a visible brief suffix
+      // on legacy/old-CLI paths, so recognize both.
+      '本轮消息带有「派单完成约定」并要求原话题留档，或简报末尾带有 botmux 生成的「— 原话题留档 —」段落时，完成后还须运行 `botmux send --no-mention "子项目完成 + 产出位置/摘要"` 留一份人可见的最终交付；不要 @ 主 bot，不要新开话题。',
       '需要用户选择时，原生 `request_user_input` 会桥接为飞书问答卡片并等待答复；也可使用 `botmux ask`，但不要自行加 `--no-custom`、`--quick` 或 `--layout row`（`--layout row` 也会自动关闭输入框）——默认保留自定义回复输入框，除非用户明确要求只能点选。不要通过聊天卡片索取密码等秘密。',
       '`botmux history`、`botmux quoted`、`botmux bots` 等 shell helper 仍然可用；需要读取飞书上下文时可以调用。',
       formattingGuidance,
@@ -425,10 +435,20 @@ function appDeveloperInstructions(args: Args): string {
     'Ordinary chat turns automatically forward your final answer to Lark. Write only the answer for the recipient. Omit internal activity summaries. Do not call `botmux send` or `botmux report` for normal replies, even if older prompt text requires it.',
     // #6276: the dispatch completion convention rides as hidden turn context;
     // without this exception the ban above wins and the result never returns.
-    'When this turn carries the 「派单完成约定」 dispatch completion convention, a dispatch report is not a normal reply: still run `botmux report --dispatch-root …` as it requires, because the auto-forwarded final answer never reaches the dispatcher session.',
+    // #6283: legacy `--bot` dispatches and older CLIs' exact-root inline
+    // fallback carry the protocol as a visible 「— 完成回报 —」 footer with no
+    // hidden marker, so the exception must also recognize that heading and
+    // name both report forms. The footer text itself stays byte-stable for
+    // cross-version zero-injection stripping (see dispatch.ts).
+    'When this turn carries the 「派单完成约定」 dispatch completion convention, or a botmux-generated visible 「— 完成回报 —」 footer (including legacy `--bot` dispatches and the exact-root inline fallback from older CLIs), a dispatch report is not a normal reply: still run `botmux report --dispatch-root …` or `botmux report … --legacy-dispatch` as the convention or footer requires, because the auto-forwarded final answer never reaches the dispatcher session.',
     `If the complete answer was confirmed delivered this turn and nothing remains to add, or the turn explicitly requires no reply, output only ${BRIDGE_NOTHING_TO_SEND_SENTINEL}. A progress update alone still requires a final answer.`,
     'Private dashboard history turns return to the operator in that window. The operator can publish a selected answer. On a private turn ask questions in your final text and do not use messaging or ask-card tools.',
     'Use `botmux send` only for explicit mid-turn push updates, attachments, or cross-bot @mentions.',
+    // #6283: the dispatch completion convention's same-topic archive is a
+    // `botmux send --no-mention` the rule above must not suppress. The archive
+    // section can ride hidden (marker) or as a visible brief suffix on
+    // legacy/old-CLI paths, so recognize both.
+    'When this turn carries the 「派单完成约定」 convention requiring a same-topic archive, or its brief ends with a botmux-generated 「— 原话题留档 —」 section, also run `botmux send --no-mention "子项目完成 + 产出位置/摘要"` to leave a human-visible final delivery in the task topic; do not @ the main bot and do not open a new topic.',
     'Native request_user_input questions are bridged to Lark ask cards and wait for a human answer; botmux ask is also available. When using botmux ask, omit --no-custom, --quick and --layout row by default (--layout row also disables the custom input), so the card keeps its custom reply input unless the user explicitly asks for click-only choices. Do not request secrets through chat cards.',
     '`botmux history`, `botmux quoted`, and `botmux bots` remain available as shell helpers when you need Lark context.',
     formattingGuidance,
