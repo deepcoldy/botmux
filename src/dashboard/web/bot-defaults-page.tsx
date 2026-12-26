@@ -345,6 +345,51 @@ const MAX_SG_TAG_NAME_LENGTH = 60;
 
 export type PatchBot = (appId: string, patch: Partial<BotDefaultsRow> | ((bot: BotDefaultsRow) => BotDefaultsRow)) => void;
 export type CardPrefPatch = Record<string, boolean | number | null | string | string[]>;
+
+// These companions share a write order with their source key: an older source
+// response must not restore a companion after a newer direct companion save.
+const CARD_PREF_DERIVED_COMPANIONS: Record<string, readonly string[]> = {
+  replyCardMode: ['disableStreamingCard'],
+  codexBrowser: ['codexBrowserAutoApproveOrigins'],
+};
+
+function cardPrefRequestFields(patch: CardPrefPatch): string[] {
+  const fields = new Set<string>();
+  for (const key of Object.keys(patch)) {
+    fields.add(key);
+    for (const companion of CARD_PREF_DERIVED_COMPANIONS[key] ?? []) fields.add(companion);
+  }
+  return [...fields].sort();
+}
+
+/** Serialize overlapping per-bot preference writes, including the response
+ * application inside `write`. Merely dropping an older response is insufficient:
+ * if it committed later, the UI would diverge from the server instead. Unrelated
+ * fields remain concurrent; multi-field patches wait on every overlapping lane. */
+export async function serializeCardPrefSave<T>(
+  queues: Map<string, Promise<void>>,
+  larkAppId: string,
+  patch: CardPrefPatch,
+  write: () => Promise<T>,
+): Promise<T> {
+  const keys = cardPrefRequestFields(patch).map(field => `${larkAppId}\0${field}`);
+  if (keys.length === 0) return write();
+  const previous = keys.map(key => queues.get(key) ?? Promise.resolve());
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  const tail = Promise.all(previous).catch(() => undefined).then(() => gate);
+  for (const key of keys) queues.set(key, tail);
+  try {
+    await Promise.all(previous.map(promise => promise.catch(() => undefined)));
+    return await write();
+  } finally {
+    release();
+    for (const key of keys) {
+      if (queues.get(key) === tail) queues.delete(key);
+    }
+  }
+}
+
 const CARD_VISIBILITY_FIELDS = ['disableStreamingCard', 'hideClosedCardWorkingDir', 'hideClosedCardResumeCommand'] as const;
 type CardVisibilityValues = Record<typeof CARD_VISIBILITY_FIELDS[number], boolean>;
 type SaveCardVisibility = (patch: CardPrefPatch) => Promise<boolean>;
@@ -1056,13 +1101,9 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
     // have been applied; for fields this request did not write, keep the current
     // row instead of letting the older snapshot roll back newer values. Fields
     // the server derives as a side effect of a submitted key stay body-authoritative.
-    const serverDerivedCompanions: Record<string, readonly string[]> = {
-      replyCardMode: ['disableStreamingCard'],
-      codexBrowser: ['codexBrowserAutoApproveOrigins'],
-    };
     const derivedKeys = new Set<string>();
     for (const key of Object.keys(submittedPatch)) {
-      for (const companion of serverDerivedCompanions[key] ?? []) derivedKeys.add(companion);
+      for (const companion of CARD_PREF_DERIVED_COMPANIONS[key] ?? []) derivedKeys.add(companion);
     }
     for (const key of Object.keys(merged) as (keyof BotDefaultsRow)[]) {
       const name = key as string;
@@ -1416,6 +1457,9 @@ export function BotDefaultsPage() {
   const refreshGateRef = useRef(createRefreshGate());
   const latestRosterRead = useRef<{ pending: boolean; settled: Promise<void>; finish(): void } | null>(null);
   const pendingVisibilitySaves = useRef(new Set<string>());
+  // Keyed BotDefaultsCard instances remount on A→B→A; their in-flight saves do
+  // not. Keep response-order lanes at the stable page lifetime, not in a card.
+  const cardPrefSaveQueuesRef = useRef(new Map<string, Promise<void>>());
   const [visibilitySaves, setVisibilitySaves] = useState(() => new Map<string, CardVisibilitySaveState>());
   const retainedVisibilitySaves = useSyncExternalStore(subscribeUnconfirmedVisibility,
     () => unconfirmedVisibilitySaves, () => unconfirmedVisibilitySaves);
@@ -2197,6 +2241,7 @@ export function BotDefaultsPage() {
         bots={bots}
         cliState={cliState}
         patchBot={patchBot}
+        cardPrefSaveQueues={cardPrefSaveQueuesRef.current}
         reactionSave={reactionSaves.get(selectedBot.larkAppId)}
         saveReactionEmojis={patch => saveReactionEmojis(selectedBot.larkAppId, patch)}
         saveCardVisibility={patch => saveCardVisibility(selectedBot.larkAppId, patch)}
@@ -2695,6 +2740,8 @@ export function BotDefaultsCard(props: {
   bots: BotDefaultsRow[];
   cliState: CliOptionsState;
   patchBot: PatchBot;
+  /** Stable BotDefaultsPage-owned lanes survive keyed card remounts. */
+  cardPrefSaveQueues?: Map<string, Promise<void>>;
   reactionSave?: ReactionEmojiSaveState;
   saveReactionEmojis?: SaveReactionEmojis;
   saveCardVisibility?: SaveCardVisibility;
@@ -2763,13 +2810,17 @@ export function BotDefaultsCard(props: {
   const commonFilter = filterForTab('common');
 
   const cardPrefsUrl = `/api/bots/${encodeURIComponent(bot.larkAppId)}/card-prefs`;
+  const localCardPrefSaveQueuesRef = useRef(new Map<string, Promise<void>>());
+  const cardPrefSaveQueues = props.cardPrefSaveQueues ?? localCardPrefSaveQueuesRef.current;
   const putCardPref = useCallback(async (patch: CardPrefPatch): Promise<JsonResponse> => {
-    const res = await sendJson('PUT', cardPrefsUrl, patch);
-    if (res.ok) {
-      patchBot(bot.larkAppId, current => patchCardPrefsFromBody(current, res.body, patch));
-    }
-    return res;
-  }, [bot.larkAppId, cardPrefsUrl, patchBot]);
+    return serializeCardPrefSave(cardPrefSaveQueues, bot.larkAppId, patch, async () => {
+      const res = await sendJson('PUT', cardPrefsUrl, patch);
+      if (res.ok) {
+        patchBot(bot.larkAppId, current => patchCardPrefsFromBody(current, res.body, patch));
+      }
+      return res;
+    });
+  }, [bot.larkAppId, cardPrefsUrl, patchBot, cardPrefSaveQueues]);
 
   // 托管状态收敛进档案头 meta 行的紧凑胶囊；错误降级卡也复用同一个胶囊，不再铺大横幅。
   const hostedChip = <HostedTransportChip bot={bot} onRevertDirect={props.onRevertDirect} />;
@@ -9503,7 +9554,17 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   const botIdRef = useRef(bot.larkAppId);
   botIdRef.current = bot.larkAppId;
   const botSessionRef = useRef(0);
+  const requestSequenceRef = useRef(0);
   const fieldGenerationRef = useRef<Record<string, number>>({});
+  const topicConfirmedRef = useRef(bot.topicStartConfirm === true);
+  // Rollback reads the latest confirmed value rather than the preceding
+  // optimistic value. Updating this separately from the broad prop-sync effect
+  // also keeps unrelated saves from overwriting this field's pending value.
+  useLayoutEffect(() => {
+    const confirmed = bot.topicStartConfirm === true;
+    topicConfirmedRef.current = confirmed;
+    setTopicStartConfirm(confirmed);
+  }, [bot.larkAppId, bot.topicStartConfirm]);
   useEffect(() => {
     botSessionRef.current += 1;
     setBusy(null);
@@ -9517,7 +9578,6 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
     setJoinStatusCard(bot.groupJoinStatusCard === true);
     setJoinStatusCardBody(bot.groupJoinStatusCardBody ?? '');
     setOnTopic(bot.autoStartOnNewTopic === true);
-    setTopicStartConfirm(bot.topicStartConfirm === true);
     setExcluded((bot.autoStartExcludedChats ?? []).join('\n'));
     setPrompt(typeof bot.autoStartOnGroupJoinPrompt === 'string' ? bot.autoStartOnGroupJoinPrompt : '');
     setSeed(bot.autoStartOnGroupJoinSeed || bot.autoStartOnGroupJoinSeedDefault || '');
@@ -9542,11 +9602,12 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
   async function savePatch(patch: CardPrefPatch, key: string, rollback?: () => void): Promise<void> {
     const requestBotId = bot.larkAppId;
     const requestBotSession = botSessionRef.current;
-    const fieldGeneration = (fieldGenerationRef.current[key] ?? 0) + 1;
-    fieldGenerationRef.current[key] = fieldGeneration;
+    const requestId = ++requestSequenceRef.current;
+    const requestFields = cardPrefRequestFields(patch);
+    for (const field of requestFields) fieldGenerationRef.current[field] = requestId;
     const isCurrentRequest = () => botIdRef.current === requestBotId
       && botSessionRef.current === requestBotSession
-      && (fieldGenerationRef.current[key] ?? 0) === fieldGeneration;
+      && requestFields.every(field => fieldGenerationRef.current[field] === requestId);
     setStatusKey(key);
     await saveBotField({
       request: () => putCardPref(patch),
@@ -9555,7 +9616,9 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
       setBusy: on => { if (isCurrentRequest()) setBusy(on ? key : null); },
       saved: tr('botDefaults.cardPrefSaved'),
       errorText: res => res.body?.error === 'invalid_auto_start_excluded_chats' ? tr('botDefaults.autoStartExcludedChatsInvalid') : responseErrorText(res),
-      rollback: () => { if (isCurrentRequest()) rollback?.(); },
+      rollback: () => {
+        if (isCurrentRequest()) rollback?.();
+      },
     });
   }
 
@@ -9662,9 +9725,8 @@ export function AutoStartControls(props: { bot: BotDefaultsRow; putCardPref(patc
       title={tr('botDefaults.topicStartConfirm')}
       help={tr('botDefaults.topicStartConfirmHelp')}
       onChange={checked => {
-        const previous = topicStartConfirm;
         setTopicStartConfirm(checked);
-        void savePatch({ topicStartConfirm: checked }, 'topicStartConfirm', () => setTopicStartConfirm(previous));
+        void savePatch({ topicStartConfirm: checked }, 'topicStartConfirm', () => setTopicStartConfirm(topicConfirmedRef.current));
       }}
     />
   </>;
