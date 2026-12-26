@@ -406,8 +406,6 @@ export function locateOnPath(cmd: string): string | null {
   return locateExecutable(cmd);
 }
 
-const adapterCache = new Map<string, CliAdapter>();
-
 /** Per-bot launch options that change WHERE an adapter's CLI keeps its data. */
 export interface CliAdapterOptions {
   /** Opt-in ACP transport; absent retains the native Antigravity terminal. */
@@ -420,22 +418,6 @@ export interface CliAdapterOptions {
    * 不支持配置目录的 CLI 忽略此项，见 cliSupportsConfigDir。
    */
   readonly configDir?: string;
-}
-
-
-/** Async adapter factory (uses dynamic import for lazy loading in daemon process). */
-export async function createCliAdapter(id: CliId, pathOverride?: string, opts?: CliAdapterOptions): Promise<CliAdapter> {
-  const normalized = id.toLowerCase() as CliId;
-  const configDir = cliSupportsConfigDir(normalized) ? opts?.configDir : undefined;
-  const key = `${normalized}:${pathOverride ?? ''}:${configDir ?? ''}:${normalized === 'antigravity' ? opts?.antigravityTransport ?? 'terminal' : ''}:${normalized === 'doubao' ? opts?.doubaoTransport ?? 'terminal' : ''}`;
-  if (adapterCache.has(key)) return adapterCache.get(key)!;
-  const adapter = createCliAdapterSync(normalized, pathOverride, {
-    configDir,
-    antigravityTransport: opts?.antigravityTransport,
-    doubaoTransport: opts?.doubaoTransport,
-  });
-  adapterCache.set(key, adapter);
-  return adapter;
 }
 
 export { createClaudeCodeAdapter, createSeedAdapter, createRelayAdapter, createAidenAdapter, createCocoAdapter, createCodexAdapter, createCodexAppAdapter, createCursorAdapter, createGeniusAdapter, createOpenCodeAdapter, createOpenCode2Adapter, createMiMoCodeAdapter, createAntigravityAdapter, createMtrAdapter, createHermesAdapter, createMiraAdapter, createMirAdapter, createTraexAdapter, createPiAdapter, createCopilotAdapter, createOhMyPiAdapter, createEbsdAdapter, createKimiAdapter, createCodemAdapter, createGrokAdapter, createKiroCliAdapter, createRiffAdapter, createReasonixAdapter, createDshAdapter, createDshWebAdapter, createDshTuiAdapter, createMojoAdapter, createMinimaxAdapter, createRemoteRunnerAdapter, createZcodeAdapter, createDoubaoAdapter, createDoubaoAcpAdapter, createNcaAdapter, createAtomcodeAdapter, createCodebuddyAdapter, createQodercliAdapter, createLinboAdapter };

@@ -13,7 +13,6 @@ import { atomicWriteFileSync } from '../utils/atomic-write.js';
 // Keep in sync with MAX_ROLE_BYTES in core/role-resolver.ts — applying a
 // profile writes its entry into a chat role, so the two limits must match.
 export const MAX_ROLE_PROFILE_ENTRY_BYTES = 32 * 1024;
-export const MAX_ROLE_PROFILE_ID_LENGTH = 64;
 
 const PROFILE_ID_RE = /^[A-Za-z0-9._-]{1,64}$/;
 const ENTRY_KEY_RE = /^[A-Za-z0-9._-]{1,128}$/;

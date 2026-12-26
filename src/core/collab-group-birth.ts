@@ -90,9 +90,6 @@ export interface CollabPreflightDeps {
   peerPreflight?: (ctx: CollabPeerPreflightContext) => Promise<{ ok: true } | { ok: false; errors: string[] }>;
 }
 
-/** PR-1 生产态：编排未实现前，显式 enabled 一律 fail-closed（见 CollabPreflightDeps 注释）。 */
-export const COLLAB_ORCHESTRATION_NOT_IMPLEMENTED = '协作初始化编排尚未实现（PR-2）';
-
 // 测试 seam：覆盖 defaultDeps 的 peerPreflight，让真实 daemon 入口测试能驱动 ready 分支
 // （PR-1 内 ready 只用于验证「扣费恰好 1 次」的契约）。
 let __testOnlyPeerPreflight: CollabPreflightDeps['peerPreflight'] | undefined;

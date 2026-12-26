@@ -28,7 +28,6 @@ import {
   renameSync,
   unlinkSync,
   writeFileSync,
-  type Dirent,
 } from 'node:fs';
 import { createHash, randomBytes } from 'node:crypto';
 import { basename, dirname, join } from 'node:path';
@@ -1337,27 +1336,6 @@ export function markCommitted(
 export function loadProposal(dataDir: string, proposalId: string): LoadedV3DistillationProposal {
   ensureStore(dataDir);
   return loadProposalUnlocked(dataDir, proposalId);
-}
-
-/** Strict startup inventory for crash recovery. Unknown entries fail closed. */
-export function listV3DistillationProposals(dataDir: string): LoadedV3DistillationProposal[] {
-  ensureStore(dataDir);
-  const root = join(v3DistillationStoreRoot(dataDir), PROPOSALS_DIR);
-  let entries: Dirent[];
-  try {
-    entries = readdirSync(root, { withFileTypes: true, encoding: 'utf8' });
-  } catch {
-    fail('STORE_CORRUPT');
-  }
-  const ids: string[] = [];
-  for (const entry of entries) {
-    if (!entry.isDirectory() || entry.isSymbolicLink() || !V3_DISTILLATION_PROPOSAL_ID_RE.test(entry.name)) {
-      fail('STORE_CORRUPT');
-    }
-    ids.push(entry.name);
-  }
-  ids.sort();
-  return ids.map((proposalId) => loadProposalUnlocked(dataDir, proposalId));
 }
 
 /** Current active allocations only; used by daemon cold recovery. */

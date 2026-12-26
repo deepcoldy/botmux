@@ -64,7 +64,6 @@ const entrySchema = z.object({
   i18n: entryI18nSchema.optional(),
 });
 export type PluginMarketLocalizedText = z.infer<typeof localizedEntrySchema>;
-export type PluginMarketDistribution = z.infer<typeof distributionSchema>;
 export type PluginMarketEntry = z.infer<typeof entrySchema>;
 export type PluginInstallSourceType = 'npm' | 'github-release';
 export interface PluginInstallPlan {

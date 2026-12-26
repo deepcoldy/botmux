@@ -35,13 +35,6 @@ function getFilePath(): string {
   return join(config.session.dataDir, `chat-first-seen-${currentAppId}.json`);
 }
 
-/** True iff init() has been called with an appId. Callers that may run before
- *  daemon startup (e.g. the dashboard IPC server invoked from tests) can use
- *  this to skip persistence rather than crash the request. */
-export function isInitialised(): boolean {
-  return !!currentAppId;
-}
-
 function ensureDir(): void {
   const dir = dirname(getFilePath());
   if (!existsSync(dir)) mkdirSync(dir, { recursive: true });

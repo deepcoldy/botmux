@@ -15,7 +15,6 @@
  */
 
 export type SandboxMode = 'off' | 'oncall' | 'scratch';
-export type SandboxConfigValue = boolean | SandboxMode;
 
 export const SCRATCH_STORAGE_VALUES = ['tmpfs', 'disk'] as const;
 export type ScratchStorageValue = (typeof SCRATCH_STORAGE_VALUES)[number];

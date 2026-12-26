@@ -22,11 +22,6 @@ import {
 import { addChatGrant, chatQuotaKey, getGrantExpiresAt, removeChatGrant } from './grant-store.js';
 
 export type ExactChatGrantOperation = 'grant' | 'revoke' | 'readback';
-/** `resolve` (stable app ids only): which open_id the receiver's app sees
- *  for each subject bot in this chat — read only, nothing is written. Lets a
- *  caller record the exact open_id BEFORE asking for a grant, so a grant
- *  whose answer is lost can still be revoked by open_id later. */
-export type ExactChatGrantByLarkAppIdsOperation = 'grant' | 'resolve';
 
 export interface ExactChatGrantInput {
   operation: unknown;

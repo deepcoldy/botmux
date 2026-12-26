@@ -2,7 +2,7 @@
 // ever yields complete lines, never re-reads bytes it already consumed, and
 // starts from the end of a file it has never seen (baseline) so enabling the
 // feature does not replay weeks of history into the bot.
-import { closeSync, fstatSync, openSync, readSync, statSync } from 'node:fs';
+import { closeSync, fstatSync, openSync, readSync } from 'node:fs';
 
 export interface FileCursor {
   dev: number;
@@ -154,14 +154,5 @@ export function tailNewLines(
     };
   } finally {
     closeSync(fd);
-  }
-}
-
-/** Size + mtime probe used by liveness (log silence). */
-export function fileMtimeMs(path: string): number | null {
-  try {
-    return statSync(path).mtimeMs;
-  } catch {
-    return null;
   }
 }

@@ -1,7 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import {
   issueTerminalControlGrant,
-  type TerminalControlGrantClaims,
 } from '../core/terminal-control-grant.js';
 import {
   controlAuditRecord,
@@ -512,6 +511,3 @@ export function terminalControlTtlFromEnv(env: NodeJS.ProcessEnv = process.env):
   const candidate = Number(env.BOTMUX_DASHBOARD_TERMINAL_CONTROL_TTL_MS);
   return validControlTtl(candidate) ? candidate : DEFAULT_TERMINAL_CONTROL_TTL_MS;
 }
-
-/** Type-only assertion used by downstream callers without exporting leases. */
-export type TerminalControlGrant = TerminalControlGrantClaims;

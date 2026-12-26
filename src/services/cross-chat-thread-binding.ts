@@ -2,8 +2,6 @@ import { existsSync, readFileSync, statSync } from 'node:fs';
 import type { BridgeSendMarker } from './bridge-fallback-gate.js';
 import { crossChatFollowThreadPath } from './cross-chat-follow-thread-store.js';
 
-export type CrossChatFollowThreadMode = 'at' | 'off';
-
 export interface CrossChatFollowedThreadOrigin {
   sourceChatId: string;
   followedChatId: string;

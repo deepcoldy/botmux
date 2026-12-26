@@ -1,4 +1,4 @@
-import { getBot, type BotConfig, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
+import { getBot, type SubstituteModeConfig, type SubstituteTarget } from '../bot-registry.js';
 import { readGlobalConfig } from '../global-config.js';
 import { logger } from '../utils/logger.js';
 import { normalizeOwnerSendSignature } from './owner-send-signature.js';
@@ -80,11 +80,6 @@ export function resolveEffectiveSubstituteMode(larkAppId: string): EffectiveSubs
   // Callers already run inside the BotRegistry runtime; reuse its live entry.
   try { legacy = getBot(larkAppId).config.substituteMode; } catch { return undefined; }
   return composeEffectiveSubstituteMode(larkAppId, legacy, readGlobalConfig().personalSubstitute);
-}
-
-/** Variant for modules that already hold the BotConfig, avoiding a second lookup. */
-export function effectiveSubstituteModeForBot(bot: Pick<BotConfig, 'larkAppId' | 'substituteMode'>): EffectiveSubstituteMode | undefined {
-  return composeEffectiveSubstituteMode(bot.larkAppId, bot.substituteMode, readGlobalConfig().personalSubstitute);
 }
 
 export interface PersonalSubstituteSenderIdentity {
@@ -406,9 +401,4 @@ export function evaluatePersonalSubstituteGate(
     explicitPrefix,
     dutyActive,
   };
-}
-
-/** Test isolation for warning de-duplication only. */
-export function __testOnly_resetPersonalSubstituteWarnings(): void {
-  warnedLegacyOwnerBots.clear();
 }

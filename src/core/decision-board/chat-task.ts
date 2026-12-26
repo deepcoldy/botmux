@@ -13,9 +13,6 @@ import { compactNoticeCard, escapeNoticeMarkdown, noticeItemLink } from './notic
 
 export type ChatTaskKind = 'needs_you' | 'interrupted' | 'working' | 'unreadable' | 'delivered' | 'idle' | 'closed' | 'no_session';
 
-/** 汇总里各状态的先后顺序。 */
-export const CHAT_TASK_KINDS: readonly ChatTaskKind[] = ['needs_you', 'interrupted', 'working', 'unreadable', 'delivered', 'idle', 'closed', 'no_session'];
-
 export interface ChatTaskScope {
   chatId: string;
   /** Native Lark topic id (`omt_…`); absent means aggregate the whole chat. */

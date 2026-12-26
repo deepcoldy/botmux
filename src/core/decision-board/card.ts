@@ -46,8 +46,6 @@ import { effectiveParents } from './overview.js';
 import { BOARD_CARD_COLUMNS, BOARD_CARD_TIP_MAX_LENGTH, TASK_BOARD_STATES, resolveBoardCardConfig, type BoardCardConfig, type ResolvedBoardCardConfig } from './task-board-config.js';
 
 export { decisionAskKey };
-
-export const DECISION_CARD_ACTION_PREFIX = 'board_card_';
 /** 点选项（说明框里的内容一起提交）。 */
 export const DECISION_CARD_ACTION_PICK = 'board_card_pick';
 /** 只交说明，不选选项。 */
