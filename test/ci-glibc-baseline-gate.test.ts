@@ -162,25 +162,26 @@ describe('release.yml — every Linux leg stays on the floor', () => {
     }
   });
 
-  it('darwin is deliberately NOT on the glibc path (it has no glibc)', () => {
-    // Guards the opposite error: a blanket floor would send macOS through a Linux
-    // container. Documents that the empty value is intentional, so a future reader
-    // does not "fix" it into '2.28'.
+  it('darwin is deliberately NOT on the glibc matrix (it builds on macOS)', () => {
+    // Stable and prerelease darwin builds have separate macOS jobs. Keeping a
+    // darwin cell here would either reintroduce an empty glibc floor or queue an
+    // extra macOS runner before the stable signing job.
     const job = RELEASE_CODE.slice(RELEASE_CODE.indexOf('\n  bun-binaries:'));
     const matrix = job.slice(job.indexOf('include:'), job.indexOf('runs-on:'));
-    const darwin = matrix.split(/-\s+os:/).filter((e) => e.includes('bun-darwin'));
-    expect(darwin).toHaveLength(1);
-    expect(darwin[0]).toMatch(/glibc_baseline:\s*''/);
+    expect(matrix).not.toContain('bun-darwin');
+    expect(matrix).not.toContain('macos-');
+    expect(RELEASE_CODE).toContain('uses: ./.github/actions/build-darwin-binaries');
   });
 
-  it('the two build paths are mutually exclusive (no leg builds twice or zero times)', () => {
-    // The legs are selected by `if: matrix.glibc_baseline == ''` / `!= ''`. If both
-    // guards were ever written the same way, a linux leg would either run the
-    // ubuntu-latest compile as well (shipping whichever artifact landed last) or run
-    // neither and publish nothing.
+  it('the Linux matrix has exactly two native-arch legs and no host-build branch', () => {
+    // Darwin no longer shares this matrix. A leftover glibc_baseline == '' host
+    // branch would be dead YAML that could accidentally compile on Ubuntu if a
+    // future matrix entry omitted its floor.
     const job = RELEASE_CODE.slice(RELEASE_CODE.indexOf('\n  bun-binaries:'));
-    expect(job).toMatch(/if:\s*matrix\.glibc_baseline == ''/);
+    const matrix = job.slice(job.indexOf('include:'), job.indexOf('runs-on:'));
+    expect(matrix.split(/-\s+os:/).slice(1)).toHaveLength(2);
     expect(job).toMatch(/if:\s*matrix\.glibc_baseline != ''/);
+    expect(job).not.toMatch(/if:\s*matrix\.glibc_baseline == ''/);
   });
 
   it('the glibc legs still feed the publish chain (else Linux ships unbuilt)', () => {

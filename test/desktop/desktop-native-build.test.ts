@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import vm from 'node:vm';
 import { describe, expect, it } from 'vitest';
 import { parse as parseYaml } from 'yaml';
+import { evaluateExpression } from '../helpers/github-expression.js';
 import {
   buildAppCodesignArgs,
   buildInnerCliCodesignArgs,
@@ -146,7 +147,12 @@ describe('release.yml — native Swift desktop build, signing, notarization, and
   const prepareScript = readFileSync(resolve(ROOT, 'scripts/prepare-macos-desktop-binaries.sh'), 'utf-8');
 
   it('builds the desktop job with the native Swift pipeline and reuses signed darwin CLI binaries', () => {
-    expect(desktop['runs-on']).toBe('macos-15');
+    const runnerExpression = String(desktop['runs-on']).replace(/^\s*\$\{\{([\s\S]*)\}\}\s*$/, '$1');
+    const runnerFor = (input: string) => evaluateExpression(runnerExpression, { inputs: { macos_runner: input } });
+    expect(runnerFor('')).toBe('macos-15');
+    expect(runnerFor('macos-15')).toBe('macos-15');
+    expect(runnerFor('macos-26')).toBe('macos-26');
+    expect(runnerFor('self-hosted')).toBe('macos-15');
     expect(desktop.environment).toBe('macos-signing');
     const needs = Array.isArray(desktop.needs) ? desktop.needs : [desktop.needs];
     expect(needs).toContain('sign-darwin-binaries');

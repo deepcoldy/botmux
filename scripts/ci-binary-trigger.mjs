@@ -83,6 +83,7 @@ export const BINARY_TRIGGER_RULES = Object.freeze([
     ]),
     prefixes: Object.freeze([
       '.github/actions/setup-bun/',
+      '.github/actions/build-darwin-binaries/',
       'build/',
     ]),
     patterns: Object.freeze([]),
