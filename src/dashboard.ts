@@ -8,6 +8,7 @@ import {
   filterSessionRows,
   parseSessionListQuery,
   selectTopSessions,
+  type SessionListQuery,
 } from './dashboard/session-compact.js';
 import {
   acceptsPackedSessionPage,
@@ -6357,16 +6358,24 @@ const server = createServer(async (req, res) => {
       // Opt-in compact projection / status-bot filtering / activity-ranked
       // limit. Absent parameters leave `rows` and every downstream step on
       // the legacy path unchanged.
-      const sessionListQuery = parseSessionListQuery(url.searchParams);
-      const scopedRows = filterSessionRows(rows, sessionListQuery);
+      let sessionListQuery: SessionListQuery;
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
       try {
+        sessionListQuery = parseSessionListQuery(url.searchParams);
+        if (sessionListQuery.limit !== null && url.searchParams.get('cursor') !== null) {
+          throw new Error('limit_cursor_incompatible');
+        }
+        const scopedRows = filterSessionRows(rows, sessionListQuery);
         page = selectSessionPage(scopedRows, url.searchParams, {
           includePrivateTitles: sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench',
           searchText: row => [
             typeof row.larkAppId === 'string' ? nameOf(row.larkAppId) : undefined,
             typeof row.chatId === 'string' ? groupPresentation.get(row.chatId)?.name : undefined,
           ],
+          // Top-N ranking must see the complete matching closed set, not the
+          // legacy 50-row keyset page. Explicit cursors are rejected above so
+          // the two ordering contracts cannot silently skip rows.
+          closedPageSize: sessionListQuery.limit === null ? undefined : Number.POSITIVE_INFINITY,
         });
         if (url.searchParams.get('view') === 'content') {
           page = await sessionContentSearch(url.searchParams.get('q') ?? '', sessionBoardAudience, scopedRows);

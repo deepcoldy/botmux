@@ -76,22 +76,22 @@ export interface SessionListQuery {
  * interrupted|dormant|closed`); the aliases below cover the coarser labels
  * callers use ("error", "sleeping", "waiting") and legacy/WeCom statuses.
  */
-const STATUS_TIER: Record<string, number> = {
-  working: 0,
-  analyzing: 0,
-  starting: 0,
-  active: 0,
-  running: 0,
-  idle: 1,
-  waiting: 1,
-  limited: 1,
-  error: 2,
-  interrupted: 2,
-  stalled: 2,
-  dormant: 3,
-  sleeping: 3,
-  closed: 4,
-};
+const STATUS_TIER = new Map<string, number>([
+  ['working', 0],
+  ['analyzing', 0],
+  ['starting', 0],
+  ['active', 0],
+  ['running', 0],
+  ['idle', 1],
+  ['waiting', 1],
+  ['limited', 1],
+  ['error', 2],
+  ['interrupted', 2],
+  ['stalled', 2],
+  ['dormant', 3],
+  ['sleeping', 3],
+  ['closed', 4],
+]);
 
 /** Unknown provider statuses share the dormant tier: they sort after active
  *  work and before `closed`, so truncation never hides a closed row in favour
@@ -100,16 +100,20 @@ const UNKNOWN_STATUS_TIER = 3;
 
 /** Alias groups expand the coarse labels of the ranking spec onto concrete
  *  wire statuses. An unrecognized token matches its literal status only. */
-const STATUS_FILTER_GROUPS: Record<string, readonly string[]> = {
-  working: ['working', 'analyzing', 'starting', 'active', 'running'],
-  busy: ['working', 'analyzing', 'starting', 'active', 'running'],
-  waiting: ['idle', 'waiting', 'limited'],
-  idle: ['idle', 'waiting', 'limited'],
-  error: ['error', 'interrupted', 'stalled'],
-  dormant: ['dormant', 'sleeping'],
-  sleeping: ['dormant', 'sleeping'],
-  closed: ['closed'],
-};
+const STATUS_FILTER_GROUPS = new Map<string, readonly string[]>([
+  ['working', ['working', 'analyzing', 'starting', 'active', 'running']],
+  ['busy', ['working', 'analyzing', 'starting', 'active', 'running']],
+  ['waiting', ['idle', 'waiting', 'limited']],
+  ['idle', ['idle', 'waiting', 'limited']],
+  ['error', ['error', 'interrupted', 'stalled']],
+  ['dormant', ['dormant', 'sleeping']],
+  ['sleeping', ['dormant', 'sleeping']],
+  ['closed', ['closed']],
+]);
+
+export const MAX_STATUS_FILTER_TOKENS = 64;
+export const MAX_BOT_APP_ID_FILTER_TOKENS = 256;
+export const MAX_FILTER_TOKEN_LENGTH = 128;
 
 function parseBooleanFlag(raw: string | null): boolean {
   if (raw === null) return false;
@@ -131,25 +135,39 @@ function parseLimit(raw: string | null): number | null {
 
 function parseTokenList(
   values: readonly string[],
-  options: { lowercase?: boolean } = {},
+  options: { lowercase?: boolean; maxTokens: number },
 ): Set<string> | null {
-  const tokens = values
-    .flatMap(value => value.split(','))
-    .map(value => value.trim())
-    .filter(Boolean)
-    .map(value => (options.lowercase === false ? value : value.toLowerCase()));
+  const tokens: string[] = [];
+  for (const value of values) {
+    for (const rawToken of value.split(',')) {
+      const token = rawToken.trim();
+      if (!token) continue;
+      if (token.length > MAX_FILTER_TOKEN_LENGTH) {
+        throw new Error('invalid_session_filter');
+      }
+      tokens.push(options.lowercase === false ? token : token.toLowerCase());
+    }
+  }
+  if (tokens.length > options.maxTokens) throw new Error('invalid_session_filter');
   return tokens.length > 0 ? new Set(tokens) : null;
 }
 
 /** Parse the opt-in list-selection parameters. Unknown query parameters are
- *  ignored; this never throws so a platform typo degrades to the default
- *  unfiltered list instead of a 400. */
+ *  ignored; malformed scalar values degrade to absent, while oversized filter
+ *  lists are rejected so a request cannot turn list filtering into an O(n*m)
+ *  scan. */
 export function parseSessionListQuery(params: URLSearchParams): SessionListQuery {
   return {
     compact: parseBooleanFlag(params.get('compact')),
     limit: parseLimit(params.get('limit')),
-    statuses: parseTokenList(params.getAll('status'), { lowercase: true }),
-    botAppIds: parseTokenList(params.getAll('botAppId'), { lowercase: false }),
+    statuses: parseTokenList(params.getAll('status'), {
+      lowercase: true,
+      maxTokens: MAX_STATUS_FILTER_TOKENS,
+    }),
+    botAppIds: parseTokenList(params.getAll('botAppId'), {
+      lowercase: false,
+      maxTokens: MAX_BOT_APP_ID_FILTER_TOKENS,
+    }),
   };
 }
 
@@ -163,17 +181,36 @@ function hasWaitingEvidence(value: unknown): boolean {
   return !!value && typeof value === 'object' && !Array.isArray(value);
 }
 
-function statusMatches(row: unknown, token: string): boolean {
-  const record = recordOf(row);
-  const status = typeof record.status === 'string' ? record.status.toLowerCase() : '';
-  if (token === 'waiting') {
-    return STATUS_FILTER_GROUPS.waiting.includes(status) || hasWaitingEvidence(record.waiting);
+interface CompiledStatusFilter {
+  statuses: Set<string>;
+  waitingEvidence: boolean;
+  queued: boolean;
+}
+
+function compileStatusFilter(statuses: ReadonlySet<string>): CompiledStatusFilter {
+  const concreteStatuses = new Set<string>();
+  let waitingEvidence = false;
+  let queued = false;
+
+  for (const token of statuses) {
+    if (token === 'waiting') {
+      for (const status of STATUS_FILTER_GROUPS.get('waiting') ?? []) {
+        concreteStatuses.add(status);
+      }
+      waitingEvidence = true;
+    } else if (token === 'queued') {
+      queued = true;
+    } else {
+      const group = STATUS_FILTER_GROUPS.get(token);
+      if (group) {
+        for (const status of group) concreteStatuses.add(status);
+      } else {
+        concreteStatuses.add(token);
+      }
+    }
   }
-  if (token === 'queued') {
-    return status === 'queued' || record.queued === true;
-  }
-  const group = STATUS_FILTER_GROUPS[token];
-  return group ? group.includes(status) : status === token;
+
+  return { statuses: concreteStatuses, waitingEvidence, queued };
 }
 
 /** Apply `status` (OR within the parameter) and `botAppId` filters. Filters are
@@ -181,13 +218,18 @@ function statusMatches(row: unknown, token: string): boolean {
  *  returned by reference, so the legacy pipeline keeps object identity. */
 export function filterSessionRows<T>(rows: readonly T[], query: SessionListQuery): T[] {
   if (!query.statuses && !query.botAppIds) return rows as T[];
+  const statusFilter = query.statuses ? compileStatusFilter(query.statuses) : null;
   return rows.filter((row) => {
-    if (query.statuses) {
-      const matchesStatus = [...query.statuses].some(token => statusMatches(row, token));
+    const record = recordOf(row);
+    if (statusFilter) {
+      const status = typeof record.status === 'string' ? record.status.toLowerCase() : '';
+      const matchesStatus = statusFilter.statuses.has(status)
+        || (statusFilter.waitingEvidence && hasWaitingEvidence(record.waiting))
+        || (statusFilter.queued
+          && (status === 'queued' || record.queued === true));
       if (!matchesStatus) return false;
     }
     if (query.botAppIds) {
-      const record = recordOf(row);
       const appId = typeof record.larkAppId === 'string' ? record.larkAppId : '';
       if (!query.botAppIds.has(appId)) return false;
     }
@@ -210,7 +252,11 @@ export function sessionActivityTime(row: unknown): number {
 export function sessionStatusTier(row: unknown): number {
   const record = recordOf(row);
   const status = typeof record.status === 'string' ? record.status.toLowerCase() : '';
-  return STATUS_TIER[status] ?? UNKNOWN_STATUS_TIER;
+  const tier = STATUS_TIER.get(status) ?? UNKNOWN_STATUS_TIER;
+  // A live waiting evidence marker means the turn is blocked on tool/input even
+  // when the screen status still says working; rank it with the waiting tier.
+  if (tier === 0 && hasWaitingEvidence(record.waiting)) return 1;
+  return tier;
 }
 
 function compareActivity<T>(a: T, b: T): number {

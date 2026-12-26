@@ -197,8 +197,44 @@ describe('Dashboard session list route', () => {
     expect(closedLimited.body).toMatchObject({ total: 60, truncated: true });
     expect(closedLimited.body.sessions.map((row: Row) => row.sessionId))
       .toEqual(['closed-59', 'closed-58']);
+
+    // Limit mode ranks the complete closed set instead of truncating the legacy
+    // 50-row keyset page, and does not emit a cursor that could skip rows.
+    const closedViewLimited = await list('?view=closed&limit=2');
+    expect(closedViewLimited.status).toBe(200);
+    expect(closedViewLimited.body).toMatchObject({
+      total: 60, truncated: true, closedTotal: 60, closedCursor: null,
+    });
+    expect(closedViewLimited.body.sessions.map((row: Row) => row.sessionId))
+      .toEqual(['closed-59', 'closed-58']);
+    const closedViewAll = await list('?view=closed&limit=500');
+    expect(closedViewAll.body).toMatchObject({
+      total: 60, truncated: false, closedTotal: 60, closedCursor: null,
+    });
+    expect(closedViewAll.body.sessions).toHaveLength(60);
+    const closedPage = await list('?view=closed');
+    expect(closedPage.body.closedCursor).toEqual(expect.any(String));
+    const cursorWithLimit = await list(
+      `?view=closed&limit=2&cursor=${encodeURIComponent(closedPage.body.closedCursor)}`,
+    );
+    expect(cursorWithLimit.status).toBe(400);
+    expect(cursorWithLimit.body).toMatchObject({ error: 'limit_cursor_incompatible' });
+    const boardViewLimited = await list('?view=board&limit=3');
+    expect(boardViewLimited.body).toMatchObject({
+      total: 61, truncated: true, closedTotal: 60, closedCursor: null,
+    });
+    expect(boardViewLimited.body.sessions.map((row: Row) => row.sessionId))
+      .toEqual(['live-1', 'closed-59', 'closed-58']);
+
     const workingAlias = await list('?status=working');
     expect(workingAlias.body.sessions.map((row: Row) => row.sessionId)).toEqual(['live-1']);
+    const inheritedStatus = await list('?status=constructor');
+    expect(inheritedStatus.status).toBe(200);
+    expect(inheritedStatus.body.sessions).toEqual([]);
+    const oversizedStatuses = Array.from({ length: 65 }, (_, index) => `s${index}`).join(',');
+    const rejectedFilter = await list(`?status=${oversizedStatuses}`);
+    expect(rejectedFilter.status).toBe(400);
+    expect(rejectedFilter.body).toMatchObject({ error: 'invalid_session_filter' });
     const renamedOnly = await list('?botAppId=cli-list-renamed');
     expect(renamedOnly.body.sessions).toHaveLength(1);
     expect(renamedOnly.body.sessions[0]).toMatchObject({ sessionId: 'closed-renamed' });

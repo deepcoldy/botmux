@@ -6,6 +6,8 @@ import { describe, expect, it } from 'vitest';
 import {
   COMPACT_SESSION_FIELDS,
   COMPACT_SESSION_LIMIT_MAX,
+  MAX_BOT_APP_ID_FILTER_TOKENS,
+  MAX_STATUS_FILTER_TOKENS,
   compactSessionRows,
   filterSessionRows,
   parseSessionListQuery,
@@ -70,6 +72,16 @@ describe('parseSessionListQuery', () => {
     expect(parseSessionListQuery(params('status=,,,')).statuses).toBeNull();
     expect(parseSessionListQuery(params('botAppId=')).botAppIds).toBeNull();
   });
+
+  it('rejects oversized filter lists and tokens', () => {
+    const statuses = Array.from({ length: MAX_STATUS_FILTER_TOKENS + 1 }, (_, i) => `s${i}`).join(',');
+    expect(() => parseSessionListQuery(params(`status=${statuses}`))).toThrow('invalid_session_filter');
+
+    const appIds = Array.from({ length: MAX_BOT_APP_ID_FILTER_TOKENS + 1 }, (_, i) => `cli_${i}`).join(',');
+    expect(() => parseSessionListQuery(params(`botAppId=${appIds}`))).toThrow('invalid_session_filter');
+
+    expect(() => parseSessionListQuery(params(`status=${'a'.repeat(129)}`))).toThrow('invalid_session_filter');
+  });
 });
 
 describe('filterSessionRows', () => {
@@ -130,6 +142,15 @@ describe('filterSessionRows', () => {
   it('matches an unknown status token literally (no rows when absent)', () => {
     expect(filterSessionRows(rows, parseSessionListQuery(params('status=ghost')))).toEqual([]);
   });
+
+  it('does not treat inherited object properties as status aliases', () => {
+    for (const token of ['constructor', 'toString', '__proto__']) {
+      const query = parseSessionListQuery(params(`status=${token}`));
+      expect(() => filterSessionRows(rows, query)).not.toThrow();
+      expect(filterSessionRows(rows, query)).toEqual([]);
+    }
+    expect(sessionStatusTier({ status: 'constructor' })).toBe(3);
+  });
 });
 
 describe('activity ordering', () => {
@@ -158,6 +179,17 @@ describe('activity ordering', () => {
     expect(sessionActivityTime({ spawnedAt: 3 })).toBe(3);
     expect(sessionActivityTime({})).toBe(0);
     expect(sessionStatusTier({ status: 'wecom-unknown' })).toBe(3);
+  });
+
+  it('ranks working rows with waiting evidence in the waiting tier', () => {
+    const rows = [
+      { sessionId: 'busy-waiting', status: 'working', lastMessageAt: 200, waiting: { reason: 'tool' } },
+      { sessionId: 'still-working', status: 'working', lastMessageAt: 100 },
+    ];
+    expect(sessionStatusTier(rows[0])).toBe(1);
+    expect(sessionStatusTier(rows[1])).toBe(0);
+    expect(selectTopSessions(rows, 10).sessions.map(r => r.sessionId))
+      .toEqual(['still-working', 'busy-waiting']);
   });
 
   it('uses sessionId as a deterministic tie-break for equal timestamps', () => {
