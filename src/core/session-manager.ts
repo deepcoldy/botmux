@@ -187,7 +187,7 @@ import { readTopicSessions } from '../services/topic-search/sources.js';
 import { CLAUDE_STRIPPED_INVISIBLE_RE } from '../services/claude-transcript.js';
 import { hasInstalledPromptHookCached, hasInstalledSessionRulesHookCached } from '../adapters/hook-installer.js';
 import { restoreCodexCleanupArchive } from '../services/codex-cleanup-archive.js';
-import { isSharedAdoptPersistedSession, isSharedAdoptSession } from './shared-adopt.js';
+import { isSharedAdoptSession } from './shared-adopt.js';
 import { readGroupCollaborationMode } from '../services/group-collaboration-mode-store.js';
 import { createHeadlessRecord, headlessChatId, newHeadlessId, saveHeadlessSession } from '../services/headless-session-store.js';
 import type { WorkflowSessionKind } from '../workflows/session-kind.js';
@@ -201,10 +201,10 @@ import {
 } from './principal-lane-recovery.js';
 import {
   legacyTMatesRemoteTaskIds,
-  sessionHasLegacyTMatesRetirement,
   sessionIsLegacyTMates,
   type LegacyTMatesRetirementStartupNotice,
 } from './legacy-tmates.js';
+import { evaluateSessionResumeEligibility } from './session-resume-eligibility.js';
 
 export { getAttachmentsDir } from './attachment-path.js';
 
@@ -6519,31 +6519,16 @@ export async function resumeSession(
 | { ok: false; error: 'codex_unarchive_failed' | 'not_found' | 'not_closed' | 'anchor_occupied' | 'adopt_unsupported' | 'deferred_unmaterialized' | 'resume_cancelled' | 'workspace_retired' | 'legacy_tmates_retirement' | 'resume_start_failed' | 'resume_reconciliation_required'; activeSessionId?: string }> {
   let session = sessionStore.getSession(sessionId);
   if (!session) return { ok: false, error: 'not_found' };
-  if (session.workspaceRetirement) return { ok: false, error: 'workspace_retired' };
-  if (sessionHasLegacyTMatesRetirement(session)) return { ok: false, error: 'legacy_tmates_retirement' };
-  if (session.status !== 'closed') return { ok: false, error: 'not_closed' };
+  const preCheck = evaluateSessionResumeEligibility(session, {
+    hasDeferredTopicBinding: id => !!readDeferredTopicBinding(config.session.dataDir, id),
+  });
+  if (!preCheck.resumable) return { ok: false, error: preCheck.error };
 
   // Plan B: a VC meeting agent is an ordinary chat-scope session, so a closed one
   // resumes into its normal (chatId, appId) slot like any chat session — the old
   // `vc_receiver_managed` refusal is gone. (Reviving into the ordinary slot is now
   // the intended behavior, not a hazard; the meeting lifecycle re-stamps the
   // delivery binding via ensureVcMeetingReceiverSession when the meeting is live.)
-
-  // Auto-closed invisible schedule runs are audit records, not conversations.
-  // Without a materialized binding, resuming one would wake a virtual chat-
-  // scope anchor that no inbound Lark message can reach; a later botmux send
-  // would also fall through to the ordinary group top level. Keep it closed.
-  if (session.deferredScheduleRun
-    && !readDeferredTopicBinding(config.session.dataDir, session.sessionId)) {
-    return { ok: false, error: 'deferred_unmaterialized' };
-  }
-
-  // Adopt sessions don't survive /close — the user's tmux pane and original
-  // CLI pid have already moved on, and bringing the bridge back without a live
-  // pane is meaningless.
-  if (session.title?.startsWith('Adopt:') || isSharedAdoptPersistedSession(session)) {
-    return { ok: false, error: 'adopt_unsupported' };
-  }
   let remoteRunnerResume = session.backendType === 'remote-runner'
     || session.cliId === 'remote-runner';
 
@@ -6557,16 +6542,10 @@ export async function resumeSession(
   // durable row and keep the already-active creator as first owner.
   const latest = sessionStore.getSession(sessionId);
   if (!latest) return { ok: false as const, error: 'not_found' as const };
-  if (latest.workspaceRetirement) return { ok: false as const, error: 'workspace_retired' as const };
-  if (sessionHasLegacyTMatesRetirement(latest)) return { ok: false as const, error: 'legacy_tmates_retirement' as const };
-  if (latest.status !== 'closed') return { ok: false as const, error: 'not_closed' as const };
-  if (latest.deferredScheduleRun
-    && !readDeferredTopicBinding(config.session.dataDir, latest.sessionId)) {
-    return { ok: false as const, error: 'deferred_unmaterialized' as const };
-  }
-  if (latest.title?.startsWith('Adopt:') || isSharedAdoptPersistedSession(latest)) {
-    return { ok: false as const, error: 'adopt_unsupported' as const };
-  }
+  const lockedCheck = evaluateSessionResumeEligibility(latest, {
+    hasDeferredTopicBinding: id => !!readDeferredTopicBinding(config.session.dataDir, id),
+  });
+  if (!lockedCheck.resumable) return { ok: false as const, error: lockedCheck.error };
   session = latest;
   remoteRunnerResume = session.backendType === 'remote-runner'
     || session.cliId === 'remote-runner';
