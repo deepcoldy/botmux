@@ -1539,9 +1539,16 @@ async function dispatchSessionTurn(
     // re-read the mutable parent marker after a worker-acceptance boundary.
     // A headless session can be dispatched by different people over its life,
     // so every accepted trigger replaces (or clears) the previous origin.
+    // The entry snapshot only knows req.target.sessionId; a chatId-only target
+    // resolves to its session after admission, so re-apply the self-reference
+    // guard against the resolved session here.
+    const origin = headlessOrigin
+      && headlessOrigin.sessionId !== target.session.sessionId
+      ? headlessOrigin
+      : undefined;
     headless.latestTriggerId = triggerId;
     headless.lastRunAt = nowIso;
-    writeHeadlessOrigin(headless, headlessOrigin);
+    writeHeadlessOrigin(headless, origin);
     try {
       sessionStore.updateSession(target.session);
     } catch (error) {
@@ -1551,7 +1558,7 @@ async function dispatchSessionTurn(
       updateHeadlessSession(headless.id, record => {
         record.latestTriggerId = triggerId;
         record.lastRunAt = nowIso;
-        writeHeadlessOrigin(record, headlessOrigin);
+        writeHeadlessOrigin(record, origin);
       });
     } catch (error) {
       logger.warn(`[headless] sidecar metadata update failed for ${headless.id}: ${error instanceof Error ? error.message : String(error)}`);

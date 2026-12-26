@@ -332,3 +332,56 @@ it('uses one immutable origin for a fresh session row and its sidecar', async ()
   expect(state.rows.get(sessionId)?.headless).toMatchObject(expected);
   expect(readHeadlessSession(headlessId)).toMatchObject(expected);
 });
+
+it('does not record the child as its own origin when addressed by chatId only', async () => {
+  state.apiOnly = false;
+  const activeSessions = new Map<string, DaemonSession>();
+  const created = await createHeadlessSession(activeSessions, undefined, {
+    larkAppId: appId,
+    title: 'self origin',
+    workingDir: root,
+  });
+  expect(created.ok).toBe(true);
+  if (!created.ok) throw new Error(created.error);
+
+  state.rows.set('parent', {
+    sessionId: 'parent',
+    larkAppId: appId,
+    replyTargets: { om_parent: humanEntry('ou_parent') },
+  });
+
+  setCallerTurn('om_parent');
+  const first = await triggerSessionTurn({
+    source: { type: 'headless', requestId: created.headlessId },
+    target: { kind: 'turn', botId: appId, sessionId: created.sessionId },
+    envelope: { format: 'text', sourceName: 'headless-harness', trusted: false },
+    instruction: 'first dispatch',
+    options: { asyncReturnSessionId: true },
+  }, { larkAppId: appId, activeSessions, callerPid: process.pid });
+  expect(first.ok).toBe(true);
+
+  // The calling process now runs inside the child's own tree. Address the
+  // existing session by its headless chatId (no target.sessionId), so the
+  // entry snapshot cannot know the resolved child session id.
+  const markers = join(root, '.botmux-cli-pids');
+  mkdirSync(markers, { recursive: true });
+  writeFileSync(
+    join(markers, String(process.pid)),
+    JSON.stringify({ sessionId: created.sessionId, turnId: 'om_self' }),
+  );
+  const second = await triggerSessionTurn({
+    source: { type: 'headless', requestId: created.headlessId },
+    target: { kind: 'turn', botId: appId, chatId: `headless_${created.headlessId}` },
+    envelope: { format: 'text', sourceName: 'headless-harness', trusted: false },
+    instruction: 'self dispatch',
+  }, { larkAppId: appId, activeSessions, callerPid: process.pid });
+  expect(second.ok, JSON.stringify(second)).toBe(true);
+
+  // The trigger itself is still recorded, but self-attribution is cleared.
+  expect(readHeadlessSession(created.headlessId)).toMatchObject({
+    latestTriggerId: second.triggerId,
+  });
+  expect(readHeadlessSession(created.headlessId)).not.toHaveProperty('originSessionId');
+  const target = state.forks[0]?.ds as DaemonSession | undefined;
+  expect(target?.session.headless).not.toHaveProperty('originSessionId');
+});
