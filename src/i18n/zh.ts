@@ -1534,6 +1534,7 @@ export const messages: Record<string, string> = {
   'config.label.foldBackgroundUpdates': '折叠后台等待进展',
   'config.label.autoStartOnGroupJoin': '进群即开工',
   'config.label.autoStartOnNewTopic': '新话题即开工',
+  'config.label.topicStartConfirm': '新话题启动确认表单',
   'config.label.defaultWorkingDirAutoWorktreeNotify': '自动 worktree 进度提示',
   'config.label.chatManagerEnabled': '群负责人（默认接待者）',
   'config.label.disableCliBypass': '关绕过·更安全',

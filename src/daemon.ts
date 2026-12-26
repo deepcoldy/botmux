@@ -31032,6 +31032,8 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
 }
 
 function shouldConfirmTopicWithoutRepositories(ds: DaemonSession): boolean {
+  // Read the persisted marker rather than the current bot toggle: sessions staged
+  // before an upgrade or opt-out must remain reopenable and completable.
   return ds.session.pendingRepoSetup?.requiresConfirmation === true
     && !!ds.session.ownerOpenId && !ds.session.modelPin && topicStartCanChooseModel(ds);
 }
@@ -31773,7 +31775,7 @@ async function startInitialPassthroughSession(args: {
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && botCfg.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...lifecycleWorktree,
       turnId: messageId,
@@ -33450,6 +33452,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 斜杠命令执行段已搬到 executeNewTopicSlash（输入全部显式）；true = 已处理。
   if (!forceTopic) cliLaunchSnapshot = openingSnapshot(cmdContent);
   const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
+  // 本次入场只解析一次开关：bare /t 前置判定与 durable staging 必须用同一个值，
+  // 否则入场 await 期间开关被改写会出现「过了确认闸、staging 却不留确认标记」，
+  // 最终在无仓库分支空启 CLI。
+  const topicStartConfirmEnabled = botCfg.topicStartConfirm === true;
   if (substituteTrigger) {
     const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
@@ -33786,7 +33792,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const bareTopicWithoutRepositories = prefetchedRepoProjects?.length === 0 && !topicHeaderIdleStart;
   if (bareTopicWithoutRepositories && forceTopic) {
-    const canConfirm = scope === 'thread' && !!ownerOpenIdForSession;
+    const canConfirm = topicStartConfirmEnabled && scope === 'thread' && !!ownerOpenIdForSession;
     if (canConfirm && (explicit || selfBotForHeader.config.feishuMentionAgent)) {
       cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
     }
@@ -34032,7 +34038,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && topicStartConfirmEnabled ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...(forceTopicMode === 'worktree' ? { force: true } : {}),
       ...(sharedWorktree ? { ...sharedWorktree, reuseExisting: true } : {}),
@@ -38095,7 +38101,7 @@ async function handleThreadReplyAdmittedInner(
     if (newDs.pendingRepo) {
       stageClaimedPendingRepoSetup(activeSessions, newDs, {
         mode: autoWt ? 'auto_worktree' : 'picker',
-        ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+        ...(scope === 'thread' && !autoWt && botCfg.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
         ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
         turnId: parsed.messageId,
       });
