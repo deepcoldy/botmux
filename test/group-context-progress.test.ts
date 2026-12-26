@@ -62,7 +62,7 @@ beforeEach(async () => {
   network.detail.mockReset();
   network.thread.mockReset().mockResolvedValue('omt_one');
   network.download.mockReset();
-  await setGroupContextSettings(room.chatId, { enabled: true, mode: 'progress', allowHistoryLookup: true });
+  await setGroupContextSettings(room.appId, room.chatId, { enabled: true, mode: 'progress', allowHistoryLookup: true });
   setGroupContextSettingsResolver(getGroupContextSettings);
 });
 
@@ -75,13 +75,13 @@ afterEach(() => {
 
 describe('progress-only group context', () => {
   it.each([true, false])('refreshes queued guidance when lookup changes from %s', async allowHistoryLookup => {
-    await setGroupContextSettings(room.chatId, { allowHistoryLookup });
+    await setGroupContextSettings(room.appId, room.chatId, { allowHistoryLookup });
     const { context, binding } = await prepare(1);
     const question = '<user_message>继续</user_message>';
     const payload = { content: `${context.body}\n${question}`, codexAppInput: { additionalContext: {
       botmux_group_history: { kind: 'untrusted' as const, value: context.body },
     } } };
-    await setGroupContextSettings(room.chatId, { allowHistoryLookup: !allowHistoryLookup });
+    await setGroupContextSettings(room.appId, room.chatId, { allowHistoryLookup: !allowHistoryLookup });
     expect(commitGroupContextDispatchIntoPayload(payload, binding, dataDir)).toBeUndefined();
     expect(payload.content).toContain(question);
     for (const text of [payload.content, payload.codexAppInput.additionalContext.botmux_group_history.value]) {
@@ -96,7 +96,7 @@ describe('progress-only group context', () => {
     const payload = { content: `${context.body}\n${question}`, codexAppInput: { additionalContext: {
       botmux_group_history: { kind: 'untrusted' as const, value: context.body },
     } } };
-    await setGroupContextSettings(room.chatId, { enabled: false });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: false });
     expect(commitGroupContextDispatchIntoPayload(payload, binding, dataDir)).toBeUndefined();
     expect(payload.content).toContain(question);
     expect(payload.content).not.toContain(context.body);
@@ -247,7 +247,7 @@ describe('progress-only group context', () => {
     expect(network.download).not.toHaveBeenCalled();
     expect(existsSync(join(dataDir, 'group-context'))).toBe(false);
     expect(existsSync(join(dataDir, 'group-context-delivery'))).toBe(false);
-    await setGroupContextSettings(room.chatId, { enabled: false });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: false });
     expect(turn.confirm()).toBe(false);
     expect((await prepare(3)).context).toBeUndefined();
   });
@@ -326,8 +326,8 @@ describe('progress-only group context', () => {
     const old = await prepare(1);
     old.dispatch();
     const slow = prepare(2);
-    await setGroupContextSettings(room.chatId, { enabled: false });
-    await setGroupContextSettings(room.chatId, { enabled: true });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: false });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: true });
     pending.resolve([message(0), message(1), message(2)]);
     expect((await slow).context.incomplete).toBe(true);
     expect(old.confirm()).toBe(false);
@@ -345,8 +345,8 @@ describe('progress-only group context', () => {
     network.list.mockResolvedValueOnce([message(0), message(1), message(2)]);
     const old = await prepare(2);
     expect(old.dispatch()).toBeDefined();
-    await setGroupContextSettings(room.chatId, { enabled: false });
-    await setGroupContextSettings(room.chatId, { enabled: true });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: false });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: true });
     if (restart) resetTransientGroupContextForTest(dataDir);
     const retry = await prepare(2);
     const payload = { content: old.context.body, codexAppInput: { additionalContext: {
@@ -368,7 +368,7 @@ describe('progress-only group context', () => {
     const turn = await prepare(1);
     const path = join(dataDir, 'group-context-settings.json');
     const settings = JSON.parse(readFileSync(path, 'utf8'));
-    settings.configs[room.chatId].allowHistoryLookup = false;
+    settings.botConfigs[room.appId][room.chatId].allowHistoryLookup = false;
     writeFileSync(path, JSON.stringify(settings));
     const payload = { content: turn.context.body };
     expect(commitGroupContextDispatchIntoPayload(payload, turn.binding, dataDir)).toBeUndefined();
@@ -399,7 +399,7 @@ describe('progress-only group context', () => {
     network.list.mockReturnValueOnce(pending.promise);
     const waiting = prepareGroupContextForTurn({ ...room, scope: 'main', query: '附件', turnId: 'om_3', createTime: start + 3 });
     expect(network.list).toHaveBeenCalledTimes(1);
-    await setGroupContextSettings(room.chatId, { enabled: false });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: false });
     pending.resolve([message(1), message(2), message(3)]);
     expect(await waiting).toBeUndefined();
     expect(network.download).not.toHaveBeenCalled();
@@ -426,7 +426,7 @@ describe('progress-only group context', () => {
   });
 
   it('paginates beyond the legacy storage cap and labels cached counts after a restart outage', async () => {
-    await setGroupContextSettings(room.chatId, { maxMessages: 100 });
+    await setGroupContextSettings(room.appId, room.chatId, { maxMessages: 100 });
     await establish();
     network.list.mockImplementationOnce((_app, _chat, options) => {
       const result = [];
@@ -480,6 +480,7 @@ describe('progress-only group context', () => {
     await prepare(7);
     expect(network.list).toHaveBeenCalledWith(room.appId, room.chatId, expect.objectContaining({ threadId: topic.threadId }));
     expect(readGroupProgress(dataDir, key)).toMatchObject({ total: 2, earliest: start + 4 });
+    await setGroupContextSettings('cli_other', room.chatId, { enabled: true, allowHistoryLookup: true });
     expect((await prepare(8, { appId: 'cli_other' })).context.incomplete).toBe(true);
     expect((await prepare(9, { main: true })).context.incomplete).toBe(true);
     expect(readGroupProgress(dataDir, key)?.total).toBe(2);
@@ -497,8 +498,8 @@ describe('progress-only group context', () => {
     turn.dispatch();
     turn.confirm();
     expect(network.download).not.toHaveBeenCalled();
-    expect(groupContextReadPolicy(room.chatId)).toBe('on-demand');
-    expect(groupContextReadPolicy('oc_elsewhere')).toBe('normal');
+    expect(groupContextReadPolicy(room.appId, room.chatId)).toBe('on-demand');
+    expect(groupContextReadPolicy(room.appId, 'oc_elsewhere')).toBe('normal');
     expect(existsSync(join(dataDir, 'group-context'))).toBe(false);
     expect(existsSync(join(dataDir, 'group-context-delivery'))).toBe(false);
     const path = join(dataDir, 'group-context-progress', 'progress.db');
@@ -792,7 +793,7 @@ describe('progress-only group context', () => {
   });
 
   it('keeps a user bullet that merely names a hash-like file while disabled', async () => {
-    await setGroupContextSettings(room.chatId, { enabled: false });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: false });
     const content = 'Example:\n- context-0123456789abcdefabcd.png';
     const payload = { content };
     commitGroupContextDispatchIntoPayload(payload, { ...room, turnId: 'om_old', sessionId: 'session', epoch: 'epoch' }, dataDir);
@@ -815,13 +816,13 @@ describe('progress-only group context', () => {
   it('recovers after restoring stale settings only when the administrator resets the baseline', async () => {
     const path = join(dataDir, 'group-context-settings.json');
     const saved = readFileSync(path);
-    await setGroupContextSettings(room.chatId, { allowHistoryLookup: false });
+    await setGroupContextSettings(room.appId, room.chatId, { allowHistoryLookup: false });
     await establish();
     writeFileSync(path, saved);
     resetTransientGroupContextForTest(dataDir);
     expect((await prepare(1)).dispatch()).toBeUndefined();
-    await setGroupContextSettings(room.chatId, { enabled: false });
-    await setGroupContextSettings(room.chatId, { enabled: true, allowHistoryLookup: true });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: false });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: true, allowHistoryLookup: true });
     const fresh = await prepare(2);
     expect(fresh.dispatch()).toBeDefined();
     expect(fresh.confirm()).toBe(true);
@@ -841,7 +842,7 @@ describe('progress-only group context', () => {
     migrated.confirm();
     expect(readGroupProgress(dataDir, key)).toMatchObject({ confirmed_id: 'om_20', gen_seq: 0 });
     write({ ...legacy, enabled: false, progressGeneration: 'old-host-toggle', progressGenerationSeq: 1 });
-    await setGroupContextSettings(room.chatId, { enabled: true });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: true });
     resetTransientGroupContextForTest(dataDir);
     const fresh = await prepare(22);
     fresh.dispatch();
@@ -855,7 +856,7 @@ describe('progress-only group context', () => {
       [room.chatId]: { enabled: true, mode, maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 },
     } });
     writeFileSync(file, saved);
-    expect(groupContextReadPolicy(room.chatId)).toBe('on-demand');
+    expect(groupContextReadPolicy(room.appId, room.chatId)).toBe('on-demand');
     expect(getGroupContextSettings(room.appId, room.chatId)).toMatchObject({ mode: 'progress' });
     await establish();
     expect(network.list).not.toHaveBeenCalled();
@@ -869,7 +870,7 @@ describe('progress-only group context', () => {
     expect(network.download).not.toHaveBeenCalled();
     expect(readFileSync(file, 'utf8')).toBe(saved);
     for (const name of ['group-context', 'group-context-delivery']) expect(existsSync(join(dataDir, name))).toBe(false);
-    await setGroupContextSettings(room.chatId, { enabled: false });
+    await setGroupContextSettings(room.appId, room.chatId, { enabled: false });
     expect(next.confirm()).toBe(false);
   });
 });

@@ -485,6 +485,7 @@ import { absorbedHostForTurn, absorbedMembersOfHost, clearTurnAbsorption, record
 import { captureTerminalReplyContext } from './terminal-reply-context.js';
 import { replyCardAnswerGoesApart, ReplyCardWithdrawnError, replyCardIsTerminal, TurnReplyCardStore } from '../services/turn-reply-card.js';
 import { takeLarkDeliveryTarget } from '../im/lark/delivery-target.js';
+import { groupContextSharingStatus, type GroupContextSharingStatus } from '../services/group-context-settings-store.js';
 import { readGroupContextAuthorOrigin } from '../services/group-context-publication.js';
 import { bindGroupContextWorkerGeneration, readGroupContextDeliveryBinding, type GroupContextDeliveryBinding } from '../services/group-context-delivery-store.js';
 import { groupContextEpoch, commitGroupContextDispatchIntoPayload } from '../services/group-context-prompt.js';
@@ -530,7 +531,7 @@ import {
   noteRemoteFinalRedeliveryPersisted,
 } from './remote-final-redelivery-ack.js';
 import { normalizeReplyFooter, resolveReplyFooterPolicy, selectFooterUsageFields, type ReplyFooterPreferences } from '../services/reply-footer.js';
-import { measureReplyTiming, replyFooterPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
+import { measureReplyTiming, replyFooterPresentation, type ReplyCardPresentation, type ReplyCardRenderSnapshot } from '../services/reply-card-render.js';
 import { buildDashboardUrl, buildReplyConsoleUrl } from './dashboard-url.js';
 import { pruneSavedTraexModelPool, traexCatalogConfigKey } from '../services/traex-model-pool-prune.js';
 import {
@@ -1326,6 +1327,7 @@ export function getDaemonReplyCardRenderSnapshot(
   }
   return { usage: withDaemonModelDisplayName(ds, usage), ...replyFooterPresentation(footerPrefs, ds.session.sessionId,
     footerSessionNameForTurn(ds, footerPrefs, options.footerTurnId ?? options.turnId)),
+    ...footerContextSharingForTurn(ds, options.footerTurnId ?? options.turnId),
     ...(remoteReplyCardCanStop(ds) ? { remoteInterrupt: true } : {}),
     ...(consoleUrl ? { consoleUrl } : {}), ...(timing ? { timing } : {}) };
 }
@@ -1415,6 +1417,11 @@ export function discardPublicCommentaryText(ds: DaemonSession, turnId: string, a
   return true;
 }
 
+/** 本机器人在本会话所在群的上下文共享状态；私聊没有这个开关。 */
+function sessionContextSharing(ds: DaemonSession): GroupContextSharingStatus | undefined {
+  return ds.chatType === 'group' && ds.larkAppId ? groupContextSharingStatus(ds.larkAppId, ds.chatId) : undefined;
+}
+
 /** Streaming-card metrics obey usageDisplay; known model/effort do not depend
  * on transcript availability. Hidden metrics must not trigger transcript I/O. */
 export function getDaemonStreamingCardUsageSnapshot(
@@ -1432,6 +1439,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     reasoningControl.onlyloops.models = onlyLoopsCardModels(ds);
   }
   const idleAutoCompact = idleAutoCompactCardState(ds);
+  const contextSharing = sessionContextSharing(ds);
   const kimiCacheExpiryAutoCompact = kimiCacheExpiryAutoCompactCardState(ds);
   const commandButtons = streamingCardCommandButtonsFor(ds);
   const advisorControl = claudeAdvisorControl(ds);
@@ -1467,6 +1475,7 @@ export function getDaemonStreamingCardUsageSnapshot(
     modelPin: sessionModelPinView(ds),
     ...(reasoningControl ? { reasoningControl } : {}),
     ...(idleAutoCompact ? { idleAutoCompact } : {}),
+    ...(contextSharing ? { contextSharing } : {}),
     ...(codexAppFollowUpMode ? { codexAppFollowUpMode } : {}),
     ...(kimiCacheExpiryAutoCompact ? { kimiCacheExpiryAutoCompact } : {}),
     ...(commentary?.length ? { commentary: commentary.slice() } : {}),
@@ -7300,11 +7309,13 @@ function runnerDeliveryBotRecipientOpenId(
 
 // 旁问、进度等轻量回复没有用量快照，仍遵循同一组页脚偏好。
 // turnId 必须是这张卡实际投递用的轮次：定时任务注入在跑的会话时不改 currentTurnId。
-function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefined) {
+/** bodyOnly：进展卡只有正文，不能因共享状态多出页脚。 */
+function auxiliaryReplyPresentation(ds: DaemonSession, turnId: string | undefined, bodyOnly = false) {
   let cfg: BotConfig;
   try { cfg = getBot(ds.larkAppId).config; } catch { return undefined; }
   const preferences = normalizeReplyFooter(cfg);
-  return replyFooterPresentation(preferences, ds.session.sessionId, footerSessionNameForTurn(ds, preferences, turnId));
+  return { ...replyFooterPresentation(preferences, ds.session.sessionId, footerSessionNameForTurn(ds, preferences, turnId)),
+    ...(bodyOnly ? {} : footerContextSharingForTurn(ds, turnId)) };
 }
 
 /** 会话名只在本会话所在的群和话题里显示：卡片所属轮次改投定时结果目标或私聊提问人时只留短 ID。
@@ -7314,14 +7325,25 @@ function footerSessionNameForTurn(
   ds: DaemonSession, preferences: ReplyFooterPreferences, turnId: string | undefined,
 ): string | undefined {
   if (!resolveReplyFooterPolicy(preferences).session) return undefined;
+  return footerTurnLeavesChat(ds, turnId) ? undefined : resolveNamedSessionTitle(ds.session);
+}
+
+function footerTurnLeavesChat(ds: DaemonSession, turnId: string | undefined): boolean {
   try {
-    if (privateReplyEnabled(ds.session, fallbackTurnId(ds, turnId))) return undefined;
-    // 没拿到卡片轮次时，当前轮次若改投别处也不带名字（多判一次只会少显示名字）。
-    if (turnId === undefined && ds.currentTurnId && privateReplyEnabled(ds.session, ds.currentTurnId)) return undefined;
+    if (privateReplyEnabled(ds.session, fallbackTurnId(ds, turnId))) return true;
+    // 没拿到卡片轮次时，当前轮次若改投别处也按离开本群算（多判一次只会少显示）。
+    return turnId === undefined && !!ds.currentTurnId && privateReplyEnabled(ds.session, ds.currentTurnId);
   } catch {
-    return undefined;
+    return true;
   }
-  return resolveNamedSessionTitle(ds.session);
+}
+
+/** 上下文共享状态只对本群有意义，改投别处的卡片不带。 */
+function footerContextSharingForTurn(
+  ds: DaemonSession, turnId: string | undefined,
+): Partial<Pick<ReplyCardPresentation, 'contextSharing'>> {
+  const contextSharing = sessionContextSharing(ds);
+  return contextSharing && !footerTurnLeavesChat(ds, turnId) ? { contextSharing } : {};
 }
 
 function daemonCardFooterRecipientOpenId(ds: DaemonSession): string | undefined {
@@ -45935,7 +45957,7 @@ function setupWorkerHandlers(
         const answer = text.length > ABSORBED_REPLY_MAX_CHARS
           ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}`
           : text;
-        const presentation = auxiliaryReplyPresentation(ds, msg.turnId);
+        const presentation = auxiliaryReplyPresentation(ds, msg.turnId, !!msg.progress);
         // Mid-turn progress matches `botmux send --response-kind progress`: a
         // plain body-only card without the heavy contextual title/label chrome.
         // Folded follow-up answers keep the contextual header so users can tell
@@ -47432,7 +47454,7 @@ async function deliverAntigravityBackgroundCarriers(
     const answer = text.length > ABSORBED_REPLY_MAX_CHARS
       ? `${truncateUtf16WellFormed(text, ABSORBED_REPLY_MAX_CHARS)}\n\n${tr('card.btw_answer_truncated', undefined, loc)}` : text;
     const card = buildCanonicalFinalReplyCard({ markdown: repairReplyMarkdown(answer), brand: '', locale: loc,
-      presentation: auxiliaryReplyPresentation(ds, identity.turnId),
+      presentation: auxiliaryReplyPresentation(ds, identity.turnId, !final),
       workingDir: ds.workingDir, localHomeLinkMode: daemonCardLocalHomeLinkMode(ds) });
     state.snapshot = { sessionId, card };
   }

@@ -1518,7 +1518,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
       { name: 'model disabled', preferences: { replyFooterModel: false }, brand: true, model: false, usage: true, recipients: true },
       { name: 'usage disabled', preferences: { replyFooterUsage: false }, brand: true, model: true, usage: false, recipients: true },
       { name: 'recipients disabled', preferences: { replyFooterRecipients: false }, brand: true, model: true, usage: true, recipients: false },
-      { name: 'all available blocks disabled', preferences: { replyFooterBrand: false, replyFooterModel: false, replyFooterUsage: false, replyFooterRecipients: false }, brand: false, model: false, usage: false, recipients: false },
+      { name: 'all available blocks disabled', preferences: { replyFooterBrand: false, replyFooterModel: false, replyFooterUsage: false, replyFooterRecipients: false, replyFooterContextSharing: false }, brand: false, model: false, usage: false, recipients: false },
     ])('respects $name without changing the quoted exchange', async scenario => {
       const bot = getBot('app_test');
       Object.assign(bot.config, scenario.preferences);
@@ -8149,7 +8149,7 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const card = sessionReply.mock.calls[0]?.[1] as string;
     expect(card).toContain('[botmux](');
     expect(card).toContain('**claude-opus-5-5-high**');
-    expect(card).not.toContain('上下文');
+    expect(card).not.toMatch(/上下文 \d/);
     expect(card).not.toContain('Token');
   });
 
