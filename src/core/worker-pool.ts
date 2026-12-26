@@ -1840,7 +1840,7 @@ import {
   type TurnTerminalCarrier,
 } from './types.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from './session-mutation-guard.js';
-import { retryCancelledActivationPersistence } from './deferred-schedule-settlement.js';
+import { hasRecoverableActivationHead, retryCancelledActivationPersistence } from './deferred-schedule-settlement.js';
 import { retainQueuedActivationRawInput } from './pending-repo-journal.js';
 import { failedTurnRewindInFlight, mergeFailedTurnInput, planFailedTurnRewind, turnAnswersInChat } from './failed-turn-rewind.js';
 import { startupExitHint } from './cli-startup-failure.js';
@@ -18874,6 +18874,26 @@ function hasInstallChangeSuspendGuard(ds: DaemonSession, reason: string): boolea
     : hasProtectedSessionMutationOwnership(ds);
 }
 
+export function replacementStartReadiness(
+  ds: DaemonSession,
+  promotedJournalRecovery = false,
+  includeCancelledTail = true,
+): { hasParked: boolean; hasPromotedJournal: boolean } {
+  if (ds.initialStartClaimToken !== undefined) return { hasParked: false, hasPromotedJournal: false };
+  const hasParked = (ds.session.queuedActivationTail ?? []).some(entry =>
+    entry.ownerRuntime === 'new'
+    && (includeCancelledTail || !ds.session.cancelledActivationTurnIds?.includes(entry.turnId)));
+  const hasPromotedJournal = promotedJournalRecovery
+    && ds.session.queuedActivationPending === true
+    && ds.session.queuedActivationInput !== undefined
+    && !ds.activationCancellationPending
+    && hasRecoverableActivationHead(ds.session);
+  // Worker-exit promotion sets initialStartPending without a claim token. It is
+  // the journal we are explicitly recovering, not a competing start.
+  if (ds.initialStartPending && !hasPromotedJournal) return { hasParked: false, hasPromotedJournal: false };
+  return { hasParked, hasPromotedJournal };
+}
+
 export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stillOwned?: (operationId?: string) => boolean,
   expectedOperationId?: string, observeNewPrimarySuspend?: (confirmation: Promise<boolean>) => void): boolean {
   const continuingController = primarySuspendApplying.has(ds) || expectedOperationId ? controllerForSession(ds) : undefined;
@@ -18987,12 +19007,12 @@ export function suspendWorker(ds: DaemonSession, reason = 'suspended_idle', stil
   restartCoordinator.cancelSession(ds.session.sessionId);
   ds.antigravityRotation = clearInFlightAntigravityRotation(ds.antigravityRotation);
   // An install reclaim only starts the successor for input it can still replay.
-  const willReplace = reason === 'prompt_injection_update' || (
-    reason === CLI_INSTALL_CHANGED_SUSPEND && callbacks?.onInstallChangeReclaimed
-    && ds.initialStartClaimToken === undefined && ds.session.status === 'active'
-    && ds.session.queuedActivationTail?.some(entry =>
-      entry.ownerRuntime === 'new' && !ds.session.cancelledActivationTurnIds?.includes(entry.turnId))
-  );
+  const replacement = reason === CLI_INSTALL_CHANGED_SUSPEND && callbacks?.onInstallChangeReclaimed
+    && ds.session.status === 'active'
+    ? replacementStartReadiness(ds, true, false)
+    : undefined;
+  const willReplace = reason === 'prompt_injection_update'
+    || Boolean(replacement && (replacement.hasParked || replacement.hasPromotedJournal));
   try {
     w.send({ type: 'suspend', ...(willReplace ? { willReplace: true } : {}) } satisfies DaemonToWorker);
   } catch {

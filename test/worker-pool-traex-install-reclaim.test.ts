@@ -116,6 +116,7 @@ import {
   transferQueuedActivationOwnershipToNew,
   hasPendingOrdinaryImInput,
   recordWorkerCliInputBacklog,
+  replacementStartReadiness,
 } from '../src/core/worker-pool.js';
 import { releaseCancelledActivationWork, retryCancelledActivationPersistence, clearTombstonedActivationHeadForRelease, hasRecoverableActivationHead } from '../src/core/deferred-schedule-settlement.js';
 import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
@@ -292,6 +293,36 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     oldOwned.session.queuedActivationTail = [{ turnId: 'om_old_tail', ownerRuntime: 'old' } as any];
     expect(__testOnly_canSafelyReclaimWorkerForInstallChange(oldOwned)).toBe(false);
     expect(suspendWorker(oldOwned, 'cli_install_changed')).toBe(false);
+  });
+
+  it.each([
+    { label: 'recoverable promoted journal without tail', cancel: false, initialPending: false, expected: true },
+    { label: 'recoverable promoted journal with initialStartPending', cancel: false, initialPending: true, expected: true },
+    { label: 'cancelled promoted journal', cancel: true, initialPending: false, expected: false },
+  ])('sets willReplace from promotedJournalRecovery ($label)', async ({ cancel, initialPending, expected }) => {
+    const reclaimed = vi.fn();
+    initWorkerPool({
+      sessionReply: vi.fn(async () => 'om_notice'),
+      getSessionWorkingDir: () => '/repo',
+      getActiveCount: () => 1,
+      closeSession: vi.fn(),
+      onInstallChangeReclaimed: reclaimed,
+    } as any);
+    const ds = makeDs({
+      pendingSuspendReason: 'cli_install_changed',
+      pendingSuspendGeneration: 7,
+      initialStartPending: initialPending,
+    });
+    ds.session.queuedActivationTail = [];
+    ds.session.queuedActivationPending = true;
+    ds.session.queuedActivationTurnId = 'om_promoted';
+    ds.session.queuedActivationInput = 'resume input';
+    if (cancel) ds.session.cancelledActivationTurnIds = ['om_promoted'];
+
+    expect(replacementStartReadiness(ds, true, false)).toEqual({
+      hasParked: false,
+      hasPromotedJournal: expected,
+    });
   });
 
   it('transfers tail ownership atomically and restores it on persistence failure', () => {
@@ -1914,6 +1945,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => 'replacement-claim',
       runSessionTurn: async (_id: string, action: () => Promise<void>) => action(),
       promoteQueuedActivationTail,
+      replacementStartReadiness,
       hasRecoverableActivationHead,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
@@ -1953,6 +1985,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => 'replacement-claim',
       runSessionTurn: async (_id: string, action: () => Promise<void>) => action(),
       promoteQueuedActivationTail: () => false,
+      replacementStartReadiness,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
       forkWorker,
@@ -1985,6 +2018,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => `claim-${mode}-journal`,
       runSessionTurn: async (_id: string, action: () => Promise<void>) => action(),
       promoteQueuedActivationTail,
+      replacementStartReadiness,
       hasRecoverableActivationHead,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
@@ -2017,6 +2051,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => 'claim-async-recheck',
       runSessionTurn: async (_id: string, action: () => Promise<void>) => { await turnQueueGate; await action(); },
       promoteQueuedActivationTail,
+      replacementStartReadiness,
       hasRecoverableActivationHead,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
@@ -2045,6 +2080,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => 'replacement-claim',
       runSessionTurn: async (_id: string, action: () => Promise<void>) => action(),
       promoteQueuedActivationTail,
+      replacementStartReadiness,
       hasRecoverableActivationHead,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
