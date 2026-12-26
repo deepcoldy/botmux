@@ -291,6 +291,8 @@ import { dashboardHostFacts } from '../dashboard/host-facts.js';
 import { ensureBackendAvailable } from '../services/backend-availability.js';
 import type { BackendType } from '../adapters/backend/types.js';
 import * as persistentBackend from './persistent-backend.js';
+import { mermaidPatch, mermaidSettings, type MermaidInput, type MermaidSettings } from '../services/reply-mermaid-settings.js';
+import { checkMermaidDependencies } from '../im/lark/reply-mermaid.js';
 import * as cardPrefsStore from '../services/card-prefs-store.js';
 import { REACTION_EMOJI_KEYS, parseReactionEmoji } from './reaction-emoji.js';
 import {
@@ -4812,6 +4814,9 @@ interface NativeWakeAttemptIdentity {
   worker: NonNullable<DaemonSession['worker']>;
   generation: DaemonSession['workerGeneration'];
   owner: DaemonSession['managedTurnOrigin'];
+  /** Reference identity catches ABA replacement; the value snapshot also
+   * catches accidental in-place mutation of the original authority fields. */
+  ownerSnapshot: DaemonSession['managedTurnOrigin'];
   /** Canonical hook payload. `at` is deliberately excluded because each HTTP
    * retry gets a fresh receive timestamp. */
   fingerprint: string;
@@ -4908,8 +4913,20 @@ function startNativeWakeAttempt(
       };
       const onExit = (): void => finish({ state: 'unavailable' });
       // The ACK window opens at actual send and is capped by this hook's
-      // absolute deadline. A later queued wake gets only the remaining budget.
-      window = setTimeout(() => finish({ state: 'expired' }), Math.min(NATIVE_WAKE_ATTEMPT_WINDOW_MS, remainingMs));
+      // absolute deadline. Re-arm if the platform timer wakes a little early;
+      // either window ending is a terminal attempt outcome, not a retryable one.
+      const windowEndsAt = Date.now() + Math.min(NATIVE_WAKE_ATTEMPT_WINDOW_MS, remainingMs);
+      const onWindow = (): void => {
+        if (done) return;
+        const remaining = windowEndsAt - Date.now();
+        if (remaining > 0) {
+          window = setTimeout(onWindow, remaining);
+          window.unref?.();
+          return;
+        }
+        finish({ state: 'expired' });
+      };
+      window = setTimeout(onWindow, Math.min(NATIVE_WAKE_ATTEMPT_WINDOW_MS, remainingMs));
       window.unref?.();
       worker.on('message', onMessage);
       worker.once('disconnect', onExit);
@@ -4929,12 +4946,29 @@ function startNativeWakeAttempt(
 /** Wait at most `waitMs` for one wake attempt to settle. */
 async function awaitNativeWakeOutcome(attempt: NativeWakeAttempt, waitMs: number): Promise<NativeWakeSubmitOutcome> {
   if (attempt.outcome) return attempt.outcome;
+  if (Date.now() >= attempt.deadlineAt) return { state: 'expired' };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const waitUntil = Date.now() + waitMs;
+  const tick = (): void => {
+    const now = Date.now();
+    if (now >= attempt.deadlineAt) {
+      resolve({ state: 'expired' });
+      return;
+    }
+    if (now >= waitUntil) {
+      resolve({ state: 'unconfirmed' });
+      return;
+    }
+    timer = setTimeout(tick, Math.min(waitUntil - now, attempt.deadlineAt - now));
+    timer.unref?.();
+  };
+  let resolve!: (outcome: NativeWakeSubmitOutcome) => void;
   try {
     return await Promise.race([
       attempt.settled,
-      new Promise<NativeWakeSubmitOutcome>(resolve => {
-        timer = setTimeout(() => resolve({ state: 'unconfirmed' }), waitMs);
+      new Promise<NativeWakeSubmitOutcome>(res => {
+        resolve = res;
+        timer = setTimeout(tick, waitMs);
         timer.unref?.();
       }),
     ]);
@@ -5069,11 +5103,19 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     const owner = ds.managedTurnOrigin;
     // The hook repeats one id for every retry of the same wake, so a retry
     // joins the attempt already on the wire instead of re-sending it. An older
-    // hook that sends no id gets one per request, as before.
-    const wakeRequestId = typeof body?.nativeWakeRequestId === 'string'
-      && /^[a-f0-9]{32}$/.test(body.nativeWakeRequestId)
-      ? body.nativeWakeRequestId
-      : randomBytes(16).toString('hex');
+    // hook that sends no id gets one per request, as before. A present but
+    // malformed id must not be silently replaced: retries would then mint new
+    // ids and send the same wake more than once.
+    let wakeRequestId: string;
+    if (Object.prototype.hasOwnProperty.call(body, 'nativeWakeRequestId')) {
+      if (typeof body.nativeWakeRequestId !== 'string'
+        || !/^[a-f0-9]{32}$/.test(body.nativeWakeRequestId)) {
+        return blockedNativeWake('native_wake_invalid_request');
+      }
+      wakeRequestId = body.nativeWakeRequestId;
+    } else {
+      wakeRequestId = randomBytes(16).toString('hex');
+    }
     const attemptKey = `${params.sessionId}:${wakeRequestId}`;
     pruneNativeWakeAttempts(Date.now());
     const payloadIdentity = {
@@ -5092,6 +5134,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
         worker: w,
         generation,
         owner,
+        ownerSnapshot: owner ? { ...owner } : undefined,
         ...payloadIdentity,
         // A legacy hook has no retry after its first 503. All of its work
         // expires after that response window instead of running after exit 2.
@@ -5106,7 +5149,8 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
       });
       nativeWakeAttempts.set(attemptKey, attempt);
     }
-    const outcome = await awaitNativeWakeOutcome(attempt, NATIVE_WAKE_SYNC_WAIT_MS);
+    const outcome = await awaitNativeWakeOutcome(
+      attempt, Math.max(0, Math.min(NATIVE_WAKE_SYNC_WAIT_MS, attempt.deadlineAt - Date.now())));
     const attemptDs = attempt.session;
     const currentWorker = (): boolean => isCurrentNativeWakeWorker(attempt);
     if (outcome.state === 'unconfirmed') {
@@ -5123,11 +5167,20 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     }
     const disposition = outcome.disposition;
     const attemptOwner = attempt.owner;
-    const oldOriginIsLive = (): boolean => !!attemptOwner?.turnId
-      && attemptDs.managedTurnOrigin === attemptOwner
-      && attemptDs.managedTurnOrigin.turnId === attemptOwner.turnId
-      && attemptDs.managedTurnOrigin.capability === attemptOwner.capability;
-    if (disposition === 'stale' || (disposition === 'retained' && !oldOriginIsLive())) {
+    const attemptOwnerSnapshot = attempt.ownerSnapshot;
+    const exactOriginIsLive = (): boolean => {
+      const current = attemptDs.managedTurnOrigin;
+      if (current !== attemptOwner) return false;
+      if (!attemptOwnerSnapshot) return current === undefined;
+      return current?.turnId === attemptOwnerSnapshot.turnId
+        && current.capability === attemptOwnerSnapshot.capability
+        && current.dispatchAttempt === attemptOwnerSnapshot.dispatchAttempt
+        && current.policyCapability === attemptOwnerSnapshot.policyCapability;
+    };
+    const oldOriginIsLive = (): boolean => !!attemptOwner?.turnId && exactOriginIsLive();
+    if (disposition === 'stale'
+      || (disposition === 'retained' && !oldOriginIsLive())
+      || (disposition === 'ordinary' && !exactOriginIsLive())) {
       return blockedNativeWake('native_wake_owner_changed');
     }
     if (disposition === 'revoked' && attemptOwner?.turnId) {
@@ -5143,7 +5196,7 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
       }
       // A successor (or a rotated turn-bearing capability) is not proof that
       // the old wake became callerless. Releasing it could run A under B's turn.
-      if (attemptDs.managedTurnOrigin && !isPolicyOnlyRevocationResidue(attemptDs.managedTurnOrigin, attemptOwner)) {
+      if (attemptDs.managedTurnOrigin && !isPolicyOnlyRevocationResidue(attemptDs.managedTurnOrigin, attemptOwnerSnapshot)) {
         return blockedNativeWake('native_wake_owner_changed');
       }
     }
@@ -17517,6 +17570,7 @@ ipcRoute('GET', '/api/bot-default-oncall', requireBoundBot(async (_req, res) => 
     costDisplaySupported: cliSupportsNativeUsage(cliId) || cliId === 'remote-runner',
     usageQuotaSupported,
     disableStreamingCard: cardPrefs.disableStreamingCard,
+    ...mermaidSettings(cardPrefs),
     replyCardMode: cardPrefs.replyCardMode,
     hiddenStreamingCardButtons: cardPrefs.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: cardPrefs.streamingCardFoldedLayout,
@@ -17786,10 +17840,16 @@ ipcRoute('PUT', '/api/bot-quota-fallback-chain', requireBoundBot(async (req, res
   }
 }, NOT_BOUND_BODY.okFalse));
 
+// Fixed-input local smoke test. Never render request data or upload a test image.
+ipcRoute('POST', '/api/bot-mermaid-check', requireBoundBot(async (_req, res) => {
+  const result = await checkMermaidDependencies(config.session.dataDir);
+  jsonRes(res, 200, { ok: true, ...result });
+}));
+
 // Per-bot card-behaviour toggles. Body may carry any subset of booleans; only
 // present keys are applied.
 ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
-  const body = await readJsonBodyOrBadJson<{
+  const body = await readJsonBodyOrBadJson<MermaidInput & {
     replyFooterEnabled?: unknown;
     replyFooterBrand?: unknown;
     replyFooterConsole?: unknown;
@@ -17800,6 +17860,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     replyFooterTemplate?: unknown;
     replyFooterRecipients?: unknown;
     replyFooterSession?: unknown;
+    replyFooterContextSharing?: unknown;
     replyFooterVoice?: unknown;
     replyFooterCompact?: unknown;
     showReplyTiming?: unknown;
@@ -17830,7 +17891,9 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
   }>(req, res);
   if (body === BAD_JSON) return;
 
-  const patch: Omit<ReplyFooterPreferences, 'replyFooterTemplate'> & {
+  const diagrams = body && mermaidPatch(body);
+  if (!diagrams) return jsonRes(res, 400, { ok: false, error: 'invalid_mermaid_settings' });
+  const patch: Omit<ReplyFooterPreferences, 'replyFooterTemplate'> & Partial<MermaidSettings> & {
     replyFooterTemplate?: string | null;
     showReplyTiming?: boolean;
     thinkingCardToolResult?: boolean;
@@ -17893,6 +17956,7 @@ ipcRoute('PUT', '/api/bot-card-prefs', requireBoundBot(async (req, res) => {
     }
     patch.costDisplay = body.costDisplay;
   }
+  Object.assign(patch, diagrams);
   if (body.replyCardMode !== undefined) {
     if (body.replyCardMode !== 'legacy' && body.replyCardMode !== 'unified') {
       return jsonRes(res, 400, { ok: false, error: 'invalid_reply_card_mode' });

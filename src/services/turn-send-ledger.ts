@@ -45,11 +45,20 @@ export interface TurnSendLedgerKey {
   dispatchAttempt?: number;
 }
 
+interface StandaloneCard { content: string; uuid: string }
+export interface TurnSendDispatchContext {
+  reusedPublication: boolean;
+  standaloneCard?: StandaloneCard;
+  /** Synchronous, under the same execution lock as dispatch. */
+  checkpointCard(card: StandaloneCard): void;
+  checkRetryWindow(): void;
+}
+
 export interface TurnSendLedgerRecord extends TurnSendLedgerKey {
   version: 1;
   /** A provider call may have committed before its response/receipt was saved.
    * Shared by explicit sends and the opted-in ordinary bridge publisher. */
-  publication?: { fingerprint: string; providerUuid: string; startedAtMs: number; scheduleResultEventAtMs?: number };
+  publication?: { fingerprint: string; providerUuid: string; startedAtMs: number; scheduleResultEventAtMs?: number; standaloneCard?: StandaloneCard };
   /** Definite no-side-effect rejection of one scheduled per-target publication.
    * Unlike the aggregate failure sidecar, this survives beside older completed
    * content keys and orders exactly against their deliveredAtMs event times. */
@@ -406,8 +415,14 @@ export class TurnSendLedger {
     }
     const sequence = record.nonIdempotentSequence;
     if (record.publication && (!/^[a-f0-9]{64}$/.test(record.publication.fingerprint)
+      || typeof record.publication.providerUuid !== 'string'
       || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.providerUuid)
       || !Number.isFinite(record.publication.startedAtMs)
+      || (record.publication.standaloneCard !== undefined
+        && (typeof record.publication.standaloneCard?.content !== 'string'
+          || !record.publication.standaloneCard.content
+          || typeof record.publication.standaloneCard.uuid !== 'string'
+          || !/^[A-Za-z0-9_-]{1,50}$/.test(record.publication.standaloneCard.uuid)))
       || (record.publication.scheduleResultEventAtMs !== undefined
         && (!Number.isSafeInteger(record.publication.scheduleResultEventAtMs)
           || record.publication.scheduleResultEventAtMs <= 0)))) {
@@ -915,7 +930,7 @@ export class TurnSendLedger {
     key: TurnSendLedgerKey,
     kind: TurnSendKind,
     renderedContent: string,
-    dispatch: (providerUuid?: string, context?: { reusedPublication: boolean }) => Promise<string>,
+    dispatch: (providerUuid?: string, context?: TurnSendDispatchContext) => Promise<string>,
     options: { fenced?: boolean; providerUuid?: string; reuseExistingFinal?: boolean; sentAtMs?: number; marker?: TurnSendLedgerMarkerSource; beforeDispatch?: () => void; noSideEffect?: (error: unknown) => boolean; resolveSettledAbsorbedTurnIds?: () => string[] | undefined; absorbedSettlementIneligible?: boolean; legacyRenderedContent?: string; identityInput?: TurnRequestIdentityInput; scheduleResultEventAtMs?: number } = {},
   ): Promise<TurnSendLedgerResult> {
     if (options.scheduleResultEventAtMs !== undefined
@@ -1080,8 +1095,25 @@ export class TurnSendLedger {
       }
       const sentAtMs = record.publication?.startedAtMs ?? Date.now();
       let messageId: string;
-      try { messageId = await dispatch(providerUuid, { reusedPublication: !!publication }); }
-      catch (error) {
+      try {
+        messageId = await dispatch(providerUuid, kind !== 'final' ? undefined : {
+          reusedPublication: !!publication,
+          standaloneCard: publication?.standaloneCard,
+          checkpointCard: card => {
+            // Only the first attempt can select a new layout. On recovery even
+            // a definite refusal cannot disprove an earlier lost receipt.
+            if (publication || !providerUuid || !card.content || typeof card.uuid !== 'string' || !/^[A-Za-z0-9_-]{1,50}$/.test(card.uuid)) {
+              throw new FinalPublicationUnknownError();
+            }
+            record.publication ??= { fingerprint, providerUuid, startedAtMs: sentAtMs };
+            record.publication.standaloneCard = card;
+            this.write(key, record);
+          },
+          checkRetryWindow: () => {
+            if (record.publication) this.assertPublicationRetry(record.publication);
+          },
+        });
+      } catch (error) {
         if (record.publication && options.noSideEffect?.(error)) {
           // A rejection proves this call had no effect, not that an earlier
           // timed-out call was rejected. Preserve the earlier uncertainty.

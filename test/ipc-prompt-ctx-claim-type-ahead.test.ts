@@ -134,16 +134,19 @@ function nativeWakeWorker(
   return { ds: ds as unknown as import('../src/core/types.js').DaemonSession, worker, sent, sentAt };
 }
 
-async function delayedRetainedRetry(
+async function delayedNativeWakeRetry(
   sessionId: string,
   requestId: string,
   beforeRetry: (fixture: ReturnType<typeof nativeWakeWorker>) => void,
+  disposition: 'retained' | 'ordinary' = 'retained',
+  initiallyOwnerless = false,
 ): Promise<{ retry: Response; fixture: ReturnType<typeof nativeWakeWorker> }> {
   await ensureClaimServer();
   vi.useFakeTimers();
   let announceSend!: () => void;
   const sent = new Promise<void>(resolve => { announceSend = resolve; });
   const fixture = nativeWakeWorker(sessionId, () => undefined, announceSend);
+  if (initiallyOwnerless) fixture.ds.managedTurnOrigin = undefined;
   const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
   const firstPending = claim(sessionId, NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], requestId, deadlineAt);
   await sent;
@@ -163,7 +166,7 @@ async function delayedRetainedRetry(
   const retryPending = claim(sessionId, NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], requestId, deadlineAt);
   await retryLookup;
   fixture.worker.emit('message', {
-    type: 'prompt_submitted_processed', requestId, disposition: 'retained',
+    type: 'prompt_submitted_processed', requestId, disposition,
   });
   const retry = await retryPending;
   return { retry, fixture };
@@ -350,6 +353,27 @@ it('expires a legacy queued wake instead of sending it after the one-shot hook h
   expect(sent).toHaveLength(1);
 });
 
+// A wake queued behind one that never acknowledges must not be sent after the
+// hook that asked for it already blocked it: the CLI runs nothing for it, so a
+// worker told to start it would record a phantom episode.
+it('never sends a queued wake after the asking hook ran out of budget', async () => {
+  // Start the server before choosing the deadline: claim() otherwise lazily
+  // starts it and can spend the whole short test budget before the request.
+  setIpcAuthSecret(HOST_SECRET);
+  handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+  const { sent } = nativeWakeWorker('native-wake-expired-budget', () => undefined);
+  const deadline = Date.now() + 300;
+
+  const [first, second] = await Promise.all([
+    claim('native-wake-expired-budget', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'd'.repeat(32), deadline),
+    claim('native-wake-expired-budget', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'e'.repeat(32), deadline),
+  ]);
+  expect(first.status).toBe(503);
+  expect(second.status).toBe(503);
+  expect(await second.json()).toMatchObject({ error: 'native_wake_attempt_expired' });
+  expect(sent.map(message => message.nativeWake?.requestId)).toEqual(['d'.repeat(32)]);
+});
+
 it.each([
   { wakeCount: 2, lastAckDelayMs: 30 },
   { wakeCount: 3, lastAckDelayMs: 30 },
@@ -483,7 +507,7 @@ it('never sends a queued wake to its old worker after a replacement has refused 
 });
 
 it('rejects an old retained ACK after the owner changes to a successor', async () => {
-  const { retry, fixture } = await delayedRetainedRetry('native-wake-retry-owner-change', '5'.repeat(32), ({ ds }) => {
+  const { retry, fixture } = await delayedNativeWakeRetry('native-wake-retry-owner-change', '5'.repeat(32), ({ ds }) => {
     ds.managedTurnOrigin = { turnId: 'om_successor', capability: 'b'.repeat(64) };
   });
   expect(retry.status).toBe(503);
@@ -491,8 +515,33 @@ it('rejects an old retained ACK after the owner changes to a successor', async (
   expect(fixture.sent).toHaveLength(1);
 });
 
+it('rejects an old ordinary ACK after the owner changes to a successor', async () => {
+  const { retry, fixture } = await delayedNativeWakeRetry('native-wake-retry-ordinary-owner-change', 'f'.repeat(32), ({ ds }) => {
+    ds.managedTurnOrigin = { turnId: 'om_successor', capability: 'b'.repeat(64) };
+  }, 'ordinary');
+  expect(retry.status).toBe(503);
+  expect(await retry.json()).toMatchObject({ error: 'native_wake_owner_changed' });
+  expect(fixture.sent).toHaveLength(1);
+});
+
+it('rejects an ordinary ACK when an ownerless session becomes managed', async () => {
+  const { retry } = await delayedNativeWakeRetry('native-wake-retry-ownerless-to-managed', 'e'.repeat(32), ({ ds }) => {
+    ds.managedTurnOrigin = { turnId: 'om_new_owner', capability: 'b'.repeat(64) };
+  }, 'ordinary', true);
+  expect(retry.status).toBe(503);
+  expect(await retry.json()).toMatchObject({ error: 'native_wake_owner_changed' });
+});
+
+it('allows an ordinary ACK while an ownerless session stays ownerless', async () => {
+  const { retry } = await delayedNativeWakeRetry(
+    'native-wake-retry-ownerless-stable', 'd'.repeat(32), () => {}, 'ordinary', true,
+  );
+  expect(retry.status).toBe(200);
+  expect(await retry.json()).toEqual({ ok: true });
+});
+
 it('rejects an ABA owner replacement even when turn id and capability return to the same values', async () => {
-  const { retry, fixture } = await delayedRetainedRetry('native-wake-retry-owner-aba', '6'.repeat(32), ({ ds }) => {
+  const { retry, fixture } = await delayedNativeWakeRetry('native-wake-retry-owner-aba', '6'.repeat(32), ({ ds }) => {
     const original = ds.managedTurnOrigin!;
     ds.managedTurnOrigin = { turnId: 'om_intermediate', capability: 'b'.repeat(64) };
     ds.managedTurnOrigin = { ...original };
@@ -503,7 +552,7 @@ it('rejects an ABA owner replacement even when turn id and capability return to 
 });
 
 it('does not accept an old worker ACK after same-generation worker replacement', async () => {
-  const { retry, fixture } = await delayedRetainedRetry('native-wake-retry-worker-change', '7'.repeat(32), ({ ds }) => {
+  const { retry, fixture } = await delayedNativeWakeRetry('native-wake-retry-worker-change', '7'.repeat(32), ({ ds }) => {
     ds.worker = Object.assign(new EventEmitter(), {
       connected: true, killed: false, send: vi.fn(),
     }) as unknown as import('../src/core/types.js').DaemonSession['worker'];
@@ -514,7 +563,7 @@ it('does not accept an old worker ACK after same-generation worker replacement',
 });
 
 it('does not accept an old generation ACK after a generation change on the same worker handle', async () => {
-  const { retry, fixture } = await delayedRetainedRetry('native-wake-retry-generation-change', '8'.repeat(32), ({ ds }) => {
+  const { retry, fixture } = await delayedNativeWakeRetry('native-wake-retry-generation-change', '8'.repeat(32), ({ ds }) => {
     ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
   });
   expect(retry.status).toBe(503);
@@ -587,6 +636,16 @@ it('rejects a native wake deadline beyond the bounded queue window before sendin
   );
   expect(res.status).toBe(503);
   expect(await res.json()).toMatchObject({ error: 'native_wake_invalid_request' });
+  expect(sent).toHaveLength(0);
+});
+
+it('rejects a malformed request id instead of minting a new id per retry', async () => {
+  const { sent } = nativeWakeWorker('native-wake-invalid-id', () => undefined);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await claim('native-wake-invalid-id', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'not-a-request-id');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'native_wake_invalid_request' });
+  }
   expect(sent).toHaveLength(0);
 });
 
