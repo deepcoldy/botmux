@@ -328,7 +328,16 @@ function listRow(input: InteractiveTaskBoardInput, entry: InteractiveTaskBoardEn
   const meta = [item.stage ? lineText(item.stage, 50) : '', duration(item, input.now, input.locale),
     entry.item.hasDraft ? (en ? 'draft' : '有草稿') : '', stepSummary(entry.item, input.locale)].filter(Boolean).join(' · ');
   const title = noticeMarkdownLink(`#${item.seq} ${oneLine(item.title)}`, safeUrl(entry.itemUrl));
-  const left = markdown(`**${position}. ${title}**\n<text_tag color='${item.state === 'decide' || item.state === 'accept' ? 'orange' : ended(item.state) ? 'grey' : 'blue'}'>${text(state, 30)}</text_tag> ${meta}`);
+  // Preserve the legacy Topics column: the list still needs one-click jump to the source thread.
+  const topicLine = entry.links
+    .filter(link => link.kind === 'thread' && /^oc_[\w-]{1,128}\/omt_[\w-]{1,128}$/.test(link.ref))
+    .map(link => ({ link, url: safeUrl(link.url) }))
+    .filter((candidate): candidate is { link: RenderedBoardLink; url: string } => !!candidate.url)
+    .filter((candidate, index, all) => all.findIndex(other => other.link.ref === candidate.link.ref) === index)
+    .slice(0, 2)
+    .map(({ link, url }) => noticeMarkdownLink(clip(oneLine(link.text || link.label || link.ref), 40), url))
+    .join(' · ');
+  const left = markdown(`**${position}. ${title}**\n<text_tag color='${item.state === 'decide' || item.state === 'accept' ? 'orange' : ended(item.state) ? 'grey' : 'blue'}'>${text(state, 30)}</text_tag> ${meta}${topicLine ? `\n${topicLine}` : ''}`);
   const openChildren = entry.openDescendants ?? entry.item.children?.filter(child => !ended(child.state)).length
     ?? Math.max(0, (entry.item.childStats?.total ?? 0) - (entry.item.childStats?.done ?? 0) - (entry.item.childStats?.closed ?? 0));
   const controls: El[] = [button(input, en ? 'Details' : '详情', 'detail', { seq: item.seq })];

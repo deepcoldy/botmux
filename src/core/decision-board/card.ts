@@ -2632,7 +2632,14 @@ export class TaskBoardCard {
           const child = store.getItem(app, seq);
           return !!child && child.state !== 'done' && child.state !== 'closed';
         }).length;
-        detail = { ...found, links, ...target, openDescendants, closeTree: boardSubtreeFingerprint(subtree) };
+        detail = {
+          ...found,
+          links,
+          ...(target.url ? { itemUrl: target.url } : {}),
+          ...(target.appLink ? { appLink: target.appLink } : {}),
+          openDescendants,
+          closeTree: boardSubtreeFingerprint(subtree),
+        };
       }
     }
     const card = buildInteractiveTaskBoardCard({

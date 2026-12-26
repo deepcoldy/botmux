@@ -131,6 +131,18 @@ describe('interactive task board actions', () => {
     expect(values(recovered, 'detail').length).toBeGreaterThan(0);
   });
 
+  it('keeps the Dashboard deep link on detail cards through production link deps', async () => {
+    add('Dashboard link');
+    await service.taskBoardCard!.refresh();
+    const detail = openDetail(1).card;
+    const openUrlBehaviors = nodes(detail)
+      .filter((node: any) => node.tag === 'button')
+      .flatMap((node: any) => (node.behaviors ?? []).filter((behavior: any) => behavior.type === 'open_url'));
+    const dashboard = openUrlBehaviors.find((behavior: any) => behavior.default_url?.includes('/board/cli_interactive/1'));
+    expect(dashboard).toMatchObject({ default_url: 'https://dash.example/board/cli_interactive/1' });
+    expect(JSON.stringify(detail)).toContain('在 Dashboard 打开');
+  });
+
   it('resets a reposted bottom card to the list while refresh retains detail', async () => {
     add('One');
     await service.taskBoardCard!.refresh();
