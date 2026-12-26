@@ -16,7 +16,7 @@ export interface PrivateTmuxKillResult {
 export type KillPrivateTmuxServerFn = (
   tmux: string,
   socket: string,
-  options?: { env?: NodeJS.ProcessEnv; registryRoot?: string },
+  options?: { env?: NodeJS.ProcessEnv; registryRoot?: string; close?: boolean },
 ) => PrivateTmuxKillResult;
 
 /**
@@ -68,6 +68,7 @@ export function cleanupPrivateTmuxRoot(
     const existedBefore = exists(socket);
     const result = killServer('tmux', socket, {
       env,
+      close: true,
       ...(registryRoot ? { registryRoot } : {}),
     });
     const unproven = result.tmuxFailed.length > 0 || (existedBefore && !result.ok);

@@ -650,7 +650,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     const first = reapRegisteredTestProcesses(dir, { tmux: realTmux! });
     expect(first.tmuxFailed).toEqual([]);
 
-    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'true'], {
+    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'sleep 30'], {
       encoding: 'utf8',
       env,
       timeout: 15_000,
@@ -688,7 +688,7 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(begun.ok).toBe(true);
     rmSync(socketRoot, { recursive: true, force: true });
 
-    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'true'], {
+    const run = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'sleep 30'], {
       encoding: 'utf8',
       env,
       timeout: 15_000,
@@ -701,6 +701,91 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     // The registry-wide marker primitive is independently usable by the sweep.
     const registryClosing = beginRegistryClosing(registry);
     expect(registryClosing.ok).toBe(true);
+  });
+
+  it('stop/reap leaves the socket reusable, while explicit close blocks later starts', () => {
+    // Kimi review 6511082301: cold-resume generations restart on the same
+    // socket. A stop/reap must not leave a closing marker; only close:true
+    // (final root deletion) rejects the next writer.
+    const dir = root('/tmp/bmx-reaper-reuse-');
+    const socket = join(dir, 'tmux-0', 'default');
+    const serverLog = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(serverLog, '');
+    const shim = join(dir, 'tmux-shim');
+    writeFileSync(
+      shim,
+      tmuxFenceShimScript(realTmux!, [], join(dir, 'denied.log'), serverLog),
+      { mode: 0o755 },
+    );
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: serverLog, TMUX: undefined, TMUX_PANE: undefined };
+    const startServerViaShim = () => spawnSync(
+      shim, ['-S', socket, 'new-session', '-d', '-s', 'gen', 'sleep 30'],
+      { encoding: 'utf8', env, timeout: 15_000 },
+    );
+
+    const pid = startServer(socket);
+    const stopped = killPrivateTmuxServerSettled(realTmux!, socket, { env, registryRoot: dir });
+    expect(stopped.tmuxFailed).toEqual([]);
+    expect(processExited(pid)).toBe(true);
+
+    const reused = startServerViaShim();
+    expect(reused.status, reused.stderr).toBe(0);
+    const alive = spawnSync(realTmux!, ['-S', socket, 'display-message', '-p', '#{pid}'], { encoding: 'utf8', env });
+    expect(alive.status).toBe(0);
+
+    const closed = killPrivateTmuxServerSettled(realTmux!, socket, { env, registryRoot: dir, close: true });
+    expect(closed.tmuxFailed).toEqual([]);
+    const blocked = startServerViaShim();
+    expect(blocked.status, blocked.stderr).not.toBe(0);
+    expect(String(blocked.stderr)).toContain('refusing a late tmux start');
+    killPrivateTmuxServer(realTmux!, socket, { env });
+  });
+
+  it('registry closing covers nested bmxt-* registries and survives root deletion', () => {
+    // Kimi review 6511091440: nested writers use their own SERVER_LOG; the
+    // tombstone must be written for every nested registry and stay outside the
+    // deleted root so a writer after rm -rf is still rejected.
+    const rootDir = root('/tmp/bmx-reaper-nested-closing-');
+    const nestedDir = join(rootDir, 'bmxt-child');
+    mkdirSync(nestedDir, { recursive: true });
+    const topLog = join(rootDir, TMUX_SERVER_LOG_BASENAME);
+    const nestedLog = join(nestedDir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(topLog, '');
+    writeFileSync(nestedLog, '');
+    // Shim lives outside rootDir so deleting the root does not remove the
+    // executable under test (mirrors the production delayed-binder fixture).
+    const binDir = root('/tmp/bmx-reaper-nested-bin-');
+    const shim = join(binDir, 'tmux');
+    const socket = join(nestedDir, 'tmux-0', 'nested');
+    writeFileSync(
+      shim,
+      tmuxFenceShimScript(realTmux!, [], join(binDir, 'denied.log'), nestedLog),
+      { mode: 0o755 },
+    );
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: nestedLog, TMUX: undefined, TMUX_PANE: undefined };
+
+    const begun = beginRegistryClosing(rootDir);
+    expect(begun.ok).toBe(true);
+
+    const rejectedRun = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late', 'sleep 30'], {
+      encoding: 'utf8', env, timeout: 15_000,
+    });
+    expect(rejectedRun.status, rejectedRun.stderr).not.toBe(0);
+    expect(String(rejectedRun.stderr)).toContain('refusing a late tmux start');
+
+    // While the root still exists, the sweep enumerates the nested registry and
+    // reads its external rejection evidence.
+    const drained = drainRegistryWriters(rootDir);
+    expect(drained.rejections.length).toBeGreaterThan(0);
+
+    // The external tombstone survives deletion of the whole root (including the
+    // nested registry); a writer after rm is still rejected.
+    rmSync(rootDir, { recursive: true, force: true });
+    expect(existsSync(rootDir)).toBe(false);
+    const afterDelete = spawnSync(shim, ['-S', socket, 'new-session', '-d', '-s', 'late2', 'sleep 30'], {
+      encoding: 'utf8', env, timeout: 15_000,
+    });
+    expect(afterDelete.status, afterDelete.stderr).not.toBe(0);
   });
 
   it('corroborates inspection_unknown in the root sweep before keeping the fence', () => {

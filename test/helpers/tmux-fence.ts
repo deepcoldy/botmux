@@ -5,10 +5,9 @@ import {
   reapRegisteredTestProcesses,
   SANDBOX_SCRIPT_LOG_BASENAME,
   TMUX_CLOSING_DIRNAME,
-  TMUX_REGISTRY_CLOSING_BASENAME,
-  TMUX_REGISTRY_REJECT_BASENAME,
   TMUX_SERVER_LOG_BASENAME,
   TMUX_WRITER_LOCK_BASENAME,
+  tmuxClosingStateDir,
 } from '../../scripts/test-process-reaper.mjs';
 
 export { TMUX_SERVER_LOG_BASENAME } from '../../scripts/test-process-reaper.mjs';
@@ -181,8 +180,7 @@ DENY_LOG=${shellSingleQuote(denyLog)}
 SERVER_LOG=${shellSingleQuote(serverLog)}
 CLOSING_DIRNAME=${shellSingleQuote(TMUX_CLOSING_DIRNAME)}
 WRITER_LOCK_BASENAME=${shellSingleQuote(TMUX_WRITER_LOCK_BASENAME)}
-REGISTRY_CLOSING_BASENAME=${shellSingleQuote(TMUX_REGISTRY_CLOSING_BASENAME)}
-REGISTRY_REJECT_BASENAME=${shellSingleQuote(TMUX_REGISTRY_REJECT_BASENAME)}
+CLOSING_STATE_DIR=${shellSingleQuote(tmuxClosingStateDir(process.env))}
 HOST_DIRS=${shellSingleQuote(hostDirs.join('\n'))}
 # Per-namespace fixtures must not register namespace-local pids in the host
 # reaper's log. Honour the override ONLY with the explicit namespace marker;
@@ -309,8 +307,9 @@ start_monitored_client() {
   # (targeted cleanup) rejects a late start without exec'ing the real server.
   registry_dir=$(dirname "$SERVER_LOG")
   writer_lock="$registry_dir/$WRITER_LOCK_BASENAME"
-  registry_closing="$registry_dir/$REGISTRY_CLOSING_BASENAME"
-  registry_reject="$registry_dir/$REGISTRY_REJECT_BASENAME"
+  registry_key=$(printf '%s' "$registry_dir" | tr -c 'A-Za-z0-9' '_')
+  registry_closing="$CLOSING_STATE_DIR/$registry_key.closing"
+  registry_reject="$CLOSING_STATE_DIR/$registry_key.rejected"
   socket_key=$(printf '%s' "$socket" | tr -c 'A-Za-z0-9' '_')
   socket_closing="$registry_dir/$CLOSING_DIRNAME/s-$socket_key"
   socket_reject="$socket_closing.rejected"

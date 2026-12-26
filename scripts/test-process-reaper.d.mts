@@ -131,22 +131,24 @@ export declare function classifyPresentInodes(
 ): void;
 export declare const TMUX_CLOSING_DIRNAME: string;
 export declare const TMUX_WRITER_LOCK_BASENAME: string;
-export declare const TMUX_REGISTRY_CLOSING_BASENAME: string;
-export declare const TMUX_REGISTRY_REJECT_BASENAME: string;
+export declare function tmuxClosingStateDir(env?: NodeJS.ProcessEnv): string;
+export declare function tmuxRegistryClosingKey(registryDir: string): string;
 export declare function beginRegistryClosing(
   root: string,
   timeoutMs?: number,
-): { ok: boolean; reason?: string; lock?: string };
+  env?: NodeJS.ProcessEnv,
+): { ok: boolean; reason?: string };
 export declare function beginSocketClosing(
   root: string,
   socket: string,
   timeoutMs?: number,
 ): { ok: boolean; reason?: string; lock?: string };
-export declare function readRegistryRejections(root: string): string[];
+export declare function readRegistryRejections(root: string, env?: NodeJS.ProcessEnv): string[];
 export declare function readSocketRejections(root: string, socket: string): string[];
 export declare function drainRegistryWriters(
   root: string,
   timeoutMs?: number,
+  env?: NodeJS.ProcessEnv,
 ): { ok: boolean; reason?: string; rejections: string[] };
 export declare function drainSocketWriters(
   root: string,
