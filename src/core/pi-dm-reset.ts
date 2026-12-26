@@ -6,12 +6,10 @@ export const PI_DM_RESET_COMMAND = '/new';
 export interface PiDmResetConfigLike {
   /** Opt-in: flat DM `/new` is a controlled Pi context reset. */
   piDmReset?: boolean;
-  /** Compatibility alias for configs written before the final field name. */
-  piDmNewSession?: boolean;
 }
 
 export function isPiDmResetEnabled(config: PiDmResetConfigLike | undefined | null): boolean {
-  return config?.piDmReset === true || config?.piDmNewSession === true;
+  return config?.piDmReset === true;
 }
 
 /** True for `/new` and its argument/multiline shapes, so the controlled gate

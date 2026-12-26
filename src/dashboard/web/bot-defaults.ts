@@ -951,6 +951,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
   summaryMemory?: boolean;
   summaryMemoryPath?: string;
   p2pMode?: string;
+  /** Pi 连续私聊受控 /new 重置（默认关，仅 pi + chat 模式生效）。 */
+  piDmReset?: boolean;
   /** 最终回复投递方式的**生效值**（显式配置，否则按 CLI 缺省）。'transcript' = daemon
    *  从 CLI 转写自动取最终回复，模型不再被要求 botmux send；'send' = 模型自己 botmux send。 */
   topicUnavailablePolicy?: 'legacy' | 'stop';

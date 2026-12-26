@@ -79,6 +79,7 @@ const EXPECTED: ReadonlyArray<readonly [ProxyMethod, string, string, string]> = 
   ['POST', '/api/bots/cli_a/session-group-tag-auth', '/api/session-group-tag-auth', 'raw'],
   ['PUT', '/api/bots/cli_a/session-group-tag-config', '/api/session-group-tag-config', 'raw'],
   ['PUT', '/api/bots/cli_a/p2p-mode', '/api/bot-p2p-mode', 'raw'],
+  ['PUT', '/api/bots/cli_a/pi-dm-reset', '/api/bot-pi-dm-reset', 'raw'],
   ['PUT', '/api/bots/cli_a/envelope-injection', '/api/bot-envelope-injection', 'raw'],
   ['PUT', '/api/bots/cli_a/prompt-injection', '/api/bot-prompt-injection', 'raw'],
   ['PUT', '/api/bots/cli_a/topic-unavailable-policy', '/api/bot-topic-unavailable-policy', 'raw'],

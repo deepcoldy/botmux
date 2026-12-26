@@ -9,6 +9,7 @@ import {
   type PiDmResetEvaluationInput,
 } from '../src/core/pi-dm-reset.js';
 import { sessionKey, type DaemonSession } from '../src/core/types.js';
+import { runSessionTurn } from '../src/core/session-turn-queue.js';
 import { setActiveSessionsRegistry } from '../src/core/worker-pool.js';
 import {
   __testOnly_activeSessions,
@@ -18,6 +19,7 @@ import {
 } from '../src/daemon.js';
 import { t as translate, localeForBot } from '../src/i18n/index.js';
 import * as sessionStore from '../src/services/session-store.js';
+import { loadWorkerPoolMessageHandlers } from './helpers/worker-pool-message-harness.js';
 
 const APP_ID = 'app-pi-dm-reset';
 const CHAT_ID = 'oc_pi_dm_reset';
@@ -52,12 +54,11 @@ function baseInput(overrides: Partial<PiDmResetEvaluationInput> = {}): PiDmReset
 }
 
 describe('Pi DM controlled reset admission (pure)', () => {
-  it('is opt-in via piDmReset (or the legacy piDmNewSession alias) and defaults off', () => {
+  it('is opt-in via piDmReset and defaults off', () => {
     expect(isPiDmResetEnabled(undefined)).toBe(false);
     expect(isPiDmResetEnabled({})).toBe(false);
     expect(isPiDmResetEnabled({ piDmReset: false })).toBe(false);
     expect(isPiDmResetEnabled({ piDmReset: true })).toBe(true);
-    expect(isPiDmResetEnabled({ piDmNewSession: true })).toBe(true);
     expect(PI_DM_RESET_COMMAND).toBe('/new');
   });
 
@@ -413,6 +414,23 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_busy'));
   });
 
+  it('rejects /new while a session turn is queued or running in the turn queue', async () => {
+    const { replySpy } = setupBot();
+    const ds = makePiDmSession();
+    registerSession(ds);
+    let releaseTurn: () => void = () => {};
+    const turn = runSessionTurn(ds.session.sessionId, () => new Promise<void>(resolve => { releaseTurn = resolve; }));
+    try {
+      const handled = await __testOnly_executeThreadSlash(threadSlashContext('om_pi_reset_turn_queue'));
+      expect(handled).toBe(true);
+      expect(ds.worker!.send).not.toHaveBeenCalled();
+      expect(replyLog(replySpy)).toContain(resetText('cmd.pi.reset_busy'));
+    } finally {
+      releaseTurn();
+      await turn;
+    }
+  });
+
   it('rejects a second /new while the first reset is awaiting persistence', async () => {
     const { replySpy } = setupBot();
     const ds = makePiDmSession();
@@ -474,5 +492,75 @@ describe('executeThreadSlash controlled Pi DM reset wiring', () => {
     expect(otherDs.session.sessionId).toBe('sess-pi-other');
     expect(otherDs.session.cliSessionId).toBe('pi_other_old');
     expect(otherDs.session.ownerOpenId).toBe('ou_other_owner');
+  });
+});
+
+describe('cli_session_id persistence observer bridge', () => {
+  function loadCliSessionIdHandler(
+    callbacks: {
+      onCliSessionIdPersisted?: (ds: unknown, context: unknown) => void;
+      onCliSessionIdPersistenceFailed?: (ds: unknown, context: unknown) => void;
+    },
+    updateSession: () => void = () => {},
+  ) {
+    const ds: any = {
+      larkAppId: APP_ID,
+      session: { sessionId: 'sess-pi-dm-reset', cliSessionId: 'pi_native_old', workerGeneration: 1 },
+      initConfig: undefined,
+    };
+    const handle = loadWorkerPoolMessageHandlers(['cli_session_id'], {
+      ds,
+      workerGeneration: 1,
+      effectiveCliId: 'pi',
+      isLocalCliOpenReady: () => false,
+      sessionStore: { updateSession },
+      recordOwnershipForDaemonSession: vi.fn(),
+      noteProjectAssociationChanged: vi.fn(),
+      managedAuxUiSuppressed: () => true,
+      syncAntigravityGroupTitle: vi.fn(),
+      callbacks,
+    });
+    return { ds, handle };
+  }
+
+  it('notifies onCliSessionIdPersisted only after the durable write succeeds', () => {
+    const persisted = vi.fn();
+    const failed = vi.fn();
+    const { ds, handle } = loadCliSessionIdHandler({
+      onCliSessionIdPersisted: persisted,
+      onCliSessionIdPersistenceFailed: failed,
+    });
+
+    handle({ type: 'cli_session_id', cliSessionId: 'pi_native_new' });
+
+    expect(persisted).toHaveBeenCalledTimes(1);
+    expect(persisted.mock.calls[0]![0]).toBe(ds);
+    expect(persisted.mock.calls[0]![1]).toMatchObject({
+      cliSessionId: 'pi_native_new',
+      previousCliSessionId: 'pi_native_old',
+      workerGeneration: 1,
+    });
+    expect(failed).not.toHaveBeenCalled();
+  });
+
+  it('notifies onCliSessionIdPersistenceFailed with the error and rethrows', () => {
+    const persisted = vi.fn();
+    const failed = vi.fn();
+    const error = new Error('disk full');
+    const updateSession = vi.fn(() => { throw error; });
+    const { handle } = loadCliSessionIdHandler({
+      onCliSessionIdPersisted: persisted,
+      onCliSessionIdPersistenceFailed: failed,
+    }, updateSession);
+
+    expect(() => handle({ type: 'cli_session_id', cliSessionId: 'pi_native_new' })).toThrow(error);
+    expect(persisted).not.toHaveBeenCalled();
+    expect(failed).toHaveBeenCalledTimes(1);
+    expect(failed.mock.calls[0]![1]).toMatchObject({
+      cliSessionId: 'pi_native_new',
+      previousCliSessionId: 'pi_native_old',
+      workerGeneration: 1,
+    });
+    expect((failed.mock.calls[0]![1] as { error: unknown }).error).toBe(error);
   });
 });

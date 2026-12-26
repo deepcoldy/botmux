@@ -39385,6 +39385,10 @@ interface PiDmResetPending {
 
 const piDmResetPending = new WeakMap<DaemonSession, PiDmResetPending>();
 const piDmResetInFlight = new WeakSet<DaemonSession>();
+// Bound on the native-id round trip after `/new`: Pi rotates in-process, its
+// transcript follow observes the new UUID and the daemon durably writes it.
+// Past this window the user gets a failure receipt; a late id still updates
+// the binding, so the next `/new` starts from the rotated session.
 const PI_DM_RESET_PERSIST_TIMEOUT_MS = 8_000;
 
 function piDmResetPendingMatches(ds: DaemonSession, pending: PiDmResetPending, cliSessionId: string): boolean {
@@ -39470,7 +39474,7 @@ function piDmResetSessionIdle(ds: DaemonSession): boolean {
 async function maybeHandlePiDmResetSlash(slash: ThreadSlashContext): Promise<boolean> {
   const {
     ctx, data, larkAppId, scope, anchor, replyRootId, parsed, resources, cmdContent,
-    routingChatId, chatType, chatId, senderOpenId, senderUnionId,
+    routingChatId, chatType, chatId, senderOpenId,
     isBotSenderType, isForeignBotSender, substituteTrigger,
   } = slash;
   const botCfg = getBot(larkAppId).config;

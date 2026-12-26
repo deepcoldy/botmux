@@ -488,6 +488,8 @@ export function botDefaultsPayload(bot: DashboardBotDescriptor, j?: any, error?:
       : null,
     messageQuotaDefaultLimit: typeof j?.messageQuotaDefaultLimit === 'number' ? j.messageQuotaDefaultLimit : null,
     p2pMode: j?.p2pMode === 'thread' ? 'thread' : j?.p2pMode === 'group' ? 'group' : 'chat',
+    // Pi 连续私聊受控 /new 重置开关（默认关）；仅 Pi + p2pMode=chat 下生效。
+    piDmReset: j?.piDmReset === true,
     // Read-only compatibility field for stale Dashboard chunks: hook injection is now default-on.
     envelopeInjection: 'auto',
     topicUnavailablePolicy: j?.topicUnavailablePolicy === 'stop' ? 'stop' : 'legacy',
@@ -567,6 +569,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
   larkBotDocumentDelivery: boolean | undefined;
   larkUserOwnerFallback: boolean | undefined;
   autoAvoidApproval: boolean | undefined;
+  piDmReset: boolean | undefined;
   docCommentEditPolicy: DocCommentEditPolicy | undefined;
   docCommentNotifyOwner: boolean | undefined;
   sessionKeyProof: boolean | undefined;
@@ -614,6 +617,7 @@ export function sparseOverridesFromRawBotConfig(rawEntry: any, audience?: BotPay
     // 默认开：显式 false 必须从这里带回，否则离线行会把已关闭的主人回退显示成开启。
     larkUserOwnerFallback: typeof rawEntry?.larkUserOwnerFallback === 'boolean' ? rawEntry.larkUserOwnerFallback : undefined,
     autoAvoidApproval: typeof rawEntry?.autoAvoidApproval === 'boolean' ? rawEntry.autoAvoidApproval : undefined,
+    piDmReset: typeof rawEntry?.piDmReset === 'boolean' ? rawEntry.piDmReset : undefined,
     docCommentEditPolicy: (() => {
       const p = parseDocCommentEditPolicy(rawEntry?.docCommentEditPolicy);
       return p && p !== 'owner' ? p : undefined;
