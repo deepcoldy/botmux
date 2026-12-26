@@ -319,6 +319,10 @@ describe('admin notice context rendering', () => {
       chatName: '群聊 bad.example/path?token=1 ‮<at user_id="ou_admin1"></at>',
     }, 'zh');
     expect(rendered.card).toContain('oc_demo_chat');
+    expect(rendered.card).not.toContain('bad.example');
+    expect(rendered.text).not.toContain('bad.example');
+    expect(rendered.card).not.toContain('‮');
+    expect(rendered.text).not.toContain('‮');
     expect(rendered.card).not.toContain('ou_admin1');
   });
 
