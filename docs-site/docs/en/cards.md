@@ -410,7 +410,7 @@ The same keys are available through `/botconfig set`, for example `/botconfig se
 | `replyCardMermaidMaxDiagrams` | 4 | 1–32 distinct diagrams per reply |
 | `replyCardMermaidTimeoutSeconds` | 10 | 1–60 seconds total, including uploads |
 | `replyCardMermaidCacheHours` | 168 | 0–720 hours. Set to 0 to bypass cache reads and writes |
-| `replyCardMermaidMaxWidth` | 360 | 278–580 px for Mermaid images in Feishu cards. Set to 0 for full width. If Feishu rejects the layout, BotMux retries once with the same images at full width. Click to preview. Width changes reuse cached images |
+| `replyCardMermaidMaxWidth` | 360 | 278–580 px for Mermaid images in Feishu cards. Set to 0 for full width. If Feishu rejects the layout, BotMux retries once with the same images at full width. Click to preview. Width changes reuse cached images. The durable primary outbox stores a single layout and always uses full-width images |
 
 A top-level `mermaid` fence becomes an inline PNG at the same position in the final Feishu reply. This covers ordinary `botmux send --response-kind final` replies, automatic forwarding and assistant answers synced from the Codex App. The original conversation, quoted question, progress messages and ordinary code stay intact. Custom cards and sessions with file sandboxing or read isolation are excluded.
 

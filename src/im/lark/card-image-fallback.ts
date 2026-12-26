@@ -28,6 +28,7 @@ export async function replyWithMermaidWidthFallback<T>(
   content: string,
   send: (body: string) => Promise<T>,
   state: ReplyImageState = { omitImages: false },
+  persistFullWidth?: (content: string) => void,
 ): Promise<T> {
   if (state.mermaidFullWidth) return send(fullWidthMermaidCard(content));
   try {
@@ -38,6 +39,9 @@ export async function replyWithMermaidWidthFallback<T>(
       || isInvalidImageKeyError(error) || isInvalidUserResourceLarkError(error)) throw error;
     const fallback = fullWidthMermaidCard(content);
     if (fallback === content) throw error;
+    // No await, logging, ownership check or second dispatch before the durable choice.
+    // A failed checkpoint must prevent sending an unrecorded variant.
+    persistFullWidth?.(fallback);
     state.mermaidFullWidth = true;
     logger.warn('Mermaid card layout rejected; retrying with full-width Markdown images');
     return send(fallback);
@@ -58,10 +62,13 @@ export async function replyWithImageFallback<T>(
   msgType: string | undefined,
   send: (content: string) => Promise<T>,
   state: ReplyImageState = { omitImages: false },
+  options?: { widthHandledByTransport: boolean },
 ): Promise<T> {
   if (msgType !== 'interactive') return send(content);
   if (state.omitImages) return send(applyImageFallback(content, state));
   try {
+    // Journals must downgrade the exact frozen transport, not a freshly rendered proposal.
+    if (options?.widthHandledByTransport) return await send(content);
     return await replyWithMermaidWidthFallback(content, send, state);
   } catch (error) {
     if (state.hadUncertainCardAttempt && (state.mermaidFullWidth || fullWidthMermaidCard(content) !== content)) {

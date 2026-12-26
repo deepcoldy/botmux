@@ -978,7 +978,90 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(markdown).toContain('**请选择：**');
   });
 
-  it.each(['bridge', 'local-turn', 'local-turn-headless'] as const)('retries rejected %s diagrams at full width before plain text', async kind => {
+  it.each(['journal', 'handoff', 'legacy-handoff'])('recovers a frozen Mermaid transport after interruption (%s)', async path => {
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const { buildCanonicalFinalReplyCard, fullWidthMermaidCard } = await import('../src/im/lark/md-card.js');
+    const ds = makeDs(); ds.larkAppId = 'cli_test'; ds.scope = 'thread'; ds.adoptedFrom = undefined;
+    getBot(ds.larkAppId).config.replyCardMode = 'legacy';
+    const directory = config.session.dataDir;
+    const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
+    // The current renderer no longer proposes a diagram. Only the recorded transport knows its key and layout.
+    const message = { ...finalOutputMsg(), turnId: 'om_mermaid', sessionId: ds.session.sessionId };
+    const limited = buildCanonicalFinalReplyCard({
+      markdown: 'Original\n\n![Mermaid](img_v3_original)', mermaidWidths: new Map([['img_v3_original', 360]]),
+    });
+    const full = fullWidthMermaidCard(limited);
+    const legacy = path === 'legacy-handoff';
+    const posts: Array<{ content: string; uuid: string }> = [];
+    const sessionReply = vi.fn(async (_anchor, content, _type, _appId, _turn, options) => {
+      await options.beforeWrite?.();
+      posts.push({ content, uuid: options.uuid });
+      if (!legacy && posts.length === 1) throw new Error('ErrCode: 10002; img mode is not supported (code: 230099)');
+      return 'om_recovered';
+    });
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => directory, getActiveCount: () => 1, closeSession: vi.fn() });
+    for (const first of legacy ? [false] : [true, false]) {
+      let active = true;
+      const owns = () => active;
+      // Stop as soon as the rejection is classified, before logging or entering the next send.
+      const state = first ? Object.defineProperty({ omitImages: false }, 'mermaidFullWidth', {
+        set() { active = false; throw new Error('interrupted at downgrade'); },
+      }) : { omitImages: false };
+      const complete = vi.fn();
+      if (path === 'journal') {
+        const journal = new OutputDeliveryJournal(directory, ds.larkAppId);
+        try {
+          const record = journal.accept(outputSnapshot(ds.larkAppId, message), {
+            kind: 'im', context: { target }, chatId: ds.chatId, chatType: ds.chatType,
+          });
+          const owner = journal.newOwner();
+          expect(journal.claim(record.id, owner)).toBe(true);
+          const control = { record, owns,
+            freezeTransport: (key: string, proposed: any) => journal.freezeTransport(record.id, owner, key,
+              first && key.endsWith(':images') ? { ...proposed, content: limited } : proposed),
+            readTransport: (key: string) => journal.readTransport(record.id, key),
+          };
+          deliver(ds, message, 'test', 0, complete, owns, target, undefined, undefined, state, undefined, control as any);
+          await vi.advanceTimersByTimeAsync(100);
+          if (!first) await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_recovered'));
+          journal.block(record.id, owner, 'restart');
+          vi.setSystemTime(Date.now() + 6_000);
+        } finally { journal.close(); }
+      } else {
+        const store = new FinalOutputHandoffStore(directory, ds.larkAppId);
+        try {
+          const snapshot = finalOutputSnapshot(ds.larkAppId, message);
+          if (first || legacy) store.accept(snapshot, target, 'ou_sender');
+          const record = store.claim(snapshot.intentId)!;
+          if (first || legacy) store.freezeTransport(record.intentId, record.claim!, {
+            content: limited, msgType: 'interactive', providerUuid: 'frozen-uuid',
+          });
+          if (legacy) {
+            const ledger = new TurnSendLedger(directory);
+            try {
+              await expect(ledger.execute({ larkAppId: ds.larkAppId, sessionId: message.sessionId, turnId: message.turnId },
+                'final', JSON.stringify([target, 'interactive', limited]), async () => { throw new Error('lost ACK'); },
+                { fenced: true, providerUuid: 'frozen-uuid' })).rejects.toThrow('lost ACK');
+            } finally { ledger.close(); }
+          }
+          const context = { store, record, control: { owns, beforeEffect: vi.fn() }, suppressed: false };
+          deliver(ds, message, 'test', 0, complete, owns, target, undefined, undefined, state, context as any);
+          await vi.advanceTimersByTimeAsync(100);
+          if (!first) await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_recovered'));
+          store.release(record.intentId, record.claim!, Date.now());
+        } finally { store.close(); }
+      }
+      if (first) {
+        expect(posts).toHaveLength(1);
+        expect(active).toBe(false);
+      }
+    }
+    const uuid = path === 'journal' ? posts[0].uuid : 'frozen-uuid';
+    expect(uuid).toBeTruthy();
+    expect(posts).toEqual(legacy ? [{ content: limited, uuid }] : [{ content: limited, uuid }, { content: full, uuid }]);
+  });
+
+  it.each(['bridge', 'local-turn', 'local-turn-headless', 'durable'] as const)('delivers %s diagrams at full width before plain text', async kind => {
     if (process.platform !== 'linux') return;
     const { renderReplyMermaid } = await import('../src/im/lark/reply-mermaid.js');
     const content = '~~~mermaid\ngraph LR\nA["/home/demo/private"] --> B\n~~~';
@@ -997,6 +1080,18 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
     sessionReply.mockRejectedValueOnce({ response: { status: 400, data: { code: 230099,
       msg: 'Failed to create card content, ext=ErrCode: 10002; ErrPath: ROOT -> body -> elements -> [5](tag: img); ErrMsg: img mode is not supported;' } } });
+    if (kind === 'durable') {
+      const { setDurableBridgeFinalOutputHandler } = await import('../src/core/worker-pool.js');
+      const durable = vi.fn(async () => ({ kind: 'delivered' as const, messageId: 'om_durable' }));
+      setDurableBridgeFinalOutputHandler(durable);
+      deliver(ds, { ...finalOutputMsg(), kind: 'bridge', content }, 'tag', 0, undefined, () => true,
+        { mode: 'thread', rootMessageId: 'om_root' });
+      await vi.waitFor(() => expect(durable).toHaveBeenCalledOnce());
+      expect(durable.mock.calls[0][0].content).toContain('![](img_v3_diagram)');
+      expect(durable.mock.calls[0][0].content).not.toContain('bm_mermaid_');
+      expect(sessionReply).not.toHaveBeenCalled();
+      return;
+    }
     const msg = { ...finalOutputMsg(), kind, content, userText: content };
     const transports = new Map<string, unknown>();
     const control = {

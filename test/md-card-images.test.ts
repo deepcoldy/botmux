@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import MarkdownIt from 'markdown-it';
 import type Token from 'markdown-it/lib/token.mjs';
 import { buildCanonicalFinalReplyCard, buildContextualReplyCard, buildImageCardElements, omitReplyCardImages, prepareCardMarkdown, stripCardMarkdownImages } from '../src/im/lark/md-card.js';
-import { replyWithImageFallback } from '../src/im/lark/card-image-fallback.js';
+import { replyWithImageFallback, replyWithMermaidWidthFallback } from '../src/im/lark/card-image-fallback.js';
 
 const parser = new MarkdownIt();
 
@@ -34,6 +34,21 @@ describe('Mermaid layout fallback', () => {
     mermaidWidths: new Map([['img_v3_one', 360], ['img_v3_two', 360]]),
   });
   const rejected = () => new Error('ErrCode: 10002; img mode is not supported (code: 230099)');
+
+  it('stops before retrying when the full-width checkpoint fails', async () => {
+    const card = makeCard();
+    const sent: string[] = [];
+    const state = { omitImages: false };
+    await expect(replyWithMermaidWidthFallback(card, async body => {
+      sent.push(body);
+      throw rejected();
+    }, state, body => {
+      expect(body).not.toContain('bm_mermaid_');
+      throw new Error('failed checkpoint');
+    })).rejects.toThrow('failed checkpoint');
+    expect(sent).toEqual([card]);
+    expect(state).toEqual({ omitImages: false });
+  });
 
   it('unwraps both diagrams once and keeps the original image keys, order and Markdown', async () => {
     const card = makeCard();

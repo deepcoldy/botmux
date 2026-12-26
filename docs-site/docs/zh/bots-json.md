@@ -604,7 +604,7 @@ v3.20 起，botmux 自己保存的飞书用户授权按「应用 + 授权人」�
 | `replyCardMermaidMaxDiagrams` | 每次最终答复的不同图表上限，1–32，默认 4。 |
 | `replyCardMermaidTimeoutSeconds` | 渲染及上传的总等待时间，1–60 秒，默认 10 秒。 |
 | `replyCardMermaidCacheHours` | 图片键缓存有效期，0–720 小时，默认 168 小时，0 关闭缓存。 |
-| `replyCardMermaidMaxWidth` | 默认 360 px。278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。点击图片可预览，调整宽度不影响缓存 |
+| `replyCardMermaidMaxWidth` | 默认 360 px。278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。点击图片可预览，调整宽度不影响缓存。持久化主队列（durable primary）只保存一种版式，入队时始终使用全宽图片 |
 | `replyCardMode` | `legacy`（默认）：进度和答复分开发；`unified`：同一轮的进度、工具调用和最终答复都更新在一张卡里。支持未开沙盒的 Claude Code / Codex / Grok / TraeX / Pi / Kimi 普通会话，从下一轮生效 |
 | `replyCardShowTools` | 仅 `unified`：设 `false` 隐藏卡里的工具调用，思考摘要和进度照常显示 |
 | `replyCardFinalAsNewMessageAfterMs` | 仅 `unified`，默认关闭：从提问到答完超过这个时长，最终答复就另发一条新消息，不再更新进已经发出的卡，因为飞书更新卡片不会提醒任何人。单位毫秒，范围 0 到 7 天，如 `300000`（5 分钟）；`0` 表示总是另发。没超过的，答复仍写进原卡。时间从每条提问各自算起，排队的追问也一样，守护进程重启不重新计时。另发后原卡收成一行状态加折叠的执行过程，不撤回（`settledReplyCardProcess` 设为 `strip` 时，原卡到点仍会去掉执行过程；设为 `recall` 时仍会撤回）；答复写进原卡时如果被飞书永久拒绝（如卡片已过可编辑时限），没到时长也会另发。失败提示仍更新在原卡里。模型调用 `botmux send --response-kind final` 和 botmux 自动转发的答复都适用。也可用 `/botconfig set replyCardFinalAsNewMessageAfterMs 300000` |

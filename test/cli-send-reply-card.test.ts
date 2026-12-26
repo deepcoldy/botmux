@@ -40,6 +40,79 @@ async function pruneCompletedFinalForTest(dataDir: string, key: { larkAppId: str
 }
 
 describe('real CLI send into a running reply card', () => {
+  it.each(['durable', 'lose-first', 'lose-fallback'])('recovers standalone Mermaid sends across processes (%s)', async scenario => {
+    if (process.platform !== 'linux') return;
+    const root = mkdtempSync(join(tmpdir(), 'standalone-mermaid-'));
+    const dataDir = join(root, 'data');
+    const content = 'Private final\n\n~~~mermaid\ngraph LR\nA --> B\n~~~';
+    const ledger = new TurnSendLedger(dataDir);
+    const configure = (enabled: boolean) => writeFileSync(join(root, 'bots.json'), JSON.stringify([{
+      larkAppId: key.larkAppId, larkAppSecret: 'fixture', cliId: 'codex', replyCardMode: 'legacy', replyCardMermaid: enabled,
+    }]));
+    const run = async (extra: Record<string, string>, auxiliary = false) => {
+      const result = await runCaptureCli(['send', '--no-mention', '--response-kind', auxiliary ? 'auxiliary' : 'final',
+        auxiliary ? 'Independent update' : content], {
+        cwd: fileURLToPath(new URL('..', import.meta.url)),
+        env: { PATH: process.env.PATH, HOME: root, SESSION_DATA_DIR: dataDir, BOTS_CONFIG: join(root, 'bots.json'),
+          BOTMUX_SESSION_ID: key.sessionId, BOTMUX_TURN_ID: key.turnId, BOTMUX_LARK_APP_ID: key.larkAppId, ...extra },
+        timeout: 30_000,
+      });
+      const captured = (prefix: string) => String(result.stdout).split('\n')
+        .filter(line => line.startsWith(prefix)).map(line => JSON.parse(line.slice(prefix.length)).body);
+      return { ...result, posts: captured('CAPTURE_REPLY='), queued: captured('CAPTURE_DURABLE=') };
+    };
+    try {
+      mkdirSync(join(dataDir, '.botmux-cli-pids'), { recursive: true });
+      writeFileSync(join(dataDir, '.botmux-cli-pids', String(process.pid)), JSON.stringify(key));
+      configure(true);
+      seedPersistedSessionRows(dataDir, key.larkAppId, { [key.sessionId]: {
+        ...key, status: 'active', cliId: 'codex', chatId: 'oc_test', rootMessageId: 'om_root',
+        scope: 'thread', chatType: 'group', workingDir: root,
+      } });
+      const { renderReplyMermaid } = await import('../src/im/lark/reply-mermaid.js');
+      await renderReplyMermaid(content, {
+        appId: key.larkAppId, dataDir, owns: () => true,
+        render: async () => Buffer.from('89504e470d0a1a0a', 'hex'), upload: async () => 'img_v3_diagram',
+      });
+      if (scenario === 'durable') {
+        const result = await run({ BOTMUX_COORDINATION_MODE: 'primary', BOTMUX_DAEMON_IPC_PORT: '7951', BOTMUX_TEST_DURABLE_SEND: '1' });
+        expect(result.status, String(result.stderr)).toBe(0);
+        expect(result.posts).toHaveLength(0);
+        expect(result.queued).toHaveLength(1);
+        expect(result.queued[0].content).toContain('![](img_v3_diagram)');
+        expect(result.queued[0].content).not.toContain('bm_mermaid_');
+        return;
+      }
+      const first = await run({ BOTMUX_TEST_DIAGRAM_FAULT: scenario });
+      expect(first.status).not.toBe(0);
+      // The provider gate can retry a lost ACK within the same process.
+      const lost = first.posts.slice(scenario === 'lose-first' ? 0 : 1);
+      expect(lost.length, String(first.stderr)).toBeGreaterThan(0);
+      for (const post of lost) expect(post).toEqual(lost[0]);
+      expect(first.posts[0].content).toContain('bm_mermaid_');
+      const last = first.posts.at(-1);
+      expect(last.uuid).toBeTruthy();
+      expect(last.uuid).toBe(first.posts[0].uuid);
+      expect(last.content).toContain('![](img_v3_diagram)');
+      if (scenario === 'lose-fallback') expect(last.content).not.toContain('bm_mermaid_');
+      configure(false); // Recovery must not depend on re-rendering or the current bot settings.
+      const update = await run({}, true);
+      expect(update.status, String(update.stderr)).toBe(0);
+      expect(update.posts[0].content).toContain('Independent update');
+      expect(update.posts[0].content).not.toContain('Private final');
+      expect(update.posts[0].uuid).not.toBe(last.uuid);
+      if (scenario === 'lose-first') {
+        const rejected = await run({ BOTMUX_TEST_DIAGRAM_FAULT: 'reject' });
+        expect(rejected.status).not.toBe(0);
+        expect(rejected.posts).toEqual([last]); // a prior ambiguous send forbids changing layouts
+      }
+      const retry = await run({});
+      expect(retry.status, String(retry.stderr)).toBe(0);
+      expect(retry.posts).toEqual([last]);
+      expect(ledger.read(key)?.publication).toBeUndefined();
+    } finally { ledger.close(); rmSync(root, { recursive: true, force: true }); }
+  });
+
   it.each([true, false])('keeps the original final text and renders only opted-in Mermaid cards (enabled=%s)', async enabled => {
     if (process.platform !== 'linux') return;
     const root = mkdtempSync(join(tmpdir(), 'reply-mermaid-'));

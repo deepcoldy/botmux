@@ -410,7 +410,7 @@ Dashboard「Bot 配置 → 回复风格」可以调整：是否给 agent 注入�
 | `replyCardMermaidMaxDiagrams` | 4 | 1–32，每条答复中不同图表的数量上限 |
 | `replyCardMermaidTimeoutSeconds` | 10 | 1–60 秒，整条答复共用，含上传 |
 | `replyCardMermaidCacheHours` | 168 | 0–720 小时，0 跳过缓存读写 |
-| `replyCardMermaidMaxWidth` | 360 | 278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。飞书明确拒绝限宽卡片时，自动用原图重试一次全宽卡片。点击图片可预览，调整宽度不影响缓存 |
+| `replyCardMermaidMaxWidth` | 360 | 278–580 px，限制飞书卡片内的 Mermaid 图片宽度，0 恢复全宽。飞书明确拒绝限宽卡片时，自动用原图重试一次全宽卡片。点击图片可预览，调整宽度不影响缓存。持久化主队列（durable primary）只保存一种版式，入队时始终使用全宽图片 |
 
 启用后，飞书最终答复里的顶层 `mermaid` 代码块会在原位置显示为可预览的 PNG。适用于普通话题的 `botmux send --response-kind final`、自动转发的答复和 Codex App 共享对话中的助手正文。保留会话原文、引用的提问、进度消息和普通代码块。自定义卡、文件沙盒与只读隔离会话不启用此转换。
 

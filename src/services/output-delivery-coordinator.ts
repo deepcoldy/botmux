@@ -11,6 +11,7 @@ export interface OutputDeliveryControl {
   record: OutputDeliveryRecord;
   publicationUuid?: string;
   reusedPublication?: boolean;
+  checkRetryWindow?: () => void;
   /** True when this dispatch reused a publication that already existed before
    * the current process attempt; direct recovery keeps the same uncertainty. */
   recoveredFinalPublication?: boolean;

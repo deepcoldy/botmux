@@ -304,7 +304,7 @@ import { patchPublishedGroupCard, readGroupContextAuthorOrigin } from './service
 import { groupContextReadState } from './services/group-context-settings-store.js';
 import { createContextLookupGuard } from './services/context-lookup-guard.js';
 import { markGroupContextCardPurpose } from './im/lark/group-context-card.js';
-import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord } from './services/turn-send-ledger.js';
+import { TurnSendLedger, type TurnSendKind, type TurnSendLedgerKey, type TurnSendLedgerRecord, type TurnSendDispatchContext } from './services/turn-send-ledger.js';
 import { feedbackPolicyForScheduledSend, ScheduleSendAttempt, scheduledSessionRun } from './core/scheduled-send.js';
 import { buildTurnRequestIdentity, buildLegacyTurnRequestIdentity, type TurnRequestIdentityInput } from './core/turn-request-identity.js';
 import {
@@ -15536,8 +15536,10 @@ async function cmdSend(
   const fenceIsolatedOriginBeforeEffect = async (lookup?: TopicMessageLookup): Promise<void> => {
     await revalidateIsolatedOriginBeforeEffect(lookup);
   };
+  let checkStandaloneWindow: (() => void) | undefined;
   const fenceScheduledProviderWrite = async (lookup?: TopicMessageLookup): Promise<void> => {
     await fenceIsolatedOriginBeforeEffect(lookup);
+    checkStandaloneWindow?.();
     beginScheduledProviderEffect();
   };
   const fenceIsolatedOrigin = async (): Promise<void> => {
@@ -16602,7 +16604,7 @@ async function cmdSend(
   }
   const executeTurnPrimary = async (
     renderedContent: string,
-    dispatch: (providerUuid?: string) => Promise<string>,
+    dispatch: (providerUuid?: string, context?: TurnSendDispatchContext) => Promise<string>,
     sentAtMs?: number,
     marker?: import('./services/turn-send-ledger.js').TurnSendLedgerMarkerSource,
     legacyRenderedContent?: string,
@@ -18398,12 +18400,27 @@ async function cmdSend(
     }
   };
   const mermaidWidths = new Map<string, number>();
-  const dispatchStandalone = (body: string, type: string, revalidated: boolean, uuid?: string) => {
-    const send = (content: string) => dispatchPrimaryUnlocked(content, type, revalidated, uuid);
-    // Unified cards do their own downgrade under the reply-store lock.
-    return mermaidWidths.size && type === 'interactive' && !durableCoordinationPrimary
-      ? replyWithMermaidWidthFallback(body, send)
-      : send(body);
+  const dispatchStandalone = (body: string, type: string, revalidated: boolean, uuid?: string, context?: TurnSendDispatchContext) => {
+    const frozen = effectiveResponseKind === 'final' ? context?.standaloneCard : undefined;
+    if (!frozen && (!mermaidWidths.size || type !== 'interactive' || durableCoordinationPrimary)) {
+      return dispatchPrimaryUnlocked(body, type, revalidated, uuid);
+    }
+    if (durableCoordinationPrimary || type !== 'interactive') throw new Error('Incompatible pending standalone card');
+    const send = async (content: string) => {
+      // Recheck after the provider gate, including every client-side retry.
+      checkStandaloneWindow = context?.checkRetryWindow;
+      try {
+        checkStandaloneWindow?.();
+        return await dispatchPrimaryUnlocked(content, type, revalidated, frozen?.uuid ?? uuid);
+      } finally { checkStandaloneWindow = undefined; }
+    };
+    if (frozen) return send(frozen.content);
+    const checkpoint = (content: string) => {
+      if (uuid && context) context.checkpointCard({ content, uuid });
+    };
+    if (!context?.reusedPublication) checkpoint(body);
+    return replyWithMermaidWidthFallback(body, send,
+      { omitImages: false, hadUncertainCardAttempt: context?.reusedPublication }, checkpoint);
   };
   const dispatchPrimary = async (
     primaryContent: string,
@@ -18418,7 +18435,7 @@ async function cmdSend(
     try {
       result = await executeTurnPrimary(
         turnRequestIdentity,
-        providerUuid => {
+        (providerUuid, context) => {
           if (preview) {
             const path = previewCardPath(dataDir, appId, sid, preview.key);
             const callbacks = createPreviewCardUpsert(path, {
@@ -18429,7 +18446,7 @@ async function cmdSend(
             });
             return upsertPreviewCard(path, preview.actions, callbacks.create, callbacks.patch, callbacks.options);
           }
-          return dispatchStandalone(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid);
+          return dispatchStandalone(primaryContent, msgType, originAlreadyRevalidated, uuid ?? providerUuid, context);
         },
         primarySentAtMs,
         () => primaryMarkerMetadata(markerContent, terminalCarrier),
@@ -19007,8 +19024,12 @@ async function cmdSend(
         && !vcMeetingManagedSendOrigin && !scheduledResultTargets && !sendInto && !overrideChatId
         && !sendTopLevel && targetChatId.startsWith('oc_') && /mermaid/i.test(text)
         && getBot(appId).config.replyCardMermaid === true
+        // Avoid re-render/upload on recovery. The locked dispatch below is authoritative.
+        && !(turnSendKey && turnSendLedger.read(turnSendKey)?.publication?.standaloneCard)
           ? await renderReplyMermaid(text, {
-              mermaidWidths,
+              // The durable outbox can replay only one immutable payload. Pick
+              // a full-width Markdown image before enqueueing, including on cache hits.
+              mermaidWidths: durableCoordinationPrimary ? undefined : mermaidWidths,
               settings: getBot(appId).config,
               appId, dataDir: resolveDataDir(), owns: () => true,
               upload: async (png, signal) => {
@@ -19264,7 +19285,13 @@ async function cmdSend(
         let undeliveredProgressHint = '进度已保存到本轮记录；请用 botmux send --response-kind final 发送完整答复。';
         resolveActualDeliveredTargetForLedger = () => replyCardDeliveredTarget;
         let refusedByCard = false;
-        const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async providerUuid => {
+        const replyDelivery = await executeTurnPrimary(turnRequestIdentity, async (providerUuid, context) => {
+          // A previous process may have left an expired PATCH to send the answer apart.
+          if (context?.standaloneCard) {
+            refusedByCard = true;
+            replyCardDeliveredTarget = createdReplyTarget;
+            return dispatchStandalone(standaloneCard, 'interactive', false, providerUuid, context);
+          }
           const updateCard = () => replyStore.update(replyKey, effectiveResponseKind === 'final'
             ? { kind: 'final', text, card: replyCardJson, source: 'explicit',
                 ...(feedbackPolicy ? { feedback: { policy: feedbackPolicy, requesterSubjectId: feedbackRequesterSubjectId } } : {}),
@@ -19361,7 +19388,7 @@ async function cmdSend(
               return released.attachmentMessageId;
             }
             return dispatchStandalone(standaloneCard, 'interactive', false,
-              completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : providerUuid);
+              completionProposalRecord ? completionProposalCardDispatchUuid(completionProposalRecord) : providerUuid, context);
           }
           // An existing card is PATCHed where it already lives. Never invent
           // that destination from the host turn: daemon-created and historical
