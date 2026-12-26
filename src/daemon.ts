@@ -689,8 +689,7 @@ import { setTerminalProxyPort, getTerminalProxyPort, setTerminalExternalPort } f
 import { startTerminalProxy, type TerminalProxyHandle } from './core/terminal-proxy.js';
 import { authorizeTerminalStatusPage } from './core/terminal-write-auth.js';
 import {
-  classifyTerminalWakeCredential,
-  decideTerminalWake,
+  authorizeTerminalWake,
   terminalSessionSuspended,
 } from './core/terminal-wake-policy.js';
 import { isCodexAppCliId, type CliId } from './adapters/cli/types.js';
@@ -43783,30 +43782,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       },
       // Quiet-restart leaves sessions registered but worker-less until messaged.
       // Wake the worker on terminal access so links open without a manual ping.
+      withWakeAdmission: (sessionId, wake) => {
+        const owner = findActiveBySessionId(sessionId);
+        return owner ? withBotTurnAdmission(owner.larkAppId, wake) : wake();
+      },
       ensureWorkerPort: async (sessionId) => {
-        let owner: DaemonSession | undefined;
-        for (const ds of activeSessions.values()) {
-          if (ds.session.sessionId === sessionId) {
-            owner = ds;
-            break;
-          }
-        }
-        if (!owner) return undefined;
-        return withBotTurnAdmission(owner.larkAppId, () => {
-          // The gate may have held this request behind a mutation/close. Resolve
-          // the canonical record again before a lazy fork; never wake a stale ds
-          // captured before the wait.
-          for (const current of activeSessions.values()) {
-            if (current.session.sessionId === sessionId) {
-              return ensureTerminalWorkerPort(current);
-            }
-          }
-          return undefined;
-        });
+        const current = findActiveBySessionId(sessionId);
+        return current && ensureTerminalWorkerPort(current);
       },
       resolveSessionState: (sessionId) => {
         for (const ds of activeSessions.values()) {
           if (ds.session.sessionId !== sessionId) continue;
+          if (ds.session.status === 'closed') return 'closed';
           return sessionSupportsWebTerminal(ds) ? 'starting' : 'unavailable';
         }
         const stored = sessionStore.getOwnedSession(sessionId);
@@ -43836,26 +43823,16 @@ export async function startDaemon(botIndex?: number): Promise<void> {
           capability,
         });
       },
-      // #2004: authenticate before the lazy wake above. A suspended session is
-      // only woken for a write link or a Dashboard / platform login; a bare
-      // read-only link gets the suspended page, an invalid one no wake at all.
       authorizeWake: (sessionId, request) => {
-        let live: DaemonSession | undefined;
-        for (const ds of activeSessions.values()) {
-          if (ds.session.sessionId === sessionId) {
-            live = ds;
-            break;
-          }
-        }
-        const credential = classifyTerminalWakeCredential({
+        const live = findActiveBySessionId(sessionId);
+        return authorizeTerminalWake({
           ...request,
           secret: terminalCapabilitySecret,
           sessionId,
           session: live?.session ?? sessionStore.getOwnedSession(sessionId),
           live,
           getDashboardToken: () => loadPersistedToken(join(homedir(), '.botmux', '.dashboard-token')),
-        });
-        return decideTerminalWake(credential, terminalSessionSuspended(live));
+        }, terminalSessionSuspended(live));
       },
     });
     // Only mark the proxy live after a successful bind — buildTerminalUrl then
