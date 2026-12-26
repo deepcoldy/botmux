@@ -559,6 +559,11 @@ export function teardownTmuxFence(fence: TmuxFence): void {
   for (const ref of reaped.tmuxFailed) {
     console.warn(`[test cleanup] tmux server pid ${ref.pid} is still alive for ${ref.socket}`);
   }
+  // A closing rejection means the late writer never started a server; record
+  // it for diagnostics but do not fail the file or keep the root for it.
+  for (const writer of reaped.rejectedWriters ?? []) {
+    console.warn(`[test cleanup] rejected late tmux writer (no server left) for ${writer.socket}: ${writer.evidence}`);
+  }
   if (reaped.sandboxFailed.length > 0) {
     console.warn(`[test cleanup] sandbox process(es) still alive: ${reaped.sandboxFailed.join(', ')}`);
   }

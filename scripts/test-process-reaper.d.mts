@@ -45,6 +45,7 @@ export interface TmuxRegistrationOptions {
 
 export interface ReapTestProcessesResult {
   tmuxFailed: RegisteredTmuxServer[];
+  rejectedWriters?: Array<{ socket: string; evidence: string }>;
   sandboxPids: number[];
   sandboxFailed: number[];
   scanErrors?: TmuxScanError[];

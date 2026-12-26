@@ -665,7 +665,11 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(query.status).not.toBe(0);
 
     const second = reapRegisteredTestProcesses(dir, { tmux: realTmux! });
-    expect(second.tmuxFailed.map(row => row.identity)).toContain('closing_rejected');
+    // Rejection is successful enforcement (no server remains): evidence is a
+    // separate informational channel, not an unresolved tmuxFailed row that
+    // would fail an otherwise-passing file's teardown.
+    expect(second.tmuxFailed).toEqual([]);
+    expect(second.rejectedWriters?.length).toBeGreaterThan(0);
     const drained = drainRegistryWriters(dir);
     expect(drained.rejections.length).toBeGreaterThan(0);
   });

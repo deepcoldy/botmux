@@ -1313,14 +1313,20 @@ export function reapRegisteredTestProcesses(root, options = {}) {
       if (!failedSockets.has(socket)) tmuxFailed.push(row);
     }
   }
-  // Drain registry writer evidence one last time. A writer that raced the final
-  // holder snapshot saw the closing marker and never exec'd tmux; surface the
-  // rejection as fail-closed evidence so the caller preserves the root.
+  // Drain registry writer evidence one last time. A writer that raced the
+  // final holder snapshot saw the closing marker and never exec'd tmux: the
+  // protocol worked and no server remains. Record it in a separate channel so
+  // global fence teardown does not turn a successful rejection into a failed
+  // file; only an inability to enforce the marker (closingFailures) or a drain
+  // error is a hard unresolved failure.
+  const rejectedWriters = [];
   const registryDrained = drainRegistryWriters(root, options.writerLockTimeoutMs, options.env);
   if (!registryDrained.ok && !closingPermissionDenied(registryDrained.reason)) {
     tmuxFailed.push({ pid: 0, identity: `closing_${registryDrained.reason}`, socket: root });
   } else if (registryDrained.ok && registryDrained.rejections.length > 0) {
-    tmuxFailed.push({ pid: 0, identity: 'closing_rejected', socket: root });
+    for (const evidence of registryDrained.rejections) {
+      rejectedWriters.push({ socket: root, evidence });
+    }
     try {
       process.stderr.write(
         `[test-process-reaper] late tmux writer rejected during root sweep ${root}: ${registryDrained.rejections.join(' | ')}\n`,
@@ -1328,5 +1334,5 @@ export function reapRegisteredTestProcesses(root, options = {}) {
     } catch { /* stderr closed */ }
   }
   for (const row of closingFailures) tmuxFailed.push(row);
-  return { tmuxFailed, sandboxPids: matched, sandboxFailed: remaining, scanErrors };
+  return { tmuxFailed, rejectedWriters, sandboxPids: matched, sandboxFailed: remaining, scanErrors };
 }
