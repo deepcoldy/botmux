@@ -2313,6 +2313,9 @@ export interface WorkerSessionReplyOptions {
   sourceSessionId?: string;
   /** Exact daemon-frozen destination for a durable turn. */
   replyTarget?: FrozenSessionReplyTarget;
+  /** Replay a durable publication to its frozen public target even if current
+   * per-chat private-reply policy changed after the transport was created. */
+  preserveReplyTargetRoute?: boolean;
   /** Sender captured with the original output route, including private replies. */
   replyContext?: import('../types.js').FrozenSessionReplyContext;
   /** Automatic VC delivery presentation. Explicit human IM replies omit this
@@ -49912,6 +49915,7 @@ function deliverFinalOutput(
             const postOptions = {
               uuid: recoveredPost?.providerUuid ?? postUuid,
               ...(frozenReplyTarget && !managedReceiver ? { replyTarget: frozenReplyTarget } : {}),
+              preserveReplyTargetRoute: Boolean(recoveredPost),
             };
             const postMessageId = await scopedReply(
               postBuilt.content,
