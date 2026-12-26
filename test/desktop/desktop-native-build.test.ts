@@ -239,6 +239,69 @@ describe('release.yml — native Swift desktop build, signing, notarization, and
   });
 });
 
+describe('build-darwin-binaries composite — Bash-safe cross compilation', () => {
+  const action = parseYaml(readFileSync(resolve(ROOT, '.github/actions/build-darwin-binaries/action.yml'), 'utf8')) as {
+    runs: { steps: Array<{ name?: string; run?: string }> };
+  };
+  const compile = action.runs.steps.find((candidate) => candidate.name === 'Compile both darwin binaries');
+
+  // 源码结构护栏(K2)：Linux Vitest 使用 Bash 5，旧的空数组写法在这里照样绿；
+  // macOS Bash 3.2 + nounset 才会失败。双宿主行为测试另钉参数，这里只拒绝已
+  // 实测有兼容性缺陷的空数组形态，避免 CI 无 macOS Bash 3.2 时回归静默存活。
+  it('avoids the nounset-empty-array form in both release compile entrypoints', () => {
+    const prepare = readFileSync(resolve(ROOT, 'scripts/prepare-macos-desktop-binaries.sh'), 'utf8');
+    for (const source of [compile?.run ?? '', prepare]) {
+      expect(source).not.toContain('compile_mode=()');
+      expect(source).not.toContain('"${compile_mode[@]}"');
+    }
+  });
+
+  it.each([
+    { hostArch: 'arm64' as const, crossArch: 'x64' as const },
+    { hostArch: 'x64' as const, crossArch: 'arm64' as const },
+  ])('passes --no-aot only to the cross target from a $hostArch host', ({ hostArch, crossArch }) => {
+    expect(compile?.run).toBeDefined();
+    const root = mkdtempSync(join(tmpdir(), 'darwin-composite-compile-'));
+    try {
+      const bin = join(root, 'bin');
+      const log = join(root, 'compile.log');
+      mkdirSync(bin, { recursive: true });
+      writeFileSync(join(bin, 'node'), `#!/bin/sh\nprintf '%s\\n' '${hostArch}'\n`, { mode: 0o755 });
+      writeFileSync(join(bin, 'bun'), `#!/bin/sh
+printf '%s\\n' "$*" >> "$BUN_COMPILE_LOG"
+out=""
+prev=""
+for arg in "$@"; do
+  if [ "$prev" = --out ]; then out="$arg"; fi
+  prev="$arg"
+done
+if [ -n "$out" ]; then mkdir -p "$(dirname "$out")"; printf 'binary\\n' > "$out"; fi
+`, { mode: 0o755 });
+      execFileSync('bash', ['-euc', compile!.run!], {
+        cwd: root,
+        env: {
+          ...process.env,
+          PATH: `${bin}:${process.env.PATH}`,
+          BUN_COMPILE_LOG: log,
+        },
+        encoding: 'utf8',
+      });
+      const commands = readFileSync(log, 'utf8').trim().split('\n');
+      expect(commands).toHaveLength(2);
+      const nativeCompile = commands.find((line) => line.includes(`--target bun-darwin-${hostArch} `));
+      const crossCompile = commands.find((line) => line.includes(`--target bun-darwin-${crossArch} `));
+      expect(nativeCompile).toBeDefined();
+      expect(crossCompile).toBeDefined();
+      expect(nativeCompile!).not.toMatch(/(?:^|\s)--no-aot(?:\s|$)/);
+      expect(crossCompile!).toMatch(/(?:^|\s)--no-aot(?:\s|$)/);
+      expect(existsSync(join(root, 'dist-bin', `botmux-darwin-${hostArch}`))).toBe(true);
+      expect(existsSync(join(root, 'dist-bin', `botmux-darwin-${crossArch}`))).toBe(true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+});
+
 // 非文本断言：把 src/desktop/native/status/index.html 中的脚本作为运行夹具在 VM 中执行，
 // 断言状态页对 legacyAutostart 告警与中/英语言切换的真实 DOM 行为，不断言源码文本写法。
 describe('native status page behavior (legacyAutostart warning + zh/en i18n)', () => {

@@ -46,13 +46,15 @@ for arch in arm64 x64; do
   esac
   out="$DIST_DIR/botmux-darwin-$arch"
   echo "▶ building botmux-darwin-$arch from the pinned tag source"
-  compile_mode=()
-  if [ "$arch" != "$host_arch" ]; then
+  if [ "$arch" = "$host_arch" ]; then
+    # Keep the native invocation free of empty-array expansion: macOS's Bash
+    # 3.2 rejects an empty array under this script's nounset setting.
+    bun scripts/build-bun-binary.mjs --target "bun-darwin-$arch" --out "$out"
+  else
     # Match the normal tag-push builder: Bun 1.5 AOT only supports the native
     # OS/arch, so the other darwin target must use the legacy JIT runtime.
-    compile_mode=(--no-aot)
+    bun scripts/build-bun-binary.mjs --target "bun-darwin-$arch" --out "$out" --no-aot
   fi
-  bun scripts/build-bun-binary.mjs --target "bun-darwin-$arch" --out "$out" "${compile_mode[@]}"
   chmod +x "$out"
   got="$(lipo -archs "$out" | tr -d '[:space:]')"
   [ "$got" = "$macho_arch" ] || {

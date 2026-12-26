@@ -29,13 +29,15 @@ runs:
         mkdir -p dist-bin
         host_arch="$(node -p 'process.arch')"
         for t in bun-darwin-x64 bun-darwin-arm64; do
-          compile_mode=()
-          if [ "$t" != "bun-darwin-${host_arch}" ]; then
+          if [ "$t" = "bun-darwin-${host_arch}" ]; then
+            # Avoid empty-array expansion so this block remains safe when reused
+            # under nounset with macOS's Bash 3.2.
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}"
+          else
             # Bun 1.5 AOT only supports the native OS/arch. Keep the
             # cross-compiled cell on the legacy JIT runtime explicitly.
-            compile_mode=(--no-aot)
+            bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" --no-aot
           fi
-          bun scripts/build-bun-binary.mjs --target "$t" --out "dist-bin/botmux-${t#bun-}" "${compile_mode[@]}"
         done
 
     - name: Prove each binary really is the arch it is named after

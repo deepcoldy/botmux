@@ -21,7 +21,10 @@ const workflow = parseYaml(readFileSync(resolve(ROOT, '.github/workflows/release
     needs?: string[];
     'runs-on'?: string;
     environment?: string;
+    permissions?: Record<string, string>;
+    outputs?: Record<string, string>;
     steps?: Array<{
+      id?: string;
       name?: string;
       uses?: string;
       run?: string;
@@ -45,12 +48,14 @@ function jobRuns(
     actor = 'deepcoldy',
     triggeringActor = actor,
     results = {},
+    outputs = {},
   }: {
     tag?: string;
     event?: string;
     actor?: string;
     triggeringActor?: string;
     results?: Record<string, string>;
+    outputs?: Record<string, Record<string, string>>;
   } = {},
 ): boolean {
   const job = jobs[name];
@@ -58,7 +63,11 @@ function jobRuns(
   if (!job.if) return true;
   const needs = Object.fromEntries((job.needs ?? []).map((need) => [need, {
     result: results[need] ?? 'skipped',
-    outputs: need === 'preflight' ? { tag: tag.includes('-') ? 'canary' : 'latest' } : {},
+    outputs: {
+      ...(need === 'preflight' ? { tag: tag.includes('-') ? 'canary' : 'latest' } : {}),
+      ...(need === 'desktop-retry-gate' ? { zero_step_cancelled: 'true' } : {}),
+      ...(outputs[need] ?? {}),
+    },
   }]));
   return isTruthy(evaluateExpression(unwrap(job.if), {
     github: {
@@ -213,6 +222,7 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
     preflight: 'success',
     'sign-darwin-binaries': 'success',
     desktop: 'cancelled',
+    'desktop-retry-gate': 'success',
     release: 'success',
     'publish-github-release': 'success',
   };
@@ -225,6 +235,11 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
     // refresh-desktop-assets). Removing !cancelled() would make the scheduler
     // skip this job after the cancelled desktop need.
     expect(jobs['desktop-retry'].if).toContain('!cancelled()');
+    expect(jobs['desktop-retry'].if).toContain("needs.desktop-retry-gate.outputs.zero_step_cancelled == 'true'");
+    expect(jobRuns('desktop-retry-gate', { results: cancelled })).toBe(true);
+    expect(jobs['desktop-retry-gate'].environment).toBeUndefined();
+    expect(jobs['desktop-retry-gate'].permissions).toEqual({ actions: 'read', contents: 'read' });
+    expect(JSON.stringify(jobs['desktop-retry-gate'])).not.toMatch(/secrets\.|MAC_CSC|APPLE_API/);
     expect(jobs['desktop-retry']['runs-on']).toBe('macos-26');
     expect(jobs['desktop-retry'].environment).toBe('macos-signing');
     expect(JSON.stringify(jobs['desktop-retry'].steps)).not.toContain('prepare-macos-desktop-binaries.sh');
@@ -236,21 +251,135 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
     expect(jobRuns('desktop-retry', { results: { ...cancelled, release: 'failure' } })).toBe(false);
     expect(jobRuns('desktop-retry', { results: { ...cancelled, 'publish-github-release': 'failure' } })).toBe(false);
     expect(jobRuns('desktop-retry', { results: { ...cancelled, 'publish-github-release': 'skipped' } })).toBe(false);
+    expect(jobRuns('desktop-retry', {
+      results: cancelled,
+      outputs: { 'desktop-retry-gate': { zero_step_cancelled: 'false' } },
+    })).toBe(false);
+    for (const gateResult of ['failure', 'cancelled', 'skipped']) {
+      expect(jobRuns('desktop-retry', { results: { ...cancelled, 'desktop-retry-gate': gateResult } })).toBe(false);
+    }
   });
 
   it('cannot be entered by a prerelease or a non-owner actor', () => {
-    expect(jobRuns('desktop-retry', { tag: 'v3.94.0-canary.0', results: cancelled })).toBe(false);
-    expect(jobRuns('desktop-retry', { actor: 'someone-else', results: cancelled })).toBe(false);
-    expect(jobRuns('desktop-retry', { triggeringActor: 'someone-else', results: cancelled })).toBe(false);
+    for (const name of ['desktop-retry-gate', 'desktop-retry']) {
+      expect(jobRuns(name, { tag: 'v3.94.0-canary.0', results: cancelled })).toBe(false);
+      expect(jobRuns(name, { actor: 'someone-else', results: cancelled })).toBe(false);
+      expect(jobRuns(name, { triggeringActor: 'someone-else', results: cancelled })).toBe(false);
+    }
     expect(jobRuns('desktop', { event: 'workflow_dispatch', actor: 'someone-else', results: cancelled })).toBe(false);
     expect(jobRuns('desktop', { event: 'workflow_dispatch', triggeringActor: 'someone-else', results: cancelled })).toBe(false);
+  });
+
+  it('inspects the current attempt and admits only zero started desktop steps', () => {
+    const inspect = (jobs['desktop-retry-gate'].steps ?? []).find((candidate) => candidate.id === 'inspect');
+    expect(inspect?.run).toBeDefined();
+    const dir = mkdtempSync(join(tmpdir(), 'release-desktop-retry-gate-'));
+    try {
+      const runnerTemp = join(dir, 'runner-temp');
+      const output = join(dir, 'github-output.txt');
+      const log = join(dir, 'gh.log');
+      mkdirSync(runnerTemp, { recursive: true });
+      writeFileSync(join(dir, 'gh'), `#!/bin/sh
+printf '%s\\n' "$*" >> "$GH_LOG"
+if [ "$FAIL_GH" = 1 ]; then exit 1; fi
+printf '%s' "$FAKE_JOBS_JSON"
+`, { mode: 0o755 });
+      const baseEnv = {
+        ...process.env,
+        PATH: `${dir}:${process.env.PATH}`,
+        GH_REPO: 'owner/repo',
+        RUN_ID: '12345',
+        RUN_ATTEMPT: '2',
+        RUNNER_TEMP: runnerTemp,
+        GITHUB_OUTPUT: output,
+        GH_LOG: log,
+      };
+      const runGate = (jobsPayload: unknown, failGh = false) => {
+        writeFileSync(output, '');
+        const result = spawnSync('bash', ['-euc', inspect!.run!], {
+          cwd: dir,
+          env: {
+            ...baseEnv,
+            FAKE_JOBS_JSON: JSON.stringify({ jobs: jobsPayload }),
+            FAIL_GH: failGh ? '1' : '0',
+          },
+          encoding: 'utf8',
+        });
+        return { result, output: readFileSync(output, 'utf8') };
+      };
+      const cancelledDesktop = { name: 'desktop', conclusion: 'cancelled', started_at: null };
+      for (const steps of [
+        undefined,
+        [],
+        [{ name: 'Set up job', status: 'queued', conclusion: null, started_at: null, completed_at: null }],
+      ]) {
+        const { result, output } = runGate([{ ...cancelledDesktop, steps }]);
+        expect(result.status, result.stderr).toBe(0);
+        expect(output).toContain('zero_step_cancelled=true');
+      }
+      const started = runGate([{
+        ...cancelledDesktop,
+        steps: [{ name: 'Build, sign, and notarize', status: 'in_progress', started_at: '2026-12-27T00:00:00Z' }],
+      }]);
+      expect(started.result.status, started.result.stderr).toBe(0);
+      expect(started.output).toContain('zero_step_cancelled=false');
+
+      for (const [label, job] of [
+        ['empty steps with a started job', { ...cancelledDesktop, started_at: '2026-12-27T00:00:00Z', steps: [] }],
+        ['empty steps without job start metadata', { name: 'desktop', conclusion: 'cancelled', steps: [] }],
+        ['completed step without started_at', {
+          ...cancelledDesktop,
+          steps: [{ name: 'Build', status: 'completed', conclusion: 'success', completed_at: '2026-12-27T00:01:00Z' }],
+        }],
+        ['completed_at with null started_at', {
+          ...cancelledDesktop,
+          steps: [{ name: 'Build', status: 'queued', conclusion: null, started_at: null, completed_at: '2026-12-27T00:01:00Z' }],
+        }],
+        ['queued step without started_at', {
+          ...cancelledDesktop,
+          steps: [{ name: 'Build', status: 'queued', conclusion: null, completed_at: null }],
+        }],
+        ['completed status with otherwise-null metadata', {
+          ...cancelledDesktop,
+          steps: [{ name: 'Build', status: 'completed', conclusion: null, started_at: null, completed_at: null }],
+        }],
+        ['successful conclusion with otherwise-null metadata', {
+          ...cancelledDesktop,
+          steps: [{ name: 'Build', status: 'queued', conclusion: 'success', started_at: null, completed_at: null }],
+        }],
+      ] as const) {
+        const { result, output } = runGate([job]);
+        expect(result.status, `${label}: ${result.stderr}`).toBe(0);
+        expect(output, label).toContain('zero_step_cancelled=false');
+      }
+      for (const steps of [{}, 'not-an-array', [null], ['not-an-object']]) {
+        expect(runGate([{ ...cancelledDesktop, steps }]).result.status).not.toBe(0);
+      }
+
+      const missing = runGate([{ name: 'desktop', conclusion: 'success', steps: [] }]);
+      expect(missing.result.status).not.toBe(0);
+      const duplicate = runGate([cancelledDesktop, cancelledDesktop]);
+      expect(duplicate.result.status).not.toBe(0);
+      const apiFailure = runGate([{ ...cancelledDesktop, steps: [] }], true);
+      expect(apiFailure.result.status).not.toBe(0);
+
+      const calls = readFileSync(log, 'utf8').trim().split('\n');
+      expect(calls.length).toBeGreaterThan(0);
+      for (const call of calls) {
+        expect(call).toContain('repos/owner/repo/actions/runs/12345/attempts/2/jobs?per_page=100');
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('does not dispatch/rerun workflows, so a retry cannot create a recursive loop', () => {
     const retry = jobs['desktop-retry'];
     expect(retry.needs).not.toContain('desktop-retry');
-    expect(JSON.stringify(retry.steps)).not.toMatch(/gh\s+(?:workflow\s+run|run\s+rerun)|\/dispatches|rerun-failed-jobs/);
-    const automaticRetries = Object.entries(jobs).filter(([, job]) => job.if?.includes("needs.desktop.result == 'cancelled'"));
+    for (const name of ['desktop-retry-gate', 'desktop-retry']) {
+      expect(JSON.stringify(jobs[name].steps)).not.toMatch(/gh\s+(?:workflow\s+run|run\s+rerun)|\/dispatches|rerun-failed-jobs/);
+    }
+    const automaticRetries = Object.entries(jobs).filter(([, job]) => job.if?.includes("needs.desktop-retry-gate.outputs.zero_step_cancelled == 'true'"));
     expect(automaticRetries.map(([name]) => name)).toEqual(['desktop-retry']);
   });
 
@@ -269,13 +398,18 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
     expect(verify.run).toContain('codesign --verify --strict --verbose=2 "$asset"');
     expect(verify.run).toContain('spctl --assess --verbose --type open --context context:primary-signature "$asset"');
     expect(verify.run).toContain('ditto -x -k "$asset" "$unpack"');
-    expect(verify.run).toContain('verify_downloaded_app "$unpack/Botmux.app"');
+    expect(verify.run).toContain('verify_downloaded_app "$unpack/Botmux.app" "$arch"');
+    expect(verify.run).toContain('hdiutil attach "$asset" -readonly -nobrowse -mountpoint "$mounted_dmg"');
+    expect(verify.run).toContain('verify_downloaded_app "$mounted_dmg/Botmux.app" "$arch"');
+    expect(verify.run).toContain('plutil -extract CFBundleVersion raw -o - "$plist"');
+    expect(verify.run).toContain('verify_binary_arch "$app_binary" "$expected_macho" "Swift shell"');
+    expect(verify.run).toContain('verify_binary_arch "$cli_binary" "$expected_macho" "embedded CLI"');
     expect(verify.run).toContain('codesign --verify --deep --strict --verbose=2 "$app_path"');
     const steps = jobs['desktop-retry'].steps ?? [];
     expect(steps.indexOf(verify)).toBeGreaterThan(steps.indexOf(attach));
   });
 
-  it('recovers a half-uploaded release without overwriting or comparing preserved bytes to a rebuild', () => {
+  it('recovers half-uploads and rejects corrupt, stale, or wrong-architecture preserved assets', () => {
     const dir = mkdtempSync(join(tmpdir(), 'release-desktop-retry-'));
     try {
       const runnerTemp = join(dir, 'runner-temp');
@@ -313,10 +447,47 @@ exit 0
 `, { mode: 0o755 });
       writeFileSync(join(dir, 'spctl'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
       writeFileSync(join(dir, 'xcrun'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      writeFileSync(join(dir, 'make-app'), `#!/bin/sh
+app="$1"
+asset="$2"
+case "$asset" in
+  *arm64*) arch=arm64 ;;
+  *) arch=x86_64 ;;
+esac
+app_arch="$arch"
+cli_arch="$arch"
+if [ -n "$FAKE_APP_ARCH" ]; then app_arch="$FAKE_APP_ARCH"; fi
+if [ -n "$FAKE_CLI_ARCH" ]; then cli_arch="$FAKE_CLI_ARCH"; fi
+mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources/bin"
+printf 'CFBundleVersion=%s\\n' "$FAKE_APP_VERSION" > "$app/Contents/Info.plist"
+printf 'ARCH=%s\\n' "$app_arch" > "$app/Contents/MacOS/Botmux"
+printf 'ARCH=%s\\n' "$cli_arch" > "$app/Contents/Resources/bin/botmux"
+`, { mode: 0o755 });
+      writeFileSync(join(dir, 'plutil'), `#!/bin/sh
+for last do :; done
+sed -n 's/^CFBundleVersion=//p' "$last"
+`, { mode: 0o755 });
+      writeFileSync(join(dir, 'lipo'), `#!/bin/sh
+sed -n 's/^ARCH=//p' "$2"
+`, { mode: 0o755 });
       writeFileSync(join(dir, 'ditto'), `#!/bin/sh
 for last do :; done
-mkdir -p "$last/Botmux.app/Contents/Resources/bin"
-printf 'embedded-cli\\n' > "$last/Botmux.app/Contents/Resources/bin/botmux"
+make-app "$last/Botmux.app" "$3"
+`, { mode: 0o755 });
+      writeFileSync(join(dir, 'hdiutil'), `#!/bin/sh
+if [ "$1" = attach ]; then
+  asset="$2"
+  shift 2
+  mount=""
+  while [ "$#" -gt 0 ]; do
+    if [ "$1" = -mountpoint ]; then mount="$2"; shift 2; else shift; fi
+  done
+  mkdir -p "$mount"
+  make-app "$mount/Botmux.app" "$asset"
+  exit 0
+fi
+if [ "$1" = detach ]; then exit 0; fi
+exit 1
 `, { mode: 0o755 });
       const env = {
         ...process.env,
@@ -329,6 +500,9 @@ printf 'embedded-cli\\n' > "$last/Botmux.app/Contents/Resources/bin/botmux"
         GH_TOKEN: 'test-token',
         FAKE_EXISTING: preserved.join('\n'),
         FAKE_REMOTE: remote,
+        FAKE_APP_VERSION: '3.94.0',
+        FAKE_APP_ARCH: '',
+        FAKE_CLI_ARCH: '',
       };
       execFileSync('bash', ['-euc', step('desktop-retry', 'Attach only missing macOS assets (never overwrite)').run!], {
         cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'],
@@ -342,18 +516,54 @@ printf 'embedded-cli\\n' > "$last/Botmux.app/Contents/Resources/bin/botmux"
       // New uploads match this build; preserved uploads deliberately do not.
       for (const name of uploaded) writeFileSync(join(remote, name), `rebuilt:${name}`);
       for (const name of preserved) writeFileSync(join(remote, name), `previously-uploaded:${name}`);
-      execFileSync('bash', ['-euc', step('desktop-retry', 'Verify uploaded release assets').run!], {
-        cwd: dir, env, stdio: ['ignore', 'pipe', 'pipe'],
-      });
+      const verifyRun = (extraEnv: Record<string, string> = {}) => {
+        rmSync(join(dir, 'downloaded-assets'), { recursive: true, force: true });
+        for (const arch of ['arm64', 'x64']) {
+          for (const ext of ['dmg', 'zip']) {
+            rmSync(join(runnerTemp, `preserved-${arch}-${ext}`), { recursive: true, force: true });
+          }
+        }
+        return spawnSync('bash', ['-euc', step('desktop-retry', 'Verify uploaded release assets').run!], {
+          cwd: dir,
+          env: { ...env, ...extraEnv },
+          encoding: 'utf8',
+        });
+      };
+      const initial = verifyRun();
+      expect(initial.status, initial.stderr).toBe(0);
       for (const name of names) expect(readFileSync(join(dir, 'downloaded-assets', name), 'utf8')).toBeTruthy();
 
       // A same-name, non-empty but invalid preserved upload must NOT turn green.
       writeFileSync(join(remote, names[0]!), 'corrupt-but-nonempty');
-      rmSync(join(dir, 'downloaded-assets'), { recursive: true, force: true });
-      const corrupt = spawnSync('bash', ['-euc', step('desktop-retry', 'Verify uploaded release assets').run!], {
-        cwd: dir, env, encoding: 'utf8',
-      });
+      const corrupt = verifyRun();
       expect(corrupt.status).not.toBe(0);
+
+      // Valid signature/notarization is insufficient: stale versions and wrong
+      // Swift-shell or embedded-CLI architectures must all be rejected.
+      writeFileSync(join(remote, names[0]!), `previously-uploaded:${names[0]}`);
+      for (const [label, mismatch] of [
+        ['stale DMG version', { FAKE_APP_VERSION: '3.93.0' }],
+        ['wrong DMG Swift arch', { FAKE_APP_ARCH: 'x86_64' }],
+        ['wrong DMG embedded CLI arch', { FAKE_CLI_ARCH: 'x86_64' }],
+      ] as const) {
+        const result = verifyRun(mismatch);
+        expect(result.status, label).not.toBe(0);
+        expect(`${result.stdout}\n${result.stderr}`, label).toContain('REFUSING');
+      }
+
+      // Repeat against the ZIP-only preserved path; the other three assets are
+      // new uploads and therefore take the byte-comparison branch.
+      writeFileSync(join(remote, names[0]!), `rebuilt:${names[0]}`);
+      writeFileSync(join(runnerTemp, 'uploaded-desktop-assets.txt'), `${names.slice(0, 3).join('\n')}\n`);
+      for (const [label, mismatch] of [
+        ['stale ZIP version', { FAKE_APP_VERSION: '3.93.0' }],
+        ['wrong ZIP Swift arch', { FAKE_APP_ARCH: 'arm64' }],
+        ['wrong ZIP embedded CLI arch', { FAKE_CLI_ARCH: 'arm64' }],
+      ] as const) {
+        const result = verifyRun(mismatch);
+        expect(result.status, label).not.toBe(0);
+        expect(`${result.stdout}\n${result.stderr}`, label).toContain('REFUSING');
+      }
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -362,8 +572,10 @@ printf 'embedded-cli\\n' > "$last/Botmux.app/Contents/Resources/bin/botmux"
   it('never makes npm or public CLI Release publication wait for desktop notarization/retry', () => {
     for (const publisher of ['binary-subpackages', 'release', 'publish-github-release']) {
       expect(ancestors(publisher), publisher).not.toContain('desktop');
+      expect(ancestors(publisher), publisher).not.toContain('desktop-retry-gate');
       expect(ancestors(publisher), publisher).not.toContain('desktop-retry');
     }
+    expect(ancestors('desktop-retry')).toContain('desktop-retry-gate');
     expect(ancestors('desktop-retry')).toContain('release');
     expect(ancestors('desktop-retry')).toContain('publish-github-release');
   });
