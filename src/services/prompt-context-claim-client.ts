@@ -21,6 +21,9 @@ export interface PromptContextClaimRetryOptions {
    * the caller repeats the same request and the daemon answers it from the
    * single attempt it already made. */
   retryErrorCodes?: readonly string[];
+  /** Opt in only for requests with a server-deduplicated stable identity. This
+   * must stay off for ordinary context pops: a lost response may hide a success. */
+  retryTransportErrors?: boolean;
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
 }
@@ -121,7 +124,16 @@ export async function claimPromptContextEnvelopeWithRetry(
   let submissionReported = false;
 
   for (;;) {
-    const res = await request(submissionReported);
+    let res: Response;
+    try {
+      res = await request(submissionReported);
+    } catch (error) {
+      if (options.retryTransportErrors !== true) throw error;
+      const remaining = deadline - now();
+      if (remaining <= 0) return undefined;
+      await sleep(Math.min(retryIntervalMs, remaining));
+      continue;
+    }
     if (res.status === 200) {
       const data = await res.json() as { envelope?: unknown };
       return typeof data?.envelope === 'string' ? data.envelope : undefined;

@@ -6,6 +6,11 @@ import { EventEmitter } from 'node:events';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  NATIVE_WAKE_ATTEMPT_WINDOW_MS,
+  NATIVE_WAKE_CLAIM_RETRY_MS,
+  NATIVE_WAKE_SYNC_WAIT_MS,
+} from '../src/services/claude-native-wake.js';
 
 let tmpRoot: string;
 let prevDataDir: string | undefined;
@@ -32,6 +37,7 @@ const HOST_SECRET = 'test-ipc-claim-type-ahead-secret';
 let handle: Awaited<ReturnType<typeof startIpcServer>> | null = null;
 
 afterEach(async () => {
+  vi.useRealTimers();
   if (handle) await handle.close();
   handle = null;
   setIpcAuthSecret(null);
@@ -41,6 +47,12 @@ afterEach(async () => {
   rmSync(tmpRoot, { recursive: true, force: true });
 });
 
+async function ensureClaimServer(): Promise<void> {
+  if (handle) return;
+  setIpcAuthSecret(HOST_SECRET);
+  handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
+}
+
 async function claim(
   sessionId: string,
   prompt: string,
@@ -49,16 +61,13 @@ async function claim(
   nativeWakeRequestId?: string,
   nativeWakeDeadlineAt?: number,
 ): Promise<Response> {
-  if (!handle) {
-    setIpcAuthSecret(HOST_SECRET);
-    handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
-  }
+  await ensureClaimServer();
   const path = `/api/sessions/${sessionId}/prompt-ctx/claim`;
-  return fetch(`http://127.0.0.1:${handle.port}${path}`, {
+  return fetch(`http://127.0.0.1:${handle!.port}${path}`, {
     method: 'POST',
     headers: daemonIpcAuthHeaders({
       secret: HOST_SECRET,
-      port: handle.port,
+      port: handle!.port,
       method: 'POST',
       path,
       headers: { 'content-type': 'application/json' },
@@ -74,45 +83,90 @@ async function claim(
 
 const NATIVE_WAKE_PROMPT = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
 
-type NativeWakeAck = number
-  | { delayMs: number; disposition: 'retained' | 'revoked' | 'ordinary' | 'stale' }
-  | undefined;
-
 /** A live worker that acknowledges each background wake after `ackDelayMs`
  * (never, when it returns undefined, so the caller can end it itself). */
-function nativeWakeWorker(sessionId: string, ackDelayMs: (index: number) => NativeWakeAck): {
+function nativeWakeWorker(
+  sessionId: string,
+  ackDelayMs: (index: number) => number | undefined,
+  onSend?: () => void,
+): {
   ds: import('../src/core/types.js').DaemonSession;
   worker: EventEmitter;
-  sent: Array<{ nativeWake?: { requestId: string } }>;
+  sent: Array<{
+    fingerprint?: string;
+    prefix?: string;
+    nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number };
+  }>;
   sentAt: number[];
 } {
   const worker = new EventEmitter();
-  const sent: Array<{ nativeWake?: { requestId: string } }> = [];
+  const sent: Array<{
+    fingerprint?: string;
+    prefix?: string;
+    nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number };
+  }> = [];
   const sentAt: number[] = [];
   const ds = {
     session: { sessionId, status: 'active', cliId: 'claude-code' },
-    managedTurnOrigin: { turnId: 'om_current', capability: 'a'.repeat(64) } as
-      { turnId: string; capability: string } | undefined,
+    managedTurnOrigin: { turnId: 'om_current', capability: 'a'.repeat(64) },
     workerGeneration: 1,
     worker: Object.assign(worker, {
       connected: true,
       killed: false,
-      send(message: { nativeWake?: { requestId: string } }) {
+      send(message: {
+        fingerprint?: string;
+        prefix?: string;
+        nativeWake?: { requestId: string; taskIds: string[]; turnId?: string; dispatchAttempt?: number };
+      }) {
         sent.push(message);
         sentAt.push(Date.now());
-        const ack = ackDelayMs(sent.length - 1);
-        if (ack === undefined) return;
-        const { delayMs, disposition } = typeof ack === 'number'
-          ? { delayMs: ack, disposition: 'ordinary' as const }
-          : ack;
-        setTimeout(() => worker.emit('message', {
-          type: 'prompt_submitted_processed', requestId: message.nativeWake?.requestId, disposition,
-        }), delayMs);
+        onSend?.();
+        const delay = ackDelayMs(sent.length - 1);
+        const ack = () => worker.emit('message', {
+          type: 'prompt_submitted_processed', requestId: message.nativeWake?.requestId, disposition: 'ordinary',
+        });
+        if (delay === undefined) return;
+        setTimeout(ack, delay);
       },
     }),
   };
   vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as import('../src/core/types.js').DaemonSession);
   return { ds: ds as unknown as import('../src/core/types.js').DaemonSession, worker, sent, sentAt };
+}
+
+async function delayedRetainedRetry(
+  sessionId: string,
+  requestId: string,
+  beforeRetry: (fixture: ReturnType<typeof nativeWakeWorker>) => void,
+): Promise<{ retry: Response; fixture: ReturnType<typeof nativeWakeWorker> }> {
+  await ensureClaimServer();
+  vi.useFakeTimers();
+  let announceSend!: () => void;
+  const sent = new Promise<void>(resolve => { announceSend = resolve; });
+  const fixture = nativeWakeWorker(sessionId, () => undefined, announceSend);
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const firstPending = claim(sessionId, NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], requestId, deadlineAt);
+  await sent;
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
+  const first = await firstPending;
+  expect(first.status).toBe(503);
+  expect(await first.json()).toMatchObject({ error: 'native_wake_worker_unconfirmed' });
+
+  let announceRetryLookup!: () => void;
+  const retryLookup = new Promise<void>(resolve => { announceRetryLookup = resolve; });
+  let retryLookups = 0;
+  vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
+    if (id === sessionId && ++retryLookups === 1) announceRetryLookup();
+    return fixture.ds;
+  });
+  beforeRetry(fixture);
+  const retryPending = claim(sessionId, NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], requestId, deadlineAt);
+  await retryLookup;
+  fixture.worker.emit('message', {
+    type: 'prompt_submitted_processed', requestId, disposition: 'retained',
+  });
+  const retry = await retryPending;
+  return { retry, fixture };
 }
 
 it.each(['revoked', 'stale'] as const)('returns a native wake only after the correct daemon disposition (%s)', async (disposition) => {
@@ -201,13 +255,14 @@ it('rejects a native wake when its worker is unavailable', async () => {
 it('answers a slow worker with a retryable unconfirmed code and resolves the retry from the same attempt', async () => {
   const { sent } = nativeWakeWorker('native-wake-slow', () => 900);
   const wakeId = 'f'.repeat(32);
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
 
-  const first = await claim('native-wake-slow', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
+  const first = await claim('native-wake-slow', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId, deadlineAt);
   expect(first.status).toBe(503);
   expect(await first.json()).toMatchObject({ error: 'native_wake_worker_unconfirmed' });
 
   // The retry is the same wake: the worker sees one submit, not two.
-  const retry = await claim('native-wake-slow', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
+  const retry = await claim('native-wake-slow', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId, deadlineAt);
   expect(retry.status).toBe(200);
   expect(await retry.json()).toEqual({ ok: true });
   expect(sent).toHaveLength(1);
@@ -229,61 +284,310 @@ it('queues a second background wake for the same worker behind the first instead
   expect(sentAt[1]! - sentAt[0]!).toBeGreaterThanOrEqual(300);
 });
 
-// A wake queued behind one that never acknowledges must not be sent after the
-// hook that asked for it already blocked it: the CLI runs nothing for it, so a
-// worker told to start it would record a phantom episode.
-it('never sends a queued wake after the asking hook ran out of budget', async () => {
-  const { sent } = nativeWakeWorker('native-wake-expired-budget', () => undefined);
-  const deadline = Date.now() + 300;
+it('expires a legacy queued wake instead of sending it after the one-shot hook has ended', async () => {
+  await ensureClaimServer();
+  vi.useFakeTimers();
+  let announceFirstSend!: () => void;
+  const firstSent = new Promise<void>(resolve => { announceFirstSend = resolve; });
+  let announceSecondRoute!: () => void;
+  const secondRoute = new Promise<void>(resolve => { announceSecondRoute = resolve; });
+  let awaitingSecondRoute = false;
+  const fixture = nativeWakeWorker(
+    'native-wake-legacy-queue-expiry', index => (index === 0 ? undefined : 0), announceFirstSend,
+  );
+  const { sent } = fixture;
+  vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
+    if (id === 'native-wake-legacy-queue-expiry' && awaitingSecondRoute) {
+      awaitingSecondRoute = false;
+      announceSecondRoute();
+    }
+    return fixture.ds;
+  });
+  const runOneShot = async (requestId: string) => {
+    const statuses: number[] = [];
+    let finishedAt = -1;
+    try {
+      await claimPromptContextEnvelopeWithRetry(async () => {
+        const response = await claim(
+          'native-wake-legacy-queue-expiry', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], requestId,
+        );
+        statuses.push(response.status);
+        return response;
+      }, {
+        retryForMs: 0,
+        retryErrorCodes: ['native_wake_worker_unconfirmed'],
+        now: () => Date.now(),
+      });
+    } finally {
+      finishedAt = Date.now();
+    }
+    return { statuses, finishedAt };
+  };
+  const first = runOneShot('e'.repeat(32));
+  await firstSent;
+  // The first run (including any currentness lookup) has finished. Therefore
+  // the next lookup is exactly the second request entering the route, even when
+  // a mutation removes that run guard.
+  awaitingSecondRoute = true;
+  const second = runOneShot('0'.repeat(32));
+  await secondRoute;
+  let bothFinished = false;
+  void Promise.all([first, second]).then(() => { bothFinished = true; });
+  for (let i = 0; i < 100 && !bothFinished; i++) await vi.advanceTimersByTimeAsync(25);
+  const results = await Promise.all([first, second]);
+  expect(results.map(result => result.statuses.at(-1))).toEqual([503, 503]);
+  const hooksFinishedAt = Math.max(...results.map(result => result.finishedAt));
 
-  const [first, second] = await Promise.all([
-    claim('native-wake-expired-budget', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'd'.repeat(32), deadline),
-    claim('native-wake-expired-budget', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'e'.repeat(32), deadline),
-  ]);
-  expect(first.status).toBe(503);
-  expect(second.status).toBe(503);
-  expect(await second.json()).toMatchObject({ error: 'native_wake_attempt_expired' });
-  // The queued wake was refused, not delivered.
-  expect(sent.map(message => message.nativeWake?.requestId)).toEqual(['d'.repeat(32)]);
+  // Drain the predecessor's full ACK window and the queue. The legacy second
+  // hook had no retry budget left, so its queued attempt must not reach worker.
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_CLAIM_RETRY_MS);
+  expect(sent.map(message => message.nativeWake?.requestId)).toEqual(['e'.repeat(32)]);
+  expect(hooksFinishedAt).toBeLessThan(Date.now());
+  const expiredRetry = await claim(
+    'native-wake-legacy-queue-expiry', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], '0'.repeat(32),
+  );
+  expect(await expiredRetry.json()).toMatchObject({ error: 'native_wake_attempt_expired' });
+  expect(sent).toHaveLength(1);
 });
 
-// The ACK of an old wake belongs to the turn that asked for it. A successor
-// owner must not turn it into permission to run that wake under its own turn.
-it('refuses a late retained ACK for the previous owner after the owner changes', async () => {
-  const { ds, sent } = nativeWakeWorker('native-wake-owner-switched',
-    () => ({ delayMs: 900, disposition: 'retained' }));
-  const wakeId = '1'.repeat(32);
+it.each([
+  { wakeCount: 2, lastAckDelayMs: 30 },
+  { wakeCount: 3, lastAckDelayMs: 30 },
+  { wakeCount: 3, lastAckDelayMs: undefined },
+])('keeps $wakeCount queued wakes inside one absolute deadline (last ACK=$lastAckDelayMs)', async ({ wakeCount, lastAckDelayMs }) => {
+  await ensureClaimServer();
+  vi.useFakeTimers();
+  const sessionId = `native-wake-queue-deadline-${wakeCount}-${lastAckDelayMs ?? 'none'}`;
+  const fixture = nativeWakeWorker(sessionId, index => (index === wakeCount - 1 ? lastAckDelayMs : undefined));
+  const { sent, sentAt } = fixture;
+  let routeLookups = 0;
+  vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
+    if (id === sessionId) routeLookups++;
+    return fixture.ds;
+  });
+  const deadlineAt = Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const runHook = async (requestId: string) => {
+    const statuses: number[] = [];
+    let finishedAt = -1;
+    try {
+      await claimPromptContextEnvelopeWithRetry(async () => {
+        const response = await claim(
+          sessionId, NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], requestId, deadlineAt,
+        );
+        statuses.push(response.status);
+        return response;
+      }, {
+        retryForMs: NATIVE_WAKE_CLAIM_RETRY_MS,
+        retryIntervalMs: 25,
+        retryErrorCodes: ['native_wake_worker_unconfirmed'],
+        now: () => Date.now(),
+        sleep: ms => new Promise<void>(resolve => setTimeout(resolve, ms)),
+      });
+    } finally {
+      finishedAt = Date.now();
+    }
+    return { statuses, finishedAt };
+  };
+  const requestIds = Array.from({ length: wakeCount }, (_, index) => (index + 3).toString(16).repeat(32));
+  const pending = requestIds.map(runHook);
+  // Do not let the fake clock outrun real loopback I/O before every attempt has
+  // entered the route and the first run has done its extra currentness lookup.
+  for (let i = 0; i < 100 && routeLookups < wakeCount + 1; i++) await vi.advanceTimersByTimeAsync(0);
+  expect(routeLookups).toBe(wakeCount + 1);
+  let allFinished = false;
+  void Promise.all(pending).then(() => { allFinished = true; });
+  for (let i = 0; i < 500 && !allFinished; i++) await vi.advanceTimersByTimeAsync(25);
+  const results = await Promise.all(pending);
+  const lastResult = results.at(-1)!;
 
-  const first = await claim('native-wake-owner-switched', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
-  expect(first.status).toBe(503);
-  expect(await first.json()).toMatchObject({ error: 'native_wake_worker_unconfirmed' });
+  for (const result of results.slice(0, -1)) expect(result.statuses.at(-1)).toBe(503);
+  for (const result of results) expect(result.finishedAt).toBeLessThanOrEqual(deadlineAt);
+  expect(lastResult.statuses.at(-1), JSON.stringify({ results, sent, sentAt, deadlineAt }))
+    .toBe(lastAckDelayMs === undefined ? 503 : 200);
+  expect(sent.map(message => message.nativeWake?.requestId)).toEqual(requestIds);
+  expect(sentAt.at(-1)!).toBeLessThanOrEqual(lastResult.finishedAt);
+});
 
-  // The daemon advances to a successor turn while the old wake is unconfirmed.
-  ds.managedTurnOrigin = { turnId: 'om_successor', capability: 'b'.repeat(64) };
-  const retry = await claim('native-wake-owner-switched', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], wakeId);
+it('never sends a queued wake to its old worker after a replacement has refused the retry', async () => {
+  await ensureClaimServer();
+  vi.useFakeTimers();
+  const sessionId = 'native-wake-queue-worker-replacement';
+  let announceFirstSend!: () => void;
+  const firstSent = new Promise<void>(resolve => { announceFirstSend = resolve; });
+  let announceSecondRoute!: () => void;
+  const secondRoute = new Promise<void>(resolve => { announceSecondRoute = resolve; });
+  let awaitingSecondRoute = false;
+  const fixture = nativeWakeWorker(sessionId, index => (index === 0 ? undefined : 0), announceFirstSend);
+  const { sent, sentAt } = fixture;
+  vi.mocked(workerPool.findActiveBySessionId).mockImplementation((id: string) => {
+    if (id === sessionId && awaitingSecondRoute) {
+      awaitingSecondRoute = false;
+      announceSecondRoute();
+    }
+    return fixture.ds;
+  });
+  const startedAt = Date.now();
+  const deadlineAt = startedAt + NATIVE_WAKE_CLAIM_RETRY_MS;
+  const runHook = async (requestId: string) => {
+    const statuses: number[] = [];
+    const errors: unknown[] = [];
+    let finishedAt = -1;
+    try {
+      await claimPromptContextEnvelopeWithRetry(async () => {
+        const response = await claim(sessionId, NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], requestId, deadlineAt);
+        statuses.push(response.status);
+        const answer = await response.clone().json().catch(() => undefined) as { error?: unknown } | undefined;
+        errors.push(answer?.error);
+        return response;
+      }, {
+        retryForMs: NATIVE_WAKE_CLAIM_RETRY_MS,
+        retryIntervalMs: 25,
+        retryErrorCodes: ['native_wake_worker_unconfirmed'],
+        now: () => Date.now(),
+        sleep: ms => new Promise<void>(resolve => setTimeout(resolve, ms)),
+      });
+    } finally {
+      finishedAt = Date.now();
+    }
+    return { statuses, errors, finishedAt };
+  };
+  const requestIds = ['b'.repeat(32), 'c'.repeat(32)];
+  const pending: Array<ReturnType<typeof runHook>> = [runHook(requestIds[0]!)];
+  await firstSent;
+  awaitingSecondRoute = true;
+  pending.push(runHook(requestIds[1]!));
+  await secondRoute;
+
+  // Let both attempts join the original worker queue before retirement starts.
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_SYNC_WAIT_MS);
+  const replacement = Object.assign(new EventEmitter(), {
+    connected: true, killed: false, send: vi.fn(),
+  });
+  fixture.ds.worker = replacement as unknown as import('../src/core/types.js').DaemonSession['worker'];
+  let allFinished = false;
+  void Promise.all(pending).then(() => { allFinished = true; });
+  for (let i = 0; i < 100 && !allFinished; i++) await vi.advanceTimersByTimeAsync(25);
+  const results = await Promise.all(pending);
+  for (const result of results) {
+    expect(result.statuses.at(-1)).toBe(503);
+    expect(result.errors.at(-1)).toBe('native_wake_worker_unavailable');
+    expect(result.finishedAt).toBeLessThan(startedAt + NATIVE_WAKE_ATTEMPT_WINDOW_MS);
+  }
+
+  // The first attempt's ACK window now closes, but the retired worker must not
+  // receive the queued second wake after both hooks have already refused it.
+  await vi.advanceTimersByTimeAsync(NATIVE_WAKE_ATTEMPT_WINDOW_MS);
+  expect(sent.map(message => message.nativeWake?.requestId), JSON.stringify({ results, sentAt }))
+    .toEqual([requestIds[0]]);
+  expect(replacement.send).not.toHaveBeenCalled();
+});
+
+it('rejects an old retained ACK after the owner changes to a successor', async () => {
+  const { retry, fixture } = await delayedRetainedRetry('native-wake-retry-owner-change', '5'.repeat(32), ({ ds }) => {
+    ds.managedTurnOrigin = { turnId: 'om_successor', capability: 'b'.repeat(64) };
+  });
   expect(retry.status).toBe(503);
   expect(await retry.json()).toMatchObject({ error: 'native_wake_owner_changed' });
-  expect(sent).toHaveLength(1);
+  expect(fixture.sent).toHaveLength(1);
 });
 
-// The attempt key is session + hook request id. A different wake that reuses both
-// must not inherit the stored attempt's acknowledgement.
-it('refuses to answer a different wake from a stored attempt with the same id', async () => {
-  const { sent } = nativeWakeWorker('native-wake-reused-id', () => 20);
-  const wakeId = '2'.repeat(32);
+it('rejects an ABA owner replacement even when turn id and capability return to the same values', async () => {
+  const { retry, fixture } = await delayedRetainedRetry('native-wake-retry-owner-aba', '6'.repeat(32), ({ ds }) => {
+    const original = ds.managedTurnOrigin!;
+    ds.managedTurnOrigin = { turnId: 'om_intermediate', capability: 'b'.repeat(64) };
+    ds.managedTurnOrigin = { ...original };
+  });
+  expect(retry.status).toBe(503);
+  expect(await retry.json()).toMatchObject({ error: 'native_wake_owner_changed' });
+  expect(fixture.sent).toHaveLength(1);
+});
 
-  const first = await claim('native-wake-reused-id', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['task-a'], wakeId);
+it('does not accept an old worker ACK after same-generation worker replacement', async () => {
+  const { retry, fixture } = await delayedRetainedRetry('native-wake-retry-worker-change', '7'.repeat(32), ({ ds }) => {
+    ds.worker = Object.assign(new EventEmitter(), {
+      connected: true, killed: false, send: vi.fn(),
+    }) as unknown as import('../src/core/types.js').DaemonSession['worker'];
+  });
+  expect(retry.status).toBe(503);
+  expect(await retry.json()).toMatchObject({ error: 'native_wake_worker_unavailable' });
+  expect(fixture.sent).toHaveLength(1);
+});
+
+it('does not accept an old generation ACK after a generation change on the same worker handle', async () => {
+  const { retry, fixture } = await delayedRetainedRetry('native-wake-retry-generation-change', '8'.repeat(32), ({ ds }) => {
+    ds.workerGeneration = (ds.workerGeneration ?? 0) + 1;
+  });
+  expect(retry.status).toBe(503);
+  expect(await retry.json()).toMatchObject({ error: 'native_wake_worker_unavailable' });
+  expect(fixture.sent).toHaveLength(1);
+});
+
+it.each([
+  {
+    name: 'task ids only',
+    secondPrompt: NATIVE_WAKE_PROMPT,
+    secondTaskIds: ['another-task'],
+    moveDeadlineAt: false,
+  },
+  {
+    name: 'fingerprint and prefix only',
+    secondPrompt: '<task-notification>\n<task-id>another-task</task-id>\n<status>completed</status>\n</task-notification>',
+    secondTaskIds: ['fixture-task'],
+    moveDeadlineAt: false,
+  },
+  {
+    name: 'absolute deadline only',
+    secondPrompt: NATIVE_WAKE_PROMPT,
+    secondTaskIds: ['fixture-task'],
+    moveDeadlineAt: true,
+  },
+])('rejects same-id reuse when $name changes', async ({ secondPrompt, secondTaskIds, moveDeadlineAt }) => {
+  await ensureClaimServer();
+  vi.useFakeTimers();
+  const sessionId = `native-wake-payload-${moveDeadlineAt ? 'deadline' : secondTaskIds[0]}`;
+  const worker = new EventEmitter();
+  const sent: Array<{ nativeWake: { requestId: string; taskIds: string[] } }> = [];
+  const ds = {
+    session: { sessionId, status: 'active', cliId: 'claude-code' },
+    managedTurnOrigin: { turnId: 'om_current', capability: 'a'.repeat(64) },
+    workerGeneration: 1,
+    worker: Object.assign(worker, {
+      connected: true,
+      killed: false,
+      send(message: { nativeWake: { requestId: string; taskIds: string[] } }) {
+        sent.push(message);
+        worker.emit('message', {
+          type: 'prompt_submitted_processed', requestId: message.nativeWake.requestId, disposition: 'retained',
+        });
+      },
+    }),
+  };
+  vi.spyOn(workerPool, 'findActiveBySessionId').mockReturnValue(ds as unknown as import('../src/core/types.js').DaemonSession);
+  const requestId = '9'.repeat(32);
+  const deadlineAt = Date.now() + 1_000;
+  const first = await claim(sessionId, NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], requestId, deadlineAt);
   expect(first.status).toBe(200);
 
-  const otherTask = await claim('native-wake-reused-id', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['task-b'], wakeId);
-  expect(otherTask.status).toBe(503);
-  expect(await otherTask.json()).toMatchObject({ error: 'native_wake_request_mismatch' });
-
-  const otherPrompt = '<task-notification>\n<task-id>task-a</task-id>\n<status>failed</status>\n</task-notification>';
-  const otherWake = await claim('native-wake-reused-id', otherPrompt, otherPrompt, ['task-a'], wakeId);
-  expect(otherWake.status).toBe(503);
-  expect(await otherWake.json()).toMatchObject({ error: 'native_wake_request_mismatch' });
+  const second = await claim(
+    sessionId, secondPrompt, secondPrompt, secondTaskIds, requestId, moveDeadlineAt ? deadlineAt + 1 : deadlineAt,
+  );
+  expect(second.status).toBe(503);
+  expect(await second.json()).toMatchObject({ error: 'native_wake_request_conflict' });
   expect(sent).toHaveLength(1);
+  expect(sent[0]?.nativeWake.taskIds).toEqual(['fixture-task']);
+});
+
+it('rejects a native wake deadline beyond the bounded queue window before sending', async () => {
+  await ensureClaimServer();
+  vi.useFakeTimers();
+  const { sent } = nativeWakeWorker('native-wake-invalid-deadline', () => 0);
+  const res = await claim(
+    'native-wake-invalid-deadline', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'a'.repeat(32),
+    Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS + 1,
+  );
+  expect(res.status).toBe(503);
+  expect(await res.json()).toMatchObject({ error: 'native_wake_invalid_request' });
+  expect(sent).toHaveLength(0);
 });
 
 it('still reports a dead worker as unavailable rather than as unconfirmed', async () => {

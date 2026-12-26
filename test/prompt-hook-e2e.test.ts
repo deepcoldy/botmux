@@ -468,7 +468,6 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
     const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
     const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
     const requests: Array<{ nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown }> = [];
-    const deadlineFloor = Date.now();
     const server = createServer((req, res) => {
       let raw = '';
       req.on('data', chunk => { raw += chunk; });
@@ -498,12 +497,51 @@ describe('prompt-hook end-to-end (real user-prompt-hook + Daemon IPC + legacy bo
       const firstId = requests[0]?.nativeWakeRequestId;
       expect(firstId).toMatch(/^[a-f0-9]{32}$/);
       expect(requests[1]?.nativeWakeRequestId).toBe(firstId);
-      // Every retry carries the one absolute deadline: the daemon must not keep
-      // queueing or notify the worker for a hook that already blocked the wake.
-      const deadline = requests[0]?.nativeWakeDeadlineAt;
-      expect(deadline).toBeTypeOf('number');
-      expect(deadline as number).toBeGreaterThanOrEqual(deadlineFloor);
-      expect(requests[1]?.nativeWakeDeadlineAt).toBe(deadline);
+      const firstDeadlineAt = requests[0]?.nativeWakeDeadlineAt;
+      expect(Number.isSafeInteger(firstDeadlineAt)).toBe(true);
+      expect(requests[1]?.nativeWakeDeadlineAt).toBe(firstDeadlineAt);
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>(resolve => server.close(() => resolve()));
+    }
+  });
+
+  it.each(PROMPT_HOOK_ENTRIES)('retries a lost native-wake response with the same identity via $name', async ({ entry }) => {
+    const sessionId = 'e2e-native-response-loss';
+    const prompt = '<task-notification>\n<task-id>fixture-task</task-id>\n<status>completed</status>\n</task-notification>';
+    const promptId = 'ba5278d1-aef0-499c-a707-e7fe8899f8c1';
+    const requests: Array<{ nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown }> = [];
+    const server = createServer((req, res) => {
+      let raw = '';
+      req.on('data', chunk => { raw += chunk; });
+      req.on('end', () => {
+        try {
+          requests.push(JSON.parse(raw) as { nativeWakeRequestId?: unknown; nativeWakeDeadlineAt?: unknown });
+        } catch {
+          requests.push({});
+        }
+        // The complete request reached the server, but its response channel
+        // disappeared. Native idempotency makes a same-identity retry safe.
+        if (requests.length === 1) {
+          req.socket.destroy();
+          return;
+        }
+        res.writeHead(200, { 'content-type': 'application/json' });
+        res.end(JSON.stringify({ ok: true }));
+      });
+    });
+    await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve));
+    try {
+      const result = await runUserPromptHook({
+        homeDir, dataDir, sessionId,
+        ipcPort: (server.address() as { port: number }).port,
+        prompt, promptId, nativeWakePromptId: promptId, entry,
+      });
+      expect(result.status, result.stderr).toBe(0);
+      expect(result.stderr).toBe('');
+      expect(requests).toHaveLength(2);
+      expect(requests[1]?.nativeWakeRequestId).toBe(requests[0]?.nativeWakeRequestId);
+      expect(requests[1]?.nativeWakeDeadlineAt).toBe(requests[0]?.nativeWakeDeadlineAt);
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));

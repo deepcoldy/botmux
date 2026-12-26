@@ -5,7 +5,11 @@ import { resolveBotmuxDataDir } from '../core/data-dir.js';
 import { loopbackFetch } from '../core/loopback-fetch.js';
 import { readManagedOriginCapability } from '../core/managed-origin-capability.js';
 import { findOnlineDaemon, listOnlineDaemons, resolveDaemonIpcPort } from '../utils/daemon-discovery.js';
-import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './claude-native-wake.js';
+import {
+  CLAUDE_NATIVE_WAKE_MARKER,
+  NATIVE_WAKE_CLAIM_RETRY_MS,
+  isClaudeNativeWakeHook,
+} from './claude-native-wake.js';
 
 // ─── botmux user-prompt-hook ─────────────────────────────────────────────────
 //
@@ -25,10 +29,6 @@ import { CLAUDE_NATIVE_WAKE_MARKER, isClaudeNativeWakeHook } from './claude-nati
 //
 // 普通 prompt context 查找保持 fail-open。已识别的原生唤醒如果无法确认 worker
 // 完成归因，则阻断这次唤醒，避免在旧授权归属未确定时继续执行。
-/** How long one background wake may keep asking the daemon for its worker's
- * acknowledgement. A live worker that is merely slow answers inside this
- * window; anything still unconfirmed afterwards blocks the wake as before. */
-const NATIVE_WAKE_CLAIM_RETRY_MS = 2_500;
 /** The one refusal that means "ask again": the daemon's worker is alive and has
  * not acknowledged this wake yet. Every other code stays a single attempt. */
 const NATIVE_WAKE_RETRYABLE_ERRORS = ['native_wake_worker_unconfirmed'] as const;
@@ -72,12 +72,9 @@ export async function runUserPromptHook(): Promise<void> {
   // to the same wake, so the daemon answers from the one attempt it already
   // made instead of asking the worker to process the same notice twice.
   const nativeWakeRequestId = nativeWakeTaskIds ? randomBytes(16).toString('hex') : undefined;
-  // The same absolute deadline for every retry: the daemon's wake attempt must
-  // not queue, wait or notify the worker past the moment this hook gives up and
-  // blocks the wake. Both processes share one clock (the same host).
-  const nativeWakeDeadlineAt = nativeWakeTaskIds
-    ? Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS
-    : undefined;
+  // This absolute deadline is part of the idempotent wake identity. Every
+  // queued send and ACK window ends by it; a later run uses the remaining time.
+  const nativeWakeDeadlineAt = nativeWakeTaskIds ? Date.now() + NATIVE_WAKE_CLAIM_RETRY_MS : undefined;
 
   // A recognized native wake is allowed only by a final 200 from the daemon's
   // native branch. Ordinary prompts never consult this flag and stay fail-open.
@@ -141,13 +138,23 @@ export async function runUserPromptHook(): Promise<void> {
         const init = {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ...body, ...(nativeWakeTaskIds
-            ? { nativeWakeTaskIds, nativeWakeRequestId, nativeWakeDeadlineAt }
-            : {}) }),
+          body: JSON.stringify({
+            ...body,
+            ...(nativeWakeTaskIds ? { nativeWakeTaskIds, nativeWakeRequestId, nativeWakeDeadlineAt } : {}),
+          }),
         } satisfies RequestInit;
-        const response = await (hostSecret
-          ? fetchDaemonIpc(attemptPort, path, init, hostSecret)
-          : loopbackFetch(`http://127.0.0.1:${attemptPort}${path}`, init));
+        let response: Response;
+        try {
+          response = await (hostSecret
+            ? fetchDaemonIpc(attemptPort, path, init, hostSecret)
+            : loopbackFetch(`http://127.0.0.1:${attemptPort}${path}`, init));
+        } catch (error) {
+          if (nativeWakeTaskIds) {
+            nativeWakeConfirmed = false;
+            nativeWakeFailure = 'native_wake_transport_error';
+          }
+          throw error;
+        }
         // Retryable 403/404 responses do not confirm anything. A later native
         // 200 replaces an earlier failure; an ordinary envelope is never a
         // valid native acknowledgement.
@@ -163,6 +170,9 @@ export async function runUserPromptHook(): Promise<void> {
       ? {
         retryForMs: NATIVE_WAKE_CLAIM_RETRY_MS,
         retryErrorCodes: NATIVE_WAKE_RETRYABLE_ERRORS,
+        // Native wakes have a stable daemon-side idempotency identity, unlike
+        // ordinary context pops; a lost response is safe to ask about again.
+        retryTransportErrors: true,
       }
       : {});
     if (nativeWakeTaskIds && envelope !== undefined) nativeWakeConfirmed = false;

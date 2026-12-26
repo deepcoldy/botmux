@@ -53,6 +53,23 @@ describe('prompt context claim client retry', () => {
     expect(failed).toHaveBeenCalledTimes(1);
   });
 
+  it('retries transport failures only for an explicitly idempotent request', async () => {
+    let now = 0;
+    let attempts = 0;
+    await claimPromptContextEnvelopeWithRetry(async () => {
+      attempts++;
+      if (attempts === 1) throw new Error('request reached the server, but its response was lost');
+      return response(200);
+    }, {
+      retryTransportErrors: true,
+      retryForMs: 100,
+      retryIntervalMs: 10,
+      now: () => now,
+      sleep: async ms => { now += ms; },
+    });
+    expect(attempts).toBe(2);
+  });
+
   it('retries 403 origin_unproven in live-origin mode (re-reading capability and ipcPort) but never retries managed_action_required', async () => {
     let now = 0;
     let attempt = 0;
