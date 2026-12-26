@@ -18,6 +18,11 @@ export interface OutputDeliveryControl {
    * outer ledger so its FinalPublicationUnknownError fence stays intact. */
   noSideEffectError?: unknown;
   rejectedReason?: string;
+  /** Ephemeral per-dispatch marker: a durable owner failure still needs its
+   * auxiliary notice, so the outer journal must remain recoverable. */
+  ownerSendFailureNoticePending?: boolean;
+  recordOwnerSendFailure?(code: string): boolean;
+  finishOwnerFailureNotice?(): void;
   freezeTransport(key: string, proposed: { content: string; msgType: string; providerUuid: string }): typeof proposed;
   readTransport?(key: string): { content: string; msgType: string; providerUuid: string } | undefined;
   owns(): boolean;
@@ -36,7 +41,7 @@ export class OutputDeliveryCoordinator {
     /** terminal=true means the row is now in the permanent rejected state. */
     error(error: unknown, terminal?: boolean): void;
   }): Promise<void> {
-    const current = this.journal.read(record.id)!;
+    let current = this.journal.read(record.id)!;
     if (current.state === 'settled') { deps.settled(current); return; }
     // Terminal rejection is a durable human-inspection state, not a delivery
     // success: never invoke the settled callback and never retry delivery.
@@ -51,7 +56,19 @@ export class OutputDeliveryCoordinator {
     }, 10_000);
     heartbeat.unref?.();
     try {
+      // A prior holder could persist an owner rejection between read and claim.
+      current = this.journal.read(record.id)!;
       const receipt = await deps.process(current, { record: current, owns,
+        finishOwnerFailureNotice: () => {
+          this.journal.finishOwnerFailureNotice(record.id, owner);
+          current.ownerFailureNoticeDone = true;
+        },
+        recordOwnerSendFailure: code => {
+          if (!owns()) throw new Error('output_authority_changed');
+          const first = this.journal.recordOwnerSendFailure(record.id, owner, code);
+          current.ownerSendFailure = code;
+          return first;
+        },
         freezeTransport: (key, proposed) => {
           if (!owns()) throw new Error('output_transport_authority_changed');
           return this.journal.freezeTransport(record.id, owner, key, proposed);

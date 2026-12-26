@@ -7,6 +7,7 @@ import type { ImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gat
 import { OutputDeliveryJournal, type OutputProviderEffectHooks } from '../src/services/output-delivery-journal.js';
 import { outputSnapshot } from '../src/services/universal-output-handoff.js';
 import { isPersonalSubstituteOwnerMessage } from '../src/services/personal-substitute-state-store.js';
+import { isSubstituteEnabledForChat, setSubstituteEnabledForChat } from '../src/services/substitute-chat-toggle-store.js';
 
 const BOT = {
   larkAppId: 'cli_target', larkAppSecret: 'unused',
@@ -115,7 +116,7 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     }
   });
 
-  it('preserves explicit inline mentions through the real default-signed personal reply path', async () => {
+  it('neutralizes model inline mentions through the real default-signed personal reply path', async () => {
     const deps = platformDeps();
     await sendSubstituteOwnerFinal({
       ...BASE,
@@ -127,11 +128,9 @@ describe('platform owner-answer dispatch through the shared final-output path', 
     const body = deps.post.mock.calls[0][1] as { msg_type: string; content: string };
     expect(body.msg_type).toBe('post');
     expect(JSON.parse(body.content).zh_cn.content).toEqual([
-      [
-        { tag: 'text', text: 'before ', un_escape: true },
-        { tag: 'at', user_id: 'on_target' },
-        { tag: 'text', text: ' after\n&lt;at user_id="on_literal"&gt;literal&lt;/at&gt;', un_escape: true },
-      ],
+      [{ tag: 'text',
+        text: 'before <\u200bat user_id="on_target">Target<\u200b/at> after\n&lt;at user_id="on_literal"&gt;literal&lt;/at&gt;',
+        un_escape: true }],
       [{ tag: 'md', text: '> 本条消息由AI回答' }],
     ]);
   });
@@ -221,4 +220,159 @@ describe('platform owner-answer dispatch through the shared final-output path', 
       rmSync(directory, { recursive: true, force: true });
     }
   });
+});
+
+it.each([{ ignoredSenderOpenIds: ['ou_owner'] }, { ignoreMentionsBetweenTargets: true },
+  { ownerCommandEnabled: false }, { ownerCommandChats: [] }, { excludedChats: ['oc_group'] }, { enableGroup: false }])(
+  'suppresses a platform owner command revoked during grant %j', async change => {
+    const deps = platformDeps();
+    const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_group'] };
+    const global = { ...GLOBAL, personalSubstitute: personal };
+    let live = global;
+    deps.requestGrant.mockImplementation(async () => {
+      live = { ...global, personalSubstitute: { ...personal, ...change } };
+      return grant();
+    });
+    await expect(sendSubstituteOwnerFinal({
+      ...BASE, global, platform: deps, readLiveGlobal: () => live,
+      ownerPolicy: { ...POLICY, ownerCommand: true, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } },
+    })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(deps.requestGrant).toHaveBeenCalledOnce();
+    expect(deps.post).not.toHaveBeenCalled();
+  },
+);
+
+it('revokes a platform owner command when per-chat substitute is disabled during grant', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-chat-toggle-'));
+  vi.stubEnv('SESSION_DATA_DIR', directory);
+  const deps = platformDeps();
+  const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_group'] };
+  const global = { ...GLOBAL, personalSubstitute: personal };
+  expect(isSubstituteEnabledForChat('cli_target', 'oc_group')).toBe(true);
+  deps.requestGrant.mockImplementation(async () => {
+    setSubstituteEnabledForChat('cli_target', 'oc_group', false);
+    return grant();
+  });
+  try {
+    await expect(sendSubstituteOwnerFinal({
+      ...BASE, global, platform: deps, readLiveGlobal: () => global,
+      ownerPolicy: { ...POLICY, ownerCommand: true, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } },
+    })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(deps.requestGrant).toHaveBeenCalledOnce();
+    expect(deps.post).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it('accepts bridge aliases in final scope and persists pre-receipt outbound echo evidence', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-outbound-'));
+  vi.stubEnv('SESSION_DATA_DIR', directory);
+  let resolvePost!: (value: { status: number; json: unknown }) => void;
+  const post = vi.fn(() => new Promise<{ status: number; json: unknown }>(resolve => { resolvePost = resolve; }));
+  const deps = platformDeps(post);
+  const personal = {
+    ...GLOBAL.personalSubstitute, chatScope: 'allowlist' as const, chats: ['oc_provider'],
+    targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_provider'],
+  };
+  const global = { ...GLOBAL, personalSubstitute: personal };
+  const ownerPolicy = {
+    ...POLICY, ownerCommand: true, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' },
+    personalBridge: { providerChatId: 'oc_provider', openChatId: 'oc_open' },
+  };
+  try {
+    const pending = sendSubstituteOwnerFinal({ ...BASE, global, ownerPolicy, platform: deps });
+    await vi.waitFor(() => expect(deps.post).toHaveBeenCalledOnce());
+    expect(deps.requestGrant).toHaveBeenCalledOnce();
+    const body = deps.post.mock.calls[0][1];
+    const { isPersonalSubstituteOwnerOutboundEcho } = await import('../src/services/personal-substitute-state-store.js');
+    const eventAt = String(Date.now());
+    const sender = { sender_type: 'user', sender_id: { open_id: 'ou_owner' } };
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_target', {
+      message_type: 'post', chat_id: 'oc_provider', content: body.content, create_time: eventAt,
+    }, sender)).toBe(true);
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_target', {
+      message_type: 'post', chat_id: 'oc_other', content: body.content, create_time: eventAt,
+    }, sender)).toBe(false);
+    resolvePost({ status: 200, json: { code: 0, data: { message_id: 'om_platform' } } });
+    await expect(pending).resolves.toEqual({ messageId: 'om_platform' });
+    // Once durable message-ID evidence exists, the body fence must not suppress
+    // a later hand-written post that happens to have identical content.
+    expect(isPersonalSubstituteOwnerOutboundEcho('cli_target', {
+      message_type: 'post', chat_id: 'oc_provider', content: body.content, create_time: eventAt,
+    }, sender)).toBe(false);
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it.each([400, 401, 503])(
+  'retains pre-POST evidence after a provider-attempted HTTP %i outcome', async status => {
+    const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-outbound-settle-'));
+    vi.stubEnv('SESSION_DATA_DIR', directory);
+    const deps = platformDeps(vi.fn(async () => ({ status, json: { code: status } })));
+    try {
+      await expect(sendSubstituteOwnerFinal({ ...BASE, platform: deps, ownerPolicy: POLICY }))
+        .rejects.toMatchObject({ code: `lark_send_http_${status}` });
+      const body = deps.post.mock.calls[0][1] as { content: string };
+      const { isPersonalSubstituteOwnerOutboundEcho } = await import('../src/services/personal-substitute-state-store.js');
+      expect(isPersonalSubstituteOwnerOutboundEcho('cli_target', {
+        message_type: 'post', chat_id: 'oc_group', content: body.content, create_time: String(Date.now()),
+      }, { sender_type: 'user', sender_id: { union_id: 'on_owner' } })).toBe(true);
+    } finally {
+      vi.unstubAllEnvs();
+      rmSync(directory, { recursive: true, force: true });
+    }
+  },
+);
+
+it.each([{ excludedChats: ['oc_provider'] }, { perChatOff: true }])('rejects a revoked bridge alias without POST: %j', async change => {
+  const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-alias-revoke-'));
+  vi.stubEnv('SESSION_DATA_DIR', directory);
+  const deps = platformDeps();
+  const personal = {
+    ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_provider'],
+    ...('perChatOff' in change ? {} : { excludedChats: ['oc_provider'] }),
+  };
+  if ('perChatOff' in change) setSubstituteEnabledForChat('cli_target', 'oc_provider', false);
+  const global = { ...GLOBAL, personalSubstitute: personal };
+  const ownerPolicy = {
+    ...POLICY, ownerCommand: true, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' },
+    personalBridge: { providerChatId: 'oc_provider', openChatId: 'oc_open' },
+  };
+  try {
+    await expect(sendSubstituteOwnerFinal({ ...BASE, global, ownerPolicy, platform: deps }))
+      .rejects.toMatchObject({ code: 'not_enabled' });
+    expect(deps.requestGrant).not.toHaveBeenCalled();
+    expect(deps.post).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(directory, { recursive: true, force: true });
+  }
+});
+
+it('revokes a platform owner command when per-chat substitute is disabled during grant', async () => {
+  const directory = mkdtempSync(join(tmpdir(), 'botmux-owner-chat-toggle-'));
+  vi.stubEnv('SESSION_DATA_DIR', directory);
+  const deps = platformDeps();
+  const personal = { ...GLOBAL.personalSubstitute, targets: [{ openId: 'ou_owner' }], ownerCommandChats: ['oc_group'] };
+  const global = { ...GLOBAL, personalSubstitute: personal };
+  expect(isSubstituteEnabledForChat('cli_target', 'oc_group')).toBe(true);
+  deps.requestGrant.mockImplementation(async () => {
+    setSubstituteEnabledForChat('cli_target', 'oc_group', false);
+    return grant();
+  });
+  try {
+    await expect(sendSubstituteOwnerFinal({
+      ...BASE, global, platform: deps, readLiveGlobal: () => global,
+      ownerPolicy: { ...POLICY, ownerCommand: true, personalOwner: { ...POLICY.personalOwner, openId: 'ou_owner' } },
+    })).rejects.toMatchObject({ code: 'not_enabled' });
+    expect(deps.requestGrant).toHaveBeenCalledOnce();
+    expect(deps.post).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    rmSync(directory, { recursive: true, force: true });
+  }
 });

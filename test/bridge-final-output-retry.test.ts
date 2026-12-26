@@ -201,6 +201,7 @@ import {
   sendWorkerInput,
   __testOnly_resetOrdinaryImDeliveries,
   setActiveSessionsRegistry,
+  __testOnly_pumpFinalOutputHandoffs,
 } from '../src/core/worker-pool.js';
 import { MessageWithdrawnError, MessageUpdateExpiredError } from '../src/im/lark/client.js';
 import { markRetryAttempt } from '../src/services/failed-turn-retry.js';
@@ -425,6 +426,31 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner'));
   });
 
+  it.each([true, false])('freezes the personal signature across retries (explicit reply model %s)', async explicit => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.session.cliId = 'codex-app';
+    ds.activeModel = 'gpt-6.2-sol';
+    ds.activeReasoningEffort = 'medium';
+    const policy = { personal: true, ownerSendSignature: 'AI · {{model}} · {{effort}} · {{duration}}' };
+    ds.session.replyTargets = {
+      'turn-1': { updatedAt: new Date().toISOString(), substituteOwnerDelivery: true, substituteOwnerPolicy: policy },
+    };
+    substituteOwnerMocks.send.mockRejectedValueOnce(new Error('transient')).mockResolvedValue({ messageId: 'om_owner' });
+    initWorkerPool({ sessionReply: vi.fn(), getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+    const runtime = explicit ? { replyModel: 'gpt-6.3-astra', replyReasoningEffort: 'high' } : {};
+    deliver(ds, { ...finalOutputMsg(), ...runtime, durationMs: 12000 }, 'tag', 0);
+    await vi.advanceTimersByTimeAsync(0);
+    ds.activeModel = 'next-model';
+    ds.activeReasoningEffort = 'low';
+    await vi.advanceTimersByTimeAsync(5000);
+    const expected = explicit ? 'AI · GPT-6.3 Astra · high · 12s' : 'AI · GPT-6.2 Sol · medium · 12s';
+    expect(substituteOwnerMocks.send.mock.calls.map(([input]) => input.ownerPolicy.ownerSendSignature))
+      .toEqual([expected, expected]);
+    expect(policy.ownerSendSignature).toContain('{{model}}');
+  });
+
   it('applies the local-address outbound policy to substitute owner text', async () => {
     const ds = makeDs();
     ds.adoptedFrom = undefined;
@@ -485,6 +511,322 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     expect(sessionReply).not.toHaveBeenCalled();
     await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_owner_file'));
   });
+
+  it('hides personal work cards even at cold start and keeps ordinary topic cards', async () => {
+    const { freezeSubstituteSessionPolicy } = await import('../src/core/substitute-mode-policy.js');
+    const { streamingStatusCardSuppressed } = await import('../src/core/worker-pool.js');
+    const { streamingCardDisabledFor } = await import('../src/core/turn-reaction-receipt.js');
+    const ds = makeDs();
+    ds.scope = 'thread';
+    ds.streamingCardForced = true;
+    freezeSubstituteSessionPolicy(ds.session, { replyAsOwner: true, ownerPolicy: { personal: true } });
+    expect(streamingStatusCardSuppressed(ds)).toBe(true);
+    const updatedAt = new Date().toISOString();
+    ds.session.replyTargets = {
+      direct: { updatedAt },
+      twin: { updatedAt, substituteOwnerDelivery: true, substituteOwnerPolicy: { personal: true } },
+    };
+    ds.currentTurnId = 'direct';
+    for (const hidden of [streamingStatusCardSuppressed, streamingCardDisabledFor]) {
+      expect(hidden(ds, 'twin')).toBe(true);
+      expect(hidden(ds, 'direct')).toBe(false);
+    }
+  });
+
+  it('settles signed owner rejection once across replay without posting the answer or blocking the next turn', async () => {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = 'thread';
+    ds.session.cliId = 'codex-app';
+    ds.session.substituteOwnerSession = true;
+    ds.session.replyTargets = {
+      twin: { updatedAt: new Date().toISOString(), substituteOwnerDelivery: true, substituteOwnerPolicy: { personal: true } },
+    };
+    ds.session.codexAppDispatchLedger = [
+      { dispatchId: 'dispatch-twin', turnId: 'twin', state: 'prepared', content: 'A',
+        replyTarget: { mode: 'thread', rootMessageId: 'om_root' } },
+      { dispatchId: 'dispatch-b', turnId: 'turn-b', state: 'accepted', content: 'B' },
+    ];
+    substituteOwnerMocks.send.mockRejectedValue(new substituteOwnerMocks.SubstituteOwnerSendError('owner_not_authorized'));
+    const sessionReply = vi.fn().mockResolvedValue('om_notice');
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+    const worker = ds.worker as any;
+    __testOnly_setupWorkerHandlers(ds, worker);
+    for (const requestId of ['initial', 'replay']) {
+      worker.emit('message', { ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId: 'twin',
+        codexAppSettlement: { requestId, generation: 'generation-1', seq: 1, dispatchId: 'dispatch-twin' } });
+      await vi.advanceTimersByTimeAsync(35_000);
+      await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+        type: 'codex_app_dispatch_persisted', requestId, ok: true,
+      })));
+    }
+    expect(ds.session.codexAppDispatchLedger?.[0]?.turnId).toBe('turn-b');
+    expect(substituteOwnerMocks.send).toHaveBeenCalledTimes(3);
+    expect(sessionReply).toHaveBeenCalledOnce();
+    expect(sessionReply.mock.calls[0][1]).not.toContain('final answer');
+    expect(sessionReply.mock.calls[0][5]).toMatchObject({ responseKind: 'auxiliary' });
+    const journal = new OutputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    try {
+      expect(journal.settled(ds.session.sessionId, 'twin')[0]).toMatchObject({
+        ownerSendFailure: 'owner_not_authorized', receipt: { status: 'suppressed' },
+      });
+    } finally { journal.close(); }
+  });
+
+  function durableOwnerFixture(scope: 'chat' | 'thread', sessionReply: ReturnType<typeof vi.fn>, required = false) {
+    const ds = makeDs();
+    ds.adoptedFrom = undefined;
+    ds.scope = scope;
+    ds.session.scope = scope;
+    ds.session.larkAppId = 'app_test';
+    if (scope === 'thread') {
+      ds.session.cliId = 'codex-app';
+      ds.session.substituteOwnerSession = true;
+    }
+    ds.session.replyTargets = {
+      'turn-1': {
+        rootMessageId: 'om_root', substitute: true, substituteOwnerDelivery: true,
+        updatedAt: new Date().toISOString(),
+        ...(scope === 'thread' ? { substituteOwnerPolicy: { personal: true as const } } : {}),
+      },
+    };
+    vi.mocked(getBot).mockReturnValue({
+      config: {
+        larkAppId: 'app_test', larkAppSecret: 'secret',
+        cliId: scope === 'thread' ? 'codex-app' : 'claude-code', substituteMode: { replyAsOwner: true },
+      },
+      resolvedAllowedUsers: required ? ['ou_sender'] : [], botOpenId: 'ou_bot', botName: 'TestBot',
+    } as any);
+    initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+    const output = { ...finalOutputMsg(), sessionId: ds.session.sessionId };
+    const target = { mode: 'thread' as const, rootMessageId: 'om_root' };
+    const journal = new OutputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+    const record = journal.accept(outputSnapshot(ds.larkAppId, output), {
+      kind: 'im', context: { target, ...(required ? { sourceMessageId: output.turnId, requesterOpenId: 'ou_sender' } : {}) } as any,
+      ...(required ? { recoverEmptyReply: true, answerRequired: true } : {}), chatId: ds.chatId, chatType: 'group',
+    });
+    return { ds, output, target, journal, record };
+  }
+
+  it('durable owner failure: retries a definite pre-provider transient error through the real journal', async () => {
+    const sessionReply = vi.fn(async () => 'om_unexpected_failure_notice');
+    const fixture = durableOwnerFixture('chat', sessionReply);
+    substituteOwnerMocks.send.mockImplementation(async (input: any) => {
+      if (substituteOwnerMocks.send.mock.calls.length === 1) {
+        input.effectHooks?.providerRequestNotDelivered();
+        throw new substituteOwnerMocks.SubstituteOwnerSendError('credential_grant_unavailable');
+      }
+      input.effectHooks?.beforeProviderEffect();
+      input.effectHooks?.providerRequestStarted();
+      return { messageId: 'om_owner_after_transient' };
+    });
+    try {
+      const settled = vi.fn();
+      const error = vi.fn();
+      const { __testOnly_deliverFinalOutputWithOutputControl: deliver } = await import('../src/core/worker-pool.js');
+      const run = new OutputDeliveryCoordinator(fixture.journal).deliver(fixture.record, {
+        owns: () => true, settled, error,
+        process: (_record, control) => deliver(fixture.ds, fixture.output, 'owner-transient', control, fixture.target),
+      });
+      await vi.advanceTimersByTimeAsync(40_000);
+      await run;
+      expect(error).not.toHaveBeenCalled();
+      expect(substituteOwnerMocks.send).toHaveBeenCalledTimes(2);
+      expect(sessionReply).not.toHaveBeenCalled();
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({
+        state: 'settled', receipt: expect.objectContaining({ status: 'delivered', messageId: 'om_owner_after_transient' }),
+      }));
+    } finally { fixture.journal.close(); }
+  });
+
+  it('durable owner failure: replays only the auxiliary notice after a crash follows its marker', async () => {
+    const sessionReply = vi.fn(async () => 'om_recovered_failure_notice');
+    const fixture = durableOwnerFixture('thread', sessionReply);
+    substituteOwnerMocks.send.mockResolvedValue({ messageId: 'om_answer_must_not_replay' });
+    const oldOwner = fixture.journal.newOwner();
+    expect(fixture.journal.claim(fixture.record.id, oldOwner)).toBe(true);
+    expect(fixture.journal.recordOwnerSendFailure(fixture.record.id, oldOwner, 'owner_not_authorized')).toBe(true);
+    fixture.journal.close(); // Persisted marker, then process death before notice/settlement.
+    await vi.advanceTimersByTimeAsync(61_000);
+    const recovered = new OutputDeliveryJournal(config.session.dataDir, fixture.ds.larkAppId);
+    try {
+      const settled = vi.fn();
+      const error = vi.fn();
+      const { __testOnly_deliverFinalOutputWithOutputControl: deliver } = await import('../src/core/worker-pool.js');
+      await new OutputDeliveryCoordinator(recovered).deliver(recovered.read(fixture.record.id)!, {
+        owns: () => true, settled, error,
+        process: (_record, control) => deliver(fixture.ds, fixture.output, 'owner-crash-recovery', control, fixture.target),
+      });
+      expect(error).not.toHaveBeenCalled();
+      expect(substituteOwnerMocks.send).not.toHaveBeenCalled();
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(sessionReply.mock.calls[0][1]).toContain('owner_not_authorized');
+      expect(sessionReply.mock.calls[0][1]).not.toContain('final answer');
+      expect(sessionReply.mock.calls[0][5]).toMatchObject({
+        responseKind: 'auxiliary', sourceSessionId: fixture.ds.session.sessionId, replyTarget: fixture.target,
+      });
+      expect(settled).toHaveBeenCalledWith(expect.objectContaining({
+        state: 'settled', receipt: expect.objectContaining({ status: 'suppressed' }),
+      }));
+    } finally { recovered.close(); }
+  });
+
+  it('durable owner failure: the production Direct pump retries a failed notice with the same UUID', async () => {
+    const sessionReply = vi.fn()
+      .mockRejectedValueOnce(new Error('temporary notice failure'))
+      .mockResolvedValue('om_recovered_notice');
+    const fixture = durableOwnerFixture('thread', sessionReply);
+    substituteOwnerMocks.send.mockRejectedValue(new substituteOwnerMocks.SubstituteOwnerSendError('owner_not_authorized'));
+    try {
+      __testOnly_setupWorkerHandlers(fixture.ds, fixture.ds.worker as any);
+      (fixture.ds.worker as any).emit('message', fixture.output);
+      await vi.advanceTimersByTimeAsync(35_000);
+      expect(substituteOwnerMocks.send).toHaveBeenCalledTimes(3);
+      expect(sessionReply).toHaveBeenCalledOnce();
+      expect(fixture.journal.read(fixture.record.id)).toMatchObject({
+        state: 'blocked', ownerSendFailure: 'owner_not_authorized',
+      });
+      const firstNoticeUuid = sessionReply.mock.calls[0][5]?.uuid;
+      expect(firstNoticeUuid).toMatch(/^so_/);
+
+      // Start the actual registry-owned 5s interval only after the initial
+      // failure, so the assertions distinguish recovery from a second manual
+      // coordinator invocation.
+      setActiveSessionsRegistry(new Map([[activeSessionKey(fixture.ds), fixture.ds]]));
+      await vi.advanceTimersByTimeAsync(25_000);
+      await vi.waitFor(() => expect(sessionReply).toHaveBeenCalledTimes(2));
+      expect(substituteOwnerMocks.send).toHaveBeenCalledTimes(3);
+      expect(sessionReply.mock.calls[1][5]).toMatchObject({
+        uuid: firstNoticeUuid, responseKind: 'auxiliary', sourceSessionId: fixture.ds.session.sessionId,
+        replyTarget: fixture.target,
+      });
+      expect(sessionReply.mock.calls[1][1]).not.toContain('final answer');
+      expect(fixture.journal.read(fixture.record.id)?.state).toBe('settled');
+    } finally {
+      setActiveSessionsRegistry(undefined);
+      fixture.journal.close();
+    }
+  });
+
+  it.each(['direct', 'cold'])('reconciles deferred owner failure after %s recovery despite a write failure', async mode => {
+    const reply = vi.fn().mockResolvedValue('om_notice');
+    const { ds, journal, record } = durableOwnerFixture('chat', reply, true);
+    const finish = vi.spyOn(OutputDeliveryJournal.prototype, 'finishImDeliveryTerminal')
+      .mockImplementationOnce(() => { throw new Error('interrupted terminal write'); });
+    try {
+      const { sessionId, turnId } = record.output;
+      journal.rememberImDeliveryTerminal({ sessionId, turnId, senderOpenId: 'ou_sender', chatId: ds.chatId });
+      const lease = journal.newOwner();
+      expect(journal.claim(record.id, lease)).toBe(true);
+      journal.recordOwnerSendFailure(record.id, lease, 'owner_not_authorized');
+      journal.block(record.id, lease, 'notice_retry');
+      await vi.advanceTimersByTimeAsync(25_000);
+      if (mode === 'cold') ds.worker = null;
+      else __testOnly_setupWorkerHandlers(ds, ds.worker as any);
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      await __testOnly_pumpFinalOutputHandoffs();
+      await vi.waitFor(() => expect(finish).toHaveBeenCalledOnce());
+      expect(journal.pendingImDeliveryTerminals(sessionId, turnId)).toHaveLength(1);
+      // The live feature is off. Only retry the frozen terminal, never the notice.
+      await vi.advanceTimersByTimeAsync(25_000);
+      expect(reply).toHaveBeenCalledOnce();
+      expect(substituteOwnerMocks.send).not.toHaveBeenCalled();
+      expect(journal.read(record.id)?.state).toBe('settled');
+      await vi.waitFor(() => expect(journal.pendingImDeliveryTerminals(sessionId, turnId)).toHaveLength(0));
+    } finally { finish.mockRestore(); setActiveSessionsRegistry(undefined); journal.close(); }
+  });
+
+  it('recovers only the auxiliary notice after a workerless restart without producer evidence', async () => {
+    const reply = vi.fn().mockRejectedValueOnce(new Error('temporarily offline')).mockResolvedValue('om_notice');
+    const { ds, journal, record, target } = durableOwnerFixture('chat', reply);
+    ds.worker = null;
+    try {
+      const lease = journal.newOwner();
+      expect(journal.claim(record.id, lease)).toBe(true);
+      journal.recordOwnerSendFailure(record.id, lease, 'owner_not_authorized');
+      setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+      await vi.advanceTimersByTimeAsync(55_000);
+      expect(reply).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(40_000);
+      expect(reply).toHaveBeenCalledTimes(2);
+      expect(reply.mock.calls[1][5]).toMatchObject({
+        responseKind: 'auxiliary', replyTarget: target, uuid: reply.mock.calls[0][5].uuid,
+      });
+      expect(reply.mock.calls[1][1]).not.toContain('final answer');
+      expect(substituteOwnerMocks.send).not.toHaveBeenCalled();
+      expect(journal.read(record.id)?.state).toBe('settled');
+    } finally { setActiveSessionsRegistry(undefined); journal.close(); }
+  });
+
+  it.each(['initial', 'recovery', 'cold'] as const)(
+    'durable owner failure: a withdrawn notice settles without pinning the native FIFO (%s)', async stage => {
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'thread';
+      ds.session.cliId = 'codex-app';
+      ds.session.substituteOwnerSession = true;
+      ds.session.replyTargets = {
+        twin: { updatedAt: new Date().toISOString(), substituteOwnerDelivery: true, substituteOwnerPolicy: { personal: true } },
+      };
+      ds.session.codexAppDispatchLedger = [
+        { dispatchId: 'dispatch-twin', turnId: 'twin', state: 'prepared', content: 'A',
+          replyTarget: { mode: 'thread', rootMessageId: 'om_root' } },
+        { dispatchId: 'dispatch-b', turnId: 'turn-b', state: 'accepted', content: 'B' },
+      ];
+      ds.initConfig = { ...ds.initConfig, finalOutputHandoff: { version: 2, token: 'owner-withdrawn' } };
+      const sessionReply = vi.fn().mockRejectedValue(new MessageWithdrawnError('om_root'));
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => config.session.dataDir, getActiveCount: () => 1, closeSession: vi.fn() });
+      substituteOwnerMocks.send.mockRejectedValue(new substituteOwnerMocks.SubstituteOwnerSendError('owner_not_authorized'));
+      const worker = ds.worker as any;
+      __testOnly_setupWorkerHandlers(ds, worker);
+      const output = {
+        ...finalOutputMsg(), sessionId: ds.session.sessionId, turnId: 'twin',
+        codexAppSettlement: { requestId: `withdrawn-${stage}`, generation: 'generation-1', seq: 1, dispatchId: 'dispatch-twin' },
+      };
+      const snapshot = outputSnapshot(ds.larkAppId, output);
+      const journal = outputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+      try {
+        setActiveSessionsRegistry(new Map([[activeSessionKey(ds), ds]]));
+        if (stage === 'initial') {
+          worker.emit('message', { ...output, handoff: {
+            version: 2, token: 'owner-withdrawn', id: snapshot.id, fingerprint: snapshot.fingerprint,
+          } });
+          await vi.advanceTimersByTimeAsync(35_000);
+        } else {
+          const record = journal.accept(snapshot, {
+            kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_root' } } as any,
+            chatId: ds.chatId, chatType: 'group',
+          });
+          const oldOwner = journal.newOwner();
+          expect(journal.claim(record.id, oldOwner)).toBe(true);
+          expect(journal.recordOwnerSendFailure(record.id, oldOwner, 'owner_not_authorized')).toBe(true);
+          if (stage === 'cold') ds.worker = null;
+          await vi.advanceTimersByTimeAsync(61_000);
+          if (stage === 'cold') {
+            await vi.advanceTimersByTimeAsync(20_000);
+            expect(sessionReply).toHaveBeenCalledOnce();
+            expect(journal.read(record.id)?.state).not.toBe('settled');
+            expect(ds.session.codexAppDispatchLedger?.[0]?.turnId).toBe('twin');
+            ds.worker = worker;
+            await vi.advanceTimersByTimeAsync(10_000);
+          }
+        }
+        await vi.waitFor(() => expect(worker.send).toHaveBeenCalledWith(expect.objectContaining({
+          type: 'codex_app_dispatch_persisted', requestId: `withdrawn-${stage}`, ok: true,
+        })));
+        expect(ds.session.codexAppDispatchLedger?.[0]?.turnId).toBe('turn-b');
+        expect(ds.agentAttention).toMatchObject({ kind: 'blocked' });
+        expect(sessionReply).toHaveBeenCalledOnce();
+        expect(substituteOwnerMocks.send).toHaveBeenCalledTimes(stage === 'initial' ? 3 : 0);
+        expect(journal.settled(ds.session.sessionId, 'twin')[0]).toMatchObject({
+          ownerSendFailure: 'owner_not_authorized', receipt: { status: 'suppressed' },
+        });
+        await vi.advanceTimersByTimeAsync(15_000);
+        expect(sessionReply).toHaveBeenCalledOnce();
+        expect(ds.session.codexAppDispatchLedger?.[0]?.turnId).toBe('turn-b');
+      } finally { setActiveSessionsRegistry(undefined); }
+    },
+  );
 
   it('surfaces owner-bridge failure as an explicit auxiliary Bot notice without delivering the answer as a Bot final', async () => {
     const ds = makeDs();

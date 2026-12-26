@@ -88,6 +88,7 @@ interface Args {
   resumePinGateDrop?: CodexAppPinGateDrop;
   forkThread?: boolean;
   disableCliBypass?: boolean;
+  isolatedSubstitute?: boolean;
   botName?: string;
   groupJoinPrompt?: string;
   groupJoinTitleDigest?: string;
@@ -334,6 +335,7 @@ function parseArgs(argv: string[]): Args {
       i++;
     }
     else if (key === '--strict-resume') out.strictResume = true;
+    else if (key === '--isolated-substitute') out.isolatedSubstitute = true;
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
     else if (key === '--group-join-prompt' && val !== undefined) { out.groupJoinPrompt = val; i++; }
@@ -369,6 +371,9 @@ function parseArgs(argv: string[]): Args {
   if (out.forkThread && !out.threadId) throw new Error('--fork-thread requires --thread-id');
   if (out.strictResume && !out.threadId) throw new Error('--strict-resume requires --thread-id');
   if (!controlBootstrapPath) throw new Error(`${CODEX_APP_CONTROL_BOOTSTRAP_ENV} is required`);
+  if (out.isolatedSubstitute && (out.threadId || out.forkThread || out.browserFamily || out.strictResume)) {
+    throw new Error('Isolated substitutes require a fresh Codex App thread without browser tools');
+  }
   const control = consumeCodexAppControlBootstrap(controlBootstrapPath, out.sessionId);
   out.controlGeneration = control.generation;
   out.controlPrivateKey = control.privateKey;
@@ -504,7 +509,9 @@ class AppServerClient {
   }
 
   constructor(codexBin: string, cwd: string) {
-    this.child = spawn(codexBin, ['app-server', '--listen', 'stdio://'], {
+    const serverArgs = ['app-server', '--listen', 'stdio://'];
+    if (args.isolatedSubstitute) serverArgs.push('--disable', 'hooks', '--disable', 'plugins', '--disable', 'shell_snapshot');
+    this.child = spawn(codexBin, serverArgs, {
       cwd,
       // Capability hint for integrations that otherwise send their own cards.
       // The daemon still applies the live chat/turn display policy per update.
@@ -1579,7 +1586,7 @@ async function runSideQuestion(action: { requestId: string; threadId: string; qu
   const onClose = () => owner.abort();
   socket.once('close', onClose);
   try {
-    const result = runnerReady && !generationFenced && action.threadId === threadId && !current.hasExited
+    const result = !args.isolatedSubstitute && runnerReady && !generationFenced && action.threadId === threadId && !current.hasExited
       ? await sideQuestion.ask(current, {
         parentId: action.threadId, question: action.question, cwd: args.cwd, model: currentModel, signal: owner.signal,
       })
@@ -1593,6 +1600,10 @@ async function runSideQuestion(action: { requestId: string; threadId: string; qu
 }
 
 function handleServerRequest(msg: JsonObject): boolean {
+  if (args.isolatedSubstitute) {
+    client.respondError(msg.id, 'Tools and approvals are disabled for isolated substitutes');
+    return true;
+  }
   const method = msg.method;
   const requestThread = msg.params?.threadId ?? msg.params?.conversationId;
   // A side thread cannot acquire the main thread's approvals or browser tool.
@@ -2379,6 +2390,32 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
     });
   }
   if (threadReady && threadId) return threadId;
+
+  // No resume/fork, browser, inherited instructions, MCP or native tools. Old
+  // servers may ignore unknown fields: require positive isolation evidence
+  // before publishing readiness or sending any user input, even on reconnect.
+  if (args.isolatedSubstitute) {
+    const started = await client.request('thread/start', {
+      isolatedDynamicTools: true, ephemeral: true, environments: [], dynamicTools: [],
+      sandbox: 'read-only', approvalPolicy: 'never',
+      ...(args.model?.trim() ? { model: args.model.trim() } : {}),
+      ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
+      baseInstructions: 'You are a read-only AI assistant. Answer only from the supplied conversation.',
+      developerInstructions: 'Return the final reply as text in the language of the question. Botmux handles delivery and signature. Do not attempt actions or claim to have checked external data.',
+    }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
+    if (started?.isolatedDynamicTools !== true || started.thread?.ephemeral !== true
+        || typeof started.thread.id !== 'string' || !started.thread.id.trim()
+        || started.sandbox?.type !== 'readOnly' || started.sandbox.networkAccess !== false) {
+      throw new Error('Codex App did not confirm isolated substitute mode');
+    }
+    const id: string = started.thread.id;
+    threadId = id;
+    currentModel = started.model;
+    threadReady = true;
+    emitMarker('thread', { threadId: id });
+    reportThreadRuntime(id, started);
+    return id;
+  }
 
   if (threadId) {
     try {
@@ -3292,6 +3329,15 @@ async function runTurn(message: QueuedInput): Promise<void> {
   writeLine();
 
   const requestBuiltTurn = (candidate: typeof built): Promise<any> => {
+    if (args.isolatedSubstitute && !expectedSteerTurnId) {
+      // Allowlist input fields on both first try and clean-input fallback.
+      // The ordinary builder includes a dangerFullAccess override.
+      const { threadId, input, clientUserMessageId, additionalContext } = candidate.params;
+      return client.request('turn/start', {
+        threadId, input, clientUserMessageId, additionalContext,
+        ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}),
+      });
+    }
     // turn/start's approvalPolicy overrides the thread's for this and later turns.
     if (!expectedSteerTurnId) return client.request('turn/start', args.disableCliBypass
       ? { ...candidate.params, approvalPolicy: 'on-request' } : candidate.params);
