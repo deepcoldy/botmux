@@ -12,6 +12,8 @@ import {
   patchListenerSenderPolicy, toggleListenerMsgType, toggleListenerSenderType,
 } from './listener-draft.js';
 import { botAvatarHtml } from './ui.js';
+import { buildGroupLabelMap, formatDisambiguatedGroupLabel, resolveGroupLabelParts } from './group-disambiguation.js';
+import { renderGroupLabel } from './group-label.js';
 import {
   loadGroups, loadGroupMemberDisplays, loadMessageListenerRunPreviewStatus, MAX_MESSAGE_LISTENER_PROMPT_BYTES, previewMessageListener,
   runMessageListenerPreview, type DashboardBot, type GroupInfo, type MessageListenerData,
@@ -277,18 +279,24 @@ export function MessageListenersPage() {
 
   const ready = !!botId && loadState.botId === botId && !loadState.error;
   const selected = listenerGroups.find(group => group.chatId === expanded);
+  const groupLabelMap = useMemo(() => buildGroupLabelMap(listenerGroups), [listenerGroups]);
   // Keep custom rules (including paused ones) easy to find. Stable sorting
   // preserves /api/groups' newest-first firstSeenAt order within each tier;
   // daemon-only fallback chats retain their existing order at the end.
   const visibleGroups = listenerGroups.filter(group => {
     const query = groupQuery.trim().toLowerCase();
-    return !query || (group.name ?? group.chatId).toLowerCase().includes(query) || group.chatId.toLowerCase().includes(query);
+    const label = formatDisambiguatedGroupLabel(groupLabelMap, group.chatId, group.name);
+    return !query || (group.name ?? group.chatId).toLowerCase().includes(query) || label.toLowerCase().includes(query) || group.chatId.toLowerCase().includes(query);
   }).sort((a, b) => Number(b.mode === 'custom') - Number(a.mode === 'custom'));
   const visibleBots = bots.filter(bot => {
     const query = botQuery.trim().toLowerCase();
     return !query || bot.botName.toLowerCase().includes(query) || bot.larkAppId.toLowerCase().includes(query);
   });
-  const groupName = (chatId: string) => listenerGroups.find(group => group.chatId === chatId)?.name ?? chatId;
+  const groupName = (chatId: string) => formatDisambiguatedGroupLabel(
+    groupLabelMap,
+    chatId,
+    listenerGroups.find(group => group.chatId === chatId)?.name,
+  );
   // Load the selected group's saved custom rule, but never replace an edit in
   // progress for the same Bot and group (including an unsaved switch to custom).
   useEffect(() => {
@@ -620,8 +628,9 @@ export function MessageListenersPage() {
               {visibleGroups.map(group => {
                 const listening = isListening(group, savedGlobal);
                 const unsaved = customDirty && customEdit?.chatId === group.chatId;
-                return <button key={group.chatId} className={`message-listener-group-item ${expanded === group.chatId ? 'selected' : ''}`} aria-pressed={expanded === group.chatId} onClick={() => void selectGroup(group.chatId)}>
-                  <strong>{group.name ?? group.chatId}</strong>
+                const parts = resolveGroupLabelParts(groupLabelMap, group.chatId, group.name);
+                return <button key={group.chatId} className={`message-listener-group-item ${expanded === group.chatId ? 'selected' : ''}`} aria-pressed={expanded === group.chatId} title={parts.tooltip} onClick={() => void selectGroup(group.chatId)}>
+                  <strong>{renderGroupLabel(parts)}</strong>
                   <span className="message-listener-group-meta">
                     <span className={`message-listener-group-status ${group.mode}`}>{tr(MODE_LABEL_KEY[group.mode])}</span>
                     <span className={`message-listener-effective ${listening ? 'on' : 'off'}`}>{tr(listening ? 'listeners.listening' : 'listeners.notListening')}</span>
@@ -635,7 +644,12 @@ export function MessageListenersPage() {
             <div className="message-listener-group-detail">
               {selected && selectedMode ? <>
                 <div className="message-listener-detail-head">
-                  <div><h3>{selected.name ?? selected.chatId}</h3><p>{selectedDescription}</p></div>
+                  <div>
+                    <h3 title={resolveGroupLabelParts(groupLabelMap, selected.chatId, selected.name).tooltip}>
+                      {renderGroupLabel(resolveGroupLabelParts(groupLabelMap, selected.chatId, selected.name))}
+                    </h3>
+                    <p>{selectedDescription}</p>
+                  </div>
                   <div className="message-listener-detail-actions">
                     <span className={`message-listener-mode ${selectedMode}`}>{tr(MODE_LABEL_KEY[selectedMode])}</span>
                     {customDirty ? <span className="message-listener-unsaved">{tr('listeners.unsavedChanges')}</span> : null}

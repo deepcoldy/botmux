@@ -22,14 +22,20 @@ describe('fleet-state-store', () => {
 
   it('round-trips a written state', () => {
     const p = join(tmp(), 'fleet.json');
-    writeFleetState(p, state());
+    const initial = state();
+    initial.procs[0].processStart = 'member-birth:123';
+    initial.procs[0].pidNamespace = 'pid:[100]';
+    writeFleetState(p, initial);
     const back = readFleetState(p)!;
     expect(back.supervisorPid).toBe(42);
     expect(back.supervisorProcessStart).toBe('boot:123');
     expect(back.supervisorPidNamespace).toBe('pid:[100]');
     expect(back.supervisorCommand).toBe('/opt/botmux __supervisor');
     expect(back.procs).toHaveLength(1);
-    expect(back.procs[0]).toMatchObject({ name: 'botmux-0', appId: 'cli_a', pid: 100, status: 'online' });
+    expect(back.procs[0]).toMatchObject({
+      name: 'botmux-0', appId: 'cli_a', pid: 100, status: 'online',
+      processStart: 'member-birth:123', pidNamespace: 'pid:[100]',
+    });
   });
 
   it('round-trips the optional start command identity for fresh-incarnation recovery', () => {

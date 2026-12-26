@@ -574,3 +574,192 @@ export function diffUsageError(args: DiffUsageArgs): string | null {
   if (args.voice || args.slash) return '--diff 不能与 --voice/--slash 混用。';
   return null;
 }
+
+export interface CrossThreadRouteOrigin {
+  sourceChatId: string;
+  followedChatId: string;
+  followedRootMessageId: string;
+}
+
+export interface CrossThreadRouteDecisionArgs {
+  /** config.send.requireCrossThreadRouteDecision */
+  enabled: boolean;
+  /** Durable cross-thread / cross-chat origin frozen on this turn (absent on normal turns). */
+  crossChatOrigin?: CrossThreadRouteOrigin;
+  /** Owning session's chat id (used to distinguish same-chat vs cross-chat expansion). */
+  sessionChatId: string;
+  /** Owning session's root message id (displayed in guidance for thread-scope sessions). */
+  sessionRootMessageId?: string;
+  sessionScope?: 'chat' | 'thread';
+  /** Explicit semantic flag: reply back into the followed origin thread. */
+  replyOrigin: boolean;
+  /** Explicit semantic flag: intentionally send back to the origin session itself. */
+  toSession: boolean;
+  sendTopLevel: boolean;
+  overrideChatId?: string;
+  sendInto?: string;
+  explicitQuote?: string;
+  explicitReplyTo?: string;
+  /** Whether this invocation's send path can honor --quote as the reply
+   *  anchor. Voice bubbles bypass the text/card quote path and ignore quote, so
+   *  the early gate must not treat quote as a routing decision there. */
+  quoteRouteSupported?: boolean;
+  /** True for non-ordinary / fixed-destination sends (doc-comment, private reply,
+   *  scheduled fan-out, remote-runner outbound, duty, managed VC, cross-session). */
+  exempt?: boolean;
+}
+
+export type CrossThreadRouteDecisionResult =
+  | { ok: true; resolvedRoute?: { overrideChatId?: string; sendInto: string } }
+  | { ok: false; error: string };
+
+/**
+ * Pure hard-gate for cross-thread / cross-chat followed-thread turns.
+ *
+ * On a followed-thread turn (`crossChatOrigin` present), bare `botmux send`
+ * used to silently fall back to the origin session topic after long context
+ * diluted `<cross_chat_reply_hint>`. Enforce an explicit destination choice
+ * (`--reply-origin` / `--to-session` / `--into` / `--chat-id` / `--top-level`)
+ * while preserving the safety boundary that cross-chat turns never auto-route
+ * internal messages to an external chat without explicit intent.
+ */
+export function validateCrossThreadRouteDecision(
+  args: CrossThreadRouteDecisionArgs,
+): CrossThreadRouteDecisionResult {
+  if (args.replyOrigin && args.toSession) {
+    return { ok: false, error: '--reply-origin 与 --to-session 不能同时使用。' };
+  }
+  if (args.replyOrigin && (
+    args.sendTopLevel
+    || !!args.overrideChatId
+    || !!args.sendInto
+    || args.explicitQuote !== undefined
+    || args.explicitReplyTo !== undefined
+  )) {
+    return {
+      ok: false,
+      error: '--reply-origin 不能与 --top-level / --chat-id / --into / --quote / --reply-to 混用。',
+    };
+  }
+  if (args.toSession && (
+    args.sendTopLevel
+    || !!args.overrideChatId
+    || !!args.sendInto
+    || args.explicitQuote !== undefined
+  )) {
+    return {
+      ok: false,
+      error: '--to-session 不能与 --top-level / --chat-id / --into / --quote 混用。',
+    };
+  }
+
+  if (args.replyOrigin) {
+    if (args.exempt) {
+      return {
+        ok: false,
+        error: '当前发送模式不支持 --reply-origin（目标由会话策略固定或指向其他会话）。',
+      };
+    }
+    if (!args.crossChatOrigin) {
+      return {
+        ok: false,
+        error: '--reply-origin 仅适用于跨话题/跨群回源回合；当前回合属于本会话自身，请去掉 --reply-origin 后直接发送。',
+      };
+    }
+    return {
+      ok: true,
+      resolvedRoute: {
+        ...(args.crossChatOrigin.followedChatId !== args.sessionChatId
+          ? { overrideChatId: args.crossChatOrigin.followedChatId }
+          : {}),
+        sendInto: args.crossChatOrigin.followedRootMessageId,
+      },
+    };
+  }
+
+  if (!args.enabled || args.exempt || !args.crossChatOrigin) {
+    return { ok: true };
+  }
+
+  // `--quote` only anchors the reply endpoint in chat-scope sends that go
+  // through the quote-honoring path: resolveQuoteTarget() returns null unless
+  // isChatScope, thread-scope targets drop the quote entirely, and the voice
+  // branch bypasses quote resolution. Counting a quote that cannot route let a
+  // dropped/ignored quote bypass the gate while the message still defaulted to
+  // the session topic (PR #6113 P2). A quote that a later target resolution
+  // still drops is caught by validateCrossThreadAnchorLanded.
+  const quoteCounts = args.explicitQuote !== undefined
+    && args.sessionScope === 'chat'
+    && args.quoteRouteSupported !== false;
+  const routeDecided = args.toSession
+    || args.sendTopLevel
+    || !!args.overrideChatId
+    || !!args.sendInto
+    || quoteCounts
+    || args.explicitReplyTo !== undefined;
+  if (routeDecided) return { ok: true };
+
+  return { ok: false, error: crossThreadRouteGuidance(args.crossChatOrigin, args.sessionScope, args.sessionRootMessageId) };
+}
+
+/** Actionable rejection text for a cross-thread turn that lacks an effective
+ * destination choice. Shared by the early flag gate and the late anchor-landed
+ * check so both surfaces give the same next step. */
+export function crossThreadRouteGuidance(
+  origin: CrossThreadRouteOrigin,
+  sessionScope: 'chat' | 'thread' | undefined,
+  sessionRootMessageId?: string,
+): string {
+  const { sourceChatId, followedChatId, followedRootMessageId } = origin;
+  if (followedChatId === sourceChatId) {
+    const sessionPos = sessionScope === 'chat'
+      ? `群 ${sourceChatId}`
+      : `原话题 ${sessionRootMessageId ?? sourceChatId}`;
+    return `本轮是同群跨话题回源消息（来自话题 ${followedRootMessageId}，当前会话位于${sessionPos}），为防止发错话题，请显式指定发送目标（消息未发送）：\n`
+      + `- 回复本轮提问所在话题（推荐）：加 --reply-origin（等价于 --into ${followedRootMessageId}）\n`
+      + '- 明确发回原会话话题：加 --to-session\n'
+      + '（可设 BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false 关闭此硬门）';
+  }
+  return `本轮是跨群话题回源消息（来自群 ${followedChatId} 的话题 ${followedRootMessageId}，当前会话位于主会话群 ${sourceChatId}），为防止串群或发错话题，请显式指定发送目标（消息未发送）：\n`
+    + `- 回复本轮来源群话题：加 --reply-origin（等价于 --chat-id ${followedChatId} --into ${followedRootMessageId}）\n`
+    + `- 明确发回主会话群（${sourceChatId}）：加 --to-session\n`
+    + '（可设 BOTMUX_REQUIRE_CROSS_THREAD_ROUTE_DECISION=false 关闭此硬门）';
+}
+
+export interface CrossThreadAnchorLandedArgs {
+  enabled: boolean;
+  exempt: boolean;
+  crossChatOrigin?: CrossThreadRouteOrigin;
+  sessionScope?: 'chat' | 'thread';
+  sessionRootMessageId?: string;
+  /** Caller passed --to-session / --top-level (explicit session placement). */
+  explicitSessionChoice: boolean;
+  /** Caller passed --quote. */
+  quoteUsed: boolean;
+  /** The resolved quote anchor is the value actually passed to the reply call. */
+  quoteEffective: boolean;
+}
+
+/**
+ * Late precision check for `--quote` the early gate accepted provisionally.
+ * Scope/target resolution can drop a quote (thread scope never quotes; a
+ * frozen per-turn thread target can supersede it). The exact signal is whether
+ * a quote anchor survived to dispatch (`quoteEffective`), NOT a comparison
+ * against `session.rootMessageId`, which in chat scope equals the chat id and
+ * makes a frozen thread root look like a different destination.
+ *
+ * `--reply-to` is intentionally not judged here: its routing goes through turn
+ * selection and needs separate probe coverage.
+ */
+export function validateCrossThreadAnchorLanded(
+  args: CrossThreadAnchorLandedArgs,
+): CrossThreadRouteDecisionResult {
+  if (!args.enabled || args.exempt || !args.crossChatOrigin) return { ok: true };
+  if (args.explicitSessionChoice || !args.quoteUsed || args.quoteEffective) {
+    return { ok: true };
+  }
+  return {
+    ok: false,
+    error: crossThreadRouteGuidance(args.crossChatOrigin, args.sessionScope, args.sessionRootMessageId),
+  };
+}

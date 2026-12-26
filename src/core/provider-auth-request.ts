@@ -10,7 +10,7 @@
  * can carry one into a group.
  */
 import { t, type Locale } from '../i18n/index.js';
-import type { AuthLinkDelivery } from './auth-link-delivery.js';
+import { authLinkButtonCard, type AuthLinkDelivery } from './auth-link-delivery.js';
 import type { MeegoTenant } from '../services/bytedcli-home.js';
 import type { MeegoLoginRequest } from '../services/meego-auth.js';
 import type { BytedcliLoginStart } from '../services/bytedcli-auth.js';
@@ -70,8 +70,9 @@ export interface ProviderAuthDeps {
    *  minting fails transiently, `'superseded'` when a safety fence changed. */
   adoptBytedcliForTurn: (openId: string) => Promise<AdoptResult>;
   /** {@link deliverAuthLink} bound to this conversation and person. The optional
-   *  third guard is checked before each write as well as the caller's own fence. */
-  deliver: (text: string, privateCommand: string, linkCurrent?: () => boolean) => Promise<AuthLinkDelivery>;
+   *  card carries the same URL through its private open_url button; the optional
+   *  link guard is checked before each write as well as the caller's own fence. */
+  deliver: (text: string, privateCommand: string, card?: string, linkCurrent?: () => boolean) => Promise<AuthLinkDelivery>;
   /** The originating credential route is still valid. */
   isCurrent?: () => boolean;
   now?: () => number;
@@ -90,6 +91,14 @@ export interface SharedLoginConsentDeps {
 
 export const PROVIDER_LABEL: Record<AuthProvider | 'lark-cli', string> = { meego: 'Meego', bytedcli: 'ByteCloud', 'lark-cli': 'lark-cli' };
 
+interface ProviderAuthorizationLink {
+  authUrl: string;
+  text: string;
+  command: string;
+  card?: string;
+  deliveryId?: string;
+}
+
 /** What the person sends elsewhere when the link cannot reach them privately.
  *  meegle keeps one login per tenant, so the tenant is part of the command. */
 export function meegoLoginCommand(tenant?: MeegoTenant): string {
@@ -104,7 +113,7 @@ export async function requestProviderAuth(
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, tenant } = input;
   const vars = { provider: PROVIDER_LABEL[provider] };
-  let link: { authUrl: string; text: string; command: string; deliveryId?: string };
+  let link: ProviderAuthorizationLink;
   if (provider === 'meego') {
     const login = await deps.requestMeegoLogin(openId, tenant);
     if (login.state === 'ready') {
@@ -124,6 +133,12 @@ export async function requestProviderAuth(
       ...(login.deliveryId ? { deliveryId: login.deliveryId } : {}),
       text: [t('auth_link.meego_title', undefined, locale), login.authUrl, '',
         t(input.autoContinue ? 'auth_link.meego_footer_auto_continue' : 'auth_link.meego_footer', undefined, locale)].join('\n'),
+      card: authLinkButtonCard({
+        title: t('auth_link.action_required_title', undefined, locale),
+        text: t('auth_link.meego_card_body', undefined, locale), url: login.authUrl,
+        buttonText: t('auth_link.action_button', undefined, locale),
+        footer: t(input.autoContinue ? 'auth_link.meego_footer_auto_continue' : 'auth_link.meego_footer', undefined, locale),
+      }),
       command: meegoLoginCommand(tenant),
     };
   } else {
@@ -162,6 +177,12 @@ export async function requestProviderAuth(
         t('auth_link.bytedcli_step2', undefined, locale), '',
         t('cmd.login.bytedcli_note', undefined, locale),
       ].join('\n'),
+      card: authLinkButtonCard({
+        title: t('cmd.login.bytedcli_title', undefined, locale),
+        text: [t('cmd.login.bytedcli_card_step1', undefined, locale), t('cmd.login.bytedcli_note', undefined, locale)].join('\n'),
+        url: authUrl, buttonText: t('auth_link.action_button', undefined, locale),
+        footer: t('auth_link.bytedcli_step2', undefined, locale),
+      }),
       command: '/login bytedcli',
     };
   }
@@ -203,10 +224,16 @@ export async function offerSharedLoginConsent(
 }
 
 /** The platform credentials page: one entry for lark-user and ByteCloud. */
-export function platformAuthLink(page: string, locale?: Locale): { authUrl: string; text: string; command: string } {
+export function platformAuthLink(page: string, locale?: Locale): ProviderAuthorizationLink {
   return {
     authUrl: page,
     text: [t('auth_link.platform_title', undefined, locale), page, '', t('auth_link.platform_footer', undefined, locale)].join('\n'),
+    card: authLinkButtonCard({
+      title: t('card.platform_authorization.title', undefined, locale),
+      text: t('auth_link.platform_title', undefined, locale), url: page,
+      buttonText: t('auth_link.platform_action_button', undefined, locale),
+      footer: t('auth_link.platform_footer', undefined, locale),
+    }),
     command: '/login',
   };
 }
@@ -214,7 +241,7 @@ export function platformAuthLink(page: string, locale?: Locale): { authUrl: stri
 /** Delivers `link` privately, once per interval for the same link, and answers the agent without it. */
 export async function deliverProviderLink(
   input: { provider: AuthProvider | 'lark-cli'; openId: string; locale?: Locale; chatId?: string; tenant?: MeegoTenant },
-  link: { authUrl: string; text: string; command: string; deliveryId?: string },
+  link: ProviderAuthorizationLink,
   deps: Pick<ProviderAuthDeps, 'deliver' | 'now' | 'meegoLinkDelivered' | 'meegoLinkCurrent' | 'meegoUrlCurrent'>,
 ): Promise<ProviderAuthResult> {
   const { provider, openId, locale, chatId, tenant } = input;
@@ -261,7 +288,7 @@ export async function deliverProviderLink(
       if (recent.get(key) === claimed) recent.delete(key);
       return notSaved();
     }
-    const delivery = await deps.deliver(link.text, link.command, linkCurrent);
+    const delivery = await deps.deliver(link.text, link.command, link.card, linkCurrent);
     // A host-side failure can land while delivery is awaiting its turn. Do not
     // confirm consent or report a pending login for that invalidated generation.
     if (linkCurrent?.() === false) {
