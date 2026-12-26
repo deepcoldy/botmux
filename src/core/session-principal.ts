@@ -35,7 +35,7 @@ import { chooseTurnSpeaker, governedSpeakers } from './turn-speakers.js';
 import type { DaemonSession } from './types.js';
 import { findActiveBySessionId, identityStorageModelForDaemonSession } from './worker-pool.js';
 
-export { noteSessionPrincipal } from './session-principal-write.js';
+export { noteSessionPrincipal, startSessionPrincipal } from './session-principal-write.js';
 
 export const sessionPrincipalTurnId = (openId: string): string => `session:${openId}`;
 
