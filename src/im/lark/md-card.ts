@@ -1796,6 +1796,7 @@ export function buildCardBodyElements(
   localHomeLinkMode: LocalHomeLinkMode = 'filesystem',
   imageMode = 'fit_horizontal',
   diagnostics?: CardRenderDiagnostic[],
+  mermaidWidths?: ReadonlyMap<string, number>,
 ): any[] {
   if (!input) return [];
   // JSON is data, including its quotes and URL delimiters. Feishu's Markdown
@@ -1828,8 +1829,9 @@ export function buildCardBodyElements(
   // image-looking lines inside ``` code blocks are left intact.
   const elements: any[] = [];
   const layoutBudget: CardLayoutBudget = { promotedHeadings: 0, charts: 0, diagnostics };
-  for (const seg of splitImageRowSegments(input, imageMode)) {
+  for (const seg of splitImageRowSegments(input, imageMode, mermaidWidths)) {
     if (seg.type === 'imgrow') elements.push(imageRowElement(seg.keys));
+    else if (seg.type === 'img' && seg.maxWidth) elements.push(mermaidImageColumn(seg.key, seg.maxWidth, elements.length));
     else if (seg.type === 'img') elements.push(singleImageLayout(seg.key, imageMode, seg.alt));
     else elements.push(...buildMarkdownElements(seg.content, layoutBudget));
   }
@@ -2113,6 +2115,40 @@ function singleImgElement(imgKey: string): any {
   return { tag: 'img', img_key: imgKey, alt: { tag: 'plain_text', content: '' }, mode: 'fit_horizontal', preview: true };
 }
 
+// Card v2 rejects the legacy img.custom_width + scale_type combination.
+// Constrain the column, keeping the same previewable Markdown image as width 0.
+function mermaidImageColumn(key: string, width: number, index: number) {
+  return {
+    tag: 'column_set', element_id: `bm_mermaid_${index}`, flex_mode: 'none', horizontal_align: 'center',
+    columns: [{ tag: 'column', width: `${width}px`, elements: [{ tag: 'markdown', content: `![](${key})` }] }],
+  };
+}
+
+/** Only unwrap our diagram columns. Preserve unrelated images, controls and card order. */
+export function fullWidthMermaidCard(content: string): string {
+  if (!content.includes('bm_mermaid_') && !content.includes('custom_width')) return content;
+  let card;
+  try { card = JSON.parse(content); } catch { return content; }
+  const elements = card?.body?.elements;
+  if (!Array.isArray(elements)) return content;
+  let changed = false;
+  for (const [i, el] of elements.entries()) {
+    if (el?.tag === 'column_set' && /^bm_mermaid_\d+$/.test(el.element_id)
+      && el.columns?.length === 1 && el.columns[0]?.elements?.length === 1) {
+      const image = el.columns[0].elements[0];
+      const key = image?.tag === 'markdown' && /^!\[\]\(([^)]+)\)$/.exec(image.content)?.[1];
+      if (!key || !FEISHU_IMG_KEY.test(key)) continue;
+      elements[i] = image;
+    } else if (el?.tag === 'img' && el.alt?.content === 'Mermaid' && el.custom_width
+      && el.scale_type === 'fit_horizontal' && FEISHU_IMG_KEY.test(el.img_key)) {
+      // Pending cards written by the previous build can still reach the sender.
+      elements[i] = { tag: 'markdown', content: `![](${el.img_key})` };
+    } else continue;
+    changed = true;
+  }
+  return changed ? JSON.stringify(card) : content;
+}
+
 /** Botmux width presets, not Feishu's square/cropping `size` presets. */
 function singleImageLayout(imgKey: string, mode: string, alt: string): any {
   const img = {
@@ -2173,7 +2209,7 @@ const IMG_ROW_LINE = /^ {0,3}(?:!\[[^\]]*\]\([^)\s]+\)\s*){2,}$/;
  * and a native `img` element with a non-key as its "img_key" makes Feishu reject
  * the whole card. Non-key images are downgraded before this layout pass.
  */
-type BodySegment = { type: 'text'; content: string } | { type: 'imgrow'; keys: string[] } | { type: 'img'; key: string; alt: string };
+type BodySegment = { type: 'text'; content: string } | { type: 'imgrow'; keys: string[] } | { type: 'img'; key: string; alt: string; maxWidth?: number };
 
 /**
  * Split a markdown body into segments, pulling out lines that consist solely of
@@ -2189,7 +2225,9 @@ type BodySegment = { type: 'text'; content: string } | { type: 'imgrow'; keys: s
  * `img_key`, Feishu rejects the whole card (230099/200570), and the card falls
  * back to dropping every image — including its valid ones.
  */
-function splitImageRowSegments(input: string, imageMode = 'fit_horizontal'): BodySegment[] {
+function splitImageRowSegments(
+  input: string, imageMode = 'fit_horizontal', mermaidWidths?: ReadonlyMap<string, number>,
+): BodySegment[] {
   const segs: BodySegment[] = [];
   let buf: string[] = [];
   const flush = () => { if (buf.length) { segs.push({ type: 'text', content: buf.join('\n') }); buf = []; } };
@@ -2225,6 +2263,18 @@ function splitImageRowSegments(input: string, imageMode = 'fit_horizontal'): Bod
       }
       buf.push(line);
       continue;
+    }
+    // A first diagram may follow an automatically inserted recipient mention.
+    // Match only images produced by this delivery, never arbitrary Markdown alt text.
+    if (!fenceChar && mermaidWidths?.size) {
+      const diagram = line.match(/^ {0,3}((?:<at id=[^<>\s]+><\/at>[ \t]*)*)!\[Mermaid\]\(([^)\s]+)\)\s*$/);
+      const maxWidth = diagram && mermaidWidths.get(diagram[2]);
+      if (diagram && maxWidth && FEISHU_IMG_KEY.test(diagram[2]) && allImagesAreRealTokens(line, lineStart)) {
+        if (diagram[1]) buf.push(diagram[1].trimEnd());
+        flush();
+        segs.push({ type: 'img', key: diagram[2], alt: 'Mermaid', maxWidth });
+        continue;
+      }
     }
     // Only promote standalone images for an explicit size override. Keep the
     // legacy Markdown output, inline prose, code blocks, and image grids intact.
@@ -2276,8 +2326,9 @@ export function buildImageCardElements(
   localHomeLinkMode: LocalHomeLinkMode = 'filesystem',
   imageMode?: string,
   diagnostics?: CardRenderDiagnostic[],
+  mermaidWidths?: ReadonlyMap<string, number>,
 ): any[] {
-  if (imageKeys.length === 0) return md ? buildCardBodyElements(md, cwd, localHomeLinkMode, imageMode, diagnostics) : [];
+  if (imageKeys.length === 0) return md ? buildCardBodyElements(md, cwd, localHomeLinkMode, imageMode, diagnostics, mermaidWidths) : [];
 
   const used = new Set<number>();
   const keyAt = (idx: number): string | null =>
@@ -2308,7 +2359,7 @@ export function buildImageCardElements(
   const trailing = imageKeys.map((k, i) => (used.has(i) ? '' : `![](${k})`)).filter(Boolean).join('\n\n');
   if (trailing) resolved = resolved ? `${resolved}\n\n${trailing}` : trailing;
 
-  return buildCardBodyElements(resolved, cwd, localHomeLinkMode, imageMode, diagnostics);
+  return buildCardBodyElements(resolved, cwd, localHomeLinkMode, imageMode, diagnostics, mermaidWidths);
 }
 
 /**
@@ -2352,6 +2403,7 @@ export function buildMarkdownCard(
 /** Build the canonical final-answer card. Streaming/progress/session cards
  * must keep using their existing builders and never call this helper. */
 export function buildCanonicalFinalReplyCard(opts: {
+  mermaidWidths?: ReadonlyMap<string, number>;
   markdown: string;
   /** Uploaded images use the same placement/append rules as `send --images`. */
   imageKeys?: string[];
@@ -2371,9 +2423,9 @@ export function buildCanonicalFinalReplyCard(opts: {
   cardActions?: ReplyCardActionBinding;
 }): string {
   const elements = opts.imageKeys?.length
-    ? buildImageCardElements(opts.markdown, opts.imageKeys, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
+    ? buildImageCardElements(opts.markdown, opts.imageKeys, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem', undefined, undefined, opts.mermaidWidths)
     : opts.markdown
-      ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem')
+      ? buildCardBodyElements(opts.markdown, opts.workingDir, opts.localHomeLinkMode ?? 'filesystem', undefined, undefined, opts.mermaidWidths)
       : [];
   const footerElements = buildReplyCardFooterElements({
     brand: opts.brand,
@@ -2499,6 +2551,7 @@ function quoteLines(text: string): string {
  * section entirely (headless variant).
  */
 export function buildContextualReplyCard(opts: {
+  mermaidWidths?: ReadonlyMap<string, number>;
   title: string;
   userText?: string;
   assistantText: string;
@@ -2551,7 +2604,7 @@ export function buildContextualReplyCard(opts: {
   });
 
   const bodyElements = assistantText.trim()
-    ? buildCardBodyElements(assistantText, workingDir, localHomeLinkMode)
+    ? buildCardBodyElements(assistantText, workingDir, localHomeLinkMode, undefined, undefined, opts.mermaidWidths)
     : [{ tag: 'markdown', content: `*${t('common.empty_paren', undefined, locale)}*` }];
   for (const el of bodyElements) elements.push(el);
 
