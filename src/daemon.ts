@@ -6718,14 +6718,14 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
       || ds.managedTurnOrigin.dispatchAttempt !== ownerOrigin.dispatchAttempt)) return false;
     return true;
   } : undefined;
-  const storageModel = principalOnly ? identityStorageModelForDaemonSession(ds) : identityModelForPublication(ds);
-  // Ownership token for the baseline this invocation just wrote. A newer turn
-  // publishing before this stale fence settles bumps the token, so the clears
-  // below must not erase that newer baseline.
-  const publicationToken = ds.lastPublishedIdentityToken ?? 0;
-  if (delegatedIdentity?.taskAuthorized && storageModel !== 'proven') {
-    delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
-  }
+  // The task-authorization downgrade is model-dependent. Principal-only
+  // reconstruction performs no publication, so read the current model without
+  // recording a baseline; a real publish records it via the recorder below.
+  const downgradeTaskAuthorizedDelegation = (model: string): void => {
+    if (delegatedIdentity?.taskAuthorized && model !== 'proven') {
+      delegatedIdentity = { ...delegatedIdentity, tools: [], denialReason: 'task_turn_isolation_required' };
+    }
+  };
   const fallbackSenderOpenId = turnSenderOpenId === undefined && !delegatedIdentity && !delegationBlocked
     && !preparingListener?.caller.botOwner
     ? sessionPrincipalOpenId(ds.session, ds.larkAppId, ds.chatId, ds.chatType) : undefined;
@@ -6761,10 +6761,17 @@ async function refreshTurnCliIdentity(ds: DaemonSession, turnId: string, princip
   if (principalOnly) {
     // The single snapshot (or another turn's proven publication) already exists. Only reconstruct
     // the resolved principal, with the same authority and origin fences as a real publication.
+    downgradeTaskAuthorizedDelegation(identityStorageModelForDaemonSession(ds));
     if (publicationValidation && !publicationValidation()) return;
     recordPreparedPrincipal();
     return;
   }
+  const storageModel = identityModelForPublication(ds);
+  // Ownership token for the baseline this invocation just wrote. A newer turn
+  // publishing before this stale fence settles bumps the token, so the clears
+  // below must not erase that newer baseline.
+  const publicationToken = ds.lastPublishedIdentityToken ?? 0;
+  downgradeTaskAuthorizedDelegation(storageModel);
   const outcomes = await publishTurnCliIdentity({
     currentPolicy: () => getBot(ds.larkAppId).config.triggerUserAuth,
     botConfig,
