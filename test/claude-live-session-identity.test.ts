@@ -8,8 +8,9 @@
  * then binds a new runtime, as it did before it read the record.
  *
  * The live process here is the test process itself: its pid, its start time
- * from /proc, and the files it holds open.
+ * from /proc (or `ps` on macOS), and the files it holds open.
  */
+import { execFileSync } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { closeSync, mkdirSync, mkdtempSync, openSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -24,10 +25,14 @@ let root: string;
 let dataDir: string;
 const held: number[] = [];
 
+/** What Claude itself writes as procStart for this process. */
+const recordedStart = () => process.platform === 'darwin'
+  ? execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'UTC' } }).trim()
+  : readProcessStartIdentity(pid);
 const writeRecord = (fields: Record<string, unknown>) => {
   const path = claudePidStatePath(pid, dataDir);
   mkdirSync(dirname(path), { recursive: true });
-  writeFileSync(path, JSON.stringify({ pid, sessionId: sid, cwd: root, kind: 'interactive', procStart: readProcessStartIdentity(pid), ...fields }));
+  writeFileSync(path, JSON.stringify({ pid, sessionId: sid, cwd: root, kind: 'interactive', procStart: recordedStart(), ...fields }));
 };
 /** Hold a session's tasks lock open, the way Claude does for its active one. */
 const holdTasksLock = (session: string) => {
@@ -45,7 +50,7 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-describe.skipIf(process.platform !== 'linux')('the conversation a live Claude declares for its runtime identity', () => {
+describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('the conversation a live Claude declares for its runtime identity', () => {
   it('is the one its own record names, when the record carries this process\'s start time', () => {
     writeRecord({});
     expect(readClaudeLiveSessionId(pid, dataDir)).toBe(sid);
@@ -63,13 +68,26 @@ describe.skipIf(process.platform !== 'linux')('the conversation a live Claude de
     expect(readClaudeLiveSessionId(pid, dataDir)).toBeUndefined();
   });
 
+  it.runIf(process.platform === 'darwin')('compares macOS start times in UTC, whatever zone the daemon runs in', () => {
+    const zone = process.env.TZ;
+    process.env.TZ = 'Asia/Shanghai';
+    try {
+      writeRecord({});
+      expect(readClaudeLiveSessionId(pid, dataDir)).toBe(sid);
+      writeRecord({ procStart: execFileSync('/bin/ps', ['-o', 'lstart=', '-p', String(pid)], { encoding: 'utf8', env: { LC_ALL: 'C', TZ: 'Asia/Shanghai' } }).trim() });
+      expect(readClaudeLiveSessionId(pid, dataDir)).toBeUndefined();
+    } finally {
+      if (zone === undefined) delete process.env.TZ; else process.env.TZ = zone;
+    }
+  });
+
   it('is unknown when there is no record', () => {
     expect(readClaudeLiveSessionId(pid, dataDir)).toBeUndefined();
   });
 
   it('is unknown for a record whose process is gone, so its start time cannot be checked', () => {
-    // The kernel hands out pids below pid_max, so this one is never live.
-    const gone = Number(readFileSync('/proc/sys/kernel/pid_max', 'utf8'));
+    // The kernel hands out pids below this, so this one is never live.
+    const gone = process.platform === 'darwin' ? 99_999 + 1 : Number(readFileSync('/proc/sys/kernel/pid_max', 'utf8'));
     expect(readProcessStartIdentity(gone)).toBeUndefined();
     const path = claudePidStatePath(gone, dataDir);
     mkdirSync(dirname(path), { recursive: true });
@@ -77,7 +95,7 @@ describe.skipIf(process.platform !== 'linux')('the conversation a live Claude de
     expect(readClaudeLiveSessionId(gone, dataDir)).toBeUndefined();
   });
 
-  it('is unknown when the process holds another conversation open (a record that kept its spawn-time id)', () => {
+  it.skipIf(process.platform === 'darwin')('is unknown when the process holds another conversation open (a record that kept its spawn-time id)', () => {
     writeRecord({});
     holdTasksLock(randomUUID());
     expect(readClaudeLiveSessionId(pid, dataDir)).toBeUndefined();

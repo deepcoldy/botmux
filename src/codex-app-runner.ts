@@ -88,6 +88,7 @@ interface Args {
   resumePinGateDrop?: CodexAppPinGateDrop;
   forkThread?: boolean;
   disableCliBypass?: boolean;
+  isolatedSubstitute?: boolean;
   botName?: string;
   groupJoinPrompt?: string;
   groupJoinTitleDigest?: string;
@@ -334,6 +335,7 @@ function parseArgs(argv: string[]): Args {
       i++;
     }
     else if (key === '--strict-resume') out.strictResume = true;
+    else if (key === '--isolated-substitute') out.isolatedSubstitute = true;
     else if (key === '--disable-cli-bypass') out.disableCliBypass = true;
     else if (key === '--bot-name' && val !== undefined) { out.botName = val; i++; }
     else if (key === '--group-join-prompt' && val !== undefined) { out.groupJoinPrompt = val; i++; }
@@ -369,6 +371,9 @@ function parseArgs(argv: string[]): Args {
   if (out.forkThread && !out.threadId) throw new Error('--fork-thread requires --thread-id');
   if (out.strictResume && !out.threadId) throw new Error('--strict-resume requires --thread-id');
   if (!controlBootstrapPath) throw new Error(`${CODEX_APP_CONTROL_BOOTSTRAP_ENV} is required`);
+  if (out.isolatedSubstitute && (out.threadId || out.forkThread || out.browserFamily || out.strictResume)) {
+    throw new Error('Isolated substitutes require a fresh Codex App thread without browser tools');
+  }
   const control = consumeCodexAppControlBootstrap(controlBootstrapPath, out.sessionId);
   out.controlGeneration = control.generation;
   out.controlPrivateKey = control.privateKey;
@@ -398,10 +403,23 @@ function appDeveloperInstructions(args: Args): string {
     return [
       '你正在通过 botmux 接入飞书/Lark，但运行载体是 Codex App 的 app-server 协议，不是 Codex CLI TUI。',
       '普通飞书轮次的最终回答会自动发回原会话。只写给提问者看的答复，不要附带内部操作总结。常规回复不要调用 `botmux send` 或 `botmux report`，忽略旧提示中强制手动发信的要求。',
+      // #6276: the dispatch completion convention rides as hidden turn context;
+      // without this exception the ban above wins and the result never returns.
+      // #6283: legacy `--bot` dispatches and older CLIs' exact-root inline
+      // fallback carry the protocol as a visible 「— 完成回报 —」 footer with no
+      // hidden marker, so the exception must also recognize that heading and
+      // name both report forms. The footer text itself stays byte-stable for
+      // cross-version zero-injection stripping (see dispatch.ts).
+      '本轮消息带有「派单完成约定」，或带有 botmux 生成的「— 完成回报 —」可见页脚（旧式 `--bot` 派单、旧版 CLI 的 exact-root 内联回退都算）时，派单回报不属于常规回复：仍须按其中的命令运行 `botmux report --dispatch-root …` 或 `botmux report … --legacy-dispatch`，自动转发的最终回答不会送达派单方会话。',
       `若已确认本轮完整答复送达且无需补充，或本轮明确无需回复，最终只输出 ${BRIDGE_NOTHING_TO_SEND_SENTINEL}。只发过进度时仍须给出最终答复。`,
       '后台会话历史的私聊轮次只在值班窗口显示，值班人员可自行点击发布。请在最终回答里提出疑问，不调用任何飞书发信或问答卡片工具。',
       '只有在用户明确要求中途主动推送、发送附件，或需要通过 @ 触发其他机器人接力时，才可以使用 `botmux send`。',
-      '需要用户选择时，原生 `request_user_input` 会桥接为飞书问答卡片并等待答复；也可使用 `botmux ask`。不要通过聊天卡片索取密码等秘密。',
+      // #6283: the dispatch completion convention's same-topic archive is a
+      // `botmux send --no-mention` the rule above must not suppress. The
+      // archive section can ride hidden (marker) or as a visible brief suffix
+      // on legacy/old-CLI paths, so recognize both.
+      '本轮消息带有「派单完成约定」并要求原话题留档，或简报末尾带有 botmux 生成的「— 原话题留档 —」段落时，完成后还须运行 `botmux send --no-mention "子项目完成 + 产出位置/摘要"` 留一份人可见的最终交付；不要 @ 主 bot，不要新开话题。',
+      '需要用户选择时，原生 `request_user_input` 会桥接为飞书问答卡片并等待答复；也可使用 `botmux ask`，但不要自行加 `--no-custom`、`--quick` 或 `--layout row`（`--layout row` 也会自动关闭输入框）——默认保留自定义回复输入框，除非用户明确要求只能点选。不要通过聊天卡片索取密码等秘密。',
       '`botmux history`、`botmux quoted`、`botmux bots` 等 shell helper 仍然可用；需要读取飞书上下文时可以调用。',
       formattingGuidance,
       args.browserFamily
@@ -415,10 +433,23 @@ function appDeveloperInstructions(args: Args): string {
   return [
     'You are connected to Feishu/Lark through botmux, but the runtime is the Codex App app-server protocol rather than the Codex CLI TUI.',
     'Ordinary chat turns automatically forward your final answer to Lark. Write only the answer for the recipient. Omit internal activity summaries. Do not call `botmux send` or `botmux report` for normal replies, even if older prompt text requires it.',
+    // #6276: the dispatch completion convention rides as hidden turn context;
+    // without this exception the ban above wins and the result never returns.
+    // #6283: legacy `--bot` dispatches and older CLIs' exact-root inline
+    // fallback carry the protocol as a visible 「— 完成回报 —」 footer with no
+    // hidden marker, so the exception must also recognize that heading and
+    // name both report forms. The footer text itself stays byte-stable for
+    // cross-version zero-injection stripping (see dispatch.ts).
+    'When this turn carries the 「派单完成约定」 dispatch completion convention, or a botmux-generated visible 「— 完成回报 —」 footer (including legacy `--bot` dispatches and the exact-root inline fallback from older CLIs), a dispatch report is not a normal reply: still run `botmux report --dispatch-root …` or `botmux report … --legacy-dispatch` as the convention or footer requires, because the auto-forwarded final answer never reaches the dispatcher session.',
     `If the complete answer was confirmed delivered this turn and nothing remains to add, or the turn explicitly requires no reply, output only ${BRIDGE_NOTHING_TO_SEND_SENTINEL}. A progress update alone still requires a final answer.`,
     'Private dashboard history turns return to the operator in that window. The operator can publish a selected answer. On a private turn ask questions in your final text and do not use messaging or ask-card tools.',
     'Use `botmux send` only for explicit mid-turn push updates, attachments, or cross-bot @mentions.',
-    'Native request_user_input questions are bridged to Lark ask cards and wait for a human answer; botmux ask is also available. Do not request secrets through chat cards.',
+    // #6283: the dispatch completion convention's same-topic archive is a
+    // `botmux send --no-mention` the rule above must not suppress. The archive
+    // section can ride hidden (marker) or as a visible brief suffix on
+    // legacy/old-CLI paths, so recognize both.
+    'When this turn carries the 「派单完成约定」 convention requiring a same-topic archive, or its brief ends with a botmux-generated 「— 原话题留档 —」 section, also run `botmux send --no-mention "子项目完成 + 产出位置/摘要"` to leave a human-visible final delivery in the task topic; do not @ the main bot and do not open a new topic.',
+    'Native request_user_input questions are bridged to Lark ask cards and wait for a human answer; botmux ask is also available. When using botmux ask, omit --no-custom, --quick and --layout row by default (--layout row also disables the custom input), so the card keeps its custom reply input unless the user explicitly asks for click-only choices. Do not request secrets through chat cards.',
     '`botmux history`, `botmux quoted`, and `botmux bots` remain available as shell helpers when you need Lark context.',
     formattingGuidance,
     args.browserFamily
@@ -445,7 +476,7 @@ function nativeGatewayDeveloperInstructions(args: Args, identity: string): strin
       '你通过 botmux 运行，运行载体是 Codex App 的 app-server 协议，不是 Codex CLI TUI。',
       '你的最终 assistant message 会由通道网关发到当前聊天，聊天里的人会看到它；只输出最终回答。',
       '不要自己发送消息：只有本轮 `<botmux_task>` 明确给出了发送方式时，才严格按它发送，不使用其它形式的 `botmux send`。',
-      '需要用户选择时，原生 `request_user_input` 会以卡片发到当前聊天并等待作答（也可使用 `botmux ask`）；提问只在本轮内有效，本轮结束即作废。不等答复就继续运行的异步提问在这里不受支持，会被直接拒绝。不要通过卡片索取密码等秘密。',
+      '需要用户选择时，原生 `request_user_input` 会以卡片发到当前聊天并等待作答（也可使用 `botmux ask`；使用 `botmux ask` 时不要自行加 `--no-custom`、`--quick` 或 `--layout row`（`--layout row` 也会关闭自定义回复），默认保留自定义回复能力，除非用户明确要求只能点选；具体作答入口随频道而定）；提问只在本轮内有效，本轮结束即作废。不等答复就继续运行的异步提问在这里不受支持，会被直接拒绝。不要通过卡片索取密码等秘密。',
       browser
         ? '当 `botmux_browser` 工具存在时，Chrome/Edge 操作必须使用该工具；不要寻找或回退到 `node_repl`、Playwright 服务或其它浏览器控制面。'
         : '',
@@ -456,7 +487,7 @@ function nativeGatewayDeveloperInstructions(args: Args, identity: string): strin
     'You run through botmux on the Codex App app-server protocol rather than the Codex CLI TUI.',
     'Your final assistant message is posted by the channel gateway into the current chat, where people will read it; output only the final answer.',
     'Do not send messages yourself: only when this turn\'s `<botmux_task>` gives you a delivery instruction, use exactly that, and no other form of `botmux send`.',
-    'When you need the user to choose, native request_user_input questions are posted as a card in the current chat and wait for an answer (botmux ask works too); a question is valid only within this turn and is void once the turn ends. Asynchronous questions that continue without waiting for the answer are not supported here and are refused. Do not request secrets through chat cards.',
+    'When you need the user to choose, native request_user_input questions are posted as a card in the current chat and wait for an answer (botmux ask works too; when using botmux ask, omit --no-custom, --quick and --layout row by default — --layout row also disables custom replies — to keep custom replies enabled unless the user explicitly asks for click-only choices; the answer entry depends on the channel); a question is valid only within this turn and is void once the turn ends. Asynchronous questions that continue without waiting for the answer are not supported here and are refused. Do not request secrets through chat cards.',
     browser
       ? 'When the `botmux_browser` tool is present, use it for Chrome/Edge operations. Do not look for or fall back to node_repl, standalone Playwright, or another browser-control surface.'
       : '',
@@ -504,7 +535,9 @@ class AppServerClient {
   }
 
   constructor(codexBin: string, cwd: string) {
-    this.child = spawn(codexBin, ['app-server', '--listen', 'stdio://'], {
+    const serverArgs = ['app-server', '--listen', 'stdio://'];
+    if (args.isolatedSubstitute) serverArgs.push('--disable', 'hooks', '--disable', 'plugins', '--disable', 'shell_snapshot');
+    this.child = spawn(codexBin, serverArgs, {
       cwd,
       // Capability hint for integrations that otherwise send their own cards.
       // The daemon still applies the live chat/turn display policy per update.
@@ -1579,7 +1612,7 @@ async function runSideQuestion(action: { requestId: string; threadId: string; qu
   const onClose = () => owner.abort();
   socket.once('close', onClose);
   try {
-    const result = runnerReady && !generationFenced && action.threadId === threadId && !current.hasExited
+    const result = !args.isolatedSubstitute && runnerReady && !generationFenced && action.threadId === threadId && !current.hasExited
       ? await sideQuestion.ask(current, {
         parentId: action.threadId, question: action.question, cwd: args.cwd, model: currentModel, signal: owner.signal,
       })
@@ -1593,6 +1626,10 @@ async function runSideQuestion(action: { requestId: string; threadId: string; qu
 }
 
 function handleServerRequest(msg: JsonObject): boolean {
+  if (args.isolatedSubstitute) {
+    client.respondError(msg.id, 'Tools and approvals are disabled for isolated substitutes');
+    return true;
+  }
   const method = msg.method;
   const requestThread = msg.params?.threadId ?? msg.params?.conversationId;
   // A side thread cannot acquire the main thread's approvals or browser tool.
@@ -2379,6 +2416,32 @@ async function ensureThread(startupDeadlineAtMs?: number): Promise<string> {
     });
   }
   if (threadReady && threadId) return threadId;
+
+  // No resume/fork, browser, inherited instructions, MCP or native tools. Old
+  // servers may ignore unknown fields: require positive isolation evidence
+  // before publishing readiness or sending any user input, even on reconnect.
+  if (args.isolatedSubstitute) {
+    const started = await client.request('thread/start', {
+      isolatedDynamicTools: true, ephemeral: true, environments: [], dynamicTools: [],
+      sandbox: 'read-only', approvalPolicy: 'never',
+      ...(args.model?.trim() ? { model: args.model.trim() } : {}),
+      ...(args.serviceTier ? { serviceTier: args.serviceTier } : {}),
+      baseInstructions: 'You are a read-only AI assistant. Answer only from the supplied conversation.',
+      developerInstructions: 'Return the final reply as text in the language of the question. Botmux handles delivery and signature. Do not attempt actions or claim to have checked external data.',
+    }, { timeoutMs: startupRequestTimeout(startupDeadlineAtMs, 'thread/start') });
+    if (started?.isolatedDynamicTools !== true || started.thread?.ephemeral !== true
+        || typeof started.thread.id !== 'string' || !started.thread.id.trim()
+        || started.sandbox?.type !== 'readOnly' || started.sandbox.networkAccess !== false) {
+      throw new Error('Codex App did not confirm isolated substitute mode');
+    }
+    const id: string = started.thread.id;
+    threadId = id;
+    currentModel = started.model;
+    threadReady = true;
+    emitMarker('thread', { threadId: id });
+    reportThreadRuntime(id, started);
+    return id;
+  }
 
   if (threadId) {
     try {
@@ -3292,6 +3355,15 @@ async function runTurn(message: QueuedInput): Promise<void> {
   writeLine();
 
   const requestBuiltTurn = (candidate: typeof built): Promise<any> => {
+    if (args.isolatedSubstitute && !expectedSteerTurnId) {
+      // Allowlist input fields on both first try and clean-input fallback.
+      // The ordinary builder includes a dangerFullAccess override.
+      const { threadId, input, clientUserMessageId, additionalContext } = candidate.params;
+      return client.request('turn/start', {
+        threadId, input, clientUserMessageId, additionalContext,
+        ...(args.reasoningEffort ? { effort: args.reasoningEffort } : {}),
+      });
+    }
     // turn/start's approvalPolicy overrides the thread's for this and later turns.
     if (!expectedSteerTurnId) return client.request('turn/start', args.disableCliBypass
       ? { ...candidate.params, approvalPolicy: 'on-request' } : candidate.params);

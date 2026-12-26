@@ -41,7 +41,7 @@ describe('/context-sharing command', () => {
     await runGroupContextSlashCommand({ ...state.input, content: '/context-sharing strict' }, state);
     lookup.resolve('group');
     expect(await pending).toEqual({ kind: 'error', error: 'settings_changed' });
-    expect(groupContextReadPolicy(state.input.chatId, state.dataDir)).toBe('strict');
+    expect(groupContextReadPolicy(state.input.larkAppId, state.input.chatId, state.dataDir)).toBe('strict');
   });
 
   it('rechecks status access after chat lookup', async () => {
@@ -59,7 +59,7 @@ describe('/context-sharing command', () => {
       currentAllowedUsers: () => allowed,
     });
     expect(result).toEqual({ kind: 'error', error: 'not_admin' });
-    expect(groupContextReadPolicy(state.input.chatId, state.dataDir)).toBe('normal');
+    expect(groupContextReadPolicy(state.input.larkAppId, state.input.chatId, state.dataDir)).toBe('normal');
   });
 
   it('accepts the group actions and rejects extra arguments', () => {
@@ -92,7 +92,7 @@ describe('/context-sharing command', () => {
     )).toMatchObject({
       kind: 'updated', enabled: true, changed: true,
     });
-    expect(getGroupContextSettings('cli_peer_bot', 'oc_team_a', f.dataDir).enabled).toBe(true);
+    expect(getGroupContextSettings('cli_owner_bot', 'oc_team_a', f.dataDir).enabled).toBe(true);
 
     expect(await runGroupContextSlashCommand(
       { ...f.input, content: '/context-sharing off' },
@@ -101,14 +101,15 @@ describe('/context-sharing command', () => {
     expect(getGroupContextSettings('cli_owner_bot', 'oc_team_a', f.dataDir).enabled).toBe(false);
   });
 
-  it('keeps settings group-wide across managed apps but isolated between groups', async () => {
+  it('only changes the bot that received the command, in that group', async () => {
     const f = fixture();
     await runGroupContextSlashCommand(
       { ...f.input, content: '/context-sharing on' },
       { dataDir: f.dataDir, getChatMode: f.getChatMode },
     );
 
-    expect(getGroupContextSettings('cli_peer_bot', 'oc_team_a', f.dataDir).enabled).toBe(true);
+    expect(getGroupContextSettings('cli_owner_bot', 'oc_team_a', f.dataDir).enabled).toBe(true);
+    expect(getGroupContextSettings('cli_peer_bot', 'oc_team_a', f.dataDir).enabled).toBe(false);
     expect(getGroupContextSettings('cli_owner_bot', 'oc_team_b', f.dataDir).enabled).toBe(false);
   });
 
@@ -170,7 +171,7 @@ describe('/context-sharing command', () => {
       { dataDir: fresh.dataDir, getChatMode: fresh.getChatMode },
     );
     expect(getGroupContextSettings('cli_owner_bot', 'oc_team_a', fresh.dataDir)).toMatchObject({ enabled: true, mode: 'progress' });
-    expect(groupContextReadPolicy('oc_team_a', fresh.dataDir)).toBe('on-demand');
+    expect(groupContextReadPolicy('cli_owner_bot', 'oc_team_a', fresh.dataDir)).toBe('on-demand');
 
     // Simulate a released-version record: enabled, no mode field.
     const legacy = fixture({ chatId: 'oc_legacy' });
@@ -178,7 +179,7 @@ describe('/context-sharing command', () => {
       schemaVersion: 1,
       configs: { oc_legacy: { enabled: true, maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 } },
     }));
-    expect(groupContextReadPolicy('oc_legacy', legacy.dataDir)).toBe('on-demand');
+    expect(groupContextReadPolicy('cli_owner_bot', 'oc_legacy', legacy.dataDir)).toBe('on-demand');
     const result = await runGroupContextSlashCommand(
       { ...legacy.input, chatId: 'oc_legacy', content: '/context-sharing on' },
       { dataDir: legacy.dataDir, getChatMode: legacy.getChatMode },
@@ -191,8 +192,8 @@ describe('/context-sharing command', () => {
     const room = fixture();
     const run = (action: string, senderIsBot = false) => runGroupContextSlashCommand(
       { ...room.input, content: `/context-sharing ${action}`, senderIsBot }, room);
-    const policy = () => groupContextReadPolicy(room.input.chatId, room.dataDir);
-    await setGroupContextSettings(room.input.chatId, { enabled: true, mode: 'progress' }, room.dataDir);
+    const policy = () => groupContextReadPolicy(room.input.larkAppId, room.input.chatId, room.dataDir);
+    await setGroupContextSettings(room.input.larkAppId, room.input.chatId, { enabled: true, mode: 'progress' }, room.dataDir);
     expect(await run('on', true)).toMatchObject({ kind: 'error', error: 'not_admin' });
     expect(policy()).toBe('strict');
     expect(await run('on-demand', true)).toMatchObject({ kind: 'error', error: 'not_admin' });
@@ -209,6 +210,6 @@ describe('/context-sharing command', () => {
     const room = fixture();
     const invalid = { enabled: true, mode: 'progress', allowHistoryLookup: 'false', maxContextChars: 24000, retentionDays: 30, maxMessages: 10000 };
     writeFileSync(join(room.dataDir, 'group-context-settings.json'), JSON.stringify({ schemaVersion: 1, configs: { oc_team_a: invalid } }));
-    expect(groupContextReadPolicy('oc_team_a', room.dataDir)).toBe('strict');
+    expect(groupContextReadPolicy('cli_owner_bot', 'oc_team_a', room.dataDir)).toBe('strict');
   });
 });

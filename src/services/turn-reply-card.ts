@@ -4,8 +4,7 @@ import { join } from 'node:path';
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
 import { withFileLock, withFileLockSync } from '../utils/file-lock.js';
 import { TURN_REPLY_CARD_MAX_BYTES, turnReplyCardRequestBytes } from '../im/lark/turn-reply-card-size.js';
-import { omitReplyCardImages } from '../im/lark/md-card.js';
-import { replyWithImageFallback } from '../im/lark/card-image-fallback.js';
+import { applyImageFallback, replyWithImageFallback } from '../im/lark/card-image-fallback.js';
 import type { AskResult, PendingAsk } from '../core/ask-types.js';
 import { settledReplyCardProcessAction, type SettledReplyCardProcessAction, type SettledReplyCardProcessMode } from './settled-reply-card-process.js';
 
@@ -132,6 +131,8 @@ export interface TurnReplyCardRecord extends TurnReplyCardKey {
   finalDelivered?: boolean;
   /** Persist a provider-confirmed image rejection across publishers/retries. */
   omitImages?: boolean;
+  /** The provider refused a diagram layout. Keep the accepted image keys. */
+  mermaidFullWidth?: boolean;
   messageId?: string;
   pendingCreate?: { content: string; atMs: number; /** Owner of the create whose acceptance is uncertain; reused on replay (Kimi 6252876691 P2-2). */ senderPluginId?: string };
   lastCard?: string;
@@ -305,6 +306,27 @@ function withoutRuntimeAskOwners(record: TurnReplyCardRecord): TurnReplyCardReco
     const { ownerAnswererOpenId: _owner, ...ask } = entry.ask;
     return { ...entry, ask };
   }) };
+}
+
+function replyImageState(record: TurnReplyCardRecord) {
+  return {
+    omitImages: record.omitImages === true,
+    mermaidFullWidth: record.mermaidFullWidth === true,
+    // A pending body left by a prior send may already be visible on Feishu.
+    hadUncertainCardAttempt: !!record.pendingCreate || !!record.pendingPatch || record.finalPatchMayHaveCommitted === true,
+  };
+}
+
+// Persist the replacement before sending it. After a lost acknowledgement the
+// exact downgraded body must be replayed with the original provider UUID.
+function rememberImageFallback(record: TurnReplyCardRecord, state: ReturnType<typeof replyImageState>): boolean {
+  if ((!state.omitImages || record.omitImages) && (!state.mermaidFullWidth || record.mermaidFullWidth)) return false;
+  if (state.omitImages) record.omitImages = true;
+  if (state.mermaidFullWidth) record.mermaidFullWidth = true;
+  if (record.finalCard) record.finalCard = applyImageFallback(record.finalCard, record);
+  if (record.pendingCreate) record.pendingCreate.content = applyImageFallback(record.pendingCreate.content, record);
+  if (record.pendingPatch) record.pendingPatch.content = applyImageFallback(record.pendingPatch.content, record);
+  return true;
 }
 
 /** One durable publisher shared by the daemon and short-lived `botmux send`
@@ -990,7 +1012,7 @@ export class TurnReplyCardStore {
       // A late final (or a corrected, still-undelivered final) must not keep
       // pointing at an attachment containing the previous progress/answer.
       if (record.overflowMessageId && overflowText !== priorOverflowText) delete record.overflowMessageId;
-      if (record.omitImages && record.finalCard) record.finalCard = omitReplyCardImages(record.finalCard);
+      if (record.finalCard) record.finalCard = applyImageFallback(record.finalCard, record);
       // A recovered same-content pending PATCH carries a forced repair intent:
       // preserve it even when the newly rendered body still equals lastCard.
       if (recovering && record.pendingPatch?.content === record.lastCard) record.forceRepublish = true;
@@ -1045,7 +1067,7 @@ export class TurnReplyCardStore {
         const visibleRecord = hideUndeliveredFinal && !record.finalDelivered ? { ...record, finalCard: undefined } : record;
         const shown: TurnReplyCardRecord = visibleRecord.displayRetired && visibleRecord.finalCard && visibleRecord.phase === 'ambiguous'
           ? { ...visibleRecord, phase: 'completed' } : visibleRecord;
-        const finish = (body: string) => record.omitImages ? omitReplyCardImages(body) : body;
+        const finish = (body: string) => applyImageFallback(body, record);
         const body = finish(io.render(shown));
         // The「本轮回顾」panel and the「下一步」row are optional chrome, sized
         // before the transport adds its own (the on-call control): when only
@@ -1107,18 +1129,11 @@ export class TurnReplyCardStore {
         if (turnReplyCardRequestBytes(card, record.chatId) > TURN_REPLY_CARD_MAX_BYTES) throw new Error('Reply-card summary exceeds size limit');
       }
 
-      const imageFallback = { omitImages: record.omitImages === true };
+      const imageFallback = replyImageState(record);
       const publish = <T>(content: string, effect: (body: string) => Promise<T>): Promise<T> =>
         replyWithImageFallback(content, 'interactive', async body => {
-          if (imageFallback.omitImages && !record.omitImages) {
-            // Only a definitive rejection permits changing a pending POST.
-            // Persist the downgrade before retrying: an unknown fallback result
-            // must replay the same body/UUID, including after process recovery.
-            record.omitImages = true;
-            if (record.finalCard) record.finalCard = omitReplyCardImages(record.finalCard);
-            if (record.pendingCreate) record.pendingCreate.content = omitReplyCardImages(record.pendingCreate.content);
-            if (record.pendingPatch) record.pendingPatch.content = omitReplyCardImages(record.pendingPatch.content);
-            card = omitReplyCardImages(card);
+          if (rememberImageFallback(record, imageFallback)) {
+            card = applyImageFallback(card, record);
             this.write(key, record);
           }
           await io.beforeEffect();
@@ -1138,11 +1153,19 @@ export class TurnReplyCardStore {
             atMs: Date.now(),
             ...(record.senderPluginId ? { senderPluginId: record.senderPluginId } : {}),
           };
-          if (Date.now() - record.pendingCreate.atMs > 4 * 60_000) {
-            throw new Error('Reply-card send result is unknown; automatic resend window expired');
-          }
+          const createdAt = record.pendingCreate.atMs;
+          const checkWindow = () => {
+            if (Date.now() - createdAt > 4 * 60_000) {
+              throw new Error('Reply-card send result is unknown; automatic resend window expired');
+            }
+          };
+          checkWindow();
           this.write(key, record);
-          record.messageId = await publish(record.pendingCreate.content, body => io.send(body, `brc_${this.id(key)}`));
+          record.messageId = await publish(record.pendingCreate.content, body => {
+            checkWindow(); // The first request or the ownership fence may have taken minutes.
+            return io.send(body, `brc_${this.id(key)}`);
+          });
+          imageFallback.hadUncertainCardAttempt = record.finalPatchMayHaveCommitted === true;
           if (!record.messageId) throw new Error('Missing reply-card message ID');
           const createdTarget = io.deliveredTarget?.();
           if (createdTarget) record.deliveredTarget = createdTarget;
@@ -1300,15 +1323,10 @@ export class TurnReplyCardStore {
     // it) to decide whether this replay publishes a genuinely different card.
     const contentChanged = record.lastCard !== pending.content;
     const evidence: ReplyCardDeliveryEvidence = { action: 'patched' };
-    const imageFallback = { omitImages: record.omitImages === true };
+    const imageFallback = replyImageState(record);
     try {
       await replyWithImageFallback(pending.content, 'interactive', async content => {
-        if (imageFallback.omitImages && !record.omitImages) {
-          record.omitImages = true;
-          if (record.finalCard) record.finalCard = omitReplyCardImages(record.finalCard);
-          pending.content = content;
-          this.write(key, record);
-        }
+        if (rememberImageFallback(record, imageFallback)) this.write(key, record);
         await io.beforeEffect();
         await io.patch(record.messageId!, content);
       }, imageFallback);

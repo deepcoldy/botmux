@@ -585,10 +585,9 @@ export function isSubstituteTurn(
   ds: Pick<DaemonSession, 'scope' | 'session' | 'currentReplyTarget'>,
   turnId?: string,
 ): boolean {
-  // Substitute (avatar-style) turns are a chat-scope-only concept: topic-group
-  // substitute sessions are thread-scope and keep their normal streaming card.
-  // Defense-in-depth alongside beginReplyTargetTurn NOT persisting the flag for
-  // thread scope — a thread-scope session is never card-off via this path.
+  // Personal replies have no public Bot work UI, even in a topic. An
+  // explicit ordinary turn in the same session retains its own card policy.
+  if (isPersonalSubstituteTurn(ds, turnId)) return true;
   if (ds.scope !== 'chat') return false;
   const slot = ds.currentReplyTarget ?? ds.session.currentReplyTarget;
   if (turnId) {
@@ -600,6 +599,16 @@ export function isSubstituteTurn(
     return !!slot && slot.turnId === turnId && slot.substitute === true;
   }
   return slot?.substitute === true;
+}
+
+export function isPersonalSubstituteTurn(
+  ds: Pick<DaemonSession, 'session' | 'currentTurnId' | 'scope'>,
+  turnId?: string,
+): boolean {
+  const id = turnId ?? ds.currentTurnId;
+  const entry = id ? ds.session.replyTargets?.[id] : undefined;
+  if (entry) return entry.substituteOwnerPolicy?.personal === true;
+  return ds.scope === 'thread' && ds.session.substitutePersonalSession === true;
 }
 
 export type SubstituteOwnerDeliveryDecision = 'required' | 'not_requested' | 'unknown';

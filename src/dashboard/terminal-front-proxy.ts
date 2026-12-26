@@ -6,6 +6,7 @@ import {
 } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { requestLiteralIp, requestLiteralLoopback } from '../core/loopback-target.js';
+import { isTerminalWakePost, parseTarget } from '../core/terminal-proxy.js';
 import { TERMINAL_VIEW_FORWARD_HEADER, TERMINAL_WAKE_HEADER } from '../core/terminal-control-grant.js';
 import { TERMINAL_PLATFORM_READONLY_HINT_HEADER } from '../core/terminal-write-auth.js';
 import type {
@@ -17,21 +18,10 @@ import type {
 export const TERMINAL_CONTROL_HEADER = 'x-botmux-terminal-control';
 export const TERMINAL_ROUTE_HOP_HEADER = 'x-botmux-terminal-route-hop';
 export { TERMINAL_VIEW_FORWARD_HEADER };
-/** Covers a daemon wake-up plus a bounded worker handshake. Cleared as soon as
- * response/upgrade headers arrive, so live streams stay unbounded.
- *
- * Note this 30s is now SHORTER than the wake it has to cover:
- * `ensureTerminalWorkerPort` allows up to 40s for a cold wake (create the pane,
- * boot the CLI), and the daemon sends no bytes until it resolves, so the last
- * 10s is unreachable through this hop. That is not a lost wake — the fork is
- * not cancelled by the 502 that follows, so the first click starts it and a
- * later one hits the fast `resolvePort` path. A dashboard talking to the daemon
- * proxy directly has no such ceiling and can use the full 40s.
- *
- * Raising this is a separate change, not a follow-up to that one: it is armed
- * on both the HTTP and the upgrade path, so it also bounds requests that have
- * nothing to do with waking. */
+/** Cleared once response or upgrade headers arrive so live streams stay unbounded. */
 export const TERMINAL_UPSTREAM_RESPONSE_TIMEOUT_MS = 30_000;
+/** An explicit POST waits for the daemon's cold start (up to 40s) before redirecting. */
+const TERMINAL_WAKE_RESPONSE_TIMEOUT_MS = 50_000;
 /**
  * P1-2：upgrade 请求收到非 101 回应 = 一次拒绝，不是长连接。清掉唯一那道计时器
  * 之后，一个不结束 body 的上游能把上游 socket 与浏览器 socket 一起挂死，没有任
@@ -328,20 +318,20 @@ export function createTerminalFrontProxy(options: TerminalFrontProxyOptions): {
       }
       upstream.setTimeout(0);
       res.writeHead(up.statusCode ?? 502, up.headers);
-      // P1-2：浏览器提前断开时把上游一起收掉。`up.pipe(res)` 在 dest 关闭时只做
-      // unpipe，不会 destroy source；headers 一到又把 30s 的前置超时拆掉了，于是
-      // 这条上游没有任何东西会回收——终端这一跳同样有长响应（日志/流式输出）。
-      // `ClientRequest.destroy()` 可重入；响应已自然写完的情况不必多此一举。
-      res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
       up.pipe(res);
       })().catch(() => { upstream.destroy(); up.destroy(); if (!res.headersSent) plainError(res, 403, 'authentication ended'); else res.end(); });
     });
-    upstream.setTimeout(TERMINAL_UPSTREAM_RESPONSE_TIMEOUT_MS, () => upstream.destroy());
+    const timeout = isTerminalWakePost(req.method, parseTarget(req.url ?? ''))
+      ? TERMINAL_WAKE_RESPONSE_TIMEOUT_MS
+      : TERMINAL_UPSTREAM_RESPONSE_TIMEOUT_MS;
+    upstream.setTimeout(timeout, () => upstream.destroy());
     upstream.on('error', () => {
       if (!res.headersSent) plainError(res, 502, 'terminal proxy error');
       else res.end();
     });
     req.on('aborted', () => upstream.destroy());
+    // A completed POST can lose its client while the worker is still starting.
+    res.on('close', () => { if (!res.writableEnded) upstream.destroy(); });
     req.pipe(upstream);
   };
 

@@ -520,6 +520,21 @@ describe('topic startup form', () => {
     }, loc), undefined, APP_ID);
   });
 
+  it('restores the prior workingDirSource when a topic-start launch is rejected', async () => {
+    const ds = pendingTopic();
+    const priorDir = mkdtempSync(join(tmpdir(), 'bmx-prior-'));
+    const selectedDir = mkdtempSync(join(tmpdir(), 'bmx-selected-'));
+    ds.workingDir = priorDir;
+    ds.session.workingDir = priorDir;
+    ds.session.workingDirSource = 'bot-default';
+    const { deps } = makeDeps(ds);
+    vi.mocked(forkWorker).mockReturnValueOnce(false);
+    await handleCardAction(submit(ds, { topic_start_path: selectedDir }), deps, APP_ID);
+    expect(ds.workingDir).toBe(priorDir);
+    expect(ds.session.workingDir).toBe(priorDir);
+    expect(ds.session.workingDirSource).toBe('bot-default');
+  });
+
   it('never forks after close during preparation', async () => {
     const ds = pendingTopic();
     const { deps } = makeDeps(ds);
@@ -939,6 +954,7 @@ describe('repo select card — plain switch', () => {
       },
       worker: null,
     });
+    ds.session.workingDirSource = 'bot-default';
     ds.session.riffRepoDirs = ['/stale/riff/repo'];
     const { deps, sessionReply } = makeDeps(ds);
 
@@ -947,6 +963,7 @@ describe('repo select card — plain switch', () => {
     expect(ds.pendingRepo).toBe(false);
     expect(ds.workingDir).toBe('/repos/alpha');
     expect(ds.session.workingDir).toBe('/repos/alpha');
+    expect(ds.session.workingDirSource).toBe('pinned');
     expect(forkWorker).toHaveBeenCalledTimes(1);
     expect(forkWorker).toHaveBeenCalledWith(
       ds,

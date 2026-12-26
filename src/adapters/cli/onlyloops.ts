@@ -81,6 +81,11 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
   const rawBin = pathOverride ?? 'onlyloops';
   let cachedBin: string | undefined;
   let dataDir = onlyloopsDataDir();
+  const configOverride = (env: NodeJS.ProcessEnv) => {
+    const path = env.ONLYLOOPS_MCP_CONFIG?.trim();
+    return path ? resolve(path) : undefined;
+  };
+  let explicitMcpConfig = configOverride(process.env);
   let nodeBin: string | undefined;
   const nativeBin = (): string => (cachedBin ??= resolveCommandReal(rawBin));
 
@@ -88,7 +93,7 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
     id: 'onlyloops',
     mcpGateway: {
       get configPath(): string {
-        return join(dataDir, 'mcp.json');
+        return explicitMcpConfig ?? join(dataDir, 'mcp.json');
       },
       format: 'onlyloops-json',
     },
@@ -112,6 +117,9 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
       reasoningEffort,
       turnTimeoutMs,
       forkSession,
+      baseEnv,
+      envUnset,
+      mcpGatewayActive,
       env,
       locale,
       botName,
@@ -130,7 +138,9 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
       if (forkSession && (!resume || !resumeSessionId)) {
         throw new Error('OnlyLoops ACP session fork requires an existing native session ID.');
       }
-      const nativeEnv = { ...process.env, ...env };
+      const inherited = { ...(baseEnv ?? process.env) };
+      for (const key of envUnset ?? []) delete inherited[key];
+      const nativeEnv = { ...inherited, ...env };
       dataDir = onlyloopsDataDir(nativeEnv);
       const sessionsDir = join(dataDir, 'sessions');
       mkdirSync(sessionsDir, { recursive: true });
@@ -166,11 +176,11 @@ export function createOnlyLoopsAdapter(pathOverride?: string): CliAdapter {
       if (turnTimeoutMs && turnTimeoutMs > 0) {
         args.push('--turn-timeout-ms', String(turnTimeoutMs));
       }
-      const explicitMcpConfig = nativeEnv.ONLYLOOPS_MCP_CONFIG?.trim();
+      explicitMcpConfig = configOverride(nativeEnv);
       const defaultMcpConfig = join(dataDir, 'mcp.json');
       if (explicitMcpConfig) {
-        args.push('--mcp-config', resolve(explicitMcpConfig));
-      } else if (dataDir !== onlyloopsDefaultDataDir(nativeEnv) && existsSync(defaultMcpConfig)) {
+        args.push('--mcp-config', explicitMcpConfig);
+      } else if (dataDir !== onlyloopsDefaultDataDir(nativeEnv) && (mcpGatewayActive || existsSync(defaultMcpConfig))) {
         // Only pin --mcp-config when ONLYLOOPS_HOME diverges from ~/.onlyloops,
         // preserving OnlyLoops's default user + project (.onlyloops/mcp.json) merge otherwise.
         args.push('--mcp-config', defaultMcpConfig);

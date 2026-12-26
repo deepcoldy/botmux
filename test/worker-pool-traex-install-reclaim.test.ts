@@ -116,6 +116,7 @@ import {
   transferQueuedActivationOwnershipToNew,
   hasPendingOrdinaryImInput,
   recordWorkerCliInputBacklog,
+  replacementStartReadiness,
 } from '../src/core/worker-pool.js';
 import { releaseCancelledActivationWork, retryCancelledActivationPersistence, clearTombstonedActivationHeadForRelease, hasRecoverableActivationHead } from '../src/core/deferred-schedule-settlement.js';
 import { beginFinalOutputDelivery } from '../src/core/final-output-delivery-drain.js';
@@ -263,7 +264,7 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     mutate(ds);
     expect(__testOnly_canSafelyReclaimWorkerForInstallChange(ds)).toBe(false);
   });
-  it('reclaims with a replacement-owned tail and hands it to the replacement callback', async () => {
+  it.each([false, true])('reclaims with a replacement-owned tail (input cancelled: %s)', async cancelled => {
     const reclaimed = vi.fn();
     initWorkerPool({
       sessionReply: vi.fn(async () => 'om_notice'),
@@ -276,13 +277,15 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
       pendingSuspendReason: 'cli_install_changed',
       pendingSuspendGeneration: 7,
     });
-    ds.session.queuedActivationTail = [{ turnId: 'om_new_tail', ownerRuntime: 'new' } as any];
+    const turnId = 'replacement-turn';
+    expect(sendWorkerInput(ds, 'next input', turnId)).toBe(true);
+    if (cancelled) ds.session.cancelledActivationTurnIds = [turnId];
     expect(__testOnly_canSafelyReclaimWorkerForInstallChange(ds)).toBe(true);
 
     const worker = ds.worker as any;
     __testOnly_runPendingSuspendIfSettled(ds);
     await Promise.resolve();
-    expect(worker.send).toHaveBeenCalledWith({ type: 'suspend' });
+    expect(worker.send).toHaveBeenCalledWith(cancelled ? { type: 'suspend' } : { type: 'suspend', willReplace: true });
     expect(reclaimed).toHaveBeenCalledWith(ds);
     expect(ds.session.queuedActivationTail?.[0]?.ownerRuntime).toBe('new');
 
@@ -290,6 +293,28 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     oldOwned.session.queuedActivationTail = [{ turnId: 'om_old_tail', ownerRuntime: 'old' } as any];
     expect(__testOnly_canSafelyReclaimWorkerForInstallChange(oldOwned)).toBe(false);
     expect(suspendWorker(oldOwned, 'cli_install_changed')).toBe(false);
+  });
+
+  it.each([
+    { label: 'recoverable promoted journal without tail', cancel: false, initialPending: false, expected: true },
+    { label: 'recoverable promoted journal with initialStartPending', cancel: false, initialPending: true, expected: true },
+    { label: 'cancelled promoted journal', cancel: true, initialPending: false, expected: false },
+  ])('recognizes promoted journal for post-reclaim recovery ($label)', ({ cancel, initialPending, expected }) => {
+    const ds = makeDs({
+      pendingSuspendReason: 'cli_install_changed',
+      pendingSuspendGeneration: 7,
+      initialStartPending: initialPending,
+    });
+    ds.session.queuedActivationTail = [];
+    ds.session.queuedActivationPending = true;
+    ds.session.queuedActivationTurnId = 'om_promoted';
+    ds.session.queuedActivationInput = 'resume input';
+    if (cancel) ds.session.cancelledActivationTurnIds = ['om_promoted'];
+
+    expect(replacementStartReadiness(ds, true)).toEqual({
+      hasParked: false,
+      hasPromotedJournal: expected,
+    });
   });
 
   it('transfers tail ownership atomically and restores it on persistence failure', () => {
@@ -1912,6 +1937,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => 'replacement-claim',
       runSessionTurn: async (_id: string, action: () => Promise<void>) => action(),
       promoteQueuedActivationTail,
+      replacementStartReadiness,
       hasRecoverableActivationHead,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
@@ -1951,6 +1977,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => 'replacement-claim',
       runSessionTurn: async (_id: string, action: () => Promise<void>) => action(),
       promoteQueuedActivationTail: () => false,
+      replacementStartReadiness,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
       forkWorker,
@@ -1983,6 +2010,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => `claim-${mode}-journal`,
       runSessionTurn: async (_id: string, action: () => Promise<void>) => action(),
       promoteQueuedActivationTail,
+      replacementStartReadiness,
       hasRecoverableActivationHead,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
@@ -2015,6 +2043,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => 'claim-async-recheck',
       runSessionTurn: async (_id: string, action: () => Promise<void>) => { await turnQueueGate; await action(); },
       promoteQueuedActivationTail,
+      replacementStartReadiness,
       hasRecoverableActivationHead,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),
@@ -2043,6 +2072,7 @@ describe('activation tail claim cancellation', () => {
       randomUUID: () => 'replacement-claim',
       runSessionTurn: async (_id: string, action: () => Promise<void>) => action(),
       promoteQueuedActivationTail,
+      replacementStartReadiness,
       hasRecoverableActivationHead,
       isCodexAppCliId: () => false,
       getBot: () => ({ config: { cliId: 'traex' } }),

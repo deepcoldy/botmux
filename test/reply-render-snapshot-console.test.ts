@@ -18,8 +18,9 @@ vi.mock('../src/core/dashboard-url.js', function () {
   );
 });
 
-import { getDaemonReplyCardRenderSnapshot } from '../src/core/worker-pool.js';
+import { getDaemonReplyCardRenderSnapshot, getDaemonStreamingCardUsageSnapshot } from '../src/core/worker-pool.js';
 import { buildReplyConsoleUrl } from '../src/core/dashboard-url.js';
+import { setGroupContextSettings } from '../src/services/group-context-settings-store.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 const consoleEntry = 'https://m-mtest.botmux.example/';
@@ -50,5 +51,33 @@ describe('daemon reply-render snapshot console entry', () => {
     vi.mocked(buildReplyConsoleUrl).mockReturnValue(undefined);
     const snapshot = getDaemonReplyCardRenderSnapshot(fakeSession(), {});
     expect(snapshot).not.toHaveProperty('consoleUrl');
+  });
+});
+
+describe('context sharing status on daemon cards', () => {
+  const chatId = 'oc_card_status';
+  const session = (over: Record<string, unknown> = {}) => ({ ...fakeSession(), chatId, chatType: 'group',
+    session: { sessionId: 'sid-status', chatId, chatType: 'group' }, ...over }) as unknown as DaemonSession;
+
+  it('follows this bot in this group on both cards, and stays off DMs', async () => {
+    await setGroupContextSettings('cli_snapshot_test', chatId, { enabled: true, allowHistoryLookup: true });
+    await setGroupContextSettings('cli_snapshot_peer', chatId, { enabled: false });
+    for (const [ds, status] of [
+      [session(), 'on'],
+      [session({ larkAppId: 'cli_snapshot_peer' }), 'off'],
+      [session({ chatType: 'p2p' }), undefined],
+    ] as const) {
+      expect(getDaemonReplyCardRenderSnapshot(ds, {}).contextSharing).toBe(status);
+      expect(getDaemonStreamingCardUsageSnapshot(ds).contextSharing).toBe(status);
+    }
+  });
+
+  it('drops the status when the turn is delivered to another chat', async () => {
+    await setGroupContextSettings('cli_snapshot_test', chatId, { enabled: true, allowHistoryLookup: true });
+    const turnId = 'schedule:abcdef12:00000000-0000-4000-8000-000000000001';
+    const ds = session({ session: { sessionId: 'sid-status', chatId, chatType: 'group', scheduledRun: {
+      taskId: 'abcdef12', runId: 'r', turnId, resultDelivery: { users: [], chats: ['oc_elsewhere'] } } } });
+    expect(getDaemonReplyCardRenderSnapshot(ds, { turnId })).not.toHaveProperty('contextSharing');
+    expect(getDaemonReplyCardRenderSnapshot(ds, { turnId: 'om_human' }).contextSharing).toBe('on');
   });
 });
