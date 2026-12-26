@@ -1,6 +1,6 @@
 import * as nodeFs from 'node:fs';
 import * as nodeChildProcess from 'node:child_process';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join, resolve } from 'node:path';
 import {
   reapRegisteredTestProcesses,
   SANDBOX_SCRIPT_LOG_BASENAME,
@@ -102,6 +102,12 @@ function shellSingleQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
+/** Canonical absolute dir of the registry log so the shim never loops on `.`. */
+function registryDirForLog(serverLog: string): string {
+  const dir = dirname(serverLog);
+  try { return realpathSync(dir); } catch { return resolve(dir); }
+}
+
 function resolveRealTmux(pathValue: string | undefined, skipDir?: string): string | null {
   for (const dir of (pathValue ?? '').split(delimiter)) {
     if (!dir || dir === skipDir) continue;
@@ -177,8 +183,9 @@ set -f
 REAL=${shellSingleQuote(realTmux)}
 DENY_LOG=${shellSingleQuote(denyLog)}
 SERVER_LOG=${shellSingleQuote(serverLog)}
+REGISTRY_DIR=${shellSingleQuote(registryDirForLog(serverLog))}
 WRITER_LOCK_BASENAME=${shellSingleQuote(TMUX_WRITER_LOCK_BASENAME)}
-CLOSING_STATE_DIR=${shellSingleQuote(tmuxClosingStateDir(process.env))}
+CLOSING_STATE_DIR=${shellSingleQuote(tmuxClosingStateDir())}
 HOST_DIRS=${shellSingleQuote(hostDirs.join('\n'))}
 # Per-namespace fixtures must not register namespace-local pids in the host
 # reaper's log. Honour the override ONLY with the explicit namespace marker;
@@ -303,13 +310,22 @@ start_monitored_client() {
   # serializes the marker check and pending append with cleanup. A registry
   # closing marker (outer root sweep) or this socket's durable marker
   # (targeted cleanup) rejects a late start without exec'ing the real server.
-  registry_dir=$(dirname "$SERVER_LOG")
+  registry_dir="$REGISTRY_DIR"
   writer_lock="$registry_dir/$WRITER_LOCK_BASENAME"
-  registry_key=$(printf '%s' "$registry_dir" | tr -c 'A-Za-z0-9' '_')
+  # SHA-256 hex identical to Node's createHash; bounded filenames and
+  # collision-free across ASCII/non-ASCII (unlike byte replacement).
+  hash_stdin() {
+    if command -v sha256sum >/dev/null 2>&1; then
+      sha256sum | cut -d' ' -f1
+    else
+      shasum -a 256 | cut -d' ' -f1
+    fi
+  }
+  registry_key=$(printf '%s' "$registry_dir" | hash_stdin)
   registry_closing="$CLOSING_STATE_DIR/$registry_key.closing"
   registry_reject="$CLOSING_STATE_DIR/$registry_key.rejected"
-  socket_key=$(printf '%s' "$socket" | tr -c 'A-Za-z0-9' '_')
-  socket_closing="$CLOSING_STATE_DIR/s-$registry_key-$socket_key.closing"
+  socket_key=$(printf '%s\\0%s' "$registry_dir" "$socket" | hash_stdin)
+  socket_closing="$CLOSING_STATE_DIR/s-$socket_key.closing"
   socket_reject="$socket_closing.rejected"
   reject_late_writer() {
     reject_log=$1
@@ -325,7 +341,7 @@ start_monitored_client() {
   resolve_registry_closing() {
     d="$registry_dir"
     while [ -n "$d" ]; do
-      k=$(printf '%s' "$d" | tr -c 'A-Za-z0-9' '_')
+      k=$(printf '%s' "$d" | hash_stdin)
       if [ -e "$CLOSING_STATE_DIR/$k.closing" ]; then
         registry_closing="$CLOSING_STATE_DIR/$k.closing"
         registry_reject="$CLOSING_STATE_DIR/$k.rejected"
@@ -360,6 +376,18 @@ start_monitored_client() {
   monitor_client "$$" "$client_start" "$intent_token" &
   exec "$REAL" "$@"
 }
+# tmux accepts unambiguous unique abbreviations (new-s, new-se, start-s, ...).
+# Prefix-match the start commands so a closing gate cannot be bypassed by an
+# abbreviation that the exact-name case used to miss.
+is_start_command() {
+  c=$1
+  case "$c" in
+    new-session|new|start-server|start) return 0 ;;
+  esac
+  case "new-session" in "$c"*) return 0 ;; esac
+  case "start-server" in "$c"*) return 0 ;; esac
+  return 1
+}
 case "$socket" in */*) dir=\${socket%/*} ;; *) dir=. ;; esac
 rdir=$(cd "$dir" 2>/dev/null && pwd -P) || rdir=$dir
 old_ifs=$IFS
@@ -374,16 +402,15 @@ for host in $HOST_DIRS; do
   fi
 done
 IFS=$old_ifs
-case "$command" in
-  new-session|new|start-server|start)
-    # exec preserves the real client's PID, timeout, signals and exit status;
-    # the monitor supplies the terminal record needed by the cleanup protocol.
-    start_monitored_client "$@" ;;
-  kill-server)
-    # Capture the pid BEFORE a failing cleanup can delete the socket directory.
-    register_server
-    exec "$REAL" "$@" ;;
-esac
+if is_start_command "$command"; then
+  # exec preserves the real client's PID, timeout, signals and exit status;
+  # the monitor supplies the terminal record needed by the cleanup protocol.
+  start_monitored_client "$@"
+elif [ "$command" = kill-server ]; then
+  # Capture the pid BEFORE a failing cleanup can delete the socket directory.
+  register_server
+  exec "$REAL" "$@"
+fi
 exec "$REAL" "$@"
 `;
 }

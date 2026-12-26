@@ -770,6 +770,42 @@ describe.skipIf(!linux || !realTmux)('private test process reaping', () => {
     expect(drained.rejections.length).toBeGreaterThan(0);
   });
 
+  it('gate covers abbreviated starts, unicode keys, and dash/underscore distinctions', () => {
+    // Kimi review 6511290608: `new-s` abbreviation must be gated; hex keys must
+    // agree for non-ASCII paths and a-b / a_b must not collide.
+    const dir = root('/tmp/bmx-reaper-gate-encoding-');
+    const log = join(dir, TMUX_SERVER_LOG_BASENAME);
+    writeFileSync(log, '');
+    const shim = join(dir, 'tmux');
+    writeFileSync(shim, tmuxFenceShimScript(realTmux!, [], join(dir, 'denied.log'), log), { mode: 0o755 });
+    const env = { ...process.env, BOTMUX_TMUX_SERVER_LOG: log, TMUX: undefined, TMUX_PANE: undefined };
+    const runStart = (socket: string, command: string) => spawnSync(
+      shim, ['-S', socket, command, '-d', '-s', 'gen', 'sleep 30'],
+      { encoding: 'utf8', env, timeout: 15_000 },
+    );
+
+    const abbrevSocket = join(dir, 'tmux-0', 'abbrev');
+    expect(beginSocketClosing(dir, abbrevSocket).ok).toBe(true);
+    const abbrevRun = runStart(abbrevSocket, 'new-s');
+    expect(abbrevRun.status, abbrevRun.stderr).not.toBe(0);
+    expect(String(abbrevRun.stderr)).toContain('refusing a late tmux start');
+
+    const unicodeSocket = join(dir, 'tmux-0', 'café-☃');
+    expect(beginSocketClosing(dir, unicodeSocket).ok).toBe(true);
+    const unicodeRun = runStart(unicodeSocket, 'new-session');
+    expect(unicodeRun.status, unicodeRun.stderr).not.toBe(0);
+
+    const dashSocket = join(dir, 'tmux-0', 'a-b');
+    const underscoreSocket = join(dir, 'tmux-0', 'a_b');
+    expect(beginSocketClosing(dir, dashSocket).ok).toBe(true);
+    const underscoreRun = runStart(underscoreSocket, 'new-session');
+    expect(underscoreRun.status, underscoreRun.stderr).toBe(0);
+    killPrivateTmuxServer(realTmux!, underscoreSocket, { env });
+    const dashRun = runStart(dashSocket, 'new-session');
+    expect(dashRun.status, dashRun.stderr).not.toBe(0);
+    killPrivateTmuxServer(realTmux!, dashSocket, { env });
+  });
+
   it('registry closing covers nested bmxt-* registries and survives root deletion', () => {
     // Kimi review 6511091440: nested writers use their own SERVER_LOG; the
     // tombstone must be written for every nested registry and stay outside the

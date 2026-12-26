@@ -12,7 +12,8 @@
  * been deleted; no broad process-name, tmux-socket or host-fleet scan is used.
  */
 import { spawnSync } from 'node:child_process';
-import { appendFileSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, rmSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, readlinkSync, realpathSync, rmSync, statSync } from 'node:fs';
 import { delimiter, dirname, isAbsolute, join, resolve } from 'node:path';
 
 export const TMUX_SERVER_LOG_BASENAME = 'tmux-servers.tsv';
@@ -311,27 +312,46 @@ function registrySignature(root) {
 export const TMUX_WRITER_LOCK_BASENAME = `${TMUX_SERVER_LOG_BASENAME}.writer-lock`;
 const WRITER_LOCK_TIMEOUT_MS = 10_000;
 
-/** External state shared by the outer runner and shim children on one host.
- * Fixed /tmp (not os.tmpdir()) so a per-process TMPDIR override cannot split
- * the runner and its shim children into different closing stores. */
-export function tmuxClosingStateDir(env = process.env) {
-  const dir = env.BOTMUX_TMUX_CLOSING_DIR || join('/tmp', 'botmux-tmux-closing');
-  try { mkdirSync(dir, { recursive: true, mode: 0o700 }); } catch { /* exists / foreign uid */ }
+/**
+ * External state shared by the outer runner and shim children on one host.
+ * Fixed /tmp (not os.tmpdir() and not an env override) so a per-process
+ * TMPDIR/env difference cannot split runner and shim into different stores.
+ * 1777 + sticky: every uid on the host can create its own unique key file,
+ * but cannot delete another uid's evidence.
+ */
+export function tmuxClosingStateDir() {
+  const dir = join('/tmp', 'botmux-tmux-closing');
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o1777 });
+    try { chmodSync(dir, 0o1777); } catch { /* owner-only chmod; mode already right for same uid */ }
+  } catch { /* exists / foreign owner */ }
   return dir;
 }
 
-/** Stable filename key for a registry directory (shim mirrors with tr). */
+/** Canonical absolute registry dir so relative paths cannot loop in the shim. */
+function canonicalRegistryDir(dir) {
+  try { return realpathSync(dir); } catch { return resolve(dir); }
+}
+
+/**
+ * Collision-free bounded filename key. The shim computes the same SHA-256 via
+ * sha256sum/shasum; hashing raw UTF-8 bytes handles non-ASCII paths and keeps
+ * `a-b`/`a_b` (or any distinct paths) from colliding.
+ */
+function sha256Hex(value) {
+  return createHash('sha256').update(String(value), 'utf8').digest('hex');
+}
 export function tmuxRegistryClosingKey(registryDir) {
-  return String(registryDir).replace(/[^A-Za-z0-9]/g, '_');
+  return sha256Hex(registryDir);
 }
 
 /** Every registry directory reachable under `root` (top + nested bmxt-*). */
 function registryDirsUnder(root) {
   const dirs = new Set();
   for (const file of registryFiles(root, TMUX_SERVER_LOG_BASENAME)) {
-    dirs.add(dirname(file));
+    dirs.add(canonicalRegistryDir(dirname(file)));
   }
-  if (dirs.size === 0) dirs.add(root);
+  if (dirs.size === 0) dirs.add(canonicalRegistryDir(root));
   return [...dirs];
 }
 
@@ -355,8 +375,10 @@ function externalClosingMarkerPath(env, registryDir) {
 function externalRejectLogPath(env, registryDir) {
   return join(tmuxClosingStateDir(env), `${tmuxRegistryClosingKey(registryDir)}.rejected`);
 }
-function sanitizeKey(value) {
-  return String(value).replace(/[^A-Za-z0-9]/g, '_');
+/** Per-socket key hashes registry dir + NUL + socket so equal sockets across
+ * registries stay distinct while the filename stays bounded (64 hex chars). */
+function sanitizeKey(registryDir, socket) {
+  return sha256Hex(`${registryDir}\0${socket}`);
 }
 /**
  * Per-socket final-close tombstone is also external: when the registry log
@@ -367,7 +389,7 @@ function sanitizeKey(value) {
 function socketClosingMarkerPath(env, registryDir, socket) {
   return join(
     tmuxClosingStateDir(env),
-    `s-${sanitizeKey(registryDir)}-${sanitizeKey(socket)}.closing`,
+    `s-${sanitizeKey(registryDir, socket)}.closing`,
   );
 }
 function socketRejectLogPath(env, registryDir, socket) {
@@ -396,42 +418,44 @@ function releaseRegistryWriterLock(lock) {
 }
 
 /**
- * Final registry close for root and every nested bmxt-* registry: take each
- * dir's writer mutex and create an EXTERNAL tombstone outside `root`, so root
- * deletion does not remove the gate.
+ * Final registry close for root and every nested bmxt-* registry: best-effort
+ * writer mutex, then create the EXTERNAL tombstone outside `root`. The marker
+ * is created even when the in-registry lock is EACCES (foreign uid): the
+ * world-writable sticky state dir still holds the gate and shim writers check
+ * the tombstone before/without that lock.
  */
 export function beginRegistryClosing(root, timeoutMs = WRITER_LOCK_TIMEOUT_MS, env = process.env) {
   const failures = [];
   for (const dir of registryDirsUnder(root)) {
     const acquired = acquireRegistryWriterLock(dir, timeoutMs);
-    if (!acquired.ok) {
-      if (!closingPermissionDenied(acquired.reason)) failures.push(`${dir}:${acquired.reason}`);
-      continue;
-    }
     try {
       mkdirSync(externalClosingMarkerPath(env, dir));
     } catch (error) {
-      if (error?.code !== 'EEXIST' && !closingPermissionDenied(`closing-error:${error?.code}`)) {
+      if (error?.code !== 'EEXIST') {
         failures.push(`${dir}:closing-error:${error?.code ?? 'UNKNOWN'}`);
       }
     } finally {
-      releaseRegistryWriterLock(acquired.lock);
+      if (acquired.ok) releaseRegistryWriterLock(acquired.lock);
     }
   }
   return failures.length === 0 ? { ok: true } : { ok: false, reason: failures.join(';') };
 }
 
-/** Atomically set an external durable per-socket closing marker under mutex. */
+/**
+ * External durable per-socket closing marker. The in-registry mutex is
+ * best-effort (foreign-uid registry still gets the external gate).
+ */
 export function beginSocketClosing(root, socket, timeoutMs = WRITER_LOCK_TIMEOUT_MS, env = process.env) {
   const acquired = acquireRegistryWriterLock(root, timeoutMs);
-  if (!acquired.ok) return acquired;
   try {
     mkdirSync(socketClosingMarkerPath(env, root, socket));
   } catch (error) {
-    releaseRegistryWriterLock(acquired.lock);
-    if (error?.code !== 'EEXIST') return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}`, lock: acquired.lock };
+    if (acquired.ok) releaseRegistryWriterLock(acquired.lock);
+    if (error?.code !== 'EEXIST') {
+      return { ok: false, reason: `closing-error:${error?.code ?? 'UNKNOWN'}`, lock: acquired.lock };
+    }
   }
-  releaseRegistryWriterLock(acquired.lock);
+  if (acquired.ok) releaseRegistryWriterLock(acquired.lock);
   return { ok: true, lock: acquired.lock };
 }
 
