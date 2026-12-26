@@ -57,6 +57,7 @@ import { authorizeOwnerlessScheduleCreator, authorizeScheduleOperator,
   requireScheduleCreatorUnionId, requireScheduleOperatorAuthorization } from './core/schedule-creator-authorization.js';
 import { messageTriggerFilterLines, messageTriggerFlagValues, messageTriggerLimitText, messageTriggerReceiptLines, readMessageTriggerFlags, readScheduleUpdate, SCHEDULE_UPDATE_USAGE, ScheduleUpdateHelpRequested, ScheduleUpdateUsageError, type ScheduleUpdateInput } from './cli/schedule-update.js';
 import { SCHEDULE_HELP_BODY } from './cli/schedule-help.js';
+import { scheduleListErrorJson, scheduleListJson } from './cli/schedule-list.js';
 import type { ManagedScheduleUpdateReceipt } from './core/schedule-managed-update.js';
 import { planScheduleFinalCleanup } from './cli/schedule-final-cleanup.js';
 import { execSync, execFileSync, spawnSync, spawn } from 'node:child_process';
@@ -11839,12 +11840,17 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
     return;
   }
   if (!sub || sub === 'list' || sub === 'ls') {
+    const json = rest.includes('--json');
     let tasks: ReturnType<typeof scheduleStore.listTasksStrict>;
     try {
       tasks = cliScopeAppId
         ? scheduleStore.listTasksStrict()
         : scheduleStore.listTasksForBots(allBotAppIds());
     } catch (error) {
+      if (json) {
+        console.log(JSON.stringify(scheduleListErrorJson(error)));
+        process.exit(1);
+      }
       // Never print "no tasks" for a store this process cannot read: inside a
       // personal-assistant sandbox the bot-level store is withheld on purpose
       // (it holds every owner's tasks), and an empty listing would send the
@@ -11854,12 +11860,16 @@ async function cmdSchedule(sub: string, rest: string[]): Promise<void> {
         + '个人助理模式的沙盒里看不到任务列表；管理任务请用创建时返回的任务 id。');
       process.exit(1);
     }
+    const filter = argValue(rest, '--chat-id');
+    const filtered = filter ? tasks.filter(t => t.chatId === filter) : tasks;
+    if (json) {
+      console.log(JSON.stringify(scheduleListJson(filtered, scheduleTimeZone())));
+      return;
+    }
     if (tasks.length === 0) {
       console.log('暂无定时任务。\n\n用法:\n  botmux schedule add "每日17:50" "帮我看AI新闻"\n  botmux schedule add "every 2h" "检查构建"\n  botmux schedule add "0 9 * * *" "每天早安"');
       return;
     }
-    const filter = argValue(rest, '--chat-id');
-    const filtered = filter ? tasks.filter(t => t.chatId === filter) : tasks;
     console.log(`定时任务 (${filtered.length}${filter ? '/' + tasks.length : ''}):\n`);
     for (const t of filtered) {
       const status = t.enabled ? '✅' : '⏸️';
