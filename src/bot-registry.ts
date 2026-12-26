@@ -2788,6 +2788,8 @@ export interface BotConfig extends WorkflowHumanGatePolicy, PermissionRequestApp
    * both kinds of feedback.
    */
   silentTurnReactions?: boolean;
+  /** Clear the received reaction without adding a completion marker. */
+  suppressDoneReaction?: boolean;
   /** Omit the ordinary successful Feishu session-resume receipt. */
   suppressResumeSuccessNotice?: boolean;
   /** Hide the working directory in closed cards, including cleanup results. Default off. */
@@ -6215,6 +6217,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         ? entry.noCotChats.filter((x: any): x is string => typeof x === 'string' && x.trim().length > 0).map((x: string) => x.trim())
         : undefined,
       silentTurnReactions: entry.silentTurnReactions === true || undefined,
+      suppressDoneReaction: entry.suppressDoneReaction === true || undefined,
       suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true || undefined,
       hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true || undefined,
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true || undefined,
