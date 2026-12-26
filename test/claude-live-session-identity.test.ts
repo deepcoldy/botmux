@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { claudePidStatePath, readClaudeLiveSessionId } from '../src/adapters/cli/claude-code.js';
+import { __setDarwinLibprocProviderForTest, DARWIN_SZOMB } from '../src/utils/darwin-libproc.js';
 import { readProcessStartIdentity } from '../src/utils/process-identity.js';
 
 const pid = process.pid;
@@ -95,9 +96,87 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'darwin')('
     expect(readClaudeLiveSessionId(gone, dataDir)).toBeUndefined();
   });
 
-  it.skipIf(process.platform === 'darwin')('is unknown when the process holds another conversation open (a record that kept its spawn-time id)', () => {
+  it('is unknown when the process holds another conversation open (a record that kept its spawn-time id)', () => {
     writeRecord({});
     holdTasksLock(randomUUID());
     expect(readClaudeLiveSessionId(pid, dataDir)).toBeUndefined();
+  });
+});
+
+describe('readClaudeLiveSessionId platform provider corroboration', () => {
+  const openPathsFor = (session: string, kind: 'tasks' | 'transcript') => kind === 'tasks'
+    ? [join(dataDir, 'tasks', session, '.lock')]
+    : [join(dataDir, 'projects', '-tmp-project', `${session}.jsonl`)];
+
+  it.each(['tasks', 'transcript'] as const)('on macOS accepts a matching open %s and rejects a mismatching one', kind => {
+    writeRecord({ procStart: 'start-token' });
+    const base = {
+      platform: 'darwin' as const,
+      processState: () => 'live' as const,
+      readStartToken: () => 'start-token',
+    };
+    expect(readClaudeLiveSessionId(pid, dataDir, {
+      ...base,
+      listOpenFilePaths: () => openPathsFor(sid, kind),
+    })).toBe(sid);
+    expect(readClaudeLiveSessionId(pid, dataDir, {
+      ...base,
+      listOpenFilePaths: () => openPathsFor(randomUUID(), kind),
+    })).toBeUndefined();
+  });
+
+  it('fails closed when the macOS open-file probe is unavailable', () => {
+    writeRecord({ procStart: 'start-token' });
+    expect(readClaudeLiveSessionId(pid, dataDir, {
+      platform: 'darwin',
+      processState: () => 'live',
+      readStartToken: () => 'start-token',
+      listOpenFilePaths: () => undefined,
+    })).toBeUndefined();
+  });
+
+  it.each(['linux', 'darwin'] as const)('rejects a %s zombie even when start time and open files look valid', (platform) => {
+    writeRecord({ procStart: 'start-token' });
+    expect(readClaudeLiveSessionId(pid, dataDir, {
+      platform,
+      processState: () => 'zombie',
+      readStartToken: () => 'start-token',
+      listOpenFilePaths: () => openPathsFor(sid, 'tasks'),
+    })).toBeUndefined();
+  });
+
+  it.each(['linux', 'darwin'] as const)('rejects a %s exited or unreadable process', (platform) => {
+    writeRecord({ procStart: 'start-token' });
+    expect(readClaudeLiveSessionId(pid, dataDir, {
+      platform,
+      processState: () => 'gone',
+      readStartToken: () => 'start-token',
+      listOpenFilePaths: () => [],
+    })).toBeUndefined();
+  });
+
+  it('fails closed for a Darwin zombie reported by the libproc provider', () => {
+    __setDarwinLibprocProviderForTest({
+      readProcessBsdInfo: () => ({
+        pid,
+        ppid: 1,
+        uid: 0,
+        status: DARWIN_SZOMB,
+        comm: 'claude',
+        name: 'claude',
+        startTvsec: 1n,
+        startTvusec: 0n,
+      }),
+    } as any);
+    try {
+      writeRecord({ procStart: 'start-token' });
+      expect(readClaudeLiveSessionId(pid, dataDir, {
+        platform: 'darwin',
+        readStartToken: () => 'start-token',
+        listOpenFilePaths: () => [],
+      })).toBeUndefined();
+    } finally {
+      __setDarwinLibprocProviderForTest(null);
+    }
   });
 });
