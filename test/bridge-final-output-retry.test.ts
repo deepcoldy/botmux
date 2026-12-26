@@ -4177,6 +4177,389 @@ describe('Bridge final_output delivery (P2 retry)', () => {
     });
   }
 
+  describe('verified Ask continuation dual final delivery', () => {
+    async function prepareAsyncFinal(turnId: string, verifiedAskContinuation = false) {
+      vi.useRealTimers();
+      const bot = getBot('app_test');
+      bot.config.replyCardMode = 'unified';
+      vi.mocked(getBot).mockReturnValue(bot);
+      const ds = makeDs();
+      ds.adoptedFrom = undefined;
+      ds.scope = 'thread';
+      ds.session.scope = 'thread';
+      ds.session.cliId = 'claude-code';
+      ds.asyncTriggerResults = new Map([[turnId, {
+        status: 'pending' as const,
+        createdAt: Date.now(),
+        ...(verifiedAskContinuation ? { verifiedAskContinuation: true as const } : {}),
+      }]]);
+      asyncTriggerStore.recordPending(ds.session.sessionId, turnId, Date.now(), ds.larkAppId, { verifiedAskContinuation });
+      return ds;
+    }
+
+    async function prepareVerifiedAskFinal(turnId: string) {
+      const ds = await prepareAsyncFinal(turnId, true);
+      const origin = await import('../src/core/turn-origin.js');
+      origin.rememberHumanReplyCardTriggerTurn(turnId);
+      origin.rememberVerifiedAskContinuationReplyCardTurn(turnId);
+      const { replyCardModeFor } = await import('../src/core/turn-reply-card.js');
+      expect(replyCardModeFor(ds, turnId)).toBe('unified');
+      return { ds, origin };
+    }
+
+    async function readCard(ds: DaemonSession, turnId: string) {
+      const { TurnReplyCardStore } = await import('../src/services/turn-reply-card.js');
+      return new TurnReplyCardStore(config.session.dataDir).read({
+        larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId,
+      });
+    }
+
+    async function blockCardRecord(ds: DaemonSession, turnId: string): Promise<() => void> {
+      const { TurnReplyCardStore } = await import('../src/services/turn-reply-card.js');
+      const store = new TurnReplyCardStore(config.session.dataDir);
+      const key = { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId };
+      const path = join(store.directory, `${store.id(key)}.json`);
+      renameSync(path, `${path}.bak`);
+      mkdirSync(path);
+      return () => {
+        rmSync(path, { recursive: true, force: true });
+        renameSync(`${path}.bak`, path);
+      };
+    }
+
+    it('settles the HTTP result and publishes the same final answer into the unified card', async () => {
+      const turnId = 'trg_verified_ask_dual_final';
+      const answer = 'Verified Ask continuation final answer';
+      const { ds } = await prepareVerifiedAskFinal(turnId);
+      const sessionReply = vi.fn(async () => 'om_verified_ask_final');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const complete = vi.fn();
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, { ...finalOutputMsg(), kind: 'bridge', turnId, lastUuid: 'verified-ask-dual-final', content: answer },
+        'tag', 0, complete);
+      await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true, 'om_verified_ask_final'), { timeout: 5000 });
+      expect(ds.asyncTriggerResults?.get(turnId)).toMatchObject({ status: 'completed', content: answer });
+      expect(asyncTriggerStore.lookup(ds.session.sessionId, turnId)?.result).toMatchObject({
+        status: 'completed', content: answer, verifiedAskContinuation: true,
+      });
+      expect(coldResult(ds, turnId, 'open')).toMatchObject({ state: 'completed', output: { content: answer } });
+      expect(await readCard(ds, turnId)).toMatchObject({ finalDelivered: true, finalText: answer });
+    });
+
+    it.each(['other-ui', 'unverified-ask'] as const)('keeps %s async finals HTTP-only and legacy', async kind => {
+      const turnId = `trg_${kind}_async_final`;
+      const ds = await prepareAsyncFinal(turnId);
+      const origin = await import('../src/core/turn-origin.js');
+      origin.__testOnly_resetTriggerTurns();
+      if (kind === 'other-ui') origin.rememberHumanReplyCardTriggerTurn(turnId);
+      const { replyCardModeFor } = await import('../src/core/turn-reply-card.js');
+      expect(replyCardModeFor(ds, turnId)).toBe('legacy');
+      const sessionReply = vi.fn(async () => 'om_forbidden_async_final');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const complete = vi.fn();
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, { ...finalOutputMsg(), kind: 'bridge', turnId, lastUuid: `${kind}-async-final`, content: 'HTTP only' },
+        'tag', 0, complete);
+      await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true), { timeout: 5000 });
+      expect(ds.asyncTriggerResults?.get(turnId)).toMatchObject({ status: 'completed', content: 'HTTP only' });
+      expect(sessionReply).not.toHaveBeenCalled();
+      expect(await readCard(ds, turnId)).toBeUndefined();
+    });
+
+    it('does not publish the card when the HTTP terminal write fails', async () => {
+      const turnId = 'trg_verified_ask_http_write_failure';
+      const { ds } = await prepareVerifiedAskFinal(turnId);
+      const sessionReply = vi.fn(async () => 'om_must_not_publish');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const restore = blockTriggerFile(ds);
+      try {
+        const complete = vi.fn();
+        const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+        deliver(ds, { ...finalOutputMsg(), kind: 'bridge', turnId, lastUuid: 'verified-ask-http-write-failure', content: 'not yet' },
+          'tag', 0, complete);
+        await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(false), { timeout: 5000 });
+        expect(ds.asyncTriggerResults?.get(turnId)?.status).toBe('pending');
+        expect(sessionReply).not.toHaveBeenCalled();
+        expect((await readCard(ds, turnId))?.finalDelivered).not.toBe(true);
+      } finally {
+        restore();
+      }
+    });
+
+    it('recovers the unfinished card after HTTP completion and loss of the in-memory attestation', async () => {
+      const turnId = 'trg_verified_ask_restart_recovery';
+      const answer = 'Recovered after the HTTP commit';
+      const { ds, origin } = await prepareVerifiedAskFinal(turnId);
+      asyncTriggerStore.recordCompletedStrict(ds.session.sessionId, turnId, answer, Date.now(), ds.larkAppId);
+      origin.__testOnly_resetTriggerTurns();
+      const restored = makeDs();
+      restored.adoptedFrom = undefined;
+      restored.scope = 'thread';
+      restored.session.scope = 'thread';
+      restored.session.cliId = 'claude-code';
+      restored.asyncTriggerResults = new Map([[turnId, {
+        status: 'completed', content: answer, createdAt: Date.now(), completedAt: Date.now(),
+        verifiedAskContinuation: true,
+      }]]);
+      const { replyCardModeFor } = await import('../src/core/turn-reply-card.js');
+      expect(replyCardModeFor(restored, turnId)).toBe('unified');
+      const sessionReply = vi.fn(async () => 'om_restarted_verified_ask_final');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const output = { ...finalOutputMsg(), sessionId: restored.session.sessionId, kind: 'bridge' as const,
+        turnId, lastUuid: 'verified-ask-restart-recovery', content: answer };
+      const journal = new OutputDeliveryJournal(config.session.dataDir, restored.larkAppId);
+      try {
+        const record = journal.accept(outputSnapshot(restored.larkAppId, output), { kind: 'http', mode: 'async' });
+        const settled = vi.fn();
+        const error = vi.fn();
+        const { __testOnly_deliverFinalOutputWithOutputControl: deliver } = await import('../src/core/worker-pool.js');
+        await new OutputDeliveryCoordinator(journal).deliver(record, {
+          owns: () => true,
+          process: (_record, control) => deliver(restored, output, 'tag', control),
+          settled,
+          error,
+        });
+        expect(error).not.toHaveBeenCalled();
+        expect(settled).toHaveBeenCalledWith(expect.objectContaining({
+          state: 'settled', receipt: expect.objectContaining({ status: 'delivered', messageId: 'om_restarted_verified_ask_final' }),
+        }));
+      } finally {
+        journal.close();
+      }
+      expect(asyncTriggerStore.lookup(restored.session.sessionId, turnId)?.result).toMatchObject({ status: 'completed', content: answer });
+      expect(await readCard(restored, turnId)).toMatchObject({ finalDelivered: true, finalText: answer });
+    });
+
+    it('keeps a verified Ask journal retryable when its card record is unreadable, then recovers once', async () => {
+      const turnId = 'trg_verified_ask_unreadable_card';
+      const answer = 'Publish after the card record recovers';
+      const { ds, origin } = await prepareVerifiedAskFinal(turnId);
+      asyncTriggerStore.recordCompletedStrict(ds.session.sessionId, turnId, answer, Date.now(), ds.larkAppId);
+      origin.__testOnly_resetTriggerTurns();
+      const restored = makeDs();
+      restored.adoptedFrom = undefined;
+      restored.scope = 'thread';
+      restored.session.scope = 'thread';
+      restored.session.cliId = 'claude-code';
+      restored.asyncTriggerResults = new Map([[turnId, {
+        status: 'completed', content: answer, createdAt: Date.now(), completedAt: Date.now(),
+        verifiedAskContinuation: true,
+      }]]);
+      const restoreCard = await blockCardRecord(restored, turnId);
+      let cardRestored = false;
+      const output = { ...finalOutputMsg(), sessionId: restored.session.sessionId, kind: 'bridge' as const,
+        turnId, lastUuid: 'verified-ask-unreadable-card', content: answer };
+      const journal = new OutputDeliveryJournal(config.session.dataDir, restored.larkAppId);
+      const sessionReply = vi.fn(async () => 'om_after_unreadable_card');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      vi.useFakeTimers();
+      try {
+        const record = journal.accept(outputSnapshot(restored.larkAppId, output), { kind: 'http', mode: 'async' });
+        const { __testOnly_deliverFinalOutputWithOutputControl: deliver } = await import('../src/core/worker-pool.js');
+        const firstSettled = vi.fn();
+        const firstError = vi.fn();
+        await new OutputDeliveryCoordinator(journal).deliver(record, {
+          owns: () => true,
+          process: (_record, control) => deliver(restored, output, 'tag', control),
+          settled: firstSettled,
+          error: firstError,
+        });
+        expect(firstError).toHaveBeenCalled();
+        expect(firstSettled).not.toHaveBeenCalled();
+        expect(journal.read(record.id)?.state).toBe('blocked');
+        expect(sessionReply).not.toHaveBeenCalled();
+
+        restoreCard();
+        cardRestored = true;
+        await vi.advanceTimersByTimeAsync(5001);
+        const settled = vi.fn();
+        const error = vi.fn();
+        const replay = new OutputDeliveryCoordinator(journal).deliver(journal.read(record.id)!, {
+          owns: () => true,
+          process: (_record, control) => deliver(restored, output, 'tag', control),
+          settled,
+          error,
+        });
+        await vi.advanceTimersByTimeAsync(0);
+        await replay;
+        expect(error).not.toHaveBeenCalled();
+        expect(sessionReply).toHaveBeenCalledTimes(1);
+        expect(settled).toHaveBeenCalledWith(expect.objectContaining({
+          state: 'settled', receipt: expect.objectContaining({ status: 'delivered', messageId: 'om_after_unreadable_card' }),
+        }));
+        expect(await readCard(restored, turnId)).toMatchObject({ finalDelivered: true, finalText: answer });
+      } finally {
+        if (!cardRestored) restoreCard();
+        journal.close();
+      }
+    });
+
+    it.each(['direct', 'coordinator'] as const)('serializes an automatic apart final with an explicit final through the shared ledger (%s)', async transport => {
+      const turnId = 'trg_verified_ask_apart_ledger_race';
+      const answer = 'Automatic apart answer';
+      const { ds } = await prepareVerifiedAskFinal(turnId);
+      getBot('app_test').config.replyCardFinalAsNewMessageAfterMs = 0;
+      const { updateTurnReplyCard } = await import('../src/core/turn-reply-card.js');
+      await updateTurnReplyCard(ds, turnId, { kind: 'start' }, async () => 'om_visible_before_apart_race');
+      vi.useRealTimers();
+      let releaseAutomatic: ((messageId: string) => void) | undefined;
+      let automaticStarted = false;
+      const sessionReply = vi.fn(() => new Promise<string>(resolve => {
+        automaticStarted = true;
+        releaseAutomatic = messageId => resolve(messageId);
+      }));
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const output = { ...finalOutputMsg(), sessionId: ds.session.sessionId, kind: 'bridge' as const,
+        turnId, lastUuid: 'verified-ask-apart-race', content: answer };
+      const journal = new OutputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+      const ledger = new TurnSendLedger(config.session.dataDir);
+      let released = false;
+      try {
+        const {
+          __testOnly_deliverFinalOutputWithOutputControl: deliverControlled,
+          __testOnly_deliverFinalOutput: deliverDirect,
+        } = await import('../src/core/worker-pool.js');
+        const settled = vi.fn();
+        const error = vi.fn();
+        const run = transport === 'coordinator'
+          ? new OutputDeliveryCoordinator(journal).deliver(
+              journal.accept(outputSnapshot(ds.larkAppId, output), { kind: 'http', mode: 'async' }),
+              {
+                owns: () => true,
+                process: (_record, control) => deliverControlled(ds, output, 'tag', control),
+                settled,
+                error,
+              },
+            )
+          : new Promise<void>((resolve, reject) => {
+              deliverDirect(ds, output, 'tag', 0, (ok, messageId) => {
+                if (!ok) {
+                  const failure = new Error('direct apart delivery failed');
+                  error(failure);
+                  reject(failure);
+                  return;
+                }
+                settled({ state: 'settled', receipt: { status: 'delivered', messageId } });
+                resolve();
+              });
+            });
+        await vi.waitFor(() => expect(automaticStarted).toBe(true));
+
+        let explicitProviderCalls = 0;
+        const explicit = ledger.execute(
+          { larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId },
+          'final',
+          'Explicit final racing the automatic apart answer',
+          async () => {
+            explicitProviderCalls++;
+            return 'om_explicit_apart_race';
+          },
+          { fenced: true, reuseExistingFinal: true },
+        );
+        await new Promise(resolve => setTimeout(resolve, 100));
+        expect(explicitProviderCalls).toBe(0);
+
+        releaseAutomatic!('om_automatic_apart_race');
+        released = true;
+        await run;
+        const explicitResult = await explicit;
+        expect(explicitResult).toMatchObject({ messageId: 'om_automatic_apart_race', replayed: true });
+        expect(explicitProviderCalls).toBe(0);
+        expect(sessionReply).toHaveBeenCalledTimes(1);
+        expect(error).not.toHaveBeenCalled();
+        expect(settled).toHaveBeenCalledWith(expect.objectContaining({
+          state: 'settled', receipt: expect.objectContaining({ status: 'delivered', messageId: 'om_automatic_apart_race' }),
+        }));
+      } finally {
+        if (!released) {
+          releaseAutomatic?.('om_automatic_apart_cleanup');
+          await new Promise(resolve => setTimeout(resolve, 0));
+        }
+        ledger.close();
+        journal.close();
+      }
+    });
+
+    it('keeps a blank verified Ask final HTTP-only instead of publishing an empty card', async () => {
+      const turnId = 'trg_verified_ask_blank_final';
+      const { ds } = await prepareVerifiedAskFinal(turnId);
+      const sessionReply = vi.fn(async () => 'om_blank_must_not_publish');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const complete = vi.fn();
+      const { __testOnly_deliverFinalOutput: deliver } = await import('../src/core/worker-pool.js');
+      deliver(ds, { ...finalOutputMsg(), kind: 'bridge', turnId, lastUuid: 'verified-ask-blank-final', content: ' \n ' },
+        'tag', 0, complete);
+      await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true), { timeout: 5000 });
+      expect(ds.asyncTriggerResults?.get(turnId)?.status).toBe('completed');
+      expect(sessionReply).not.toHaveBeenCalled();
+      expect((await readCard(ds, turnId))?.finalDelivered).not.toBe(true);
+    });
+
+    it.each([
+      { status: 'interrupted' as const, projection: 'live', transport: 'coordinator' },
+      { status: 'failed' as const, projection: 'live', transport: 'coordinator' },
+      { status: 'interrupted' as const, projection: 'durable-race', transport: 'coordinator' },
+      { status: 'failed' as const, projection: 'durable-race', transport: 'coordinator' },
+      { status: 'interrupted' as const, projection: 'durable-race', transport: 'direct' },
+      { status: 'failed' as const, projection: 'durable-race', transport: 'direct' },
+    ])('settles a $status late final without a final receipt ($projection, $transport)', async ({ status, projection, transport }) => {
+      const turnId = `trg_verified_ask_${status}_${projection}`;
+      const { ds } = await prepareVerifiedAskFinal(turnId);
+      if (status === 'interrupted') {
+        asyncTriggerStore.recordInterruptedStrict(ds.session.sessionId, turnId, Date.now(), ds.larkAppId);
+      } else {
+        asyncTriggerStore.recordTerminalFailureStrict(ds.session.sessionId, turnId, Date.now(), ds.larkAppId, 'provider_error');
+      }
+      if (projection === 'live') {
+        ds.asyncTriggerResults!.set(turnId, status === 'interrupted'
+          ? { status, createdAt: Date.now(), interruptedAt: Date.now(), verifiedAskContinuation: true }
+          : { status, createdAt: Date.now(), failedAt: Date.now(), errorCode: 'trigger_failed', verifiedAskContinuation: true });
+      }
+      const answer = 'Late final must not resurrect a terminal turn';
+      const output = { ...finalOutputMsg(), sessionId: ds.session.sessionId, kind: 'bridge' as const,
+        turnId, lastUuid: `verified-ask-${status}-${projection}`, content: answer };
+      const sessionReply = vi.fn(async () => 'om_terminal_must_not_publish');
+      initWorkerPool({ sessionReply, getSessionWorkingDir: () => '/tmp', getActiveCount: () => 1, closeSession: vi.fn() });
+      const journal = new OutputDeliveryJournal(config.session.dataDir, ds.larkAppId);
+      try {
+        const {
+          __testOnly_deliverFinalOutputWithOutputControl: deliverControlled,
+          __testOnly_deliverFinalOutput: deliverDirect,
+        } = await import('../src/core/worker-pool.js');
+        const settled = vi.fn();
+        const error = vi.fn();
+        if (transport === 'coordinator') {
+          const record = journal.accept(outputSnapshot(ds.larkAppId, output), { kind: 'http', mode: 'async' });
+          await new OutputDeliveryCoordinator(journal).deliver(record, {
+            owns: () => true,
+            process: (_record, control) => deliverControlled(ds, output, 'tag', control),
+            settled,
+            error,
+          });
+        } else {
+          const complete = vi.fn();
+          deliverDirect(ds, output, 'tag', 0, complete);
+          await vi.waitFor(() => expect(complete).toHaveBeenCalledWith(true), { timeout: 5000 });
+        }
+        expect(error).not.toHaveBeenCalled();
+        if (transport === 'coordinator') {
+          expect(settled).toHaveBeenCalledWith(expect.objectContaining({
+            state: 'settled', receipt: expect.objectContaining({ status: 'captured' }),
+          }));
+          expect(settled.mock.calls[0]![0].receipt.messageId).toBeUndefined();
+        }
+        expect(sessionReply).not.toHaveBeenCalled();
+        expect((await readCard(ds, turnId))?.finalDelivered).not.toBe(true);
+        expect(new TurnSendLedger(config.session.dataDir).read({
+          larkAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId,
+        })?.final).toBeUndefined();
+        expect(asyncTriggerStore.lookup(ds.session.sessionId, turnId)?.result.status).toBe(status);
+      } finally {
+        journal.close();
+      }
+    });
+  });
+
   it.each([false, true])('keeps durable evidence after a silent write failure (close confirmed: %s)', async closeConfirmed => {
     const sessions = await vi.importActual<typeof import('../src/services/session-store.js')>('../src/services/session-store.js');
     const ds = makeDs();

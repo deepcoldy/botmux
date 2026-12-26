@@ -20,6 +20,7 @@ import { rememberMessageListenerExecution } from '../services/message-listener-i
 import {
   ASK_CONTINUATION_CONNECTOR_ID,
   isHumanReplyCardTriggerRequest,
+  isVerifiedAskContinuationReplyCardTurn,
   rememberExternalTriggerTurn,
   rememberHumanReplyCardTriggerTurn,
   rememberTriggerTurn,
@@ -1056,10 +1057,12 @@ function waitForSessionFinalOutput(
 function beginAsyncTrigger(ds: DaemonSession, triggerId: string, req: TriggerRequest): void {
   if (process.env.BOTMUX_FINAL_OUTPUT_HANDOFF === '1') outputDeliveryJournal(config.session.dataDir, ds.larkAppId).rememberSink(ds.session.sessionId, triggerId, { kind: 'http', mode: 'async' });
   const createdAt = Date.now();
+  const verifiedAskContinuation = isVerifiedAskContinuationReplyCardTurn(triggerId);
   ds.asyncTriggerResults ??= new Map();
   ds.asyncTriggerResults.set(triggerId, {
     status: 'pending',
     createdAt,
+    ...(verifiedAskContinuation ? { verifiedAskContinuation: true as const } : {}),
     ...(req.options?.nativeGatewayShowsAsks === true ? { nativeGatewayShowsAsks: true as const } : {}),
   });
   ds.latestAsyncTriggerId = triggerId;
@@ -1067,7 +1070,7 @@ function beginAsyncTrigger(ds: DaemonSession, triggerId: string, req: TriggerReq
   // session after a daemon restart (the in-memory Map above does not survive
   // one). Stamp the owning bot for cross-bot isolation. Best-effort — a failed
   // write only forfeits restart recovery.
-  asyncTriggerStore.recordPending(ds.session.sessionId, triggerId, createdAt, ds.larkAppId);
+  asyncTriggerStore.recordPending(ds.session.sessionId, triggerId, createdAt, ds.larkAppId, { verifiedAskContinuation });
 }
 
 function buildAsyncQueuedResponse(

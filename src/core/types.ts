@@ -1523,6 +1523,8 @@ export interface DaemonSession {
   asyncTriggerResults?: Map<string, {
     status: 'pending' | 'completed' | 'failed' | 'interrupted';
     createdAt: number;
+    /** Host-attested verified Ask continuation; mirrored in the durable async store. */
+    verifiedAskContinuation?: true;
     completedAt?: number;
     failedAt?: number;
     content?: string;

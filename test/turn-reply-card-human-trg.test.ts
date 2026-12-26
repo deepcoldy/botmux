@@ -523,6 +523,9 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       expect(triggerId).toMatch(/^trg_/);
       expect(isHumanReplyCardTriggerTurn(triggerId)).toBe(true);
       expect(replyCardModeFor(ds, triggerId)).toBe('unified');
+      expect(ds.asyncTriggerResults?.get(triggerId)?.verifiedAskContinuation).toBe(true);
+      const { lookup } = await import('../src/services/async-trigger-store.js');
+      expect(lookup(ds.session.sessionId, triggerId)?.result.verifiedAskContinuation).toBe(true);
     });
 
     it('still downgrades non-ask-continuation async UI turns even if verifiedAskContinuationAnswer is set', async () => {
@@ -545,6 +548,7 @@ describe('human-triggered trg_ turns in unified reply card mode (#4830)', () => 
       const triggerId = res.triggerId!;
       expect(isHumanReplyCardTriggerTurn(triggerId)).toBe(false);
       expect(replyCardModeFor(ds, triggerId)).toBe('legacy');
+      expect(ds.asyncTriggerResults?.get(triggerId)?.verifiedAskContinuation).not.toBe(true);
     });
 
     it('downgrades verified-user webhook (runAs + verifiedUserWebhook) to legacy', async () => {

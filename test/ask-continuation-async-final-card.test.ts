@@ -208,8 +208,8 @@ function finalMsg(turnId: string, content = FINAL_TEXT) {
   } as any;
 }
 
-/** The verified-Ask-continuation publish is a side task after the durable HTTP
- *  settlement, so poll the real card store instead of assuming a turn tick. */
+/** Poll the real card store: HTTP persistence, card publication and the final
+ *  ACK are separate observable edges of the shared final-delivery path. */
 async function waitForCardFinal(turnId: string, timeoutMs = 3_000) {
   const store = new TurnReplyCardStore(tempDir);
   const deadline = Date.now() + timeoutMs;
@@ -257,8 +257,10 @@ describe('verified Ask continuation async turn publishes its unified final card 
     const onComplete = vi.fn();
     deliverFinalOutput(ds, finalMsg(turnId), 'ask-card-test', 0, onComplete);
 
-    // HTTP/async settlement is unchanged: idempotent completed result, ack true.
-    expect(onComplete).toHaveBeenCalledWith(true);
+    // The shared final publisher ACKs after BOTH the durable HTTP result and
+    // the unified card have settled, with the published card message id.
+    const record = await waitForCardFinal(turnId);
+    await vi.waitFor(() => expect(onComplete).toHaveBeenCalledWith(true, 'om_card_msg_1'));
     expect((ds as any).asyncTriggerResults.get(turnId)).toMatchObject({
       status: 'completed', content: FINAL_TEXT,
     });
@@ -267,7 +269,6 @@ describe('verified Ask continuation async turn publishes its unified final card 
     });
 
     // ...and the final answer really reaches the admitted unified card.
-    const record = await waitForCardFinal(turnId);
     expect(record?.finalDelivered).toBe(true);
     expect(record?.finalText).toBe(FINAL_TEXT);
     expect(record?.messageId).toBe('om_card_msg_1');
