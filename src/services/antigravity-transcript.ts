@@ -80,7 +80,7 @@ import { homedir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import type { CodexBridgeEvent } from './codex-transcript.js';
 import type { AntigravityTranscriptWriteBoundary } from '../utils/cli-usage-limit.js';
-import { beginJsonlDrain, iterateJsonlLines, scanJsonlFromFd, scanJsonlFromOffset } from './jsonl-cursor.js';
+import { beginJsonlDrain, iterateJsonlLines, scanJsonlFromFd, scanJsonlFromOffset, type JsonlDrainWindow } from './jsonl-cursor.js';
 import { openDatabaseSyncNow } from './sqlite-compat.js';
 
 const CONVERSATION_ID_RE = /^[A-Za-z0-9._-]+$/;
@@ -660,7 +660,8 @@ export const ANTIGRAVITY_SHARED_TURN_OVERLAP_ERROR_CODE = 'antigravity_shared_tu
  *  phrase and must never latch a phantom pending task. Only status-less
  *  legacy records fall back to matching the header line. (PR #4063) */
 const BACKGROUND_TASK_HEADER_LINE_RE = /^(?:Created At: [^\r\n]+\r?\n|\r?\n)*([^\r\n]+)/i;
-const BACKGROUND_TASK_PHRASE_RE = /^(?:Tool is |Command )?running as a background task\b/i;
+const BACKGROUND_TASK_PHRASES = ['tool is ', 'command ', ''].map(prefix => prefix + 'running as a background task');
+const BACKGROUND_TASK_PHRASE_RE = new RegExp(`^(?:${BACKGROUND_TASK_PHRASES.join('|')})\\b`, 'i');
 const BACKGROUND_TASK_ID_RE = /\b(?:with\s+)?task\s+id:?\s*([A-Za-z0-9._/-]+)/i;
 const TASK_NOTIFICATION_ID_RE = /\/task-[A-Za-z0-9._-]+$/;
 // Antigravity's NotificationTimeoutSeconds fires a non-terminal progress notice
@@ -709,6 +710,43 @@ function backgroundTaskDescription(obj: any): string | undefined {
   const content = typeof obj?.content === 'string' ? obj.content : '';
   const line = content.match(/(?:^|\n)Task Description:\s*([^\r\n]+)/i)?.[1]?.trim();
   return line || undefined;
+}
+
+/** A compact cut can hide the rest of a launch, but cannot change an already
+ *  visible header, closed conversationId string, or delimited task ID. */
+function matchesClippedLaunchHead(head: string, id: string | undefined, child: boolean): boolean {
+  const timestampLabels = child ? ['Created At: ', 'Completed At: '] : ['created at: '];
+  const lines = head.split(/\r\n?|\n/);
+  for (const [i, line] of lines.entries()) {
+    const atCut = i === lines.length - 1;
+    const timestamp = child ? line : line.toLowerCase();
+    if (!line.trim() || timestampLabels.some(label => timestamp.startsWith(label)
+      && (atCut || timestamp.length > label.length))) continue;
+    if (atCut && timestampLabels.some(label => label.startsWith(timestamp))) return true;
+
+    if (child) {
+      let rest = lines.slice(i).join('\n');
+      for (const token of ['Created the following subagent:', '{', '"conversationId"', ':', `"${id}"`]) {
+        if (token.startsWith(rest)) return true;
+        if (!rest.startsWith(token)) return false;
+        rest = rest.slice(token.length).trimStart();
+      }
+      return true;
+    }
+
+    const header = line.trimStart();
+    if (!BACKGROUND_TASK_PHRASE_RE.test(header)) {
+      return atCut && BACKGROUND_TASK_PHRASES.some(phrase => phrase.startsWith(header.toLowerCase()));
+    }
+    const label = /\btask\s+id\b:?\s*/i.exec(header);
+    if (!label) return atCut || id === undefined;
+    if (id === undefined) return false;
+    const value = header.slice(label.index + label[0].length);
+    if (atCut && id.startsWith(value)) return true;
+    const task = BACKGROUND_TASK_ID_RE.exec(header.slice(label.index));
+    return task?.index === 0 && task[1] === id;
+  }
+  return true;
 }
 
 export interface AntigravityDrainResult {
@@ -1136,14 +1174,14 @@ type AntigravityDrainPreamble = AntigravityDrainPreambleReady | AntigravityDrain
 
 function forEachWindowRecord(
   step: ReturnType<typeof beginJsonlDrain>,
-  consume: (line: string, obj: any) => boolean | void,
+  consume: (line: string, obj: any, start: number) => boolean | void,
 ): boolean {
   if (step.kind === 'skip') return false;
-  for (const { line } of iterateJsonlLines(step.window.completeText, 0)) {
-    try { if (consume(line, JSON.parse(line)) === true) return true; } catch { /* malformed complete line */ }
+  for (const { line, lineStart } of iterateJsonlLines(step.window.completeText, 0)) {
+    try { if (consume(line, JSON.parse(line), lineStart) === true) return true; } catch { /* malformed complete line */ }
   }
   if (step.window.pendingTail.trim()) {
-    try { if (consume(step.window.pendingTail, JSON.parse(step.window.pendingTail)) === true) return true; }
+    try { if (consume(step.window.pendingTail, JSON.parse(step.window.pendingTail), step.window.newOffset) === true) return true; }
     catch { /* torn tail is not generation evidence */ }
   }
   return false;
@@ -1157,35 +1195,148 @@ function windowHasUnconsumedRecord(
   return forEachWindowRecord(step, (line, obj) => !replayed(line, obj));
 }
 
+/** Verify the compact prefix from the bytes being folded. The mapped file
+ * can be replaced between the offset conversion and the first sibling drain. */
+function compactRestartPrefix(
+  window: JsonlDrainWindow, offset: number, state: AntigravityTranscriptState, wanted: ReadonlySet<number>,
+): { fullRows?: Map<string, Record<string, unknown>> } | undefined {
+  const keys = new Set<string>();
+  let reachedOffset = false;
+  for (const { line, lineEnd } of iterateJsonlLines(window.completeText + window.pendingTail, 0)) {
+    let record;
+    try { record = recordStepType(JSON.parse(line)); } catch { return; }
+    if (!record || !hasConsumedStep(state, record)) return;
+    const key = `${record.step}:${record.type}`;
+    if (keys.has(key)) return;
+    keys.add(key);
+    if (lineEnd < offset) continue;
+    // A complete last object may have been mapped before its newline arrived.
+    reachedOffset = (lineEnd === offset && lineEnd <= window.newOffset) || lineEnd - 1 === offset;
+    break;
+  }
+  if (!reachedOffset) return;
+  const path = state.transcriptPath;
+  const endOffset = state.transcriptTail?.endOffset;
+  const fileIdentity = state.transcriptFileIdentity;
+  if (!path || endOffset === undefined || !fileIdentity) return;
+  const checkFullFile = () => {
+    try {
+      const stat = statSync(path);
+      if (`${stat.dev}:${stat.ino}` === fileIdentity && antigravityTailMatches(path, state, fileIdentity)) return stat;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException)?.code === 'ENOENT') return 'missing';
+    }
+  };
+  const expectedStat = checkFullFile();
+  if (expectedStat === undefined) return;
+  if (expectedStat !== 'missing') {
+    const order = keys.values();
+    const fullRows = new Map<string, Record<string, unknown>>();
+    let aligned = true;
+    const observe = (line: string) => {
+      if (!aligned || !line.trim()) return;
+      let row;
+      try { row = JSON.parse(line); } catch { aligned = false; return; }
+      if (!recordStepType(row)) { aligned = false; return; }
+      const key = `${row.step_index}:${row.type}`;
+      aligned = key === order.next().value;
+      if (aligned && wanted.has(row.step_index)) fullRows.set(key, row);
+    };
+    const scan = scanJsonlFromOffset(path, 0, { endOffset, expectedStat, onLine: observe });
+    if (scan && scan.newOffset + Buffer.byteLength(scan.pendingTail) === endOffset) {
+      if (scan.pendingTail) observe(scan.pendingTail);
+      return aligned && order.next().done ? { fullRows } : undefined;
+    }
+    // A concurrent append can invalidate the scan snapshot without changing the consumed prefix.
+    if (checkFullFile() === undefined) return;
+  }
+  // The cursor is the remaining witness. Re-anchors may also carry keys
+  // from earlier generations that are absent from this physical prefix.
+  const count = state.transcriptConsumedSteps?.reduce((total, { ranges }) =>
+    ranges.reduce((n, { start, end }) => n + end - start + 1, total), 0);
+  return (state.transcriptGeneration ?? 0) > 0 || keys.size === count ? {} : undefined;
+}
+
 function siblingRestartSteps(
   window: ReturnType<typeof beginJsonlDrain>, state: AntigravityTranscriptState,
-): { fullyIndexed: boolean; matched: boolean } {
-  const launches = new Set(Object.entries(state.backgroundLaunchSteps ?? {}).map(([id, step]) => `${step}:${id}`));
-  for (const run of [...(state.foldedCommandRuns ?? []), ...(state.taskRuns ?? []), ...(state.oneShotScheduleTimers ?? [])]) {
-    if (run.runningStep !== undefined) launches.add(`${run.runningStep}:${run.taskId ?? ''}`);
+  compactOffset?: number,
+): 'matched' | 'truncated' | 'replaced' | 'unindexed' {
+  if (window.kind === 'skip') return 'unindexed';
+  const launches = new Map<number, Set<string | undefined>>();
+  const addLaunch = (step: number | undefined, id?: string) => {
+    if (step === undefined) return;
+    if (!launches.has(step)) launches.set(step, new Set());
+    launches.get(step)!.add(id);
+  };
+  for (const [id, step] of Object.entries(state.backgroundLaunchSteps ?? {})) {
+    addLaunch(step, id);
   }
+  for (const run of [...(state.foldedCommandRuns ?? []), ...(state.taskRuns ?? []), ...(state.oneShotScheduleTimers ?? [])]) {
+    addLaunch(run.runningStep, run.taskId);
+  }
+  addLaunch(state.pendingTaskRunningStep);
   const owners = new Set<number>();
   if (state.currentUserInputStep !== undefined) owners.add(state.currentUserInputStep);
   for (const run of state.foldedCommandRuns ?? []) {
     if (run.ownerStep !== undefined) owners.add(run.ownerStep);
   }
-  if (state.pendingTaskRunningStep !== undefined) launches.add(`${state.pendingTaskRunningStep}:`);
   let stop = state.lastServerRestartStep;
-  // The mapped target may have been replaced before this read. Check the
-  // actual stop and launch IDs against the same snapshot we will fold.
-  const stepless = forEachWindowRecord(window, (_line, obj) => {
+  let prefix: ReturnType<typeof compactRestartPrefix> | false;
+  const stepless = forEachWindowRecord(window, (_line, obj, lineStart) => {
     const record = recordStepType(obj);
     if (!record) return true;
     if (record.type === 'USER_INPUT' && (obj.source === undefined || obj.source === 'USER_EXPLICIT')) owners.delete(record.step);
-    if (record.type === 'GENERIC' && launches.size) {
-      const ids = backgroundLaunchIds(obj);
-      if (!ids.length && isBackgroundTaskRunningRecord(obj)) launches.delete(`${record.step}:`);
-      for (const id of ids) launches.delete(`${record.step}:${id}`);
+    const expected = launches.get(record.step);
+    const isLaunch = record.type === 'GENERIC' && expected !== undefined;
+    const notice = record.type === 'SYSTEM_MESSAGE' && record.step === stop;
+    if (!isLaunch && !notice) return;
+    let cut = compactOffset !== undefined && lineStart < compactOffset && hasTruncatedContent(obj) && typeof obj.content === 'string'
+      ? /(?:\.\.\.|\r?\n)?<truncated(?: \d+ bytes)?>(?:\.\.\.|\r?\n)?/i.exec(obj.content) : null;
+    if (cut && compactOffset !== undefined) {
+      if (prefix === undefined) {
+        const wanted = new Set(launches.keys());
+        if (stop !== undefined) wanted.add(stop);
+        prefix = compactRestartPrefix(window.window, compactOffset, state, wanted) ?? false;
+      }
+      if (!prefix) return;
+      if (prefix.fullRows) {
+        const full = prefix.fullRows.get(`${record.step}:${record.type}`);
+        const head = obj.content.slice(0, cut.index);
+        const tail = obj.content.slice(cut.index + cut[0].length);
+        if (typeof full?.content !== 'string' || full.status !== obj.status
+          || (full.source !== undefined && obj.source !== undefined && full.source !== obj.source)
+          || !full.content.startsWith(head) || !full.content.endsWith(tail)
+          || full.content.length < head.length + tail.length) return;
+        obj = full;
+        cut = null;
+      }
     }
-    if (record.type === 'SYSTEM_MESSAGE' && record.step === stop && typeof obj.content === 'string'
-      && parseAntigravitySystemMessage(obj.content).serverRestart) stop = undefined;
+    if (isLaunch) {
+      if (cut) {
+        const head = obj.content.slice(0, cut.index);
+        for (const id of expected) {
+          const child = id !== undefined && (state.pendingSubagentIds?.includes(id) === true
+            || state.foldedCommandRuns?.some(run => run.taskId === id && run.kind === 'subagent') === true);
+          if (obj.status !== undefined && obj.status !== (child ? 'DONE' : 'RUNNING')) continue;
+          if (matchesClippedLaunchHead(head, id, child)) expected.delete(id);
+        }
+      } else {
+        const ids = backgroundLaunchIds(obj);
+        for (const id of ids) expected.delete(id);
+        if (!ids.length && isBackgroundTaskRunningRecord(obj)) expected.delete(undefined);
+      }
+      if (!expected.size) launches.delete(record.step);
+    }
+    if (notice && typeof obj.content === 'string') {
+      // After the cut, sender= can belong to the body rather than the header.
+      const matches = cut ? isServerRestartNoticePrefix(obj.content.slice(0, cut.index))
+        : parseAntigravitySystemMessage(obj.content).serverRestart;
+      if (matches) stop = undefined;
+    }
   });
-  return { fullyIndexed: !stepless, matched: stop === undefined && launches.size === 0 && owners.size === 0 };
+  if (stepless) return 'unindexed';
+  if (stop !== undefined || launches.size || owners.size || prefix === false) return 'replaced';
+  return prefix ? 'truncated' : 'matched';
 }
 
 function windowHasIncompleteTail(step: ReturnType<typeof beginJsonlDrain>): boolean {
@@ -1262,13 +1413,14 @@ function beginAntigravityDrain(
   // legacy hashes are view-specific. Only fully indexed pairs can use this
   // generation filter; a torn/all-old empty target keeps the old binding.
   if (siblingView && (reset.kind !== 'read' || windowHasIncompleteTail(reset))) return hold(step);
-  const sibling = siblingView ? siblingRestartSteps(reset, incomingState) : undefined;
-  if (sibling && !sibling.fullyIndexed) return hold(step);
+  const sibling = siblingView ? siblingRestartSteps(reset, incomingState,
+    antigravityCompactSiblingPath(previousPath) === path ? fromOffset : undefined) : undefined;
+  if (sibling === 'unindexed') return hold(step);
   const eventGeneration = (incomingState.transcriptGeneration ?? 0) + 1;
   const state = cloneState(incomingState);
   // Compact/full views share native step indices. A rewritten transcript can
   // restart at step zero while callbacks still refer to the old task IDs.
-  if (!sibling?.matched) {
+  if (!sibling || sibling === 'replaced') {
     delete state.lastServerRestartStep;
     delete state.backgroundLaunchSteps;
     delete state.pendingTaskRunningStep;
@@ -2829,10 +2981,15 @@ export function parseAntigravitySystemMessage(content: string) {
   };
 }
 
+const SERVER_RESTART_NOTICE = '[Notice] All your subagents and background tasks have been stopped due to server restart.';
+
 /** This notice stops native background work while the foreground request may still need an answer. */
 function isServerRestartStopNotice(nativeEnvelope: boolean, sender: string | undefined, payload: string | undefined): boolean {
-  return nativeEnvelope && sender === 'system' && payload !== undefined
-    && /^\[Notice\] All your subagents and background tasks have been stopped due to server restart\.(?:\s|$)/.test(payload);
+  return nativeEnvelope && sender === 'system' && hasServerRestartNoticePayload(payload);
+}
+
+function hasServerRestartNoticePayload(payload: string | undefined): boolean {
+  return payload?.startsWith(SERVER_RESTART_NOTICE) === true && /^(?:\s|$)/.test(payload.slice(SERVER_RESTART_NOTICE.length));
 }
 
 /** A late stop can straddle newer work already folded from this transcript.
@@ -2914,7 +3071,55 @@ function stopWorkAtServerRestart(
   };
 }
 
-const NATIVE_SYSTEM_PREAMBLE_RE = /^The following is a <SYSTEM_MESSAGE> not actually sent by the user\.(?:\s+It is provided by the system as important information to pay attention to\.)?$/;
+const SHORT_SYSTEM_PREAMBLE = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user.';
+const NATIVE_SYSTEM_PREAMBLES = [
+  SHORT_SYSTEM_PREAMBLE,
+  `${SHORT_SYSTEM_PREAMBLE} It is provided by the system as important information to pay attention to.`,
+];
+
+function matchesNativeSystemPreamble(text: string, clipped = false): boolean {
+  // The two native sentences can be separated by whitespace, including newlines.
+  const normalized = text.replace(/\.\s+/, '. ');
+  return NATIVE_SYSTEM_PREAMBLES.some(preamble => preamble === normalized.trimEnd()
+    || (clipped && preamble.startsWith(normalized)));
+}
+
+/** Could the bytes before the compact marker start a native restart notice? */
+function isServerRestartNoticePrefix(head: string): boolean {
+  let text = head.trimStart();
+  if (!text.startsWith('[')) {
+    const tagLine = /(?:^|\n)[ \t]*(?=<)/.exec(text);
+    if (!tagLine) return matchesNativeSystemPreamble(text, true);
+    const preamble = text.slice(0, tagLine.index).trimEnd();
+    if (preamble && !matchesNativeSystemPreamble(preamble)) return false;
+    text = text.slice(tagLine.index + tagLine[0].length);
+    const tag = '<SYSTEM_MESSAGE>';
+    if (!text.startsWith(tag)) return tag.startsWith(text);
+    text = text.slice(tag.length);
+    if (!/^[ \t]*\r?\n/.test(text)) return /^[ \t]*\r?$/.test(text);
+    text = text.trimStart();
+  }
+
+  const label = '[Message] ';
+  if (!text.startsWith(label)) return label.startsWith(text);
+  const header = text.slice(label.length);
+  const content = /(?:^|[^\S\r\n])content=/.exec(header);
+  const fields = header.slice(0, content?.index).split(/[^\S\r\n]+/);
+  const partial = content ? '' : fields.pop()!;
+  let system = false;
+  for (const field of fields) {
+    if (field.startsWith('sender=')) {
+      if (system || field !== 'sender=system') return false;
+      system = true;
+    } else if (field && !/^[A-Za-z_][\w.-]*=\S+$/.test(field)) return false;
+  }
+  if (content) {
+    const body = header.slice(content.index + content[0].length);
+    return system && (SERVER_RESTART_NOTICE.startsWith(body) || hasServerRestartNoticePayload(body));
+  }
+  if (partial.startsWith('sender=')) return !system && 'sender=system'.startsWith(partial);
+  return !partial || /^[A-Za-z_][\w.-]*(?:=\S*)?$/.test(partial);
+}
 
 function systemMessagePayload(content: string): { message: string; nativeEnvelope: boolean } {
   const text = content.trim();
@@ -2926,7 +3131,7 @@ function systemMessagePayload(content: string): { message: string; nativeEnvelop
   // Legacy records may have other text before the envelope. Their task results
   // are still readable, but a quoted envelope cannot authorize a global stop.
   const preamble = text.slice(0, envelope.index).trim();
-  return { message: envelope[1]!.trim(), nativeEnvelope: !preamble || NATIVE_SYSTEM_PREAMBLE_RE.test(preamble) };
+  return { message: envelope[1]!.trim(), nativeEnvelope: !preamble || matchesNativeSystemPreamble(preamble) };
 }
 
 /** Compact transcripts JSON-encode each args field separately; full logs and

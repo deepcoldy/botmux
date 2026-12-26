@@ -6,6 +6,7 @@ import {
   readFileSync,
   rmSync,
   statSync,
+  symlinkSync,
   utimesSync,
   writeFileSync,
 } from 'node:fs';
@@ -109,6 +110,322 @@ describe('restart steps across transcript generations', () => {
   const running = (step: number, taskId?: string, description?: string) => ({
     step_index: step, type: 'GENERIC', status: 'RUNNING', created_at: at(step),
     content: 'Tool is running as a background task' + (taskId ? ` with task id: ${taskId}\nTask Description: ${description}` : ''),
+  });
+  const truncateContent = (record: Record<string, unknown>, content = '<truncated>') => ({
+    ...record, content, truncated_fields: ['content'],
+  });
+
+  function mapTruncatedCompactPrefix(
+    prefix: Record<string, unknown>[], truncatedStep: number, content?: string, compactFields?: Record<string, unknown>,
+  ) {
+    const compact = join(dir, 'transcript.jsonl');
+    writeFileSync(path, prefix.map(line).join(''));
+    writeFileSync(compact, prefix.map(row => line(row.step_index === truncatedStep
+      ? { ...truncateContent(row, content), ...compactFields } : row)).join(''));
+    const first = drainAntigravityTranscript(path, 0, {}, { flushTrailingFinal: true });
+    const compactOffset = mapAntigravityFullOffsetToCompact(path, first.newOffset, compact);
+    expect(compactOffset).toBe(statSync(compact).size);
+    return { first, compact, compactOffset: compactOffset! };
+  }
+
+  it.each(['compact', 'compact after full disappears', 'compact with visible notice prefix', 'back to full'])('keeps the anonymous wait across a truncated restart notice (%s)', target => {
+    const content = target === 'compact with visible notice prefix'
+      ? '[Message] sender=system content=[Notice] All your subagents <truncated 37 bytes> due to server restart.' : undefined;
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      user(50, 'First request'), stop(51), answer(52, 'First answer'), checkpoint(53, 128),
+    ], 51, content);
+    expect(first.state.lastServerRestartStep).toBe(51);
+    if (target === 'compact after full disappears') rmSync(path);
+    let previous = first;
+    let offset = compactOffset;
+    let destination = compact;
+    if (target === 'back to full') {
+      previous = drainAntigravityTranscript(compact, offset, first.state);
+      const fullOffset = mapAntigravityCompactOffsetToFull(compact, previous.newOffset, path);
+      expect(fullOffset).toBe(first.newOffset);
+      offset = fullOffset!;
+      destination = path;
+    }
+    appendFileSync(destination, [
+      user(60, 'Start another command'), running(61),
+      { step_index: 50, type: 'SYSTEM_MESSAGE', content: 'Task work/task-old finished' },
+      answer(63, 'Waiting for the new command'),
+    ].map(line).join(''));
+    const replay = drainAntigravityTranscript(destination, offset, previous.state, { flushTrailingFinal: true });
+    expect(replay.reanchored).toBe(true);
+    expect({
+      boundary: replay.state.lastServerRestartStep,
+      pending: !!replay.state.hasPendingTask,
+      anonymous: !!replay.state.hasPendingAnonymousTask,
+      finals: replay.events.filter(event => event.kind === 'assistant_final').map(event => event.text),
+    }).toEqual({ boundary: 51, pending: true, anonymous: true, finals: [] });
+  });
+
+  it.each(['rewritten content', 'reordered rows', 'new inode', 'unreadable path'])('resets a mapped boundary after full changes (%s)', change => {
+    const notice = stop(1);
+    const prefix = [user(0, 'First request'), notice, answer(2, 'First answer')];
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix(prefix, 1);
+    const progress = { ...notice, content: 'Progress'.padEnd(notice.content.length) };
+    const updated = change === 'reordered rows' ? [prefix[2], notice, prefix[0]] : [prefix[0], progress, prefix[2]];
+    const fullText = updated.map(line).join('');
+    expect(Buffer.byteLength(fullText)).toBe(first.newOffset);
+    if (change === 'new inode') replaceFile(prefix.map(line).join(''));
+    else if (change === 'unreadable path') {
+      rmSync(path);
+      symlinkSync(path, path);
+    } else writeFileSync(path, fullText);
+    const compactText = updated.map(row => line(row === notice || row === progress ? truncateContent(notice) : row)).join('');
+    expect(Buffer.byteLength(compactText)).toBe(compactOffset);
+    writeFileSync(compact, compactText + line(running(1)) + line(answer(3, 'Waiting for the command')));
+    const replay = drainAntigravityTranscript(compact, compactOffset, first.state, { flushTrailingFinal: true });
+    expect(replay.state.lastServerRestartStep).toBeUndefined();
+    expect(replay.state.hasPendingAnonymousTask).toBe(true);
+    expect(replay.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
+  const preamble = 'The following is a <SYSTEM_MESSAGE> not actually sent by the user. It is provided by the system as important information to pay attention to.';
+  it.each(['append', 'remove', 'rewrite'])('checks the full prefix again after a concurrent %s', change => {
+    const notice = stop(51);
+    const prefix = [user(50, 'First request'), notice, answer(52, 'First answer')];
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix(prefix, 51);
+    appendFileSync(compact, line(running(1)) + line(answer(53, 'Wait')));
+
+    // Change the file after reading a full-only row, before the scanner
+    // validates the snapshot. A plain append leaves the consumed bytes intact.
+    const parse = JSON.parse;
+    const fullOnly = JSON.stringify(notice);
+    let changed = false;
+    const reader = vi.spyOn(JSON, 'parse').mockImplementation((text, reviver) => {
+      if (text === fullOnly && !changed) {
+        changed = true;
+        if (change === 'append') appendFileSync(path, line(checkpoint(60, 8)));
+        else if (change === 'remove') rmSync(path);
+        else writeFileSync(path, [prefix[0], { ...notice, content: 'Progress' }, prefix[2]].map(line).join(''));
+      }
+      return parse(text, reviver);
+    });
+    try {
+      const replay = drainAntigravityTranscript(compact, compactOffset, first.state);
+      expect(changed).toBe(true);
+      expect(replay.state.lastServerRestartStep).toBe(change === 'rewrite' ? undefined : 51);
+      expect(!!replay.state.hasPendingAnonymousTask).toBe(change === 'rewrite');
+    } finally {
+      reader.mockRestore();
+    }
+  });
+
+  it('accepts cuts throughout the native stop envelope, metadata and notice', () => {
+    const header = stop(51).content.replace('sender=system', 'timestamp=12:00 sender=system origin=service priority=MESSAGE_PRIORITY_LOW');
+    const visible = `${preamble}\r\n<SYSTEM_MESSAGE>\r\n${header}`;
+    const suffix = '\r\n</SYSTEM_MESSAGE>';
+    const prefix = [user(50, 'First request'), { ...stop(51), content: visible + suffix }, answer(52, 'First answer')];
+    for (let length = 0; length < visible.length; length++) {
+      const head = visible.slice(0, length);
+      const { first, compact, compactOffset } = mapTruncatedCompactPrefix(prefix, 51,
+        `${head}\n<truncated ${visible.length - length} bytes>\n${suffix}`);
+      rmSync(path);
+      const moved = drainAntigravityTranscript(compact, compactOffset, first.state);
+      expect(moved.state.lastServerRestartStep, head).toBe(51);
+    }
+  });
+
+  it.each(['bare', 'native envelope'])('keeps a multiline clipped stop after full disappears (%s)', format => {
+    const notice = stop(51);
+    const content = format === 'bare' ? notice.content : `${preamble}\n<SYSTEM_MESSAGE>\n${notice.content}\n</SYSTEM_MESSAGE>`;
+    const compactContent = content.replace('and background tasks have been stopped', '\n<truncated 37 bytes>\n');
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      user(50, 'First request'), { ...notice, content }, answer(52, 'First answer'),
+    ], 51, compactContent);
+    rmSync(path);
+    appendFileSync(compact, [
+      user(60, 'Start another command'), running(61),
+      { step_index: 50, type: 'SYSTEM_MESSAGE', content: 'Task work/task-old finished' }, answer(63, 'Wait'),
+    ].map(line).join(''));
+    const replay = drainAntigravityTranscript(compact, compactOffset, first.state, { flushTrailingFinal: true });
+    expect(replay.state.lastServerRestartStep).toBe(51);
+    expect(replay.state.hasPendingAnonymousTask).toBe(true);
+    expect(replay.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it('keeps a sender quoted in a clipped notice body out of the header', () => {
+    const head = '[Message] timestamp=12:00 ';
+    const tail = ' sender=agent-other';
+    const content = stop(51).content.replace('[Message] ', head) + ' Previous sender:' + tail;
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      user(50, 'First request'), { ...stop(51), content }, answer(52, 'First answer'),
+    ], 51, `${head}\n<truncated 137 bytes>\n${tail}`);
+    rmSync(path);
+    const replay = drainAntigravityTranscript(compact, compactOffset, first.state);
+    expect(replay.state.lastServerRestartStep).toBe(51);
+  });
+
+  it.each([
+    ['reminder', 'Reminder: check the logs'],
+    ['quoted notice', `A tool reported:\n<SYSTEM_MESSAGE>\n${stop(51).content}\n</SYSTEM_MESSAGE>`],
+    ['missing sender', stop(51).content.replace('sender=system ', '')],
+    ['wrong completed sender', '[Message] sender=agent-other sender=system content=[Notice] All your'],
+    ['contradictory notice text', '[Message] sender=system content=[Notice] All your running tasks'],
+  ])('rejects a clipped %s after full disappears', (_kind, head) => {
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      user(50, 'First request'), stop(51), answer(52, 'First answer'),
+    ], 51, `${head}\n<truncated 500 bytes>\nremaining`);
+    rmSync(path);
+    appendFileSync(compact, line(running(1)) + line(answer(2, 'Wait')));
+    const replay = drainAntigravityTranscript(compact, compactOffset, first.state, { flushTrailingFinal: true });
+    expect(replay.state.lastServerRestartStep).toBeUndefined();
+    expect(replay.state.hasPendingAnonymousTask).toBe(true);
+    expect(replay.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it.each(['head', 'tail', 'source'])('checks the clipped %s against the present full row', change => {
+    const notice = { ...stop(51), source: 'SYSTEM' };
+    const head = change === 'head' ? 'Unrelated' : '[Message] sender=system content=[Notice] All your';
+    const tail = change === 'tail' ? 'unrelated' : 'server restart.';
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      user(50, 'First request'), notice, answer(52, 'First answer'),
+    ], 51, `${head}\n<truncated 40 bytes>\n${tail}`, { source: change === 'source' ? 'MODEL' : 'SYSTEM' });
+    appendFileSync(compact, line(running(1)) + line(answer(2, 'Wait')));
+    const replay = drainAntigravityTranscript(compact, compactOffset, first.state, { flushTrailingFinal: true });
+    expect(replay.state.lastServerRestartStep).toBeUndefined();
+    expect(replay.state.hasPendingAnonymousTask).toBe(true);
+    expect(replay.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it.each([
+    ['partial child ID', 'Created the following subagent:\n{"conversationId":"agent-ch', true],
+    ['partial timestamp', 'Completed At: 2026-', true],
+    ['metadata before child', 'Created At: now\r\nCompleted At: later\r\nCreated the following subagent: { "conversationId" : "agent-child"', true],
+    ['tool output', 'Exit code 0\nstdout: hello world', false],
+    ['different child ID', 'Created the following subagent:\n{"conversationId":"another', false],
+    ['closed shorter ID', 'Created the following subagent:\n{"conversationId":"agent"', false],
+  ] as const)('checks a clipped child launch after full disappears (%s)', (_kind, head, sameChild) => {
+    const child = 'agent-child';
+    const created = { step_index: 55, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{"conversationId":"${child}"}` };
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      stop(45), user(50, 'Launch a child'), created, user(56, 'Follow up'), answer(57, 'Follow-up answer'),
+    ], 55, `${head}\n<truncated 12 bytes>\ndone`);
+    rmSync(path);
+    const moved = drainAntigravityTranscript(compact, compactOffset, first.state);
+    expect(moved.state.lastServerRestartStep).toBe(sameChild ? 45 : undefined);
+    expect(moved.state.foldedCommandRuns?.find(run => run.taskId === child)?.runningStep).toBe(sameChild ? 55 : undefined);
+    appendFileSync(compact, line(stop(54)));
+    const stopped = drainAntigravityTranscript(compact, moved.newOffset, moved.state);
+    expect(stopped.state.releasedOrphanTaskIds?.includes(child) ?? false).toBe(!sameChild);
+  });
+
+  it.each([
+    ['command', 'Tool is running as a background task with task id: work/task-b', true],
+    ['timer', 'Command running as a background task with task id: work/task-t', true],
+    ['command', 'Created At: now\r\nrunning as a background task with task id: work/task-build\r\nTask Desc', true],
+    ['timer', 'Cre', true],
+    ['command', 'Tool is running as a background task with task id: work/task-b ', false],
+    ['timer', 'Tool is running as a background task with task id: work/task-other', false],
+    ['command', 'Tool is running as a background task with task id: |', false],
+    ['command', 'Tool is running as a background task with task id: | previous task id: work/task-build', false],
+    ['command', 'Tool is running as a background task\nTask Description: Build', false],
+    ['command', 'stdout: done with task id: work/task-build', false],
+  ] as const)('checks a clipped %s launch after full disappears (%s)', (kind, head, sameLaunch) => {
+    const timer = kind === 'timer';
+    const id = timer ? 'work/task-timer' : 'work/task-build';
+    const planner = { ...answer(54, ''), tool_calls: [{ name: 'schedule', args: { DurationSeconds: 30, Prompt: 'Check' } }] };
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      stop(45), user(50, 'Start work'), ...(timer ? [planner] : []),
+      running(55, id, timer ? 'Timer: 30s, Prompt: Check' : 'Build'), user(56, 'Follow up'), answer(57, 'Follow-up answer'),
+    ], 55, `${head}\n<truncated 12 bytes>\ndone`);
+    rmSync(path);
+    const moved = drainAntigravityTranscript(compact, compactOffset, first.state);
+    expect(moved.state.lastServerRestartStep).toBe(sameLaunch ? 45 : undefined);
+    const launchStep = timer ? moved.state.backgroundLaunchSteps?.[id]
+      : moved.state.foldedCommandRuns?.find(run => run.taskId === id)?.runningStep;
+    expect(launchStep).toBe(sameLaunch ? 55 : undefined);
+    appendFileSync(compact, line(stop(54)));
+    const stopped = drainAntigravityTranscript(compact, moved.newOffset, moved.state);
+    if (timer) {
+      expect(stopped.events.filter(event => event.kind === 'scheduled_task_retired').map(event => event.scheduledTaskId))
+        .toEqual(sameLaunch ? [] : [id]);
+    } else {
+      expect(stopped.state.releasedOrphanTaskIds?.includes(id) ?? false).toBe(!sameLaunch);
+    }
+  });
+
+  it.each([
+    ['truncated phrase', 'Command runn', true],
+    ['complete anonymous header', 'Tool is running as a background task\nTask Description: Check', true],
+    ['named ID', 'Tool is running as a background task with task id: work/task-other', false],
+    ['ID label', 'Tool is running as a background task with task id: ', false],
+    ['unrelated output', 'Listening for a background task', false],
+  ] as const)('checks an anonymous launch after full disappears (%s)', (_kind, head, sameLaunch) => {
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      stop(45), user(50, 'Start a command'), running(55),
+    ], 55, `${head}\n<truncated 30 bytes>\nresult`);
+    rmSync(path);
+    const moved = drainAntigravityTranscript(compact, compactOffset, first.state);
+    expect(moved.state.lastServerRestartStep).toBe(sameLaunch ? 45 : undefined);
+    expect(moved.state.pendingTaskRunningStep).toBe(sameLaunch ? 55 : undefined);
+  });
+
+  it.each(['folded command', 'partial command ID', 'legacy command', 'cron'])('preserves a newer launch across a truncated %s record', kind => {
+    const command = 'work/task-build';
+    const cron = 'work/task-cron';
+    const launch = { ...running(55, command, 'Build'), ...(kind === 'legacy command' ? { status: undefined } : {}) };
+    const content = kind === 'partial command ID' ? launch.content.replace('build', 'b<truncated 3 bytes>d') : undefined;
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      user(50, 'Start a build'), launch, user(56, 'Schedule a check'),
+      { ...answer(57, ''), tool_calls: [{ name: 'schedule', args: { IsDaemon: true, CronExpression: '0 10 * * *', Prompt: 'Check' } }] },
+      running(58, cron, 'Cron: 0 10 * * *, Prompt: Check'), answer(59, 'Scheduled'),
+    ], kind === 'cron' ? 58 : 55, content);
+
+    appendFileSync(compact, line(stop(54)));
+    const replay = drainAntigravityTranscript(compact, compactOffset, first.state);
+    expect(replay.events.filter(event => event.kind === 'scheduled_task_retired')).toEqual([]);
+    expect(replay.state.activeDaemonTaskIds).toContain(cron);
+    expect(replay.state.foldedCommandRuns).toContainEqual(expect.objectContaining({ taskId: command, runningStep: 55 }));
+  });
+
+  it.each(['step', 'order'])('resets a truncated restart boundary when the mapped prefix changes %s before drain', change => {
+    const prefix = [user(50, 'First request'), stop(51), answer(52, 'First answer'), checkpoint(53, 128)];
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix(prefix, 51);
+    const replaced = change === 'step'
+      ? [user(40, 'First request'), truncateContent(stop(51)), ...prefix.slice(2)]
+      : [prefix[2], truncateContent(stop(51)), prefix[0], prefix[3]];
+    writeFileSync(compact, [
+      ...replaced, running(1), answer(2, 'Waiting for the command'),
+    ].map(line).join(''));
+    const replay = drainAntigravityTranscript(compact, compactOffset, first.state, { flushTrailingFinal: true });
+    expect(replay.state.lastServerRestartStep).toBeUndefined();
+    expect(replay.state.hasPendingAnonymousTask).toBe(true);
+    expect(replay.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it.each(['different sender', 'different system notice'])('resets a restart boundary on a visible contradiction (%s)', change => {
+    const sender = change === 'different sender' ? 'agent-other' : 'system';
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix([
+      user(50, 'First request'), stop(51), answer(52, 'First answer'),
+    ], 51, `[Message] sender=${sender} content=Progress <truncated 500 bytes> remaining`);
+    rmSync(path);
+    appendFileSync(compact, line(running(1)) + line(answer(2, 'Waiting for the command')));
+    const replay = drainAntigravityTranscript(compact, compactOffset, first.state, { flushTrailingFinal: true });
+    expect(replay.state.lastServerRestartStep).toBeUndefined();
+    expect(replay.state.hasPendingAnonymousTask).toBe(true);
+    expect(replay.events.filter(event => event.kind === 'assistant_final')).toEqual([]);
+  });
+
+  it('preserves a folded child launch only with its matching compact status', () => {
+    const child = 'agent-child';
+    const created = { step_index: 55, type: 'GENERIC', status: 'DONE', content: `Created the following subagent:\n{"conversationId":"${child}"}` };
+    const prefix = [user(50, 'Launch a child'), created, user(56, 'Follow up'), answer(57, 'Follow-up answer')];
+    const { first, compact, compactOffset } = mapTruncatedCompactPrefix(prefix, 55);
+    appendFileSync(compact, line(stop(54)));
+    const moved = drainAntigravityTranscript(compact, compactOffset, first.state);
+    expect(moved.state.foldedCommandRuns).toContainEqual(expect.objectContaining({ taskId: child, runningStep: 55 }));
+
+    const conflicting = { ...truncateContent(created), status: 'RUNNING' };
+    writeFileSync(compact, prefix.map(row => line(row === created ? conflicting : row)).join(''));
+    const offset = mapAntigravityFullOffsetToCompact(path, first.newOffset, compact);
+    expect(offset).toBe(statSync(compact).size);
+    appendFileSync(compact, line(stop(54)));
+    const replaced = drainAntigravityTranscript(compact, offset!, first.state);
+    expect(replaced.state.releasedOrphanTaskIds).toContain(child);
   });
 
   it.each(['live', 'cold', 'replaced sibling'])('keeps a new low-step anonymous wait after a rewrite (%s)', mode => {
