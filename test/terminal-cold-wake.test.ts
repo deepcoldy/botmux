@@ -119,7 +119,7 @@ describe('ensureTerminalWorkerPort — pane probe', () => {
       expect(Number.isFinite(forkOptions?.terminalWakeHold?.holdMs)).toBe(true);
       expect(forkOptions?.terminalWakeHold?.holdMs).toBeGreaterThan(0);
     } else if (probe === 'exists') {
-      expect(forkOptions).toEqual({});
+      expect(forkOptions).toEqual({ reattachLiveBackend: true });
     } else {
       expect(forkOptions).toBeUndefined();
     }

@@ -161,6 +161,7 @@ import { resolveRoleInjection } from './role-resolver.js';
 import { getSessionCompactionObservation } from './cost-calculator.js';
 import { ensureDefaultWhiteboard, getWhiteboard, whiteboardEnabled } from '../services/whiteboard-store.js';
 import { botAutoWorktreeEnabled } from '../services/default-worktree.js';
+import { canFollowBotDirectory, resolveColdDefault } from './session-working-dir.js';
 import { unpinnedSessionWorkingDir } from './working-dir-range.js';
 import { armSilentScheduledTurn, disarmSilentScheduledTurn } from './silent-schedule-turns.js';
 import { currentNextStepTurnId, nextStepReplyStartedAt } from './reply-card-turn-ownership.js';
@@ -6121,6 +6122,9 @@ export function terminalWakeMissingWorkingDir(ds: DaemonSession): string | undef
   let dir: string | undefined;
   try {
     dir = getSessionWorkingDir(ds);
+    if (canFollowBotDirectory(ds) && !botAutoWorktreeEnabled(ds.larkAppId)) {
+      dir = resolveColdDefault(ds, getSessionWorkingDir) ?? dir;
+    }
   } catch {
     // Resolution failure (e.g. bot deregistered mid-shutdown) is ignorance, not
     // a missing directory: fail open to the pre-gate wake path, which has its
@@ -6222,7 +6226,7 @@ export async function ensureTerminalWorkerPort(ds: DaemonSession): Promise<numbe
       // blocking for a port that will never arrive.
       // Carry the hold through deferred admission retries. The worker-pool arms it
       // at the actual attach, which may happen after the original fork returned.
-      const forkOptions = terminalWakeHold ? { terminalWakeHold } : {};
+      const forkOptions = terminalWakeHold ? { terminalWakeHold } : { reattachLiveBackend: true };
       if (!forkWorker(ds, '', true, forkOptions)) {
         logger.warn(`[${ds.session.sessionId.substring(0, 8)}] terminal wake refused (quarantined tail-only owner); serving unavailable`);
         return undefined;

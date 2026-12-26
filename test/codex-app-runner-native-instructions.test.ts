@@ -17,6 +17,7 @@ import {
   parseCodexAppControlWireRecord,
   verifyCodexAppControlAuth,
 } from '../src/utils/codex-app-control.js';
+import { DISPATCH_TURN_PROTOCOL_MARKER, renderDispatchTurnProtocol } from '../src/core/dispatch-turn-protocol.js';
 import { tsRunnerPrefix } from './helpers/ts-runner.js';
 import { readPidFile } from './helpers/pid-file.js';
 import { seedFeishuEmphasisOverride } from './helpers/prompt-override-store.js';
@@ -158,6 +159,17 @@ async function developerInstructions(argv: string[], promptOverride?: string): P
   throw new Error(`no thread/start\nstdout:${stdout}\nstderr:${stderr}`);
 }
 
+/** Sentences banning `botmux report` whose own text (or the very next sentence)
+ *  does not carve out the dispatch completion convention (#6276). A bare ban lets
+ *  the model treat a dispatch report as a normal reply and drop the result. */
+function unscopedReportBans(text: string): string[] {
+  const sentences = text.split(/\n|(?<=[.;。；])/).map(s => s.trim()).filter(Boolean);
+  return sentences.filter((s, i) => /botmux report/.test(s)
+    && (/\b(do not|don't|never)\b|不要|禁止|不得/i.test(s))
+    && !(/\b(other|unless|except|only)\b|其它|其他|除非|只有/i.test(s))
+    && !`${s} ${sentences[i + 1] ?? ''}`.includes(DISPATCH_TURN_PROTOCOL_MARKER));
+}
+
 /** Sentences banning botmux send with no exception (as in native-gateway-prompt.test.ts). */
 function unconditionalSendBans(text: string): string[] {
   return text.split(/\n|(?<=[.;。；])/)
@@ -178,6 +190,9 @@ describe('codex-app runner instructions in a native gateway core', () => {
     expect(native).not.toMatch(/botmux (history|quoted|bots)/);
     expect(unconditionalSendBans(native)).toEqual([]);
     expect(native).toContain('request_user_input');
+    expect(native).toContain('--no-custom');
+    expect(native).toContain('--quick');
+    expect(native).toContain('--layout row');
     expect(native).not.toContain('open_id');
     expect(native).not.toContain(APP);
     // Same runner, same identity, without the flag: the existing instructions
@@ -185,15 +200,29 @@ describe('codex-app runner instructions in a native gateway core', () => {
     const bare = await developerInstructions(adapterArgv('bare-core', locale));
     expect(bare).not.toBe(native);
     expect(bare).toMatch(/Lark/);
+    expect(bare).toContain('--no-custom');
+    expect(bare).toContain('--quick');
+    expect(bare).toContain('--layout row');
     expect(bare).toContain('BOTMUX_NOTHING_TO_SEND');
     expect(bare).toContain('botmux report');
     expect(native).not.toContain('BOTMUX_NOTHING_TO_SEND');
     if (locale === 'zh') {
       expect(bare).toContain('短进度优先纯文本');
       expect(native).not.toContain('短进度优先纯文本');
+      // 原生网关为 Lark/企微共用：只能承诺频道中性的自定义回复能力，不能写死卡内输入框。
+      expect(native).toContain('自定义回复能力');
+      expect(native).not.toContain('输入框');
+      expect(bare).toContain('自定义回复输入框');
+      expect(native).toContain('不要自行加');
+      expect(bare).toContain('不要自行加');
     } else {
       expect(bare).toContain('Prefer plain text for short progress updates');
       expect(native).not.toContain('Prefer plain text for short progress updates');
+      expect(native).toContain('custom replies enabled');
+      expect(native).not.toContain('custom reply input');
+      expect(bare).toContain('custom reply input');
+      expect(native).toContain('omit --no-custom');
+      expect(bare).toContain('omit --no-custom');
     }
   });
 
@@ -202,6 +231,20 @@ describe('codex-app runner instructions in a native gateway core', () => {
     const instructions = await developerInstructions(adapterArgv('bare-core', 'zh'), custom);
     expect(instructions).toContain(custom);
     expect(instructions).not.toContain('短进度优先纯文本');
+  });
+
+  it('scopes the no-botmux-report rule to the dispatch completion convention it injects', async () => {
+    // What the receiving turn actually gets from botmux for a dispatch kickoff.
+    const convention = renderDispatchTurnProtocol(
+      { dispatchRoot: 'om_root', resultDelivery: 'relay', sameTopicSendEnabled: false }, 'om_kickoff');
+    expect(convention).toContain('botmux report --dispatch-root om_root');
+    for (const locale of ['zh', 'en'] as const) {
+      const instructions = await developerInstructions(adapterArgv('bare-core', locale));
+      // The marker the exception quotes is the one the hidden context carries.
+      expect(instructions).toContain(`「${DISPATCH_TURN_PROTOCOL_MARKER}」`);
+      expect(instructions).toContain('botmux report --dispatch-root');
+      expect(unscopedReportBans(instructions)).toEqual([]);
+    }
   });
 
   it('a configured display name still reaches the identity', async () => {

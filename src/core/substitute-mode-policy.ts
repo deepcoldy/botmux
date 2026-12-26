@@ -26,6 +26,7 @@ export function freezeSubstituteSessionPolicy(
     personalSubstituteSessionLane?: import('./personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
     substituteTranscriptDelivery?: boolean;
     substituteOwnerSession?: boolean;
+    substitutePersonalSession?: true;
     substitutePersonalBridge?: true;
   },
   trigger: {
@@ -34,6 +35,7 @@ export function freezeSubstituteSessionPolicy(
     sessionLane?: import('./personal-substitute-session-lane.js').PersonalSubstituteSessionLane;
     replyAsOwner?: boolean;
     personalEvidence?: { bridge?: unknown };
+    ownerPolicy?: { personal: boolean };
   } | undefined,
 ): void {
   if (!trigger) return;
@@ -43,6 +45,7 @@ export function freezeSubstituteSessionPolicy(
   }
   if (trigger.replyAsOwner || trigger.readOnly) session.substituteTranscriptDelivery = true;
   if (trigger.replyAsOwner) session.substituteOwnerSession = true;
+  if (trigger.replyAsOwner && trigger.ownerPolicy?.personal) session.substitutePersonalSession = true;
   if (trigger.personalEvidence?.bridge) session.substitutePersonalBridge = true;
 }
 
@@ -60,7 +63,9 @@ export function substituteReadOnlySupportReason(
   // Codex 0.177's effective feature list keeps unified_exec and other execution
   // surfaces enabled even after their documented disable flags. Until a separate
   // audited CODEX_HOME and real tool-call proof exist, fail closed everywhere.
-  if (bot.cliId !== 'claude-code') return 'cli_unsupported';
+  if (bot.cliId !== 'claude-code' && bot.cliId !== 'codex-app') return 'cli_unsupported';
+  // App uses the native isolatedDynamicTools contract, never CLI feature flags alone.
+  if (bot.cliId === 'codex-app' && bot.codexProfile) return 'launcher_unsupported';
   if (bot.sandbox === 'scratch') return 'sandbox_unsupported';
   if (bot.wrapperCli || bot.cliLaunchMode) return 'launcher_unsupported';
   if (bot.backendType && bot.backendType !== 'hc' && bot.backendType !== 'tmux') return 'backend_unsupported';

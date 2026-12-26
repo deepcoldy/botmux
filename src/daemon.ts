@@ -535,6 +535,7 @@ import { entryNeedsContactResolve } from './setup/bot-config-editor.js';
 import { missingCliExecutableAfterRetry } from './setup/cli-availability.js';
 import { invalidWorkingDirs } from './utils/working-dir.js';
 import { validateWorkingDir } from './core/working-dir.js';
+import { bindSessionWorkingDir } from './core/session-working-dir.js';
 import { checkBotWorkingDir, describeBotWorkingDirRefusal, comparableSessionDir } from './core/working-dir-range.js';
 import type { DaemonToWorker, LarkAttachment, LarkMessage, WorkerToDaemon } from './types.js';
 import { mergeStagedSessionTurnInputs, projectLarkTurnInbound, stageSessionTurnInbound } from './services/session-turns.js';
@@ -664,7 +665,8 @@ import {
 } from './core/types.js';
 import { assertMessageTopicAvailable, assertSendTopicsAvailable, TopicSendError } from './cli/topic-send-guard.js';
 import { getMessageDetail as getTopicMessageDetail } from './im/lark/client.js';
-import { computeSoloSessionForBot, effectiveReplyDelivery, supportsTranscriptReplyDeliveryForBot } from './core/reply-delivery.js';
+import { computeSoloSessionForBot, effectiveReplyDelivery } from './core/reply-delivery.js';
+import { supportsSubstituteDelivery } from './core/personal-substitute-target-policy.js';
 import {
   bindPrincipalLaneAdmissionKeys,
   principalLanePendingAdmissionKey,
@@ -5479,7 +5481,7 @@ async function prepareSubstituteModeAdmission(
       if (!decision.ok) return `personal_gate_${decision.reason}`;
     }
     if ((mode?.replyAsOwner === true || mode?.readOnlyTools === true)
-      && !supportsTranscriptReplyDeliveryForBot(bot.cliId, { sandbox: bot.sandbox })) {
+      && !supportsSubstituteDelivery(bot, mode.readOnlyTools === true)) {
       return 'owner_reply_transcript_unsupported';
     }
     return undefined;
@@ -5522,6 +5524,7 @@ async function prepareSubstituteModeAdmission(
   trigger.ownerPolicy = trigger.replyAsOwner ? {
     personal: mode?.personalSubstitute !== undefined,
     ...(mode?.personalSubstitute ? {
+      ...(trigger.ownerPolicy?.ownerCommand ? { ownerCommand: true as const } : {}),
       transport: mode.personalSubstitute.transport ?? 'plugin' as const,
       personalOwner: {
         ...(trigger.target.openId ? { openId: trigger.target.openId } : {}),
@@ -9129,7 +9132,11 @@ async function prewarmDocCommentSession(ds: DaemonSession, sub: DocSubscription)
   ds.session.lastMessageAt = new Date(ds.lastMessageAt).toISOString();
   if (sub.workingDir && (!ds.worker || ds.worker.killed)) {
     ds.workingDir = sub.workingDir;
-    ds.session.workingDir = sub.workingDir;
+    // The watch subscription binds this conversation to a concrete directory
+    // (an explicit --dir or the project in effect at watch time). Record it as
+    // a pin so a stale 'bot-default' source cannot make the next cold fork
+    // re-resolve the default and silently drop the binding.
+    bindSessionWorkingDir(ds.session, sub.workingDir);
     // An explicit doc-watch cwd replaces the previous repo selection. Keeping
     // a multi-Riff stamp would make the cold refork ignore this new directory.
     ds.session.riffRepoDirs = undefined;
@@ -31025,6 +31032,8 @@ async function publishMissingStartDirPicker(ds: DaemonSession, missingDir: strin
 }
 
 function shouldConfirmTopicWithoutRepositories(ds: DaemonSession): boolean {
+  // Read the persisted marker rather than the current bot toggle: sessions staged
+  // before an upgrade or opt-out must remain reopenable and completable.
   return ds.session.pendingRepoSetup?.requiresConfirmation === true
     && !!ds.session.ownerOpenId && !ds.session.modelPin && topicStartCanChooseModel(ds);
 }
@@ -31743,7 +31752,7 @@ async function startInitialPassthroughSession(args: {
       : {}),
   };
   if (pinnedWorkingDir) {
-    ds.session.workingDir = pinnedWorkingDir;
+    bindSessionWorkingDir(ds.session, pinnedWorkingDir, pinnedFromBotDefault && !autoWt);
     sessionStore.updateSession(ds.session);
   }
   const initialWindow = buildTurnParticipants(larkAppId, senderOpenId, resolvedSenderIsBotTriState, undefined, initialPassthroughSender?.name);
@@ -31766,7 +31775,7 @@ async function startInitialPassthroughSession(args: {
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && botCfg.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...lifecycleWorktree,
       turnId: messageId,
@@ -33443,6 +33452,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // 斜杠命令执行段已搬到 executeNewTopicSlash（输入全部显式）；true = 已处理。
   if (!forceTopic) cliLaunchSnapshot = openingSnapshot(cmdContent);
   const botCfg = mentionOpeningBotConfig(selfBotForHeader.config, cliLaunchSnapshot);
+  // 本次入场只解析一次开关：bare /t 前置判定与 durable staging 必须用同一个值，
+  // 否则入场 await 期间开关被改写会出现「过了确认闸、staging 却不留确认标记」，
+  // 最终在无仓库分支空启 CLI。
+  const topicStartConfirmEnabled = botCfg.topicStartConfirm === true;
   if (substituteTrigger) {
     const rejection = await prepareSubstituteModeAdmission(larkAppId, chatId, substituteTrigger, botCfg);
     if (rejection) { await rejectSubstituteAdmission(ctx, rejection); return; }
@@ -33608,7 +33621,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // text; `content` may instead be the generated workflow prompt on legacy
   // paths. Keep those two lanes separate below. A coalesced forward already
   // carries its own context, so do not prepend a quote hint for the follow-up.
-  const lookupPolicy = groupContextReadPolicy(chatId);
+  const lookupPolicy = groupContextReadPolicy(larkAppId, chatId);
   const codexAppQuoteContext = lookupPolicy === 'strict' || ctx.forwardSeedData || zeroPromptInjectionForBot(larkAppId)
     ? ''
     : buildQuoteHint(parsed, scope, anchor, localeForBot(larkAppId), lookupPolicy === 'on-demand');
@@ -33727,9 +33740,8 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   // `/th` `/tw` 生命周期变体与头部 `/repo …` 相斥的组合已在 resolveTopicSpec 被拒，这里两者互斥成立。
   const headerWorktree = topicSpec?.worktree;
   const pinnedWorkingDir = lifecycleWorkingDir ?? headerWorktree?.repoPath ?? topicSpec?.workingDir ?? headerDefaultStartDir ?? configPinnedWorkingDir;
-  const pinnedFromBotDefault = (lifecycleWorkingDir || headerWorktree || topicSpec?.workingDir || headerStartInDefaultDir)
-    ? false
-    : configPinnedFromBotDefault;
+  const usesBotDefault = !lifecycleWorkingDir && !headerWorktree && !topicSpec?.workingDir && configPinnedFromBotDefault;
+  const pinnedFromBotDefault = usesBotDefault && !headerStartInDefaultDir;
   // 写进会话记录（会被兄弟 bot 的 inherit 层继承）的只有「真的钉了目录」那两种来源。
   // 裸 `/repo` 兜底到的默认目录刻意不写 —— 与卡片「直接开始」的 pinWorkingDir: false
   // 同一条理由，也与今天 `/t /repo` 的落点逐字一致（那条路只在 pinned 存在时才写）。
@@ -33780,7 +33792,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
 
   const bareTopicWithoutRepositories = prefetchedRepoProjects?.length === 0 && !topicHeaderIdleStart;
   if (bareTopicWithoutRepositories && forceTopic) {
-    const canConfirm = scope === 'thread' && !!ownerOpenIdForSession;
+    const canConfirm = topicStartConfirmEnabled && scope === 'thread' && !!ownerOpenIdForSession;
     if (canConfirm && (explicit || selfBotForHeader.config.feishuMentionAgent)) {
       cliLaunchSnapshot = openingSnapshot(forceTopic.prompt);
     }
@@ -33963,8 +33975,10 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
     ...(ctx.runtimeRoutingAnchor ? { runtimeRoutingAnchor: ctx.runtimeRoutingAnchor } : {}),
   };
   if (persistedWorkingDir) {
-    ds.session.workingDir = persistedWorkingDir;
+    bindSessionWorkingDir(ds.session, persistedWorkingDir, usesBotDefault && !autoWt);
     sessionStore.updateSession(ds.session);
+  } else if (headerStartInDefaultDir) {
+    ds.session.workingDirSource = 'bot-default';
   }
   if (topicContextResult.emittedTopicHint) {
     recordTopicContextHintPending(ds, replyAnchorId, now);
@@ -34024,7 +34038,7 @@ async function handleNewTopicAdmittedInner(data: any, ctx: RoutingContext): Prom
   if (ds.pendingRepo) {
     stageClaimedPendingRepoSetup(activeSessions, ds, {
       mode: autoWt ? 'auto_worktree' : 'picker',
-      ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+      ...(scope === 'thread' && !autoWt && topicStartConfirmEnabled ? { requiresConfirmation: true } : {}),
       ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
       ...(forceTopicMode === 'worktree' ? { force: true } : {}),
       ...(sharedWorktree ? { ...sharedWorktree, reuseExisting: true } : {}),
@@ -34656,7 +34670,7 @@ async function executeNewTopicSlash(slash: NewTopicSlashContext): Promise<boolea
       // its handler re-decides the dir straight away.
       const cmdAutoWorktree = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
       const cmdPinnedWorkingDir = cmd === '/repo' || !cmdAutoWorktree ? pinnedWorkingDir : undefined;
-      if (cmdPinnedWorkingDir) session.workingDir = cmdPinnedWorkingDir;
+      if (cmdPinnedWorkingDir) bindSessionWorkingDir(session, cmdPinnedWorkingDir, pinnedFromBotDefault && !cmdAutoWorktree);
       let cmdPending: Partial<DaemonSession> | undefined;
       if (cmd === '/repo') {
         // First-message `/repo`: seed the same pending-repo state the card flow
@@ -35128,7 +35142,7 @@ async function handleBotAdded(
     session.lastCallerOpenId = humanOperatorOpenId;
     session.lastMessageAt = new Date(now).toISOString();
     session.scope = scope;
-    if (pinnedWorkingDir) session.workingDir = pinnedWorkingDir;
+    if (pinnedWorkingDir) bindSessionWorkingDir(session, pinnedWorkingDir, pinnedFromBotDefault && !autoWt);
     // An ordinary join opens with the bootstrap, not a user question. Persist the
     // awaiting-content marker at birth so naming starts from the first accepted
     // content even if a later title write fails (forced openings carry a real task).
@@ -36341,7 +36355,7 @@ async function handleThreadReplyAdmittedInner(
   const suppressForwardSeedQuoteHint = !!ctx.forwardSeedData
     && (!parsed.parentId
       || parsed.parentId === ctx.forwardSeedData.message?.message_id);
-  const lookupPolicy = groupContextReadPolicy(ctx.chatId);
+  const lookupPolicy = groupContextReadPolicy(larkAppId, ctx.chatId);
   const quoteHint = zeroInjection || suppressForwardSeedQuoteHint
     || !quoteHintLookupAllowed(lookupPolicy, !!crossChatOrigin) ? '' : buildQuoteHint(
     parsed,
@@ -38035,7 +38049,7 @@ async function handleThreadReplyAdmittedInner(
       ...(autoCreateRuntimeRoutingAnchor ? { runtimeRoutingAnchor: autoCreateRuntimeRoutingAnchor } : {}),
     };
     if (pinnedWorkingDir) {
-      newDs.session.workingDir = pinnedWorkingDir;
+      bindSessionWorkingDir(newDs.session, pinnedWorkingDir, pinnedFromBotDefault && !autoWt);
       sessionStore.updateSession(newDs.session);
     }
     if (threadTopicContextResult.emittedTopicHint) {
@@ -38087,7 +38101,7 @@ async function handleThreadReplyAdmittedInner(
     if (newDs.pendingRepo) {
       stageClaimedPendingRepoSetup(activeSessions, newDs, {
         mode: autoWt ? 'auto_worktree' : 'picker',
-        ...(scope === 'thread' && !autoWt ? { requiresConfirmation: true } : {}),
+        ...(scope === 'thread' && !autoWt && botCfg.topicStartConfirm === true ? { requiresConfirmation: true } : {}),
         ...(autoWt && pinnedWorkingDir ? { baseDir: pinnedWorkingDir } : {}),
         turnId: parsed.messageId,
       });
@@ -40029,7 +40043,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
         const { pinnedWorkingDir, pinnedFromBotDefault } = await resolvePinnedWorkingDir({ scope, anchor, chatId, chatType, larkAppId, assistantWorkDir: assistantSpawn.kind === 'owner' ? assistantSpawn.workDir : undefined });
         const cmdAutoWorktree = willAutoWorktree(larkAppId, pinnedWorkingDir, pinnedFromBotDefault);
         const cmdPinnedWorkingDir = cmd === '/repo' || !cmdAutoWorktree ? pinnedWorkingDir : undefined;
-        if (cmdPinnedWorkingDir) session.workingDir = cmdPinnedWorkingDir;
+        if (cmdPinnedWorkingDir) bindSessionWorkingDir(session, cmdPinnedWorkingDir, pinnedFromBotDefault && !cmdAutoWorktree);
         let cmdPending: Partial<DaemonSession> | undefined;
         if (cmd === '/repo') {
           cmdPending = { pendingRepo: true, pendingPrompt: '', workingDir: pinnedWorkingDir };
@@ -44126,14 +44140,14 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       });
       // Reconcile the optional im.message.recalled_v1 subscription only for an
       // app that is actually a member of an enabled group. Membership is the
-      // authoritative, app-scoped signal: the settings registry is group-wide
-      // and readable by every managed app, but the event subscription is a
+      // authoritative, app-scoped signal: a legacy group-wide entry applies to
+      // every app without its own setting, but the event subscription is a
       // per-app platform write. It also recovers legacy sessionless enablement.
       // Fire-and-forget so membership queries never block boot; an inconclusive
       // membership check falls back to this app's bound session evidence.
       void resolveRecallReconcile({
         appId: cfg.larkAppId,
-        enabledChatIds: listEnabledGroupContextChatIds(),
+        enabledChatIds: listEnabledGroupContextChatIds(cfg.larkAppId),
         sessions: sessionStore.listSessions(),
         isChatEnabled: chatId => getGroupContextSettings(cfg.larkAppId, chatId).enabled,
         isMember: chatId => botInChat(cfg.larkAppId, chatId),

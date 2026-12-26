@@ -1,3 +1,4 @@
+import { bindSessionWorkingDir } from './session-working-dir.js';
 import { codexAppExecutionLine } from './stream-card-activity.js';
 import { recentRepoChoices } from './recent-repo-choices.js';
 import { sessionDelegatedSlashCommands } from './remote-runner-slash.js';
@@ -5701,6 +5702,7 @@ export async function handleCommand(
             const priorSelection = selection ? {
               runtimeDir: current.workingDir,
               sessionDir: current.session.workingDir,
+              sessionDirSource: current.session.workingDirSource,
               riffRepoDirs: current.session.riffRepoDirs,
             } : undefined;
             let selectionWriteAttempted = false;
@@ -5709,7 +5711,7 @@ export async function handleCommand(
               if (selection) {
                 selectionWriteAttempted = true;
                 current.workingDir = selection.path;
-                current.session.workingDir = selection.path;
+                bindSessionWorkingDir(current.session, selection.path);
                 current.session.riffRepoDirs = selection.riffRepoDirs;
                 sessionStore.updateSession(current.session);
               }
@@ -5746,6 +5748,7 @@ export async function handleCommand(
               if (selectionWriteAttempted && !launchAccepted && priorSelection) {
                 current.workingDir = priorSelection.runtimeDir;
                 current.session.workingDir = priorSelection.sessionDir;
+                current.session.workingDirSource = priorSelection.sessionDirSource;
                 current.session.riffRepoDirs = priorSelection.riffRepoDirs;
                 sessionStore.updateSession(current.session);
               }
@@ -5953,7 +5956,7 @@ export async function handleCommand(
                 const predecessorRevision = current.session.sessionRuntimeContract?.session.revision ?? 0;
                 const anchor = current.scope === 'chat' ? oldSession.rootMessageId : rootId;
                 const setReplacementFields = (session: DaemonSession['session']) => {
-                  session.workingDir = selectedPath;
+                  bindSessionWorkingDir(session, selectedPath);
                   session.larkAppId = current.larkAppId;
                   if (sessionContractPrimary(current.larkAppId)) {
                     session.durablePrimaryPredecessor = {
@@ -8507,6 +8510,16 @@ export async function handleCommand(
           }[result.error];
           await sessionReply(rootId, t(errorKey, { value: result.detail ?? '' }, loc));
           break;
+        }
+
+        if (result.kind === 'updated' && result.changed) {
+          // The setting is read while rebuilding the card. Ordinary idle cards
+          // have no periodic repaint, so push the new state to every live card
+          // belonging to this bot and group rather than waiting for another turn.
+          for (const current of activeSessions.values()) {
+            if (current.larkAppId !== appId || current.chatId !== chatId) continue;
+            try { scheduleActiveRuntimePatch(current); } catch { /* card refresh is cosmetic */ }
+          }
         }
 
         const key = !result.settings.enabled ? 'cmd.context_sharing.progress_off'

@@ -235,6 +235,7 @@ async function startFirstTurn(data: any, ctx: any): Promise<{ ds: DaemonSession;
 /** Open a new topic on a bot without a default directory: the opening is
  *  staged behind the repo picker card and nothing is forked yet. */
 async function stageBehindRepoPicker(messageId: string, data = newTopicEvent(messageId, { mentionBot: true })): Promise<DaemonSession> {
+  getBot(APP).config.topicStartConfirm = true;
   mocks.scanMultipleProjects.mockReturnValue([
     { name: 'demo', path: '/tmp', type: 'repo', branch: 'main' },
   ] as any);
@@ -454,6 +455,7 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
   it.each(['new', 'legacy'] as const)('an empty Codex App bare /t confirmation boots idle for the next real opening (%s journal)', async journal => {
     const bot = getBot(APP);
     bot.config.cliId = 'codex-app';
+    bot.config.topicStartConfirm = true;
     bot.config.workingDir = mocks.dataDir;
     bot.config.customModels = ['choose-me'];
     bot.config.customModelsOnly = true;
@@ -556,6 +558,7 @@ describe('new-topic first turn: explicit-@ silent receipt', () => {
   });
 
   it('keeps numeric choices isolated between pending topics in the same chat', async () => {
+    getBot(APP).config.topicStartConfirm = true;
     const alpha = { name: 'alpha', path: '/tmp', type: 'repo', branch: 'main' } as any;
     const beta = { name: 'beta', path: mocks.dataDir, type: 'repo', branch: 'main' } as any;
     mocks.scanMultipleProjects

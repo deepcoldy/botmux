@@ -1024,6 +1024,53 @@ describe('config-field PUT routes (botConfigPutRoute)', () => {
     expect(await shown()).toEqual({ daemon: null, dashboard: null });
   });
 
+  it('persists Mermaid limits atomically and projects them into the running bot and Dashboard', async () => {
+    const prefs = '/api/bot-card-prefs';
+    const shown = async () => {
+      const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-default-oncall`);
+      return botDefaultsPayload({ larkAppId: APP_ID }, await res.json());
+    };
+    expect(await shown()).toMatchObject({ replyCardMermaid: false, replyCardMermaidMaxDiagrams: 4,
+      replyCardMermaidTimeoutSeconds: 10, replyCardMermaidCacheHours: 168, replyCardMermaidMaxWidth: 360 });
+    const next = { replyCardMermaid: true, replyCardMermaidMaxDiagrams: 9,
+      replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0, replyCardMermaidMaxWidth: 0 };
+    expect(await (await put(prefs, JSON.stringify(next))).json()).toMatchObject({ ok: true, ...next });
+    for (const invalid of [
+      { replyCardMermaid: 'false' }, { replyCardMermaidMaxDiagrams: 0 }, { replyCardMermaidMaxDiagrams: 33 },
+      { replyCardMermaidTimeoutSeconds: 1.5 }, { replyCardMermaidTimeoutSeconds: 61 },
+      { replyCardMermaidCacheHours: -1 }, { replyCardMermaidCacheHours: null }, { replyCardMermaidCacheHours: 721 },
+      ...[-1, 1, 277, 360.5, 581, '360', null].map(replyCardMermaidMaxWidth => ({ replyCardMermaidMaxWidth })),
+    ]) {
+      const res = await put(prefs, JSON.stringify({ replyCardMermaid: false, ...invalid }));
+      expect(res.status).toBe(400);
+    }
+    expect(getBot(APP_ID).config).toMatchObject(next);
+    expect(persistedBot()).toMatchObject(next);
+    expect(loadBotConfigs()[0]).toMatchObject(next);
+    expect(await shown()).toMatchObject(next);
+    await Promise.all([
+      put(prefs, JSON.stringify({ replyCardMermaid: false })),
+      put(prefs, JSON.stringify({ replyCardMermaidMaxDiagrams: 32 })),
+    ]);
+    const concurrent = { replyCardMermaidMaxWidth: 0, replyCardMermaidMaxDiagrams: 32, replyCardMermaidTimeoutSeconds: 22, replyCardMermaidCacheHours: 0 };
+    expect(persistedBot()).toMatchObject(concurrent);
+    expect(persistedBot()).not.toHaveProperty('replyCardMermaid');
+    expect(getBot(APP_ID).config).toMatchObject(concurrent);
+    expect(await shown()).toMatchObject({ ...concurrent, replyCardMermaid: false });
+  });
+
+  it('checks the local Mermaid sandbox without using request text or exposing paths', async () => {
+    const res = await fetch(`http://127.0.0.1:${handle!.port}/api/bot-mermaid-check`, {
+      method: 'POST', body: JSON.stringify({ source: 'private input' }),
+    });
+    expect(res.status).toBe(200);
+    const result = await res.json();
+    expect(result).toMatchObject({ ok: true, status: process.platform === 'linux' ? 'missing' : 'unsupported' });
+    if (process.platform === 'linux') expect(result.missing).toContain('Mermaid CLI');
+    expect(JSON.stringify(result)).not.toMatch(/private input|[\/]/);
+    expect(persistedBot().replyCardMermaid).toBeUndefined();
+  });
+
   it('/api/bot-card-prefs suppressResumeSuccessNotice round-trips through PUT, disk and the defaults GET', async () => {
     // 复审 R2 阻断：写路径与 store 投影都有该字段，但在线 GET /api/bot-default-oncall
     // 的响应对象漏投影，Dashboard 刷新后开关显示回关闭。这里钉住真实 PUT → 落盘 → GET 读回。

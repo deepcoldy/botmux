@@ -132,10 +132,20 @@ import * as sessionStore from '../src/services/session-store.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { sessionKey } from '../src/core/types.js';
 import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
+import { flushIdentityCacheSync, recordIdentity } from '../src/im/lark/identity-cache.js';
+import {
+  bulkDashboardRowOptions,
+  composeRowFromActive,
+  composeRowFromClosed,
+  composeRowFromPersistedActive,
+} from '../src/core/dashboard-rows.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 beforeEach(() => __testOnly_setSuspendBackingVerifier(() => true));
-afterEach(() => __testOnly_setSuspendBackingVerifier());
+afterEach(() => {
+  __testOnly_setSuspendBackingVerifier();
+  flushIdentityCacheSync();
+});
 import type { Session } from '../src/types.js';
 import {
   __testOnly_resetBotTurnMutationGates,
@@ -288,6 +298,44 @@ describe('transferSession', () => {
     expect(ds.session.rootMessageId).toBe('om_M1_dm');
     expect(registry.has(sessionKey('oc_dm', 'cli_app_test'))).toBe(true);
     expect(registry.has(sessionKey('om_source_root', 'cli_app_test'))).toBe(false);
+  });
+
+  it('drops the persisted direct-chat name and blocks old identity fallback after cross-chat relay', async () => {
+    const ds = makeDs();
+    ds.chatType = 'p2p';
+    ds.session.chatType = 'p2p';
+    ds.session.chatDisplayName = 'Old Peer';
+    recordIdentity(ds.larkAppId, {
+      openId: 'ou_user', type: 'user', name: 'Old Peer', source: 'mention',
+    });
+    registry.set(sessionKey('om_source_root', ds.larkAppId), ds);
+    let persistedAtWrite: Session | undefined;
+    vi.mocked(sessionStore.updateSession).mockImplementationOnce(row => {
+      persistedAtWrite = structuredClone(row);
+    });
+
+    await expect(callTransfer(ds.session.sessionId, 'oc_new_peer', 'om_new_root', 'p2p', 'chat'))
+      .resolves.toMatchObject({ ok: true });
+
+    expect(ds.session.chatId).toBe('oc_new_peer');
+    expect(ds.session.chatDisplayName).toBe('');
+    expect(persistedAtWrite).toMatchObject({
+      chatId: 'oc_new_peer', rootMessageId: 'om_new_root', chatDisplayName: '',
+    });
+    if (!persistedAtWrite) throw new Error('transfer did not persist the replacement route');
+    expect(composeRowFromActive(ds, bulkDashboardRowOptions).chatDisplayName).toBeUndefined();
+    expect(composeRowFromPersistedActive(persistedAtWrite, bulkDashboardRowOptions).chatDisplayName).toBeUndefined();
+    expect(composeRowFromClosed({ ...persistedAtWrite, status: 'closed' }, bulkDashboardRowOptions)
+      .chatDisplayName).toBeUndefined();
+
+    // A legacy row with no persisted value keeps the existing identity fallback;
+    // a newly learned destination name takes precedence over the tombstone.
+    const legacy = makeDs();
+    legacy.chatType = 'p2p';
+    legacy.session.chatType = 'p2p';
+    expect(composeRowFromActive(legacy, bulkDashboardRowOptions).chatDisplayName).toBe('Old Peer');
+    ds.session.chatDisplayName = 'New Peer';
+    expect(composeRowFromActive(ds, bulkDashboardRowOptions).chatDisplayName).toBe('New Peer');
   });
 
   it('DM topic target (p2p, thread scope): rewrites chatType to p2p and anchors on the DM 话题 root', async () => {
@@ -477,12 +525,14 @@ describe('transferSession', () => {
   it('allows same-chat cross-topic move (thread source → a different thread anchor)', async () => {
     const ds = makeDs();  // thread-scope anchored at om_source_root in oc_source
     ds.session.larkThreadId = 'omt_source';
+    ds.session.chatDisplayName = 'Source Group';
     registry.set(sessionKey('om_source_root', 'cli_app_test'), ds);
     const r = await callTransfer(ds.session.sessionId, 'oc_source', 'om_other_root', 'group', 'thread');
     expect(r.ok).toBe(true);
     expect(ds.session.scope).toBe('thread');
     expect(ds.session.rootMessageId).toBe('om_other_root');
     expect(ds.session.larkThreadId).toBeUndefined();
+    expect(ds.session.chatDisplayName).toBe('Source Group');
     expect(ds.chatId).toBe('oc_source');
     expect(registry.has(sessionKey('om_other_root', 'cli_app_test'))).toBe(true);
     expect(registry.has(sessionKey('om_source_root', 'cli_app_test'))).toBe(false);
