@@ -577,13 +577,6 @@ const DEFAULT_SERIAL_AFTER_FILES = [
   // the serial tail; the runner integration also remains the #6225 subject.
   'test/tmux-process-reaper.test.ts',
   'test/bun-runner-process-reaper.integration.test.ts',
-  // #6238: the #2453 corpse-fixture cases chain remain-on-exit failed and
-  // wait up to 15s for the kernel-exit event through pipe-pane. Under shard
-  // parallel contention the FIFO stream is starved (hosted run
-  // 51892435262 job 160437651283 and its #339 rerun 160455301966; same
-  // signature on master 8cd43d4f in an isolated local run). Pin to the serial
-  // tail so the real tmux server/process tree is not competing with siblings.
-  'test/tmux-pipe-exit-code.test.ts',
 ];
 const serialAfterFiles = new Set((process.env.BOTMUX_BUN_TEST_SERIAL_AFTER_FILES
   ?? DEFAULT_SERIAL_AFTER_FILES.join(','))
