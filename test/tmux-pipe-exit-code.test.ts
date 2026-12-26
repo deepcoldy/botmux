@@ -14,7 +14,7 @@
  * missing，否则会话永远报不出退出、还会把下一代 attach 到尸体上。
  */
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { execFileSync, spawnSync } from 'node:child_process';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs';
 import { constants, tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -73,14 +73,19 @@ const EXIT_TIMEOUT_MS = 45_000;
 
 type TmuxRun = (...args: string[]) => { stdout?: string | null };
 
+/** Raw SIGCHLD mask for diagnostics; unreadable processes have no mask. */
+function sigchldMask(pid: number): string {
+  try {
+    return /^SigBlk:\s*([0-9a-f]+)$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1] ?? 'missing';
+  } catch {
+    return 'unreadable';
+  }
+}
+
 /** Whether process `pid` has SIGCHLD blocked; unreadable (no /proc) is "no". */
 function blocksSigchld(pid: number): boolean {
-  try {
-    const mask = /^SigBlk:\s*([0-9a-f]+)$/m.exec(readFileSync(`/proc/${pid}/status`, 'utf8'))?.[1];
-    return mask !== undefined && ((Number.parseInt(mask.slice(-8), 16) >>> (constants.signals.SIGCHLD - 1)) & 1) === 1;
-  } catch {
-    return false;
-  }
+  const mask = sigchldMask(pid);
+  return ((Number.parseInt(mask.slice(-8), 16) >>> (constants.signals.SIGCHLD - 1)) & 1) === 1;
 }
 
 /**
@@ -152,7 +157,10 @@ async function waitForDeadPane(
     }
     if (readAt >= deadline) {
       const traced = trail.map(({ line, reads }) => (reads > 1 ? `${line || '<no answer>'} x${reads}` : line || '<no answer>'));
-      return { dead: obs.dead, status: '', seen: traced.join(' -> ') };
+      let paneStat = 'unreadable';
+      try { paneStat = readFileSync(`/proc/${Number(panePid)}/stat`, 'utf8').trim(); } catch { /* diagnostic only */ }
+      const diagnostics = JSON.stringify({ serverPid, serverSigBlk: sigchldMask(Number(serverPid)), panePid, paneStat });
+      return { dead: obs.dead, status: '', seen: `${traced.join(' -> ')} diagnostics=${diagnostics}` };
     }
     await new Promise(r => setTimeout(r, intervalMs));
   }
@@ -342,29 +350,71 @@ describe.skipIf(!realTmux)('tmux backend reports the pane pid\'s real exit code'
       'import os, signal, sys\n'
       + 'signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGCHLD})\n'
       + 'os.execv(sys.argv[1], sys.argv[1:])\n';
+    // Once the keeper exists, no lab command may silently start a replacement
+    // server. In particular a replacement would NOT inherit the blocked mask.
+    const labTmux = (...args: string[]) => tmux('-N', ...args);
 
-    beforeEach(() => {
-      // The backend's sessions join the server this keeper session starts.
-      const started = spawnSync(python3!, [
+    let labServerPid = '';
+
+    beforeEach(async () => {
+      // Backends resolve tmux through this wrapper, so they get the same -N
+      // guarantee as the direct labTmux calls below.
+      writeFileSync(join(dir, 'bin', 'tmux'), `#!/bin/sh\nexec '${realTmux}' -S '${socket}' -N "$@"\n`, { mode: 0o755 });
+
+      // Do not put a wall-clock kill on the startup client. Under load a
+      // spawnSync timeout can race a clean client exit and return BOTH status=0
+      // and error=ETIMEDOUT before the socket exists; checking only status then
+      // admitted a missing keeper and the next new-session started a NORMAL
+      // server (#6238). Instead wait asynchronously and accept startup only
+      // after a no-start probe proves the keeper and its blocked mask.
+      const started = spawn(python3!, [
         '-c', BLOCK_SIGCHLD_THEN_EXEC,
         realTmux!, '-S', socket, '-f', '/dev/null', 'new-session', '-d', '-s', 'bmx-keeper', 'sleep 600',
-      ], { encoding: 'utf8', timeout: 5_000 });
-      expect(started.status).toBe(0);
+      ], { stdio: 'ignore' });
+      let startupError = '';
+      let clientExit: number | null | undefined;
+      let clientSignal: NodeJS.Signals | null = null;
+      started.on('error', (err) => { startupError = err.message; });
+      started.on('exit', (code, signal) => { clientExit = code; clientSignal = signal; });
+
+      const deadline = Date.now() + 20_000;
+      let last = 'no answer';
+      for (;;) {
+        const readAt = Date.now();
+        const keeper = String(labTmux('display-message', '-p', '-t', 'bmx-keeper', '#{pane_dead}:#{pid}').stdout ?? '').trim();
+        const serverPid = keeper.split(':')[1] ?? '';
+        const state = { keeper, serverPid, sigBlk: sigchldMask(Number(serverPid)) };
+        last = JSON.stringify({ ...state, startupError, clientExit, clientSignal });
+        if (startupError) throw new Error(`could not start the SIGCHLD-blocked tmux lab: ${last}`);
+        if (clientExit !== undefined && clientExit !== 0) throw new Error(`tmux lab startup client failed: ${last}`);
+        if (keeper === `0:${serverPid}` && Number(serverPid) > 0 && blocksSigchld(Number(serverPid))) {
+          labServerPid = serverPid;
+          break;
+        }
+        // A descheduled test gets one more read after an answer it started
+        // before the deadline, matching waitForDeadPane's starvation rule.
+        if (readAt >= deadline) {
+          started.kill('SIGKILL');
+          throw new Error(`tmux lab did not produce a live SIGCHLD-blocked keeper: ${last}`);
+        }
+        await new Promise(r => setTimeout(r, 25));
+      }
     });
 
     // Without this the next two would pass vacuously on a server that reaps.
     it('the lab server really leaves a dead pane unreaped and status-less', async () => {
-      tmux('new-session', '-d', '-s', 'bmx-unreaped', 'sh -c "exit 5"', ';', 'set-option', '-t', 'bmx-unreaped', 'remain-on-exit', 'on');
+      labTmux('new-session', '-d', '-s', 'bmx-unreaped', 'sh -c "exit 5"', ';', 'set-option', '-t', 'bmx-unreaped', 'remain-on-exit', 'on');
       let line = '';
       for (let reads = 0; reads < 200 && !line.startsWith('1:'); reads += 1) {
         await new Promise(r => setTimeout(r, 25));
-        line = String(tmux('display-message', '-p', '-t', 'bmx-unreaped', '#{pane_dead}:#{pane_dead_status}:#{pane_pid}:#{pid}').stdout ?? '').trim();
+        line = String(labTmux('display-message', '-p', '-t', 'bmx-unreaped', '#{pane_dead}:#{pane_dead_status}:#{pane_pid}:#{pid}').stdout ?? '').trim();
       }
       // Give a reaping server ample time to publish; this one must not.
       await new Promise(r => setTimeout(r, 1_000));
-      line = String(tmux('display-message', '-p', '-t', 'bmx-unreaped', '#{pane_dead}:#{pane_dead_status}:#{pane_pid}:#{pid}').stdout ?? '').trim();
+      line = String(labTmux('display-message', '-p', '-t', 'bmx-unreaped', '#{pane_dead}:#{pane_dead_status}:#{pane_pid}:#{pid}').stdout ?? '').trim();
       const [dead, status, panePid, serverPid] = line.split(':');
-      expect({ dead, status }).toEqual({ dead: '1', status: '' });
+      const labEnd = JSON.stringify({ initialServerPid: labServerPid, answeringServerPid: serverPid, sigBlk: sigchldMask(Number(serverPid)) });
+      expect({ dead, status }, labEnd).toEqual({ dead: '1', status: '' });
       const stat = readFileSync(`/proc/${panePid}/stat`, 'utf8');
       const [state, ppid] = stat.slice(stat.lastIndexOf(')') + 2).split(' ');
       expect({ state, ppid }).toEqual({ state: 'Z', ppid: serverPid });
@@ -377,16 +427,16 @@ describe.skipIf(!realTmux)('tmux backend reports the pane pid\'s real exit code'
     // #2459: the corpse fixture of the next describe waited for tmux to
     // publish the status, and on CI tmux did not within the whole wait.
     it('lets the corpse fixture learn the exit code tmux never publishes', async () => {
-      tmux('new-session', '-d', '-s', 'bmx-corpse', 'sh -c "exit 77"', ';', 'set-option', '-t', 'bmx-corpse', 'remain-on-exit', 'failed');
-      const corpse = await waitForDeadPane(tmux, 'bmx-corpse');
+      labTmux('new-session', '-d', '-s', 'bmx-corpse', 'sh -c "exit 77"', ';', 'set-option', '-t', 'bmx-corpse', 'remain-on-exit', 'failed');
+      const corpse = await waitForDeadPane(labTmux, 'bmx-corpse');
       expect(corpse, corpse.seen).toMatchObject({ dead: true, status: '77' });
     });
 
     // The fixture's other kernel outcome: a signal death has no exit code, so
     // the wait ends with an empty status and says why in `seen`.
     it('lets the corpse fixture end on an unreaped signal death without inventing a code', async () => {
-      tmux('new-session', '-d', '-s', 'bmx-signal-corpse', 'sh -c "kill -9 $$"', ';', 'set-option', '-t', 'bmx-signal-corpse', 'remain-on-exit', 'on');
-      const result = await waitForDeadPane(tmux, 'bmx-signal-corpse');
+      labTmux('new-session', '-d', '-s', 'bmx-signal-corpse', 'sh -c "kill -9 $$"', ';', 'set-option', '-t', 'bmx-signal-corpse', 'remain-on-exit', 'on');
+      const result = await waitForDeadPane(labTmux, 'bmx-signal-corpse');
       expect(result).toMatchObject({ dead: true, status: '' });
       expect(result.seen).toContain('kernel={"kind":"signaled","signal":9}');
     });
@@ -394,13 +444,13 @@ describe.skipIf(!realTmux)('tmux backend reports the pane pid\'s real exit code'
     // #3216: the CI shape — the split pane reads `1:` on every answer because
     // tmux never reaps it. The mixed session must still be told apart and kept.
     it('never reaps a session whose dead pane shares it with a live pane, though tmux never publishes that pane\'s status', async () => {
-      tmux('new-session', '-d', '-s', 'bmx-live-one', 'sleep 60');
-      await expectLiveSessionWithDeadPaneKept(tmux, socket, dir, 'bmx-live-one');
+      labTmux('new-session', '-d', '-s', 'bmx-live-one', 'sleep 60');
+      await expectLiveSessionWithDeadPaneKept(labTmux, socket, dir, 'bmx-live-one');
     });
 
     it('keeps an unreaped signal death on the ordinary channel and reaps its remnant', async () => {
       expect(await runToExit('sleep 1.5; kill -9 $$')).toEqual({ code: 1, signal: null });
-      const sessions = String(tmux('list-sessions', '-F', '#{session_name}').stdout ?? '').split('\n').filter(Boolean);
+      const sessions = String(labTmux('list-sessions', '-F', '#{session_name}').stdout ?? '').split('\n').filter(Boolean);
       expect(sessions).toEqual(['bmx-keeper']);
     });
   });
