@@ -310,6 +310,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     'botDefaults.triggerUserAuthSourceDefault',
     'botDefaults.triggerUserAuthDelegateOnMention',
     'botDefaults.triggerUserAuthAllowSpeakerSwitch',
+    'botDefaults.triggerUserAuthAllowTalkPrincipal',
     'botDefaults.triggerUserAuthAllowBotActorOwner',
     'botDefaults.triggerUserAuthGitCommitIdentity',
     'botDefaults.larkBotDocumentDeliveryToggle',
@@ -813,6 +814,8 @@ export type BotDefaultsRow = Partial<import('../../services/reply-mermaid-settin
     delegateOnMention?: boolean;
     /** One command can run as another speaker of a multi-person turn. Absent = off. */
     allowSpeakerSwitch?: boolean;
+    /** Talk-only chat members may be the no-sender session principal. Absent = off. */
+    allowTalkPrincipal?: boolean;
     gitHost?: string;
     gitCommitIdentity?: boolean;
     gitTokenExchangeUrl?: string;

@@ -4742,6 +4742,8 @@ export const zh = {
   'botDefaults.triggerUserAuthAllowSpeakerSwitch': '多人话题里，允许替其他发言人执行单条命令',
   'botDefaults.triggerUserAuthAllowSpeakerSwitchHelp': '例如 B 插话让 bot 帮他提 MR，开启后这条命令会用 B 的账号；关闭时整轮都用发起人的账号。',
   'botDefaults.triggerUserAuthAllowSpeakerSwitchXpi': '已开启跨身份打断隔离（XPI），每个人的消息各自成轮、不会并入同一轮，此开关不起作用。',
+  'botDefaults.triggerUserAuthAllowTalkPrincipal': '允许只有对话权限的人作为后台调用主体',
+  'botDefaults.triggerUserAuthAllowTalkPrincipalHelp': '默认关闭。开启后，直连 Bot 可把会话里最近一位仍能与 Bot 对话的人，作为后台任务、唤醒等没有发送人调用的身份。靠群授权、oncall 或单群授权获得对话权限的人，每次使用都会实时校验是否仍在对应群；已退群、名单读取失败或权限失效时拒绝。托管接入的 Bot 本来就允许，无需设置。',
   'botDefaults.triggerUserAuthAllowBotActorOwner': '允许已绑定的来源 Bot 以核验 Owner 身份调用本机用户凭据',
   'botDefaults.triggerUserAuthAllowBotActorOwnerHelp': '需先在 botActorOwnerBindings 用双 ID 精确绑定来源 Bot，并经通讯录实时核验 Owner 的 union 与邮箱；默认关闭。开启后，该来源 Bot 发起的回合可使用绑定 Owner 的飞书用户授权与按触发人身份的 CLI 凭据；回合内有其他真人插话、Owner 被拉黑、来源不完整或配置中途关闭时一律拒绝。',
   'botDefaults.triggerUserAuthGitCommitIdentity': 'Git 提交按本轮触发人署名',
