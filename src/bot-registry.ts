@@ -3276,13 +3276,9 @@ export function __testOnly_resetBotRegistry(): void {
   loadedConfigProvenance = undefined;
   registeredOncallConfigMtimeMs = null;
   oncallChatCache = null;
-  brandLabelCache = null;
+  rawBotEntriesCache = null;
   cachedLarkUploadHttpPool = undefined;
-  usageDisplayCache = null;
-  showUsageQuotaCache = null;
-  costDisplayCache = null;
   pricingOverridesCache = null;
-  replyStyleCache = null;
 }
 
 // Wire the i18n lookup so `localeForBot()` can resolve per-bot locale without
@@ -4174,10 +4170,77 @@ export function findOncallChatForAnyBot(chatId: string): OncallChat | undefined 
 
 // Per-bot brand label, mtime-cached for the disk fallback. Keyed by larkAppId →
 // the configured value (undefined when the bot has no brandLabel key).
-let brandLabelCache: { mtimeMs: number; map: Map<string, string | undefined> } | null = null;
-let usageDisplayCache: { mtimeMs: number; map: Map<string, UsageDisplayMode> } | null = null;
-let showUsageQuotaCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
-let costDisplayCache: { mtimeMs: number; map: Map<string, CostDisplayMode> } | null = null;
+type RawBotEntry = Record<string, unknown>;
+// Array-aligned raw entries (null for non-object slots) + appId → slot indices,
+// mtime-cached, so duplicate-appId rows keep their original BOTMUX_BOT_INDEX.
+let rawBotEntriesCache: {
+  path: string;
+  mtimeMs: number;
+  entries: Array<RawBotEntry | null>;
+  indicesByAppId: Map<string, number[]>;
+} | null = null;
+
+function readRawBotEntriesCached(path: string): NonNullable<typeof rawBotEntriesCache> {
+  const stat = statSync(path);
+  if (rawBotEntriesCache && rawBotEntriesCache.path === path && rawBotEntriesCache.mtimeMs === stat.mtimeMs) {
+    return rawBotEntriesCache;
+  }
+  const raw = JSON.parse(readFileSync(path, 'utf-8'));
+  const entries: Array<RawBotEntry | null> = [];
+  const indicesByAppId = new Map<string, number[]>();
+  if (Array.isArray(raw)) {
+    raw.forEach((e, i) => {
+      if (e && typeof e === 'object' && !Array.isArray(e)) {
+        entries.push(e as RawBotEntry);
+        const id = (e as RawBotEntry).larkAppId;
+        if (typeof id === 'string') {
+          const list = indicesByAppId.get(id);
+          if (list) list.push(i); else indicesByAppId.set(id, [i]);
+        }
+      } else {
+        entries.push(null);
+      }
+    });
+  }
+  rawBotEntriesCache = { path, mtimeMs: stat.mtimeMs, entries, indicesByAppId };
+  return rawBotEntriesCache;
+}
+
+/**
+ * A raw slot that `loadBotConfigs()` would actually register. The indexed path
+ * still trusts the exact slot; this filter only resolves the unindexed fallback,
+ * where pending activation markers and retired CLIs must not count as candidates.
+ */
+function isRunnableDiskBotEntry(entry: RawBotEntry | null): boolean {
+  if (!entry || isBotEntryDisabled(entry)) return false;
+  if (retiredCli(entry.cliId)) return false;
+  return entry.activationPending !== true
+    && entry.activationDeactivating === undefined
+    && entry.activationStarting === undefined
+    && entry.activationCommitted === undefined;
+}
+
+/**
+ * Pick THE running bots.json row for `larkAppId` from disk. Duplicate appId rows
+ * are legal (hosted/direct, disabled slots), so the authority is the original
+ * array slot `BOTMUX_BOT_INDEX`. Without a usable index (CLI panes strip it) only
+ * a single runnable matching row is trusted; several runnable rows are ambiguous
+ * and return undefined so callers fall back to the own-appId env snapshot.
+ * Throws on unreadable / unparsable files (callers treat that as "no disk").
+ */
+function selectDiskBotEntry(path: string, larkAppId: string): RawBotEntry | undefined {
+  const { entries, indicesByAppId } = readRawBotEntriesCached(path);
+  const indices = indicesByAppId.get(larkAppId);
+  if (!indices) return undefined;
+  const rawIndex = process.env.BOTMUX_BOT_INDEX;
+  if (rawIndex !== undefined && /^\d+$/.test(rawIndex)) {
+    const idx = Number(rawIndex);
+    if (indices.includes(idx)) return entries[idx] ?? undefined;
+  }
+  const runnable = indices.filter(i => isRunnableDiskBotEntry(entries[i]));
+  return runnable.length === 1 ? entries[runnable[0]!]! : undefined;
+}
+
 interface PricingDiskEntry {
   appId: string | undefined;
   /** Mirrors the rows `loadBotConfigs` actually starts: not disabled, not a
@@ -4195,7 +4258,7 @@ let pricingOverridesCache: {
   entries: PricingDiskEntry[];
   byAppId: Map<string, number[]>;
 } | null = null;
-let replyStyleCache: { mtimeMs: number; map: Map<string, ReplyStyleConfig | undefined> } | null = null;
+
 
 /** Default ON: only an explicit `false` hides the 5h / 7d quota segments. */
 export function normalizeShowUsageQuota(entry?: { showUsageQuota?: unknown }): boolean {
@@ -4280,26 +4343,12 @@ export function resolveBrandLabel(larkAppId: string): string | undefined {
   const path = loadedConfigPath ?? botsConfigDiskPath();
   if (!path) return undefined;
   try {
-    const stat = statSync(path);
-    if (!brandLabelCache || brandLabelCache.mtimeMs !== stat.mtimeMs) {
-      const raw = JSON.parse(readFileSync(path, 'utf-8'));
-      const map = new Map<string, string | undefined>();
-      if (Array.isArray(raw)) {
-        for (const e of raw) {
-          if (e && typeof e.larkAppId === 'string') {
-            map.set(e.larkAppId, typeof e.brandLabel === 'string' ? e.brandLabel : undefined);
-          }
-        }
-      }
-      brandLabelCache = { mtimeMs: stat.mtimeMs, map };
-    }
-    return brandLabelCache.map.get(larkAppId);
+    const entry = selectDiskBotEntry(path, larkAppId);
+    return typeof entry?.brandLabel === 'string' ? entry.brandLabel : undefined;
   } catch {
     return undefined;
   }
 }
-
-let hideLocalAddressesCache: { mtimeMs: number; map: Map<string, boolean> } | null = null;
 
 /**
  * Whether the bot keeps development-host addresses out of its Lark replies
@@ -4313,19 +4362,8 @@ export function resolveHideLocalAddresses(larkAppId: string): boolean {
   const path = loadedConfigPath ?? botsConfigDiskPath();
   if (path) {
     try {
-      const stat = statSync(path);
-      if (!hideLocalAddressesCache || hideLocalAddressesCache.mtimeMs !== stat.mtimeMs) {
-        const raw = JSON.parse(readFileSync(path, 'utf-8'));
-        const map = new Map<string, boolean>();
-        if (Array.isArray(raw)) {
-          for (const entry of raw) {
-            if (entry && typeof entry.larkAppId === 'string') map.set(entry.larkAppId, entry.hideLocalAddresses === true);
-          }
-        }
-        hideLocalAddressesCache = { mtimeMs: stat.mtimeMs, map };
-      }
-      const configured = hideLocalAddressesCache.map.get(larkAppId);
-      if (configured !== undefined) return configured;
+      const entry = selectDiskBotEntry(path, larkAppId);
+      if (entry) return entry.hideLocalAddresses === true;
     } catch { /* isolated send: disk is intentionally unreadable */ }
   }
   return process.env.BOTMUX_LARK_APP_ID === larkAppId && process.env[HIDE_LOCAL_ADDRESSES_ENV] === '1';
@@ -4349,20 +4387,8 @@ export function resolveUsageDisplay(larkAppId: string): UsageDisplayMode {
   const path = loadedConfigPath ?? botsConfigDiskPath();
   if (!path) return DEFAULT_USAGE_DISPLAY;
   try {
-    const stat = statSync(path);
-    if (!usageDisplayCache || usageDisplayCache.mtimeMs !== stat.mtimeMs) {
-      const raw = JSON.parse(readFileSync(path, 'utf-8'));
-      const map = new Map<string, UsageDisplayMode>();
-      if (Array.isArray(raw)) {
-        for (const entry of raw) {
-          if (entry && typeof entry.larkAppId === 'string') {
-            map.set(entry.larkAppId, normalizeUsageDisplay(entry));
-          }
-        }
-      }
-      usageDisplayCache = { mtimeMs: stat.mtimeMs, map };
-    }
-    return usageDisplayCache.map.get(larkAppId) ?? DEFAULT_USAGE_DISPLAY;
+    const entry = selectDiskBotEntry(path, larkAppId);
+    return entry ? normalizeUsageDisplay(entry) : DEFAULT_USAGE_DISPLAY;
   } catch {
     return DEFAULT_USAGE_DISPLAY;
   }
@@ -4380,21 +4406,8 @@ export function resolveShowUsageQuota(larkAppId: string): boolean {
   const path = loadedConfigPath ?? botsConfigDiskPath();
   if (path) {
     try {
-      const stat = statSync(path);
-      if (!showUsageQuotaCache || showUsageQuotaCache.mtimeMs !== stat.mtimeMs) {
-        const raw = JSON.parse(readFileSync(path, 'utf-8'));
-        const map = new Map<string, boolean>();
-        if (Array.isArray(raw)) {
-          for (const entry of raw) {
-            if (entry && typeof entry.larkAppId === 'string') {
-              map.set(entry.larkAppId, normalizeShowUsageQuota(entry));
-            }
-          }
-        }
-        showUsageQuotaCache = { mtimeMs: stat.mtimeMs, map };
-      }
-      const configured = showUsageQuotaCache.map.get(larkAppId);
-      if (configured !== undefined) return configured;
+      const entry = selectDiskBotEntry(path, larkAppId);
+      if (entry) return normalizeShowUsageQuota(entry);
     } catch { /* isolated send: disk is intentionally unreadable */ }
   }
   if (process.env.BOTMUX_LARK_APP_ID === larkAppId
@@ -4416,21 +4429,8 @@ export function resolveCostDisplay(larkAppId: string): CostDisplayMode {
   const path = loadedConfigPath ?? botsConfigDiskPath();
   if (path) {
     try {
-      const stat = statSync(path);
-      if (!costDisplayCache || costDisplayCache.mtimeMs !== stat.mtimeMs) {
-        const raw = JSON.parse(readFileSync(path, 'utf-8'));
-        const map = new Map<string, CostDisplayMode>();
-        if (Array.isArray(raw)) {
-          for (const entry of raw) {
-            if (entry && typeof entry.larkAppId === 'string') {
-              map.set(entry.larkAppId, normalizeCostDisplay(entry));
-            }
-          }
-        }
-        costDisplayCache = { mtimeMs: stat.mtimeMs, map };
-      }
-      const configured = costDisplayCache.map.get(larkAppId);
-      if (configured !== undefined) return configured;
+      const entry = selectDiskBotEntry(path, larkAppId);
+      if (entry) return normalizeCostDisplay(entry);
     } catch { /* isolated send: disk is intentionally unreadable */ }
   }
   if (process.env.BOTMUX_LARK_APP_ID === larkAppId
@@ -4600,20 +4600,8 @@ export function resolveReplyStyleConfig(larkAppId: string): ReplyStyleConfig | u
   const path = loadedConfigPath ?? botsConfigDiskPath();
   if (!path) return undefined;
   try {
-    const stat = statSync(path);
-    if (!replyStyleCache || replyStyleCache.mtimeMs !== stat.mtimeMs) {
-      const raw = JSON.parse(readFileSync(path, 'utf-8'));
-      const map = new Map<string, ReplyStyleConfig | undefined>();
-      if (Array.isArray(raw)) {
-        for (const entry of raw) {
-          if (entry && typeof entry.larkAppId === 'string') {
-            map.set(entry.larkAppId, normalizeReplyStyleConfig(entry.replyStyle).config);
-          }
-        }
-      }
-      replyStyleCache = { mtimeMs: stat.mtimeMs, map };
-    }
-    return replyStyleCache.map.get(larkAppId);
+    const entry = selectDiskBotEntry(path, larkAppId);
+    return entry ? normalizeReplyStyleConfig(entry.replyStyle).config : undefined;
   } catch {
     return undefined;
   }
@@ -6495,11 +6483,8 @@ export function resolveReplyFooterPreferences(larkAppId: string): ReplyFooterPre
   const path = loadedConfigPath ?? botsConfigDiskPath();
   if (path) {
     try {
-      const entries = JSON.parse(readFileSync(path, 'utf-8'));
-      if (Array.isArray(entries)) {
-        const entry = entries.find(e => e?.larkAppId === larkAppId);
-        if (entry) return normalizeReplyFooter(entry);
-      }
+      const entry = selectDiskBotEntry(path, larkAppId);
+      if (entry) return normalizeReplyFooter(entry);
     } catch { /* isolated send: disk is intentionally unreadable */ }
   }
   if (process.env.BOTMUX_LARK_APP_ID === larkAppId) {
