@@ -53,6 +53,21 @@ export class Aggregator {
   private sessions = new Map<string, Row>();
   private schedules = new Map<string, Sched>();
   private listeners = new Set<(e: DashboardEvent & { larkAppId: string }) => void>();
+  /** Monotonic observation clock shared by snapshot request starts and live
+   *  writes. Each row stores the sequence of the newest observation applied to
+   *  it, so responses can be ordered by request start rather than completion. */
+  private rowObservationSeq = 0;
+  private rowObservations = new Map<string, number>();
+
+  private noteRowObservation(sessionId: string): void {
+    this.rowObservations.set(sessionId, ++this.rowObservationSeq);
+  }
+
+  /** Allocate a snapshot request's sequence BEFORE its slow read starts. Pass
+   *  it back to {@link hydrateSessions} to arbitrate the response per row. */
+  sessionObservationSnapshot(): number {
+    return ++this.rowObservationSeq;
+  }
 
   applyEvent(larkAppId: string, ev: DashboardEvent): void {
     let emitted = ev;
@@ -61,6 +76,7 @@ export class Aggregator {
         const r = ev.body.session as Row;
         const next = mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId);
         this.sessions.set(r.sessionId, next);
+        this.noteRowObservation(r.sessionId);
         emitted = { ...ev, body: { session: next } };
         break;
       }
@@ -77,6 +93,7 @@ export class Aggregator {
             patch.workspace = null;
           }
           this.sessions.set(ev.body.sessionId, mergeSessionPatch(cur, patch));
+          this.noteRowObservation(ev.body.sessionId);
           emitted = { ...ev, body: { ...ev.body, patch } };
         }
         break;
@@ -92,6 +109,7 @@ export class Aggregator {
             qoderModeBypassBlocked: null,
             qoderAvailableCommands: null,
           }));
+          this.noteRowObservation(ev.body.sessionId);
         }
         break;
       }
@@ -120,10 +138,20 @@ export class Aggregator {
     }
   }
 
-  /** Bulk-load on dashboard start before SSE catches up. Idempotent. */
-  hydrateSessions(larkAppId: string, rows: Row[]): void {
+  /** Bulk-load on dashboard start before SSE catches up. Idempotent.
+   *
+   *  `requestSeq` comes from {@link sessionObservationSnapshot} BEFORE the read
+   *  that produced `rows`. A row with a newer watermark — from a live event or
+   *  a later-started snapshot — is kept; other rows apply at this request's
+   *  start sequence. Snapshot writes never allocate a fresh completion-time
+   *  sequence, so response order cannot invert request order (#6270). */
+  hydrateSessions(larkAppId: string, rows: Row[], requestSeq?: number): void {
+    const snapshotSeq = requestSeq ?? ++this.rowObservationSeq;
     for (const r of rows) {
-      this.sessions.set(r.sessionId, mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId));
+      if ((this.rowObservations.get(r.sessionId) ?? 0) > snapshotSeq) continue;
+      const next = mergeSpawnedRow(this.sessions.get(r.sessionId), r, larkAppId);
+      this.sessions.set(r.sessionId, next);
+      this.rowObservations.set(r.sessionId, snapshotSeq);
     }
   }
   /**
