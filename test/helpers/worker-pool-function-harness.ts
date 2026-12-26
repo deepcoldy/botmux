@@ -42,6 +42,7 @@ import { recordSubstituteRouteReply } from '../../src/services/substitute-route-
 import { substituteOwnerDeliveryDecision } from '../../src/core/reply-target.js';
 import { sendSubstituteOwnerFinal, SubstituteOwnerSendError } from '../../src/core/substitute-owner-reply.js';
 import { hasProtectedSessionMutationOwnership, protectedSessionMutationReasons } from '../../src/core/session-mutation-guard.js';
+import { hasRecoverableActivationHead } from '../../src/core/deferred-schedule-settlement.js';
 import { parseScheduledTurnId } from '../../src/core/scheduled-turn-provenance.js';
 import { isProviderRecoveryCli } from '../../src/services/provider-recovery-policy.js';
 import { hasStructuredBridgeTurnTerminal } from '../../src/services/turn-terminal-capability.js';
@@ -181,6 +182,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
   if (key === 'resetStartingCardHealth') return resetStartingCardHealth;
   if (key === 'hasProtectedSessionMutationOwnership') return hasProtectedSessionMutationOwnership;
   if (key === 'protectedSessionMutationReasons') return protectedSessionMutationReasons;
+  if (key === 'hasRecoverableActivationHead') return hasRecoverableActivationHead;
   if (key === 'isStructuredNoticeProtocolMessage') return isStructuredNoticeProtocolMessage;
   if (key === 'cancelAntigravityRotationReplay') return cancelAntigravityRotationReplay;
   if (key === 'clearInFlightAntigravityRotation') return clearInFlightAntigravityRotation;
@@ -352,7 +354,7 @@ function resolvePoolDependency(scope: Record<string, any>, key: string | symbol)
     'hasUnsettledAcceptedInput',
     'requiredReplyCotHoldKey', 'settleRequiredReplyBackground', 'settleRequiredReplyCotMessage', 'finalOutputPolicyTurnId',
     'failRequiredReplyCotHolds', 'clearWorkerRuntimeProvenance', 'clearDedupReconcileRetryTimer',
-    'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard',
+    'hasInstallChangeMutationOwnership', 'hasInstallChangeSuspendGuard', 'replacementStartReadiness',
     'canSafelyReplaceIdleWorker', 'isWorkerReadyForSuspend',
     'scheduledRunForWorker', 'scheduledRunsForWorker', 'scheduledRunTriggerForWorker', 'settleScheduledRunBinding', 'observeCapacity', 'flushCapacityObservations', 'rejectDutyWaiter',
     'publishExecutionCapacityProjection',

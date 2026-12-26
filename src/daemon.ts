@@ -131,7 +131,7 @@ import { releaseExplicitAskHandoff, hasExplicitAskHandoff, hydrateLegacyExplicit
 import { createAskOwnerResolver, hasBotOriginEvidence } from './core/ask-owner-answer.js';
 import { createExplicitAskContinuation, explicitAskRecoveryRequest, explicitAskOriginIsLive, explicitAskRetirementBound, explicitAskSessionBound } from './core/explicit-ask-continuation.js';
 import { createManagedAskControl, parseManagedAskControl } from './core/managed-ask-control.js';
-import { canSafelyReclaimWorkerForInstallChange, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
+import { canSafelyReclaimWorkerForInstallChange, replacementStartReadiness, suspendWorkerAsync, cancelQueuedWorkerTurn } from './core/worker-pool.js';
 import { execFileSync, type ChildProcess } from 'node:child_process';
 import { SHARED_ROUTE, assertReplayWindow, createSharedRun, effectId, listSharedRuns, mergeSharedErrorObservation, normalizeObservedError, normalizeSharedFailure, recordSharedReport, readSharedReport, sharedView, sharedKey, sharedEffectLock, sharedLaunchId, sharedRow, sharedSpec, sharedStatus, sharedTransaction } from './core/shared-dispatch.js';
 import { projectSharedRun } from './services/shared-dispatch-projection.js';
@@ -27756,16 +27756,7 @@ function startReplacementRuntimeAfterReclaim(ds: DaemonSession, promotedJournalR
   if (traexReplacementStartInFlight.has(sessionId)) return;
   if (findActiveBySessionId(sessionId) !== ds) return;
   if (ds.worker && !ds.worker.killed) return;
-  if (ds.initialStartClaimToken !== undefined) return;
-  const hasParked = (ds.session.queuedActivationTail ?? [])
-    .some(entry => entry.ownerRuntime === 'new');
-  const hasPromotedJournal = promotedJournalRecovery && ds.session.queuedActivationPending === true
-    && ds.session.queuedActivationInput !== undefined
-    && !ds.activationCancellationPending
-    && hasRecoverableActivationHead(ds.session);
-  // Worker-exit promotion sets initialStartPending without a claim token. It is
-  // the journal we are explicitly recovering, not a competing start.
-  if (ds.initialStartPending && !hasPromotedJournal) return;
+  const { hasParked, hasPromotedJournal } = replacementStartReadiness(ds, promotedJournalRecovery);
   if (!hasParked && !hasPromotedJournal) return;
 
   const token = randomUUID();
