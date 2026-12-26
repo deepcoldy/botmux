@@ -463,8 +463,11 @@ describe('dispatch launch operation store', () => {
       const ownerHash = createHash('sha256').update('cli_target').digest('hex');
       const legacyDir = join(dataDir, 'dispatch-launch', 'operations', ownerHash);
       const extendedDir = join(dataDir, 'dispatch-launch', 'operations-v2', ownerHash, 'extended');
-      expect(syncSpy).toHaveBeenCalledWith(legacyDir);
       expect(syncSpy).toHaveBeenCalledWith(extendedDir);
+      expect(syncSpy).toHaveBeenCalledWith(legacyDir);
+      // Target entry must be durable before the source deletion is synced.
+      expect(syncSpy.mock.calls[0]?.[0]).toBe(extendedDir);
+      expect(syncSpy.mock.calls[1]?.[0]).toBe(legacyDir);
     } finally {
       syncSpy.mockRestore();
     }
