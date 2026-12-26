@@ -623,7 +623,8 @@ import { isInvalidUserResourceLarkError } from '../im/lark/lark-errors.js';
 import { getLarkGatePriorAttemptErrors, isRetryableLarkError } from '../im/lark/api-gate.js';
 import { estimateRemoteTokensCostUsd, resolveCardCost, resolveCardPricingConfig, resolvePricingConfig, type PricingOverrides } from '../services/model-pricing.js';
 import type { BotConfig } from '../bot-registry.js';
-import { RestartCoordinator, prepareWorkerStartWithRestartReconciliation, type RestartObserver, type RestartSource } from './restart-coordinator.js';
+import { StartingWorkerControls } from './starting-worker-controls.js';
+import { RestartCoordinator, prepareWorkerStartWithRestartReconciliation, type RestartObserver, type RestartObserverStatus, type RestartSource } from './restart-coordinator.js';
 import { AntigravityEligibilityDaemonRecovery } from '../services/antigravity-eligibility-recovery.js';
 import { runtimeBuildIdentity } from '../utils/runtime-build-id.js';
 import { applySessionOwnerEnv, scrubWorkflowWorkerEnv } from '../utils/child-env.js';
@@ -15262,6 +15263,27 @@ export function requestSessionRestart(
   if (observer.source !== 'eligibility_recovery') {
     ds.antigravityEligibilityRecovery?.cancel('superseded');
   }
+  const starting = ds.startingWorker;
+  if (starting && starting.worker === ds.worker && !isSessionRestartInFlight(ds)
+    && (observer.source === 'slash' || observer.source === 'card' || observer.source === 'dashboard')) {
+    // 同一个会话进程上等着的几次点击合成一次重启，也共用一张状态卡。
+    const attemptId = `starting-${ds.workerGeneration ?? 0}`;
+    let told: Promise<unknown> = Promise.resolve();
+    const tell = (status: RestartObserverStatus): Promise<void> => {
+      told = told.then(() => observer.notify(status, attemptId)).catch(() => {});
+      return told as Promise<void>;
+    };
+    void tell('in_progress');
+    starting.hold(() => {
+      const relay: RestartObserver = {
+        source: observer.source,
+        notify: status => status === 'in_progress' ? undefined : tell(status),
+      };
+      if (!requestSessionRestart(ds, relay, opts)) void tell('failed');
+    }, () => { void tell('failed'); });
+    logger.info(`[${tag(ds)}] Restart held until the starting worker is ready`);
+    return { attemptId, joined: false };
+  }
   const start: { failure?: { error: unknown } } = {};
   const cwdMove = opts.updateWorkingDir ? { updateWorkingDir: opts.updateWorkingDir } : {};
   let settingAttempt: string | undefined;
@@ -23416,6 +23438,7 @@ function sendOrdinaryImDeliveryTracked(
     transportConfirmed: false,
   };
   pendingOrdinaryImDeliveries.set(key, record);
+  if (ds.startingWorker?.worker === worker) ds.startingWorker.noteInput(turnId);
   onIpcDispatchAttempted?.();
   return sendOrdinaryImDeliveryAttempt(record);
 }
@@ -23872,6 +23895,13 @@ export function sendCodexAppBtw(
 }
 /** Route user/automation input through the transfer fence. Messages accepted
  * during detach are replayed byte-for-byte to the replacement generation. */
+function notifyHeldStopLost(ds: DaemonSession): void {
+  if (ds.session.status !== 'active' || !callbacks) return;
+  const content = tr('cmd.stop.not_delivered', undefined, botLocale(getBot(ds.larkAppId).config));
+  void callbacks.sessionReply(sessionAnchorId(ds), content, 'text', ds.larkAppId, undefined, { sourceSessionId: ds.session.sessionId })
+    .catch(error => logger.warn(`[${tag(ds)}] Could not report the undelivered stop: ${String(error)}`));
+}
+
 export function sendWorkerSessionInput(
   ds: DaemonSession,
   message: TransferBufferedInput,
@@ -23933,6 +23963,19 @@ export function sendWorkerSessionInput(
   const snapshot = delivery?.snapshot;
   const worker = snapshot ? snapshot.worker : ds.worker;
   if (!worker || worker.killed) return false;
+  if (isStopAction && ds.startingWorker?.worker === worker) {
+    ds.startingWorker.hold(
+      later => {
+        const stop = !message.stopTurnId && later.length > 0 ? { ...message, laterTurnIds: later } : message;
+        if (!sendWorkerSessionInput(ds, stop, deliveryOrCallback)) notifyHeldStopLost(ds);
+      },
+      () => notifyHeldStopLost(ds),
+      message.stopTurnId ? `${message.key}:${message.stopTurnId}` : message.key,
+    );
+    logger.info(`[${tag(ds)}] Stop held until the starting worker is ready`);
+    return true;
+  }
+  if ('turnId' in message && message.turnId && ds.startingWorker?.worker === worker) ds.startingWorker.noteInput(message.turnId);
   const generation = snapshot ? snapshot.generation : ds.workerGeneration ?? ds.session.workerGeneration ?? 0;
   const daemonGeneration = snapshot ? snapshot.daemonGeneration : ds.workerGeneration;
   const sessionGeneration = snapshot ? snapshot.sessionGeneration : ds.session.workerGeneration;
@@ -34741,6 +34784,8 @@ function setupWorkerHandlers(
   ) {
     throw new Error('worker generation reservation changed before IPC setup');
   }
+  const starting = startupState.ready || ds.workerReady !== false ? undefined : new StartingWorkerControls(worker);
+  ds.startingWorker = starting;
   ds.taskContinuationRpcProof = undefined;
   ds.codexAppInterruptTarget = undefined;
   ds.antigravityRotation = clearInFlightAntigravityRotation(ds.antigravityRotation);
@@ -38772,6 +38817,12 @@ function setupWorkerHandlers(
         const onWorkerReady = startupState.onWorkerReady;
         startupState.onWorkerReady = undefined;
         ds.workerReady = true;
+        ds.firstPromptPending = !msg.persistentReattach && !ds.cliReady && !isAdoptedActiveSession(ds);
+        if (starting && ds.startingWorker === starting) {
+          ds.startingWorker = undefined;
+          // 等这条 ready 处理完再做，重启会改掉它正在写的状态。
+          setImmediate(() => starting.settle('ready'));
+        }
         try { onWorkerReady?.(); }
         catch (error) {
           logger.error(`[${t}] Worker-ready callback failed: ${error instanceof Error ? error.message : String(error)}`);
@@ -39668,6 +39719,7 @@ function setupWorkerHandlers(
         // and wait for the NEXT set instead of trusting a stale `true`.
         const waitingBeforeReady = sessionWaiting(ds);
         ds.cliReady = true;
+        ds.firstPromptPending = false;
         ds.cliReadyGeneration = (ds.cliReadyGeneration ?? 0) + 1;
         if (ds.lastScreenStatus === 'interrupted' && !ds.cliStartupFailureReason) {
           ds.lastScreenStatus = 'idle';
@@ -48869,6 +48921,8 @@ function setupWorkerHandlers(
   });
 
   worker.on('exit', (code, signal) => {
+    if (ds.startingWorker === starting) ds.startingWorker = undefined;
+    starting?.settle('lost');
     discardPendingCapacityObserver(ds, worker);
     for (const ac of pendingTraexLoadReadAborts.values()) ac.abort();
     pendingTraexLoadReadAborts.clear();

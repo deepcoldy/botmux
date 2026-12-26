@@ -961,6 +961,8 @@ export const messages: Record<string, string> = {
   'cmd.personalSubstitute.resumed': '▶️ 已恢复本会话的个人替身本人代答；其它触发、静默和外群规则仍然生效。',
   'cmd.personalSubstitute.platform_p2p_unsupported': '当前分身通过 Bot 接收群消息，暂不支持个人私聊。可在管理台将收件来源改为独立收件插件，并保留平台发送。',
   'cmd.stop.sent': '⏹ 已发送停止信号（^C），会话保留',
+  'cmd.stop.waiting': '⏳ 会话还在启动：当前这条会撤下、不再执行；已经交给 CLI 的，等它开跑就停',
+  'cmd.stop.not_delivered': '⚠️ 会话没有启动成功，刚才的停止没有执行',
   'cmd.stop.fork_pending': '分叉仍在初始化，停止信号尚未发送。请等待分叉完成，或用 /close 取消这个新会话；原会话会保留。',
   'cmd.stop.unsupported': '⚠️ 当前 CLI 模式不支持 /stop（实验性 RPC 输入 / 远程后端），请用 /close 关闭会话',
   'cmd.stop.app_delivered': '⏹ Codex 已接受中断请求，会话保留。',
