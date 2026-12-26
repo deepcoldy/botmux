@@ -997,21 +997,28 @@ export function SessionsTableBase(props: {
       if (columnsMenuRef.current) columnsMenuRef.current.open = false;
       return;
     }
+    const hasHigherOverlay = () => Array.from(document.querySelectorAll('dialog[open], [role="dialog"]')).some(element => {
+      if (!(element instanceof HTMLElement)) return false;
+      const style = window.getComputedStyle(element);
+      return style.display !== 'none' && style.visibility !== 'hidden' && element.getClientRects().length > 0;
+    });
     const onPointerDown = (event: PointerEvent) => {
       const menu = columnsMenuRef.current;
-      if (!menu?.open) return;
+      if (!menu?.open || hasHigherOverlay()) return;
       if (event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
     };
     const onKeyDown = (event: KeyboardEvent) => {
       const menu = columnsMenuRef.current;
-      if (event.key !== 'Escape' || !menu?.open) return;
+      if (event.key !== 'Escape' || !menu?.open || hasHigherOverlay()) return;
       menu.open = false;
       menu.querySelector('summary')?.focus();
     };
     const onFocusOut = (event: FocusEvent) => {
       const menu = columnsMenuRef.current;
       const next = event.relatedTarget;
-      if (menu?.open && !(next instanceof Node && menu.contains(next))) menu.open = false;
+      // Clicking non-focusable content inside the menu can produce null
+      // relatedTarget; pointerdown already handles those internal clicks.
+      if (menu?.open && next instanceof Node && !menu.contains(next)) menu.open = false;
     };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown);

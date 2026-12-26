@@ -253,6 +253,48 @@ describe('sessions page full-height layout in Chromium', () => {
     }
   });
 
+  it('keeps the columns menu open when clicking non-focusable content inside it', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      await menu.locator('summary').click();
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+
+      await menu.locator('.session-table-columns-header span').click();
+      expect(await isOpen()).toBe(true);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('lets the higher idle cleanup overlay own Escape when the columns menu opens later', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      const cleanup = page.locator('.idle-cleanup-pop[role="dialog"]');
+
+      await page.locator('#idle-cleanup-run').focus();
+      await page.keyboard.press('Enter');
+      await cleanup.waitFor({ state: 'visible' });
+
+      await menu.locator('summary').focus();
+      await page.keyboard.press('Enter');
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+      expect(await isOpen()).toBe(true);
+
+      await page.keyboard.press('Escape');
+      await cleanup.waitFor({ state: 'hidden' });
+      expect(await isOpen()).toBe(true);
+
+      await page.keyboard.press('Escape');
+      await expect.poll(isOpen).toBe(false);
+    } finally {
+      await context.close();
+    }
+  });
+
   for (const view of ['kanban', 'table'] as const) {
     it(`${view} combines independent scope and task choices, with linked chips and zero-result recovery`, async () => {
       const sample = [
