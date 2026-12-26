@@ -245,6 +245,20 @@ function normalizedTargets(targets: SubstituteTarget[]): SubstituteTarget[] {
 /** Build the complete known config. Null targets and blank command overrides
  * are intentional wire values: the settings writer removes those persisted
  * fields after merging, so omission would incorrectly retain the old value. */
+function activeHoursForSave(
+  hours: NonNullable<PersonalSubstituteSettingsValue['activeHours']>,
+): NonNullable<PersonalSubstituteSaveConfig['activeHours']> {
+  return {
+    enabled: hours.enabled,
+    start: hours.start,
+    end: hours.end,
+    ...(hours.weekendAllDay !== undefined ? { weekendAllDay: hours.weekendAllDay } : {}),
+    ...(hours.additional?.length ? {
+      additional: hours.additional.map(({ start, end }) => ({ start, end })),
+    } : {}),
+  };
+}
+
 export function personalSubstituteConfigForSave(
   value: PersonalSubstituteSettingsValue,
   ownerPresencePauseMinutes = value.ownerPresencePauseMinutes,
@@ -254,7 +268,7 @@ export function personalSubstituteConfigForSave(
     transport: value.transport,
     targetBotAppId: value.targetBotAppId,
     enableGroup: value.enableGroup,
-    ...(value.activeHours && { activeHours: value.activeHours }),
+    ...(value.activeHours && { activeHours: activeHoursForSave(value.activeHours) }),
     enableDm: value.enableDm,
     chatScope: value.chatScope,
     chats: normalizedList(value.chats),
