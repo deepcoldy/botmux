@@ -4,6 +4,12 @@ import { WecomDashboard } from './dashboard/wecom/index.js';
 import { detectLegacyDingtalkConfig } from './core/dingtalk-migration.js';
 import { selectSessionPage } from './dashboard/session-pagination.js';
 import {
+  compactSessionRows,
+  filterSessionRows,
+  parseSessionListQuery,
+  selectTopSessions,
+} from './dashboard/session-compact.js';
+import {
   acceptsPackedSessionPage,
   packSessionRows,
   projectSessionRowsForList,
@@ -6348,9 +6354,14 @@ const server = createServer(async (req, res) => {
         ...(dingtalkLegacyMigration !== 'absent' ? { dingtalkLegacyMigration } : {}),
       };
       const rows=merged.sessions;
+      // Opt-in compact projection / status-bot filtering / activity-ranked
+      // limit. Absent parameters leave `rows` and every downstream step on
+      // the legacy path unchanged.
+      const sessionListQuery = parseSessionListQuery(url.searchParams);
+      const scopedRows = filterSessionRows(rows, sessionListQuery);
       let page: ReturnType<typeof selectSessionPage<(typeof rows)[number]>>;
       try {
-        page = selectSessionPage(rows, url.searchParams, {
+        page = selectSessionPage(scopedRows, url.searchParams, {
           includePrivateTitles: sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench',
           searchText: row => [
             typeof row.larkAppId === 'string' ? nameOf(row.larkAppId) : undefined,
@@ -6358,7 +6369,7 @@ const server = createServer(async (req, res) => {
           ],
         });
         if (url.searchParams.get('view') === 'content') {
-          page = await sessionContentSearch(url.searchParams.get('q') ?? '', sessionBoardAudience, rows);
+          page = await sessionContentSearch(url.searchParams.get('q') ?? '', sessionBoardAudience, scopedRows);
         }
       } catch (error) { return jsonRes(res, 400, {ok:false,error:error instanceof Error ? error.message : 'invalid_session_page'}); }
       const larkRows = page.sessions.filter(row=>row.provider!=='wecom') as ReturnType<typeof aggregator.getSessions>;
@@ -6384,7 +6395,18 @@ const server = createServer(async (req, res) => {
         && (sessionBoardAudience === 'management' || sessionBoardAudience === 'workbench')
         ? currentTitleMode() : undefined;
       const view = url.searchParams.get('view');
-      const listRows = projectSessionRowsForList(attachSessionTaskStatus(sessions, includeTaskStatus), view);
+      let listRows = projectSessionRowsForList(attachSessionTaskStatus(sessions, includeTaskStatus), view);
+      let sessionTotal: number | undefined;
+      let sessionTruncated: boolean | undefined;
+      if (sessionListQuery.limit !== null) {
+        const top = selectTopSessions(listRows, sessionListQuery.limit);
+        listRows = top.sessions;
+        sessionTotal = top.total;
+        sessionTruncated = top.truncated;
+      }
+      if (sessionListQuery.compact) {
+        listRows = compactSessionRows(listRows, sessionBoardAudience) as typeof listRows;
+      }
       const packed = acceptsPackedSessionPage(req.headers.accept) && (view === 'board' || view === 'closed')
         ? packSessionRows(listRows)
         : undefined;
@@ -6393,6 +6415,7 @@ const server = createServer(async (req, res) => {
         ...page,
         ...providerFields,
         sessionTitleMode,
+        ...(sessionTotal !== undefined ? { total: sessionTotal, truncated: sessionTruncated } : {}),
         ...(packed ? { sessionFields: packed.sessionFields, sessionStrings: packed.sessionStrings } : {}),
         sessions: packed ? packed.sessions : listRows,
       });
