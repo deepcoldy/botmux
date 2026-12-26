@@ -2793,6 +2793,8 @@ export interface BotConfig extends Partial<MermaidSettings>, WorkflowHumanGatePo
   silentTurnReactions?: boolean;
   /** Omit the ordinary successful Feishu session-resume receipt. */
   suppressResumeSuccessNotice?: boolean;
+  /** Keep Dashboard session restart status out of Feishu chats. */
+  suppressDashboardRestartNotice?: boolean;
   /** Hide the working directory in closed cards, including cleanup results. Default off. */
   hideClosedCardWorkingDir?: boolean;
   /** Hide terminal resume commands in closed cards; Resume remains available. Default off. */
@@ -6228,6 +6230,7 @@ export function parseBotConfigsFromText(jsonText: string): BotConfig[] {
         : undefined,
       silentTurnReactions: entry.silentTurnReactions === true || undefined,
       suppressResumeSuccessNotice: entry.suppressResumeSuccessNotice === true || undefined,
+      suppressDashboardRestartNotice: entry.suppressDashboardRestartNotice === true || undefined,
       hideClosedCardWorkingDir: entry.hideClosedCardWorkingDir === true || undefined,
       hideClosedCardResumeCommand: entry.hideClosedCardResumeCommand === true || undefined,
       receivedReactionEmoji: typeof entry.receivedReactionEmoji === 'string' && entry.receivedReactionEmoji.trim()
