@@ -219,6 +219,12 @@ describe('desktop capacity recovery is bounded and non-destructive', () => {
 
   it('runs exactly one fallback only for desktop cancelled after a successful npm/CLI release', () => {
     expect(jobRuns('desktop-retry', { results: cancelled })).toBe(true);
+    // GitHub applies the implicit success() check unless a status function is
+    // present; the expression evaluator in jobRuns does not model that platform
+    // behavior, so pin the opt-out structurally (same guard as
+    // refresh-desktop-assets). Removing !cancelled() would make the scheduler
+    // skip this job after the cancelled desktop need.
+    expect(jobs['desktop-retry'].if).toContain('!cancelled()');
     expect(jobs['desktop-retry']['runs-on']).toBe('macos-26');
     expect(jobs['desktop-retry'].environment).toBe('macos-signing');
     expect(JSON.stringify(jobs['desktop-retry'].steps)).not.toContain('prepare-macos-desktop-binaries.sh');
