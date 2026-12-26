@@ -207,35 +207,7 @@ describe('sessions page full-height layout in Chromium', () => {
     });
   }
 
-  it('keeps the columns menu open while Escape closes the details drawer', async () => {
-    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
-    try {
-      const menu = page.locator('.session-table-columns-menu');
-      const trigger = menu.locator('summary');
-      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
-      await trigger.click();
-      await menu.getByRole('menu').waitFor({ state: 'visible' });
-
-      const detailsButton = page.locator('#sessions-table tbody tr[data-id] button.open').first();
-      await detailsButton.focus();
-      await page.keyboard.press('Enter');
-      const drawer = page.locator('#drawer');
-      await drawer.waitFor({ state: 'visible' });
-      expect(await isOpen()).toBe(true);
-
-      await page.keyboard.press('Escape');
-      await drawer.waitFor({ state: 'hidden' });
-      expect(await isOpen()).toBe(true);
-
-      await page.keyboard.press('Escape');
-      await expect.poll(isOpen).toBe(false);
-      expect(await trigger.evaluate(element => element === document.activeElement)).toBe(true);
-    } finally {
-      await context.close();
-    }
-  });
-
-  it('keeps the columns menu open when the details drawer is closed with a pointer', async () => {
+  it('closes the columns menu before keyboard-opened details drawer handles Escape', async () => {
     const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
     try {
       const menu = page.locator('.session-table-columns-menu');
@@ -243,15 +215,39 @@ describe('sessions page full-height layout in Chromium', () => {
       await menu.locator('summary').click();
       await menu.getByRole('menu').waitFor({ state: 'visible' });
 
-      await page.locator('#sessions-table tbody tr[data-id] button.open').first().focus();
+      const detailsButton = page.locator('#sessions-table tbody tr[data-id] button.open').first();
+      await detailsButton.focus();
+      expect(await isOpen()).toBe(false);
+
       await page.keyboard.press('Enter');
       const drawer = page.locator('#drawer');
       await drawer.waitFor({ state: 'visible' });
-      expect(await isOpen()).toBe(true);
-
-      await page.locator('#drawer-close').click();
+      await page.keyboard.press('Escape');
       await drawer.waitFor({ state: 'hidden' });
-      expect(await isOpen()).toBe(true);
+      expect(await isOpen()).toBe(false);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('closes the columns menu when keyboard focus moves to the idle cleanup trigger', async () => {
+    const { context, page } = await openSessions('table', 'none', rows.slice(0, 8), 1440, 'dark');
+    try {
+      const menu = page.locator('.session-table-columns-menu');
+      const isOpen = () => menu.evaluate(element => (element as HTMLDetailsElement).open);
+      await menu.locator('summary').click();
+      await menu.getByRole('menu').waitFor({ state: 'visible' });
+
+      await page.locator('#idle-cleanup-run').focus();
+      expect(await isOpen()).toBe(false);
+
+      await page.keyboard.press('Enter');
+      const popover = page.locator('.idle-cleanup-pop[role="dialog"]');
+      await popover.waitFor({ state: 'visible' });
+      await page.keyboard.press('Escape');
+      await popover.waitFor({ state: 'hidden' });
+      expect(await isOpen()).toBe(false);
+      expect(await page.evaluate(() => document.activeElement?.id)).toBe('idle-cleanup-run');
     } finally {
       await context.close();
     }

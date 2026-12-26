@@ -997,23 +997,29 @@ export function SessionsTableBase(props: {
       if (columnsMenuRef.current) columnsMenuRef.current.open = false;
       return;
     }
-    const hasOpenModal = () => Boolean(document.querySelector('dialog[open]'));
     const onPointerDown = (event: PointerEvent) => {
       const menu = columnsMenuRef.current;
-      if (!menu?.open || hasOpenModal()) return;
+      if (!menu?.open) return;
       if (event.target instanceof Node && !menu.contains(event.target)) menu.open = false;
     };
     const onKeyDown = (event: KeyboardEvent) => {
       const menu = columnsMenuRef.current;
-      if (event.key !== 'Escape' || !menu?.open || hasOpenModal()) return;
+      if (event.key !== 'Escape' || !menu?.open) return;
       menu.open = false;
       menu.querySelector('summary')?.focus();
     };
+    const onFocusOut = (event: FocusEvent) => {
+      const menu = columnsMenuRef.current;
+      const next = event.relatedTarget;
+      if (menu?.open && !(next instanceof Node && menu.contains(next))) menu.open = false;
+    };
     document.addEventListener('pointerdown', onPointerDown, true);
     document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('focusout', onFocusOut);
     return () => {
       document.removeEventListener('pointerdown', onPointerDown, true);
       document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('focusout', onFocusOut);
     };
   }, [props.hidden]);
 
