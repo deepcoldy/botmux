@@ -98,7 +98,8 @@ export const messages: Record<string, string> = {
   'terminal.status.unavailable.title': 'Terminal unavailable',
   'terminal.status.unavailable.detail': 'The session still exists, but its terminal service cannot be restored right now.',
   'terminal.status.suspended.title': 'Session suspended',
-  'terminal.status.suspended.detail': 'This session is suspended, and a read-only link does not wake it. Send a message in its Lark topic, or sign in and reopen the Web Terminal, to resume it.',
+  'terminal.status.suspended.wake': 'Wake session',
+  'terminal.status.suspended.waking': 'Waking…',
 
   // ─── Card buttons ────────────────────────────────────────────────────────
   'card.btn.execution_details': '📋 View execution details',
@@ -1537,6 +1538,7 @@ export const messages: Record<string, string> = {
   'config.label.foldBackgroundUpdates': 'Fold background waiting updates',
   'config.label.autoStartOnGroupJoin': 'Auto-start on join',
   'config.label.autoStartOnNewTopic': 'Auto-start on new topic',
+  'config.label.topicStartConfirm': 'Confirm new-topic startup',
   'config.label.defaultWorkingDirAutoWorktreeNotify': 'Auto-worktree progress notices',
   'config.label.chatManagerEnabled': 'Group manager (default responder)',
   'config.label.disableCliBypass': 'Disable bypass · safer',

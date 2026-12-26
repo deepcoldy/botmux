@@ -101,7 +101,8 @@ export const messages: Record<string, string> = {
   'terminal.status.unavailable.title': '终端暂不可用',
   'terminal.status.unavailable.detail': '会话仍然存在，但终端服务当前无法恢复。',
   'terminal.status.suspended.title': '会话已挂起',
-  'terminal.status.suspended.detail': '该会话当前已挂起，只读链接不会唤醒它。在飞书话题里发一条消息，或登录后重新打开 Web 终端，即可恢复会话。',
+  'terminal.status.suspended.wake': '唤醒会话',
+  'terminal.status.suspended.waking': '正在唤醒…',
 
   // ─── Card buttons ────────────────────────────────────────────────────────
   'card.btn.execution_details': '📋 查看执行明细',
@@ -1534,6 +1535,7 @@ export const messages: Record<string, string> = {
   'config.label.foldBackgroundUpdates': '折叠后台等待进展',
   'config.label.autoStartOnGroupJoin': '进群即开工',
   'config.label.autoStartOnNewTopic': '新话题即开工',
+  'config.label.topicStartConfirm': '新话题启动确认表单',
   'config.label.defaultWorkingDirAutoWorktreeNotify': '自动 worktree 进度提示',
   'config.label.chatManagerEnabled': '群负责人（默认接待者）',
   'config.label.disableCliBypass': '关绕过·更安全',

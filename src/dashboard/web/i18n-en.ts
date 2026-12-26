@@ -6034,6 +6034,8 @@ export const en: Record<keyof typeof zh, string> = {
   'botDefaults.autoStartExcludedChatsInvalid': 'Invalid chat ID. Enter one chat ID starting with oc_ per line.',
   'botDefaults.autoStartExcludedChatsHelp': 'One oc_ chat ID per line: skip group-join and new-topic auto-start; explicit @mentions still work. Clear and save to remove exclusions.',
   'botDefaults.autoStartTopic': 'Auto-start on new topics in topic groups',
+  'botDefaults.topicStartConfirm': 'Confirm new-topic startup',
+  'botDefaults.topicStartConfirmHelp': 'Off by default: start directly when no Git repositories are found, and use the legacy repository picker (including Start directly when available) when repositories exist or the directory is missing. When on, new topics use the Start topic session form to confirm the directory/worktree and launch model together. Turning this off does not interrupt sessions already waiting on that form.',
   'botDefaults.autoStartTopicHelp': 'In topic groups, automatically joins each new topic and handles its first message without @. Regular groups are unaffected. Also covers topics opened by other bots.',
   'botDefaults.chatManagerTitle': 'Group manager (default responder)',
   'botDefaults.chatManagerHelp': 'When on, this bot can be made a regular-group manager: it answers top-level messages from people with talk permission without an @ (it yields when someone else is explicitly @-mentioned). Off by default; set/clear by @-mentioning this bot in the group and using the in-session Group manager tool. Turning it off stops un-@ answering and blocks setting, but does not change the group name/description; the saved manager record is kept.',
