@@ -21,6 +21,17 @@ import {
   cancelQuotaFallbackChainSwitch,
   consumeCancelledQuotaFallbackSwitchMessageId,
 } from './quota-fallback-switch-cancel.js';
+import {
+  commitPendingOpeningCancellation,
+  consumePreAdmissionMessageStop,
+  hasBufferedPendingOpening,
+  hasPendingQueuedActivationTail,
+  isPendingOpeningCancelled,
+  isPendingOpeningStopEligible,
+  pendingOpeningTurnId,
+  settleCancelledPendingOpeningInCommit,
+  shouldSettleCancelledOpeningInCommit,
+} from './pending-opening-stop.js';
 import { resetSessionCodexModelSelection, dshRuntimeForSession } from './worker-pool.js';
 import { formatSlashGroupName, parseGroupCreationArgs, resolveGroupCreationAgents, resolveGroupDecorations, knownGroupBotMentions, knownGroupBotNames, shouldOpenGroupCreateCard, type GroupCreationArgs } from '../services/group-creation-options.js';
 import { recordCreatedGroup } from '../services/created-groups-store.js';
@@ -5246,6 +5257,59 @@ export async function handleCommand(
           await sessionReply(rootId, t('cmd.stop.fork_pending', undefined, loc));
           break;
         }
+        const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
+          || effectiveCliId === 'remote-runner';
+        const settleCancelledPreparationCard = async (turnId: string | undefined): Promise<void> => {
+          if (!turnId) return;
+          try {
+            const { settleTurnReplyPreparationStage } = await import('./turn-reply-card.js');
+            await settleTurnReplyPreparationStage(
+              ds,
+              turnId,
+              rootId,
+              t('cmd.stop.stopped', undefined, loc),
+              { phase: 'cancelled', existingOnly: true },
+            );
+          } catch { /* best-effort card settle */ }
+        };
+        const preCancelledOpening = consumePreAdmissionMessageStop(ds, message.messageId);
+        if (preCancelledOpening.matched) {
+          if (!preCancelledOpening.committed) {
+            if (!ds.pendingRepo || (ds.worker && !ds.worker.killed)) {
+              await sessionReply(rootId, t('cmd.stop.unknown', undefined, loc));
+              break;
+            }
+            const res = commitPendingOpeningCancellation(
+              ds,
+              preCancelledOpening.turnId ? { expectedTurnId: preCancelledOpening.turnId } : undefined,
+            );
+            if (!res.cancelled) {
+              await sessionReply(rootId, t('cmd.stop.unknown', undefined, loc));
+              break;
+            }
+          }
+          await settleCancelledPreparationCard(preCancelledOpening.turnId);
+          logger.info(`[${logTag}] /stop: cancelled pending pre-start opening (pre-admission)`);
+          await sessionReply(rootId, t('cmd.stop.stopped', undefined, loc));
+          break;
+        }
+        if (isPendingOpeningStopEligible(ds, {
+          effectiveCliId,
+          isRemoteRunner,
+          isRemoteCli: isRemoteCliId(effectiveCliId),
+          isRemoteBackend: isRemoteBackendSession(ds),
+          isSessionTransferring: false,
+        })) {
+          const res = commitPendingOpeningCancellation(ds);
+          if (!res.cancelled) {
+            await sessionReply(rootId, t('cmd.stop.unknown', undefined, loc));
+            break;
+          }
+          await settleCancelledPreparationCard(res.turnId);
+          logger.info(`[${logTag}] /stop: cancelled pending pre-start opening`);
+          await sessionReply(rootId, t('cmd.stop.stopped', undefined, loc));
+          break;
+        }
         if (effectiveCliId === 'codex-app' && !isRemoteBackendSession(ds)) {
           const preCancelled = consumeCancelledQuotaFallbackSwitchMessageId(ds, message.messageId);
           const liveCancelled = !!ds.worker && !ds.worker.killed && cancelQuotaFallbackChainSwitch(ds, { worker: ds.worker });
@@ -5259,8 +5323,6 @@ export async function handleCommand(
           await sessionReply(rootId, replyText);
           break;
         }
-        const isRemoteRunner = (ds.initConfig?.backendType ?? ds.session.backendType) === 'remote-runner'
-          || effectiveCliId === 'remote-runner';
         if (isRemoteRunner) {
           if (!ds.worker || ds.worker.killed) {
             await sessionReply(rootId, t('cmd.stop.no_active_turn', undefined, loc));
@@ -5599,19 +5661,76 @@ export async function handleCommand(
           let initialUserTurnAccepted = false;
           let authorizationDenied = false;
           let launchRejected = false;
+          ds!.pendingRepoCommitInFlight = true;
+          try {
           const started = await withBotTurnMutation(ds!.larkAppId, async () => {
             const current = [...activeSessions.values()].find(
               candidate => candidate.session.sessionId === targetSessionId
                 && candidate.session.status === 'active',
             );
-            if (!current || current !== ds || !current.pendingRepo) return false;
+            if (!current || current !== ds || !current.pendingRepo) return { kind: 'not_started' as const };
             if (!canRunPendingRepoSelection(current, message, scheduleOperateContext)) {
               authorizationDenied = true;
-              return false;
+              return { kind: 'not_started' as const };
             }
+            const pinDir = (): void => {
+              if (selection) {
+                current.workingDir = selection.path;
+                bindSessionWorkingDir(current.session, selection.path);
+                current.session.riffRepoDirs = selection.riffRepoDirs;
+              }
+            };
             const selfBot = getBot(current.larkAppId);
             const botCfg = selfBot.config;
             const effectiveCliId = current.session.cliLaunchSnapshot?.cliId ?? current.session.cliId ?? botCfg.cliId;
+            const openingTurnIdAtStart = pendingOpeningTurnId(current);
+            const hadOpeningAtStart = hasBufferedPendingOpening(current);
+
+            const finishCancelledOpening = async (expectedTurnId?: string) => {
+              const workerPool = hasPendingQueuedActivationTail(current.session)
+                ? await import('./worker-pool.js')
+                : undefined;
+              const promote = workerPool?.promoteQueuedActivationTail ?? (() => false);
+              const { ensureSessionWhiteboard } = await import('./session-manager.js');
+              const outcome = await settleCancelledPendingOpeningInCommit(current, {
+                expectedTurnId,
+                pinWorkingDir: pinDir,
+                ensureSessionWhiteboard,
+                prepareTurn: deps.prepareTurn,
+                canPrepareTurn: (target, turnId) =>
+                  workerPool?.canPrepareQueuedActivationTailTurn(target, turnId) ?? false,
+                isStillCurrent: () => current.session.status === 'active'
+                  && [...activeSessions.values()].find(candidate => candidate.session.sessionId === targetSessionId) === current,
+                isCodexApp: effectiveCliId === 'codex-app',
+                promoteQueuedActivationTail: (target, promoteOpts) =>
+                  typeof promote === 'function' ? promote(target, promoteOpts) : false,
+                forkWorker,
+                markInitialUserTurnPending,
+                publishAttentionPatch,
+              });
+              if (outcome.kind === 'aborted' || outcome.kind === 'retry_pending') {
+                return { kind: 'not_started' as const };
+              }
+              if (outcome.kind === 'promoted_tail' && outcome.forkAccepted) {
+                initialUserTurnAccepted = true;
+              }
+              const cardToWithdraw = current.repoCardMessageId;
+              markRepoCardConsumed(current, cardToWithdraw);
+              current.repoCardMessageId = undefined;
+              current.workingDirRecovery = undefined;
+              return {
+                kind: 'cancelled' as const,
+                current,
+                cardToWithdraw,
+                cancelledTurnId: outcome.cancelledTurnId,
+                promotedForked: outcome.kind === 'promoted_tail' && outcome.forkAccepted,
+              };
+            };
+
+            if (shouldSettleCancelledOpeningInCommit(current, hadOpeningAtStart, openingTurnIdAtStart)) {
+              return finishCancelledOpening(openingTurnIdAtStart);
+            }
+
             const pendingPrompt = current.pendingPrompt ?? '';
             const pendingRawInput = current.pendingRawInput;
             const hasBufferedInput = pendingPrompt.trim().length > 0
@@ -5629,10 +5748,14 @@ export async function handleCommand(
               // roster lookup awaits.  Never fork the captured generation.
               if (current.session.status !== 'active'
                 || [...activeSessions.values()].find(candidate => candidate.session.sessionId === targetSessionId) !== current
-                || !current.pendingRepo) return false;
+                || !current.pendingRepo) return { kind: 'not_started' as const };
               if (!canRunPendingRepoSelection(current, message, scheduleOperateContext)) {
                 authorizationDenied = true;
-                return false;
+                return { kind: 'not_started' as const };
+              }
+              const postBotsTurnId = pendingOpeningTurnId(current) ?? openingTurnIdAtStart;
+              if (shouldSettleCancelledOpeningInCommit(current, hasBufferedPendingOpening(current), postBotsTurnId)) {
+                return finishCancelledOpening(postBotsTurnId);
               }
               // This commit is about to construct the actual opening (also when
               // a raw cold start carries it as pendingFollowUpInput). Claim before
@@ -5675,13 +5798,6 @@ export async function handleCommand(
                 },
               );
             }
-            if (pendingRawInput && hasBufferedInput && wrappedInput) {
-              current.pendingFollowUpInput = buildPendingRawFollowUp(
-                current, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
-              );
-            }
-            if (pendingRawInput) rememberLastCliInput(current, pendingRawInput, pendingRawInput, current.pendingRawTurnId ?? current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
-            else if (hasBufferedInput && wrappedInput) rememberLastCliInput(current, pendingPrompt, wrappedInput, current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
 
             // forkWorker performs the synchronous pre-accept/write-ahead work.
             // Keep the opening reservation and every buffered field intact if
@@ -5695,9 +5811,18 @@ export async function handleCommand(
             // markInitialUserTurnPending below.
             const emptyStart = !pendingRawInput && !hasBufferedInput;
             if (!emptyStart && pendingTurnId) await deps.prepareTurn?.(current, pendingTurnId);
+            if (current.session.status !== 'active'
+              || [...activeSessions.values()].find(candidate => candidate.session.sessionId === targetSessionId) !== current
+              || !current.pendingRepo || (current.worker && !current.worker.killed)) {
+              return { kind: 'not_started' as const };
+            }
             if (!canRunPendingRepoSelection(current, message, scheduleOperateContext)) {
               authorizationDenied = true;
-              return false;
+              return { kind: 'not_started' as const };
+            }
+            const postPrepareTurnId = current.pendingRawTurnId ?? pendingTurnId;
+            if (!emptyStart && isPendingOpeningCancelled(current, postPrepareTurnId)) {
+              return finishCancelledOpening(postPrepareTurnId);
             }
             const priorSelection = selection ? {
               runtimeDir: current.workingDir,
@@ -5705,16 +5830,22 @@ export async function handleCommand(
               sessionDirSource: current.session.workingDirSource,
               riffRepoDirs: current.session.riffRepoDirs,
             } : undefined;
+            const priorPendingFollowUpInput = current.pendingFollowUpInput;
             let selectionWriteAttempted = false;
             let launchAccepted = false;
             try {
               if (selection) {
                 selectionWriteAttempted = true;
-                current.workingDir = selection.path;
-                bindSessionWorkingDir(current.session, selection.path);
-                current.session.riffRepoDirs = selection.riffRepoDirs;
+                pinDir();
                 sessionStore.updateSession(current.session);
               }
+              if (pendingRawInput && hasBufferedInput && wrappedInput) {
+                current.pendingFollowUpInput = buildPendingRawFollowUp(
+                  current, wrappedInput, effectiveCliId === 'codex-app' && botCfg.codexAppCleanInput === true,
+                );
+              }
+              if (pendingRawInput) rememberLastCliInput(current, pendingRawInput, pendingRawInput, current.pendingRawTurnId ?? current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
+              else if (hasBufferedInput && wrappedInput) rememberLastCliInput(current, pendingPrompt, wrappedInput, current.pendingTurnId ?? current.session.pendingRepoSetup?.turnId);
               // 被 @ 回执的来源记录挂在交给 forkWorker 的同一 turnId 上（turn_terminal 带回的就是它）；
               // raw 冷启动的 turnId 不经 forkWorker，而是在 prompt_ready 随 raw_input 下发，这里不记。
               if (!emptyStart && !pendingRawInput && pendingTurnId) {
@@ -5742,9 +5873,12 @@ export async function handleCommand(
               ) !== false;
               if (!launchAccepted) {
                 launchRejected = true;
-                return false;
+                return { kind: 'not_started' as const };
               }
             } finally {
+              if (!launchAccepted) {
+                current.pendingFollowUpInput = priorPendingFollowUpInput;
+              }
               if (selectionWriteAttempted && !launchAccepted && priorSelection) {
                 current.workingDir = priorSelection.runtimeDir;
                 current.session.workingDir = priorSelection.sessionDir;
@@ -5791,13 +5925,32 @@ export async function handleCommand(
             markRepoCardConsumed(current, cardToWithdraw);
             current.repoCardMessageId = undefined;
             current.workingDirRecovery = undefined;
-            return { current, cardToWithdraw };
+            return { kind: 'started' as const, current, cardToWithdraw };
           }).finally(() => {
             if (claimedInitialUserTurn && !initialUserTurnAccepted) {
               releaseInitialUserTurn(claimedInitialUserTurn);
             }
           });
-          if (!started) {
+          if (started.kind === 'cancelled') {
+            if (started.cancelledTurnId) {
+              try {
+                const { settleTurnReplyPreparationStage } = await import('./turn-reply-card.js');
+                await settleTurnReplyPreparationStage(
+                  started.current,
+                  started.cancelledTurnId,
+                  rootId,
+                  t('cmd.stop.stopped', undefined, loc),
+                  { phase: 'cancelled', existingOnly: true },
+                );
+              } catch { /* best-effort card settle */ }
+            }
+            if (started.cardToWithdraw) {
+              try { await deleteMessage(started.current.larkAppId, started.cardToWithdraw); }
+              catch { /* best-effort */ }
+            }
+            return started.promotedForked === true;
+          }
+          if (started.kind !== 'started') {
             if (authorizationDenied) {
               await replyHere(t('daemon.cmd_allowed_users_only', { cmd: '/repo' }, loc));
             } else if (launchRejected) {
@@ -5808,19 +5961,18 @@ export async function handleCommand(
             return false;
           }
           try {
-            try {
-              await sessionReply(rootId, replyText);
-            } catch (e) {
-              logger.warn(`[${logTag}] Confirm reply after pending repo commit failed: ${e instanceof Error ? e.message : e}`);
-            }
-            if (started.cardToWithdraw) {
-              try { await deleteMessage(started.current.larkAppId, started.cardToWithdraw); }
-              catch { /* best-effort */ }
-            }
-          } finally {
-            started.current.pendingRepoCommitInFlight = false;
+            await sessionReply(rootId, replyText);
+          } catch (e) {
+            logger.warn(`[${logTag}] Confirm reply after pending repo commit failed: ${e instanceof Error ? e.message : e}`);
+          }
+          if (started.cardToWithdraw) {
+            try { await deleteMessage(started.current.larkAppId, started.cardToWithdraw); }
+            catch { /* best-effort */ }
           }
           return true;
+          } finally {
+            ds!.pendingRepoCommitInFlight = false;
+          }
         };
 
         // Shared commit path for an already-resolved repo: update the session's
