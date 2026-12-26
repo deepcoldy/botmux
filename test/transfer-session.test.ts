@@ -131,6 +131,7 @@ import {
 import * as sessionStore from '../src/services/session-store.js';
 import { dashboardEventBus } from '../src/core/dashboard-events.js';
 import { sessionKey } from '../src/core/types.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 import type { DaemonSession } from '../src/core/types.js';
 
 beforeEach(() => __testOnly_setSuspendBackingVerifier(() => true));
@@ -246,6 +247,22 @@ describe('transferSession', () => {
     expect(forkWorkerSpy).not.toHaveBeenCalled();
     // Source ds must not have been mutated.
     expect(ds.chatId).toBe('oc_source');
+  });
+
+  it('rekeys a personal-substitute lane at the relay destination', async () => {
+    const sourceRuntimeAnchor = personalSubstituteSessionRoutingAnchor('om_source_root', 'unrestricted');
+    const targetRuntimeAnchor = personalSubstituteSessionRoutingAnchor('om_target_topic', 'unrestricted');
+    const ds = makeDs({ runtimeRoutingAnchor: sourceRuntimeAnchor });
+    ds.session.personalSubstituteSessionLane = 'unrestricted';
+    registry.set(sessionKey(sourceRuntimeAnchor, ds.larkAppId), ds);
+
+    await expect(callTransfer(ds.session.sessionId, 'oc_target', 'om_target_topic', 'group', 'thread'))
+      .resolves.toMatchObject({ ok: true });
+
+    expect(ds.runtimeRoutingAnchor).toBe(targetRuntimeAnchor);
+    expect(registry.has(sessionKey(sourceRuntimeAnchor, ds.larkAppId))).toBe(false);
+    expect(registry.get(sessionKey(targetRuntimeAnchor, ds.larkAppId))).toBe(ds);
+    expect(forkWorkerSpy).toHaveBeenCalledOnce();
   });
 
   it('relay moves the same session and preserves explicit pin provenance', async () => {
@@ -459,11 +476,13 @@ describe('transferSession', () => {
 
   it('allows same-chat cross-topic move (thread source → a different thread anchor)', async () => {
     const ds = makeDs();  // thread-scope anchored at om_source_root in oc_source
+    ds.session.larkThreadId = 'omt_source';
     registry.set(sessionKey('om_source_root', 'cli_app_test'), ds);
     const r = await callTransfer(ds.session.sessionId, 'oc_source', 'om_other_root', 'group', 'thread');
     expect(r.ok).toBe(true);
     expect(ds.session.scope).toBe('thread');
     expect(ds.session.rootMessageId).toBe('om_other_root');
+    expect(ds.session.larkThreadId).toBeUndefined();
     expect(ds.chatId).toBe('oc_source');
     expect(registry.has(sessionKey('om_other_root', 'cli_app_test'))).toBe(true);
     expect(registry.has(sessionKey('om_source_root', 'cli_app_test'))).toBe(false);

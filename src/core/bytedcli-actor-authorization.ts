@@ -12,7 +12,7 @@ export interface BytedcliActorAuthorizationDeps {
   bindingKey: () => string | undefined;
   platformPage: () => string | null;
   local: Pick<ProviderAuthDeps,'bytedcliAuthorized'|'startBytedcliLogin'>;
-  deliver: (text:string,command:string,isCurrent:()=>boolean) => Promise<AuthLinkDelivery>;
+  deliver: (text:string,command:string,isCurrent:()=>boolean,card?:string) => Promise<AuthLinkDelivery>;
   askPlatform?: (args:PlatformAuthorizationRequestArgs) => Promise<PlatformAuthorizationRequestResult>;
   /** Exact hosted speaker turn and frozen inbound position, when this is an
    * attended hosted-bot request rather than a direct-bot authorization. */
@@ -47,7 +47,7 @@ export async function requestBytedcliActorAuthorization(
   };
   if (!isCurrent()) return unavailable();
   const input = {provider:'bytedcli' as const,openId,locale:deps.locale,chatId:deps.chatId};
-  const deliver = (text:string,command:string) => deps.deliver(text,command,isCurrent);
+  const deliver = (text:string,command:string,card?:string) => deps.deliver(text,command,isCurrent,card);
   if (source !== 'local' && page) {
     const asked = await (deps.askPlatform ?? askPlatformToAuthorize)({botConfig:cfg,openId,...deps.authorizationContext,isCurrent,stillAllowed:isCurrent});
     if (!isCurrent()) return unavailable();

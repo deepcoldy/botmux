@@ -315,6 +315,13 @@ vi.mock('../src/services/observed-bots-store.js', () => ({
   listObservedBots: (...args: any[]) => mockListObservedBots(...args),
 }));
 
+const { mockResolveSubstituteChatTrust } = vi.hoisted(() => ({
+  mockResolveSubstituteChatTrust: vi.fn(),
+}));
+vi.mock('../src/services/substitute-chat-trust.js', () => ({
+  resolveSubstituteChatTrust: (...args: any[]) => mockResolveSubstituteChatTrust(...args),
+}));
+
 const personalRuntimeFixture = vi.hoisted(() => ({
   global: undefined as undefined | import('../src/core/personal-substitute-config.js').PersonalSubstituteGlobalConfig,
   paused: false,
@@ -443,6 +450,7 @@ import {
   personalSubstituteMessageDedup,
   __testOnly_resetPersonalSubstituteMessageDedup,
 } from '../src/core/personal-substitute-inbound.js';
+import { personalSubstituteSessionRoutingAnchor } from '../src/core/personal-substitute-session-lane.js';
 
 // ─── Helpers ────────────────────────────────────────────────────────────────
 const MY_APP_ID = 'app-bot-a';
@@ -471,6 +479,7 @@ beforeEach(() => {
   personalRuntimeFixture.ownerSpokeAt = undefined;
   personalRuntimeFixture.echo = false;
   personalRuntimeFixture.noteOwner.mockReset();
+  mockResolveSubstituteChatTrust.mockReset().mockResolvedValue({ external: false, trust: 'internal' });
   __testOnly_resetPersonalSubstituteMessageDedup();
   mockListChatMessages.mockReset().mockResolvedValue([]);
   mockListChatMessagesUntil.mockReset().mockResolvedValue([]);
@@ -3414,6 +3423,62 @@ describe('Lark event dispatcher — durable primary processor', () => {
     await expect(processPrimary(runtime, data, 'om_sub_remote_question'))
       .rejects.toThrow(/active canonical Session is owned by another replica/);
     expect(readPrimarySession).toHaveBeenCalledWith(`chat-primary::${MY_APP_ID}`);
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    runtime.close();
+  });
+
+  it('uses the personal lane key when checking a remote canonical substitute owner', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID],
+      regularGroupMentionMode: 'always',
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub' }] },
+      substituteIntentPlugin: 'intent-fixture',
+    });
+    personalRuntimeFixture.global = {
+      enabled: true,
+      targetBotAppId: MY_APP_ID,
+      targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      groupRequirePrefix: false,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    mockResolveSubstituteChatTrust.mockResolvedValue({ external: false, trust: 'internal' });
+    mockClassifySubstituteIntent.mockReset();
+    mockClassifySubstituteIntent.mockResolvedValueOnce('classifier_ignore');
+
+    const handlers = makeHandlers();
+    handlers.resolveDurableSession = vi.fn(() => undefined);
+    handlers.isSessionOwner = vi.fn(() => false);
+    const laneKey = personalSubstituteSessionRoutingAnchor('chat-primary', 'read-only');
+    const remoteCanonical = {
+      sessionId: 'session-owned-elsewhere',
+      chatId: 'chat-primary',
+      rootMessageId: 'chat-primary',
+      scope: 'chat' as const,
+      title: 'Remote personal session',
+      status: 'active' as const,
+      createdAt: '2026-12-25T00:00:00.000Z',
+      larkAppId: MY_APP_ID,
+    };
+    const readPrimarySession = vi.fn(async (key: string) => (
+      key === `${laneKey}::${MY_APP_ID}` ? remoteCanonical : undefined
+    ));
+    const runtime = createLarkEventDispatcherRuntime(
+      MY_APP_ID, 'secret', handlers, 'feishu', undefined, { readPrimarySession },
+    );
+    const data = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID,
+      chatId: 'chat-primary',
+      messageId: 'om_personal_remote_question',
+      content: JSON.stringify({ text: '@_sub 请查报警' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+
+    await expect(processPrimary(runtime, data, 'om_personal_remote_question'))
+      .rejects.toThrow(/active canonical Session is owned by another replica/);
+    expect(mockClassifySubstituteIntent).toHaveBeenCalledOnce();
+    expect(readPrimarySession).toHaveBeenNthCalledWith(1, `${laneKey}::${MY_APP_ID}`);
+    expect(readPrimarySession).not.toHaveBeenCalledWith(`chat-primary::${MY_APP_ID}`);
     expect(handlers.handleNewTopic).not.toHaveBeenCalled();
     expect(handlers.handleThreadReply).not.toHaveBeenCalled();
     runtime.close();
@@ -10439,6 +10504,7 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         promptText: 'please answer',
         customPrompt: 'Answer briefly',
         personalSubstitute: true,
+        sessionLane: 'read-only',
         ownerPolicy: {
           personal: true,
           transport: 'plugin',
@@ -10447,6 +10513,256 @@ describe('im.message.receive_v1 — bot-to-bot @mention routing', () => {
         },
       }),
     }));
+    const routed = handlers.handleNewTopic.mock.calls[0]?.[1];
+    expect(routed.anchor).toBe(event.message.chat_id);
+    expect(routed.runtimeRoutingAnchor).not.toBe(routed.anchor);
+  });
+
+  it('personalSubstitute WS: routes an external or unknown-trust owner to the read-only lane', async () => {
+    setupBotState({ allowedUsers: ['ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }], allowExternal: true,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    mockResolveSubstituteChatTrust.mockResolvedValue({ external: true, trust: 'unknown' });
+    const event = makeUserMessageEvent({
+      senderOpenId: 'ou_sub', chatId: 'oc_external_owner', content: JSON.stringify({ text: '@_sub /ai owner request' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    const ctx = handlers.handleNewTopic.mock.calls[0][1];
+    expect(ctx.anchor).toBe('oc_external_owner');
+    expect(ctx.substituteTrigger.sessionLane).toBe('read-only');
+    expect(ctx.runtimeRoutingAnchor).not.toBe(ctx.anchor);
+  });
+
+  it('personalSubstitute WS: a policy flip to legacy cannot inherit the stale personal runtime lane', async () => {
+    setupBotState({
+      allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'always', substituteIntentPlugin: 'intent-fixture',
+      substituteTopicSessions: true,
+      substituteMode: { enabled: true, targets: [{ openId: 'ou_sub', name: 'Owner' }] },
+    });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      groupRequirePrefix: false,
+    };
+    mockGetChatMode.mockResolvedValue('group');
+    let finishClassification!: () => void;
+    mockClassifySubstituteIntent.mockReset().mockImplementation(() => new Promise<'classifier_handle'>(resolve => {
+      finishClassification = () => {
+        personalRuntimeFixture.global = undefined;
+        resolve('classifier_handle');
+      };
+    }));
+    const personalRuntimeAnchor = personalSubstituteSessionRoutingAnchor('om_policy_flip', 'read-only');
+    const activeAnchors = new Set<string>();
+    handlers.isSessionOwner.mockImplementation((anchor: string) => activeAnchors.has(anchor));
+    const event = makeUserMessageEvent({
+      senderOpenId: USER_OPEN_ID, chatId: 'oc_personal_policy', messageId: 'om_policy_flip',
+      content: JSON.stringify({ text: '@_sub please answer' }),
+      mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+    });
+    const pending = capturedHandlers['im.message.receive_v1'](event);
+    await vi.waitFor(() => expect(mockClassifySubstituteIntent).toHaveBeenCalledOnce());
+    // The personal process appears while classification is waiting, then the
+    // current policy becomes legacy. The legacy turn must open its own route.
+    activeAnchors.add(personalRuntimeAnchor);
+    finishClassification();
+    await pending;
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    const ctx = handlers.handleNewTopic.mock.calls[0][1];
+    expect(ctx.anchor).toBe('om_policy_flip');
+    expect(ctx.substituteTrigger.personalSubstitute).toBeUndefined();
+    expect(ctx.runtimeRoutingAnchor).toBeUndefined();
+  });
+
+  it('personalSubstitute WS: topic-to-group conversion reuses the final chat lane', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+    };
+    let converted = false;
+    mockGetChatMode.mockImplementation(async (_app: string, _chat: string, options?: { forceRefresh?: boolean }) => {
+      if (options?.forceRefresh) { converted = true; return 'group'; }
+      return converted ? 'group' : 'topic';
+    });
+    const activeAnchors = new Set<string>();
+    handlers.isSessionOwner.mockImplementation((anchor: string) => activeAnchors.has(anchor));
+    const accept = (handler: ReturnType<typeof vi.fn>) => handler.mockImplementation(async (_data: any, ctx: any) => {
+      activeAnchors.add(ctx.runtimeRoutingAnchor);
+    });
+    accept(handlers.handleNewTopic);
+    accept(handlers.handleThreadReply);
+    for (const id of ['om_flip_first', 'om_flip_second']) {
+      await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_personal_flip', messageId: id,
+        content: JSON.stringify({ text: `@_sub /ai ${id}` }),
+        mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+      }));
+      await flushEventWork();
+    }
+    expect(handlers.handleNewTopic).toHaveBeenCalledOnce();
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    const contexts = [handlers.handleNewTopic.mock.calls[0][1], handlers.handleThreadReply.mock.calls[0][1]];
+    expect(contexts.map(ctx => [ctx.scope, ctx.anchor])).toEqual([
+      ['chat', 'oc_personal_flip'], ['chat', 'oc_personal_flip'],
+    ]);
+    expect(contexts[0].runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor('oc_personal_flip', 'read-only'));
+    expect(contexts[1].runtimeRoutingAnchor).toBe(contexts[0].runtimeRoutingAnchor);
+  });
+
+  it('personalSubstitute WS: group-to-topic conversion opens the final message-anchor lane', async () => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+    };
+    let allowConversion = false;
+    mockGetChatMode.mockImplementation(async (_app: string, _chat: string, options?: { forceRefresh?: boolean }) => {
+      if (options?.forceRefresh && allowConversion) return 'topic';
+      return 'group';
+    });
+    const activeAnchors = new Set<string>();
+    handlers.isSessionOwner.mockImplementation((anchor: string) => activeAnchors.has(anchor));
+    handlers.onChatModeConverted.mockImplementation(() => activeAnchors.clear());
+    const accept = (handler: ReturnType<typeof vi.fn>) => handler.mockImplementation(async (_data: any, ctx: any) => {
+      activeAnchors.add(ctx.runtimeRoutingAnchor);
+    });
+    accept(handlers.handleNewTopic);
+    accept(handlers.handleThreadReply);
+    for (const id of ['om_forward_first', 'om_forward_second']) {
+      allowConversion = id === 'om_forward_second';
+      await capturedHandlers['im.message.receive_v1'](makeUserMessageEvent({
+        senderOpenId: USER_OPEN_ID, chatId: 'oc_personal_forward', messageId: id,
+        content: JSON.stringify({ text: `@_sub /ai ${id}` }),
+        mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+      }));
+      await flushEventWork();
+    }
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    const contexts = handlers.handleNewTopic.mock.calls.map(([, ctx]) => ctx);
+    expect(contexts.map(ctx => [ctx.scope, ctx.anchor])).toEqual([
+      ['chat', 'oc_personal_forward'], ['thread', 'om_forward_second'],
+    ]);
+    expect(contexts[0].runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor('oc_personal_forward', 'read-only'));
+    expect(contexts[1].runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor('om_forward_second', 'read-only'));
+  });
+
+  it.each([
+    { order: 'owner-first', chatMode: 'group' },
+    { order: 'owner-first', chatMode: 'topic' },
+    { order: 'colleague-first', chatMode: 'group' },
+    { order: 'colleague-first', chatMode: 'topic' },
+  ] as const)('personalSubstitute WS: isolates $order mixed turns in a $chatMode chat', async ({ order, chatMode }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+    };
+    mockGetChatMode.mockResolvedValue(chatMode);
+    const activeAnchors = new Set<string>();
+    handlers.isSessionOwner.mockImplementation((anchor: string) => activeAnchors.has(anchor));
+    const accept = (handler: ReturnType<typeof vi.fn>) => handler.mockImplementation(async (_data: any, ctx: any) => {
+      activeAnchors.add(ctx.runtimeRoutingAnchor);
+    });
+    accept(handlers.handleNewTopic);
+    accept(handlers.handleThreadReply);
+    const senders = order === 'owner-first' ? ['owner', 'colleague'] as const : ['colleague', 'owner'] as const;
+    let index = 0;
+    for (const sender of [...senders, ...senders]) {
+      index += 1;
+      const event = makeUserMessageEvent({
+        senderOpenId: sender === 'owner' ? 'ou_sub' : USER_OPEN_ID,
+        messageId: `om_${order}_${chatMode}_${index}`,
+        chatId: `oc_${order}_${chatMode}`,
+        ...(chatMode === 'topic' ? { rootId: 'om_ws_native_root', threadId: 'omt_ws_native_root' } : {}),
+        content: JSON.stringify({ text: `@_sub /ai request ${index}` }),
+        mentions: [{ key: '@_sub', name: 'Owner', id: { open_id: 'ou_sub' } }],
+      });
+      await capturedHandlers['im.message.receive_v1'](event);
+      await flushEventWork();
+    }
+
+    expect(activeAnchors.size).toBe(2);
+    expect(handlers.handleNewTopic).toHaveBeenCalledTimes(2);
+    expect(handlers.handleThreadReply).toHaveBeenCalledTimes(2);
+    const calls = [...handlers.handleNewTopic.mock.calls, ...handlers.handleThreadReply.mock.calls]
+      .map(([, ctx]) => ctx);
+    const ownerCalls = calls.filter(ctx => ctx.substituteTrigger.sessionLane === 'unrestricted');
+    const colleagueCalls = calls.filter(ctx => ctx.substituteTrigger.sessionLane === 'read-only');
+    expect(ownerCalls).toHaveLength(2);
+    expect(colleagueCalls).toHaveLength(2);
+    expect(new Set(ownerCalls.map(ctx => ctx.runtimeRoutingAnchor)).size).toBe(1);
+    expect(new Set(colleagueCalls.map(ctx => ctx.runtimeRoutingAnchor)).size).toBe(1);
+    expect(ownerCalls[0].runtimeRoutingAnchor).not.toBe(colleagueCalls[0].runtimeRoutingAnchor);
+    for (const ctx of calls) {
+      expect(ctx.anchor).toBe(chatMode === 'topic' ? 'om_ws_native_root' : `oc_${order}_${chatMode}`);
+      if (chatMode === 'topic') expect(ctx.replyRootId).toBeUndefined();
+      else expect(ctx.replyRootId).toBe(ctx.messageId);
+    }
+  });
+
+  it.each([
+    { senderOpenId: 'ou_sub', external: false, lane: 'unrestricted' },
+    { senderOpenId: USER_OPEN_ID, external: false, lane: 'read-only' },
+    { senderOpenId: 'ou_sub', external: true, lane: 'read-only' },
+  ] as const)('personalSubstitute WS: a bare slash command carries its sender/trust lane: $senderOpenId external=$external', async ({ senderOpenId, external, lane }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    mockResolveSubstituteChatTrust.mockResolvedValue({ external, trust: external ? 'unknown' : 'internal' });
+    handlers.isSessionOwner.mockReturnValue(true);
+    const rootId = 'om_bare_command_root';
+    const event = makeUserMessageEvent({
+      senderOpenId, chatId: 'oc_bare_command', rootId, threadId: 'omt_bare_command',
+      content: JSON.stringify({ text: '/status' }),
+    });
+
+    await capturedHandlers['im.message.receive_v1'](event);
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).toHaveBeenCalledOnce();
+    const ctx = handlers.handleThreadReply.mock.calls[0][1];
+    expect(ctx.substituteTrigger).toBeUndefined();
+    expect(ctx.personalSubstituteSessionLane).toBe(lane);
+    expect(ctx.runtimeRoutingAnchor).toBe(personalSubstituteSessionRoutingAnchor(rootId, lane));
+  });
+
+  it.each([
+    { mode: 'owner-removed' },
+    { mode: 'read-only-flip' },
+  ] as const)('personalSubstitute WS: a bare command is dropped when policy changes during trust lookup: $mode', async ({ mode }) => {
+    setupBotState({ allowedUsers: [USER_OPEN_ID, 'ou_sub'], regularGroupMentionMode: 'never' });
+    personalRuntimeFixture.global = {
+      enabled: true, targetBotAppId: MY_APP_ID, targets: [{ openId: 'ou_sub', name: 'Owner' }],
+      readOnlyTools: false,
+    };
+    mockGetChatMode.mockResolvedValue('topic');
+    let releaseTrust!: (value: { external: boolean; trust: string }) => void;
+    mockResolveSubstituteChatTrust.mockImplementation(() => new Promise(resolve => { releaseTrust = resolve; }));
+    handlers.isSessionOwner.mockReturnValue(true);
+    const event = makeUserMessageEvent({
+      senderOpenId: mode === 'owner-removed' ? 'ou_sub' : USER_OPEN_ID,
+      chatId: 'oc_bare_command_policy_flip', rootId: 'om_bare_command_policy_flip',
+      threadId: 'omt_bare_command_policy_flip', content: JSON.stringify({ text: '/status' }),
+    });
+    const pending = capturedHandlers['im.message.receive_v1'](event);
+    await vi.waitFor(() => expect(mockResolveSubstituteChatTrust).toHaveBeenCalledOnce());
+    personalRuntimeFixture.global = mode === 'owner-removed'
+      ? { ...personalRuntimeFixture.global, targets: [{ openId: 'ou_replacement_owner', name: 'Replacement' }] }
+      : { ...personalRuntimeFixture.global, readOnlyTools: true };
+    releaseTrust({ external: false, trust: 'internal' });
+    await pending;
+    await flushEventWork();
+
+    expect(handlers.handleThreadReply).not.toHaveBeenCalled();
+    expect(handlers.handleNewTopic).not.toHaveBeenCalled();
   });
 
   it('personalSubstitute: WS pending claim blocks bridge until a pre-admission failure releases it', async () => {

@@ -131,6 +131,7 @@ import {
   fetchDetectedModels,
   modelCatalogBotIdForSelection,
   liveCodexReasoningEfforts,
+  liveLinboReasoningEfforts,
   fetchDshProfiles,
   createDshProfile,
   fmtSince,
@@ -162,6 +163,7 @@ import {
   ONCALL_AUTOMATION_FALLBACK_SECTION_ID,
   isOncallAutomationField,
 } from './bot-defaults.js';
+import { isLinboLocalModel } from '../../linbo-protocol.js';
 import {
   descriptionPreview,
   descriptionsFromSnapshot,
@@ -215,6 +217,7 @@ import {
 import { botAvatarHtml, larkConsoleUrl, loadNameMaps, overrideBotAvatar, ownLabel, ui } from './ui.js';
 import { fetchGroupsSnapshot, type GroupChat } from './groups-api.js';
 import { SearchableGroupPicker } from './searchable-group-picker.js';
+import { buildGroupLabelMap, formatDisambiguatedGroupLabel } from './group-disambiguation.js';
 import { controlCsrfHeaders } from './control-csrf.js';
 import { SessionPromptInjectionBulk } from './session-prompt-injection.js';
 import {
@@ -4311,6 +4314,7 @@ function FeedbackSection(props: {
 function ChatFeedbackOverrides({ appId, active, savedJson }: { appId: string; active: boolean; savedJson: string }) {
   const tr = useT();
   const chats = useBotChats(appId, active);
+  const chatLabelMap = useMemo(() => buildGroupLabelMap(chats), [chats]);
   const [chatId, setChatId] = useState('');
   const headingId = useId();
   return <section className="bd-feedback-advanced bd-feedback-chat-overrides" aria-labelledby={headingId}>
@@ -4321,7 +4325,11 @@ function ChatFeedbackOverrides({ appId, active, savedJson }: { appId: string; ac
         <span>{tr('botDefaults.feedbackChat')}</span>
         <select data-input="feedback-chat" value={chatId} onChange={event => setChatId(event.currentTarget.value)}>
           <option value="">{tr('botDefaults.feedbackSelectChat')}</option>
-          {chats.map(chat => <option key={chat.chatId} value={chat.chatId}>{chat.name || chat.chatId}</option>)}
+          {chats.map(chat => (
+            <option key={chat.chatId} value={chat.chatId}>
+              {formatDisambiguatedGroupLabel(chatLabelMap, chat.chatId, chat.name)}
+            </option>
+          ))}
         </select>
       </label>
       {chatId && <ChatFeedbackEditor key={chatId} appId={appId} chatId={chatId} savedJson={savedJson} />}
@@ -6241,13 +6249,18 @@ export function BotAgentSection(props: {
           ? { traexAutoModel: autoConfig.config ?? null } : {}),
         ...(isBackendVariantCliId(saveCliId) && modelBackendVariantTouched ? { modelBackendVariant } : {}),
         ...(cliSupportsReasoningEffort(cliKey)
-          // An untouched Antigravity picker omits the field so the server keeps
-          // the disk pair (a tier/orchestrator model filters the legacy level
-          // out of the loaded config; it must survive unrelated saves and
-          // restore when switching back to a base model). Other CLIs keep the
-          // always-send contract so an invalid historical level is purged.
-          ? (reasoningEffortTouched || saveCliId !== 'antigravity'
-            ? { reasoningEffort: effectiveReasoningEffort }
+          // Antigravity tiers and Linbo local/peer models can hide a retained
+          // preference that this launch cannot use. An untouched picker omits
+          // the field so the server preserves/reconciles the disk pair; an
+          // explicit picker edit still sends a value, including an explicit ''.
+          ? (reasoningEffortTouched || (saveCliId !== 'antigravity' && saveCliId !== 'linbo')
+            ? {
+              // A touched hidden Linbo draft is still an explicit value. Send
+              // it verbatim so the server rejects local effort instead of
+              // turning a cloud edit into an accidental empty-string clear.
+              reasoningEffort: linboLocalEffortSuspended && reasoningEffort
+                ? reasoningEffort : effectiveReasoningEffort,
+            }
             : {})
           : { reasoningEffort: '' }),
         ...((serviceTierTouched || serviceTier !== effectiveServiceTier) && isCodexSelection
@@ -6590,6 +6603,7 @@ export function BotAgentSection(props: {
         ? capability?.contextVariants?.find(entry => entry.id === modelBackendVariant)?.reasoningEfforts ?? capability?.reasoningEfforts
         : isCodexSelection && !codexProfile ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
         : selectedCliId === 'doubao' ? liveCodexReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
+        : selectedCliId === 'linbo' ? liveLinboReasoningEfforts(detectedModels?.reasoningEffortsByModel, model)
         : undefined;
       if (customLauncherMode) return launcherModelConfirmed ? live?.filter(isCodexReasoningEffort) ?? [] : [];
       const levels = live?.filter(isCodexReasoningEffort)
@@ -6636,9 +6650,11 @@ export function BotAgentSection(props: {
     && CODEX_COMMON_REASONING_EFFORTS.includes(reasoningEffort);
   const preserveUnchangedSavedEffort = preserveSavedDefaultEffort
     || preserveSavedCustomLauncherDefaultEffort;
-  const effectiveReasoningEffort = !modelName && !preserveUnchangedSavedEffort
-    && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
-    ? '' : reasoningEffort;
+  const linboLocalEffortSuspended = selectedCliId === 'linbo' && isLinboLocalModel(model);
+  const effectiveReasoningEffort = linboLocalEffortSuspended
+    ? '' : !modelName && !preserveUnchangedSavedEffort
+      && reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)
+      ? '' : reasoningEffort;
   const nativeReasoningEffortOptions = useMemo(
     () => nativeModelMode === 'custom'
       ? reasoningEffortsForCliModel('traex', nativeModel)
@@ -6658,8 +6674,12 @@ export function BotAgentSection(props: {
     // the probe is still in flight (it would clear a catalogue-only max/ultra).
     if (isCodexSelection && !modelCatalogSettled) return;
     if (customLauncherMode && !launcherReasoningConfirmed) return;
+    // Keep the hidden Linbo draft across a local/peer detour. Untouched saves
+    // omit it; an explicit empty value clears; an explicit nonempty value is
+    // submitted verbatim and rejected rather than silently rewritten to empty.
+    if (linboLocalEffortSuspended) return;
     if (reasoningEffort && !reasoningEffortOptions.includes(reasoningEffort)) setReasoningEffort('');
-  }, [reasoningEffort, reasoningEffortOptions, isTraex, isCodexSelection, modelCatalogSettled, detectedModels, model, customLauncherMode, launcherReasoningConfirmed]);
+  }, [reasoningEffort, reasoningEffortOptions, isTraex, isCodexSelection, modelCatalogSettled, detectedModels, model, customLauncherMode, launcherReasoningConfirmed, linboLocalEffortSuspended]);
   useEffect(() => {
     if (nativeModelMode !== 'custom') {
       if (nativePolicyErrors.model) setNativePolicyErrors(current => ({ ...current, model: null }));
@@ -6870,12 +6890,14 @@ export function BotAgentSection(props: {
               dataInput="agentReasoningEffort"
               ariaLabel={tr('botDefaults.agentReasoningEffort')}
               value={effectiveReasoningEffort}
-              disabled={agentBusy}
+              disabled={agentBusy || (selectedCliId === 'linbo' && reasoningEffortOptions.length === 0)}
               options={[
                 {
                   value: '',
                   label: tr(
-                    selectedCliId === 'grok'
+                    selectedCliId === 'linbo' && reasoningEffortOptions.length === 0
+                      ? 'agents.effortUnsupported'
+                      : selectedCliId === 'grok'
                       ? 'botDefaults.agentReasoningEffortDefaultGrok'
                       : isTraex
                         ? 'botDefaults.agentReasoningEffortDefaultTraex'

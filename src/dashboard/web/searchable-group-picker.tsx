@@ -2,6 +2,12 @@ import type React from 'react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Combobox } from '@base-ui/react/combobox';
 import { floatingPortalHost } from './dashboard-components.js';
+import {
+  buildGroupLabelMap,
+  isSyntheticGroupSentinel,
+  resolveGroupLabelParts,
+} from './group-disambiguation.js';
+import { renderGroupLabel } from './group-label.js';
 
 /**
  * 「全部群」选项在 Base UI 多选值里的占位。调用方看到的「全部」是空数组，
@@ -44,15 +50,23 @@ export function SearchableGroupPicker(props: {
   const [portalHost, setPortalHost] = useState<HTMLElement | null>(null);
   const values = Array.isArray(props.value) ? props.value : (props.value ? [props.value] : []);
   const valueSet = useMemo(() => new Set(values), [values]);
+  // 在全量候选群上做同名消歧：搜索只命中其中一个同名群时仍保留消歧标识。
+  const labelMap = useMemo(() => buildGroupLabelMap(props.groups), [props.groups]);
   const normalizedQuery = query.trim().toLocaleLowerCase();
   const filteredGroups = useMemo(() => {
     if (!normalizedQuery) return props.groups;
-    return props.groups.filter(group => `${group.name} ${group.chatId}`.toLocaleLowerCase().includes(normalizedQuery));
-  }, [normalizedQuery, props.groups]);
+    return props.groups.filter(group => {
+      const parts = resolveGroupLabelParts(labelMap, group.chatId, group.name);
+      return `${group.name ?? ''} ${parts.text} ${group.chatId}`.toLocaleLowerCase().includes(normalizedQuery);
+    });
+  }, [labelMap, normalizedQuery, props.groups]);
   const showAll = Boolean(props.multiple && props.allLabel && !normalizedQuery);
+  const selectedParts = !props.multiple && values[0]
+    ? resolveGroupLabelParts(labelMap, values[0])
+    : null;
   const selectedLabel = props.multiple
     ? (values.length === 0 ? props.allLabel || props.placeholder : props.selectedCountLabel(values.length))
-    : (props.groups.find(group => group.chatId === values[0])?.name || values[0] || props.placeholder);
+    : (selectedParts?.text || props.placeholder);
   const rootClassName = ['connector-group-picker', props.className, open ? 'open' : ''].filter(Boolean).join(' ');
   // 多选且「全部」可选时，空选择在 Base UI 侧表现为选中了「全部」那一项。
   const comboValue = props.multiple
@@ -114,9 +128,12 @@ export function SearchableGroupPicker(props: {
           id={props.id}
           className="connector-group-picker-trigger"
           aria-label={props.label}
+          title={selectedParts?.disambiguator ? selectedParts.tooltip : undefined}
         >
           {props.selectedContent ?? (
-            <span className={values.length || (props.multiple && props.allLabel) ? '' : 'muted'}>{selectedLabel}</span>
+            <span className={values.length || (props.multiple && props.allLabel) ? '' : 'muted'}>
+              {selectedParts ? renderGroupLabel(selectedParts) : selectedLabel}
+            </span>
           )}
           <span className="connector-group-picker-chevron" aria-hidden="true" />
         </Combobox.Trigger>
@@ -153,15 +170,24 @@ export function SearchableGroupPicker(props: {
               ) : null}
               {filteredGroups.map(group => {
                 const disabledReason = props.disabledGroups?.[group.chatId];
+                const parts = resolveGroupLabelParts(labelMap, group.chatId, group.name);
+                const showId = Boolean(group.name) && !isSyntheticGroupSentinel(group.chatId);
+                const secondary = disabledReason
+                  ? (showId ? `${group.chatId} · ${disabledReason}` : disabledReason)
+                  : (group.name ? group.chatId : null);
                 return (
                   <Combobox.Item
                     key={group.chatId}
                     value={group.chatId}
                     disabled={Boolean(disabledReason)}
+                    title={parts.tooltip}
                     className={`connector-group-option${valueSet.has(group.chatId) ? ' selected' : ''}${disabledReason ? ' disabled' : ''}`}
                   >
                     <span className="connector-group-check" aria-hidden="true" />
-                    <span><b>{group.name || group.chatId}</b>{disabledReason ? <small>{disabledReason}</small> : (group.name ? <small>{group.chatId}</small> : null)}</span>
+                    <span>
+                      <b>{renderGroupLabel(parts)}</b>
+                      {secondary ? <small>{secondary}</small> : null}
+                    </span>
                   </Combobox.Item>
                 );
               })}

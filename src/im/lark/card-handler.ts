@@ -9,7 +9,7 @@ import { getOncallImprovementRuntime } from '../../services/oncall-improvement/r
 import { recentRepoChoices } from '../../core/recent-repo-choices.js';
 import { answerDispatchTaskConsent, TASK_CONSENT_ACTION } from './dispatch-task-consent.js';
 import { readDispatchReportBindingSecret } from '../../core/dispatch-report-binding.js';
-import { modelPinText } from '../../core/model-pin.js';
+import { modelPinText, retainPinEffort, type ModelPin } from '../../core/model-pin.js';
 import { resolveSessionModelPinView } from '../../core/session-model.js';
 import { sessionContractPrimary } from '../../core/session-contract-primary.js';
 import { forkManualTurn } from '../../core/manual-turn-dispatch.js';
@@ -18,7 +18,8 @@ import { hostedIngressTurnSourceRef } from './transport/hosted-connection.js';
 import { isCodexReasoningEffort } from '../../services/codex-reasoning-effort.js';
 import { botAcceptsLaunchModel } from '../../core/launch-model-capability.js';
 import { randomUUID } from 'node:crypto';
-import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels } from './session-model-picker.js';
+import { DEFAULT_MODEL_VALUE_PATTERN, MODEL_SLUG_PATTERN, sessionModelPickerData, buildSessionModelPickerCard, buildDefaultModelPickerCard, claudeSettingsPickerVersion, deliverSessionModelPicker, defaultModelPickerData, defaultModelSelectionKey, defaultPickerGeneration, readSessionStrictModels, authorizeSessionPinModel } from './session-model-picker.js';
+import { TOPIC_START_ACTION, TOPIC_START_DEFAULT, topicStartCanChooseModel, topicStartInheritedModelLabel, topicStartModelTarget, topicStartRawInputSelectsModel } from './topic-start-card.js';
 import { canSaveClaudeSessionSettings, claudeAdvisorControl, sessionUsesClaudeCode, setSessionClaudeAdvisor, supportsClaudeSessionSettings } from '../../core/worker-pool.js';
 import { applyPendingClaudeAdvisor, forgetClaudeAdvisorApplyAttempt } from '../../core/claude-advisor-apply.js';
 /**
@@ -32,7 +33,7 @@ import { prepareHookEnvelopeForReplay } from '../../core/prompt-hook-replay.js';
 import { normalizeCardActionData } from './card-action-data.js';
 import { logCardActionDiagnostics } from './card-action-diagnostics.js';
 import { existsSync } from 'node:fs';
-import { basename as pathBasename, join } from 'node:path';
+import { basename as pathBasename, join, resolve as resolvePath } from 'node:path';
 import { closeResidualClause, closeResidualIsLocal, describeCloseResidual } from '../../core/close-residual.js';
 import { LEGACY_TMATES_RESIDUAL_REASON, legacyTMatesResidualClause, legacyTMatesResidualTaskIds } from '../../core/legacy-tmates.js';
 import { deliverLegacyTMatesNoticeWithFallback, scheduleLegacyTMatesRetirementRetry } from '../../core/legacy-tmates-delivery.js';
@@ -172,14 +173,14 @@ import { stuckPageOptionAt, type StuckPageOption } from '../../core/stuck-page-c
 import { decideStuckKeyClick } from '../../core/stuck-warning-card.js';
 import { validateWorkingDir } from '../../core/working-dir.js';
 import type { DaemonToWorker, DisplayMode, TermActionKey } from '../../types.js';
-import { activeSessionKey, sessionKey, sessionAnchorId, frozenDisplayMode, markRepoCardConsumed, isActiveRepoCard, larkTransportEnabled } from '../../core/types.js';
+import { activeSessionKey, sessionKey, sessionAnchorId, runtimeSessionAnchorId, frozenDisplayMode, markRepoCardConsumed, isActiveRepoCard, larkTransportEnabled } from '../../core/types.js';
 import type { DaemonSession } from '../../core/types.js';
 import { readPrincipalLaneTurnBinding } from '../../core/principal-lane-turn.js';
 import { buildTerminalUrl, platformTerminalReadEntryActive } from '../../core/terminal-url.js';
 import { nativeSessionWebLink } from '../../core/native-session-web.js';
 import { sendableCardLink } from './local-address-context.js';
 import type { ProjectInfo } from '../../services/project-scanner.js';
-import { createRepoWorktree, isValidBranchName, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
+import { createRepoWorktree, isValidBranchName, readWorktreeCurrentBranch, removeRepoWorktree, restoreDeletedWorktree, dirSuffixForBranch, pushWorktreeBranch, worktreeTargetPath } from '../../services/git-worktree.js';
 import { repinSessionWorkingDir } from '../../core/session-cwd.js';
 import { answerRestartWithoutWorkingDir, missingStartDir, reclaimUnstartedOpening, recoveryCardForm, workingDirRecoveryPending } from '../../core/working-dir-recovery.js';
 import { withCodexAppContext } from '../../utils/codex-app-context.js';
@@ -578,6 +579,54 @@ function getSessionByActionValue(
   return undefined;
 }
 
+/** Resolve a stateless card's source Session without guessing across privilege
+ * lanes. New cards carry source_session_id; old cards remain compatible only
+ * when no personal lane shares their visible root. */
+function getSessionByCardSourceIdentity(
+  activeSessions: Map<string, DaemonSession>,
+  rootId: string,
+  larkAppId: string,
+  sourceSessionId: string | undefined,
+  actionType: string,
+): DaemonSession | undefined {
+  if (!sourceSessionId && [...activeSessions.values()].some(candidate =>
+    candidate.larkAppId === larkAppId
+    && sessionAnchorId(candidate) === rootId
+    && !!candidate.session.personalSubstituteSessionLane)) return undefined;
+  const ds = getSessionByActionValue(activeSessions, rootId, larkAppId, sourceSessionId, actionType);
+  if (!ds || (sourceSessionId !== undefined && sessionAnchorId(ds) !== rootId)) return undefined;
+  return ds;
+}
+
+const REPO_PICKER_VALUE_ACTIONS = new Set([
+  'skip_repo',
+  'repo_rebuild_worktree',
+  'repo_manual_submit',
+  'worktree_toggle_mode',
+  'repo_worktree_submit',
+]);
+
+/** Repo cards predate lane-separated sessions and carry only their visible
+ * root. Their exact message id is already the mutation capability, so use it to
+ * disambiguate lanes without putting an internal routing anchor on the card.
+ * `null` means ambiguous distinct owners and must fail closed. */
+function exactRepoPickerSession(
+  activeSessions: Map<string, DaemonSession>,
+  rootId: string | undefined,
+  larkAppId: string | undefined,
+  cardMessageId: string | undefined,
+): DaemonSession | null | undefined {
+  if (!rootId || !larkAppId || !cardMessageId) return undefined;
+  const matches = new Map<string, DaemonSession>();
+  for (const ds of activeSessions.values()) {
+    if (ds.larkAppId !== larkAppId || sessionAnchorId(ds) !== rootId
+        || ds.repoCardMessageId !== cardMessageId) continue;
+    matches.set(ds.session.sessionId, ds);
+  }
+  if (matches.size > 1) return null;
+  return matches.values().next().value;
+}
+
 export interface PrincipalLaneCardAuthorityDeps {
   readTrustedProvenance: typeof sessionStore.readTrustedMessageProvenance;
 }
@@ -798,6 +847,285 @@ function deferRepoCardWithdraw(larkAppId: string | undefined, messageId: string 
  */
 type RepoCommitContext = Parameters<typeof commitRepoSelection>[0];
 
+interface TopicStartCommit {
+  model?: string;
+  rawModelCommand?: boolean;
+  modelStillAllowed: () => boolean;
+}
+
+type PreparedWorktree = NonNullable<import('../../types.js').PendingRepoSetup['preparedWorktree']>;
+
+function preparedWorktreePaths(prepared: PreparedWorktree): string[] {
+  return prepared.worktrees?.map(worktree => worktree.path)
+    ?? (prepared.repoDirs?.length ? prepared.repoDirs : [prepared.creation.path]);
+}
+
+async function preparedWorktreePushTargets(prepared: PreparedWorktree): Promise<Array<{ path: string; branch: string }>> {
+  if (prepared.worktrees) return prepared.worktrees;
+  // Records written before exact per-repository branches were introduced carry
+  // enough information for a single worktree. For multi-repo, never split the
+  // aggregate display label: read each actual checkout, falling back to the
+  // explicitly requested branch shared by that legacy creation.
+  if (prepared.sources.length === 1) {
+    return [{ path: prepared.creation.path, branch: prepared.creation.branch }];
+  }
+  const targets: Array<{ path: string; branch: string }> = [];
+  for (const path of prepared.repoDirs ?? []) {
+    const branch = await readWorktreeCurrentBranch(path) ?? prepared.requestedBranch;
+    if (branch) targets.push({ path, branch });
+  }
+  return targets;
+}
+
+function topicStartCanConfirm(ds: DaemonSession, operatorOpenId: string | undefined): boolean {
+  return !!operatorOpenId && (operatorOpenId === ds.session.ownerOpenId
+    || canOperate(ds.larkAppId, ds.chatId, operatorOpenId));
+}
+
+async function confirmTopicStart(
+  ctx: RepoCommitContext,
+  form: Record<string, unknown>,
+  worktree: boolean,
+  projects: ProjectInfo[] | undefined,
+) {
+  const { ds, cardMessageId, operatorOpenId, activeSessions } = ctx;
+  const loc = localeForBot(ds.larkAppId);
+  const notice = (key: Parameters<typeof t>[0], type = 'warning') => ({
+    toast: { type, content: t(key, undefined, loc) },
+  });
+  const key = activeSessionKey(ds);
+  const sessionId = ds.session.sessionId;
+  const current = () => activeSessions.get(key) === ds && ds.session.sessionId === sessionId && ds.pendingRepo
+    && ds.session.pendingRepoSetup?.requiresConfirmation && isActiveRepoCard(ds, cardMessageId)
+    && topicStartCanConfirm(ds, operatorOpenId);
+  if (!current()) return notice('card.repo.toast_stale_picker');
+  if (ds.worktreeCreating || ds.pendingRepoCommitInFlight) return notice('cmd.repo.worktree_in_progress', 'info');
+
+  const input = (key: string) => typeof form[key] === 'string' ? form[key].trim() : '';
+  const chosenDir = input('topic_start_path') || input('topic_start_repo');
+  const useDefaultDir = !chosenDir || chosenDir === TOPIC_START_DEFAULT;
+  const dirPath = useDefaultDir ? getSessionWorkingDir(ds) : chosenDir;
+  const directory = worktree ? undefined : validateWorkingDir(dirPath, loc);
+  if (directory && !directory.ok) return notice('card.topic_start.path_required', 'error');
+  const worktreePaths = worktree ? stringListFromLarkMultiSelect(form.topic_start_worktree_repos) : [];
+  if (worktree && !worktreePaths.length) return notice('card.repo.worktree_empty', 'error');
+  if (worktreePaths.some(path => !validateWorkingDir(path, loc).ok)) {
+    return notice('card.topic_start.path_required', 'error');
+  }
+
+  const chosenModel = input('topic_start_model');
+  const rawModelCommand = topicStartRawInputSelectsModel(ds.pendingRawInput);
+  const model = !rawModelCommand && chosenModel && chosenModel !== TOPIC_START_DEFAULT ? chosenModel : undefined;
+  const branch = worktree ? input('topic_start_branch') || undefined : undefined;
+  let modelStillAllowed = () => true;
+  ds.pendingRepoCommitInFlight = true;
+  try {
+    if (model) {
+      const validPin = () => topicStartCanChooseModel(ds)
+        && !validateModelPin({ model }, topicStartModelTarget(ds)) && !authorizeSessionPinModel(ds, model);
+      if (!validPin()) return notice('card.topic_start.model_changed');
+      const catalog = await sessionModelPickerData(ds, { includeLoad: false });
+      modelStillAllowed = () => catalog.canApply() && catalog.models.includes(model) && validPin();
+      if (!modelStillAllowed()) return notice('card.topic_start.model_changed');
+    }
+    if (branch && !await isValidBranchName(branch)) return notice('card.topic_start.invalid_branch', 'error');
+  } finally {
+    ds.pendingRepoCommitInFlight = false;
+  }
+  if (!current()) return notice('card.repo.toast_stale_picker');
+  const topicStart: TopicStartCommit = { model, rawModelCommand, modelStillAllowed };
+  if (worktree) return startRepoCardWorktree(ctx, worktreePaths, projects, { branch, topicStart });
+
+  if (!directory?.ok) return notice('card.topic_start.path_required', 'error');
+  const path = directory.resolvedPath;
+  try {
+    const started = await commitRepoSelection(ctx, path, pathBasename(path) || path, {
+      pinWorkingDir: !useDefaultDir, topicStart,
+    });
+    if (started) return undefined;
+  } catch (err) {
+    logger.warn(`[${tag(ds)}] Topic startup failed: ${String(err)}`);
+  }
+  return notice('card.topic_start.failed', 'error');
+}
+
+function startRepoCardWorktree(
+  commitCtx: RepoCommitContext,
+  selectedWorktreePaths: string[],
+  cached: ProjectInfo[] | undefined,
+  options: { branch?: string; parentPath?: string; topicStart?: TopicStartCommit },
+) {
+  const { ds: targetDs, rootId, operatorOpenId, activeSessions, sessionReply } = commitCtx;
+  const selectedPath = selectedWorktreePaths[0]!;
+  const locTarget = localeForBot(targetDs.larkAppId);
+  const sessionStillActive = () => activeSessions.get(activeSessionKey(targetDs)) === targetDs;
+  const stillAuthorized = () => topicStartCanConfirm(targetDs, operatorOpenId);
+  // Worktree creation involves a `git fetch` that can take many seconds —
+  // ack the card action immediately with a toast and finish asynchronously.
+  // On failure the card (and pendingRepo state) stays put so the user can
+  // pick again or fall back to a plain switch.
+  if (targetDs.worktreeCreating || targetDs.pendingRepoCommitInFlight) {
+    // The async path escapes the card-action in-flight dedup — gate repeats
+    // here, or two creations would race and the loser's commitSelection
+    // would yank the session the winner just spawned.
+    return { toast: { type: 'info', content: t('cmd.repo.worktree_in_progress', undefined, locTarget) } };
+  }
+  const initialParentPath = options.parentPath;
+  if (selectedWorktreePaths.length > 1 && (initialParentPath || options.topicStart)) {
+    const duplicateNames = duplicateMultiWorktreeChildNames(selectedWorktreePaths, cached);
+    if (duplicateNames.length > 0) {
+      return { toast: { type: 'error', content: t('card.repo.worktree_child_conflict', { names: duplicateNames.join(', ') }, locTarget) } };
+    }
+  }
+  targetDs.worktreeCreating = true;
+  // Session generation snapshot: if another selection lands while git runs
+  // (pendingRepo consumed, or the session swapped), committing this worktree
+  // afterwards would kill that fresh session — notify instead of switching.
+  const startSessionId = targetDs.session.sessionId;
+  const wasPending = !!targetDs.pendingRepo;
+  const sessionChanged = () =>
+    !sessionStillActive() ||
+    targetDs.session.sessionId !== startSessionId ||
+    !!targetDs.pendingRepo !== wasPending;
+  // #4961: the interactive repo-card worktree flow echoes host paths to the
+  // same group/topic anchor; apply the audience gate (group → redact even for
+  // an admin; private admin → raw; switch off → raw).
+  const wtRedact = worktreeNoticeRedacted(targetDs.larkAppId, targetDs.chatType, operatorOpenId);
+  const replyWt = (content: string, ...literalPaths: Array<string | undefined>) =>
+    sessionReply(rootId, wtRedact ? scrubWorktreeNoticeText(targetDs.larkAppId, content, undefined, locTarget, literalPaths) : content);
+  const notSwitched = async (creation: { path: string; branch: string }, when: string) => {
+    logger.info(`[${tag(targetDs)}] Worktree ${creation.path} created but session changed ${when} — not switching`);
+    await replyWt(t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, locTarget), creation.path);
+  };
+  const setup = options.topicStart ? targetDs.session.pendingRepoSetup : undefined;
+  const prepared = setup?.preparedWorktree;
+  const preparedPaths = prepared ? preparedWorktreePaths(prepared) : [];
+  const reuse = prepared && preparedPaths.length === selectedWorktreePaths.length
+    && prepared.requestedBranch === options.branch
+    && prepared.sources.length === selectedWorktreePaths.length
+    && prepared.sources.every((path, index) => path === selectedWorktreePaths[index])
+    && [prepared.creation.path, ...preparedPaths].every(path => validateWorkingDir(path, locTarget).ok)
+    ? prepared : undefined;
+  void (async () => {
+    try {
+      let creation;
+      // Track each successful (sourceRepo → created worktree) so a later repo's
+      // failure in a multi-repo batch can roll the earlier ones back instead of
+      // leaking orphaned worktree dirs/branches.
+      const created: Array<{ repo: string; result: { path: string; branch: string; baseRef: string } }> = [];
+      try {
+        const branch = options.branch;
+        const slug = branch || reuse ? undefined : await worktreeSlugFromContextAI(targetDs.session.title, targetDs.pendingPrompt);
+        const parentPath = initialParentPath ?? (selectedWorktreePaths.length > 1 && options.topicStart
+          ? multiWorktreeParentPath(selectedWorktreePaths, branch ?? slug ?? 'worktree') : undefined);
+        if (sessionChanged()) return;
+        if (options.topicStart && (!options.topicStart.modelStillAllowed() || !stillAuthorized())) {
+          await replyWt(t('card.topic_start.model_changed', undefined, locTarget));
+          return;
+        }
+        for (const repoPath of reuse ? [] : selectedWorktreePaths) {
+          const result = await createRepoWorktree(repoPath, {
+            branch,
+            slug,
+            worktreePath: selectedWorktreePaths.length > 1 && parentPath
+              ? join(parentPath, worktreeChildNameForRepo(repoPath, cached))
+              : undefined,
+          });
+          created.push({ repo: repoPath, result });
+        }
+        for (const c of created) await recordCreatedWorktree(targetDs.larkAppId, c.result);
+        creation = reuse?.creation ?? (selectedWorktreePaths.length > 1 && parentPath
+          ? {
+              path: parentPath,
+              branch: branch ?? created.map(c => c.result.branch).join(', '),
+              baseRef: Array.from(new Set(created.map(c => c.result.baseRef))).join(', '),
+            }
+          : created[0]!.result);
+      } catch (e) {
+        // The repo that threw is the one right after the last success.
+        const failedRepo = selectedWorktreePaths[created.length] ?? selectedPath;
+        const errMsg = e instanceof Error ? e.message : String(e);
+        logger.warn(`[${tag(targetDs)}] Worktree creation failed for ${failedRepo}: ${errMsg}`);
+        let rolledBack = 0;
+        for (const c of created) {
+          try { await removeRepoWorktree(c.repo, c.result.path); rolledBack++; }
+          catch (re) { logger.warn(`[${tag(targetDs)}] rollback of ${c.result.path} failed: ${re instanceof Error ? re.message : re}`); }
+        }
+        await replyWt(rolledBack > 0
+          ? t('card.repo.worktree_rolled_back', { repo: pathBasename(failedRepo), error: errMsg, count: rolledBack }, locTarget)
+          : t('cmd.repo.worktree_failed', { error: errMsg }, locTarget), ...attachedWorktreePaths(e), failedRepo, ...created.map(c => c.result.path));
+        return;
+      }
+      if (sessionChanged()) return notSwitched(creation, 'mid-flight');
+      const repoDirs = reuse?.repoDirs ?? (created.length > 1 ? created.map(c => c.result.path) : undefined);
+      // A new opening may have replaced the journal object while Git ran.
+      const journal = setup && targetDs.session.pendingRepoSetup;
+      if (journal && !reuse) {
+        const old = journal.preparedWorktree;
+        journal.preparedWorktree = {
+          sources: selectedWorktreePaths,
+          requestedBranch: options.branch,
+          creation,
+          repoDirs,
+          worktrees: created.map(c => ({ path: c.result.path, branch: c.result.branch })),
+        };
+        try { sessionStore.updateSession(targetDs.session); }
+        catch (err) {
+          journal.preparedWorktree = old;
+          logger.warn(`[${tag(targetDs)}] Could not save prepared worktree: ${String(err)}`);
+        }
+      }
+      // Riff cannot clone a local-only branch. Fresh creations and restored/rejected
+      // retries both publish every exact per-repository branch before commit+fork;
+      // push remains best-effort, with the existing default-branch warning on failure.
+      if (nextSessionUsesRiffBackend(targetDs)) {
+        const worktreesToPush = reuse
+          ? await preparedWorktreePushTargets(reuse)
+          : created.map(c => ({ path: c.result.path, branch: c.result.branch }));
+        for (const worktree of worktreesToPush) {
+          try {
+            await pushWorktreeBranch(worktree.path, worktree.branch);
+          } catch (e) {
+            const errMsg = e instanceof Error ? e.message : String(e);
+            logger.warn(`[${tag(targetDs)}] riff worktree branch push failed (${worktree.branch}): ${errMsg}`);
+            await replyWt(t('card.repo.riff_worktree_push_failed', { branch: worktree.branch, error: errMsg }, locTarget), worktree.path);
+          }
+        }
+      }
+      if (!options.topicStart) await replyWt(t('cmd.repo.worktree_created', {
+        path: creation.path, branch: creation.branch, base: creation.baseRef,
+      }, locTarget), creation.path);
+      // The reply above awaited a Lark round-trip — a plain switch (which is
+      // NOT gated by worktreeCreating) can land in that window. Re-check
+      // right before committing, or we'd kill the session it just spawned.
+      if (sessionChanged()) return notSwitched(creation, 'during reply');
+      try {
+        // The "worktree 已创建：…" notice above already confirms the switch —
+        // suppress commitRepoSelection's own "已选择/已切换" to avoid a dup.
+        const started = await commitRepoSelection(commitCtx, creation.path, `${pathBasename(creation.path)} (${creation.branch})`, {
+          suppressConfirmReply: !options.topicStart,
+          topicStart: options.topicStart,
+          // 多仓：把按用户选择顺序创建的 worktree 目录 stamp 到 session，
+          // riff 按此显式列表（而非目录扫描）推导 repos，首仓为 primary。
+          riffRepoDirs: repoDirs,
+        });
+        if (!started && options.topicStart && !sessionChanged()) {
+          await replyWt(t('card.topic_start.failed', undefined, locTarget));
+        }
+      } catch (e) {
+        // The worktree DOES exist at this point — only the switch failed.
+        // Don't report it as a creation failure, or the user retries and
+        // trips over "worktree target already exists".
+        logger.warn(`[${tag(targetDs)}] Worktree ${creation.path} created but switching failed: ${e instanceof Error ? e.message : e}`);
+        await replyWt(t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, locTarget), creation.path);
+      }
+    } finally {
+      targetDs.worktreeCreating = false;
+    }
+  })().catch(error => logger.warn(`[${tag(targetDs)}] Repo card worktree completion failed: ${String(error)}`));
+  return { toast: { type: 'info', content: t('card.repo.toast_worktree_creating', undefined, locTarget) } };
+}
+
 /** The recovery card outlived its purpose (the directory came back, or `/cd`
  *  moved the session): say so and take the card down. */
 async function retireMootRecoveryCard(ctx: RepoCommitContext): Promise<void> {
@@ -872,6 +1200,7 @@ export async function commitRepoSelection(
     confirmReplyText?: string;
     pinWorkingDir?: boolean;
     riffRepoDirs?: string[];
+    topicStart?: TopicStartCommit;
   },
 ): Promise<boolean> {
   const { ds, rootId, cardMessageId, larkAppId, operatorOpenId, activeSessions, sessionReply, prepareTurn } = ctx;
@@ -893,6 +1222,9 @@ export async function commitRepoSelection(
   const sessionStillActive = () => activeSessions.get(repoSessionKey) === ds;
   const commitGenSessionId = ds.session.sessionId;
   const pinWorkingDir = opts?.pinWorkingDir !== false;
+  const topicStart = opts?.topicStart;
+  const requiresConfirmation = ds.pendingRepo && ds.session.pendingRepoSetup?.requiresConfirmation;
+  if (!!topicStart !== !!requiresConfirmation) return false;
 
   // Card callbacks are replayable. Only the currently published picker may
   // mutate this session; a withdrawn/replaced card must stay stale even after
@@ -972,14 +1304,18 @@ export async function commitRepoSelection(
       if (!current || current !== ds || !current.pendingRepo) return false;
       // "Start directly" launches in the resolved default cwd without pinning
       // HOME onto the session for sibling-bot inheritance.
-      if (pinWorkingDir) {
-        ds.workingDir = dirPath;
-        ds.session.workingDir = dirPath;
+      const applyDirectory = () => {
+        if (pinWorkingDir) {
+          ds.workingDir = dirPath;
+          ds.session.workingDir = dirPath;
+        }
+        // Only a multi-repo worktree supplies a repository set (primary first).
+        ds.session.riffRepoDirs = opts?.riffRepoDirs;
+      };
+      if (!topicStart) {
+        applyDirectory();
+        sessionStore.updateSession(ds.session);
       }
-      // riff 多仓 stamp：只有多仓 worktree 流显式传入（保留用户选择顺序，首仓=primary）；
-      // 其它选仓路径一律清除旧 stamp——workingDir 变了，旧的多仓组合不再成立。
-      ds.session.riffRepoDirs = opts?.riffRepoDirs;
-      sessionStore.updateSession(ds.session);
       const selfBot = getBot(ds.larkAppId);
       const botCfg = selfBot.config;
       const effectiveCliId = sessionCliId(ds);
@@ -1104,10 +1440,46 @@ export async function commitRepoSelection(
       } : false;
       const sourceMessageId = opening && ds.session.pendingRepoSetup?.mode === 'auto_worktree'
         ? ds.session.turnReplyContexts?.[opening.turnId]?.sourceMessageId : undefined;
-      const forkAccepted = (opening && sourceMessageId
+      const launch = () => (opening && sourceMessageId
         ? forkWorker(ds, openingInput, opening, observeAutoWorktreeOpeningReaction(ds, sourceMessageId, opening.turnId, sessionStillActive))
         : forkWorker(ds, openingInput, opening)) !== false;
-      if (!forkAccepted) return false;
+      if (!topicStart) {
+        if (!launch()) return false;
+      } else {
+        if (!sessionStillActive() || !ds.pendingRepo || ds.session.sessionId !== commitGenSessionId
+          || !isActiveRepoCard(ds, cardMessageId) || !topicStartCanConfirm(ds, operatorOpenId)
+          || !topicStart.modelStillAllowed()
+          || (!pinWorkingDir && resolvePath(getSessionWorkingDir(ds)) !== dirPath)
+          || !validateWorkingDir(dirPath, locTarget).ok) return false;
+        const prior = {
+          runtimeDir: ds.workingDir, workingDir: ds.session.workingDir,
+          riffRepoDirs: ds.session.riffRepoDirs, modelPin: ds.session.modelPin,
+        };
+        const writeOptions = topicStart.model ? { modelPinWrite: true as const } : undefined;
+        let saved = false;
+        let accepted = false;
+        try {
+          applyDirectory();
+          if (topicStart.model) {
+            const pin: ModelPin = {
+              model: topicStart.model, source: 'card', setBy: operatorOpenId!, setAt: new Date().toISOString(),
+            };
+            ds.session.modelPin = retainPinEffort(pin, prior.modelPin, effectiveCliId);
+          }
+          sessionStore.updateSession(ds.session, writeOptions);
+          saved = true;
+          accepted = launch();
+          if (!accepted) return false;
+        } finally {
+          if (!accepted) {
+            ds.workingDir = prior.runtimeDir;
+            ds.session.workingDir = prior.workingDir;
+            ds.session.riffRepoDirs = prior.riffRepoDirs;
+            ds.session.modelPin = prior.modelPin;
+            if (saved) sessionStore.updateSession(ds.session, writeOptions);
+          }
+        }
+      }
       initialUserTurnAccepted = true;
       ds.pendingRepo = false;
       // A queued activation owns the route through its adapter-level ACK. Every
@@ -1155,9 +1527,19 @@ export async function commitRepoSelection(
       // freshly-started session as a mid-session repository switch.
       try {
         if (!opts?.suppressConfirmReply) {
+          const confirmation = topicStart
+            ? t('card.topic_start.confirmed', {
+                name: dirLabel,
+                modelChoice: topicStart.model
+                  ? t('card.topic_start.confirmed_model', { model: topicStart.model }, locTarget)
+                  : topicStart.rawModelCommand
+                    ? t('card.topic_start.raw_model', undefined, locTarget)
+                    : topicStartInheritedModelLabel(ds.session.modelPin?.model, locTarget),
+              }, locTarget)
+            : t('cmd.repo.selected_in_pending', { name: dirLabel }, locTarget);
           await sessionReply(
             rootId,
-            scrubRepoText(t('cmd.repo.selected_in_pending', { name: dirLabel }, locTarget)),
+            scrubRepoText(confirmation),
             undefined,
             fallbackTurnId(ds, undefined),
           );
@@ -2638,10 +3020,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!rootId || !sessionId || !larkAppId || !operatorOpenId) {
       return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
     }
-    const target = activeSessions.get(sessionKey(rootId, larkAppId));
-    if (!target || target.session.sessionId !== sessionId) {
+    const target = getSessionByCardSourceIdentity(
+      activeSessions, rootId, larkAppId, sessionId, 'close_worktree_confirm',
+    );
+    if (!target) {
       return { toast: { type: 'warning', content: t('card.action.session_gone', undefined, localeForBot(larkAppId)) } };
     }
+    const runtimeRoutingAnchor = runtimeSessionAnchorId(target);
     if (!canOperate(target.larkAppId, target.chatId, operatorOpenId)) {
       return { toast: { type: 'error', content: t('cmd.close.worktree_confirm_no_perm', undefined, localeForBot(larkAppId)) } };
     }
@@ -2659,6 +3044,9 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       content: `/close wt --yes${confirmationState ? ` --state=${confirmationState}` : ''}`,
       createTime: String(Date.now()),
     }, {
+      ...(runtimeRoutingAnchor !== rootId ? {
+        invocationSessionRouting: { visibleAnchor: rootId, runtimeAnchor: runtimeRoutingAnchor },
+      } : {}),
       activeSessions,
       sessionReply: deps.sessionReply,
       lastRepoScan,
@@ -3115,6 +3503,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       (value.follow_up as string) ?? '',
       (value.visibility as 'private' | 'public') ?? 'public',
       excludeIds,
+      value.session_id as string | undefined,
     );
     return JSON.parse(cardJson);
   }
@@ -3138,7 +3527,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     if (!operatorOpenId || (invokerOpenId && invokerOpenId !== operatorOpenId)) {
       return { toast: { type: 'error', content: t('card.quote.toast_not_invoker', undefined, loc) } };
     }
-    const ds = activeSessions.get(sessionKey(rootId, larkAppId));
+    const ds = getSessionByCardSourceIdentity(
+      activeSessions,
+      rootId,
+      larkAppId,
+      value.session_id as string | undefined,
+      'quote_confirm',
+    );
     if (!ds) {
       return { toast: { type: 'error', content: t('card.quote.toast_no_session', undefined, loc) } };
     }
@@ -4029,8 +4424,13 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const rootId = value.root_id as string | undefined;
     if (!rootId) return { toast: { type: 'error', content: t('card.adopt.toast_missing_value', undefined, localeForBot(larkAppId)) } };
     const loc = localeForBot(larkAppId);
-    const sKey = sessionKey(rootId, larkAppId);
-    const ds = activeSessions.get(sKey);
+    const ds = getSessionByCardSourceIdentity(
+      activeSessions,
+      rootId,
+      larkAppId,
+      value.source_session_id as string | undefined,
+      value.action as string,
+    );
     if (!ds) return { toast: { type: 'error', content: t('card.adopt.toast_no_session', undefined, loc) } };
 
     // Owner-only, same gate as the command path.
@@ -4095,6 +4495,7 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
       candidates.resumeLimit,
       botCfg.cliId,
       sessionRuntimeDisplayName(ds),
+      ds.session.sessionId,
     );
     // event-dispatcher wraps this as { card: { type: 'raw', data } } → in-place patch.
     return JSON.parse(cardJson);
@@ -4110,8 +4511,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const entryKey = value.entry_key as string | undefined;
     if (!rootId || !entryKey) return;
     const loc = localeForBot(larkAppId);
-    const sKey = sessionKey(rootId, larkAppId);
-    const ds = activeSessions.get(sKey);
+    const ds = getSessionByCardSourceIdentity(
+      activeSessions,
+      rootId,
+      larkAppId,
+      value.source_session_id as string | undefined,
+      value.action as string,
+    );
+    const sKey = ds ? activeSessionKey(ds) : sessionKey(rootId, larkAppId);
     if (!ds) return { toast: { type: 'error', content: t('card.adopt.toast_no_session', undefined, loc) } };
     // The picker can live in a folded chat-scope topic while rootId remains the
     // chat session anchor. Freeze the trusted card placement before adoption
@@ -4271,9 +4678,14 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
   if (value?.action) {
     const { action: actionType, root_id: rootId } = value;
-    const ds = larkAppId
-      ? getSessionByActionValue(activeSessions, rootId, larkAppId, value.session_id, actionType)
-      : activeSessions.get(rootId);
+    const exactPicker = REPO_PICKER_VALUE_ACTIONS.has(actionType)
+      ? exactRepoPickerSession(activeSessions, rootId, larkAppId, cardMessageId)
+      : undefined;
+    const ds = exactPicker === null
+      ? undefined
+      : exactPicker ?? (larkAppId
+        ? getSessionByActionValue(activeSessions, rootId, larkAppId, value.session_id, actionType)
+        : activeSessions.get(rootId));
     if (ds && !validatePrincipalLaneCardActionAuthority(ds, cardMessageId, activeSessions)) {
       logger.warn(
         `[${tag(ds)}] Rejected stale principal-lane card action=${actionType} `
@@ -4285,6 +4697,18 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
           content: '该卡片已不属于当前任务，请使用最新卡片。',
         },
       };
+    }
+
+    if (actionType === TOPIC_START_ACTION) {
+      if (!ds || !larkAppId || value.session_id !== ds.session.sessionId || rootId !== sessionAnchorId(ds)) return;
+      return confirmTopicStart(
+        { ds, rootId, cardMessageId, larkAppId, operatorOpenId, activeSessions, sessionReply },
+        action?.form_value ?? {}, value.worktree === 'true', lastRepoScan.get(ds.chatId),
+      );
+    }
+    if (ds?.pendingRepo && ds.session.pendingRepoSetup?.requiresConfirmation
+      && ['skip_repo', 'repo_manual_submit', 'repo_rebuild_worktree', 'repo_worktree_submit', 'worktree_toggle_mode'].includes(actionType)) {
+      return { toast: { type: 'warning', content: t('card.repo.toast_stale_picker', undefined, localeForBot(ds.larkAppId)) } };
     }
 
     const launchLocalCli = (target: DaemonSession, locDs: Locale) => {
@@ -7657,8 +8081,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const rootId = action?.value?.root_id;
     if (!rootId) return;
 
-    const sKey = larkAppId ? sessionKey(rootId, larkAppId) : rootId;
-    const ds = activeSessions.get(sKey);
+    const sourceSessionId = action.value.source_session_id as string | undefined;
+    const ds = larkAppId
+      ? getSessionByCardSourceIdentity(activeSessions, rootId, larkAppId, sourceSessionId, action.value.key as string)
+      : activeSessions.get(rootId);
+    const sKey = ds ? activeSessionKey(ds) : (larkAppId ? sessionKey(rootId, larkAppId) : rootId);
     if (!ds) return;
     const sourceSession = ds.session;
     if (isSessionTransferring(ds)) {
@@ -7738,8 +8165,11 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     const rootId = action?.value?.root_id;
     if (!rootId) return;
 
-    const sKey = larkAppId ? sessionKey(rootId, larkAppId) : rootId;
-    const ds = activeSessions.get(sKey);
+    const sourceSessionId = action.value.source_session_id as string | undefined;
+    const ds = larkAppId
+      ? getSessionByCardSourceIdentity(activeSessions, rootId, larkAppId, sourceSessionId, action.value.key as string)
+      : activeSessions.get(rootId);
+    const sKey = ds ? activeSessionKey(ds) : (larkAppId ? sessionKey(rootId, larkAppId) : rootId);
     if (!ds) return;
     const sourceSession = ds.session;
     if (isSessionTransferring(ds)) {
@@ -7855,10 +8285,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
     return;
   }
 
-  const targetDs = larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined;
+  const exactPicker = exactRepoPickerSession(activeSessions, rootId, larkAppId, cardMessageId);
+  const targetDs = exactPicker === null
+    ? undefined
+    : exactPicker ?? (larkAppId ? activeSessions.get(sessionKey(rootId, larkAppId)) : undefined);
   if (!targetDs) {
     logger.warn(`Card action: no active session found for root ${rootId}`);
     return;
+  }
+  if (targetDs.pendingRepo && targetDs.session.pendingRepoSetup?.requiresConfirmation) {
+    return { toast: { type: 'warning', content: t('card.repo.toast_stale_picker', undefined, localeForBot(targetDs.larkAppId)) } };
   }
 
   // The picker message id is the capability for every repo dropdown. Check it
@@ -7918,141 +8354,16 @@ export async function handleCardAction(input: unknown, deps: CardHandlerDeps, la
 
   const locTarget = localeForBot(targetDs.larkAppId);
 
-  // `/close` deletes the active-map entry without touching sessionId or
-  // pendingRepo — identity against the map is the only tell that the session
-  // this flow captured is gone. Checked alongside the generation snapshots.
-  const repoSessionKey = sessionKey(rootId, larkAppId!);
-  const sessionStillActive = () => activeSessions.get(repoSessionKey) === targetDs;
-
   // Shared commit context for a resolved directory — funnels the dropdown,
   // worktree and manual-entry flows through the same module-level
   // commitRepoSelection (pin dir, then fork pending CLI or close+recreate).
   const commitCtx = { ds: targetDs, rootId, cardMessageId, larkAppId, operatorOpenId, activeSessions, sessionReply };
 
   if (isWorktreeOpen) {
-    // Worktree creation involves a `git fetch` that can take many seconds —
-    // ack the card action immediately with a toast and finish asynchronously.
-    // On failure the card (and pendingRepo state) stays put so the user can
-    // pick again or fall back to a plain switch.
-    if (targetDs.worktreeCreating || targetDs.pendingRepoCommitInFlight) {
-      // The async path escapes the card-action in-flight dedup — gate repeats
-      // here, or two creations would race and the loser's commitSelection
-      // would yank the session the winner just spawned.
-      return { toast: { type: 'info', content: t('cmd.repo.worktree_in_progress', undefined, locTarget) } };
-    }
-    const parentPath = action?.value?.parent_path;
-    if (selectedWorktreePaths.length > 1 && parentPath) {
-      const duplicateNames = duplicateMultiWorktreeChildNames(selectedWorktreePaths, cached);
-      if (duplicateNames.length > 0) {
-        return { toast: { type: 'error', content: t('card.repo.worktree_child_conflict', { names: duplicateNames.join(', ') }, locTarget) } };
-      }
-    }
-    targetDs.worktreeCreating = true;
-    // Session generation snapshot: if another selection lands while git runs
-    // (pendingRepo consumed, or the session swapped), committing this worktree
-    // afterwards would kill that fresh session — notify instead of switching.
-    const startSessionId = targetDs.session.sessionId;
-    const wasPending = !!targetDs.pendingRepo;
-    const sessionChanged = () =>
-      !sessionStillActive() ||
-      targetDs.session.sessionId !== startSessionId ||
-      !!targetDs.pendingRepo !== wasPending;
-    // #4961: the interactive repo-card worktree flow echoes host paths to the
-    // same group/topic anchor; apply the audience gate (group → redact even for
-    // an admin; private admin → raw; switch off → raw).
-    const wtRedact = worktreeNoticeRedacted(targetDs.larkAppId, targetDs.chatType, operatorOpenId);
-    const replyWt = (content: string, ...literalPaths: Array<string | undefined>) =>
-      sessionReply(rootId, wtRedact ? scrubWorktreeNoticeText(targetDs.larkAppId, content, undefined, locTarget, literalPaths) : content);
-    const notSwitched = async (creation: { path: string; branch: string }, when: string) => {
-      logger.info(`[${tag(targetDs)}] Worktree ${creation.path} created but session changed ${when} — not switching`);
-      await replyWt(t('cmd.repo.worktree_created_not_switched', { path: creation.path, branch: creation.branch }, locTarget), creation.path);
-    };
-    void (async () => {
-      try {
-        let creation;
-        // Track each successful (sourceRepo → created worktree) so a later repo's
-        // failure in a multi-repo batch can roll the earlier ones back instead of
-        // leaking orphaned worktree dirs/branches.
-        const created: Array<{ repo: string; result: { path: string; branch: string; baseRef: string } }> = [];
-        try {
-          const branch = action?.value?.branch?.trim() || undefined;
-          const slug = branch ? undefined : await worktreeSlugFromContextAI(targetDs.session.title, targetDs.pendingPrompt);
-          for (const repoPath of selectedWorktreePaths) {
-            const result = await createRepoWorktree(repoPath, {
-              branch,
-              slug,
-              worktreePath: selectedWorktreePaths.length > 1 && parentPath
-                ? join(parentPath, worktreeChildNameForRepo(repoPath, cached))
-                : undefined,
-            });
-            created.push({ repo: repoPath, result });
-          }
-          for (const c of created) await recordCreatedWorktree(targetDs.larkAppId, c.result);
-          creation = selectedWorktreePaths.length > 1 && parentPath
-            ? {
-                path: parentPath,
-                branch: branch ?? created.map(c => c.result.branch).join(', '),
-                baseRef: Array.from(new Set(created.map(c => c.result.baseRef))).join(', '),
-              }
-            : created[0]!.result;
-        } catch (e) {
-          // The repo that threw is the one right after the last success.
-          const failedRepo = selectedWorktreePaths[created.length] ?? selectedPath;
-          const errMsg = e instanceof Error ? e.message : String(e);
-          logger.warn(`[${tag(targetDs)}] Worktree creation failed for ${failedRepo}: ${errMsg}`);
-          let rolledBack = 0;
-          for (const c of created) {
-            try { await removeRepoWorktree(c.repo, c.result.path); rolledBack++; }
-            catch (re) { logger.warn(`[${tag(targetDs)}] rollback of ${c.result.path} failed: ${re instanceof Error ? re.message : re}`); }
-          }
-          await replyWt(rolledBack > 0
-            ? t('card.repo.worktree_rolled_back', { repo: pathBasename(failedRepo), error: errMsg, count: rolledBack }, locTarget)
-            : t('cmd.repo.worktree_failed', { error: errMsg }, locTarget), ...attachedWorktreePaths(e), failedRepo, ...created.map(c => c.result.path));
-          return;
-        }
-        if (sessionChanged()) return notSwitched(creation, 'mid-flight');
-        // riff：新建的 worktree 分支只存在于本地，远程沙箱克隆不到 → 先推送
-        // 分支指针到远端，riff 任务才能钉住这个新分支。推送失败不阻塞（worker
-        // 推导会按现状回退默认分支并在卡片注入告警），只提示用户。
-        if (nextSessionUsesRiffBackend(targetDs)) {
-          for (const c of created) {
-            try {
-              await pushWorktreeBranch(c.result.path, c.result.branch);
-            } catch (e) {
-              const errMsg = e instanceof Error ? e.message : String(e);
-              logger.warn(`[${tag(targetDs)}] riff worktree branch push failed (${c.result.branch}): ${errMsg}`);
-              await replyWt(t('card.repo.riff_worktree_push_failed', { branch: c.result.branch, error: errMsg }, locTarget), c.result.path);
-            }
-          }
-        }
-        await replyWt(t('cmd.repo.worktree_created', {
-          path: creation.path, branch: creation.branch, base: creation.baseRef,
-        }, locTarget), creation.path);
-        // The reply above awaited a Lark round-trip — a plain switch (which is
-        // NOT gated by worktreeCreating) can land in that window. Re-check
-        // right before committing, or we'd kill the session it just spawned.
-        if (sessionChanged()) return notSwitched(creation, 'during reply');
-        try {
-          // The "worktree 已创建：…" notice above already confirms the switch —
-          // suppress commitRepoSelection's own "已选择/已切换" to avoid a dup.
-          await commitRepoSelection(commitCtx, creation.path, `${pathBasename(creation.path)} (${creation.branch})`, {
-            suppressConfirmReply: true,
-            // 多仓：把按用户选择顺序创建的 worktree 目录 stamp 到 session，
-            // riff 按此显式列表（而非目录扫描）推导 repos，首仓为 primary。
-            riffRepoDirs: created.length > 1 ? created.map(c => c.result.path) : undefined,
-          });
-        } catch (e) {
-          // The worktree DOES exist at this point — only the switch failed.
-          // Don't report it as a creation failure, or the user retries and
-          // trips over "worktree target already exists".
-          logger.warn(`[${tag(targetDs)}] Worktree ${creation.path} created but switching failed: ${e instanceof Error ? e.message : e}`);
-          await replyWt(t('cmd.repo.worktree_switch_failed', { path: creation.path, error: e instanceof Error ? e.message : String(e) }, locTarget), creation.path);
-        }
-      } finally {
-        targetDs.worktreeCreating = false;
-      }
-    })();
-    return { toast: { type: 'info', content: t('card.repo.toast_worktree_creating', undefined, locTarget) } };
+    return startRepoCardWorktree(commitCtx, selectedWorktreePaths, cached, {
+      branch: action?.value?.branch?.trim() || undefined,
+      parentPath: action?.value?.parent_path,
+    });
   }
 
   // Plain switch — blocked while a worktree creation/commit is in flight. The

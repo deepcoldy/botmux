@@ -1,6 +1,6 @@
 import { ANTIGRAVITY_HOOK_INSTALL } from '../hook-installer.js';
-import { detectModelsViaExec } from './model-catalog-json.js';
-import { parseAntigravityModels } from './antigravity-models.js';
+import { capabilitySlugs } from './model-catalog-json.js';
+import { detectAntigravityModelCapabilities } from './antigravity-models.js';
 import { existsSync, statSync, openSync, readSync, closeSync, fstatSync, readFileSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
@@ -1423,6 +1423,9 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
   // is a spawn-time concern.
   const rawBin = pathOverride ?? 'agy';
   let cachedBin: string | undefined;
+  const executable = (): string => (cachedBin ??= resolveCommand(rawBin));
+  const detectModelCapabilities: NonNullable<CliAdapter['detectModelCapabilities']> = options =>
+    detectAntigravityModelCapabilities(executable(), options?.env);
   let sessionLog: AntigravitySessionLog | undefined;
   let stateDir: string | undefined;
   let sharedServerAttached = false;
@@ -1549,13 +1552,11 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
     // drains the same transcript the CLI writes. The worker pre-creates the
     // dir at spawn (bwrap cannot bind a missing source).
     authPaths: ['~/.gemini'],
-    get resolvedBin(): string { return (cachedBin ??= resolveCommand(rawBin)); },
+    get resolvedBin(): string { return executable(); },
     modelChoices: CLI_MODEL_CHOICES['antigravity'],
-    /** Discover account-visible models without starting a conversation. */
+    detectModelCapabilities,
     async detectModels(options) {
-      return detectModelsViaExec(this.resolvedBin, ['models'], parseAntigravityModels, {
-        ...(options?.env ?? process.env), AGY_CLI_DISABLE_AUTO_UPDATE: 'true',
-      });
+      return capabilitySlugs(await detectModelCapabilities(options));
     },
 
     buildArgs({ sessionId, resume, resumeSessionId, disableCliBypass, model, reasoningEffort, sharedThreadDefaults, cliVersion, reattach, reattachCliVersion, antigravityStateName, antigravityStateDir, antigravitySharedServer }) {
@@ -1749,7 +1750,7 @@ export function createAntigravityAdapter(pathOverride?: string): CliAdapter {
           // is unchanged and the caller keeps the conservative line path.
           const cliPid = pty.cliPid;
           bracketedPasteSupported = await antigravityLiveBinaryIsOnDiskReady(
-            cliPid, (cachedBin ??= resolveCommand(rawBin)),
+            cliPid, executable(),
           );
         }
       }
