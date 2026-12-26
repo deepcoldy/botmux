@@ -55649,6 +55649,7 @@ async function spawnCliBody(
     ...(antigravityStateDir ? { antigravityStateDir } : {}),
     ...(antigravityReattachCliVersion ? { reattachCliVersion: antigravityReattachCliVersion } : {}),
     workingDir: buildArgsWorkingDir,
+    resumeInWorkingDir: cfg.resumeInWorkingDir && !willReattachPersistent,
     resumeSessionId: effectiveCliSessionId,
     onResumeTarget: target => { nativeResumeTarget = target; },
     quietResume: codexAutoUpgrade?.stage === 'restoring',

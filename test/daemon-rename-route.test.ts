@@ -5560,6 +5560,28 @@ describe('document comment canonical ownership and single-flight delivery', () =
     removeDocSubscription(config.session.dataDir, APP, sub.fileToken);
   });
 
+  it('pins the doc-watch bound directory on a dead-worker refork so default-follow cannot override it', async () => {
+    // A session that had been following the bot default carries source
+    // 'bot-default'. The /watch-comment --dir binding is an explicit choice;
+    // the prewarm write must reclassify it as pinned instead of leaving the
+    // stale source that makes the next cold fork re-resolve the default.
+    const fileToken = `doc-prewarm-pin-${Date.now()}`;
+    const sub = { ...docSub(fileToken), workingDir: '/data00/projects/doc-repo' };
+    const ds = seedThreadSession(sub.sessionAnchor, 'prewarm pin');
+    const defaultDir = `/opt/botmux/versions/${'a'.repeat(40)}/bots/assistant`;
+    ds.workingDir = defaultDir;
+    ds.session.workingDir = defaultDir;
+    ds.session.workingDirSource = 'bot-default';
+    mocks.forkWorker.mockClear();
+
+    await expect(prewarmDocCommentSession(ds, sub)).resolves.toBeUndefined();
+
+    expect(ds.session.workingDir).toBe('/data00/projects/doc-repo');
+    expect(ds.session.workingDirSource).toBe('pinned');
+    expect(mocks.forkWorker).toHaveBeenCalledTimes(1);
+    removeDocSubscription(config.session.dataDir, APP, fileToken);
+  });
+
   it('hands concurrent replies on one new comment thread to a single auto-created session', async () => {
     const fileToken = `doc-same-thread-${Date.now()}`;
     const sub = docNativeSub(fileToken);
