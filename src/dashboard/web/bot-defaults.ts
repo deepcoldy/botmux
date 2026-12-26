@@ -192,7 +192,7 @@ export const BOT_DEFAULTS_SECTIONS: readonly BotDefaultsSection[] = [
     fieldKeys: [
       'botDefaults.groupP2p', 'botDefaults.groupRegular', 'botDefaults.groupMention', 'botDefaults.sgTag',
       'botDefaults.docSubscribeMode', 'botDefaults.chatManagerTitle', 'botDefaults.chatManagerSharedTopicTitle', 'botDefaults.sgTagAuthPasteLabel',
-      'botDefaults.sgTagName', 'botDefaults.sgClosedTagName',
+      'botDefaults.sgTagName', 'botDefaults.sgClosedTagName', 'botDefaults.piDmResetToggle',
     ],
   },
   // 管家：和「群负责人」同属「谁来接待 / 跟进」一类开关，紧挨着会话模式那一格放。
@@ -1145,6 +1145,7 @@ export function botModifiedSectionIds(bot: BotDefaultsRow): ReadonlySet<string> 
     ['oncall-self-improve', bot.oncallSelfImprovement != null],
     ['session-mode', (bot.p2pMode != null && bot.p2pMode !== 'chat') || bot.chatManagerEnabled
       || bot.chatManagerSharedTopic || bot.docSubscribeDefaultMode === 'all'
+      || bot.piDmReset === true
       || (bot.regularGroupReplyMode != null && bot.regularGroupReplyMode !== 'chat-topic')
       || (bot.regularGroupMentionMode != null && bot.regularGroupMentionMode !== 'always')],
     ['steward', fields(bot.steward)],

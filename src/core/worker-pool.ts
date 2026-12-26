@@ -39157,7 +39157,7 @@ function setupWorkerHandlers(
             }
             if (sharedImportClear) restoreSharedResumeImportIntent(ds, sharedImportClear);
             try {
-              callbacks?.onCliSessionIdPersistenceFailed?.(ds, {
+              cb?.onCliSessionIdPersistenceFailed?.(ds, {
                 cliSessionId: msg.cliSessionId,
                 previousCliSessionId: previousNativeId,
                 workerGeneration,
@@ -39167,7 +39167,7 @@ function setupWorkerHandlers(
             throw error;
           }
           try {
-            callbacks?.onCliSessionIdPersisted?.(ds, {
+            cb?.onCliSessionIdPersisted?.(ds, {
               cliSessionId: msg.cliSessionId,
               previousCliSessionId: previousNativeId,
               workerGeneration,

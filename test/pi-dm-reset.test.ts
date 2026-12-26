@@ -518,7 +518,7 @@ describe('cli_session_id persistence observer bridge', () => {
       noteProjectAssociationChanged: vi.fn(),
       managedAuxUiSuppressed: () => true,
       syncAntigravityGroupTitle: vi.fn(),
-      callbacks,
+      cb: callbacks,
     });
     return { ds, handle };
   }

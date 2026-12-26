@@ -103,6 +103,8 @@ describe('personal bridge execution cap after full command classification', () =
       framedChatCompactBusy: () => false,
       shouldColdResumeDormantPassthrough: () => false,
       deliverPassthroughToExistingSession: vi.fn((...args: any[]) => { delivered.push(args); }),
+      // Pi DM reset is a separate opt-in path; this execution-cap test does not exercise it.
+      maybeHandlePiDmResetSlash: async () => false,
     };
     const execute = loadDaemonFunction('executeThreadSlash', scope);
     const handled = await execute({

@@ -124,6 +124,8 @@ function executeScope(overrides: Record<string, unknown> = {}) {
     blockedPassthroughCommandReply: () => undefined,
     handleThreadReplyAdmitted: reenter,
     deliverPassthroughToExistingSession: deliver,
+    // Pi DM reset is a separate opt-in path; these dormant-entry guards do not exercise it.
+    maybeHandlePiDmResetSlash: async () => false,
     markIngressAdmitted: (ctx: any) => { ctx.ingressAdmission = { admitted: true }; },
     config: { session: { dataDir: '/tmp/dormant-raw-test' }, daemon: { backendType: 'tmux' } },
     tr: () => 'remote runner rejected',
