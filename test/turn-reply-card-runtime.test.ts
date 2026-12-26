@@ -1260,12 +1260,13 @@ describe('reply-card runtime eligibility and recovery', () => {
     const plan = async () => {
       await updateTurnReplyCard(ds, 'om_second', { kind: 'refresh' }, send);
       const card = new TurnReplyCardStore(dir).read({ larkAppId: ds.larkAppId, sessionId, turnId: 'om_second' })!.lastCard!;
-      return JSON.parse(card).body.elements.find((e: any) => e.element_id === 'botmux_turn_plan')?.content as string;
+      const element = JSON.parse(card).body.elements.find((e: any) => e.element_id === 'botmux_turn_plan');
+      return String(element?.content ?? element?.text?.content ?? '');
     };
     // Step 5 was left over from the first question, so it is still this turn's business.
     tasks.update(at, 6, 'completed');
     let shown = await plan();
-    expect(shown).toContain('进行中 · 1/6');
+    expect(shown).toContain('本轮计划 · 已完成 1/6');
     expect(shown).toContain('first-5');
     expect(shown).not.toMatch(/first-[1-4]|first agent|已完成前/);
     // Finishing it now counts; deleting a step takes it off the list.

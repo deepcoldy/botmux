@@ -76,11 +76,12 @@ import { readAllowedUsersResolveCache } from './utils/allowed-users-cache.js';
 import { writeAndFlush } from './cli/stdout-flush.js';
 import { readStdinWithTimeout } from './cli/hook-stdin.js';
 import { dashboardHistoryMessages, filterDashboardHistory, parseHistoryReadOptions, parseQuotedReadOptions,
-  readHistoryMessages, selectSessionHistoryWindow, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+  readHistoryMessages, selectSessionHistoryWindow, shouldIncludeDashboardHistory, HISTORY_READ_USAGE, QUOTED_READ_USAGE } from './cli/history-read.js';
+import { EXCLUDE_DASHBOARD_HISTORY_ENV } from './core/history-read-options.js';
 import { ProtectedResultStore } from './services/protected-result-store.js';
 import { withMessageReadContext } from './im/lark/message-read-context.js';
 import { runProtectedHostSessionToolRead } from './services/protected-session-tool-read.js';
-import { assertMessageOriginsAllowed, readQuotedMessages } from './cli/quoted-read.js';
+import { assertMessageOriginsAllowed, currentChatOriginBlocker, readQuotedMessages } from './cli/quoted-read.js';
 import { getQuotedMessageDetail } from './cli/quoted-render.js';
 import { join, dirname, basename, resolve, isAbsolute } from 'node:path';
 import { homedir, userInfo } from 'node:os';
@@ -104,6 +105,9 @@ import {
   resolveSharedServerActiveSessionId,
   selectAbsorbedTurnsToSettle,
   SessionMarkerAuthenticationError,
+  verifyOpenCode2ToolOrigin,
+  type AncestorSessionContext,
+  type AncestorSessionMarkerContext,
 } from './core/session-marker.js';
 import { isInboundMessageTurnId } from './core/workflow-event-turn.js';
 import { resolveBotmuxDataDir } from './core/data-dir.js';
@@ -314,7 +318,7 @@ import {
 } from './core/plugins/card-action-provenance.js';
 import { buildTurnReplyCard, replyCardPresentation } from './im/lark/turn-reply-card.js';
 import { supportsTaskSummary } from './services/task-progress-activity.js';
-import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress } from './core/task-progress-display.js';
+import { isBotTaskProgressEnabled, readRenderableSessionTaskProgress, replyCardPlanStart } from './core/task-progress-display.js';
 import { CardRuntimeStatusBridge } from './services/card-runtime-status-bridge.js';
 import {
   dispatchDeferredTopicSend,
@@ -8622,7 +8626,7 @@ async function cmdChat(argv: string[]): Promise<void> {
     const turnId = process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1'
       && isTrustedVcMeetingHostRelayParent(true, session.pid, process.ppid)
       ? process.env.BOTMUX_TURN_ID
-      : resolveSessionContext(resolveDataDir(), sid)?.turnId;
+      : resolveCliSessionContext(resolveDataDir(), sid)?.turnId;
     if (!turnId) throw new Error('chat_turn_unavailable');
     const {
       SESSION_CHAT_TOOLS_ROUTE, SESSION_CHAT_CREATE_OUTCOME_UNKNOWN, isSessionChatId, isUnconfirmedSessionChatCreateError,
@@ -10178,6 +10182,8 @@ const SEND_HELP_BODY = [
   '       --top-level                     发顶层消息（不回复进当前话题）',
   '       --chat-id <oc_xxx>              指定目标群（默认当前话题所在群）',
   '       --into <om_xxx>                 指定回复进目标群的话题根消息（root_id）',
+  '       --reply-origin                  跨话题/跨群回源回合：回复回本轮来源话题（免手写 --chat-id/--into）',
+  '       --to-session                    跨话题/跨群回源回合：显式确认发回原会话自身',
   '       --follow-thread-at              跨群默认开启；同群发新顶层/其他话题时显式传此项，追踪其话题内 @本bot 回复回源会话',
   '       --no-follow-thread              关闭本次发送话题内的 @本bot 回复追踪回源会话',
   '       --attention[=kind]              举手：发消息的同时把本会话标进 dashboard',
@@ -10274,7 +10280,7 @@ botmux v${getVersion()} — IM ↔ AI 编程 CLI 桥接
               显式轮换 token，并打印新的登录 URL
   token create|list|revoke
               管理可吊销的细粒度 API Bearer Token（仅宿主终端；AI CLI 会话/沙箱内拒绝）
-  wiki init|inbox|lint|index  管理 Compiled Wiki 知识库（初始化、便签写入、Lint 与 L1 索引；会话/沙箱内仅允许只读）
+  wiki init|inbox|lint|index|build-index|query|graph|trace  管理 Compiled Wiki 知识库与关系本体（初始化、便签写入、Lint、L1 索引编译与只读查询；会话/沙箱内仅允许只读）
   trace export|import|stats   导出脱敏 Trace 包、导入聚合到团队 Hub 与查看统计（会话/沙箱内仅允许 stats）
   device enroll|status|logout
               在宿主终端注册、查看或清除 desktop device 凭证（AI CLI 会话内拒绝）
@@ -10500,6 +10506,39 @@ botmux skills 注入方式（仅影响 codex/opencode 等只支持全局 skills 
 
 // ─── Schedule subcommands ────────────────────────────────────────────────────
 
+/** `null` means an OpenCode 2 identity failed origin verification; `undefined`
+ * means this process is not an OpenCode 2 shared-service/native context. */
+function checkOpenCode2CliOrigin(dataDir: string): AncestorSessionMarkerContext | null | undefined {
+  try {
+    return verifyOpenCode2ToolOrigin(dataDir);
+  } catch (err) {
+    if (err instanceof SessionMarkerAuthenticationError) return null;
+    throw err;
+  }
+}
+
+/**
+ * CLI-layer wrapper around the pure resolver: on Linux an OpenCode 2 native
+ * identity must prove it came from the registered shared service (or a
+ * normal-pane ancestor marker) before it can override env/capability context.
+ * Verification failures degrade to "no context" for inference-only callers;
+ * `cmdSend` checks the same origin strictly before any side effect.
+ */
+function resolveCliSessionContext(
+  dataDir: string,
+  envSessionId: string | undefined,
+): AncestorSessionContext | null {
+  const verified = checkOpenCode2CliOrigin(dataDir);
+  if (verified === null) return null;
+  if (verified) {
+    const {
+      markerPid: _markerPid, capability: _capability, procStart: _procStart, ...context
+    } = verified as AncestorSessionMarkerContext & { capability?: string; procStart?: string };
+    return context;
+  }
+  return resolveSessionContext(dataDir, envSessionId);
+}
+
 /**
  * Resolve which botmux session this subcommand belongs to. Prefers the
  * process-tree CLI-pid marker (carries the fresh turnId); falls back to the
@@ -10513,7 +10552,18 @@ function findAncestorSessionContext(): {
   dispatchAttempt?: number;
   linkRefMode?: 'observe' | 'enabled';
 } | null {
-  const resolved = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+  const dataDir = resolveDataDir();
+  const verified = checkOpenCode2CliOrigin(dataDir);
+  if (verified === null) return null;
+  if (verified) {
+    return {
+      sessionId: verified.sessionId,
+      ...(verified.turnId ? { turnId: verified.turnId } : {}),
+      ...(verified.dispatchAttempt !== undefined ? { dispatchAttempt: verified.dispatchAttempt } : {}),
+      ...(verified.linkRefMode ? { linkRefMode: verified.linkRefMode } : {}),
+    };
+  }
+  const resolved = resolveSessionContext(dataDir, process.env.BOTMUX_SESSION_ID);
   if (!resolved) return null;
   const envAttempt = Number(process.env.BOTMUX_DISPATCH_ATTEMPT);
   const dispatchAttempt = resolved.dispatchAttempt
@@ -12205,7 +12255,7 @@ async function resolveSessionAppId(
 }
 
 async function silentListenerSources(session: SessionData): Promise<SessionData[]> {
-  const context = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+  const context = resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
   const origin = context?.sessionId && context.sessionId !== session.sessionId
     ? await requireSessionById(context.sessionId) : session;
   return [origin, session].filter(source => isSilentMessageListenerSession(source));
@@ -12651,8 +12701,15 @@ async function cmdHistory(rest: string[]): Promise<void> {
       // the surfaced `resources` order (same contract as parseEventMessage).
       // Resources carry key+name only — no download here; `botmux quoted <om_id>`
       // fetches any message's full text AND downloads its attachments locally.
-      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, lookup.isChatBlocked);
-      const dashboardRead: DashboardHistoryRead = scopeArg === 'session' && lookup.policy !== 'on-demand'
+      const historyOriginBlocker = currentChatOriginBlocker(
+        process.env.BOTMUX_REMOTE_RUNNER_SESSION_TOOL === '1' && process.env.BOTMUX_HOST_RELAY_AUTHORIZED === '1'
+          ? s.chatId : undefined,
+        lookup.isChatBlocked,
+      );
+      if (lookup.policy === 'on-demand') await assertMessageOriginsAllowed(raw, historyOriginBlocker);
+      const dashboardRead: DashboardHistoryRead = shouldIncludeDashboardHistory(
+        scopeArg, lookup.policy, process.env[EXCLUDE_DASHBOARD_HISTORY_ENV] === '1',
+      )
         ? await readCurrentDashboardHistory(s)
         : { messages: [] };
       const dashboard = dashboardRead.messages;
@@ -12665,7 +12722,7 @@ async function cmdHistory(rest: string[]): Promise<void> {
         expandMergeForward: async (botId, messageId, parsed, numberer) => {
           const { detail, format } = await getQuotedMessageDetail(botId, messageId, getMessageDetail);
           if (detail?.items?.[0]?.message_id !== messageId) throw new Error('无法确认转发消息来源');
-          await assertMessageOriginsAllowed(detail.items, lookup.isChatBlocked);
+          await assertMessageOriginsAllowed(detail.items, historyOriginBlocker);
           lookup.checkCurrent();
           return expandMergeForward(botId, messageId, parsed, numberer, detail, format);
         },
@@ -13011,6 +13068,7 @@ import {
   resolveShowUsageQuota,
   resolveCostDisplay,
   DEFAULT_COST_DISPLAY,
+  resolveBotPricingOverrides,
   parseBotPricingEnv,
   resolveReplyFooterPreferences,
 } from './bot-registry.js';
@@ -13037,6 +13095,8 @@ import {
   shouldSuppressImplicitReplyTarget,
   shouldDropAfterTheFactTopicQuote,
   validateMentionDecision,
+  validateCrossThreadRouteDecision,
+  validateCrossThreadAnchorLanded,
   classifyMentionIdentifiers,
   outsidersForMembership,
   mentionBackAmbiguity,
@@ -13111,7 +13171,7 @@ async function relaySend(
   // (device credential isolation, file sandbox OFF) keeps refusing them so a
   // bot without the file sandbox behaves exactly as before — its host watcher
   // rejects them as well, this is only the readable early error.
-  const routingFlags = ['--chat-id', '--into', '--top-level']
+  const routingFlags = ['--chat-id', '--into', '--top-level', '--reply-origin']
     .filter(flag => rest.some(token => token === flag || token.startsWith(`${flag}=`)));
   if (routingFlags.length > 0 && process.env.BOTMUX_SEND_RELAY_SCOPE === 'send') {
     console.error(JSON.stringify({
@@ -13267,7 +13327,7 @@ async function relaySend(
   // identity and the routing wish (must match the watcher's allowlist); path
   // and --session-id flags are dropped — content/attachments come from the
   // outbox and session-id is forced host-side.
-  const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--follow-thread-at', '--no-follow-thread']);
+  const FLAGS_NOVAL = new Set(['--mention-back', '--no-mention', '--no-auto-mention', '--no-quote', '--voice', '--slash', '--urgent', '--schedule-remove-self', '--top-level', '--reply-origin', '--to-session', '--follow-thread-at', '--no-follow-thread']);
   const FLAGS_VAL = new Set(['--mention', '--quote', '--reply-to', '--response-kind', '--expected-link', '--as', '--plugin-card-action', '--footer-extra', '--chat-id', '--into']);
   const flags: string[] = [];
   for (let i = 0; i < rest.length; i++) {
@@ -13582,7 +13642,7 @@ function judgeManagedOriginTransport(): ManagedOriginTransportVerdict {
         sessionConflict: { ancestorSessionId: ancestor.sessionId, envSessionId },
       };
     }
-    const ctx = ancestor?.sessionId ? ancestor : resolveSessionContext(dataDir, envSessionId);
+    const ctx = ancestor?.sessionId ? ancestor : resolveCliSessionContext(dataDir, envSessionId);
     if (!ctx?.sessionId) {
       // No managed origin at all (bare operator). Still honor an explicit env
       // signal if present (daemon-spawned turn whose marker was pruned), but a
@@ -13692,16 +13752,9 @@ function assertSessionTransportOrExit(session: { chatId?: string; larkAppId?: st
  *  secret）覆盖到注册表上——每次本地重载后必须把 env bot 重新注册回去压轴。 */
 let envPinnedRiffBot: import('./bot-registry.js').BotConfig | null = null;
 
-/** 从 bot 配置读取原始 pricing 覆盖块；沙盒内注册表不可读时回退 worker 透传的 env 快照。 */
+/** 从 bot 配置读取原始 pricing 覆盖块；未加载注册表时回退磁盘 bots.json，沙盒不可读时回退 worker 透传的 env 快照。 */
 function resolvePricingOverridesForCli(larkAppId: string): PricingOverrides | undefined {
-  try {
-    const fromRegistry = getBot(larkAppId)?.config?.pricing;
-    if (fromRegistry) return fromRegistry;
-  } catch { /* sandbox / unknown bot */ }
-  if (process.env.BOTMUX_LARK_APP_ID === larkAppId) {
-    return parseBotPricingEnv(process.env.BOTMUX_CARD_PRICING);
-  }
-  return undefined;
+  return resolveBotPricingOverrides(larkAppId);
 }
 
 function riffModeSession(opts: { evenWithLocalSessions?: boolean } = {}): { session: SessionData; botConfig: import('./bot-registry.js').BotConfig } | null {
@@ -14095,7 +14148,24 @@ async function cmdSend(
     await sendDryRun(rest, sendPlan);
     return;
   }
-  const ancestorCtx = findAncestorSessionContext();
+  const relayDir = process.env.BOTMUX_SEND_RELAY;
+  let verifiedOpenCode2Origin: AncestorSessionMarkerContext | undefined;
+  let deferredOpenCode2OriginError: SessionMarkerAuthenticationError | undefined;
+  try {
+    verifiedOpenCode2Origin = verifyOpenCode2ToolOrigin(resolveDataDir());
+  } catch (error) {
+    if (!(error instanceof SessionMarkerAuthenticationError)) throw error;
+    // A PID namespace hides the service ancestry while a scratch sandbox can
+    // still read the native binding and use its host outbox. Defer this failure
+    // only long enough to take the capability-authorized relay branch below;
+    // every direct-send/fall-through path must still fail closed.
+    if (!relayDir) {
+      console.error(`botmux send refused: ${error.message}`);
+      process.exit(2);
+    }
+    deferredOpenCode2OriginError = error;
+  }
+  const ancestorCtx = deferredOpenCode2OriginError ? null : findAncestorSessionContext();
   const internalSource = ancestorCtx && [...loadSessions().values()].find(row => row.sessionId === ancestorCtx.sessionId);
   if (internalSource?.larkAppId) assertInternalWorkerImAllowed(resolveDataDir(), internalSource.larkAppId, internalSource);
   // Workflow subagents cannot own chat-facing effects: those belong to a
@@ -14126,8 +14196,7 @@ async function cmdSend(
   // matching host-written read-only proof sidecar. The capability file itself
   // may survive worker SIGKILL and is never direct-send authority.
   let sendDataDir = resolveDataDir();
-  let liveMarkerCtx = findLiveAncestorSessionContext(sendDataDir);
-  const relayDir = process.env.BOTMUX_SEND_RELAY;
+  let liveMarkerCtx = verifiedOpenCode2Origin ?? findLiveAncestorSessionContext(sendDataDir);
   const sessionIdArg = argValue(rest, '--session-id');
   const inheritedSessionId = process.env.BOTMUX_SESSION_ID?.trim();
   const inheritedOriginChannelId = process.env.BOTMUX_ORIGIN_CHANNEL_ID?.trim();
@@ -14245,6 +14314,18 @@ async function cmdSend(
   // Inside bwrap the PID namespace makes host marker traversal impossible.
   // The relay watcher therefore binds a short-lived host-issued capability to
   // the worker's live turn and performs the authoritative policy check.
+  if (relayDir && isolatedCapabilityCtx && deferredOpenCode2OriginError) {
+    // The outbox capability authorizes its env-selected session; it says
+    // nothing about the injected native identity. Preserve the native-over-
+    // stale-service-env rule by requiring both to name the same live session
+    // before using the deferred origin exemption.
+    const relayNativeIdentity = resolveSharedServerActiveSessionId(sendDataDir, process.env);
+    if (relayNativeIdentity.conflicted || !relayNativeIdentity.opencode2Matched
+      || relayNativeIdentity.opencode2SessionId !== isolatedCapabilityCtx.sessionId) {
+      console.error(`botmux send refused: ${deferredOpenCode2OriginError.message}`);
+      process.exit(2);
+    }
+  }
   if (relayDir && isolatedCapabilityCtx) {
     if (replyLayout) {
       const ownAppId = process.env.BOTMUX_LARK_APP_ID?.trim();
@@ -14263,6 +14344,13 @@ async function cmdSend(
     // routing hint and can survive worker death; never fall through to direct
     // Lark send when the live relay token is absent.
     console.error('botmux send refused: managed host relay capability is stale or missing');
+    process.exit(2);
+  }
+  if (deferredOpenCode2OriginError) {
+    // The relay branch above is the only exemption. In particular, a forged
+    // relay variable with visible host ancestry must not turn a failed native
+    // origin check into an ordinary direct send.
+    console.error(`botmux send refused: ${deferredOpenCode2OriginError.message}`);
     process.exit(2);
   }
   if (!relayDir && isolatedSendRequired && !isolatedCapabilityCtx) {
@@ -14363,6 +14451,9 @@ async function cmdSend(
     ? undefined
     : process.env.BOTMUX_SESSION_ID;
   const readSendLiveMarker = (): ReturnType<typeof findLiveAncestorSessionContext> => {
+    if (verifiedOpenCode2Origin) {
+      try { return verifyOpenCode2ToolOrigin(sendDataDir) ?? null; } catch { return null; }
+    }
     const ancestor = findLiveAncestorSessionContext(sendDataDir);
     if (ancestor) return ancestor;
     if (!sharedServerFallbackEligible) return ancestor;
@@ -14731,11 +14822,16 @@ async function cmdSend(
   // chat (e.g. a public release-notes group) while keeping its own thread
   // for streaming-card / progress UI.
   const sendTopLevel = rest.includes('--top-level');
-  const overrideChatId = argValue(rest, '--chat-id');
+  let overrideChatId = argValue(rest, '--chat-id');
   // --into <话题根id>: reply this send into a specific topic (a sub-bot's topic,
   // another thread, etc.) instead of the session's own location. Wins over the
   // auto/scope default; `dispatch` opens topics, `send --into` posts into them.
-  const sendInto = argValue(rest, '--into');
+  let sendInto = argValue(rest, '--into');
+  const replyOrigin = rest.includes('--reply-origin');
+  const toSession = rest.includes('--to-session');
+  // Resolved real chat of an effective --quote anchor on a cross-thread turn;
+  // binds the ledger marker + receipt to the quoted message's actual landing.
+  let quoteRouteChatId: string | undefined;
   const followThreadAt = rest.includes('--follow-thread-at');
   const noFollowThread = rest.includes('--no-follow-thread');
   if (followThreadAt && noFollowThread) {
@@ -14945,7 +15041,7 @@ async function cmdSend(
     throw new Error('secretary_public_request_mismatch');
   }
   const secretaryRedirect = originSessionId !== sid || s.chatId !== originSession?.chatId || s.chatType !== 'p2p'
-    || overrideChatId || sendInto || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt;
+    || overrideChatId || sendInto || replyOrigin || explicitReplyTo || explicitQuote || sendTopLevel || followThreadAt;
   // 个人助理模式保持会话隔离、不启用秘书共用会话：绑定私聊里的原有跨群 send
   // 必须照旧放行，不能套用「秘书主会话禁止改投」。
   const secretaryAppIdForGuard = originSession?.larkAppId ?? s.larkAppId;
@@ -14978,7 +15074,7 @@ async function cmdSend(
   const privateOrigin = originSession?.chatType === 'p2p' && originSession.larkAppId
     ? privateIntakes.find(originSession.larkAppId, originSession.chatId, originSession.rootMessageId) : undefined;
   if ((privateOrigin && originSession?.sessionId !== s.sessionId)
-    || (privateOncallIntake && (sendInto || overrideChatId || explicitQuote || sendTopLevel))) {
+    || (privateOncallIntake && (sendInto || overrideChatId || explicitQuote || sendTopLevel || replyOrigin))) {
     console.error('仅私聊处理的 Oncall 咨询只能在对应的私聊话题里回复。');
     process.exit(2);
   }
@@ -15012,7 +15108,7 @@ async function cmdSend(
   const dutyPublish = dutyTurn && hasDutyPublishPermission(originTurnId)
     && originSession?.status === 'active' && originSessionId === sid
     && !privateReplyEnabled(s, currentTurnId) && responseKind === 'auxiliary'
-    && !sendTopLevel && !overrideChatId && !sendInto && explicitQuote === undefined && explicitReplyTo === undefined
+    && !sendTopLevel && !overrideChatId && !sendInto && !replyOrigin && explicitQuote === undefined && explicitReplyTo === undefined
     && !asVoice && !isSlashSend && !customCardRequested && !preview && !diff.requested
     && !attention.requested && !urgent.requested && mentionArgs.length === 0 && !mentionBack
     && images.length === 0 && files.length === 0 && videos.length === 0;
@@ -15039,8 +15135,13 @@ async function cmdSend(
   } : undefined;
   /** The caller chose the destination itself, even if it names this very topic. Markers
    * record the choice as `detoured_send`, which keeps this send from settling queued
-   * follow-ups; whether it answered here is `reachesTurnConversation`. */
-  const routeOverridden = !!sendTopLevel || !!overrideChatId || !!sendInto || (originSessionId ?? sid) !== sid;
+   * follow-ups; whether it answered here is `reachesTurnConversation`.
+   * `--reply-origin` is an explicit route choice too: it expands below into
+   * --chat-id/--into, but this const is frozen before that expansion, so the flag
+   * must count here directly or the marker is mislabelled current_session_send and
+   * the followed-thread dedup fires a duplicate fallback (PR #6113 P2). */
+  const routeOverridden = !!sendTopLevel || !!overrideChatId || !!sendInto || !!replyOrigin
+    || (originSessionId ?? sid) !== sid;
   const recordCatchupFinalMarker = (
     key: TurnSendLedgerKey,
     final: NonNullable<TurnSendLedgerRecord['final']>,
@@ -15201,6 +15302,7 @@ async function cmdSend(
       ...(sendTopLevel ? ['--top-level'] : []),
       ...(overrideChatId ? ['--chat-id'] : []),
       ...(sendInto ? ['--into'] : []),
+      ...(replyOrigin ? ['--reply-origin'] : []),
       ...(asVoice ? ['--voice'] : []),
       ...(customCardRequested ? ['--card-file/--card-json'] : []),
       ...(files.length > 0 ? ['--files'] : []),
@@ -15264,6 +15366,64 @@ async function cmdSend(
     }
     return scheduleSelfCleanup;
   };
+
+  // Cross-thread / cross-chat followed-thread route hard-gate: resolve
+  // `--reply-origin` and reject bare sends on followed-thread turns BEFORE
+  // sandbox route authorization, reply-target selection, or any provider I/O.
+  const peekFrozenDispatchCrossChatOrigin = (() => {
+    if (originSessionId !== sid || !originTurnId) return undefined;
+    const entries = (originSession?.codexAppDispatchLedger ?? []).filter(entry =>
+      entry.turnId === originTurnId
+      && (originDispatchAttempt === undefined || entry.dispatchAttempt === originDispatchAttempt));
+    return entries.length === 1 ? entries[0].crossChatOrigin : undefined;
+  })();
+  const routeGateCrossChatOrigin = currentTurnId && originSessionId === sid
+    ? crossChatOriginForSend({
+        replyContext: s.turnReplyContexts?.[currentTurnId],
+        replyTarget: s.replyTargets?.[currentTurnId],
+        frozenTurnDispatch: peekFrozenDispatchCrossChatOrigin
+          ? { crossChatOrigin: peekFrozenDispatchCrossChatOrigin }
+          : undefined,
+      })
+    : undefined;
+  const routeGateExempt = remoteRunnerOutbound
+    || dutyTurn
+    || secretaryRequest !== undefined
+    || !!vcMeetingManagedSendOrigin
+    || privateReplyEnabled(s, currentTurnId)
+    || !!scheduledResultTargets
+    || isSilentMessageListenerSession(s)
+    || s.chatId.startsWith('doc:')
+    || !!originSession?.chatId.startsWith('doc:')
+    || originSessionId !== sid;
+  const routeDecision = validateCrossThreadRouteDecision({
+    enabled: config.send.requireCrossThreadRouteDecision,
+    crossChatOrigin: routeGateCrossChatOrigin,
+    sessionChatId: s.chatId,
+    sessionRootMessageId: s.rootMessageId,
+    sessionScope: s.scope,
+    replyOrigin,
+    toSession,
+    sendTopLevel,
+    overrideChatId,
+    sendInto,
+    explicitQuote,
+    explicitReplyTo,
+    // Voice bubbles take their own early branch and never apply --quote; don't
+    // let quote satisfy the destination decision there (PR #6113 P2).
+    quoteRouteSupported: !asVoice,
+    exempt: routeGateExempt,
+  });
+  if (!routeDecision.ok) {
+    console.error(`botmux send: ${routeDecision.error}`);
+    process.exit(2);
+  }
+  if (routeDecision.resolvedRoute) {
+    if (routeDecision.resolvedRoute.overrideChatId) {
+      overrideChatId = routeDecision.resolvedRoute.overrideChatId;
+    }
+    sendInto = routeDecision.resolvedRoute.sendInto;
+  }
 
   // Prefer the exact per-turn reply anchor; the latest single slot is only a
   // compatibility fallback for sessions persisted before replyTargets.
@@ -15434,7 +15594,7 @@ async function cmdSend(
       console.error('botmux send refused: --remote-runner-outbound requires --response-kind progress|auxiliary|final');
       process.exit(2);
     }
-    if (sendTopLevel || overrideChatId || sendInto || explicitQuote !== undefined || noQuote
+    if (sendTopLevel || overrideChatId || sendInto || replyOrigin || explicitQuote !== undefined || noQuote
       || customCardRequested || asVoice || isSlashSend || asChoice || replyLayout
       || files.length > 0 || videos.length > 0 || videoCovers.length > 0
       || mentionDecisionCount !== 1
@@ -17727,6 +17887,13 @@ async function cmdSend(
   feedbackPolicy = feedbackPolicyForScheduledSend({ policy: feedbackPolicy,
     requesterSubjectId: feedbackRequesterSubjectId,
     authenticatedTurnId: authoritativeOriginTurnCtx?.turnId, session: scheduledOrigin });
+  // Replying back into a followed cross-thread / cross-chat origin topic is a
+  // legitimate final delivery for that turn. Feedback controls belong to the
+  // origin session's chat, so omit them instead of refusing `--response-kind final`.
+  if (feedbackPolicy && effectiveResponseKind === 'final' && replyingToFollowedThread
+    && !asVoice && !sendTopLevel && !vcMeetingManagedSendOrigin) {
+    feedbackPolicy = undefined;
+  }
   // Oncall is session-scoped even when the CLI's turn lease has retired.
   // Reuse a proven existing turn for card indexing without changing send authority.
   const oncallTurnId = currentTurnId ?? new OncallGroupStore(resolveDataDir()).latest(appId, sid)?.questionId;
@@ -18066,11 +18233,12 @@ async function cmdSend(
     unifiedReply = unifiedReplyUsed,
   ): import('./services/turn-send-ledger.js').TurnSendLedgerMarkerInput => {
     // 举手的消息报的是本轮的阻碍；之后另发的 auxiliary 才是解除阻碍的结果。
+    const quoteCrossThread = !!routeGateCrossChatOrigin && !!effectiveQuoteTargetId;
     const taskDelivery = routeOverridden ? undefined
       : attention.requested ? 'blocked' as const
         : effectiveResponseKind === 'auxiliary' ? 'result' as const : undefined;
     return {
-      deliveryKind: routeOverridden ? 'detoured_send' : 'current_session_send',
+      deliveryKind: routeOverridden || quoteCrossThread ? 'detoured_send' : 'current_session_send',
       ...(attachmentsExpected !== undefined ? { attachmentsExpected } : {}),
       content: sentContent,
       responseKind: effectiveResponseKind,
@@ -18079,9 +18247,13 @@ async function cmdSend(
       replyCardResponseKind: unifiedReply ? effectiveResponseKind : undefined,
       terminalIndependent: remoteRunnerOutbound && effectiveResponseKind !== 'final' ? true : undefined,
       terminalCarrier,
-      targetChatId: publicOrigin?.chatId ?? targetChatId,
-      targetRootMessageId: publicOrigin?.topicId ?? deferredTopicRootMessageIdForOutput
-        ?? (sendTarget.mode === 'plain' ? undefined : sendTarget.rootMessageId),
+      targetChatId: quoteCrossThread
+        ? quoteRouteChatId
+        : (publicOrigin?.chatId ?? targetChatId),
+      targetRootMessageId: quoteCrossThread
+        ? (effectiveQuoteTargetId ?? undefined)
+        : publicOrigin?.topicId ?? deferredTopicRootMessageIdForOutput
+          ?? (sendTarget.mode === 'plain' ? undefined : sendTarget.rootMessageId),
       targetSessionId: sid,
       crossChatFollowThread,
       followThreadEpoch: (originSession ?? s).followThreadEpoch,
@@ -18744,6 +18916,41 @@ async function cmdSend(
       replyTargetSenderOpenId,
     });
     if (suppressImplicitReplyTarget) effectiveQuoteTargetId = undefined;
+    // Late precision net for --quote the early gate accepted provisionally.
+    // Whether the quote survived resolution is the exact signal: thread scope
+    // drops it and a frozen per-turn target can supersede it. Do NOT compare the
+    // resolved root to s.rootMessageId — in chat scope rootMessageId is the chat
+    // id, so a frozen thread root would look like a different destination.
+    const quoteUsed = explicitQuote !== undefined;
+    const quoteEffective = effectiveQuoteTargetId !== undefined;
+    const anchorLanded = validateCrossThreadAnchorLanded({
+      enabled: config.send.requireCrossThreadRouteDecision,
+      exempt: routeGateExempt,
+      crossChatOrigin: routeGateCrossChatOrigin,
+      sessionScope: s.scope,
+      sessionRootMessageId: s.rootMessageId,
+      explicitSessionChoice: toSession || sendTopLevel,
+      quoteUsed,
+      quoteEffective,
+    });
+    if (!anchorLanded.ok) {
+      console.error(`botmux send: ${anchorLanded.error}`);
+      process.exit(2);
+    }
+    // The quote anchor's chat is known locally only when it is exactly the
+    // frozen source root of this cross-thread turn. An arbitrary foreign quote
+    // would need a provider lookup, but adding a read on every quoted send
+    // breaks the exact-request contract of the ordinary quote path; leave the
+    // chat unset so receipts/markers omit it rather than recording the wrong
+    // nominal session chat. The authoritative landing is still captured by
+    // the delivery layer from the send response.
+    if (
+      routeGateCrossChatOrigin
+      && effectiveQuoteTargetId
+      && effectiveQuoteTargetId === routeGateCrossChatOrigin.followedRootMessageId
+    ) {
+      quoteRouteChatId = routeGateCrossChatOrigin.followedChatId;
+    }
     // --no-mention 显式不 @ 任何人 → 连 footer 的"发送给/cc"寻址 <at> 也清空，
     // 否则 footer 仍会 @ 人，与 --no-mention 语义和"未@任何人"输出自相矛盾
     // （Codex review P2）。--top-level 同样无特定收件人。
@@ -19280,7 +19487,7 @@ async function cmdSend(
                 larkAppId: appId,
                 sessionId: sid,
                 cliId,
-                planSinceMs: supportsTaskSummary(cliId) ? (hidden ? null : record.startedAtMs ?? null) : undefined,
+                planSinceMs: replyCardPlanStart(cliId, record, hidden),
                 turnStartedAtMs: replyCardTurnStartedAtMs(record),
                 cliSessionId: s.cliSessionId,
                 cwd: s.workingDir,
@@ -19791,7 +19998,12 @@ async function cmdSend(
       : '未@任何人')
       // 调用方常只看输出末尾几行：被话题规则去掉的 @ 要在这一行和 JSON 里都能看到。
       + (topicMentions.dropped.length ? ` ｜ 已去掉 ${topicMentions.dropped.length} 个真人 @（见 droppedMentions）` : '');
-    console.error(`✓ 已发送 ${messageId} ｜ ${primaryQuotedId ? `引用 ${primaryQuotedId}` : '未引用'} ｜ ${atSummary}`);
+    const targetRouteSummary = replyingToFollowedThread
+      ? ` ｜ 发往来源话题 ${sendTarget.mode === 'plain' ? targetChatId : sendTarget.rootMessageId}`
+      : currentTurnCrossChatOrigin && sendingToOriginSessionChat
+        ? ` ｜ 发往原会话${sendTarget.mode === 'plain' ? `群 ${targetChatId}` : `话题 ${sendTarget.rootMessageId}`}`
+        : '';
+    console.error(`✓ 已发送 ${messageId} ｜ ${primaryQuotedId ? `引用 ${primaryQuotedId}` : '未引用'} ｜ ${atSummary}${targetRouteSummary}`);
     // Sentinel guidance is surfaced HERE — in the send-success output the model
     // reads back — rather than only in the injected system prompt. A model only
     // gets completion guidance only after a final has actually been sent, so a
@@ -19888,10 +20100,28 @@ async function cmdSend(
         console.error(`⚠️ 消息已发送，但举手(needs-you)置位失败（不影响消息）：${attentionError}`);
       }
     }
+    // When the primary send was quote-anchored, the real landing chat/root is
+    // the quoted message's, not the nominal session target. quoteRouteChatId is
+    // bound before the marker; if it could not be resolved, omit targetChatId
+    // rather than report the wrong session chat (PR #6113 P2 follow-up).
+    // For an effective quote the real landing chat is the quoted message's,
+    // resolved for every turn (not only cross-thread). Unknown stays undefined
+    // so the field is omitted rather than filled with the nominal session chat.
+    const receiptTargetChatId = effectiveQuoteTargetId ? quoteRouteChatId : targetChatId;
     console.log(JSON.stringify({
       success: true,
       messageId,
       sessionId: sid,
+      ...(receiptTargetChatId ? { targetChatId: receiptTargetChatId } : {}),
+      ...(effectiveQuoteTargetId
+        ? { targetRootMessageId: effectiveQuoteTargetId }
+        : publicOrigin?.topicId
+          ? { targetRootMessageId: publicOrigin.topicId }
+          : deferredTopicRootMessageIdForOutput
+            ? { targetRootMessageId: deferredTopicRootMessageIdForOutput }
+            : sendTarget.mode !== 'plain'
+              ? { targetRootMessageId: sendTarget.rootMessageId }
+              : {}),
       quotedMessageId: primaryQuotedId,
       mentioned: mentions.map(m => ({ open_id: m.open_id, name: m.name })),
       ...(droppedNotice ? { droppedMentions: { ids: topicMentions.dropped, reason: droppedNotice } } : {}),
@@ -19948,7 +20178,11 @@ async function cmdCard(rest: string[]): Promise<void> {
     }
     try {
       const preview = parsePreviewCardArgs(args);
-      const flags = ['--no-mention', ...preview.images.map(path => '--images=' + path)];
+      // Card upsert always refreshes the owning session's own preview card, so
+      // declare the fixed session destination explicitly: on a cross-thread
+      // turn the route hard-gate otherwise rejects this internal preview send,
+      // and `card upsert` cannot expose --to-session to the caller.
+      const flags = ['--no-mention', '--to-session', ...preview.images.map(path => '--images=' + path)];
       if (preview.sessionId) flags.push('--session-id=' + preview.sessionId);
       await sendWithFeedbackLease(flags, undefined, preview);
     } catch (error) {
@@ -20770,7 +21004,7 @@ async function cmdDispatchTree(rest: string[]): Promise<void> {
     assertTurnTransportOrExit('dispatch');
   }
   process.env.SESSION_DATA_DIR ??= resolveDataDir();
-  const sid = flags.get('--session-id') ?? resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
+  const sid = flags.get('--session-id') ?? resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
   if (!sid) {
     dispatchTreeFail(jsonErrors, 1, 'session_unresolved', '无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
   }
@@ -20891,7 +21125,7 @@ async function continueDispatchReportBinding(dispatchRoot: string, apply: boolea
     console.error('--continue-binding 需要派单根消息 id（om_...）。');
     process.exit(1);
   }
-  const sid = sessionIdArg ?? resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
+  const sid = sessionIdArg ?? resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID)?.sessionId;
   if (!sid) {
     console.error('无法推断 session-id。请在 Lark 话题内的 CLI 会话中运行，或传 --session-id <id>。');
     process.exit(1);
@@ -21291,7 +21525,7 @@ async function cmdDispatch(rest: string[]): Promise<void> {
     process.exit(1);
   }
 
-  const dispatchContext = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+  const dispatchContext = resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
   if (isDutyTurn(dispatchContext?.turnId)) {
     console.error('botmux dispatch: 后台私聊轮次不能向飞书派发任务。');
     process.exit(2);
@@ -22366,7 +22600,7 @@ async function cmdReport(rest: string[]): Promise<void> {
     } });
     if (!values['shared-run'] || !values['shared-row'] || !values['report-id'] || (values['content-file'] && words.length)) throw new Error('invalid_shared_report');
     sharedStatus.parse(values.status);
-    const context = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+    const context = resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
     const sid = context?.sessionId;
     if (!sid || isDutyTurn(context?.turnId)) throw new Error('shared_report_requires_live_session');
     const appId = process.env.BOTMUX_LARK_APP_ID ?? (await requireSessionById(sid)).larkAppId;
@@ -22499,7 +22733,7 @@ async function cmdReport(rest: string[]): Promise<void> {
     } else {
       summary = positionals(rest, ['--top-level', '--legacy-dispatch']).join(' ');
     }
-    const ctx = resolveSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
+    const ctx = resolveCliSessionContext(resolveDataDir(), process.env.BOTMUX_SESSION_ID);
     const workflowSid = sessionIdArg ?? ctx?.sessionId;
     if (!workflowSid) {
       console.error('无法推断 session-id：请在接到交接的那个 Botmux 会话里运行。');
@@ -22537,7 +22771,7 @@ async function cmdReport(rest: string[]): Promise<void> {
   // The process-tree marker carries the executing turn. Do not revive the
   // spawn-time BOTMUX_TURN_ID here: it is stale in a long-lived or detached
   // CLI and could make an old topic target look current.
-  const reportContext = resolveSessionContext(
+  const reportContext = resolveCliSessionContext(
     resolveDataDir(),
     process.env.BOTMUX_SESSION_ID,
   );
@@ -24030,7 +24264,7 @@ async function cmdAsk(sub: string, rest: string[]): Promise<void> {
 
   const larkAppId = process.env.BOTMUX_LARK_APP_ID!;
   const askSessionId = process.env.BOTMUX_SESSION_ID!;
-  const liveAskOrigin = resolveSessionContext(resolveDataDir(), askSessionId);
+  const liveAskOrigin = resolveCliSessionContext(resolveDataDir(), askSessionId);
   const askRelayDir = process.env.BOTMUX_SEND_RELAY;
   const askOriginCapability = readManagedOriginCapability(
     resolveDataDir(),
@@ -24301,7 +24535,7 @@ export async function runHook(
    *  缺省用真实实现（在线 daemon 并发查询 + budget 封顶）。测试注入 stub。 */
   resolveCliSessionRouteFn?: (cliSessionId: string) => Promise<import('./adapters/adopt-route.js').AdoptRoute | null>,
   resolveTurnOriginFn: (sessionId: string) => { turnId?: string; dispatchAttempt?: number } | null | undefined =
-    sessionId => resolveSessionContext(resolveDataDir(), sessionId),
+    sessionId => resolveCliSessionContext(resolveDataDir(), sessionId),
   /** 权限确认专用：观察 CLI 是否绕过卡片自行了结了这次确认，并把结局回报 daemon。缺省 = 只等卡片。 */
   cliOutcome?: HookCliOutcomeOptions,
   /** 可选：读取指定 bot 的 autoApprovePermissionRequests 实时开关（测试注入 seam；缺省按 env 实时读磁盘 bots.json）。 */
@@ -24852,7 +25086,7 @@ async function cmdClaudeStopFailure(): Promise<void> {
     if (!delivered && relayDir) {
       try {
         writeClaudeStopFailureOutboxReport(relayDir, report, {
-          turnId: resolveSessionContext(resolveDataDir(), sessionId)?.turnId ?? process.env.BOTMUX_TURN_ID,
+          turnId: resolveCliSessionContext(resolveDataDir(), sessionId)?.turnId ?? process.env.BOTMUX_TURN_ID,
         });
       } catch { /* outbox 不可写 → 放弃，退回既有行为 */ }
     }
@@ -26515,6 +26749,12 @@ if (__entrySubcommand) {
   else if (__entrySubcommand === 'bytedcli-audit-runner') {
     process.exit(await (await import('./cli/bytedcli-audit-run.js')).runBytedcliAuditRunner(process.argv.slice(3)));
   }
+  else if (__entrySubcommand === 'bytedcli-process-supervisor') {
+    const executableIndex = process.argv.indexOf('bytedcli');
+    const entryArgs = executableIndex >= 0 ? process.argv.slice(executableIndex) : process.argv.slice(2);
+    const exitCode = await (await import('./services/bytedcli-process-supervisor.js')).runBytedcliProcessSupervisor(entryArgs);
+    if (exitCode) process.exit(exitCode);
+  }
   else if (__entrySubcommand === 'cli-identity-runner') {
     await import('./cli-identity-runner.js');
     process.exit(process.exitCode ?? 0);
@@ -26528,6 +26768,20 @@ if (__entrySubcommand) {
   // core-only bind failure exits from within). Park here so the normal dispatch
   // below never runs. This awaits forever; the imported module owns exit().
   await new Promise<never>(() => {});
+}
+
+// Hidden: bytedcli process-supervision smoke. Exercises the same parent path used
+// by daemon authentication without needing an account, bot session or provider.
+if (command === '__bytedcli-auth-smoke') {
+  const home = process.argv[3];
+  if (!home) {
+    console.error('usage: __bytedcli-auth-smoke <scratch-home>');
+    process.exit(2);
+  }
+  const { runBytedcliInHome } = await import('./services/bytedcli-auth.js');
+  const result = await runBytedcliInHome(home, ['auth', 'status']);
+  console.log(JSON.stringify(result));
+  process.exit(0);
 }
 
 // Hidden: runtime host for the native Botmux.app shell (stdio JSON protocol,
@@ -27659,7 +27913,7 @@ if (command === 'send' && inNativeGatewaySession()) {
     env: process.env,
     readStdin: async () => cachedStdin ?? readStdin(),
     readFile: path => readContentFile(path, 'utf-8'),
-    sessionContext: sessionId => resolveSessionContext(resolveDataDir(), sessionId) ?? undefined,
+    sessionContext: sessionId => resolveCliSessionContext(resolveDataDir(), sessionId) ?? undefined,
     post: async (path, body) => {
       const daemon = findDaemon(process.env.BOTMUX_LARK_APP_ID);
       if (!daemon) throw new Error('core not found');
@@ -28269,6 +28523,11 @@ switch (command) {
   case 'hook': {
     // `botmux hook <cliId>` — hook 客户端，stdin 读 payload，stdout 写 directive
     const cliId = process.argv[3] ?? '';
+    if (cliId === 'substitute-read-only-guard') {
+      // Hidden: process-scoped PreToolUse local-path guard for AI substitutes.
+      const { runSubstituteReadOnlyGuardHook } = await import('./skills/substitute-read-only-guard.js');
+      runSubstituteReadOnlyGuardHook();
+    }
     if (cliId === 'lead-only-guard') {
       // Hidden: PreToolUse guard of the dedicated lead-only plugin dir (never listed in help).
       const { runLeadOnlyGuardHook } = await import('./skills/lead-only-guard.js');
@@ -28511,7 +28770,7 @@ switch (command) {
       if (!filename) throw new Error('Usage: botmux feedback bind --file binding.json');
       const binding = JSON.parse(readFileSync(filename, 'utf8'));
       const { sid, larkAppId } = await resolveSessionAppId(undefined);
-      const currentTurn = resolveSessionContext(resolveDataDir(), sid)?.turnId;
+      const currentTurn = resolveCliSessionContext(resolveDataDir(), sid)?.turnId;
       if (!currentTurn) throw new Error('feedback_binding_turn_unavailable');
       const port = resolveDaemonIpcPort(findDaemon(larkAppId)?.ipcPort, process.env.BOTMUX_DAEMON_IPC_PORT);
       if (!port) throw new Error('feedback_binding_daemon_unavailable');

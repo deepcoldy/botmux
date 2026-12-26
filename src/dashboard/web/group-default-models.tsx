@@ -1,10 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { isGroupModelCliId, groupModelSettings, type GroupModelCliId, type GroupDefaultModels, type GroupModelSettings } from '../../core/group-default-models.js';
-import { reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
+import { isCodexReasoningEffort, reasoningEffortsForCliModel } from '../../services/codex-reasoning-effort.js';
 import { isCodexServiceTier, type CodexServiceTier } from '../../services/codex-service-tier.js';
 import { useT } from './react-hooks.js';
 import { DropdownField, ModelPickerField } from './field-controls.js';
-import { fetchCliOptions, fetchDetectedModels, mergeModelCandidates, modelSuggestionsForOption, selectedCliOption, catalogModelLabels, type ModelCapabilities } from './bot-defaults.js';
+import { fetchCliOptions, fetchDetectedModels, liveLinboReasoningEfforts, mergeModelCandidates, modelSuggestionsForOption, selectedCliOption, catalogModelLabels, type ModelCapabilities } from './bot-defaults.js';
 
 type Props = {
   chatId: string;
@@ -33,6 +33,7 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
   const [settings, setSettings] = useState<GroupModelSettings>(() => groupModelSettings(props.models?.[props.cliId]));
   const [options, setOptions] = useState<string[]>([]);
   const [modelCapabilities, setModelCapabilities] = useState<ModelCapabilities[]>([]);
+  const [reasoningEffortsByModel, setReasoningEffortsByModel] = useState<Record<string, string[]> | undefined>(undefined);
   const [strictCatalogue, setStrictCatalogue] = useState(false);
   const [detectedCount, setDetectedCount] = useState(0);
   const [detecting, setDetecting] = useState(true);
@@ -49,6 +50,7 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
       if (stale) return;
       setOptions(mergeModelCandidates(modelSuggestionsForOption(selectedCliOption(catalog.options, props.cliId), catalog), detected?.models ?? null));
       setModelCapabilities(detected?.modelCapabilities ?? []);
+      setReasoningEffortsByModel(detected?.reasoningEffortsByModel);
       setDetectedCount(detected?.source === 'live' ? detected.models.length : 0);
       setStrictCatalogue(detected?.claudePickerReplace === true);
       setDetecting(false);
@@ -56,8 +58,15 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
     return () => { stale = true; };
   }, [props.cliId, props.appId]);
 
+  const effortsFor = (targetModel: string | undefined) => {
+    if (props.cliId === 'linbo' && targetModel) {
+      const live = liveLinboReasoningEfforts(reasoningEffortsByModel, targetModel);
+      if (live !== undefined) return live.filter(isCodexReasoningEffort);
+    }
+    return reasoningEffortsForCliModel(props.cliId, targetModel);
+  };
   const effectiveModel = settings.model || props.botModel;
-  const efforts = reasoningEffortsForCliModel(props.cliId, effectiveModel);
+  const efforts = effortsFor(effectiveModel);
   const serviceTiersForModel = (model: string | undefined): CodexServiceTier[] => {
     const key = model?.trim().toLowerCase();
     if (!key) return [];
@@ -78,7 +87,7 @@ function GroupAgentDefaults(props: Props & { cliId: GroupModelCliId }) {
   function changeModel(model: string) {
     dirty.current = true;
     const nextModel = model || props.botModel;
-    const allowed = reasoningEffortsForCliModel(props.cliId, nextModel);
+    const allowed = effortsFor(nextModel);
     let nextServiceTier = settings.serviceTier;
     if (props.cliId === 'codex' && nextServiceTier && nextServiceTier !== 'default' && modelCapabilities.length > 0) {
       if (!serviceTiersForModel(nextModel).includes(nextServiceTier)) nextServiceTier = undefined;

@@ -24,7 +24,7 @@ import {
 /** 设计 §10 的字母表：命令 / 子命令 / 透传 / 冷启动 / 未注册 / 多行豁免 / 占位符 / 中文 / latin / 引号 / 大小写。 */
 const ALPHABET = [
   '/cd', '/repo', 'wt', '/rename', '/sessions', '/card', '/cot', '/term', '/vc-auth',
-  '/context-sharing', '/effort', '/queue', '/resume', '/dash', '/tag',
+  '/context-sharing', '/effort', '/queue', '/resume', '/dash', '/tag', '/connections',
   '/compact', '/btw', '/model', '/goal', '/foo', '/schedule', '/role', '/fork', '/watch-comment', 'list',
   '<pane>', '中文', 'latin', '"x y"', '/T',
 ];
@@ -177,6 +177,13 @@ const INTENTIONAL: Array<(input: SlashRouteInput, legacy: any, next: any) => boo
     input.text.trim().toLowerCase().split(/\s+/)[0] === '/dash'
     && legacy.kind === 'forward' && legacy.reason === 'unknown_slash'
     && next.kind === 'daemon' && next.cmd === '/dash'
+    && next.content === input.text.trim()
+    && next.sessionPolicy === 'sessionless',
+  // /connections 是只读查询，私聊和所有者校验由 handler 执行。
+  (input, legacy, next) =>
+    /^\s*\/connections(?:\s|$)/i.test(input.text)
+    && legacy.kind === 'forward' && legacy.reason === 'unknown_slash'
+    && next.kind === 'daemon' && next.cmd === '/connections'
     && next.content === input.text.trim()
     && next.sessionPolicy === 'sessionless',
   // /resume 只在无会话时由 botmux 认领（恢复已关闭会话）；有会话时仍按未知命令转发给 CLI。

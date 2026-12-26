@@ -31,10 +31,12 @@ vi.mock('../src/utils/user-token.js', async importOriginal => ({
 
 import { downloadMessageResource } from '../src/im/lark/client.js';
 import { downloadResourceWithRange, type ResourceStream } from '../src/im/lark/resource-range-download.js';
+import { downloadResources } from '../src/core/session-manager.js';
+import { ATTACHMENTS_ROOT_ENV, STRICT_ATTACHMENTS_ROOT_ENV } from '../src/core/attachment-path.js';
 
 let root = '';
 beforeEach(() => { vi.resetAllMocks(); root = mkdtempSync(join(tmpdir(), 'botmux-dl-symlink-')); });
-afterEach(() => { rmSync(root, { recursive: true, force: true }); });
+afterEach(() => { rmSync(root, { recursive: true, force: true }); vi.unstubAllEnvs(); });
 
 describe('downloadMessageResource symlink safety', () => {
   it.each([
@@ -172,6 +174,66 @@ describe('downloadMessageResource symlink safety', () => {
       .rejects.toThrow(/outside/);
     expect(readdirSync(hostDir)).toEqual([]);
     expect(mocks.request).not.toHaveBeenCalled();
+  });
+
+  it.each(['ancestor', 'root'])('realRootAnchor: rejects a planted %s symlink before any provider read or write', async kind => {
+    const dataDir = join(root, 'data');
+    const external = join(root, 'other-bot');
+    mkdirSync(dataDir);
+    mkdirSync(external);
+    const attachmentRoot = join(dataDir, 'substitute-read-only', 'session-hash', 'attachments');
+    if (kind === 'ancestor') symlinkSync(external, join(dataDir, 'substitute-read-only'), 'dir');
+    else {
+      mkdirSync(join(dataDir, 'substitute-read-only', 'session-hash'), { recursive: true });
+      symlinkSync(external, attachmentRoot, 'dir');
+    }
+    mocks.request.mockResolvedValue(Buffer.from('EVIL'));
+    await expect(downloadMessageResource('cli_test', 'om_private', 'file_k', 'file',
+      join(attachmentRoot, 'cli_test', 'om_private', 'secret.bin'), undefined,
+      { withinRoot: attachmentRoot, realRootAnchor: dataDir })).rejects.toThrow(/symlink|outside/);
+    expect(readdirSync(external)).toEqual([]);
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+
+  it('realRootAnchor: downloadResources surfaces a root rejection instead of returning an empty success', async () => {
+    const dataDir = join(root, 'data');
+    const external = join(root, 'other-bot');
+    mkdirSync(dataDir);
+    mkdirSync(external);
+    const attachmentRoot = join(dataDir, 'substitute-read-only', 'session-hash', 'attachments');
+    symlinkSync(external, join(dataDir, 'substitute-read-only'), 'dir');
+    vi.stubEnv('SESSION_DATA_DIR', dataDir);
+    vi.stubEnv(ATTACHMENTS_ROOT_ENV, attachmentRoot);
+    vi.stubEnv(STRICT_ATTACHMENTS_ROOT_ENV, '1');
+    mocks.request.mockResolvedValue(Buffer.from('EVIL'));
+    await expect(downloadResources('cli_test', 'om_private', [{ type: 'file', key: 'file_k', name: 'secret.bin' }], undefined, undefined, 'shared'))
+      .rejects.toThrow(/symlink|outside/);
+    expect(readdirSync(external)).toEqual([]);
+    expect(mocks.request).not.toHaveBeenCalled();
+  });
+
+  it('realRootAnchor: creates and downloads through a genuine per-session root', async () => {
+    const dataDir = join(root, 'data');
+    mkdirSync(dataDir);
+    const attachmentRoot = join(dataDir, 'substitute-read-only', 'session-hash', 'attachments');
+    const savePath = join(attachmentRoot, 'cli_test', 'om_ok', 'ok.bin');
+    mocks.request.mockResolvedValueOnce(Buffer.from('SAFE'));
+    await downloadMessageResource('cli_test', 'om_ok', 'file_k', 'file', savePath, undefined,
+      { withinRoot: attachmentRoot, realRootAnchor: dataDir });
+    expect(readFileSync(savePath, 'utf8')).toBe('SAFE');
+  });
+
+  it('realRootAnchor: permits a symlink above the trusted data-dir anchor', async () => {
+    const realDataDir = join(root, 'real-data');
+    const linkedDataDir = join(root, 'linked-data');
+    mkdirSync(realDataDir);
+    symlinkSync(realDataDir, linkedDataDir, 'dir');
+    const attachmentRoot = join(linkedDataDir, 'substitute-read-only', 'session-hash', 'attachments');
+    const savePath = join(attachmentRoot, 'cli_test', 'om_ok', 'ok.bin');
+    mocks.request.mockResolvedValueOnce(Buffer.from('SAFE'));
+    await downloadMessageResource('cli_test', 'om_ok', 'file_k', 'file', savePath, undefined,
+      { withinRoot: attachmentRoot, realRootAnchor: linkedDataDir });
+    expect(readFileSync(savePath, 'utf8')).toBe('SAFE');
   });
 
   it('downloads a file whose name is near NAME_MAX (staging name must not push it over)', async () => {

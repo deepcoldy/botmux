@@ -284,6 +284,7 @@ Dashboard 的「Bot 配置 → 权限与安全 → Slash 命令」还有一个�
 | `/adopt <target>` | 直接接入指定 tmux / Zellij / Herdr 会话（如 `/adopt 0:2.0`），或填 CLI 自己的会话 ID 恢复历史会话 |
 | `/adopt <项目名> <对话名>` | Codex App 或已有 App Server 可按配置的项目和标题接入对话。项目名含空格时加双引号。多个匹配时从卡片选择。[配置示例](/adopt) |
 | `/adopt orca:<terminal>` | 直接接入指定 Orca 会话（实验性） |
+| `/connections` | 仅机器人所有者可在私聊中查看跨聊天共享连接及定时任务标记。已恢复的连接可回原对话使用 `/detach`，未恢复的记录仅供查看。`primary` 模式暂不支持。 |
 | `/detach` | 断开本话题与 adopt 会话的桥接（原 CLI 不受影响，`/disconnect` 同义） |
 
 详见 [会话接入（Adopt）](/adopt)。

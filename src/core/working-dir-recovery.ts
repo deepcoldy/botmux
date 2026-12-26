@@ -190,6 +190,10 @@ export async function answerRestartWithoutWorkingDir(
   deps: WorkingDirRecoveryDeps,
 ): Promise<boolean> {
   const loc = localeForBot(ds.larkAppId);
+  if (ds.pendingRepo && ds.session.pendingRepoSetup?.requiresConfirmation) {
+    await reply(t(ds.repoCardMessageId ? 'card.topic_start.waiting' : 'card.topic_start.reopen', undefined, loc));
+    return true;
+  }
   // #4961: the two direct refusal lines below echo the missing absolute path
   // through the caller's reply (visible /restart or ephemeral-or-reply). Apply
   // the same audience gate as publishWorkingDirRecovery so a group anchor never

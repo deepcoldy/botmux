@@ -171,6 +171,99 @@ describe('AI Twin settings visual evidence', () => {
     }
   });
 
+  it('saves an empty prefix list, keeps it after reload, and dims prefix switches without losing preferences', async () => {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 1100 }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.stack ?? error.message));
+    try {
+      await page.goto(origin);
+      await forceAllContentVisible(page);
+      await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
+
+      // The default fixture has no explicit target row; switching Bots triggers
+      // the same automatic owner resolution used by the owner-defaults scenario.
+      const targetSelect = page.locator('[data-testid="personal-substitute-target"]');
+      await targetSelect.selectOption('cli_demo_other');
+      await targetSelect.selectOption('cli_demo_target');
+      await expect.poll(() => page.locator(
+        '[data-testid="personal-substitute-target-row-0"] [data-input$=".id"]',
+      ).inputValue()).toBe('ou_demo_owner');
+
+      const prefixes = page.locator('[data-testid="personal-substitute-triggerPrefixes"]');
+      await expect.poll(() => prefixes.inputValue()).toBe('/ai\n!ai');
+      await prefixes.fill('');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-advanced-summary"]').textContent())
+        .toContain('仅 @');
+      expect(await page.locator('[data-testid="personal-substitute-save"]').isDisabled()).toBe(false);
+
+      await page.locator('[data-testid="personal-substitute-save"]').click();
+      await expect.poll(() => page.evaluate(() => (window as any).__personalSubstituteSaves.length)).toBe(1);
+      const saves = await page.evaluate(() => (window as any).__personalSubstituteSaves);
+      expect(saves[0].personalSubstitute.triggerPrefixes).toEqual([]);
+      expect(saves[0].personalSubstitute.groupRequirePrefix).toBe(true);
+      await expect.poll(() => prefixes.inputValue()).toBe('');
+
+      const dialog = await openAdvanced(page);
+      const groupSwitch = page.locator('[data-action="personal-substitute-group-prefix"]');
+      const dmSwitch = page.locator('[data-action="personal-substitute-dm-prefix"]');
+      await expect.poll(() => groupSwitch.isChecked()).toBe(false);
+      await expect.poll(() => groupSwitch.isDisabled()).toBe(true);
+      await expect.poll(() => dmSwitch.isChecked()).toBe(false);
+      await expect.poll(() => dmSwitch.isDisabled()).toBe(true);
+      await expect.poll(() => dialog.textContent()).toContain('尚未填写触发前缀');
+      await closeAdvanced(page);
+
+      // Reload against a GET response that explicitly keeps triggerPrefixes: [].
+      await page.goto(`${origin}/?prefixes=empty`);
+      await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
+      await expect.poll(() => prefixes.inputValue()).toBe('');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-advanced-summary"]').textContent())
+        .toContain('仅 @');
+      await openAdvanced(page);
+      await expect.poll(() => groupSwitch.isChecked()).toBe(false);
+      await expect.poll(() => groupSwitch.isDisabled()).toBe(true);
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it.each(['light', 'dark'] as const)('shows the empty-prefix main panel and inactive switches in %s theme', async theme => {
+    const page = await browser.newPage({ viewport: { width: 1500, height: 1100 }, reducedMotion: 'reduce' });
+    const errors: string[] = [];
+    page.on('pageerror', error => errors.push(error.stack ?? error.message));
+    try {
+      await page.goto(`${origin}/?prefixes=empty`);
+      await forceAllContentVisible(page);
+      const card = page.locator('#settings-personal-substitute');
+      await card.waitFor({ state: 'visible' });
+      await page.locator('[data-testid="personal-substitute-bridge"][data-bridge-state="ready"]').waitFor();
+      await page.evaluate(value => { document.documentElement.dataset.theme = value; }, theme);
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-triggerPrefixes"]').inputValue()).toBe('');
+      await expect.poll(() => page.locator('[data-testid="personal-substitute-advanced-summary"]').textContent())
+        .toContain('仅 @');
+
+      const output = process.env.BOTMUX_PERSONAL_SUBSTITUTE_SCREENSHOT_DIR;
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        await card.screenshot({ path: join(output, `ai-twin-empty-prefixes-main-${theme}.png`) });
+      }
+
+      const dialog = await openAdvanced(page);
+      const triggers = dialog.locator('fieldset[data-group="triggers"]');
+      await triggers.scrollIntoViewIfNeeded();
+      await expect.poll(() => page.locator('[data-action="personal-substitute-group-prefix"]').isDisabled()).toBe(true);
+      await expect.poll(() => page.locator('[data-action="personal-substitute-dm-prefix"]').isDisabled()).toBe(true);
+      if (output) {
+        mkdirSync(output, { recursive: true });
+        await dialog.screenshot({ path: join(output, `ai-twin-empty-prefixes-advanced-${theme}.png`) });
+      }
+      expect(errors).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
   it('keeps one draft across edit, Esc, backdrop and close-button dismissal without narrow-screen overflow', async () => {
     const page = await browser.newPage({ viewport: { width: 390, height: 760 }, reducedMotion: 'reduce' });
     const errors: string[] = [];

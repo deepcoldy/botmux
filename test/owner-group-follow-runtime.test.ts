@@ -3,11 +3,12 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import type { OwnerGroupFollowConfig } from '../src/services/owner-group-follow-policy.js';
-const mocks = vi.hoisted(() => ({ config: { larkAppId: 'cli_runtime_probe', larkAppSecret: 'secret', brand: 'feishu', defaultOncall: { enabled: false }, triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'platform' }, ownerGroupFollow: { enabled: true } as OwnerGroupFollowConfig }, owner: 'ou_owner', token: vi.fn(async (_app: string, _secret: string, _brand: string, _owner: string, _signal?: AbortSignal) => 'owner-token'), bound: vi.fn(), ask: vi.fn(async (_args: unknown): Promise<any> => ({ kind: 'sent', deduped: false })), botList: vi.fn(), notify: vi.fn(async (..._args: any[]) => {}) }));
-vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: mocks.config }), getOwnerOpenId: () => mocks.owner, getBotClient: () => ({}) }));
+const mocks = vi.hoisted(() => ({ config: { larkAppId: 'cli_runtime_probe', larkAppSecret: 'secret', brand: 'feishu', defaultOncall: { enabled: false }, triggerUserAuth: { enabled: true, tools: ['lark-cli'], credentialSource: 'platform' }, ownerGroupFollow: { enabled: true } as OwnerGroupFollowConfig }, owner: 'ou_owner', token: vi.fn(async (_app: string, _secret: string, _brand: string, _owner: string, _signal?: AbortSignal) => 'owner-token'), bound: vi.fn(), ask: vi.fn(async (_args: unknown): Promise<any> => ({ kind: 'sent', deduped: false })), botList: vi.fn(), notify: vi.fn(async (..._args: any[]) => {}), track: vi.fn() }));
+vi.mock('../src/bot-registry.js', () => ({ getBot: () => ({ config: mocks.config }), getOwnerOpenId: () => mocks.owner, getBotClient: () => ({}), effectiveBotDisplayName: () => 'Runtime probe' }));
 vi.mock('../src/utils/user-token.js', () => ({
   resolveUserToken: mocks.token,
   generateAuthUrl: vi.fn(() => ({ authUrl: 'https://local-bot.example.test/authorize', state: 'local-state' })),
+  trackAuthorizationCodeRequest: mocks.track,
 }));
 vi.mock('../src/core/lark-tool-platform-credential.js', async importOriginal => ({
   ...(await importOriginal<typeof import('../src/core/lark-tool-platform-credential.js')>()),
@@ -16,8 +17,14 @@ vi.mock('../src/core/lark-tool-platform-credential.js', async importOriginal => 
 vi.mock('../src/core/platform-authorization-request.js', () => ({ askPlatformToAuthorize: mocks.ask }));
 vi.mock('../src/core/platform-credential-source.js', () => ({ platformAuthorizeUrl: () => 'https://platform.example/credentials' }));
 vi.mock('../src/im/lark/lark-get.js', () => ({ larkGet: mocks.botList }));
-vi.mock('../src/im/lark/client.js', () => ({ sendUserMessage: mocks.notify }));
+vi.mock('../src/im/lark/client.js', () => ({
+  sendUserMessage: mocks.notify,
+  updateMessage: vi.fn(async () => undefined),
+  sendEphemeralCard: vi.fn(async () => 'om_ephemeral'),
+  deleteEphemeralCard: vi.fn(async () => true),
+}));
 import { startOwnerGroupFollow, callOwnerFollowApi } from '../src/services/owner-group-follow-runtime.js';
+import { __testOnly_resetUserAuthorizationCards } from '../src/core/user-authorization-card.js';
 import { OwnerGroupFollowStore } from '../src/services/owner-group-follow-store.js';
 import { notifyOwnerGroupFollowChanged } from '../src/services/owner-group-follow-policy.js';
 import { logger } from '../src/utils/logger.js';
@@ -27,10 +34,15 @@ const chatDetail = (count: unknown) => Response.json({ code: 0, data: { user_cou
 beforeEach(() => {
   vi.useFakeTimers(); vi.setSystemTime(new Date('2026-01-01T00:00:00Z')); dir = mkdtempSync(join(tmpdir(), 'follow-runtime-test-'));
   mocks.config.ownerGroupFollow = { enabled: true };
+  mocks.config.triggerUserAuth.credentialSource = 'platform';
   mocks.config.defaultOncall.enabled = false;
   chatDetails.clear();
   mocks.owner = 'ou_owner';
   owners = ['oc_old']; inviteBody = { code: 0, data: {} }; mocks.bound.mockReset(); mocks.ask.mockReset().mockResolvedValue({ kind: 'sent', deduped: false }); mocks.notify.mockClear(); mocks.token.mockClear();
+  mocks.track.mockReset().mockImplementation((input: any) => ({
+    authUrl: input.authUrl, state: input.state, expiresIn: 300, scopes: [...(input.scopes ?? [])],
+    flow: 'authorization_code', poll: vi.fn(async () => ({ status: 'pending' as const })),
+  }));
   mocks.bound.mockImplementation(async input => ({ ok: true, credential: await input.botAppToken(input.openId), appId: input.bot.larkAppId }));
   mocks.botList.mockReset();
   mocks.botList.mockImplementation(async () => ({ code: 0, data: { items: [], has_more: false } }));
@@ -45,7 +57,7 @@ beforeEach(() => {
     return new Response(JSON.stringify({ code: 0, data: { items: owners.map(item => typeof item === 'string' ? { chat_id: item } : item), has_more: false } }));
   }));
 });
-afterEach(() => { stop?.(); stop = undefined; vi.unstubAllGlobals(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true }); });
+afterEach(() => { stop?.(); stop = undefined; __testOnly_resetUserAuthorizationCards(); vi.unstubAllGlobals(); vi.useRealTimers(); rmSync(dir, { recursive: true, force: true }); });
 const settle = async () => { for (let i = 0; i < 30; i++) await Promise.resolve(); };
 // Long pagination chains need more microtask drains than the fixed settle().
 const flushUntil = async (predicate: () => boolean, rounds = 20_000): Promise<void> => {
@@ -137,6 +149,7 @@ describe('owner follow runtime API boundaries', () => {
   it.each(['bot', 'platform'] as const)
   ('keeps inviting after a %s detail permission error and dedupes the authorization notice', async source => {
     mocks.config.defaultOncall.enabled = true;
+    mocks.config.triggerUserAuth.credentialSource = source === 'bot' ? 'local' : 'platform';
     if (source === 'platform') {
       mocks.bound.mockResolvedValue({ ok: true, credential: 'owner-token', appId: 'cli_platform', issuer: 'platform' });
     }
@@ -231,6 +244,7 @@ describe('owner follow runtime API boundaries', () => {
     expect(mocks.notify.mock.calls[0]?.[2]).not.toContain('https://platform.example/credentials');
   });
   it('revalidates the owner through beforeWrite after a queued notification wait', async () => {
+    mocks.config.triggerUserAuth.credentialSource = 'local';
     mocks.bound.mockResolvedValue({ ok: false, reason: 'bot_app_missing' });
     let release!: () => void, started!: () => void;
     const gate = new Promise<void>(resolve => { release = resolve; });
