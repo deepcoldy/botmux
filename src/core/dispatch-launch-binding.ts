@@ -33,8 +33,8 @@ export interface DispatchLaunchBinding extends DispatchLaunchSelection {
   sessionId?: string;
   /** Frozen digest of the target policy that authorised this binding. */
   policyDigest?: string;
-  /** Frozen digest of the target launch identity that authorised this binding. */
-  launchIdentityDigest?: string;
+  /** Frozen digest of the shared bots.json-derived target configuration. */
+  bindingConfigDigest?: string;
 }
 
 type BindingFile = { version: 1; bindings: Record<string, DispatchLaunchBinding> };
@@ -68,7 +68,7 @@ function write(path: string, value: BindingFile): void {
 /** Register once; an exact replay is a no-op and a changed tuple fails closed.
  *  The `requested` / `effective` fields are schema-parsed at the boundary so a
  *  malformed enum, extra key or missing model can never reach the on-disk store
- *  (nor, via applyDispatchLaunchBinding, the codex argv). */
+ *  (nor, via evaluateDispatchLaunchBindingApplication, the codex argv). */
 export function registerDispatchLaunchBinding(
   dataDir: string,
   binding: DispatchLaunchBinding,
@@ -87,7 +87,7 @@ export function registerDispatchLaunchBinding(
       const same = JSON.stringify(existing.requested) === JSON.stringify(validated.requested)
         && JSON.stringify(existing.effective) === JSON.stringify(validated.effective)
         && existing.policyDigest === validated.policyDigest
-        && existing.launchIdentityDigest === validated.launchIdentityDigest
+        && existing.bindingConfigDigest === validated.bindingConfigDigest
         && existing.sourceLarkAppId === validated.sourceLarkAppId;
       if (!same) throw new Error('dispatch launch binding conflicts with an existing launch spec');
       return existing;
@@ -95,28 +95,6 @@ export function registerDispatchLaunchBinding(
     file.bindings[bindingKey] = validated;
     write(path, file);
     return validated;
-  });
-}
-
-/** Claim without deleting: duplicate Lark deliveries resolve to the same session/spec. */
-export function bindDispatchLaunchToSession(
-  dataDir: string,
-  input: Pick<DispatchLaunchBinding, 'targetLarkAppId' | 'chatId' | 'rootMessageId'> & { sessionId: string },
-): DispatchLaunchBinding | null {
-  const path = dispatchLaunchBindingsPath(dataDir);
-  return withFileLockSync(path, () => {
-    const file = read(path);
-    const binding = file.bindings[key(input)];
-    if (!binding) return null;
-    if (!Number.isFinite(Date.parse(binding.expiresAt)) || Date.parse(binding.expiresAt) < Date.now()) return null;
-    if (binding.sessionId && binding.sessionId !== input.sessionId) {
-      throw new Error('dispatch launch binding is already owned by another session');
-    }
-    if (!binding.sessionId) {
-      binding.sessionId = input.sessionId;
-      write(path, file);
-    }
-    return binding;
   });
 }
 
@@ -179,7 +157,7 @@ export function evaluateDispatchLaunchBindingApplication(
         requested: binding.requested,
         effective: binding.effective,
         expectedPolicyDigest: binding.policyDigest,
-        expectedLaunchIdentityDigest: binding.launchIdentityDigest,
+        expectedBindingConfigDigest: binding.bindingConfigDigest,
       });
       if (!verdict.ok) {
         logger.warn(
@@ -233,15 +211,4 @@ export function evaluateDispatchLaunchBindingApplication(
     session.reasoningEffort = binding.effective.reasoningEffort;
     return { status: 'applied', binding };
   });
-}
-
-export function applyDispatchLaunchBinding(
-  dataDir: string,
-  session: Session,
-  targetLarkAppId: string,
-  target?: BotConfig | DispatchLaunchPolicyV1,
-  senderAppId?: string,
-): DispatchLaunchBinding | null {
-  const outcome = evaluateDispatchLaunchBindingApplication(dataDir, session, targetLarkAppId, target, senderAppId);
-  return outcome.status === 'applied' ? outcome.binding : null;
 }

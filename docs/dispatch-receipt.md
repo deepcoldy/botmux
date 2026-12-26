@@ -85,11 +85,11 @@ Codex 与 TraEx 的结构化 bridge；Antigravity/Claude Code 若缺少对应 `a
 
 绑定键是 exact `targetLarkAppId + chatId + rootMessageId`，有 10 分钟首次消费窗口；
 重复登记同一规格幂等，不同规格冲突，绑定一旦归属 session 后不能被另一 session 消费。
-带 `policyDigest` 的绑定会在目标 Bot 消费前重新比对当前 policy；新登记还记录来源 App，
-并冻结 `launchIdentityDigest`（harness、可执行文件、包装器、后端与关键 Bot 配置），
-消费前一并校验发送方 App 与身份摘要。policy、来源 App 或 launch identity 漂移时拒绝应用、
-关闭预建会话并在话题中明确提示，不静默回退到目标 Bot 默认模型。为兼容升级窗口，缺少
-`sourceLarkAppId` / `launchIdentityDigest` 的旧绑定仍按 `policyDigest` 与当前 harness 边界校验。
+带 `policyDigest` 的绑定会在目标 Bot 消费前重新比对当前 policy；新登记还记录来源 App 与
+由 `bots.json` 派生的目标配置摘要（不含源进程的 backend/RPC 全局默认值），消费前校验发送方
+App、目标实时 launch identity 与配置摘要。policy、来源 App 或目标配置漂移时拒绝应用、关闭
+预建会话并在话题中明确提示，不静默回退到目标 Bot 默认模型。为兼容升级窗口，缺少新字段的旧
+绑定仍按 `policyDigest` 与当前 harness 边界校验。
 规格随 session 行持久化，因此 daemon 重启、Worker crash/restart 和 Bot 默认变更都不会
 改变已成功绑定 session 的 model/effort。
 

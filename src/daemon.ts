@@ -12066,7 +12066,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   }
   // Zod-parse both sides at the daemon boundary so a malformed enum, extra key,
   // or missing model can never reach on-disk bindings — nor (via
-  // applyDispatchLaunchBinding) the codex `-c model_reasoning_effort=` argv.
+  // evaluateDispatchLaunchBindingApplication) the codex `-c model_reasoning_effort=` argv.
   // The classic `--repo` path used to trust `as any` truthiness only.
   let requestedLaunch: import('./core/dispatch-launch-contract.js').DispatchLaunchRequestedOverride | undefined;
   let effectiveRuntime: import('./core/dispatch-launch-contract.js').DispatchLaunchEffectiveOverride | undefined;
@@ -12104,7 +12104,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   // policy, or a spec that fails the enum/allow-list, must fail closed so
   // untrusted requested strings never enter the on-disk binding or codex argv.
   let policyDigest: string | undefined;
-  let launchIdentityDigest: string | undefined;
+  let bindingConfigDigest: string | undefined;
   if (hasLaunchSpec && requestedLaunch && effectiveRuntime) {
     const targetAppId = targetAppIds[0]!;
     const targetBotCfg = getAllBots().find(bot => bot.config.larkAppId === targetAppId)?.config;
@@ -12134,7 +12134,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       });
     }
     policyDigest = validation.policyDigest;
-    launchIdentityDigest = validation.launchIdentityDigest;
+    bindingConfigDigest = validation.bindingConfigDigest;
   }
 
   const ownerTurn = ds.managedTurnOrigin?.turnId;
@@ -12174,7 +12174,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
       rootMessageId: dispatchRoot, requested: requestedLaunch, effective: effectiveRuntime,
       createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       ...(policyDigest !== undefined ? { policyDigest } : {}),
-      ...(launchIdentityDigest !== undefined ? { launchIdentityDigest } : {}),
+      ...(bindingConfigDigest !== undefined ? { bindingConfigDigest } : {}),
     });
   }
   const bindingSecret = loadOrCreateDispatchReportBindingSecret(config.session.dataDir);

@@ -8,22 +8,21 @@ import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import {
-  applyDispatchLaunchBinding,
   evaluateDispatchLaunchBindingApplication,
   registerDispatchLaunchBinding,
   type DispatchLaunchBinding,
 } from '../src/core/dispatch-launch-binding.js';
 import type { BotConfig } from '../src/bot-registry.js';
 import {
-  dispatchLaunchIdentityDigest,
   dispatchLaunchPolicyDigest,
   evaluateDispatchLaunchPolicy,
   type DispatchLaunchPolicyV1,
 } from '../src/core/dispatch-launch-contract.js';
 import {
-  resolveDispatchLaunchIdentity,
+  dispatchLaunchBindingConfigDigest,
   validateDispatchLaunchBindingTarget,
 } from '../src/core/dispatch-launch-identity.js';
+import { config } from '../src/config.js';
 import { logger } from '../src/utils/logger.js';
 import type { Session } from '../src/types.js';
 
@@ -156,15 +155,15 @@ describe('registerDispatchLaunchBinding schema gate', () => {
   });
 });
 
-describe('applyDispatchLaunchBinding policy digest gate', () => {
+describe('evaluateDispatchLaunchBindingApplication policy digest gate', () => {
   it('applies when the target policy digest matches the frozen one', () => {
     const dir = mkdtempSync(join(tmpdir(), 'botmux-launch-'));
     registerDispatchLaunchBinding(dir, goodBinding({
       policyDigest: dispatchLaunchPolicyDigest(basePolicy),
     }));
     const s = session();
-    const applied = applyDispatchLaunchBinding(dir, s, 'cli_target', basePolicy);
-    expect(applied).not.toBeNull();
+    const applied = evaluateDispatchLaunchBindingApplication(dir, s, 'cli_target', basePolicy);
+    expect(applied.status).toBe('applied');
     expect(s.reasoningEffort).toBe('high');
     expect(s.dispatchLaunchSpec?.effective).toMatchObject({
       model: 'gpt-6-astra', reasoningEffort: 'high',
@@ -182,7 +181,9 @@ describe('applyDispatchLaunchBinding policy digest gate', () => {
         ...basePolicy,
         allowedModels: [...basePolicy.allowedModels, 'gpt-5.6-sol'],
       };
-      expect(applyDispatchLaunchBinding(dir, session(), 'cli_target', drifted)).toBeNull();
+      expect(evaluateDispatchLaunchBindingApplication(dir, session(), 'cli_target', drifted)).toMatchObject({
+        status: 'rejected',
+      });
     } finally {
       warn.mockRestore();
     }
@@ -192,7 +193,7 @@ describe('applyDispatchLaunchBinding policy digest gate', () => {
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     try {
       const dir = mkdtempSync(join(tmpdir(), 'botmux-launch-'));
-      expect(applyDispatchLaunchBinding(dir, session(), 'cli_target', basePolicy)).toBeNull();
+      expect(evaluateDispatchLaunchBindingApplication(dir, session(), 'cli_target', basePolicy).status).toBe('none');
       expect(warn).not.toHaveBeenCalled();
 
       registerDispatchLaunchBinding(dir, goodBinding({
@@ -202,7 +203,9 @@ describe('applyDispatchLaunchBinding policy digest gate', () => {
         ...basePolicy,
         allowedModels: [...basePolicy.allowedModels, 'gpt-5.6-sol'],
       };
-      expect(applyDispatchLaunchBinding(dir, session(), 'cli_target', drifted)).toBeNull();
+      expect(evaluateDispatchLaunchBindingApplication(dir, session(), 'cli_target', drifted)).toMatchObject({
+        status: 'rejected',
+      });
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('policy_digest_mismatch'));
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('target=cli_target'));
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('root=om_root'));
@@ -218,7 +221,9 @@ describe('applyDispatchLaunchBinding policy digest gate', () => {
       registerDispatchLaunchBinding(dir, goodBinding({
         policyDigest: dispatchLaunchPolicyDigest(basePolicy),
       }));
-      expect(applyDispatchLaunchBinding(dir, session(), 'cli_target', undefined)).toBeNull();
+      expect(evaluateDispatchLaunchBindingApplication(dir, session(), 'cli_target', undefined)).toMatchObject({
+        status: 'rejected',
+      });
       expect(warn).toHaveBeenCalledWith(expect.stringContaining('policy_missing'));
     } finally {
       warn.mockRestore();
@@ -232,9 +237,12 @@ describe('applyDispatchLaunchBinding policy digest gate', () => {
       const legacy = registerDispatchLaunchBinding(dir, goodBinding());
       expect(legacy.policyDigest).toBeUndefined();
       const s = session();
-      expect(applyDispatchLaunchBinding(dir, s, 'cli_target', undefined)).toMatchObject({
-        requested: { model: 'gpt-6-astra', reasoningEffort: 'high' },
-        effective: { model: 'gpt-6-astra', reasoningEffort: 'high' },
+      expect(evaluateDispatchLaunchBindingApplication(dir, s, 'cli_target', undefined)).toMatchObject({
+        status: 'applied',
+        binding: {
+          requested: { model: 'gpt-6-astra', reasoningEffort: 'high' },
+          effective: { model: 'gpt-6-astra', reasoningEffort: 'high' },
+        },
       });
       expect(s.reasoningEffort).toBe('high');
       expect(warn).not.toHaveBeenCalled();
@@ -335,7 +343,7 @@ describe('evaluateDispatchLaunchBindingApplication target BotConfig re-validatio
     }
   });
 
-  it('freezes launchIdentityDigest and rejects drift between supported harnesses even when policyDigest and effective tuple match', () => {
+  it('freezes the shared bots.json config digest and rejects config drift between supported harnesses', () => {
     const warn = vi.spyOn(logger, 'warn').mockImplementation(() => {});
     try {
       const dir = mkdtempSync(join(tmpdir(), 'botmux-launch-identity-drift-'));
@@ -360,15 +368,15 @@ describe('evaluateDispatchLaunchBindingApplication target BotConfig re-validatio
       });
       expect(registered.ok).toBe(true);
       if (!registered.ok) return;
-      expect(registered.launchIdentityDigest).toBe(
-        dispatchLaunchIdentityDigest(resolveDispatchLaunchIdentity(originalBot, false)),
+      expect(registered.bindingConfigDigest).toBe(
+        dispatchLaunchBindingConfigDigest(originalBot),
       );
 
       registerDispatchLaunchBinding(dir, goodBinding({
         requested: { model: 'claude-sonnet-4-6', reasoningEffort: 'high' },
         effective: { model: 'claude-sonnet-4-6', reasoningEffort: 'high' },
         policyDigest: registered.policyDigest,
-        launchIdentityDigest: registered.launchIdentityDigest,
+        bindingConfigDigest: registered.bindingConfigDigest,
       }));
 
       // Drift 1: switch between two supported harnesses (claude-code -> codex) with identical policy and effective tuple.
@@ -382,7 +390,7 @@ describe('evaluateDispatchLaunchBindingApplication target BotConfig re-validatio
       expect(evaluateDispatchLaunchBindingApplication(dir, sHarness, 'cli_target', driftedHarness)).toMatchObject({
         status: 'rejected',
         errorCode: 'LAUNCH_IDENTITY_CHANGED',
-        reason: 'launch_identity_digest_mismatch',
+        reason: 'binding_config_digest_mismatch',
       });
       expect(sHarness.dispatchLaunchSpec).toBeUndefined();
 
@@ -398,7 +406,7 @@ describe('evaluateDispatchLaunchBindingApplication target BotConfig re-validatio
       expect(evaluateDispatchLaunchBindingApplication(dir, sWrapper, 'cli_target', driftedWrapper)).toMatchObject({
         status: 'rejected',
         errorCode: 'LAUNCH_IDENTITY_CHANGED',
-        reason: 'launch_identity_digest_mismatch',
+        reason: 'binding_config_digest_mismatch',
       });
       expect(sWrapper.dispatchLaunchSpec).toBeUndefined();
 
@@ -406,7 +414,7 @@ describe('evaluateDispatchLaunchBindingApplication target BotConfig re-validatio
       const sOk = { ...session(), sessionId: 's_ok' };
       expect(evaluateDispatchLaunchBindingApplication(dir, sOk, 'cli_target', originalBot)).toMatchObject({
         status: 'applied',
-        binding: { launchIdentityDigest: registered.launchIdentityDigest },
+        binding: { bindingConfigDigest: registered.bindingConfigDigest },
       });
       expect(sOk.dispatchLaunchSpec?.effective).toEqual({
         model: 'claude-sonnet-4-6',
@@ -414,6 +422,46 @@ describe('evaluateDispatchLaunchBindingApplication target BotConfig re-validatio
       });
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it('keeps Path B valid when source and target daemons use different process backend defaults', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-launch-process-default-'));
+    const bot = targetBot({
+      cliId: 'codex',
+      model: 'gpt-6-astra',
+      reasoningEffort: 'high',
+      dispatchLaunchPolicy: basePolicy,
+    });
+    delete (bot as { backendType?: string }).backendType;
+    const previousBackend = config.daemon.backendType;
+    try {
+      config.daemon.backendType = 'tmux';
+      const registered = validateDispatchLaunchBindingTarget({
+        targetBot: bot,
+        requested: { model: 'gpt-6-astra', reasoningEffort: 'high' },
+        effective: { model: 'gpt-6-astra', reasoningEffort: 'high' },
+        sourceLarkAppId: 'cli_source',
+      });
+      expect(registered.ok).toBe(true);
+      if (!registered.ok) return;
+      registerDispatchLaunchBinding(dir, goodBinding({
+        sourceLarkAppId: 'cli_source',
+        policyDigest: registered.policyDigest,
+        bindingConfigDigest: registered.bindingConfigDigest,
+      }));
+
+      config.daemon.backendType = 'hc';
+      const targetSession = { ...session(), sessionId: 's_hc_default' };
+      expect(evaluateDispatchLaunchBindingApplication(
+        dir, targetSession, 'cli_target', bot, 'cli_source',
+      )).toMatchObject({ status: 'applied' });
+      expect(targetSession.dispatchLaunchSpec?.effective).toEqual({
+        model: 'gpt-6-astra',
+        reasoningEffort: 'high',
+      });
+    } finally {
+      config.daemon.backendType = previousBackend;
     }
   });
 

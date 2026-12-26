@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import { __testOnly_resetBotRegistry, registerBot } from '../src/bot-registry.js';
 import { createQodercliAdapter } from '../src/adapters/cli/qodercli.js';
-import { createDispatchModelDetector } from '../src/cli/dispatch-model-probe.js';
+import { createDispatchModelProbe } from '../src/cli/dispatch-model-probe.js';
 import { resolveDispatchLaunchSpec } from '../src/core/dispatch-launch-spec.js';
 import { isConversationTranscriptKind } from '../src/core/quota-fallback-chain-switch.js';
 import { catalogModelLabels } from '../src/dashboard/web/bot-defaults.js';
@@ -163,7 +163,7 @@ printf "MODEL\\nSonus\\nGLM-5.4\\n"
     ]);
   });
 
-  it('rejects Qoder static fallback in resolveDispatchLaunchSpec and createDispatchModelDetector', async () => {
+  it('rejects Qoder static fallback in resolveDispatchLaunchSpec and createDispatchModelProbe', async () => {
     const dir = makeTempDir('botmux-qoder-dispatch-');
     const cfgDir = join(dir, 'qoder-cfg');
     mkdirSync(cfgDir, { recursive: true });
@@ -179,14 +179,14 @@ printf "MODEL\\nSonus\\nGLM-5.4\\n"
     });
     expect(directRes.ok).toBe(false);
 
-    // Dispatch detector also fails closed via cached model catalog.
-    const detector = createDispatchModelDetector({
+    // Dispatch probe also fails closed via cached model catalog.
+    const probe = createDispatchModelProbe({
       target: { larkAppId: 'cli_qoder_dispatch_offline', cliId: 'qodercli', env: { QODER_CONFIG_DIR: cfgDir } } as any,
       callerEnv: { PATH: process.env.PATH },
       adapter,
       catalog: createModelCatalog(),
     });
-    await expect(detector()).resolves.toBeNull();
+    await expect(probe()).resolves.toEqual({ status: 'static_fallback' });
   });
 });
 

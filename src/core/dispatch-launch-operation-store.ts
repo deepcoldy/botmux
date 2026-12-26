@@ -3,6 +3,7 @@ import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync } from 'no
 import { dirname, join } from 'node:path';
 
 import { atomicWriteFileSync } from '../utils/atomic-write.js';
+import { fsyncDirectorySyncPortable } from '../utils/fs-durability.js';
 import { withFileLockSync } from '../utils/file-lock.js';
 import {
   DISPATCH_LAUNCH_ID_RE,
@@ -291,6 +292,10 @@ export function createDispatchLaunchOperationStore(input: {
           // one recoverable `preparing` file instead of a dual-file conflict.
           mkdirSync(dirname(targetPath), { recursive: true, mode: 0o700 });
           renameSync(stored.path, targetPath);
+          // Persist the source directory entry removal as well. The durable
+          // write below fsyncs the target directory; without this sync a power
+          // loss can resurrect the old source record and recreate a duplicate.
+          fsyncDirectorySyncPortable(dirname(stored.path));
         }
         input.onBeforeTransitionWrite?.(targetPath, next);
         writeOperation(targetPath, next);

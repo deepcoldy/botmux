@@ -126,9 +126,71 @@ export function assertDispatchLaunchWorkerIdentity(
 }
 
 /**
+ * Bot-config fields shared by the source and target daemons for a Path B
+ * binding. Process-local launch defaults (resolved backend, global
+ * codexRpcInput default, runtime/PATH resolution) are deliberately excluded:
+ * the target daemon is the process that will spawn the worker, so its own
+ * identity is validated at consume time. Comparing a source-derived full
+ * identity would reject a valid launch when the two daemon processes use
+ * different process defaults while reading the same bots.json.
+ */
+export function dispatchLaunchBindingConfigDigest(bot: BotConfig): string {
+  return digest({
+    cliId: bot.cliId,
+    effectiveCliId: resolveEffectiveCliId(bot.cliId, bot.dshRuntime),
+    cliPathOverride: bot.cliPathOverride ?? null,
+    cliRuntime: bot.cliRuntime ?? null,
+    cliConfigDir: bot.cliConfigDir ?? null,
+    wrapperCli: bot.wrapperCli ?? null,
+    cliLaunchMode: bot.cliLaunchMode ?? null,
+    dshRuntime: bot.cliId === 'dsh' ? bot.dshRuntime ?? 'official' : null,
+    modelBackendVariant: bot.modelBackendVariant ?? null,
+    backendType: bot.backendType ?? null,
+    codexRpcInput: bot.codexRpcInput ?? null,
+    model: bot.model ?? null,
+    reasoningEffort: bot.reasoningEffort ?? null,
+    workingDir: bot.defaultWorkingDir ?? bot.workingDir ?? null,
+    ...(bot.cliId === 'qodercli'
+      ? {
+        qoderPermissionMode: bot.qoderPermissionMode ?? null,
+        disableCliBypass: bot.disableCliBypass ?? null,
+      }
+      : {}),
+  });
+}
+
+function validateExplicitDispatchLaunchCapabilities(
+  targetBot: BotConfig,
+): DispatchLaunchFailure | undefined {
+  if (targetBot.existingAppServer !== undefined) {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_HARNESS',
+      message: `existing app server mode (existingAppServer) for "${targetBot.cliId}" cannot attest the requested host directory or dispatch launch overrides; use a standalone process bot`,
+    };
+  }
+  if (targetBot.codexRpcInput === true) {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_HARNESS',
+      message: 'dispatch launch override does not support codexRpcInput mode',
+    };
+  }
+  if (!isDispatchLaunchOverrideCliId(targetBot.cliId)) {
+    return {
+      ok: false,
+      errorCode: 'UNSUPPORTED_HARNESS',
+      message: `dispatch launch model/effort override supports ${DISPATCH_LAUNCH_OVERRIDE_CLI_IDS.join(', ')}; unsupported cliId "${targetBot.cliId}"`,
+    };
+  }
+  return undefined;
+}
+
+/**
  * Shared target-side validation for binding Path B (both register and target
- * consume), reusing Path A's exact identity, override, and policy rules so the
- * two dispatch launch paths cannot drift.
+ * consume), reusing Path A's override and policy rules. Registration records a
+ * bots.json-derived config digest; consumption revalidates the target's live
+ * process identity and compares that shared config fingerprint.
  */
 export function validateDispatchLaunchBindingTarget(input: {
   targetBot: BotConfig;
@@ -136,8 +198,8 @@ export function validateDispatchLaunchBindingTarget(input: {
   effective: DispatchLaunchEffectiveOverride;
   sourceLarkAppId?: string;
   expectedPolicyDigest?: string;
-  expectedLaunchIdentityDigest?: string;
-}): { ok: true; policyDigest?: string; launchIdentityDigest?: string } | (DispatchLaunchFailure & { reason: string }) {
+  expectedBindingConfigDigest?: string;
+}): { ok: true; policyDigest?: string; bindingConfigDigest?: string } | (DispatchLaunchFailure & { reason: string }) {
   const { targetBot } = input;
   const currentPolicy = targetBot.dispatchLaunchPolicy;
   if (input.expectedPolicyDigest !== undefined) {
@@ -159,9 +221,10 @@ export function validateDispatchLaunchBindingTarget(input: {
       };
     }
   }
-  const requiresManagedPolicy = input.sourceLarkAppId !== undefined
+  const isRegistration = input.sourceLarkAppId !== undefined;
+  const requiresManagedPolicy = isRegistration
     || input.expectedPolicyDigest !== undefined
-    || input.expectedLaunchIdentityDigest !== undefined;
+    || input.expectedBindingConfigDigest !== undefined;
   if (requiresManagedPolicy && !currentPolicy?.enabled) {
     return {
       ok: false,
@@ -172,11 +235,18 @@ export function validateDispatchLaunchBindingTarget(input: {
         : 'target has no dispatch launch policy',
     };
   }
-  let currentIdentityDigest: string | undefined;
-  if (requiresManagedPolicy) {
+  const bindingConfigDigest = dispatchLaunchBindingConfigDigest(targetBot);
+  if (isRegistration) {
+    // Registration runs in the source daemon. Do not resolve its process-local
+    // backend/RPC defaults as if they were target facts; the target revalidates
+    // its own live identity when consuming the binding.
+    const capabilityFailure = validateExplicitDispatchLaunchCapabilities(targetBot);
+    if (capabilityFailure) {
+      return { ...capabilityFailure, reason: 'launch_identity_unsupported' };
+    }
+  } else if (requiresManagedPolicy) {
     try {
-      const identity = resolveDispatchLaunchIdentity(targetBot, false);
-      currentIdentityDigest = dispatchLaunchIdentityDigest(identity);
+      resolveDispatchLaunchIdentity(targetBot, false);
     } catch (error) {
       return {
         ok: false,
@@ -185,25 +255,21 @@ export function validateDispatchLaunchBindingTarget(input: {
         message: error instanceof Error ? error.message : String(error),
       };
     }
-    if (input.expectedLaunchIdentityDigest !== undefined
-        && currentIdentityDigest !== input.expectedLaunchIdentityDigest) {
+    if (input.expectedBindingConfigDigest !== undefined
+        && bindingConfigDigest !== input.expectedBindingConfigDigest) {
       return {
         ok: false,
         errorCode: 'LAUNCH_IDENTITY_CHANGED',
-        reason: 'launch_identity_digest_mismatch',
-        message: 'target launch identity changed after registration',
+        reason: 'binding_config_digest_mismatch',
+        message: 'target bot configuration changed after binding registration',
       };
     }
   } else {
     // Legacy binding without a stored policy digest: still enforce harness,
     // existingAppServer, and codexRpcInput boundaries against the live bot.
-    if (targetBot.existingAppServer !== undefined) {
-      return {
-        ok: false,
-        errorCode: 'UNSUPPORTED_HARNESS',
-        reason: 'launch_identity_unsupported',
-        message: `existing app server mode (existingAppServer) for "${targetBot.cliId}" cannot attest the requested host directory or dispatch launch overrides; use a standalone process bot`,
-      };
+    const capabilityFailure = validateExplicitDispatchLaunchCapabilities(targetBot);
+    if (capabilityFailure) {
+      return { ...capabilityFailure, reason: 'launch_identity_unsupported' };
     }
     if (resolveBotCodexRpcInput(targetBot, config.codexRpcInputDefault)) {
       return {
@@ -211,14 +277,6 @@ export function validateDispatchLaunchBindingTarget(input: {
         errorCode: 'UNSUPPORTED_HARNESS',
         reason: 'launch_identity_unsupported',
         message: 'dispatch launch override does not support codexRpcInput mode',
-      };
-    }
-    if (!isDispatchLaunchOverrideCliId(targetBot.cliId)) {
-      return {
-        ok: false,
-        errorCode: 'UNSUPPORTED_HARNESS',
-        reason: 'launch_identity_unsupported',
-        message: `dispatch launch model/effort override supports ${DISPATCH_LAUNCH_OVERRIDE_CLI_IDS.join(', ')}; unsupported cliId "${targetBot.cliId}"`,
       };
     }
   }
@@ -252,7 +310,7 @@ export function validateDispatchLaunchBindingTarget(input: {
     return {
       ok: true,
       policyDigest: evaluation.policyDigest,
-      ...(currentIdentityDigest !== undefined ? { launchIdentityDigest: currentIdentityDigest } : {}),
+      bindingConfigDigest,
     };
   }
   if (currentPolicy !== undefined) {
@@ -285,11 +343,7 @@ export function validateDispatchLaunchBindingTarget(input: {
     return {
       ok: true,
       policyDigest: dispatchLaunchPolicyDigest(normalized),
-      ...(currentIdentityDigest !== undefined ? { launchIdentityDigest: currentIdentityDigest } : {}),
     };
   }
-  return {
-    ok: true,
-    ...(currentIdentityDigest !== undefined ? { launchIdentityDigest: currentIdentityDigest } : {}),
-  };
+  return { ok: true };
 }

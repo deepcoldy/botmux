@@ -12,7 +12,7 @@
  * operation record still claimed `high`.
  *
  * The classic Lark `--repo` path, which stamps `session.reasoningEffort` via
- * `applyDispatchLaunchBinding`, already worked; this test also captures that
+ * `evaluateDispatchLaunchBindingApplication`, already worked; this test also captures that
  * shape so future refactors can't diverge the two paths again.
  */
 import { mkdtempSync, rmSync } from 'node:fs';

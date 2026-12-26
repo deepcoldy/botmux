@@ -95,21 +95,3 @@ export function createDispatchModelProbe(input: {
     }
   };
 }
-
-/**
- * Legacy array-or-null projection over {@link createDispatchModelProbe}.
- * Returns confirmed live model slugs or `null` whenever a live catalog is not
- * available (unprobed, static fallback, or failure).
- */
-export function createDispatchModelDetector(input: {
-  target: BotConfig;
-  callerEnv: NodeJS.ProcessEnv;
-  adapter: CliAdapter;
-  catalog?: ModelCatalog;
-}): () => Promise<readonly string[] | null> {
-  const probe = createDispatchModelProbe(input);
-  return async () => {
-    const outcome = await probe();
-    return outcome.status === 'live' ? outcome.models : null;
-  };
-}

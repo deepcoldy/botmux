@@ -3,7 +3,7 @@ import { existsSync, mkdtempSync, readFileSync, readdirSync, writeFileSync } fro
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 
 import {
   DISPATCH_LAUNCH_ADMISSION_SCHEMA_VERSION,
@@ -20,6 +20,7 @@ import {
   DispatchLaunchOperationConflictError,
   createDispatchLaunchOperationStore,
 } from '../src/core/dispatch-launch-operation-store.js';
+import * as fsDurability from '../src/utils/fs-durability.js';
 
 const NOW = '2026-09-03T10:00:00.000Z';
 const LATER = '2026-09-03T10:05:00.000Z';
@@ -429,6 +430,42 @@ describe('dispatch launch operation store', () => {
       dispatchId,
       error: expect.any(DispatchLaunchOperationConflictError),
     }]);
+  });
+
+  // 源码结构护栏(K2)：掉电后的目录项持久性无法在进程内用真实断电模拟，只能钉住
+  // promotion 协议必须同步源目录这一系统调用副作用。
+  it('fsyncs the source directory when promoting a record across buckets', () => {
+    const syncSpy = vi.spyOn(fsDurability, 'fsyncDirectorySyncPortable');
+    try {
+      const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-operation-fsync-'));
+      const dispatchId = `dl_${'8'.repeat(32)}`;
+      const preparing: DispatchLaunchOperationV1 = {
+        ...operation('preparing'),
+        dispatchId,
+        owner: 'target',
+        requestedOverride: { model: 'claude-opus-5' },
+      };
+      const prepared: DispatchLaunchOperationV1 = {
+        ...preparing,
+        state: 'prepared',
+        effectiveOverride: { model: 'claude-opus-5' },
+        launchIdentity: {
+          ...operation('prepared').launchIdentity,
+          cliId: 'claude-code',
+          executable: 'claude',
+        },
+        updatedAt: '2026-09-03T10:00:01.000Z',
+      };
+      const store = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
+      store.create(preparing);
+      store.transition({ dispatchId, expectedState: 'preparing', next: prepared });
+
+      const ownerHash = createHash('sha256').update('cli_target').digest('hex');
+      const legacyDir = join(dataDir, 'dispatch-launch', 'operations', ownerHash);
+      expect(syncSpy).toHaveBeenCalledWith(legacyDir);
+    } finally {
+      syncSpy.mockRestore();
+    }
   });
 
   it('fails closed when a persisted record is corrupt', () => {
