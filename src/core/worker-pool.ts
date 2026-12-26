@@ -49850,11 +49850,14 @@ function deliverFinalOutput(
         ? `ca_${msg.codexAppSettlement.dispatchId}`.slice(0, 50)
         : bridgeFinalOutputUuid(ds, msg);
       const recoveredPostTransport = handoff?.record.transport?.msgType === 'post'
-        || outputControl?.readTransport?.(`post:${postUuid}`)?.msgType === 'post';
-      const postFinalReplyFormat = recoveredPostTransport
+        ? handoff.record.transport
+        : outputControl?.record.sink.kind === 'im'
+          ? outputControl.readTransport?.(`post:${postUuid}`)
+          : undefined;
+      const postFinalReplyFormat = recoveredPostTransport?.msgType === 'post'
         ? 'post'
         : finalReplyFormatForTurn(ds, replyTurnId, postReplyConfig);
-      const postFinalReplyEligible = postFinalReplyFormat === 'post'
+      const postCurrentEligible = postFinalReplyFormat === 'post'
         && !managedReceiver && !scheduledOutput && !remoteReply && !imOrigin && !listenerOutputOwner
         && !privateReplyEnabled(ds.session)
         && !msg.turnFailed && !msg.emptyCompletedNotice
@@ -49873,7 +49876,13 @@ function deliverFinalOutput(
         && !/!\[[^\]]*\]\(/.test(renderedAssistantText)
         && !/!\[[^\]]*\]\(/.test(safeAssistantText)
         && !/mermaid/i.test(renderedAssistantText);
+      // A transport already frozen as `post` must replay after configuration
+      // changes; current eligibility only decides whether a new post is built.
+      const postFinalReplyEligible = recoveredPostTransport?.msgType === 'post' || postCurrentEligible;
       if (postFinalReplyEligible && !sendReplyFile) {
+        const recoveredPost = recoveredPostTransport?.msgType === 'post'
+          ? recoveredPostTransport
+          : undefined;
         const postMentions = ds.chatType === 'p2p' ? [] : [
           failureDispatcherOpenId,
           adminFallbackOpenId,
@@ -49881,23 +49890,25 @@ function deliverFinalOutput(
           ...(zeroPromptAddressed?.resolvedMentionOpenIds ?? []),
           cardRecipientOpenId,
         ];
-        const postBuilt = buildFinalReplyPostPayload({
-          markdown: automaticAssistantText,
-          chatType: ds.chatType,
-          trustedMentionOpenIds: postMentions,
-          ...(msg.restoredTurn && !managedReceiver
-            ? { restoredNotice: restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId)) }
-            : {}),
-        });
+        const postBuilt = recoveredPost
+          ? { content: recoveredPost.content, mentionsIncluded: [] as string[] }
+          : buildFinalReplyPostPayload({
+              markdown: automaticAssistantText,
+              chatType: ds.chatType,
+              trustedMentionOpenIds: postMentions,
+              ...(msg.restoredTurn && !managedReceiver
+                ? { restoredNotice: restoredTurnNotice(msg.restoredTurn, localeForBot(ds.larkAppId)) }
+                : {}),
+            });
         if (postBuilt) {
-          if (Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES
-            || finalReplyPostRequestBytes(postBuilt.content, ds.chatId, postUuid) > FINAL_REPLY_POST_MAX_REQUEST_BYTES) {
+          if (!recoveredPost && (Buffer.byteLength(safeAssistantText) > TURN_REPLY_CARD_MAX_BYTES
+            || finalReplyPostRequestBytes(postBuilt.content, ds.chatId, postUuid) > FINAL_REPLY_POST_MAX_REQUEST_BYTES)) {
             // Long answers keep the existing reply.md attachment delivery.
             sendReplyFile = true;
           } else {
             assertFinalStillNeeded();
             const postOptions = {
-              uuid: postUuid,
+              uuid: recoveredPost?.providerUuid ?? postUuid,
               ...(frozenReplyTarget && !managedReceiver ? { replyTarget: frozenReplyTarget } : {}),
             };
             const postMessageId = await scopedReply(
@@ -51030,6 +51041,7 @@ function deliverFinalOutput(
 /** Test-only alias so the retry pipeline can be exercised without a real
  *  fork. Intentionally underscored to discourage non-test callers. */
 export const __testOnly_deliverFinalOutput = deliverFinalOutput;
+export const __testOnly_bridgeFinalOutputUuid = bridgeFinalOutputUuid;
 export const __testOnly_finalReplyFormatForTurn = finalReplyFormatForTurn;
 export const __testOnly_deliverFinalOutputWithOutputControl = deliverFinalOutputWithOutputControl;
 export const __testOnly_deliverDirectFinalOutputWithJournal = deliverDirectFinalOutputWithJournal;

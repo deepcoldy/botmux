@@ -19,6 +19,7 @@ vi.mock('@larksuiteoapi/node-sdk', () => ({ Client: class {
 import {
   initWorkerPool, setActiveSessionsRegistry, getActiveSessionsRegistry,
   __testOnly_deliverFinalOutput as deliverFinalOutput,
+  __testOnly_bridgeFinalOutputUuid,
   __testOnly_finalReplyFormatForTurn,
   __testOnly_setupWorkerHandlers,
   recordTurnExplicitMention, setDurableBridgeFinalOutputHandler,
@@ -256,6 +257,40 @@ describe('worker final-output topic transport', () => {
     const result = await final(undefined, () => true, 'answer', outputControl);
     expect(result).toEqual({ owned: true, messageId: 'om_sent' });
     expect(freezeTransport.mock.calls[0]?.[1]).toMatchObject({ msgType: 'post' });
+  });
+
+  it('replays the keyed post transport even after switching to unified mode', async () => {
+    registerBot({ larkAppId: APP, larkAppSecret: 'test-secret', cliId: 'claude-code',
+      topicUnavailablePolicy: 'stop', replyCardMode: 'unified', finalReplyFormat: 'card' });
+    const msg = { type: 'final_output', turnId: 'om_turn_old', content: 'stored answer', lastUuid: 'output-1' } as const;
+    const uuid = __testOnly_bridgeFinalOutputUuid(ds, msg as never);
+    const key = `post:${uuid}`;
+    const storedContent = JSON.stringify({ zh_cn: { content: [[{ tag: 'md', text: 'stored answer' }]] } });
+    const transports = new Map<string, unknown>([[key, { content: storedContent, msgType: 'post', providerUuid: uuid }]]);
+    const freezeTransport = vi.fn((transportKey: string, proposed: unknown) => {
+      const existing = transports.get(transportKey);
+      if (existing) return existing;
+      transports.set(transportKey, proposed);
+      return proposed;
+    });
+    const outputControl = {
+      record: { sink: { kind: 'im', context: { target: { mode: 'thread', rootMessageId: 'om_source' } } } },
+      rejectedReason: undefined,
+      owns: () => true,
+      freezeTransport,
+      readTransport: (transportKey: string) => transports.get(transportKey) as
+        | { content: string; msgType: string; providerUuid: string }
+        | undefined,
+    };
+    await new Promise<void>((resolve, reject) => deliverFinalOutput(ds, {
+      ...msg,
+    } as never, 'fixture', 0, (owned) => {
+      if (!owned) reject(new Error('delivery not owned'));
+      resolve();
+    }, () => true, undefined, undefined, undefined, undefined, undefined, outputControl as never));
+    const request = mocks.reply.mock.calls.at(-1)?.[0] as { data?: { msg_type?: string } } | undefined;
+    expect(request?.data?.msg_type).toBe('post');
+    expect(mocks.reply.mock.calls.some(call => call[0]?.data?.msg_type === 'interactive')).toBe(false);
   });
 
   it('keeps private role replies on the existing card path even when post is enabled', async () => {
