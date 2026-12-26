@@ -29,7 +29,8 @@ const STATUS_KEYS = [
   'terminal.status.unavailable.title',
   'terminal.status.unavailable.detail',
   'terminal.status.suspended.title',
-  'terminal.status.suspended.detail',
+  'terminal.status.suspended.wake',
+  'terminal.status.suspended.waking',
 ];
 
 afterEach(() => {
@@ -37,6 +38,29 @@ afterEach(() => {
 });
 
 describe('terminalStatusHtml', () => {
+  it.each([
+    ['zh', '会话已挂起'],
+    ['en', 'Session suspended'],
+  ] as const)('renders the suspended title without a description in %s', (locale, title) => {
+    for (const canWake of [false, true]) {
+      const html = terminalStatusHtml('suspended', locale, canWake);
+      expect(html).toContain(`<h1>${title}</h1>`);
+      expect(html).not.toMatch(/<p\b/i);
+    }
+  });
+
+  it('offers a same-document POST only on a suspended page with wake permission', () => {
+    for (const locale of ['en', 'zh'] as const) {
+      const wakePage = terminalStatusHtml('suspended', locale, true);
+      expect(wakePage).toMatch(/<form\b[^>]*method="post"[^>]*>/i);
+      expect(wakePage).toContain('<button type="submit"');
+      for (const kind of STATUS_KINDS) {
+        expect(terminalStatusHtml(kind, locale)).not.toContain('<form');
+        if (kind !== 'suspended') expect(terminalStatusHtml(kind, locale, true)).not.toContain('<form');
+      }
+    }
+  });
+
   it('defines every terminal status key in both shipped dictionaries', () => {
     for (const key of STATUS_KEYS) {
       expect(Object.prototype.hasOwnProperty.call(zhMessages, key), `missing zh key: ${key}`).toBe(true);
