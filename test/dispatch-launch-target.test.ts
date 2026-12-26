@@ -687,6 +687,52 @@ describe('dispatch launch target coordinator', () => {
     expect(ensureWorker).toHaveBeenCalledTimes(1);
   });
 
+  it('rejects a changed canonical working directory between prepare and start', async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), 'dispatch-repo-dir-drift-'));
+    const operationStore = createDispatchLaunchOperationStore({ dataDir, ownerLarkAppId: 'cli_target' });
+    const admissionStore = createDispatchLaunchAdmissionStore({ dataDir, targetLarkAppId: 'cli_target' });
+    const checkDir = vi.fn()
+      .mockResolvedValueOnce({ ok: true as const, workingDir: '/canonical/a' })
+      .mockResolvedValueOnce({ ok: true as const, workingDir: '/canonical/b' });
+    const ensureRoot = vi.fn(async () => 'om_root');
+    const ensureWorker = vi.fn(async () => ({ kickoffTurnId: 'turn', workerGeneration: 1 }));
+    const claudeIdentity: DispatchLaunchIdentityV1 = { ...identity, cliId: 'claude-code', executable: 'claude' };
+    const coordinator = createDispatchLaunchTargetCoordinator({
+      target: { larkAppId: 'cli_target', cliId: 'claude-code' },
+      operationStore, admissionStore, now: () => new Date('2026-09-03T10:00:00.000Z'),
+      resolveIdentity: () => claudeIdentity,
+      resolveWorkingDir: () => '/default/workdir',
+      resolveRequestedWorkingDir: checkDir,
+      resolveChatType: async () => 'group',
+      capacityAvailable: () => true,
+      resolveSourceOpenId: async () => 'ou_source',
+      authorizeTalk: () => ({ allowed: true, reason: 'sameOwnerBot' }),
+      consumeQuotaOnce: async () => ({ allow: true }),
+      ensureRoot, ensureSession: async () => ({ sessionId: 'session' }), ensureWorker,
+    });
+    const req: DispatchLaunchPrepareRequestV1 = {
+      ...request(),
+      dispatchId: `dl_${'d'.repeat(32)}`,
+      kickoff: canonicalizeDispatchLaunchKickoff({
+        title: 'Repo drift', brief: 'Work', sourceDisplay: 'Coordinator',
+        targetLarkAppId: 'cli_target', workingDir: '/workspace/a',
+      }),
+      requestedOverride: null,
+    };
+
+    await expect(coordinator.prepare(req, { sourceProofVerified: true }))
+      .resolves.toMatchObject({ ok: true, operation: { state: 'prepared' } });
+    const started = await coordinator.start({
+      schemaVersion: 1, protocol: 'v1', dispatchId: req.dispatchId,
+      kickoffDigest: req.kickoff.digest, policyDigest: claudeIdentity.policyDigest,
+      launchIdentityDigest: dispatchLaunchIdentityDigest(claudeIdentity),
+    });
+    expect(started).toMatchObject({ ok: false, errorCode: 'WORKDIR_REQUIRED', message: 'target directory changed' });
+    expect(ensureRoot).not.toHaveBeenCalled();
+    expect(ensureWorker).not.toHaveBeenCalled();
+    expect(operationStore.get(req.dispatchId)).toMatchObject({ state: 'failed', errorCode: 'WORKDIR_REQUIRED' });
+  });
+
   it('supports combined new-topic --repo + --model on antigravity and claude-code, and refuses directory revocation at start', async () => {
     const agyPolicy: DispatchLaunchPolicyV1 = {
       schemaVersion: 1, enabled: true, allowedSourceAppIds: ['cli_source'],

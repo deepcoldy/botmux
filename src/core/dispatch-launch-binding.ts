@@ -24,6 +24,8 @@ export interface DispatchLaunchSelection {
 export interface DispatchLaunchBinding extends DispatchLaunchSelection {
   version: 1;
   targetLarkAppId: string;
+  /** Source daemon/app that registered this Path B launch. */
+  sourceLarkAppId?: string;
   chatId: string;
   rootMessageId: string;
   createdAt: string;
@@ -85,7 +87,8 @@ export function registerDispatchLaunchBinding(
       const same = JSON.stringify(existing.requested) === JSON.stringify(validated.requested)
         && JSON.stringify(existing.effective) === JSON.stringify(validated.effective)
         && existing.policyDigest === validated.policyDigest
-        && existing.launchIdentityDigest === validated.launchIdentityDigest;
+        && existing.launchIdentityDigest === validated.launchIdentityDigest
+        && existing.sourceLarkAppId === validated.sourceLarkAppId;
       if (!same) throw new Error('dispatch launch binding conflicts with an existing launch spec');
       return existing;
     }
@@ -139,6 +142,7 @@ export function evaluateDispatchLaunchBindingApplication(
   session: Session,
   targetLarkAppId: string,
   target?: BotConfig | DispatchLaunchPolicyV1,
+  senderAppId?: string,
 ): DispatchLaunchBindingApplyResult {
   const path = dispatchLaunchBindingsPath(dataDir);
   return withFileLockSync(path, (): DispatchLaunchBindingApplyResult => {
@@ -154,6 +158,19 @@ export function evaluateDispatchLaunchBindingApplication(
     }
     if (binding.sessionId && binding.sessionId !== session.sessionId) {
       throw new Error('dispatch launch binding is already owned by another session');
+    }
+    if (binding.sourceLarkAppId && senderAppId !== binding.sourceLarkAppId) {
+      logger.warn(
+        `[dispatch-launch] binding rejected target=${binding.targetLarkAppId} `
+        + `chat=${binding.chatId} root=${binding.rootMessageId} session=${session.sessionId} `
+        + `reason=source_app_mismatch expected=${binding.sourceLarkAppId} actual=${senderAppId ?? 'missing'}`,
+      );
+      return {
+        status: 'rejected',
+        errorCode: 'UNAUTHORIZED_SOURCE',
+        reason: 'source_app_mismatch',
+        message: 'binding was registered by another source app',
+      };
     }
 
     if (isBotConfigTarget(target)) {
@@ -223,7 +240,8 @@ export function applyDispatchLaunchBinding(
   session: Session,
   targetLarkAppId: string,
   target?: BotConfig | DispatchLaunchPolicyV1,
+  senderAppId?: string,
 ): DispatchLaunchBinding | null {
-  const outcome = evaluateDispatchLaunchBindingApplication(dataDir, session, targetLarkAppId, target);
+  const outcome = evaluateDispatchLaunchBindingApplication(dataDir, session, targetLarkAppId, target, senderAppId);
   return outcome.status === 'applied' ? outcome.binding : null;
 }

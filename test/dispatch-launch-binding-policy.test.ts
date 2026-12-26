@@ -416,4 +416,42 @@ describe('evaluateDispatchLaunchBindingApplication target BotConfig re-validatio
       warn.mockRestore();
     }
   });
+
+  it('binds Path B consumption to the registering source app and ignores the field on legacy bindings', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'botmux-launch-source-'));
+    registerDispatchLaunchBinding(dir, goodBinding({
+      sourceLarkAppId: 'cli_source',
+      policyDigest: dispatchLaunchPolicyDigest(basePolicy),
+    }));
+    const bot = targetBot();
+
+    const wrongSender = { ...session(), sessionId: 's_wrong_sender' };
+    expect(evaluateDispatchLaunchBindingApplication(
+      dir, wrongSender, 'cli_target', bot, 'cli_other',
+    )).toMatchObject({
+      status: 'rejected',
+      errorCode: 'UNAUTHORIZED_SOURCE',
+      reason: 'source_app_mismatch',
+    });
+    expect(wrongSender.dispatchLaunchSpec).toBeUndefined();
+
+    const missingSender = { ...session(), sessionId: 's_missing_sender' };
+    expect(evaluateDispatchLaunchBindingApplication(
+      dir, missingSender, 'cli_target', bot, undefined,
+    )).toMatchObject({ status: 'rejected', reason: 'source_app_mismatch' });
+
+    const rightSender = { ...session(), sessionId: 's_right_sender' };
+    expect(evaluateDispatchLaunchBindingApplication(
+      dir, rightSender, 'cli_target', bot, 'cli_source',
+    )).toMatchObject({ status: 'applied' });
+
+    const legacyDir = mkdtempSync(join(tmpdir(), 'botmux-launch-legacy-source-'));
+    registerDispatchLaunchBinding(legacyDir, goodBinding({
+      policyDigest: dispatchLaunchPolicyDigest(basePolicy),
+    }));
+    const legacySession = { ...session(), sessionId: 's_legacy' };
+    expect(evaluateDispatchLaunchBindingApplication(
+      legacyDir, legacySession, 'cli_target', bot, 'cli_any',
+    )).toMatchObject({ status: 'applied' });
+  });
 });

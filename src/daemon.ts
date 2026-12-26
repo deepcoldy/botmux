@@ -12170,7 +12170,7 @@ ipcRoute('POST', DISPATCH_REPORT_REGISTER_ROUTE, async (req, res) => {
   }
   if (requestedLaunch && effectiveRuntime) {
     registerDispatchLaunchBinding(config.session.dataDir, {
-      version: 1, targetLarkAppId: targetAppIds[0]!, chatId: targetChatId,
+      version: 1, targetLarkAppId: targetAppIds[0]!, sourceLarkAppId: ds.larkAppId, chatId: targetChatId,
       rootMessageId: dispatchRoot, requested: requestedLaunch, effective: effectiveRuntime,
       createdAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 10 * 60_000).toISOString(),
       ...(policyDigest !== undefined ? { policyDigest } : {}),
@@ -38012,6 +38012,7 @@ async function handleThreadReplyAdmittedInner(
       session,
       larkAppId,
       getBot(larkAppId).config,
+      threadTeamTrustAppId,
     );
     if (launchBindingOutcome.status === 'rejected') {
       sessionStore.closeSession(session.sessionId);
@@ -40100,6 +40101,7 @@ async function executeThreadSlash(slash: ThreadSlashContext): Promise<boolean> {
           session,
           larkAppId,
           getBot(larkAppId).config,
+          teamTrustAppId,
         );
         if (launchBindingOutcome.status === 'rejected') {
           sessionStore.closeSession(session.sessionId);
