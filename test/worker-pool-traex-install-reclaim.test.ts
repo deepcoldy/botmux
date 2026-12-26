@@ -299,15 +299,7 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     { label: 'recoverable promoted journal without tail', cancel: false, initialPending: false, expected: true },
     { label: 'recoverable promoted journal with initialStartPending', cancel: false, initialPending: true, expected: true },
     { label: 'cancelled promoted journal', cancel: true, initialPending: false, expected: false },
-  ])('sets willReplace from promotedJournalRecovery ($label)', async ({ cancel, initialPending, expected }) => {
-    const reclaimed = vi.fn();
-    initWorkerPool({
-      sessionReply: vi.fn(async () => 'om_notice'),
-      getSessionWorkingDir: () => '/repo',
-      getActiveCount: () => 1,
-      closeSession: vi.fn(),
-      onInstallChangeReclaimed: reclaimed,
-    } as any);
+  ])('recognizes promoted journal for post-reclaim recovery ($label)', ({ cancel, initialPending, expected }) => {
     const ds = makeDs({
       pendingSuspendReason: 'cli_install_changed',
       pendingSuspendGeneration: 7,
@@ -319,7 +311,7 @@ describe('canSafelyReclaimWorkerForInstallChange', () => {
     ds.session.queuedActivationInput = 'resume input';
     if (cancel) ds.session.cancelledActivationTurnIds = ['om_promoted'];
 
-    expect(replacementStartReadiness(ds, true, false)).toEqual({
+    expect(replacementStartReadiness(ds, true)).toEqual({
       hasParked: false,
       hasPromotedJournal: expected,
     });
