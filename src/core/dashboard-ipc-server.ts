@@ -4922,9 +4922,19 @@ function startNativeWakeAttempt(
     // The window opens when the worker actually receives the wake, so a wake
     // queued behind another one is not expired before it is ever sent, and it
     // never outlives the deadline of the hook that is waiting for it.
-    window = setTimeout(() => finish(created.deadline - Date.now() <= 0
-      ? { state: 'expired' }
-      : { state: 'unconfirmed' }), Math.min(NATIVE_WAKE_ATTEMPT_WINDOW_MS, remaining));
+    const onWindow = (): void => {
+      if (done) return;
+      const remaining = created.deadline - Date.now();
+      // Timer scheduling can wake a few milliseconds before the deadline.
+      // Re-arm the deadline-limited window instead of releasing the queue early.
+      if (remaining > 0 && remaining <= NATIVE_WAKE_ATTEMPT_WINDOW_MS) {
+        window = setTimeout(onWindow, remaining);
+        window.unref?.();
+        return;
+      }
+      finish(remaining > 0 ? { state: 'unconfirmed' } : { state: 'expired' });
+    };
+    window = setTimeout(onWindow, Math.min(NATIVE_WAKE_ATTEMPT_WINDOW_MS, remaining));
     window.unref?.();
     worker.on('message', onMessage);
     worker.once('disconnect', onExit);
@@ -4943,12 +4953,29 @@ function startNativeWakeAttempt(
 /** Wait at most `waitMs` for one wake attempt to settle. */
 async function awaitNativeWakeOutcome(attempt: NativeWakeAttempt, waitMs: number): Promise<NativeWakeSubmitOutcome> {
   if (attempt.outcome) return attempt.outcome;
+  if (Date.now() >= attempt.deadline) return { state: 'expired' };
   let timer: ReturnType<typeof setTimeout> | undefined;
+  const waitUntil = Date.now() + waitMs;
+  const tick = (): void => {
+    const now = Date.now();
+    if (now >= attempt.deadline) {
+      resolve({ state: 'expired' });
+      return;
+    }
+    if (now >= waitUntil) {
+      resolve({ state: 'unconfirmed' });
+      return;
+    }
+    timer = setTimeout(tick, Math.min(waitUntil - now, attempt.deadline - now));
+    timer.unref?.();
+  };
+  let resolve!: (outcome: NativeWakeSubmitOutcome) => void;
   try {
     return await Promise.race([
       attempt.settled,
-      new Promise<NativeWakeSubmitOutcome>(resolve => {
-        timer = setTimeout(() => resolve({ state: 'unconfirmed' }), waitMs);
+      new Promise<NativeWakeSubmitOutcome>(res => {
+        resolve = res;
+        timer = setTimeout(tick, waitMs);
         timer.unref?.();
       }),
     ]);
@@ -5077,11 +5104,19 @@ ipcRoute('POST', '/api/sessions/:sessionId/prompt-ctx/claim', async (req, res, p
     const owner = ds.managedTurnOrigin;
     // The hook repeats one id for every retry of the same wake, so a retry
     // joins the attempt already on the wire instead of re-sending it. An older
-    // hook that sends no id gets one per request, as before.
-    const wakeRequestId = typeof body?.nativeWakeRequestId === 'string'
-      && /^[a-f0-9]{32}$/.test(body.nativeWakeRequestId)
-      ? body.nativeWakeRequestId
-      : randomBytes(16).toString('hex');
+    // hook that sends no id gets one per request, as before. A present but
+    // malformed id must not be silently replaced: retries would then mint new
+    // ids and send the same wake more than once.
+    let wakeRequestId: string;
+    if (Object.prototype.hasOwnProperty.call(body, 'nativeWakeRequestId')) {
+      if (typeof body.nativeWakeRequestId !== 'string'
+        || !/^[a-f0-9]{32}$/.test(body.nativeWakeRequestId)) {
+        return blockedNativeWake('native_wake_invalid_request');
+      }
+      wakeRequestId = body.nativeWakeRequestId;
+    } else {
+      wakeRequestId = randomBytes(16).toString('hex');
+    }
     const attemptKey = `${params.sessionId}:${wakeRequestId}`;
     pruneNativeWakeAttempts(Date.now());
     let attempt = nativeWakeAttempts.get(attemptKey);

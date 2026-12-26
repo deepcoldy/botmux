@@ -233,6 +233,10 @@ it('queues a second background wake for the same worker behind the first instead
 // hook that asked for it already blocked it: the CLI runs nothing for it, so a
 // worker told to start it would record a phantom episode.
 it('never sends a queued wake after the asking hook ran out of budget', async () => {
+  // Start the server before choosing the deadline: claim() otherwise lazily
+  // starts it and can spend the whole short test budget before the request.
+  setIpcAuthSecret(HOST_SECRET);
+  handle = await startIpcServer({ port: 0, host: '127.0.0.1', authRequired: true });
   const { sent } = nativeWakeWorker('native-wake-expired-budget', () => undefined);
   const deadline = Date.now() + 300;
 
@@ -284,6 +288,16 @@ it('refuses to answer a different wake from a stored attempt with the same id', 
   expect(otherWake.status).toBe(503);
   expect(await otherWake.json()).toMatchObject({ error: 'native_wake_request_mismatch' });
   expect(sent).toHaveLength(1);
+});
+
+it('rejects a malformed request id instead of minting a new id per retry', async () => {
+  const { sent } = nativeWakeWorker('native-wake-invalid-id', () => undefined);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const res = await claim('native-wake-invalid-id', NATIVE_WAKE_PROMPT, NATIVE_WAKE_PROMPT, ['fixture-task'], 'not-a-request-id');
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ error: 'native_wake_invalid_request' });
+  }
+  expect(sent).toHaveLength(0);
 });
 
 it('still reports a dead worker as unavailable rather than as unconfirmed', async () => {
