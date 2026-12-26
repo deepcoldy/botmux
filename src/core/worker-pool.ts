@@ -3552,9 +3552,11 @@ function silentTurnReactions(ds: DaemonSession): boolean {
   } catch { return false; }
 }
 
-function doneReactionEmojiFor(ds: DaemonSession): string {
+function doneReactionEmojiFor(ds: DaemonSession): string | undefined {
   try {
-    return getBot(ds.larkAppId).config.doneReactionEmoji || DONE_REACTION_EMOJI_TYPE;
+    const config = getBot(ds.larkAppId).config;
+    if (config.suppressDoneReaction === true) return undefined;
+    return config.doneReactionEmoji || DONE_REACTION_EMOJI_TYPE;
   } catch { return DONE_REACTION_EMOJI_TYPE; }
 }
 
@@ -48511,7 +48513,7 @@ async function swapAckReactionBatch(
         logger.debug(`[reaction] failed to remove received reaction ${reactionId}: ${err?.message ?? err}`);
       }
     }
-    if (silent || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
+    if (silent || !doneEmoji || ack.owns?.() === false || (terminal && (!terminal.delivered || !terminal.owns()))) continue;
     try {
       await addReaction(ds.larkAppId, ack.messageId, doneEmoji);
     } catch (err: any) {
