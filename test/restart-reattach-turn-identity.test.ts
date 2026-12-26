@@ -107,7 +107,7 @@ function restartedWorld(turnId: string, opts: { endedBeforeRestart?: boolean } =
     // extracted function runs against this injected scope (refresh is mocked).
     hasConfiguredBotOwnerAttestation,
     bindHostedTurnSource: () => {},
-    noteSessionPrincipal: () => {}, sessionPrincipalOpenId: () => undefined,
+    noteSessionPrincipal: () => {}, startSessionPrincipal: () => true, sessionPrincipalOpenId: () => undefined,
     scheduleAuthorityStore: { getRecord: () => ({ kind: 'direct', state: 'active',
       task: { id: 'daily_report', larkAppId: appId, chatId: 'oc_chat' } }) },
     scheduler: { admitManualRunTurn: () => false },

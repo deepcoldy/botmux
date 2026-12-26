@@ -79,7 +79,7 @@ const { renewExpiringBytedcliIdentities, trackedBytedcliRenewalCount, forgetByte
 const { renewBytedcliJwts } = await import('../src/services/bytedcli-auth.js');
 const { capabilityOn, parseTriggerUserAuthConfig } = await import('../src/services/trigger-user-auth.js');
 const { __setPlatformCredentialDepsForTest, noteSenderUnionId } = await import('../src/core/platform-credential-source.js');
-const { noteSessionPrincipal: recordSessionPrincipal } = await import('../src/core/session-principal-write.js');
+const { noteSessionPrincipal: recordSessionPrincipal, startSessionPrincipal } = await import('../src/core/session-principal-write.js');
 const { beginLarkCliLogin } = await import('../src/services/lark-cli-auth.js');
 const { prepareScheduledRecoveryRun, assertScheduledReplayAuthority, assertScheduledReplayPrincipal } = await import('../src/core/scheduled-send.js');
 const { assertScheduledAuthorityCurrent, isManualScheduleRun, isManualScheduledTurn, scheduledAuthorityAdmissionKey } = await import('../src/core/scheduled-turn-provenance.js');
@@ -674,24 +674,25 @@ describe('queued identities stay separate from the executing task', () => {
 });
 
 describe('target daemon consumes signed message authority', () => {
+  let daemonSource: import('typescript').SourceFile | undefined;
   async function targetHarness(options: { taskConsent?: boolean; botAccess?: boolean; mapping?: 'resolved' | 'transient' | 'definitive'; member?: boolean; memberError?: boolean; talk?: boolean; scope?: 'chat' | 'thread' } = {}) {
     const ts = (await import('typescript')).default;
     const { configuredCliExecutionMode } = await import('../src/core/cli-execution-mode.js');
     const { resolveNativeScheduledControlActor } = await import('../src/core/scheduled-control-actor.js');
     const { deliverDispatchWithUser, resolveDispatchUser, dispatchCallerFromReply } = await import('../src/core/dispatch-user-delegation.js');
-    const { pickTurnReplyTarget, registryTurnMayAuthenticateHuman } = await import('../src/core/reply-target.js');
+    const { pickTurnReplyTarget, registryTurnMayAuthenticateHuman, isHumanInboundTurnId } = await import('../src/core/reply-target.js');
     const { resolveScheduledRunIdentity } = await import('../src/core/schedule-identity-claim.js');
     const { isTalkerScheduledTask, authorizeTalkerScheduleRun, talkerSchedulePolicy, talkerScheduleChatType, effectiveTalkerSchedulePolicy } = await import('../src/core/schedule-talker.js');
     const { buildUntilDoneRunPrompt, isAutoCompletedSchedule } = await import('../src/services/schedule-until-done.js');
     const { scheduleTimeZone } = await import('../src/utils/timezone.js');
     const { admitSubstituteRoute } = await import('../src/services/substitute-route-audit.js');
-    const source = ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
+    const source = daemonSource ??= ts.createSourceFile('daemon.ts', readFileSync('src/daemon.ts', 'utf8'), ts.ScriptTarget.Latest, true);
     const { clearSessionIdentity, clearSingleIdentityArtifacts, forgetProvenIdentityContent, removeUngovernedIdentityWrappers } = await import('../src/core/cli-identity.js');
     const { rememberLarkToolDelegation, getLarkToolDelegation } = await import('../src/core/lark-tool-delegation.js');
     const { releaseActiveIdentityTurn } = await import('../src/core/active-identity-turns.js');
     const { TRIGGER_USER_AUTH_TOOLS } = await import('../src/services/trigger-user-auth.js');
     const { resolveConfiguredBotOwnerActor, botActorOwnerAuditLine, sameVerifiedBotActorOwner, hasConfiguredBotOwnerAttestation } = await import('../src/core/bot-actor-owner-actor.js');
-    const code = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
+    const code = ['triggerUserAuthEnabledFor', 'prepareTurnCliIdentity', 'restoreTurnCliIdentity', 'prepareNativeScheduledControlIdentity',
       'dispatchUserForTurn', 'targetUserForDelegation', 'checkDelegationRecipient', 'delegatedScheduleRuntimeDeps',
       'talkerScheduleRuntimeDeps', 'talkerSchedulePolicyFor',
       'delegatedScheduleCliIdentity', 'prepareScheduledTurnCliIdentity', 'prepareDelegatedScheduledTurnIdentity',
@@ -791,7 +792,7 @@ describe('target daemon consumes signed message authority', () => {
         const openId = session.identityPrincipalOpenId;
         return openId && scopeValues.canOperate(appId, chatId, openId) ? openId : undefined;
       },
-      noteSessionPrincipal: vi.fn(),
+      noteSessionPrincipal: vi.fn(), startSessionPrincipal, isHumanInboundTurnId,
       isAutoCompletedSchedule, buildUntilDoneRunPrompt, scheduleTimeZone, admitSubstituteRoute,
       scheduleStore: { effectiveScheduleChatIds: (task: any) => task.chatIds ?? [task.chatId] },
       // The PR routed prepareScheduledTurnCliIdentity through the execution
@@ -823,7 +824,7 @@ describe('target daemon consumes signed message authority', () => {
       bindHostedTurnSource: () => {},
     };
     const handlers = new Function('scope', 'with (scope) { ' + code
-      + '; return { refreshTurnCliIdentity, prepareTurnCliIdentity, handleIdentityDecisionFlip, noteTurnReceived, talkerScheduleRuntimeDeps }; }')(scopeValues);
+      + '; return { refreshTurnCliIdentity, prepareTurnCliIdentity, restoreTurnCliIdentity, handleIdentityDecisionFlip, noteTurnReceived, talkerScheduleRuntimeDeps }; }')(scopeValues);
     // Both the already-extracted prepare function and the separately extracted
     // scheduler callback resolve this same live scope property.
     scopeValues.talkerScheduleRuntimeDeps = handlers.talkerScheduleRuntimeDeps;
@@ -833,6 +834,8 @@ describe('target daemon consumes signed message authority', () => {
       prepare: (turnId: string) => handlers.prepareTurnCliIdentity(ds, turnId),
       /** The inbound-message acceptance point (human turns). */
       accept: (messageId: string) => handlers.noteTurnReceived(ds, messageId),
+      /** What the daemon runs when the worker reports the turn the CLI is on. */
+      originPublished: (turnId: string) => handlers.restoreTurnCliIdentity(ds, turnId),
       flip: (context: { model: 'single' | 'proven'; flipped: boolean; turnId?: string }) =>
         handlers.handleIdentityDecisionFlip(ds, context),
       run: (turnId = 'om_kickoff') => turnId.startsWith('schedule:')
@@ -1211,7 +1214,7 @@ describe('target daemon consumes signed message authority', () => {
     bytedcliJwts.set(ALICE, { cloudJwt: 'creator-alice' });
     await h.run(firstScheduledTurn);
     expect(identityBody('bytedcli', firstScheduledTurn)).toContain('creator-alice');
-    expect(h.scopeValues.noteSessionPrincipal).toHaveBeenCalledWith(h.ds, ALICE, expect.any(Function));
+    expect(h.scopeValues.noteSessionPrincipal).toHaveBeenCalledWith(h.ds, ALICE, expect.any(Function), firstScheduledTurn);
     // A card still asking for a claimant from an earlier fire gets settled.
     expect(h.scopeValues.noteScheduledIdentityRestored).toHaveBeenCalledWith(h.ds, expect.objectContaining({ id: 'a1b2c3d4' }),
       firstScheduledTurn, { ok: true, openId: ALICE, unionId: 'on_alice', source: 'creator' });
@@ -1339,6 +1342,245 @@ describe('target daemon consumes signed message authority', () => {
       update.mockRestore();
       vi.useRealTimers();
     }
+  });
+
+  describe('the session principal follows the latest turn that ran', () => {
+    const CAROL = 'ou_carol';
+    async function conversation() {
+      const h = await targetHarness();
+      h.scopeValues.noteSessionPrincipal = recordSessionPrincipal as any;
+      h.scopeValues.sessionPrincipalOpenId = () => undefined;
+      h.ds.worker = { pid: process.pid, killed: false };
+      h.ds.session.status = 'active';
+      for (const openId of [ALICE, BOB, CAROL]) bytedcliJwts.set(openId, { cloudJwt: openId });
+      let sequence = 0;
+      const receive = (turnId: string, openId?: string) => {
+        beginReplyTargetTurn(h.ds, 'om_root', turnId, new Date(Date.now() + ++sequence).toISOString(),
+          openId ? { senderOpenId: openId, participants: [{ openId, isBot: false }] } : {});
+        return h.accept(turnId);
+      };
+      return {
+        h,
+        principal: () => h.ds.session.identityPrincipalOpenId,
+        receive,
+        /** The daemon prepares the identity first, then hands the message to the worker and moves on to its turn. */
+        async say(turnId: string, openId?: string) {
+          await receive(turnId, openId);
+          h.ds.currentTurnId = turnId;
+          h.ds.activeInteractiveTurn = { turnId };
+        },
+        async start(turnId: string, openId?: string) {
+          h.ds.managedTurnOrigin = { capability: 'c', turnId, identityTurnId: turnId, ...(openId ? { callerOpenId: openId } : {}) };
+          await h.originPublished(turnId);
+        },
+        end(turnId: string) {
+          h.ds.managedTurnOrigin = { capability: 'idle' };
+          if (h.ds.activeInteractiveTurn?.turnId === turnId) h.ds.activeInteractiveTurn = undefined;
+        },
+      };
+    }
+    let update: { mockRestore(): void };
+    beforeEach(async () => {
+      update = vi.spyOn(await import('../src/services/session-store.js'), 'updateSession').mockImplementation(() => {});
+    });
+    afterEach(() => update.mockRestore());
+
+    it('records each of several people who speak in turn', async () => {
+      const c = await conversation();
+      const seen: Array<string | undefined> = [];
+      for (const [i, openId] of [ALICE, BOB, ALICE, CAROL].entries()) {
+        await c.say(`om_${i}`, openId);
+        await c.start(`om_${i}`, openId);
+        c.end(`om_${i}`);
+        seen.push(c.principal());
+      }
+      expect(seen).toEqual([ALICE, BOB, ALICE, CAROL]);
+    });
+
+    it('keeps the person of the running turn until a queued message starts', async () => {
+      const c = await conversation();
+      await c.say('om_a', ALICE);
+      await c.start('om_a', ALICE);
+      await c.say('om_b', BOB);
+      await c.say('om_c', CAROL);
+      expect(c.principal()).toBe(ALICE);
+      // The worker republishes the running turn whenever its capability rotates.
+      await c.start('om_a', ALICE);
+      expect(c.principal()).toBe(ALICE);
+      c.end('om_a');
+      await c.start('om_b', BOB);
+      expect(c.principal()).toBe(BOB);
+      c.end('om_b');
+      await c.start('om_c', CAROL);
+      expect(c.principal()).toBe(CAROL);
+    });
+
+    it('does not let a message whose preparation finishes late replace a newer person', async () => {
+      const c = await conversation();
+      const releases: Array<() => void> = [];
+      const publish = c.h.scopeValues.publishTurnCliIdentity;
+      c.h.scopeValues.publishTurnCliIdentity = (async (args: { turnId: string }) => {
+        if (args.turnId === 'om_slow') await new Promise<void>(resolve => releases.push(resolve));
+        return publish(args as any);
+      }) as any;
+      const slow = c.receive('om_slow', ALICE);
+      await vi.waitFor(() => expect(releases).toHaveLength(1));
+      await c.say('om_fast', BOB);
+      await c.start('om_fast', BOB);
+      expect(c.principal()).toBe(BOB);
+      releases[0]!();
+      await slow;
+      expect(c.principal()).toBe(BOB);
+      c.end('om_fast');
+      expect(c.principal()).toBe(BOB);
+      // Only now does the CLI run the older message.
+      await c.start('om_slow', ALICE);
+      expect(c.principal()).toBe(ALICE);
+    });
+
+    it('leaves the last person in place for a message that never runs and for a turn of a bot', async () => {
+      const c = await conversation();
+      await c.say('om_a', ALICE);
+      await c.start('om_a', ALICE);
+      c.end('om_a');
+      await c.say('om_rejected', BOB);
+      c.end('om_rejected');
+      await c.say('om_bot');
+      await c.start('om_bot');
+      c.end('om_bot');
+      expect(c.principal()).toBe(ALICE);
+    });
+
+    it('records the creator of a scheduled run that starts after other people spoke', async () => {
+      const c = await conversation();
+      directSchedule(c.h);
+      await c.say('om_b', BOB);
+      await c.start('om_b', BOB);
+      await c.h.prepare(firstScheduledTurn);
+      expect(c.principal()).toBe(BOB);
+      c.end('om_b');
+      await c.start(firstScheduledTurn);
+      expect(c.principal()).toBe(ALICE);
+    });
+
+    it.each(['proven', 'single'] as const)('restores an ordinary running turn after a newer opening has published (%s)', async model => {
+      const c = await conversation();
+      c.h.ds.reportedModel = model;
+      beginReplyTargetTurn(c.h.ds, 'om_root', 'om_a', new Date(Date.now() - 1000).toISOString(),
+        { senderOpenId: ALICE, participants: [{ openId: ALICE, isBot: false }] });
+      await c.say('om_b', BOB);
+      await c.start('om_b', BOB);
+      // Alice ran in the old daemon: only her durable reply target survives. Bob's opening
+      // has supplied an identity-model baseline, but no prepared result exists for Alice.
+      expect(c.h.ds.lastPublishedIdentityModel).toBe(model);
+      const publish = c.h.scopeValues.publishTurnCliIdentity;
+      let restoredPublications = 0;
+      c.h.scopeValues.publishTurnCliIdentity = (async (args: { turnId: string }) => {
+        if (args.turnId === 'om_a') restoredPublications++;
+        return publish(args as any);
+      }) as any;
+      await c.start('om_a', ALICE);
+      expect(c.principal()).toBe(ALICE);
+      expect(restoredPublications).toBe(0);
+    });
+
+    it.each(['proven', 'single'] as const)('restores a scheduled running turn after a newer opening has published (%s)', async model => {
+      const c = await conversation();
+      c.h.ds.reportedModel = model;
+      directSchedule(c.h);
+      await c.say('om_b', BOB);
+      await c.start('om_b', BOB);
+      expect(c.h.ds.lastPublishedIdentityModel).toBe(model);
+      // The first origin for this pre-restart scheduled turn both reconstructs Alice's
+      // prepared result and records it; stale currentTurnId=om_b must not reject the write.
+      const publish = c.h.scopeValues.publishTurnCliIdentity;
+      let restoredPublications = 0;
+      c.h.scopeValues.publishTurnCliIdentity = (async (args: { turnId: string }) => {
+        if (args.turnId === firstScheduledTurn) restoredPublications++;
+        return publish(args as any);
+      }) as any;
+      await c.start(firstScheduledTurn);
+      expect(c.principal()).toBe(ALICE);
+      expect(restoredPublications).toBe(0);
+    });
+
+    it('does not write an ordinary principal whose preparation finishes after a callerless origin wins', async () => {
+      const c = await conversation();
+      beginReplyTargetTurn(c.h.ds, 'om_root', 'om_a', new Date(Date.now() - 1000).toISOString(),
+        { senderOpenId: ALICE });
+      await c.say('om_b', BOB);
+      await c.start('om_b', BOB);
+      const resolveDispatch = c.h.scopeValues.resolveDispatchUser;
+      let markStarted!: () => void;
+      const started = new Promise<void>(resolve => { markStarted = resolve; });
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      c.h.scopeValues.resolveDispatchUser = (async (args: { turnId: string }) => {
+        if (args.turnId === 'om_a') { markStarted(); await gate; }
+        return resolveDispatch(args as any);
+      }) as any;
+      const restoring = c.start('om_a', ALICE);
+      await started;
+      // A callerless scheduled/notification execution is still newer execution evidence.
+      // Keep the stale local fields on Alice so only the different-origin fence can reject her.
+      c.h.ds.managedTurnOrigin = { capability: 'newer', turnId: 'om_callerless' };
+      c.h.ds.currentTurnId = 'om_a';
+      c.h.ds.activeInteractiveTurn = { turnId: 'om_a' };
+      release();
+      await restoring;
+      expect(c.principal()).toBe(BOB);
+    });
+
+    it('does not write a scheduled principal whose resolution finishes after a callerless origin wins', async () => {
+      const c = await conversation();
+      directSchedule(c.h);
+      await c.say('om_b', BOB);
+      await c.start('om_b', BOB);
+      const resolve = c.h.scopeValues.resolveScheduledRunIdentity;
+      c.h.scopeValues.resolveScheduledRunIdentity = ((...args: any[]) => {
+        const identity = resolve(...args);
+        c.h.ds.managedTurnOrigin = { capability: 'newer', turnId: 'om_callerless' };
+        c.h.ds.currentTurnId = firstScheduledTurn;
+        c.h.ds.activeInteractiveTurn = undefined;
+        return identity;
+      }) as any;
+      await c.start(firstScheduledTurn);
+      expect(c.principal()).toBe(BOB);
+    });
+
+    it('caches a callerless result instead of preparing it again on every origin rotation', async () => {
+      const c = await conversation();
+      const resolveDispatch = c.h.scopeValues.resolveDispatchUser;
+      const publish = c.h.scopeValues.publishTurnCliIdentity;
+      const preparations: string[] = [];
+      const publications: string[] = [];
+      c.h.scopeValues.resolveDispatchUser = (async (args: { turnId: string }) => {
+        preparations.push(args.turnId);
+        return resolveDispatch(args as any);
+      }) as any;
+      c.h.scopeValues.publishTurnCliIdentity = (async (args: { turnId: string }) => {
+        publications.push(args.turnId);
+        return publish(args as any);
+      }) as any;
+      await c.say('om_bot');
+      await c.start('om_bot');
+      await c.start('om_bot');
+      expect(preparations.filter(turnId => turnId === 'om_bot')).toHaveLength(1);
+      expect(publications.filter(turnId => turnId === 'om_bot')).toHaveLength(1);
+    });
+
+    it('records the person of a turn first prepared while it already runs', async () => {
+      const c = await conversation();
+      await c.say('om_a', ALICE);
+      await c.start('om_a', ALICE);
+      c.end('om_a');
+      beginReplyTargetTurn(c.h.ds, 'om_root', 'om_b', new Date(Date.now() + 1000).toISOString(),
+        { senderOpenId: BOB, participants: [{ openId: BOB, isBot: false }] });
+      // As after a daemon restart: nothing was prepared here, the live turn is found on re-attach.
+      c.h.ds.lastPublishedIdentityModel = undefined;
+      await c.start('om_b', BOB);
+      expect(c.principal()).toBe(BOB);
+    });
   });
 
   it('does not publish a cross-chat followed-thread sender as the origin human', async () => {

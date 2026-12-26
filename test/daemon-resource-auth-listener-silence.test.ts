@@ -110,3 +110,50 @@ describe('offerDaemonResourceDownloadAuthorization listener silence', () => {
     });
   });
 });
+
+// 源码结构护栏(K2)：tryDispatchSuperAgentInbound 埋在 daemon 闭包中，没有可导入
+// seam；这里切出真实函数，断言附件授权上下文携带话题锚点。
+describe('super-agent attachment authorization anchors', () => {
+  it('forwards message/root/topic ids to the authorization offer', async () => {
+    const offer = vi.fn(async (_input: unknown) => 'delivered' as const);
+    const tryHandleInbound = vi.fn(async (inbound: { resolveAttachments?: () => Promise<unknown> }) => {
+      await inbound.resolveAttachments?.();
+      return { handled: true };
+    });
+    const fn = loadDaemonFunction<
+      (ctx: Record<string, unknown>, input: Record<string, unknown>) => Promise<boolean>
+    >('tryDispatchSuperAgentInbound', {
+      activeSuperAgentService: { tryHandleInbound },
+      formatAttachmentsHint: vi.fn(() => ''),
+      resolveAssistantSpawn: vi.fn(() => ({ kind: 'other' })),
+      downloadResources: vi.fn(async () => ({ needLogin: true, attachments: [] })),
+      offerDaemonResourceDownloadAuthorization: offer,
+      crossChatFollowUpIsCurrent: vi.fn(() => true),
+      markIngressAdmitted: vi.fn(),
+      logger: { warn: vi.fn() },
+    });
+
+    const handled = await fn({}, {
+      larkAppId: APP,
+      chatId: 'oc_group',
+      chatType: 'group',
+      scope: 'thread',
+      messageId: 'om_super_msg',
+      rootId: 'om_super_root',
+      threadId: 'omt_super_topic',
+      text: 'see attachment',
+      senderOpenId: 'ou_sender',
+      resources: [{ file_key: 'file_v1' }],
+    });
+
+    expect(handled).toBe(true);
+    expect(offer).toHaveBeenCalledOnce();
+    expect(offer.mock.calls[0]?.[0]).toMatchObject({
+      chatId: 'oc_group',
+      messageId: 'om_super_msg',
+      rootMessageId: 'om_super_root',
+      threadId: 'omt_super_topic',
+      kind: 'attachment',
+    });
+  });
+});
