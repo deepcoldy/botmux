@@ -186,6 +186,8 @@ import { CardBehaviorExample } from './card-behavior-example.js';
 import { ReactionEmojiField } from './reaction-emoji-field.js';
 import { REACTION_EMOJI_KEYS, readReactionEmoji, type ReactionEmojiKey } from '../../core/reaction-emoji.js';
 import { useT } from './react-hooks.js';
+import { MermaidSettingsGroup } from './mermaid-settings.js';
+import { mermaidPatch, type MermaidSettings } from '../../services/reply-mermaid-settings.js';
 import { DropdownField, ModelPickerField, type DropdownFieldOption } from './field-controls.js';
 import {
   MentionMock,
@@ -368,6 +370,7 @@ function retainUnconfirmedVisibility(appId: string, state?: CardVisibilitySaveSt
 type ReactionEmojiValues = Record<ReactionEmojiKey, string | null>;
 
 type JsonResponse = DashboardJsonResponse;
+type RosterRead = { pending: boolean; settled: Promise<void>; finish(): void };
 type SaveReactionEmojis = (patch: Partial<ReactionEmojiValues>) => Promise<boolean>;
 type ReactionEmojiSaveState = { pending: boolean; status: StatusMessage };
 
@@ -989,6 +992,7 @@ export function patchCardPrefsFromBody(bot: BotDefaultsRow, body: any, submitted
       : (body.costDisplay ?? bot.costDisplay ?? 'off'),
     disableStreamingCard: submittedPatch && !Object.hasOwn(submittedPatch, 'disableStreamingCard')
       ? bot.disableStreamingCard : body.disableStreamingCard,
+    ...(!submittedPatch && mermaidPatch(body)),
     replyCardMode: body.replyCardMode,
     hiddenStreamingCardButtons: body.hiddenStreamingCardButtons,
     streamingCardFoldedLayout: resolveStreamingCardFoldedLayout(body),
@@ -1385,7 +1389,7 @@ export function BotDefaultsPage() {
   // refresh()es can overlap, so a slow earlier response must not clobber a
   // newer roster ("后发先回"). Only the latest in-flight request commits.
   const refreshGateRef = useRef(createRefreshGate());
-  const latestRosterRead = useRef<{ pending: boolean; settled: Promise<void>; finish(): void } | null>(null);
+  const latestRosterRead = useRef<RosterRead | null>(null);
   const pendingVisibilitySaves = useRef(new Set<string>());
   const [visibilitySaves, setVisibilitySaves] = useState(() => new Map<string, CardVisibilitySaveState>());
   const retainedVisibilitySaves = useSyncExternalStore(subscribeUnconfirmedVisibility,
@@ -2168,6 +2172,7 @@ export function BotDefaultsPage() {
         bots={bots}
         cliState={cliState}
         patchBot={patchBot}
+        rosterRead={latestRosterRead}
         reactionSave={reactionSaves.get(selectedBot.larkAppId)}
         saveReactionEmojis={patch => saveReactionEmojis(selectedBot.larkAppId, patch)}
         saveCardVisibility={patch => saveCardVisibility(selectedBot.larkAppId, patch)}
@@ -2666,6 +2671,7 @@ export function BotDefaultsCard(props: {
   bots: BotDefaultsRow[];
   cliState: CliOptionsState;
   patchBot: PatchBot;
+  rosterRead?: { current: RosterRead | null };
   reactionSave?: ReactionEmojiSaveState;
   saveReactionEmojis?: SaveReactionEmojis;
   saveCardVisibility?: SaveCardVisibility;
@@ -2734,13 +2740,40 @@ export function BotDefaultsCard(props: {
   const commonFilter = filterForTab('common');
 
   const cardPrefsUrl = `/api/bots/${encodeURIComponent(bot.larkAppId)}/card-prefs`;
+  const { rosterRead } = props;
   const putCardPref = useCallback(async (patch: CardPrefPatch): Promise<JsonResponse> => {
+    const keys = Object.keys(mermaidPatch(patch) ?? {}) as (keyof MermaidSettings)[];
+    if (keys.length) {
+      const before = rosterRead?.current;
+      const refreshing = before?.pending;
+      const res = await sendJson('PUT', cardPrefsUrl, patch).catch(() => ({ ok: false, status: 0, body: null }));
+      let row = res.body;
+      // A refresh may have captured a pre-save value. Do not compare just the
+      // values: another editor could have toggled back to the original value.
+      if (!res.ok || refreshing || before !== rosterRead?.current || keys.some(key => row?.[key] !== patch[key])) {
+        for (;;) {
+          const read = rosterRead?.current;
+          if (read?.pending) { await read.settled; continue; }
+          const rows = await fetchCardPreferenceRows().catch(() => []);
+          if (read !== rosterRead?.current) continue;
+          row = rows.find(item => item.larkAppId === bot.larkAppId);
+          if (!row || row.error || row.online === false) return { ...res, ok: false };
+          break;
+        }
+      }
+      // A full response may include stale values for unrelated preferences.
+      const confirmed = mermaidPatch(Object.fromEntries(keys.map(key => [key, row[key]])));
+      if (!confirmed || keys.some(key => confirmed[key] === undefined)) return { ...res, ok: false };
+      patchBot(bot.larkAppId, confirmed);
+      const ok = keys.every(key => confirmed[key] === patch[key]);
+      return { ok, status: res.status, body: { ...confirmed, ok } };
+    }
     const res = await sendJson('PUT', cardPrefsUrl, patch);
     if (res.ok) {
       patchBot(bot.larkAppId, current => patchCardPrefsFromBody(current, res.body, patch));
     }
     return res;
-  }, [bot.larkAppId, cardPrefsUrl, patchBot]);
+  }, [bot.larkAppId, cardPrefsUrl, patchBot, rosterRead]);
 
   // 托管状态收敛进档案头 meta 行的紧凑胶囊；错误降级卡也复用同一个胶囊，不再铺大横幅。
   const hostedChip = <HostedTransportChip bot={bot} onRevertDirect={props.onRevertDirect} />;
@@ -11894,7 +11927,7 @@ export function CardBehaviorSection(props: {
   const [footerPrefs, setFooterPrefs] = useState(() => normalizeReplyFooter(bot));
   const [footerTemplateDraft, setFooterTemplateDraft] = useState(() => bot.replyFooterTemplate ?? '');
   const [showTiming, setShowTiming] = useState(bot.showReplyTiming === true);
-  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
+  useEffect(() => { setFooterPrefs(normalizeReplyFooter(bot)); setShowTiming(bot.showReplyTiming === true); }, [bot.replyFooterEnabled, bot.replyFooterBrand, bot.replyFooterConsole, bot.replyFooterModel, bot.replyFooterEffortSource, bot.replyFooterUsage, bot.replyFooterTokens, bot.replyFooterTemplate, bot.replyFooterRecipients, bot.replyFooterSession, bot.replyFooterContextSharing, bot.replyFooterVoice, bot.replyFooterCompact, bot.showReplyTiming]);
   // Sync the template draft only when the *saved* template changes. Keeping it
   // out of the boolean refresh effect preserves an unsaved draft when another
   // footer toggle is saved and the row is refreshed.
@@ -12665,6 +12698,10 @@ export function CardBehaviorSection(props: {
             />
           </div>
         </section>
+
+        {providerOf(bot) === 'lark' && !bot.apiOnly && supports('replyCardMermaid') &&
+          <MermaidSettingsGroup key={bot.larkAppId} bot={bot} blocked={botSandboxBlocksReplyCard(bot)}
+            disabled={busy !== null} putCardPref={putCardPref} />}
 
         {supports('privateCard')?<section className="bd-card-setting-group" data-card-manual-group>
           <h4 className="bd-card-setting-heading">{tr('botDefaults.cardManualGroup')}</h4>

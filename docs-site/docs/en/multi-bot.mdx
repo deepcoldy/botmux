@@ -58,7 +58,7 @@ A plain `/group` or the Dashboard "New group" flow creates an ordinary group ins
 
 **Group context sharing** is off by default. When enabled, a bot gets a count and the earliest timestamp on its next mention, not the text of earlier messages.
 
-The owner or a human in `allowedUsers` @-mentions any bot managed by this deployment in the group and sends:
+The owner or a human in `allowedUsers` @-mentions the bot to configure in the group and sends:
 
 ```text
 @bot /context-sharing on       # report counts and allow lookup in this group
@@ -68,16 +68,17 @@ The owner or a human in `allowedUsers` @-mentions any bot managed by this deploy
 @bot /context-sharing off      # disable
 ```
 
-- One switch covers this group on this deployment. Mention rules stay the same and listening never starts a model. DMs and API virtual sessions are unsupported; `promptInjection=none` suppresses the hint.
+- The switch belongs to one bot in one group: it changes only the bot you mention, and all threads in that group share it. To enable several bots, mention each of them once. Mention rules stay the same and listening never starts a model. DMs and API virtual sessions are unsupported; `promptInjection=none` suppresses the hint.
 - Each bot stores one progress row for the main chat and one per native thread. On activation it recounts messages in Lark between the last confirmed trigger and the current one. It skips its own messages, recalls and runtime status posts, but includes substantive replies from other bots. Progress advances only after delivery is confirmed. New arrivals during that wait count next time.
 - A verified zero suppresses the hint but still advances progress on delivery confirmation. For new messages, the hint shows only the scope, count, earliest time and whether lookup is allowed.
-- Without a baseline, including on a new machine, the first hint is unverified. Confirmation establishes the baseline. After a restart the bot recounts. Timeouts, missing pages or missing boundaries never turn an unknown count into zero. If a boundary cannot be recovered, toggling off and on resets progress for the entire group.
+- Without a baseline, including on a new machine, the first hint is unverified. Confirmation establishes the baseline. After a restart the bot recounts. Timeouts, missing pages or missing boundaries never turn an unknown count into zero. If a boundary cannot be recovered, toggling off and on resets this bot's progress in the group.
 - With on-demand reads, the bot can check the recent session index for missing context and use `botmux quoted MESSAGE_ID --no-download` for relevant messages. Explicit quotes can skip the index. No messages are injected automatically, but the client may retain lookup results.
+- Reply-card footers and the live status card show this bot's status in the group: "Context sharing: on", "on (strict)" or "off". To hide it, turn off the context sharing item in the Dashboard footer settings.
 - Strict mode blocks `botmux history` and `botmux quoted`, including attachment downloads. This does not restrict the current request or independent tools.
 
 ![History and quoted reads in on-demand and strict modes with simulated Feishu data](/img/group-context-progress-cli.png)
 
-**Upgrading**: Groups previously receiving full history (no `mode` or `mode: "history"`) now receive counts and can look up messages on demand. No history or attachments are injected. Existing restricted progress groups stay restricted until an administrator sends `on`. Changing permissions resets the count baseline. Disabled groups stay off. Old caches and files are not removed. Upgrade replicas together; old processes still apply their previous rules.
+**Upgrading**: Existing group-wide settings stay in effect. Every bot in the group follows them until its own setting is changed. Older versions ignore per-bot settings, so after a rollback or mixed-version run, resend `strict` / `off` to the bots that need it. Groups previously receiving full history (no `mode` or `mode: "history"`) now receive counts and can look up messages on demand. No history or attachments are injected. Existing restricted progress groups stay restricted until an administrator sends `on`. Changing permissions resets the count baseline. Disabled groups stay off. Old caches and files are not removed. Upgrade replicas together; old processes still apply their previous rules.
 
 ## Team scope: finding bots on other people's machines
 

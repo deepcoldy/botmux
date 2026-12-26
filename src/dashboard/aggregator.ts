@@ -21,6 +21,10 @@ function mergeSpawnedRow(current: Row | undefined, incoming: Row, larkAppId: str
 
 function mergeSessionPatch(cur: Row, patch: Record<string, unknown>): Row {
   const next: Row = { ...cur, ...patch };
+  if (Object.prototype.hasOwnProperty.call(patch, 'chatId') && patch.chatId !== cur.chatId
+    && !Object.prototype.hasOwnProperty.call(patch, 'chatDisplayName')) {
+    delete next.chatDisplayName;
+  }
   if (Object.prototype.hasOwnProperty.call(patch, 'credits') && (patch.credits === null || patch.credits === undefined)) {
     delete next.credits;
   }

@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest';
 import { buildReplyCardFooter, buildReplyCardFooterElements, buildCanonicalFinalReplyCard, buildContextualReplyCard, buildMarkdownCard, buildBtwReplyCard, cardUsageFooterSegment, cardUsageRuntimeSegment, type CardUsageSnapshot } from '../src/im/lark/md-card.js';
+import { buildStreamingCard } from '../src/im/lark/card-builder.js';
 import { normalizeReplyCardRenderSnapshot } from '../src/cli/reply-card-render-normalize.js';
 import { REPLY_CARD_FOOTER_MARKER } from '../src/im/lark/reply-card-footer-signature.js';
-import { measureReplyTiming, normalizeReplyFooterSessionName, replyFooterPresentation, REPLY_FOOTER_SESSION_NAME_DELIMITER, REPLY_FOOTER_SESSION_NAME_MAX_CHARS, stripReplyFooterSessionName, hasReplyFooterSessionName } from '../src/services/reply-card-render.js';
+import { isUnsignedReplyFooterLine, measureReplyTiming, normalizeReplyFooterSessionName, replyFooterPresentation, REPLY_FOOTER_SESSION_NAME_DELIMITER, REPLY_FOOTER_SESSION_NAME_MAX_CHARS, stripReplyFooterSessionName, hasReplyFooterSessionName } from '../src/services/reply-card-render.js';
 const D = REPLY_FOOTER_SESSION_NAME_DELIMITER;
 import { normalizeCardUsageSnapshot } from '../src/cli/card-usage-normalize.js';
 import { markGroupContextCardPurpose, projectGroupContextCard } from '../src/im/lark/group-context-card.js';
@@ -49,6 +50,41 @@ describe('reply footer display policy', () => {
         expect(card).not.toContain(suffix);
         expect(card.toLowerCase()).toContain('medium');
       }
+    }
+  });
+
+  it.each(['on', 'strict', 'off'] as const)('shows context sharing status %s on reply and live cards unless hidden', status => {
+    for (const locale of ['zh', 'en'] as const) {
+      const label = t(`card.context_sharing.${status}`, undefined, locale);
+      const footer = (footerPreferences: object) => {
+        // Frozen snapshots cross IPC as JSON before the send process renders them.
+        const snapshot = normalizeReplyCardRenderSnapshot(JSON.parse(JSON.stringify(
+          { usage: facts, footerPreferences, contextSharing: status })))!;
+        return buildReplyCardFooter({ ...opts, locale, usage: snapshot.usage, presentation: snapshot })!.content;
+      };
+      const shown = footer({});
+      expect(shown.split(' · ')).toContain(label);
+      expect(shown).toContain(REPLY_CARD_FOOTER_MARKER);
+      expect(shown.indexOf(label)).toBeLessThan(shown.indexOf('<at id=ou_test>'));
+      expect(footer({ replyFooterContextSharing: false })).not.toContain(label);
+      expect(footer({ replyFooterTemplate: '{model} | {contextSharing}' })).toContain(`| ${label}`);
+
+      const live = (footerPreferences?: object) => buildStreamingCard('sid', 'om_root', '', 'title', '', 'idle', 'codex', 'hidden',
+        undefined, undefined, undefined, undefined, locale, undefined, undefined, false, { ...facts, contextSharing: status },
+        undefined, undefined, undefined, undefined, [], false, undefined, false, undefined, true, undefined, undefined, footerPreferences);
+      expect(live()).toContain(label);
+      expect(live({ replyFooterContextSharing: false })).not.toContain(label);
+      expect(isUnsignedReplyFooterLine(`⏱ 5s · ${label}`)).toBe(true);
+      expect(isUnsignedReplyFooterLine(label)).toBe(false);
+    }
+  });
+
+  it('omits an unknown or absent context sharing status', () => {
+    const shared = t('card.context_sharing.on', undefined, 'zh').split('：')[0]!;
+    for (const contextSharing of [undefined, 'maybe', true]) {
+      const snapshot = normalizeReplyCardRenderSnapshot({ usage: facts, footerPreferences: {}, contextSharing })!;
+      expect(snapshot.contextSharing).toBeUndefined();
+      expect(buildReplyCardFooter({ ...opts, locale: 'zh', usage: facts, presentation: snapshot })!.content).not.toContain(shared);
     }
   });
 

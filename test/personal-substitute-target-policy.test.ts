@@ -26,6 +26,13 @@ function personal(patch: Partial<PersonalSubstituteGlobalConfig> = {}): Personal
 }
 
 describe('personal substitute target policy', () => {
+  it('allows only isolated Codex App delivery and rejects custom launchers', () => {
+    const app = bot({ cliId: 'codex-app' });
+    expect(validatePersonalSubstituteTargetBot(app, personal({ readOnlyTools: true }))).toEqual({ ok: true });
+    expect(validatePersonalSubstituteTargetBot(app, personal({ readOnlyTools: false })).ok).toBe(false);
+    expect(validatePersonalSubstituteTargetBot({ ...app, wrapperCli: 'codex' }, personal({ readOnlyTools: true })).ok).toBe(false);
+  });
+
   it('accepts a real target with matchable identity and required delivery support', () => {
     expect(validatePersonalSubstituteTargetBot(bot(), personal())).toEqual({ ok: true });
     expect(validatePersonalSubstituteTargetBot(bot(), personal({ readOnlyTools: false }))).toEqual({ ok: true });
