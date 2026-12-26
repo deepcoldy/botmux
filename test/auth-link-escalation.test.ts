@@ -9,6 +9,7 @@ import {
   outOfRangeEscalation,
   renderAdminOutOfRangeNotice,
   sanitizeOutOfRangeContext,
+  ADMIN_CHAT_NAME_TIMEOUT_MS,
   __testOnly_resetAdminNotices,
   type OutOfRangeContext,
 } from '../src/core/auth-link-escalation.js';
@@ -101,13 +102,56 @@ describe('outOfRangeEscalation', () => {
   });
 
   it('retries after all admin sends failed', async () => {
+    // A generic/uncertain card error is NOT retried as text (the card may have
+    // committed server-side); each admin costs one interactive attempt.
     vi.mocked(client.sendUserMessage).mockRejectedValue(new Error('unavailable'));
     expect(await outOfRangeEscalation(appId, 'ou_requester').notifyAdmins()).toBe(false);
     vi.mocked(client.sendUserMessage).mockResolvedValue('om_notice');
     expect(await outOfRangeEscalation(appId, 'ou_requester').notifyAdmins()).toBe(true);
-    // Each of the two admins attempts card + text on the failed round, then a
-    // successful card per admin on the retry round.
-    expect(client.sendUserMessage).toHaveBeenCalledTimes(6);
+    expect(client.sendUserMessage).toHaveBeenCalledTimes(4);
+    expect(vi.mocked(client.sendUserMessage).mock.calls.map(call => call[3])).toEqual([
+      'interactive', 'interactive', 'interactive', 'interactive',
+    ]);
+  });
+
+  it('does not text-fallback on uncertain card failures that may have committed', async () => {
+    // Timeout / 5xx / 429: an unknown server-side outcome. The deterministic
+    // 230099 content refusal is the only safe text fallback.
+    vi.mocked(client.sendUserMessage).mockRejectedValueOnce(
+      Object.assign(new Error('timeout of 15000ms exceeded'), { code: 502, response: { status: 502 } }),
+    );
+    expect(await outOfRangeEscalation(appId, 'ou_requester').notifyAdmins()).toBe(true);
+    // First admin's card failed uncertainly -> no text write; second admin's
+    // card (default resolved mock) succeeded.
+    const types = vi.mocked(client.sendUserMessage).mock.calls.map(call => call[3]);
+    expect(types).toEqual(['interactive', 'interactive']);
+  });
+
+  it('recovers when the notice builder throws instead of poisoning the window', async () => {
+    vi.mocked(registry.getDashboardAdminOpenIds).mockImplementation(() => {
+      throw new Error('registry boom');
+    });
+    await expect(outOfRangeEscalation(appId, 'ou_requester').notifyAdmins()).resolves.toBe(false);
+    vi.mocked(registry.getDashboardAdminOpenIds).mockReturnValue(['ou_admin1', 'ou_admin2']);
+    vi.mocked(client.sendUserMessage).mockClear();
+    await expect(outOfRangeEscalation(appId, 'ou_requester').notifyAdmins()).resolves.toBe(true);
+    expect(client.sendUserMessage).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not expire an in-flight notice past the window and start a duplicate round', async () => {
+    let finish!: (id: string) => void;
+    vi.mocked(client.sendUserMessage).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+    const first = outOfRangeEscalation(appId, 'ou_requester').notifyAdmins();
+    expect(client.sendUserMessage).toHaveBeenCalledTimes(1);
+    vi.advanceTimersByTime(61 * 60_000);
+    // Still pending: the expiry cleanup must not delete the in-flight entry.
+    const second = outOfRangeEscalation(appId, 'ou_requester').notifyAdmins();
+    expect(client.sendUserMessage).toHaveBeenCalledTimes(1);
+    finish('om_notice');
+    expect(await Promise.all([first, second])).toEqual([true, true]);
+    // The first round sends to both admins once; expiry while pending must not
+    // start a second round (which would add two more writes).
+    expect(client.sendUserMessage).toHaveBeenCalledTimes(2);
   });
 
   it('stops sending to further admins when the request expires during a send', async () => {
@@ -205,6 +249,16 @@ describe('admin notice context rendering', () => {
     expect(rendered.text).toContain('ou_requester');
   });
 
+  it('falls back to a generic bot label when the configured name cleans to empty', () => {
+    const rendered = renderAdminOutOfRangeNotice(
+      appId, 'ou_requester', 'https://evil.example/x?token=1',
+      { chatId: 'oc_demo_chat', chatType: 'group' }, 'zh',
+    );
+    expect(rendered.card).not.toContain('evil.example');
+    expect(rendered.text).not.toContain('evil.example');
+    expect(rendered.title).toContain(t('auth_link.admin_notice_unknown_bot', undefined, 'zh'));
+  });
+
   it('uses the Lark applink host for a lark-brand bot', () => {
     vi.mocked(registry.getBot).mockReturnValue({ config: { larkAppId: appId, name: 'Test bot', brand: 'lark' } } as any);
     const rendered = renderAdminOutOfRangeNotice(appId, 'ou_requester', 'Test bot', {
@@ -219,7 +273,7 @@ describe('admin notice context rendering', () => {
   it('never renders URLs, tokens, secrets or invalid identifiers from context', () => {
     const malicious: OutOfRangeContext = {
       // Group name carries a phishing URL + markdown/mention injection.
-      chatName: '群聊 [x](https://evil.example/auth?token=leaked-secret) <at user_id="ou_admin1"></at>',
+      chatName: '群聊 [x](https://evil.example/auth?token=leaked-secret) bad.example/path?token=1 ‮<at user_id="ou_admin1"></at>',
       // Invalid / synthetic chat and message ids must not become links.
       chatId: 'doc:some-doc',
       messageId: 'msg_001',
@@ -244,10 +298,12 @@ describe('admin notice context rendering', () => {
     const rendered = renderAdminOutOfRangeNotice(appId, 'ou_requester', 'Test bot', malicious, 'zh');
     const combined = rendered.card + rendered.text;
     expect(combined).not.toContain('evil.example');
+    expect(combined).not.toContain('bad.example');
     expect(combined).not.toContain('token=');
     expect(combined).not.toContain('secret');
     expect(combined).not.toContain('leaked');
     expect(combined).not.toContain('ou_admin1');
+    expect(combined).not.toContain('‮');
     // The valid topic id still yields a legitimate AppLink.
     expect(rendered.card).toContain('omt_ok_topic');
   });
@@ -277,6 +333,20 @@ describe('admin notice context rendering', () => {
     await outOfRangeEscalation(appId, 'ou_requester', undefined, context).notifyAdmins();
     expect(client.getChatNameAndMode).toHaveBeenCalledWith(appId, 'oc_demo_chat');
     expect(cardMarkdown(0).markdown).toContain('API 群名');
+  });
+
+  it('does not block the admin notice when the chat lookup hangs', async () => {
+    vi.mocked(client.getChatNameAndMode).mockReturnValue(new Promise(() => { /* never settles */ }) as any);
+    const pending = outOfRangeEscalation(appId, 'ou_requester', undefined, {
+      chatId: 'oc_demo_chat', chatType: 'group', reason: 'login',
+    }).notifyAdmins();
+    // No admin write before the best-effort lookup times out.
+    expect(client.sendUserMessage).not.toHaveBeenCalled();
+    await vi.advanceTimersByTimeAsync(ADMIN_CHAT_NAME_TIMEOUT_MS);
+    await expect(pending).resolves.toBe(true);
+    expect(client.sendUserMessage).toHaveBeenCalledTimes(2);
+    // Degrades to the chat-id label rather than failing the notice.
+    expect(cardMarkdown(0).markdown).toContain('oc_demo_chat');
   });
 
   it('does not fetch a chat name for synthetic chat ids', async () => {

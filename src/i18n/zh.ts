@@ -1181,6 +1181,7 @@ export const messages: Record<string, string> = {
   'auth_link.admin_out_of_range': '{person} 在用「{bot}」时需要授权，但 TA 不在这个应用的可用范围内，授权链接私聊发不到 TA。',
   'auth_link.admin_notice_title': '授权受阻：{bot} 用户不在可用范围',
   'auth_link.admin_notice_unknown_person': '该用户',
+  'auth_link.admin_notice_unknown_bot': '该机器人',
   'auth_link.admin_notice_source_label': '来源会话',
   'auth_link.admin_notice_source_group_named': '群聊「{chat}」',
   'auth_link.admin_notice_source_group_id': '群聊 {chat}',

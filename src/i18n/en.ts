@@ -1184,6 +1184,7 @@ export const messages: Record<string, string> = {
   'auth_link.admin_out_of_range': '{person} needs to authorize while using "{bot}", but is outside this app\'s availability range, so the authorization link cannot reach them privately.',
   'auth_link.admin_notice_title': 'Authorization blocked: a "{bot}" user is outside the availability range',
   'auth_link.admin_notice_unknown_person': 'this user',
+  'auth_link.admin_notice_unknown_bot': 'this bot',
   'auth_link.admin_notice_source_label': 'Source conversation',
   'auth_link.admin_notice_source_group_named': 'Group "{chat}"',
   'auth_link.admin_notice_source_group_id': 'Group {chat}',

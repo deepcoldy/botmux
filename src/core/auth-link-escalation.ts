@@ -11,17 +11,29 @@
 import { effectiveBotDisplayName, getBot, getDashboardAdminOpenIds } from '../bot-registry.js';
 import { t, localeForBot, type Locale } from '../i18n/index.js';
 import { sendUserMessage, getCachedChatName, getChatNameAndMode } from '../im/lark/client.js';
+import { isLarkCardContentRejectionForTextFallback } from '../im/lark/card-text-fallback.js';
+import { withLarkCallTimeout } from '../im/lark/lark-get.js';
 import { normalizeBrand, chatAppLink, threadAppLink, type Brand } from '../im/lark/lark-hosts.js';
 import { readPlatformBinding } from '../platform/binding.js';
 import { relayAuthLinkViaPlatform } from '../platform/auth-link-relay-client.js';
 import { logger } from '../utils/logger.js';
+import { truncateUtf16WellFormed } from '../utils/unicode.js';
 import { platformUnionIdFor } from './platform-credential-source.js';
 import { AuthLinkWriteCancelledError, type OutOfRangeEscalation } from './auth-link-delivery.js';
 
 /** The same person stays out of range until an admin publishes a new app
  *  version; one notice per bot and person within this window is enough. */
 const ADMIN_NOTICE_MS = 60 * 60_000;
-const adminNotices = new Map<string, { at: number; sent: Promise<boolean> }>();
+/** Best-effort chat-name lookup must never delay the admin notice for long. */
+export const ADMIN_CHAT_NAME_TIMEOUT_MS = 2_500;
+interface AdminNotice {
+  at: number;
+  sent: Promise<boolean>;
+  /** Settled notices are eligible for the window expiry; an in-flight send is
+   *  kept so an over-long gate wait cannot start a duplicate round. */
+  settled: boolean;
+}
+const adminNotices = new Map<string, AdminNotice>();
 
 /** Stable, code-only description of why authorization was requested. Callers
  *  never pass free-form message text here. */
@@ -104,11 +116,15 @@ function cleanDisplayName(value: unknown): string | undefined {
   // also strips an accidentally forwarded authorization URL) or tag/markdown
   // structure that could alter the card/link.
   cleaned = cleaned.replace(/https?:\/\/[^\s<>"'`]+/gi, '');
+  // Bare domains are often linkified by Feishu too; strip them so a group name
+  // cannot carry a phishing destination into the admin notice.
+  cleaned = cleaned.replace(/(?:[a-zA-Z0-9-]+\.)+[a-zA-Z]{2,}(?::\d+)?(?:\/[^\s]*)?/g, '');
   cleaned = cleaned.replace(/[<>[\]()`*_~\\]/g, '');
-  cleaned = cleaned.replace(/[\u0000-\u001F\u007F]/g, ' ');
+  // Strip control characters and Unicode bidirectional overrides/isolates.
+  cleaned = cleaned.replace(/[\u0000-\u001F\u007F\u202A-\u202E\u2066-\u2069]/g, ' ');
   cleaned = cleaned.replace(/\s+/g, ' ').trim();
   if (!cleaned) return undefined;
-  return cleaned.length > MAX_NAME_LENGTH ? cleaned.slice(0, MAX_NAME_LENGTH) : cleaned;
+  return truncateUtf16WellFormed(cleaned, MAX_NAME_LENGTH);
 }
 
 function sanitizeReason(value: unknown): AdminAuthReasonCode {
@@ -194,7 +210,11 @@ async function resolveChatName(
   const cached = resolveChatNameSync(appId, ctx);
   if (cached || ctx.isP2p || !ctx.chatId) return cached;
   try {
-    const info = await getChatNameAndMode(appId, ctx.chatId);
+    const info = await withLarkCallTimeout(
+      getChatNameAndMode(appId, ctx.chatId),
+      ADMIN_CHAT_NAME_TIMEOUT_MS,
+      'admin notice chat name',
+    );
     return info?.name ? cleanDisplayName(info.name) : undefined;
   } catch {
     return undefined;
@@ -249,7 +269,8 @@ function buildSections(
   brand: Brand,
   loc: Locale,
 ): NoticeSections {
-  const safeBotName = cleanDisplayName(botName) ?? botName;
+  const safeBotName = cleanDisplayName(botName)
+    || t('auth_link.admin_notice_unknown_bot', undefined, loc);
   const fallbackPerson = t('auth_link.admin_notice_unknown_person', undefined, loc);
   const textPerson = personMention(openId, false) || fallbackPerson;
   const cardPerson = personMention(openId, true) || fallbackPerson;
@@ -409,46 +430,70 @@ export function outOfRangeEscalation(
     notifyAdmins: async () => {
       const key = `${larkAppId}|${openId}`;
       const now = Date.now();
-      for (const [k, notice] of adminNotices) if (now - notice.at >= ADMIN_NOTICE_MS) adminNotices.delete(k);
+      for (const [k, notice] of adminNotices) {
+        // An in-flight send (gate wait / network) is not expired yet: deleting
+        // it could start a duplicate round while the first write is unknown.
+        if (notice.settled && now - notice.at >= ADMIN_NOTICE_MS) adminNotices.delete(k);
+      }
       if (isCurrent?.() === false) return false;
       const existing = adminNotices.get(key);
       if (existing) return existing.sent;
       const sent = (async () => {
-        const locale = localeForBot(larkAppId);
-        let chatName = resolveChatNameSync(larkAppId, sanitizedContext);
-        if (!chatName && !sanitizedContext.isP2p && sanitizedContext.chatId) {
-          chatName = await resolveChatName(larkAppId, sanitizedContext);
-        }
-        const sections = buildSections(openId, botName, sanitizedContext, chatName, brand, locale);
-        const card = buildAdminOutOfRangeCard(sections.title, cardMarkdown(sections, locale));
-        const text = textBody(sections, locale);
-        let told = false;
-        const beforeWrite = () => {
-          if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
-        };
-        for (const admin of getDashboardAdminOpenIds(larkAppId)) {
-          if (isCurrent?.() === false) break;
-          if (admin === openId) continue;
-          try {
-            await sendUserMessage(larkAppId, admin, card, 'interactive', undefined, undefined, { beforeWrite });
-            told = true;
-          } catch (cardError) {
-            // A cancelled egress fence must not trigger a second write; the
-            // request is no longer live.
-            if (isCurrent?.() === false || cardError instanceof AuthLinkWriteCancelledError) break;
-            logger.warn(`[auth-link] out-of-range admin card to ${admin} of ${larkAppId} failed: ${errorMessage(cardError)}; retrying as text`);
+        try {
+          const locale = localeForBot(larkAppId);
+          let chatName = resolveChatNameSync(larkAppId, sanitizedContext);
+          if (!chatName && !sanitizedContext.isP2p && sanitizedContext.chatId) {
+            chatName = await resolveChatName(larkAppId, sanitizedContext);
+          }
+          const sections = buildSections(openId, botName, sanitizedContext, chatName, brand, locale);
+          const card = buildAdminOutOfRangeCard(sections.title, cardMarkdown(sections, locale));
+          const text = textBody(sections, locale);
+          let told = false;
+          const beforeWrite = () => {
+            if (isCurrent?.() === false) throw new AuthLinkWriteCancelledError();
+          };
+          for (const admin of getDashboardAdminOpenIds(larkAppId)) {
+            if (isCurrent?.() === false) break;
+            if (admin === openId) continue;
             try {
-              await sendUserMessage(larkAppId, admin, text, 'text', undefined, undefined, { beforeWrite });
+              await sendUserMessage(larkAppId, admin, card, 'interactive', undefined, undefined, { beforeWrite });
               told = true;
-            } catch (textError) {
-              logger.warn(`[auth-link] out-of-range notice to admin ${admin} of ${larkAppId} failed: ${errorMessage(textError)}`);
+            } catch (cardError) {
+              // A cancelled egress fence must not trigger a second write; the
+              // request is no longer live.
+              if (isCurrent?.() === false || cardError instanceof AuthLinkWriteCancelledError) break;
+              // Only a deterministic card-content refusal (230099, no prior
+              // uncertain attempt) is safe to retry as text. Timeouts, 5xx,
+              // 429 and availability/scope errors may already have committed
+              // server-side (or make the text retry equally pointless), so they
+              // must not produce a second admin message.
+              if (!isLarkCardContentRejectionForTextFallback(cardError)) {
+                logger.warn(`[auth-link] admin card to ${admin} of ${larkAppId} failed without a safe text fallback: ${errorMessage(cardError)}`);
+                continue;
+              }
+              logger.warn(`[auth-link] out-of-range admin card to ${admin} of ${larkAppId} was content-rejected; retrying as text`);
+              try {
+                await sendUserMessage(larkAppId, admin, text, 'text', undefined, undefined, { beforeWrite });
+                told = true;
+              } catch (textError) {
+                logger.warn(`[auth-link] out-of-range notice to admin ${admin} of ${larkAppId} failed: ${errorMessage(textError)}`);
+              }
             }
           }
+          return told;
+        } catch (error) {
+          // Never leave a rejected promise poisoning the dedup window: report
+          // failure so the caller deletes the entry and a later turn retries.
+          logger.warn(`[auth-link] out-of-range admin notice for ${larkAppId} failed to build/send: ${errorMessage(error)}`);
+          return false;
         }
-        return told;
       })();
-      const notice = { at: now, sent };
+      const notice: AdminNotice = { at: now, sent, settled: false };
       adminNotices.set(key, notice);
+      void sent.then(
+        () => { notice.settled = true; },
+        () => { notice.settled = true; },
+      );
       const told = await sent;
       if (!told && adminNotices.get(key) === notice) adminNotices.delete(key);
       return told;
