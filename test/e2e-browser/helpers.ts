@@ -2907,7 +2907,7 @@ export interface CommandReplyDeps {
 /**
  * Wait for the answer to an already sent `command` (replyAfterCommand). With
  * `reopen`, a view that shows nothing by half time is opened again once, and
- * read once more if that reload outlasted the budget: CI saw a mode restore
+ * polled briefly if that reload outlasted the original budget: CI saw a mode restore
  * fail three times while the bot had answered each within a second, because
  * the view had stopped rendering new messages — the answers were all there
  * after a reload.
@@ -2953,11 +2953,29 @@ export async function awaitCommandReply(
   if (!reopened) return null;
   // The reopen may have consumed the whole budget; check the closed state
   // before the final read so a destroyed context reports the real condition.
-  if (deps.isPageClosed?.()) {
-    throw new Error(`Feishu page or context was closed while waiting for "${command}"`);
+  const assertPageOpen = () => {
+    if (deps.isPageClosed?.()) {
+      throw new Error(`Feishu page or context was closed while waiting for "${command}"`);
+    }
+  };
+  assertPageOpen();
+  // Reopening only mounts the chat shell; the conversation may hydrate a few
+  // seconds later. Keep polling for a short, separate grace period instead of
+  // assuming one final read is enough after a slow reopen (CI: 90s mode reply
+  // missed while the chat-list preview already showed the daemon's answer).
+  const finalDeadline = deps.now() + Math.min(15_000, timeoutMs);
+  for (;;) {
+    assertPageOpen();
+    const text = await deps.read();
+    // Check before parsing and before either return path: a matching reply read
+    // from a page that just closed is stale evidence, not a successful answer.
+    assertPageOpen();
+    const match = replyAfterCommand(text, command, pattern);
+    if (match) return match;
+    if (deps.now() >= finalDeadline) return null;
+    await deps.nudge();
+    await deps.sleep(2_000);
   }
-  await deps.nudge();
-  return replyAfterCommand(await deps.read(), command, pattern);
 }
 
 /** Send a command and wait for the bot's answer to it (awaitCommandReply). Returns the match. */

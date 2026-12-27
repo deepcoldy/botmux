@@ -967,7 +967,7 @@ describe('Feishu E2E command reply wait', () => {
 
   // The chat as Feishu shows it: the command is on screen at once; the answer
   // renders `answerMs` later, or — `staleView` — only after a reload.
-  function chat(opts: { answerMs?: number; staleView?: boolean; reopenMs?: number; reopenFails?: boolean }) {
+  function chat(opts: { answerMs?: number; staleView?: boolean; reopenMs?: number; reopenFails?: boolean; postReopenDelayMs?: number }) {
     let t = 0;
     let reloadedAt: number | null = null;
     const calls = { reopens: 0, nudges: 0, reads: 0 };
@@ -975,7 +975,7 @@ describe('Feishu E2E command reply wait', () => {
     const deps = {
       read: async () => {
         calls.reads += 1;
-        const rendered = answeredOnServer() && (!opts.staleView || (reloadedAt !== null && reloadedAt >= opts.answerMs!));
+        const rendered = answeredOnServer() && (!opts.staleView || (reloadedAt !== null && reloadedAt >= opts.answerMs! && t >= reloadedAt + (opts.postReopenDelayMs ?? 0)));
         return rendered ? answered : `${command} \n`;
       },
       nudge: async () => {
@@ -1024,6 +1024,69 @@ describe('Feishu E2E command reply wait', () => {
     const failing = chat({ answerMs: 1_000, staleView: true, reopenFails: true });
     await expect(awaitCommandReply(failing.deps, command, updated, 90_000)).resolves.toBeNull();
     expect(failing.calls.reopens).toBe(1);
+  });
+
+  it('keeps polling briefly when reopen used the whole budget and the reply hydrates late', async () => {
+    const c = chat({ answerMs: 1_000, staleView: true, reopenMs: 90_000, postReopenDelayMs: 5_000 });
+    await expect(awaitCommandReply(c.deps, command, updated, 90_000)).resolves.not.toBeNull();
+    // The reopened pane needs its own bounded hydration window; one final read
+    // at the original deadline happens before the answer is rendered at 95s.
+    expect(c.now()).toBeGreaterThan(90_000);
+  });
+
+  it('rethrows a page that closes during the post-reopen hydration grace', async () => {
+    let t = 0;
+    let closed = false;
+    let reopened = false;
+    let readsAfterClose = 0;
+    const deps = {
+      read: async () => {
+        if (closed) readsAfterClose += 1;
+        return `${command} \n`;
+      },
+      nudge: async () => {},
+      reopen: async () => { reopened = true; t = 2_000; },
+      isPageClosed: () => closed,
+      now: () => t,
+      sleep: async (ms: number) => {
+        if (reopened) {
+          t += ms;
+          closed = true;
+        } else {
+          t = 600;
+        }
+      },
+      log: () => {},
+    };
+    await expect(awaitCommandReply(deps, command, updated, 1_000))
+      .rejects.toThrow(/page or context was closed/);
+    expect(readsAfterClose).toBe(0);
+  });
+
+  it('rethrows a page that closes while a grace read returns a matching reply', async () => {
+    let t = 0;
+    let closed = false;
+    let reopened = false;
+    const deps = {
+      read: async () => {
+        if (reopened) {
+          closed = true;
+          return `${command} \n${updated}`;
+        }
+        return `${command} \n`;
+      },
+      nudge: async () => {},
+      reopen: async () => { reopened = true; t = 2_000; },
+      isPageClosed: () => closed,
+      now: () => t,
+      sleep: async (ms: number) => {
+        if (reopened) t += ms;
+        else t = 600;
+      },
+      log: () => {},
+    };
+    await expect(awaitCommandReply(deps, command, updated, 1_000))
+      .rejects.toThrow(/page or context was closed/);
   });
 
   it('does not take an unanswered command for answered after the reload', async () => {
