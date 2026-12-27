@@ -418,4 +418,68 @@ describe('imUserBridge v0.2 Dashboard and daemon API behavior', () => {
     });
     expect(nonAdmin.status).toBe(403);
   });
+
+  it('aborts stalled request bodies in react-as-user with 504 and returns 504 daemon_timeout when react-as-user proxy body stalls', async () => {
+    const session = makeSession();
+    const { gateway, react } = fakeGateway();
+    const deps = apiDeps(session, gateway);
+    deps.reactDeadlineMs = 60;
+    const daemonPort = await startDaemonApi(deps);
+
+    const stalledBodyResp = await new Promise<{ status: number; json: any }>((resolve, reject) => {
+      const req = httpRequest({
+        host: '127.0.0.1',
+        port: daemonPort,
+        method: 'POST',
+        path: '/api/sessions/sess-v02/react-as-user',
+        headers: { 'content-type': 'application/json', 'content-length': '128' },
+        agent: false,
+      }, (res) => {
+        const chunks: Buffer[] = [];
+        res.on('data', chunk => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
+        res.on('end', () => {
+          const text = Buffer.concat(chunks).toString('utf8');
+          resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : null });
+        });
+        res.on('error', reject);
+      });
+      req.on('error', () => { /* expected if server closes socket after 504 */ });
+      req.write('{"messageId":"om_1"');
+    });
+    expect(stalledBodyResp.status).toBe(504);
+    expect(stalledBodyResp.json).toMatchObject({ ok: false, code: 'plugin_im_user_bridge_timeout' });
+    expect(react).not.toHaveBeenCalled();
+
+    const csrfTokens = new ControlCsrfTokens();
+    const csrf = csrfTokens.mint(ADMIN_IDENTITY.authSessionId);
+    const dashServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+      await handleDashboardImUserBridgeHttp(req, res, url, {
+        identity: ADMIN_IDENTITY,
+        csrfTokens,
+        ownerOf: sid => sid === 'sess-v02' ? 'cli_demo_app' : undefined,
+        proxyTimeoutMs: 60,
+        proxyToDaemon: async () => new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      });
+    });
+    servers.push(dashServer);
+    const dashPort = await listen(dashServer);
+
+    const proxyTimeout = await httpJson(dashPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-v02/react-as-user',
+      headers: {
+        host: `127.0.0.1:${dashPort}`,
+        origin: `http://127.0.0.1:${dashPort}`,
+        'sec-fetch-site': 'same-origin',
+        [CONTROL_CSRF_HEADER]: csrf,
+      },
+      body: { messageId: 'om_1', emojiType: 'THUMBSUP' },
+    });
+    expect(proxyTimeout.status).toBe(504);
+    expect(proxyTimeout.json).toMatchObject({ ok: false, error: 'daemon_timeout', code: 'daemon_timeout' });
+  });
 });

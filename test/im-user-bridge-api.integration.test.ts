@@ -1,14 +1,17 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { createServer, request as httpRequest, type Server } from 'node:http';
-import { once } from 'node:events';
+import { createServer, request as httpRequest, type IncomingMessage, type Server, type ServerResponse } from 'node:http';
+import { EventEmitter, once } from 'node:events';
+import { PassThrough } from 'node:stream';
 import type { Session } from '../src/types.js';
 import type { InstalledPluginRecord, PluginRegistryFile } from '../src/core/plugins/types.js';
 import { createImUserBridgeGateway } from '../src/core/plugins/im-user-bridge/gateway.js';
 import {
   clearRootMessageAnchorCacheForTests,
+  forwardDaemonProxyResponse,
   handleDashboardImUserBridgeHttp,
   handleImUserBridgeStatusRequest,
   handleSendAsUserRequest,
+  readBoundedJsonBodyWithSize,
   type ImUserBridgeApiDeps,
 } from '../src/dashboard/im-user-bridge-api.js';
 import { ControlCsrfTokens, CONTROL_CSRF_HEADER } from '../src/dashboard/control-csrf.js';
@@ -1543,5 +1546,309 @@ describe('Dashboard imUserBridge API (/api/im-user-bridge/status & POST /api/ses
     expect(rootBudgetRes.json.code).toBe('plugin_im_user_bridge_timeout');
     expect(fetchThreadIdMock).not.toHaveBeenCalled();
     expect(pluginSendHits).toBe(0);
+  });
+
+  it('returns 504 daemon_timeout instead of hanging when daemon proxy times out (including stalled response body and post-abort resolution) across status, members, send-as-user, and react-as-user', async () => {
+    const csrfTokens = new ControlCsrfTokens();
+    const validCsrf = csrfTokens.mint(ADMIN_IDENTITY.authSessionId);
+
+    let mode: 'stalled_body' | 'late_resolve_after_abort' | 'oversized_stream' = 'stalled_body';
+    let cancelledStreams = 0;
+
+    const dashServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', `http://${req.headers.host ?? '127.0.0.1'}`);
+      const handled = await handleDashboardImUserBridgeHttp(req, res, url, {
+        identity: ADMIN_IDENTITY,
+        csrfTokens,
+        ownerOf: () => 'cli_demo_app',
+        proxyTimeoutMs: 60,
+        maxProxyResponseBytes: 256,
+        proxyToDaemon: async (_appId, _path, init) => {
+          if (mode === 'stalled_body') {
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"partial":'));
+                // Never closes — simulates daemon stalling after sending headers.
+              },
+              cancel() {
+                cancelledStreams += 1;
+              },
+            });
+            return new Response(stream, {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          if (mode === 'late_resolve_after_abort') {
+            // Deliberately ignores init.signal until after abort fires, then resolves
+            // with a Response — reproduces the old silent `return true` connection hang.
+            await waitForSignalAbort(init.signal ?? undefined);
+            return new Response(JSON.stringify({ ok: true }), {
+              status: 200,
+              headers: { 'content-type': 'application/json' },
+            });
+          }
+          const oversized = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode('x'.repeat(512)));
+              controller.close();
+            },
+            cancel() {
+              cancelledStreams += 1;
+            },
+          });
+          return new Response(oversized, {
+            status: 200,
+            headers: { 'content-type': 'application/json' },
+          });
+        },
+      });
+      if (!handled) {
+        res.writeHead(404);
+        res.end();
+      }
+    });
+    servers.push(dashServer);
+    const dashPort = await listen(dashServer);
+
+    const adminHeaders = {
+      host: `127.0.0.1:${dashPort}`,
+      origin: `http://127.0.0.1:${dashPort}`,
+      'sec-fetch-site': 'same-origin',
+      [CONTROL_CSRF_HEADER]: validCsrf,
+    };
+
+    const routes: Array<{ method: string; path: string; body?: unknown }> = [
+      { method: 'GET', path: '/api/im-user-bridge/status?platform=lark&sessionId=sess-1' },
+      { method: 'POST', path: '/api/im-user-bridge/members', body: { sessionId: 'sess-1' } },
+      { method: 'POST', path: '/api/sessions/sess-1/send-as-user', body: { text: 'hello' } },
+      { method: 'POST', path: '/api/sessions/sess-1/react-as-user', body: { messageId: 'om_1', emojiType: 'THUMBSUP' } },
+    ];
+
+    // 1. Headers sent, body stalls -> all 4 proxy routes return 504 daemon_timeout and cancel stream.
+    mode = 'stalled_body';
+    for (const route of routes) {
+      const beforeCancelled = cancelledStreams;
+      const resp = await awaitWithin(
+        httpJson(dashPort, { ...route, headers: adminHeaders }),
+        1_500,
+        `stalled body timeout on ${route.path}`,
+      );
+      expect(resp.status, route.path).toBe(504);
+      expect(resp.json, route.path).toMatchObject({ ok: false, error: 'daemon_timeout', code: 'daemon_timeout' });
+      expect(cancelledStreams, route.path).toBeGreaterThan(beforeCancelled);
+    }
+
+    // 2. proxyToDaemon resolves after timeout abort -> must still write 504, never hang silently.
+    mode = 'late_resolve_after_abort';
+    for (const route of routes) {
+      const resp = await awaitWithin(
+        httpJson(dashPort, { ...route, headers: adminHeaders }),
+        1_500,
+        `late resolve after abort on ${route.path}`,
+      );
+      expect(resp.status, route.path).toBe(504);
+      expect(resp.json, route.path).toMatchObject({ ok: false, error: 'daemon_timeout', code: 'daemon_timeout' });
+    }
+
+    // 3. Oversized daemon proxy response body fails closed with 502 daemon_response_too_large.
+    mode = 'oversized_stream';
+    const oversizedResp = await awaitWithin(
+      httpJson(dashPort, {
+        method: 'GET',
+        path: '/api/im-user-bridge/status?platform=lark&sessionId=sess-1',
+        headers: adminHeaders,
+      }),
+      1_500,
+      'oversized daemon response',
+    );
+    expect(oversizedResp.status).toBe(502);
+    expect(oversizedResp.json).toMatchObject({
+      ok: false,
+      code: 'daemon_response_too_large',
+      error: 'daemon_response_too_large',
+    });
+  });
+
+  it('does not write any error response when the client disconnects during proxy forwarding', async () => {
+    const fakeRes = Object.assign(new EventEmitter(), {
+      destroyed: false,
+      writableEnded: false,
+      headersSent: false,
+      writeHead: vi.fn(),
+      end: vi.fn(),
+    });
+
+    let capturedSignal: AbortSignal | undefined;
+    let proxyStarted!: () => void;
+    const startedPromise = new Promise<void>(resolve => { proxyStarted = resolve; });
+
+    const forwarding = forwardDaemonProxyResponse({
+      res: fakeRes as unknown as ServerResponse,
+      owner: 'cli_demo_app',
+      path: '/api/im-user-bridge/status?sessionId=sess-1',
+      init: { method: 'GET' },
+      timeoutMs: 5_000,
+      timeoutReason: 'daemon_status_timeout',
+      timeoutMessage: '查询桥接状态失败',
+      unreachableMessage: '查询桥接状态失败',
+      proxyToDaemon: (_owner, _path, init) => {
+        capturedSignal = init.signal ?? undefined;
+        proxyStarted();
+        return new Promise<Response>((_resolve, reject) => {
+          init.signal?.addEventListener('abort', () => {
+            reject(new DOMException('client_disconnected', 'AbortError'));
+          }, { once: true });
+        });
+      },
+    });
+
+    await awaitWithin(startedPromise, 1_000, 'proxy start');
+    expect(capturedSignal?.aborted).toBe(false);
+
+    // Simulate client disconnect: close event fires while response has not ended.
+    fakeRes.destroyed = true;
+    fakeRes.emit('close');
+
+    await awaitWithin(forwarding, 1_000, 'forwardDaemonProxyResponse after client disconnect');
+    expect(capturedSignal?.aborted).toBe(true);
+    expect(fakeRes.writeHead).not.toHaveBeenCalled();
+    expect(fakeRes.end).not.toHaveBeenCalled();
+    expect(fakeRes.listenerCount('close')).toBe(0);
+  });
+
+  it('aborts readBoundedJsonBodyWithSize immediately on AbortSignal and removes all stream listeners', async () => {
+    // 1. Pre-aborted signal rejects immediately without attaching any listeners.
+    const preAborted = new AbortController();
+    preAborted.abort(new DOMException('already_aborted', 'AbortError'));
+    const untouchedStream = Object.assign(new PassThrough(), { headers: {} }) as unknown as IncomingMessage;
+    await expect(readBoundedJsonBodyWithSize(untouchedStream, 1024, preAborted.signal)).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    for (const event of ['data', 'end', 'error', 'aborted', 'close']) {
+      expect(untouchedStream.listenerCount(event), `pre-aborted listener ${event}`).toBe(0);
+    }
+
+    // 2. Mid-stream abort rejects immediately, pauses the stream, and detaches every listener.
+    const controller = new AbortController();
+    const slowStream = Object.assign(new PassThrough(), { headers: {} }) as unknown as IncomingMessage;
+    const readPromise = readBoundedJsonBodyWithSize(slowStream, 1024, controller.signal);
+    slowStream.write('{"text":"partial');
+    expect(slowStream.listenerCount('data')).toBeGreaterThan(0);
+
+    controller.abort(new DOMException('body_timeout', 'TimeoutError'));
+    await expect(readPromise).rejects.toMatchObject({ name: 'TimeoutError', message: 'body_timeout' });
+
+    for (const event of ['data', 'end', 'error', 'aborted', 'close']) {
+      expect(slowStream.listenerCount(event), `post-abort listener ${event}`).toBe(0);
+    }
+    // Writing further chunks after abort must not throw or resurrect buffered state.
+    slowStream.write(' trailing"}');
+    slowStream.end();
+  });
+
+  it('aborts handleSendAsUserRequest on stalled request body and accounts for elapsed body-read time in the send deadline timer', async () => {
+    const session = makeSession({
+      sessionId: 'sess-slow-body',
+      chatId: 'oc_slow_body',
+      scope: 'chat',
+    });
+    const sendSpy = vi.fn(async () => ({
+      ok: true as const,
+      status: 200 as const,
+      pluginId: 'bridge-a',
+      result: { ok: true as const, platform: 'lark', messageId: 'om_never' },
+    }));
+    const gateway = {
+      send: sendSpy,
+      react: vi.fn(),
+      probeStatus: vi.fn(),
+      listCandidates: vi.fn(() => []),
+    } as unknown as ReturnType<typeof createImUserBridgeGateway>;
+
+    let findSessionHits = 0;
+    let fakeNow = 50_000;
+    let bodyReadAdvanceMs = 0;
+    let useCustomReadBody = false;
+
+    const ipcServer = createServer(async (req, res) => {
+      const url = new URL(req.url ?? '/', 'http://127.0.0.1');
+      const m = url.pathname.match(/^\/api\/sessions\/([^/]+)\/send-as-user$/);
+      if (req.method === 'POST' && m) {
+        await handleSendAsUserRequest(req, res, decodeURIComponent(m[1]), {
+          gateway,
+          findSessionRecord: id => {
+            findSessionHits += 1;
+            return id === session.sessionId ? session : undefined;
+          },
+          resolveEnabledPluginIds: () => ['bridge-a'],
+          resolveBotInfo: () => ({ appId: 'cli_demo_app', botName: 'SlowBodyBot', mentionMode: 'always' }),
+          sendDeadlineMs: 80,
+          ...(useCustomReadBody
+            ? {
+                now: () => fakeNow,
+                readBody: async () => {
+                  fakeNow += bodyReadAdvanceMs;
+                  return { text: 'delayed body', bridgePluginId: 'bridge-a' };
+                },
+              }
+            : {}),
+        });
+        return;
+      }
+      res.writeHead(404);
+      res.end();
+    });
+    servers.push(ipcServer);
+    const ipcPort = await listen(ipcServer);
+
+    // 1. Slow client sends partial body and stalls: handleSendAsUserRequest must time out with 504 instead of hanging.
+    useCustomReadBody = false;
+    const stalledResp = await awaitWithin(
+      new Promise<{ status: number; json: any }>((resolve, reject) => {
+        const req = httpRequest({
+          host: '127.0.0.1',
+          port: ipcPort,
+          method: 'POST',
+          path: '/api/sessions/sess-slow-body/send-as-user',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': '200',
+          },
+          agent: false,
+        }, (res) => {
+          const chunks: Buffer[] = [];
+          res.on('data', c => chunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
+          res.on('end', () => {
+            const text = Buffer.concat(chunks).toString('utf8');
+            resolve({ status: res.statusCode ?? 0, json: text ? JSON.parse(text) : null });
+          });
+          res.on('error', reject);
+        });
+        req.on('error', () => { /* socket may close after server sends 504 */ });
+        req.write('{"text":"stalled');
+        // Deliberately never call req.end() before deadline fires.
+      }),
+      1_500,
+      'stalled body 504 timeout',
+    );
+    expect(stalledResp.status).toBe(504);
+    expect(stalledResp.json.code).toBe('plugin_im_user_bridge_timeout');
+    expect(findSessionHits).toBe(0);
+    expect(sendSpy).not.toHaveBeenCalled();
+
+    // 2. Body read consumes the entire sendDeadlineMs budget on the logical clock:
+    //    post-body re-arming sees 0 remaining ms and immediately aborts with 504 (never giving a fresh full deadline).
+    useCustomReadBody = true;
+    bodyReadAdvanceMs = 80;
+    const budgetConsumedResp = await httpJson(ipcPort, {
+      method: 'POST',
+      path: '/api/sessions/sess-slow-body/send-as-user',
+      body: { text: 'ignored by custom readBody' },
+    });
+    expect(budgetConsumedResp.status).toBe(504);
+    expect(budgetConsumedResp.json.code).toBe('plugin_im_user_bridge_timeout');
+    expect(findSessionHits).toBe(0);
+    expect(sendSpy).not.toHaveBeenCalled();
   });
 });
