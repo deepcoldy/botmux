@@ -39,6 +39,72 @@ import {
 } from './oncall-handoff.js';
 import { resolveOncallUsername } from './oncall-identity.js';
 
+const MAX_NATIVE_SUBMISSION_ATTEMPTS = 32;
+const MAX_SUBMIT_ERROR_LENGTH = 200;
+const PUBLISH_LOCK_WINDOW_MS = 55 * 60_000;
+const PUBLISH_FUTURE_SKEW_MS = 5 * 60_000;
+const DEFAULT_SUBMIT_FAILURE_MESSAGE = '建群失败，请检查表单内容后重试或联系管理员';
+
+function restoreDraft(draft: OncallFormDraft, snapshot: OncallFormDraft): void {
+  const record = draft as unknown as Record<string, unknown>;
+  for (const key of Object.keys(record)) delete record[key];
+  Object.assign(draft, structuredClone(snapshot));
+}
+
+function getFirstRegionKey(choices: OncallFormDraft['choices'] | undefined): string {
+  const regions = choices?.regions;
+  if (!regions || typeof regions !== 'object') return '';
+  return Object.keys(regions).find(key => Array.isArray(regions[key])) ?? '';
+}
+
+function getRegionCategories(
+  draft: Pick<OncallFormDraft, 'choices'>,
+  region: string,
+): OncallFormDraft['choices']['regions'][string] | undefined {
+  const regions = draft.choices?.regions;
+  if (!regions || typeof regions !== 'object' || !Object.hasOwn(regions, region)) return undefined;
+  const list = regions[region];
+  return Array.isArray(list) ? list : undefined;
+}
+
+function parseNativeFormLink(nativeFormLink: string): { fullPageUrl: URL; sourceLocation: string } {
+  let outer: URL;
+  try {
+    outer = new URL(nativeFormLink);
+  } catch {
+    throw new Error('人工 Oncall 表单链接无效，请重试');
+  }
+  if (outer.protocol !== 'http:' && outer.protocol !== 'https:') {
+    throw new Error('人工 Oncall 表单链接无效，请重试');
+  }
+  const rawPageUrl = outer.searchParams.get('url');
+  if (!rawPageUrl) {
+    throw new Error('人工 Oncall 表单链接无效，请重试');
+  }
+  let fullPageUrl: URL;
+  try {
+    fullPageUrl = new URL(rawPageUrl);
+  } catch {
+    throw new Error('人工 Oncall 表单链接无效，请重试');
+  }
+  if (fullPageUrl.protocol !== 'http:' && fullPageUrl.protocol !== 'https:') {
+    throw new Error('人工 Oncall 表单链接无效，请重试');
+  }
+  return { fullPageUrl, sourceLocation: fullPageUrl.href.slice(0, 200) };
+}
+
+function formatOncallSubmitFailureMessage(error: unknown): string {
+  if (!(error instanceof OncallGroupApiError)) return DEFAULT_SUBMIT_FAILURE_MESSAGE;
+  const cleaned = error.message
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!cleaned) return DEFAULT_SUBMIT_FAILURE_MESSAGE;
+  return cleaned.length > MAX_SUBMIT_ERROR_LENGTH
+    ? cleaned.slice(0, MAX_SUBMIT_ERROR_LENGTH)
+    : cleaned;
+}
+
 export function clearFormSubmissionState(draft: OncallFormDraft, options: { keepSubmitError?: boolean } = {}): void {
   delete draft.submittingAttemptId;
   delete draft.formValues;
@@ -46,9 +112,20 @@ export function clearFormSubmissionState(draft: OncallFormDraft, options: { keep
 }
 
 export async function openOncallForm(source: OncallGroupSource, operator: NonNullable<CardActionData['operator']>): Promise<any> {
-  const ownerOpenId = operator.open_id!;
-  const client = await import('./client.js');
+  const ownerOpenId = operator?.open_id;
+  if (typeof ownerOpenId !== 'string' || !ownerOpenId.startsWith('ou_')) {
+    throw new Error('无法确认表单身份');
+  }
   const { groupChatId, policy, policySnapshot } = readOncallRoutePolicy(source.appId, source);
+  if (!classifiedCardPolicy(policy, { source, ownerOpenId })) {
+    throw new Error('转人工配置已变更，请重新打开');
+  }
+  await assertPrivateOncallCardAccess(source, operator);
+  const existingRequest = new OncallGroupStore(config.session.dataDir).getRequest(source);
+  if (existingRequest && existingRequest.status !== 'failed') {
+    throw new Error('表单配置或请求状态已变更，请重新打开入口');
+  }
+  const client = await import('./client.js');
   const mode = source.privateIntake ? 'p2p' : await client.getChatModeStrict(source.appId, source.chatId);
   if (!(source.privateIntake ? mode === 'p2p' : ['group', 'topic'].includes(mode))) {
     throw new Error('当前会话无法展示群内分类卡片');
@@ -58,7 +135,7 @@ export async function openOncallForm(source: OncallGroupSource, operator: NonNul
   const secret = deployment.ONCALL_SERVICE_SECRET?.trim() ?? '';
   const username = await resolveOncallUsername(source.appId, operator, target, deployment);
   const choices = await readOncallChoices(target, secret, username);
-  const region = Object.keys(choices.regions)[0] ?? '';
+  const region = getFirstRegionKey(choices);
   const detail = source.privateIntake ? undefined : await getMessageDetail(source.appId, source.questionId);
   const description = source.privateIntake ? '' : parseApiMessage(detail?.items?.[0] ?? detail ?? {}).content;
   const forms = new OncallFormStore(config.session.dataDir);
@@ -76,37 +153,59 @@ export async function openOncallForm(source: OncallGroupSource, operator: NonNul
     visibility: 'thread',
   });
   await forms.use(source.appId, draft.id, ownerOpenId, async (current, persist) => {
-    if (effectiveOncallPolicySnapshot(getBot(source.appId).config.oncallGroup, groupChatId) !== policySnapshot) {
-      throw new Error('转人工配置已变更，请重新打开');
-    }
-    if (!sameOncallGroupTarget(current.targetFingerprint, target)) {
-      throw new Error('业务目标已变更，请先取消旧表单后重新打开');
-    }
-    if (!current.nativeEntry && !current.botmuxFields) await prepareOncallFormSelection(current, username);
-    if (effectiveOncallPolicySnapshot(getBot(source.appId).config.oncallGroup, groupChatId) !== policySnapshot) {
-      throw new Error('转人工配置已变更，请重新打开');
-    }
-    assertOncallFormCurrent(current);
-    await assertPrivateOncallCardAccess(current.source, operator);
-    if (!current.oncallUsername) current.oncallUsername = username;
-    if (current.submittingAttemptId) {
-      const existingRequest = new OncallGroupStore(config.session.dataDir).getRequest(source);
-      if (!existingRequest || existingRequest.status === 'failed' || existingRequest.attemptId !== current.submittingAttemptId) {
-        delete current.submittingAttemptId;
+    const initialDraft = structuredClone(current);
+    let persisted = false;
+    const save = () => {
+      persisted = true;
+      persist();
+    };
+    try {
+      if (effectiveOncallPolicySnapshot(getBot(source.appId).config.oncallGroup, groupChatId) !== policySnapshot) {
+        throw new Error('转人工配置已变更，请重新打开');
       }
+      if (!sameOncallGroupTarget(current.targetFingerprint, target)) {
+        throw new Error('业务目标已变更，请先取消旧表单后重新打开');
+      }
+      if (!current.nativeEntry && !current.botmuxFields) await prepareOncallFormSelection(current, username);
+      if (effectiveOncallPolicySnapshot(getBot(source.appId).config.oncallGroup, groupChatId) !== policySnapshot) {
+        throw new Error('转人工配置已变更，请重新打开');
+      }
+      assertOncallFormCurrent(current);
+      await assertPrivateOncallCardAccess(current.source, operator);
+      if (!current.oncallUsername) current.oncallUsername = username;
+      if (current.submittingAttemptId) {
+        const currentRequest = new OncallGroupStore(config.session.dataDir).getRequest(source);
+        if (!currentRequest || currentRequest.status === 'failed' || currentRequest.attemptId !== current.submittingAttemptId) {
+          delete current.submittingAttemptId;
+        }
+      }
+      if (current.messageId) {
+        await writeOncallFormDraft(current, save);
+        return;
+      }
+      const now = Date.now();
+      if (current.publishStartedAtMs !== undefined) {
+        const startedAt = current.publishStartedAtMs;
+        if (
+          typeof startedAt !== 'number'
+          || !Number.isFinite(startedAt)
+          || startedAt <= 0
+          || now - startedAt > PUBLISH_LOCK_WINDOW_MS
+          || startedAt - now > PUBLISH_FUTURE_SKEW_MS
+        ) {
+          throw new Error('分类卡片发布结果待确认，请刷新消息或联系管理员，避免重复发送');
+        }
+      } else {
+        current.publishStartedAtMs = now;
+      }
+      save();
+      current.messageId = current.nativeFormLink
+        ? await replyMessage(source.appId, source.messageId, buildOncallFormCard(current), 'interactive', true, current.id, undefined, { beforeWrite: () => assertOncallFormCurrent(current) })
+        : await replyMessage(source.appId, source.messageId, buildOncallFormCard(current), 'interactive', true, current.id);
+    } catch (error) {
+      if (!persisted) restoreDraft(current, initialDraft);
+      throw error;
     }
-    if (current.messageId) {
-      await writeOncallFormDraft(current, persist);
-      return;
-    }
-    if (current.publishStartedAtMs && Date.now() - current.publishStartedAtMs > 55 * 60_000) {
-      throw new Error('分类卡片发布结果待确认，请刷新消息或联系管理员，避免重复发送');
-    }
-    current.publishStartedAtMs ??= Date.now();
-    persist();
-    current.messageId = current.nativeFormLink
-      ? await replyMessage(source.appId, source.messageId, buildOncallFormCard(current), 'interactive', true, current.id, undefined, { beforeWrite: () => assertOncallFormCurrent(current) })
-      : await replyMessage(source.appId, source.messageId, buildOncallFormCard(current), 'interactive', true, current.id);
   });
   return { toast: { type: 'info', content: '请在分类卡上发起人工 Oncall，仅你可操作' } };
 }
@@ -116,15 +215,31 @@ function recordNativeSubmissionAttempt(
   href: string,
   attempt: OncallNativeSubmissionAttempt,
   publicBase: string | null,
+  fullPageUrl: URL,
 ): string {
-  const attempts = draft.nativeSubmission?.attempts ?? [];
-  const page = new URL(attempt.sourceLocation);
-  const marker = page.searchParams.get('bm_form');
+  const rawAttempts = draft.nativeSubmission?.attempts;
+  const attempts: OncallNativeSubmissionAttempt[] = Array.isArray(rawAttempts)
+    ? rawAttempts.filter(
+      (item): item is OncallNativeSubmissionAttempt => Boolean(
+        item
+        && typeof item === 'object'
+        && typeof item.sourceLocation === 'string'
+        && typeof item.username === 'string'
+        && typeof item.region === 'string'
+        && typeof item.policyFingerprint === 'string'
+        && typeof item.forwardMode === 'string'
+        && Number.isSafeInteger(item.typeId),
+      ),
+    )
+    : [];
+  const marker = fullPageUrl.searchParams.get('bm_form');
   const sameSelection = (item: OncallNativeSubmissionAttempt) => {
     if (item.sourceLocation === attempt.sourceLocation) return true;
     if (!isNativeOncallSelectionMarker(marker) || !URL.canParse(item.sourceLocation)) return false;
     const previous = new URL(item.sourceLocation);
-    return previous.origin === page.origin && previous.pathname === page.pathname && previous.searchParams.get('bm_form') === marker;
+    return previous.origin === fullPageUrl.origin
+      && previous.pathname === fullPageUrl.pathname
+      && previous.searchParams.get('bm_form') === marker;
   };
   const duplicate = attempts.find(item => sameSelection(item)
     && item.username === attempt.username && item.typeId === attempt.typeId && item.region === attempt.region
@@ -132,21 +247,39 @@ function recordNativeSubmissionAttempt(
   if (duplicate?.sidebarLink) {
     // Old private drafts may carry the empty placeholder in the stored link.
     // Keep the issued capability when refreshing the prefill for this selection.
-    duplicate.sidebarLink.href = href;
+    const refreshed: OncallNativeSubmissionAttempt = {
+      ...duplicate,
+      sidebarLink: { ...duplicate.sidebarLink, href },
+    };
+    const nextAttempts = attempts.map(item => (item === duplicate ? refreshed : item));
+    draft.nativeSubmission = {
+      ...draft.nativeSubmission,
+      attempts: nextAttempts.length > MAX_NATIVE_SUBMISSION_ATTEMPTS
+        ? nextAttempts.slice(-MAX_NATIVE_SUBMISSION_ATTEMPTS)
+        : nextAttempts,
+    };
     return href;
   }
   const token = randomBytes(16).toString('hex');
   const hostedHref = publicBase ? hostOncallSidebar(href, publicBase, draft, token) : href;
   const hosted = hostedHref !== href;
-  const issued = {
+  const hostedSourceLocation = hosted && isNativeOncallSelectionMarker(marker)
+    ? oncallSidebarSource(fullPageUrl)
+    : undefined;
+  const issued: OncallNativeSubmissionAttempt = {
     ...(duplicate ?? attempt),
     sidebarLink: { token, href, ...(hosted ? { hostedHref } : {}) },
-    ...(hosted ? { hostedSourceLocation: oncallSidebarSource(new URL(attempt.sourceLocation)) } : {}),
+    ...(hostedSourceLocation ? { hostedSourceLocation } : {}),
   };
+  const nextAttempts = duplicate
+    ? attempts.map(item => (item === duplicate ? issued : item))
+    : [...attempts, issued];
   // Persist the original selection and its capability before exposing the card.
   draft.nativeSubmission = {
     ...draft.nativeSubmission,
-    attempts: duplicate ? attempts.map(item => item === duplicate ? issued : item) : [...attempts, issued],
+    attempts: nextAttempts.length > MAX_NATIVE_SUBMISSION_ATTEMPTS
+      ? nextAttempts.slice(-MAX_NATIVE_SUBMISSION_ATTEMPTS)
+      : nextAttempts,
   };
   return href;
 }
@@ -206,7 +339,7 @@ async function prepareOncallFormSelection(
   username = draft.oncallUsername,
   loadUsername?: () => Promise<string>,
 ): Promise<void> {
-  const category = draft.choices.regions[draft.region]?.find(item => item.id === draft.typeId);
+  const category = getRegionCategories(draft, draft.region)?.find(item => item.id === draft.typeId);
   if (!category || category.type_action !== 'create_chat') {
     delete draft.nativeFormLink;
     delete draft.botmuxFields;
@@ -243,15 +376,16 @@ async function prepareOncallFormSelection(
   else delete draft.nativeFormReason;
   if (username) draft.oncallUsername = username;
   if (nativeFormLink && username) {
+    const parsedLink = parseNativeFormLink(nativeFormLink);
     draft.nativeFormLink = recordNativeSubmissionAttempt(draft, nativeFormLink, {
-      sourceLocation: new URL(nativeFormLink).searchParams.get('url')!.slice(0, 200),
+      sourceLocation: parsedLink.sourceLocation,
       username,
       preparedAtMs: Date.now(),
       policyFingerprint,
       forwardMode: effectivePolicy?.forwardMode ?? 'individual',
       typeId: category.id,
       region: draft.region,
-    }, publicBase);
+    }, publicBase, parsedLink.fullPageUrl);
   } else delete draft.nativeFormLink;
 }
 
@@ -374,12 +508,20 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
       const bot = getBot(appId).config;
       const store = new OncallGroupStore(config.session.dataDir);
       const source = draft.source;
-      if (source.privateIntake && (data.context?.open_chat_id !== source.chatId
-        || data.context?.open_message_id !== draft.messageId || owner !== source.privateIntake.ownerOpenId)) {
+      const hasPublishedMessage = typeof draft.messageId === 'string' && draft.messageId.length > 0;
+      const contextChatId = data.context?.open_chat_id;
+      const contextMessageId = data.context?.open_message_id;
+      if (source.privateIntake && (typeof contextChatId !== 'string' || contextChatId !== source.chatId
+        || !hasPublishedMessage || typeof contextMessageId !== 'string' || contextMessageId !== draft.messageId
+        || owner !== source.privateIntake.ownerOpenId)) {
         throw new Error('私聊表单来源不匹配');
       }
-      if (data.context?.open_chat_id && data.context.open_chat_id !== source.chatId) throw new Error('表单来源不匹配');
-      if (data.context?.open_message_id && data.context.open_message_id !== draft.messageId) throw new Error('请使用最新的分类卡片');
+      if (typeof contextChatId !== 'string' || contextChatId !== source.chatId) {
+        throw new Error('表单来源不匹配');
+      }
+      if (!hasPublishedMessage || typeof contextMessageId !== 'string' || contextMessageId !== draft.messageId) {
+        throw new Error('请使用最新的分类卡片');
+      }
       if (draft.visibility === 'private') {
         if (value.action === 'oncall_group_form_cancel') {
           const request = store.getRequest(source);
@@ -447,321 +589,334 @@ export async function handleOncallFormAction(data: CardActionData, appId: string
           afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
         };
       }
-      const previousDraft = { ...draft };
-      const action = value.action;
-      const botmuxSubmit = action === 'oncall_group_form_botmux_submit';
-      const option = typeof data.action?.option === 'string' ? data.action.option : undefined;
-      let selectionChanged = false;
-      let skipPrepareOnPriority = false;
-      if (action === 'oncall_group_form_region') {
-        if (typeof option !== 'string' || !Object.hasOwn(draft.choices.regions, option)) throw new Error('问题区域已失效，请重新加载');
-        selectionChanged = draft.region !== option;
-        draft.region = option;
-        if (selectionChanged) delete draft.typeId;
-        delete draft.submitError;
-      } else if (action === 'oncall_group_form_category') {
-        const category = draft.choices.regions[draft.region]?.find(item => String(item.id) === option);
-        if (!category || category.type_action !== 'create_chat') throw new Error('此分类不是人工提单渠道，请使用原生侧栏');
-        selectionChanged = draft.typeId !== category.id;
-        draft.typeId = category.id;
-        delete draft.submitError;
-      } else if (action === 'oncall_group_form_priority') {
-        if (!['P2', 'P1', 'P0'].includes(option ?? '')) throw new Error('问题等级无效');
-        draft.priority = option as OncallFormDraft['priority'];
-        delete draft.submitError;
-        // Inline Botmux fields depend on category, not priority; preserve user input without refetching workflow.
-        skipPrepareOnPriority = Boolean(draft.botmuxFields?.length && !draft.nativeFormLink
-          && route.effectivePolicy?.customFormMode === 'botmux');
-      } else if (action === 'oncall_group_form_submit' || botmuxSubmit) {
-        if (!draft.typeId || !draft.region) throw new Error('请完成问题区域和分类选择');
-        // Fail fast on local card validation before any external RPC so feedback stays inside the 2.5s ACK budget.
-        if (botmuxSubmit && draft.botmuxFields?.length && route.effectivePolicy?.customFormMode === 'botmux') {
-          serializeBotmuxOncallForm(draft.botmuxFields, data.action?.form_value);
-        }
-        const deployment = readOncallDeploymentEnv();
-        const target = loadRouteTarget(appId, route.policy, route.groupChatId, deployment);
-        const secret = deployment.ONCALL_SERVICE_SECRET?.trim() ?? '';
-        const username = draft.oncallUsername ?? await resolveOncallUsername(appId, data.operator, target, deployment);
-        if (!draft.oncallUsername) draft.oncallUsername = username;
-        const cachedCategory = draft.choices.regions[draft.region]?.find(item => item.id === draft.typeId);
-        const preloadSnapshot = botmuxSubmit && route.effectivePolicy?.customFormMode === 'botmux';
-        const snapshotPromise = preloadSnapshot
-          ? snapshotOncallConversation(source).then(
-            result => ({ ok: true as const, result }),
-            error => ({ ok: false as const, error }),
-          )
-          : undefined;
-        const selection = await validateOncallSelection(target, secret, username, draft.region, draft.typeId, fetch, cachedCategory);
-        // Selection may have loaded while another process claimed this question.
-        const currentRoute = readOncallRoutePolicy(appId, source);
-        if (!classifiedCardPolicy(currentRoute.policy, draft)
-          || !sameOncallGroupTarget(loadRouteTarget(appId, currentRoute.policy, route.groupChatId), target)) {
-          throw new Error('配置已变更，请重新打开表单');
-        }
-        const { fields, reason } = selectedBotmuxForm(currentRoute.effectivePolicy, draft, selection.workflow);
-        let description = source.privateIntake ? PRIVATE_ONCALL_DESCRIPTION : draft.description;
-        let workflowConfig: string | undefined;
-        if (botmuxSubmit) {
-          if ((!source.privateIntake && !fields) || (source.privateIntake && selection.requiresNativeForm && !fields)
-            || !botmuxOncallFieldsStructureEqual(fields, draft.botmuxFields)) {
-            await prepareOncallFormSelection(draft, username);
+      const previousDraft = structuredClone(draft);
+      let persisted = false;
+      const saveDraft = () => {
+        persisted = true;
+        persist();
+      };
+      try {
+        const action = value.action;
+        const botmuxSubmit = action === 'oncall_group_form_botmux_submit';
+        const option = typeof data.action?.option === 'string' ? data.action.option : undefined;
+        let selectionChanged = false;
+        let skipPrepareOnPriority = false;
+        if (action === 'oncall_group_form_region') {
+          if (typeof option !== 'string' || !getRegionCategories(draft, option)) throw new Error('问题区域已失效，请重新加载');
+          selectionChanged = draft.region !== option;
+          draft.region = option;
+          if (selectionChanged) delete draft.typeId;
+          delete draft.submitError;
+        } else if (action === 'oncall_group_form_category') {
+          const category = getRegionCategories(draft, draft.region)?.find(item => String(item.id) === option);
+          if (!category || category.type_action !== 'create_chat') throw new Error('此分类不是人工提单渠道，请使用原生侧栏');
+          selectionChanged = draft.typeId !== category.id;
+          draft.typeId = category.id;
+          delete draft.submitError;
+        } else if (action === 'oncall_group_form_priority') {
+          if (!['P2', 'P1', 'P0'].includes(option ?? '')) throw new Error('问题等级无效');
+          draft.priority = option as OncallFormDraft['priority'];
+          delete draft.submitError;
+          // Inline Botmux fields depend on category, not priority; preserve user input without refetching workflow.
+          skipPrepareOnPriority = Boolean(draft.botmuxFields?.length && !draft.nativeFormLink
+            && route.effectivePolicy?.customFormMode === 'botmux');
+        } else if (action === 'oncall_group_form_submit' || botmuxSubmit) {
+          if (!draft.typeId || !draft.region) throw new Error('请完成问题区域和分类选择');
+          // Fail fast on local card validation before any external RPC so feedback stays inside the 2.5s ACK budget.
+          if (botmuxSubmit && draft.botmuxFields?.length && route.effectivePolicy?.customFormMode === 'botmux') {
+            serializeBotmuxOncallForm(draft.botmuxFields, data.action?.form_value);
+          }
+          const deployment = readOncallDeploymentEnv();
+          const target = loadRouteTarget(appId, route.policy, route.groupChatId, deployment);
+          const secret = deployment.ONCALL_SERVICE_SECRET?.trim() ?? '';
+          const username = draft.oncallUsername ?? await resolveOncallUsername(appId, data.operator, target, deployment);
+          const cachedCategory = getRegionCategories(draft, draft.region)?.find(item => item.id === draft.typeId);
+          const preloadSnapshot = botmuxSubmit && route.effectivePolicy?.customFormMode === 'botmux';
+          const snapshotPromise = preloadSnapshot
+            ? snapshotOncallConversation(source).then(
+              result => ({ ok: true as const, result }),
+              error => ({ ok: false as const, error }),
+            )
+            : undefined;
+          const selection = await validateOncallSelection(target, secret, username, draft.region, draft.typeId, fetch, cachedCategory);
+          // Selection may have loaded while another process claimed this question.
+          const currentRoute = readOncallRoutePolicy(appId, source);
+          if (!classifiedCardPolicy(currentRoute.policy, draft)
+            || !sameOncallGroupTarget(loadRouteTarget(appId, currentRoute.policy, route.groupChatId), target)) {
+            throw new Error('配置已变更，请重新打开表单');
+          }
+          const { fields, reason } = selectedBotmuxForm(currentRoute.effectivePolicy, draft, selection.workflow);
+          let description = source.privateIntake ? PRIVATE_ONCALL_DESCRIPTION : draft.description;
+          let workflowConfig: string | undefined;
+          if (botmuxSubmit) {
+            if ((!source.privateIntake && !fields) || (source.privateIntake && selection.requiresNativeForm && !fields)
+              || !botmuxOncallFieldsStructureEqual(fields, draft.botmuxFields)) {
+              await prepareOncallFormSelection(draft, username);
+              draft.formVersion = (draft.formVersion ?? draft.version) + 1;
+              clearFormSubmissionState(draft);
+              draft.version++;
+              saveDraft();
+              return {
+                toast: { type: 'warning', content: '表单配置已变更，请按当前卡片重新提交' },
+                afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
+              };
+            }
+            if (source.privateIntake) {
+              // Older cards offered a separate summary. Honor it when supplied.
+              const summary = data.action?.form_value?.oncall_private_summary;
+              if (typeof summary === 'string' && summary.trim()) description = summary.trim();
+            }
+            if (fields) workflowConfig = serializeBotmuxOncallForm(fields, data.action?.form_value);
+          } else if (fields) {
+            const request = store.getRequest(source);
+            if (request && request.status !== 'failed') {
+              return { toast: { type: 'info', content: '此会话已有请求，请从结果卡继续' } };
+            }
+            if (!draft.oncallUsername) draft.oncallUsername = username;
+            draft.botmuxFields = fields;
+            delete draft.nativeFormLink;
+            delete draft.nativeFormReason;
             draft.formVersion = (draft.formVersion ?? draft.version) + 1;
             clearFormSubmissionState(draft);
             draft.version++;
-            persist();
+            saveDraft();
             return {
-              toast: { type: 'warning', content: '表单配置已变更，请按当前卡片重新提交' },
+              toast: { type: 'info', content: '请在当前卡片补充信息后提交' },
+              afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
+            };
+          } else if (selection.requiresNativeForm) {
+            const policyFingerprint = nativeFormPolicyFingerprint(currentRoute.policy, route.groupChatId)!;
+            const publicBase = publicReverseProxyBaseUrl();
+            const nativeLink = await createNativeOncallLink(
+              target,
+              secret,
+              '',
+              await nativeQuestionDescription(draft),
+              bot.brand,
+              fetch,
+              { region: draft.region, typeId: selection.id, priority: draft.priority, formId: nativeSelectionMarker(draft, selection.id, username, policyFingerprint, publicBase) },
+            );
+            assertOncallRouteUnchanged(appId, route.groupChatId, currentRoute.policySnapshot, JSON.stringify(target), '配置已变更，请重新打开表单');
+            const concurrentRequest = store.getRequest(source);
+            if (concurrentRequest && concurrentRequest.status !== 'failed') {
+              return { toast: { type: 'info', content: '此会话已有请求，请从结果卡继续' } };
+            }
+            const parsedLink = parseNativeFormLink(nativeLink);
+            draft.oncallUsername = username;
+            const href = recordNativeSubmissionAttempt(draft, nativeLink, {
+              sourceLocation: parsedLink.sourceLocation,
+              username,
+              preparedAtMs: Date.now(),
+              policyFingerprint,
+              forwardMode: currentRoute.effectivePolicy?.forwardMode ?? 'individual',
+              typeId: selection.id,
+              region: draft.region,
+            }, publicBase, parsedLink.fullPageUrl);
+            draft.nativeEntry = { href, categoryName: selection.name, policyFingerprint };
+            if (reason) draft.nativeFormReason = reason;
+            else delete draft.nativeFormReason;
+            clearFormSubmissionState(draft);
+            draft.targetFingerprint = oncallGroupTargetFingerprint(target);
+            draft.version++;
+            saveDraft();
+            return {
+              toast: { type: 'info', content: '请从当前分类卡打开人工 Oncall 表单，补充信息并提交' },
               afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
             };
           }
-          if (source.privateIntake) {
-            // Older cards offered a separate summary. Honor it when supplied.
-            const summary = data.action?.form_value?.oncall_private_summary;
-            if (typeof summary === 'string' && summary.trim()) description = summary.trim();
+          const withdrawAfterAck = botmuxSubmit || !!source.privateIntake;
+          let snapshot: Awaited<ReturnType<typeof snapshotOncallConversation>>;
+          if (snapshotPromise) {
+            const settled = await snapshotPromise;
+            if (!settled.ok) throw settled.error;
+            snapshot = settled.result;
+          } else {
+            snapshot = await snapshotOncallConversation(source);
           }
-          if (fields) workflowConfig = serializeBotmuxOncallForm(fields, data.action?.form_value);
-        } else if (fields) {
-          const request = store.getRequest(source);
-          if (request && request.status !== 'failed') {
-            return { toast: { type: 'info', content: '此会话已有请求，请从结果卡继续' } };
+          await assertPrivateOncallCardAccess(source, data.operator!);
+          assertOncallRouteUnchanged(appId, route.groupChatId, currentRoute.policySnapshot, JSON.stringify(target), '配置已变更，请重新打开表单');
+          if (!store.claim(source, owner, snapshot, { target, username, region: draft.region, typeId: draft.typeId, formId: draft.id })) {
+            return { toast: { type: 'info', content: '此会话已有请求，请勿重复提交' } };
           }
-          draft.botmuxFields = fields;
-          delete draft.nativeFormLink;
-          delete draft.nativeFormReason;
-          draft.formVersion = (draft.formVersion ?? draft.version) + 1;
-          clearFormSubmissionState(draft);
-          draft.version++;
-          persist();
-          return {
-            toast: { type: 'info', content: '请在当前卡片补充信息后提交' },
-            afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
-          };
-        } else if (selection.requiresNativeForm) {
-          const policyFingerprint = nativeFormPolicyFingerprint(currentRoute.policy, route.groupChatId)!;
-          const publicBase = publicReverseProxyBaseUrl();
-          const nativeLink = await createNativeOncallLink(
+          const attemptId = store.getRequest(source)?.attemptId;
+          const creation = createOncallGroup(
             target,
             secret,
-            '',
-            await nativeQuestionDescription(draft),
-            bot.brand,
-            fetch,
-            { region: draft.region, typeId: selection.id, priority: draft.priority, formId: nativeSelectionMarker(draft, selection.id, username, policyFingerprint, publicBase) },
-          );
-          assertOncallRouteUnchanged(appId, route.groupChatId, currentRoute.policySnapshot, JSON.stringify(target), '配置已变更，请重新打开表单');
-          const concurrentRequest = store.getRequest(source);
-          if (concurrentRequest && concurrentRequest.status !== 'failed') {
-            return { toast: { type: 'info', content: '此会话已有请求，请从结果卡继续' } };
-          }
-          draft.oncallUsername = username;
-          const href = recordNativeSubmissionAttempt(draft, nativeLink, {
-            sourceLocation: new URL(nativeLink).searchParams.get('url')!.slice(0, 200),
             username,
-            preparedAtMs: Date.now(),
-            policyFingerprint,
-            forwardMode: currentRoute.effectivePolicy?.forwardMode ?? 'individual',
-            typeId: selection.id,
-            region: draft.region,
-          }, publicBase);
-          draft.nativeEntry = { href, categoryName: selection.name, policyFingerprint };
-          if (reason) draft.nativeFormReason = reason;
-          else delete draft.nativeFormReason;
-          clearFormSubmissionState(draft);
-          draft.targetFingerprint = oncallGroupTargetFingerprint(target);
-          draft.version++;
-          persist();
-          return {
-            toast: { type: 'info', content: '请从当前分类卡打开人工 Oncall 表单，补充信息并提交' },
-            afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
-          };
-        }
-        const withdrawAfterAck = botmuxSubmit || !!source.privateIntake;
-        let snapshot: Awaited<ReturnType<typeof snapshotOncallConversation>>;
-        if (snapshotPromise) {
-          const settled = await snapshotPromise;
-          if (!settled.ok) throw settled.error;
-          snapshot = settled.result;
-        } else {
-          snapshot = await snapshotOncallConversation(source);
-        }
-        await assertPrivateOncallCardAccess(source, data.operator!);
-        assertOncallRouteUnchanged(appId, route.groupChatId, currentRoute.policySnapshot, JSON.stringify(target), '配置已变更，请重新打开表单');
-        if (!store.claim(source, owner, snapshot, { target, username, region: draft.region, typeId: draft.typeId, formId: draft.id })) {
-          return { toast: { type: 'info', content: '此会话已有请求，请勿重复提交' } };
-        }
-        const attemptId = store.getRequest(source)?.attemptId;
-        const creation = createOncallGroup(
-          target,
-          secret,
-          username,
-          description,
-          fetch,
-          { region: draft.region, typeId: selection.id, priority: draft.priority, workflowConfig },
-          attemptId,
-        ).then(result => {
-          if (store.getRequest(source)?.status !== 'succeeded') {
-            store.finish(source, { status: 'succeeded', ...result, formClosePending: true }, attemptId);
-          }
-        }, error => {
-          // Persist the platform outcome even if the post-ACK UI work cannot run.
-          const request = store.getRequest(source);
-          logOncallCreationFailure(error, request?.submittedAtMs);
-          if (request?.status !== 'succeeded') store.finish(source, {
-            status: error instanceof OncallGroupApiError && !error.uncertain ? 'failed' : 'unknown',
-            ...(withdrawAfterAck ? { cardRefreshPending: true, formClosePending: true } : {}),
-          }, attemptId);
-          throw error;
-        });
-        if (!withdrawAfterAck) {
-          try {
-            await creation;
-            draft.closed = true;
-            clearFormSubmissionState(draft);
-            persist();
-            await settleCreatedOncallHandoff(source, { refreshBeforeForward: true });
-            return {
-              toast: handoffOutcomeToast(store.getRequest(source)),
-              afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
-            };
-          } catch (error) {
-            await refreshOncallSessionCard(source).catch(() => {});
-            throw error;
-          }
-        }
-        // Keep the form open in a disabled submitting state until createOncallGroup settles.
-        // Never withdraw early or hold the draft file lock across network I/O.
-        draft.formVersion ??= draft.version;
-        draft.submittingAttemptId = attemptId;
-        delete draft.submitError;
-        if (botmuxSubmit && fields) draft.formValues = extractBotmuxOncallFormValues(fields, data.action?.form_value);
-        else delete draft.formValues;
-        persist();
-        void creation.catch(() => {});
-        const draftId = draft.id;
-        return {
-          toast: { type: 'info', content: '正在发起人工 Oncall，请稍候…' },
-          afterAck: async () => {
-            const initial = store.getRequest(source);
-            if (!initial || initial.attemptId !== attemptId || (initial.status === 'succeeded' && initial.formClosePending === false)) return;
-            const pendingCard = initial.status === 'pending'
-              ? refreshOncallSessionCard(source, { prepareInvite: false }).catch(() => {})
-              : Promise.resolve();
-            if (initial.status === 'pending') {
-              await forms.use(appId, draftId, owner, async (current, save) => {
-                const request = store.getRequest(source);
-                if (!request || request.attemptId !== attemptId || request.status !== 'pending' || current.closed) return;
-                await writeOncallFormDraft(current, save);
-              }, { allowClosed: true, allowExpired: true }).catch(() => {});
+            description,
+            fetch,
+            { region: draft.region, typeId: selection.id, priority: draft.priority, workflowConfig },
+            attemptId,
+          ).then(result => {
+            if (store.getRequest(source)?.status !== 'succeeded') {
+              store.finish(source, { status: 'succeeded', ...result, formClosePending: true }, attemptId);
             }
-
-            let createError: unknown;
-            let succeeded = false;
+          }, error => {
+            // Persist the platform outcome even if the post-ACK UI work cannot run.
+            const request = store.getRequest(source);
+            logOncallCreationFailure(error, request?.submittedAtMs);
+            if (request?.status !== 'succeeded') store.finish(source, {
+              status: error instanceof OncallGroupApiError && !error.uncertain ? 'failed' : 'unknown',
+              ...(withdrawAfterAck ? { cardRefreshPending: true, formClosePending: true } : {}),
+            }, attemptId);
+            throw error;
+          });
+          if (!withdrawAfterAck) {
             try {
               await creation;
-              succeeded = true;
+              if (!draft.oncallUsername) draft.oncallUsername = username;
+              draft.closed = true;
+              clearFormSubmissionState(draft);
+              saveDraft();
+              await settleCreatedOncallHandoff(source, { refreshBeforeForward: true });
+              return {
+                toast: handoffOutcomeToast(store.getRequest(source)),
+                afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
+              };
             } catch (error) {
-              createError = error;
+              await refreshOncallSessionCard(source).catch(() => {});
+              throw error;
             }
-            await pendingCard;
+          }
+          // Keep the form open in a disabled submitting state until createOncallGroup settles.
+          // Never withdraw early or hold the draft file lock across network I/O.
+          if (!draft.oncallUsername) draft.oncallUsername = username;
+          draft.formVersion ??= draft.version;
+          draft.submittingAttemptId = attemptId;
+          delete draft.submitError;
+          if (botmuxSubmit && fields) draft.formValues = extractBotmuxOncallFormValues(fields, data.action?.form_value);
+          else delete draft.formValues;
+          saveDraft();
+          void creation.catch(() => {});
+          const draftId = draft.id;
+          return {
+            toast: { type: 'info', content: '正在发起人工 Oncall，请稍候…' },
+            afterAck: async () => {
+              const initial = store.getRequest(source);
+              if (!initial || initial.attemptId !== attemptId || (initial.status === 'succeeded' && initial.formClosePending === false)) return;
+              const pendingCard = initial.status === 'pending'
+                ? refreshOncallSessionCard(source, { prepareInvite: false }).catch(() => {})
+                : Promise.resolve();
+              if (initial.status === 'pending') {
+                await forms.use(appId, draftId, owner, async (current, save) => {
+                  const request = store.getRequest(source);
+                  if (!request || request.attemptId !== attemptId || request.status !== 'pending' || current.closed) return;
+                  await writeOncallFormDraft(current, save);
+                }, { allowClosed: true, allowExpired: true }).catch(() => {});
+              }
 
-            const latest = store.getRequest(source);
-            if (latest?.attemptId !== attemptId) return;
+              let createError: unknown;
+              let succeeded = false;
+              try {
+                await creation;
+                succeeded = true;
+              } catch (error) {
+                createError = error;
+              }
+              await pendingCard;
 
-            if (succeeded) {
-              let formRetired = false;
+              const latest = store.getRequest(source);
+              if (latest?.attemptId !== attemptId) return;
+
+              if (succeeded) {
+                let formRetired = false;
+                await forms.use(appId, draftId, owner, async (current, save) => {
+                  const request = store.getRequest(source);
+                  if (!request || request.attemptId !== attemptId || request.status !== 'succeeded' || request.formClosePending === false) return;
+                  current.closed = true;
+                  clearFormSubmissionState(current);
+                  save();
+                  await closeOncallForm(current, 'created');
+                  store.finish(source, { status: 'succeeded', formClosePending: false }, attemptId);
+                  formRetired = true;
+                }, { allowClosed: true, allowExpired: true }).catch(err => {
+                  logger.warn(`[oncall-group] Form retirement after creation deferred to recovery: ${err}`);
+                });
+                await settleCreatedOncallHandoff(source, { refreshBeforeForward: !formRetired });
+                return;
+              }
+
+              await refreshOncallSessionCard(source, { prepareInvite: false }).catch(() => {});
+              const failureMessage = formatOncallSubmitFailureMessage(createError);
               await forms.use(appId, draftId, owner, async (current, save) => {
                 const request = store.getRequest(source);
-                if (!request || request.attemptId !== attemptId || request.status !== 'succeeded' || request.formClosePending === false) return;
-                current.closed = true;
-                clearFormSubmissionState(current);
-                save();
-                await closeOncallForm(current, 'created');
-                store.finish(source, { status: 'succeeded', formClosePending: false }, attemptId);
-                formRetired = true;
-              }, { allowClosed: true, allowExpired: true }).catch(err => {
-                logger.warn(`[oncall-group] Form retirement after creation deferred to recovery: ${err}`);
-              });
-              await settleCreatedOncallHandoff(source, { refreshBeforeForward: !formRetired });
-              return;
-            }
-
-            await refreshOncallSessionCard(source, { prepareInvite: false }).catch(() => {});
-            const failureMessage = createError instanceof Error ? createError.message : '建群失败，请检查表单内容后重试或联系管理员';
-            await forms.use(appId, draftId, owner, async (current, save) => {
-              const request = store.getRequest(source);
-              if (!request || request.attemptId !== attemptId || request.status === 'succeeded') return;
-              if (request.status === 'failed') {
-                if (current.closed) {
-                  if (request.formClosePending) {
-                    try {
-                      await closeOncallForm(current, 'failed');
+                if (!request || request.attemptId !== attemptId || request.status === 'succeeded') return;
+                if (request.status === 'failed') {
+                  if (current.closed) {
+                    if (request.formClosePending) {
+                      try {
+                        await closeOncallForm(current, 'failed');
+                        store.finish(source, { status: 'failed', formClosePending: false }, attemptId);
+                      } catch { /* leave formClosePending true for recovery */ }
+                    }
+                    return;
+                  }
+                  if (current.submittingAttemptId !== attemptId) {
+                    if (request.formClosePending) {
                       store.finish(source, { status: 'failed', formClosePending: false }, attemptId);
-                    } catch { /* leave formClosePending true for recovery */ }
+                    }
+                    return;
+                  }
+                  current.formVersion ??= current.version;
+                  delete current.submittingAttemptId;
+                  current.submitError = failureMessage;
+                  save();
+                  try {
+                    await writeOncallFormDraft(current, save);
+                    store.finish(source, { status: 'failed', formClosePending: false }, attemptId);
+                  } catch (patchError) {
+                    if (oncallCardUnchangeable(patchError)) {
+                      current.closed = true;
+                      clearFormSubmissionState(current, { keepSubmitError: true });
+                      save();
+                      store.finish(source, { status: 'failed', formClosePending: false }, attemptId);
+                    }
                   }
                   return;
                 }
-                current.formVersion ??= current.version;
-                delete current.submittingAttemptId;
-                current.submitError = failureMessage;
-                save();
-                try {
-                  await writeOncallFormDraft(current, save);
-                  store.finish(source, { status: 'failed', formClosePending: false }, attemptId);
-                } catch (patchError) {
-                  if (oncallCardUnchangeable(patchError)) {
-                    current.closed = true;
-                    clearFormSubmissionState(current, { keepSubmitError: true });
-                    save();
-                    store.finish(source, { status: 'failed', formClosePending: false }, attemptId);
-                  }
+                if (request.status === 'unknown') {
+                  if (current.closed && !request.formClosePending) return;
+                  current.closed = true;
+                  clearFormSubmissionState(current);
+                  save();
+                  try {
+                    await closeOncallForm(current, 'unknown');
+                    store.finish(source, { status: 'unknown', formClosePending: false }, attemptId);
+                  } catch { /* leave formClosePending true for recovery */ }
                 }
-                return;
-              }
-              if (request.status === 'unknown') {
-                current.closed = true;
-                clearFormSubmissionState(current);
-                save();
-                try {
-                  await closeOncallForm(current, 'unknown');
-                  store.finish(source, { status: 'unknown', formClosePending: false }, attemptId);
-                } catch { /* leave formClosePending true for recovery */ }
-              }
-            }, { allowClosed: true, allowExpired: true }).catch(() => {});
-            throw createError;
-          },
-        };
-      // Previously delivered forms still have a back button. Refresh them into the linked layout.
-      } else if (action !== 'oncall_group_form_back' || !draft.botmuxFields) throw new Error('未知表单操作');
-      if (!skipPrepareOnPriority) {
-        try {
+              }, { allowClosed: true, allowExpired: true }).catch(() => {});
+              throw createError;
+            },
+          };
+        // Previously delivered forms still have a back button. Refresh them into the linked layout.
+        } else if (action !== 'oncall_group_form_back' || !draft.botmuxFields) throw new Error('未知表单操作');
+        if (!skipPrepareOnPriority) {
           await prepareOncallFormSelection(draft, draft.oncallUsername, async () => {
             const deployment = readOncallDeploymentEnv();
             const target = loadRouteTarget(appId, getBot(appId).config.oncallGroup, route.groupChatId, deployment);
             return resolveOncallUsername(appId, data.operator, target, deployment);
           });
-        } catch (error) {
-          for (const key of Object.keys(draft)) delete (draft as any)[key];
-          Object.assign(draft, previousDraft);
-          throw error;
-        }
-        if (selectionChanged || !botmuxOncallFieldsStructureEqual(previousDraft.botmuxFields, draft.botmuxFields)) {
-          draft.formVersion = (draft.formVersion ?? draft.version) + 1;
-          delete draft.formValues;
+          if (selectionChanged || !botmuxOncallFieldsStructureEqual(previousDraft.botmuxFields, draft.botmuxFields)) {
+            draft.formVersion = (draft.formVersion ?? draft.version) + 1;
+            delete draft.formValues;
+          } else {
+            draft.formVersion ??= draft.version;
+          }
         } else {
           draft.formVersion ??= draft.version;
         }
-      } else {
-        draft.formVersion ??= draft.version;
+        delete draft.submittingAttemptId;
+        draft.version++;
+        saveDraft();
+        // Lark applies callback completion after PATCH and can restore the old card.
+        // Persist first; the dispatcher publishes this card after acknowledging.
+        return {
+          toast: { type: 'info', content: '已更新分类选择' },
+          afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
+        };
+      } finally {
+        if (!persisted) restoreDraft(draft, previousDraft);
       }
-      delete draft.submittingAttemptId;
-      draft.version++;
-      persist();
-      // Lark applies callback completion after PATCH and can restore the old card.
-      // Persist first; the dispatcher publishes this card after acknowledging.
-      return {
-        toast: { type: 'info', content: '已更新分类选择' },
-        afterAck: () => refreshOncallFormCard(appId, draft.id, owner),
-      };
     }, { allowClosed: true });
   } catch (error) { return oncallError(error); }
 }
